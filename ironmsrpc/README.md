@@ -54,18 +54,18 @@ past the flow control window), and the DCOM client: activation (also through `IA
 services and query `RpcSs` over the `svcctl` named pipe, and over TCP when `IRONMSRPC_TEST_SCMR_TCP=1` (Windows
 Firewall blocks svcctl's dynamic port unless the "Remote Service Management (RPC)" rule is enabled). Those of
 `ironmsrpc-samr` list the domains and the users, groups and aliases of the account domain, look names and RIDs
-up, and read the administrator's groups and the members of its group and of `Administrators` over the `samr`
-named pipe, and those of `ironmsrpc-lsa` query the domain policy and translate names to SIDs and back and read
-who holds a privilege over the `lsarpc` named pipe, and those of `ironmsrpc-srvs` list the shares, read the
-server's information and clock, and find their own SMB session and tree connection over the `srvsvc` named pipe.
-The other interface crates test the same way over their named pipe, or over TCP for `ironmsrpc-drsr`:
-`ironmsrpc-wkst` reads the workstation information and the logged-on users, `ironmsrpc-rrp` walks and reads
-registry keys (retrying while RemoteRegistry starts on demand), `ironmsrpc-nrpc` locates a domain controller and
-lists the site and domain trusts, `ironmsrpc-even` reads the System event log backwards and by seeking,
-`ironmsrpc-tsch` lists task folders and tasks and reads a task's XML, `ironmsrpc-drsr` cracks names both ways
-and lists the domain controllers (on a domain controller only), `ironmsrpc-dssp` reads the machine role, and
-`ironmsrpc-tsts` lists the terminal sessions and their users. They pass without doing anything unless
-configured:
+up, and read the administrator's information and groups and the members of its group and of `Administrators`
+over the `samr` named pipe, and those of `ironmsrpc-lsa` query the domain policy and translate names to SIDs and
+back and read who holds a privilege over the `lsarpc` named pipe, and those of `ironmsrpc-srvs` list the shares,
+read the server's information and clock, and find their own SMB session and tree connection over the `srvsvc`
+named pipe. The other interface crates test the same way over their named pipe, or over TCP for
+`ironmsrpc-drsr`: `ironmsrpc-wkst` reads the workstation information and the logged-on users, `ironmsrpc-rrp`
+walks and reads registry keys (retrying while RemoteRegistry starts on demand), `ironmsrpc-nrpc` locates a
+domain controller and lists the site and domain trusts, `ironmsrpc-even` reads the System event log backwards
+and by seeking, `ironmsrpc-tsch` lists task folders and tasks and reads a task's XML, `ironmsrpc-drsr` cracks
+names both ways and lists the domain controllers (on a domain controller only), `ironmsrpc-dssp` reads the
+machine role, and `ironmsrpc-tsts` lists the terminal sessions and their users. They pass without doing anything
+unless configured:
 
 | Variable | Value |
 | --- | --- |

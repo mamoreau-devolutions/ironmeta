@@ -9,12 +9,13 @@ use crate::stubs::{
     OPNUM_ENUMERATE_ALIASES_IN_DOMAIN, OPNUM_ENUMERATE_DOMAINS_IN_SAM_SERVER, OPNUM_ENUMERATE_GROUPS_IN_DOMAIN,
     OPNUM_ENUMERATE_USERS_IN_DOMAIN, OPNUM_GET_ALIAS_MEMBERSHIP, OPNUM_GET_GROUPS_FOR_USER, OPNUM_GET_MEMBERS_IN_ALIAS,
     OPNUM_GET_MEMBERS_IN_GROUP, OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER, OPNUM_LOOKUP_IDS_IN_DOMAIN,
-    OPNUM_LOOKUP_NAMES_IN_DOMAIN, OPNUM_OPEN_ALIAS, OPNUM_OPEN_DOMAIN, OPNUM_OPEN_GROUP, OPNUM_OPEN_USER, SAMR,
-    connect_stub, enumerate_domains_stub, enumerate_stub, enumerate_users_stub, get_alias_membership_response,
-    get_alias_membership_stub, get_groups_for_user_response, get_members_in_alias_response,
-    get_members_in_group_response, handle_response, handle_stub, lookup_domain_response, lookup_domain_stub,
-    lookup_ids_response, lookup_ids_stub, lookup_names_response, lookup_names_stub, open_account_stub,
-    open_domain_stub, open_user_stub, status,
+    OPNUM_LOOKUP_NAMES_IN_DOMAIN, OPNUM_OPEN_ALIAS, OPNUM_OPEN_DOMAIN, OPNUM_OPEN_GROUP, OPNUM_OPEN_USER,
+    OPNUM_QUERY_INFORMATION_USER2, SAMR, UserAllInformation, connect_stub, enumerate_domains_stub, enumerate_stub,
+    enumerate_users_stub, get_alias_membership_response, get_alias_membership_stub, get_groups_for_user_response,
+    get_members_in_alias_response, get_members_in_group_response, handle_response, handle_stub, lookup_domain_response,
+    lookup_domain_stub, lookup_ids_response, lookup_ids_stub, lookup_names_response, lookup_names_stub,
+    open_account_stub, open_domain_stub, open_user_stub, query_information_user2_response,
+    query_information_user2_stub, status,
 };
 
 /// How much an enumeration call asks for at once.
@@ -274,5 +275,16 @@ impl<T: Transport> SamClient<T> {
         let (aliases, status) = get_alias_membership_response(syntax, &stub)?;
         check("SamrGetAliasMembership", status)?;
         Ok(aliases)
+    }
+
+    /// `SamrQueryInformationUser2` at `UserAllInformation`: what the user handle's access lets the caller read
+    /// (`USER_READ_GENERAL`, `USER_READ_PREFERENCES`, `USER_READ_LOGON`, `USER_READ_ACCOUNT`).
+    pub async fn user_information(&self, user: &ContextHandle) -> Result<UserAllInformation> {
+        let (syntax, stub) = self
+            .call(OPNUM_QUERY_INFORMATION_USER2, |s| query_information_user2_stub(s, user))
+            .await?;
+        let (information, status) = query_information_user2_response(syntax, &stub)?;
+        check("SamrQueryInformationUser2", status)?;
+        information.ok_or_else(|| Error::Protocol(String::from("SamrQueryInformationUser2 returned nothing")))
     }
 }

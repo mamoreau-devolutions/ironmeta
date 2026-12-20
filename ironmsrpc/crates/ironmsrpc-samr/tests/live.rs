@@ -3,7 +3,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ironmsrpc_samr::{PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, SAMR, SamClient, access, account, rid, sid_type};
+use ironmsrpc_samr::{
+    PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, SAMR, SamClient, access, account, rid, sid_type, user_account_control,
+};
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{RpcClient, smb};
 
@@ -94,9 +96,26 @@ async fn domains_and_users() {
     assert_eq!(&found[0].name, administrator);
     assert_eq!(found[1].sid_type, sid_type::UNKNOWN);
     let user = sam
-        .open_user(&domain, RID_ADMINISTRATOR, access::USER_LIST_GROUPS)
+        .open_user(
+            &domain,
+            RID_ADMINISTRATOR,
+            access::USER_LIST_GROUPS
+                | access::USER_READ_GENERAL
+                | access::USER_READ_PREFERENCES
+                | access::USER_READ_LOGON
+                | access::USER_READ_ACCOUNT,
+        )
         .await
         .expect("SamrOpenUser");
+    let information = sam.user_information(&user).await.expect("SamrQueryInformationUser2");
+    assert_eq!(information.user_id, RID_ADMINISTRATOR);
+    assert_eq!(information.user_name.0.as_deref(), Some(administrator.as_str()));
+    assert_ne!(
+        information.user_account_control & user_account_control::NORMAL_ACCOUNT,
+        0
+    );
+    assert!(information.password_last_set.get() > 0, "{information:?}");
+    assert!(information.logon_hours.units_per_week > 0);
     let memberships = sam.groups_for_user(&user).await.expect("SamrGetGroupsForUser");
     assert!(!memberships.is_empty());
     sam.close(&user).await.expect("close the user");

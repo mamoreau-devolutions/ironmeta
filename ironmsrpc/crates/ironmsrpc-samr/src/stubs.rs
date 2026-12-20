@@ -2,8 +2,8 @@
 
 use ironmsrpc_core::{DecodeResult, EncodeResult, Uuid};
 use ironmsrpc_ndr::{
-    ConformantVaryingArray, ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, RpcSid, RpcUnicodeString, WideString,
-    ndr_struct,
+    ConformantVaryingArray, ContextHandle, NdrDecoder, NdrEncoder, NdrEnum, NdrSyntax, RpcSid, RpcUnicodeString,
+    WideString, ndr_struct, ndr_union,
 };
 use ironmsrpc_pdu::SyntaxId;
 
@@ -38,6 +38,7 @@ pub const OPNUM_OPEN_GROUP: u16 = 19;
 pub const OPNUM_GET_MEMBERS_IN_GROUP: u16 = 25;
 pub const OPNUM_OPEN_ALIAS: u16 = 27;
 pub const OPNUM_GET_MEMBERS_IN_ALIAS: u16 = 33;
+pub const OPNUM_QUERY_INFORMATION_USER2: u16 = 47;
 
 /// Access rights ([MS-SAMR] 2.2.1).
 pub mod access {
@@ -49,6 +50,9 @@ pub mod access {
     pub const DOMAIN_LOOKUP: u32 = 0x0200;
     pub const USER_READ_GENERAL: u32 = 0x0001;
     pub const USER_LIST_GROUPS: u32 = 0x0100;
+    pub const USER_READ_PREFERENCES: u32 = 0x0002;
+    pub const USER_READ_LOGON: u32 = 0x0008;
+    pub const USER_READ_ACCOUNT: u32 = 0x0010;
     pub const DOMAIN_GET_ALIAS_MEMBERSHIP: u32 = 0x0080;
     pub const GROUP_LIST_MEMBERS: u32 = 0x0010;
     pub const ALIAS_LIST_MEMBERS: u32 = 0x0004;
@@ -497,4 +501,150 @@ pub fn get_alias_membership_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeRe
     let mut d = NdrDecoder::new(syntax, stub);
     let membership: UlongArray = d.read_value()?;
     Ok((membership.element.unwrap_or_default(), d.read_value()?))
+}
+
+/// `USER_ACCOUNT_CONTROL` bits of `UserAccountControl` in SAM ([MS-SAMR] 2.2.1.12), not the LDAP ones.
+pub mod user_account_control {
+    pub const ACCOUNT_DISABLED: u32 = 0x0000_0001;
+    pub const HOME_DIRECTORY_REQUIRED: u32 = 0x0000_0002;
+    pub const PASSWORD_NOT_REQUIRED: u32 = 0x0000_0004;
+    pub const TEMP_DUPLICATE_ACCOUNT: u32 = 0x0000_0008;
+    pub const NORMAL_ACCOUNT: u32 = 0x0000_0010;
+    pub const MNS_LOGON_ACCOUNT: u32 = 0x0000_0020;
+    pub const INTERDOMAIN_TRUST_ACCOUNT: u32 = 0x0000_0040;
+    pub const WORKSTATION_TRUST_ACCOUNT: u32 = 0x0000_0080;
+    pub const SERVER_TRUST_ACCOUNT: u32 = 0x0000_0100;
+    pub const DONT_EXPIRE_PASSWORD: u32 = 0x0000_0200;
+    pub const ACCOUNT_AUTO_LOCKED: u32 = 0x0000_0400;
+    pub const ENCRYPTED_TEXT_PASSWORD_ALLOWED: u32 = 0x0000_0800;
+    pub const SMARTCARD_REQUIRED: u32 = 0x0000_1000;
+    pub const TRUSTED_FOR_DELEGATION: u32 = 0x0000_2000;
+    pub const NOT_DELEGATED: u32 = 0x0000_4000;
+    pub const USE_DES_KEY_ONLY: u32 = 0x0000_8000;
+    pub const DONT_REQUIRE_PREAUTH: u32 = 0x0001_0000;
+    pub const PASSWORD_EXPIRED: u32 = 0x0002_0000;
+    pub const TRUSTED_TO_AUTHENTICATE_FOR_DELEGATION: u32 = 0x0004_0000;
+}
+
+/// `USER_INFORMATION_CLASS` values.
+pub mod user_information_class {
+    pub const ALL: u16 = 21;
+}
+
+ndr_struct! {
+    /// `OLD_LARGE_INTEGER`: a FILETIME split in two 32-bit halves (so aligned to 4).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct OldLargeInteger {
+        pub low_part: u32,
+        pub high_part: i32,
+    }
+}
+
+impl OldLargeInteger {
+    /// The value: 100 ns since 1601-01-01 UTC for times, 0 for never, `i64::MAX` for never expires.
+    pub fn get(self) -> i64 {
+        (i64::from(self.high_part) << 32) | i64::from(self.low_part)
+    }
+}
+
+ndr_struct! {
+    /// `RPC_SHORT_BLOB`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct RpcShortBlob {
+        pub length: u16,
+        pub maximum_length: u16,
+        pub buffer: Option<ConformantVaryingArray<u16>>,
+    }
+}
+
+ndr_struct! {
+    /// `SAMPR_SR_SECURITY_DESCRIPTOR`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct SrSecurityDescriptor {
+        pub length: u32,
+        pub security_descriptor: Option<Vec<u8>>,
+    }
+}
+
+ndr_struct! {
+    /// `SAMPR_LOGON_HOURS`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct LogonHours {
+        pub units_per_week: u16,
+        pub logon_hours: Option<ConformantVaryingArray<u8>>,
+    }
+}
+
+ndr_struct! {
+    /// `SAMPR_USER_ALL_INFORMATION`. Fields the caller may not read are zero; `which_fields` says which are set.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct UserAllInformation {
+        pub last_logon: OldLargeInteger,
+        pub last_logoff: OldLargeInteger,
+        pub password_last_set: OldLargeInteger,
+        pub account_expires: OldLargeInteger,
+        pub password_can_change: OldLargeInteger,
+        pub password_must_change: OldLargeInteger,
+        pub user_name: RpcUnicodeString,
+        pub full_name: RpcUnicodeString,
+        pub home_directory: RpcUnicodeString,
+        pub home_directory_drive: RpcUnicodeString,
+        pub script_path: RpcUnicodeString,
+        pub profile_path: RpcUnicodeString,
+        pub admin_comment: RpcUnicodeString,
+        pub work_stations: RpcUnicodeString,
+        pub user_comment: RpcUnicodeString,
+        pub parameters: RpcUnicodeString,
+        pub lm_owf_password: RpcShortBlob,
+        pub nt_owf_password: RpcShortBlob,
+        pub private_data: RpcUnicodeString,
+        pub security_descriptor: SrSecurityDescriptor,
+        pub user_id: u32,
+        pub primary_group_id: u32,
+        /// [`user_account_control`] bits.
+        pub user_account_control: u32,
+        pub which_fields: u32,
+        pub logon_hours: LogonHours,
+        pub bad_password_count: u16,
+        pub logon_count: u16,
+        pub country_code: u16,
+        pub code_page: u16,
+        pub lm_password_present: u8,
+        pub nt_password_present: u8,
+        pub password_expired: u8,
+        pub private_data_sensitive: u8,
+    }
+}
+
+ndr_union! {
+    /// The arm of `SAMPR_USER_INFO_BUFFER` this crate handles.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum UserInfoBuffer: NdrEnum {
+        21 => All(UserAllInformation),
+    }
+}
+
+impl Default for UserInfoBuffer {
+    fn default() -> Self {
+        Self::All(UserAllInformation::default())
+    }
+}
+
+/// `SamrQueryInformationUser2` request at `UserAllInformation`.
+pub fn query_information_user2_stub(syntax: NdrSyntax, user: &ContextHandle) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(user)?;
+    e.write_value(&NdrEnum(user_information_class::ALL))?;
+    Ok(e.into_inner())
+}
+
+/// `SamrQueryInformationUser2` response: the information and the NTSTATUS.
+pub fn query_information_user2_response(
+    syntax: NdrSyntax,
+    stub: &[u8],
+) -> DecodeResult<(Option<UserAllInformation>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let buffer: Option<UserInfoBuffer> = d.read_value()?;
+    let status = d.read_value()?;
+    Ok((buffer.map(|UserInfoBuffer::All(all)| all), status))
 }

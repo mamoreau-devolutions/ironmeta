@@ -137,3 +137,34 @@ fn members() {
         assert_eq!(members, sids);
     }
 }
+
+#[test]
+fn user_all_information() {
+    use crate::{
+        OldLargeInteger, UserAllInformation, UserInfoBuffer, query_information_user2_response, user_account_control,
+    };
+
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let information = UserAllInformation {
+            password_last_set: OldLargeInteger {
+                low_part: 0x8000_0000,
+                high_part: 0x01DA_0000,
+            },
+            user_name: RpcUnicodeString(Some(String::from("Administrator"))),
+            user_id: 500,
+            primary_group_id: 513,
+            user_account_control: user_account_control::NORMAL_ACCOUNT,
+            logon_count: 42,
+            nt_password_present: 1,
+            ..UserAllInformation::default()
+        };
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&Some(UserInfoBuffer::All(information.clone()))).unwrap();
+        e.write_value(&0u32).unwrap();
+        let (decoded, status) = query_information_user2_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!(status, 0);
+        let decoded = decoded.unwrap();
+        assert_eq!(decoded, information);
+        assert_eq!(decoded.password_last_set.get(), 0x01DA_0000_8000_0000);
+    }
+}
