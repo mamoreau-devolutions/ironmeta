@@ -45,6 +45,8 @@ pub const IID_IACTIVATION: Uuid = Uuid::new(
     [0x86, 0x1E, 0x00, 0x20, 0xAF, 0x6E, 0x7C, 0x57],
 );
 
+/// `IActivation` v0.0: the activation of servers older than COM 5.6, on the object resolver (port 135).
+pub const IACTIVATION: SyntaxId = SyntaxId::new(IID_IACTIVATION, 0, 0);
 /// `IRemoteSCMActivator` v0.0: activation, on the object resolver (port 135).
 pub const IREMOTE_SCM_ACTIVATOR: SyntaxId = SyntaxId::new(IID_IREMOTE_SCM_ACTIVATOR, 0, 0);
 /// `IObjectExporter` v0.0: OXID resolution and pinging, on the object resolver (port 135).

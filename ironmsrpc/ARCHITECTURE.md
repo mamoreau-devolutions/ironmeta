@@ -120,7 +120,8 @@ layer runs those steps on a blocking thread.
   channel's data every half window (FlowControlAckWithDestination through the IN channel to the outbound
   proxy, FlowControlAck on the OUT connection when direct). The RTS PDUs are in `ironmsrpc-pdu` (`rts`).
   `http::connect_v1` is RPC over HTTP v1 to the endpoint: plain RPC after the legacy server response.
-- `dcom::DcomClient` activates on the object resolver, connects to the exporter that the activation names and
+- `dcom::DcomClient` activates on the object resolver (`RemoteCreateInstance`, or `RemoteActivation` with
+  `activate_legacy`), connects to the exporter that the activation names and
   binds `IRemUnknown2` with the object's interface (NDR20). `ComObject` makes ORPC calls on its IPID,
   `query_interface` adds an interface (with an alter_context when it needs a context), `unmarshal` turns an
   OBJREF that a call returned into a `ComObject` (on the same connection for the same OXID, through

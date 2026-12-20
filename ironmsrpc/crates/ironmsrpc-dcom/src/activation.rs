@@ -385,3 +385,89 @@ impl ActivationResponse {
         }
     }
 }
+
+/// `IActivation::RemoteActivation` ([MS-DCOM] 3.1.2.5.2.3.1), the activation of servers older than COM 5.6.
+pub const OPNUM_REMOTE_ACTIVATION: u16 = 0;
+
+/// `MODE_GET_CLASS_OBJECT`: `RemoteActivation` returns the class factory instead of an instance.
+pub const MODE_GET_CLASS_OBJECT: u32 = 0xFFFF_FFFF;
+
+impl ActivationRequest {
+    /// The stub of `IActivation::RemoteActivation`: create an instance (`mode` 0) or get the class object
+    /// ([`MODE_GET_CLASS_OBJECT`]).
+    pub fn to_remote_activation_stub(&self, orpc_this: &OrpcThis, mode: u32) -> EncodeResult<Vec<u8>> {
+        let mut e = NdrEncoder::new(NdrSyntax::Ndr20);
+        e.write_value(orpc_this)?;
+        e.write_value(&self.clsid)?;
+        // pwszObjectName, pObjectStorage.
+        e.write_value(&None::<WideString>)?;
+        e.write_value(&None::<MInterfacePointer>)?;
+        // ClientImpLevel: RPC_C_IMP_LEVEL_IDENTIFY.
+        e.write_value(&2u32)?;
+        e.write_value(&mode)?;
+        e.write_value(&u32::try_from(self.iids.len()).unwrap_or(u32::MAX))?;
+        e.write_value(&Some(self.iids.clone()))?;
+        e.write_value(&u16::try_from(self.protseqs.len()).unwrap_or(u16::MAX))?;
+        e.write_value(&self.protseqs)?;
+        Ok(e.into_inner())
+    }
+}
+
+/// The response of `IActivation::RemoteActivation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteActivationResponse {
+    pub orpc_that: OrpcThat,
+    /// `phr`: the activation's HRESULT.
+    pub hresult: u32,
+    /// The result, when `hresult` is a success.
+    pub result: Option<ActivationResult>,
+    /// The `error_status_t` of the call.
+    pub status: u32,
+}
+
+impl RemoteActivationResponse {
+    pub fn from_stub(iids: &[Uuid], stub: &[u8]) -> DecodeResult<Self> {
+        let mut d = NdrDecoder::new(NdrSyntax::Ndr20, stub);
+        let orpc_that = d.read_value()?;
+        let oxid: u64 = d.read_value()?;
+        let bindings: Option<DualStringArrayNdr> = d.read_value()?;
+        let ipid_rem_unknown: Uuid = d.read_value()?;
+        let authn_hint: u32 = d.read_value()?;
+        let server_version: ComVersion = d.read_value()?;
+        let hresult: u32 = d.read_value()?;
+        let interface_data: Vec<Option<MInterfacePointer>> = d.read_value()?;
+        let results: Vec<u32> = d.read_value()?;
+        let status: u32 = d.read_value()?;
+        let result = if hresult::failed(hresult) {
+            None
+        } else {
+            let mut interfaces = Vec::with_capacity(iids.len());
+            for (i, iid) in iids.iter().enumerate() {
+                let hresult = results.get(i).copied().unwrap_or(hresult::E_NOINTERFACE);
+                let objref = match interface_data.get(i) {
+                    Some(Some(pointer)) if !hresult::failed(hresult) => Some(pointer.objref()?),
+                    _ => None,
+                };
+                interfaces.push(ActivatedInterface {
+                    iid: *iid,
+                    hresult,
+                    objref,
+                });
+            }
+            Some(ActivationResult {
+                oxid,
+                oxid_bindings: bindings.map(|b| b.bindings()).transpose()?.unwrap_or_default(),
+                ipid_rem_unknown,
+                authn_hint,
+                server_version,
+                interfaces,
+            })
+        };
+        Ok(Self {
+            orpc_that,
+            hresult,
+            result,
+            status,
+        })
+    }
+}

@@ -445,3 +445,45 @@ fn complex_ping() {
     assert_eq!(response.set_id, 42);
     assert_eq!(response.status, 0);
 }
+
+#[test]
+fn remote_activation() {
+    use crate::activation::RemoteActivationResponse;
+
+    let request = ActivationRequest::new(CLSID, vec![IID]);
+    let stub = request.to_remote_activation_stub(&OrpcThis::new(CID), 0).unwrap();
+    // ORPCTHIS, the CLSID, two null pointers, ClientImpLevel, Mode, Interfaces, pIIDs, the protocol sequences.
+    assert_eq!(&stub[32..48], &CLSID.to_le_bytes());
+    assert_eq!(&stub[48..56], &[0; 8]);
+    assert_eq!(&stub[56..68], &[2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(&stub[68..72], &0x0002_0000u32.to_le_bytes());
+    assert_eq!(&stub[72..76], &1u32.to_le_bytes());
+    assert_eq!(&stub[76..92], &IID.to_le_bytes());
+    assert_eq!(&stub[92..], &[1, 0, 0, 0, 1, 0, 0, 0, 7, 0]);
+
+    let interface = ObjRef {
+        iid: IID,
+        kind: ObjRefKind::Standard {
+            std: std_objref(),
+            resolver_address: DualStringArray::default(),
+        },
+    };
+    let mut e = NdrEncoder::new(NdrSyntax::Ndr20);
+    e.write_value(&OrpcThat::default()).unwrap();
+    e.write_value(&std_objref().oxid).unwrap();
+    e.write_value(&Some(DualStringArrayNdr::from(&bindings()))).unwrap();
+    e.write_value(&CID).unwrap();
+    e.write_value(&2u32).unwrap();
+    e.write_value(&ComVersion { major: 5, minor: 7 }).unwrap();
+    e.write_value(&hresult::S_OK).unwrap();
+    e.write_value(&vec![Some(MInterfacePointer::from_objref(&interface))])
+        .unwrap();
+    e.write_value(&vec![hresult::S_OK]).unwrap();
+    e.write_value(&0u32).unwrap();
+    let response = RemoteActivationResponse::from_stub(&[IID], &e.into_inner()).unwrap();
+    assert_eq!(response.status, 0);
+    let result = response.result.unwrap();
+    assert_eq!(result.oxid_bindings, bindings());
+    assert_eq!(result.ipid_rem_unknown, CID);
+    assert_eq!(result.interface(&IID), Some(&interface));
+}

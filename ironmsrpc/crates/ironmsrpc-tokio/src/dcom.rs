@@ -15,7 +15,8 @@ use std::time::Duration;
 use ironmsrpc_connector::{BindConfig, Binder, Credentials};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_dcom::activation::{
-    ActivationRequest, ActivationResponse, ActivationResult, OPNUM_REMOTE_CREATE_INSTANCE,
+    ActivationRequest, ActivationResponse, ActivationResult, OPNUM_REMOTE_ACTIVATION, OPNUM_REMOTE_CREATE_INSTANCE,
+    RemoteActivationResponse,
 };
 use ironmsrpc_dcom::exporter::{
     ComplexPingRequest, ComplexPingResponse, OPNUM_COMPLEX_PING, OPNUM_RESOLVE_OXID2, OPNUM_SIMPLE_PING,
@@ -26,8 +27,8 @@ use ironmsrpc_dcom::remunknown::{
     rem_query_interface_stub, rem_release_stub,
 };
 use ironmsrpc_dcom::{
-    IOBJECT_EXPORTER, IREM_UNKNOWN2, IREMOTE_SCM_ACTIVATOR, OBJECT_RESOLVER_PORT, ObjRef, OrpcThis, RemInterfaceRef,
-    StdObjRef, hresult,
+    IACTIVATION, IOBJECT_EXPORTER, IREM_UNKNOWN2, IREMOTE_SCM_ACTIVATOR, OBJECT_RESOLVER_PORT, ObjRef, OrpcThis,
+    RemInterfaceRef, StdObjRef, hresult,
 };
 use ironmsrpc_pdu::{AuthLevel, SyntaxId};
 use tokio::sync::mpsc;
@@ -160,6 +161,17 @@ impl DcomClient {
     /// Activates `clsid` (`RemoteCreateInstance`) and returns its `iid` interface.
     pub async fn activate(&self, clsid: Uuid, iid: Uuid) -> Result<ComObject> {
         let result = self.create_instance(clsid, vec![iid]).await?;
+        self.activated(result, iid).await
+    }
+
+    /// Activates `clsid` with `IActivation::RemoteActivation`, which servers older than COM 5.6 need, and
+    /// returns its `iid` interface.
+    pub async fn activate_legacy(&self, clsid: Uuid, iid: Uuid) -> Result<ComObject> {
+        let result = self.remote_activation(clsid, vec![iid]).await?;
+        self.activated(result, iid).await
+    }
+
+    async fn activated(&self, result: ActivationResult, iid: Uuid) -> Result<ComObject> {
         let objref = result.interface(&iid).ok_or_else(|| Error::Status {
             operation: "RemoteCreateInstance",
             status: result
@@ -239,6 +251,28 @@ impl DcomClient {
             .connect_exporter(port, std.oxid, resolved.ipid_rem_unknown, objref.iid)
             .await?;
         Ok(self.object(exporter, objref.iid, std))
+    }
+
+    /// `IActivation::RemoteActivation` on the object resolver: the raw activation result.
+    pub async fn remote_activation(&self, clsid: Uuid, iids: Vec<Uuid>) -> Result<ActivationResult> {
+        let binder = self.settings.binder(vec![IACTIVATION])?;
+        let resolver = RpcClient::connect_tcp(&self.settings.host, OBJECT_RESOLVER_PORT, binder).await?;
+        let request = ActivationRequest::new(clsid, iids);
+        let stub = request.to_remote_activation_stub(&orpc_this(), 0)?;
+        let stub = resolver
+            .call(&IACTIVATION, OPNUM_REMOTE_ACTIVATION, None, &stub)
+            .await?;
+        let response = RemoteActivationResponse::from_stub(&request.iids, &stub)?;
+        if response.status != 0 {
+            return Err(Error::Status {
+                operation: "RemoteActivation",
+                status: response.status,
+            });
+        }
+        response.result.ok_or(Error::Status {
+            operation: "RemoteActivation",
+            status: response.hresult,
+        })
     }
 
     /// `RemoteCreateInstance` on the object resolver: the raw activation result.

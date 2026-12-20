@@ -9,7 +9,7 @@ sequence are sans-I/O, and the I/O layer is a thin driver on top.
 (`ironmsrpc-connector`: bind and alter context, NDR64 preference, bind time feature negotiation, NTLM, Kerberos
 and SPNEGO through sspi-rs, packet integrity and privacy with header signing, fragmentation and reassembly, and
 an endpoint mapper client) and DCOM (`ironmsrpc-dcom`: object references, activation through
-`IRemoteSCMActivator`, OXID resolution, `IRemUnknown`), and the Tokio driver (`ironmsrpc-tokio`: TCP with the
+`IRemoteSCMActivator`, and `IActivation` for servers older than COM 5.6, OXID resolution, `IRemUnknown`), and the Tokio driver (`ironmsrpc-tokio`: TCP with the
 endpoint mapper, SMB named pipes through ironsmb, RPC over HTTP v2 through an RPC proxy or straight to the
 server's `ncacn_http` endpoint, and a DCOM client with background pinging).
 
@@ -44,7 +44,7 @@ of `ironmsrpc-dcom` call `ServerAlive2`, activate the WMI service (`WbemLevel1Lo
 `RemQueryInterface` and `RemRelease` on its exporter, with NTLM (any Windows host where the user is an
 administrator). Those of `ironmsrpc-tokio` map an endpoint over TCP and over the `epmapper` named pipe, and run
 concurrent calls on one sealed connection, RPC over HTTP v2 and v1 to the endpoint mapper's port 593 (sealed,
-past the flow control window), and the DCOM client: activation, concurrent `QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. They pass without doing anything unless configured:
+past the flow control window), and the DCOM client: activation (also through `IActivation`), concurrent `QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. They pass without doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -62,7 +62,7 @@ past the flow control window), and the DCOM client: activation, concurrent `Quer
   work at `PKT_PRIVACY` (the default) and `CONNECT`.
 - One security context per association (no security context multiplexing), and alter_context PDUs that add
   interfaces carry no authentication; client side only.
-- DCOM: client side only, no `IActivation` (pre-5.6 servers). The DCOM client connects to the host it was given,
+- DCOM: client side only. The DCOM client connects to the host it was given,
   on the port of the exporter's TCP binding (the bindings name the server by its own names) and keeps one exporter
   connection per activated object (shared by the interfaces and objects unmarshaled from it).
 - RPC over HTTP ([MS-RPCH]): no channel recycling (a virtual connection ends when its IN channel's 1 GiB

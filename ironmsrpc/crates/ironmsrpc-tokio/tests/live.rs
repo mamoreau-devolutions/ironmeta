@@ -214,3 +214,19 @@ async fn rpc_over_http() {
     let rpc = RpcClient::bind(transport, binder).await.expect("bind over HTTP v1");
     epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map over HTTP v1");
 }
+
+/// `IActivation::RemoteActivation`, the activation of servers older than COM 5.6, which Windows still serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_activation() {
+    let Some(server) = server() else { return };
+    let Some((user, password)) = user() else { return };
+    let dcom = DcomClient::new(&server, Credentials::new(user, password));
+    let login = dcom
+        .activate_legacy(CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN)
+        .await
+        .expect("RemoteActivation");
+    let unknown = login.query_interface(IID_IUNKNOWN).await.expect("QueryInterface");
+    assert_eq!(unknown.oid(), login.oid());
+    unknown.release().await.expect("release");
+    login.release().await.expect("release");
+}

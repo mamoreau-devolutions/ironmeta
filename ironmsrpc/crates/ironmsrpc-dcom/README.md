@@ -9,7 +9,7 @@ ready for an `ironmsrpc-connector` association.
   string and security bindings.
 - `serialization`: NDR type serialization version 1 ([MS-RPCE] 2.2.6).
 - `activation`: the activation properties BLOB, `IRemoteSCMActivator::RemoteCreateInstance` and
-  `RemoteGetClassObject`, and the activation result (OXID, exporter bindings, `IRemUnknown` IPID, object
+  `RemoteGetClassObject`, `IActivation::RemoteActivation` for servers older than COM 5.6, and the activation result (OXID, exporter bindings, `IRemUnknown` IPID, object
   references).
 - `exporter`: `IObjectExporter` (`ServerAlive2`, `ResolveOxid2`, `SimplePing`).
 - `remunknown`: `IRemUnknown` (`RemQueryInterface`, `RemAddRef`, `RemRelease`).
