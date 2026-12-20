@@ -184,7 +184,11 @@ impl Client {
             let (returned, step) = blocking(bind, |b: &mut Bind| b.handle_response(response)).await?;
             bind = returned;
             match step? {
-                BindStep::Send(next) => request = next,
+                BindStep::Send(next) => {
+                    // Not the end: read again with the same layer.
+                    self.command(Command::EndBind { layer: None })?;
+                    request = next;
+                }
                 BindStep::Done(bound) => {
                     let sasl_layer = bound.security_layer.is_some();
                     guard.armed = false;

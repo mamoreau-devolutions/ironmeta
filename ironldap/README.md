@@ -19,8 +19,8 @@ thin driver on top.
 - Extended operations: StartTLS, "Who am I?", fast bind, TTL refresh, batched requests, password modify,
   cancel, Notice of Disconnection
 - Binds: anonymous, simple, SASL `GSS-SPNEGO` with NTLM, Kerberos or Negotiate, SASL `GSSAPI`, Sicily NTLM,
-  and SASL `EXTERNAL` with a TLS client certificate, through
-  [sspi-rs], with a sealing SASL security layer or, on TLS, the `tls-server-end-point` channel binding
+  and SASL `EXTERNAL` with a TLS client certificate, through [sspi-rs] or, on Windows, the system SSPI library
+  (which can log in as the current user), with a sealing SASL security layer or, on TLS, the `tls-server-end-point` channel binding
 - StartTLS, and the rootDSE (SASL mechanisms, capabilities, DNS host name, Kerberos realm)
 - A Tokio client: LDAP, StartTLS and LDAPS, concurrent requests on one connection, streamed and paged
   searches, every operation, rebinding an open connection, and an opt-in follower of referrals and continuation references (LDAP URLs,
@@ -43,7 +43,8 @@ StartTLS with a simple bind, LDAPS binds with channel binding, and the wire form
 `SET_OWNER` controls (the latter adds and deletes a contact in `CN=Users`). The Tokio client's live tests
 (`-p ironldap-tokio --test live`) bind with NTLM, Kerberos, StartTLS and LDAPS, run a paged search of the
 domain's users, rebind (NTLM, Kerberos, a refused password, StartTLS), bind with Sicily NTLM and with a
-client certificate (`EXTERNAL`, when `IRONLDAP_TEST_CLIENT_CERT` and `IRONLDAP_TEST_CLIENT_KEY` are set), and follow the continuation references of a search from the domain root. They are skipped unless
+client certificate (`EXTERNAL`, when `IRONLDAP_TEST_CLIENT_CERT` and `IRONLDAP_TEST_CLIENT_KEY` are set), bind
+through the Windows SSPI library (and as the current Windows user when `IRONLDAP_TEST_CURRENT_USER` is set), and follow the continuation references of a search from the domain root. They are skipped unless
 `IRONLDAP_TEST_SERVER` is set (`host` or `host:port`); the binds also need `IRONLDAP_TEST_USER`
 (`DOMAIN\user`) and `IRONLDAP_TEST_PASSWORD`. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`)
 and Kerberos the KDC on port 88 of that host. The tests accept any server certificate.
@@ -55,7 +56,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 
 ## Planned scope
 
-- Authentication: the system security library (current user)
+- Authentication: the system security library on other platforms (GSSAPI on Linux and macOS)
 - Active Directory: rootDSE, ranged attributes
 - A test server for self-tests, and integration tests against a Samba AD domain controller
 

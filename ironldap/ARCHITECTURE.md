@@ -108,6 +108,19 @@ Channel bindings (`SaslOptions::channel_bindings`, `tls_server_end_point`) go to
 `SEC_CHANNEL_BINDINGS` structure carrying only application data; the driver hashes the server certificate
 (RFC 5929). A domain controller that enforces channel binding refuses a wrong one with `invalidCredentials`.
 
+### System SSPI library
+
+`Credentials::backend` picks the library that runs the security context: sspi-rs (portable, needs a user name and
+password) or, on Windows, `secur32.dll` (`SspiBackend::System`), which can log in as the current user
+(`Credentials::current_user`) and uses the system's ticket cache and KDC discovery. `Auto`, the default, takes
+the system library when no user name is given. The system context uses the `Negotiate` package for
+`GSS-SPNEGO`, `Kerberos` for `GSSAPI` and `NTLM` for Sicily, passes the channel binding as a
+`SECBUFFER_CHANNEL_BINDINGS` input on every round, and seals with `EncryptMessage` (trailer, data and padding
+buffers) and `DecryptMessage` (a stream buffer). Without a security layer it asks for `ISC_REQ_NO_INTEGRITY`:
+NTLM signs by default, and Active Directory refuses a context with integrity on a TLS connection. Credentials
+handles are shared per identity, as in ironsmb. From a machine outside the domain, Kerberos needs `user@REALM`
+so that Windows finds the KDC through the realm's DNS name.
+
 ### GSSAPI
 
 `SaslMechanism::Gssapi` binds with the sspi-rs `Kerberos` provider directly: its tokens are the GSS-API
@@ -166,10 +179,10 @@ sends an abandon request, and the task forgets its channel.
 ### Rebind
 
 `Client::rebind` binds again on the open connection, one rebind at a time. Its requests go through the I/O task
-like any other, marked as bind requests. When the final response of the bind arrives (anything but
-`saslBindInProgress`), the task routes it and stops reading: the bytes after it may already use the new
-security layer, and only the client's bind state machine knows what that layer is. The client handles the
-response and sends `EndBind` with the new layer; the task moves the bytes it has not unwrapped or decoded to the
+like any other, marked as bind requests. When a response to one arrives, the task routes it and stops reading:
+if it ends the bind, the bytes after it may already use the new security layer, and only the client's bind
+state machine knows that (a Sicily negotiation is answered with success and goes on). The client handles the
+response and sends `EndBind`: without a layer for an intermediate step, with the new layer at the end; the task moves the bytes it has not unwrapped or decoded to the
 new layer's buffer and reads again. A drop guard sends `EndBind` too when the rebind fails or its future is
 dropped. When the server refused the bind the layer is removed, as Active Directory does (the next message is in
 clear and anonymous); when the client gave up before the server's final response, the layer stays.

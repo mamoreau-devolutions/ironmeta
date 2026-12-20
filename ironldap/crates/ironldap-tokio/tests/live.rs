@@ -366,3 +366,22 @@ async fn external_client_certificate() {
         Err(ironldap_tokio::Error::Config(_))
     ));
 }
+
+/// The system SSPI library (Windows) through the client: `GSS-SPNEGO` sealed, then a Sicily rebind.
+#[cfg(windows)]
+#[tokio::test]
+async fn system_sspi() {
+    let Some(lab) = lab() else {
+        return;
+    };
+    let credentials = Credentials::new(&lab.user, &lab.password).with_backend(ironldap_connector::SspiBackend::System);
+    let config = ClientConfig::new(&lab.host)
+        .with_port(lab.port)
+        .with_auth(Auth::Sasl(credentials.clone()));
+    let client = Client::connect(&config).await.unwrap();
+    assert!(client.has_sasl_layer());
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    client.rebind(Auth::Sicily(credentials)).await.unwrap();
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    client.unbind().unwrap();
+}

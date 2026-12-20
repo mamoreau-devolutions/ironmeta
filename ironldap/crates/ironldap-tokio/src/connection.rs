@@ -343,14 +343,15 @@ fn disconnection_reason(message: &LdapMessage) -> String {
 pub(crate) type Route = mpsc::UnboundedSender<Result<LdapMessage>>;
 
 pub(crate) enum Command {
-    /// Sends a request; its responses go to `route`, if any. With `bind`, the task stops reading once the bind
-    /// ends, until [`Command::EndBind`].
+    /// Sends a request; its responses go to `route`, if any. With `bind`, the task stops reading after the
+    /// response, until [`Command::EndBind`].
     Send {
         message: LdapMessage,
         route: Option<Route>,
         bind: bool,
     },
-    /// The bind is over: replaces the security layer with `Some(layer)`, keeps it with `None`, and reads again.
+    /// The bind response is handled: replaces the security layer with `Some(layer)`, keeps it with `None`, and
+    /// reads again.
     EndBind { layer: Option<Option<SaslLayer>> },
     /// Abandons request `id`: forgets its route and sends an abandon request with `message_id`.
     Abandon { id: u32, message_id: u32 },
@@ -477,11 +478,10 @@ fn dispatch(framer: &mut Framer, routes: &mut HashMap<u32, Route>, bind: &mut Op
         }
         let id = message.message_id;
         let last = is_final(&message.protocol_op);
-        // The messages after the final response of a bind may use a new security layer: decode nothing more
-        // until the client has handled the response.
-        let bind_ended = *bind == Some(id)
-            && matches!(&message.protocol_op, ProtocolOp::BindResponse(response)
-                if response.result.result_code != ResultCode::SASL_BIND_IN_PROGRESS);
+        // The messages after a bind response may use a new security layer: decode nothing more until the client
+        // has handled the response. Only the client knows whether it ends the bind (a Sicily negotiation is
+        // answered with success, and goes on).
+        let bind_ended = *bind == Some(id) && matches!(&message.protocol_op, ProtocolOp::BindResponse(_));
         let route = if last {
             routes.remove(&id)
         } else {

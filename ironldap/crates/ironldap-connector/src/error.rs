@@ -20,6 +20,8 @@ pub enum ConnectorError {
     },
     /// The SSPI provider (Negotiate, NTLM, Kerberos) failed.
     Sspi(sspi::Error),
+    /// A function of the system SSPI library failed with this status.
+    SystemSspi { function: &'static str, status: i32 },
     /// The configuration is invalid.
     Config(String),
     /// The server sent something that does not follow the protocol.
@@ -59,6 +61,11 @@ impl fmt::Display for ConnectorError {
                 Ok(())
             }
             Self::Sspi(e) => write!(f, "SSPI error: {e}"),
+            Self::SystemSspi { function, status } => {
+                let text = std::io::Error::from_raw_os_error(*status).to_string();
+                let text = text.split(" (os error").next().unwrap_or(&text);
+                write!(f, "{function} failed with 0x{status:08X}: {text}")
+            }
             Self::Config(reason) => write!(f, "invalid configuration: {reason}"),
             Self::Protocol(reason) => write!(f, "protocol violation: {reason}"),
             Self::InvalidState(reason) => write!(f, "invalid connector state: {reason}"),

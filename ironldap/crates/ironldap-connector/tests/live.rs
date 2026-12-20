@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use ironldap_connector::{
     Bind, BindStep, Bound, Credentials, KdcClient, RootDse, SaslLayer, SaslMechanism, SaslOptions, SecurityLayer,
-    SspiPackage, check_start_tls_response, start_tls_request,
+    SspiBackend, SspiPackage, check_start_tls_response, start_tls_request,
 };
 use ironldap_pdu::ad::{GetStats, GetStatsFlags, GetStatsResponse, SdFlags, SecurityInformation, SetOwner, StatName};
 use ironldap_pdu::controls::PagedResults;
@@ -692,4 +692,73 @@ fn sicily_ntlm() {
     let wrong = Credentials::new(&user.name, "not the password").with_package(SspiPackage::Ntlm);
     let error = sicily(&mut connection, &wrong, &SaslOptions::default()).unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
+}
+
+/// The system SSPI library (Windows) with the test user's explicit credentials: `GSS-SPNEGO` and Sicily sealed,
+/// `GSSAPI` (Kerberos, which needs the realm's DNS records), and `GSS-SPNEGO` with channel binding on LDAPS.
+#[cfg(windows)]
+#[test]
+fn system_sspi() {
+    let (Some(server), Some(user)) = (server(), user()) else {
+        return;
+    };
+    let system = |credentials: Credentials| credentials.with_backend(SspiBackend::System);
+    // Kerberos needs `user@REALM`: a machine outside the domain finds the KDC through the realm's DNS name.
+    let (kerberos_credentials, host) = kerberos(&server, &user);
+
+    let mut connection = Connection::connect(&server.host, server.port);
+    let credentials = system(Credentials::new(&user.name, &user.password));
+    sasl_bind(&mut connection, &credentials, &SaslOptions::default(), &host).expect("Negotiate bind");
+    assert!(connection.layer.is_some());
+    assert_identity(&connection.who_am_i(), &user);
+    assert_identity(&connection.who_am_i(), &user);
+    connection.unbind();
+
+    let mut connection = Connection::connect(&server.host, server.port);
+    let gssapi = SaslOptions {
+        mechanism: SaslMechanism::Gssapi,
+        ..SaslOptions::default()
+    };
+    sasl_bind(&mut connection, &system(kerberos_credentials), &gssapi, &host).expect("GSSAPI bind");
+    assert_identity(&connection.who_am_i(), &user);
+    connection.unbind();
+
+    let mut connection = Connection::connect(&server.host, server.port);
+    let bind = Bind::sicily(&credentials, &host, &SaslOptions::default(), Arc::new(KdcClient)).unwrap();
+    connection.bind(bind).expect("Sicily bind");
+    assert_identity(&connection.who_am_i(), &user);
+    connection.unbind();
+
+    let mut connection = Connection::connect_ldaps(&server.host, ldaps_port());
+    let tls = SaslOptions::tls(Some(&connection.certificate_hash()));
+    sasl_bind(&mut connection, &credentials, &tls, &host).expect("LDAPS bind");
+    assert!(connection.layer.is_none());
+    assert_identity(&connection.who_am_i(), &user);
+    connection.unbind();
+}
+
+/// The current Windows user, when `IRONLDAP_TEST_CURRENT_USER` is set (to anything but `0`): the machine's user
+/// must be able to log in to the test server. Only needs `IRONLDAP_TEST_SERVER`.
+#[cfg(windows)]
+#[test]
+fn system_sspi_current_user() {
+    let Some(server) = server() else {
+        return;
+    };
+    if std::env::var("IRONLDAP_TEST_CURRENT_USER").map_or(true, |v| v.is_empty() || v == "0") {
+        return;
+    }
+    let root = Connection::connect(&server.host, server.port).root_dse();
+    let host = root.dns_host_name.expect("dnsHostName");
+    let mut connection = Connection::connect(&server.host, server.port);
+    sasl_bind(
+        &mut connection,
+        &Credentials::current_user(),
+        &SaslOptions::default(),
+        &host,
+    )
+    .expect("bind");
+    let identity = connection.who_am_i();
+    assert!(identity.starts_with("u:"), "not bound as a user");
+    connection.unbind();
 }

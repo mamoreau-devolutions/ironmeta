@@ -1090,6 +1090,7 @@ dependencies = [
  "sha2",
  "sspi",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

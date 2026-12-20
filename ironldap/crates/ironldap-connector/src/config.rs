@@ -29,9 +29,54 @@ impl FromStr for SspiPackage {
 }
 
 /// Credentials of a SASL bind.
+/// Security library that runs the SSPI exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SspiBackend {
+    /// The system library when no user name is given (to log in as the current user) and the platform has one,
+    /// `sspi-rs` otherwise.
+    #[default]
+    Auto,
+    /// `sspi-rs`: portable, needs a user name and password.
+    Portable,
+    /// The operating system's security library: SSPI on Windows (`secur32.dll`), with the current user's
+    /// credentials and ticket cache when no user name is given. Not available elsewhere yet.
+    System,
+}
+
+impl SspiBackend {
+    /// `true` when this platform has a system security library.
+    pub const fn system_available() -> bool {
+        cfg!(windows)
+    }
+
+    /// The backend `Auto` stands for with these credentials.
+    pub fn resolve(self, credentials: &Credentials) -> Self {
+        match self {
+            Self::Auto if credentials.username.is_empty() && Self::system_available() => Self::System,
+            Self::Auto => Self::Portable,
+            other => other,
+        }
+    }
+}
+
+impl FromStr for SspiBackend {
+    type Err = ConnectorError;
+
+    fn from_str(s: &str) -> ConnectorResult<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "sspi-rs" | "sspirs" | "portable" | "rust" => Ok(Self::Portable),
+            "system" | "native" | "windows" | "sspi" => Ok(Self::System),
+            other => Err(ConnectorError::config(format!("unknown SSPI library `{other}`"))),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Credentials {
     pub package: SspiPackage,
+    /// Security library: `sspi-rs` or the system's.
+    pub backend: SspiBackend,
     /// User name, as `user`, `DOMAIN\user` or `user@REALM`.
     pub username: String,
     pub password: String,
@@ -55,6 +100,20 @@ impl Credentials {
         }
     }
 
+    /// The current Windows user, through the system security library. `GSS-SPNEGO` binds use the `Negotiate`
+    /// package (Kerberos when the SPN resolves, else NTLM), `GSSAPI` binds Kerberos, Sicily binds NTLM.
+    pub fn current_user() -> Self {
+        Self {
+            backend: SspiBackend::System,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_backend(mut self, backend: SspiBackend) -> Self {
+        self.backend = backend;
+        self
+    }
+
     pub fn with_package(mut self, package: SspiPackage) -> Self {
         self.package = package;
         self
@@ -75,6 +134,7 @@ impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Credentials")
             .field("package", &self.package)
+            .field("backend", &self.backend)
             .field("username", &self.username)
             .field("password", &"***")
             .field("domain", &self.domain)
