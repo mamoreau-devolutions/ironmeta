@@ -19,8 +19,8 @@ yet.
   `LDAP_SERVER_*` controls of [MS-ADTS]
 - Extended operations: StartTLS, "Who am I?", fast bind, TTL refresh, batched requests, password modify,
   cancel, Notice of Disconnection
-- Binds: anonymous, simple, and SASL `GSS-SPNEGO` with NTLM, Kerberos or Negotiate through [sspi-rs], with a
-  sealing SASL security layer or, on TLS, the `tls-server-end-point` channel binding
+- Binds: anonymous, simple, SASL `GSS-SPNEGO` with NTLM, Kerberos or Negotiate, and SASL `GSSAPI`, through
+  [sspi-rs], with a sealing SASL security layer or, on TLS, the `tls-server-end-point` channel binding
 - StartTLS, and the rootDSE (SASL mechanisms, capabilities, DNS host name, Kerberos realm)
 - A Tokio client: LDAP, StartTLS and LDAPS, concurrent requests on one connection, streamed and paged
   searches, every operation
@@ -37,7 +37,7 @@ Tokio client against a scripted in-memory server (multiplexing, paged searches, 
 Disconnection).
 
 Live tests run the connector against an Active Directory domain controller over a blocking socket: the
-rootDSE, NTLM and Kerberos binds with a sealing layer (and a paged search through it), a wrong password,
+rootDSE, NTLM and Kerberos (`GSS-SPNEGO` and `GSSAPI`) binds with a sealing layer (and a paged search through it), a wrong password,
 StartTLS with a simple bind, LDAPS binds with channel binding, and the wire forms of the `GET_STATS` and
 `SET_OWNER` controls (the latter adds and deletes a contact in `CN=Users`). The Tokio client's live tests
 (`-p ironldap-tokio --test live`) bind with NTLM, Kerberos, StartTLS and LDAPS and run a paged search of the
@@ -53,7 +53,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 
 ## Planned scope
 
-- Authentication: SASL `GSSAPI` and `EXTERNAL`, Sicily NTLM, the system security library (current user)
+- Authentication: SASL `EXTERNAL`, Sicily NTLM, the system security library (current user)
 - Rebinding an open connection, referral chasing, the meta crate
 - Active Directory: rootDSE, ranged attributes
 - A test server for self-tests, and integration tests against a Samba AD domain controller

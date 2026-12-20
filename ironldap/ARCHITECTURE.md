@@ -91,7 +91,7 @@ returns either the next request (`BindStep::Send`) or the end (`BindStep::Done(B
 becomes `ConnectorError::Refused` with the server's `LdapResult`. A simple bind with an empty password is refused
 locally: servers treat it as an unauthenticated bind (RFC 4513 5.1.2), which would hide a missing password.
 
-SASL binds use `GSS-SPNEGO`, the mechanism Windows clients use with Active Directory: the SPNEGO tokens of the
+SASL binds use `GSS-SPNEGO` by default, the mechanism Windows clients use with Active Directory: the SPNEGO tokens of the
 sspi-rs `Negotiate` provider, restricted to NTLM, Kerberos or both, travel in `SaslCredentials` until the server
 answers `success` instead of `saslBindInProgress`. The final token of that answer completes the context. The
 SSPI code is a copy of `ironsmb-connector`'s portable path (the system SSPI backend is not ported yet), as is
@@ -107,6 +107,16 @@ security layer.
 Channel bindings (`SaslOptions::channel_bindings`, `tls_server_end_point`) go to sspi-rs as a
 `SEC_CHANNEL_BINDINGS` structure carrying only application data; the driver hashes the server certificate
 (RFC 5929). A domain controller that enforces channel binding refuses a wrong one with `invalidCredentials`.
+
+### GSSAPI
+
+`SaslMechanism::Gssapi` binds with the sspi-rs `Kerberos` provider directly: its tokens are the GSS-API
+framed AP-REQ and AP-REP, without SPNEGO. Once the context is established the client sends an empty response,
+the server answers with a wrapped four-byte offer (the layers it supports and its largest buffer), and the
+client answers with a wrapped choice: confidentiality for `SecurityLayer::Seal`, none otherwise (RFC 4752
+3.3). The context always asks for integrity and confidentiality, whatever the layer: sspi-rs's Kerberos wrap
+always encrypts, and Active Directory refuses an encrypted wrap from a context that did not negotiate
+confidentiality (`SEC_E_INVALID_TOKEN`), which matters on TLS connections, where the layer is none.
 
 ### SASL security layer
 

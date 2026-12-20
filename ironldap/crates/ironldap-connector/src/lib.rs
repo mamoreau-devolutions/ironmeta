@@ -8,8 +8,8 @@ mod sasl;
 mod sspi_auth;
 mod start_tls;
 
-pub use bind::{Bind, BindStep, Bound, GSS_SPNEGO};
-pub use config::{Credentials, SaslOptions, SecurityLayer, SspiPackage, tls_server_end_point};
+pub use bind::{Bind, BindStep, Bound, GSS_SPNEGO, GSSAPI};
+pub use config::{Credentials, SaslMechanism, SaslOptions, SecurityLayer, SspiPackage, tls_server_end_point};
 pub use error::{ConnectorError, ConnectorResult};
 pub use root_dse::RootDse;
 pub use sasl::{DEFAULT_MAX_BUFFER, SASL_HEADER_LEN, SaslLayer, sasl_buffer_len};

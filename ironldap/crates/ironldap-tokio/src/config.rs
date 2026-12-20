@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ironldap_connector::{Credentials, SecurityLayer};
+use ironldap_connector::{Credentials, SaslMechanism, SecurityLayer};
 
 /// How the connection is protected by TLS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,7 +52,8 @@ pub enum Auth {
     /// A simple bind: a DN (or, with Active Directory, `DOMAIN\user` or a UPN) and a password. Refused on a
     /// connection without TLS unless [`ClientConfig::allow_cleartext_password`] is set.
     Simple { name: String, password: String },
-    /// A SASL `GSS-SPNEGO` bind (NTLM, Kerberos or Negotiate).
+    /// A SASL bind: `GSS-SPNEGO` (NTLM, Kerberos or Negotiate) or `GSSAPI` (Kerberos), as
+    /// [`ClientConfig::sasl_mechanism`] says.
     Sasl(Credentials),
 }
 
@@ -66,6 +67,7 @@ pub struct ClientConfig {
     pub tls: TlsMode,
     pub tls_options: TlsOptions,
     pub auth: Auth,
+    pub sasl_mechanism: SaslMechanism,
     /// SASL security layer on a connection without TLS (SASL binds on TLS connections never use one).
     pub security_layer: SecurityLayer,
     /// Send the `tls-server-end-point` channel binding with SASL binds on TLS connections.
@@ -87,6 +89,7 @@ impl ClientConfig {
             tls: TlsMode::None,
             tls_options: TlsOptions::default(),
             auth: Auth::None,
+            sasl_mechanism: SaslMechanism::GssSpnego,
             security_layer: SecurityLayer::Seal,
             channel_binding: true,
             allow_cleartext_password: false,

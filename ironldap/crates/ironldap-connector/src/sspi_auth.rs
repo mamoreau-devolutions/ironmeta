@@ -15,9 +15,9 @@ use sspi::negotiate::ProtocolConfig;
 use sspi::network_client::NetworkClient;
 use sspi::ntlm::NtlmConfig;
 use sspi::{
-    AuthIdentity, BufferType, ClientRequestFlags, CredentialUse, DataRepresentation, EncryptionFlags, KerberosConfig,
-    Negotiate, NegotiateConfig, NetworkProtocol, NetworkRequest, SecurityBuffer, SecurityBufferRef, SecurityStatus,
-    Sspi, SspiImpl, Username,
+    AuthIdentity, BufferType, ClientRequestFlags, CredentialUse, DataRepresentation, EncryptionFlags, Kerberos,
+    KerberosConfig, Negotiate, NegotiateConfig, NetworkProtocol, NetworkRequest, SecurityBuffer, SecurityBufferRef,
+    SecurityStatus, Sspi, SspiImpl, Username,
 };
 
 use crate::config::{Credentials, SspiPackage, sec_channel_bindings};
@@ -26,9 +26,26 @@ use crate::{ConnectorError, ConnectorResult};
 const KDC_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_KDC_PORT: u16 = 88;
 
+/// The sspi-rs provider: `Negotiate` (SPNEGO) for `GSS-SPNEGO`, `Kerberos` (raw GSS-API Kerberos tokens) for
+/// `GSSAPI`.
+enum Provider {
+    Negotiate(Box<Negotiate>),
+    Kerberos(Box<Kerberos>),
+}
+
+/// Runs `$body` with `$p` bound to the provider, whichever it is.
+macro_rules! with_provider {
+    ($provider:expr, $p:ident => $body:expr) => {
+        match $provider {
+            Provider::Negotiate($p) => $body,
+            Provider::Kerberos($p) => $body,
+        }
+    };
+}
+
 /// Client side of an SSPI security context: the exchange, then message protection.
 pub(crate) struct SspiSession {
-    provider: Negotiate,
+    provider: Provider,
     credentials: <Negotiate as SspiImpl>::CredentialsHandle,
     target: String,
     flags: ClientRequestFlags,
@@ -52,12 +69,14 @@ impl core::fmt::Debug for SspiSession {
 impl SspiSession {
     /// Creates a client context for `target` (the SPN, such as `ldap/dc.example.com`). With `seal`, the context
     /// negotiates integrity and confidentiality for a SASL security layer; without, neither (Active Directory
-    /// expects a security layer whenever the context has them).
+    /// expects a security layer whenever the context has them). With `gssapi`, the context is a Kerberos one
+    /// without SPNEGO.
     pub(crate) fn new(
         credentials: &Credentials,
         target: String,
         client_computer_name: &str,
         seal: bool,
+        gssapi: bool,
         channel_bindings: Option<&[u8]>,
         network: Arc<dyn NetworkClient + Send + Sync>,
     ) -> ConnectorResult<Self> {
@@ -76,6 +95,26 @@ impl SspiSession {
             Some(url) => KerberosConfig::new_with_kdc_url(url, client_computer_name.to_owned()),
             None => KerberosConfig::new(sspi::KdcResolution::KdcUrl(None), client_computer_name.to_owned()),
         };
+        let identity = sspi::Credentials::AuthIdentity(identity);
+        if gssapi {
+            if credentials.package == SspiPackage::Ntlm {
+                return Err(ConnectorError::config("the GSSAPI mechanism is Kerberos only"));
+            }
+            let mut provider = Kerberos::new_client_from_config(kerberos_config())?;
+            let handle = provider
+                .acquire_credentials_handle()
+                .with_credential_use(CredentialUse::Outbound)
+                .with_auth_data(&identity)
+                .execute(&mut provider)?
+                .credentials_handle;
+            let options = ContextOptions {
+                seal,
+                channel_bindings,
+                kerberos_possible: true,
+                wrapped_negotiation: true,
+            };
+            return Self::from_provider(Provider::Kerberos(Box::new(provider)), handle, target, options, network);
+        }
         let (protocol_config, package_list): (Box<dyn ProtocolConfig>, &str) = match credentials.package {
             SspiPackage::Ntlm => (Box::new(NtlmConfig::new(client_computer_name.to_owned())), "ntlm"),
             SspiPackage::Kerberos => (Box::new(kerberos_config()), "kerberos"),
@@ -98,13 +137,42 @@ impl SspiSession {
         let handle = provider
             .acquire_credentials_handle()
             .with_credential_use(CredentialUse::Outbound)
-            .with_auth_data(&sspi::Credentials::AuthIdentity(identity))
+            .with_auth_data(&identity)
             .execute(&mut provider)?
             .credentials_handle;
+        let options = ContextOptions {
+            seal,
+            channel_bindings,
+            kerberos_possible: credentials.package != SspiPackage::Ntlm,
+            wrapped_negotiation: false,
+        };
+        Self::from_provider(
+            Provider::Negotiate(Box::new(provider)),
+            handle,
+            target,
+            options,
+            network,
+        )
+    }
 
+    fn from_provider(
+        provider: Provider,
+        handle: <Negotiate as SspiImpl>::CredentialsHandle,
+        target: String,
+        options: ContextOptions<'_>,
+        network: Arc<dyn NetworkClient + Send + Sync>,
+    ) -> ConnectorResult<Self> {
+        let ContextOptions {
+            seal,
+            channel_bindings,
+            kerberos_possible,
+            wrapped_negotiation,
+        } = options;
         // No USE_SESSION_KEY: sspi-rs would start Kerberos user-to-user, which servers reject.
         let mut flags = ClientRequestFlags::ALLOCATE_MEMORY | ClientRequestFlags::MUTUAL_AUTH;
-        if seal {
+        // GSSAPI wraps its security layer negotiation whatever layer it chooses (RFC 4752 3.3), and sspi-rs's
+        // Kerberos wrap always encrypts: Active Directory refuses that wrap from a context without confidentiality.
+        if seal || wrapped_negotiation {
             flags |= ClientRequestFlags::INTEGRITY
                 | ClientRequestFlags::CONFIDENTIALITY
                 | ClientRequestFlags::SEQUENCE_DETECT
@@ -119,7 +187,7 @@ impl SspiSession {
             channel_bindings: channel_bindings.map(sec_channel_bindings).transpose()?,
             network,
             complete: false,
-            kerberos_possible: credentials.package != SspiPackage::Ntlm,
+            kerberos_possible,
         })
     }
 
@@ -147,9 +215,8 @@ impl SspiSession {
         }
         let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
 
-        let status = {
-            let mut builder = self
-                .provider
+        let status = with_provider!(&mut self.provider, provider => {
+            let mut builder = provider
                 .initialize_security_context()
                 .with_credentials_handle(&mut self.credentials)
                 .with_context_requirements(self.flags)
@@ -158,11 +225,11 @@ impl SspiSession {
                 .with_input(&mut input)
                 .with_output(&mut output);
 
-            self.provider
+            provider
                 .initialize_security_context_impl(&mut builder)?
                 .resolve_with_client(self.network.as_ref())?
                 .status
-        };
+        });
         let [out] = output;
         tracing::debug!(?status, token_len = out.buffer.len(), "SSPI InitializeSecurityContext");
 
@@ -179,7 +246,8 @@ impl SspiSession {
     /// Signs and encrypts `plaintext` (`EncryptMessage`): the security trailer (NTLM signature, Kerberos wrap
     /// token header) followed by the encrypted data, the token of a SASL buffer.
     pub(crate) fn seal(&mut self, plaintext: &[u8]) -> ConnectorResult<Vec<u8>> {
-        let trailer_len = usize::try_from(self.provider.query_context_sizes()?.security_trailer)
+        let sizes = with_provider!(&mut self.provider, provider => provider.query_context_sizes()?);
+        let trailer_len = usize::try_from(sizes.security_trailer)
             .map_err(|_| ConnectorError::protocol("security trailer too large"))?;
         let mut trailer = vec![0u8; trailer_len];
         let mut data = plaintext.to_vec();
@@ -187,7 +255,9 @@ impl SspiSession {
             SecurityBufferRef::token_buf(&mut trailer),
             SecurityBufferRef::data_buf(&mut data),
         ];
-        self.provider.encrypt_message(EncryptionFlags::empty(), &mut buffers)?;
+        with_provider!(&mut self.provider, provider => {
+            provider.encrypt_message(EncryptionFlags::empty(), &mut buffers)?
+        });
         let [trailer, data] = &buffers;
         let mut token = Vec::with_capacity(trailer.data().len() + data.data().len());
         token.extend_from_slice(trailer.data());
@@ -202,10 +272,20 @@ impl SspiSession {
             SecurityBufferRef::stream_buf(&mut stream),
             SecurityBufferRef::data_buf(&mut []),
         ];
-        self.provider.decrypt_message(&mut buffers)?;
+        with_provider!(&mut self.provider, provider => provider.decrypt_message(&mut buffers)?);
         let [_, data] = &buffers;
         Ok(data.data().to_vec())
     }
+}
+
+/// Settings of the security context.
+struct ContextOptions<'a> {
+    seal: bool,
+    channel_bindings: Option<&'a [u8]>,
+    kerberos_possible: bool,
+    /// The mechanism wraps its own messages (GSSAPI): request integrity and confidentiality even without a
+    /// security layer.
+    wrapped_negotiation: bool,
 }
 
 /// Parses `DOMAIN\user`, `user@REALM` or `user` (with an optional separate domain).
@@ -334,6 +414,7 @@ mod tests {
             String::from("ldap/dc.contoso.com"),
             "client",
             true,
+            false,
             None,
             Arc::new(KdcClient),
         )

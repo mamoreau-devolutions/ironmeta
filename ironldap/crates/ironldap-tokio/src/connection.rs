@@ -186,6 +186,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
                     credentials.spn = Some(format!("ldap/{host}"));
                 }
                 let options = SaslOptions {
+                    mechanism: config.sasl_mechanism,
                     security_layer: if tls {
                         SecurityLayer::None
                     } else {

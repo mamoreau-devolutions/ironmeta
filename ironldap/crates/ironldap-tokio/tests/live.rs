@@ -1,5 +1,5 @@
 //! Live tests of the client against an Active Directory domain controller: NTLM with a sealing layer and a paged
-//! search of the domain's users (with concurrent requests), Kerberos, StartTLS with a simple bind, and LDAPS with
+//! search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with a simple bind, and LDAPS with
 //! the channel binding.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
@@ -8,7 +8,7 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
-use ironldap_connector::{Credentials, SspiPackage};
+use ironldap_connector::{Credentials, SaslMechanism, SspiPackage};
 use ironldap_pdu::{Filter, SearchRequest, SearchScope};
 use ironldap_tokio::{Auth, Client, ClientConfig, SearchItem, TlsMode};
 
@@ -106,6 +106,12 @@ async fn concurrent_who_am_i(client: &Client, lab: &Lab) -> usize {
 
 #[tokio::test]
 async fn kerberos_sealed() {
+    for mechanism in [SaslMechanism::GssSpnego, SaslMechanism::Gssapi] {
+        kerberos(mechanism).await;
+    }
+}
+
+async fn kerberos(mechanism: SaslMechanism) {
     let Some(lab) = lab() else {
         return;
     };
@@ -119,9 +125,10 @@ async fn kerberos_sealed() {
     let credentials = Credentials::new(format!("{account}@{realm}"), &lab.password)
         .with_package(SspiPackage::Kerberos)
         .with_kdc_url(format!("tcp://{}:88", lab.host));
-    let config = ClientConfig::new(&lab.host)
+    let mut config = ClientConfig::new(&lab.host)
         .with_port(lab.port)
         .with_auth(Auth::Sasl(credentials));
+    config.sasl_mechanism = mechanism;
     let client = Client::connect(&config).await.unwrap();
     assert!(client.has_sasl_layer());
     assert_identity(&client.who_am_i().await.unwrap(), &lab);

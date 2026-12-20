@@ -98,9 +98,35 @@ pub enum SecurityLayer {
     Seal,
 }
 
-/// Options of a SASL (`GSS-SPNEGO`) bind.
+/// SASL mechanism of an SSPI bind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SaslMechanism {
+    /// `GSS-SPNEGO` ([MS-ADTS] 3.1.1.3.4.5.2): SPNEGO, with NTLM, Kerberos or both. What Windows clients use.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    #[default]
+    GssSpnego,
+    /// `GSSAPI` ([RFC 4752]): Kerberos alone, with the security layer negotiated in two more round trips.
+    /// Supported by Active Directory and the other LDAP servers.
+    ///
+    /// [RFC 4752]: https://www.rfc-editor.org/rfc/rfc4752
+    Gssapi,
+}
+
+impl SaslMechanism {
+    /// The mechanism name of the bind request.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::GssSpnego => "GSS-SPNEGO",
+            Self::Gssapi => "GSSAPI",
+        }
+    }
+}
+
+/// Options of a SASL bind.
 #[derive(Debug, Clone)]
 pub struct SaslOptions {
+    pub mechanism: SaslMechanism,
     pub security_layer: SecurityLayer,
     /// Channel binding application data for a TLS connection, such as [`tls_server_end_point`]
     /// (required when the domain controller enforces LDAP channel binding).
@@ -112,6 +138,7 @@ pub struct SaslOptions {
 impl Default for SaslOptions {
     fn default() -> Self {
         Self {
+            mechanism: SaslMechanism::default(),
             security_layer: SecurityLayer::default(),
             channel_bindings: None,
             client_name: default_client_name(),

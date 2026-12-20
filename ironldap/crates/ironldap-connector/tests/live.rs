@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ironldap_connector::{
-    Bind, BindStep, Bound, Credentials, KdcClient, RootDse, SaslLayer, SaslOptions, SecurityLayer, SspiPackage,
-    check_start_tls_response, start_tls_request,
+    Bind, BindStep, Bound, Credentials, KdcClient, RootDse, SaslLayer, SaslMechanism, SaslOptions, SecurityLayer,
+    SspiPackage, check_start_tls_response, start_tls_request,
 };
 use ironldap_pdu::ad::{GetStats, GetStatsFlags, GetStatsResponse, SdFlags, SecurityInformation, SetOwner, StatName};
 use ironldap_pdu::controls::PagedResults;
@@ -632,5 +632,34 @@ fn set_owner() {
     // Self-relative SECURITY_DESCRIPTOR: OffsetOwner at byte 4.
     let owner = usize::try_from(u32::from_le_bytes(descriptor[4..8].try_into().unwrap())).unwrap();
     assert_eq!(sid_string(&descriptor[owner..]), sid);
+    connection.unbind();
+}
+
+/// `GSSAPI` (RFC 4752): Kerberos without SPNEGO, the security layer negotiated after the context.
+#[test]
+fn kerberos_gssapi() {
+    let (Some(server), Some(user)) = (server(), user()) else {
+        return;
+    };
+    let (credentials, host) = kerberos(&server, &user);
+    let sealed = SaslOptions {
+        mechanism: SaslMechanism::Gssapi,
+        ..SaslOptions::default()
+    };
+    let mut connection = Connection::connect(&server.host, server.port);
+    sasl_bind(&mut connection, &credentials, &sealed, &host).expect("sealed bind");
+    assert!(connection.layer.is_some());
+    assert_identity(&connection.who_am_i(), &user);
+    assert_identity(&connection.who_am_i(), &user);
+    connection.unbind();
+
+    let mut connection = Connection::connect_ldaps(&server.host, ldaps_port());
+    let tls = SaslOptions {
+        mechanism: SaslMechanism::Gssapi,
+        ..SaslOptions::tls(Some(&connection.certificate_hash()))
+    };
+    sasl_bind(&mut connection, &credentials, &tls, &host).expect("LDAPS bind");
+    assert!(connection.layer.is_none());
+    assert_identity(&connection.who_am_i(), &user);
     connection.unbind();
 }

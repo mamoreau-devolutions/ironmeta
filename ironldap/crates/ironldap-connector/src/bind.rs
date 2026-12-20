@@ -1,4 +1,4 @@
-//! The bind exchange ([RFC 4511] 4.2): anonymous, simple and SASL `GSS-SPNEGO` binds.
+//! The bind exchange ([RFC 4511] 4.2): anonymous, simple and SASL `GSS-SPNEGO` and `GSSAPI` binds.
 //!
 //! [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
 
@@ -7,8 +7,8 @@ use std::sync::Arc;
 use ironldap_pdu::{BindRequest, BindResponse, LdapResult, ResultCode};
 use sspi::network_client::NetworkClient;
 
-use crate::config::{Credentials, SaslOptions, SecurityLayer};
-use crate::sasl::SaslLayer;
+use crate::config::{Credentials, SaslMechanism, SaslOptions, SecurityLayer};
+use crate::sasl::{DEFAULT_MAX_BUFFER, SaslLayer};
 use crate::sspi_auth::SspiSession;
 use crate::{ConnectorError, ConnectorResult};
 
@@ -16,6 +16,17 @@ use crate::{ConnectorError, ConnectorResult};
 ///
 /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
 pub const GSS_SPNEGO: &str = "GSS-SPNEGO";
+
+/// The Kerberos SASL mechanism ([RFC 4752]).
+///
+/// [RFC 4752]: https://www.rfc-editor.org/rfc/rfc4752
+pub const GSSAPI: &str = "GSSAPI";
+
+/// Security layers of the `GSSAPI` negotiation ([RFC 4752] 3.3).
+///
+/// [RFC 4752]: https://www.rfc-editor.org/rfc/rfc4752
+const LAYER_NONE: u8 = 1;
+const LAYER_CONFIDENTIALITY: u8 = 4;
 
 /// What the driver does next.
 #[derive(Debug)]
@@ -42,12 +53,25 @@ enum State {
     Done,
 }
 
+/// Where a `GSSAPI` bind stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GssapiPhase {
+    /// Establishing the Kerberos context.
+    Context,
+    /// The context is established: the server's next token offers the security layers.
+    AwaitingOffer,
+    /// The client chose a security layer; the server's next answer ends the bind.
+    LayerChosen,
+}
+
 #[derive(Debug)]
 enum Method {
     Request(Option<BindRequest>),
     Sasl {
         sspi: Box<SspiSession>,
         security_layer: SecurityLayer,
+        mechanism: SaslMechanism,
+        phase: GssapiPhase,
     },
 }
 
@@ -82,8 +106,8 @@ impl Bind {
         Ok(Self::request(BindRequest::simple(name, password)))
     }
 
-    /// A SASL `GSS-SPNEGO` bind through sspi-rs, to the server `server_name` (the host name in the default SPN,
-    /// `ldap/<server_name>`). `network` reaches the KDC for Kerberos, such as [`KdcClient`](crate::KdcClient).
+    /// A SASL bind through sspi-rs (`GSS-SPNEGO` or `GSSAPI`, as `options.mechanism` says), to the server
+    /// `server_name` (the host name in the default SPN, `ldap/<server_name>`). `network` reaches the KDC for Kerberos, such as [`KdcClient`](crate::KdcClient).
     pub fn sasl(
         credentials: &Credentials,
         server_name: &str,
@@ -96,6 +120,7 @@ impl Bind {
             target,
             &options.client_name,
             options.security_layer == SecurityLayer::Seal,
+            options.mechanism == SaslMechanism::Gssapi,
             options.channel_bindings.as_deref(),
             network,
         )?;
@@ -103,6 +128,8 @@ impl Bind {
             method: Method::Sasl {
                 sspi: Box::new(sspi),
                 security_layer: options.security_layer,
+                mechanism: options.mechanism,
+                phase: GssapiPhase::Context,
             },
             state: State::Initial,
         })
@@ -127,9 +154,9 @@ impl Bind {
         }
         let request = match &mut self.method {
             Method::Request(request) => request.take().ok_or(ConnectorError::InvalidState("no bind request"))?,
-            Method::Sasl { sspi, .. } => {
+            Method::Sasl { sspi, mechanism, .. } => {
                 let token = sspi.step(None)?;
-                BindRequest::sasl(GSS_SPNEGO, Some(token))
+                BindRequest::sasl(mechanism.name(), Some(token))
             }
         };
         self.state = State::AwaitingResponse;
@@ -149,7 +176,13 @@ impl Bind {
         } = response;
         let code = result.result_code;
 
-        let Method::Sasl { sspi, .. } = &mut self.method else {
+        let Method::Sasl {
+            sspi,
+            security_layer,
+            mechanism,
+            phase,
+        } = &mut self.method
+        else {
             self.state = State::Done;
             return if code == ResultCode::SUCCESS {
                 Ok(BindStep::Done(Bound {
@@ -162,22 +195,36 @@ impl Bind {
         };
 
         if code == ResultCode::SASL_BIND_IN_PROGRESS {
-            if sspi.is_complete() {
-                self.state = State::Done;
-                return Err(ConnectorError::protocol(
-                    "the server continues a SASL bind whose security context is complete",
-                ));
-            }
             let server_token = server_sasl_creds.unwrap_or_default();
-            let token = sspi
-                .step(Some(&server_token))
-                .inspect_err(|_| self.state = State::Done)?;
-            return Ok(BindStep::Send(BindRequest::sasl(GSS_SPNEGO, Some(token))));
+            let token = match mechanism {
+                SaslMechanism::GssSpnego => spnego_continue(sspi, &server_token),
+                SaslMechanism::Gssapi => gssapi_continue(sspi, phase, *security_layer, &server_token),
+            }
+            .inspect_err(|_| self.state = State::Done)?;
+            return Ok(BindStep::Send(BindRequest::sasl(mechanism.name(), Some(token))));
         }
 
         self.state = State::Done;
         if code != ResultCode::SUCCESS {
             return Err(refused(result));
+        }
+        if *mechanism == SaslMechanism::Gssapi {
+            if *phase != GssapiPhase::LayerChosen {
+                return Err(ConnectorError::protocol(
+                    "the server accepted the GSSAPI bind before the security layer negotiation",
+                ));
+            }
+            let Method::Sasl {
+                sspi, security_layer, ..
+            } = core::mem::replace(&mut self.method, Method::Request(None))
+            else {
+                return Err(ConnectorError::InvalidState("not a SASL bind"));
+            };
+            let security_layer = match security_layer {
+                SecurityLayer::None => None,
+                SecurityLayer::Seal => Some(SaslLayer::new(sspi)),
+            };
+            return Ok(BindStep::Done(Bound { result, security_layer }));
         }
         // The final token (SPNEGO accept-completed with mechListMIC, Kerberos AP-REP) completes the context.
         let final_token = server_sasl_creds.filter(|t| !t.is_empty());
@@ -188,7 +235,10 @@ impl Bind {
             sspi.step(Some(&token))?;
         }
 
-        let Method::Sasl { sspi, security_layer } = core::mem::replace(&mut self.method, Method::Request(None)) else {
+        let Method::Sasl {
+            sspi, security_layer, ..
+        } = core::mem::replace(&mut self.method, Method::Request(None))
+        else {
             return Err(ConnectorError::InvalidState("not a SASL bind"));
         };
         if !sspi.is_complete() {
@@ -209,6 +259,58 @@ impl Bind {
             SecurityLayer::Seal => Some(SaslLayer::new(sspi)),
         };
         Ok(BindStep::Done(Bound { result, security_layer }))
+    }
+}
+
+/// The next `GSS-SPNEGO` token.
+fn spnego_continue(sspi: &mut SspiSession, server_token: &[u8]) -> ConnectorResult<Vec<u8>> {
+    if sspi.is_complete() {
+        return Err(ConnectorError::protocol(
+            "the server continues a SASL bind whose security context is complete",
+        ));
+    }
+    sspi.step(Some(server_token))
+}
+
+/// The next `GSSAPI` response ([RFC 4752] 3.1): the context tokens, an empty response once the context is
+/// established, then the wrapped choice of security layer.
+///
+/// [RFC 4752]: https://www.rfc-editor.org/rfc/rfc4752
+fn gssapi_continue(
+    sspi: &mut SspiSession,
+    phase: &mut GssapiPhase,
+    security_layer: SecurityLayer,
+    server_token: &[u8],
+) -> ConnectorResult<Vec<u8>> {
+    match *phase {
+        GssapiPhase::Context => {
+            let token = sspi.step(Some(server_token))?;
+            if sspi.is_complete() {
+                *phase = GssapiPhase::AwaitingOffer;
+            }
+            Ok(token)
+        }
+        GssapiPhase::AwaitingOffer => {
+            let offer = sspi.unseal(server_token)?;
+            let [offered, ..] = <[u8; 4]>::try_from(offer.as_slice())
+                .map_err(|_| ConnectorError::protocol(format!("GSSAPI layer offer of {} bytes", offer.len())))?;
+            let (layer, max) = match security_layer {
+                SecurityLayer::Seal => (LAYER_CONFIDENTIALITY, u32::try_from(DEFAULT_MAX_BUFFER).unwrap_or(0)),
+                SecurityLayer::None => (LAYER_NONE, 0),
+            };
+            if offered & layer == 0 {
+                return Err(ConnectorError::protocol(format!(
+                    "the server does not offer the {security_layer:?} security layer (it offers 0x{offered:02x})"
+                )));
+            }
+            let mut answer = max.to_be_bytes();
+            answer[0] = layer;
+            *phase = GssapiPhase::LayerChosen;
+            sspi.seal(&answer)
+        }
+        GssapiPhase::LayerChosen => Err(ConnectorError::protocol(
+            "the server continues the GSSAPI bind after the security layer negotiation",
+        )),
     }
 }
 
@@ -282,6 +384,19 @@ mod tests {
         assert_eq!(sasl.mechanism, GSS_SPNEGO);
         assert_eq!(sasl.credentials.as_ref().and_then(|c| c.first()), Some(&0x60));
         assert!(request.name.is_empty());
+    }
+
+    #[test]
+    fn gssapi_is_kerberos_only() {
+        let credentials = Credentials::new("CONTOSO\\alice", "password").with_package(SspiPackage::Ntlm);
+        let options = SaslOptions {
+            mechanism: SaslMechanism::Gssapi,
+            ..SaslOptions::default()
+        };
+        let error = Bind::sasl(&credentials, "dc.contoso.com", &options, Arc::new(KdcClient)).unwrap_err();
+        assert!(matches!(error, ConnectorError::Config(_)), "{error}");
+        assert_eq!(SaslMechanism::Gssapi.name(), GSSAPI);
+        assert_eq!(SaslMechanism::GssSpnego.name(), GSS_SPNEGO);
     }
 
     #[test]
