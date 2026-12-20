@@ -52,6 +52,9 @@ Options:
       --cert <file>        client certificate (PEM or DER), for --auth external
       --key <file>         its private key (PEM or PKCS#8 DER)
       --kdc <url>          KDC URL, such as tcp://dc.example.com:88 or a KDC proxy
+                           (https://gateway.example.com/KdcProxy)
+      --kdc-ca <file>      trust this CA certificate (PEM or DER) for an https:// KDC proxy; --insecure
+                           accepts any proxy certificate
       --sspi <library>     auto (default), sspi-rs or system
       --page <size>        page the search with this page size
       --sort <keys>        sort on the server (RFC 2891): attributes separated by commas, `-` before one to
@@ -128,6 +131,7 @@ fn parse_args() -> Result<Args, String> {
     let mut cert = None;
     let mut key = None;
     let mut kdc = None;
+    let mut kdc_ca = None;
     let mut backend = SspiBackend::Auto;
     let mut page = None;
     let mut sort = Vec::new();
@@ -161,6 +165,7 @@ fn parse_args() -> Result<Args, String> {
             "--cert" => cert = Some(read_file(&value(&arg)?)?),
             "--key" => key = Some(read_file(&value(&arg)?)?),
             "--kdc" => kdc = Some(value(&arg)?),
+            "--kdc-ca" => kdc_ca = Some(read_file(&value(&arg)?)?),
             "--sspi" => backend = value(&arg)?.parse().map_err(|e| format!("--sspi: {e}"))?,
             "--page" => page = Some(value(&arg)?.parse().map_err(|e| format!("--page: {e}"))?),
             "--sort" => {
@@ -226,6 +231,8 @@ fn parse_args() -> Result<Args, String> {
     let mut config = ClientConfig::new(host).with_port(url.port_or_default()).with_tls(tls);
     config.tls_options.trust_server_certificate = insecure;
     config.tls_options.ca_certificate = ca;
+    config.kdc_proxy.trust_server_certificate = insecure;
+    config.kdc_proxy.ca_certificate = kdc_ca;
     if plain {
         config.security_layer = ironldap::connector::SecurityLayer::None;
     }

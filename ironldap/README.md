@@ -60,6 +60,9 @@ Live tests run against an Active Directory domain controller:
   and policy hints, DirSync, change notifications, attribute scoped queries, extended DNs, expected entry
   counts, dynamic objects, permissive modifies, tree deletes and the restore of deleted objects. These pin
   down what the domain controller answers, and `ironldap-server` copies those answers, with tests of its own.
+- The test server's (`-p ironldap-server --test kerberos --test kdc_proxy`): Kerberos binds to the test server
+  with tickets from the domain controller, and Kerberos binds to the domain controller through the test
+  server's KDC proxy (MS-KKDCP), over HTTP and over HTTPS with a test CA.
 
 They are skipped unless `IRONLDAP_TEST_SERVER` is set (`host` or `host:port`); the binds also need
 `IRONLDAP_TEST_USER` (`DOMAIN\user`) and `IRONLDAP_TEST_PASSWORD`. LDAPS uses port 636 of the same host

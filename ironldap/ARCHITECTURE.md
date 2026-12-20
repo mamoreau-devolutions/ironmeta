@@ -168,6 +168,10 @@ handshake, then the bind. A SASL bind without an explicit SPN first reads the ro
 (Kerberos needs the DNS name, not the address the client connected to). On TLS connections the bind carries the
 `tls-server-end-point` channel binding: the certificate is hashed with the hash of its signature algorithm
 (picky parses it), SHA-256 for MD5 and SHA-1. Bind steps that may talk to the KDC run on the blocking pool.
+sspi-rs calls its network client synchronously from that step: the client's network client sends `tcp://` and
+`udp://` requests with the connector's blocking `KdcClient`, and posts KDC proxy requests (`http://`,
+`https://`, MS-KKDCP) as a task on the runtime, which the blocking thread waits for, so the proxy's TLS uses the
+client's rustls settings (`ClientConfig::kdc_proxy`), not the connector's `kdc-proxy` feature.
 
 Once bound, one task owns the transport and the SASL layer, which signs and encrypts in both directions with
 one SSPI context, so it cannot be split between a reader and a writer. The task waits on the command channel

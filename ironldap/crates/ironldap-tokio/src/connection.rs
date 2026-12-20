@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use ironldap_connector::sspi::network_client::NetworkClient;
 use ironldap_connector::{
     Bind, BindStep, KdcClient, RootDse, SaslLayer, SaslOptions, SecurityLayer, check_start_tls_response,
     start_tls_request, tls_server_end_point,
@@ -13,9 +14,11 @@ use ironldap_pdu::{
     message_len,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use crate::config::{Auth, ClientConfig, TlsMode};
+use crate::kdc_proxy::KdcNetworkClient;
 use crate::{Error, Result};
 
 /// The largest LDAP message accepted: 64 MiB.
@@ -290,10 +293,16 @@ pub(crate) fn new_bind(
                     .map(|hash| tls_server_end_point(&hash)),
                 ..SaslOptions::default()
             };
-            if matches!(config.auth, Auth::Sicily(_)) {
-                Bind::sicily(&credentials, &config.host, &options, Arc::new(KdcClient))?
+            // KDC proxy requests run on the runtime; without one, every request goes straight to the KDC.
+            let network: Arc<dyn NetworkClient + Send + Sync> = if Handle::try_current().is_ok() {
+                Arc::new(KdcNetworkClient::new(config.kdc_proxy.clone()))
             } else {
-                Bind::sasl(&credentials, &config.host, &options, Arc::new(KdcClient))?
+                Arc::new(KdcClient)
+            };
+            if matches!(config.auth, Auth::Sicily(_)) {
+                Bind::sicily(&credentials, &config.host, &options, network)?
+            } else {
+                Bind::sasl(&credentials, &config.host, &options, network)?
             }
         }
     };

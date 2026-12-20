@@ -9,6 +9,9 @@ The Tokio LDAP client on top of `ironldap-connector`:
   (`Auth::External`, `TlsOptions::client_certificate`). Without TLS the bind negotiates a sealing SASL security
   layer; with TLS it sends the `tls-server-end-point` channel binding, hashed as RFC 5929 says. The SPN defaults to
   `ldap/<dnsHostName>` from the rootDSE.
+- Kerberos reaches the KDC over TCP or UDP (`tcp://`, `udp://`), or through a KDC proxy ([MS-KKDCP]) for
+  `https://` and `http://` KDC URLs: the client posts the messages itself on the runtime, trusting the system's
+  roots plus an optional CA, with a timeout and a cap on the response size (`ClientConfig::kdc_proxy`).
 - `Client`: a cloneable handle on one connection. Each request gets the next message id; an I/O task writes the
   requests and routes the responses to their request, so requests from several tasks run concurrently.
 - Searches stream their entries (`Search::next`), are abandoned when dropped, and `search_paged` runs a paged
@@ -37,3 +40,5 @@ let config = ClientConfig::new("dc.example.com")
 let client = Client::connect(&config).await?;
 println!("{}", client.who_am_i().await?);
 ```
+
+[MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/

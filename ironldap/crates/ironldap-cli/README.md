@@ -35,4 +35,6 @@ IRONLDAP_PASSWORD=… ironldap check ldaps://dc.example.com -u 'EXAMPLE\bob'
 
 Binds: anonymous, simple, `GSS-SPNEGO` (Negotiate, NTLM or Kerberos), `GSSAPI`, Sicily NTLM and `EXTERNAL`
 with a client certificate; on a connection without TLS, SASL binds seal by default (`--plain` turns the
-layer off). Run `ironldap --help` for every option.
+layer off). Kerberos takes the KDC from `--kdc`: `tcp://` or `udp://`, or a KDC proxy URL such as
+`https://gateway.example.com/KdcProxy` (`--kdc-ca` trusts a private CA for it). Run `ironldap --help` for every
+option.

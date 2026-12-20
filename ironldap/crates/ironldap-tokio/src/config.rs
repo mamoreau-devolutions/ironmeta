@@ -110,6 +110,37 @@ pub struct ClientConfig {
     pub connect_timeout: Duration,
     /// Time allowed for each response; `None` waits forever.
     pub operation_timeout: Option<Duration>,
+    /// Settings of the KDC proxy, when a Kerberos KDC URL is `https://` or `http://` ([MS-KKDCP]).
+    ///
+    /// [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
+    pub kdc_proxy: KdcProxyOptions,
+}
+
+/// Settings of the requests to a KDC proxy ([MS-KKDCP]), for Kerberos KDC URLs such as
+/// `https://gateway.example.com/KdcProxy`.
+///
+/// [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
+#[derive(Debug, Clone)]
+pub struct KdcProxyOptions {
+    /// Extra trusted certificate (PEM or DER) for an `https://` proxy, such as a private CA.
+    pub ca_certificate: Option<Vec<u8>>,
+    /// Accept any proxy certificate. Insecure: for development and test labs only.
+    pub trust_server_certificate: bool,
+    /// Time allowed for each request to the proxy.
+    pub timeout: Duration,
+    /// Largest response accepted, headers included; Kerberos replies are a few kilobytes.
+    pub max_response_size: usize,
+}
+
+impl Default for KdcProxyOptions {
+    fn default() -> Self {
+        Self {
+            ca_certificate: None,
+            trust_server_certificate: false,
+            timeout: Duration::from_secs(15),
+            max_response_size: 1024 * 1024,
+        }
+    }
 }
 
 impl ClientConfig {
@@ -127,6 +158,7 @@ impl ClientConfig {
             allow_cleartext_password: false,
             connect_timeout: Duration::from_secs(30),
             operation_timeout: Some(Duration::from_secs(120)),
+            kdc_proxy: KdcProxyOptions::default(),
         }
     }
 

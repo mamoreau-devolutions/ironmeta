@@ -16,6 +16,8 @@ access control beyond "bind to write" and no persistence.
   tickets a real KDC issued for that principal: the client is the entry whose `sAMAccountName` is the ticket's
   client name. Other SASL mechanisms get `authMethodNotSupported`.
   Anonymous clients may search (`ServerConfig::anonymous_search`); writes need a bind.
+- `KdcProxy`: a KDC proxy (MS-KKDCP) over HTTP or HTTPS that forwards each `KDC-PROXY-MESSAGE` to one KDC
+  over TCP, to test a client's KDC proxy path against a real KDC.
 - Search with the base, one-level and subtree scopes, every filter (substrings, ordering on integers or
   strings, and Active Directory's `LDAP_MATCHING_RULE_BIT_AND` / `BIT_OR` extensible matches), attribute
   selection, `typesOnly`, the size limit, the paged results control, server-side sorting ([RFC 2891]),
