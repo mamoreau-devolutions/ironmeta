@@ -122,19 +122,29 @@ pub struct HostConfig {
     pub connect_timeout: Option<u64>,
 }
 
-impl SshConfig {
-    /// Parses a configuration file. Malformed and unsupported lines are skipped, with a warning each.
-    pub fn parse(text: &str) -> (Self, Vec<SshConfigWarning>) {
-        let mut sections = vec![Section {
-            patterns: None,
-            options: Vec::new(),
-        }];
-        let mut warnings = Vec::new();
+const MAX_INCLUDE_DEPTH: usize = 16;
+
+type IncludeFn<'a> = dyn FnMut(&str) -> Option<Vec<(String, String)>> + 'a;
+
+struct Parser {
+    sections: Vec<Section>,
+    warnings: Vec<SshConfigWarning>,
+}
+
+impl Parser {
+    fn parse(&mut self, text: &str, file: Option<&str>, depth: usize, include: &mut IncludeFn<'_>) {
         // Inside a `Match` section, whose lines are skipped.
         let mut in_match = false;
         for (index, raw) in text.lines().enumerate() {
             let line = index + 1;
-            let mut warn = |message: String| warnings.push(SshConfigWarning { line, message });
+            let warnings = &mut self.warnings;
+            let mut warn = |message: String| {
+                let message = match file {
+                    Some(file) => format!("{file}: {message}"),
+                    None => message,
+                };
+                warnings.push(SshConfigWarning { line, message });
+            };
             let Some((keyword, args)) = split_line(raw) else {
                 continue;
             };
@@ -151,7 +161,7 @@ impl SshConfig {
                     if args.is_empty() {
                         warn("`Host` without patterns".to_owned());
                     }
-                    sections.push(Section {
+                    self.sections.push(Section {
                         patterns: Some(args),
                         options: Vec::new(),
                     });
@@ -161,11 +171,38 @@ impl SshConfig {
                     warn("`Match` sections are not supported: skipped".to_owned());
                 }
                 _ if in_match => {}
-                "include" => warn("`Include` is not followed".to_owned()),
+                "include" if args.is_empty() => warn("`Include` without a value".to_owned()),
+                "include" if depth >= MAX_INCLUDE_DEPTH => {
+                    warn(format!("`Include` nested more than {MAX_INCLUDE_DEPTH} deep: skipped"));
+                }
+                "include" => {
+                    let mut files = Vec::new();
+                    for pattern in &args {
+                        match include(pattern) {
+                            Some(found) => files.extend(found),
+                            None => {
+                                warn("`Include` is not followed".to_owned());
+                                break;
+                            }
+                        }
+                    }
+                    let current = self.sections.last().and_then(|section| section.patterns.clone());
+                    for (name, text) in files {
+                        self.parse(&text, Some(&name), depth + 1, include);
+                    }
+                    // Back in this file: its lines belong to its own section, not the included file's last.
+                    let changed = self.sections.last().is_some_and(|section| section.patterns != current);
+                    if changed {
+                        self.sections.push(Section {
+                            patterns: current,
+                            options: Vec::new(),
+                        });
+                    }
+                }
                 _ => match Keyword::parse(&keyword) {
                     Some(_) if args.is_empty() => warn(format!("`{keyword}` without a value")),
                     Some(keyword) => {
-                        if let Some(section) = sections.last_mut() {
+                        if let Some(section) = self.sections.last_mut() {
                             section.options.push((keyword, args));
                         }
                     }
@@ -173,7 +210,39 @@ impl SshConfig {
                 },
             }
         }
-        (Self { sections }, warnings)
+    }
+}
+
+impl SshConfig {
+    /// Parses a configuration file. Malformed and unsupported lines are skipped, with a warning each; so are
+    /// `Include` lines (see [`parse_with_includes`](Self::parse_with_includes)).
+    pub fn parse(text: &str) -> (Self, Vec<SshConfigWarning>) {
+        Self::parse_with_includes(text, |_| None)
+    }
+
+    /// Parses a configuration file, following `Include`: `include` gets each argument as written and returns
+    /// the files it names, in order, as `(name, text)` (empty for a pattern that matches nothing), or `None`
+    /// when includes are not followed. An included file is read in place, as OpenSSH does: its options join
+    /// the current `Host` section until its own `Host` lines, and the including file's next lines belong to
+    /// its own section again. Includes nest up to 16 deep. Warnings from an included file carry its name.
+    pub fn parse_with_includes(
+        text: &str,
+        mut include: impl FnMut(&str) -> Option<Vec<(String, String)>>,
+    ) -> (Self, Vec<SshConfigWarning>) {
+        let mut parser = Parser {
+            sections: vec![Section {
+                patterns: None,
+                options: Vec::new(),
+            }],
+            warnings: Vec::new(),
+        };
+        parser.parse(text, None, 0, &mut include);
+        (
+            Self {
+                sections: parser.sections,
+            },
+            parser.warnings,
+        )
     }
 
     /// The options for `host` (the name given on the command line), from every section that matches it, the
@@ -639,5 +708,43 @@ Host *
         assert_eq!(parse_size("1G"), Some(1 << 30));
         assert_eq!(parse_size("default"), None);
         assert_eq!(parse_size("100"), Some(100));
+    }
+
+    #[test]
+    fn includes_are_read_in_place() {
+        let main = "Include base.conf\nHost web\n  Include web.d/*\n  Port 2222\nHost *\n  User fallback\n";
+        let files = |pattern: &str| match pattern {
+            "base.conf" => Some(vec![("base.conf".to_owned(), "User base\nBogus 1\n".to_owned())]),
+            "web.d/*" => Some(vec![
+                ("web.d/a".to_owned(), "HostName web.example\n".to_owned()),
+                // Its `Host` line opens a section of its own; `Port 2222` still belongs to `web`.
+                ("web.d/b".to_owned(), "Host db\n  Port 5432\n".to_owned()),
+            ]),
+            _ => Some(Vec::new()),
+        };
+        let (config, warnings) = SshConfig::parse_with_includes(main, files);
+        let web = config.resolve("web");
+        assert_eq!(web.host_name, "web.example");
+        assert_eq!(web.port, Some(2222));
+        assert_eq!(web.user.as_deref(), Some("base"));
+        assert_eq!(config.resolve("db").port, Some(5432));
+        assert_eq!(config.resolve("other").port, None);
+        assert_eq!(
+            warnings,
+            [SshConfigWarning {
+                line: 2,
+                message: "base.conf: `Bogus` is not supported: ignored".to_owned(),
+            }]
+        );
+
+        // Without a loader, `Include` is a warning; a loop stops at the depth limit.
+        let (_, warnings) = SshConfig::parse("Include x\n");
+        assert_eq!(warnings[0].message, "`Include` is not followed");
+        let (config, warnings) = SshConfig::parse_with_includes("Include self\n", |_| {
+            Some(vec![("self".to_owned(), "Include self\nPort 1\n".to_owned())])
+        });
+        assert_eq!(config.resolve("any").port, Some(1));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].message.contains("nested more than 16"));
     }
 }
