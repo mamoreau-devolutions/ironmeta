@@ -1,7 +1,7 @@
 //! Live tests of the client against an Active Directory domain controller: NTLM with a sealing layer and a paged
 //! search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with a simple bind, and LDAPS with
-//! the channel binding, referrals, and password resets and changes and DirSync, on users the test creates and
-//! deletes.
+//! the channel binding, referrals, and, on objects the tests create and delete, password resets and changes,
+//! DirSync, attribute scoped queries, extended DNs, tree deletes and the restore of deleted objects.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -1028,4 +1028,98 @@ async fn tree_delete() {
     );
     tree.unwrap();
     assert!(left.is_empty());
+}
+
+/// Deleted objects on a domain controller, with a user the test creates: after its deletion a search finds it
+/// only with `LDAP_SERVER_SHOW_DELETED`, under `CN=Deleted Objects` with `isDeleted: TRUE` and an RDN that
+/// ends in `\0ADEL:` and its GUID; a modify with the control that removes `isDeleted` and sets
+/// `distinguishedName` restores it ([MS-ADTS] 3.1.1.5.3.7), and the test then deletes it for good.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+#[tokio::test]
+async fn deleted_objects() {
+    use ironldap_pdu::ad::{ShowDeleted, guid_string};
+    use ironldap_pdu::{AddRequest, Change, Control, ModifyOperation, ModifyRequest, PartialAttribute};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("ildundel{}", stamp % 1_000_000_000);
+    let dn = format!("CN={name},CN=Users,{base}");
+    let add = AddRequest {
+        entry: dn.clone(),
+        attributes: vec![
+            PartialAttribute::new("objectClass", ["user"]),
+            PartialAttribute::new("sAMAccountName", [name.as_str()]),
+        ],
+    };
+    client.add(add, Vec::new()).await.unwrap();
+    let show_deleted = || vec![Control::from_value(&ShowDeleted, true).unwrap()];
+    // The entries whose sAMAccountName is the user's, with their DN, isDeleted and objectGUID.
+    let find = |controls: Vec<Control>| {
+        let request = SearchRequest::new(
+            &base,
+            SearchScope::WholeSubtree,
+            format!("(sAMAccountName={name})").parse::<Filter>().unwrap(),
+        )
+        .with_attributes(["isDeleted", "objectGUID"]);
+        let client = client.clone();
+        async move {
+            let (entries, _) = client.search(request, controls).await?.collect().await?;
+            ironldap_tokio::Result::Ok(entries)
+        }
+    };
+    let created = find(Vec::new()).await.unwrap();
+    client.delete(&dn, Vec::new()).await.unwrap();
+    let outcome = async {
+        let hidden = find(Vec::new()).await?;
+        let shown = find(show_deleted()).await?;
+        let deleted_dn = shown.first().map(|e| e.object_name.clone()).unwrap_or_default();
+        let restore = ModifyRequest {
+            object: deleted_dn,
+            changes: vec![
+                Change::new(
+                    ModifyOperation::Delete,
+                    PartialAttribute::new("isDeleted", Vec::<Vec<u8>>::new()),
+                ),
+                Change::new(
+                    ModifyOperation::Replace,
+                    PartialAttribute::new("distinguishedName", [dn.as_str()]),
+                ),
+            ],
+        };
+        client.modify(restore, show_deleted()).await?;
+        let restored = find(Vec::new()).await?;
+        ironldap_tokio::Result::Ok((hidden, shown, restored))
+    }
+    .await;
+    let _ = client.delete(&dn, Vec::new()).await;
+    let after = find(Vec::new()).await.unwrap();
+    client.unbind().unwrap();
+
+    let (hidden, shown, restored) = outcome.unwrap();
+    assert!(hidden.is_empty());
+    let guid = created[0].attribute("objectGUID").unwrap().values[0].clone();
+    let tombstone = &shown[0];
+    let expected = format!(
+        "CN={name}\\0ADEL:{},CN=Deleted Objects,{base}",
+        guid_string(&guid).unwrap()
+    );
+    assert!(
+        tombstone.object_name.eq_ignore_ascii_case(&expected),
+        "{}",
+        tombstone.object_name
+    );
+    assert_eq!(tombstone.attribute("isDeleted").unwrap().values, [b"TRUE".to_vec()]);
+    assert_eq!(restored.len(), 1);
+    assert!(restored[0].object_name.eq_ignore_ascii_case(&dn));
+    assert_eq!(restored[0].attribute("objectGUID").unwrap().values[0], guid);
+    assert!(after.is_empty());
 }

@@ -125,11 +125,15 @@ pub(crate) struct ValueChanges {
     pub(crate) removed: Vec<Vec<u8>>,
 }
 
-/// What remains of a deleted entry, for DirSync: its DN, its object classes, and the USN of its deletion.
+/// What remains of a deleted entry: for DirSync, its DN, its object classes and the USN of its deletion; for
+/// `LDAP_SERVER_SHOW_DELETED`, the deleted object as a domain controller shows it.
 #[derive(Debug, Clone)]
 pub(crate) struct Tombstone {
     pub(crate) entry: Entry,
     pub(crate) usn: u64,
+    /// The deleted object: `CN=<name>\0ADEL:<guid>,CN=Deleted Objects,<naming context>`, with the entry's
+    /// attributes (but its password), `isDeleted: TRUE` and `lastKnownParent`. `None` once restored.
+    pub(crate) deleted: Option<Entry>,
 }
 
 fn error(code: ResultCode, message: impl Into<String>) -> LdapResult {
@@ -408,6 +412,70 @@ impl Directory {
         Ok(())
     }
 
+    /// The deleted objects that have not been restored.
+    pub(crate) fn deleted(&self) -> impl Iterator<Item = &Entry> {
+        self.tombstones.iter().filter_map(|t| t.deleted.as_ref())
+    }
+
+    /// Restores the deleted object at `deleted_dn` as `dn` ([MS-ADTS] 3.1.1.5.3.7): its parent must exist and
+    /// `dn` must be free. The other `changes` then apply to the restored entry.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub fn undelete(&mut self, deleted_dn: &str, dn: &str, changes: &[Change]) -> Result<(), LdapResult> {
+        let key = key_of(deleted_dn)?;
+        let Some(index) = self.tombstones.iter().position(|t| {
+            t.deleted
+                .as_ref()
+                .is_some_and(|d| dn::normalize(&d.dn).as_deref() == Some(key.as_str()))
+        }) else {
+            return Err(error(
+                ResultCode::NO_SUCH_OBJECT,
+                format!("no deleted object {deleted_dn}"),
+            ));
+        };
+        let attributes: Vec<PartialAttribute> = self.tombstones[index]
+            .deleted
+            .iter()
+            .flat_map(|d| d.attributes.iter())
+            .filter(|a| {
+                !["isDeleted", "lastKnownParent"]
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&a.attr_type))
+            })
+            .filter(|a| {
+                !dn::rdns(&key)
+                    .first()
+                    .and_then(|rdn| dn::split_rdn(rdn))
+                    .is_some_and(|(attr, _)| attr.eq_ignore_ascii_case(&a.attr_type))
+            })
+            .cloned()
+            .collect();
+        self.add(dn, attributes)?;
+        if let Some(tombstone) = self.tombstones.get_mut(index) {
+            tombstone.deleted = None;
+        }
+        if changes.is_empty() {
+            Ok(())
+        } else {
+            self.modify(dn, changes)
+        }
+    }
+
+    /// The DN of the deleted object of the entry at `key`, whose objectGUID is `guid`: under the `CN=Deleted
+    /// Objects` container of its naming context.
+    fn deleted_dn(&self, key: &str, dn: &str, guid: &[u8]) -> String {
+        let context = self
+            .naming_contexts
+            .iter()
+            .filter(|nc| dn::normalize(nc).is_some_and(|nc| dn::is_under(key, &nc)))
+            .max_by_key(|nc| nc.len())
+            .cloned()
+            .unwrap_or_default();
+        let rdn = dn::rdns(dn).first().copied().unwrap_or_default().to_owned();
+        let guid = ironldap_pdu::ad::guid_string(guid).unwrap_or_default();
+        format!("{rdn}\\0ADEL:{guid},CN=Deleted Objects,{context}")
+    }
+
     /// Removes the entry at `key`, leaving a tombstone.
     fn remove(&mut self, key: &str) {
         if let Some(entry) = self.entries.remove(key) {
@@ -417,12 +485,39 @@ impl Directory {
             // A tombstone keeps the DN and the object classes ([MS-ADTS] 3.1.1.5.5.1.1 keeps more).
             let mut kept = vec![PartialAttribute::new("isDeleted", ["TRUE"])];
             kept.extend(entry.attribute("objectClass").cloned());
+            // The deleted object keeps the entry's objectGUID, or one this server makes from the USN.
+            let guid = match entry.values("objectGUID").first() {
+                Some(guid) if guid.len() == 16 => guid.clone(),
+                _ => [[0u8; 8], self.usn.to_be_bytes()].concat(),
+            };
+            let mut attributes: Vec<PartialAttribute> = entry
+                .attributes
+                .iter()
+                .filter(|a| {
+                    !a.attr_type.eq_ignore_ascii_case("userPassword") && !a.attr_type.eq_ignore_ascii_case("objectGUID")
+                })
+                .cloned()
+                .collect();
+            attributes.push(PartialAttribute::new("objectGUID", [guid.clone()]));
+            attributes.push(PartialAttribute::new("isDeleted", ["TRUE"]));
+            if let Some(parent) = dn::rdns(&entry.dn)
+                .get(1..)
+                .map(|rest| rest.join(","))
+                .filter(|parent| !parent.is_empty())
+            {
+                attributes.push(PartialAttribute::new("lastKnownParent", [parent]));
+            }
+            let deleted = Entry {
+                dn: self.deleted_dn(key, &entry.dn, &guid),
+                attributes,
+            };
             self.tombstones.push(Tombstone {
                 entry: Entry {
                     dn: entry.dn,
                     attributes: kept,
                 },
                 usn: self.usn,
+                deleted: Some(deleted),
             });
         }
     }

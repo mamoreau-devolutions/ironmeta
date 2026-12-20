@@ -33,6 +33,10 @@ access control beyond "bind to write" and no persistence.
   `<GUID=…>;<SID=…>;dn` from the named entries' `objectGUID` and `objectSid`, in hexadecimal or as strings.
   A delete with the tree delete control removes the entry's whole subtree (without it, an entry with children
   is `notAllowedOnNonLeaf`, as on a domain controller).
+  A deleted entry stays as a deleted object, which searches find only with `LDAP_SERVER_SHOW_DELETED` (or
+  `SHOW_RECYCLED`), as `CN=<name>\0ADEL:<guid>,CN=Deleted Objects,<naming context>` with its attributes,
+  `isDeleted` and `lastKnownParent`; a modify with the control that removes `isDeleted` and sets
+  `distinguishedName` restores it ([MS-ADTS] 3.1.1.5.3.7). DirSync reports deletions under the old DN.
   Referral objects ([RFC 3296]): an entry of class `referral` with `ref` URLs. A search that meets one in its
   scope returns a continuation reference (with the scope `base` or `sub`) and does not look below it; an
   operation on the object or below it gets a `referral` result whose URLs carry the DN asked for. The

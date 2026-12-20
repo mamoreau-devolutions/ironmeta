@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use ironldap_pdu::ad::{
     Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExtendedDn, ExtendedDnFormat,
     LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_RANGE_OPTION_OID,
-    LDAP_SERVER_TREE_DELETE_OID, UNICODE_PWD, decode_unicode_pwd, extended_dn,
+    LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_TREE_DELETE_OID, UNICODE_PWD,
+    decode_unicode_pwd, extended_dn,
 };
 use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
@@ -442,6 +443,15 @@ impl Connection<'_> {
                     }
                 });
                 reply(id, ProtocolOp::DelResponse(result))
+            }
+            ProtocolOp::ModifyRequest(request)
+                if shows_deleted(&controls) && undelete_request(&request.changes).is_some() =>
+            {
+                let result = match undelete_request(&request.changes) {
+                    Some((dn, changes)) => self.write(|d| d.undelete(&request.object, &dn, &changes)),
+                    None => LdapResult::new(ResultCode::UNWILLING_TO_PERFORM, "not a restore"),
+                };
+                reply(id, ProtocolOp::ModifyResponse(result))
             }
             ProtocolOp::ModifyRequest(request) => {
                 let result = match self.password_changes(&request.object, request.changes) {
@@ -929,6 +939,7 @@ impl Connection<'_> {
         }
         let config = &self.server.config;
         let manage = controls.iter().any(|c| c.control_type == MANAGE_DSA_IT_OID);
+        let show_deleted = shows_deleted(controls);
         let asq_attribute = asq.as_ref().map(|asq| asq.source_attribute.as_str());
         let extended = match find_control::<ExtendedDn>(controls) {
             Ok(extended) => extended.map(|e| e.format.unwrap_or(ExtendedDnFormat::Hex)),
@@ -945,7 +956,12 @@ impl Connection<'_> {
             references,
             asq,
         } = match self.server.read(|d| {
-            let mut selection = self.select(d, request, sort.as_ref(), vlv.as_ref(), manage, asq_attribute)?;
+            let scoping = Scoping {
+                manage,
+                show_deleted,
+                asq: asq_attribute,
+            };
+            let mut selection = self.select(d, request, sort.as_ref(), vlv.as_ref(), &scoping)?;
             if let Some(format) = extended {
                 for entry in &mut selection.entries {
                     extend_dns(d, format, entry);
@@ -1189,9 +1205,9 @@ impl Connection<'_> {
         request: &SearchRequest,
         sort: Option<&SortRequest>,
         vlv: Option<&VlvRequest>,
-        manage: bool,
-        asq: Option<&str>,
+        scoping: &Scoping<'_>,
     ) -> Result<Selection, LdapResult> {
+        let (manage, asq) = (scoping.manage, scoping.asq);
         let Some(base) = dn::normalize(&request.base_object) else {
             return Err(LdapResult::new(
                 ResultCode::INVALID_DN_SYNTAX,
@@ -1211,7 +1227,17 @@ impl Connection<'_> {
                 asq: None,
             });
         }
-        if !base.is_empty() && directory.entry_by_key(&base).is_none() {
+        // With deleted objects shown, a base may be a deleted object or hold some (`CN=Deleted Objects`).
+        let deleted: Vec<(String, &Entry)> = if scoping.show_deleted {
+            directory
+                .deleted()
+                .filter_map(|entry| Some((dn::normalize(&entry.dn)?, entry)))
+                .filter(|(key, _)| dn::is_under(key, &base))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !base.is_empty() && directory.entry_by_key(&base).is_none() && deleted.is_empty() {
             return Err(directory.no_such_object(&base, &request.base_object));
         }
         let depth = dn::rdns(&base).len();
@@ -1268,6 +1294,19 @@ impl Connection<'_> {
             }
             if matching::matches(&request.filter, entry) {
                 entries.push(entry);
+            }
+        }
+        if asq.is_none() {
+            for (key, entry) in &deleted {
+                let below = dn::rdns(key).len().saturating_sub(depth);
+                let in_scope = match request.scope {
+                    SearchScope::BaseObject => below == 0,
+                    SearchScope::SingleLevel => below == 1,
+                    _ => true,
+                };
+                if in_scope && matching::matches(&request.filter, entry) {
+                    entries.push(entry);
+                }
             }
         }
         if let Some(sort) = sort {
@@ -1420,6 +1459,46 @@ fn extend_dns(directory: &Directory, format: ExtendedDnFormat, entry: &mut Searc
     }
 }
 
+/// What changes the set of entries a search looks at.
+struct Scoping<'a> {
+    /// ManageDsaIT: referral objects are plain entries.
+    manage: bool,
+    /// `LDAP_SERVER_SHOW_DELETED` (or `SHOW_RECYCLED`): deleted objects are searched too.
+    show_deleted: bool,
+    /// The source attribute of an attribute scoped query.
+    asq: Option<&'a str>,
+}
+
+/// Whether the controls ask to see deleted objects.
+fn shows_deleted(controls: &[Control]) -> bool {
+    controls
+        .iter()
+        .any(|c| c.control_type == LDAP_SERVER_SHOW_DELETED_OID || c.control_type == LDAP_SERVER_SHOW_RECYCLED_OID)
+}
+
+/// A modify that restores a deleted object ([MS-ADTS] 3.1.1.5.3.7): it removes `isDeleted` and replaces
+/// `distinguishedName` with the new DN. Returns that DN and the other changes.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+fn undelete_request(changes: &[Change]) -> Option<(String, Vec<Change>)> {
+    let is = |change: &Change, name: &str| change.modification.attr_type.eq_ignore_ascii_case(name);
+    let removes_flag = changes
+        .iter()
+        .any(|c| is(c, "isDeleted") && c.operation == ModifyOperation::Delete);
+    let new_dn = changes.iter().find_map(|c| {
+        (is(c, "distinguishedName") && c.operation == ModifyOperation::Replace)
+            .then(|| c.modification.values.first())
+            .flatten()
+            .map(|value| String::from_utf8_lossy(value).into_owned())
+    })?;
+    let rest = changes
+        .iter()
+        .filter(|c| !is(c, "isDeleted") && !is(c, "distinguishedName"))
+        .cloned()
+        .collect();
+    removes_flag.then_some((new_dn, rest))
+}
+
 /// What a search selects.
 struct Selection {
     entries: Vec<SearchResultEntry>,
@@ -1556,6 +1635,8 @@ fn is_supported(oid: &str) -> bool {
         LDAP_SERVER_ASQ_OID,
         LDAP_SERVER_EXTENDED_DN_OID,
         LDAP_SERVER_TREE_DELETE_OID,
+        LDAP_SERVER_SHOW_DELETED_OID,
+        LDAP_SERVER_SHOW_RECYCLED_OID,
         MANAGE_DSA_IT_OID,
     ]
     .contains(&oid)
@@ -1714,6 +1795,8 @@ fn root_dse(directory: &Directory) -> Entry {
                 LDAP_SERVER_ASQ_OID,
                 LDAP_SERVER_EXTENDED_DN_OID,
                 LDAP_SERVER_TREE_DELETE_OID,
+                LDAP_SERVER_SHOW_DELETED_OID,
+                LDAP_SERVER_SHOW_RECYCLED_OID,
                 MANAGE_DSA_IT_OID,
             ],
         ),

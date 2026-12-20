@@ -1089,3 +1089,83 @@ async fn tree_delete() {
     assert_eq!(names(&entries), [format!("CN=Group,{BASE}"), BASE.to_owned()]);
     client.unbind().unwrap();
 }
+
+/// Deleted objects, as a domain controller shows them: after a delete, a search finds the entry only with
+/// `LDAP_SERVER_SHOW_DELETED`, as `CN=<name>\0ADEL:<guid>,CN=Deleted Objects,<naming context>` with
+/// `isDeleted` and `lastKnownParent`; a modify with the control that removes `isDeleted` and sets
+/// `distinguishedName` restores it.
+#[tokio::test]
+async fn deleted_objects() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::ShowDeleted;
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let user2 = format!("CN=User2,CN=Users,{BASE}");
+    let show_deleted = || vec![Control::from_value(&ShowDeleted, true).unwrap()];
+    let find = |controls: Vec<Control>| {
+        let request = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::parse("(cn=User2)").unwrap());
+        let client = client.clone();
+        async move {
+            client
+                .search(request, controls)
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap()
+                .0
+        }
+    };
+    client.delete(&user2, Vec::new()).await.unwrap();
+    assert!(find(Vec::new()).await.is_empty());
+    let shown = find(show_deleted()).await;
+    assert_eq!(shown.len(), 1);
+    let deleted = &shown[0];
+    // This server makes the GUID of an entry that has none from the USN of the deletion.
+    let guid = deleted.attribute("objectGUID").unwrap().values[0].clone();
+    let expected = format!(
+        "CN=User2\\0ADEL:{},CN=Deleted Objects,{BASE}",
+        ironldap_pdu::ad::guid_string(&guid).unwrap()
+    );
+    assert_eq!(deleted.object_name, expected);
+    assert_eq!(deleted.attribute("isDeleted").unwrap().values, [b"TRUE".to_vec()]);
+    assert_eq!(
+        deleted.attribute("lastKnownParent").unwrap().values,
+        [format!("CN=Users,{BASE}").into_bytes()]
+    );
+
+    // A restore needs the control, and a parent for the new DN.
+    let restore = |dn: &str| ModifyRequest {
+        object: expected.clone(),
+        changes: vec![
+            Change::new(
+                ModifyOperation::Delete,
+                PartialAttribute::new("isDeleted", Vec::<Vec<u8>>::new()),
+            ),
+            Change::new(
+                ModifyOperation::Replace,
+                PartialAttribute::new("distinguishedName", [dn]),
+            ),
+        ],
+    };
+    let error = client.modify(restore(&user2), Vec::new()).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::NO_SUCH_OBJECT));
+    let error = client
+        .modify(restore(&format!("CN=User2,OU=Nowhere,{BASE}")), show_deleted())
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::NO_SUCH_OBJECT));
+    client.modify(restore(&user2), show_deleted()).await.unwrap();
+    let restored = find(Vec::new()).await;
+    assert_eq!(names(&restored), [user2]);
+    assert!(restored[0].attribute("isDeleted").is_none());
+    assert_eq!(restored[0].attribute("objectGUID").unwrap().values, [guid]);
+    assert!(
+        find(show_deleted())
+            .await
+            .iter()
+            .all(|e| e.attribute("isDeleted").is_none())
+    );
+    client.unbind().unwrap();
+}
