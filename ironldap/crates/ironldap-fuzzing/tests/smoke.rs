@@ -409,6 +409,27 @@ fn message_seeds() -> Vec<Vec<u8>> {
         .collect::<Vec<_>>()
         .concat(),
     );
+    // Fast bind mode: the extended operation, simple binds (right and wrong), a SASL bind it refuses, and a
+    // search on the still anonymous connection, as one seed.
+    seeds.push(
+        [
+            LdapMessage::new(50, ProtocolOp::ExtendedRequest(ExtendedRequest::fast_bind())),
+            LdapMessage::new(
+                51,
+                ProtocolOp::BindRequest(BindRequest::simple("CN=Admin,DC=example,DC=com", "secret")),
+            ),
+            LdapMessage::new(
+                52,
+                ProtocolOp::BindRequest(BindRequest::simple("CN=Admin,DC=example,DC=com", "wrong")),
+            ),
+            bind(53, init.clone()),
+            search(54, "DC=example,DC=com", Vec::new()),
+        ]
+        .iter()
+        .map(|m| encode_vec(m).unwrap())
+        .collect::<Vec<_>>()
+        .concat(),
+    );
     // A Kerberos bind in two messages, as one seed so that the server sees both.
     seeds.push(
         [
