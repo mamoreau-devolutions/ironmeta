@@ -6,12 +6,14 @@ use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
     KeyInfo, OPNUM_BASE_REG_CLOSE_KEY, OPNUM_BASE_REG_CREATE_KEY, OPNUM_BASE_REG_DELETE_KEY,
-    OPNUM_BASE_REG_DELETE_VALUE, OPNUM_BASE_REG_ENUM_KEY, OPNUM_BASE_REG_ENUM_VALUE, OPNUM_BASE_REG_OPEN_KEY,
+    OPNUM_BASE_REG_DELETE_VALUE, OPNUM_BASE_REG_ENUM_KEY, OPNUM_BASE_REG_ENUM_VALUE, OPNUM_BASE_REG_FLUSH_KEY,
+    OPNUM_BASE_REG_GET_KEY_SECURITY, OPNUM_BASE_REG_GET_VERSION, OPNUM_BASE_REG_OPEN_KEY,
     OPNUM_BASE_REG_QUERY_INFO_KEY, OPNUM_BASE_REG_QUERY_VALUE, OPNUM_BASE_REG_SET_VALUE, OPNUM_OPEN_LOCAL_MACHINE,
     OPNUM_OPEN_USERS, RegValue, SubKey, ValueData, WINREG, create_key_response, create_key_stub, enum_key_response,
-    enum_key_stub, enum_value_response, enum_value_stub, error, error_response, key_and_name_stub, key_response,
-    key_stub, open_key_stub, open_root_stub, query_info_key_response, query_info_key_stub, query_value_response,
-    query_value_stub, set_value_stub,
+    enum_key_stub, enum_value_response, enum_value_stub, error, error_response, get_key_security_response,
+    get_key_security_stub, get_version_response, key_and_name_stub, key_response, key_stub, open_key_stub,
+    open_root_stub, query_info_key_response, query_info_key_stub, query_value_response, query_value_stub,
+    set_value_stub,
 };
 
 /// The first room for value data; calls grow it to what the server asks for.
@@ -218,5 +220,41 @@ impl<T: Transport> RegistryClient<T> {
             .call(OPNUM_BASE_REG_DELETE_VALUE, |s| key_and_name_stub(s, key, name))
             .await?;
         check("BaseRegDeleteValue", error_response(syntax, &stub)?)
+    }
+
+    /// `BaseRegGetKeySecurity` (with `READ_CONTROL`, which [`KEY_READ`](crate::access::KEY_READ) holds): the
+    /// key's self-relative security descriptor, with the parts [`security_information`](crate::security_information)
+    /// asks for.
+    pub async fn key_security(&self, key: &ContextHandle, security_information: u32) -> Result<Vec<u8>> {
+        let mut size = 512;
+        loop {
+            let (syntax, stub) = self
+                .call(OPNUM_BASE_REG_GET_KEY_SECURITY, |s| {
+                    get_key_security_stub(s, key, security_information, size)
+                })
+                .await?;
+            let (descriptor, status) = get_key_security_response(syntax, &stub)?;
+            match status {
+                error::INSUFFICIENT_BUFFER if descriptor.cb_in > size => size = descriptor.cb_in,
+                _ => {
+                    check("BaseRegGetKeySecurity", status)?;
+                    return Ok(descriptor.security_descriptor.map(|sd| sd.items).unwrap_or_default());
+                }
+            }
+        }
+    }
+
+    /// `BaseRegGetVersion`: the registry version of the server (5 on current Windows).
+    pub async fn version(&self, key: &ContextHandle) -> Result<u32> {
+        let (syntax, stub) = self.call(OPNUM_BASE_REG_GET_VERSION, |s| key_stub(s, key)).await?;
+        let (version, status) = get_version_response(syntax, &stub)?;
+        check("BaseRegGetVersion", status)?;
+        Ok(version)
+    }
+
+    /// `BaseRegFlushKey`: writes the key's changes to disk.
+    pub async fn flush_key(&self, key: &ContextHandle) -> Result<()> {
+        let (syntax, stub) = self.call(OPNUM_BASE_REG_FLUSH_KEY, |s| key_stub(s, key)).await?;
+        check("BaseRegFlushKey", error_response(syntax, &stub)?)
     }
 }

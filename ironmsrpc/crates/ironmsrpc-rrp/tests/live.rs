@@ -4,7 +4,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ironmsrpc_rrp::{PIPE, RegValue, RegistryClient, WINREG, access, disposition, error, key_options};
+use ironmsrpc_rrp::{
+    PIPE, RegValue, RegistryClient, WINREG, access, disposition, error, key_options, security_information,
+};
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{Error, RpcClient, smb};
 
@@ -94,6 +96,28 @@ async fn read_and_write_the_registry() {
     assert!(keys.iter().any(|k| k.name == "Microsoft"), "{keys:?}");
     reg.close_key(&software).await.expect("close");
 
+    // The version, and the security descriptor of SOFTWARE: self-relative, with an owner, a group and a DACL.
+    assert!(reg.version(&hklm).await.expect("BaseRegGetVersion") >= 5);
+    let software = reg
+        .open_key(&hklm, "SOFTWARE", access::KEY_READ)
+        .await
+        .expect("SOFTWARE for its security");
+    let descriptor = reg
+        .key_security(
+            &software,
+            security_information::OWNER | security_information::GROUP | security_information::DACL,
+        )
+        .await;
+    reg.close_key(&software).await.expect("close");
+    let descriptor = descriptor.expect("BaseRegGetKeySecurity");
+    assert!(descriptor.len() > 20, "{descriptor:02x?}");
+    assert_eq!(descriptor[0], 1, "revision");
+    let control = u16::from_le_bytes([descriptor[2], descriptor[3]]);
+    // SE_SELF_RELATIVE and SE_DACL_PRESENT.
+    assert_eq!(control & 0x8004, 0x8004, "{control:#06x}");
+    let owner = u32::from_le_bytes([descriptor[4], descriptor[5], descriptor[6], descriptor[7]]);
+    assert!(owner != 0 && (owner as usize) < descriptor.len());
+
     // Write: a volatile key with one value of each type, read back, then deleted.
     let software = reg
         .open_key(&hklm, "SOFTWARE", access::KEY_CREATE_SUB_KEY)
@@ -125,6 +149,7 @@ async fn read_and_write_the_registry() {
     for (value, data) in &written {
         results.push(reg.set_value(&key, value, data).await);
     }
+    let flushed = reg.flush_key(&key).await;
     let read = reg.values(&key).await;
     let deleted_value = reg.delete_value(&key, "Text").await;
     let after = reg.query_value(&key, "Text").await;
@@ -135,6 +160,7 @@ async fn read_and_write_the_registry() {
     deleted_key.expect("BaseRegDeleteKey");
 
     assert_eq!(created, disposition::CREATED_NEW_KEY);
+    flushed.expect("BaseRegFlushKey");
     for result in results {
         result.expect("BaseRegSetValue");
     }

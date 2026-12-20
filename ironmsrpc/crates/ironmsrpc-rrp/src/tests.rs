@@ -108,3 +108,25 @@ fn set_value_request() {
         ]
     );
 }
+
+#[test]
+fn key_security() {
+    use crate::{get_key_security_response, get_key_security_stub, security_information};
+
+    let key = ContextHandle::default();
+    let stub = get_key_security_stub(NdrSyntax::Ndr20, &key, security_information::DACL, 16).unwrap();
+    // SecurityInformation, the buffer's referent, cbIn 16, cbOut 0, then the empty buffer: max 16, offset 0, count 0.
+    #[rustfmt::skip]
+    assert_eq!(&stub[20..], &[
+        4, 0, 0, 0,
+        0, 0, 2, 0, 16, 0, 0, 0, 0, 0, 0, 0,
+        16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    // ERROR_INSUFFICIENT_BUFFER: no buffer, cbIn the size needed.
+    let stub = [0, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0, 0, 122, 0, 0, 0];
+    let (descriptor, status) = get_key_security_response(NdrSyntax::Ndr20, &stub).unwrap();
+    assert_eq!(
+        (descriptor.security_descriptor, descriptor.cb_in, status),
+        (None, 0x90, 122)
+    );
+}

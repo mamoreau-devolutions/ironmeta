@@ -32,6 +32,18 @@ pub const OPNUM_BASE_REG_CREATE_KEY: u16 = 6;
 pub const OPNUM_BASE_REG_DELETE_KEY: u16 = 7;
 pub const OPNUM_BASE_REG_DELETE_VALUE: u16 = 8;
 pub const OPNUM_BASE_REG_SET_VALUE: u16 = 22;
+pub const OPNUM_BASE_REG_FLUSH_KEY: u16 = 11;
+pub const OPNUM_BASE_REG_GET_KEY_SECURITY: u16 = 12;
+pub const OPNUM_BASE_REG_GET_VERSION: u16 = 26;
+
+/// `SECURITY_INFORMATION` bits: the parts of a security descriptor to read.
+pub mod security_information {
+    pub const OWNER: u32 = 0x0000_0001;
+    pub const GROUP: u32 = 0x0000_0002;
+    pub const DACL: u32 = 0x0000_0004;
+    /// Needs `ACCESS_SYSTEM_SECURITY` on the key.
+    pub const SACL: u32 = 0x0000_0008;
+}
 
 /// `dwOptions` of `BaseRegCreateKey`.
 pub mod key_options {
@@ -66,6 +78,7 @@ pub mod error {
     pub const SUCCESS: u32 = 0;
     pub const FILE_NOT_FOUND: u32 = 2;
     pub const ACCESS_DENIED: u32 = 5;
+    pub const INSUFFICIENT_BUFFER: u32 = 122;
     pub const MORE_DATA: u32 = 234;
     pub const NO_MORE_ITEMS: u32 = 259;
 }
@@ -468,4 +481,50 @@ pub fn set_value_stub(syntax: NdrSyntax, key: &ContextHandle, name: &str, value:
 pub fn error_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
     let mut d = NdrDecoder::new(syntax, stub);
     d.read_value()
+}
+
+ndr_struct! {
+    /// `RPC_SECURITY_DESCRIPTOR`: a self-relative security descriptor in a buffer of `cb_in` bytes, of which
+    /// `cb_out` are used.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct RpcSecurityDescriptor {
+        pub security_descriptor: Option<ConformantVaryingArray<u8>>,
+        pub cb_in: u32,
+        pub cb_out: u32,
+    }
+}
+
+/// `BaseRegGetKeySecurity` request: room for a descriptor of `size` bytes.
+pub fn get_key_security_stub(
+    syntax: NdrSyntax,
+    key: &ContextHandle,
+    security_information: u32,
+    size: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(key)?;
+    e.write_value(&security_information)?;
+    e.write_value(&RpcSecurityDescriptor {
+        security_descriptor: Some(ConformantVaryingArray {
+            max_count: size as usize,
+            offset: 0,
+            items: Vec::new(),
+        }),
+        cb_in: size,
+        cb_out: 0,
+    })?;
+    Ok(e.into_inner())
+}
+
+/// `BaseRegGetKeySecurity` response: the descriptor (its `cb_in` is the size needed on
+/// `ERROR_INSUFFICIENT_BUFFER`) and the Win32 error.
+pub fn get_key_security_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(RpcSecurityDescriptor, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// `BaseRegGetVersion` response: the version and the Win32 error.
+pub fn get_version_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(u32, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
 }
