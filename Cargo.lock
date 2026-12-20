@@ -1058,6 +1058,10 @@ version = "0.1.0"
 [[package]]
 name = "ironldap-pdu"
 version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironldap-core",
+]
 
 [[package]]
 name = "ironldap-tokio"
@@ -1082,10 +1086,18 @@ version = "0.1.0"
 [[package]]
 name = "ironmsrpc-ndr"
 version = "0.1.0"
+dependencies = [
+ "ironmsrpc-core",
+]
 
 [[package]]
 name = "ironmsrpc-pdu"
 version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+]
 
 [[package]]
 name = "ironmsrpc-tokio"
