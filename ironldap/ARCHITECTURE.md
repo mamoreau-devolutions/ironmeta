@@ -211,6 +211,20 @@ plain request for a large attribute comes back as its first range, as from Activ
 its changes to a copy of the entry and stores it only when every change succeeded. Modify DN rewrites the DNs
 of the whole subtree.
 
+The directory counts changes in update sequence numbers: each write records, per entry, the USN at which
+each attribute last changed, and the values added to and removed from `member`. A delete leaves a tombstone
+with two views: what DirSync reports (the object classes and `isDeleted`), and the deleted object that
+`LDAP_SERVER_SHOW_DELETED` shows and a restore brings back (the attributes, under
+`CN=<name>\0ADEL:<guid>,CN=Deleted Objects,<naming context>`). DirSync works from these records rather than
+from snapshots, so its cookie is just the USN.
+
+Before an operation runs, its target DN is checked against referral objects (RFC 3296): one at or above it
+answers `referral`, unless ManageDsaIT is there. A search then selects its entries (the subtree, or the
+values of an attribute for an attribute scoped query, plus deleted objects when asked), sorts them, cuts the
+virtual list view or the page, projects the attributes, and finally rewrites DNs for the extended DN control.
+Where Active Directory's behaviour is not obvious from [MS-ADTS] (which entries DirSync returns, how ASQ
+refuses, the VLV offset of 0), a live test against a domain controller pins it down and the server follows it.
+
 A `GSS-SPNEGO` bind runs an sspi-rs SPNEGO acceptor: NTLM built from the entries with an account name and a
 password, and Kerberos when the configuration gives a service principal and its key (the acceptor decrypts the
 ticket with that key and needs no KDC of its own, so the tests take tickets from a real domain controller); the
