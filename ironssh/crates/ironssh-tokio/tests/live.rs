@@ -18,6 +18,7 @@ fn setup() -> Option<(String, Config)> {
             username: var("RDP_USERNAME")?,
             password: Some(var("RDP_PASSWORD")?),
             private_keys: Vec::new(),
+            external_keys: Vec::new(),
         },
         HostKeyPolicy::AcceptAny,
     );

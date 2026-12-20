@@ -77,6 +77,8 @@ struct Driver<S> {
     failure: Option<TokioError>,
     /// A `gssapi-with-mic` step the connector asked for, with the server's token.
     gssapi_request: Option<Option<Vec<u8>>>,
+    /// A signature the connector asked for: public key, algorithm, data.
+    sign_request: Option<(Vec<u8>, String, Vec<u8>)>,
     /// Global requests awaiting their answer, in order: `tcpip-forward` ones carry their reply, keepalives
     /// nothing.
     globals: std::collections::VecDeque<Option<PendingForward>>,
@@ -177,6 +179,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 }
                 Event::GssapiStep { server_token } => {
                     self.gssapi_request = Some(server_token);
+                    continue;
+                }
+                Event::SignRequest {
+                    public_key,
+                    algorithm,
+                    data,
+                } => {
+                    self.sign_request = Some((public_key, algorithm, data));
                     continue;
                 }
                 Event::ChannelOpened(id) => {
@@ -420,6 +430,7 @@ async fn gssapi_step(
 pub(crate) async fn run<S>(
     stream: S,
     config: Config,
+    mut agent: Option<crate::Agent>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     ready: oneshot::Sender<TokioResult<(ConnectionInfo, Vec<String>)>>,
 ) where
@@ -447,6 +458,7 @@ pub(crate) async fn run<S>(
         writes: HashMap::new(),
         failure: None,
         gssapi_request: None,
+        sign_request: None,
         globals: std::collections::VecDeque::new(),
         keepalives_unanswered: 0,
         remote_listeners: HashMap::new(),
@@ -472,6 +484,18 @@ pub(crate) async fn run<S>(
                     &mut gssapi_error,
                 )
                 .await?;
+                continue;
+            }
+            if let Some((public_key, algorithm, data)) = driver.sign_request.take() {
+                let signature = match agent.as_mut() {
+                    Some(agent) => agent.sign(&public_key, &data, &algorithm).await.ok(),
+                    None => None,
+                };
+                match signature {
+                    Some(signature) => driver.connector.sign_response(signature)?,
+                    // The agent refused (a key that needs confirmation, say): try the next key.
+                    None => driver.connector.sign_failed()?,
+                }
                 continue;
             }
             driver.read(&mut buf).await?;

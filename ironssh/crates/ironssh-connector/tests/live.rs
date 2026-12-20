@@ -43,6 +43,7 @@ fn config(setup: &Setup, methods: Vec<AuthMethodKind>) -> Config {
             username: setup.username.clone(),
             password: Some(setup.password.clone()),
             private_keys: Vec::new(),
+            external_keys: Vec::new(),
         },
         HostKeyPolicy::AcceptAny,
     );

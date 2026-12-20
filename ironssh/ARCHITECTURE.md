@@ -85,6 +85,10 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   connector stays sans-I/O: when it needs a context token it emits `Event::GssapiStep` with the server's token
   and waits for `gssapi_step(token, mic)` (or `gssapi_failed`, which moves on to the next method). The MIC is
   over `gssapi_mic_data()` (session identifier, user, service, method).
+- Keys held elsewhere (`Credentials::external_keys`, an SSH agent's) follow the same pattern: for each one the
+  connector builds the `publickey` request, emits `Event::SignRequest` with the data to sign, and sends the
+  request once `sign_response` gives the signature (`sign_failed` skips the key). It never sends an unsigned
+  query first, so a key the agent will not use costs no round trip.
 - `KerberosContext` runs that context with sspi-rs, whose KDC exchanges go through a small blocking TCP/UDP
   client (`std::net`, no KDC proxy). sspi-rs has no `GSS_GetMIC` for Kerberos, so the MIC token
   ([RFC 4121] section 4.2.6.1) is built from the context's key with picky-krb's `MicToken` and keyed checksum:
@@ -120,6 +124,8 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
 - During authentication the driver answers `Event::GssapiStep` itself: it builds a `KerberosContext` from
   `Config::kerberos` and runs each step on `spawn_blocking`, since the steps talk to the KDC. A context error
   abandons the method, and is reported instead of the bare authentication failure if nothing else succeeds.
+- It answers `Event::SignRequest` with the `Agent` given to `connect_with_agent` (whose identities were
+  appended to the external keys), or with `sign_failed` when there is none or the agent refuses.
 - Local port forwarding: `Client::open_direct_tcpip` opens a `direct-tcpip` channel, and `forward_local`
   accepts on a `TcpListener` and joins each connection to its own channel with `copy_bidirectional` over a
   `ChannelStream`, so EOF passes both ways and the window follows what the socket takes. A channel the server

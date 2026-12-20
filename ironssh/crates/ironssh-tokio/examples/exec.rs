@@ -4,13 +4,14 @@
 //! IRONSSH_SERVER=host:22 IRONSSH_USER=user IRONSSH_PASSWORD=... cargo run -p ironssh-tokio --example exec -- whoami
 //! ```
 //!
-//! `IRONSSH_KEY` may name an OpenSSH private key file instead of (or as well as) the password. The host key is
-//! not checked: this is an example.
+//! `IRONSSH_KEY` may name an OpenSSH private key file instead of (or as well as) the password, and
+//! `IRONSSH_AGENT=1` adds the keys of the SSH agent (`SSH_AUTH_SOCK`, or the Windows OpenSSH agent). The host
+//! key is not checked: this is an example.
 
 use std::io::Write as _;
 use std::process::ExitCode;
 
-use ironssh_tokio::{Client, Config, Credentials, HostKeyPolicy, UserKey};
+use ironssh_tokio::{Agent, Client, Config, Credentials, HostKeyPolicy, UserKey};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -40,15 +41,21 @@ async fn run() -> Result<ExitCode, String> {
         username,
         password: var("IRONSSH_PASSWORD"),
         private_keys,
+        external_keys: Vec::new(),
     };
     let server = if server.contains(':') {
         server
     } else {
         format!("{server}:22")
     };
-    let client = Client::connect(&server, Config::new(credentials, HostKeyPolicy::AcceptAny))
-        .await
-        .map_err(|e| e.to_string())?;
+    let config = Config::new(credentials, HostKeyPolicy::AcceptAny);
+    let client = if var("IRONSSH_AGENT").is_some() {
+        let agent = Agent::connect_default().await.map_err(|e| e.to_string())?;
+        Client::connect_with_agent(&server, config, agent).await
+    } else {
+        Client::connect(&server, config).await
+    }
+    .map_err(|e| e.to_string())?;
     let output = client.exec(&command).await.map_err(|e| e.to_string())?;
     let _ = std::io::stdout().write_all(&output.stdout);
     let _ = std::io::stderr().write_all(&output.stderr);

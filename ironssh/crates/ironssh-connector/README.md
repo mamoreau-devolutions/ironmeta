@@ -10,7 +10,9 @@ The sans-I/O SSH client sequence. Implemented so far:
   `ironssh-crypto`.
 - Strict key exchange (`kex-strict-c-v00@openssh.com`), `ext-info-c` and the server's `server-sig-algs`
   ([RFC 8308]), rekeying started by either side.
-- User authentication ([RFC 4252]): `publickey` with each configured key in turn, `password` and
+- User authentication ([RFC 4252]): `publickey` with each configured key in turn, then each of
+  `Credentials::external_keys` (public blobs whose signatures the application provides on
+  `Event::SignRequest`, from an SSH agent say, with `sign_response` or `sign_failed`), `password` and
   `keyboard-interactive` ([RFC 4256]), with banners; `gssapi-with-mic` ([RFC 4462]) with the application
   running the GSS-API context, and `KerberosContext`, a Kerberos context through [sspi-rs] that builds the
   MIC token itself.

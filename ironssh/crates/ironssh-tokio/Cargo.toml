@@ -24,6 +24,8 @@ tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "time", "macros"] }
+# Test keys for the mock SSH agent.
+picky = { version = "7.0.0-rc.31", default-features = false, features = ["ssh"] }
 
 [lints]
 workspace = true

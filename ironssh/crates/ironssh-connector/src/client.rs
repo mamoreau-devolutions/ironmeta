@@ -82,6 +82,15 @@ pub enum Event {
     GssapiStep {
         server_token: Option<Vec<u8>>,
     },
+    /// `publickey` with one of [`Credentials::external_keys`](crate::Credentials::external_keys) needs a
+    /// signature: sign `data` with the private key of `public_key` (for a certificate, of the key it
+    /// certifies) using `algorithm` (such as `ssh-ed25519` or `rsa-sha2-512`), and answer with
+    /// [`ClientConnector::sign_response`], or [`ClientConnector::sign_failed`] to skip the key.
+    SignRequest {
+        public_key: Vec<u8>,
+        algorithm: String,
+        data: Vec<u8>,
+    },
     /// The answer to a [`ClientConnector::global_request`], in the order the requests were sent. `data` holds
     /// request specific data, such as the bound port of `tcpip-forward` for port 0 (see [`bound_port`]).
     GlobalRequestResult {
@@ -194,6 +203,8 @@ pub struct ClientConnector {
     tried_methods: Vec<AuthMethodKind>,
     /// The next private key `publickey` tries.
     next_key: usize,
+    /// A `publickey` request for an external key, waiting for its signature.
+    pending_signature: Option<UserauthRequest>,
     gssapi: Option<GssapiPhase>,
     /// Payload bytes sent and received since the last key exchange started.
     bytes_since_kex: u64,
@@ -247,6 +258,7 @@ impl ClientConnector {
             auth: AuthState::NotStarted,
             tried_methods: Vec::new(),
             next_key: 0,
+            pending_signature: None,
             gssapi: None,
             bytes_since_kex: 0,
             pending_global: VecDeque::new(),
@@ -839,7 +851,9 @@ impl ClientConnector {
         let next = self.config.auth_methods.iter().copied().find(|&method| {
             can_continue.contains(method.name())
                 && match method {
-                    AuthMethodKind::PublicKey => self.next_key < credentials.private_keys.len(),
+                    AuthMethodKind::PublicKey => {
+                        self.next_key < credentials.private_keys.len() + credentials.external_keys.len()
+                    }
                     AuthMethodKind::Password | AuthMethodKind::KeyboardInteractive => {
                         !self.tried_methods.contains(&method) && credentials.password.is_some()
                     }
@@ -866,7 +880,11 @@ impl ClientConnector {
                 language_tag: String::new(),
                 submethods: String::new(),
             }),
-            AuthMethodKind::PublicKey => self.publickey_request()?,
+            AuthMethodKind::PublicKey => match self.publickey_request()? {
+                Some(request) => request,
+                // An external key: the request goes out with its signature.
+                None => return Ok(()),
+            },
             AuthMethodKind::GssapiWithMic => {
                 self.gssapi = Some(GssapiPhase::AwaitResponse);
                 self.auth_request(AuthMethod::GssapiWithMic {
@@ -881,7 +899,52 @@ impl ClientConnector {
     /// signature right away, without asking first whether the server would accept it.
     ///
     /// [RFC 4252]: https://www.rfc-editor.org/rfc/rfc4252#section-7
-    fn publickey_request(&self) -> ConnectorResult<Message> {
+    ///
+    /// For an external key the signature is asked for with [`Event::SignRequest`] and `None` is returned; the
+    /// request is sent by [`Self::sign_response`].
+    fn publickey_request(&mut self) -> ConnectorResult<Option<Message>> {
+        let private_count = self.config.credentials.private_keys.len();
+        if self.next_key >= private_count {
+            let public_key = self.config.credentials.external_keys[self.next_key - private_count].clone();
+            let key_type = ironssh_pdu::ReadCursor::new(&public_key)
+                .read_utf8()
+                .map_err(|e| ConnectorError::protocol(format!("external key blob: {e}")))?
+                .to_owned();
+            let suffix = ironssh_crypto::host_key::CERT_SUFFIX;
+            let (plain_type, certificate) = match key_type.strip_suffix(suffix) {
+                Some(plain) => (plain.to_owned(), true),
+                None => (key_type, false),
+            };
+            let algorithm = if plain_type == "ssh-rsa" {
+                match &self.server_sig_algs {
+                    Some(algs) if algs.contains("rsa-sha2-512") => "rsa-sha2-512".to_owned(),
+                    _ => "rsa-sha2-256".to_owned(),
+                }
+            } else {
+                plain_type
+            };
+            let request = UserauthRequest {
+                user_name: self.config.credentials.username.clone(),
+                service_name: ironssh_pdu::transport::SERVICE_CONNECTION.to_owned(),
+                method: AuthMethod::PublicKey {
+                    algorithm: if certificate {
+                        format!("{algorithm}{suffix}")
+                    } else {
+                        algorithm.clone()
+                    },
+                    public_key: public_key.clone(),
+                    signature: None,
+                },
+            };
+            let data = request.signed_data(self.session_id.as_deref().unwrap_or_default())?;
+            self.pending_signature = Some(request);
+            self.events.push_back(Event::SignRequest {
+                public_key,
+                algorithm,
+                data,
+            });
+            return Ok(None);
+        }
         let key = &self.config.credentials.private_keys[self.next_key];
         let algorithm = key.signature_algorithm(self.server_sig_algs.as_ref());
         let mut request = UserauthRequest {
@@ -900,7 +963,33 @@ impl ClientConnector {
         if let AuthMethod::PublicKey { signature: slot, .. } = &mut request.method {
             *slot = Some(signature);
         }
-        Ok(Message::UserauthRequest(request))
+        Ok(Some(Message::UserauthRequest(request)))
+    }
+
+    /// Answers [`Event::SignRequest`] with the signature blob (`string algorithm, string signature`, as an SSH
+    /// agent returns it), and sends the `publickey` request.
+    pub fn sign_response(&mut self, signature: Vec<u8>) -> ConnectorResult<()> {
+        let Some(mut request) = self.pending_signature.take() else {
+            return Err(ConnectorError::InvalidState {
+                reason: "no signature was requested",
+            });
+        };
+        if let AuthMethod::PublicKey { signature: slot, .. } = &mut request.method {
+            *slot = Some(signature);
+        }
+        self.send(&Message::UserauthRequest(request))
+    }
+
+    /// Answers [`Event::SignRequest`] when the key cannot sign: moves on to the next key or method.
+    pub fn sign_failed(&mut self) -> ConnectorResult<()> {
+        if self.pending_signature.take().is_none() {
+            return Err(ConnectorError::InvalidState {
+                reason: "no signature was requested",
+            });
+        }
+        self.next_key += 1;
+        let can_continue = self.can_continue.clone();
+        self.try_next_method(&can_continue)
     }
 
     fn handle_auth_success(&mut self) -> ConnectorResult<()> {

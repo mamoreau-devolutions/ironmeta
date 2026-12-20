@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod agent;
 mod driver;
 mod error;
 mod sftp;
@@ -7,6 +8,9 @@ mod stream;
 
 use std::collections::VecDeque;
 
+#[cfg(windows)]
+pub use agent::WINDOWS_AGENT_PIPE;
+pub use agent::{Agent, AgentIdentity};
 pub use error::{TokioError, TokioResult};
 pub use ironssh_connector::{
     AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostKeyPolicy, KerberosSettings,
@@ -85,14 +89,43 @@ impl Client {
         Self::connect_stream(stream, config).await
     }
 
+    /// Like [`connect`](Self::connect), with the keys of an SSH `agent` tried for `publickey` after
+    /// [`Credentials::private_keys`] (list [`AuthMethodKind::PublicKey`] in the configuration).
+    pub async fn connect_with_agent(addr: impl ToSocketAddrs, config: Config, agent: Agent) -> TokioResult<Self> {
+        let stream = TcpStream::connect(addr).await?;
+        stream.set_nodelay(true)?;
+        Self::connect_stream_with_agent(stream, config, agent).await
+    }
+
     /// Runs the key exchange and authentication over an established stream.
     pub async fn connect_stream<S>(stream: S, config: Config) -> TokioResult<Self>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
     {
+        Self::start(stream, config, None).await
+    }
+
+    /// [`connect_stream`](Self::connect_stream) with an SSH agent, as for
+    /// [`connect_with_agent`](Self::connect_with_agent).
+    pub async fn connect_stream_with_agent<S>(stream: S, mut config: Config, mut agent: Agent) -> TokioResult<Self>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        for identity in agent.identities().await? {
+            if !config.credentials.external_keys.contains(&identity.public_key) {
+                config.credentials.external_keys.push(identity.public_key);
+            }
+        }
+        Self::start(stream, config, Some(agent)).await
+    }
+
+    async fn start<S>(stream: S, config: Config, agent: Option<Agent>) -> TokioResult<Self>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
         let (commands, receiver) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
-        tokio::spawn(driver::run(stream, config, receiver, ready_tx));
+        tokio::spawn(driver::run(stream, config, agent, receiver, ready_tx));
         let (info, banners) = ready_rx.await.map_err(|_| TokioError::closed())??;
         Ok(Self {
             commands,

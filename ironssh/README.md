@@ -9,7 +9,8 @@ messages of the transport, authentication and connection layers) are implemented
 `curve25519-sha256`, `ecdh-sha2-nistp*` and `diffie-hellman-group14/16/18` key exchanges, the key derivation, the `ssh-ed25519` /
 `ecdsa-sha2-nistp*` / `rsa-sha2-*` host key signatures and the packet ciphers (ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC-SHA2, EtM or not).
 `ironssh-connector` runs a client connection up to session channels: key exchange (strict, with rekeying),
-`publickey` (Ed25519, RSA, ECDSA keys from OpenSSH files, optionally with an OpenSSH user certificate), `password`, `keyboard-interactive` and Kerberos
+`publickey` (Ed25519, RSA, ECDSA keys from OpenSSH files, optionally with an OpenSSH user certificate, or
+keys held by an SSH agent), `password`, `keyboard-interactive` and Kerberos
 `gssapi-with-mic` (through sspi-rs) authentication, `exec`, flow-controlled channel data, `direct-tcpip`
 channels, and `tcpip-forward` with the `forwarded-tcpip` channels the server opens.
 `ironssh-tokio` is the async client on top: `Client::connect`, `exec` with standard output, standard error
@@ -62,7 +63,9 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   files authorized for the user, separated like `PATH`), a `publickey` login with each key and no
   password. With `IRONSSH_TEST_CERT_KEY` (an unencrypted private key file, not itself authorized, whose
   certificate is `<path>-cert.pub`, signed by a CA in the server's `TrustedUserCAKeys` for the user), the
-  key refused alone and accepted with its certificate. With `IRONSSH_TEST_KERBEROS_HOST` (the server's DNS name, for the `host/` service principal) and
+  key refused alone and accepted with its certificate. The agent tests (`tests/agent.rs`) run against an
+  in-memory agent; with `IRONSSH_TEST_KEYS` that agent also holds those keys for a `publickey` login
+  through it, after a key it refuses. With `IRONSSH_TEST_KERBEROS_HOST` (the server's DNS name, for the `host/` service principal) and
   `IRONSSH_TEST_KERBEROS_REALM`, a `gssapi-with-mic` login as the account of `RDP_USERNAME` at that realm,
   with the KDC at `IRONSSH_TEST_KDC` (`tcp://host:88`, by default port 88 of the realm's name). The server
   needs `GSSAPIAuthentication yes` (off by default in OpenSSH, Windows included). Local port forwarding

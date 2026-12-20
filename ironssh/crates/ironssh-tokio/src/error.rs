@@ -25,6 +25,10 @@ pub enum TokioError {
         code: ironssh_sftp::StatusCode,
         message: String,
     },
+    /// The SSH agent could not be reached, refused, or answered badly.
+    Agent {
+        reason: String,
+    },
 }
 
 impl TokioError {
@@ -46,6 +50,7 @@ impl fmt::Display for TokioError {
             }
             Self::Sftp { code, message } if message.is_empty() => write!(f, "SFTP: {code}"),
             Self::Sftp { code, message } => write!(f, "SFTP: {code}: {message}"),
+            Self::Agent { reason } => write!(f, "SSH agent: {reason}"),
         }
     }
 }

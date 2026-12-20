@@ -37,6 +37,10 @@ pub struct Credentials {
     pub password: Option<String>,
     /// Keys for the `publickey` method, tried in order.
     pub private_keys: Vec<UserKey>,
+    /// Public key (or OpenSSH certificate) blobs of keys whose private half is elsewhere, such as in an SSH
+    /// agent: tried after `private_keys`, each signature asked for with
+    /// [`Event::SignRequest`](crate::Event::SignRequest).
+    pub external_keys: Vec<Vec<u8>>,
 }
 
 impl Credentials {
@@ -46,6 +50,7 @@ impl Credentials {
             username: username.into(),
             password: Some(password.into()),
             private_keys: Vec::new(),
+            external_keys: Vec::new(),
         }
     }
 
@@ -55,6 +60,7 @@ impl Credentials {
             username: username.into(),
             password: None,
             private_keys: vec![key],
+            external_keys: Vec::new(),
         }
     }
 }
@@ -65,6 +71,7 @@ impl fmt::Debug for Credentials {
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("private_keys", &self.private_keys)
+            .field("external_keys", &self.external_keys.len())
             .finish()
     }
 }

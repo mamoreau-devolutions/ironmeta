@@ -531,6 +531,7 @@ fn config(methods: Vec<AuthMethodKind>, password: &str) -> Config {
             username: USER.to_owned(),
             password: Some(password.to_owned()),
             private_keys: Vec::new(),
+            external_keys: Vec::new(),
         },
         HostKeyPolicy::Sha256Fingerprints(vec![
             HostKey::parse(&MockServer::new().host_key_blob())
@@ -880,4 +881,48 @@ fn data_written_during_a_rekey_waits_for_newkeys() {
     assert_eq!(server.kex_count, kex_before + 1);
     assert_eq!(client.pending_data(channel), 0);
     assert_eq!(server.received_data, b"hello");
+}
+
+#[test]
+fn external_keys_sign_through_the_application() {
+    use ironssh_connector::UserKey;
+    use picky::ssh::SshPrivateKey;
+
+    // The private halves stay with the "agent": the connector only has the public blobs.
+    let skipped = UserKey::from_picky(SshPrivateKey::generate_ed25519(None, None).unwrap()).unwrap();
+    let rsa = UserKey::from_picky(SshPrivateKey::generate_rsa(2048, None, None).unwrap()).unwrap();
+    let ed25519 = UserKey::from_picky(SshPrivateKey::generate_ed25519(None, None).unwrap()).unwrap();
+    let agent = [&skipped, &rsa, &ed25519];
+    let mut server = MockServer::new();
+    server.authorized_keys.push(ed25519.public_key_blob().to_vec());
+    let mut config = config(vec![AuthMethodKind::PublicKey], PASSWORD);
+    config.credentials.password = None;
+    config.credentials.external_keys = agent.iter().map(|key| key.public_key_blob().to_vec()).collect();
+    let mut client = ClientConnector::new(config).unwrap();
+    assert!(client.sign_response(Vec::new()).is_err(), "nothing was asked for yet");
+
+    let mut events = pump(&mut client, &mut server).unwrap();
+    let mut signed = Vec::new();
+    while let Some(Event::SignRequest {
+        public_key,
+        algorithm,
+        data,
+    }) = events.last().cloned()
+    {
+        let key = agent
+            .iter()
+            .find(|key| key.public_key_blob() == public_key.as_slice())
+            .expect("one of the keys");
+        signed.push(algorithm.clone());
+        if std::ptr::eq(*key, &skipped) {
+            // The agent refuses this one: the connector moves on without sending a request.
+            client.sign_failed().unwrap();
+        } else {
+            client.sign_response(key.sign(&algorithm, &data).unwrap()).unwrap();
+        }
+        events = pump(&mut client, &mut server).unwrap();
+    }
+    assert_eq!(events, [Event::Authenticated]);
+    assert_eq!(signed, ["ssh-ed25519", "rsa-sha2-256", "ssh-ed25519"]);
+    assert_eq!(server.checked_signatures, ["rsa-sha2-256", "ssh-ed25519"]);
 }
