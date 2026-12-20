@@ -1,0 +1,4 @@
+[submodule "ironposh"]
+	path = ironposh
+	url = https://github.com/Devolutions/ironposh.git
+	branch = ironmeta

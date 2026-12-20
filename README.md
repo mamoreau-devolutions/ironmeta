@@ -10,6 +10,7 @@ is updated once for all of them, and the same patterns apply everywhere.
 | [ironsmb](ironsmb) | [MS-SMB2], SMB 2.0.2 to 3.1.1: client, signing and encryption, DFS, test server |
 | [ironldap](ironldap) | LDAPv3 ([RFC 4511]) with the Active Directory extensions ([MS-ADTS]) (skeleton) |
 | [ironmsrpc](ironmsrpc) | MS-RPC: DCE/RPC ([C706]) with the Microsoft extensions ([MS-RPCE]) (skeleton) |
+| [ironposh](ironposh) | PowerShell remoting ([MS-PSRP] over WinRM) (git submodule, see below) |
 
 ## Layout
 
@@ -22,6 +23,7 @@ clippy.toml            clippy settings
 .github/workflows/
   ci.yml               format, clippy, tests and the no-ring check of the whole workspace
   <project>.yml        project-specific jobs (feature combinations, fuzzing, integration tests)
+ironposh/              git submodule (Devolutions/ironposh, branch ironmeta)
 <project>/
   README.md            what the project does, how to test it, known limitations
   ARCHITECTURE.md      crate layering and design notes
@@ -29,6 +31,22 @@ clippy.toml            clippy settings
   fuzz/                cargo-fuzz targets (outside the workspace: nightly toolchain)
   testsuite/           scripts and containers of the integration tests
 ```
+
+## ironposh (submodule)
+
+[ironposh] remains its own repository, with its own workspace, lockfile, lints and CI. It is a git submodule
+that follows its `ironmeta` branch, so changes made from here go to that branch, never straight to `master`:
+
+```sh
+git clone --recurse-submodules https://github.com/mamoreau-devolutions/ironmeta.git
+git submodule update --init                # in an existing clone
+git submodule update --remote ironposh     # move to the latest commit of its ironmeta branch, then commit
+```
+
+It is excluded from the root workspace, and ironmeta's CI does not check it out. Its own `rustfmt.toml`,
+`clippy.toml` and `rust-toolchain.toml` keep it on its own settings: rustfmt, clippy and rustup look for theirs
+in parent directories, and would otherwise pick up ironmeta's. A project added as a submodule needs the same
+three files.
 
 ## Conventions
 
@@ -77,6 +95,8 @@ option.
 [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
 [C706]: https://pubs.opengroup.org/onlinepubs/9629399/
 [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
+[MS-PSRP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-psrp/
+[ironposh]: https://github.com/Devolutions/ironposh
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [rustls]: https://github.com/rustls/rustls
 [picky]: https://github.com/Devolutions/picky-rs
