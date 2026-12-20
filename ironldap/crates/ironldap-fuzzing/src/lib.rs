@@ -25,6 +25,18 @@ pub fn message(data: &[u8]) {
         return;
     };
     round_trip(&message);
+    // The values of extended requests a server decodes: they must not panic.
+    if let ProtocolOp::ExtendedRequest(request) = &message.protocol_op {
+        let _ = ironldap_pdu::extended::decode_cancel_request(request);
+        let _ = ironldap_pdu::extended::decode_batch_request(request);
+        if let Ok((name, ttl)) = ironldap_pdu::extended::decode_ttl_refresh_request(request) {
+            let again = ironldap_pdu::ExtendedRequest::ttl_refresh(&name, ttl);
+            assert_eq!(
+                ironldap_pdu::extended::decode_ttl_refresh_request(&again).ok(),
+                Some((name, ttl))
+            );
+        }
+    }
 }
 
 fn round_trip(message: &LdapMessage) {
