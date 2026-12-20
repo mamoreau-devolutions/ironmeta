@@ -51,16 +51,16 @@ controller, without authentication and with NTLM, Kerberos and SPNEGO at each au
 administrator). Those of `ironmsrpc-tokio` map an endpoint over TCP and over the `epmapper` named pipe, and run
 concurrent calls on one sealed connection, RPC over HTTP v2 and v1 to the endpoint mapper's port 593 (sealed,
 past the flow control window), and the DCOM client: activation (also through `IActivation`), concurrent
-`QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. Those of `ironmsrpc-scmr` create, query
-and delete a demand-start service that never runs, and enumerate the services and query `RpcSs` over the
-`svcctl` named pipe, and over TCP when `IRONMSRPC_TEST_SCMR_TCP=1` (Windows Firewall blocks svcctl's dynamic
-port unless the "Remote Service Management (RPC)" rule is enabled). Those of `ironmsrpc-samr` list the domains,
-read the password and lockout policies, list the users, groups and aliases of the account domain, look names and
-RIDs up, and read the administrator's information and groups and the members of its group and of
-`Administrators`, and create, change and delete a disabled account `irt<pid>`, an alias it joins and leaves, and
-on a domain controller a global group it joins and leaves, over the `samr` named pipe, and those of
-`ironmsrpc-lsa` grant rights to a SID of no real domain and revoke them, create its account object, set its
-logon rights, read its privileges and delete it, translate a privilege name to its LUID and back, query the
+`QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. Those of `ironmsrpc-scmr` create, change,
+query and delete a demand-start service that never runs, and read its DACL and write it back, and enumerate the
+services and query `RpcSs` over the `svcctl` named pipe, and over TCP when `IRONMSRPC_TEST_SCMR_TCP=1` (Windows
+Firewall blocks svcctl's dynamic port unless the "Remote Service Management (RPC)" rule is enabled). Those of
+`ironmsrpc-samr` list the domains, read the password and lockout policies, list the users, groups and aliases of
+the account domain, look names and RIDs up, and read the administrator's information and groups and the members
+of its group and of `Administrators`, and create, change and delete a disabled account `irt<pid>`, an alias it
+joins and leaves, and on a domain controller a global group it joins and leaves, over the `samr` named pipe, and
+those of `ironmsrpc-lsa` grant rights to a SID of no real domain and revoke them, create its account object, set
+its logon rights, read its privileges and delete it, translate a privilege name to its LUID and back, query the
 domain policy and translate names to SIDs and back and read who holds a privilege over the `lsarpc` named pipe,
 and those of `ironmsrpc-srvs` add a share, change its remark and delete it, list the shares, read the server's
 information and clock, and find their own SMB session, open pipe and tree connection over the `srvsvc` named
@@ -111,7 +111,7 @@ aborts a document on those that accept one. They pass without doing anything unl
 | `ironmsrpc-connector` | sans-I/O bind, authentication, packet protection, fragmentation; endpoint mapper |
 | `ironmsrpc-dcom` | [MS-DCOM]: object references, activation, OXID resolution, `IRemUnknown` |
 | `ironmsrpc-tokio` | Tokio driver: TCP, named pipe and HTTP transports, endpoint mapper, DCOM client with pinging |
-| `ironmsrpc-scmr` | [MS-SCMR] `svcctl`: enumerate and query services, create, configure, start, control and delete them |
+| `ironmsrpc-scmr` | [MS-SCMR] `svcctl`: enumerate and query services, create, configure, start, control and delete them, read and write their security |
 | `ironmsrpc-samr` | [MS-SAMR] `samr`: domains and their policies, users, groups and aliases, lookups, memberships both ways; create, change and delete users, groups and aliases, change their members |
 | `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`: domain information, name and SID translation, accounts and trusts, privileges; grant and revoke account rights, account objects |
 | `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`: shares (also added and deleted), server information, time of day, sessions, connections, open files |

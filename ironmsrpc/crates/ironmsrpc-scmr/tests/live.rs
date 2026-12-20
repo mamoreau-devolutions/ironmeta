@@ -8,7 +8,7 @@
 
 use ironmsrpc_scmr::{
     ConfigInfo, NewService, SVCCTL, ScmClient, ServiceConfigChange, access, control, current_state, error,
-    error_control, service_state, service_type, start_type,
+    error_control, security_information, service_state, service_type, start_type,
 };
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
 use ironmsrpc_tokio::{Error, RpcClient, Transport, epm, smb, sspi_binder};
@@ -198,6 +198,8 @@ async fn create_control_and_delete_over_named_pipe() {
             access::SERVICE_QUERY_CONFIG
                 | access::SERVICE_CHANGE_CONFIG
                 | access::SERVICE_QUERY_STATUS
+                | access::READ_CONTROL
+                | access::WRITE_DAC
                 | access::DELETE,
         )
         .await
@@ -218,12 +220,30 @@ async fn create_control_and_delete_over_named_pipe() {
             &ConfigInfo::description(Some("Created by a test; safe to delete.")),
         )
         .await;
+    // The DACL, read, written back as it is, read again.
+    let dacl = scm.object_security(&created, security_information::DACL).await;
+    let rewritten = match &dacl {
+        Ok(dacl) => Some(
+            scm.set_object_security(&created, security_information::DACL, dacl)
+                .await,
+        ),
+        Err(_) => None,
+    };
+    let dacl_again = scm.object_security(&created, security_information::DACL).await;
     let config = scm.query_config(&created).await;
     let description = scm.description(&created).await;
     let status = scm.query_status(&created).await;
     // Delete first, so that a failed check leaves nothing behind.
     scm.delete_service(&created).await.expect("RDeleteService");
     scm.close(&created).await.expect("close the new service");
+    let dacl = dacl.expect("RQueryServiceObjectSecurity");
+    assert_eq!(dacl[0], 1, "revision");
+    // SE_SELF_RELATIVE and SE_DACL_PRESENT.
+    assert_eq!(u16::from_le_bytes([dacl[2], dacl[3]]) & 0x8004, 0x8004, "{dacl:02x?}");
+    rewritten
+        .expect("a DACL to write back")
+        .expect("RSetServiceObjectSecurity");
+    assert_eq!(dacl_again.expect("RQueryServiceObjectSecurity again"), dacl);
     changed.expect("RChangeServiceConfigW");
     described.expect("RChangeServiceConfig2W");
     let config = config.expect("RQueryServiceConfigW");

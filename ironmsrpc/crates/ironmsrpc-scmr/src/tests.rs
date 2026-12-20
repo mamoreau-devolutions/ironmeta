@@ -152,3 +152,21 @@ fn change_config2() {
     let stub = change_service_config2_stub(NdrSyntax::Ndr20, &HANDLE, &ConfigInfo::delayed_auto_start(true)).unwrap();
     assert_eq!(&stub[20..], &[3, 0, 0, 0, 3, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0]);
 }
+
+#[test]
+fn object_security_requests() {
+    use crate::{
+        MAX_SECURITY_BUFFER, query_service_object_security_stub, security_information, set_service_object_security_stub,
+    };
+
+    let service = ContextHandle::default();
+    let stub =
+        query_service_object_security_stub(NdrSyntax::Ndr20, &service, security_information::DACL, u32::MAX).unwrap();
+    assert_eq!(&stub[20..24], &[4, 0, 0, 0]);
+    assert_eq!(&stub[24..], &MAX_SECURITY_BUFFER.to_le_bytes());
+    // The descriptor is a conformant array (top-level reference: no referent ID), then its size.
+    let stub =
+        set_service_object_security_stub(NdrSyntax::Ndr20, &service, security_information::DACL, &[1, 0, 4, 0x80])
+            .unwrap();
+    assert_eq!(&stub[24..], &[4, 0, 0, 0, 1, 0, 4, 0x80, 4, 0, 0, 0]);
+}

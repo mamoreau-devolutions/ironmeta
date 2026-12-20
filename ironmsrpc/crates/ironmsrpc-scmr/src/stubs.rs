@@ -35,6 +35,17 @@ pub const OPNUM_CREATE_SERVICE_W: u16 = 12;
 pub const OPNUM_START_SERVICE_W: u16 = 19;
 pub const OPNUM_CHANGE_SERVICE_CONFIG_W: u16 = 11;
 pub const OPNUM_CHANGE_SERVICE_CONFIG2_W: u16 = 37;
+pub const OPNUM_QUERY_SERVICE_OBJECT_SECURITY: u16 = 4;
+pub const OPNUM_SET_SERVICE_OBJECT_SECURITY: u16 = 5;
+
+/// `SECURITY_INFORMATION` bits: the parts of a security descriptor to read or write.
+pub mod security_information {
+    pub const OWNER: u32 = 0x0000_0001;
+    pub const GROUP: u32 = 0x0000_0002;
+    pub const DACL: u32 = 0x0000_0004;
+    /// Needs `ACCESS_SYSTEM_SECURITY`.
+    pub const SACL: u32 = 0x0000_0008;
+}
 
 /// The `dwServiceType`, `dwStartType` or `dwErrorControl` of `RChangeServiceConfigW` that keeps the value.
 pub const SERVICE_NO_CHANGE: u32 = 0xFFFF_FFFF;
@@ -85,6 +96,10 @@ pub mod access {
     pub const SERVICE_STOP: u32 = 0x0020;
     pub const SERVICE_PAUSE_CONTINUE: u32 = 0x0040;
     pub const DELETE: u32 = 0x0001_0000;
+    /// Read the owner, group and DACL.
+    pub const READ_CONTROL: u32 = 0x0002_0000;
+    pub const WRITE_DAC: u32 = 0x0004_0000;
+    pub const WRITE_OWNER: u32 = 0x0008_0000;
     pub const SERVICE_ALL_ACCESS: u32 = 0x000F_01FF;
 }
 
@@ -752,5 +767,37 @@ pub fn change_service_config2_stub(
     let mut e = NdrEncoder::new(syntax);
     e.write_value(service)?;
     e.write_value(info)?;
+    Ok(e.into_inner())
+}
+
+/// The largest buffer `RQueryServiceObjectSecurity` accepts.
+pub const MAX_SECURITY_BUFFER: u32 = 256 * 1024;
+
+/// `RQueryServiceObjectSecurity` request: room for `buffer_size` bytes ([`MAX_SECURITY_BUFFER`] at most).
+pub fn query_service_object_security_stub(
+    syntax: NdrSyntax,
+    service: &ContextHandle,
+    security_information: u32,
+    buffer_size: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(service)?;
+    e.write_value(&security_information)?;
+    e.write_value(&buffer_size.min(MAX_SECURITY_BUFFER))?;
+    Ok(e.into_inner())
+}
+
+/// `RSetServiceObjectSecurity` request: a self-relative security descriptor.
+pub fn set_service_object_security_stub(
+    syntax: NdrSyntax,
+    service: &ContextHandle,
+    security_information: u32,
+    descriptor: &[u8],
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(service)?;
+    e.write_value(&security_information)?;
+    e.write_value(&descriptor.to_vec())?;
+    e.write_value(&u32::try_from(descriptor.len()).unwrap_or(u32::MAX))?;
     Ok(e.into_inner())
 }

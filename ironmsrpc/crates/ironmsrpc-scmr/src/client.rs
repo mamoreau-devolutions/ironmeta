@@ -5,19 +5,20 @@ use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
     ConfigInfo, EnumServiceStatus, EnumServicesStatusResponse, MAX_CONFIG_BUFFER, MAX_CONFIG2_BUFFER, MAX_ENUM_BUFFER,
-    NewService, OPNUM_CHANGE_SERVICE_CONFIG_W, OPNUM_CHANGE_SERVICE_CONFIG2_W, OPNUM_CLOSE_SERVICE_HANDLE,
-    OPNUM_CONTROL_SERVICE, OPNUM_CREATE_SERVICE_W, OPNUM_DELETE_SERVICE, OPNUM_ENUM_DEPENDENT_SERVICES_W,
-    OPNUM_ENUM_SERVICES_STATUS_W, OPNUM_GET_SERVICE_DISPLAY_NAME_W, OPNUM_GET_SERVICE_KEY_NAME_W,
-    OPNUM_OPEN_SC_MANAGER_W, OPNUM_OPEN_SERVICE_W, OPNUM_QUERY_SERVICE_CONFIG_W, OPNUM_QUERY_SERVICE_CONFIG2_W,
-    OPNUM_QUERY_SERVICE_STATUS, OPNUM_QUERY_SERVICE_STATUS_EX, OPNUM_START_SERVICE_W, SVCCTL, ServiceConfig,
+    MAX_SECURITY_BUFFER, NewService, OPNUM_CHANGE_SERVICE_CONFIG_W, OPNUM_CHANGE_SERVICE_CONFIG2_W,
+    OPNUM_CLOSE_SERVICE_HANDLE, OPNUM_CONTROL_SERVICE, OPNUM_CREATE_SERVICE_W, OPNUM_DELETE_SERVICE,
+    OPNUM_ENUM_DEPENDENT_SERVICES_W, OPNUM_ENUM_SERVICES_STATUS_W, OPNUM_GET_SERVICE_DISPLAY_NAME_W,
+    OPNUM_GET_SERVICE_KEY_NAME_W, OPNUM_OPEN_SC_MANAGER_W, OPNUM_OPEN_SERVICE_W, OPNUM_QUERY_SERVICE_CONFIG_W,
+    OPNUM_QUERY_SERVICE_CONFIG2_W, OPNUM_QUERY_SERVICE_OBJECT_SECURITY, OPNUM_QUERY_SERVICE_STATUS,
+    OPNUM_QUERY_SERVICE_STATUS_EX, OPNUM_SET_SERVICE_OBJECT_SECURITY, OPNUM_START_SERVICE_W, SVCCTL, ServiceConfig,
     ServiceConfigChange, ServiceStatus, ServiceStatusProcess, change_service_config_response,
     change_service_config_stub, change_service_config2_stub, config2_level, control_service_stub,
     create_service_response, create_service_stub, enum_dependent_services_response, enum_dependent_services_stub,
     enum_services_status_stub, error, error_response, get_service_name_response, get_service_name_stub,
     handle_response, handle_stub, open_sc_manager_stub, open_service_stub, parse_delayed_auto_start, parse_description,
     query_service_config_response, query_service_config_stub, query_service_config2_response,
-    query_service_config2_stub, query_service_status_ex_response, query_service_status_ex_stub,
-    query_service_status_response, start_service_stub,
+    query_service_config2_stub, query_service_object_security_stub, query_service_status_ex_response,
+    query_service_status_ex_stub, query_service_status_response, set_service_object_security_stub, start_service_stub,
 };
 
 /// A service control manager client on a connection bound to [`SVCCTL`].
@@ -316,5 +317,45 @@ impl<T: Transport> ScmClient<T> {
             display_name,
         )
         .await
+    }
+
+    /// `RQueryServiceObjectSecurity` (with [`READ_CONTROL`](crate::access::READ_CONTROL)): the self-relative
+    /// security descriptor of a service or of the service control manager, with the parts
+    /// [`security_information`](crate::security_information) asks for.
+    pub async fn object_security(&self, handle: &ContextHandle, security_information: u32) -> Result<Vec<u8>> {
+        let mut size = 512;
+        loop {
+            let (syntax, stub) = self
+                .call(OPNUM_QUERY_SERVICE_OBJECT_SECURITY, |s| {
+                    query_service_object_security_stub(s, handle, security_information, size)
+                })
+                .await?;
+            // The same shape as RQueryServiceConfig2W: the buffer, the size needed, the error.
+            let (buffer, needed, status) = query_service_config2_response(syntax, &stub)?;
+            match status {
+                error::INSUFFICIENT_BUFFER if needed > size && needed <= MAX_SECURITY_BUFFER => size = needed,
+                status => {
+                    check("RQueryServiceObjectSecurity", status)?;
+                    return Ok(buffer);
+                }
+            }
+        }
+    }
+
+    /// `RSetServiceObjectSecurity` (with [`WRITE_DAC`](crate::access::WRITE_DAC) for the DACL,
+    /// [`WRITE_OWNER`](crate::access::WRITE_OWNER) for the owner and group): replaces those parts of the
+    /// service's security descriptor.
+    pub async fn set_object_security(
+        &self,
+        service: &ContextHandle,
+        security_information: u32,
+        descriptor: &[u8],
+    ) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_SET_SERVICE_OBJECT_SECURITY, |s| {
+                set_service_object_security_stub(s, service, security_information, descriptor)
+            })
+            .await?;
+        check("RSetServiceObjectSecurity", error_response(syntax, &stub)?)
     }
 }
