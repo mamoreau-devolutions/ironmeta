@@ -500,6 +500,13 @@ impl WinRmClient {
         self.enumerate_all(&enumerate).await
     }
 
+    /// Runs a WQL query as [`WinRmClient::query`] does, and has the server give the object path of each
+    /// instance too, in [`Instance::reference`] (`EnumerateObjectAndEPR` mode).
+    pub async fn query_with_references(&mut self, wql: &str) -> Result<Vec<Instance>> {
+        let enumerate = request::enumerate_wql_with_references(&self.namespace, wql, self.batch_size);
+        self.enumerate_all(&enumerate).await
+    }
+
     /// The instances associated with the instance of `class` with `selectors`, like WQL `ASSOCIATORS OF`
     /// (DSP0227 association query).
     pub async fn associators(

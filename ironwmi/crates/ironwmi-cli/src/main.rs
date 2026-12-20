@@ -336,9 +336,12 @@ fn instance_path(class: &str, keys: &[&str], instance: &Instance) -> Option<Stri
     Some(path)
 }
 
-/// Prints a WinRM instance, headed by its object path when the class definition gives its keys.
+/// Prints a WinRM instance, headed by its object path: the one the server gave, or one built from the keys of
+/// the class definition.
 async fn print_winrm(client: &mut WinRmClient, instance: &Instance) {
     let header = match instance.class_name.as_deref() {
+        // The server gave the object path (EnumerateObjectAndEPR).
+        _ if instance.reference.is_some() => instance.reference.as_ref().map(|r| r.to_path()).unwrap_or_default(),
         None => "(selected properties)".to_owned(),
         Some(class) => match client.class_schema(class).await {
             Ok(schema) => {
@@ -479,7 +482,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         ("query", Client::WinRm(client)) => {
-            for instance in client.query(argument(&args, 0, "a WQL query")?).await? {
+            for instance in client.query_with_references(argument(&args, 0, "a WQL query")?).await? {
                 print_winrm(client, &instance).await;
             }
         }

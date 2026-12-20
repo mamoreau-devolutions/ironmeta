@@ -294,6 +294,20 @@ pub fn enumerate_associated(
     )
 }
 
+/// [`enumerate_wql`] in `EnumerateObjectAndEPR` mode (DSP0226 8.7, [MS-WSMV] 3.1.4.1.17): each item also
+/// carries the endpoint reference of its instance, in [`crate::Instance::reference`].
+pub fn enumerate_wql_with_references(namespace: &str, query: &str, max_elements: u32) -> Request {
+    request(
+        &wmi_resource_uri(namespace, "*"),
+        action::ENUMERATE,
+        &[],
+        format!(
+            r#"<n:Enumerate><w:OptimizeEnumeration/><w:MaxElements>{max_elements}</w:MaxElements><w:EnumerationMode>EnumerateObjectAndEPR</w:EnumerationMode><w:Filter Dialect="{WQL_DIALECT}">{}</w:Filter></n:Enumerate>"#,
+            escape(query)
+        ),
+    )
+}
+
 /// WS-Enumeration `Enumerate` of all the instances of the class at `resource_uri`.
 pub fn enumerate(resource_uri: &str, max_elements: u32) -> Request {
     request(

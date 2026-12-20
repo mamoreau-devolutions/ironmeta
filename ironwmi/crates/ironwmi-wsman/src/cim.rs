@@ -37,6 +37,9 @@ pub struct Instance {
     /// The resource URI of the class, which names the XML namespace of an embedded instance sent to the
     /// server; `None` in parsed responses.
     pub resource_uri: Option<String>,
+    /// The endpoint reference of the instance, when the server gives it (an enumeration in
+    /// `EnumerateObjectAndEPR` mode): its object path.
+    pub reference: Option<Reference>,
 }
 
 /// An endpoint reference (`a:EndpointReference` content): the address, the resource URI and the selectors.
@@ -61,7 +64,15 @@ impl Reference {
                 .child("SelectorSet")
                 .map(|set| {
                     set.children_named("Selector")
-                        .map(|s| (s.attribute("Name").unwrap_or_default().to_owned(), s.text.clone()))
+                        .map(|s| {
+                            // A reference-valued key holds an endpoint reference (DSP0226 5.1.2.2): kept as
+                            // the object path of the instance it refers to.
+                            let value = s
+                                .child("EndpointReference")
+                                .and_then(Self::from_element)
+                                .map_or_else(|| s.text.clone(), |r| r.to_path());
+                            (s.attribute("Name").unwrap_or_default().to_owned(), value)
+                        })
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -97,6 +108,7 @@ impl Instance {
             class_name,
             properties,
             resource_uri: None,
+            reference: None,
         }
     }
 
@@ -107,6 +119,7 @@ impl Instance {
             class_name: Some(class.into()),
             properties: Vec::new(),
             resource_uri: Some(resource_uri.into()),
+            reference: None,
         }
     }
 
@@ -302,9 +315,14 @@ impl Reference {
         x
     }
 
-    /// A WMI object path for the reference: `Class.Key="value",...`.
+    /// A WMI object path for the reference: `Class.Key="value",...`, or `Class=@` for a singleton (no
+    /// selectors).
     pub fn to_path(&self) -> String {
         let mut path = self.class_name().to_owned();
+        if self.selectors.is_empty() {
+            path.push_str("=@");
+            return path;
+        }
         for (i, (name, value)) in self.selectors.iter().enumerate() {
             path.push(if i == 0 { '.' } else { ',' });
             let _ = write!(path, "{name}=\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));

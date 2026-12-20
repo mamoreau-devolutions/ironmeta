@@ -482,3 +482,33 @@ async fn identify_over_winrm() {
     );
     client.close().await.expect("close");
 }
+
+/// `EnumerateObjectAndEPR`: object paths from the server, reference-valued keys included.
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_with_references_over_winrm() {
+    let Some(mut client) = connect().await else { return };
+    let path =
+        |instances: &[ironwmi_tokio::wsman::Instance]| instances[0].reference.as_ref().expect("a reference").to_path();
+    let winrm = client
+        .query_with_references("SELECT Name, State FROM Win32_Service WHERE Name = 'WinRM'")
+        .await
+        .expect("query");
+    assert_eq!(path(&winrm), r#"Win32_Service.Name="WinRM""#);
+    let os = client
+        .query_with_references("SELECT * FROM Win32_OperatingSystem")
+        .await
+        .expect("singleton");
+    assert_eq!(path(&os), "Win32_OperatingSystem=@");
+    let dependencies = client
+        .query_with_references(
+            r#"REFERENCES OF {Win32_Service.Name="Winmgmt"} WHERE ResultClass = Win32_DependentService"#,
+        )
+        .await
+        .expect("associations");
+    assert!(
+        dependencies.iter().any(|d| path(core::slice::from_ref(d))
+            == r#"Win32_DependentService.Antecedent="Win32_Service.Name=\"RpcSs\"",Dependent="Win32_Service.Name=\"Winmgmt\"""#),
+        "{dependencies:?}"
+    );
+    client.close().await.expect("close");
+}

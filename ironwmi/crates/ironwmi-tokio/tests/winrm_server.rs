@@ -538,3 +538,52 @@ async fn identify() {
         1
     );
 }
+
+/// `EnumerateObjectAndEPR`: each instance comes with its object path, from the keys of its class.
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_with_references() {
+    let server = server().await;
+    let mut client = connect(&server).await;
+    let processes = client
+        .query_with_references("SELECT * FROM Win32_Process WHERE Handle = '1004'")
+        .await
+        .expect("query");
+    assert_eq!(processes.len(), 1);
+    assert_eq!(processes[0].text("Name"), Some("p4.exe"));
+    assert_eq!(
+        processes[0]
+            .reference
+            .as_ref()
+            .map(ironwmi_tokio::wsman::Reference::to_path)
+            .as_deref(),
+        Some(r#"Win32_Process.Handle="1004""#)
+    );
+    // A projection has no class name, but its reference names the instance.
+    let names = client
+        .query_with_references("SELECT Name FROM Win32_Process WHERE Handle = '1005'")
+        .await
+        .expect("projection");
+    assert_eq!(names[0].class_name, None);
+    assert_eq!(
+        names[0].reference.as_ref().unwrap().to_path(),
+        r#"Win32_Process.Handle="1005""#
+    );
+    let os = client
+        .query_with_references("SELECT * FROM Win32_OperatingSystem")
+        .await
+        .expect("singleton");
+    assert_eq!(os[0].reference.as_ref().unwrap().to_path(), "Win32_OperatingSystem=@");
+    // Paging keeps the references.
+    let all = client
+        .query_with_references("SELECT * FROM Win32_Process")
+        .await
+        .expect("all");
+    assert_eq!(all.len(), 250);
+    assert!(all.iter().all(|p| p.reference.is_some()));
+    // Without the mode, no reference.
+    let plain = client
+        .query("SELECT * FROM Win32_OperatingSystem")
+        .await
+        .expect("plain");
+    assert!(plain[0].reference.is_none());
+}

@@ -120,6 +120,11 @@ authenticate a new connection: before a request when the last one failed, timed 
 safe whatever it does). Requests wait at most the operation timeout plus 30 s (`set_timeout`), TCP
 connections and TLS handshakes 30 s.
 
+`query_with_references` asks for `EnumerateObjectAndEPR` (DSP0226 8.7, [MS-WSMV] 3.1.4.1.17): WMI gives
+each instance's endpoint reference, also for projections and singletons, so object paths need no class
+definition. A reference-valued key comes as a nested endpoint reference (DSP0226 5.1.2.2); the selectors
+of `Reference` are text, so it is kept as the object path it names.
+
 `identify` (no credentials, `WSMANIDENTIFY: unauthenticated`) and `WinRmClient::identify` send the DSP0226
 `Identify` request; WinRM answers the first with its stack version only, and the second with its OS
 version and the enabled security profiles ([MS-WSMV] 3.1.4.1.23).

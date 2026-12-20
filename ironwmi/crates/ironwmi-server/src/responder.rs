@@ -114,6 +114,35 @@ fn instance_body(instance: &Instance, resource_uri: &str) -> String {
     }
 }
 
+/// The content of the endpoint reference of `instance` (resource URI `uri`): its key properties as
+/// selectors, a reference-valued key as a nested endpoint reference (DSP0226 5.1.2.2).
+fn instance_epr(uri: &str, keys: &[String], instance: &Instance) -> String {
+    let mut x = format!(
+        "<a:Address>{}</a:Address><a:ReferenceParameters><w:ResourceURI>{}</w:ResourceURI><w:SelectorSet>",
+        Reference::ANONYMOUS,
+        escape(uri)
+    );
+    for key in keys {
+        match instance.get(key) {
+            Some(Value::Reference(reference)) => {
+                let _ = write!(
+                    x,
+                    r#"<w:Selector Name="{}"><a:EndpointReference>{}</a:EndpointReference></w:Selector>"#,
+                    escape(key),
+                    reference.epr_xml()
+                );
+            }
+            Some(value) => {
+                let text = crate::repository::value_text(value).unwrap_or_default();
+                let _ = write!(x, r#"<w:Selector Name="{}">{}</w:Selector>"#, escape(key), escape(text));
+            }
+            None => {}
+        }
+    }
+    x.push_str("</w:SelectorSet></a:ReferenceParameters>");
+    x
+}
+
 impl Responder {
     pub fn new(repository: Arc<Mutex<Repository>>) -> Self {
         Self {
@@ -330,12 +359,29 @@ impl Responder {
             },
         };
         let uri = wmi_resource_uri(&namespace, &query.class);
-        let items: Vec<String> = self
-            .repository()
+        let mode = enumerate.child("EnumerationMode").map(|m| m.text.trim().to_owned());
+        let repository = self.repository();
+        let keys = repository.keys(&namespace, &query.class);
+        let items: Vec<String> = repository
             .instances(&namespace, &query.class)
             .filter(|i| query.selects(i))
-            .map(|i| instance_body(&query.project(i), &uri))
+            .map(|i| {
+                let epr = || {
+                    format!(
+                        "<a:EndpointReference>{}</a:EndpointReference>",
+                        instance_epr(&uri, keys, i)
+                    )
+                };
+                match mode.as_deref() {
+                    Some("EnumerateObjectAndEPR") => {
+                        format!("<w:Item>{}{}</w:Item>", instance_body(&query.project(i), &uri), epr())
+                    }
+                    Some("EnumerateEPR") => format!("<w:Item>{}</w:Item>", epr()),
+                    _ => instance_body(&query.project(i), &uri),
+                }
+            })
             .collect();
+        drop(repository);
         Ok(self.start_enumeration(enumerate, items))
     }
 

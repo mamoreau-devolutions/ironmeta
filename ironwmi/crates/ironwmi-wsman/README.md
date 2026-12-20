@@ -6,6 +6,9 @@ request envelopes and parses responses; the HTTP transport and authentication li
 - `request`: SOAP envelopes for WS-Transfer `Get` / `Put` / `Create` / `Delete`, WS-Enumeration `Enumerate`
   (WQL filter dialect, optimized enumeration), `Pull` and `Release`, and method calls (custom actions with a
   `Method_INPUT` body). `wmi_resource_uri` builds CIM resource URIs from a namespace and a class.
+- `request::enumerate_wql_with_references`: `EnumerateObjectAndEPR` mode, each `w:Item` decoded into an
+  `Instance` whose `reference` is its endpoint reference (reference-valued keys, nested endpoint
+  references, kept as object paths); `Reference::to_path` gives `Class.Key="v"` or `Class=@`.
 - `Identify` (DSP0226 11): `request::identify_envelope` and `response::Identity` (vendor, version,
   protocol versions, security profiles).
 - Association queries (DSP0227 8.2): `request::enumerate_associated` with an `AssociationKind`

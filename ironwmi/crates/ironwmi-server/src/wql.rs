@@ -121,6 +121,7 @@ impl Query {
                     .filter_map(|n| instance.get(n).map(|v| (n.clone(), v.clone())))
                     .collect(),
                 resource_uri: None,
+                reference: None,
             },
         }
     }

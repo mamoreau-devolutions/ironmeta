@@ -141,7 +141,7 @@ impl EnumerationPage {
         let ended = response.child("EndOfSequence").is_some();
         let items = response
             .child("Items")
-            .map(|items| items.children.iter().map(Instance::from_element).collect())
+            .map(|items| items.children.iter().filter_map(item).collect())
             .unwrap_or_default();
         let context = response
             .child("EnumerationContext")
@@ -149,6 +149,18 @@ impl EnumerationPage {
             .filter(|c| !ended && !c.is_empty());
         Ok(Self { items, context })
     }
+}
+
+/// One enumeration item: an instance, or with `EnumerateObjectAndEPR` a `w:Item` holding the instance and its
+/// `a:EndpointReference` (an item with only a reference has no instance and is skipped).
+fn item(element: &Element) -> Option<Instance> {
+    if element.name != "Item" {
+        return Some(Instance::from_element(element));
+    }
+    let object = element.children.iter().find(|c| c.name != "EndpointReference")?;
+    let mut instance = Instance::from_element(object);
+    instance.reference = element.child("EndpointReference").and_then(Reference::from_element);
+    Some(instance)
 }
 
 /// The subscription manager of a subscription (`wse:SubscriptionManager`), to address `Unsubscribe` to.
@@ -235,6 +247,24 @@ pub fn events(document: &str, context: &str) -> Result<EnumerationPage> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn items_with_references() {
+        let page = EnumerationPage::decode(&format!(
+            r#"{ENVELOPE}<n:EnumerateResponse><w:Items><w:Item><p:Win32_DependentService xmlns:p="p"><p:TypeOfDependency xsi:nil="true"/></p:Win32_DependentService><a:EndpointReference><a:Address>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address><a:ReferenceParameters><w:ResourceURI>http://schemas.microsoft.com/wbem/wsman/1/wmi/root/cimv2/Win32_DependentService</w:ResourceURI><w:SelectorSet><w:Selector Name="Antecedent"><a:EndpointReference><a:Address>x</a:Address><a:ReferenceParameters><w:ResourceURI>http://schemas.microsoft.com/wbem/wsman/1/wmi/root/cimv2/Win32_Service</w:ResourceURI><w:SelectorSet><w:Selector Name="Name">RpcSs</w:Selector></w:SelectorSet></a:ReferenceParameters></a:EndpointReference></w:Selector></w:SelectorSet></a:ReferenceParameters></a:EndpointReference></w:Item><w:Item><a:EndpointReference><a:Address>x</a:Address><a:ReferenceParameters><w:ResourceURI>http://r/Win32_OperatingSystem</w:ResourceURI></a:ReferenceParameters></a:EndpointReference></w:Item></w:Items><w:EndOfSequence/></n:EnumerateResponse></s:Body></s:Envelope>"#
+        ))
+        .unwrap();
+        // The item with only a reference has no instance.
+        assert_eq!(page.items.len(), 1);
+        let item = &page.items[0];
+        assert_eq!(item.class_name.as_deref(), Some("Win32_DependentService"));
+        assert_eq!(
+            item.reference.as_ref().unwrap().to_path(),
+            r#"Win32_DependentService.Antecedent="Win32_Service.Name=\"RpcSs\"""#
+        );
+        let singleton = Reference::new("root\\cimv2", "Win32_OperatingSystem", &[]);
+        assert_eq!(singleton.to_path(), "Win32_OperatingSystem=@");
+    }
+
     #[test]
     fn identify() {
         let identity = Identity::decode(
