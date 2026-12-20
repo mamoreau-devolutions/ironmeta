@@ -469,3 +469,82 @@ async fn passwords() {
     client.unbind().unwrap();
     connect(port, admin()).await.unwrap().unbind().unwrap();
 }
+
+/// Server-side sorting (RFC 2891): by one key or several, reversed, numerically, with and without paging.
+#[tokio::test]
+async fn sorting() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::controls::{SortKey, SortRequest, SortResponse};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let request = || {
+        SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::parse("(cn=User*)").unwrap())
+            .with_attributes(["cn"])
+    };
+    let sort = |keys: &[(&str, bool)]| {
+        let keys = keys
+            .iter()
+            .map(|&(attribute, reverse)| SortKey {
+                reverse_order: reverse,
+                ..SortKey::new(attribute)
+            })
+            .collect();
+        Control::from_value(&SortRequest { keys }, true).unwrap()
+    };
+    let cns = |entries: &[ironldap_pdu::SearchResultEntry]| -> Vec<String> {
+        entries
+            .iter()
+            .map(|e| e.attribute("cn").unwrap().str_values().next().unwrap().to_owned())
+            .collect()
+    };
+
+    let (entries, done) = client
+        .search(request(), vec![sort(&[("cn", true)])])
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        cns(&entries),
+        ["User6", "User5", "User4", "User3", "User2", "User1", "User0"]
+    );
+    let response: SortResponse = ironldap_pdu::find_control(&done.controls).unwrap().unwrap();
+    assert_eq!(response.sort_result, ResultCode::SUCCESS);
+
+    // Enabled accounts (512) before disabled ones (514), each by name.
+    let (entries, _) = client
+        .search(request(), vec![sort(&[("userAccountControl", false), ("cn", false)])])
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        cns(&entries),
+        ["User1", "User3", "User5", "User0", "User2", "User4", "User6"]
+    );
+
+    // The order holds across pages, and entries without the key come last.
+    let request = SearchRequest::new(
+        BASE,
+        SearchScope::WholeSubtree,
+        Filter::parse("(objectClass=*)").unwrap(),
+    )
+    .with_attributes(["cn"]);
+    let entries = client
+        .search_paged(request, 2, vec![sort(&[("cn", false)])])
+        .collect()
+        .await
+        .unwrap();
+    let named: Vec<String> = entries
+        .iter()
+        .filter_map(|e| Some(e.attribute("cn")?.str_values().next()?.to_owned()))
+        .collect();
+    assert_eq!(named.first().map(String::as_str), Some("Admin"));
+    assert_eq!(named.last().map(String::as_str), Some("User6"));
+    assert_eq!(named.len(), 8);
+    assert!(entries.iter().skip(8).all(|e| e.attribute("cn").is_none()));
+    client.unbind().unwrap();
+}

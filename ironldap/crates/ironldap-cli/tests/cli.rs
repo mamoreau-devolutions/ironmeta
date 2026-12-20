@@ -99,6 +99,25 @@ async fn commands() {
     let out = stdout(&output);
     assert_eq!(out.matches("dn: ").count(), 6, "{out}");
 
+    // Sorted on the server: the entries without the key are "larger", so reversed they come first.
+    let output = run(args(&[
+        "search",
+        &url(&format!("{BASE}?sAMAccountName?sub?(objectClass=user)")),
+        "--sort",
+        "-sAMAccountName",
+        "--page",
+        "4",
+    ]))
+    .await;
+    let out = stdout(&output);
+    let dns: Vec<&str> = out.lines().filter(|l| l.starts_with("dn: ")).collect();
+    assert_eq!(dns.len(), 6, "{out}");
+    assert_eq!(
+        dns.last().copied(),
+        Some(format!("dn: CN=Admin,{BASE}").as_str()),
+        "{out}"
+    );
+
     let out = stdout(&run(args(&["values", &url(&format!("CN=Group,{BASE}")), "member"])).await);
     assert_eq!(out.lines().count(), 5, "{out}");
 

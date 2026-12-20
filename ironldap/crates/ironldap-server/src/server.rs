@@ -4,7 +4,7 @@ use std::io;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use ironldap_pdu::ad::{LDAP_SERVER_RANGE_OPTION_OID, UNICODE_PWD, decode_unicode_pwd};
-use ironldap_pdu::controls::{PAGED_RESULTS_OID, PagedResults};
+use ironldap_pdu::controls::{PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse};
 use ironldap_pdu::extended::{NOTICE_OF_DISCONNECTION_OID, START_TLS_OID, WHO_AM_I_OID};
 use ironldap_pdu::{
     Authentication, BindRequest, BindResponse, Change, Control, ExtendedRequest, ExtendedResponse, LdapMessage,
@@ -768,10 +768,36 @@ impl Connection<'_> {
                 )];
             }
         };
+        let sort = match find_control::<SortRequest>(controls) {
+            Ok(sort) => sort,
+            Err(error) => {
+                return vec![done(
+                    LdapResult::new(ResultCode::PROTOCOL_ERROR, error.to_string()),
+                    Vec::new(),
+                )];
+            }
+        };
         let config = &self.server.config;
-        let entries = match self.server.read(|d| self.select(d, request)) {
+        let entries = match self.server.read(|d| self.select(d, request, sort.as_ref())) {
             Ok(entries) => entries,
             Err(result) => return vec![done(result, Vec::new())],
+        };
+        // RFC 2891: a sorted search answers with the sort result, next to the paged results control if any.
+        let sorted = sort.map(|_| {
+            let response = SortResponse {
+                sort_result: ResultCode::SUCCESS,
+                attribute_type: None,
+            };
+            Control::from_value(&response, false)
+        });
+        let sorted: Vec<Control> = match sorted.transpose() {
+            Ok(control) => control.into_iter().collect(),
+            Err(error) => {
+                return vec![done(
+                    LdapResult::new(ResultCode::OPERATIONS_ERROR, error.to_string()),
+                    Vec::new(),
+                )];
+            }
         };
 
         let mut messages = Vec::new();
@@ -788,7 +814,7 @@ impl Connection<'_> {
             } else {
                 LdapResult::success()
             };
-            messages.push(done(result, Vec::new()));
+            messages.push(done(result, sorted));
             return messages;
         };
 
@@ -828,7 +854,10 @@ impl Connection<'_> {
         };
         let response = PagedResults { size: total, cookie };
         match Control::from_value(&response, false) {
-            Ok(control) => messages.push(done(LdapResult::success(), vec![control])),
+            Ok(control) => messages.push(done(
+                LdapResult::success(),
+                sorted.into_iter().chain([control]).collect(),
+            )),
             Err(error) => messages.push(done(
                 LdapResult::new(ResultCode::OPERATIONS_ERROR, error.to_string()),
                 Vec::new(),
@@ -838,7 +867,12 @@ impl Connection<'_> {
     }
 
     /// The entries a search returns, with the attributes it asks for.
-    fn select(&self, directory: &Directory, request: &SearchRequest) -> Result<Vec<SearchResultEntry>, LdapResult> {
+    fn select(
+        &self,
+        directory: &Directory,
+        request: &SearchRequest,
+        sort: Option<&SortRequest>,
+    ) -> Result<Vec<SearchResultEntry>, LdapResult> {
         let Some(base) = dn::normalize(&request.base_object) else {
             return Err(LdapResult::new(
                 ResultCode::INVALID_DN_SYNTAX,
@@ -856,7 +890,7 @@ impl Connection<'_> {
             return Err(directory.no_such_object(&base, &request.base_object));
         }
         let depth = dn::rdns(&base).len();
-        Ok(directory
+        let mut entries: Vec<&Entry> = directory
             .subtree(&base)
             .filter(|(key, _)| {
                 let below = dn::rdns(key).len() - depth;
@@ -867,8 +901,22 @@ impl Connection<'_> {
                 }
             })
             .filter(|(_, entry)| matching::matches(&request.filter, entry))
-            .map(|(_, entry)| self.project(entry, request))
-            .collect())
+            .map(|(_, entry)| entry)
+            .collect();
+        if let Some(sort) = sort {
+            // A stable sort: entries that compare equal keep the directory's order.
+            entries.sort_by(|a, b| {
+                sort.keys
+                    .iter()
+                    .map(|key| {
+                        let order = compare_by(a, b, &key.attribute_type);
+                        if key.reverse_order { order.reverse() } else { order }
+                    })
+                    .find(|order| order.is_ne())
+                    .unwrap_or(core::cmp::Ordering::Equal)
+            });
+        }
+        Ok(entries.into_iter().map(|entry| self.project(entry, request)).collect())
     }
 
     /// The attributes of `entry` that the search asks for, cut to ranges of values.
@@ -974,7 +1022,37 @@ fn insufficient_access() -> LdapResult {
 }
 
 fn is_supported(oid: &str) -> bool {
-    oid == PAGED_RESULTS_OID || oid == LDAP_SERVER_RANGE_OPTION_OID
+    [PAGED_RESULTS_OID, SORT_REQUEST_OID, LDAP_SERVER_RANGE_OPTION_OID].contains(&oid)
+}
+
+/// Orders two entries by an attribute, as a server-side sort ([RFC 2891]) does: by the smallest value of each,
+/// numerically when both are integers and case-insensitively otherwise; an entry without the attribute comes
+/// after every entry with it.
+///
+/// [RFC 2891]: https://www.rfc-editor.org/rfc/rfc2891
+fn compare_by(a: &Entry, b: &Entry, attribute: &str) -> core::cmp::Ordering {
+    use core::cmp::Ordering;
+
+    fn compare_values(a: &[u8], b: &[u8]) -> Ordering {
+        let integer = |v: &[u8]| core::str::from_utf8(v).ok()?.parse::<i64>().ok();
+        match (integer(a), integer(b)) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            _ => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
+        }
+    }
+    let smallest = |entry: &Entry| {
+        entry
+            .values(attribute)
+            .iter()
+            .min_by(|x, y| compare_values(x, y))
+            .cloned()
+    };
+    match (smallest(a), smallest(b)) {
+        (Some(a), Some(b)) => compare_values(&a, &b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 /// The response that carries `result` for a request, or `None` for a request without one.
@@ -1023,7 +1101,10 @@ fn root_dse(directory: &Directory) -> Entry {
     let mut attributes = vec![
         PartialAttribute::new("objectClass", ["top"]),
         PartialAttribute::new("supportedLDAPVersion", ["3"]),
-        PartialAttribute::new("supportedControl", [PAGED_RESULTS_OID, LDAP_SERVER_RANGE_OPTION_OID]),
+        PartialAttribute::new(
+            "supportedControl",
+            [PAGED_RESULTS_OID, SORT_REQUEST_OID, LDAP_SERVER_RANGE_OPTION_OID],
+        ),
         PartialAttribute::new("supportedExtension", [WHO_AM_I_OID, START_TLS_OID]),
         PartialAttribute::new("supportedSASLMechanisms", [GSS_SPNEGO, EXTERNAL]),
         PartialAttribute::new("vendorName", ["IronLDAP test server"]),

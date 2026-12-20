@@ -1,7 +1,7 @@
 # ironldap-cli
 
 `ironldap`, a small LDAP command-line client on top of the `ironldap` crates: the rootDSE, "Who am I?",
-searches printed as LDIF (paged on request), every value of a large attribute through ranged retrieval, and the
+searches printed as LDIF (paged and sorted on the server on request), every value of a large attribute through ranged retrieval, and the
 change records of an LDIF file (RFC 2849: add, delete, modify, modrdn) applied in order.
 The server, base, attributes, scope and filter come from an LDAP URL (RFC 4516).
 

@@ -7,7 +7,8 @@ mod ldif;
 use std::process::ExitCode;
 
 use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
-use ironldap::pdu::{Filter, LdapUrl, PartialAttribute, SearchRequest, SearchResultEntry, SearchScope};
+use ironldap::pdu::controls::{SortKey, SortRequest};
+use ironldap::pdu::{Control, Filter, LdapUrl, PartialAttribute, SearchRequest, SearchResultEntry, SearchScope};
 use ironldap::tokio::{ClientCertificate, SearchItem};
 use ironldap::{Auth, Client, ClientConfig, TlsMode};
 
@@ -39,6 +40,8 @@ Options:
       --kdc <url>          KDC URL, such as tcp://dc.example.com:88 or a KDC proxy
       --sspi <library>     auto (default), sspi-rs or system
       --page <size>        page the search with this page size
+      --sort <keys>        sort on the server (RFC 2891): attributes separated by commas, `-` before one to
+                           reverse its order, as in `--sort sn,-whenCreated`
       --plain              no SASL security layer on a connection without TLS
   -v, --verbose            log protocol details (RUST_LOG also works)
 ";
@@ -49,6 +52,7 @@ struct Args {
     attribute: Option<String>,
     config: ClientConfig,
     page: Option<u32>,
+    sort: Vec<SortKey>,
     verbose: bool,
 }
 
@@ -69,6 +73,7 @@ fn parse_args() -> Result<Args, String> {
     let mut kdc = None;
     let mut backend = SspiBackend::Auto;
     let mut page = None;
+    let mut sort = Vec::new();
     let mut plain = false;
     let mut verbose = false;
 
@@ -87,6 +92,18 @@ fn parse_args() -> Result<Args, String> {
             "--kdc" => kdc = Some(value(&arg)?),
             "--sspi" => backend = value(&arg)?.parse().map_err(|e| format!("--sspi: {e}"))?,
             "--page" => page = Some(value(&arg)?.parse().map_err(|e| format!("--page: {e}"))?),
+            "--sort" => {
+                for key in value(&arg)?.split(',').filter(|k| !k.is_empty()) {
+                    let (attribute, reverse) = match key.strip_prefix('-') {
+                        Some(attribute) => (attribute, true),
+                        None => (key, false),
+                    };
+                    sort.push(SortKey {
+                        reverse_order: reverse,
+                        ..SortKey::new(attribute)
+                    });
+                }
+            }
             "--plain" => plain = true,
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => return Err(String::new()),
@@ -168,6 +185,7 @@ fn parse_args() -> Result<Args, String> {
         attribute,
         config,
         page,
+        sort,
         verbose,
     })
 }
@@ -243,15 +261,23 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                 .with_attributes(args.url.attributes.iter().cloned());
             let mut count = 0usize;
             let mut references = Vec::new();
+            let controls = if args.sort.is_empty() {
+                Vec::new()
+            } else {
+                let sort = SortRequest {
+                    keys: args.sort.clone(),
+                };
+                vec![Control::from_value(&sort, true).map_err(|e| format!("--sort: {e}"))?]
+            };
             match args.page {
                 Some(page) => {
-                    let mut search = client.search_paged(request, page, Vec::new());
+                    let mut search = client.search_paged(request, page, controls);
                     while let Some(item) = search.next().await.map_err(error)? {
                         handle_item(item, &mut count, &mut references);
                     }
                 }
                 None => {
-                    let mut search = client.search(request, Vec::new()).await.map_err(error)?;
+                    let mut search = client.search(request, controls).await.map_err(error)?;
                     while let Some(item) = search.next().await.map_err(error)? {
                         handle_item(item, &mut count, &mut references);
                     }
