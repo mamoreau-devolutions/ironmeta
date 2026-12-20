@@ -16,6 +16,8 @@ BER primitives of `ironldap-core`.
   DirSync, extended DN, search options, tree delete, ASQ, quota, policy hints, search hints, …).
 - `extended`: StartTLS, "Who am I?", fast bind, TTL refresh, batched requests, password modify, cancel,
   and the Notice of Disconnection.
+- `ValueRange`: ranged retrieval of attribute values ([MS-ADTS] 3.1.1.3.1.3.3), `member;range=0-1499`, and
+  `SearchResultEntry::ranged_attribute`.
 - `LdapUrl`: LDAP URLs ([RFC 4516]), the form of referrals and continuation references, and
   `LdapUrl::continue_search` for the search to send where one points.
 

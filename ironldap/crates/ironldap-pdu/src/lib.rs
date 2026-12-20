@@ -7,6 +7,7 @@ pub mod extended;
 mod filter;
 mod message;
 mod ops;
+mod range;
 mod result;
 mod url;
 
@@ -27,5 +28,6 @@ pub use ops::{
     DelRequest, DerefAliases, ModifyDnRequest, ModifyOperation, ModifyRequest, PartialAttribute, SaslCredentials,
     SearchRequest, SearchResultEntry, SearchResultReference, SearchScope,
 };
+pub use range::ValueRange;
 pub use result::{LdapResult, ResultCode};
 pub use url::{LdapUrl, UrlExtension, UrlParseError};

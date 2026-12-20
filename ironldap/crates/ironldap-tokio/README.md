@@ -16,6 +16,8 @@ The Tokio LDAP client on top of `ironldap-connector`:
 - Add, modify, delete, modify DN, compare, extended operations, "Who am I?", rootDSE, abandon, unbind.
 - A Notice of Disconnection, or any loss of the connection, fails the requests in progress with
   `Error::Closed`.
+- `Client::read_all_values` reads every value of a large attribute, such as a group's `member`, range after
+  range.
 - `Client::rebind` binds again on the open connection, replacing the SASL security layer.
 - Referrals are never followed on their own: searches yield `SearchItem::Reference`s and `Error::referrals`
   gives the URLs of a `referral` result. `ReferralFollower` is the opt-in: it runs a search and the searches

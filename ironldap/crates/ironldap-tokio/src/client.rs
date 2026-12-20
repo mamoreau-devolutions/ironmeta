@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use ironldap_connector::{Bind, BindStep, RootDse};
+use ironldap_pdu::ad::LDAP_SERVER_RANGE_OPTION_OID;
 use ironldap_pdu::controls::PagedResults;
 use ironldap_pdu::{
-    AddRequest, BindResponse, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, LdapMessage,
-    LdapResult, MAX_INT, ModifyDnRequest, ModifyRequest, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry,
-    find_control,
+    AddRequest, BindResponse, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, Filter,
+    LdapMessage, LdapResult, MAX_INT, ModifyDnRequest, ModifyRequest, ProtocolOp, ResultCode, SearchRequest,
+    SearchResultEntry, SearchScope, ValueRange, find_control,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -342,6 +343,45 @@ impl Client {
     pub async fn who_am_i(&self) -> Result<String> {
         let (response, _) = self.extended(ExtendedRequest::who_am_i(), Vec::new()).await?;
         Ok(response.who_am_i()?)
+    }
+
+    /// Reads every value of `attribute` of the entry `dn`, with ranged retrieval ([MS-ADTS] 3.1.1.3.1.3.3): Active
+    /// Directory returns at most `MaxValRange` values (1500 by default) of an attribute per search, such as the
+    /// `member` attribute of a large group. `page` asks for that many values per search (the server may return
+    /// fewer); `None` lets the server choose. The searches carry `LDAP_SERVER_RANGE_OPTION`, so that a last page
+    /// that ends exactly at the last value is not an error.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub async fn read_all_values(&self, dn: &str, attribute: &str, page: Option<u32>) -> Result<Vec<Vec<u8>>> {
+        let mut values = Vec::new();
+        let mut low = 0u32;
+        loop {
+            let range = match page {
+                Some(page) => ValueRange::sized(low, page.max(1)),
+                None => ValueRange::from(low),
+            };
+            let request = SearchRequest::new(dn, SearchScope::BaseObject, Filter::present("objectClass"))
+                .with_attributes([range.describe(attribute)]);
+            let controls = vec![Control::new(LDAP_SERVER_RANGE_OPTION_OID, false, None)];
+            let (entries, _) = self.search(request, controls).await?.collect().await?;
+            let Some(entry) = entries.first() else {
+                return Err(Error::Protocol(format!("no entry {dn}")));
+            };
+            let Some((found, returned)) = entry.ranged_attribute(attribute) else {
+                // No value in this range: the attribute is empty, or the last range ended at the last value.
+                return Ok(values);
+            };
+            values.extend(found.values.iter().cloned());
+            match returned.high {
+                None => return Ok(values),
+                Some(high) if high >= low && !found.values.is_empty() => low = high.saturating_add(1),
+                Some(_) => {
+                    return Err(Error::Protocol(format!(
+                        "the range {returned} of {attribute} does not go on from {low}"
+                    )));
+                }
+            }
+        }
     }
 
     /// Reads the rootDSE.

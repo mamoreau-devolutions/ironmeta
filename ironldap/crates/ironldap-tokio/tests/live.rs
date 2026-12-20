@@ -385,3 +385,32 @@ async fn system_sspi() {
     assert_identity(&client.who_am_i().await.unwrap(), &lab);
     client.unbind().unwrap();
 }
+
+/// Ranged retrieval: the members of `CN=Users,CN=Builtin` in ranges of 1 and 2 values match a plain read.
+#[tokio::test]
+async fn ranged_values() {
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let group = format!("CN=Users,CN=Builtin,{base}");
+
+    let mut all = client.read_all_values(&group, "member", None).await.unwrap();
+    assert!(all.len() >= 2, "the group needs two members for this test");
+    all.sort();
+    for page in [1, 2] {
+        let mut ranged = client.read_all_values(&group, "member", Some(page)).await.unwrap();
+        ranged.sort();
+        assert_eq!(ranged, all, "pages of {page}");
+    }
+    assert!(
+        client
+            .read_all_values(&group, "mail", Some(1))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    client.unbind().unwrap();
+}
