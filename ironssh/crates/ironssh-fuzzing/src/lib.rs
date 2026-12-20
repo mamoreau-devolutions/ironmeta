@@ -2,7 +2,8 @@
 #![expect(clippy::panic, reason = "fuzzing oracles report broken invariants by panicking")]
 
 use ironssh_connector::{
-    ClientConnector, Config, Credentials, HostKeyPolicy, KnownHosts, ServerConfig, ServerConnector, SshConfig, UserKey,
+    AuthMethodKind, ClientConnector, Config, Credentials, Event, HostKeyPolicy, KnownHosts, ServerConfig,
+    ServerConnector, SshConfig, UserKey,
 };
 use ironssh_crypto::HostKey;
 use ironssh_pdu::{Framing, Message, decode_packet, encode_vec};
@@ -207,6 +208,68 @@ pub fn server(data: &[u8]) {
     }
 }
 
+/// A client and the test server, logged in with a session channel running `cat`; `None` if that fails.
+fn logged_in_pair() -> Option<(ClientConnector, ServerConnector)> {
+    let host_key = UserKey::from_openssh(FUZZ_HOST_KEY, None).ok()?;
+    let mut server_config = ServerConfig::new(host_key);
+    server_config.passwords.push(("user".to_owned(), "password".to_owned()));
+    let mut server = ServerConnector::new(server_config).ok()?;
+    let mut config = Config::new(Credentials::password("user", "password"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let mut client = ClientConnector::new(config).ok()?;
+    let mut channel = None;
+    for _ in 0..64 {
+        let to_server = client.take_output();
+        let to_client = server.take_output();
+        server.receive(&to_server).ok()?;
+        client.receive(&to_client).ok()?;
+        while let Some(event) = client.poll_event() {
+            if event == Event::Authenticated {
+                channel = Some(client.open_session().ok()?);
+            }
+            if let (Event::ChannelOpened(id), Some(channel)) = (&event, channel)
+                && *id == channel
+            {
+                client.exec(channel, "cat").ok()?;
+            }
+        }
+        while server.poll_event().is_some() {}
+        if to_server.is_empty() && to_client.is_empty() {
+            return channel.map(|_| (client, server));
+        }
+    }
+    None
+}
+
+/// A logged-in client (with an open session channel, number 0 on both sides) fed message payloads from the
+/// server: each piece is one payload, its length chosen by the first bytes. Reaches what [`client`] cannot:
+/// channel, global request and rekey handling after authentication. It must fail cleanly, never panic.
+pub fn client_session(data: &[u8]) {
+    let Some((mut client, mut server)) = logged_in_pair() else {
+        panic!("the client does not log in to the test server");
+    };
+    let (sizes, mut rest) = data.split_at(data.len().min(4));
+    for &size in sizes.iter().cycle() {
+        if rest.is_empty() {
+            break;
+        }
+        let (payload, tail) = rest.split_at((usize::from(size) + 1).min(rest.len()));
+        rest = tail;
+        if server.send_payload(payload).is_err() {
+            break;
+        }
+        if client.receive(&server.take_output()).is_err() {
+            break;
+        }
+        while client.poll_event().is_some() {}
+        // The client's answers go back, so a rekey or a channel exchange it starts can go on.
+        if server.receive(&client.take_output()).is_err() {
+            break;
+        }
+        while server.poll_event().is_some() {}
+    }
+}
+
 /// A small standard base64 decoder for the known_hosts oracle (no dependency for it).
 fn ironssh_fuzzing_base64(text: &str) -> Option<Vec<u8>> {
     let mut bits = 0u32;
@@ -246,4 +309,5 @@ pub const ORACLES: &[(&str, Oracle)] = &[
     ("sftp", sftp),
     ("client", client),
     ("server", server),
+    ("client_session", client_session),
 ];

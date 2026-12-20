@@ -3,8 +3,8 @@
 
 use ironssh_fuzzing::ORACLES;
 use ironssh_pdu::{
-    ChannelData, ChannelOpen, ChannelRequest, ChannelRequestKind, ChannelType, ChannelWindowAdjust, Message, NameList,
-    ServiceAccept, UserauthFailure, encode_vec,
+    ChannelData, ChannelEof, ChannelOpen, ChannelRequest, ChannelRequestKind, ChannelType, ChannelWindowAdjust,
+    Message, NameList, ServiceAccept, UserauthFailure, encode_vec,
 };
 use ironssh_sftp::extensions::ExtendedRequest;
 use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, Request, Response};
@@ -131,6 +131,31 @@ fn seeds() -> Vec<Vec<u8>> {
         })
         .chain(sftp)
         .collect();
+    // For `client_session`: four payloads on channel 0, sized by the first four bytes (length - 1 each).
+    let session: Vec<Vec<u8>> = [
+        Message::ChannelData(ChannelData {
+            recipient_channel: 0,
+            data: b"hello".to_vec(),
+        }),
+        Message::ChannelWindowAdjust(ChannelWindowAdjust {
+            recipient_channel: 0,
+            bytes_to_add: 1000,
+        }),
+        Message::ChannelRequest(ChannelRequest {
+            recipient_channel: 0,
+            want_reply: false,
+            request: ChannelRequestKind::ExitStatus { exit_status: 0 },
+        }),
+        Message::ChannelEof(ChannelEof { recipient_channel: 0 }),
+    ]
+    .iter()
+    .map(|message| encode_vec(message).expect("seed"))
+    .collect();
+    let sizes: Vec<u8> = session
+        .iter()
+        .map(|payload| u8::try_from(payload.len() - 1).expect("short payload"))
+        .collect();
+    seeds.push([sizes, session.concat()].concat());
     seeds.extend([
         Vec::new(),
         kexinit,

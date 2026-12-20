@@ -238,6 +238,17 @@ impl ServerConnector {
         result
     }
 
+    /// Sends a raw message payload as is, for fuzzing and protocol tests (held during a key exchange, like
+    /// every other message). Nothing checks it: it may break the connection on purpose.
+    pub fn send_payload(&mut self, payload: &[u8]) -> ConnectorResult<()> {
+        if self.kex_in_progress() {
+            self.deferred.push(payload.to_vec());
+            Ok(())
+        } else {
+            self.packets.send(payload, &mut self.output)
+        }
+    }
+
     /// Starts a key exchange from the server side.
     pub fn rekey(&mut self) -> ConnectorResult<()> {
         if !matches!(self.kex, Kex::Idle) {

@@ -16,3 +16,6 @@ decode to the same value:
   would send them before and during the key exchange.
 - `server`: the in-process test server (`ServerConnector`, with a throwaway host key generated for the
   oracle) fed client bytes the same way.
+- `client_session`: a client logged in to the test server, with a session channel open, fed message
+  payloads the server sends as is (`ServerConnector::send_payload`): channel, global request and rekey
+  handling after authentication, which the byte-level `client` oracle cannot reach through encryption.

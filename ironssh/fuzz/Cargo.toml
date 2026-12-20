@@ -82,3 +82,10 @@ path = "fuzz_targets/server.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "client_session"
+path = "fuzz_targets/client_session.rs"
+test = false
+doc = false
+bench = false
