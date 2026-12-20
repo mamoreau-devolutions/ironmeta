@@ -7,6 +7,22 @@ use ironwmi_tokio::{AuthPackage, Credentials, Error, WinRmClient};
 
 const NAMESPACE: &str = "root\\cimv2";
 
+const OPERATING_SYSTEM_CLASS: &str = r#"<CLASS NAME="Win32_OperatingSystem" SUPERCLASS="CIM_OperatingSystem">
+<PROPERTY NAME="Caption" TYPE="string"></PROPERTY>
+<PROPERTY NAME="LastBootUpTime" TYPE="datetime"></PROPERTY>
+<PROPERTY NAME="NumberOfUsers" TYPE="uint32"></PROPERTY>
+<PROPERTY.ARRAY NAME="MUILanguages" TYPE="string"></PROPERTY.ARRAY>
+</CLASS>"#;
+
+const PROCESS_CLASS: &str = r#"<CLASS NAME="Win32_Process" SUPERCLASS="CIM_Process">
+<PROPERTY NAME="Handle" TYPE="string"><QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PROPERTY>
+<PROPERTY NAME="Name" TYPE="string"></PROPERTY>
+<PROPERTY NAME="ProcessId" TYPE="uint32"></PROPERTY>
+<METHOD NAME="GetOwner" TYPE="uint32">
+<PARAMETER NAME="User" TYPE="string"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+</METHOD>
+</CLASS>"#;
+
 fn process(name: &str, handle: &str) -> Instance {
     Instance::new("Win32_Process", "")
         .with("Name", Value::Text(name.into()))
@@ -20,6 +36,8 @@ async fn server() -> WinRmServer {
         NAMESPACE,
         Instance::new("Win32_OperatingSystem", "")
             .with("Caption", Value::Text("ironwmi test OS".into()))
+            .with("NumberOfUsers", Value::Text("3".into()))
+            .with("MUILanguages", Value::Array(vec![Value::Text("en-US".into())]))
             .with(
                 "LastBootUpTime",
                 Value::DateTime("2026-12-20T08:45:29.557429-05:00".into()),
@@ -29,6 +47,12 @@ async fn server() -> WinRmServer {
         repository.add(NAMESPACE, process(&format!("p{i}.exe"), &(1000 + i).to_string()));
     }
     repository.set_keys(NAMESPACE, "Win32_Environment", &["Name", "UserName"]);
+    repository
+        .add_class(NAMESPACE, OPERATING_SYSTEM_CLASS)
+        .expect("class definition");
+    repository
+        .add_class(NAMESPACE, PROCESS_CLASS)
+        .expect("class definition");
     repository.on_method(
         NAMESPACE,
         "Win32_Process",
@@ -265,4 +289,47 @@ async fn spnego_and_domain_user() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_values_from_class_definitions() {
+    use ironwmi_tokio::wmio::CimValue;
+
+    let server = server().await;
+    let mut client = connect(&server).await;
+    let schema = client.class_schema("win32_process").await.expect("class definition");
+    assert_eq!(schema.keys().collect::<Vec<_>>(), ["Handle"]);
+    let os = client
+        .query_typed("SELECT * FROM Win32_OperatingSystem")
+        .await
+        .expect("typed query");
+    let value = |name: &str| {
+        os[0]
+            .properties
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, v)| v.clone())
+    };
+    assert_eq!(value("NumberOfUsers"), Some(CimValue::Uint32(3)));
+    assert_eq!(
+        value("LastBootUpTime"),
+        Some(CimValue::DateTime("20261220084529.557429-300".into()))
+    );
+    assert_eq!(
+        value("MUILanguages"),
+        Some(CimValue::Array(vec![CimValue::String("en-US".into())])),
+        "one-element array"
+    );
+    let output = client
+        .invoke_typed("Win32_Process", &[("Handle", "1003")], "GetOwner", &[])
+        .await
+        .expect("typed method");
+    assert_eq!(output[0], ("ReturnValue".to_owned(), Some(CimValue::Uint32(0))));
+    assert_eq!(
+        output[1],
+        ("User".to_owned(), Some(CimValue::String("owner-of-p3.exe".into())))
+    );
+    let missing = client.class_schema("Win32_Nothing").await;
+    assert!(missing.is_err());
+    client.close().await.expect("close");
 }

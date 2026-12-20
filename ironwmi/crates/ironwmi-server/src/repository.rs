@@ -18,6 +18,8 @@ pub struct Repository {
     keys: HashMap<String, Vec<String>>,
     /// Handlers by `namespace:class.method` (lower case).
     methods: HashMap<String, MethodHandler>,
+    /// CIM-XML class definitions (`<CLASS>` elements) by `namespace:class` (lower case).
+    classes: HashMap<String, String>,
     /// Pending events by namespace, delivered to the subscriptions whose query selects their class.
     pub(crate) events: HashMap<String, Vec<Instance>>,
 }
@@ -78,6 +80,25 @@ impl Repository {
     /// The key properties of `class`; empty when not declared.
     pub fn keys(&self, namespace: &str, class: &str) -> &[String] {
         self.keys.get(&class_key(namespace, class)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Adds the class definition `class_xml`, a CIM-XML `<CLASS NAME="...">` element (DSP0201) as WinRM
+    /// returns it for `Get` on the `cim-xml` schema resource; its `key` qualifiers declare the keys of the class
+    /// (see [`Repository::set_keys`]).
+    pub fn add_class(&mut self, namespace: &str, class_xml: &str) -> Result<(), ironwmi_wsman::Error> {
+        let schema = ironwmi_wsman::ClassSchema::from_element(&ironwmi_wsman::xml::parse(class_xml)?)?;
+        let keys: Vec<&str> = schema.keys().collect();
+        if !keys.is_empty() {
+            self.set_keys(namespace, &schema.name, &keys);
+        }
+        self.classes
+            .insert(class_key(namespace, &schema.name), class_xml.to_owned());
+        Ok(())
+    }
+
+    /// The CIM-XML definition of `class`.
+    pub fn class(&self, namespace: &str, class: &str) -> Option<&str> {
+        self.classes.get(&class_key(namespace, class)).map(String::as_str)
     }
 
     /// Implements `method` of `class`.

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ironwmi_wsman::cim::properties_xml;
-use ironwmi_wsman::request::{WMI_RESOURCE_PREFIX, WQL_DIALECT, action, ns};
+use ironwmi_wsman::request::{CIM_XML_SCHEMA_URI, WMI_RESOURCE_PREFIX, WQL_DIALECT, action, ns};
 use ironwmi_wsman::xml::{Element, escape, parse};
 use ironwmi_wsman::{Fault, Instance, Reference, Value, wmi_resource_uri};
 
@@ -195,6 +195,21 @@ impl Responder {
 
     fn dispatch(&mut self, header: &Header, body: &Element) -> Result<String, Fault> {
         match header.action.as_str() {
+            action::GET if header.resource_uri == CIM_XML_SCHEMA_URI => {
+                let selector = |name: &str| {
+                    header
+                        .selectors
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or_default()
+                };
+                let (namespace, class) = (selector("__cimnamespace"), selector("ClassName"));
+                self.repository()
+                    .class(namespace, class)
+                    .map(str::to_owned)
+                    .ok_or_else(|| not_found(&format!("class {class}")))
+            }
             action::GET => {
                 let (namespace, class) = split_resource_uri(&header.resource_uri)?;
                 let mut repository = self.repository();

@@ -10,6 +10,8 @@ machine. It is not a WMI implementation: it serves the instances, methods and ev
   (`Repository::set_keys` gives the selectors of the reference `Create` returns).
 - WS-Enumeration `Enumerate` (plain, or with a WQL filter: `SELECT * | props FROM Class [WHERE p = 'v' [AND
   ...]]`, the projection as `w:XmlFragment`), optimized or not, `Pull` and `Release`.
+- Class definitions: `Get` on the `cim-xml` schema resource returns the CIM-XML `<CLASS>` given to
+  `Repository::add_class`, so that clients can type values (and its key qualifiers declare the keys).
 - Methods (`{resource URI}/{method}` actions) through `Repository::on_method` handlers.
 - WS-Eventing `Subscribe` with pull delivery: events queued with `Repository::raise_event` go to the
   subscriptions whose query selects them (conditions on `TargetInstance.Prop` included); a `Pull` with no
