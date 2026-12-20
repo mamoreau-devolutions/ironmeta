@@ -41,6 +41,17 @@ pub(crate) enum Command {
         id: ChannelId,
         reply: Reply<()>,
     },
+    /// `tcpip-forward`: the reply is the bound port, and `incoming` gets the channels the server opens for it.
+    ForwardRemote {
+        address: String,
+        port: u32,
+        incoming: mpsc::UnboundedSender<Incoming>,
+        reply: Reply<u32>,
+    },
+    CancelForwardRemote {
+        address: String,
+        port: u32,
+    },
     Rekey {
         reply: Reply<()>,
     },
@@ -62,6 +73,24 @@ struct Driver<S> {
     failure: Option<TokioError>,
     /// A `gssapi-with-mic` step the connector asked for, with the server's token.
     gssapi_request: Option<Option<Vec<u8>>>,
+    /// Global requests awaiting their answer, in order: `tcpip-forward` ones carry their reply.
+    globals: std::collections::VecDeque<Option<PendingForward>>,
+    /// Bound ports of remote forwardings, with where their channels go.
+    remote_listeners: HashMap<u32, mpsc::UnboundedSender<Incoming>>,
+}
+
+struct PendingForward {
+    port: u32,
+    incoming: mpsc::UnboundedSender<Incoming>,
+    reply: Reply<u32>,
+}
+
+/// A `forwarded-tcpip` channel the server opened, for a [`crate::RemoteListener`].
+pub(crate) struct Incoming {
+    pub(crate) id: ChannelId,
+    pub(crate) events: mpsc::UnboundedReceiver<ChannelEvent>,
+    pub(crate) originator_address: String,
+    pub(crate) originator_port: u32,
 }
 
 /// Queued outgoing bytes per channel above which writers wait.
@@ -151,6 +180,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                     }
                     continue;
                 }
+                Event::GlobalRequestResult { success, data } => {
+                    if let Some(Some(forward)) = self.globals.pop_front() {
+                        if success {
+                            let port = if forward.port == 0 {
+                                ironssh_connector::bound_port(&data).unwrap_or(0)
+                            } else {
+                                forward.port
+                            };
+                            self.remote_listeners.insert(port, forward.incoming);
+                            let _ = forward.reply.send(Ok(port));
+                        } else {
+                            let _ = forward.reply.send(Err(TokioError::RequestRefused));
+                        }
+                    }
+                    continue;
+                }
+                Event::ForwardedChannelOpened {
+                    channel,
+                    connected_port,
+                    originator_address,
+                    originator_port,
+                    ..
+                } => {
+                    let (sender, events) = mpsc::unbounded_channel();
+                    let delivered = self.remote_listeners.get(&connected_port).is_some_and(|listener| {
+                        listener
+                            .send(Incoming {
+                                id: channel,
+                                events,
+                                originator_address,
+                                originator_port,
+                            })
+                            .is_ok()
+                    });
+                    if delivered {
+                        self.channels.insert(channel, sender);
+                    } else if let Err(e) = self.connector.close_channel(channel) {
+                        self.failure = Some(e.into());
+                    }
+                    continue;
+                }
                 Event::ChannelData { channel, data } => (channel, ChannelEvent::Data(data)),
                 Event::ChannelExtendedData {
                     channel,
@@ -235,6 +305,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                     Ok(())
                 };
                 let _ = reply.send(result);
+            }
+            Command::ForwardRemote {
+                address,
+                port,
+                incoming,
+                reply,
+            } => match self.connector.tcpip_forward(&address, port) {
+                Ok(()) => self.globals.push_back(Some(PendingForward { port, incoming, reply })),
+                Err(e) => {
+                    let _ = reply.send(Err(e.into()));
+                }
+            },
+            Command::CancelForwardRemote { address, port } => {
+                self.remote_listeners.remove(&port);
+                let request = ironssh_pdu::GlobalRequestKind::CancelTcpipForward {
+                    address_to_bind: address,
+                    port_to_bind: port,
+                };
+                if let Err(e) = self.connector.global_request(request, false) {
+                    self.failure = Some(e.into());
+                }
             }
             Command::Rekey { reply } => {
                 let _ = reply.send(self.connector.rekey().map_err(Into::into));
@@ -334,6 +425,8 @@ pub(crate) async fn run<S>(
         writes: HashMap::new(),
         failure: None,
         gssapi_request: None,
+        globals: std::collections::VecDeque::new(),
+        remote_listeners: HashMap::new(),
     };
     let mut buf = vec![0u8; 64 * 1024];
 

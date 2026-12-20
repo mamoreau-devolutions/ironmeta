@@ -88,6 +88,9 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   ([RFC 4121] section 4.2.6.1) is built from the context's key with picky-krb's `MicToken` and keyed checksum:
   sspi-rs always protects per-message tokens with the acceptor's subkey from the AP-REP, so the token carries
   the `AcceptorSubkey` flag and the sequence number the authenticator announced (`next_seq_number`).
+- Global requests get their answers in order (`Event::GlobalRequestResult`). After a successful
+  `tcpip-forward` the connector accepts the server's `forwarded-tcpip` opens for that bound port, as
+  `Event::ForwardedChannelOpened` on an already open channel, and refuses other ports and channel types.
 - Channels: the client grants 2 MiB of window and tops it up when half is used (as data arrives, or as the
   application reports it consumed with `consume` when `auto_window_adjust` is off); outgoing data is split to
   the server's maximum packet size and queued while its window is exhausted, and EOF goes out after the
@@ -112,6 +115,10 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   accepts on a `TcpListener` and joins each connection to its own channel with `copy_bidirectional` over a
   `ChannelStream`, so EOF passes both ways and the window follows what the socket takes. A channel the server
   refuses only drops that connection. (Windows OpenSSH confirms a channel to a closed port, then closes it.)
+- Remote port forwarding: `Client::forward_remote` gives a `RemoteListener` (bound port, `accept` of
+  channels; dropping it sends `cancel-tcpip-forward`); the driver routes each forwarded channel to the
+  listener of its port and closes it if that listener is gone. `forward_remote_to` joins each one to a new
+  TCP connection to a local target.
 - `Channel::request` with `want_reply` waits for the answer and keeps the events that arrive meanwhile for
   `next_event`. Dropping a `Channel` closes it; the connection ends when the last handle is dropped.
 - Errors that end the connection reach the authentication caller directly and later callers as

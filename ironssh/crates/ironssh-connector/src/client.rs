@@ -7,11 +7,12 @@ use ironssh_pdu::kex::KEX_STRICT_C;
 use ironssh_pdu::transport::SERVICE_USERAUTH;
 use ironssh_pdu::userauth::KRB5_MECHANISM_OID;
 use ironssh_pdu::{
-    AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelFailure, ChannelOpen, ChannelOpenFailure,
-    ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind, ChannelType, ChannelWindowAdjust, DecodeErrorKind,
-    Disconnect, DisconnectReason, Identification, KexEcdhReply, KexInit, Message, NameList, PasswordAuth,
-    ServiceRequest, Unimplemented, UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken, UserauthInfoRequest,
-    UserauthInfoResponse, UserauthRequest, VersionLine, encode_vec, gssapi_mic_data, msg, read_version_line,
+    AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelFailure, ChannelOpen, ChannelOpenConfirmation,
+    ChannelOpenFailure, ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind, ChannelType, ChannelWindowAdjust,
+    DecodeErrorKind, Disconnect, DisconnectReason, GlobalRequest, GlobalRequestKind, Identification, KexEcdhReply,
+    KexInit, Message, NameList, PasswordAuth, ServiceRequest, Unimplemented, UserauthGssapiMic, UserauthGssapiResponse,
+    UserauthGssapiToken, UserauthInfoRequest, UserauthInfoResponse, UserauthRequest, VersionLine, encode_vec,
+    gssapi_mic_data, msg, read_version_line,
 };
 
 use crate::negotiate::{NegotiatedAlgorithms, negotiate, wrong_guess};
@@ -80,6 +81,21 @@ pub enum Event {
     /// [`ClientConnector::gssapi_step`], or [`ClientConnector::gssapi_failed`] if the context fails.
     GssapiStep {
         server_token: Option<Vec<u8>>,
+    },
+    /// The answer to a [`ClientConnector::global_request`], in the order the requests were sent. `data` holds
+    /// request specific data, such as the bound port of `tcpip-forward` for port 0 (see [`bound_port`]).
+    GlobalRequestResult {
+        success: bool,
+        data: Vec<u8>,
+    },
+    /// The server opened a `forwarded-tcpip` channel for a connection to a port it listens on for us (remote
+    /// forwarding). The channel is open and its data comes as [`Event::ChannelData`].
+    ForwardedChannelOpened {
+        channel: ChannelId,
+        connected_address: String,
+        connected_port: u32,
+        originator_address: String,
+        originator_port: u32,
     },
 }
 
@@ -179,6 +195,11 @@ pub struct ClientConnector {
     /// The next private key `publickey` tries.
     next_key: usize,
     gssapi: Option<GssapiPhase>,
+    /// Global requests sent with `want_reply` and not answered yet, with the `tcpip-forward` port each asked
+    /// for (`Some` only for those).
+    pending_global: VecDeque<Option<u32>>,
+    /// Ports the server listens on for us: `forwarded-tcpip` channels to other ports are refused.
+    remote_forwards: Vec<u32>,
     /// The methods the server last said can continue.
     can_continue: NameList,
     channels: BTreeMap<u32, Channel>,
@@ -225,6 +246,8 @@ impl ClientConnector {
             tried_methods: Vec::new(),
             next_key: 0,
             gssapi: None,
+            pending_global: VecDeque::new(),
+            remote_forwards: Vec::new(),
             can_continue: NameList::new(),
             channels: BTreeMap::new(),
             events: VecDeque::new(),
@@ -450,12 +473,7 @@ impl ClientConnector {
                 }
                 Ok(())
             }
-            Message::ChannelOpen(open) => self.send(&Message::ChannelOpenFailure(ChannelOpenFailure {
-                recipient_channel: open.sender_channel,
-                reason_code: ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
-                description: "channels from the server are not accepted".to_owned(),
-                language_tag: String::new(),
-            })),
+            Message::ChannelOpen(open) => self.handle_channel_open(open),
             Message::ChannelOpenConfirmation(m) => {
                 let channel = self.channel_mut(m.recipient_channel)?;
                 if channel.state != ChannelState::Opening {
@@ -524,7 +542,8 @@ impl ClientConnector {
             Message::ChannelRequest(m) => self.handle_channel_request(m),
             Message::ChannelSuccess(m) => self.handle_request_result(m.recipient_channel, true),
             Message::ChannelFailure(m) => self.handle_request_result(m.recipient_channel, false),
-            Message::RequestSuccess(_) | Message::RequestFailure => Ok(()),
+            Message::RequestSuccess(m) => self.handle_global_result(true, m.data),
+            Message::RequestFailure => self.handle_global_result(false, Vec::new()),
             Message::Unknown(_) => self.send(&Message::Unimplemented(Unimplemented { sequence_number: seq })),
             other => Err(ConnectorError::protocol(format!(
                 "unexpected message {} from the server",
@@ -1093,6 +1112,127 @@ impl ClientConnector {
         })
     }
 
+    /// Sends a global request ([RFC 4254] section 4); with `want_reply`, [`Event::GlobalRequestResult`]
+    /// follows.
+    ///
+    /// [RFC 4254]: https://www.rfc-editor.org/rfc/rfc4254#section-4
+    pub fn global_request(&mut self, request: GlobalRequestKind, want_reply: bool) -> ConnectorResult<()> {
+        if !self.is_authenticated() {
+            return Err(ConnectorError::InvalidState {
+                reason: "not authenticated",
+            });
+        }
+        if want_reply {
+            let port = match &request {
+                GlobalRequestKind::TcpipForward { port_to_bind, .. } => Some(*port_to_bind),
+                _ => None,
+            };
+            self.pending_global.push_back(port);
+        }
+        if let GlobalRequestKind::CancelTcpipForward { port_to_bind, .. } = &request {
+            self.remote_forwards.retain(|port| port != port_to_bind);
+        }
+        self.send(&Message::GlobalRequest(GlobalRequest { want_reply, request }))
+    }
+
+    /// Asks the server to listen on `address:port` (port 0 lets it choose) and open a `forwarded-tcpip` channel
+    /// for each connection ([RFC 4254] section 7.1, remote port forwarding). [`Event::GlobalRequestResult`]
+    /// follows; for port 0 its data holds the bound port (see [`bound_port`]).
+    ///
+    /// [RFC 4254]: https://www.rfc-editor.org/rfc/rfc4254#section-7.1
+    pub fn tcpip_forward(&mut self, address: &str, port: u32) -> ConnectorResult<()> {
+        self.global_request(
+            GlobalRequestKind::TcpipForward {
+                address_to_bind: address.to_owned(),
+                port_to_bind: port,
+            },
+            true,
+        )
+    }
+
+    fn handle_global_result(&mut self, success: bool, data: Vec<u8>) -> ConnectorResult<()> {
+        let Some(port) = self.pending_global.pop_front() else {
+            return Err(ConnectorError::protocol("global request answer without a request"));
+        };
+        if success && let Some(port) = port {
+            let port = if port == 0 {
+                bound_port(&data).unwrap_or(0)
+            } else {
+                port
+            };
+            self.remote_forwards.push(port);
+        }
+        self.events.push_back(Event::GlobalRequestResult { success, data });
+        Ok(())
+    }
+
+    fn handle_channel_open(&mut self, open: ChannelOpen) -> ConnectorResult<()> {
+        let refuse = |reason_code, description: &str| {
+            Message::ChannelOpenFailure(ChannelOpenFailure {
+                recipient_channel: open.sender_channel,
+                reason_code,
+                description: description.to_owned(),
+                language_tag: String::new(),
+            })
+        };
+        let ChannelType::ForwardedTcpip {
+            connected_address,
+            connected_port,
+            originator_address,
+            originator_port,
+        } = open.channel_type.clone()
+        else {
+            return self.send(&refuse(
+                ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
+                "channels from the server are not accepted",
+            ));
+        };
+        if !self.remote_forwards.contains(&connected_port) {
+            return self.send(&refuse(
+                ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
+                "no forwarding was requested for this port",
+            ));
+        }
+        let Some(id) = (0..=u32::MAX).find(|id| !self.channels.contains_key(id)) else {
+            return self.send(&refuse(
+                ChannelOpenFailureReason::RESOURCE_SHORTAGE,
+                "no channel number left",
+            ));
+        };
+        self.channels.insert(
+            id,
+            Channel {
+                state: ChannelState::Open,
+                remote_id: open.sender_channel,
+                remote_window: open.initial_window_size,
+                remote_max_packet: open.maximum_packet_size,
+                local_window: LOCAL_WINDOW,
+                consumed: 0,
+                pending: VecDeque::new(),
+                eof_requested: false,
+                eof_sent: false,
+                close_sent: false,
+                eof_received: false,
+                outstanding_requests: 0,
+            },
+        );
+        self.send(&Message::ChannelOpenConfirmation(ChannelOpenConfirmation {
+            recipient_channel: open.sender_channel,
+            sender_channel: id,
+            initial_window_size: LOCAL_WINDOW,
+            maximum_packet_size: LOCAL_MAX_PACKET,
+            data: Vec::new(),
+        }))?;
+        self.events.push_back(Event::ForwardedChannelOpened {
+            channel: ChannelId(id),
+            connected_address,
+            connected_port,
+            originator_address,
+            originator_port,
+        });
+        Ok(())
+    }
+
     /// Opens a channel of any type. [`Event::ChannelOpened`] or [`Event::ChannelOpenFailed`] follows.
     pub fn open_channel(&mut self, channel_type: ChannelType) -> ConnectorResult<ChannelId> {
         if !self.is_authenticated() {
@@ -1208,4 +1348,9 @@ impl ClientConnector {
     pub fn eof_received(&self, id: ChannelId) -> bool {
         self.channels.get(&id.0).is_some_and(|channel| channel.eof_received)
     }
+}
+
+/// The port in the `SSH_MSG_REQUEST_SUCCESS` data of a `tcpip-forward` request for port 0.
+pub fn bound_port(data: &[u8]) -> Option<u32> {
+    Some(u32::from_be_bytes(data.get(..4)?.try_into().ok()?))
 }

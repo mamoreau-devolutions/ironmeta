@@ -13,10 +13,10 @@ use ironssh_pdu::userauth::KRB5_MECHANISM_OID;
 use ironssh_pdu::{
     AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelOpen, ChannelOpenConfirmation, ChannelOpenFailure,
     ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind, ChannelSuccess, ChannelType, ChannelWindowAdjust,
-    ExtInfo, Extension, Identification, KexEcdhInit, KexInit, Message, NameList, Prompt, ServiceAccept,
-    UserauthFailure, UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken, UserauthInfoRequest,
-    UserauthInfoResponse, VersionLine, WriteBuf, decode_packet, encode_packet, encode_vec, gssapi_mic_data,
-    read_version_line,
+    ExtInfo, Extension, GlobalRequestKind, Identification, KexEcdhInit, KexInit, Message, NameList, Prompt,
+    RequestSuccess, ServiceAccept, UserauthFailure, UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken,
+    UserauthInfoRequest, UserauthInfoResponse, VersionLine, WriteBuf, decode_packet, encode_packet, encode_vec,
+    gssapi_mic_data, read_version_line,
 };
 
 const USER: &str = "alice";
@@ -65,6 +65,8 @@ struct MockServer {
     checked_signatures: Vec<String>,
     /// The `direct-tcpip` targets the client asked for; port 1 is refused.
     forwards: Vec<(String, u32)>,
+    /// Server channel numbers of the `forwarded-tcpip` opens the client refused.
+    refused_opens: Vec<u32>,
 }
 
 impl MockServer {
@@ -96,6 +98,7 @@ impl MockServer {
             authorized_keys: Vec::new(),
             checked_signatures: Vec::new(),
             forwards: Vec::new(),
+            refused_opens: Vec::new(),
         };
         let line = encode_vec(&server.identification).expect("mock server");
         server.output.extend_from_slice(&line);
@@ -357,6 +360,28 @@ impl MockServer {
                     assert!(response.responses.is_empty());
                     self.send(&Message::UserauthSuccess);
                 }
+            }
+            Message::GlobalRequest(request) => {
+                let GlobalRequestKind::TcpipForward { port_to_bind, .. } = request.request else {
+                    panic!("unexpected global request {request:?}");
+                };
+                // Port 0 binds 4022; port 1 is refused.
+                if port_to_bind == 1 {
+                    self.send(&Message::RequestFailure);
+                } else {
+                    let data = if port_to_bind == 0 {
+                        4022u32.to_be_bytes().to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    self.send(&Message::RequestSuccess(RequestSuccess { data }));
+                }
+            }
+            Message::ChannelOpenConfirmation(confirmation) => {
+                self.client_channel = Some(confirmation.sender_channel);
+            }
+            Message::ChannelOpenFailure(failure) => {
+                self.refused_opens.push(failure.recipient_channel);
             }
             Message::ChannelOpen(ChannelOpen {
                 sender_channel,
@@ -755,4 +780,54 @@ fn direct_tcpip_channels() {
     );
     // The channel number of the refused open is free again.
     assert_eq!(client.open_session().unwrap(), refused);
+}
+
+#[test]
+fn remote_forwarding_accepts_only_requested_ports() {
+    let mut server = MockServer::new();
+    let mut client = ClientConnector::new(config(vec![AuthMethodKind::Password], PASSWORD)).unwrap();
+    pump(&mut client, &mut server).unwrap();
+    client.tcpip_forward("127.0.0.1", 0).unwrap();
+    client.tcpip_forward("127.0.0.1", 1).unwrap();
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(
+        events,
+        [
+            Event::GlobalRequestResult {
+                success: true,
+                data: 4022u32.to_be_bytes().to_vec()
+            },
+            Event::GlobalRequestResult {
+                success: false,
+                data: Vec::new()
+            },
+        ]
+    );
+    assert_eq!(ironssh_connector::bound_port(&4022u32.to_be_bytes()), Some(4022));
+    // A connection to the bound port, then one to the refused port.
+    for (server_channel, port) in [(5, 4022), (6, 1)] {
+        server.send(&Message::ChannelOpen(ChannelOpen {
+            sender_channel: server_channel,
+            initial_window_size: 1024,
+            maximum_packet_size: 1024,
+            channel_type: ChannelType::ForwardedTcpip {
+                connected_address: "127.0.0.1".to_owned(),
+                connected_port: port,
+                originator_address: "127.0.0.1".to_owned(),
+                originator_port: 60000,
+            },
+        }));
+    }
+    let events = pump(&mut client, &mut server).unwrap();
+    let Event::ForwardedChannelOpened {
+        channel,
+        connected_port: 4022,
+        ..
+    } = events[0]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(server.client_channel, Some(channel.0));
+    assert_eq!(server.refused_opens, [6]);
 }

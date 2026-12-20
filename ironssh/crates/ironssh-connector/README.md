@@ -11,11 +11,13 @@ The sans-I/O SSH client sequence. Implemented so far:
   `keyboard-interactive` ([RFC 4256]), with banners; `gssapi-with-mic` ([RFC 4462]) with the application
   running the GSS-API context, and `KerberosContext`, a Kerberos context through [sspi-rs] that builds the
   MIC token itself.
+- Global requests, and remote forwarding: `tcpip_forward`, then the `forwarded-tcpip` channels the server
+  opens for the bound port.
 - Channels ([RFC 4254]): `session`, `direct-tcpip` (local forwarding) or any type with `open_channel`;
   `exec` and other channel requests, data and extended data with window
   flow control, EOF, close, exit status and exit signal.
 
-Planned: remote port forwarding, shells and pseudo-terminals through the generic channel request, automatic rekeying by data volume.
+Planned: shells and pseudo-terminals through the generic channel request, automatic rekeying by data volume.
 
 ```rust,ignore
 let mut connector = ClientConnector::new(config)?;

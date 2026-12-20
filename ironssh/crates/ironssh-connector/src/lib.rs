@@ -7,7 +7,7 @@ mod kerberos;
 mod negotiate;
 mod packet;
 
-pub use client::{ChannelId, ClientConnector, Event};
+pub use client::{ChannelId, ClientConnector, Event, bound_port};
 pub use config::{Algorithms, AuthMethodKind, Config, Credentials, HostKeyPolicy};
 pub use error::{ConnectorError, ConnectorResult};
 pub use ironssh_crypto::UserKey;

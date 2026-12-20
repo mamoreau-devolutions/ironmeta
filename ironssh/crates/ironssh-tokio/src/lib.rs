@@ -160,6 +160,52 @@ impl Client {
         })
     }
 
+    /// Asks the server to listen on `address:port` (port 0 lets it choose) and forward each connection back
+    /// as a channel (remote port forwarding). The listener's [`RemoteListener::port`] is the bound port.
+    pub async fn forward_remote(&self, address: &str, port: u32) -> TokioResult<RemoteListener> {
+        let (incoming, receiver) = mpsc::unbounded_channel();
+        let bound = self
+            .call(|reply| Command::ForwardRemote {
+                address: address.to_owned(),
+                port,
+                incoming,
+                reply,
+            })
+            .await?;
+        Ok(RemoteListener {
+            address: address.to_owned(),
+            port: bound,
+            incoming: receiver,
+            commands: self.commands.clone(),
+        })
+    }
+
+    /// Remote port forwarding to a local service: the server listens on `address:port`, and each connection
+    /// to it is joined to a new TCP connection to `target` from this machine. Returns the bound port and the
+    /// task, which runs until the connection to the server ends or it is aborted.
+    pub async fn forward_remote_to(
+        &self,
+        address: &str,
+        port: u32,
+        target: String,
+    ) -> TokioResult<(u32, tokio::task::JoinHandle<()>)> {
+        let mut listener = self.forward_remote(address, port).await?;
+        let bound = listener.port();
+        let task = tokio::spawn(async move {
+            while let Some((channel, _)) = listener.accept().await {
+                let target = target.clone();
+                tokio::spawn(async move {
+                    // A target that refuses the connection closes the channel (dropping it).
+                    if let Ok(mut socket) = TcpStream::connect(target).await {
+                        let mut stream = channel.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                    }
+                });
+            }
+        });
+        Ok((bound, task))
+    }
+
     async fn open_channel(&self, channel_type: ChannelType) -> TokioResult<Channel> {
         let (id, events) = self.call(|reply| Command::Open { channel_type, reply }).await?;
         Ok(Channel {
@@ -341,5 +387,47 @@ impl Drop for Channel {
             let (reply, _) = oneshot::channel();
             let _ = self.commands.send(Command::Close { id: self.id, reply });
         }
+    }
+}
+
+/// A port the server listens on for this client (remote port forwarding), from [`Client::forward_remote`].
+/// Dropping it cancels the forwarding.
+#[derive(Debug)]
+pub struct RemoteListener {
+    address: String,
+    port: u32,
+    incoming: mpsc::UnboundedReceiver<driver::Incoming>,
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+impl RemoteListener {
+    /// The port the server listens on.
+    pub fn port(&self) -> u32 {
+        self.port
+    }
+
+    /// The next forwarded connection, as an open channel and the address and port of the peer that connected
+    /// to the server; `None` once the connection to the server is gone.
+    pub async fn accept(&mut self) -> Option<(Channel, (String, u32))> {
+        let incoming = self.incoming.recv().await?;
+        Some((
+            Channel {
+                id: incoming.id,
+                commands: self.commands.clone(),
+                events: incoming.events,
+                buffered: VecDeque::new(),
+                closed: false,
+            },
+            (incoming.originator_address, incoming.originator_port),
+        ))
+    }
+}
+
+impl Drop for RemoteListener {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::CancelForwardRemote {
+            address: core::mem::take(&mut self.address),
+            port: self.port,
+        });
     }
 }

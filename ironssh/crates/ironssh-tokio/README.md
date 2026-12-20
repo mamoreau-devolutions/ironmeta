@@ -16,8 +16,10 @@ connector; `Client` and `Channel` are handles that talk to it.
   has read, and writes wait while more than 256 KiB is queued for lack of the server's window.
 - Local port forwarding: `Client::forward_local(listener, host, port)` forwards each accepted connection
   through its own `direct-tcpip` channel; `Client::open_direct_tcpip` opens one channel directly.
+- Remote port forwarding: `Client::forward_remote(address, port)` gives a `RemoteListener` whose `accept`
+  yields a channel per connection to the server's port; `forward_remote_to` joins them to a local service.
 - `Client::rekey` and `Client::disconnect`. The connection closes when the last handle goes away.
 
 The `exec` example runs one command, with the server and credentials taken from environment variables.
 
-Planned: remote port forwarding.
+Planned: shells with pseudo-terminals as a convenience API, SFTP.

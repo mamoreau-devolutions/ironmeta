@@ -281,3 +281,44 @@ async fn local_port_forwarding() {
     // The connection still works after the forwarded channels closed.
     assert_eq!(client.exec("whoami").await.expect("exec").exit_status, Some(0));
 }
+
+/// Remote port forwarding: the server listens on a loopback port it chooses and forwards connections to an
+/// uppercasing service on this machine; PowerShell on the server connects and reads the answer. Windows
+/// servers only (the command is PowerShell).
+#[tokio::test]
+async fn remote_port_forwarding() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let target = service.local_addr().expect("local address").to_string();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = service.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = socket.read(&mut buf).await {
+                    let _ = socket.write_all(&buf[..n].to_ascii_uppercase()).await;
+                }
+            });
+        }
+    });
+    let client = Client::connect(&server, config).await.expect("connect");
+    let (port, forwarder) = client
+        .forward_remote_to("127.0.0.1", 0, target)
+        .await
+        .expect("tcpip-forward");
+    assert_ne!(port, 0);
+    let script = format!(
+        "$c = New-Object Net.Sockets.TcpClient('127.0.0.1', {port}); $s = $c.GetStream(); \
+         $b = [Text.Encoding]::ASCII.GetBytes('ping'); $s.Write($b, 0, 4); $r = New-Object byte[] 16; \
+         $n = $s.Read($r, 0, 16); [Text.Encoding]::ASCII.GetString($r, 0, $n)"
+    );
+    let output = client
+        .exec(&format!("powershell -NoProfile -Command \"{script}\""))
+        .await
+        .expect("exec");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "PING", "{output:?}");
+    forwarder.abort();
+}
