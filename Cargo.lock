@@ -1409,6 +1409,9 @@ dependencies = [
  "ironssh-crypto",
  "ironssh-pdu",
  "picky",
+ "picky-krb",
+ "secrecy",
+ "sspi",
 ]
 
 [[package]]

@@ -191,3 +191,41 @@ async fn publickey_with_each_key() {
     }
     assert!(tested > 0);
 }
+
+/// `gssapi-with-mic` with Kerberos. Needs `IRONSSH_TEST_KERBEROS_HOST` (the server's DNS name, for the
+/// `host/` service principal) and `IRONSSH_TEST_KERBEROS_REALM`; the KDC is `IRONSSH_TEST_KDC`
+/// (`tcp://host:88`), by default port 88 of the realm's name. The principal is the account of `RDP_USERNAME`
+/// at the realm.
+#[tokio::test]
+async fn kerberos_gssapi_with_mic() {
+    let Some((server, mut config)) = setup() else {
+        return;
+    };
+    let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+    let (Some(host), Some(realm)) = (var("IRONSSH_TEST_KERBEROS_HOST"), var("IRONSSH_TEST_KERBEROS_REALM")) else {
+        return;
+    };
+    let account = config
+        .credentials
+        .username
+        .rsplit_once('\\')
+        .map_or_else(|| config.credentials.username.clone(), |(_, user)| user.to_owned());
+    config.kerberos = Some(ironssh_tokio::KerberosSettings {
+        principal: format!("{account}@{}", realm.to_uppercase()),
+        password: config.credentials.password.clone().expect("password"),
+        service_host: host,
+        kdc_url: Some(var("IRONSSH_TEST_KDC").unwrap_or_else(|| format!("tcp://{realm}:88"))),
+        client_computer_name: "ironssh-test".to_owned(),
+    });
+    // Kerberos only: no password fallback.
+    config.credentials.password = None;
+    config.auth_methods = vec![ironssh_tokio::AuthMethodKind::GssapiWithMic];
+    let client = Client::connect(&server, config).await.unwrap_or_else(|e| panic!("{e}"));
+    let output = client.exec("whoami").await.expect("exec");
+    assert_eq!(output.exit_status, Some(0));
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .to_lowercase()
+            .contains(&account.to_lowercase())
+    );
+}

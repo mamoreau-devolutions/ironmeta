@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, VecDeque};
 use ironssh_crypto::{Curve25519, HostKey, KexMethod, PacketOpener, PacketSealer, SessionKeys, Transcript};
 use ironssh_pdu::kex::KEX_STRICT_C;
 use ironssh_pdu::transport::SERVICE_USERAUTH;
+use ironssh_pdu::userauth::KRB5_MECHANISM_OID;
 use ironssh_pdu::{
     AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelFailure, ChannelOpen, ChannelOpenFailure,
     ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind, ChannelType, ChannelWindowAdjust, DecodeErrorKind,
     Disconnect, DisconnectReason, Identification, KexEcdhReply, KexInit, Message, NameList, PasswordAuth,
-    ServiceRequest, Unimplemented, UserauthInfoRequest, UserauthInfoResponse, UserauthRequest, VersionLine, encode_vec,
-    read_version_line,
+    ServiceRequest, Unimplemented, UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken, UserauthInfoRequest,
+    UserauthInfoResponse, UserauthRequest, VersionLine, encode_vec, gssapi_mic_data, msg, read_version_line,
 };
 
 use crate::negotiate::{NegotiatedAlgorithms, negotiate, wrong_guess};
@@ -74,6 +75,25 @@ pub enum Event {
     },
     /// Both sides closed the channel; its number may be reused.
     ChannelClosed(ChannelId),
+    /// `gssapi-with-mic` needs the next token of the client's GSS-API (Kerberos) context: run one
+    /// `GSS_Init_sec_context` step with `server_token` (`None` for the first step) and answer with
+    /// [`ClientConnector::gssapi_step`], or [`ClientConnector::gssapi_failed`] if the context fails.
+    GssapiStep {
+        server_token: Option<Vec<u8>>,
+    },
+}
+
+/// Where `gssapi-with-mic` stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GssapiPhase {
+    /// The request is sent; the server's choice of mechanism is awaited.
+    AwaitResponse,
+    /// [`Event::GssapiStep`] is out; the application's answer is awaited.
+    AwaitApplication,
+    /// Our token is sent; the server's next token is awaited.
+    AwaitServerToken,
+    /// The MIC is sent; success or failure is awaited.
+    MicSent,
 }
 
 enum KexState {
@@ -158,6 +178,9 @@ pub struct ClientConnector {
     tried_methods: Vec<AuthMethodKind>,
     /// The next private key `publickey` tries.
     next_key: usize,
+    gssapi: Option<GssapiPhase>,
+    /// The methods the server last said can continue.
+    can_continue: NameList,
     channels: BTreeMap<u32, Channel>,
     events: VecDeque<Event>,
 }
@@ -201,6 +224,8 @@ impl ClientConnector {
             auth: AuthState::NotStarted,
             tried_methods: Vec::new(),
             next_key: 0,
+            gssapi: None,
+            can_continue: NameList::new(),
             channels: BTreeMap::new(),
             events: VecDeque::new(),
         };
@@ -685,9 +710,14 @@ impl ClientConnector {
         match method {
             // Each key is a separate attempt: move on to the next one.
             Some(AuthMethodKind::PublicKey) => self.next_key += 1,
+            Some(AuthMethodKind::GssapiWithMic) => {
+                self.gssapi = None;
+                self.tried_methods.push(AuthMethodKind::GssapiWithMic);
+            }
             Some(method) => self.tried_methods.push(method),
             None => {}
         }
+        self.can_continue = can_continue.clone();
         self.try_next_method(can_continue)
     }
 
@@ -700,6 +730,8 @@ impl ClientConnector {
                     AuthMethodKind::Password | AuthMethodKind::KeyboardInteractive => {
                         !self.tried_methods.contains(&method) && credentials.password.is_some()
                     }
+                    // The application runs the GSS-API context: listing the method is enough.
+                    AuthMethodKind::GssapiWithMic => !self.tried_methods.contains(&method),
                 }
         });
         let Some(next) = next else {
@@ -722,6 +754,12 @@ impl ClientConnector {
                 submethods: String::new(),
             }),
             AuthMethodKind::PublicKey => self.publickey_request()?,
+            AuthMethodKind::GssapiWithMic => {
+                self.gssapi = Some(GssapiPhase::AwaitResponse);
+                self.auth_request(AuthMethod::GssapiWithMic {
+                    mechanisms: vec![KRB5_MECHANISM_OID.to_vec()],
+                })
+            }
         };
         self.send(&request)
     }
@@ -798,11 +836,98 @@ impl ClientConnector {
                 let all: NameList = self.config.auth_methods.iter().map(|m| m.name()).collect();
                 self.try_next_method(&all)
             }
+            AuthState::Pending {
+                method: Some(AuthMethodKind::GssapiWithMic),
+                ..
+            } => self.handle_gssapi_message(raw),
             _ => Err(ConnectorError::protocol(format!(
                 "unexpected user authentication message {}",
                 raw.number
             ))),
         }
+    }
+
+    fn handle_gssapi_message(&mut self, raw: &ironssh_pdu::RawMessage) -> ConnectorResult<()> {
+        match (raw.number, self.gssapi) {
+            (msg::USERAUTH_GSSAPI_RESPONSE, Some(GssapiPhase::AwaitResponse)) => {
+                let response: UserauthGssapiResponse = raw.decode_as()?;
+                if response.mechanism != KRB5_MECHANISM_OID {
+                    return Err(ConnectorError::protocol(
+                        "the server chose a GSS-API mechanism not offered",
+                    ));
+                }
+                self.gssapi = Some(GssapiPhase::AwaitApplication);
+                self.events.push_back(Event::GssapiStep { server_token: None });
+            }
+            (msg::USERAUTH_GSSAPI_TOKEN, Some(GssapiPhase::AwaitServerToken)) => {
+                let token: UserauthGssapiToken = raw.decode_as()?;
+                self.gssapi = Some(GssapiPhase::AwaitApplication);
+                self.events.push_back(Event::GssapiStep {
+                    server_token: Some(token.token),
+                });
+            }
+            // Diagnostics from the server's context; the failure that follows ends the method.
+            (msg::USERAUTH_GSSAPI_ERROR | msg::USERAUTH_GSSAPI_ERRTOK, Some(_)) => {}
+            _ => {
+                return Err(ConnectorError::protocol(format!(
+                    "unexpected gssapi-with-mic message {}",
+                    raw.number
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The data to sign with `GSS_GetMIC` when the GSS-API context completes ([RFC 4462] section 3.5).
+    ///
+    /// [RFC 4462]: https://www.rfc-editor.org/rfc/rfc4462#section-3.5
+    pub fn gssapi_mic_data(&self) -> ConnectorResult<Vec<u8>> {
+        let session_id = self.session_id.as_deref().ok_or(ConnectorError::InvalidState {
+            reason: "no session identifier yet",
+        })?;
+        Ok(gssapi_mic_data(
+            session_id,
+            &self.config.credentials.username,
+            ironssh_pdu::transport::SERVICE_CONNECTION,
+        )?)
+    }
+
+    /// Answers [`Event::GssapiStep`]: `token` is the output of the context step (sent unless empty), and `mic`
+    /// the MIC of [`gssapi_mic_data`](Self::gssapi_mic_data) once the context is complete (`None` while it
+    /// needs another server token).
+    pub fn gssapi_step(&mut self, token: Vec<u8>, mic: Option<Vec<u8>>) -> ConnectorResult<()> {
+        if self.gssapi != Some(GssapiPhase::AwaitApplication) {
+            return Err(ConnectorError::InvalidState {
+                reason: "no GSS-API step was requested",
+            });
+        }
+        if !token.is_empty() {
+            self.send_payload(encode_vec(&UserauthGssapiToken { token })?)?;
+        }
+        match mic {
+            Some(mic) => {
+                self.gssapi = Some(GssapiPhase::MicSent);
+                self.send_payload(encode_vec(&UserauthGssapiMic { mic })?)
+            }
+            None => {
+                self.gssapi = Some(GssapiPhase::AwaitServerToken);
+                Ok(())
+            }
+        }
+    }
+
+    /// Abandons `gssapi-with-mic` after the application's context failed, and moves on to the next method.
+    pub fn gssapi_failed(&mut self) -> ConnectorResult<()> {
+        if self.gssapi != Some(GssapiPhase::AwaitApplication) {
+            return Err(ConnectorError::InvalidState {
+                reason: "no GSS-API step was requested",
+            });
+        }
+        self.gssapi = None;
+        self.tried_methods.push(AuthMethodKind::GssapiWithMic);
+        // A new request abandons the method (RFC 4462 section 3.3).
+        let can_continue = self.can_continue.clone();
+        self.try_next_method(&can_continue)
     }
 
     // ---- Channels ----

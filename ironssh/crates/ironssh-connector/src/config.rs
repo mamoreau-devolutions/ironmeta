@@ -3,6 +3,8 @@
 use core::fmt;
 
 use ironssh_crypto::UserKey;
+
+use crate::KerberosSettings;
 use ironssh_crypto::cipher::{CIPHERS, MACS};
 use ironssh_crypto::host_key::HOST_KEY_ALGORITHMS;
 use ironssh_crypto::kex::KexMethod;
@@ -105,6 +107,13 @@ pub enum AuthMethodKind {
     ///
     /// [RFC 4256]: https://www.rfc-editor.org/rfc/rfc4256
     KeyboardInteractive,
+    /// `gssapi-with-mic` ([RFC 4462]) with Kerberos: the application (such as ironssh-tokio, with
+    /// [`KerberosContext`](crate::KerberosContext)) runs the GSS-API context on [`Event::GssapiStep`]. Not in
+    /// the default list.
+    ///
+    /// [RFC 4462]: https://www.rfc-editor.org/rfc/rfc4462
+    /// [`Event::GssapiStep`]: crate::Event::GssapiStep
+    GssapiWithMic,
 }
 
 impl AuthMethodKind {
@@ -113,6 +122,7 @@ impl AuthMethodKind {
             Self::PublicKey => ironssh_pdu::userauth::METHOD_PUBLICKEY,
             Self::Password => ironssh_pdu::userauth::METHOD_PASSWORD,
             Self::KeyboardInteractive => ironssh_pdu::userauth::METHOD_KEYBOARD_INTERACTIVE,
+            Self::GssapiWithMic => ironssh_pdu::userauth::METHOD_GSSAPI_WITH_MIC,
         }
     }
 }
@@ -133,6 +143,9 @@ pub struct Config {
     ///
     /// [`ClientConnector::consume`]: crate::ClientConnector::consume
     pub auto_window_adjust: bool,
+    /// The Kerberos context settings for `gssapi-with-mic`. The connector does not use them itself: the I/O
+    /// layer (ironssh-tokio) builds a [`KerberosContext`](crate::KerberosContext) from them.
+    pub kerberos: Option<KerberosSettings>,
 }
 
 impl Config {
@@ -148,6 +161,7 @@ impl Config {
                 AuthMethodKind::KeyboardInteractive,
             ],
             auto_window_adjust: true,
+            kerberos: None,
         }
     }
 }

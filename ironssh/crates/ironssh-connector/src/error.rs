@@ -31,6 +31,10 @@ pub enum ConnectorError {
         reason: DisconnectReason,
         description: String,
     },
+    /// The GSS-API (Kerberos) context failed.
+    Gssapi {
+        reason: String,
+    },
     /// The call is not valid in the current state (such as opening a channel before authentication).
     InvalidState {
         reason: &'static str,
@@ -63,6 +67,7 @@ impl fmt::Display for ConnectorError {
                 write!(f, "disconnected by the server ({reason:?}): {description}")
             }
             Self::InvalidState { reason } => write!(f, "invalid state: {reason}"),
+            Self::Gssapi { reason } => write!(f, "GSS-API: {reason}"),
         }
     }
 }

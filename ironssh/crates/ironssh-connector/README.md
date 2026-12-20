@@ -8,12 +8,13 @@ The sans-I/O SSH client sequence. Implemented so far:
 - Strict key exchange (`kex-strict-c-v00@openssh.com`), `ext-info-c` and the server's `server-sig-algs`
   ([RFC 8308]), rekeying started by either side.
 - User authentication ([RFC 4252]): `publickey` with each configured key in turn, `password` and
-  `keyboard-interactive` ([RFC 4256]), with banners.
+  `keyboard-interactive` ([RFC 4256]), with banners; `gssapi-with-mic` ([RFC 4462]) with the application
+  running the GSS-API context, and `KerberosContext`, a Kerberos context through [sspi-rs] that builds the
+  MIC token itself.
 - Session channels ([RFC 4254]): `exec` and other channel requests, data and extended data with window
   flow control, EOF, close, exit status and exit signal.
 
-Planned: `gssapi-with-mic` authentication (Kerberos through [sspi-rs]), shells and
-pseudo-terminals through the generic channel request, port forwarding, automatic rekeying by data volume.
+Planned: shells and pseudo-terminals through the generic channel request, port forwarding, automatic rekeying by data volume.
 
 ```rust,ignore
 let mut connector = ClientConnector::new(config)?;
@@ -33,3 +34,4 @@ This crate performs no I/O.
 [RFC 4256]: https://www.rfc-editor.org/rfc/rfc4256
 [RFC 8308]: https://www.rfc-editor.org/rfc/rfc8308
 [sspi-rs]: https://github.com/Devolutions/sspi-rs
+[RFC 4462]: https://www.rfc-editor.org/rfc/rfc4462

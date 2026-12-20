@@ -19,6 +19,11 @@ pub const METHOD_PASSWORD: &str = "password";
 pub const METHOD_PUBLICKEY: &str = "publickey";
 pub const METHOD_HOSTBASED: &str = "hostbased";
 pub const METHOD_KEYBOARD_INTERACTIVE: &str = "keyboard-interactive";
+pub const METHOD_GSSAPI_WITH_MIC: &str = "gssapi-with-mic";
+
+/// The Kerberos V5 GSS-API mechanism, `1.2.840.113554.1.2.2`, DER-encoded (tag and length included) as
+/// `gssapi-with-mic` carries mechanism OIDs.
+pub const KRB5_MECHANISM_OID: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
 
 /// Fields of the `password` method. `Debug` does not print the passwords.
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -61,6 +66,13 @@ pub enum AuthMethod {
     /// `keyboard-interactive` ([RFC 4256] section 3.1).
     ///
     /// [RFC 4256]: https://www.rfc-editor.org/rfc/rfc4256#section-3.1
+    /// `gssapi-with-mic` ([RFC 4462] section 3.2): the GSS-API mechanisms the client supports, as DER-encoded
+    /// OIDs.
+    ///
+    /// [RFC 4462]: https://www.rfc-editor.org/rfc/rfc4462#section-3.2
+    GssapiWithMic {
+        mechanisms: Vec<Vec<u8>>,
+    },
     KeyboardInteractive {
         /// Deprecated, should be empty.
         language_tag: String,
@@ -81,6 +93,7 @@ impl AuthMethod {
             Self::PublicKey { .. } => METHOD_PUBLICKEY,
             Self::HostBased { .. } => METHOD_HOSTBASED,
             Self::KeyboardInteractive { .. } => METHOD_KEYBOARD_INTERACTIVE,
+            Self::GssapiWithMic { .. } => METHOD_GSSAPI_WITH_MIC,
             Self::Other { name, .. } => name,
         }
     }
@@ -176,6 +189,15 @@ impl UserauthRequest {
                 dst.write_utf8(language_tag)?;
                 dst.write_utf8(submethods)?;
             }
+            AuthMethod::GssapiWithMic { mechanisms } => {
+                dst.write_u32(
+                    u32::try_from(mechanisms.len())
+                        .map_err(|_| EncodeError::invalid_field(Self::NAME, "mechanisms", "too many mechanisms"))?,
+                );
+                for mechanism in mechanisms {
+                    dst.write_string(mechanism)?;
+                }
+            }
             AuthMethod::Other { data, .. } => dst.write_slice(data),
         }
         Ok(())
@@ -236,6 +258,14 @@ impl Decode<'_> for UserauthRequest {
                 language_tag: src.read_utf8()?.to_owned(),
                 submethods: src.read_utf8()?.to_owned(),
             },
+            METHOD_GSSAPI_WITH_MIC => {
+                let count = src.read_u32()?;
+                let mut mechanisms = Vec::new();
+                for _ in 0..count {
+                    mechanisms.push(src.read_string()?.to_vec());
+                }
+                AuthMethod::GssapiWithMic { mechanisms }
+            }
             other => AuthMethod::Other {
                 name: other.to_owned(),
                 data: src.read_remaining().to_vec(),
@@ -275,6 +305,63 @@ ssh_message! {
         pub algorithm: String,
         pub public_key: Vec<u8>,
     }
+}
+
+ssh_message! {
+    /// `SSH_MSG_USERAUTH_GSSAPI_RESPONSE` (`gssapi-with-mic`): the mechanism the server chose.
+    pub struct UserauthGssapiResponse = msg::USERAUTH_GSSAPI_RESPONSE;
+    {
+        /// DER-encoded OID.
+        pub mechanism: Vec<u8>,
+    }
+}
+
+ssh_message! {
+    /// `SSH_MSG_USERAUTH_GSSAPI_TOKEN` (`gssapi-with-mic`): a context establishment token, either way.
+    pub struct UserauthGssapiToken = msg::USERAUTH_GSSAPI_TOKEN;
+    {
+        pub token: Vec<u8>,
+    }
+}
+
+ssh_message! {
+    /// `SSH_MSG_USERAUTH_GSSAPI_ERROR` (`gssapi-with-mic`): a GSS-API error the server reports.
+    pub struct UserauthGssapiError = msg::USERAUTH_GSSAPI_ERROR;
+    {
+        pub major_status: u32,
+        pub minor_status: u32,
+        pub message: String,
+        pub language_tag: String,
+    }
+}
+
+ssh_message! {
+    /// `SSH_MSG_USERAUTH_GSSAPI_ERRTOK` (`gssapi-with-mic`): an error token from the peer's context.
+    pub struct UserauthGssapiErrtok = msg::USERAUTH_GSSAPI_ERRTOK;
+    {
+        pub token: Vec<u8>,
+    }
+}
+
+ssh_message! {
+    /// `SSH_MSG_USERAUTH_GSSAPI_MIC` (`gssapi-with-mic`): the MIC of [`gssapi_mic_data`].
+    pub struct UserauthGssapiMic = msg::USERAUTH_GSSAPI_MIC;
+    {
+        pub mic: Vec<u8>,
+    }
+}
+
+/// The data the client signs with GSS_GetMIC at the end of `gssapi-with-mic` ([RFC 4462] section 3.5).
+///
+/// [RFC 4462]: https://www.rfc-editor.org/rfc/rfc4462#section-3.5
+pub fn gssapi_mic_data(session_id: &[u8], user_name: &str, service_name: &str) -> EncodeResult<Vec<u8>> {
+    let mut dst = WriteBuf::new();
+    dst.write_string(session_id)?;
+    dst.write_u8(msg::USERAUTH_REQUEST);
+    dst.write_utf8(user_name)?;
+    dst.write_utf8(service_name)?;
+    dst.write_utf8(METHOD_GSSAPI_WITH_MIC)?;
+    Ok(dst.into_inner())
 }
 
 ssh_message! {
@@ -522,12 +609,12 @@ mod tests {
             }),
             None,
         );
-        let gssapi = request(AuthMethod::Other {
-            name: "gssapi-with-mic".to_owned(),
+        let other = request(AuthMethod::Other {
+            name: "gssapi-keyex".to_owned(),
             data: hex("00000001 00000002 0605"),
         });
-        roundtrip(&gssapi, None);
-        assert_eq!(gssapi.method.name(), "gssapi-with-mic");
+        roundtrip(&other, None);
+        assert_eq!(other.method.name(), "gssapi-keyex");
     }
 
     #[test]
@@ -545,6 +632,50 @@ mod tests {
                 language_tag: String::new(),
             },
             None,
+        );
+        roundtrip(
+            &UserauthRequest {
+                user_name: "alice".to_owned(),
+                service_name: "ssh-connection".to_owned(),
+                method: AuthMethod::GssapiWithMic {
+                    mechanisms: vec![KRB5_MECHANISM_OID.to_vec()],
+                },
+            },
+            Some(&hex(concat!(
+                "32 00000005 616c696365 0000000e 7373682d636f6e6e656374696f6e",
+                " 0000000f 6773736170692d776974682d6d6963",
+                " 00000001 0000000b 06092a864886f712010202",
+            ))),
+        );
+        roundtrip(
+            &UserauthGssapiToken {
+                token: vec![0x60, 1, 2],
+            },
+            Some(&hex("3d 00000003 600102")),
+        );
+        roundtrip(
+            &UserauthGssapiError {
+                major_status: 0xd0000,
+                minor_status: 5,
+                message: "no".to_owned(),
+                language_tag: String::new(),
+            },
+            None,
+        );
+        roundtrip(
+            &UserauthGssapiResponse {
+                mechanism: KRB5_MECHANISM_OID.to_vec(),
+            },
+            None,
+        );
+        roundtrip(&UserauthGssapiErrtok { token: vec![9] }, None);
+        roundtrip(&UserauthGssapiMic { mic: vec![4, 4] }, Some(&hex("42 00000002 0404")));
+        assert_eq!(
+            gssapi_mic_data(&[0xaa], "u", "s").unwrap(),
+            [0, 0, 0, 1, 0xaa, 50, 0, 0, 0, 1, b'u', 0, 0, 0, 1, b's', 0, 0, 0, 15]
+                .into_iter()
+                .chain(*b"gssapi-with-mic")
+                .collect::<Vec<u8>>()
         );
         roundtrip(
             &UserauthPkOk {

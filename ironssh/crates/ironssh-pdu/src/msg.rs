@@ -54,6 +54,15 @@ pub const USERAUTH_PASSWD_CHANGEREQ: u8 = 60;
 /// [RFC 4256]: https://www.rfc-editor.org/rfc/rfc4256
 pub const USERAUTH_INFO_REQUEST: u8 = 60;
 pub const USERAUTH_INFO_RESPONSE: u8 = 61;
+/// `gssapi-with-mic` ([RFC 4462] section 3).
+///
+/// [RFC 4462]: https://www.rfc-editor.org/rfc/rfc4462#section-3
+pub const USERAUTH_GSSAPI_RESPONSE: u8 = 60;
+pub const USERAUTH_GSSAPI_TOKEN: u8 = 61;
+pub const USERAUTH_GSSAPI_EXCHANGE_COMPLETE: u8 = 63;
+pub const USERAUTH_GSSAPI_ERROR: u8 = 64;
+pub const USERAUTH_GSSAPI_ERRTOK: u8 = 65;
+pub const USERAUTH_GSSAPI_MIC: u8 = 66;
 
 // Connection protocol generic messages.
 pub const GLOBAL_REQUEST: u8 = 80;

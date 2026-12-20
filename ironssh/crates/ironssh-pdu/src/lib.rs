@@ -30,7 +30,8 @@ pub use message::{Message, RawMessage};
 pub use packet::{Framing, Packet, decode_packet, encode_packet};
 pub use transport::{DebugMessage, Disconnect, DisconnectReason, Ignore, ServiceAccept, ServiceRequest, Unimplemented};
 pub use userauth::{
-    AuthMethod, PasswordAuth, Prompt, UserauthBanner, UserauthFailure, UserauthInfoRequest, UserauthInfoResponse,
-    UserauthPasswdChangereq, UserauthPkOk, UserauthRequest,
+    AuthMethod, PasswordAuth, Prompt, UserauthBanner, UserauthFailure, UserauthGssapiError, UserauthGssapiErrtok,
+    UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken, UserauthInfoRequest, UserauthInfoResponse,
+    UserauthPasswdChangereq, UserauthPkOk, UserauthRequest, gssapi_mic_data,
 };
 pub use version::{Identification, VersionLine, read_version_line};

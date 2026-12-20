@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use ironssh_connector::{ChannelId, ClientConnector, Config, Event};
+use ironssh_connector::{ChannelId, ClientConnector, Config, ConnectorError, Event, KerberosContext, KerberosSettings};
 use ironssh_pdu::ChannelRequestKind;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
@@ -59,6 +59,8 @@ struct Driver<S> {
     writes: HashMap<ChannelId, Vec<Reply<()>>>,
     /// An error from a command without a reply, which ends the connection.
     failure: Option<TokioError>,
+    /// A `gssapi-with-mic` step the connector asked for, with the server's token.
+    gssapi_request: Option<Option<Vec<u8>>>,
 }
 
 /// Queued outgoing bytes per channel above which writers wait.
@@ -122,6 +124,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 }
                 Event::Banner(banner) => {
                     banners.push(banner);
+                    continue;
+                }
+                Event::GssapiStep { server_token } => {
+                    self.gssapi_request = Some(server_token);
                     continue;
                 }
                 Event::ChannelOpened(id) => {
@@ -245,6 +251,59 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     }
 }
 
+/// Answers a `gssapi-with-mic` step: runs the Kerberos context (which talks to the KDC) on a blocking thread,
+/// then gives its token, and its MIC once complete, to the connector. A failing context abandons the method.
+async fn gssapi_step(
+    connector: &mut ClientConnector,
+    context: &mut Option<KerberosContext>,
+    settings: Option<&KerberosSettings>,
+    server_token: Option<Vec<u8>>,
+    error: &mut Option<String>,
+) -> TokioResult<()> {
+    let current = match (context.take(), settings) {
+        (Some(context), _) => context,
+        (None, Some(settings)) => match KerberosContext::new(settings) {
+            Ok(context) => context,
+            Err(e) => {
+                *error = Some(e.to_string());
+                return Ok(connector.gssapi_failed()?);
+            }
+        },
+        (None, None) => {
+            *error = Some("no Kerberos settings in the configuration".to_owned());
+            return Ok(connector.gssapi_failed()?);
+        }
+    };
+    let mic_data = connector.gssapi_mic_data()?;
+    let joined = tokio::task::spawn_blocking(move || {
+        let mut current = current;
+        let result = current.step(server_token.as_deref()).and_then(|token| {
+            let mic = if current.is_complete() {
+                Some(current.get_mic(&mic_data)?)
+            } else {
+                None
+            };
+            Ok((token, mic))
+        });
+        (current, result)
+    })
+    .await
+    .map_err(|e| TokioError::Closed {
+        reason: Some(format!("Kerberos task failed: {e}")),
+    })?;
+    match joined {
+        (current, Ok((token, mic))) => {
+            *context = Some(current);
+            connector.gssapi_step(token, mic)?;
+        }
+        (_, Err(e)) => {
+            *error = Some(e.to_string());
+            connector.gssapi_failed()?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs the connection: authentication first (reported on `ready`), then commands and events until the
 /// connection ends.
 pub(crate) async fn run<S>(
@@ -256,6 +315,7 @@ pub(crate) async fn run<S>(
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut config = config;
+    let kerberos_settings = config.kerberos.clone();
     // The window follows what the application reads (`Command::Consumed`).
     config.auto_window_adjust = false;
     let connector = match ClientConnector::new(config) {
@@ -272,22 +332,45 @@ pub(crate) async fn run<S>(
         channels: HashMap::new(),
         writes: HashMap::new(),
         failure: None,
+        gssapi_request: None,
     };
     let mut buf = vec![0u8; 64 * 1024];
 
     // Key exchange and authentication.
     let mut banners = Vec::new();
+    let mut kerberos: Option<KerberosContext> = None;
+    let mut gssapi_error = None;
     let result = async {
         loop {
             driver.flush().await?;
             if driver.dispatch(&mut banners) {
                 return Ok(());
             }
+            if let Some(server_token) = driver.gssapi_request.take() {
+                gssapi_step(
+                    &mut driver.connector,
+                    &mut kerberos,
+                    kerberos_settings.as_ref(),
+                    server_token,
+                    &mut gssapi_error,
+                )
+                .await?;
+                continue;
+            }
             driver.read(&mut buf).await?;
         }
     }
     .await;
     if let Err(e) = result {
+        // When authentication failed after the Kerberos context did, the context's error says more.
+        let e = match (e, gssapi_error) {
+            (TokioError::Connector(e @ ConnectorError::AuthenticationFailed { .. }), Some(reason)) => {
+                TokioError::Connector(ConnectorError::Gssapi {
+                    reason: format!("{reason} ({e})"),
+                })
+            }
+            (e, _) => e,
+        };
         let _ = ready.send(Err(e));
         return;
     }

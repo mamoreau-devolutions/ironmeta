@@ -20,6 +20,10 @@ doctest = false
 ironssh-pdu = { workspace = true } # public
 ironssh-crypto = { workspace = true } # public
 getrandom = "0.3"
+# Kerberos for gssapi-with-mic: sspi-rs for the context, picky-krb (which sspi-rs builds on) for the MIC.
+sspi = { version = "0.24", default-features = false } # public
+picky-krb = "0.13"
+secrecy = "0.10"
 
 [dev-dependencies]
 ed25519-dalek = "3"

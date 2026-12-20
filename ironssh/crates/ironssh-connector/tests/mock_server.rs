@@ -9,11 +9,13 @@ use ironssh_crypto::{
     Transcript,
 };
 use ironssh_pdu::kex::{EXT_INFO_S, KEX_STRICT_S};
+use ironssh_pdu::userauth::KRB5_MECHANISM_OID;
 use ironssh_pdu::{
     AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelOpenConfirmation, ChannelRequest, ChannelRequestKind,
     ChannelSuccess, ChannelType, ChannelWindowAdjust, ExtInfo, Extension, Identification, KexEcdhInit, KexInit,
-    Message, NameList, Prompt, ServiceAccept, UserauthFailure, UserauthInfoRequest, UserauthInfoResponse, VersionLine,
-    WriteBuf, decode_packet, encode_packet, encode_vec, read_version_line,
+    Message, NameList, Prompt, ServiceAccept, UserauthFailure, UserauthGssapiMic, UserauthGssapiResponse,
+    UserauthGssapiToken, UserauthInfoRequest, UserauthInfoResponse, VersionLine, WriteBuf, decode_packet,
+    encode_packet, encode_vec, gssapi_mic_data, read_version_line,
 };
 
 const USER: &str = "alice";
@@ -49,6 +51,8 @@ struct MockServer {
     received_data: Vec<u8>,
     client_eof: bool,
     info_round: usize,
+    /// `gssapi-with-mic` is running: method-specific messages are GSS-API ones.
+    gssapi: bool,
     /// Whether our KEXINIT went out and the client's has not come yet.
     kexinit_sent: bool,
     /// The window the client granted us, and the bytes `flood` still has to send.
@@ -81,6 +85,7 @@ impl MockServer {
             received_data: Vec::new(),
             client_eof: false,
             info_round: 0,
+            gssapi: false,
             kexinit_sent: false,
             client_window: 0,
             flood_remaining: 0,
@@ -270,17 +275,61 @@ impl MockServer {
                             }));
                         }
                     }
+                    AuthMethod::GssapiWithMic { ref mechanisms } => {
+                        assert_eq!(mechanisms, &[KRB5_MECHANISM_OID.to_vec()]);
+                        self.gssapi = true;
+                        self.send_payload(
+                            &encode_vec(&UserauthGssapiResponse {
+                                mechanism: KRB5_MECHANISM_OID.to_vec(),
+                            })
+                            .expect("mock server"),
+                        );
+                    }
                     AuthMethod::Password(password) if password.password == PASSWORD => {
                         self.send(&Message::UserauthSuccess);
                     }
                     _ => self.send(&Message::UserauthFailure(UserauthFailure {
                         authentications_that_can_continue: NameList::from([
                             "publickey",
+                            "gssapi-with-mic",
                             "password",
                             "keyboard-interactive",
                         ]),
                         partial_success: false,
                     })),
+                }
+            }
+            Message::UserauthMethod(raw) if self.gssapi => {
+                let mut payload = vec![raw.number];
+                payload.extend_from_slice(&raw.data);
+                if raw.number == ironssh_pdu::msg::USERAUTH_GSSAPI_TOKEN {
+                    // A fake mechanism: the client's first token gets one back; its second needs no answer.
+                    let token: UserauthGssapiToken = ironssh_pdu::decode_exact(&payload).expect("mock server");
+                    if token.token == b"client-1" {
+                        self.send_payload(
+                            &encode_vec(&UserauthGssapiToken {
+                                token: b"server-1".to_vec(),
+                            })
+                            .expect("mock server"),
+                        );
+                    } else {
+                        assert_eq!(token.token, b"client-2");
+                    }
+                } else {
+                    // The fake MIC is the MIC data itself.
+                    let mic: UserauthGssapiMic = ironssh_pdu::decode_exact(&payload).expect("mock server");
+                    let expected =
+                        gssapi_mic_data(self.session_id.as_deref().expect("mock server"), USER, "ssh-connection")
+                            .expect("mock server");
+                    self.gssapi = false;
+                    if mic.mic == expected {
+                        self.send(&Message::UserauthSuccess);
+                    } else {
+                        self.send(&Message::UserauthFailure(UserauthFailure {
+                            authentications_that_can_continue: NameList::from(["gssapi-with-mic", "password"]),
+                            partial_success: false,
+                        }));
+                    }
                 }
             }
             Message::UserauthMethod(raw) => {
@@ -503,6 +552,7 @@ fn wrong_password_fails_over_every_method() {
         Err(ConnectorError::AuthenticationFailed {
             methods_that_can_continue: vec![
                 "publickey".to_owned(),
+                "gssapi-with-mic".to_owned(),
                 "password".to_owned(),
                 "keyboard-interactive".to_owned()
             ],
@@ -588,4 +638,60 @@ fn publickey_tries_each_key() {
     assert_eq!(events, [Event::KeyExchangeDone, Event::Authenticated]);
     // The server sent no `server-sig-algs` with RSA, so the RSA key signs with rsa-sha2-256.
     assert_eq!(server.checked_signatures, ["rsa-sha2-256", "ssh-ed25519"]);
+}
+
+#[test]
+fn gssapi_with_mic_runs_the_application_context() {
+    let mut server = MockServer::new();
+    let mut config = config(vec![AuthMethodKind::GssapiWithMic], PASSWORD);
+    config.credentials.password = None;
+    let mut client = ClientConnector::new(config).unwrap();
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(
+        events,
+        [Event::KeyExchangeDone, Event::GssapiStep { server_token: None }]
+    );
+    client.gssapi_step(b"client-1".to_vec(), None).unwrap();
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(
+        events,
+        [Event::GssapiStep {
+            server_token: Some(b"server-1".to_vec())
+        }]
+    );
+    // A step that was not asked for is refused.
+    let mic = client.gssapi_mic_data().unwrap();
+    client.gssapi_step(b"client-2".to_vec(), Some(mic)).unwrap();
+    assert!(client.gssapi_step(Vec::new(), None).is_err());
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(events, [Event::Authenticated]);
+}
+
+#[test]
+fn failed_gssapi_context_falls_back_to_password() {
+    let mut server = MockServer::new();
+    let config = config(vec![AuthMethodKind::GssapiWithMic, AuthMethodKind::Password], PASSWORD);
+    let mut client = ClientConnector::new(config).unwrap();
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(
+        events,
+        [Event::KeyExchangeDone, Event::GssapiStep { server_token: None }]
+    );
+    server.gssapi = false;
+    client.gssapi_failed().unwrap();
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(events, [Event::Authenticated]);
+}
+
+#[test]
+fn wrong_mic_fails_over_to_password() {
+    let mut server = MockServer::new();
+    let config = config(vec![AuthMethodKind::GssapiWithMic, AuthMethodKind::Password], PASSWORD);
+    let mut client = ClientConnector::new(config).unwrap();
+    pump(&mut client, &mut server).unwrap();
+    client.gssapi_step(b"client-1".to_vec(), None).unwrap();
+    pump(&mut client, &mut server).unwrap();
+    client.gssapi_step(b"client-2".to_vec(), Some(b"bad".to_vec())).unwrap();
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(events, [Event::Authenticated]);
 }

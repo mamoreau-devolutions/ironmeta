@@ -9,7 +9,8 @@ messages of the transport, authentication and connection layers) are implemented
 `curve25519-sha256` key exchange, the key derivation, the `ssh-ed25519` / `rsa-sha2-*` host key
 signatures and the packet ciphers (ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC-SHA2 EtM).
 `ironssh-connector` runs a client connection up to session channels: key exchange (strict, with rekeying),
-`password` and `keyboard-interactive` authentication, `exec` and flow-controlled channel data.
+`publickey` (Ed25519, RSA, ECDSA keys from OpenSSH files), `password`, `keyboard-interactive` and Kerberos
+`gssapi-with-mic` (through sspi-rs) authentication, `exec` and flow-controlled channel data.
 `ironssh-tokio` is the async client on top: `Client::connect`, `exec` with standard output, standard error
 and exit status, and any number of concurrent channels on one connection.
 
@@ -50,7 +51,10 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   a rekey, 40 KB streamed to a command's standard input, 8 MiB read through a `ChannelStream` after a
   stall, and a wrong password (one failed login per run). With `IRONSSH_TEST_KEYS` (OpenSSH private key
   files authorized for the user, separated like `PATH`), a `publickey` login with each key and no
-  password.
+  password. With `IRONSSH_TEST_KERBEROS_HOST` (the server's DNS name, for the `host/` service principal) and
+  `IRONSSH_TEST_KERBEROS_REALM`, a `gssapi-with-mic` login as the account of `RDP_USERNAME` at that realm,
+  with the KDC at `IRONSSH_TEST_KDC` (`tcp://host:88`, by default port 88 of the realm's name). The server
+  needs `GSSAPIAuthentication yes` (off by default in OpenSSH, Windows included).
 
 ```sh
 IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto -p ironssh-connector -p ironssh-tokio --test live

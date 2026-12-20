@@ -30,7 +30,7 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   authentication method. `Message` cannot know which, so it returns them as `RawMessage`, and the connector
   decodes them with the type it expects (`KexEcdhReply`, `UserauthPkOk`, ...). The key exchange messages with
   the `Q_C` / `K_S, Q_S, signature` layout cover ECDH, curve25519 and the ML-KEM hybrids.
-- Requests and channel types the crate does not know (`gssapi-with-mic`, `keepalive@openssh.com`,
+- Requests and channel types the crate does not know (`gssapi-keyex`, `keepalive@openssh.com`,
   `auth-agent@openssh.com`, ...) keep their name and undecoded data, so they round-trip and can be handled
   above.
 - `packet` frames plaintext packets: `Framing` holds the block size, MAC length and whether `packet_length`
@@ -79,6 +79,15 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   order among those it accepts (by default `publickey`, `password`, `keyboard-interactive`). `publickey`
   sends each key signed right away, without first asking whether the server would take it. `keyboard-interactive` answers hidden prompts with the password and echoed
   ones with the user name; a password change request moves on to the next method.
+- `gssapi-with-mic` ([RFC 4462]) offers the Kerberos mechanism only and is not in the default list. The
+  connector stays sans-I/O: when it needs a context token it emits `Event::GssapiStep` with the server's token
+  and waits for `gssapi_step(token, mic)` (or `gssapi_failed`, which moves on to the next method). The MIC is
+  over `gssapi_mic_data()` (session identifier, user, service, method).
+- `KerberosContext` runs that context with sspi-rs, whose KDC exchanges go through a small blocking TCP/UDP
+  client (`std::net`, no KDC proxy). sspi-rs has no `GSS_GetMIC` for Kerberos, so the MIC token
+  ([RFC 4121] section 4.2.6.1) is built from the context's key with picky-krb's `MicToken` and keyed checksum:
+  sspi-rs always protects per-message tokens with the acceptor's subkey from the AP-REP, so the token carries
+  the `AcceptorSubkey` flag and the sequence number the authenticator announced (`next_seq_number`).
 - Channels: the client grants 2 MiB of window and tops it up when half is used (as data arrives, or as the
   application reports it consumed with `consume` when `auto_window_adjust` is off); outgoing data is split to
   the server's maximum packet size and queued while its window is exhausted, and EOF goes out after the
@@ -96,6 +105,9 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   driver turns the connector's `auto_window_adjust` off and credits the window (`ClientConnector::consume`)
   as `Channel::next_event` or `ChannelStream` hands data to the application, so a queue never holds more than
   the 2 MiB window. Write acknowledgements are held while more than 256 KiB waits for the server's window.
+- During authentication the driver answers `Event::GssapiStep` itself: it builds a `KerberosContext` from
+  `Config::kerberos` and runs each step on `spawn_blocking`, since the steps talk to the KDC. A context error
+  abandons the method, and is reported instead of the bare authentication failure if nothing else succeeds.
 - `Channel::request` with `want_reply` waits for the answer and keeps the events that arrive meanwhile for
   `next_event`. Dropping a `Channel` closes it; the connection ends when the last handle is dropped.
 - Errors that end the connection reach the authentication caller directly and later callers as
@@ -103,3 +115,5 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253
+[RFC 4462]: https://www.rfc-editor.org/rfc/rfc4462
+[RFC 4121]: https://www.rfc-editor.org/rfc/rfc4121
