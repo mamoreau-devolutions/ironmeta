@@ -2,11 +2,14 @@
 
 use ironmsrpc_tokio::connector::Credentials;
 use ironmsrpc_tokio::dcom::{ComObject, DcomClient, orpc_this};
-use ironwmi_connector::{Login, Page, Query, QueryEnumeration};
+use ironmsrpc_tokio::dcom_pdu::ObjRef;
+use ironwmi_connector::{
+    DeleteInstance, ExecMethod, GetObject, InstanceEnum, Login, Page, PutInstance, Query, QueryEnumeration,
+};
 use ironwmi_pdu::{CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN};
-use ironwmi_wmio::{EncodingUnit, InstanceType};
+use ironwmi_wmio::{ClassType, Encoding, EncodingUnit, InstanceType};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// A connection to one WMI namespace of a server: the `IWbemServices` object of a login.
 #[derive(Debug)]
@@ -29,7 +32,7 @@ impl WmiClient {
         let result = async {
             let response = level1.call(Login::OPNUM, &login.request(&orpc_this())?).await?;
             let objref = Login::response(&response)?;
-            Ok::<_, crate::Error>(level1.unmarshal(&objref).await?)
+            Ok::<_, Error>(level1.unmarshal(&objref).await?)
         }
         .await;
         if let Err(error) = level1.release().await {
@@ -53,12 +56,101 @@ impl WmiClient {
     /// Starts a WQL query; read the results with [`QueryResults::next_page`].
     pub async fn exec_query(&self, query: &Query, batch_size: u32) -> Result<QueryResults> {
         let response = self.services.call(Query::OPNUM, &query.request(&orpc_this())?).await?;
-        let objref = Query::response(&response)?;
-        let enumerator = self.services.unmarshal(&objref).await?;
+        self.enumerate(&Query::response(&response)?, batch_size).await
+    }
+
+    /// Enumerates the instances of `class` (`CreateInstanceEnum`); read the results with
+    /// [`QueryResults::next_page`].
+    pub async fn instance_enum(&self, request: &InstanceEnum, batch_size: u32) -> Result<QueryResults> {
+        let response = self
+            .services
+            .call(InstanceEnum::OPNUM, &request.request(&orpc_this())?)
+            .await?;
+        self.enumerate(&InstanceEnum::response(&response)?, batch_size).await
+    }
+
+    /// All the instances of `class` and of its subclasses.
+    pub async fn instances(&self, class: &str) -> Result<Vec<InstanceType>> {
+        let mut results = self.instance_enum(&InstanceEnum::new(class), 64).await?;
+        let mut instances = Vec::new();
+        while let Some(page) = results.next_page().await? {
+            instances.extend(page.objects.into_iter().filter_map(|unit| unit.object.into_instance()));
+        }
+        Ok(instances)
+    }
+
+    async fn enumerate(&self, objref: &ObjRef, batch_size: u32) -> Result<QueryResults> {
+        let enumerator = self.services.unmarshal(objref).await?;
         Ok(QueryResults {
             enumerator: Some(enumerator),
             paging: QueryEnumeration::new(batch_size),
         })
+    }
+
+    /// The class or instance at `path` (`GetObject`).
+    pub async fn get_object(&self, path: &str) -> Result<EncodingUnit> {
+        let request = GetObject::new(path);
+        let response = self
+            .services
+            .call(GetObject::OPNUM, &request.request(&orpc_this())?)
+            .await?;
+        Ok(GetObject::response(&response)?)
+    }
+
+    /// The class `name`, with its methods.
+    pub async fn get_class(&self, name: &str) -> Result<ClassType> {
+        match self.get_object(name).await?.object.encoding {
+            Encoding::Class(class) => Ok(class),
+            Encoding::Instance(_) => Err(Error::Wmi(ironwmi_connector::Error::Protocol(format!(
+                "{name} is an instance, not a class"
+            )))),
+        }
+    }
+
+    /// The instance at `path`, such as `Win32_Process.Handle="4"`.
+    pub async fn get_instance(&self, path: &str) -> Result<InstanceType> {
+        self.get_object(path).await?.object.into_instance().ok_or_else(|| {
+            Error::Wmi(ironwmi_connector::Error::Protocol(format!(
+                "{path} is a class, not an instance"
+            )))
+        })
+    }
+
+    /// Calls `method` on the class or instance at `path` and returns its output parameters (`ExecMethod`).
+    ///
+    /// Build `input` from the class: `client.get_class("Win32_Process").await?.method("Create")` then
+    /// [`Method::input_parameters`](ironwmi_wmio::Method::input_parameters).
+    pub async fn exec_method(
+        &self,
+        path: &str,
+        method: &str,
+        input: Option<InstanceType>,
+    ) -> Result<Option<InstanceType>> {
+        let request = ExecMethod::new(path, method, input);
+        let response = self
+            .services
+            .call(ExecMethod::OPNUM, &request.request(&orpc_this())?)
+            .await?;
+        Ok(ExecMethod::response(&response)?)
+    }
+
+    /// Creates or updates an instance (`PutInstance`), according to the flags of `request`.
+    pub async fn put_instance(&self, request: &PutInstance) -> Result<()> {
+        let response = self
+            .services
+            .call(PutInstance::OPNUM, &request.request(&orpc_this())?)
+            .await?;
+        Ok(PutInstance::response(&response)?)
+    }
+
+    /// Deletes the instance at `path` (`DeleteInstance`).
+    pub async fn delete_instance(&self, path: &str) -> Result<()> {
+        let request = DeleteInstance::new(path);
+        let response = self
+            .services
+            .call(DeleteInstance::OPNUM, &request.request(&orpc_this())?)
+            .await?;
+        Ok(DeleteInstance::response(&response)?)
     }
 
     /// Runs a WQL query and returns all its objects.
@@ -76,10 +168,7 @@ impl WmiClient {
         let objects = self.query(wql).await?;
         Ok(objects
             .into_iter()
-            .filter_map(|unit| match unit.object.encoding {
-                ironwmi_wmio::Encoding::Instance(instance) => Some(instance),
-                ironwmi_wmio::Encoding::Class(_) => None,
-            })
+            .filter_map(|unit| unit.object.into_instance())
             .collect())
     }
 
@@ -107,7 +196,7 @@ impl QueryResults {
         };
         let result = async {
             let response = enumerator.call(QueryEnumeration::OPNUM, &request).await?;
-            Ok::<_, crate::Error>(self.paging.response(&response)?)
+            Ok::<_, Error>(self.paging.response(&response)?)
         }
         .await;
         if result.is_err() || self.paging.is_done() {

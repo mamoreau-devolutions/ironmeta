@@ -1,5 +1,8 @@
 //! Class parts and method parts ([MS-WMIO] 2.2.14 to 2.2.52).
 
+use core::fmt;
+use std::sync::Arc;
+
 use bitflags::bitflags;
 use ironwmi_core::{DecodeError, DecodeResult, EncodeError, EncodeResult, ReadCursor, WriteBuf, u32_field};
 
@@ -130,7 +133,9 @@ pub(crate) fn value_at<'a>(
 }
 
 /// The data declarations of a class ([MS-WMIO] 2.2.15 ClassPart).
-#[derive(Debug, Clone, PartialEq, Default)]
+///
+/// Equality ignores [`ClassPart::encoded`].
+#[derive(Debug, Clone, Default)]
 pub struct ClassPart {
     /// Name of the class; `None` in the empty parent part of a class without superclass.
     pub name: Option<String>,
@@ -140,10 +145,57 @@ pub struct ClassPart {
     /// The properties, own and inherited, in PropertyLookupTable order, which must be sorted by name
     /// (see [`ClassPart::sort_properties`]).
     pub properties: Vec<Property>,
+    /// The octets this class part was decoded from. While the class is unchanged, the encoder writes them
+    /// back verbatim: Windows rejects an instance whose class part differs from its own encoding of the
+    /// class (`WBEM_E_INVALID_CLASS` from `PutInstance`), and its heaps have slack that a re-encoding drops.
+    pub encoded: Option<EncodedClassPart>,
+}
+
+impl PartialEq for ClassPart {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.derivation == other.derivation
+            && self.qualifiers == other.qualifiers
+            && self.properties == other.properties
+    }
+}
+
+/// The original encoding of a decoded [`ClassPart`].
+#[derive(Clone)]
+pub struct EncodedClassPart {
+    bytes: Arc<[u8]>,
+    layout: ValueLayout,
+    /// The class as decoded, to detect changes.
+    decoded: Arc<ClassPart>,
+}
+
+impl EncodedClassPart {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl fmt::Debug for EncodedClassPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EncodedClassPart({} octets)", self.bytes.len())
+    }
 }
 
 impl ClassPart {
     const CTX: &'static str = "ClassPart";
+
+    /// The original encoding, if the class has not been changed since it was decoded.
+    fn unchanged_encoding(&self) -> Option<&EncodedClassPart> {
+        self.encoded.as_ref().filter(|encoded| *encoded.decoded == *self)
+    }
+
+    /// The ValueTable layout of the encoding of this class: the original one while unchanged.
+    pub(crate) fn layout(&self, context: &'static str) -> EncodeResult<ValueLayout> {
+        match self.unchanged_encoding() {
+            Some(encoded) => Ok(encoded.layout.clone()),
+            None => ValueLayout::canonical(context, &self.properties),
+        }
+    }
 
     /// Finds a property by name, case-insensitively as WMI does.
     pub fn property(&self, name: &str) -> Option<&Property> {
@@ -164,11 +216,13 @@ impl ClassPart {
 
     pub(crate) fn decode_with_layout(src: &mut ReadCursor<'_>, depth: usize) -> DecodeResult<(Self, ValueLayout)> {
         let ctx = Self::CTX;
+        let start = src.remaining();
         let length = src.read_u32()? as usize;
         let body_len = length
             .checked_sub(4)
             .ok_or_else(|| DecodeError::invalid_field(ctx, "EncodingLength", format!("{length} is below 4")))?;
         let mut body = src.split(body_len)?;
+        let bytes = &start[..length];
 
         let _reserved = body.read_u8()?;
         let name_ref = body.read_u32()?;
@@ -251,16 +305,22 @@ impl ClassPart {
             });
         }
 
-        let class = Self {
+        let mut class = Self {
             name,
             derivation,
             qualifiers,
             properties,
+            encoded: None,
         };
         let layout = ValueLayout {
             offsets,
             value_table_len: value_table.len(),
         };
+        class.encoded = Some(EncodedClassPart {
+            bytes: bytes.into(),
+            layout: layout.clone(),
+            decoded: Arc::new(class.clone()),
+        });
         Ok((class, layout))
     }
 
@@ -269,6 +329,10 @@ impl ClassPart {
     }
 
     pub(crate) fn encode(&self, dst: &mut WriteBuf) -> EncodeResult<()> {
+        if let Some(encoded) = self.unchanged_encoding() {
+            dst.write_slice(&encoded.bytes);
+            return Ok(());
+        }
         let ctx = Self::CTX;
         let count = self.properties.len();
         let layout = ValueLayout::canonical(ctx, &self.properties)?;

@@ -180,6 +180,66 @@ impl CimValue {
         })
     }
 
+    /// Converts the value to `ty`: a `String` to a date-time or reference, an integer to another integer
+    /// type that holds it, element by element for arrays. Returns the value unchanged on mismatch.
+    pub fn conform(self, ty: CimType) -> Result<Self, Self> {
+        if ty.array {
+            return match self {
+                Self::Array(items) => {
+                    let mut converted = Vec::with_capacity(items.len());
+                    let mut rest = items.into_iter();
+                    while let Some(item) = rest.next() {
+                        match item.conform(CimType::scalar(ty.base)) {
+                            Ok(item) => converted.push(item),
+                            Err(item) => {
+                                converted.push(item);
+                                converted.extend(rest);
+                                return Err(Self::Array(converted));
+                            }
+                        }
+                    }
+                    Ok(Self::Array(converted))
+                }
+                other => Err(other),
+            };
+        }
+        if self.base_type() == Some(ty.base) {
+            return Ok(self);
+        }
+        match (self, ty.base) {
+            (Self::String(s), CimBaseType::DateTime) => Ok(Self::DateTime(s)),
+            (Self::String(s), CimBaseType::Reference) => Ok(Self::Reference(s)),
+            (value, base) => match value.as_i128() {
+                Some(n) => convert_integer(n, base).ok_or(value),
+                None => Err(value),
+            },
+        }
+    }
+
+    fn as_i128(&self) -> Option<i128> {
+        Some(match *self {
+            Self::Sint8(v) => v.into(),
+            Self::Uint8(v) => v.into(),
+            Self::Sint16(v) => v.into(),
+            Self::Uint16(v) => v.into(),
+            Self::Sint32(v) => v.into(),
+            Self::Uint32(v) => v.into(),
+            Self::Sint64(v) => v.into(),
+            Self::Uint64(v) => v.into(),
+            _ => return None,
+        })
+    }
+
+    /// Returns the value of an integer of any width, if it fits in an `i64`.
+    pub fn as_i64(&self) -> Option<i64> {
+        self.as_i128().and_then(|n| i64::try_from(n).ok())
+    }
+
+    /// Returns the value of an integer of any width, if it fits in a `u64`.
+    pub fn as_u64(&self) -> Option<u64> {
+        self.as_i128().and_then(|n| u64::try_from(n).ok())
+    }
+
     /// Returns the string of a `String`, `DateTime` or `Reference` value.
     pub fn as_str(&self) -> Option<&str> {
         match self {
@@ -187,6 +247,20 @@ impl CimValue {
             _ => None,
         }
     }
+}
+
+fn convert_integer(n: i128, base: CimBaseType) -> Option<CimValue> {
+    Some(match base {
+        CimBaseType::Sint8 => CimValue::Sint8(n.try_into().ok()?),
+        CimBaseType::Uint8 => CimValue::Uint8(n.try_into().ok()?),
+        CimBaseType::Sint16 => CimValue::Sint16(n.try_into().ok()?),
+        CimBaseType::Uint16 => CimValue::Uint16(n.try_into().ok()?),
+        CimBaseType::Sint32 => CimValue::Sint32(n.try_into().ok()?),
+        CimBaseType::Uint32 => CimValue::Uint32(n.try_into().ok()?),
+        CimBaseType::Sint64 => CimValue::Sint64(n.try_into().ok()?),
+        CimBaseType::Uint64 => CimValue::Uint64(n.try_into().ok()?),
+        _ => return None,
+    })
 }
 
 const CTX: &str = "EncodedValue";

@@ -17,14 +17,17 @@ ironwmi (meta) ──► ironwmi-tokio ──► ironwmi-connector ──► iro
   It has no dependency on DCOM, so it was built first.
 - `ironwmi-pdu`: the [MS-WMI] CLSIDs, IIDs, opnums and flags, `WbemStatus`, `BSTR`, and the request and
   response stubs (after the ORPC headers of `ironmsrpc-dcom`) of `IWbemLevel1Login::NTLMLogin`,
-  `IWbemServices::ExecQuery` and `IEnumWbemClassObject::Next`. `IWbemClassObject` pointers are custom
+  `IWbemServices::ExecQuery` and `IEnumWbemClassObject::Next`, and of the synchronous object calls
+  (`GetObject`, `ExecMethod`, `PutInstance`, `DeleteInstance`, `CreateInstanceEnum`, `CreateClassEnum`):
+  `pCtx` and `ppCallResult` NULL, `[in, out]` object pointers sent as a pointer to a NULL pointer. `IWbemClassObject` pointers are custom
   OBJREFs (unmarshaler CLSID `4590F812-...`) whose object data is an [MS-WMIO] `EncodingUnit`:
   `class_object_from_interface` decodes it.
 - `ironwmi-connector`: the sans-I/O steps of a session, each a request builder and a response parser that
   maps `WBEMSTATUS` failures to `Error::Wbem`: `Login` (namespace to `//./root/...`, returns the
   `IWbemServices` OBJREF), `Query` (WQL, `WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY`, returns
   the enumerator OBJREF) and `QueryEnumeration` (paging state: `WBEM_S_FALSE` ends it, `WBEM_S_TIMEDOUT`
-  continues it). It never touches a socket or a COM object.
+  continues it), and `GetObject`, `ExecMethod`, `PutInstance`, `DeleteInstance` and `InstanceEnum`. It
+  never touches a socket or a COM object.
 - `ironwmi-tokio`: `WmiClient` drives those steps over the `DcomClient` and `ComObject` of
   `ironmsrpc-tokio`: activation, then `ComObject::call` with each stub, and `ComObject::unmarshal` of each
   returned OBJREF (the objects share the connection of the login). It releases the login object after
@@ -50,6 +53,11 @@ The encoding is a resolved object model, not a mirror of the wire layout:
   signatures, qualifier set). Items that contain references (PropertyInfo, heap qualifier sets, arrays) are
   reserved, then patched once the items they reference are pushed.
 - `string`: Encoded-String (compressed or UTF-16) and the string dictionary.
+
+A decoded `ClassPart` keeps its octets, its ValueTable layout and a copy of itself; encoding compares the
+class with that copy and writes the octets back when they are equal. Windows accepts an instance from a
+client only if its class part matches its own encoding of the class (with the zero slack at the end of its
+heap), which this makes the default for instances spawned from a class received from the server.
 
 On decoding, ValueTable entries are read at the offsets of the PropertyInfo blocks; on encoding, values are
 packed in declaration order, which is also the index of the NdTable. Instance values follow the

@@ -70,6 +70,14 @@ pub const IID_IWBEM_WCO_SMART_ENUM: Uuid = Uuid::new(
 pub const OPNUM_NTLM_LOGIN: u16 = 6;
 /// `IWbemServices::GetObject` ([MS-WMI] 3.1.4.3.4).
 pub const OPNUM_GET_OBJECT: u16 = 6;
+/// `IWbemServices::CreateClassEnum` ([MS-WMI] 3.1.4.3.10).
+pub const OPNUM_CREATE_CLASS_ENUM: u16 = 12;
+/// `IWbemServices::PutInstance` ([MS-WMI] 3.1.4.3.12).
+pub const OPNUM_PUT_INSTANCE: u16 = 14;
+/// `IWbemServices::DeleteInstance` ([MS-WMI] 3.1.4.3.14).
+pub const OPNUM_DELETE_INSTANCE: u16 = 16;
+/// `IWbemServices::CreateInstanceEnum` ([MS-WMI] 3.1.4.3.16).
+pub const OPNUM_CREATE_INSTANCE_ENUM: u16 = 18;
 /// `IWbemServices::ExecQuery` ([MS-WMI] 3.1.4.3.18).
 pub const OPNUM_EXEC_QUERY: u16 = 20;
 /// `IWbemServices::ExecMethod` ([MS-WMI] 3.1.4.3.22).
@@ -88,6 +96,15 @@ pub mod flags {
     pub const DIRECT_READ: i32 = 0x200;
     pub const PROTOTYPE: i32 = 0x2;
     pub const USE_AMENDED_QUALIFIERS: i32 = 0x0002_0000;
+    /// `CreateClassEnum` / `CreateInstanceEnum`: only the immediate subclasses or the instances of the
+    /// class itself.
+    pub const SHALLOW: i32 = 0x1;
+    /// `PutInstance`: create or update (the default).
+    pub const CREATE_OR_UPDATE: i32 = 0x0;
+    /// `PutInstance`: update an existing instance only.
+    pub const UPDATE_ONLY: i32 = 0x1;
+    /// `PutInstance`: create a new instance only.
+    pub const CREATE_ONLY: i32 = 0x2;
 }
 
 /// `WBEM_INFINITE`: no timeout for `IEnumWbemClassObject::Next` ([MS-WMI] 2.2.8).

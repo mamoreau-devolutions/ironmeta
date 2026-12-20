@@ -11,7 +11,9 @@ in the object arrays of [MS-WMI], with qualifiers, properties, methods and CIM v
   qualifiers, properties with their NdTable flags and default values) and `Method` (qualifiers and the
   `__PARAMETERS` input and output signatures).
 - Instances: `InstanceType` (class part and `InstancePart`: class name, values, instance and property
-  qualifiers); `InstanceType::get` resolves class defaults.
+  qualifiers); `InstanceType::get` resolves class defaults. `ClassType::spawn_instance` and
+  `Method::input_parameters` create instances to fill with `InstanceType::set`, which checks and converts
+  the type of the value (`CimValue::conform`).
 - `CimType` / `CimValue`: every CIM base type and arrays of them, date-times, references and embedded
   objects; `Qualifier` with `QualifierFlavor`.
 
@@ -20,14 +22,20 @@ encoding, items in the order Windows uses, so the examples of [MS-WMIO] 3 re-enc
 from garbage left in their heaps and random padding. Decoders tolerate unreferenced heap octets and
 trailing octets within an object length, and limit the nesting of embedded objects to `MAX_DEPTH`.
 
+A decoded `ClassPart` keeps its original octets (`ClassPart::encoded`), and the encoder writes them back
+while the class is unchanged: Windows rejects an instance (`PutInstance`, `WBEM_E_INVALID_CLASS`) whose class
+part differs from its own encoding of the class, which has zero-filled slack at the end of the heap.
+Instances of such a class use its original ValueTable layout. `ObjectBlock::clear_encodings` drops these
+octets to force a re-encoding.
+
 This crate performs no I/O.
 
 ## Limitations
 
-- Instance values are laid out in the ValueTable as the encoder lays them out (packed in declaration order).
-  `InstanceNoClass::decode` uses that layout, so it expects a class whose ValueTable is packed that way, as
-  Windows produces.
-- The unused bits of NdTables, `MethodCountPadding`, `MethodPadding` and heap garbage are not preserved.
+- Instance values of a class built in code, or changed after decoding, are laid out in the ValueTable as the
+  encoder lays them out (packed in declaration order).
+- In a re-encoded class part, the unused bits of NdTables, `MethodCountPadding`, `MethodPadding` and heap
+  garbage are not preserved.
 - A NULL qualifier value or array element is rejected.
 - The length after a derivation list entry is written as the octet length of the Encoded-String; [MS-WMIO]
   2.2.18 calls it a character count, which is the same for compressed strings.

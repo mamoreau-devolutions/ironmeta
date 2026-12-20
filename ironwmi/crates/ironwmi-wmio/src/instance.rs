@@ -145,7 +145,7 @@ impl InstancePart {
                 format!("{} values for {count} properties", self.values.len()),
             ));
         }
-        let layout = ValueLayout::canonical(ctx, &class.properties)?;
+        let layout = class.layout(ctx)?;
         let mut heap = HeapBuilder::new();
         let name_ref = heap.push_string(&self.class_name)?;
 

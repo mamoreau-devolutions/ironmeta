@@ -10,6 +10,8 @@ pub enum Error {
     Rpc(ironmsrpc_tokio::Error),
     /// A WMI call failed or answered something unexpected.
     Wmi(ironwmi_connector::Error),
+    /// A property of an object to send could not be set.
+    Property(ironwmi_wmio::PropertyError),
 }
 
 impl Error {
@@ -17,7 +19,7 @@ impl Error {
     pub fn status(&self) -> Option<ironwmi_pdu::WbemStatus> {
         match self {
             Self::Wmi(e) => e.status(),
-            Self::Rpc(_) => None,
+            Self::Rpc(_) | Self::Property(_) => None,
         }
     }
 }
@@ -27,6 +29,7 @@ impl fmt::Display for Error {
         match self {
             Self::Rpc(e) => write!(f, "DCOM: {e}"),
             Self::Wmi(e) => write!(f, "WMI: {e}"),
+            Self::Property(e) => write!(f, "{e}"),
         }
     }
 }
@@ -36,6 +39,7 @@ impl std::error::Error for Error {
         match self {
             Self::Rpc(e) => Some(e),
             Self::Wmi(e) => Some(e),
+            Self::Property(e) => Some(e),
         }
     }
 }
@@ -43,6 +47,12 @@ impl std::error::Error for Error {
 impl From<ironmsrpc_tokio::Error> for Error {
     fn from(e: ironmsrpc_tokio::Error) -> Self {
         Self::Rpc(e)
+    }
+}
+
+impl From<ironwmi_wmio::PropertyError> for Error {
+    fn from(e: ironwmi_wmio::PropertyError) -> Self {
+        Self::Property(e)
     }
 }
 

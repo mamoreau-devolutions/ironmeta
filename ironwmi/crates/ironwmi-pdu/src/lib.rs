@@ -3,6 +3,7 @@
 mod bstr;
 mod calls;
 mod constants;
+mod services;
 mod status;
 
 pub use bstr::Bstr;
@@ -11,4 +12,8 @@ pub use calls::{
     ntlm_login_request,
 };
 pub use constants::*;
+pub use services::{
+    ObjectResponse, StatusResponse, class_object_interface, create_class_enum_request, create_instance_enum_request,
+    delete_instance_request, exec_method_request, get_object_request, put_instance_request,
+};
 pub use status::WbemStatus;

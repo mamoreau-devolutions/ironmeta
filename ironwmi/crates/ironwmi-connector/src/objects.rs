@@ -1,0 +1,178 @@
+//! Object calls of `IWbemServices`: `GetObject`, `ExecMethod`, `PutInstance`, `DeleteInstance` and
+//! `CreateInstanceEnum`, all synchronous except the enumeration.
+
+use ironmsrpc_dcom::{ObjRef, OrpcThis};
+use ironwmi_pdu::{
+    InterfaceResponse, OPNUM_CREATE_INSTANCE_ENUM, OPNUM_DELETE_INSTANCE, OPNUM_EXEC_METHOD, OPNUM_GET_OBJECT,
+    OPNUM_PUT_INSTANCE, ObjectResponse, StatusResponse, create_instance_enum_request, delete_instance_request,
+    exec_method_request, flags, get_object_request, put_instance_request,
+};
+use ironwmi_wmio::{EncodingUnit, InstanceType};
+
+use crate::error::{Error, Result, check};
+
+/// `IWbemServices::GetObject`: a class (`Win32_Process`) or an instance (`Win32_Process.Handle="4"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetObject {
+    pub path: String,
+    pub flags: i32,
+}
+
+impl GetObject {
+    pub const OPNUM: u16 = OPNUM_GET_OBJECT;
+
+    pub fn new(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            flags: 0,
+        }
+    }
+
+    pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
+        Ok(get_object_request(orpc_this, &self.path, self.flags)?)
+    }
+
+    pub fn response(stub: &[u8]) -> Result<EncodingUnit> {
+        let response = ObjectResponse::decode(stub)?;
+        check("IWbemServices::GetObject", response.status)?;
+        response
+            .object
+            .ok_or_else(|| Error::Protocol("GetObject succeeded without an object".into()))
+    }
+}
+
+/// `IWbemServices::ExecMethod`: calls a method of a class (static methods such as `Win32_Process.Create`)
+/// or of an instance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecMethod {
+    /// Path of the class or instance.
+    pub path: String,
+    pub method: String,
+    /// The input parameters: an instance of the input signature of the method (see
+    /// [`Method::input_parameters`](ironwmi_wmio::Method::input_parameters)).
+    pub input: Option<EncodingUnit>,
+    pub flags: i32,
+}
+
+impl ExecMethod {
+    pub const OPNUM: u16 = OPNUM_EXEC_METHOD;
+
+    pub fn new(path: impl Into<String>, method: impl Into<String>, input: Option<InstanceType>) -> Self {
+        Self {
+            path: path.into(),
+            method: method.into(),
+            input: input.map(EncodingUnit::from),
+            flags: 0,
+        }
+    }
+
+    pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
+        Ok(exec_method_request(
+            orpc_this,
+            &self.path,
+            &self.method,
+            self.flags,
+            self.input.as_ref(),
+        )?)
+    }
+
+    /// The output parameters (with the `ReturnValue`), `None` for a method without output.
+    pub fn response(stub: &[u8]) -> Result<Option<InstanceType>> {
+        let response = ObjectResponse::decode(stub)?;
+        check("IWbemServices::ExecMethod", response.status)?;
+        match response.object {
+            None => Ok(None),
+            Some(unit) => unit
+                .object
+                .into_instance()
+                .map(Some)
+                .ok_or_else(|| Error::Protocol("ExecMethod returned a class as output parameters".into())),
+        }
+    }
+}
+
+/// `IWbemServices::PutInstance`: creates or updates an instance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PutInstance {
+    pub instance: EncodingUnit,
+    /// [`flags::CREATE_OR_UPDATE`] by default.
+    pub flags: i32,
+}
+
+impl PutInstance {
+    pub const OPNUM: u16 = OPNUM_PUT_INSTANCE;
+
+    pub fn new(instance: InstanceType) -> Self {
+        Self {
+            instance: instance.into(),
+            flags: flags::CREATE_OR_UPDATE,
+        }
+    }
+
+    pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
+        Ok(put_instance_request(orpc_this, &self.instance, self.flags)?)
+    }
+
+    pub fn response(stub: &[u8]) -> Result<()> {
+        check("IWbemServices::PutInstance", StatusResponse::decode(stub)?.status)
+    }
+}
+
+/// `IWbemServices::DeleteInstance`: deletes the instance at a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteInstance {
+    pub path: String,
+    pub flags: i32,
+}
+
+impl DeleteInstance {
+    pub const OPNUM: u16 = OPNUM_DELETE_INSTANCE;
+
+    pub fn new(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            flags: 0,
+        }
+    }
+
+    pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
+        Ok(delete_instance_request(orpc_this, &self.path, self.flags)?)
+    }
+
+    pub fn response(stub: &[u8]) -> Result<()> {
+        check("IWbemServices::DeleteInstance", StatusResponse::decode(stub)?.status)
+    }
+}
+
+/// `IWbemServices::CreateInstanceEnum`: the instances of a class (and of its subclasses unless
+/// [`flags::SHALLOW`]), read with a [`QueryEnumeration`](crate::QueryEnumeration).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceEnum {
+    pub class: String,
+    /// `RETURN_IMMEDIATELY | FORWARD_ONLY` by default.
+    pub flags: i32,
+}
+
+impl InstanceEnum {
+    pub const OPNUM: u16 = OPNUM_CREATE_INSTANCE_ENUM;
+
+    pub fn new(class: impl Into<String>) -> Self {
+        Self {
+            class: class.into(),
+            flags: flags::RETURN_IMMEDIATELY | flags::FORWARD_ONLY,
+        }
+    }
+
+    pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
+        Ok(create_instance_enum_request(orpc_this, &self.class, self.flags)?)
+    }
+
+    /// The `IEnumWbemClassObject` reference of the response; the caller owns its references.
+    pub fn response(stub: &[u8]) -> Result<ObjRef> {
+        let response = InterfaceResponse::decode(stub)?;
+        check("IWbemServices::CreateInstanceEnum", response.status)?;
+        response
+            .interface
+            .ok_or_else(|| Error::Protocol("CreateInstanceEnum succeeded without IEnumWbemClassObject".into()))
+    }
+}

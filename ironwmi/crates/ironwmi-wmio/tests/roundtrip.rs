@@ -21,6 +21,7 @@ fn widget_class() -> ClassPart {
             ),
         ],
         properties: vec![],
+        encoded: None,
     };
     let mut order = 0u16;
     let mut add = |name: &str, cim_type: CimType, default: Option<CimValue>| {
@@ -70,6 +71,7 @@ fn parameters(properties: Vec<Property>) -> ObjectBlock {
                 derivation: vec![],
                 qualifiers: vec![Qualifier::flag("abstract", QualifierFlavor::empty())],
                 properties,
+                encoded: None,
             },
             methods: vec![],
         },
@@ -312,4 +314,44 @@ fn malformed_objects_are_rejected() {
         corrupted[i] ^= 0xA5;
         let _ = decode_exact::<EncodingUnit>(&corrupted);
     }
+}
+
+#[test]
+fn spawn_and_set_method_parameters() {
+    let object = widget_class_object();
+    let class = object.as_class().expect("class");
+    assert_eq!(class.name(), Some("Widget"));
+    let method = class.method("reset").expect("method");
+    let mut input = method.input_parameters().expect("input parameters");
+    assert_eq!(input.class_name(), "__PARAMETERS");
+    assert_eq!(input.get("Force"), None);
+    input.set("Force", CimValue::Boolean(true)).expect("set");
+    assert_eq!(input.get("force"), Some(&CimValue::Boolean(true)));
+    assert!(matches!(
+        input.set("Force", CimValue::String("yes".into())),
+        Err(PropertyError::Type { .. })
+    ));
+    assert!(matches!(
+        input.set("Missing", CimValue::Boolean(true)),
+        Err(PropertyError::Unknown { .. })
+    ));
+    assert!(class.method("Ping").expect("Ping").input_parameters().is_none());
+    roundtrip_unit(ObjectBlock::instance(input));
+}
+
+#[test]
+fn conform_values() {
+    let uint32 = CimType::from(CimBaseType::Uint32);
+    assert_eq!(CimValue::Sint32(5).conform(uint32), Ok(CimValue::Uint32(5)));
+    assert_eq!(CimValue::Sint32(-1).conform(uint32), Err(CimValue::Sint32(-1)));
+    assert_eq!(
+        CimValue::String("x".into()).conform(CimBaseType::Reference.into()),
+        Ok(CimValue::Reference("x".into()))
+    );
+    let array = CimType::array_of(CimBaseType::Uint8);
+    assert_eq!(
+        CimValue::Array(vec![CimValue::Sint32(1), CimValue::Sint32(2)]).conform(array),
+        Ok(CimValue::Array(vec![CimValue::Uint8(1), CimValue::Uint8(2)]))
+    );
+    assert_eq!(CimValue::Uint16(7).as_u64(), Some(7));
 }

@@ -3,7 +3,7 @@
 use core::fmt;
 
 /// An HRESULT returned by a WMI call, with the names of the `WBEMSTATUS` values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WbemStatus(pub u32);
 
 macro_rules! statuses {
@@ -98,6 +98,12 @@ impl WbemStatus {
     /// Whether the status is a failure (its severity bit is set).
     pub const fn is_error(self) -> bool {
         self.0 & 0x8000_0000 != 0
+    }
+}
+
+impl fmt::Debug for WbemStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WbemStatus({self})")
     }
 }
 

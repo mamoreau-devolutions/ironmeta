@@ -11,10 +11,21 @@ for os in client.query_instances("SELECT * FROM Win32_OperatingSystem").await? {
 client.close().await?;
 ```
 
-`WmiClient::exec_query` returns a `QueryResults` to read page by page. The WS-Management transport (through
+`WmiClient::exec_query` (and `instance_enum`) returns a `QueryResults` to read page by page. Objects:
+`get_object`, `get_class`, `get_instance`, `instances`, `put_instance`, `delete_instance`, and
+`exec_method`:
+
+```rust,ignore
+let class = client.get_class("Win32_Process").await?;
+let mut input = class.method("Create").and_then(|m| m.input_parameters()).expect("Create");
+input.set("CommandLine", CimValue::String("notepad.exe".into()))?;
+let output = client.exec_method("Win32_Process", "Create", Some(input)).await?;
+```
+ The WS-Management transport (through
 ironposh) is not implemented yet.
 
-Live tests (`tests/live.rs`) run when `IRONWMI_TEST_SERVER`, `IRONWMI_TEST_USER` and `IRONWMI_TEST_PASSWORD`
+Live tests (`tests/live.rs`: a query, paging, `Win32_Process.Create` and `Terminate`, `PutInstance` and
+`DeleteInstance` of a system environment variable, `CreateInstanceEnum`) run when `IRONWMI_TEST_SERVER`, `IRONWMI_TEST_USER` and `IRONWMI_TEST_PASSWORD`
 are set.
 
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/

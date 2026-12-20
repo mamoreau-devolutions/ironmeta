@@ -7,8 +7,11 @@ the I/O layer is a thin driver on top.
 **Status: WQL queries over DCOM work against Windows.** `ironwmi-wmio` (the [MS-WMIO] object encoding of
 classes and instances) is tested against the examples of [MS-WMIO]. Over DCOM, the client activates
 `WbemLevel1Login`, logs in to a namespace with `NTLMLogin`, runs `IWbemServices::ExecQuery` and pages the
-results through `IEnumWbemClassObject::Next`, decoding each object. Other `IWbemServices` methods, the smart
-enumerator, the WS-Management transport and a test server are not done yet.
+results through `IEnumWbemClassObject::Next`, decoding each object. It gets classes and instances
+(`GetObject`), calls methods (`ExecMethod`, such as `Win32_Process.Create`), creates, updates and deletes
+instances (`PutInstance`, `DeleteInstance`) and enumerates instances (`CreateInstanceEnum`). Asynchronous
+calls, `IWbemCallResult`, contexts, class changes, the smart enumerator, the WS-Management transport and a
+test server are not done yet.
 
 ```rust,ignore
 let client = ironwmi::WmiClient::connect("server", ironwmi::Credentials::new("DOMAIN\\user", "password"), "root\\cimv2").await?;
@@ -36,8 +39,8 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 | --- | --- |
 | `ironwmi-core` | byte cursors, encode and decode traits, errors (implemented) |
 | `ironwmi-wmio` | [MS-WMIO] classes and instances (implemented) |
-| `ironwmi-pdu` | [MS-WMI] identifiers, `WBEMSTATUS`, NDR stubs of `NTLMLogin`, `ExecQuery`, `Next` (implemented) |
-| `ironwmi-connector` | sans-I/O login, queries and enumerator paging (implemented; methods planned) |
+| `ironwmi-pdu` | [MS-WMI] identifiers, `WBEMSTATUS`, NDR stubs of the login, query and object calls (implemented) |
+| `ironwmi-connector` | sans-I/O login, queries, enumerator paging, object and method calls (implemented) |
 | `ironwmi-tokio` | Tokio client over DCOM (implemented); WinRM planned |
 | `ironwmi` | meta crate: re-exports `ironwmi-tokio` |
 

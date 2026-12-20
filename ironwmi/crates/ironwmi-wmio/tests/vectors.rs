@@ -57,6 +57,7 @@ fn base_part() -> ClassPart {
             qualifiers: vec![cimtype("sint32", false), key(false)],
             ..Property::new("Id", CimBaseType::Sint32.into(), 0, 0)
         }],
+        encoded: None,
     }
 }
 
@@ -97,6 +98,7 @@ fn my_class_part() -> ClassPart {
                 ..Property::new("Id", CimBaseType::Sint32.into(), 0, 0)
             },
         ],
+        encoded: None,
     }
 }
 
@@ -126,7 +128,13 @@ fn base_class() {
     let padding = 1 + 19 + 29 + 12 + 0x66 + 6;
     assert_eq!(expected[padding], 0x34);
     expected[padding] = 0;
-    assert_eq!(encode_vec(&object).unwrap(), expected);
+    let mut canonical = object.clone();
+    canonical.clear_encodings();
+    assert_eq!(encode_vec(&canonical).unwrap(), expected);
+
+    // Unchanged, the class parts are written back as decoded (so with the original NdTable octet).
+    let verbatim = encode_vec(&object).unwrap();
+    assert_eq!(verbatim[..padding], BASE[8..8 + padding]);
 }
 
 #[test]
@@ -145,9 +153,20 @@ fn derived_class() {
     assert_eq!(expected[heap_length_at..heap_length_at + 4], [0x11, 0x01, 0x00, 0x80]);
     expected[..4].copy_from_slice(&0x170u32.to_le_bytes());
     expected[heap_length_at..heap_length_at + 4].copy_from_slice(&0x8000_010Bu32.to_le_bytes());
-    let encoded = encode_vec(&ObjectBlock::class(class.clone())).unwrap();
+    let mut canonical = ObjectBlock::class(class.clone());
+    canonical.clear_encodings();
+    let encoded = encode_vec(&canonical).unwrap();
     let current = 1 + 0x66 + 12;
     assert_eq!(encoded[current..current + expected.len()], expected[..]);
+
+    // Unchanged, the ClassPart is written back with its unreferenced octets; once changed, it is
+    // re-encoded.
+    let verbatim = encode_vec(&ObjectBlock::class(class.clone())).unwrap();
+    assert_eq!(verbatim[current..current + 0x176], MY_CLASS[start..start + 0x176]);
+    let mut changed = class.clone();
+    changed.current.class.qualifiers.clear();
+    let reencoded = encode_vec(&ObjectBlock::class(changed)).unwrap();
+    assert_ne!(reencoded[current..current + 4], MY_CLASS[start..start + 4]);
 
     // The model round-trips.
     let reencoded = encode_vec(&unit).unwrap();

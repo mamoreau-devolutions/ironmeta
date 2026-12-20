@@ -66,3 +66,119 @@ async fn operating_system_query() {
 
     client.close().await.expect("close");
 }
+
+async fn connect() -> Option<WmiClient> {
+    let (server, credentials) = target()?;
+    Some(
+        WmiClient::connect(&server, credentials, "root\\cimv2")
+            .await
+            .expect("connect"),
+    )
+}
+
+fn not_found(error: &ironwmi_tokio::Error) -> bool {
+    error.status() == Some(ironwmi_tokio::pdu::WbemStatus::WBEM_E_NOT_FOUND)
+}
+
+/// `Win32_Process.Create` of a harmless, long-running command, then `Terminate` on the new instance.
+#[tokio::test(flavor = "multi_thread")]
+async fn process_create_and_terminate() {
+    let Some(client) = connect().await else { return };
+
+    let class = client.get_class("Win32_Process").await.expect("Win32_Process class");
+    let mut input = class
+        .method("Create")
+        .expect("Create")
+        .input_parameters()
+        .expect("Create input");
+    input
+        .set(
+            "CommandLine",
+            CimValue::String("cmd.exe /c ping -n 300 127.0.0.1 > nul".into()),
+        )
+        .expect("CommandLine");
+    let output = client
+        .exec_method("Win32_Process", "Create", Some(input))
+        .await
+        .expect("Create")
+        .expect("Create output");
+    assert_eq!(output.get("ReturnValue").and_then(CimValue::as_u64), Some(0));
+    let pid = output.get("ProcessId").and_then(CimValue::as_u64).expect("ProcessId");
+    assert_ne!(pid, 0);
+
+    let path = format!("Win32_Process.Handle=\"{pid}\"");
+    let process = client.get_instance(&path).await.expect("new process");
+    assert_eq!(process.get("Name").and_then(CimValue::as_str), Some("cmd.exe"));
+    assert_eq!(process.get("ProcessId").and_then(CimValue::as_u64), Some(pid));
+
+    let mut reason = class
+        .method("Terminate")
+        .expect("Terminate")
+        .input_parameters()
+        .expect("Terminate input");
+    reason.set("Reason", CimValue::Uint32(0)).expect("Reason");
+    let output = client
+        .exec_method(&path, "Terminate", Some(reason))
+        .await
+        .expect("Terminate")
+        .expect("Terminate output");
+    assert_eq!(output.get("ReturnValue").and_then(CimValue::as_u64), Some(0));
+
+    let mut gone = false;
+    for _ in 0..20 {
+        match client.get_instance(&path).await {
+            Err(error) if not_found(&error) => {
+                gone = true;
+                break;
+            }
+            Err(error) => panic!("{error}"),
+            Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+        }
+    }
+    assert!(gone, "process {pid} still running");
+
+    client.close().await.expect("close");
+}
+
+/// `PutInstance` of a system environment variable, `GetObject`, then `DeleteInstance`.
+#[tokio::test(flavor = "multi_thread")]
+async fn environment_put_and_delete() {
+    let Some(client) = connect().await else { return };
+
+    let name = format!("IRONWMI_TEST_{}", std::process::id());
+    let path = format!("Win32_Environment.Name=\"{name}\",UserName=\"<SYSTEM>\"");
+    let mut variable = client
+        .get_class("Win32_Environment")
+        .await
+        .expect("Win32_Environment class")
+        .spawn_instance();
+    variable.set("Name", CimValue::String(name.clone())).expect("Name");
+    variable
+        .set("UserName", CimValue::String("<SYSTEM>".into()))
+        .expect("UserName");
+    variable
+        .set("VariableValue", CimValue::String("ironwmi".into()))
+        .expect("VariableValue");
+    client
+        .put_instance(&ironwmi_tokio::connector::PutInstance::new(variable))
+        .await
+        .expect("PutInstance");
+
+    let stored = client.get_instance(&path).await.expect("stored variable");
+    assert_eq!(stored.get("VariableValue").and_then(CimValue::as_str), Some("ironwmi"));
+
+    client.delete_instance(&path).await.expect("DeleteInstance");
+    let error = client.get_instance(&path).await.expect_err("deleted variable");
+    assert!(not_found(&error), "{error}");
+
+    client.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn instance_enumeration() {
+    let Some(client) = connect().await else { return };
+    let systems = client.instances("Win32_ComputerSystem").await.expect("instances");
+    assert_eq!(systems.len(), 1);
+    assert!(systems[0].get("Name").and_then(CimValue::as_str).is_some());
+    client.close().await.expect("close");
+}

@@ -5,10 +5,10 @@ use ironwmi_core::{
     Decode, DecodeError, DecodeResult, Encode, EncodeError, EncodeResult, ReadCursor, WriteBuf, u32_field,
 };
 
-use crate::cim::CimValue;
+use crate::cim::{CimType, CimValue};
 use crate::class::NdFlags;
-use crate::class::{ClassAndMethods, ClassPart, ValueLayout};
-use crate::instance::InstancePart;
+use crate::class::{ClassAndMethods, ClassPart, Method};
+use crate::instance::{InstancePart, InstanceProperty};
 use crate::string::{read_encoded_string, write_encoded_string};
 
 /// `Signature` of an EncodingUnit ([MS-WMIO] 2.2.77).
@@ -67,6 +67,64 @@ pub struct ClassType {
     pub current: ClassAndMethods,
 }
 
+impl ClassType {
+    /// The name of the class.
+    pub fn name(&self) -> Option<&str> {
+        self.current.class.name.as_deref()
+    }
+
+    /// Finds a method of the class by name, case-insensitively.
+    pub fn method(&self, name: &str) -> Option<&Method> {
+        self.current.methods.iter().find(|m| m.name.eq_ignore_ascii_case(name))
+    }
+
+    /// A new instance of the class, every property holding the default value of the class (what
+    /// `IWbemClassObject::SpawnInstance` does).
+    pub fn spawn_instance(&self) -> InstanceType {
+        InstanceType::of_class(self.current.class.clone())
+    }
+}
+
+impl Method {
+    /// A new instance of the input parameters of the method, to fill and pass to `ExecMethod`; `None`
+    /// when the method takes no input parameters.
+    pub fn input_parameters(&self) -> Option<InstanceType> {
+        match &self.input.as_ref()?.encoding {
+            Encoding::Class(signature) => Some(signature.spawn_instance()),
+            Encoding::Instance(_) => None,
+        }
+    }
+}
+
+/// A property that cannot be set: unknown, or a value of another type.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PropertyError {
+    Unknown {
+        class: String,
+        property: String,
+    },
+    Type {
+        property: String,
+        expected: CimType,
+        value: CimValue,
+    },
+}
+
+impl core::fmt::Display for PropertyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Unknown { class, property } => write!(f, "{class} has no property {property}"),
+            Self::Type {
+                property,
+                expected,
+                value,
+            } => write!(f, "property {property} is of type {expected:?}, not {value:?}"),
+        }
+    }
+}
+
+impl std::error::Error for PropertyError {}
+
 /// An instance encoding: its class part, then its values ([MS-WMIO] 2.2.53 InstanceType).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct InstanceType {
@@ -76,6 +134,48 @@ pub struct InstanceType {
 }
 
 impl InstanceType {
+    /// A new instance of `class`, every property holding the default value of the class.
+    pub fn of_class(class: ClassPart) -> Self {
+        let instance = InstancePart {
+            class_name: class.name.clone().unwrap_or_default(),
+            values: vec![InstanceProperty::default_value(); class.properties.len()],
+            ..InstancePart::default()
+        };
+        Self { class, instance }
+    }
+
+    /// The name of the class of the instance.
+    pub fn class_name(&self) -> &str {
+        &self.instance.class_name
+    }
+
+    /// Sets the property `name` to `value`. A `String` is accepted for a date-time or reference property,
+    /// and integers are converted to the integer type of the property when they fit.
+    pub fn set(&mut self, name: &str, value: CimValue) -> Result<(), PropertyError> {
+        let index = self.class.position(name).ok_or_else(|| PropertyError::Unknown {
+            class: self.instance.class_name.clone(),
+            property: name.to_owned(),
+        })?;
+        let property = &self.class.properties[index];
+        let value = value.conform(property.cim_type).map_err(|value| PropertyError::Type {
+            property: property.name.clone(),
+            expected: property.cim_type,
+            value,
+        })?;
+        self.instance.values[index] = InstanceProperty::value(value);
+        Ok(())
+    }
+
+    /// Sets the property `name` to NULL.
+    pub fn set_null(&mut self, name: &str) -> Result<(), PropertyError> {
+        let index = self.class.position(name).ok_or_else(|| PropertyError::Unknown {
+            class: self.instance.class_name.clone(),
+            property: name.to_owned(),
+        })?;
+        self.instance.values[index] = InstanceProperty::null();
+        Ok(())
+    }
+
     /// The effective value of the property `name`: the class default for a property flagged
     /// [`NdFlags::DEFAULT`], `None` for a NULL or unknown property.
     pub fn get(&self, name: &str) -> Option<&CimValue> {
@@ -111,6 +211,47 @@ pub struct ObjectBlock {
 
 impl ObjectBlock {
     const CTX: &'static str = "ObjectBlock";
+
+    pub fn as_class(&self) -> Option<&ClassType> {
+        match &self.encoding {
+            Encoding::Class(class) => Some(class),
+            Encoding::Instance(_) => None,
+        }
+    }
+
+    pub fn as_instance(&self) -> Option<&InstanceType> {
+        match &self.encoding {
+            Encoding::Instance(instance) => Some(instance),
+            Encoding::Class(_) => None,
+        }
+    }
+
+    /// Drops the original encodings of the class parts of this object and of its method signatures, so
+    /// that the encoder re-encodes them (see [`ClassPart::encoded`]).
+    pub fn clear_encodings(&mut self) {
+        fn clear_methods(part: &mut ClassAndMethods) {
+            part.class.encoded = None;
+            for method in &mut part.methods {
+                for signature in [&mut method.input, &mut method.output].into_iter().flatten() {
+                    signature.clear_encodings();
+                }
+            }
+        }
+        match &mut self.encoding {
+            Encoding::Class(class) => {
+                clear_methods(&mut class.parent);
+                clear_methods(&mut class.current);
+            }
+            Encoding::Instance(instance) => instance.class.encoded = None,
+        }
+    }
+
+    pub fn into_instance(self) -> Option<InstanceType> {
+        match self.encoding {
+            Encoding::Instance(instance) => Some(instance),
+            Encoding::Class(_) => None,
+        }
+    }
 
     /// An undecorated class.
     pub fn class(class: ClassType) -> Self {
@@ -225,6 +366,22 @@ pub struct EncodingUnit {
 
 impl EncodingUnit {
     const CTX: &'static str = "EncodingUnit";
+
+    pub fn new(object: ObjectBlock) -> Self {
+        Self { object }
+    }
+}
+
+impl From<ObjectBlock> for EncodingUnit {
+    fn from(object: ObjectBlock) -> Self {
+        Self::new(object)
+    }
+}
+
+impl From<InstanceType> for EncodingUnit {
+    fn from(instance: InstanceType) -> Self {
+        Self::new(ObjectBlock::instance(instance))
+    }
 }
 
 impl<'de> Decode<'de> for EncodingUnit {
@@ -274,8 +431,9 @@ pub struct InstanceNoClass {
 impl InstanceNoClass {
     const CTX: &'static str = "EncodingUnitInstanceNoClass";
 
-    /// Decodes an instance of `class`; the ValueTable layout is that of [`ClassPart`]'s encoder (values
-    /// packed in declaration order).
+    /// Decodes an instance of `class`; the ValueTable layout is that of the original encoding of `class`
+    /// when it was decoded and is unchanged, otherwise that of [`ClassPart`]'s encoder (values packed in
+    /// declaration order).
     pub fn decode(src: &mut ReadCursor<'_>, class: &ClassPart) -> DecodeResult<Self> {
         let flags = ObjectFlags::from_bits_retain(src.read_u8()?);
         if flags.contains(ObjectFlags::CLASS) {
@@ -290,7 +448,8 @@ impl InstanceNoClass {
         } else {
             None
         };
-        let layout = ValueLayout::canonical(Self::CTX, &class.properties)
+        let layout = class
+            .layout(Self::CTX)
             .map_err(|e| DecodeError::invalid_field(Self::CTX, "class", e.to_string()))?;
         let instance = InstancePart::decode(src, class, &layout, 0)?;
         Ok(Self {
