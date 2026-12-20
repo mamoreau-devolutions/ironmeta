@@ -36,7 +36,8 @@ access control beyond "bind to write" and no persistence.
   A deleted entry stays as a deleted object, which searches find only with `LDAP_SERVER_SHOW_DELETED` (or
   `SHOW_RECYCLED`), as `CN=<name>\0ADEL:<guid>,CN=Deleted Objects,<naming context>` with its attributes,
   `isDeleted` and `lastKnownParent`; a modify with the control that removes `isDeleted` and sets
-  `distinguishedName` restores it ([MS-ADTS] 3.1.1.5.3.7). DirSync reports deletions under the old DN.
+  `distinguishedName` restores it ([MS-ADTS] 3.1.1.5.3.7). DirSync reports a deletion under the deleted object's name, and
+  a restored object as a live entry.
   Referral objects ([RFC 3296]): an entry of class `referral` with `ref` URLs. A search that meets one in its
   scope returns a continuation reference (with the scope `base` or `sub`) and does not look below it; an
   operation on the object or below it gets a `referral` result whose URLs carry the DN asked for. The

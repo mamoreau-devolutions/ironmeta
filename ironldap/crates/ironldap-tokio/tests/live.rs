@@ -601,6 +601,13 @@ async fn dirsync() {
         .find(|e| e.attribute("isDeleted").is_some() && e.object_name.contains(&account))
         .expect("a tombstone of the deleted user");
     assert_eq!(tombstone.attribute("isDeleted").unwrap().values, [b"TRUE".to_vec()]);
+    // Under its deleted name.
+    let deleted_name = format!("CN={account}\\0ADEL:");
+    assert!(
+        tombstone.object_name.starts_with(&deleted_name) && tombstone.object_name.contains(",CN=Deleted Objects,"),
+        "{}",
+        tombstone.object_name
+    );
 }
 
 /// DirSync with `LDAP_DIRSYNC_INCREMENTAL_VALUES` on a domain controller: adding and removing a member of a

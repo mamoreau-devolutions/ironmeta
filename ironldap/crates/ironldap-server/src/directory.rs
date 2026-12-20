@@ -125,7 +125,7 @@ pub(crate) struct ValueChanges {
     pub(crate) removed: Vec<Vec<u8>>,
 }
 
-/// What remains of a deleted entry: for DirSync, its DN, its object classes and the USN of its deletion; for
+/// What remains of a deleted entry: for DirSync, its object classes and the USN of its deletion; for
 /// `LDAP_SERVER_SHOW_DELETED`, the deleted object as a domain controller shows it.
 #[derive(Debug, Clone)]
 pub(crate) struct Tombstone {

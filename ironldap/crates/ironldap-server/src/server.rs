@@ -1075,7 +1075,8 @@ impl Connection<'_> {
 
     /// A DirSync search ([MS-ADTS] 3.1.1.3.4.1.3): the entries of the naming context that changed since the
     /// cookie (a USN), with only their changed attributes among those asked for (an attribute that went away
-    /// comes back without values), then the entries deleted since, as tombstones with `isDeleted: TRUE`. As on a
+    /// comes back without values), then the entries deleted since, as tombstones with `isDeleted: TRUE` under
+    /// their deleted name (`CN=<name>\0ADEL:<guid>,CN=Deleted Objects,...`). As on a
     /// domain controller, an entry comes back only if an attribute asked for changed: a search for
     /// `description` misses a deletion, a search for every attribute does not. The new cookie is the highest USN.
     /// The base must be a naming context; the scope is always the subtree.
@@ -1161,8 +1162,12 @@ impl Connection<'_> {
                     attributes,
                 });
             }
+            // A deletion comes back under the deleted object's name, unless the object was restored since.
             for tombstone in directory.tombstones_after(since) {
-                let under = dn::normalize(&tombstone.entry.dn).is_some_and(|key| dn::is_under(&key, &base));
+                let Some(deleted) = &tombstone.deleted else {
+                    continue;
+                };
+                let under = dn::normalize(&deleted.dn).is_some_and(|key| dn::is_under(&key, &base));
                 let attributes: Vec<PartialAttribute> = tombstone
                     .entry
                     .attributes
@@ -1172,7 +1177,7 @@ impl Connection<'_> {
                     .collect();
                 if under && !attributes.is_empty() && matching::matches(&request.filter, &tombstone.entry) {
                     entries.push(SearchResultEntry {
-                        object_name: tombstone.entry.dn.clone(),
+                        object_name: deleted.dn.clone(),
                         attributes,
                     });
                 }

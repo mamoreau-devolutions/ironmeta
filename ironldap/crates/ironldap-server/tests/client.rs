@@ -737,7 +737,12 @@ async fn dirsync() {
     assert_eq!(attribute_names(by_dn(&user(1))), ["description"]);
     assert_eq!(attribute_names(by_dn(&user(7))), ["cn", "objectclass"]);
     assert_eq!(attribute_names(by_dn(&user(9))), ["cn"]);
-    let tombstone = by_dn(&user(2));
+    // The deletion, under the deleted object's name.
+    let tombstone = entries
+        .iter()
+        .find(|e| e.object_name.starts_with("CN=User2\\0ADEL:"))
+        .unwrap();
+    assert!(tombstone.object_name.ends_with(&format!(",CN=Deleted Objects,{BASE}")));
     assert_eq!(tombstone.attribute("isDeleted").unwrap().values, [b"TRUE".to_vec()]);
     assert!(sync(cookie).await.0.is_empty());
 
