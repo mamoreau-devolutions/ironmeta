@@ -34,6 +34,9 @@ pub struct Instance {
     /// The class name; `None` for a `w:XmlFragment` (a WQL query that selects properties).
     pub class_name: Option<String>,
     pub properties: Vec<(String, Value)>,
+    /// The resource URI of the class, which names the XML namespace of an embedded instance sent to the
+    /// server; `None` in parsed responses.
+    pub resource_uri: Option<String>,
 }
 
 /// An endpoint reference (`a:EndpointReference` content): the address, the resource URI and the selectors.
@@ -89,7 +92,28 @@ impl Instance {
                 None => properties.push((child.name.clone(), value)),
             }
         }
-        Self { class_name, properties }
+        Self {
+            class_name,
+            properties,
+            resource_uri: None,
+        }
+    }
+
+    /// An empty instance of `class`, whose resource URI is `resource_uri` (see
+    /// [`crate::wmi_resource_uri`]), to fill with [`Instance::with`] and send as an embedded instance.
+    pub fn new(class: impl Into<String>, resource_uri: impl Into<String>) -> Self {
+        Self {
+            class_name: Some(class.into()),
+            properties: Vec::new(),
+            resource_uri: Some(resource_uri.into()),
+        }
+    }
+
+    /// Adds the property `name`.
+    #[must_use]
+    pub fn with(mut self, name: impl Into<String>, value: Value) -> Self {
+        self.properties.push((name.into(), value));
+        self
     }
 
     /// The value of the property `name` (ASCII case-insensitive); `None` if absent.
@@ -189,17 +213,44 @@ impl Value {
     }
 
     /// The WS-Management form of a [`CimValue`] (for input parameters and `Put` / `Create`). Embedded objects
-    /// are not supported and give `None`.
+    /// give `None`: use [`Value::from_cim_in`].
     pub fn from_cim(value: &CimValue) -> Option<Self> {
+        Self::convert(value, None)
+    }
+
+    /// As [`Value::from_cim`], with embedded instances converted too, their classes taken in the WMI
+    /// namespace `namespace` (`root\\cimv2`). Embedded classes give `None`.
+    pub fn from_cim_in(value: &CimValue, namespace: &str) -> Option<Self> {
+        Self::convert(value, Some(namespace))
+    }
+
+    fn convert(value: &CimValue, namespace: Option<&str>) -> Option<Self> {
         Some(match value {
-            CimValue::Array(items) => Self::Array(items.iter().map(Self::from_cim).collect::<Option<_>>()?),
+            CimValue::Array(items) => Self::Array(
+                items
+                    .iter()
+                    .map(|item| Self::convert(item, namespace))
+                    .collect::<Option<_>>()?,
+            ),
+            CimValue::Object(object) => {
+                let instance = object.as_instance()?;
+                let class = instance.class_name();
+                let mut embedded = Instance::new(class, crate::wmi_resource_uri(namespace?, class));
+                for (name, value) in instance.properties() {
+                    if let Some(value) = value {
+                        embedded
+                            .properties
+                            .push((name.to_owned(), Self::convert(value, namespace)?));
+                    }
+                }
+                Self::Instance(embedded)
+            }
             CimValue::DateTime(s) => dmtf_to_datetime(s).map_or_else(|| Self::Text(s.clone()), Self::DateTime),
             CimValue::Boolean(b) => Self::Text(if *b { "true" } else { "false" }.to_owned()),
             CimValue::Char16(c) => Self::Text(char::from_u32(u32::from(*c))?.to_string()),
             CimValue::Real32(v) => Self::Text(v.to_string()),
             CimValue::Real64(v) => Self::Text(v.to_string()),
             CimValue::String(s) | CimValue::Reference(s) => Self::Text(s.clone()),
-            CimValue::Object(_) => return None,
             integer => Self::Text(
                 integer
                     .as_i64()
@@ -222,37 +273,37 @@ impl Reference {
     }
 }
 
-fn write_value(x: &mut String, name: &str, value: &Value) {
+fn write_value(x: &mut String, prefix: &str, depth: usize, name: &str, value: &Value) {
     match value {
         Value::Null => {
-            let _ = write!(x, r#"<p:{name} xsi:nil="true"/>"#);
+            let _ = write!(x, r#"<{prefix}:{name} xsi:nil="true"/>"#);
         }
         Value::Text(text) => {
-            let _ = write!(x, "<p:{name}>{}</p:{name}>", escape(text));
+            let _ = write!(x, "<{prefix}:{name}>{}</{prefix}:{name}>", escape(text));
         }
         Value::DateTime(text) => {
             let _ = write!(
                 x,
-                r#"<p:{name}><cim:Datetime xmlns:cim="{CIM_COMMON}">{}</cim:Datetime></p:{name}>"#,
+                r#"<{prefix}:{name}><cim:Datetime xmlns:cim="{CIM_COMMON}">{}</cim:Datetime></{prefix}:{name}>"#,
                 escape(text)
             );
         }
         Value::Interval(text) => {
             let _ = write!(
                 x,
-                r#"<p:{name}><cim:Interval xmlns:cim="{CIM_COMMON}">{}</cim:Interval></p:{name}>"#,
+                r#"<{prefix}:{name}><cim:Interval xmlns:cim="{CIM_COMMON}">{}</cim:Interval></{prefix}:{name}>"#,
                 escape(text)
             );
         }
         Value::Array(items) => {
             for item in items {
-                write_value(x, name, item);
+                write_value(x, prefix, depth, name, item);
             }
         }
         Value::Reference(reference) => {
             let _ = write!(
                 x,
-                "<p:{name}><a:Address>{}</a:Address><a:ReferenceParameters><w:ResourceURI>{}</w:ResourceURI><w:SelectorSet>",
+                "<{prefix}:{name}><a:Address>{}</a:Address><a:ReferenceParameters><w:ResourceURI>{}</w:ResourceURI><w:SelectorSet>",
                 escape(&reference.address),
                 escape(&reference.resource_uri)
             );
@@ -264,15 +315,30 @@ fn write_value(x: &mut String, name: &str, value: &Value) {
                     escape(value)
                 );
             }
-            let _ = write!(x, "</w:SelectorSet></a:ReferenceParameters></p:{name}>");
+            let _ = write!(x, "</w:SelectorSet></a:ReferenceParameters></{prefix}:{name}>");
         }
         Value::Instance(instance) => {
             let class = instance.class_name.as_deref().unwrap_or(name);
-            let _ = write!(x, r#"<p:{name} xsi:type="{class}_Type">"#);
+            // DSP0230: the properties of an embedded instance are in the namespace of its class.
+            let inner = match &instance.resource_uri {
+                Some(uri) => {
+                    let inner = format!("e{depth}");
+                    let _ = write!(
+                        x,
+                        r#"<{prefix}:{name} xmlns:{inner}="{}" xsi:type="{inner}:{class}_Type">"#,
+                        escape(uri)
+                    );
+                    inner
+                }
+                None => {
+                    let _ = write!(x, r#"<{prefix}:{name} xsi:type="{class}_Type">"#);
+                    prefix.to_owned()
+                }
+            };
             for (property, value) in &instance.properties {
-                write_value(x, property, value);
+                write_value(x, &inner, depth + 1, property, value);
             }
-            let _ = write!(x, "</p:{name}>");
+            let _ = write!(x, "</{prefix}:{name}>");
         }
     }
 }
@@ -282,7 +348,7 @@ fn write_value(x: &mut String, name: &str, value: &Value) {
 pub fn properties_xml(element: &str, resource_uri: &str, properties: &[(&str, Value)]) -> String {
     let mut x = format!(r#"<p:{element} xmlns:p="{}">"#, escape(resource_uri));
     for (name, value) in properties {
-        write_value(&mut x, name, value);
+        write_value(&mut x, "p", 0, name, value);
     }
     let _ = write!(x, "</p:{element}>");
     x
@@ -442,5 +508,19 @@ mod tests {
         assert_eq!(instance.text("CommandLine"), Some("a<b"));
         assert_eq!(instance.text("Flags"), Some("3"));
         assert_eq!(instance.get("Nothing"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn embedded_instance_in_its_namespace() {
+        let startup = Instance::new("Win32_ProcessStartup", "http://r/Win32_ProcessStartup")
+            .with("PriorityClass", Value::Text("16384".into()));
+        let x = properties_xml(
+            "Create_INPUT",
+            "http://r/Win32_Process",
+            &[("ProcessStartupInformation", Value::Instance(startup))],
+        );
+        assert!(x.contains(
+            r#"<p:ProcessStartupInformation xmlns:e0="http://r/Win32_ProcessStartup" xsi:type="e0:Win32_ProcessStartup_Type"><e0:PriorityClass>16384</e0:PriorityClass></p:ProcessStartupInformation>"#
+        ), "{x}");
     }
 }

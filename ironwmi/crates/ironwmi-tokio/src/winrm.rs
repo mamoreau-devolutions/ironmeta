@@ -297,7 +297,7 @@ impl WinRmClient {
             .clone();
         let mut inputs = Vec::with_capacity(parameters.len());
         for (name, value) in parameters {
-            let value = Value::from_cim(value)
+            let value = Value::from_cim_in(value, &self.namespace)
                 .ok_or_else(|| http_error(format!("parameter {name} cannot be sent over WinRM")))?;
             inputs.push((*name, value));
         }

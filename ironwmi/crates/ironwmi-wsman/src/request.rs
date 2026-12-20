@@ -247,7 +247,11 @@ pub fn invoke(
     parameters: &[(&str, crate::cim::Value)],
 ) -> Request {
     let body = crate::cim::properties_xml(&format!("{method}_INPUT"), resource_uri, parameters);
-    request(resource_uri, &format!("{resource_uri}/{method}"), selectors, body)
+    let mut request = request(resource_uri, &format!("{resource_uri}/{method}"), selectors, body);
+    // Without this option (which PowerShell's CIM cmdlets send), WMI rejects embedded instances in input
+    // parameters with "invalid parameter".
+    request.options = vec![("msftwinrm:UsePreciseArrays".to_owned(), "true".to_owned())];
+    request
 }
 
 #[cfg(test)]

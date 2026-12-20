@@ -101,7 +101,13 @@ The client also does WS-Transfer `Create`, `Put` and `Delete`.
 `query_typed` and `invoke_typed` use it to type values (one-element arrays included), as DCOM does from the
 class part.
 
-Not done yet: CredSSP, and embedded objects in input parameters.
+Embedded instances in input parameters are written as DSP0230 says (`xsi:type="q:Class_Type"` with the
+properties in the namespace of the class's resource URI), and method calls carry the
+`msftwinrm:UsePreciseArrays` option that PowerShell's CIM cmdlets send: without it, WMI answers "invalid
+parameter" (21) for any embedded instance. This was found by comparing with the CIM cmdlets' requests in the
+WinRM analytic log; MS-WSMV does not document the option.
+
+Not done yet: CredSSP.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [MS-WMIO]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmio/

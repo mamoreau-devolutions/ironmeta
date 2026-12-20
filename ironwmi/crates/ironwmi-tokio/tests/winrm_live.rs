@@ -265,3 +265,42 @@ async fn typed_values_over_winrm() {
     assert_eq!(output[0].1, Some(CimValue::Uint32(0)));
     client.close().await.expect("close");
 }
+
+/// An embedded instance as input parameter: `Win32_Process.Create` with a `Win32_ProcessStartup` that asks
+/// for the below-normal priority class, seen on the new process.
+#[tokio::test(flavor = "multi_thread")]
+async fn embedded_instance_parameter_over_winrm() {
+    let Some(mut client) = connect().await else { return };
+    let startup = ironwmi_tokio::wsman::Instance::new(
+        "Win32_ProcessStartup",
+        ironwmi_tokio::wsman::wmi_resource_uri("root\\cimv2", "Win32_ProcessStartup"),
+    )
+    .with("PriorityClass", Value::Text("16384".into()));
+    let output = client
+        .invoke(
+            "Win32_Process",
+            &[],
+            "Create",
+            &[
+                (
+                    "CommandLine",
+                    Value::Text("cmd.exe /c ping -n 60 127.0.0.1 > nul".into()),
+                ),
+                ("ProcessStartupInformation", Value::Instance(startup)),
+            ],
+        )
+        .await
+        .expect("Create");
+    assert_eq!(output.text("ReturnValue"), Some("0"));
+    let pid = output.text("ProcessId").expect("ProcessId").to_owned();
+    let process = client
+        .query_typed(&format!("SELECT Priority FROM Win32_Process WHERE ProcessId = {pid}"))
+        .await
+        .expect("query");
+    let _ = client
+        .invoke("Win32_Process", &[("Handle", &pid)], "Terminate", &[])
+        .await;
+    // Below normal: base priority 6 (normal is 8).
+    assert_eq!(process[0].get("Priority"), Some(&CimValue::Uint32(6)));
+    client.close().await.expect("close");
+}
