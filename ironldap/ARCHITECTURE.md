@@ -218,12 +218,19 @@ with two views: what DirSync reports (the object classes and `isDeleted`), and t
 `CN=<name>\0ADEL:<guid>,CN=Deleted Objects,<naming context>`). DirSync works from these records rather than
 from snapshots, so its cookie is just the USN. A change notification search registers on its connection;
 every successful write signals a broadcast channel, and a connection with registrations wakes on it next to
-reading its socket, then sends the entries of each registration's scope changed since its last USN.
+reading its socket, then sends the entries of each registration's scope changed since its last USN, and the
+deleted objects of entries deleted from it.
+
+Some state is kept beside the entries rather than in them: the previous passwords of each entry, for the
+password history; and, for a dynamic object, its expiry in a hidden `msDS-Entry-Time-To-Die`, from which
+searches construct `entryTTL`. Expired dynamic objects are deleted before the next operation. A connection
+in fast bind mode checks simple binds against the entries and never takes the bound identity.
 
 Before an operation runs, its target DN is checked against referral objects (RFC 3296): one at or above it
 answers `referral`, unless ManageDsaIT is there. A search then selects its entries (the subtree, or the
 values of an attribute for an attribute scoped query, plus deleted objects when asked), sorts them, cuts the
-virtual list view or the page, projects the attributes, and finally rewrites DNs for the extended DN control.
+virtual list view or the page, projects the attributes, and finally rewrites DNs for the extended DN control
+and cuts security descriptors to the parts the SD flags name.
 Where Active Directory's behaviour is not obvious from [MS-ADTS] (which entries DirSync returns, how ASQ
 refuses, the VLV offset of 0), a live test against a domain controller pins it down and the server follows it.
 
