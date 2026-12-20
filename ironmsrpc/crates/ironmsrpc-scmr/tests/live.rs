@@ -17,9 +17,6 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
 }
 
-/// svcctl has few pipe instances: the pipe tests take turns (STATUS_PIPE_NOT_AVAILABLE otherwise).
-static PIPE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 fn settings() -> Option<(String, String, String)> {
     let server = env("IRONMSRPC_TEST_SERVER")?;
     let _ = tracing_subscriber::fmt()
@@ -120,7 +117,6 @@ async fn services_over_named_pipe() {
     let Some((server, user, password)) = settings() else {
         return;
     };
-    let _turn = PIPE_TURN.lock().await;
     let client = smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
         .await
         .expect("SMB connect");
@@ -144,7 +140,6 @@ async fn create_control_and_delete_over_named_pipe() {
     let Some((server, user, password)) = settings() else {
         return;
     };
-    let _turn = PIPE_TURN.lock().await;
     let client = smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
         .await
         .expect("SMB connect");

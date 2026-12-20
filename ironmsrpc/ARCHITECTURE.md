@@ -150,6 +150,8 @@ terminator, and its pipe is unavailable until RemoteRegistry starts on demand; `
 unauthenticated binding (fault 5), even over an authenticated pipe, and answers `STATUS_INVALID_PARAMETER` to a
 log name without room for a terminator (`MaximumLength` must exceed `Length`); `ITaskSchedulerService` is also
 served on the `atsvc` pipe, and wants an authenticated binding there too, as do the LSM interfaces of
-`ironmsrpc-tsts`. `winspool` wants packet privacy and is reached over TCP: Windows opens
-`\PIPE\spoolss` to remote clients only under the "Allow Print Spooler to accept client connections" policy
+`ironmsrpc-tsts`. A pipe whose instances are all busy (two clients opening `svcctl` or `samr` at once) or whose
+service is starting answers `STATUS_PIPE_NOT_AVAILABLE`: `PipeTransport::open` retries for up to ten seconds, as
+`WaitNamedPipe` would. `winspool` wants packet privacy and is reached over TCP: Windows opens `\PIPE\spoolss` to
+remote clients only under the "Allow Print Spooler to accept client connections" policy
 (`STATUS_OBJECT_NAME_NOT_FOUND` otherwise).

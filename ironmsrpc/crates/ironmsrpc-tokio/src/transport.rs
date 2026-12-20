@@ -134,10 +134,31 @@ impl PipeTransport {
         Self { pipe }
     }
 
-    /// Opens `pipe` (such as `lsarpc`, without `\PIPE\`) on a tree connected to `IPC$`.
+    /// How long [`open`](Self::open) waits for a free pipe instance, as `WaitNamedPipe` does.
+    pub const INSTANCE_WAIT: core::time::Duration = core::time::Duration::from_secs(10);
+
+    /// Opens `pipe` (such as `lsarpc`, without `\PIPE\`) on a tree connected to `IPC$`. While the server has
+    /// no free instance of the pipe (`STATUS_PIPE_NOT_AVAILABLE`: another client is opening it, or the service
+    /// behind it is starting on demand), retries for up to [`INSTANCE_WAIT`](Self::INSTANCE_WAIT).
     pub async fn open(ipc: &ironsmb_tokio::Tree, pipe: &str) -> Result<Self> {
+        const STATUS_PIPE_NOT_AVAILABLE: u32 = 0xC000_00AC;
         let options = ironsmb_tokio::OpenOptions::new().read(true).write(true);
-        Ok(Self::new(ipc.open(pipe, &options).await?))
+        let deadline = tokio::time::Instant::now() + Self::INSTANCE_WAIT;
+        let mut delay = core::time::Duration::from_millis(50);
+        loop {
+            match ipc.open(pipe, &options).await {
+                Ok(file) => return Ok(Self::new(file)),
+                Err(e)
+                    if e.status().map(|s| s.0) == Some(STATUS_PIPE_NOT_AVAILABLE)
+                        && tokio::time::Instant::now() + delay < deadline =>
+                {
+                    tracing::debug!(pipe, ?delay, "no free pipe instance yet");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(core::time::Duration::from_secs(1));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 }
 
