@@ -266,3 +266,15 @@ fn set_alias_information() {
     let stub = set_information_alias_stub(NdrSyntax::Ndr20, &alias, &AliasInfoUpdate::Name("x".into())).unwrap();
     assert_eq!(&stub[20..24], &[2, 0, 2, 0]);
 }
+
+#[test]
+fn group_member_requests() {
+    use crate::{add_member_to_group_stub, remove_member_from_group_stub, se_group};
+
+    let group = ContextHandle::default();
+    let stub =
+        add_member_to_group_stub(NdrSyntax::Ndr20, &group, 1105, se_group::MANDATORY | se_group::ENABLED).unwrap();
+    assert_eq!(&stub[20..], &[0x51, 4, 0, 0, 5, 0, 0, 0]);
+    let stub = remove_member_from_group_stub(NdrSyntax::Ndr20, &group, 1105).unwrap();
+    assert_eq!(&stub[20..], &[0x51, 4, 0, 0]);
+}

@@ -7,7 +7,7 @@
 
 use ironmsrpc_samr::{
     AliasInfoUpdate, DomainInfoBuffer, PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, RpcUnicodeString, SAMR, SamClient,
-    UserInfoUpdate, access, account, domain_information_class, rid, sid_type, status, user_account_control,
+    UserInfoUpdate, access, account, domain_information_class, rid, se_group, sid_type, status, user_account_control,
 };
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{Error, PipeTransport, RpcClient, smb};
@@ -320,9 +320,59 @@ async fn create_and_delete_a_user() {
     let removed = sam.remove_alias_member(&alias, &user_sid).await;
     let after = sam.alias_members(&alias).await;
 
+    // A global group with the user added and removed. Only a domain controller has them: a member server denies
+    // DOMAIN_CREATE_GROUP on its account domain.
+    let group = match sam.open_domain(&server, &sid, access::DOMAIN_CREATE_GROUP).await {
+        Err(Error::Status {
+            status: status::ACCESS_DENIED,
+            ..
+        }) => None,
+        groups => {
+            let groups = groups.expect("SamrOpenDomain to create groups");
+            let created = sam
+                .create_group(
+                    &groups,
+                    &format!("{name}g"),
+                    access::GROUP_ADD_MEMBER
+                        | access::GROUP_REMOVE_MEMBER
+                        | access::GROUP_LIST_MEMBERS
+                        | access::DELETE,
+                )
+                .await;
+            sam.close(&groups).await.expect("SamrCloseHandle");
+            Some(created.map(|(group, _)| group))
+        }
+    };
+    let group_checks = match group {
+        None => None,
+        Some(Err(e)) => Some(Err(e)),
+        Some(Ok(group)) => {
+            let added = sam
+                .add_group_member(
+                    &group,
+                    rid,
+                    se_group::MANDATORY | se_group::ENABLED_BY_DEFAULT | se_group::ENABLED,
+                )
+                .await;
+            let members = sam.group_members(&group).await;
+            let removed = sam.remove_group_member(&group, rid).await;
+            let after = sam.group_members(&group).await;
+            sam.delete_group(&group).await.expect("SamrDeleteGroup");
+            Some(Ok((added, members, removed, after)))
+        }
+    };
+
     // Delete before checking, so that a failed check leaves nothing behind.
     sam.delete_alias(&alias).await.expect("SamrDeleteAlias");
     sam.delete_user(&user).await.expect("SamrDeleteUser");
+    if let Some(checks) = group_checks {
+        let (added, members, removed, after) = checks.expect("SamrCreateGroupInDomain");
+        added.expect("SamrAddMemberToGroup");
+        let members = members.expect("SamrGetMembersInGroup");
+        assert_eq!(members.iter().map(|m| m.relative_id).collect::<Vec<_>>(), [rid]);
+        removed.expect("SamrRemoveMemberFromGroup");
+        assert!(after.expect("group members after removal").is_empty());
+    }
     renamed.expect("SamrSetInformationAlias name");
     described.expect("SamrSetInformationAlias comment");
     let alias_information = alias_information.expect("SamrQueryInformationAlias");

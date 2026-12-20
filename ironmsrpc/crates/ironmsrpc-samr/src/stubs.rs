@@ -50,6 +50,10 @@ pub const OPNUM_ADD_MEMBER_TO_ALIAS: u16 = 31;
 pub const OPNUM_REMOVE_MEMBER_FROM_ALIAS: u16 = 32;
 pub const OPNUM_SET_INFORMATION_USER2: u16 = 58;
 pub const OPNUM_SET_INFORMATION_ALIAS: u16 = 29;
+pub const OPNUM_CREATE_GROUP_IN_DOMAIN: u16 = 10;
+pub const OPNUM_ADD_MEMBER_TO_GROUP: u16 = 22;
+pub const OPNUM_DELETE_GROUP: u16 = 23;
+pub const OPNUM_REMOVE_MEMBER_FROM_GROUP: u16 = 24;
 
 /// Access rights ([MS-SAMR] 2.2.1).
 pub mod access {
@@ -70,6 +74,9 @@ pub mod access {
     pub const GROUP_READ_INFORMATION: u32 = 0x0001;
     pub const ALIAS_READ_INFORMATION: u32 = 0x0008;
     pub const ALIAS_WRITE_ACCOUNT: u32 = 0x0010;
+    pub const DOMAIN_CREATE_GROUP: u32 = 0x0020;
+    pub const GROUP_ADD_MEMBER: u32 = 0x0004;
+    pub const GROUP_REMOVE_MEMBER: u32 = 0x0008;
     pub const ALIAS_LIST_MEMBERS: u32 = 0x0004;
     pub const DOMAIN_CREATE_USER: u32 = 0x0010;
     pub const DOMAIN_CREATE_ALIAS: u32 = 0x0040;
@@ -863,7 +870,7 @@ pub fn create_user2_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Co
     Ok((d.read_value()?, d.read_value()?, d.read_value()?, d.read_value()?))
 }
 
-/// `SamrCreateAliasInDomain` request.
+/// `SamrCreateAliasInDomain` and `SamrCreateGroupInDomain` request.
 pub fn create_alias_stub(
     syntax: NdrSyntax,
     domain: &ContextHandle,
@@ -877,10 +884,39 @@ pub fn create_alias_stub(
     Ok(e.into_inner())
 }
 
-/// `SamrCreateAliasInDomain` response: the alias's handle, its RID and the NTSTATUS.
+/// `SamrCreateAliasInDomain` and `SamrCreateGroupInDomain` response: the new handle, the RID and the NTSTATUS.
 pub fn create_alias_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(ContextHandle, u32, u32)> {
     let mut d = NdrDecoder::new(syntax, stub);
     Ok((d.read_value()?, d.read_value()?, d.read_value()?))
+}
+
+/// `SamrAddMemberToGroup` request: the member's RID and its [`se_group`] attributes.
+pub fn add_member_to_group_stub(
+    syntax: NdrSyntax,
+    group: &ContextHandle,
+    member: u32,
+    attributes: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(group)?;
+    e.write_value(&member)?;
+    e.write_value(&attributes)?;
+    Ok(e.into_inner())
+}
+
+/// `SamrRemoveMemberFromGroup` request.
+pub fn remove_member_from_group_stub(syntax: NdrSyntax, group: &ContextHandle, member: u32) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(group)?;
+    e.write_value(&member)?;
+    Ok(e.into_inner())
+}
+
+/// `SE_GROUP_*` attributes of a group membership.
+pub mod se_group {
+    pub const MANDATORY: u32 = 0x0000_0001;
+    pub const ENABLED_BY_DEFAULT: u32 = 0x0000_0002;
+    pub const ENABLED: u32 = 0x0000_0004;
 }
 
 /// `SamrAddMemberToAlias` and `SamrRemoveMemberFromAlias` request.
