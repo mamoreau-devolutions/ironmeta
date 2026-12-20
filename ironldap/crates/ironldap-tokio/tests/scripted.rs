@@ -292,3 +292,33 @@ async fn referral_result() {
         Some(&[String::from("ldap://other.example.com/DC=example,DC=com")][..])
     );
 }
+
+/// Ranged retrieval follows the ranges the server returns until `*`.
+#[tokio::test]
+async fn ranged_values() {
+    let (client, mut server) = connect().await;
+    let server_task = tokio::spawn(async move {
+        for (asked, returned, value) in [
+            ("member;range=0-1", "member;range=0-0", "CN=a"),
+            ("member;range=1-2", "member;range=1-*", "CN=b"),
+        ] {
+            let message = server.recv().await;
+            let ProtocolOp::SearchRequest(request) = &message.protocol_op else {
+                panic!("expected a search");
+            };
+            assert_eq!(request.attributes, [asked]);
+            let entry = ProtocolOp::SearchResultEntry(SearchResultEntry {
+                object_name: String::from("CN=g,DC=example,DC=com"),
+                attributes: vec![PartialAttribute::new(returned, [value])],
+            });
+            server.send(message.message_id, entry, Vec::new()).await;
+            server.send(message.message_id, done(), Vec::new()).await;
+        }
+    });
+    let values = client
+        .read_all_values("CN=g,DC=example,DC=com", "member", Some(2))
+        .await
+        .unwrap();
+    assert_eq!(values, [b"CN=a".to_vec(), b"CN=b".to_vec()]);
+    server_task.await.unwrap();
+}
