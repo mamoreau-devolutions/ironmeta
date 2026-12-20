@@ -744,4 +744,83 @@ mod tests {
         relay.from_server(&bind_response(1, LdapResult::success())).unwrap();
         assert!(relay.from_client(b"\0\0\0\x01x").is_err());
     }
+
+    /// Random and mutated input from both sides, split at random points, through filters with every verdict:
+    /// the relay must fail cleanly, never panic, and only ever emit whole messages while it sees them.
+    #[test]
+    fn survives_random_input() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let seeds = [
+            bytes(&search(1, "DC=example,DC=com")),
+            sasl_bind(2),
+            bind_response(2, LdapResult::success()),
+            start_tls(3),
+            start_tls_response(3, LdapResult::success()),
+            bytes(&LdapMessage::new(
+                4,
+                ProtocolOp::DelRequest(DelRequest {
+                    entry: String::from("CN=x"),
+                }),
+            )),
+        ];
+        for _ in 0..20_000 {
+            let verdict = (next() % 5) as u8;
+            let filter = move |_: Direction, message: &LdapMessage| match verdict {
+                0 => Verdict::Forward,
+                1 => Verdict::Rewrite(message.clone()),
+                2 => Verdict::Deny(LdapResult::new(ResultCode::UNWILLING_TO_PERFORM, "no")),
+                3 => Verdict::Drop,
+                _ => Verdict::Disconnect,
+            };
+            let start_tls = [StartTlsMode::Deny, StartTlsMode::Forward, StartTlsMode::Local][(next() % 3) as usize];
+            let options = RelayOptions {
+                start_tls,
+                allow_sasl_layer: next() % 2 == 0,
+                max_message_len: 1 << (next() % 12),
+            };
+            let mut relay = Relay::new(filter, options);
+            for _ in 0..4 {
+                let mut data = seeds[(next() % seeds.len() as u64) as usize].clone();
+                for _ in 0..next() % 4 {
+                    if data.is_empty() {
+                        break;
+                    }
+                    let at = (next() % data.len() as u64) as usize;
+                    match next() % 3 {
+                        0 => data[at] = next() as u8,
+                        1 => {
+                            data.remove(at);
+                        }
+                        _ => data.insert(at, next() as u8),
+                    }
+                }
+                let split = (next() % (data.len() as u64 + 1)) as usize;
+                let from_client = next() % 2 == 0;
+                for part in [&data[..split], &data[split..]] {
+                    let result = if from_client {
+                        relay.from_client(part)
+                    } else {
+                        relay.from_server(part)
+                    };
+                    let Ok(outputs) = result else {
+                        break;
+                    };
+                    for output in outputs {
+                        if let (Output::ToClient(b) | Output::ToServer(b), false) = (&output, relay.is_opaque()) {
+                            assert!(decode_exact::<LdapMessage>(b).is_ok(), "{output:?}");
+                        }
+                    }
+                    if relay.tls_started().is_err() {
+                        continue;
+                    }
+                }
+            }
+        }
+    }
 }
