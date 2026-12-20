@@ -1804,3 +1804,58 @@ async fn security_descriptor_flags() {
     assert_eq!(dacl, [0, 0, 0, 1]);
     assert_eq!(usual, [1, 1, 0, 1]);
 }
+
+/// Controls that change nothing a client sees, on a domain controller: a modify of a contact the test creates
+/// and deletes succeeds with `LDAP_SERVER_LAZY_COMMIT_OID` and with `LDAP_SERVER_SET_CORRELATION_ID_OID`, both
+/// critical, and the description is written.
+#[tokio::test]
+async fn lazy_commit_and_correlation_id() {
+    use ironldap_pdu::ad::{LazyCommit, SetCorrelationId};
+    use ironldap_pdu::{AddRequest, Change, Control, ModifyOperation, ModifyRequest, PartialAttribute};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let client = Client::connect(&ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab)))
+        .await
+        .unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dn = format!("CN=ildlazy{},CN=Users,{base}", stamp % 1_000_000_000);
+    let add = AddRequest {
+        entry: dn.clone(),
+        attributes: vec![PartialAttribute::new("objectClass", ["contact"])],
+    };
+    client.add(add, Vec::new()).await.unwrap();
+    let describe = |text: &str, control: Control| {
+        let request = ModifyRequest {
+            object: dn.clone(),
+            changes: vec![Change::new(
+                ModifyOperation::Replace,
+                PartialAttribute::new("description", [text]),
+            )],
+        };
+        client.modify(request, vec![control])
+    };
+    let outcome = async {
+        describe("lazy", Control::from_value(&LazyCommit, true).unwrap()).await?;
+        let id = SetCorrelationId { id: [0x5a; 16] };
+        describe("correlated", Control::from_value(&id, true).unwrap()).await?;
+        let request =
+            SearchRequest::new(&dn, SearchScope::BaseObject, Filter::default()).with_attributes(["description"]);
+        let (entries, _) = client.search(request, Vec::new()).await?.collect().await?;
+        ironldap_tokio::Result::Ok(entries)
+    }
+    .await;
+    client.delete(&dn, Vec::new()).await.unwrap();
+    client.unbind().unwrap();
+
+    let entries = outcome.unwrap();
+    assert_eq!(
+        entries[0].attribute("description").unwrap().values,
+        [b"correlated".to_vec()]
+    );
+}

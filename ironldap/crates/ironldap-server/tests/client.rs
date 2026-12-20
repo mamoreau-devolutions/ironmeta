@@ -1634,3 +1634,36 @@ async fn security_descriptor_flags() {
     assert_eq!(offsets(&usual), [20, 36, 0, 48]);
     client.unbind().unwrap();
 }
+
+/// Lazy commit and correlation IDs, critical, are accepted and change nothing, as on a domain controller.
+#[tokio::test]
+async fn lazy_commit_and_correlation_id() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::{LazyCommit, SetCorrelationId};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let controls = vec![
+        Control::from_value(&LazyCommit, true).unwrap(),
+        Control::from_value(&SetCorrelationId { id: [7; 16] }, true).unwrap(),
+    ];
+    let request = ModifyRequest {
+        object: format!("CN=Users,{BASE}"),
+        changes: vec![Change::new(
+            ModifyOperation::Replace,
+            PartialAttribute::new("description", ["lazy"]),
+        )],
+    };
+    client.modify(request, controls).await.unwrap();
+    let request = SearchRequest::new(format!("CN=Users,{BASE}"), SearchScope::BaseObject, Filter::default())
+        .with_attributes(["description"]);
+    let (entries, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(entries[0].attribute("description").unwrap().values, [b"lazy".to_vec()]);
+    client.unbind().unwrap();
+}

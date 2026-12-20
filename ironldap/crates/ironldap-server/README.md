@@ -36,6 +36,7 @@ access control beyond "bind to write" and no persistence.
   `LDAP_SERVER_DOMAIN_SCOPE_OID` and the domain scope flag of `LDAP_SERVER_SEARCH_OPTIONS_OID` drop continuation
   references; a subtree search from the empty base fails with `noSuchObject`, as on a domain controller's port
   389, unless the phantom root flag asks for every naming context.
+  Lazy commit and correlation ID controls are accepted and ignored, as nothing a client sees depends on them.
   With `LDAP_SERVER_SD_FLAGS_OID`, an `nTSecurityDescriptor` comes back with only the parts the flags name, as a
   domain controller returns it.
   Dynamic objects (RFC 2589): an entry with the `dynamicObject` class keeps its expiry in place of its

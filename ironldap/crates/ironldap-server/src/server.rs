@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use ironldap_pdu::ad::{
     Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExpectedEntryCount,
     ExtendedDn, ExtendedDnFormat, LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_DOMAIN_SCOPE_OID,
-    LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_NOTIFICATION_OID,
-    LDAP_SERVER_PERMISSIVE_MODIFY_OID, LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID, LDAP_SERVER_POLICY_HINTS_OID,
-    LDAP_SERVER_RANGE_OPTION_OID, LDAP_SERVER_SD_FLAGS_OID, LDAP_SERVER_SEARCH_OPTIONS_OID,
-    LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_TREE_DELETE_OID, PolicyHints,
-    PolicyHintsDeprecated, SdFlags, SearchOptions, SearchOptionsFlags, UNICODE_PWD, decode_unicode_pwd, extended_dn,
-    filter_security_descriptor,
+    LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_LAZY_COMMIT_OID,
+    LDAP_SERVER_NOTIFICATION_OID, LDAP_SERVER_PERMISSIVE_MODIFY_OID, LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID,
+    LDAP_SERVER_POLICY_HINTS_OID, LDAP_SERVER_RANGE_OPTION_OID, LDAP_SERVER_SD_FLAGS_OID,
+    LDAP_SERVER_SEARCH_OPTIONS_OID, LDAP_SERVER_SET_CORRELATION_ID_OID, LDAP_SERVER_SHOW_DELETED_OID,
+    LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_TREE_DELETE_OID, PolicyHints, PolicyHintsDeprecated, SdFlags,
+    SearchOptions, SearchOptionsFlags, UNICODE_PWD, decode_unicode_pwd, extended_dn, filter_security_descriptor,
 };
 use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
@@ -1986,6 +1986,9 @@ fn is_supported(oid: &str) -> bool {
         LDAP_SERVER_POLICY_HINTS_OID,
         LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID,
         LDAP_SERVER_SD_FLAGS_OID,
+        // Accepted and ignored, as nothing a client sees depends on them.
+        LDAP_SERVER_LAZY_COMMIT_OID,
+        LDAP_SERVER_SET_CORRELATION_ID_OID,
         MANAGE_DSA_IT_OID,
     ]
     .contains(&oid)
@@ -2154,6 +2157,8 @@ fn root_dse(directory: &Directory) -> Entry {
                 LDAP_SERVER_POLICY_HINTS_OID,
                 LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID,
                 LDAP_SERVER_SD_FLAGS_OID,
+                LDAP_SERVER_LAZY_COMMIT_OID,
+                LDAP_SERVER_SET_CORRELATION_ID_OID,
                 MANAGE_DSA_IT_OID,
             ],
         ),
