@@ -1,4 +1,4 @@
-//! The stubs of read-only samr methods ([MS-SAMR] 3.1.5).
+//! The stubs of the samr methods this crate implements ([MS-SAMR] 3.1.5).
 
 use ironmsrpc_core::{DecodeResult, EncodeResult, Uuid};
 use ironmsrpc_ndr::{
@@ -42,6 +42,8 @@ pub const OPNUM_QUERY_INFORMATION_USER2: u16 = 47;
 pub const OPNUM_QUERY_INFORMATION_DOMAIN2: u16 = 46;
 pub const OPNUM_QUERY_INFORMATION_GROUP: u16 = 20;
 pub const OPNUM_QUERY_INFORMATION_ALIAS: u16 = 28;
+pub const OPNUM_CREATE_USER2_IN_DOMAIN: u16 = 50;
+pub const OPNUM_DELETE_USER: u16 = 35;
 
 /// Access rights ([MS-SAMR] 2.2.1).
 pub mod access {
@@ -62,6 +64,8 @@ pub mod access {
     pub const GROUP_READ_INFORMATION: u32 = 0x0001;
     pub const ALIAS_READ_INFORMATION: u32 = 0x0008;
     pub const ALIAS_LIST_MEMBERS: u32 = 0x0004;
+    pub const DOMAIN_CREATE_USER: u32 = 0x0010;
+    pub const DELETE: u32 = 0x0001_0000;
 }
 
 /// Well-known RIDs: groups of an account domain, and aliases of the `Builtin` domain (S-1-5-32).
@@ -97,6 +101,7 @@ pub mod status {
     pub const SOME_NOT_MAPPED: u32 = 0x0000_0107;
     /// None of the names or RIDs were found.
     pub const NONE_MAPPED: u32 = 0xC000_0073;
+    pub const USER_EXISTS: u32 = 0xC000_0063;
 }
 
 /// `RID_ADMINISTRATOR`: the built-in administrator.
@@ -821,4 +826,27 @@ pub fn query_information_alias_response(
 ) -> DecodeResult<(Option<AliasInfoBuffer>, u32)> {
     let mut d = NdrDecoder::new(syntax, stub);
     Ok((d.read_value()?, d.read_value()?))
+}
+
+/// `SamrCreateUser2InDomain` request: `account_type` is one of the [`user_account_control`] account types
+/// (`NORMAL_ACCOUNT`, `WORKSTATION_TRUST_ACCOUNT`, ...).
+pub fn create_user2_stub(
+    syntax: NdrSyntax,
+    domain: &ContextHandle,
+    name: &str,
+    account_type: u32,
+    desired_access: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(domain)?;
+    e.write_value(&RpcUnicodeString::from(name))?;
+    e.write_value(&account_type)?;
+    e.write_value(&desired_access)?;
+    Ok(e.into_inner())
+}
+
+/// `SamrCreateUser2InDomain` response: the user's handle, the access granted, its RID and the NTSTATUS.
+pub fn create_user2_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(ContextHandle, u32, u32, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?, d.read_value()?, d.read_value()?))
 }

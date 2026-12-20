@@ -1,38 +1,48 @@
-//! Live, read-only tests against a Windows server over the `samr` named pipe. They do nothing unless
-//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
+//! Live tests against a Windows server over the `samr` named pipe. They do nothing unless
+//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. One
+//! creates a disabled account `irt<pid>` in the server's account domain (the domain, on a domain controller) and
+//! deletes it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ironmsrpc_samr::{
     DomainInfoBuffer, PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, SAMR, SamClient, access, account,
-    domain_information_class, rid, sid_type, user_account_control,
+    domain_information_class, rid, sid_type, status, user_account_control,
 };
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
-use ironmsrpc_tokio::{RpcClient, smb};
+use ironmsrpc_tokio::{Error, PipeTransport, RpcClient, smb};
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn domains_and_users() {
+/// A samr client over the `samr` pipe of the configured server, and the configured user name.
+async fn connect() -> Option<(SamClient<PipeTransport>, String)> {
     let (Some(server), Some(user), Some(password)) = (
         env("IRONMSRPC_TEST_SERVER"),
         env("IRONMSRPC_TEST_USER"),
         env("IRONMSRPC_TEST_PASSWORD"),
     ) else {
-        return;
+        return None;
     };
     let client = smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
         .await
         .expect("SMB connect");
     let session = client
-        .authenticate(&smb::Credentials::new(user, password))
+        .authenticate(&smb::Credentials::new(user.clone(), password))
         .await
         .expect("SMB session");
     let ipc = session.tree_connect("IPC$").await.expect("IPC$");
     let binder = Binder::new(BindConfig::new(vec![SAMR])).unwrap();
-    let sam = SamClient::new(RpcClient::connect_pipe(&ipc, PIPE, binder).await.expect("bind samr"));
+    let rpc = RpcClient::connect_pipe(&ipc, PIPE, binder).await.expect("bind samr");
+    Some((SamClient::new(rpc), user))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn domains_and_users() {
+    let Some((sam, _)) = connect().await else {
+        return;
+    };
 
     let server = sam
         .connect(access::SAM_SERVER_CONNECT | access::SAM_SERVER_ENUMERATE_DOMAINS | access::SAM_SERVER_LOOKUP_DOMAIN)
@@ -202,6 +212,79 @@ async fn domains_and_users() {
     assert!(information.admin_comment.0.is_some(), "{information:?}");
     sam.close(&alias).await.expect("close the alias");
     sam.close(&builtin_domain).await.expect("close Builtin");
+    sam.close(&domain).await.expect("close the domain");
+    sam.close(&server).await.expect("close the server");
+    sam.into_rpc().close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn create_and_delete_a_user() {
+    let Some((sam, _)) = connect().await else {
+        return;
+    };
+    let server = sam
+        .connect(access::SAM_SERVER_CONNECT | access::SAM_SERVER_ENUMERATE_DOMAINS | access::SAM_SERVER_LOOKUP_DOMAIN)
+        .await
+        .expect("SamrConnect");
+    let domains = sam.enumerate_domains(&server).await.expect("domains");
+    let account_domain = domains.iter().find(|d| *d != "Builtin").expect("the account domain");
+    let sid = sam.lookup_domain(&server, account_domain).await.expect("lookup");
+    let domain = sam
+        .open_domain(&server, &sid, access::DOMAIN_CREATE_USER | access::DOMAIN_LOOKUP)
+        .await
+        .expect("SamrOpenDomain");
+
+    let name = format!("irt{}", std::process::id());
+    let (user, rid) = sam
+        .create_user(
+            &domain,
+            &name,
+            user_account_control::NORMAL_ACCOUNT,
+            access::USER_READ_GENERAL
+                | access::USER_READ_PREFERENCES
+                | access::USER_READ_LOGON
+                | access::USER_READ_ACCOUNT
+                | access::DELETE,
+        )
+        .await
+        .expect("SamrCreateUser2InDomain");
+    let again = sam
+        .create_user(
+            &domain,
+            &name,
+            user_account_control::NORMAL_ACCOUNT,
+            access::USER_READ_GENERAL,
+        )
+        .await;
+    let looked_up = sam.lookup_names(&domain, &[&name]).await;
+    let information = sam.user_information(&user).await;
+    // Delete before checking, so that a failed check leaves nothing behind.
+    sam.delete_user(&user).await.expect("SamrDeleteUser");
+
+    assert!(
+        matches!(
+            again,
+            Err(Error::Status {
+                status: status::USER_EXISTS,
+                ..
+            })
+        ),
+        "{again:?}"
+    );
+    assert_eq!(looked_up.expect("SamrLookupNamesInDomain")[0].rid, rid);
+    let information = information.expect("SamrQueryInformationUser2");
+    assert_eq!(information.user_name.0.as_deref(), Some(name.as_str()));
+    assert_ne!(
+        information.user_account_control & user_account_control::ACCOUNT_DISABLED,
+        0
+    );
+    // A name nobody has maps to nothing.
+    let gone = sam
+        .lookup_names(&domain, &[&name])
+        .await
+        .expect("SamrLookupNamesInDomain");
+    assert!(gone.is_empty(), "{gone:?}");
+
     sam.close(&domain).await.expect("close the domain");
     sam.close(&server).await.expect("close the server");
     sam.into_rpc().close().await.unwrap();

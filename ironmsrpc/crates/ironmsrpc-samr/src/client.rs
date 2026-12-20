@@ -1,4 +1,4 @@
-//! The read-only samr calls on an `ironmsrpc-tokio` connection.
+//! The samr calls on an `ironmsrpc-tokio` connection.
 
 use ironmsrpc_core::EncodeResult;
 use ironmsrpc_ndr::{ContextHandle, NdrSyntax, RpcSid};
@@ -6,14 +6,15 @@ use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
     AliasGeneralInformation, AliasInfoBuffer, DomainInfoBuffer, Entry, EnumerationResponse, GroupGeneralInformation,
-    GroupInfoBuffer, GroupMembership, LookedUp, OPNUM_CLOSE_HANDLE, OPNUM_CONNECT, OPNUM_ENUMERATE_ALIASES_IN_DOMAIN,
-    OPNUM_ENUMERATE_DOMAINS_IN_SAM_SERVER, OPNUM_ENUMERATE_GROUPS_IN_DOMAIN, OPNUM_ENUMERATE_USERS_IN_DOMAIN,
-    OPNUM_GET_ALIAS_MEMBERSHIP, OPNUM_GET_GROUPS_FOR_USER, OPNUM_GET_MEMBERS_IN_ALIAS, OPNUM_GET_MEMBERS_IN_GROUP,
+    GroupInfoBuffer, GroupMembership, LookedUp, OPNUM_CLOSE_HANDLE, OPNUM_CONNECT, OPNUM_CREATE_USER2_IN_DOMAIN,
+    OPNUM_DELETE_USER, OPNUM_ENUMERATE_ALIASES_IN_DOMAIN, OPNUM_ENUMERATE_DOMAINS_IN_SAM_SERVER,
+    OPNUM_ENUMERATE_GROUPS_IN_DOMAIN, OPNUM_ENUMERATE_USERS_IN_DOMAIN, OPNUM_GET_ALIAS_MEMBERSHIP,
+    OPNUM_GET_GROUPS_FOR_USER, OPNUM_GET_MEMBERS_IN_ALIAS, OPNUM_GET_MEMBERS_IN_GROUP,
     OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER, OPNUM_LOOKUP_IDS_IN_DOMAIN, OPNUM_LOOKUP_NAMES_IN_DOMAIN, OPNUM_OPEN_ALIAS,
     OPNUM_OPEN_DOMAIN, OPNUM_OPEN_GROUP, OPNUM_OPEN_USER, OPNUM_QUERY_INFORMATION_ALIAS,
     OPNUM_QUERY_INFORMATION_DOMAIN2, OPNUM_QUERY_INFORMATION_GROUP, OPNUM_QUERY_INFORMATION_USER2, SAMR,
-    UserAllInformation, connect_stub, enumerate_domains_stub, enumerate_stub, enumerate_users_stub,
-    get_alias_membership_response, get_alias_membership_stub, get_groups_for_user_response,
+    UserAllInformation, connect_stub, create_user2_response, create_user2_stub, enumerate_domains_stub, enumerate_stub,
+    enumerate_users_stub, get_alias_membership_response, get_alias_membership_stub, get_groups_for_user_response,
     get_members_in_alias_response, get_members_in_group_response, handle_response, handle_stub, lookup_domain_response,
     lookup_domain_stub, lookup_ids_response, lookup_ids_stub, lookup_names_response, lookup_names_stub,
     open_account_stub, open_domain_stub, open_user_stub, query_general_information_stub,
@@ -332,5 +333,34 @@ impl<T: Transport> SamClient<T> {
         let AliasInfoBuffer::General(information) =
             information.ok_or_else(|| Error::Protocol(String::from("SamrQueryInformationAlias returned nothing")))?;
         Ok(information)
+    }
+
+    /// `SamrCreateUser2InDomain` (with [`DOMAIN_CREATE_USER`](crate::access::DOMAIN_CREATE_USER) on the
+    /// domain): a new, disabled account of `account_type` (such as
+    /// [`user_account_control::NORMAL_ACCOUNT`](crate::user_account_control::NORMAL_ACCOUNT)); its handle and
+    /// RID.
+    pub async fn create_user(
+        &self,
+        domain: &ContextHandle,
+        name: &str,
+        account_type: u32,
+        desired_access: u32,
+    ) -> Result<(ContextHandle, u32)> {
+        let (syntax, stub) = self
+            .call(OPNUM_CREATE_USER2_IN_DOMAIN, |s| {
+                create_user2_stub(s, domain, name, account_type, desired_access)
+            })
+            .await?;
+        let (handle, _granted, rid, status) = create_user2_response(syntax, &stub)?;
+        check("SamrCreateUser2InDomain", status)?;
+        Ok((handle, rid))
+    }
+
+    /// `SamrDeleteUser` (with [`DELETE`](crate::access::DELETE) access): deletes the account and closes its
+    /// handle.
+    pub async fn delete_user(&self, user: &ContextHandle) -> Result<()> {
+        let (syntax, stub) = self.call(OPNUM_DELETE_USER, |s| handle_stub(s, user)).await?;
+        let (_, status) = handle_response(syntax, &stub)?;
+        check("SamrDeleteUser", status)
     }
 }

@@ -1,14 +1,15 @@
 # ironmsrpc-samr
 
-A read-only part of the Security Account Manager Remote Protocol ([MS-SAMR], interface `samr` v1.0) on top of
-IronMSRPC: `SamrConnect`, `SamrCloseHandle`, `SamrEnumerateDomainsInSamServer`, `SamrLookupDomainInSamServer`,
+Part of the Security Account Manager Remote Protocol ([MS-SAMR], interface `samr` v1.0) on top of IronMSRPC:
+`SamrConnect`, `SamrCloseHandle`, `SamrEnumerateDomainsInSamServer`, `SamrLookupDomainInSamServer`,
 `SamrOpenDomain`, `SamrQueryInformationDomain2` (password and lockout policies, general information),
 `SamrEnumerateUsersInDomain`, `SamrEnumerateGroupsInDomain`, `SamrEnumerateAliasesInDomain`,
 `SamrLookupNamesInDomain`, `SamrLookupIdsInDomain`, `SamrOpenUser`, `SamrQueryInformationUser2`
 (`UserAllInformation`: names, account control, logon and password times and counts), `SamrGetGroupsForUser`,
 `SamrOpenGroup`, `SamrQueryInformationGroup`, `SamrGetMembersInGroup`, `SamrOpenAlias`,
-`SamrQueryInformationAlias`, `SamrGetMembersInAlias` and `SamrGetAliasMembership`, with `RPC_SID` and the
-well-known RIDs.
+`SamrQueryInformationAlias`, `SamrGetMembersInAlias`, `SamrGetAliasMembership`, and to manage accounts
+`SamrCreateUser2InDomain` (a new account is disabled, without a password) and `SamrDeleteUser`, with `RPC_SID`
+and the well-known RIDs.
 
 The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
 default), `SamClient` makes the calls on an `ironmsrpc-tokio` connection, usually the `\PIPE\samr` named pipe.
