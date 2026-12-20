@@ -146,6 +146,17 @@ sends an abandon request, and the task forgets its channel.
 
 Rebinding an open connection is not supported: the bind happens once, before the task starts.
 
+### Referrals
+
+The client reports referrals and never follows them itself: chasing one means opening a connection to another
+server and authenticating there, which the application has to allow. `ReferralFollower` does it on request,
+for searches. It runs the search, then works through a queue of references (each a list of alternative URLs,
+tried in order until one works) and referrals, up to a hop limit, skipping URLs already visited. Each URL
+becomes the search to send there (`LdapUrl::continue_search`: the URL's DN, scope and filter, else the
+original's) and a connection opened from the template configuration, cached by address and TLS mode. A URL
+with a critical extension is refused, as RFC 4516 requires. Failures of the first search other than a referral
+are errors; failures of followed URLs are collected with the entries.
+
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511#section-5.1
 [RFC 4515]: https://www.rfc-editor.org/rfc/rfc4515

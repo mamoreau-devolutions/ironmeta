@@ -5,7 +5,7 @@ use std::time::Duration;
 use ironldap_connector::{Credentials, SaslMechanism, SecurityLayer};
 
 /// How the connection is protected by TLS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TlsMode {
     /// Plain LDAP (port 389). SASL binds protect the messages with a security layer.
     #[default]

@@ -1,0 +1,245 @@
+//! Following referrals and continuation references ([RFC 4511] 4.1.10 and 4.5.3).
+//!
+//! The client never follows them on its own: a search yields [`SearchItem::Reference`]s, and an operation the
+//! server refers elsewhere fails with `referral` (10), whose URLs [`Error::referrals`] returns.
+//! [`ReferralFollower`] is the opt-in: it runs a search and the searches its references and referrals point
+//! to, on connections it opens with the settings of a template configuration.
+//!
+//! [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use ironldap_pdu::{Control, LdapUrl, ResultCode, SearchRequest, SearchResultEntry};
+use tokio::sync::Mutex;
+
+use crate::{Client, ClientConfig, Error, Response, Result, SearchItem, TlsMode};
+
+/// Maps the host and port of a referral URL to the address to connect to (split DNS, test labs).
+pub type AddressMap = Arc<dyn Fn(&str, u16) -> (String, u16) + Send + Sync>;
+
+/// Follows referrals and continuation references, with a hop limit and a connection per server.
+///
+/// Followed connections use the template's authentication and TLS options. A URL's `ldaps` scheme gives LDAPS;
+/// `ldap` keeps the template's mode, StartTLS when the template uses LDAPS, so following never drops TLS. For
+/// Kerberos, the SPN comes from each server's rootDSE unless the template's credentials set one, which then
+/// applies to every server.
+pub struct ReferralFollower {
+    template: ClientConfig,
+    hop_limit: usize,
+    address_map: Option<AddressMap>,
+    clients: Mutex<HashMap<(String, u16, TlsMode), Client>>,
+}
+
+impl core::fmt::Debug for ReferralFollower {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReferralFollower")
+            .field("host", &self.template.host)
+            .field("hop_limit", &self.hop_limit)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The result of a search with its references followed.
+#[derive(Debug)]
+pub struct FollowedSearch {
+    /// Entries from every server, in the order they arrived.
+    pub entries: Vec<SearchResultEntry>,
+    /// The final result of the first search, unless it was a referral.
+    pub done: Option<Response>,
+    /// URLs followed successfully.
+    pub followed: Vec<String>,
+    /// References and referrals that could not be followed: their URLs (alternatives of one another) and the
+    /// last error.
+    pub failed: Vec<(Vec<String>, Error)>,
+}
+
+impl ReferralFollower {
+    /// A follower whose connections use `template` (its host and port are the default for URLs without a
+    /// host), up to 5 hops from the first server.
+    pub fn new(template: ClientConfig) -> Self {
+        Self {
+            template,
+            hop_limit: 5,
+            address_map: None,
+            clients: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[must_use]
+    pub fn with_hop_limit(mut self, hop_limit: usize) -> Self {
+        self.hop_limit = hop_limit;
+        self
+    }
+
+    /// Connects to `map(host, port)` instead of the URL's host and port; certificates are still checked
+    /// against the URL's host unless the template sets a server name.
+    #[must_use]
+    pub fn with_address_map(mut self, map: AddressMap) -> Self {
+        self.address_map = Some(map);
+        self
+    }
+
+    /// The configuration of a connection to `url`.
+    pub fn config_for(&self, url: &LdapUrl) -> ClientConfig {
+        let mut config = self.template.clone();
+        config.tls = match (url.secure, self.template.tls) {
+            (true, _) => TlsMode::Ldaps,
+            (false, TlsMode::Ldaps) => TlsMode::StartTls,
+            (false, mode) => mode,
+        };
+        if let Some(host) = &url.host {
+            let port = url.port.unwrap_or_else(|| config.tls.default_port());
+            let (address, port) = match &self.address_map {
+                Some(map) => map(host, port),
+                None => (host.clone(), port),
+            };
+            if address != *host && config.tls_options.server_name.is_none() {
+                config.tls_options.server_name = Some(host.clone());
+            }
+            config.host = address;
+            config.port = Some(port);
+        } else if config.tls != self.template.tls {
+            config.port = Some(url.port.unwrap_or_else(|| config.tls.default_port()));
+        }
+        config
+    }
+
+    /// A connection to the server of `url`, opened once and reused.
+    pub async fn connect(&self, url: &LdapUrl) -> Result<Client> {
+        if let Some(extension) = url.critical_extension() {
+            return Err(Error::Config(format!(
+                "the URL has the critical extension {:?}, which is not supported",
+                extension.name
+            )));
+        }
+        let config = self.config_for(url);
+        let key = (config.host.to_ascii_lowercase(), config.port(), config.tls);
+        let mut clients = self.clients.lock().await;
+        if let Some(client) = clients.get(&key)
+            && !client.is_closed()
+        {
+            return Ok(client.clone());
+        }
+        let client = Client::connect(&config).await?;
+        clients.insert(key, client.clone());
+        Ok(client)
+    }
+
+    /// Runs `request` on `client`, then follows its continuation references and referrals. A failure of the
+    /// first search other than a referral is an error; failures of followed searches are in
+    /// [`FollowedSearch::failed`].
+    pub async fn search(
+        &self,
+        client: &Client,
+        request: SearchRequest,
+        controls: Vec<Control>,
+    ) -> Result<FollowedSearch> {
+        let mut out = FollowedSearch {
+            entries: Vec::new(),
+            done: None,
+            followed: Vec::new(),
+            failed: Vec::new(),
+        };
+        let mut queue = VecDeque::new();
+        match run(client, &request, &controls, &mut out.entries).await {
+            Ok((references, done)) => {
+                out.done = Some(done);
+                queue.extend(references.into_iter().map(|urls| (urls, 1)));
+            }
+            Err(error) => match error.referrals() {
+                Some(urls) => queue.push_back((urls.to_vec(), 1)),
+                None => return Err(error),
+            },
+        }
+
+        let mut visited = HashSet::new();
+        while let Some((urls, depth)) = queue.pop_front() {
+            if depth > self.hop_limit {
+                let error = Error::Config(format!("more than {} referral hops", self.hop_limit));
+                out.failed.push((urls, error));
+                continue;
+            }
+            let mut last_error = None;
+            for uri in &urls {
+                if !visited.insert(uri.clone()) {
+                    last_error = None;
+                    break;
+                }
+                match self.follow(uri, &request, &controls, &mut out.entries).await {
+                    Ok(references) => {
+                        out.followed.push(uri.clone());
+                        queue.extend(references.into_iter().map(|urls| (urls, depth + 1)));
+                        last_error = None;
+                        break;
+                    }
+                    Err(error) => match error.referrals() {
+                        Some(next) => {
+                            queue.push_back((next.to_vec(), depth + 1));
+                            last_error = None;
+                            break;
+                        }
+                        None => {
+                            tracing::debug!(%uri, %error, "referral not followed");
+                            last_error = Some(error);
+                        }
+                    },
+                }
+            }
+            if let Some(error) = last_error {
+                out.failed.push((urls, error));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn follow(
+        &self,
+        uri: &str,
+        original: &SearchRequest,
+        controls: &[Control],
+        entries: &mut Vec<SearchResultEntry>,
+    ) -> Result<Vec<Vec<String>>> {
+        let url = LdapUrl::parse(uri).map_err(|e| Error::Config(e.to_string()))?;
+        let request = url
+            .continue_search(original)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        let client = self.connect(&url).await?;
+        let (references, _) = run(&client, &request, controls, entries).await?;
+        Ok(references)
+    }
+}
+
+/// Runs one search: its entries go to `entries`, its references are returned.
+async fn run(
+    client: &Client,
+    request: &SearchRequest,
+    controls: &[Control],
+    entries: &mut Vec<SearchResultEntry>,
+) -> Result<(Vec<Vec<String>>, Response)> {
+    let mut search = client.search(request.clone(), controls.to_vec()).await?;
+    let mut references = Vec::new();
+    while let Some(item) = search.next().await? {
+        match item {
+            SearchItem::Entry(entry) => entries.push(entry),
+            SearchItem::Reference(urls) => references.push(urls),
+        }
+    }
+    let done = search
+        .done()
+        .cloned()
+        .ok_or_else(|| Error::Protocol(String::from("search without a result")))?;
+    Ok((references, done))
+}
+
+impl Error {
+    /// The referral URLs of an operation the server referred elsewhere (`referral`, 10).
+    pub fn referrals(&self) -> Option<&[String]> {
+        match self {
+            Self::Operation { result, .. } if result.result_code == ResultCode::REFERRAL => {
+                result.referral.as_deref().filter(|r| !r.is_empty())
+            }
+            _ => None,
+        }
+    }
+}

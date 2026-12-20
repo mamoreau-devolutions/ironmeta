@@ -16,6 +16,8 @@ BER primitives of `ironldap-core`.
   DirSync, extended DN, search options, tree delete, ASQ, quota, policy hints, search hints, …).
 - `extended`: StartTLS, "Who am I?", fast bind, TTL refresh, batched requests, password modify, cancel,
   and the Notice of Disconnection.
+- `LdapUrl`: LDAP URLs ([RFC 4516]), the form of referrals and continuation references, and
+  `LdapUrl::continue_search` for the search to send where one points.
 
 This crate performs no I/O.
 
@@ -24,3 +26,4 @@ This crate performs no I/O.
 [RFC 2696]: https://www.rfc-editor.org/rfc/rfc2696
 [RFC 2891]: https://www.rfc-editor.org/rfc/rfc2891
 [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+[RFC 4516]: https://www.rfc-editor.org/rfc/rfc4516

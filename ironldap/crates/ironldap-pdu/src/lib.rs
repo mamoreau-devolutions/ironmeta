@@ -8,6 +8,7 @@ mod filter;
 mod message;
 mod ops;
 mod result;
+mod url;
 
 pub use common::MAX_INT;
 pub use controls::{Control, ControlValue, find_control};
@@ -27,3 +28,4 @@ pub use ops::{
     SearchRequest, SearchResultEntry, SearchResultReference, SearchScope,
 };
 pub use result::{LdapResult, ResultCode};
+pub use url::{LdapUrl, UrlExtension, UrlParseError};

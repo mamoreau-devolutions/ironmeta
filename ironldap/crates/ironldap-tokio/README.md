@@ -15,6 +15,10 @@ The Tokio LDAP client on top of `ironldap-connector`:
 - Add, modify, delete, modify DN, compare, extended operations, "Who am I?", rootDSE, abandon, unbind.
 - A Notice of Disconnection, or any loss of the connection, fails the requests in progress with
   `Error::Closed`.
+- Referrals are never followed on their own: searches yield `SearchItem::Reference`s and `Error::referrals`
+  gives the URLs of a `referral` result. `ReferralFollower` is the opt-in: it runs a search and the searches
+  its references and referrals point to, with a hop limit, on connections opened from a template
+  configuration (an `ldap` URL never drops a TLS template's protection), and an optional address map.
 
 ```rust,ignore
 use ironldap_tokio::{Auth, Client, ClientConfig, connector::Credentials};

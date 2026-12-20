@@ -1,6 +1,6 @@
 //! Live tests of the client against an Active Directory domain controller: NTLM with a sealing layer and a paged
 //! search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with a simple bind, and LDAPS with
-//! the channel binding.
+//! the channel binding, and referrals.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -10,7 +10,9 @@
 
 use ironldap_connector::{Credentials, SaslMechanism, SspiPackage};
 use ironldap_pdu::{Filter, SearchRequest, SearchScope};
-use ironldap_tokio::{Auth, Client, ClientConfig, SearchItem, TlsMode};
+use std::sync::Arc;
+
+use ironldap_tokio::{Auth, Client, ClientConfig, ReferralFollower, SearchItem, TlsMode};
 
 struct Lab {
     host: String,
@@ -168,4 +170,61 @@ async fn ldaps_channel_binding() {
     assert!(client.is_tls() && !client.has_sasl_layer());
     assert_identity(&client.who_am_i().await.unwrap(), &lab);
     client.unbind().unwrap();
+}
+
+/// A subtree search from the domain root finds the DNS zones only through the continuation references to the
+/// application partitions; the follower reaches them. A DN outside the forest gets a referral.
+#[tokio::test]
+async fn referrals() {
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let request = SearchRequest::new(
+        &base,
+        SearchScope::WholeSubtree,
+        "(objectClass=dnsZone)".parse::<Filter>().unwrap(),
+    )
+    .with_attributes(["name"]);
+
+    let mut search = client.search(request.clone(), Vec::new()).await.unwrap();
+    let (mut entries, mut references) = (0, Vec::new());
+    while let Some(item) = search.next().await.unwrap() {
+        match item {
+            SearchItem::Entry(_) => entries += 1,
+            SearchItem::Reference(urls) => references.extend(urls),
+        }
+    }
+    assert!(!references.is_empty(), "no continuation reference");
+
+    // The partitions' DNS names may not resolve here: connect to the test server for every host.
+    let (host, port) = (lab.host.clone(), lab.port);
+    let map = Arc::new(move |_: &str, _: u16| (host.clone(), port));
+    let follower = ReferralFollower::new(config).with_address_map(map);
+    let followed = follower.search(&client, request, Vec::new()).await.unwrap();
+    assert!(followed.done.is_some());
+    assert!(!followed.followed.is_empty());
+    assert!(
+        followed.entries.len() > entries,
+        "following found {} zones, the plain search {entries}",
+        followed.entries.len()
+    );
+    assert!(followed.entries.iter().any(|e| e.object_name.contains("DnsZones")));
+
+    let outside = SearchRequest::new(
+        "DC=ironldap-referral,DC=invalid",
+        SearchScope::BaseObject,
+        Filter::present("objectClass"),
+    );
+    let error = client
+        .search(outside, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    let urls = error.referrals().expect("a referral");
+    assert!(urls[0].contains("ironldap-referral.invalid"), "{urls:?}");
 }
