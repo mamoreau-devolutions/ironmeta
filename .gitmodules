@@ -6,3 +6,7 @@
 	path = sspi-rs
 	url = https://github.com/Devolutions/sspi-rs.git
 	branch = ironmeta
+[submodule "ironrdp"]
+	path = ironrdp
+	url = https://github.com/Devolutions/IronRDP.git
+	branch = ironmeta

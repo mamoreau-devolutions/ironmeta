@@ -8,8 +8,8 @@ members = [
     "ironldap/crates/*",
     "ironmsrpc/crates/*",
 ]
-# ironposh and sspi-rs are git submodules with their own workspaces and CI (see the README).
-exclude = ["ironsql/fuzz", "ironposh", "sspi-rs"]
+# ironposh, sspi-rs and ironrdp are git submodules with their own workspaces and CI (see the README).
+exclude = ["ironsql/fuzz", "ironposh", "sspi-rs", "ironrdp"]
 resolver = "3"
 
 [workspace.package]

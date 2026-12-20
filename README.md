@@ -12,6 +12,7 @@ is updated once for all of them, and the same patterns apply everywhere.
 | [ironmsrpc](ironmsrpc) | MS-RPC: DCE/RPC ([C706]) with the Microsoft extensions ([MS-RPCE]) (skeleton) |
 | [ironposh](ironposh) | PowerShell remoting ([MS-PSRP] over WinRM) (git submodule, see below) |
 | [sspi-rs](sspi-rs) | Windows authentication: NTLM, Kerberos, Negotiate, smart cards, LAPS (git submodule, see below) |
+| [ironrdp](ironrdp) | [IronRDP], the Remote Desktop Protocol: client, server, codecs, web client (git submodule, see below) |
 
 ## Layout
 
@@ -26,6 +27,7 @@ clippy.toml            clippy settings
   <project>.yml        project-specific jobs (feature combinations, fuzzing, integration tests)
 ironposh/              git submodule (Devolutions/ironposh, branch ironmeta)
 sspi-rs/               git submodule (Devolutions/sspi-rs, branch ironmeta)
+ironrdp/               git submodule (Devolutions/IronRDP, branch ironmeta)
 <project>/
   README.md            what the project does, how to test it, known limitations
   ARCHITECTURE.md      crate layering and design notes
@@ -36,7 +38,7 @@ sspi-rs/               git submodule (Devolutions/sspi-rs, branch ironmeta)
 
 ## Submodules
 
-[ironposh] and [sspi-rs] remain their own repositories, with their own workspaces, lockfiles, lints and CI.
+[ironposh], [sspi-rs] and [IronRDP] remain their own repositories, with their own workspaces, lockfiles, lints and CI.
 They are git submodules that follow an `ironmeta` branch of each repository, so changes made from here go to
 that branch, never straight to `master`:
 
