@@ -16,7 +16,9 @@ The sans-I/O SSH client sequence. Implemented so far:
   keepalives, algorithm lists, ...), and `HostConfig::apply` sets what maps onto `Config` (algorithm lists
   with the `+` / `-` / `^` modifiers, `PreferredAuthentications`, `GSSAPIAuthentication`, keepalives,
   `RekeyLimit`). `Include` is followed through a callback that loads the files (`parse_with_includes`, read in place as
-  OpenSSH does, 16 levels deep at most); `Match` sections are reported and skipped.
+  OpenSSH does, 16 levels deep at most); `Match` takes `all`, `host` (against
+  the `HostName` set so far, as OpenSSH's does) and `originalhost`, each negatable with `!`; a `Match` with
+  another criterion (`exec`, `user`, ...) is reported and its section skipped.
 - `ServerConnector`: a sans-I/O SSH server for tests (`curve25519-sha256`, Ed25519 host key, strict key
   exchange, rekeying either way, `password` and `publickey` against fixed credentials, session channels whose
   `exec` and `subsystem` requests the application answers, `direct-tcpip` channels to allowed targets, `tcpip-forward` with `forwarded-tcpip` channels the application

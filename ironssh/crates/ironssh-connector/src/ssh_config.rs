@@ -19,9 +19,55 @@ pub struct SshConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Section {
-    /// `None` for the options before the first `Host`, which apply to every host.
+    /// `None` for the options before the first `Host`, which apply to every host (and for `Match`).
     patterns: Option<Vec<String>>,
+    /// The criteria of a `Match` section, all of which must hold.
+    criteria: Option<Vec<Criterion>>,
     options: Vec<(Keyword, Vec<String>)>,
+}
+
+/// A supported `Match` criterion, `!` negating it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Criterion {
+    negated: bool,
+    kind: CriterionKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CriterionKind {
+    All,
+    /// Against the host name (`HostName` from the sections before, or the name as given).
+    Host(Vec<String>),
+    /// Against the name as given.
+    OriginalHost(Vec<String>),
+}
+
+/// Parses the arguments of `Match`, or says which criterion is not supported.
+fn parse_criteria(args: &[String]) -> Result<Vec<Criterion>, String> {
+    let mut criteria = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (negated, name) = match arg.strip_prefix('!') {
+            Some(name) => (true, name),
+            None => (false, arg.as_str()),
+        };
+        let mut list = |name: &str| {
+            args.next()
+                .map(|patterns| patterns.split(',').map(str::to_owned).collect::<Vec<_>>())
+                .ok_or_else(|| format!("`Match {name}` without patterns"))
+        };
+        let kind = match name.to_ascii_lowercase().as_str() {
+            "all" => CriterionKind::All,
+            "host" => CriterionKind::Host(list(name)?),
+            "originalhost" => CriterionKind::OriginalHost(list(name)?),
+            other => return Err(format!("`Match {other}` is not supported: section skipped")),
+        };
+        criteria.push(Criterion { negated, kind });
+    }
+    if criteria.is_empty() {
+        return Err("`Match` without criteria: section skipped".to_owned());
+    }
+    Ok(criteria)
 }
 
 /// The keywords that [`HostConfig`] holds.
@@ -163,13 +209,24 @@ impl Parser {
                     }
                     self.sections.push(Section {
                         patterns: Some(args),
+                        criteria: None,
                         options: Vec::new(),
                     });
                 }
-                "match" => {
-                    in_match = true;
-                    warn("`Match` sections are not supported: skipped".to_owned());
-                }
+                "match" => match parse_criteria(&args) {
+                    Ok(criteria) => {
+                        in_match = false;
+                        self.sections.push(Section {
+                            patterns: None,
+                            criteria: Some(criteria),
+                            options: Vec::new(),
+                        });
+                    }
+                    Err(message) => {
+                        in_match = true;
+                        warn(message);
+                    }
+                },
                 _ if in_match => {}
                 "include" if args.is_empty() => warn("`Include` without a value".to_owned()),
                 "include" if depth >= MAX_INCLUDE_DEPTH => {
@@ -186,15 +243,22 @@ impl Parser {
                             }
                         }
                     }
-                    let current = self.sections.last().and_then(|section| section.patterns.clone());
+                    let current = self
+                        .sections
+                        .last()
+                        .map(|section| (section.patterns.clone(), section.criteria.clone()));
                     for (name, text) in files {
                         self.parse(&text, Some(&name), depth + 1, include);
                     }
                     // Back in this file: its lines belong to its own section, not the included file's last.
-                    let changed = self.sections.last().is_some_and(|section| section.patterns != current);
-                    if changed {
+                    let after = self
+                        .sections
+                        .last()
+                        .map(|section| (section.patterns.clone(), section.criteria.clone()));
+                    if let Some((patterns, criteria)) = current.filter(|current| Some(current) != after.as_ref()) {
                         self.sections.push(Section {
-                            patterns: current,
+                            patterns,
+                            criteria,
                             options: Vec::new(),
                         });
                     }
@@ -232,6 +296,7 @@ impl SshConfig {
         let mut parser = Parser {
             sections: vec![Section {
                 patterns: None,
+                criteria: None,
                 options: Vec::new(),
             }],
             warnings: Vec::new(),
@@ -256,6 +321,25 @@ impl SshConfig {
                 .is_some_and(|patterns| !patterns_match(patterns, host))
             {
                 continue;
+            }
+            if let Some(criteria) = &section.criteria {
+                // `Match host` sees the `HostName` set so far, as OpenSSH's does (after its substitution).
+                let host_name = values
+                    .iter()
+                    .find(|(k, _)| *k == Keyword::HostName)
+                    .and_then(|(_, args)| args.first())
+                    .map_or_else(|| host.to_owned(), |name| expand(name, host, host, None, None));
+                let holds = criteria.iter().all(|criterion| {
+                    let matched = match &criterion.kind {
+                        CriterionKind::All => true,
+                        CriterionKind::Host(patterns) => patterns_match(patterns, &host_name),
+                        CriterionKind::OriginalHost(patterns) => patterns_match(patterns, host),
+                    };
+                    matched != criterion.negated
+                });
+                if !holds {
+                    continue;
+                }
             }
             for (keyword, args) in &section.options {
                 if keyword.accumulates() || !values.iter().any(|(k, _)| k == keyword) {
@@ -569,7 +653,7 @@ Host web-test
     Ciphers -aes128*,chacha20*
     StrictHostKeyChecking accept-new
 
-Match host foo
+Match exec "test -f x"
     User ignored
 
 Host *
@@ -595,7 +679,7 @@ Host *
         assert_eq!(
             messages,
             [
-                (15, "`Match` sections are not supported: skipped"),
+                (15, "`Match exec` is not supported: section skipped"),
                 (30, "`Include` is not followed"),
                 (31, "`VisualHostKey` is not supported: ignored"),
             ]
@@ -746,5 +830,28 @@ Host *
         assert_eq!(config.resolve("any").port, Some(1));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].message.contains("nested more than 16"));
+    }
+
+    #[test]
+    fn match_sections() {
+        let text = "Host short\n  HostName short.example.org\n\
+                    Match host *.example.org !originalhost bastion*\n  User internal\n\
+                    Match originalhost web,db\n  Port 2222\n\
+                    Match exec \"true\"\n  Port 1\n\
+                    Match all\n  ConnectTimeout 5\n";
+        let (config, warnings) = SshConfig::parse(text);
+        assert_eq!(
+            warnings,
+            [SshConfigWarning {
+                line: 7,
+                message: "`Match exec` is not supported: section skipped".to_owned(),
+            }]
+        );
+        let short = config.resolve("short");
+        assert_eq!(short.user.as_deref(), Some("internal"), "matched through HostName");
+        assert_eq!((short.port, short.connect_timeout), (None, Some(5)));
+        assert_eq!(config.resolve("bastion.example.org").user, None, "negated");
+        assert_eq!(config.resolve("db").port, Some(2222));
+        assert_eq!(config.resolve("db").user, None);
     }
 }
