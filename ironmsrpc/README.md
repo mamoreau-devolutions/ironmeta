@@ -13,7 +13,8 @@ an endpoint mapper client) and DCOM (`ironmsrpc-dcom`: object references, activa
 the Tokio driver (`ironmsrpc-tokio`: TCP with the endpoint mapper, SMB named pipes through ironsmb, RPC over
 HTTP v2 through an RPC proxy or straight to the server's `ncacn_http` endpoint, and a DCOM client with
 background pinging). The first interface crates are read-only `svcctl` (`ironmsrpc-scmr`), `samr`
-(`ironmsrpc-samr`), `lsarpc` (`ironmsrpc-lsa`), `srvsvc` (`ironmsrpc-srvs`) and `wkssvc` (`ironmsrpc-wkst`).
+(`ironmsrpc-samr`), `lsarpc` (`ironmsrpc-lsa`), `srvsvc` (`ironmsrpc-srvs`), `wkssvc` (`ironmsrpc-wkst`) and
+`winreg` (`ironmsrpc-rrp`).
 
 ## Planned scope
 
@@ -28,7 +29,7 @@ background pinging). The first interface crates are read-only `svcctl` (`ironmsr
 ## Testing
 
 ```sh
-cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst
+cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp
 ```
 
 The tests check round trips and known byte layouts: the examples of [MS-RPCE] section 4 (`RPC_UNICODE_STRING`,
@@ -96,6 +97,7 @@ doing anything unless configured:
 | `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`, read-only: open a policy, query domain information, translate names and SIDs |
 | `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`, read-only: enumerate shares and query one, server information, time of day |
 | `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users |
+| `ironmsrpc-rrp` | [MS-RRP] `winreg`, read-only: open keys, query key information and values, enumerate subkeys and values |
 | `ironmsrpc` | meta crate |
 
 ## License
@@ -116,3 +118,4 @@ option.
 [MS-LSAD]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-lsad/
 [MS-SRVS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-srvs/
 [MS-WKST]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wkst/
+[MS-RRP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rrp/
