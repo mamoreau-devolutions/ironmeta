@@ -500,8 +500,7 @@ async fn passwords() {
 /// the deletion as a tombstone. Every check runs after the user is deleted.
 #[tokio::test]
 async fn dirsync() {
-    use ironldap_pdu::Control;
-    use ironldap_pdu::ad::{DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse};
+    use ironldap_pdu::ad::DirSyncFlags;
 
     let Some(lab) = lab() else {
         return;
@@ -511,36 +510,13 @@ async fn dirsync() {
     let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
     // Every DirSync round until the server has no more: the entries and the last cookie.
     let sync = |cookie: Vec<u8>, attributes: &'static [&'static str]| {
-        let (client, base) = (client.clone(), base.clone());
-        async move {
-            let mut cookie = cookie;
-            let mut all = Vec::new();
-            loop {
-                let control = DirSyncRequest(DirSyncRequestValue {
-                    flags: DirSyncFlags::empty(),
-                    max_bytes: 0,
-                    cookie,
-                });
-                let request = SearchRequest::new(
-                    &base,
-                    SearchScope::WholeSubtree,
-                    "(objectClass=user)".parse::<Filter>().unwrap(),
-                )
-                .with_attributes(attributes.iter().copied());
-                let (entries, done) = client
-                    .search(request, vec![Control::from_value(&control, true)?])
-                    .await?
-                    .collect()
-                    .await?;
-                all.extend(entries);
-                let response: DirSyncResponse = ironldap_pdu::find_control(&done.controls)?
-                    .ok_or_else(|| ironldap_tokio::Error::Protocol(String::from("no DirSync response")))?;
-                cookie = response.cookie;
-                if !response.more_results {
-                    return ironldap_tokio::Result::Ok((all, cookie));
-                }
-            }
-        }
+        let request = SearchRequest::new(
+            &base,
+            SearchScope::WholeSubtree,
+            "(objectClass=user)".parse::<Filter>().unwrap(),
+        )
+        .with_attributes(attributes.iter().copied());
+        client.dirsync(request, DirSyncFlags::empty(), cookie)
     };
     let (_, start) = sync(Vec::new(), &["description"]).await.unwrap();
 
@@ -617,8 +593,7 @@ async fn dirsync() {
 /// always adds. Every check runs after the group is deleted.
 #[tokio::test]
 async fn dirsync_incremental_values() {
-    use ironldap_pdu::Control;
-    use ironldap_pdu::ad::{DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse};
+    use ironldap_pdu::ad::DirSyncFlags;
 
     let Some(lab) = lab() else {
         return;
@@ -647,36 +622,13 @@ async fn dirsync_incremental_values() {
     let member = users[0].object_name.clone();
 
     let sync = |cookie: Vec<u8>| {
-        let (client, base) = (client.clone(), base.clone());
-        async move {
-            let mut cookie = cookie;
-            let mut all = Vec::new();
-            loop {
-                let control = DirSyncRequest(DirSyncRequestValue {
-                    flags: DirSyncFlags::INCREMENTAL_VALUES,
-                    max_bytes: 0,
-                    cookie,
-                });
-                let request = SearchRequest::new(
-                    &base,
-                    SearchScope::WholeSubtree,
-                    "(objectClass=group)".parse::<Filter>().unwrap(),
-                )
-                .with_attributes(["member"]);
-                let (entries, done) = client
-                    .search(request, vec![Control::from_value(&control, true)?])
-                    .await?
-                    .collect()
-                    .await?;
-                all.extend(entries);
-                let response: DirSyncResponse = ironldap_pdu::find_control(&done.controls)?
-                    .ok_or_else(|| ironldap_tokio::Error::Protocol(String::from("no DirSync response")))?;
-                cookie = response.cookie;
-                if !response.more_results {
-                    return ironldap_tokio::Result::Ok((all, cookie));
-                }
-            }
-        }
+        let request = SearchRequest::new(
+            &base,
+            SearchScope::WholeSubtree,
+            "(objectClass=group)".parse::<Filter>().unwrap(),
+        )
+        .with_attributes(["member"]);
+        client.dirsync(request, DirSyncFlags::INCREMENTAL_VALUES, cookie)
     };
     let (_, start) = sync(Vec::new()).await.unwrap();
 

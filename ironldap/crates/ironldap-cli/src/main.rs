@@ -8,8 +8,8 @@ use std::process::ExitCode;
 
 use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
 use ironldap::pdu::ad::{
-    Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExtendedDn, ExtendedDnFormat,
-    Notification, PermissiveModify, ShowDeleted, TreeDelete,
+    Asq, AsqResponse, DirSyncFlags, ExtendedDn, ExtendedDnFormat, Notification, PermissiveModify, ShowDeleted,
+    TreeDelete,
 };
 use ironldap::pdu::controls::{SortKey, SortRequest, VlvRequest, VlvResponse, VlvTarget};
 use ironldap::pdu::{
@@ -395,32 +395,20 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                 if !controls.is_empty() || args.page.is_some() {
                     return Err(String::from("--dirsync goes alone, without --sort, --vlv or --page"));
                 }
-                let mut cookie = match std::fs::read(path) {
+                let cookie = match std::fs::read(path) {
                     Ok(cookie) => cookie,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
                     Err(e) => return Err(format!("{path}: {e}")),
                 };
-                // Rounds until the server has nothing more; the cookie is saved only when all went well.
-                loop {
-                    let control = DirSyncRequest(DirSyncRequestValue {
-                        flags: DirSyncFlags::empty(),
-                        max_bytes: 0,
-                        cookie,
-                    });
-                    let control = Control::from_value(&control, true).map_err(|e| format!("--dirsync: {e}"))?;
-                    let mut search = client.search(request.clone(), vec![control]).await.map_err(error)?;
-                    while let Some(item) = search.next().await.map_err(error)? {
-                        handle_item(item, &mut count, &mut references);
-                    }
-                    let response = search
-                        .done()
-                        .and_then(|done| find_control::<DirSyncResponse>(&done.controls).ok().flatten())
-                        .ok_or("the server answered without a DirSync response")?;
-                    cookie = response.cookie;
-                    if !response.more_results {
-                        break;
-                    }
+                // The cookie is saved only when every round went well.
+                let (entries, cookie) = client
+                    .dirsync(request, DirSyncFlags::empty(), cookie)
+                    .await
+                    .map_err(error)?;
+                for entry in &entries {
+                    print_entry(entry);
                 }
+                count = entries.len();
                 std::fs::write(path, &cookie).map_err(|e| format!("{path}: {e}"))?;
                 eprintln!("{count} changed entries");
                 return Ok(());

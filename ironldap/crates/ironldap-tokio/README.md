@@ -19,6 +19,9 @@ The Tokio LDAP client on top of `ironldap-connector`:
 - `Client::read_all_values` reads every value of a large attribute, such as a group's `member`, range after
   range.
 - `Client::rebind` binds again on the open connection, replacing the SASL security layer.
+- Active Directory: `Client::dirsync` runs a DirSync search in as many rounds as the server needs and returns
+  the changes with the next cookie; `change_password` and `reset_password` write `unicodePwd`. A search with
+  the change notification control stays open and yields the entries as they change.
 - Referrals are never followed on their own: searches yield `SearchItem::Reference`s and `Error::referrals`
   gives the URLs of a `referral` result. `ReferralFollower` is the opt-in: it runs a search and the searches
   its references and referrals point to, with a hop limit, on connections opened from a template

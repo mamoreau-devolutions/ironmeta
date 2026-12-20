@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use ironldap_connector::{Bind, BindStep, RootDse};
-use ironldap_pdu::ad::LDAP_SERVER_RANGE_OPTION_OID;
+use ironldap_pdu::ad::{
+    DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID,
+};
 use ironldap_pdu::controls::PagedResults;
 use ironldap_pdu::{
     AddRequest, BindResponse, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, Filter,
@@ -300,6 +302,38 @@ impl Client {
     pub async fn reset_password(&self, dn: impl Into<String>, new_password: &str) -> Result<()> {
         let request = ModifyRequest::reset_password(dn, new_password);
         self.modify(request, Vec::new()).await.map(drop)
+    }
+
+    /// A DirSync search of Active Directory ([MS-ADTS] 3.1.1.3.4.1.3): what changed under `request`'s base (a
+    /// naming context) since `cookie` (empty the first time), in as many rounds as the server needs. Returns the
+    /// changed entries and the cookie to give the next call.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub async fn dirsync(
+        &self,
+        request: SearchRequest,
+        flags: DirSyncFlags,
+        cookie: Vec<u8>,
+    ) -> Result<(Vec<SearchResultEntry>, Vec<u8>)> {
+        let mut cookie = cookie;
+        let mut entries = Vec::new();
+        loop {
+            let control = DirSyncRequest(DirSyncRequestValue {
+                flags,
+                max_bytes: 0,
+                cookie,
+            });
+            let control = Control::from_value(&control, true).map_err(|e| Error::Protocol(e.to_string()))?;
+            let (round, done) = self.search(request.clone(), vec![control]).await?.collect().await?;
+            entries.extend(round);
+            let response: DirSyncResponse = find_control(&done.controls)
+                .map_err(Error::Decode)?
+                .ok_or_else(|| Error::Protocol(String::from("a DirSync search answered without its control")))?;
+            cookie = response.cookie;
+            if !response.more_results {
+                return Ok((entries, cookie));
+            }
+        }
     }
 
     pub async fn delete(&self, entry: impl Into<String>, controls: Vec<Control>) -> Result<Response> {
