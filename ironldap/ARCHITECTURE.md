@@ -226,6 +226,15 @@ buffer, and from then on the relay passes bytes through, or fails when the optio
 traffic takes terminating the bind at the proxy, which authenticates the client itself and binds to the server
 with credentials of its own (credential injection).
 
+`proxy::terminate` does that. The upstream side is an ordinary `Client`, bound with `upstream.auth` (NTLM or
+Kerberos with sealing, a certificate, a KDC proxy: anything the client supports). The client side is a
+message loop: binds go to the `Authenticator` and are answered by the proxy (simple binds only: a SASL bind
+would need the proxy to be a SASL server), StartTLS is answered by the proxy, and until the client binds
+only the rootDSE is readable. Every other request goes out with `Client::send` under the upstream
+connection's next message id; a task per request feeds its responses back to the loop, which runs the filter
+(it has one owner, the loop) and writes them under the client's id. An abandon is translated to the upstream
+id.
+
 ## The test server in `ironldap-server`
 
 The directory is a `BTreeMap` from normalized DN (RDNs lower-cased, spaces dropped) to the entry, shared by

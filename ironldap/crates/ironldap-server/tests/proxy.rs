@@ -198,8 +198,8 @@ async fn check_filtered(client: &Client, seen: &Seen) {
     let seen = seen.lock().unwrap().clone();
     for name in [
         "BindRequest",
-        "BindResponse",
         "ExtendedRequest",
+        "ExtendedResponse",
         "SearchResultEntry",
         "DelRequest",
     ] {
@@ -290,4 +290,89 @@ async fn sasl_layer_hides_the_messages() {
         .await
         .unwrap();
     assert!(client.who_am_i().await.is_err());
+}
+
+/// Starts a credential-injection proxy: clients bind to it as `CN=Gateway` with `token`, and it reaches the server
+/// with `upstream`'s own bind. Returns its port and what its filter sees.
+async fn start_terminating_proxy(config: ProxyConfig) -> (u16, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Seen::default();
+    let config = Arc::new(config);
+    let shared = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let config = Arc::clone(&config);
+            let filter = filter(Arc::clone(&shared));
+            let authenticator = |request: &ironldap_pdu::BindRequest| match &request.authentication {
+                ironldap_pdu::Authentication::Simple(password)
+                    if request.name == "CN=Gateway" && password == b"token" =>
+                {
+                    Ok(())
+                }
+                _ => Err(LdapResult::new(ResultCode::INVALID_CREDENTIALS, "wrong gateway token")),
+            };
+            tokio::spawn(async move { proxy::terminate(stream, &config, authenticator, filter).await });
+        }
+    });
+    (port, seen)
+}
+
+fn gateway(password: &str) -> Auth {
+    Auth::Simple {
+        name: String::from("CN=Gateway"),
+        password: password.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn credential_injection() {
+    let (ca, chain, key) = certificates();
+    let (server, _) = start_server(None).await;
+    // The proxy binds to the server with NTLM and a sealing layer; the client never sees those credentials.
+    let upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(Auth::Sasl(
+        Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm),
+    ));
+    let config = ProxyConfig::new(upstream).with_tls(server_tls_config(&chain, &key).unwrap());
+    let (port, seen) = start_terminating_proxy(config).await;
+
+    for tls in [TlsMode::None, TlsMode::StartTls] {
+        let client = Client::connect(&client_config(port, tls, Some(&ca), gateway("token")))
+            .await
+            .unwrap();
+        assert!(!client.has_sasl_layer());
+        // The server sees the proxy's identity; the filter sees every message, sealed upstream or not.
+        check_filtered(&client, &seen).await;
+        client.unbind().unwrap();
+    }
+
+    let error = Client::connect(&client_config(port, TlsMode::None, None, gateway("wrong")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
+
+    // Other bind methods are refused; before a bind, only the rootDSE is readable.
+    let ntlm = Auth::Sasl(Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm));
+    let error = Client::connect(&client_config(port, TlsMode::None, None, ntlm))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.result_code(),
+        Some(ResultCode::AUTH_METHOD_NOT_SUPPORTED),
+        "{error}"
+    );
+    let anonymous = Client::connect(&client_config(port, TlsMode::None, None, Auth::None))
+        .await
+        .unwrap();
+    assert!(anonymous.root_dse().await.is_ok());
+    let request = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::present("objectClass"));
+    let error = anonymous
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::OPERATIONS_ERROR), "{error}");
 }

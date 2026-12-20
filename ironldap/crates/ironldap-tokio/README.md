@@ -36,7 +36,11 @@ The Tokio LDAP client on top of `ironldap-connector`:
   between the two, so a `MessageFilter` sees each message and forwards, rewrites, denies or drops it. TLS ends
   at the proxy, which offers LDAPS and StartTLS with its own certificate (`server_tls_config`); a SASL
   security layer runs end to end, so after such a bind the proxy passes the traffic through unseen, or closes
-  it (`ProxyConfig::allow_sasl_layer`).
+  it (`ProxyConfig::allow_sasl_layer`). `proxy::terminate` injects credentials instead: the client binds to
+  the proxy (a simple bind an `Authenticator` checks), and the proxy sends its requests on a `Client` bound
+  with credentials of its own, under the client's message ids, so the filter sees everything.
+- `Client::send`: any request, with its responses as they come (`Exchange`), for proxies and operations
+  without a method of their own.
 
 ```rust,ignore
 use ironldap_tokio::{Auth, Client, ClientConfig, connector::Credentials};

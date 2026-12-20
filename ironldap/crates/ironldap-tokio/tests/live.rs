@@ -4,7 +4,8 @@
 //! flags, the global catalog (port 3268), and, on objects the tests create and delete, password resets and
 //! changes, DirSync, change notifications, attribute scoped queries, extended DNs, expected entry counts,
 //! password policy hints, dynamic objects, permissive modifies, tree deletes and the restore of deleted objects;
-//! and the LDAP proxy in front of the domain controller (filtering, StartTLS, sealed binds passed through).
+//! and the LDAP proxy in front of the domain controller (filtering, StartTLS, sealed binds passed through,
+//! credential injection with Kerberos).
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -2020,4 +2021,85 @@ async fn proxy() {
         !names.contains(&"ExtendedRequest"),
         "the filter saw a sealed request: {names:?}"
     );
+}
+
+/// Credential injection in front of the domain controller: the client binds to the proxy with a token, and the
+/// proxy reaches the domain controller with Kerberos and a sealing layer, so the filter sees every message while
+/// the domain controller sees the test user.
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_credential_injection() {
+    use ironldap_connector::{Direction, Verdict};
+    use ironldap_pdu::{Authentication, BindRequest, LdapMessage, LdapResult, ResultCode};
+    use ironldap_tokio::proxy::{self, ProxyConfig};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let anonymous = Client::connect(&ClientConfig::new(&lab.host).with_port(lab.port))
+        .await
+        .unwrap();
+    let realm = anonymous.root_dse().await.unwrap().kerberos_realm().unwrap();
+    anonymous.unbind().unwrap();
+    let account = lab.user.rsplit_once('\\').map_or(lab.user.as_str(), |(_, u)| u);
+    let kerberos = Credentials::new(format!("{account}@{realm}"), &lab.password)
+        .with_package(SspiPackage::Kerberos)
+        .with_kdc_url(format!("tcp://{}:88", lab.host));
+    let upstream = ClientConfig::new(&lab.host)
+        .with_port(lab.port)
+        .with_auth(Auth::Sasl(kerberos));
+    let config = Arc::new(ProxyConfig::new(upstream));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let shared = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let config = Arc::clone(&config);
+            let seen = Arc::clone(&shared);
+            let filter = move |_: Direction, message: &LdapMessage| {
+                seen.lock().unwrap().push(message.protocol_op.name());
+                Verdict::Forward
+            };
+            let authenticator = |request: &BindRequest| match &request.authentication {
+                Authentication::Simple(token) if token == b"gateway-token" => Ok(()),
+                _ => Err(LdapResult::new(ResultCode::INVALID_CREDENTIALS, "wrong token")),
+            };
+            tokio::spawn(async move { proxy::terminate(stream, &config, authenticator, filter).await });
+        }
+    });
+
+    let mut config = ClientConfig::new("127.0.0.1").with_port(port).with_auth(Auth::Simple {
+        name: String::from("gateway"),
+        password: String::from("gateway-token"),
+    });
+    config.allow_cleartext_password = true;
+    let client = Client::connect(&config).await.unwrap();
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let users = client
+        .search(
+            SearchRequest::new(base, SearchScope::WholeSubtree, Filter::eq("sAMAccountName", account)),
+            Vec::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(users.len(), 1);
+    client.unbind().unwrap();
+    let names = seen.lock().unwrap().clone();
+    for name in ["ExtendedRequest", "ExtendedResponse", "SearchResultEntry"] {
+        assert!(names.contains(&name), "{name} not in {names:?}");
+    }
+
+    config.auth = Auth::Simple {
+        name: String::from("gateway"),
+        password: String::from("wrong"),
+    };
+    let error = Client::connect(&config).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
 }

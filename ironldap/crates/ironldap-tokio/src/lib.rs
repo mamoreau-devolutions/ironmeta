@@ -9,7 +9,7 @@ pub mod proxy;
 mod referral;
 mod tls;
 
-pub use client::{Client, PagedSearch, Response, Search, SearchItem};
+pub use client::{Client, Exchange, PagedSearch, Response, Search, SearchItem};
 pub use config::{Auth, ClientCertificate, ClientConfig, KdcProxyOptions, TlsMode, TlsOptions};
 pub use error::{Error, Result};
 pub use referral::{AddressMap, FollowedSearch, ReferralFollower};

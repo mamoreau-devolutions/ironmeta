@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::config::{Auth, ClientConfig, TlsMode};
 use crate::connection::{
-    Command, Setup, blocking, bound_by_certificate, into_parts, needs_dns_host_name, new_bind, run,
+    Command, Setup, blocking, bound_by_certificate, into_parts, is_final, needs_dns_host_name, new_bind, run,
 };
 use crate::{Error, Result, tls};
 
@@ -258,6 +258,39 @@ impl Client {
             id,
             receiver,
             timeout: self.inner.operation_timeout,
+        })
+    }
+
+    /// Sends any request and returns its responses as they come, the final one last: for a proxy, or for an
+    /// operation the client has no method for. Binds ([`Client::rebind`]), unbind, abandon ([`Client::abandon`])
+    /// and StartTLS are refused, since they change the connection itself. Each response must come within the
+    /// operation timeout; a long-lived search, such as a change notification, needs none.
+    pub fn send(&self, op: ProtocolOp, controls: Vec<Control>) -> Result<Exchange> {
+        let refused = match &op {
+            ProtocolOp::BindRequest(_) => Some("a bind goes through Client::rebind"),
+            ProtocolOp::UnbindRequest => Some("an unbind goes through Client::unbind"),
+            ProtocolOp::AbandonRequest(_) => Some("an abandon goes through Client::abandon"),
+            ProtocolOp::ExtendedRequest(request) if request.request_name == ironldap_pdu::extended::START_TLS_OID => {
+                Some("StartTLS runs when the connection opens (TlsMode::StartTls)")
+            }
+            ProtocolOp::BindResponse(_)
+            | ProtocolOp::SearchResultEntry(_)
+            | ProtocolOp::SearchResultDone(_)
+            | ProtocolOp::SearchResultReference(_)
+            | ProtocolOp::ModifyResponse(_)
+            | ProtocolOp::AddResponse(_)
+            | ProtocolOp::DelResponse(_)
+            | ProtocolOp::ModifyDnResponse(_)
+            | ProtocolOp::CompareResponse(_)
+            | ProtocolOp::ExtendedResponse(_)
+            | ProtocolOp::IntermediateResponse(_) => Some("not a request"),
+            _ => None,
+        };
+        if let Some(reason) = refused {
+            return Err(Error::Config(reason.to_owned()));
+        }
+        Ok(Exchange {
+            pending: Some(self.submit(op, controls)?),
         })
     }
 
@@ -545,6 +578,31 @@ impl Pending {
             None => next.await,
         };
         message.unwrap_or_else(|| Err(Error::Closed(String::from("the connection is closed"))))
+    }
+}
+
+/// The responses of a request sent with [`Client::send`].
+#[derive(Debug)]
+pub struct Exchange {
+    pending: Option<Pending>,
+}
+
+impl Exchange {
+    /// The message id of the request on this connection.
+    pub fn message_id(&self) -> Option<u32> {
+        self.pending.as_ref().map(|p| p.id)
+    }
+
+    /// The next response, the final one last; `None` after it.
+    pub async fn next(&mut self) -> Result<Option<LdapMessage>> {
+        let Some(pending) = &mut self.pending else {
+            return Ok(None);
+        };
+        let message = pending.recv().await;
+        if message.as_ref().map_or(true, |m| is_final(&m.protocol_op)) {
+            self.pending = None;
+        }
+        message.map(Some)
     }
 }
 

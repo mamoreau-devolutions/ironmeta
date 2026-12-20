@@ -440,7 +440,8 @@ pub fn response_to(request: &ProtocolOp, result: LdapResult) -> Option<ProtocolO
     })
 }
 
-fn result_mut(op: &mut ProtocolOp) -> Option<&mut LdapResult> {
+/// The result of a response that has one (every final response), to change it.
+pub fn result_mut(op: &mut ProtocolOp) -> Option<&mut LdapResult> {
     match op {
         ProtocolOp::BindResponse(response) => Some(&mut response.result),
         ProtocolOp::ExtendedResponse(response) => Some(&mut response.result),

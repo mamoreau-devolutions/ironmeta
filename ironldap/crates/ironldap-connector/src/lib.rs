@@ -18,6 +18,7 @@ pub use config::{
 pub use error::{ConnectorError, ConnectorResult};
 pub use relay::{
     DEFAULT_MAX_MESSAGE_LEN, Direction, MessageFilter, Output, Relay, RelayOptions, StartTlsMode, Verdict, response_to,
+    result_mut,
 };
 pub use root_dse::RootDse;
 pub use sasl::{DEFAULT_MAX_BUFFER, SASL_HEADER_LEN, SaslLayer, sasl_buffer_len};
