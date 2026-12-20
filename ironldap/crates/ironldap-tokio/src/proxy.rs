@@ -11,6 +11,11 @@
 //! more, and the relay passes the traffic through or, without [`ProxyConfig::allow_sasl_layer`], closes it.
 //! Clients that bind with `GSS-SPNEGO` or `GSSAPI` on TLS, or with a simple bind, stay visible.
 //!
+//! Since the layer is end to end, both connections must agree on it: a client that seals over a plain connection
+//! to the proxy cannot do so through a TLS upstream, which Active Directory refuses (`unwillingToPerform`, "Cannot
+//! bind using sign/seal on a connection on which TLS or SSL is in effect"). Clients that seal need a plain
+//! upstream, or credential injection.
+//!
 //! [`terminate`] is the other way: credential injection. The proxy authenticates the client itself (a simple
 //! bind, checked by an [`Authenticator`]) and talks to the server through a [`Client`] that binds with
 //! credentials of its own (`upstream.auth`: NTLM, Kerberos, a certificate...), with whatever protection that

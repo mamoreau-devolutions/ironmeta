@@ -35,6 +35,8 @@ Commands:
   passwd               set the Active Directory password of the URL's entry to $IRONLDAP_NEW_PASSWORD: a
                        change from the bind password (your own), or with --reset a reset (needs the right);
                        the connection must be encrypted (TLS, or the default sealing layer)
+  proxy                an LDAP proxy in front of the URL's server (see --listen, --read-only, --inject);
+                       -v logs each message
   check                check the password of --user with a simple bind in Active Directory's fast bind mode,
                        which logs nothing in; prints valid or invalid (and fails)
   refresh <seconds>    refresh the time to live of the URL's dynamic object (RFC 2589) and print the
@@ -85,6 +87,12 @@ Options:
       --permissive         modify: adding a value an attribute has, or deleting one it lacks, is no error
                            (Active Directory)
       --plain              no SASL security layer on a connection without TLS
+      --listen <address>   proxy: the address to listen on (127.0.0.1:3890 by default)
+      --read-only          proxy: answer adds, modifies, deletes and renames with insufficientAccessRights
+      --inject             proxy: credential injection; clients bind to the proxy with a simple bind whose
+                           password is $IRONLDAP_PROXY_TOKEN, and the proxy binds to the server as -u
+      --proxy-cert <file>  proxy: its certificate (PEM, or one DER certificate), for StartTLS from clients
+      --proxy-key <file>   proxy: the certificate's key (PEM or PKCS#8 DER)
   -v, --verbose            log protocol details (RUST_LOG also works)
 ";
 
@@ -101,6 +109,11 @@ struct Args {
     password: String,
     /// The user name, for `check`.
     user: Option<String>,
+    listen: Option<String>,
+    read_only: bool,
+    inject: bool,
+    proxy_cert: Option<Vec<u8>>,
+    proxy_key: Option<Vec<u8>>,
     reset: bool,
     policy_hints: bool,
     verbose: bool,
@@ -132,6 +145,11 @@ fn parse_args() -> Result<Args, String> {
     let mut key = None;
     let mut kdc = None;
     let mut kdc_ca = None;
+    let mut listen = None;
+    let mut read_only = false;
+    let mut inject = false;
+    let mut proxy_cert = None;
+    let mut proxy_key = None;
     let mut backend = SspiBackend::Auto;
     let mut page = None;
     let mut sort = Vec::new();
@@ -166,6 +184,11 @@ fn parse_args() -> Result<Args, String> {
             "--key" => key = Some(read_file(&value(&arg)?)?),
             "--kdc" => kdc = Some(value(&arg)?),
             "--kdc-ca" => kdc_ca = Some(read_file(&value(&arg)?)?),
+            "--listen" => listen = Some(value(&arg)?),
+            "--read-only" => read_only = true,
+            "--inject" => inject = true,
+            "--proxy-cert" => proxy_cert = Some(read_file(&value(&arg)?)?),
+            "--proxy-key" => proxy_key = Some(read_file(&value(&arg)?)?),
             "--sspi" => backend = value(&arg)?.parse().map_err(|e| format!("--sspi: {e}"))?,
             "--page" => page = Some(value(&arg)?.parse().map_err(|e| format!("--page: {e}"))?),
             "--sort" => {
@@ -285,6 +308,11 @@ fn parse_args() -> Result<Args, String> {
     };
     Ok(Args {
         user,
+        listen,
+        read_only,
+        inject,
+        proxy_cert,
+        proxy_key,
         command,
         url,
         attribute,
@@ -343,6 +371,9 @@ async fn run(args: Args) -> Result<(), String> {
     if args.command == "check" {
         return check(&args).await;
     }
+    if args.command == "proxy" {
+        return proxy(&args).await;
+    }
     let client = Client::connect(&args.config).await.map_err(|e| e.to_string())?;
     let result = command(&client, &args).await;
     let _ = client.unbind();
@@ -381,6 +412,89 @@ async fn check(args: &Args) -> Result<(), String> {
     .await;
     let _ = client.unbind();
     result
+}
+
+/// `proxy`: an LDAP proxy in front of the URL's server, until interrupted.
+async fn proxy(args: &Args) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::sync::Arc;
+
+    use ironldap::connector::{Direction, Verdict};
+    use ironldap::pdu::{Authentication, BindRequest, LdapMessage, LdapResult, ProtocolOp, ResultCode};
+    use ironldap::tokio::proxy::{self, ProxyConfig};
+
+    let mut config = ProxyConfig::new(args.config.clone());
+    match (&args.proxy_cert, &args.proxy_key) {
+        (Some(cert), Some(key)) => {
+            let tls = ironldap::tokio::server_tls_config(std::slice::from_ref(cert), key)
+                .map_err(|e| format!("--proxy-cert, --proxy-key: {e}"))?;
+            config = config.with_tls(tls);
+        }
+        (None, None) => {}
+        _ => return Err(String::from("--proxy-cert and --proxy-key go together")),
+    }
+    let token = if args.inject {
+        if matches!(args.config.auth, Auth::Anonymous) {
+            return Err(String::from("--inject needs the proxy's own credentials (-u)"));
+        }
+        Some(std::env::var("IRONLDAP_PROXY_TOKEN").map_err(|_| "--inject needs $IRONLDAP_PROXY_TOKEN")?)
+    } else {
+        None
+    };
+    let listen = args.listen.clone().unwrap_or_else(|| String::from("127.0.0.1:3890"));
+    let listener = tokio::net::TcpListener::bind(&listen)
+        .await
+        .map_err(|e| format!("{listen}: {e}"))?;
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
+    println!("listening on {address}");
+    let _ = std::io::stdout().flush();
+
+    let config = Arc::new(config);
+    let (read_only, verbose) = (args.read_only, args.verbose);
+    loop {
+        let (stream, peer) = listener.accept().await.map_err(|e| e.to_string())?;
+        let config = Arc::clone(&config);
+        let token = token.clone();
+        let filter = move |direction: Direction, message: &LdapMessage| {
+            if verbose {
+                let arrow = if direction == Direction::ClientToServer {
+                    "->"
+                } else {
+                    "<-"
+                };
+                eprintln!("{peer} {arrow} {} {}", message.message_id, message.protocol_op.name());
+            }
+            match &message.protocol_op {
+                ProtocolOp::AddRequest(_)
+                | ProtocolOp::ModifyRequest(_)
+                | ProtocolOp::DelRequest(_)
+                | ProtocolOp::ModifyDnRequest(_)
+                    if read_only =>
+                {
+                    Verdict::Deny(LdapResult::new(
+                        ResultCode::INSUFFICIENT_ACCESS_RIGHTS,
+                        "the proxy is read-only",
+                    ))
+                }
+                _ => Verdict::Forward,
+            }
+        };
+        tokio::spawn(async move {
+            let result = match token {
+                Some(token) => {
+                    let authenticator = move |request: &BindRequest| match &request.authentication {
+                        Authentication::Simple(password) if password.as_slice() == token.as_bytes() => Ok(()),
+                        _ => Err(LdapResult::new(ResultCode::INVALID_CREDENTIALS, "wrong proxy token")),
+                    };
+                    proxy::terminate(stream, &config, authenticator, filter).await
+                }
+                None => proxy::relay(stream, &config, filter).await,
+            };
+            if let Err(error) = result {
+                eprintln!("{peer}: {error}");
+            }
+        });
+    }
 }
 
 async fn command(client: &Client, args: &Args) -> Result<(), String> {

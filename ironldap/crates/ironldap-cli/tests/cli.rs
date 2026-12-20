@@ -557,3 +557,74 @@ async fn check() {
     assert!(!invalid.status.success());
     assert_eq!(String::from_utf8_lossy(&invalid.stdout), "invalid\n");
 }
+
+/// Starts `ironldap proxy` in front of the test server with `extra` options; returns the child and its port.
+fn start_proxy(port: u16, extra: &[&str]) -> (std::process::Child, u16) {
+    use std::io::BufRead as _;
+
+    let mut command = args(&["proxy", &format!("ldap://127.0.0.1:{port}/"), "--listen", "127.0.0.1:0"]);
+    command.extend(args(extra));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ironldap"))
+        .args(command)
+        .env("IRONLDAP_PASSWORD", PASSWORD)
+        .env("IRONLDAP_PROXY_TOKEN", "token")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let address = line.trim().strip_prefix("listening on ").unwrap();
+    let proxy_port = address.rsplit_once(':').unwrap().1.parse().unwrap();
+    (child, proxy_port)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy() {
+    let port = start().await;
+    let delete = format!("dn: CN=User2,{BASE}\nchangetype: delete\n");
+
+    // Read-only, passing the client's own bind through.
+    let (mut child, proxy) = start_proxy(port, &["--read-only"]);
+    let url = format!("ldap://127.0.0.1:{proxy}/");
+    let whoami = run(args(&["whoami", &url, "-u", "EXAMPLE\\admin", "--auth", "ntlm"])).await;
+    assert_eq!(stdout(&whoami), format!("dn:CN=Admin,{BASE}\n"));
+    let search = run(args(&[
+        "search",
+        &format!("ldap://127.0.0.1:{proxy}/{BASE}?cn?one?(objectClass=user)"),
+        "-u",
+        &format!("CN=Admin,{BASE}"),
+        "--auth",
+        "simple",
+    ]))
+    .await;
+    assert!(stdout(&search).contains(&format!("dn: CN=User2,{BASE}")));
+    let modify = args(&[
+        "modify",
+        &url,
+        "-",
+        "-u",
+        &format!("CN=Admin,{BASE}"),
+        "--auth",
+        "simple",
+    ]);
+    let refused = run_with_input(modify, delete.clone()).await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("read-only"));
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    // Credential injection: the client binds with the token, the proxy as the admin with NTLM.
+    let (mut child, proxy) = start_proxy(port, &["--inject", "-u", "EXAMPLE\\admin", "--auth", "ntlm"]);
+    let url = format!("ldap://127.0.0.1:{proxy}/");
+    let whoami = |password: &'static str| {
+        let command = args(&["whoami", &url, "-u", "CN=Gateway", "--auth", "simple"]);
+        run_with(command, password, "")
+    };
+    assert_eq!(stdout(&whoami("token").await), format!("dn:CN=Admin,{BASE}\n"));
+    assert!(!whoami("wrong").await.status.success());
+    child.kill().unwrap();
+    let _ = child.wait();
+}
