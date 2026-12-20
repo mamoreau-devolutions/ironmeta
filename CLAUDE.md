@@ -1,0 +1,87 @@
+# CLAUDE.md
+
+Rust implementations of Microsoft protocols in one Cargo workspace. Read the root `README.md` for the
+layout, conventions (layering, no `ring`, picky for ASN.1/X.509/crypto, sspi-rs for authentication,
+workspace lints) and commands. Each project has its own `README.md` and `ARCHITECTURE.md`: read the one of
+the project you work on before changing it.
+
+## Working model: many sessions, one checkout, master only
+
+This repository is worked on **directly on `master`, in a single checkout, by several Claude sessions at the
+same time**, usually one per project. There are no branches and no worktrees, on purpose. Anything you run
+can affect another session's uncommitted work, so these rules are mandatory.
+
+### Stay in your project
+
+- Edit only files under the project you were given (`<project>/`). If the task needs a change elsewhere
+  (another project, a submodule, CI, the root README), stop and say so in your report instead of making it.
+- Root `Cargo.toml`: touch only your project's `# == <project> == #` section of `[workspace.dependencies]`
+  (and its `members` / `exclude` entries when adding a project). Leave the lints, profiles and other
+  sections alone.
+- `README.md`, `.github/`, `.gitmodules`, `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml` and the
+  submodules are shared: change them only when the task explicitly asks for it.
+
+### Scope every cargo command
+
+- Always use `-p <crate>` (one or several). Never `--workspace`: another session's work in progress may not
+  compile, and its warnings would fail your clippy run.
+- Format with `cargo fmt -p <crate>`, never `cargo fmt --all`, which rewrites other sessions' files.
+- Never run `cargo update` (whole lockfile) or `cargo clippy --fix` / `cargo fix` beyond your crates.
+- `Blocking waiting for file lock on build directory` means another session is building in the shared
+  `target/`. Wait; do not set a different `CARGO_TARGET_DIR` unless asked.
+
+```sh
+cargo fmt -p ironldap-core -p ironldap-pdu
+cargo clippy -p ironldap-core -p ironldap-pdu --all-targets -- -D warnings
+cargo test -p ironldap-core -p ironldap-pdu
+```
+
+### Commit only your own paths
+
+- Stage and commit by pathspec, so changes other sessions have staged stay out of your commit:
+
+  ```sh
+  git add ironldap/
+  git commit -m "..." -- ironldap/
+  ```
+
+  Add `Cargo.toml` and `Cargo.lock` to both commands only when you changed them.
+- Before committing `Cargo.lock`, run `git diff Cargo.lock`: it must contain only packages your change
+  added. If it holds other sessions' entries, leave `Cargo.lock` out and say so in your report.
+- Never `git add -A`, `git add .`, `git commit -a`, `git stash`, `git reset`, `git checkout -- .`,
+  `git restore .`, `git clean`, `git rebase`, `git commit --amend` of a commit you did not just make, or
+  create branches.
+- Never `git push`; the user pushes.
+- If git reports that `.git/index.lock` exists, another git command is running: wait a few seconds and
+  retry. Never delete the lock file.
+
+## Projects and dependencies
+
+| Project | State | Depends on |
+| --- | --- | --- |
+| `ironsql` | implemented (client, pooling, test server, fuzzing) | sspi, picky |
+| `ironsmb` | implemented (client, signing/encryption, DFS, test server) | sspi, picky |
+| `ironldap` | in progress | sspi-rs (bind) |
+| `ironmsrpc` | in progress; includes `ironmsrpc-dcom` | sspi-rs; `ironmsrpc-tokio` → ironsmb (named pipes) |
+| `ironssh` | in progress | picky, sspi-rs (GSSAPI) |
+| `ironwmi` | skeleton | `ironmsrpc-ndr`, `ironmsrpc-dcom`, `ironmsrpc-tokio`, `ironposh-winrm` |
+
+- In-tree crates use **sspi and picky from crates.io**, not the `sspi-rs/` and `picky-rs/` submodules (there
+  is no `[patch.crates-io]`). A change in a submodule does not reach ironsql or ironsmb until it is released
+  or a patch section is added.
+- `ironwmi` waits on ironmsrpc's NDR and DCOM layers, except `ironwmi-wmio` (MS-WMIO encoding), which has no
+  dependency on DCOM.
+- A crate that depends on another project's crate needs that crate listed in `[workspace.dependencies]` in
+  the other project's section: ask, or do it only if the task says so.
+
+## Submodules
+
+`ironposh`, `sspi-rs`, `ironrdp` and `picky-rs` are separate repositories on their `ironmeta` branch, with
+their own workspace, lockfile, lints and toolchain. Work in one only when the task names it, one session per
+submodule: commit inside the submodule on its `ironmeta` branch. Bumping the submodule pointer in ironmeta is
+a shared-file change (see above).
+
+## Protocol references
+
+The `windows-protocols` skill looks up the Microsoft Open Specifications (MS-RPCE, MS-DCOM, MS-ADTS, MS-WMI,
+MS-WMIO, MS-SMB2, MS-TDS, ...). Prefer it over memory for message layouts and field definitions.
