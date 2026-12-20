@@ -271,17 +271,20 @@ async fn sasl_layer_hides_the_messages() {
     let upstream = ClientConfig::new("127.0.0.1").with_port(server);
     let ntlm = || Auth::Sasl(Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm));
 
-    let (port, seen) = start_proxy(ProxyConfig::new(upstream.clone()), false).await;
-    let client = Client::connect(&client_config(port, TlsMode::None, None, ntlm()))
-        .await
-        .unwrap();
-    assert!(client.has_sasl_layer());
-    assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
-    // The filter saw the rootDSE search and the bind, then nothing: the who am I request was sealed.
-    let seen = seen.lock().unwrap().clone();
-    assert_eq!(seen.last(), Some(&"BindResponse"), "{seen:?}");
-    assert!(!seen.contains(&"ExtendedRequest"), "{seen:?}");
-    client.unbind().unwrap();
+    let sicily = || Auth::Sicily(Credentials::new("EXAMPLE\\admin", PASSWORD));
+    for auth in [ntlm(), sicily()] {
+        let (port, seen) = start_proxy(ProxyConfig::new(upstream.clone()), false).await;
+        let client = Client::connect(&client_config(port, TlsMode::None, None, auth))
+            .await
+            .unwrap();
+        assert!(client.has_sasl_layer());
+        assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+        // The filter saw the bind, then nothing: the who am I request was sealed.
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.last(), Some(&"BindResponse"), "{seen:?}");
+        assert!(!seen.contains(&"ExtendedRequest"), "{seen:?}");
+        client.unbind().unwrap();
+    }
 
     let mut config = ProxyConfig::new(upstream);
     config.allow_sasl_layer = false;

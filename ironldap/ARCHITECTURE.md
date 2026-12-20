@@ -226,6 +226,13 @@ buffer, and from then on the relay passes bytes through, or fails when the optio
 traffic takes terminating the bind at the proxy, which authenticates the client itself and binds to the server
 with credentials of its own (credential injection).
 
+Channel binding has the same root. A client that binds on TLS ties its authentication to the certificate it
+sees, and with TLS ending at the proxy that is the proxy's certificate: a domain controller that checks
+bindings answers `invalidCredentials` with `SEC_E_BAD_BINDINGS` (0x80090346), as the lab's does for NTLM and
+Sicily. The proxy cannot fix the binding, which the client's authentication message protects; clients leave
+it out (`ClientConfig::channel_binding`), which a domain controller accepts unless it requires bindings, or go
+through credential injection.
+
 `proxy::terminate` does that. The upstream side is an ordinary `Client`, bound with `upstream.auth` (NTLM or
 Kerberos with sealing, a certificate, a KDC proxy: anything the client supports). The client side is a
 message loop: binds go to the `Authenticator` and are answered by the proxy (simple binds only: a SASL bind

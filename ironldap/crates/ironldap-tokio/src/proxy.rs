@@ -16,6 +16,12 @@
 //! bind using sign/seal on a connection on which TLS or SSL is in effect"). Clients that seal need a plain
 //! upstream, or credential injection.
 //!
+//! TLS ending at the proxy also breaks channel binding: a client that binds with NTLM, Kerberos or Sicily on
+//! TLS binds its authentication to the certificate it sees, the proxy's, and a domain controller that checks
+//! bindings refuses it (`invalidCredentials`, data `80090346`, `SEC_E_BAD_BINDINGS`). Such clients must leave
+//! the binding out (`ClientConfig::channel_binding`), which a domain controller accepts unless it requires
+//! bindings, or go through credential injection.
+//!
 //! [`terminate`] is the other way: credential injection. The proxy authenticates the client itself (a simple
 //! bind, checked by an [`Authenticator`]) and talks to the server through a [`Client`] that binds with
 //! credentials of its own (`upstream.auth`: NTLM, Kerberos, a certificate...), with whatever protection that

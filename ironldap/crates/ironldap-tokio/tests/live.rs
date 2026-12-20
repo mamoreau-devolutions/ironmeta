@@ -1904,12 +1904,6 @@ async fn start_proxy(config: ironldap_tokio::proxy::ProxyConfig) -> (u16, Arc<st
 async fn proxy() {
     use ironldap_pdu::ResultCode;
     use ironldap_tokio::proxy::ProxyConfig;
-    use picky::hash::HashAlgorithm;
-    use picky::key::{EcCurve, PrivateKey};
-    use picky::signature::SignatureAlgorithm;
-    use picky::x509::certificate::CertificateBuilder;
-    use picky::x509::date::UtcDate;
-    use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
 
     let Some(lab) = lab() else {
         return;
@@ -1956,37 +1950,13 @@ async fn proxy() {
     );
 
     // StartTLS from the client, forwarded: TLS with the domain controller, then with the client.
-    let validity = || (UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2090, 1, 1).unwrap());
-    let ecdsa = SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256);
-    let ca_key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
-    let (from, to) = validity();
-    let ca = CertificateBuilder::new()
-        .validity(from, to)
-        .self_signed(DirectoryName::new_common_name("IronLDAP proxy test CA"), &ca_key)
-        .signature_hash_type(ecdsa)
-        .ca(true)
-        .build()
-        .unwrap();
-    let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
-    let (from, to) = validity();
-    let leaf = CertificateBuilder::new()
-        .validity(from, to)
-        .subject(
-            DirectoryName::new_common_name("localhost"),
-            key.to_public_key().unwrap(),
-        )
-        .issuer_cert(&ca, &ca_key)
-        .subject_alt_name(GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap()))
-        .signature_hash_type(ecdsa)
-        .build()
-        .unwrap();
-    let tls = ironldap_tokio::server_tls_config(&[leaf.to_der().unwrap()], &key.to_pkcs8().unwrap()).unwrap();
+    let (ca, tls) = proxy_certificate();
     let plain = ClientConfig::new(&lab.host)
         .with_port(lab.port)
         .trust_server_certificate();
     let (port, seen) = start_proxy(ProxyConfig::new(plain.clone()).with_tls(tls)).await;
     let mut config = to_proxy(port, TlsMode::StartTls, simple);
-    config.tls_options.ca_certificate = Some(ca.to_der().unwrap());
+    config.tls_options.ca_certificate = Some(ca);
     let client = Client::connect(&config).await.unwrap();
     assert!(client.is_tls());
     assert_identity(&client.who_am_i().await.unwrap(), &lab);
@@ -2151,4 +2121,95 @@ async fn kerberos_through_kdc_proxy() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("KDC proxy"), "{error}");
+}
+
+/// A test CA (DER) and a proxy TLS configuration with a certificate for `localhost` it issued.
+fn proxy_certificate() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+    use picky::hash::HashAlgorithm;
+    use picky::key::{EcCurve, PrivateKey};
+    use picky::signature::SignatureAlgorithm;
+    use picky::x509::certificate::CertificateBuilder;
+    use picky::x509::date::UtcDate;
+    use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
+
+    let validity = || (UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2090, 1, 1).unwrap());
+    let ecdsa = SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256);
+    let ca_key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+    let (from, to) = validity();
+    let ca = CertificateBuilder::new()
+        .validity(from, to)
+        .self_signed(DirectoryName::new_common_name("IronLDAP proxy test CA"), &ca_key)
+        .signature_hash_type(ecdsa)
+        .ca(true)
+        .build()
+        .unwrap();
+    let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+    let (from, to) = validity();
+    let leaf = CertificateBuilder::new()
+        .validity(from, to)
+        .subject(
+            DirectoryName::new_common_name("localhost"),
+            key.to_public_key().unwrap(),
+        )
+        .issuer_cert(&ca, &ca_key)
+        .subject_alt_name(GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap()))
+        .signature_hash_type(ecdsa)
+        .build()
+        .unwrap();
+    let tls = ironldap_tokio::server_tls_config(&[leaf.to_der().unwrap()], &key.to_pkcs8().unwrap()).unwrap();
+    (ca.to_der().unwrap(), tls)
+}
+
+/// SASL binds through the TLS-terminating proxy. Sicily on a plain connection seals end to end (the proxy
+/// passes it through). On TLS to the proxy, the channel binding the client computes names the proxy's
+/// certificate, not the domain controller's, so a domain controller that checks bindings refuses the bind
+/// (`SEC_E_BAD_BINDINGS`, 0x80090346); without a channel binding, a domain controller that only checks the
+/// bindings it is given accepts it, and the proxy sees every message (no layer on TLS).
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_sasl_binds() {
+    use ironldap_pdu::ResultCode;
+    use ironldap_tokio::proxy::ProxyConfig;
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let (ca, tls) = proxy_certificate();
+    let plain = ClientConfig::new(&lab.host)
+        .with_port(lab.port)
+        .trust_server_certificate();
+    let (port, seen) = start_proxy(ProxyConfig::new(plain).with_tls(tls)).await;
+    let config = |tls: TlsMode, auth: Auth, channel_binding: bool| {
+        let mut config = ClientConfig::new("127.0.0.1")
+            .with_port(port)
+            .with_tls(tls)
+            .with_auth(auth);
+        config.tls_options.server_name = Some(String::from("localhost"));
+        config.tls_options.ca_certificate = Some(ca.clone());
+        config.channel_binding = channel_binding;
+        config
+    };
+    let sicily = || Auth::Sicily(Credentials::new(&lab.user, &lab.password));
+
+    let client = Client::connect(&config(TlsMode::None, sicily(), true)).await.unwrap();
+    assert!(client.has_sasl_layer());
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    client.unbind().unwrap();
+
+    for auth in [sicily(), ntlm(&lab)] {
+        let error = Client::connect(&config(TlsMode::StartTls, auth, true))
+            .await
+            .unwrap_err();
+        assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
+        assert!(error.to_string().contains("80090346"), "{error}");
+    }
+
+    seen.lock().unwrap().clear();
+    let client = Client::connect(&config(TlsMode::StartTls, ntlm(&lab), false))
+        .await
+        .unwrap();
+    assert!(!client.has_sasl_layer());
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    client.unbind().unwrap();
+    let names = seen.lock().unwrap().clone();
+    assert!(names.contains(&"ExtendedRequest"), "{names:?}");
 }
