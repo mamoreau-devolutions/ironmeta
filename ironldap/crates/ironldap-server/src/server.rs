@@ -1222,9 +1222,16 @@ impl Connection<'_> {
                     "a DirSync search starts at the root of a naming context",
                 ));
             }
-            let mut entries = Vec::new();
+            // Each entry with the USN of its last change that the search asks for.
+            let mut entries: Vec<(u64, SearchResultEntry)> = Vec::new();
             for (key, entry) in directory.subtree(&base) {
                 let changed = directory.changed_attributes(key, since);
+                let usn = changed
+                    .iter()
+                    .filter(|name| wanted(name))
+                    .filter_map(|name| directory.changed_at(key, name))
+                    .max()
+                    .unwrap_or_default();
                 if changed.is_empty() || !matching::matches(&request.filter, entry) {
                     continue;
                 }
@@ -1260,10 +1267,13 @@ impl Connection<'_> {
                 {
                     attributes.insert(0, guid.clone());
                 }
-                entries.push(SearchResultEntry {
-                    object_name: entry.dn.clone(),
-                    attributes,
-                });
+                entries.push((
+                    usn,
+                    SearchResultEntry {
+                        object_name: entry.dn.clone(),
+                        attributes,
+                    },
+                ));
             }
             // A deletion comes back under the deleted object's name, unless the object was restored since.
             for tombstone in directory.tombstones_after(since) {
@@ -1279,21 +1289,37 @@ impl Connection<'_> {
                     .cloned()
                     .collect();
                 if under && !attributes.is_empty() && matching::matches(&request.filter, &tombstone.entry) {
-                    entries.push(SearchResultEntry {
-                        object_name: deleted.dn.clone(),
-                        attributes,
-                    });
+                    entries.push((
+                        tombstone.usn,
+                        SearchResultEntry {
+                            object_name: deleted.dn.clone(),
+                            attributes,
+                        },
+                    ));
                 }
             }
             Ok((entries, directory.highest_usn()))
         });
-        let (entries, usn) = match selected {
+        let (mut entries, highest) = match selected {
             Ok(selected) => selected,
             Err(result) => return vec![done(result, Vec::new())],
         };
-        let mut messages: Vec<LdapMessage> = entries.into_iter().map(|e| entry_message(id, e)).collect();
+        // A round returns at most the size limit's worth of entries, oldest changes first, and never splits the
+        // changes of one USN: its cookie is the USN it stopped at, and the next round goes on from there.
+        entries.sort_by_key(|(usn, _)| *usn);
+        let limit = usize::try_from(self.server.config.size_limit.max(1)).unwrap_or(usize::MAX);
+        let (end, usn) = match entries.get(limit.saturating_sub(1)) {
+            Some(&(boundary, _)) if entries.len() > limit => {
+                (entries.iter().take_while(|(usn, _)| *usn <= boundary).count(), boundary)
+            }
+            _ => (entries.len(), highest),
+        };
+        let more_results = end < entries.len();
+        let usn = if more_results { usn } else { highest };
+        entries.truncate(end);
+        let mut messages: Vec<LdapMessage> = entries.into_iter().map(|(_, e)| entry_message(id, e)).collect();
         let response = DirSyncResponse {
-            more_results: false,
+            more_results,
             cookie: usn.to_be_bytes().to_vec(),
         };
         match Control::from_value(&response, false) {

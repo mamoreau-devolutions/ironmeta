@@ -1292,3 +1292,65 @@ async fn change_notifications() {
     client.unbind().unwrap();
     watcher.unbind().unwrap();
 }
+
+/// DirSync in rounds: a round returns at most the size limit's worth of entries, oldest changes first, and says
+/// there are more; `Client::dirsync` goes on until the server is done and gets what one round gives without a
+/// limit, then nothing more from its cookie.
+#[tokio::test]
+async fn dirsync_rounds() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::{DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse};
+
+    let request = || {
+        SearchRequest::new(
+            BASE,
+            SearchScope::WholeSubtree,
+            Filter::parse("(objectClass=*)").unwrap(),
+        )
+        .with_attributes(["cn"])
+    };
+    let names = |entries: Vec<ironldap_pdu::SearchResultEntry>| {
+        let mut names: Vec<String> = entries.into_iter().map(|e| e.object_name).collect();
+        names.sort();
+        names
+    };
+    let (_unlimited, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let (all, _) = client
+        .dirsync(request(), DirSyncFlags::empty(), Vec::new())
+        .await
+        .unwrap();
+    client.unbind().unwrap();
+    assert!(all.len() > 4, "{}", all.len());
+
+    let config = ServerConfig {
+        size_limit: 2,
+        ..ServerConfig::default()
+    };
+    let (_limited, port) = start(config).await;
+    let client = connect(port, admin()).await.unwrap();
+    let control = DirSyncRequest(DirSyncRequestValue {
+        flags: DirSyncFlags::empty(),
+        max_bytes: 0,
+        cookie: Vec::new(),
+    });
+    let (first, done) = client
+        .search(request(), vec![Control::from_value(&control, true).unwrap()])
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let response: DirSyncResponse = ironldap_pdu::find_control(&done.controls).unwrap().unwrap();
+    assert!(response.more_results);
+    assert_eq!(first.len(), 2);
+
+    let (rounds, cookie) = client
+        .dirsync(request(), DirSyncFlags::empty(), Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(names(rounds), names(all));
+    let (again, _) = client.dirsync(request(), DirSyncFlags::empty(), cookie).await.unwrap();
+    assert!(again.is_empty());
+    client.unbind().unwrap();
+}

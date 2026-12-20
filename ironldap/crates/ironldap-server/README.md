@@ -25,6 +25,8 @@ access control beyond "bind to write" and no persistence.
   changed since its cookie, with those attributes only (and `objectGUID`), and tombstones of deleted entries.
   With `LDAP_DIRSYNC_INCREMENTAL_VALUES`, `member` comes back as its changed values only: added ones as
   `member;range=1-1`, removed ones as `member;range=0-0`, as a domain controller returns them.
+  A round returns at most the size limit's worth of entries, oldest changes first, and sets `more results`
+  when it stops early; the cookie carries on from there.
   Attribute scoped queries (`LDAP_SERVER_ASQ_OID`) search the entries a DN-valued attribute of the base names,
   as a domain controller does: another scope than base, or an attribute that is not DN-valued, fails the search
   with `unavailableCriticalExtension` and the reason in the response control (critical or not), and a value

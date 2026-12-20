@@ -261,6 +261,11 @@ impl Directory {
     }
 
     /// The attributes of the entry at `key` that changed after `usn` (lowercase names).
+    /// The USN at which `attribute` of the entry at `key` last changed.
+    pub(crate) fn changed_at(&self, key: &str, attribute: &str) -> Option<u64> {
+        self.changes.get(key)?.get(attribute).copied()
+    }
+
     pub(crate) fn changed_attributes(&self, key: &str, usn: u64) -> Vec<&str> {
         self.changes
             .get(key)
