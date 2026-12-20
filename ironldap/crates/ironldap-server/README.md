@@ -36,6 +36,8 @@ access control beyond "bind to write" and no persistence.
   `LDAP_SERVER_DOMAIN_SCOPE_OID` and the domain scope flag of `LDAP_SERVER_SEARCH_OPTIONS_OID` drop continuation
   references; a subtree search from the empty base fails with `noSuchObject`, as on a domain controller's port
   389, unless the phantom root flag asks for every naming context.
+  With `LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID`, a search whose count falls outside the range ends with
+  `constraintViolation` after its entries (not with paged results or a virtual list view).
   A search with the change notification control stays open and sends the entries of its scope that change
   (the filter must be `(objectClass=*)`, as on a domain controller) until the client abandons it.
   With the permissive modify control, adding a value an attribute has and deleting one it lacks succeed.

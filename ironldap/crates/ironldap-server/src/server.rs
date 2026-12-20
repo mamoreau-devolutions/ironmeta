@@ -4,11 +4,12 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ironldap_pdu::ad::{
-    Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExtendedDn, ExtendedDnFormat,
-    LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_DOMAIN_SCOPE_OID, LDAP_SERVER_EXTENDED_DN_OID,
-    LDAP_SERVER_NOTIFICATION_OID, LDAP_SERVER_PERMISSIVE_MODIFY_OID, LDAP_SERVER_RANGE_OPTION_OID,
-    LDAP_SERVER_SEARCH_OPTIONS_OID, LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID,
-    LDAP_SERVER_TREE_DELETE_OID, SearchOptions, SearchOptionsFlags, UNICODE_PWD, decode_unicode_pwd, extended_dn,
+    Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExpectedEntryCount,
+    ExtendedDn, ExtendedDnFormat, LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_DOMAIN_SCOPE_OID,
+    LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_NOTIFICATION_OID,
+    LDAP_SERVER_PERMISSIVE_MODIFY_OID, LDAP_SERVER_RANGE_OPTION_OID, LDAP_SERVER_SEARCH_OPTIONS_OID,
+    LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_TREE_DELETE_OID, SearchOptions,
+    SearchOptionsFlags, UNICODE_PWD, decode_unicode_pwd, extended_dn,
 };
 use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
@@ -1117,10 +1118,21 @@ impl Connection<'_> {
             };
             let limit = usize::try_from(limit).unwrap_or(usize::MAX);
             let exceeded = entries.len() > limit;
+            let returned = u32::try_from(entries.len().min(limit)).unwrap_or(u32::MAX);
             messages.extend(entries.into_iter().take(limit).map(|e| entry_message(id, e)));
             messages.extend(references.into_iter().map(|uris| reference_message(id, uris)));
+            // LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID ([MS-ADTS] 3.1.1.3.4.1.33) turns a success with a count out of
+            // its range into a constraint violation; the entries are sent all the same.
+            let expected = find_control::<ExpectedEntryCount>(controls).ok().flatten();
             let result = if exceeded {
                 LdapResult::new(ResultCode::SIZE_LIMIT_EXCEEDED, "size limit exceeded")
+            } else if let Some(expected) = expected
+                && !(expected.min..=expected.max).contains(&returned)
+            {
+                LdapResult::new(
+                    ResultCode::CONSTRAINT_VIOLATION,
+                    format!("{returned} entries, expected {} to {}", expected.min, expected.max),
+                )
             } else {
                 LdapResult::success()
             };
@@ -1801,6 +1813,7 @@ fn is_supported(oid: &str) -> bool {
         LDAP_SERVER_NOTIFICATION_OID,
         LDAP_SERVER_DOMAIN_SCOPE_OID,
         LDAP_SERVER_SEARCH_OPTIONS_OID,
+        LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID,
         MANAGE_DSA_IT_OID,
     ]
     .contains(&oid)
@@ -1965,6 +1978,7 @@ fn root_dse(directory: &Directory) -> Entry {
                 LDAP_SERVER_NOTIFICATION_OID,
                 LDAP_SERVER_DOMAIN_SCOPE_OID,
                 LDAP_SERVER_SEARCH_OPTIONS_OID,
+                LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID,
                 MANAGE_DSA_IT_OID,
             ],
         ),

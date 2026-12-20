@@ -2,7 +2,8 @@
 //! paged search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with
 //! a simple bind, LDAPS with the channel binding, referrals, search scoping, the global catalog (port 3268), and,
 //! on objects the tests create and delete, password resets and changes, DirSync, change notifications, attribute
-//! scoped queries, extended DNs, permissive modifies, tree deletes and the restore of deleted objects.
+//! scoped queries, extended DNs, expected entry counts, permissive modifies, tree deletes and the restore of
+//! deleted objects.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -1406,4 +1407,57 @@ async fn search_scoping() {
             .to_ascii_lowercase()
             .ends_with(&base.to_ascii_lowercase())
     );
+}
+
+/// `LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID` on a domain controller: a search for the test user with a range that
+/// holds one entry succeeds; with a range that does not, the entry still comes, and the search ends with
+/// `constraintViolation`.
+#[tokio::test]
+async fn expected_entry_count() {
+    use ironldap_pdu::ad::ExpectedEntryCount;
+    use ironldap_pdu::{Control, ResultCode};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let account = lab
+        .user
+        .rsplit_once('\\')
+        .map_or(lab.user.as_str(), |(_, u)| u)
+        .to_owned();
+    let client = Client::connect(&ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab)))
+        .await
+        .unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    // The entries a search yields, and how it ends.
+    let count = |min, max| {
+        let request = SearchRequest::new(
+            &base,
+            SearchScope::WholeSubtree,
+            format!("(sAMAccountName={account})").parse::<Filter>().unwrap(),
+        )
+        .with_attributes(["1.1"]);
+        let control = Control::from_value(&ExpectedEntryCount { min, max }, true).unwrap();
+        let search = client.search(request, vec![control]);
+        async move {
+            let mut search = search.await.unwrap();
+            let mut entries = 0;
+            loop {
+                match search.next().await {
+                    Ok(Some(SearchItem::Entry(_))) => entries += 1,
+                    Ok(Some(SearchItem::Reference(_))) => {}
+                    Ok(None) => return (entries, None),
+                    Err(error) => return (entries, error.result_code()),
+                }
+            }
+        }
+    };
+    let within = count(1, 1).await;
+    let below = count(2, 5).await;
+    let above = count(0, 0).await;
+    client.unbind().unwrap();
+
+    assert_eq!(within, (1, None));
+    assert_eq!(below, (1, Some(ResultCode::CONSTRAINT_VIOLATION)));
+    assert_eq!(above, (1, Some(ResultCode::CONSTRAINT_VIOLATION)));
 }

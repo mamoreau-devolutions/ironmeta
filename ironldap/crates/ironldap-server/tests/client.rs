@@ -1354,3 +1354,40 @@ async fn dirsync_rounds() {
     assert!(again.is_empty());
     client.unbind().unwrap();
 }
+
+/// `LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID`, as on a domain controller: a count out of the range turns the
+/// search's success into `constraintViolation`, and the entries still come.
+#[tokio::test]
+async fn expected_entry_count() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::ExpectedEntryCount;
+    use ironldap_tokio::SearchItem;
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let count = |min, max| {
+        let request = SearchRequest::new(
+            format!("CN=User1,CN=Users,{BASE}"),
+            SearchScope::BaseObject,
+            Filter::parse("(objectClass=*)").unwrap(),
+        );
+        let control = Control::from_value(&ExpectedEntryCount { min, max }, true).unwrap();
+        let search = client.search(request, vec![control]);
+        async move {
+            let mut search = search.await.unwrap();
+            let mut entries = 0;
+            loop {
+                match search.next().await {
+                    Ok(Some(SearchItem::Entry(_))) => entries += 1,
+                    Ok(Some(SearchItem::Reference(_))) => {}
+                    Ok(None) => return (entries, None),
+                    Err(error) => return (entries, error.result_code()),
+                }
+            }
+        }
+    };
+    assert_eq!(count(1, 1).await, (1, None));
+    assert_eq!(count(2, 5).await, (1, Some(ResultCode::CONSTRAINT_VIOLATION)));
+    assert_eq!(count(0, 0).await, (1, Some(ResultCode::CONSTRAINT_VIOLATION)));
+    client.unbind().unwrap();
+}
