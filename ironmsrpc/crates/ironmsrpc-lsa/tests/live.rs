@@ -1,5 +1,6 @@
-//! Live, read-only tests against a Windows server over the `lsarpc` named pipe. They do nothing unless
-//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
+//! Live tests against a Windows server over the `lsarpc` named pipe; the only rights they change are those of
+//! a SID of no real domain. They do nothing unless `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER`
+//! (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -38,7 +39,9 @@ async fn policy_and_lookups() {
     assert!(name.eq_ignore_ascii_case(&account), "{name}");
 
     let policy = lsa
-        .open_policy(access::POLICY_VIEW_LOCAL_INFORMATION | access::POLICY_LOOKUP_NAMES)
+        .open_policy(
+            access::POLICY_VIEW_LOCAL_INFORMATION | access::POLICY_LOOKUP_NAMES | access::POLICY_CREATE_ACCOUNT,
+        )
         .await
         .expect("LsarOpenPolicy2");
     let PolicyInformation::AccountDomain(account_domain) = lsa
@@ -121,6 +124,28 @@ async fn policy_and_lookups() {
         .await
         .expect("LsarEnumerateAccountRights");
     assert!(rights.iter().any(|r| r == "SeBackupPrivilege"), "{rights:?}");
+
+    // Rights given to, and taken from, a SID of a domain that does not exist: no real account is affected.
+    let nobody = RpcSid::new(5, vec![21, 1, 2, std::process::id(), 1000]);
+    let added = lsa
+        .add_account_rights(&policy, &nobody, &["SeBatchLogonRight", "SeChangeNotifyPrivilege"])
+        .await;
+    let granted = lsa.account_rights(&policy, &nobody).await;
+    let removed_one = lsa
+        .remove_account_rights(&policy, &nobody, false, &["SeBatchLogonRight"])
+        .await;
+    let remaining = lsa.account_rights(&policy, &nobody).await;
+    lsa.remove_account_rights(&policy, &nobody, true, &[])
+        .await
+        .expect("LsarRemoveAccountRights all");
+    added.expect("LsarAddAccountRights");
+    let mut granted = granted.expect("rights granted");
+    granted.sort();
+    assert_eq!(granted, ["SeBatchLogonRight", "SeChangeNotifyPrivilege"]);
+    removed_one.expect("LsarRemoveAccountRights");
+    assert_eq!(remaining.expect("rights remaining"), ["SeChangeNotifyPrivilege"]);
+    let none = lsa.account_rights(&policy, &nobody).await.expect("rights after");
+    assert!(none.is_empty(), "{none:?}");
 
     let accounts = lsa.accounts(&policy).await.expect("LsarEnumerateAccounts");
     assert!(accounts.contains(&administrators), "{accounts:?}");

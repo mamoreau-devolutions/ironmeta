@@ -1,20 +1,21 @@
-//! The read-only lsarpc calls on an `ironmsrpc-tokio` connection.
+//! The lsarpc calls on an `ironmsrpc-tokio` connection.
 
 use ironmsrpc_core::EncodeResult;
 use ironmsrpc_ndr::{ContextHandle, NdrSyntax, RpcSid};
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    LSARPC, OPNUM_CLOSE, OPNUM_ENUMERATE_ACCOUNT_RIGHTS, OPNUM_ENUMERATE_ACCOUNTS,
+    LSARPC, OPNUM_ADD_ACCOUNT_RIGHTS, OPNUM_CLOSE, OPNUM_ENUMERATE_ACCOUNT_RIGHTS, OPNUM_ENUMERATE_ACCOUNTS,
     OPNUM_ENUMERATE_ACCOUNTS_WITH_USER_RIGHT, OPNUM_ENUMERATE_TRUSTED_DOMAINS_EX, OPNUM_GET_USER_NAME,
     OPNUM_LOOKUP_NAMES, OPNUM_LOOKUP_NAMES3, OPNUM_LOOKUP_SIDS, OPNUM_LOOKUP_SIDS2, OPNUM_OPEN_POLICY2,
-    OPNUM_QUERY_INFORMATION_POLICY, PolicyInformation, Translation, TrustedDomainInformationEx,
-    enumerate_account_rights_response, enumerate_account_rights_stub, enumerate_accounts_response,
-    enumerate_accounts_with_user_right_response, enumerate_accounts_with_user_right_stub, enumerate_stub,
-    enumerate_trusted_domains_ex_response, get_user_name_response, get_user_name_stub, handle_response, handle_stub,
-    lookup_names_response, lookup_names_stub, lookup_names3_response, lookup_names3_stub, lookup_sids_response,
-    lookup_sids_stub, lookup_sids2_response, lookup_sids2_stub, open_policy2_stub, query_information_policy_response,
-    query_information_policy_stub, status,
+    OPNUM_QUERY_INFORMATION_POLICY, OPNUM_REMOVE_ACCOUNT_RIGHTS, PolicyInformation, Translation,
+    TrustedDomainInformationEx, add_account_rights_stub, enumerate_account_rights_response,
+    enumerate_account_rights_stub, enumerate_accounts_response, enumerate_accounts_with_user_right_response,
+    enumerate_accounts_with_user_right_stub, enumerate_stub, enumerate_trusted_domains_ex_response,
+    get_user_name_response, get_user_name_stub, handle_response, handle_stub, lookup_names_response, lookup_names_stub,
+    lookup_names3_response, lookup_names3_stub, lookup_sids_response, lookup_sids_stub, lookup_sids2_response,
+    lookup_sids2_stub, open_policy2_stub, query_information_policy_response, query_information_policy_stub,
+    remove_account_rights_stub, status, status_response,
 };
 
 /// An LSA client on a connection bound to [`LSARPC`].
@@ -225,5 +226,34 @@ impl<T: Transport> LsaClient<T> {
             enumerate_trusted_domains_ex_response,
         )
         .await
+    }
+
+    /// `LsarAddAccountRights`: grants privileges and logon rights (such as `SeBatchLogonRight`) to `sid`,
+    /// creating its account object, with [`POLICY_CREATE_ACCOUNT`](crate::access::POLICY_CREATE_ACCOUNT)
+    /// access.
+    pub async fn add_account_rights(&self, policy: &ContextHandle, sid: &RpcSid, rights: &[&str]) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_ADD_ACCOUNT_RIGHTS, |s| {
+                add_account_rights_stub(s, policy, sid, rights)
+            })
+            .await?;
+        check("LsarAddAccountRights", status_response(syntax, &stub)?)
+    }
+
+    /// `LsarRemoveAccountRights`: takes `rights` from `sid`; with `all`, takes every right and deletes the
+    /// account object.
+    pub async fn remove_account_rights(
+        &self,
+        policy: &ContextHandle,
+        sid: &RpcSid,
+        all: bool,
+        rights: &[&str],
+    ) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_REMOVE_ACCOUNT_RIGHTS, |s| {
+                remove_account_rights_stub(s, policy, sid, all, rights)
+            })
+            .await?;
+        check("LsarRemoveAccountRights", status_response(syntax, &stub)?)
     }
 }

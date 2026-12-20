@@ -1,4 +1,4 @@
-//! The stubs of read-only lsarpc methods ([MS-LSAT] and [MS-LSAD]).
+//! The stubs of the lsarpc methods this crate implements ([MS-LSAT] and [MS-LSAD]).
 
 use ironmsrpc_core::{DecodeResult, EncodeResult, Uuid};
 use ironmsrpc_ndr::{
@@ -33,6 +33,8 @@ pub const OPNUM_ENUMERATE_ACCOUNTS_WITH_USER_RIGHT: u16 = 35;
 pub const OPNUM_ENUMERATE_ACCOUNT_RIGHTS: u16 = 36;
 pub const OPNUM_ENUMERATE_ACCOUNTS: u16 = 11;
 pub const OPNUM_ENUMERATE_TRUSTED_DOMAINS_EX: u16 = 50;
+pub const OPNUM_ADD_ACCOUNT_RIGHTS: u16 = 37;
+pub const OPNUM_REMOVE_ACCOUNT_RIGHTS: u16 = 38;
 
 /// `LSA_CLIENT_REVISION_2`: the client understands the `*_EX` translations.
 pub const CLIENT_REVISION_2: u32 = 2;
@@ -41,6 +43,7 @@ pub const CLIENT_REVISION_2: u32 = 2;
 pub mod access {
     pub const POLICY_VIEW_LOCAL_INFORMATION: u32 = 0x0000_0001;
     pub const POLICY_LOOKUP_NAMES: u32 = 0x0000_0800;
+    pub const POLICY_CREATE_ACCOUNT: u32 = 0x0000_0010;
 }
 
 /// NTSTATUS values the methods return.
@@ -669,4 +672,50 @@ pub fn enumerate_trusted_domains_ex_response(
     let context = d.read_value()?;
     let buffer: TrustedEnumBufferEx = d.read_value()?;
     Ok((context, buffer.enumeration_buffer.unwrap_or_default(), d.read_value()?))
+}
+
+impl UserRightSet {
+    /// The set of the rights named.
+    pub fn new(rights: &[&str]) -> Self {
+        Self {
+            entries: u32::try_from(rights.len()).unwrap_or(u32::MAX),
+            user_rights: Some(rights.iter().map(|r| RpcUnicodeString::from(*r)).collect()),
+        }
+    }
+}
+
+/// `LsarAddAccountRights` request.
+pub fn add_account_rights_stub(
+    syntax: NdrSyntax,
+    policy: &ContextHandle,
+    sid: &RpcSid,
+    rights: &[&str],
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(policy)?;
+    e.write_value(sid)?;
+    e.write_value(&UserRightSet::new(rights))?;
+    Ok(e.into_inner())
+}
+
+/// `LsarRemoveAccountRights` request: `all` removes every right and the account object, and ignores `rights`.
+pub fn remove_account_rights_stub(
+    syntax: NdrSyntax,
+    policy: &ContextHandle,
+    sid: &RpcSid,
+    all: bool,
+    rights: &[&str],
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(policy)?;
+    e.write_value(sid)?;
+    e.write_value(&u8::from(all))?;
+    e.write_value(&UserRightSet::new(rights))?;
+    Ok(e.into_inner())
+}
+
+/// The response of a method that returns only an NTSTATUS.
+pub fn status_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    d.read_value()
 }
