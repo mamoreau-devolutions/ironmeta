@@ -9,6 +9,9 @@ for a driver that owns the DCOM objects (`ironwmi-tokio` with `ironmsrpc-tokio`)
 4. `QueryEnumeration`: pages of `IEnumWbemClassObject::Next` until `WBEM_S_FALSE`, each object decoded with
    `ironwmi-wmio`.
 
+`SmartEnumeration` pages `IWbemWCOSmartEnum::Next` instead of step 4 when the enumerator offers
+`IWbemFetchSmartEnum`.
+
 Object calls, each a request builder and a response parser: `GetObject` (a class or an instance by path),
 `ExecMethod` (input parameters → output parameters), `PutInstance`, `DeleteInstance`, and `InstanceEnum`
 (`CreateInstanceEnum`, read with a `QueryEnumeration`).

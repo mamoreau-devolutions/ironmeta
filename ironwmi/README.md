@@ -7,11 +7,12 @@ the I/O layer is a thin driver on top.
 **Status: WQL queries over DCOM work against Windows.** `ironwmi-wmio` (the [MS-WMIO] object encoding of
 classes and instances) is tested against the examples of [MS-WMIO]. Over DCOM, the client activates
 `WbemLevel1Login`, logs in to a namespace with `NTLMLogin`, runs `IWbemServices::ExecQuery` and pages the
-results through `IEnumWbemClassObject::Next`, decoding each object. It gets classes and instances
+results through the network-optimized enumerator (`IWbemWCOSmartEnum`, falling back to
+`IEnumWbemClassObject::Next`), decoding each object. It gets classes and instances
 (`GetObject`), calls methods (`ExecMethod`, such as `Win32_Process.Create`), creates, updates and deletes
 instances (`PutInstance`, `DeleteInstance`) and enumerates instances (`CreateInstanceEnum`). Asynchronous
-calls, `IWbemCallResult`, contexts, class changes, the smart enumerator, the WS-Management transport and a
-test server are not done yet.
+calls, `IWbemCallResult`, contexts, class changes, the WS-Management transport and a test server are not
+done yet.
 
 ```rust,ignore
 let client = ironwmi::WmiClient::connect("server", ironwmi::Credentials::new("DOMAIN\\user", "password"), "root\\cimv2").await?;

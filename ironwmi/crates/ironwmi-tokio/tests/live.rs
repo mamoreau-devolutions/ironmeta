@@ -182,3 +182,32 @@ async fn instance_enumeration() {
     assert!(systems[0].get("Name").and_then(CimValue::as_str).is_some());
     client.close().await.expect("close");
 }
+
+/// The network-optimized enumerator returns the same instances as `IEnumWbemClassObject`, across pages
+/// that carry instances without their class.
+#[tokio::test(flavor = "multi_thread")]
+async fn smart_enumeration() {
+    let Some(mut client) = connect().await else { return };
+    async fn names(client: &WmiClient, smart: bool) -> Vec<String> {
+        let query = ironwmi_tokio::connector::Query::new("SELECT Name, State FROM Win32_Service");
+        let mut results = client.exec_query(&query, 5).await.expect("query");
+        assert_eq!(results.is_smart(), smart);
+        let mut names = Vec::new();
+        while let Some(page) = results.next_page().await.expect("page") {
+            for service in page.instances() {
+                assert!(service.get("State").and_then(CimValue::as_str).is_some());
+                names.push(service.get("Name").and_then(CimValue::as_str).expect("Name").to_owned());
+            }
+        }
+        names
+    }
+    // The provider returns services in no fixed order.
+    let mut smart = names(&client, true).await;
+    client.set_smart_enum(false);
+    let mut standard = names(&client, false).await;
+    smart.sort();
+    standard.sort();
+    assert!(smart.len() > 5);
+    assert_eq!(smart, standard);
+    client.close().await.expect("close");
+}

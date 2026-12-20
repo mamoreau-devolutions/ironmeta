@@ -82,6 +82,10 @@ pub const OPNUM_CREATE_INSTANCE_ENUM: u16 = 18;
 pub const OPNUM_EXEC_QUERY: u16 = 20;
 /// `IWbemServices::ExecMethod` ([MS-WMI] 3.1.4.3.22).
 pub const OPNUM_EXEC_METHOD: u16 = 24;
+/// `IWbemFetchSmartEnum::GetSmartEnum` ([MS-WMI] 3.1.4.6.1).
+pub const OPNUM_GET_SMART_ENUM: u16 = 3;
+/// `IWbemWCOSmartEnum::Next` ([MS-WMI] 3.1.4.7.1).
+pub const OPNUM_SMART_ENUM_NEXT: u16 = 3;
 /// `IEnumWbemClassObject::Reset` ([MS-WMI] 3.1.4.4.1).
 pub const OPNUM_ENUM_RESET: u16 = 3;
 /// `IEnumWbemClassObject::Next` ([MS-WMI] 3.1.4.4.2).

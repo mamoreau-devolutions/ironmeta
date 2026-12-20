@@ -1,12 +1,13 @@
 //! A WMI client over DCOM.
 
 use ironmsrpc_tokio::connector::Credentials;
-use ironmsrpc_tokio::dcom::{ComObject, DcomClient, orpc_this};
+use ironmsrpc_tokio::dcom::{ComObject, DcomClient, new_cid, orpc_this};
 use ironmsrpc_tokio::dcom_pdu::ObjRef;
 use ironwmi_connector::{
     DeleteInstance, ExecMethod, GetObject, InstanceEnum, Login, Page, PutInstance, Query, QueryEnumeration,
+    SmartEnumeration,
 };
-use ironwmi_pdu::{CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN};
+use ironwmi_pdu::{CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_FETCH_SMART_ENUM, IID_IWBEM_LEVEL1_LOGIN};
 use ironwmi_wmio::{ClassType, Encoding, EncodingUnit, InstanceType};
 
 use crate::error::{Error, Result};
@@ -17,6 +18,7 @@ pub struct WmiClient {
     dcom: DcomClient,
     services: ComObject,
     namespace: String,
+    smart_enum: bool,
 }
 
 impl WmiClient {
@@ -42,7 +44,14 @@ impl WmiClient {
             dcom,
             services: result?,
             namespace: login.namespace,
+            smart_enum: true,
         })
+    }
+
+    /// Whether enumerations use the network-optimized enumerator (`IWbemWCOSmartEnum`) when the server
+    /// offers it, which sends each class once per enumeration; on by default.
+    pub fn set_smart_enum(&mut self, enabled: bool) {
+        self.smart_enum = enabled;
     }
 
     pub fn namespace(&self) -> &str {
@@ -81,9 +90,25 @@ impl WmiClient {
 
     async fn enumerate(&self, objref: &ObjRef, batch_size: u32) -> Result<QueryResults> {
         let enumerator = self.services.unmarshal(objref).await?;
+        let smart = if self.smart_enum {
+            match smart_enum(&enumerator).await {
+                Ok(smart) => Some(smart),
+                Err(error) => {
+                    tracing::debug!(%error, "no IWbemWCOSmartEnum, using IEnumWbemClassObject");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let paging = match smart {
+            Some(_) => Paging::Smart(SmartEnumeration::new(new_cid(), batch_size)),
+            None => Paging::Standard(QueryEnumeration::new(batch_size)),
+        };
         Ok(QueryResults {
             enumerator: Some(enumerator),
-            paging: QueryEnumeration::new(batch_size),
+            smart,
+            paging,
         })
     }
 
@@ -182,24 +207,74 @@ impl WmiClient {
 #[derive(Debug)]
 pub struct QueryResults {
     enumerator: Option<ComObject>,
-    paging: QueryEnumeration,
+    /// The `IWbemWCOSmartEnum` of the enumerator, when used.
+    smart: Option<ComObject>,
+    paging: Paging,
+}
+
+#[derive(Debug)]
+enum Paging {
+    Standard(QueryEnumeration),
+    Smart(SmartEnumeration),
+}
+
+/// `IWbemFetchSmartEnum::GetSmartEnum` on the `IWbemFetchSmartEnum` of `enumerator`.
+async fn smart_enum(enumerator: &ComObject) -> Result<ComObject> {
+    let fetch = enumerator.query_interface(IID_IWBEM_FETCH_SMART_ENUM).await?;
+    let result = async {
+        let response = fetch
+            .call(
+                SmartEnumeration::FETCH_OPNUM,
+                &SmartEnumeration::fetch_request(&orpc_this())?,
+            )
+            .await?;
+        let objref = SmartEnumeration::fetch_response(&response)?;
+        Ok::<_, Error>(fetch.unmarshal(&objref).await?)
+    }
+    .await;
+    if let Err(error) = fetch.release().await {
+        tracing::debug!(%error, "releasing IWbemFetchSmartEnum");
+    }
+    result
 }
 
 impl QueryResults {
+    /// Whether the results come through the network-optimized enumerator.
+    pub fn is_smart(&self) -> bool {
+        matches!(self.paging, Paging::Smart(_))
+    }
+
     /// The next page of objects; `None` after the last one.
     pub async fn next_page(&mut self) -> Result<Option<Page>> {
-        let Some(enumerator) = &self.enumerator else {
-            return Ok(None);
+        let orpc_this = orpc_this();
+        let (object, opnum, request) = match &self.paging {
+            Paging::Standard(paging) => (
+                self.enumerator.as_ref(),
+                QueryEnumeration::OPNUM,
+                paging.request(&orpc_this)?,
+            ),
+            Paging::Smart(paging) => (
+                self.smart.as_ref(),
+                SmartEnumeration::OPNUM,
+                paging.request(&orpc_this)?,
+            ),
         };
-        let Some(request) = self.paging.request(&orpc_this())? else {
+        let (Some(object), Some(request)) = (object, request) else {
             return Ok(None);
         };
         let result = async {
-            let response = enumerator.call(QueryEnumeration::OPNUM, &request).await?;
-            Ok::<_, Error>(self.paging.response(&response)?)
+            let response = object.call(opnum, &request).await?;
+            Ok::<_, Error>(match &mut self.paging {
+                Paging::Standard(paging) => paging.response(&response)?,
+                Paging::Smart(paging) => paging.response(&response)?,
+            })
         }
         .await;
-        if result.is_err() || self.paging.is_done() {
+        let done = match &self.paging {
+            Paging::Standard(paging) => paging.is_done(),
+            Paging::Smart(paging) => paging.is_done(),
+        };
+        if result.is_err() || done {
             self.close().await?;
         }
         result.map(Some)
@@ -207,6 +282,11 @@ impl QueryResults {
 
     /// Releases the enumerator before the end of the results.
     pub async fn close(&mut self) -> Result<()> {
+        if let Some(smart) = self.smart.take()
+            && let Err(error) = smart.release().await
+        {
+            tracing::debug!(%error, "releasing IWbemWCOSmartEnum");
+        }
         if let Some(enumerator) = self.enumerator.take() {
             enumerator.release().await?;
         }

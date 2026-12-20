@@ -1,9 +1,11 @@
 //! WQL queries: `IWbemServices::ExecQuery`, then pages of `IEnumWbemClassObject::Next`.
 
+use ironmsrpc_core::Uuid;
 use ironmsrpc_dcom::{ObjRef, OrpcThis};
 use ironwmi_pdu::{
-    EnumNextResponse, InterfaceResponse, OPNUM_ENUM_NEXT, OPNUM_EXEC_QUERY, WbemStatus, enum_next_request,
-    exec_query_request, flags,
+    EnumNextResponse, InterfaceResponse, OPNUM_ENUM_NEXT, OPNUM_EXEC_QUERY, OPNUM_GET_SMART_ENUM,
+    OPNUM_SMART_ENUM_NEXT, ObjectArrayDecoder, SmartNextResponse, WbemStatus, enum_next_request, exec_query_request,
+    flags, get_smart_enum_request, smart_next_request,
 };
 use ironwmi_wmio::{Encoding, EncodingUnit, InstanceType};
 
@@ -121,16 +123,110 @@ impl QueryEnumeration {
     pub fn response(&mut self, stub: &[u8]) -> Result<Page> {
         let response = EnumNextResponse::decode(stub)?;
         check("IEnumWbemClassObject::Next", response.status)?;
-        let done = match response.status {
-            WbemStatus::WBEM_S_TIMEDOUT => false,
-            WbemStatus::WBEM_S_NO_ERROR => response.objects.is_empty(),
-            _ => true,
-        };
+        let done = page_done(response.status, response.objects.is_empty());
         self.done = done;
         Ok(Page {
             objects: response.objects,
             done,
         })
+    }
+}
+
+fn page_done(status: WbemStatus, empty: bool) -> bool {
+    match status {
+        WbemStatus::WBEM_S_TIMEDOUT => false,
+        WbemStatus::WBEM_S_NO_ERROR => empty,
+        _ => true,
+    }
+}
+
+/// The paging of the network-optimized enumerator ([MS-WMI] 3.2.4.1.1): query `IWbemFetchSmartEnum` on the
+/// `IEnumWbemClassObject` of a query, call [`SmartEnumeration::fetch_request`] on it for an
+/// `IWbemWCOSmartEnum`, then call `IWbemWCOSmartEnum::Next` with [`SmartEnumeration::request`] until a page
+/// is [`Page::done`]. Each class travels once per enumeration, so pages are smaller than with
+/// [`QueryEnumeration`].
+#[derive(Debug, Clone)]
+pub struct SmartEnumeration {
+    proxy_guid: Uuid,
+    batch_size: u32,
+    timeout: i32,
+    done: bool,
+    decoder: ObjectArrayDecoder,
+}
+
+impl SmartEnumeration {
+    /// `IWbemFetchSmartEnum::GetSmartEnum`.
+    pub const FETCH_OPNUM: u16 = OPNUM_GET_SMART_ENUM;
+    /// `IWbemWCOSmartEnum::Next`.
+    pub const OPNUM: u16 = OPNUM_SMART_ENUM_NEXT;
+
+    /// `proxy_guid` identifies the client to the server: a random GUID.
+    pub fn new(proxy_guid: Uuid, batch_size: u32) -> Self {
+        Self {
+            proxy_guid,
+            batch_size: batch_size.max(1),
+            timeout: ironwmi_pdu::WBEM_INFINITE,
+            done: false,
+            decoder: ObjectArrayDecoder::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: i32) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// The stub of `IWbemFetchSmartEnum::GetSmartEnum`.
+    pub fn fetch_request(orpc_this: &OrpcThis) -> Result<Vec<u8>> {
+        Ok(get_smart_enum_request(orpc_this)?)
+    }
+
+    /// The `IWbemWCOSmartEnum` reference of the `GetSmartEnum` response; the caller owns its references.
+    pub fn fetch_response(stub: &[u8]) -> Result<ObjRef> {
+        let response = InterfaceResponse::decode(stub)?;
+        check("IWbemFetchSmartEnum::GetSmartEnum", response.status)?;
+        response
+            .interface
+            .ok_or_else(|| Error::Protocol("GetSmartEnum succeeded without IWbemWCOSmartEnum".into()))
+    }
+
+    /// The stub of the next `IWbemWCOSmartEnum::Next` request; `None` once the enumeration is done.
+    pub fn request(&self, orpc_this: &OrpcThis) -> Result<Option<Vec<u8>>> {
+        if self.done {
+            return Ok(None);
+        }
+        Ok(Some(smart_next_request(
+            orpc_this,
+            self.proxy_guid,
+            self.timeout,
+            self.batch_size,
+        )?))
+    }
+
+    /// Takes the response of `IWbemWCOSmartEnum::Next`, with the same paging rules as
+    /// [`QueryEnumeration::response`].
+    pub fn response(&mut self, stub: &[u8]) -> Result<Page> {
+        let response = SmartNextResponse::decode(stub)?;
+        check("IWbemWCOSmartEnum::Next", response.status)?;
+        let objects = match response.buffer.as_deref() {
+            Some(buffer) if !buffer.is_empty() => self.decoder.decode(buffer)?,
+            _ => Vec::new(),
+        };
+        if objects.len() != response.returned as usize {
+            return Err(Error::Protocol(format!(
+                "IWbemWCOSmartEnum::Next announced {} objects and sent {}",
+                response.returned,
+                objects.len()
+            )));
+        }
+        let done = page_done(response.status, objects.is_empty());
+        self.done = done;
+        Ok(Page { objects, done })
     }
 }
 

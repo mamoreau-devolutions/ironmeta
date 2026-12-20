@@ -11,7 +11,9 @@ for os in client.query_instances("SELECT * FROM Win32_OperatingSystem").await? {
 client.close().await?;
 ```
 
-`WmiClient::exec_query` (and `instance_enum`) returns a `QueryResults` to read page by page. Objects:
+`WmiClient::exec_query` (and `instance_enum`) returns a `QueryResults` to read page by page, through the
+network-optimized enumerator (`IWbemWCOSmartEnum`) when the server offers it (`QueryResults::is_smart`;
+`WmiClient::set_smart_enum(false)` turns it off), else through `IEnumWbemClassObject::Next`. Objects:
 `get_object`, `get_class`, `get_instance`, `instances`, `put_instance`, `delete_instance`, and
 `exec_method`:
 
