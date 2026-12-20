@@ -417,3 +417,53 @@ async fn tree_delete_show_deleted_permissive() {
             .all(|n| n.contains("\\0ADEL:") && n.ends_with(&format!(",CN=Deleted Objects,{BASE}")))
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn notify() {
+    use std::io::BufRead as _;
+
+    let port = start().await;
+    let url = format!("ldap://127.0.0.1:{port}/{BASE}?description?one?(objectClass=*)");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ironldap"))
+        .args(args(&[
+            "search",
+            &url,
+            "--notify",
+            "-u",
+            "EXAMPLE\\admin",
+            "--auth",
+            "ntlm",
+        ]))
+        .env("IRONLDAP_PASSWORD", PASSWORD)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (lines, received) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    // The CLI registers its search at some point: change the entry until a notification shows up.
+    let mut first = None;
+    for round in 0..50 {
+        let change =
+            format!("dn: CN=User1,{BASE}\nchangetype: modify\nreplace: description\ndescription: round {round}\n-\n");
+        let mut command = args(&["modify", &format!("ldap://127.0.0.1:{port}/"), "-"]);
+        command.extend(args(&["-u", "EXAMPLE\\admin", "--auth", "ntlm"]));
+        assert!(run_with_input(command, change).await.status.success());
+        if let Ok(line) = received.recv_timeout(std::time::Duration::from_millis(200)) {
+            first = Some(line);
+            break;
+        }
+    }
+    child.kill().unwrap();
+    let _ = child.wait();
+    assert_eq!(first.as_deref(), Some(format!("dn: CN=User1,{BASE}").as_str()));
+    let description = received.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert!(description.starts_with("description: round "), "{description}");
+}

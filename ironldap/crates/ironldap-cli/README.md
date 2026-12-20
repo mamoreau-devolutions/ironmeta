@@ -3,7 +3,8 @@
 `ironldap`, a small LDAP command-line client on top of the `ironldap` crates: the rootDSE, "Who am I?",
 searches printed as LDIF (paged, sorted on the server, as a virtual list view, or as a DirSync of what changed
 since a saved cookie, on request, with referrals and continuation references followed to other servers with
-`--follow`, or of the entries a DN-valued attribute names with `--asq`; with extended DNs through `--extended-dn`, deleted objects included with `--show-deleted`), every value of a large attribute through ranged retrieval, the
+`--follow`, or of the entries a DN-valued attribute names with `--asq`; with extended DNs through `--extended-dn`, deleted objects included with `--show-deleted`, or kept open
+to print changes as they happen with `--notify`), every value of a large attribute through ranged retrieval, the
 change records of an LDIF file (RFC 2849: add, delete, modify, modrdn) applied in order (deletes of whole subtrees with
 `--tree-delete`, modifies that tolerate existing or missing values with `--permissive`), and Active Directory
 password changes and resets.

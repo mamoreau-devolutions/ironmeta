@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
 use ironldap::pdu::ad::{
     Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExtendedDn, ExtendedDnFormat,
-    PermissiveModify, ShowDeleted, TreeDelete,
+    Notification, PermissiveModify, ShowDeleted, TreeDelete,
 };
 use ironldap::pdu::controls::{SortKey, SortRequest, VlvRequest, VlvResponse, VlvTarget};
 use ironldap::pdu::{
@@ -60,6 +60,8 @@ Options:
                            first entry whose first sort key is at least the value
       --asq <attribute>    an attribute scoped query (Active Directory): search the entries that a DN-valued
                            attribute of the URL's DN names, such as the members of a group (scope base)
+      --notify             keep the search open and print the entries of its scope as they change (Active
+                           Directory's change notifications; the filter must be (objectClass=*))
       --show-deleted       search deleted objects too (Active Directory: under CN=Deleted Objects)
       --extended-dn        DNs as <GUID=…>;<SID=…>;dn (Active Directory's extended DN control)
       --follow             follow referrals and continuation references, with the same credentials, and print
@@ -89,6 +91,7 @@ struct Args {
     asq: Option<String>,
     extended_dn: bool,
     show_deleted: bool,
+    notify: bool,
     tree_delete: bool,
     permissive: bool,
 }
@@ -120,6 +123,7 @@ fn parse_args() -> Result<Args, String> {
     let mut asq = None;
     let mut extended_dn = false;
     let mut show_deleted = false;
+    let mut notify = false;
     let mut tree_delete = false;
     let mut permissive = false;
 
@@ -158,6 +162,7 @@ fn parse_args() -> Result<Args, String> {
             "--asq" => asq = Some(value(&arg)?),
             "--extended-dn" => extended_dn = true,
             "--show-deleted" => show_deleted = true,
+            "--notify" => notify = true,
             "--tree-delete" => tree_delete = true,
             "--permissive" => permissive = true,
             "-v" | "--verbose" => verbose = true,
@@ -250,6 +255,7 @@ fn parse_args() -> Result<Args, String> {
         asq,
         extended_dn,
         show_deleted,
+        notify,
         tree_delete,
         permissive,
     })
@@ -354,6 +360,18 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                     source_attribute: attribute.clone(),
                 };
                 controls.push(Control::from_value(&asq, true).map_err(|e| format!("--asq: {e}"))?);
+            }
+            if args.notify {
+                if !controls.is_empty() || args.page.is_some() || args.follow || args.dirsync.is_some() {
+                    return Err(String::from("--notify goes alone"));
+                }
+                // Change notifications never end on their own: each changed entry is printed as it comes.
+                let control = Control::from_value(&Notification, true).map_err(|e| format!("--notify: {e}"))?;
+                let mut search = client.search(request, vec![control]).await.map_err(error)?;
+                while let Some(item) = search.next().await.map_err(error)? {
+                    handle_item(item, &mut count, &mut references);
+                }
+                return Ok(());
             }
             if args.follow {
                 if args.page.is_some() || args.vlv.is_some() || args.dirsync.is_some() {
