@@ -1,7 +1,7 @@
 //! The server: accepts connections and answers each one's requests in order.
 
 use std::io;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ironldap_pdu::ad::{LDAP_SERVER_RANGE_OPTION_OID, UNICODE_PWD, decode_unicode_pwd};
 use ironldap_pdu::controls::{PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse};
@@ -47,6 +47,51 @@ pub struct ServerConfig {
     /// The NetBIOS names NTLM uses in its challenge: the server's and the domain's.
     pub computer_name: String,
     pub netbios_domain: String,
+    /// A Kerberos service whose tickets `GSS-SPNEGO` binds accept, next to NTLM; `None` for NTLM only.
+    pub kerberos: Option<KerberosService>,
+}
+
+/// A service principal and its key: the test server accepts Kerberos tickets for it, issued by a real KDC.
+/// The client is the entry whose `sAMAccountName` is the first component of the ticket's client name.
+#[derive(Clone)]
+pub struct KerberosService {
+    /// The service principal name without the realm, such as `ldap/dc.example.com`.
+    pub(crate) principal: String,
+    /// The principal's AES256-CTS-HMAC-SHA1-96 key.
+    pub(crate) key: Vec<u8>,
+    /// The replay cache of the authenticators, shared by every connection.
+    pub(crate) authenticators: Arc<Mutex<sspi::kerberos::AuthenticatorsCache>>,
+}
+
+impl KerberosService {
+    /// The service `principal` (without the realm, such as `ldap/dc.example.com`) and its AES256-CTS-HMAC-SHA1-96
+    /// key, as [`KerberosService::aes256_key`] derives it.
+    pub fn new(principal: impl Into<String>, key: Vec<u8>) -> Self {
+        Self {
+            principal: principal.into(),
+            key,
+            authenticators: Arc::default(),
+        }
+    }
+
+    /// Derives the AES256 key of a password ([RFC 3962]). Active Directory salts a user account's keys with the
+    /// realm in upper case followed by the `sAMAccountName` as written (`EXAMPLE.COMsvc-ldap`).
+    ///
+    /// [RFC 3962]: https://www.rfc-editor.org/rfc/rfc3962
+    pub fn aes256_key(password: &str, salt: &str) -> Result<Vec<u8>, String> {
+        picky_krb::crypto::CipherSuite::Aes256CtsHmacSha196
+            .cipher()
+            .generate_key_from_password(password.as_bytes(), salt.as_bytes())
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl core::fmt::Debug for KerberosService {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KerberosService")
+            .field("principal", &self.principal)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ServerConfig {
@@ -57,6 +102,7 @@ impl Default for ServerConfig {
             anonymous_search: true,
             computer_name: String::from("DC"),
             netbios_domain: String::from("EXAMPLE"),
+            kerberos: None,
         }
     }
 }
@@ -605,7 +651,12 @@ impl Connection<'_> {
             None => {
                 let users = self.server.read(ntlm_users);
                 let config = &self.server.config;
-                match Acceptor::new(&config.computer_name, &config.netbios_domain, &users) {
+                match Acceptor::new(
+                    &config.computer_name,
+                    &config.netbios_domain,
+                    &users,
+                    config.kerberos.as_ref(),
+                ) {
                     Ok(acceptor) => acceptor,
                     Err(error) => return failed(error.to_string()),
                 }

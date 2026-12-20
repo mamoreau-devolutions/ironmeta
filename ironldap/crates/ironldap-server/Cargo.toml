@@ -17,6 +17,7 @@ doctest = false
 [dependencies]
 ironldap-pdu = { workspace = true } # public
 sspi = { version = "0.24", default-features = false }
+picky-krb = "0.13.3"
 # aws-lc-rs is the crypto provider; ring is never used.
 rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] } # public
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }

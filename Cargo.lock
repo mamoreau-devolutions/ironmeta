@@ -1132,6 +1132,7 @@ dependencies = [
  "ironldap-pdu",
  "ironldap-tokio",
  "picky",
+ "picky-krb",
  "rustls",
  "sspi",
  "tokio",

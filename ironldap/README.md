@@ -62,7 +62,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 ## Planned scope
 
 - Authentication: the system security library on other platforms (GSSAPI on Linux and macOS)
-- Integration tests against a Samba AD domain controller; Kerberos in the test server
+- Integration tests against a Samba AD domain controller
 
 ## Crates
 

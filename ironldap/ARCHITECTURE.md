@@ -211,8 +211,10 @@ plain request for a large attribute comes back as its first range, as from Activ
 its changes to a copy of the entry and stores it only when every change succeeded. Modify DN rewrites the DNs
 of the whole subtree.
 
-A `GSS-SPNEGO` bind runs an sspi-rs NTLM acceptor built from the entries with an account name and a password;
-the bind maps the authenticated account back to its entry. `GSS-SPNEGO` does not negotiate the security layer:
+A `GSS-SPNEGO` bind runs an sspi-rs SPNEGO acceptor: NTLM built from the entries with an account name and a
+password, and Kerberos when the configuration gives a service principal and its key (the acceptor decrypts the
+ticket with that key and needs no KDC of its own, so the tests take tickets from a real domain controller); the
+bind maps the authenticated account back to its entry. `GSS-SPNEGO` does not negotiate the security layer:
 the client seals or not. The server finds out from the client's first bytes after the bind (a SASL buffer
 starts with its 4-byte length, an LDAP message with `0x30`) and answers the same way. The layer in effect
 stays for the steps of a bind and is replaced after its last response: by the context of a successful

@@ -1,7 +1,13 @@
 //! NTLM through SPNEGO for `GSS-SPNEGO` binds, raw NTLM for Sicily binds, and the SASL security layer, on top
 //! of sspi-rs.
 
+use std::time::Duration;
+
+use sspi::kerberos::ServerProperties;
 use sspi::ntlm::NtlmConfig;
+use sspi::{KdcResolution, KerberosConfig, KerberosServerConfig};
+
+use crate::KerberosService;
 use sspi::{
     AuthIdentity, BufferType, CredentialUse, Credentials, DataRepresentation, EncryptionFlags, Negotiate,
     NegotiateConfig, Ntlm, SecurityBuffer, SecurityBufferRef, SecurityStatus, ServerRequestFlags, Sspi as _, SspiImpl,
@@ -42,7 +48,13 @@ fn sspi_error(error: impl ToString) -> sspi::Error {
 }
 
 impl Acceptor {
-    pub(crate) fn new(computer_name: &str, domain: &str, users: &[NtlmUser]) -> sspi::Result<Self> {
+    /// An SPNEGO acceptor: NTLM for `users`, and Kerberos tickets for `kerberos` if given.
+    pub(crate) fn new(
+        computer_name: &str,
+        domain: &str,
+        users: &[NtlmUser],
+        kerberos: Option<&KerberosService>,
+    ) -> sspi::Result<Self> {
         // sspi-rs matches the user name and the domain exactly: each user is registered as `DOMAIN\user` and
         // as `user`.
         let mut identities = Vec::new();
@@ -54,15 +66,29 @@ impl Acceptor {
                 });
             }
         }
-        let ntlm = NtlmConfig::new(computer_name.to_owned());
-        let mut negotiate = Negotiate::new_server(
-            NegotiateConfig::new(
-                Box::new(ntlm),
+        let config = match kerberos {
+            Some(service) => {
+                let names: Vec<&str> = service.principal.split('/').collect();
+                let properties = ServerProperties::new(
+                    &names,
+                    None,
+                    Duration::from_secs(5 * 60),
+                    Some(service.key.clone().into()),
+                    std::sync::Arc::clone(&service.authenticators),
+                )?;
+                let kerberos = KerberosServerConfig {
+                    kerberos_config: KerberosConfig::new(KdcResolution::KdcUrl(None), computer_name.to_owned()),
+                    server_properties: properties,
+                };
+                NegotiateConfig::new(Box::new(kerberos), None, computer_name.to_owned())
+            }
+            None => NegotiateConfig::new(
+                Box::new(NtlmConfig::new(computer_name.to_owned())),
                 Some("ntlm,!kerberos".to_owned()),
                 computer_name.to_owned(),
             ),
-            identities.clone(),
-        )?;
+        };
+        let mut negotiate = Negotiate::new_server(config, identities.clone())?;
         let auth_data = identities.first().cloned().map(Credentials::AuthIdentity);
         let mut builder = negotiate
             .acquire_credentials_handle()

@@ -2,7 +2,7 @@
 
 A minimal in-memory LDAP server on top of Tokio, to test LDAP clients end to end without a directory server
 (the `ironldap` client is tested against it). It is not a directory server for production: no schema, no
-access control beyond "bind to write", no persistence and no Kerberos.
+access control beyond "bind to write" and no persistence.
 
 - Entries live in a `Directory`, built in code (`with_naming_context`, `with_entry`) and shared by every
   connection; `Server::with_directory` looks at it or changes it from the test.
@@ -11,11 +11,16 @@ access control beyond "bind to write", no persistence and no Kerberos.
   security layer when the client wraps its messages. SASL `EXTERNAL` on TLS, for the entry whose
   `userCertificate` holds the client's certificate (with an optional `dn:` authorization identity naming that
   entry). Sicily NTLM binds ([MS-ADTS] 5.1.1.1.3), with the challenge in the matchedDN and the same sealing
-  layer. Other SASL mechanisms get `authMethodNotSupported`.
+  layer. With `ServerConfig::kerberos` (a service principal and its AES256 key, which
+  `KerberosService::aes256_key` derives from the account's password), `GSS-SPNEGO` also accepts Kerberos
+  tickets a real KDC issued for that principal: the client is the entry whose `sAMAccountName` is the ticket's
+  client name. Other SASL mechanisms get `authMethodNotSupported`.
   Anonymous clients may search (`ServerConfig::anonymous_search`); writes need a bind.
 - Search with the base, one-level and subtree scopes, every filter (substrings, ordering on integers or
   strings, and Active Directory's `LDAP_MATCHING_RULE_BIT_AND` / `BIT_OR` extensible matches), attribute
-  selection, `typesOnly`, the size limit, and the paged results control. A rootDSE lists the naming contexts,
+  selection, `typesOnly`, the size limit, the paged results control, and server-side sorting ([RFC 2891]).
+  Modify of `unicodePwd` changes or resets an entry's `userPassword` as a domain controller does (only with TLS
+  or the sealing layer). A rootDSE lists the naming contexts,
   controls and extensions.
 - Ranged retrieval of attribute values as Active Directory does it ([MS-ADTS] 3.1.1.3.1.3.3): an attribute with
   more than `ServerConfig::max_value_range` values comes back as `member;range=0-1499`, and `member;range=…`
@@ -40,3 +45,4 @@ tokio::spawn(async move { server.listen(listener).await });
 
 [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
 [sspi-rs]: https://github.com/Devolutions/sspi-rs
+[RFC 2891]: https://www.rfc-editor.org/rfc/rfc2891
