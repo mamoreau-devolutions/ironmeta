@@ -1,19 +1,21 @@
-//! The read-only svcctl calls on an `ironmsrpc-tokio` connection.
+//! The svcctl calls on an `ironmsrpc-tokio` connection.
 
 use ironmsrpc_ndr::ContextHandle;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    EnumServiceStatus, EnumServicesStatusResponse, MAX_CONFIG_BUFFER, MAX_CONFIG2_BUFFER, MAX_ENUM_BUFFER,
-    OPNUM_CLOSE_SERVICE_HANDLE, OPNUM_ENUM_DEPENDENT_SERVICES_W, OPNUM_ENUM_SERVICES_STATUS_W,
-    OPNUM_GET_SERVICE_DISPLAY_NAME_W, OPNUM_GET_SERVICE_KEY_NAME_W, OPNUM_OPEN_SC_MANAGER_W, OPNUM_OPEN_SERVICE_W,
-    OPNUM_QUERY_SERVICE_CONFIG_W, OPNUM_QUERY_SERVICE_CONFIG2_W, OPNUM_QUERY_SERVICE_STATUS,
-    OPNUM_QUERY_SERVICE_STATUS_EX, SVCCTL, ServiceConfig, ServiceStatus, ServiceStatusProcess, config2_level,
-    enum_dependent_services_response, enum_dependent_services_stub, enum_services_status_stub, error,
-    get_service_name_response, get_service_name_stub, handle_response, handle_stub, open_sc_manager_stub,
-    open_service_stub, parse_delayed_auto_start, parse_description, query_service_config_response,
-    query_service_config_stub, query_service_config2_response, query_service_config2_stub,
-    query_service_status_ex_response, query_service_status_ex_stub, query_service_status_response,
+    EnumServiceStatus, EnumServicesStatusResponse, MAX_CONFIG_BUFFER, MAX_CONFIG2_BUFFER, MAX_ENUM_BUFFER, NewService,
+    OPNUM_CLOSE_SERVICE_HANDLE, OPNUM_CONTROL_SERVICE, OPNUM_CREATE_SERVICE_W, OPNUM_DELETE_SERVICE,
+    OPNUM_ENUM_DEPENDENT_SERVICES_W, OPNUM_ENUM_SERVICES_STATUS_W, OPNUM_GET_SERVICE_DISPLAY_NAME_W,
+    OPNUM_GET_SERVICE_KEY_NAME_W, OPNUM_OPEN_SC_MANAGER_W, OPNUM_OPEN_SERVICE_W, OPNUM_QUERY_SERVICE_CONFIG_W,
+    OPNUM_QUERY_SERVICE_CONFIG2_W, OPNUM_QUERY_SERVICE_STATUS, OPNUM_QUERY_SERVICE_STATUS_EX, OPNUM_START_SERVICE_W,
+    SVCCTL, ServiceConfig, ServiceStatus, ServiceStatusProcess, config2_level, control_service_stub,
+    create_service_response, create_service_stub, enum_dependent_services_response, enum_dependent_services_stub,
+    enum_services_status_stub, error, error_response, get_service_name_response, get_service_name_stub,
+    handle_response, handle_stub, open_sc_manager_stub, open_service_stub, parse_delayed_auto_start, parse_description,
+    query_service_config_response, query_service_config_stub, query_service_config2_response,
+    query_service_config2_stub, query_service_status_ex_response, query_service_status_ex_stub,
+    query_service_status_response, start_service_stub,
 };
 
 /// A service control manager client on a connection bound to [`SVCCTL`].
@@ -89,6 +91,48 @@ impl<T: Transport> ScmClient<T> {
             .await?;
         let (_, status) = handle_response(syntax, &stub)?;
         check("RCloseServiceHandle", status)
+    }
+
+    /// `RCreateServiceW` (with `SC_MANAGER_CREATE_SERVICE` on the manager): the new service's handle.
+    pub async fn create_service(
+        &self,
+        sc_manager: &ContextHandle,
+        service: &NewService<'_>,
+        desired_access: u32,
+    ) -> Result<ContextHandle> {
+        let (syntax, stub) = self
+            .call(OPNUM_CREATE_SERVICE_W, |s| {
+                create_service_stub(s, sc_manager, service, desired_access)
+            })
+            .await?;
+        let (_, handle, status) = create_service_response(syntax, &stub)?;
+        check("RCreateServiceW", status)?;
+        Ok(handle)
+    }
+
+    /// `RDeleteService` (with `DELETE` access): the service goes once every handle to it is closed.
+    pub async fn delete_service(&self, service: &ContextHandle) -> Result<()> {
+        let (syntax, stub) = self.call(OPNUM_DELETE_SERVICE, |s| handle_stub(s, service)).await?;
+        check("RDeleteService", error_response(syntax, &stub)?)
+    }
+
+    /// `RStartServiceW` (with `SERVICE_START` access).
+    pub async fn start_service(&self, service: &ContextHandle, args: &[&str]) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_START_SERVICE_W, |s| start_service_stub(s, service, args))
+            .await?;
+        check("RStartServiceW", error_response(syntax, &stub)?)
+    }
+
+    /// `RControlService`: sends a [`control`](crate::control) (with the access it needs) and returns the
+    /// service's status.
+    pub async fn control_service(&self, service: &ContextHandle, control: u32) -> Result<ServiceStatus> {
+        let (syntax, stub) = self
+            .call(OPNUM_CONTROL_SERVICE, |s| control_service_stub(s, service, control))
+            .await?;
+        let (status, error) = query_service_status_response(syntax, &stub)?;
+        check("RControlService", error)?;
+        Ok(status)
     }
 
     /// `RQueryServiceStatus`.

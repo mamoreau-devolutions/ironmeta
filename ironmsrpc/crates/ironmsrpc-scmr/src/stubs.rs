@@ -1,4 +1,4 @@
-//! The stubs of the read-only svcctl methods ([MS-SCMR] 3.1.4).
+//! The stubs of the svcctl methods this crate implements ([MS-SCMR] 3.1.4).
 
 use ironmsrpc_core::{DecodeError, DecodeResult, EncodeResult, Uuid};
 use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrEnum, NdrSyntax, WideString, ndr_struct};
@@ -29,6 +29,27 @@ pub const OPNUM_GET_SERVICE_DISPLAY_NAME_W: u16 = 20;
 pub const OPNUM_GET_SERVICE_KEY_NAME_W: u16 = 21;
 pub const OPNUM_QUERY_SERVICE_STATUS_EX: u16 = 40;
 pub const OPNUM_QUERY_SERVICE_CONFIG2_W: u16 = 39;
+pub const OPNUM_CONTROL_SERVICE: u16 = 1;
+pub const OPNUM_DELETE_SERVICE: u16 = 2;
+pub const OPNUM_CREATE_SERVICE_W: u16 = 12;
+pub const OPNUM_START_SERVICE_W: u16 = 19;
+
+/// `dwControl` values of `RControlService`.
+pub mod control {
+    pub const STOP: u32 = 0x0000_0001;
+    pub const PAUSE: u32 = 0x0000_0002;
+    pub const CONTINUE: u32 = 0x0000_0003;
+    /// Report the current status.
+    pub const INTERROGATE: u32 = 0x0000_0004;
+}
+
+/// `dwErrorControl` values.
+pub mod error_control {
+    pub const IGNORE: u32 = 0;
+    pub const NORMAL: u32 = 1;
+    pub const SEVERE: u32 = 2;
+    pub const CRITICAL: u32 = 3;
+}
 
 /// `dwInfoLevel` values of `RQueryServiceConfig2W` ([MS-SCMR] 3.1.4.33).
 pub mod config2_level {
@@ -53,6 +74,13 @@ pub mod access {
     pub const SERVICE_QUERY_STATUS: u32 = 0x0004;
     pub const SERVICE_ENUMERATE_DEPENDENTS: u32 = 0x0008;
     pub const SERVICE_INTERROGATE: u32 = 0x0080;
+    pub const SC_MANAGER_CREATE_SERVICE: u32 = 0x0002;
+    pub const SERVICE_CHANGE_CONFIG: u32 = 0x0002;
+    pub const SERVICE_START: u32 = 0x0010;
+    pub const SERVICE_STOP: u32 = 0x0020;
+    pub const SERVICE_PAUSE_CONTINUE: u32 = 0x0040;
+    pub const DELETE: u32 = 0x0001_0000;
+    pub const SERVICE_ALL_ACCESS: u32 = 0x000F_01FF;
 }
 
 /// `dwServiceType` values.
@@ -102,6 +130,10 @@ pub mod error {
     pub const INSUFFICIENT_BUFFER: u32 = 122;
     pub const MORE_DATA: u32 = 234;
     pub const SERVICE_DOES_NOT_EXIST: u32 = 1060;
+    pub const SERVICE_ALREADY_RUNNING: u32 = 1056;
+    pub const SERVICE_NOT_ACTIVE: u32 = 1062;
+    pub const SERVICE_MARKED_FOR_DELETE: u32 = 1072;
+    pub const SERVICE_EXISTS: u32 = 1073;
 }
 
 ndr_struct! {
@@ -501,4 +533,91 @@ pub fn parse_description(buffer: &[u8]) -> DecodeResult<Option<String>> {
 /// The flag in an `RQueryServiceConfig2W` buffer at level [`config2_level::DELAYED_AUTO_START_INFO`].
 pub fn parse_delayed_auto_start(buffer: &[u8]) -> DecodeResult<bool> {
     Ok(u32_at(buffer, 0, "SERVICE_DELAYED_AUTO_START_INFO")? != 0)
+}
+
+/// A service to create with `RCreateServiceW`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewService<'a> {
+    pub service_name: &'a str,
+    pub display_name: Option<&'a str>,
+    /// A [`service_type`], usually [`service_type::WIN32_OWN_PROCESS`].
+    pub service_type: u32,
+    /// A [`start_type`].
+    pub start_type: u32,
+    /// An [`error_control`].
+    pub error_control: u32,
+    /// The command line, quoted where it has spaces.
+    pub binary_path_name: &'a str,
+    /// The account (`LocalSystem` when `None`); a password is not supported here.
+    pub service_start_name: Option<&'a str>,
+}
+
+/// `RCreateServiceW` request: no load order group, tag or dependencies.
+pub fn create_service_stub(
+    syntax: NdrSyntax,
+    sc_manager: &ContextHandle,
+    service: &NewService<'_>,
+    desired_access: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(sc_manager)?;
+    e.write_value(&WideString::from(service.service_name))?;
+    e.write_value(&service.display_name.map(WideString::from))?;
+    e.write_value(&desired_access)?;
+    e.write_value(&service.service_type)?;
+    e.write_value(&service.start_type)?;
+    e.write_value(&service.error_control)?;
+    e.write_value(&WideString::from(service.binary_path_name))?;
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&None::<u32>)?;
+    e.write_value(&None::<Vec<u8>>)?;
+    e.write_value(&0u32)?;
+    e.write_value(&service.service_start_name.map(WideString::from))?;
+    e.write_value(&None::<Vec<u8>>)?;
+    e.write_value(&0u32)?;
+    Ok(e.into_inner())
+}
+
+/// `RCreateServiceW` response: the tag, the service handle and the Win32 error.
+pub fn create_service_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Option<u32>, ContextHandle, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?, d.read_value()?))
+}
+
+ndr_struct! {
+    /// `STRING_PTRSW`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct StringPtr {
+        pub string: Option<WideString>,
+    }
+}
+
+/// `RStartServiceW` request with the service's arguments.
+pub fn start_service_stub(syntax: NdrSyntax, service: &ContextHandle, args: &[&str]) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(service)?;
+    e.write_value(&u32::try_from(args.len()).unwrap_or(u32::MAX))?;
+    let argv: Option<Vec<StringPtr>> = (!args.is_empty()).then(|| {
+        args.iter()
+            .map(|a| StringPtr {
+                string: Some(WideString::from(*a)),
+            })
+            .collect()
+    });
+    e.write_value(&argv)?;
+    Ok(e.into_inner())
+}
+
+/// The response of a method that returns only a Win32 error (`RStartServiceW`, `RDeleteService`).
+pub fn error_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    d.read_value()
+}
+
+/// `RControlService` request.
+pub fn control_service_stub(syntax: NdrSyntax, service: &ContextHandle, control: u32) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(service)?;
+    e.write_value(&control)?;
+    Ok(e.into_inner())
 }

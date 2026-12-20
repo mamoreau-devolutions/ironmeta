@@ -1,17 +1,24 @@
-//! Live, read-only tests against a Windows server. They do nothing unless `IRONMSRPC_TEST_SERVER`,
+//! Live tests against a Windows server; one of them creates and deletes a demand-start service named
+//! `ironmsrpc-test-<pid>` that never runs. They do nothing unless `IRONMSRPC_TEST_SERVER`,
 //! `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. The TCP test also needs
 //! `IRONMSRPC_TEST_SCMR_TCP=1`: Windows Firewall blocks svcctl's dynamic port unless the "Remote Service
 //! Management (RPC)" rule is enabled.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ironmsrpc_scmr::{SVCCTL, ScmClient, access, current_state, service_state, service_type};
+use ironmsrpc_scmr::{
+    NewService, SVCCTL, ScmClient, access, control, current_state, error, error_control, service_state, service_type,
+    start_type,
+};
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
-use ironmsrpc_tokio::{RpcClient, Transport, epm, smb, sspi_binder};
+use ironmsrpc_tokio::{Error, RpcClient, Transport, epm, smb, sspi_binder};
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
 }
+
+/// svcctl has few pipe instances: the pipe tests take turns (STATUS_PIPE_NOT_AVAILABLE otherwise).
+static PIPE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn settings() -> Option<(String, String, String)> {
     let server = env("IRONMSRPC_TEST_SERVER")?;
@@ -84,10 +91,7 @@ async fn exercise<T: Transport>(scm: &ScmClient<T>) {
     let missing = scm
         .open_service(&manager, "NoSuchService", access::SERVICE_QUERY_STATUS)
         .await;
-    assert!(matches!(
-        missing,
-        Err(ironmsrpc_tokio::Error::Status { status: 1060, .. })
-    ));
+    assert!(matches!(missing, Err(Error::Status { status: 1060, .. })));
     scm.close(&manager).await.expect("close the manager");
 }
 
@@ -116,6 +120,7 @@ async fn services_over_named_pipe() {
     let Some((server, user, password)) = settings() else {
         return;
     };
+    let _turn = PIPE_TURN.lock().await;
     let client = smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
         .await
         .expect("SMB connect");
@@ -131,5 +136,98 @@ async fn services_over_named_pipe() {
         .expect("bind svcctl");
     let scm = ScmClient::new(rpc);
     exercise(&scm).await;
+    scm.into_rpc().close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn create_control_and_delete_over_named_pipe() {
+    let Some((server, user, password)) = settings() else {
+        return;
+    };
+    let _turn = PIPE_TURN.lock().await;
+    let client = smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
+        .await
+        .expect("SMB connect");
+    let session = client
+        .authenticate(&smb::Credentials::new(user, password))
+        .await
+        .expect("SMB session");
+    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    let binder = ironmsrpc_tokio::connector::Binder::new(BindConfig::new(vec![SVCCTL])).unwrap();
+    let scm = ScmClient::new(
+        RpcClient::connect_pipe(&ipc, ironmsrpc_scmr::PIPE, binder)
+            .await
+            .expect("bind svcctl"),
+    );
+    let manager = scm
+        .open_sc_manager(access::SC_MANAGER_CONNECT | access::SC_MANAGER_CREATE_SERVICE)
+        .await
+        .expect("ROpenSCManagerW");
+
+    // Starting a running service and interrogating it change nothing.
+    let rpcss = scm
+        .open_service(&manager, "RpcSs", access::SERVICE_START | access::SERVICE_INTERROGATE)
+        .await
+        .expect("open RpcSs");
+    let started = scm.start_service(&rpcss, &[]).await;
+    assert!(
+        matches!(
+            started,
+            Err(Error::Status {
+                status: error::SERVICE_ALREADY_RUNNING,
+                ..
+            })
+        ),
+        "{started:?}"
+    );
+    let status = scm
+        .control_service(&rpcss, control::INTERROGATE)
+        .await
+        .expect("RControlService");
+    assert_eq!(status.current_state, current_state::RUNNING);
+    scm.close(&rpcss).await.expect("close RpcSs");
+
+    let name = format!("ironmsrpc-test-{}", std::process::id());
+    let created = scm
+        .create_service(
+            &manager,
+            &NewService {
+                service_name: &name,
+                display_name: Some("ironmsrpc live test"),
+                service_type: service_type::WIN32_OWN_PROCESS,
+                start_type: start_type::DEMAND_START,
+                error_control: error_control::IGNORE,
+                binary_path_name: r"%SystemRoot%\System32\cmd.exe /c exit 0",
+                service_start_name: None,
+            },
+            access::SERVICE_QUERY_CONFIG | access::SERVICE_QUERY_STATUS | access::DELETE,
+        )
+        .await
+        .expect("RCreateServiceW");
+    let config = scm.query_config(&created).await;
+    let status = scm.query_status(&created).await;
+    // Delete first, so that a failed check leaves nothing behind.
+    scm.delete_service(&created).await.expect("RDeleteService");
+    scm.close(&created).await.expect("close the new service");
+    let config = config.expect("RQueryServiceConfigW");
+    assert_eq!(config.display_name, "ironmsrpc live test");
+    assert_eq!(config.start_type, start_type::DEMAND_START);
+    assert!(config.binary_path_name.ends_with("cmd.exe /c exit 0"), "{config:?}");
+    assert_eq!(
+        status.expect("RQueryServiceStatus").current_state,
+        current_state::STOPPED
+    );
+    let gone = scm.open_service(&manager, &name, access::SERVICE_QUERY_STATUS).await;
+    assert!(
+        matches!(
+            gone,
+            Err(Error::Status {
+                status: error::SERVICE_DOES_NOT_EXIST,
+                ..
+            })
+        ),
+        "{gone:?}"
+    );
+    scm.close(&manager).await.expect("close the manager");
     scm.into_rpc().close().await.unwrap();
 }

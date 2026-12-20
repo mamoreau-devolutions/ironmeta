@@ -12,11 +12,11 @@ an endpoint mapper client) and DCOM (`ironmsrpc-dcom`: object references, activa
 `IRemoteSCMActivator`, and `IActivation` for servers older than COM 5.6, OXID resolution, `IRemUnknown`), and
 the Tokio driver (`ironmsrpc-tokio`: TCP with the endpoint mapper, SMB named pipes through ironsmb, RPC over
 HTTP v2 through an RPC proxy or straight to the server's `ncacn_http` endpoint, and a DCOM client with
-background pinging). The interface crates, read-only so far, are `svcctl` (`ironmsrpc-scmr`), `samr`
-(`ironmsrpc-samr`), `lsarpc` (`ironmsrpc-lsa`), `srvsvc` (`ironmsrpc-srvs`), `wkssvc` (`ironmsrpc-wkst`),
-`winreg` (`ironmsrpc-rrp`), Netlogon (`ironmsrpc-nrpc`), `eventlog` (`ironmsrpc-even`), the task scheduler
-(`ironmsrpc-tsch`), `drsuapi` without replication (`ironmsrpc-drsr`), `dssetup` (`ironmsrpc-dssp`) and terminal
-session enumeration (`ironmsrpc-tsts`).
+background pinging). The interface crates, read-only except for service management, are `svcctl`
+(`ironmsrpc-scmr`), `samr` (`ironmsrpc-samr`), `lsarpc` (`ironmsrpc-lsa`), `srvsvc` (`ironmsrpc-srvs`), `wkssvc`
+(`ironmsrpc-wkst`), `winreg` (`ironmsrpc-rrp`), Netlogon (`ironmsrpc-nrpc`), `eventlog` (`ironmsrpc-even`), the
+task scheduler (`ironmsrpc-tsch`), `drsuapi` without replication (`ironmsrpc-drsr`), `dssetup`
+(`ironmsrpc-dssp`) and terminal session enumeration (`ironmsrpc-tsts`).
 
 ## Planned scope
 
@@ -50,22 +50,23 @@ controller, without authentication and with NTLM, Kerberos and SPNEGO at each au
 administrator). Those of `ironmsrpc-tokio` map an endpoint over TCP and over the `epmapper` named pipe, and run
 concurrent calls on one sealed connection, RPC over HTTP v2 and v1 to the endpoint mapper's port 593 (sealed,
 past the flow control window), and the DCOM client: activation (also through `IActivation`), concurrent
-`QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. Those of `ironmsrpc-scmr` enumerate the
-services and query `RpcSs` over the `svcctl` named pipe, and over TCP when `IRONMSRPC_TEST_SCMR_TCP=1` (Windows
-Firewall blocks svcctl's dynamic port unless the "Remote Service Management (RPC)" rule is enabled). Those of
-`ironmsrpc-samr` list the domains and the users, groups and aliases of the account domain, look names and RIDs
-up, and read the administrator's information and groups and the members of its group and of `Administrators`
-over the `samr` named pipe, and those of `ironmsrpc-lsa` query the domain policy and translate names to SIDs and
-back and read who holds a privilege over the `lsarpc` named pipe, and those of `ironmsrpc-srvs` list the shares,
-read the server's information and clock, and find their own SMB session and tree connection over the `srvsvc`
-named pipe. The other interface crates test the same way over their named pipe, or over TCP for
-`ironmsrpc-drsr`: `ironmsrpc-wkst` reads the workstation information, the logged-on users, the transports and
-the domain joined, `ironmsrpc-rrp` walks and reads registry keys (retrying while RemoteRegistry starts on
-demand), `ironmsrpc-nrpc` locates a domain controller and lists the site and domain trusts, `ironmsrpc-even`
-reads the System event log backwards and by seeking, `ironmsrpc-tsch` lists task folders and tasks and reads a
-task's XML, `ironmsrpc-drsr` cracks names both ways and lists the domain controllers (on a domain controller
-only), `ironmsrpc-dssp` reads the machine role, and `ironmsrpc-tsts` lists the terminal sessions and their
-users. They pass without doing anything unless configured:
+`QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. Those of `ironmsrpc-scmr` create, query
+and delete a demand-start service that never runs, and enumerate the services and query `RpcSs` over the
+`svcctl` named pipe, and over TCP when `IRONMSRPC_TEST_SCMR_TCP=1` (Windows Firewall blocks svcctl's dynamic
+port unless the "Remote Service Management (RPC)" rule is enabled). Those of `ironmsrpc-samr` list the domains
+and the users, groups and aliases of the account domain, look names and RIDs up, and read the administrator's
+information and groups and the members of its group and of `Administrators` over the `samr` named pipe, and
+those of `ironmsrpc-lsa` query the domain policy and translate names to SIDs and back and read who holds a
+privilege over the `lsarpc` named pipe, and those of `ironmsrpc-srvs` list the shares, read the server's
+information and clock, and find their own SMB session and tree connection over the `srvsvc` named pipe. The
+other interface crates test the same way over their named pipe, or over TCP for `ironmsrpc-drsr`:
+`ironmsrpc-wkst` reads the workstation information, the logged-on users, the transports and the domain joined,
+`ironmsrpc-rrp` walks and reads registry keys (retrying while RemoteRegistry starts on demand), `ironmsrpc-nrpc`
+locates a domain controller and lists the site and domain trusts, `ironmsrpc-even` reads the System event log
+backwards and by seeking, `ironmsrpc-tsch` lists task folders and tasks and reads a task's XML, `ironmsrpc-drsr`
+cracks names both ways and lists the domain controllers (on a domain controller only), `ironmsrpc-dssp` reads
+the machine role, and `ironmsrpc-tsts` lists the terminal sessions and their users. They pass without doing
+anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -102,7 +103,7 @@ users. They pass without doing anything unless configured:
 | `ironmsrpc-connector` | sans-I/O bind, authentication, packet protection, fragmentation; endpoint mapper |
 | `ironmsrpc-dcom` | [MS-DCOM]: object references, activation, OXID resolution, `IRemUnknown` |
 | `ironmsrpc-tokio` | Tokio driver: TCP, named pipe and HTTP transports, endpoint mapper, DCOM client with pinging |
-| `ironmsrpc-scmr` | [MS-SCMR] `svcctl`, read-only: enumerate services and dependents, status, process, configuration and description |
+| `ironmsrpc-scmr` | [MS-SCMR] `svcctl`: enumerate and query services, create, start, control and delete them |
 | `ironmsrpc-samr` | [MS-SAMR] `samr`, read-only: domains, users, groups and aliases, lookups, memberships both ways |
 | `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`, read-only: domain information, name and SID translation, account rights |
 | `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`, read-only: shares, server information, time of day, sessions, connections |
