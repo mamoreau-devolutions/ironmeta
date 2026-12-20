@@ -1,0 +1,19 @@
+# ironwmi-cli
+
+`ironwmi`, a small WMI command-line client on [ironwmi](../ironwmi): WQL queries, objects, method calls and
+events, over DCOM or WinRM (HTTP with message encryption, HTTPS, or CredSSP).
+
+```sh
+export IRONWMI_PASSWORD=...
+ironwmi query server.example.com "SELECT Caption, Version FROM Win32_OperatingSystem" -u 'EXAMPLE\alice'
+ironwmi get server.example.com 'Win32_Service.Name="WinRM"' -u 'EXAMPLE\alice' -t winrm
+ironwmi call server.example.com Win32_Process Create "CommandLine=notepad.exe" -u 'EXAMPLE\alice'
+ironwmi watch server.example.com "SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'" -u 'EXAMPLE\alice' --count 5
+ironwmi query server.example.com "SELECT * FROM Win32_Share" -u 'EXAMPLE\alice' -t https --ca ca.pem
+```
+
+`ironwmi --help` lists the options. Method arguments are `name=value`: integers, `true` / `false` or text
+(`'quoted'` to force text); the client converts them to the parameter types from the class definition. Over
+WinRM, `get` and `call` take the keys of the object path as selectors.
+
+The tests run the binary against [ironwmi-server](../ironwmi-server), without Windows.

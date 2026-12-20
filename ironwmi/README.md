@@ -45,6 +45,7 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 | `ironwmi-pdu` | [MS-WMI] identifiers, `WBEMSTATUS`, NDR stubs of the login, query and object calls (implemented) |
 | `ironwmi-connector` | sans-I/O login, queries, enumerator paging, object and method calls (implemented) |
 | `ironwmi-wsman` | sans-I/O [MS-WSMV] messages: envelopes, enumeration, faults, CIM instance XML (implemented) |
+| `ironwmi-cli` | `ironwmi` command-line client: query, get, call and watch over DCOM, WinRM, HTTPS or CredSSP (implemented) |
 | `ironwmi-server` | in-memory WinRM server for tests: NTLM with message encryption, transfer, enumeration with WQL, methods, events (implemented) |
 | `ironwmi-tokio` | Tokio client over DCOM (implemented) and over WinRM (feature `winrm`: NTLM, Kerberos, Negotiate or CredSSP with `winrm-credssp`; HTTP with message encryption or HTTPS with `winrm-tls`;
 queries, `Get` / `Put` / `Create` / `Delete`, methods) |

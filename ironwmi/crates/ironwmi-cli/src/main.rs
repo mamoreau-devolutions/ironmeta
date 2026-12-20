@@ -1,0 +1,534 @@
+//! `ironwmi`: a small WMI command-line client, over DCOM or WinRM.
+
+#![expect(clippy::print_stdout, clippy::print_stderr, reason = "command-line tool")]
+
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use ironwmi::connector::NotificationQuery;
+use ironwmi::wmio::{CimValue, InstanceType};
+use ironwmi::wsman::{Instance, Value};
+use ironwmi::{AuthPackage, Credentials, WinRmClient, WmiClient};
+
+const USAGE: &str = "\
+Usage: ironwmi <command> <host> [arguments] [options]
+
+Commands:
+  query <wql>                       run a WQL query and print the instances
+  get <path>                        print the instance at an object path, such as Win32_Service.Name=\"WinRM\"
+  call <path> <method> [n=v ...]    call a method of a class (static) or an instance; values are integers,
+                                    true/false, or text ('quoted' to force text)
+  watch <wql>                       print the events of a WQL event query as they arrive
+
+Options:
+  -u, --user <user>          DOMAIN\\user, user@REALM or user
+  -p, --password <pass>      password (default: $IRONWMI_PASSWORD)
+  -n, --namespace <ns>       WMI namespace (default: root\\cimv2)
+  -t, --transport <t>        dcom (default), winrm (HTTP, port 5985, message encryption), https (port 5986)
+                             or credssp (HTTP with CredSSP, which delegates the credentials)
+      --auth <package>       negotiate (default), ntlm or kerberos
+      --kdc <url>            KDC URL for Kerberos, such as tcp://dc.example.com:88
+      --ca <file>            HTTPS: trust this CA certificate (PEM or DER)
+      --insecure             HTTPS: accept any server certificate
+      --count <n>            watch: stop after n events
+  -v, --verbose              log protocol details (RUST_LOG also works)
+
+The host may carry a port (host:port) for the WinRM transports.
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Dcom,
+    WinRm,
+    Https,
+    CredSsp,
+}
+
+struct Args {
+    command: String,
+    host: String,
+    rest: Vec<String>,
+    namespace: String,
+    credentials: Credentials,
+    transport: Transport,
+    ca: Option<Vec<u8>>,
+    insecure: bool,
+    count: Option<usize>,
+    verbose: bool,
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
+    let mut positional = Vec::new();
+    let mut user = None;
+    let mut password = std::env::var("IRONWMI_PASSWORD").ok();
+    let mut namespace = "root\\cimv2".to_owned();
+    let mut transport = Transport::Dcom;
+    let mut package = AuthPackage::Negotiate;
+    let mut kdc = None;
+    let mut ca = None;
+    let mut insecure = false;
+    let mut count = None;
+    let mut verbose = false;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+        match arg.as_str() {
+            "-u" | "--user" => user = Some(value(&arg)?),
+            "-p" | "--password" => password = Some(value(&arg)?),
+            "-n" | "--namespace" => namespace = value(&arg)?,
+            "-t" | "--transport" => {
+                transport = match value(&arg)?.to_ascii_lowercase().as_str() {
+                    "dcom" => Transport::Dcom,
+                    "winrm" | "http" => Transport::WinRm,
+                    "https" => Transport::Https,
+                    "credssp" => Transport::CredSsp,
+                    other => return Err(format!("unknown transport {other}")),
+                }
+            }
+            "--auth" => {
+                package = match value(&arg)?.to_ascii_lowercase().as_str() {
+                    "negotiate" => AuthPackage::Negotiate,
+                    "ntlm" => AuthPackage::Ntlm,
+                    "kerberos" => AuthPackage::Kerberos,
+                    other => return Err(format!("unknown authentication package {other}")),
+                }
+            }
+            "--kdc" => kdc = Some(value(&arg)?),
+            "--ca" => {
+                let path = value(&arg)?;
+                ca = Some(std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?);
+            }
+            "--insecure" => insecure = true,
+            "--count" => count = Some(value(&arg)?.parse().map_err(|_| "--count needs a number".to_owned())?),
+            "-v" | "--verbose" => verbose = true,
+            "-h" | "--help" => return Err(String::new()),
+            flag if flag.starts_with('-') && flag.len() > 1 => return Err(format!("unknown option {flag}")),
+            _ => positional.push(arg),
+        }
+    }
+    let mut positional = positional.into_iter();
+    let command = positional.next().ok_or("no command")?;
+    let host = positional.next().ok_or("no host")?;
+    let user = user.ok_or("--user is required")?;
+    let password = password.ok_or("--password or $IRONWMI_PASSWORD is required")?;
+    let mut credentials = Credentials::new(user, password).with_package(package);
+    if let Some(kdc) = kdc {
+        credentials = credentials.with_kdc_url(kdc);
+    }
+    Ok(Args {
+        command,
+        host,
+        rest: positional.collect(),
+        namespace,
+        credentials,
+        transport,
+        ca,
+        insecure,
+        count,
+        verbose,
+    })
+}
+
+/// `Class.Key="value",Other=5`, `Class=@` or `Class` → the class and the keys (as text).
+fn parse_path(path: &str) -> Result<(String, Vec<(String, String)>), String> {
+    let path = path.rsplit_once(':').map_or(path, |(_, relative)| relative);
+    if let Some(class) = path.strip_suffix("=@") {
+        return Ok((class.to_owned(), Vec::new()));
+    }
+    let Some((class, keys)) = path.split_once('.') else {
+        return Ok((path.to_owned(), Vec::new()));
+    };
+    let mut parsed = Vec::new();
+    let mut rest = keys;
+    while !rest.is_empty() {
+        let (name, after) = rest.split_once('=').ok_or_else(|| format!("bad key in {path}"))?;
+        let (value, after) = if let Some(quoted) = after.strip_prefix('"') {
+            let mut value = String::new();
+            let mut chars = quoted.char_indices();
+            let mut end = None;
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '\\' => {
+                        if let Some((_, escaped)) = chars.next() {
+                            value.push(escaped);
+                        }
+                    }
+                    '"' => {
+                        end = Some(i + 1);
+                        break;
+                    }
+                    c => value.push(c),
+                }
+            }
+            let end = end.ok_or_else(|| format!("unterminated string in {path}"))?;
+            (value, quoted.get(end..).unwrap_or_default())
+        } else {
+            let end = after.find(',').unwrap_or(after.len());
+            (
+                after.get(..end).unwrap_or_default().to_owned(),
+                after.get(end..).unwrap_or_default(),
+            )
+        };
+        parsed.push((name.trim().to_owned(), value));
+        rest = after.strip_prefix(',').unwrap_or(after);
+    }
+    Ok((class.to_owned(), parsed))
+}
+
+/// A method argument `name=value`: an integer, `true` / `false`, or text (`'quoted'` or `"quoted"` to force
+/// text). Integers and text are converted to the parameter type by the client.
+fn parse_argument(argument: &str) -> Result<(String, CimValue), String> {
+    let (name, value) = argument
+        .split_once('=')
+        .ok_or_else(|| format!("expected name=value, got {argument}"))?;
+    let quoted = ['\'', '"']
+        .iter()
+        .find_map(|q| value.strip_prefix(*q).and_then(|v| v.strip_suffix(*q)));
+    let value = if let Some(text) = quoted {
+        CimValue::String(text.to_owned())
+    } else if let Ok(n) = value.parse::<i64>() {
+        CimValue::Sint64(n)
+    } else if let Ok(n) = value.parse::<u64>() {
+        CimValue::Uint64(n)
+    } else if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false") {
+        CimValue::Boolean(value.eq_ignore_ascii_case("true"))
+    } else {
+        CimValue::String(value.to_owned())
+    };
+    Ok((name.to_owned(), value))
+}
+
+fn show_cim(value: Option<&CimValue>) -> String {
+    match value {
+        None => "NULL".to_owned(),
+        Some(CimValue::Array(items)) => {
+            let items: Vec<_> = items.iter().map(|item| show_cim(Some(item))).collect();
+            format!("{{{}}}", items.join(", "))
+        }
+        Some(CimValue::Object(object)) => match object.as_instance() {
+            Some(instance) => format!("<instance of {}>", instance.class_name()),
+            None => "<class>".to_owned(),
+        },
+        Some(value) => match value.as_str() {
+            Some(s) => s.to_owned(),
+            None => match value {
+                CimValue::Boolean(b) => b.to_string(),
+                CimValue::Real32(f) => f.to_string(),
+                CimValue::Real64(f) => f.to_string(),
+                CimValue::Char16(c) => char::from_u32(u32::from(*c)).map_or_else(|| c.to_string(), String::from),
+                other => other.as_i64().map_or_else(
+                    || other.as_u64().map_or_else(|| format!("{other:?}"), |n| n.to_string()),
+                    |n| n.to_string(),
+                ),
+            },
+        },
+    }
+}
+
+fn show_value(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_owned(),
+        Value::Text(s) | Value::DateTime(s) | Value::Interval(s) => s.clone(),
+        Value::Reference(r) => r.to_path(),
+        Value::Instance(i) => format!("<instance of {}>", i.class_name.as_deref().unwrap_or("?")),
+        Value::Array(items) => format!("{{{}}}", items.iter().map(show_value).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+fn print_instance(instance: &InstanceType) {
+    println!(
+        "{}",
+        instance
+            .relative_path()
+            .as_deref()
+            .unwrap_or_else(|| instance.class_name())
+    );
+    for (name, value) in instance.properties() {
+        println!("  {name} = {}", show_cim(value));
+    }
+}
+
+fn print_winrm(instance: &Instance) {
+    println!("{}", instance.class_name.as_deref().unwrap_or("(selected properties)"));
+    for (name, value) in &instance.properties {
+        println!("  {name} = {}", show_value(value));
+    }
+}
+
+/// Accepts any server certificate (`--insecure`), still checking the handshake signatures.
+#[derive(Debug)]
+struct AnyCertificate(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn tls_config(ca: Option<&[u8]>, insecure: bool) -> Result<Arc<rustls::ClientConfig>, String> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject as _;
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?;
+    let config = if insecure {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+            .with_no_client_auth()
+    } else {
+        let ca = ca.ok_or("https needs --ca <file> or --insecure")?;
+        let ca = if ca.starts_with(b"-----BEGIN") {
+            CertificateDer::from_pem_slice(ca).map_err(|e| format!("CA certificate: {e}"))?
+        } else {
+            CertificateDer::from(ca.to_vec())
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca).map_err(|e| format!("CA certificate: {e}"))?;
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+    Ok(Arc::new(config))
+}
+
+enum Client {
+    Dcom(Box<WmiClient>),
+    WinRm(Box<WinRmClient>),
+}
+
+async fn connect(args: &Args) -> Result<Client, Box<dyn std::error::Error>> {
+    let credentials = args.credentials.clone();
+    Ok(match args.transport {
+        Transport::Dcom => Client::Dcom(Box::new(
+            WmiClient::connect(&args.host, credentials, &args.namespace).await?,
+        )),
+        Transport::WinRm => Client::WinRm(Box::new(
+            WinRmClient::connect(&args.host, credentials, &args.namespace).await?,
+        )),
+        Transport::Https => {
+            let tls = tls_config(args.ca.as_deref(), args.insecure)?;
+            Client::WinRm(Box::new(
+                WinRmClient::connect_https(&args.host, credentials, &args.namespace, tls).await?,
+            ))
+        }
+        Transport::CredSsp => Client::WinRm(Box::new(
+            WinRmClient::connect_credssp(&args.host, credentials, &args.namespace).await?,
+        )),
+    })
+}
+
+fn argument<'a>(args: &'a Args, index: usize, what: &str) -> Result<&'a str, String> {
+    args.rest
+        .get(index)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{} needs {what}", args.command))
+}
+
+async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    if !matches!(args.command.as_str(), "query" | "get" | "call" | "watch") {
+        return Err(format!("unknown command {}", args.command).into());
+    }
+    let mut client = connect(&args).await?;
+    match (args.command.as_str(), &mut client) {
+        ("query", Client::Dcom(client)) => {
+            for instance in client.query_instances(argument(&args, 0, "a WQL query")?).await? {
+                print_instance(&instance);
+            }
+        }
+        ("query", Client::WinRm(client)) => {
+            for instance in client.query(argument(&args, 0, "a WQL query")?).await? {
+                print_winrm(&instance);
+            }
+        }
+        ("get", Client::Dcom(client)) => print_instance(&client.get_instance(argument(&args, 0, "a path")?).await?),
+        ("get", Client::WinRm(client)) => {
+            let (class, keys) = parse_path(argument(&args, 0, "a path")?)?;
+            let selectors: Vec<(&str, &str)> = keys.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+            print_winrm(&client.get(&class, &selectors).await?);
+        }
+        ("call", client) => {
+            let path = argument(&args, 0, "a path")?;
+            let method = argument(&args, 1, "a method")?;
+            let arguments = args
+                .rest
+                .iter()
+                .skip(2)
+                .map(|a| parse_argument(a))
+                .collect::<Result<Vec<_>, _>>()?;
+            match client {
+                Client::Dcom(client) => {
+                    let output = client
+                        .call_method(path, method, arguments.iter().map(|(n, v)| (n.as_str(), v.clone())))
+                        .await?;
+                    if let Some(output) = output {
+                        for (name, value) in output.properties() {
+                            println!("{name} = {}", show_cim(value));
+                        }
+                    }
+                }
+                Client::WinRm(client) => {
+                    let (class, keys) = parse_path(path)?;
+                    let selectors: Vec<(&str, &str)> = keys.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                    let parameters: Vec<(&str, CimValue)> =
+                        arguments.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+                    for (name, value) in client.invoke_typed(&class, &selectors, method, &parameters).await? {
+                        println!("{name} = {}", show_cim(value.as_ref()));
+                    }
+                }
+            }
+        }
+        ("watch", Client::Dcom(client)) => {
+            let query = NotificationQuery::new(argument(&args, 0, "a WQL event query")?);
+            let mut subscription = client.exec_notification_query(&query).await?;
+            let mut seen = 0;
+            while args.count.is_none_or(|count| seen < count) {
+                for event in subscription.next_events(10, 1000).await? {
+                    if let Some(instance) = event.object.as_instance() {
+                        print_instance(instance);
+                    }
+                    seen += 1;
+                }
+            }
+            subscription.close().await?;
+        }
+        ("watch", Client::WinRm(client)) => {
+            let mut subscription = client.subscribe(argument(&args, 0, "a WQL event query")?).await?;
+            let mut seen = 0;
+            while args.count.is_none_or(|count| seen < count) {
+                for event in client.next_events(&mut subscription, 10, 5000).await? {
+                    print_winrm(&event);
+                    seen += 1;
+                }
+            }
+            client.unsubscribe(subscription).await?;
+        }
+        _ => unreachable!("checked above"),
+    }
+    match client {
+        Client::Dcom(client) => client.close().await?,
+        Client::WinRm(client) => client.close().await?,
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(args) => args,
+        Err(error) => {
+            if !error.is_empty() {
+                eprintln!("ironwmi: {error}\n");
+            }
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.verbose {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+            .with_writer(std::io::stderr)
+            .init();
+    } else if std::env::var_os("RUST_LOG").is_some() {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .init();
+    }
+    match run(args).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("ironwmi: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths() {
+        assert_eq!(
+            parse_path(r#"Win32_Service.Name="Win\"RM",Other=5"#).unwrap(),
+            (
+                "Win32_Service".to_owned(),
+                vec![
+                    ("Name".to_owned(), "Win\"RM".to_owned()),
+                    ("Other".to_owned(), "5".to_owned())
+                ]
+            )
+        );
+        assert_eq!(parse_path("Win32_OperatingSystem=@").unwrap().1, []);
+        assert_eq!(
+            parse_path(r#"\\.\root\cimv2:Win32_Process.Handle="4""#).unwrap().0,
+            "Win32_Process"
+        );
+        assert!(parse_path(r#"X.Name="open"#).is_err());
+    }
+
+    #[test]
+    fn arguments() {
+        assert_eq!(parse_argument("Priority=32").unwrap().1, CimValue::Sint64(32));
+        assert_eq!(parse_argument("Name='32'").unwrap().1, CimValue::String("32".into()));
+        assert_eq!(parse_argument("Flag=TRUE").unwrap().1, CimValue::Boolean(true));
+        assert_eq!(
+            parse_argument("CommandLine=cmd.exe /c x=1").unwrap().1,
+            CimValue::String("cmd.exe /c x=1".into())
+        );
+        assert!(parse_argument("nothing").is_err());
+    }
+
+    #[test]
+    fn options() {
+        let args = parse_args(
+            [
+                "query",
+                "host",
+                "SELECT * FROM X",
+                "-u",
+                "D\\u",
+                "-p",
+                "pw",
+                "-t",
+                "https",
+                "--insecure",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(args.transport, Transport::Https);
+        assert_eq!(args.rest, ["SELECT * FROM X"]);
+        assert!(parse_args(["query", "host", "-t", "smoke"].map(String::from)).is_err());
+    }
+}

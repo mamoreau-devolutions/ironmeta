@@ -1,0 +1,31 @@
+[package]
+name = "ironwmi-cli"
+version = "0.1.0"
+readme = "README.md"
+description = "Command-line WMI client built on ironwmi: WQL queries, objects, methods and events over DCOM or WinRM"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["wmi", "wql", "winrm", "dcom", "windows"]
+categories = ["network-programming", "command-line-utilities"]
+publish = false
+
+[[bin]]
+name = "ironwmi"
+path = "src/main.rs"
+
+[dependencies]
+ironwmi = { workspace = true, features = ["winrm", "winrm-tls", "winrm-credssp"] }
+# aws-lc-rs is the crypto provider; ring is never used.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+ironwmi-server = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,147 @@
+//! The `ironwmi` binary over WinRM against ironwmi-server: query, get, call and watch.
+
+#![expect(clippy::unwrap_used, clippy::print_stderr, reason = "test code")]
+
+use ironwmi::wsman::{Instance, Value};
+use ironwmi_server::{Repository, ServerConfig, WinRmServer};
+
+const PROCESS_CLASS: &str = r#"<CLASS NAME="Win32_Process">
+<PROPERTY NAME="Handle" TYPE="string"><QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PROPERTY>
+<PROPERTY NAME="Name" TYPE="string"></PROPERTY>
+<METHOD NAME="SetPriority" TYPE="uint32">
+<PARAMETER NAME="Priority" TYPE="sint32"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+</METHOD>
+</CLASS>"#;
+
+async fn server() -> WinRmServer {
+    let mut repository = Repository::new();
+    repository.add_class("root\\cimv2", PROCESS_CLASS).unwrap();
+    for (name, handle) in [("System", "4"), ("cmd.exe", "100")] {
+        repository.add(
+            "root\\cimv2",
+            Instance::new("Win32_Process", "")
+                .with("Name", Value::Text(name.into()))
+                .with("Handle", Value::Text(handle.into())),
+        );
+    }
+    repository.on_method(
+        "root\\cimv2",
+        "Win32_Process",
+        "SetPriority",
+        Box::new(|target, input| {
+            let priority = input.text("Priority").unwrap_or("?");
+            let name = target.and_then(|t| t.text("Name")).unwrap_or("?");
+            Ok(vec![(
+                "ReturnValue".into(),
+                Value::Text(
+                    if priority == "64" && name == "cmd.exe" {
+                        "0"
+                    } else {
+                        "1"
+                    }
+                    .into(),
+                ),
+            )])
+        }),
+    );
+    WinRmServer::start(ServerConfig::with_user("alice", "s3cret!"), repository)
+        .await
+        .unwrap()
+}
+
+/// Runs `ironwmi` with `args` against `server`; returns the exit status success and the standard output.
+async fn ironwmi(server: &WinRmServer, args: &[&str]) -> (bool, String) {
+    let host = server.address().to_string();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ironwmi"));
+    // <command> <host> [arguments]
+    command
+        .args(args.first())
+        .arg(&host)
+        .args(args.iter().skip(1))
+        .args(["-t", "winrm", "-u", "alice"])
+        .env("IRONWMI_PASSWORD", "s3cret!");
+    let output = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    if !output.status.success() {
+        eprintln!("stderr: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn query_get_call_watch() {
+    let server = server().await;
+    let (ok, out) = ironwmi(&server, &["query"]).await;
+    assert!(!ok, "query needs a WQL argument: {out}");
+
+    let mut args = vec!["query", "SELECT Name FROM Win32_Process WHERE Handle = '100'"];
+    let (ok, out) = ironwmi(&server, &args).await;
+    assert!(ok);
+    assert_eq!(out, "(selected properties)\n  Name = cmd.exe\n");
+
+    args = vec!["get", r#"Win32_Process.Handle="4""#];
+    let (ok, out) = ironwmi(&server, &args).await;
+    assert!(ok);
+    assert!(
+        out.starts_with("Win32_Process\n") && out.contains("  Name = System\n"),
+        "{out}"
+    );
+
+    args = vec!["call", r#"Win32_Process.Handle="100""#, "SetPriority", "Priority=64"];
+    let (ok, out) = ironwmi(&server, &args).await;
+    assert!(ok);
+    assert_eq!(out, "ReturnValue = 0\n", "typed by the class definition");
+
+    {
+        let repository = server.repository();
+        let mut repository = repository.lock().unwrap();
+        repository.raise_event(
+            "root\\cimv2",
+            Instance::new("__InstanceDeletionEvent", "").with(
+                "TargetInstance",
+                Value::Instance(Instance::new("Win32_Process", "").with("Name", Value::Text("cmd.exe".into()))),
+            ),
+        );
+    }
+    args = vec![
+        "watch",
+        "SELECT * FROM __InstanceDeletionEvent WITHIN 1",
+        "--count",
+        "1",
+    ];
+    let (ok, out) = ironwmi(&server, &args).await;
+    assert!(ok);
+    assert!(
+        out.starts_with("__InstanceDeletionEvent\n  TargetInstance = <instance of Win32_Process>"),
+        "{out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_password_fails() {
+    let server = server().await;
+    let host = server.address().to_string();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ironwmi"));
+    command.args([
+        "query",
+        &host,
+        "SELECT * FROM Win32_Process",
+        "-t",
+        "winrm",
+        "-u",
+        "alice",
+        "-p",
+        "nope",
+    ]);
+    let output = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("401"));
+}
