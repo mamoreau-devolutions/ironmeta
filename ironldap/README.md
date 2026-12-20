@@ -42,17 +42,25 @@ Disconnection). `ironldap-server`'s tests run the client end to end against the 
 binds and rebinds, NTLM `GSS-SPNEGO` and Sicily binds and rebinds with the sealing layer, LDAPS and StartTLS with a test CA, `EXTERNAL` with a client certificate, searches with every scope and Active Directory's bitwise filters, the size limit, paged
 and sorted searches, virtual list views, DirSync, ranged retrieval, password changes and resets through `unicodePwd`, and every write operation.
 
-Live tests run the connector against an Active Directory domain controller over a blocking socket: the
-rootDSE, NTLM and Kerberos (`GSS-SPNEGO` and `GSSAPI`) and Sicily NTLM binds with a sealing layer (and a paged search through it), a wrong password,
-StartTLS with a simple bind, LDAPS binds with channel binding, and the wire forms of the `GET_STATS` and
-`SET_OWNER` controls (the latter adds and deletes a contact in `CN=Users`). The Tokio client's live tests
-(`-p ironldap-tokio --test live`) bind with NTLM, Kerberos, StartTLS and LDAPS, run a paged search of the
-domain's users, rebind (NTLM, Kerberos, a refused password, StartTLS), bind with Sicily NTLM and with a
-client certificate (`EXTERNAL`, when `IRONLDAP_TEST_CLIENT_CERT` and `IRONLDAP_TEST_CLIENT_KEY` are set), bind
-through the Windows SSPI library (and as the current Windows user when `IRONLDAP_TEST_CURRENT_USER` is set), and follow the continuation references of a search from the domain root. They are skipped unless
-`IRONLDAP_TEST_SERVER` is set (`host` or `host:port`); the binds also need `IRONLDAP_TEST_USER`
-(`DOMAIN\user`) and `IRONLDAP_TEST_PASSWORD`. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`)
-and Kerberos the KDC on port 88 of that host. The tests accept any server certificate.
+Live tests run against an Active Directory domain controller:
+
+- The connector's (`-p ironldap-connector --test live`), over a blocking socket: the rootDSE, NTLM, Kerberos
+  (`GSS-SPNEGO` and `GSSAPI`) and Sicily NTLM binds with a sealing layer (and a paged search through it), a
+  wrong password, StartTLS with a simple bind, LDAPS binds with channel binding, and the wire forms of the
+  `GET_STATS` and `SET_OWNER` controls.
+- The Tokio client's (`-p ironldap-tokio --test live`): binds with NTLM, Kerberos, Sicily, StartTLS, LDAPS
+  and a client certificate (`EXTERNAL`, when `IRONLDAP_TEST_CLIENT_CERT` and `IRONLDAP_TEST_CLIENT_KEY` are
+  set), through the Windows SSPI library (and as the current Windows user when `IRONLDAP_TEST_CURRENT_USER`
+  is set), rebinds and fast binds; a paged search of the domain's users, ranged values, referrals, search
+  scoping and the global catalog; and, on objects the tests create and delete, password changes, resets
+  and policy hints, DirSync, change notifications, attribute scoped queries, extended DNs, expected entry
+  counts, dynamic objects, permissive modifies, tree deletes and the restore of deleted objects. These pin
+  down what the domain controller answers, and `ironldap-server` copies those answers, with tests of its own.
+
+They are skipped unless `IRONLDAP_TEST_SERVER` is set (`host` or `host:port`); the binds also need
+`IRONLDAP_TEST_USER` (`DOMAIN\user`) and `IRONLDAP_TEST_PASSWORD`. LDAPS uses port 636 of the same host
+(`IRONLDAP_TEST_LDAPS_PORT`) and Kerberos the KDC on port 88 of that host. The tests accept any server
+certificate.
 
 ```sh
 IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP_TEST_PASSWORD=... \
@@ -71,11 +79,11 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 | `ironldap-core` | byte cursors, BER primitives, errors |
 | `ironldap-pdu` | LDAPv3 messages, filters and controls |
 | `ironldap-connector` | sans-I/O bind, SASL security layer, StartTLS and rootDSE |
-| `ironldap-tokio` | Tokio client: transports, multiplexing, searches |
+| `ironldap-tokio` | Tokio client: transports, binds and rebinds, multiplexing, searches, Active Directory helpers (DirSync, passwords, fast bind, TTL refresh) |
 | `ironldap` | meta crate: re-exports the crates above |
 | `ironldap-server` | in-memory LDAP server for end-to-end tests of clients |
 | `ironldap-fuzzing` | fuzzing oracles: decoders, controls, filters and URLs, the test server (cargo-fuzz targets in `fuzz/`) |
-| `ironldap-cli` | `ironldap` command-line client: rootDSE, who am I, LDIF searches (paged, sorted, virtual list views, DirSync, attribute scoped queries, extended DNs, change notifications, referrals followed) and changes, ranged values, passwords |
+| `ironldap-cli` | `ironldap` command-line client: rootDSE, who am I, LDIF searches (paged, sorted, virtual list views, DirSync, attribute scoped queries, extended DNs, change notifications, referrals followed) and changes, ranged values, passwords, TTL refresh |
 
 ## License
 
