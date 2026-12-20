@@ -20,7 +20,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
@@ -39,7 +39,7 @@ jobs:
     name: No ring dependency
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - name: Check that ring is not built

@@ -1,0 +1,22 @@
+[package]
+name = "ironldap"
+version = "0.1.0"
+readme = "README.md"
+description = "A Rust implementation of LDAPv3 with the Active Directory extensions"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["ldap", "active-directory", "directory", "protocol"]
+categories = ["network-programming", "authentication"]
+# Not published until there is an implementation.
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true

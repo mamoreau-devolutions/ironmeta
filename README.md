@@ -7,6 +7,9 @@ is updated once for all of them, and the same patterns apply everywhere.
 | Project | Protocol |
 | --- | --- |
 | [ironsql](ironsql) | [MS-TDS], SQL Server's Tabular Data Stream: client, connection pooling, test server |
+| [ironsmb](ironsmb) | [MS-SMB2], SMB 2.0.2 to 3.1.1: client, signing and encryption, DFS, test server |
+| [ironldap](ironldap) | LDAPv3 ([RFC 4511]) with the Active Directory extensions ([MS-ADTS]) (skeleton) |
+| [ironmsrpc](ironmsrpc) | MS-RPC: DCE/RPC ([C706]) with the Microsoft extensions ([MS-RPCE]) (skeleton) |
 
 ## Layout
 
@@ -49,8 +52,9 @@ clippy.toml            clippy settings
 1. Create `<project>/crates/<project>-*` with the layering above, and a README and ARCHITECTURE.
 2. Add `"<project>/crates/*"` to `members` (and `"<project>/fuzz"` to `exclude`) in the root `Cargo.toml`, and
    its internal crates to `[workspace.dependencies]` under a `# == <project> == #` section.
-3. Add `.github/workflows/<project>.yml` for its own jobs, triggered by changes under `<project>/` and to the
-   shared workspace files (see `ironsql.yml`).
+3. When it has jobs of its own (integration tests, fuzzing, feature combinations), add
+   `.github/workflows/<project>.yml`, triggered by changes under `<project>/` and to the shared workspace files
+   (see `ironsql.yml`). Until then, `ci.yml` covers it.
 4. Add it to the table above.
 
 ## Commands
@@ -68,6 +72,11 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT l
 option.
 
 [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/
+[MS-SMB2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/
+[RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
+[MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+[C706]: https://pubs.opengroup.org/onlinepubs/9629399/
+[MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [rustls]: https://github.com/rustls/rustls
 [picky]: https://github.com/Devolutions/picky-rs

@@ -1,0 +1,22 @@
+[package]
+name = "ironmsrpc-connector"
+version = "0.1.0"
+readme = "README.md"
+description = "Sans-I/O MS-RPC association: bind, authentication and packet protection"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["msrpc", "dcerpc", "rpc", "ndr", "protocol"]
+categories = ["network-programming"]
+# Not published until there is an implementation.
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true

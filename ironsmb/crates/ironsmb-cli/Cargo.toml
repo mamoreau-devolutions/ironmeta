@@ -1,0 +1,25 @@
+[package]
+name = "ironsmb-cli"
+version = "0.1.0"
+readme = "README.md"
+description = "Command-line SMB client built on ironsmb"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["smb", "smb2", "smb3", "cifs", "protocol"]
+categories = ["network-programming", "filesystem"]
+publish = false
+
+[[bin]]
+name = "ironsmb"
+path = "src/main.rs"
+
+[dependencies]
+ironsmb = { workspace = true, features = ["tokio", "kdc-proxy"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-std", "io-util", "signal"] }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

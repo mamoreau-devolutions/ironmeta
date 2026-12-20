@@ -1,0 +1,22 @@
+[package]
+name = "ironldap-core"
+version = "0.1.0"
+readme = "README.md"
+description = "IronLDAP common traits and types: byte cursors and BER encode/decode primitives"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["ldap", "active-directory", "directory", "protocol"]
+categories = ["network-programming", "authentication"]
+# Not published until there is an implementation.
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true

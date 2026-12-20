@@ -1,0 +1,22 @@
+[package]
+name = "ironldap-tokio"
+version = "0.1.0"
+readme = "README.md"
+description = "Tokio driver for IronLDAP: LDAP and LDAPS client"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["ldap", "active-directory", "directory", "protocol"]
+categories = ["network-programming", "authentication"]
+# Not published until there is an implementation.
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true

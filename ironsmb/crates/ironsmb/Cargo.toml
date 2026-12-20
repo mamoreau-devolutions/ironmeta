@@ -1,0 +1,31 @@
+[package]
+name = "ironsmb"
+version = "0.1.0"
+readme = "README.md"
+description = "A Rust implementation of SMB2 and SMB3 (MS-SMB2): client, and a test server"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["smb", "smb2", "smb3", "cifs", "protocol"]
+categories = ["network-programming", "filesystem"]
+
+[lib]
+doctest = false
+
+[features]
+default = ["tokio", "kdc-proxy"]
+tokio = ["dep:ironsmb-tokio"]
+# Kerberos through a KDC proxy (`https://` KDC URLs).
+kdc-proxy = ["ironsmb-connector/kdc-proxy", "ironsmb-tokio?/kdc-proxy"]
+
+[dependencies]
+ironsmb-core = { workspace = true } # public
+ironsmb-pdu = { workspace = true } # public
+ironsmb-crypto = { workspace = true } # public
+ironsmb-connector = { workspace = true } # public
+ironsmb-tokio = { workspace = true, optional = true } # public
+
+[lints]
+workspace = true

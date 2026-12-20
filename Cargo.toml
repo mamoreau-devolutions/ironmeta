@@ -2,7 +2,12 @@
 # dependency is updated in one place for every project. Each project lives in its own directory
 # (`<project>/crates/*`); see the README.
 [workspace]
-members = ["ironsql/crates/*"]
+members = [
+    "ironsql/crates/*",
+    "ironsmb/crates/*",
+    "ironldap/crates/*",
+    "ironmsrpc/crates/*",
+]
 exclude = ["ironsql/fuzz"]
 resolver = "3"
 
@@ -25,8 +30,21 @@ ironsql-tokio = { path = "ironsql/crates/ironsql-tokio", version = "0.1.0", defa
 ironsql-server = { path = "ironsql/crates/ironsql-server", version = "0.1.0" }
 ironsql = { path = "ironsql/crates/ironsql", version = "0.1.0", default-features = false }
 
+# == ironsmb == #
+ironsmb-core = { path = "ironsmb/crates/ironsmb-core", version = "0.1.0" }
+ironsmb-pdu = { path = "ironsmb/crates/ironsmb-pdu", version = "0.1.0" }
+ironsmb-crypto = { path = "ironsmb/crates/ironsmb-crypto", version = "0.1.0" }
+ironsmb-connector = { path = "ironsmb/crates/ironsmb-connector", version = "0.1.0", default-features = false }
+ironsmb-tokio = { path = "ironsmb/crates/ironsmb-tokio", version = "0.1.0", default-features = false }
+ironsmb-server = { path = "ironsmb/crates/ironsmb-server", version = "0.1.0" }
+ironsmb = { path = "ironsmb/crates/ironsmb", version = "0.1.0", default-features = false }
+
+# == ironldap, ironmsrpc == #
+# Skeletons: their crates are added here once one of them depends on another.
+
 # == Shared dev-dependencies == #
 expect-test = "1"
+tempfile = "3"
 tokio = { version = "1", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -112,3 +130,9 @@ opt-level = 1
 
 [profile.test.package.ironsql-pdu]
 opt-level = 2
+
+[profile.test.package.ironsmb-crypto]
+opt-level = 3
+
+[profile.test.package.aes]
+opt-level = 3

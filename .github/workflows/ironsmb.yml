@@ -1,0 +1,70 @@
+# ironsmb: integration tests against Samba (NTLM, Kerberos, KDC proxy, DFS). Runs when ironsmb or the shared
+# workspace files change.
+name: ironsmb
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "ironsmb/**"
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/ironsmb.yml
+  pull_request:
+    paths:
+      - "ironsmb/**"
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/ironsmb.yml
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  samba:
+    name: Integration [Samba]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Start Samba
+        working-directory: ironsmb
+        run: docker compose -f testsuite/docker-compose.yml up -d --build --wait
+
+      - name: Trust the KDC proxy's CA
+        working-directory: ironsmb
+        run: docker compose -f testsuite/docker-compose.yml cp kdcproxy:/certs/ca.pem "$RUNNER_TEMP/kdcproxy-ca.pem"
+
+      - name: Remote tests
+        env:
+          SSL_CERT_FILE: ${{ runner.temp }}/kdcproxy-ca.pem
+          IRONSMB_TEST_KERBEROS_SERVER: localhost:4446
+          IRONSMB_TEST_KERBEROS_USER: alice@IRONSMB.TEST
+          IRONSMB_TEST_KERBEROS_PASSWORD: Wonderland-2026
+          IRONSMB_TEST_KERBEROS_SPN: cifs/dc.ironsmb.test
+          IRONSMB_TEST_KERBEROS_SHARE: data
+          IRONSMB_TEST_KDC_URLS: tcp://localhost:4088,https://localhost:8443/KdcProxy
+          IRONSMB_TEST_SERVER: localhost:4445
+          IRONSMB_TEST_SHARE: data
+          IRONSMB_TEST_USER: alice
+          IRONSMB_TEST_PASSWORD: Wonderland-2026
+          IRONSMB_TEST_ALL_DIALECTS: "1"
+          IRONSMB_TEST_DFS_PATH: dfs\link
+        run: cargo test -p ironsmb-testsuite --locked remote -- --nocapture
+
+      # remote_kerberos authenticates with Kerberos only: through the proxy, it must have posted to it.
+      - name: Check that the KDC proxy was used
+        working-directory: ironsmb
+        run: docker compose -f testsuite/docker-compose.yml logs kdcproxy | grep -q '"POST /KdcProxy'
+
+      - name: Server log
+        if: failure()
+        working-directory: ironsmb
+        run: docker compose -f testsuite/docker-compose.yml logs
