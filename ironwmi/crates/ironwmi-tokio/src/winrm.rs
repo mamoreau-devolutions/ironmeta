@@ -446,6 +446,46 @@ impl WinRmClient {
         Ok(signature.type_output(&output))
     }
 
+    /// Subscribes to the WQL event query `wql` (WS-Eventing, pull delivery), such as
+    /// `SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'`. Read the
+    /// events with [`WinRmClient::next_events`] and end with [`WinRmClient::unsubscribe`].
+    pub async fn subscribe(&mut self, wql: &str) -> Result<WinRmSubscription> {
+        let request = request::subscribe_wql(&self.namespace, wql);
+        let resource_uri = request.resource_uri.clone();
+        let subscription = response::Subscription::decode(&self.send(&request).await?).map_err(Error::WsMan)?;
+        Ok(WinRmSubscription {
+            resource_uri,
+            context: subscription.context,
+            manager: subscription.manager,
+        })
+    }
+
+    /// Waits at most `timeout_ms` milliseconds (less than the operation timeout, 60 s) for up to `max` events
+    /// of `subscription`; returns the events received, possibly none.
+    pub async fn next_events(
+        &mut self,
+        subscription: &mut WinRmSubscription,
+        max: u32,
+        timeout_ms: u32,
+    ) -> Result<Vec<Instance>> {
+        let request = request::pull_events(&subscription.resource_uri, &subscription.context, max, timeout_ms);
+        let page = response::events(&self.send(&request).await?, &subscription.context).map_err(Error::WsMan)?;
+        if let Some(context) = page.context {
+            subscription.context = context;
+        }
+        Ok(page.items)
+    }
+
+    /// Ends `subscription`.
+    pub async fn unsubscribe(&mut self, subscription: WinRmSubscription) -> Result<()> {
+        let mut manager = subscription.manager;
+        if manager.resource_uri.is_empty() {
+            manager.resource_uri = subscription.resource_uri;
+        }
+        response::body(&self.send(&request::unsubscribe(&manager)).await?).map_err(Error::WsMan)?;
+        Ok(())
+    }
+
     /// Creates an instance of `class` with `properties` (WS-Transfer `Create`) and returns its reference.
     pub async fn create(&mut self, class: &str, properties: &[(&str, Value)]) -> Result<Reference> {
         let uri = ironwmi_wsman::wmi_resource_uri(&self.namespace, class);
@@ -508,6 +548,14 @@ fn split_host(host: &str, default_port: u16) -> (&str, u16) {
         Some((server, port)) => port.parse().map_or((host, default_port), |port| (server, port)),
         None => (host, default_port),
     }
+}
+
+/// A pull-mode event subscription of a [`WinRmClient`].
+#[derive(Debug, Clone)]
+pub struct WinRmSubscription {
+    resource_uri: String,
+    context: String,
+    manager: response::SubscriptionManager,
 }
 
 /// An HTTP response.

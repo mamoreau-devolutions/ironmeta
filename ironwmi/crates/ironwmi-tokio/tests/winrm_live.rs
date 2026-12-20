@@ -332,3 +332,66 @@ async fn credssp_over_winrm() {
     assert!(services.len() > 50);
     client.close().await.expect("close");
 }
+
+/// WS-Eventing: the creation event of a process started over the same connection, with its embedded
+/// `TargetInstance`, then `Unsubscribe`.
+#[tokio::test(flavor = "multi_thread")]
+async fn process_creation_event_over_winrm() {
+    let Some(mut client) = connect().await else { return };
+    let mut subscription = client
+        .subscribe(
+            "SELECT * FROM __InstanceCreationEvent WITHIN 1 \
+             WHERE TargetInstance ISA 'Win32_Process' AND TargetInstance.Name = 'cmd.exe'",
+        )
+        .await
+        .expect("Subscribe");
+    // No event yet: the pull times out empty.
+    let none = client
+        .next_events(&mut subscription, 10, 500)
+        .await
+        .expect("empty pull");
+    let output = client
+        .invoke(
+            "Win32_Process",
+            &[],
+            "Create",
+            &[(
+                "CommandLine",
+                Value::Text("cmd.exe /c ping -n 30 127.0.0.1 > nul".into()),
+            )],
+        )
+        .await
+        .expect("Create");
+    let pid = output.text("ProcessId").expect("ProcessId").to_owned();
+    let mut seen = false;
+    for _ in 0..10 {
+        for event in client
+            .next_events(&mut subscription, 10, 2000)
+            .await
+            .expect("pull events")
+        {
+            assert_eq!(event.class_name.as_deref(), Some("__InstanceCreationEvent"));
+            let Some(Value::Instance(target)) = event.get("TargetInstance") else {
+                panic!("no TargetInstance: {event:?}")
+            };
+            if target.text("ProcessId") == Some(pid.as_str()) {
+                seen = true;
+            }
+        }
+        if seen {
+            break;
+        }
+    }
+    let mut stale = subscription.clone();
+    client.unsubscribe(subscription).await.expect("Unsubscribe");
+    assert!(
+        client.next_events(&mut stale, 1, 500).await.is_err(),
+        "pull after Unsubscribe"
+    );
+    let _ = client
+        .invoke("Win32_Process", &[("Handle", &pid)], "Terminate", &[])
+        .await;
+    assert!(none.iter().all(|e| e.get("TargetInstance").is_some()));
+    assert!(seen, "no creation event for process {pid}");
+    client.close().await.expect("close");
+}

@@ -45,7 +45,7 @@ With the `winrm` feature, `WinRmClient` talks WS-Management on port 5985 with me
 authenticated with NTLM, Kerberos or Negotiate (the package of the `Credentials`; Kerberos needs the server's
 FQDN). `connect_https` (feature `winrm-tls`) uses port 5986 with a `rustls::ClientConfig` you supply, and
 `connect_credssp` (feature `winrm-credssp`) authenticates with CredSSP, delegating the credentials. Besides
-`query`, the client does `get`, `put`, `create`, `delete` and `invoke`, and `query_typed` / `invoke_typed`
+`query`, the client does `get`, `put`, `create`, `delete` and `invoke`, `subscribe` / `next_events` / `unsubscribe` receive events, and `query_typed` / `invoke_typed`
 type values with the class definition (`class_schema`):
 
 ```rust,ignore

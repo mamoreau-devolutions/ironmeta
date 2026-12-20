@@ -11,6 +11,7 @@ pub mod ns {
     pub const MS_WSMAN: &str = "http://schemas.microsoft.com/wbem/wsman/1/wsman.xsd";
     pub const ENUMERATION: &str = "http://schemas.xmlsoap.org/ws/2004/09/enumeration";
     pub const TRANSFER: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer";
+    pub const EVENTING: &str = "http://schemas.xmlsoap.org/ws/2004/08/eventing";
     pub const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
     pub const ANONYMOUS: &str = "http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous";
 }
@@ -23,6 +24,8 @@ pub mod action {
     pub const ENUMERATE: &str = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Enumerate";
     pub const PULL: &str = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Pull";
     pub const RELEASE: &str = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Release";
+    pub const SUBSCRIBE: &str = "http://schemas.xmlsoap.org/ws/2004/08/eventing/Subscribe";
+    pub const UNSUBSCRIBE: &str = "http://schemas.xmlsoap.org/ws/2004/08/eventing/Unsubscribe";
 }
 
 /// The filter dialect of WQL queries ([MS-WSMV] 2.2.4.15).
@@ -73,6 +76,8 @@ pub struct Request {
     pub body: String,
     /// The options (`w:OptionSet`), by name.
     pub options: Vec<(String, String)>,
+    /// More header elements, already serialized (such as the `wse:Identifier` of a subscription).
+    pub headers: Vec<String>,
 }
 
 impl Request {
@@ -128,6 +133,9 @@ impl Request {
             }
             x.push_str("</w:OptionSet>");
         }
+        for header in &self.headers {
+            x.push_str(header);
+        }
         x.push_str("</s:Header><s:Body>");
         x.push_str(&self.body);
         x.push_str("</s:Body></s:Envelope>");
@@ -145,6 +153,7 @@ fn request(resource_uri: &str, action: &str, selectors: &[(&str, &str)], body: S
             .collect(),
         body,
         options: Vec::new(),
+        headers: Vec::new(),
     }
 }
 
@@ -223,6 +232,59 @@ pub fn pull(resource_uri: &str, context: &str, max_elements: u32) -> Request {
             escape(context)
         ),
     )
+}
+
+/// The pull delivery mode of WS-Eventing subscriptions (DSP0226 10.2.9.4).
+pub const PULL_DELIVERY: &str = "http://schemas.dmtf.org/wbem/wsman/1/wsman/Pull";
+
+/// WS-Eventing `Subscribe` to the WQL event query `query` in `namespace` (the all-classes resource URI,
+/// DSP0227 10.2.1.1), with pull delivery: read the events with [`pull_events`], end with [`unsubscribe`].
+pub fn subscribe_wql(namespace: &str, query: &str) -> Request {
+    request(
+        &wmi_resource_uri(namespace, "*"),
+        action::SUBSCRIBE,
+        &[],
+        format!(
+            r#"<e:Subscribe xmlns:e="{}"><e:Delivery Mode="{PULL_DELIVERY}"></e:Delivery><w:Filter Dialect="{WQL_DIALECT}">{}</w:Filter></e:Subscribe>"#,
+            ns::EVENTING,
+            escape(query)
+        ),
+    )
+}
+
+/// WS-Enumeration `Pull` of the events of a pull-mode subscription: waits at most `max_time_ms`
+/// milliseconds for up to `max_elements` events. A `w:TimedOut` fault means no event came.
+pub fn pull_events(resource_uri: &str, context: &str, max_elements: u32, max_time_ms: u32) -> Request {
+    request(
+        resource_uri,
+        action::PULL,
+        &[],
+        format!(
+            "<n:Pull><n:EnumerationContext>{}</n:EnumerationContext><n:MaxTime>PT{}.{:03}S</n:MaxTime><n:MaxElements>{max_elements}</n:MaxElements></n:Pull>",
+            escape(context),
+            max_time_ms / 1000,
+            max_time_ms % 1000
+        ),
+    )
+}
+
+/// WS-Eventing `Unsubscribe`, addressed to the subscription manager of a `SubscribeResponse`.
+pub fn unsubscribe(manager: &crate::response::SubscriptionManager) -> Request {
+    let mut request = request(
+        &manager.resource_uri,
+        action::UNSUBSCRIBE,
+        &[],
+        format!(r#"<e:Unsubscribe xmlns:e="{}"/>"#, ns::EVENTING),
+    );
+    request.selectors = manager.selectors.clone();
+    if let Some(identifier) = &manager.identifier {
+        request.headers.push(format!(
+            r#"<e:Identifier xmlns:e="{}">{}</e:Identifier>"#,
+            ns::EVENTING,
+            escape(identifier)
+        ));
+    }
+    request
 }
 
 /// WS-Enumeration `Release` of an enumeration not read to its end.

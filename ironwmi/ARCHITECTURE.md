@@ -107,6 +107,10 @@ properties in the namespace of the class's resource URI), and method calls carry
 parameter" (21) for any embedded instance. This was found by comparing with the CIM cmdlets' requests in the
 WinRM analytic log; MS-WSMV does not document the option.
 
+Event queries use WS-Eventing with pull delivery (`subscribe`, `next_events`, `unsubscribe`): WinRM returns
+the subscription manager's `Identifier` in WS-Addressing reference properties, without a resource URI, so
+`Unsubscribe` goes to the subscription's own resource URI with that identifier as a header.
+
 `connect_credssp` (feature `winrm-credssp`) runs CredSSP ([MS-CSSP]): a TLS 1.2 session driven through
 memory buffers (rustls) whose records travel base64 in `CredSSP` authorization headers, the CredSSP exchange
 of sspi-rs inside it (SPNEGO, `pubKeyAuth` with the server certificate's public key, then the delegated

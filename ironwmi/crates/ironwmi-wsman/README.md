@@ -6,6 +6,9 @@ request envelopes and parses responses; the HTTP transport and authentication li
 - `request`: SOAP envelopes for WS-Transfer `Get` / `Put` / `Create` / `Delete`, WS-Enumeration `Enumerate`
   (WQL filter dialect, optimized enumeration), `Pull` and `Release`, and method calls (custom actions with a
   `Method_INPUT` body). `wmi_resource_uri` builds CIM resource URIs from a namespace and a class.
+- WS-Eventing with pull delivery: `request::subscribe_wql` (WQL event query on the all-classes resource URI),
+  `pull_events` (with `MaxTime`) and `unsubscribe` (to the subscription manager, with its `wse:Identifier`);
+  `response::Subscription` and `response::events` (a `w:TimedOut` fault is an empty page).
 - `response`: the `s:Body` of a response, SOAP faults as `Error::Fault` (code, subcode, reason, and the
   `WSManFault` code and message), enumeration pages, `Get` / method output instances, `Create` references.
 - `cim`: CIM instance XML as `Instance` / `Value` (text, `cim:Datetime`, `cim:Interval`, endpoint references,

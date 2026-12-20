@@ -105,6 +105,88 @@ impl EnumerationPage {
     }
 }
 
+/// The subscription manager of a subscription (`wse:SubscriptionManager`), to address `Unsubscribe` to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubscriptionManager {
+    pub address: String,
+    pub resource_uri: String,
+    pub selectors: Vec<(String, String)>,
+    /// The `wse:Identifier` reference parameter.
+    pub identifier: Option<String>,
+}
+
+/// The response of a pull-mode `Subscribe`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Subscription {
+    pub manager: SubscriptionManager,
+    /// The enumeration context to pull the events with.
+    pub context: String,
+}
+
+impl Subscription {
+    pub fn decode(document: &str) -> Result<Self> {
+        let body = body(document)?;
+        let response = body
+            .child("SubscribeResponse")
+            .ok_or_else(|| Error::Protocol("expected SubscribeResponse".into()))?;
+        let manager = response
+            .child("SubscriptionManager")
+            .ok_or_else(|| Error::Protocol("SubscribeResponse without SubscriptionManager".into()))?;
+        // WS-Addressing 2004/08 has both reference parameters and reference properties.
+        let parameters = manager
+            .child("ReferenceParameters")
+            .or_else(|| manager.child("ReferenceProperties"));
+        let context = response
+            .child("EnumerationContext")
+            .map(|c| c.text.trim().to_owned())
+            .ok_or_else(|| Error::Protocol("pull-mode SubscribeResponse without EnumerationContext".into()))?;
+        Ok(Self {
+            manager: SubscriptionManager {
+                address: manager
+                    .child("Address")
+                    .map(|a| a.text.trim().to_owned())
+                    .unwrap_or_default(),
+                resource_uri: parameters
+                    .and_then(|p| p.child("ResourceURI"))
+                    .map(|r| r.text.trim().to_owned())
+                    .unwrap_or_default(),
+                selectors: parameters
+                    .and_then(|p| p.child("SelectorSet"))
+                    .map(|set| {
+                        set.children_named("Selector")
+                            .map(|s| (s.attribute("Name").unwrap_or_default().to_owned(), s.text.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                identifier: [
+                    manager.child("ReferenceParameters"),
+                    manager.child("ReferenceProperties"),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(|p| p.child("Identifier"))
+                .map(|i| i.text.trim().to_owned()),
+            },
+            context,
+        })
+    }
+}
+
+/// The events of a `Pull` on a subscription; a `w:TimedOut` fault gives no event. The enumeration context
+/// may change: pull next with the returned one.
+pub fn events(document: &str, context: &str) -> Result<EnumerationPage> {
+    match EnumerationPage::decode(document) {
+        Ok(page) => Ok(page),
+        Err(Error::Fault(fault)) if fault.subcode.as_deref().is_some_and(|s| s.ends_with("TimedOut")) => {
+            Ok(EnumerationPage {
+                items: Vec::new(),
+                context: Some(context.to_owned()),
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +209,26 @@ mod tests {
         assert_eq!(page.context, None);
         assert_eq!(page.items[0].class_name, None);
         assert_eq!(page.items[0].text("Name"), Some("a"));
+    }
+
+    #[test]
+    fn subscriptions() {
+        let doc = format!(
+            r#"{ENVELOPE}<e:SubscribeResponse xmlns:e="e"><e:SubscriptionManager><a:Address>http://h:5985/wsman</a:Address><a:ReferenceParameters><w:ResourceURI>http://schemas.microsoft.com/wbem/wsman/1/wmi/root/cimv2/*</w:ResourceURI><e:Identifier>uuid:S1</e:Identifier></a:ReferenceParameters></e:SubscriptionManager><e:Expires>PT600S</e:Expires><n:EnumerationContext>uuid:C9</n:EnumerationContext></e:SubscribeResponse></s:Body></s:Envelope>"#
+        );
+        let subscription = Subscription::decode(&doc).unwrap();
+        assert_eq!(subscription.context, "uuid:C9");
+        assert_eq!(subscription.manager.identifier.as_deref(), Some("uuid:S1"));
+        let request = crate::request::unsubscribe(&subscription.manager);
+        let envelope = parse(&request.envelope(&crate::Settings::new("http://h:5985/wsman"), "uuid:1")).unwrap();
+        assert_eq!(envelope.path(&["Header", "Identifier"]).unwrap().text, "uuid:S1");
+
+        let timed_out = format!(
+            r#"{ENVELOPE}<s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:TimedOut</s:Value></s:Subcode></s:Code><s:Reason><s:Text>timed out</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>"#
+        );
+        let page = events(&timed_out, "uuid:C9").unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.context.as_deref(), Some("uuid:C9"));
     }
 
     #[test]

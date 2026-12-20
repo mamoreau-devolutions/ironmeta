@@ -19,4 +19,4 @@ pub mod winrm;
 #[cfg(feature = "winrm")]
 pub use ironwmi_wsman as wsman;
 #[cfg(feature = "winrm")]
-pub use winrm::WinRmClient;
+pub use winrm::{WinRmClient, WinRmSubscription};
