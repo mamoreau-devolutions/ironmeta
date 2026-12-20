@@ -1,0 +1,34 @@
+[package]
+name = "ironmsrpc-nrpc"
+version = "0.1.0"
+readme = "README.md"
+description = "MS-NRPC (Netlogon): DC location, site and domain trusts on top of IronMSRPC"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["msrpc", "nrpc", "netlogon", "dc-locator", "protocol"]
+categories = ["network-programming"]
+
+[lib]
+doctest = false
+
+[features]
+default = ["tokio"]
+# `NetlogonClient`: the calls on an `ironmsrpc-tokio` connection.
+tokio = ["dep:ironmsrpc-tokio"]
+
+[dependencies]
+ironmsrpc-core = { workspace = true } # public
+ironmsrpc-ndr = { workspace = true } # public
+ironmsrpc-pdu = { workspace = true } # public
+ironmsrpc-tokio = { workspace = true, optional = true } # public
+
+[dev-dependencies]
+ironmsrpc-tokio = { workspace = true, features = ["smb"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true
