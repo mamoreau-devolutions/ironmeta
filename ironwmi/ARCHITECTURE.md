@@ -113,6 +113,13 @@ which WinRM supports on CIM resource URIs ([MS-WSMV] 3.1.4.1.13) and which `Get-
 WinRM's WQL dialect also accepts `ASSOCIATORS OF` and `REFERENCES OF` queries; the filter needs no object
 path quoting.
 
+A client keeps how it connected (`Connector`: server, port, credentials, transport), so it can open and
+authenticate a new connection: before a request when the last one failed, timed out or got
+`Connection: close`, and once after a request whose connection was closed before any octet of the response
+(HTTP.sys drops idle connections after 2 minutes; such a request was never processed, so retrying it is
+safe whatever it does). Requests wait at most the operation timeout plus 30 s (`set_timeout`), TCP
+connections and TLS handshakes 30 s.
+
 Event queries use WS-Eventing with pull delivery (`subscribe`, `next_events`, `unsubscribe`): WinRM returns
 the subscription manager's `Identifier` in WS-Addressing reference properties, without a resource URI, so
 `Unsubscribe` goes to the subscription's own resource URI with that identifier as a header.

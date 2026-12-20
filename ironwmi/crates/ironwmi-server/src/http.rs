@@ -139,7 +139,19 @@ async fn connection(
     let mut authenticated = false;
     let mut responder = Responder::new(repository);
     let challenge = || vec![("WWW-Authenticate", "Negotiate".to_owned())];
-    while let Some(request) = read_request(stream, &mut buffer).await? {
+    let mut served = 0usize;
+    loop {
+        let request = match config.idle_timeout {
+            Some(idle) => match tokio::time::timeout(idle, read_request(stream, &mut buffer)).await {
+                Ok(request) => request?,
+                Err(_) => {
+                    tracing::debug!("closing an idle connection");
+                    return Ok(());
+                }
+            },
+            None => read_request(stream, &mut buffer).await?,
+        };
+        let Some(request) = request else { break };
         if let Some(token) = request
             .header("authorization")
             .and_then(|v| v.strip_prefix("Negotiate "))
@@ -193,8 +205,16 @@ async fn connection(
             } else {
                 "200 OK"
             };
-            let content_type = ("Content-Type", "application/soap+xml;charset=UTF-8".to_owned());
-            write_response(stream, status, &[content_type], response.as_bytes()).await?;
+            let mut headers = vec![("Content-Type", "application/soap+xml;charset=UTF-8".to_owned())];
+            served += 1;
+            let last = config.requests_per_connection.is_some_and(|max| served >= max);
+            if last {
+                headers.push(("Connection", "close".to_owned()));
+            }
+            write_response(stream, status, &headers, response.as_bytes()).await?;
+            if last {
+                return Ok(());
+            }
             continue;
         }
         if !request
@@ -225,13 +245,16 @@ async fn connection(
             continue;
         };
         let body = encryption::encode(Protocol::Spnego, response.len(), &signature, &sealed);
-        write_response(
-            stream,
-            status,
-            &[("Content-Type", Protocol::Spnego.content_type())],
-            &body,
-        )
-        .await?;
+        let mut headers = vec![("Content-Type", Protocol::Spnego.content_type())];
+        served += 1;
+        let last = config.requests_per_connection.is_some_and(|max| served >= max);
+        if last {
+            headers.push(("Connection", "close".to_owned()));
+        }
+        write_response(stream, status, &headers, &body).await?;
+        if last {
+            return Ok(());
+        }
     }
     Ok(())
 }

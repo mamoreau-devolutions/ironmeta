@@ -30,6 +30,12 @@ pub struct ServerConfig {
     /// The domain users may give (they may also give none).
     pub domain: String,
     pub users: Vec<User>,
+    /// Closes connections that stay idle this long, as HTTP.sys does (after 2 minutes by default); never
+    /// when `None`.
+    pub idle_timeout: Option<std::time::Duration>,
+    /// Answers this many WS-Management requests per connection, the last one with `Connection: close`, then
+    /// closes it; no limit when `None`.
+    pub requests_per_connection: Option<usize>,
 }
 
 impl ServerConfig {
@@ -42,6 +48,8 @@ impl ServerConfig {
                 username: username.into(),
                 password: password.into(),
             }],
+            idle_timeout: None,
+            requests_per_connection: None,
         }
     }
 }

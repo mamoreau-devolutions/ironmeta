@@ -11,6 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use ironwmi_wmio::CimValue;
 use ironwmi_wsman::schema::{self, ClassSchema, TypedInstance};
@@ -43,6 +44,51 @@ pub struct WinRmClient {
     batch_size: u32,
     /// Class definitions fetched for typing, by lowercase name.
     classes: HashMap<String, ClassSchema>,
+    /// How to open the connection again.
+    connector: Connector,
+    /// The longest a request may wait for its response.
+    timeout: Duration,
+    /// The connection must be replaced before the next request (lost, timed out, or closed by the server).
+    broken: bool,
+    /// The last request found the connection closed before any octet of a response: the server never
+    /// processed it.
+    closed_before_reply: bool,
+}
+
+/// How to open (and open again) the connection of a client.
+#[derive(Clone)]
+struct Connector {
+    server: String,
+    port: u16,
+    credentials: Credentials,
+    transport: Transport,
+}
+
+#[derive(Clone)]
+enum Transport {
+    Http,
+    #[cfg(feature = "winrm-tls")]
+    Https(std::sync::Arc<rustls::ClientConfig>),
+    #[cfg(feature = "winrm-credssp")]
+    CredSsp,
+}
+
+/// The longest a TCP connection may take to open.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What a request waits for on top of the operation timeout the server applies.
+const TIMEOUT_MARGIN: Duration = Duration::from_secs(30);
+
+async fn tcp_connect(server: &str, port: u16) -> Result<TcpStream> {
+    tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((server, port)))
+        .await
+        .map_err(|_| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connection timed out",
+            ))
+        })?
+        .map_err(Error::Io)
 }
 
 impl core::fmt::Debug for WinRmClient {
@@ -64,9 +110,7 @@ impl WinRmClient {
     /// protected with WinRM message encryption. `namespace` is the WMI namespace of the queries, such as
     /// `root\\cimv2`.
     pub async fn connect(host: &str, credentials: Credentials, namespace: &str) -> Result<Self> {
-        let (server, port) = split_host(host, HTTP_PORT);
-        let stream = TcpStream::connect((server, port)).await.map_err(Error::Io)?;
-        Self::start(Box::new(stream), "http", server, port, credentials, namespace, None).await
+        Self::open(Connector::new(host, HTTP_PORT, credentials, Transport::Http), namespace).await
     }
 
     /// Connects to `host` (`server` or `server:port`, port 5986 by default) over HTTPS with the TLS settings
@@ -78,38 +122,93 @@ impl WinRmClient {
         namespace: &str,
         tls: std::sync::Arc<rustls::ClientConfig>,
     ) -> Result<Self> {
-        let (server, port) = split_host(host, HTTPS_PORT);
-        let tcp = TcpStream::connect((server, port)).await.map_err(Error::Io)?;
-        let name = rustls::pki_types::ServerName::try_from(server.to_owned())
-            .map_err(|e| http_error(format!("invalid server name: {e}")))?;
-        let stream = tokio_rustls::TlsConnector::from(tls)
-            .connect(name, tcp)
-            .await
-            .map_err(Error::Io)?;
-        let certificate = stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|chain| chain.first())
-            .map(|der| der.as_ref().to_vec());
-        Self::start(
-            Box::new(stream),
-            "https",
-            server,
-            port,
-            credentials,
+        Self::open(
+            Connector::new(host, HTTPS_PORT, credentials, Transport::Https(tls)),
             namespace,
-            certificate,
         )
         .await
+    }
+
+    /// Opens a connection and authenticates on it.
+    async fn open(connector: Connector, namespace: &str) -> Result<Self> {
+        let (server, port) = (connector.server.as_str(), connector.port);
+        match &connector.transport {
+            Transport::Http => {
+                let stream = tcp_connect(server, port).await?;
+                Box::pin(Self::start(Box::new(stream), "http", connector, namespace, None)).await
+            }
+            #[cfg(feature = "winrm-tls")]
+            Transport::Https(tls) => {
+                let tcp = tcp_connect(server, port).await?;
+                let name = rustls::pki_types::ServerName::try_from(server.to_owned())
+                    .map_err(|e| http_error(format!("invalid server name: {e}")))?;
+                let stream = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    tokio_rustls::TlsConnector::from(std::sync::Arc::clone(tls)).connect(name, tcp),
+                )
+                .await
+                .map_err(|_| {
+                    Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "TLS handshake timed out",
+                    ))
+                })?
+                .map_err(Error::Io)?;
+                let certificate = stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|chain| chain.first())
+                    .map(|der| der.as_ref().to_vec());
+                Box::pin(Self::start(
+                    Box::new(stream),
+                    "https",
+                    connector,
+                    namespace,
+                    certificate,
+                ))
+                .await
+            }
+            #[cfg(feature = "winrm-credssp")]
+            Transport::CredSsp => {
+                let stream = tcp_connect(server, port).await?;
+                let security = HttpSecurity::new(&connector.credentials, format!("HTTP/{server}"))?;
+                let credssp = crate::credssp::CredSspSession::new(server)?;
+                let mut client = Self::new(Box::new(stream), security, "http", connector, namespace);
+                client.credssp = Some(Box::new(credssp));
+                let (credentials, server) = (client.connector.credentials.clone(), client.connector.server.clone());
+                Box::pin(client.authenticate_credssp(&credentials, &server)).await?;
+                Ok(client)
+            }
+        }
+    }
+
+    fn new(stream: Stream, security: HttpSecurity, scheme: &str, connector: Connector, namespace: &str) -> Self {
+        let (server, port) = (&connector.server, connector.port);
+        let settings = Settings::new(format!("{scheme}://{server}:{port}/wsman"));
+        let timeout = Duration::from_secs(u64::from(settings.operation_timeout)) + TIMEOUT_MARGIN;
+        Self {
+            stream,
+            security,
+            #[cfg(feature = "winrm-credssp")]
+            credssp: None,
+            encrypt: true,
+            settings,
+            host: format!("{server}:{port}"),
+            namespace: namespace.to_owned(),
+            batch_size: 100,
+            classes: HashMap::new(),
+            connector,
+            timeout,
+            broken: false,
+            closed_before_reply: false,
+        }
     }
 
     async fn start(
         stream: Stream,
         scheme: &str,
-        server: &str,
-        port: u16,
-        credentials: Credentials,
+        connector: Connector,
         namespace: &str,
         tls_certificate: Option<Vec<u8>>,
     ) -> Result<Self> {
@@ -117,24 +216,13 @@ impl WinRmClient {
             not(feature = "winrm-tls"),
             expect(unused_mut, reason = "bound to a certificate only with TLS")
         )]
-        let mut security = HttpSecurity::new(&credentials, format!("HTTP/{server}"))?;
-        let encrypt = tls_certificate.is_none();
+        let mut security = HttpSecurity::new(&connector.credentials, format!("HTTP/{}", connector.server))?;
         #[cfg(feature = "winrm-tls")]
         if let Some(certificate) = &tls_certificate {
             security.bind_to_certificate(certificate);
         }
-        let mut client = Self {
-            stream,
-            security,
-            #[cfg(feature = "winrm-credssp")]
-            credssp: None,
-            encrypt,
-            settings: Settings::new(format!("{scheme}://{server}:{port}/wsman")),
-            host: format!("{server}:{port}"),
-            namespace: namespace.to_owned(),
-            batch_size: 100,
-            classes: HashMap::new(),
-        };
+        let mut client = Self::new(stream, security, scheme, connector, namespace);
+        client.encrypt = tls_certificate.is_none();
         client.authenticate().await?;
         Ok(client)
     }
@@ -145,21 +233,11 @@ impl WinRmClient {
     /// are sealed with the TLS session of CredSSP.
     #[cfg(feature = "winrm-credssp")]
     pub async fn connect_credssp(host: &str, credentials: Credentials, namespace: &str) -> Result<Self> {
-        let (server, port) = split_host(host, HTTP_PORT);
-        let stream = TcpStream::connect((server, port)).await.map_err(Error::Io)?;
-        let mut client = Self {
-            stream: Box::new(stream),
-            security: HttpSecurity::new(&credentials, format!("HTTP/{server}"))?,
-            credssp: Some(Box::new(crate::credssp::CredSspSession::new(server)?)),
-            encrypt: true,
-            settings: Settings::new(format!("http://{server}:{port}/wsman")),
-            host: format!("{server}:{port}"),
-            namespace: namespace.to_owned(),
-            batch_size: 100,
-            classes: HashMap::new(),
-        };
-        client.authenticate_credssp(&credentials, server).await?;
-        Ok(client)
+        Self::open(
+            Connector::new(host, HTTP_PORT, credentials, Transport::CredSsp),
+            namespace,
+        )
+        .await
     }
 
     /// The TLS handshake, then the CredSSP exchange, in `CredSSP` authorization headers.
@@ -239,6 +317,29 @@ impl WinRmClient {
         self.batch_size = batch_size.max(1);
     }
 
+    /// Sets the longest a request waits for its response (by default the operation timeout, 60 s, plus 30 s).
+    /// A request that times out fails, and the next one opens a new connection.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
+    /// Opens a new connection and authenticates on it, keeping the settings of the client. [`WinRmClient::send`]
+    /// does it when the connection was lost.
+    pub async fn reconnect(&mut self) -> Result<()> {
+        tracing::debug!(server = %self.connector.server, "WinRM: opening a new connection");
+        let fresh = Self::open(self.connector.clone(), &self.namespace).await?;
+        self.stream = fresh.stream;
+        self.security = fresh.security;
+        #[cfg(feature = "winrm-credssp")]
+        {
+            self.credssp = fresh.credssp;
+        }
+        self.encrypt = fresh.encrypt;
+        self.broken = false;
+        self.closed_before_reply = false;
+        Ok(())
+    }
+
     /// The WMI namespace of the client.
     pub fn namespace(&self) -> &str {
         &self.namespace
@@ -281,7 +382,25 @@ impl WinRmClient {
     }
 
     /// Sends one request envelope, encrypted, and returns the decrypted response envelope.
+    ///
+    /// The connection is opened again (and authenticated) when it was lost: before the request when the last
+    /// one failed or the server announced `Connection: close`, and once after it when the server closed the
+    /// connection before answering (an idle connection that HTTP.sys dropped: the request was not processed).
     pub async fn send(&mut self, request: &Request) -> Result<String> {
+        if self.broken {
+            self.reconnect().await?;
+        }
+        match self.send_once(request).await {
+            Err(error) if self.closed_before_reply => {
+                tracing::debug!(%error, "WinRM: connection closed before the response, retrying");
+                self.reconnect().await?;
+                self.send_once(request).await
+            }
+            result => result,
+        }
+    }
+
+    async fn send_once(&mut self, request: &Request) -> Result<String> {
         let message_id = format!("uuid:{}", ironmsrpc_tokio::dcom::new_cid());
         let mut plain = request.envelope(&self.settings, &message_id).into_bytes();
         if !self.encrypt {
@@ -584,8 +703,45 @@ impl WinRmClient {
         head.push_str("\r\n");
         let mut message = head.into_bytes();
         message.extend_from_slice(body);
-        self.stream.write_all(&message).await.map_err(Error::Io)?;
-        read_reply(&mut self.stream).await
+        let mut received = false;
+        let stream = &mut self.stream;
+        let result = tokio::time::timeout(self.timeout, async {
+            stream.write_all(&message).await.map_err(Error::Io)?;
+            read_reply(stream, &mut received).await
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "no response in time",
+            )))
+        });
+        // A connection that failed, or that the server closed, is not used again; one closed before any
+        // octet of a response (or that failed on write) carried a request the server never processed.
+        self.closed_before_reply = !received
+            && matches!(&result, Err(Error::Io(e)) if e.kind() != std::io::ErrorKind::TimedOut)
+            || matches!(&result, Err(Error::Http(m)) if m == CLOSED_BEFORE_REPLY);
+        match &result {
+            Ok(reply) => {
+                self.broken = reply
+                    .header("connection")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("close"))
+            }
+            Err(_) => self.broken = true,
+        }
+        result
+    }
+}
+
+impl Connector {
+    fn new(host: &str, default_port: u16, credentials: Credentials, transport: Transport) -> Self {
+        let (server, port) = split_host(host, default_port);
+        Self {
+            server: server.to_owned(),
+            port,
+            credentials,
+            transport,
+        }
     }
 }
 
@@ -624,7 +780,11 @@ impl Reply {
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
-async fn read_reply(stream: &mut Stream) -> Result<Reply> {
+/// The error of a connection that the server closed before any octet of the response.
+const CLOSED_BEFORE_REPLY: &str = "connection closed before the response";
+
+/// Reads one HTTP response; `received` tells whether any octet of it came.
+async fn read_reply(stream: &mut Stream, received: &mut bool) -> Result<Reply> {
     let mut buffer = Vec::with_capacity(8192);
     let head_end = loop {
         if let Some(i) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -636,8 +796,13 @@ async fn read_reply(stream: &mut Stream) -> Result<Reply> {
         let mut chunk = [0; 8192];
         let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
         if n == 0 {
-            return Err(http_error("connection closed"));
+            return Err(http_error(if buffer.is_empty() {
+                CLOSED_BEFORE_REPLY
+            } else {
+                "connection closed in the response head"
+            }));
         }
+        *received = true;
         buffer.extend_from_slice(&chunk[..n]);
     };
     let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
@@ -787,7 +952,7 @@ mod tests {
             }
         });
         let mut stream: Stream = Box::new(client);
-        let reply = read_reply(&mut stream).await;
+        let reply = read_reply(&mut stream, &mut false).await;
         drop(stream);
         let _ = writer.await;
         reply

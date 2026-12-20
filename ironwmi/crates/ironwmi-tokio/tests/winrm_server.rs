@@ -449,3 +449,65 @@ async fn associations() {
         .expect("no associators");
     assert!(none.is_empty());
 }
+
+/// Lost connections: the server drops idle connections and closes others after two requests; the client
+/// opens and authenticates a new connection each time. A request that times out fails, the next one works.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconnects() {
+    // The server runs on a runtime of its own: the slow method handler blocks its thread.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("server runtime");
+        runtime.block_on(async move {
+            let mut repository = Repository::new();
+            repository.add(NAMESPACE, process("one.exe", "1"));
+            repository.on_method(
+                NAMESPACE,
+                "Win32_Process",
+                "Slow",
+                Box::new(|_, _| {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    Ok(vec![("ReturnValue".into(), Value::Text("0".into()))])
+                }),
+            );
+            let mut config = ServerConfig::with_user("alice", "s3cret!");
+            config.idle_timeout = Some(std::time::Duration::from_millis(300));
+            config.requests_per_connection = Some(2);
+            let server = WinRmServer::start(config, repository).await.expect("start the server");
+            sender.send(server.address()).expect("send the address");
+            std::future::pending::<()>().await;
+        });
+    });
+    let address = receiver.recv().expect("server address");
+    let mut client = WinRmClient::connect_ntlm(
+        &address.to_string(),
+        Credentials::new("alice".to_owned(), "s3cret!".to_owned()),
+        NAMESPACE,
+    )
+    .await
+    .expect("connect");
+    for round in 0..5 {
+        let processes = client.query("SELECT * FROM Win32_Process").await.expect("query");
+        assert_eq!(processes.len(), 1, "round {round}");
+        if round == 2 {
+            // Idle for longer than the server keeps the connection.
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        }
+    }
+
+    client.set_timeout(std::time::Duration::from_millis(400));
+    let slow = client.invoke("Win32_Process", &[("Handle", "1")], "Slow", &[]).await;
+    assert!(
+        matches!(&slow, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut),
+        "{slow:?}"
+    );
+    client.set_timeout(std::time::Duration::from_secs(30));
+    let processes = client
+        .query("SELECT * FROM Win32_Process")
+        .await
+        .expect("query after a timeout");
+    assert_eq!(processes.len(), 1);
+}
