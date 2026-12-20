@@ -14,11 +14,16 @@ use ironldap_pdu::{
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
+use crate::auth::{Acceptor, AuthStep, NtlmUser};
 use crate::directory::{Directory, Entry};
 use crate::{dn, matching};
 
-/// The attribute that holds a user's password for simple binds; never returned by searches.
+/// The attribute that holds a user's password, for simple and NTLM binds; never returned by searches.
 pub const PASSWORD_ATTRIBUTE: &str = "userPassword";
+/// The attribute that holds a user's account name, for NTLM binds.
+pub const ACCOUNT_ATTRIBUTE: &str = "sAMAccountName";
+/// The SASL mechanism of NTLM through SPNEGO.
+const GSS_SPNEGO: &str = "GSS-SPNEGO";
 
 /// How the server behaves.
 #[derive(Debug, Clone)]
@@ -30,8 +35,11 @@ pub struct ServerConfig {
     pub max_value_range: u32,
     /// The most entries a search returns (`MaxPageSize` for paged searches).
     pub size_limit: u32,
-    /// Whether an anonymous client may search; writes always need a simple bind.
+    /// Whether an anonymous client may search; writes always need a bind.
     pub anonymous_search: bool,
+    /// The NetBIOS names NTLM uses in its challenge: the server's and the domain's.
+    pub computer_name: String,
+    pub netbios_domain: String,
 }
 
 impl Default for ServerConfig {
@@ -40,6 +48,8 @@ impl Default for ServerConfig {
             max_value_range: 1500,
             size_limit: 1000,
             anonymous_search: true,
+            computer_name: String::from("DC"),
+            netbios_domain: String::from("EXAMPLE"),
         }
     }
 }
@@ -85,19 +95,26 @@ impl Server {
         let mut connection = Connection {
             server: self,
             bound: None,
+            negotiation: None,
+            layer: None,
+            sealed: None,
+            next_layer: None,
         };
-        let mut buf = Vec::new();
+        // Bytes as received, and LDAP messages once a security layer has unwrapped them.
+        let mut raw = Vec::new();
+        let mut plain = Vec::new();
         loop {
-            let len = match message_len(&buf) {
-                Ok(len) if buf.len() >= len => len,
+            connection.unwrap_layer(&mut raw, &mut plain)?;
+            let len = match message_len(&plain) {
+                Ok(len) if plain.len() >= len => len,
                 _ => {
-                    if stream.read_buf(&mut buf).await? == 0 {
+                    if stream.read_buf(&mut raw).await? == 0 {
                         return Ok(());
                     }
                     continue;
                 }
             };
-            let message: LdapMessage = match decode_exact(&buf[..len]) {
+            let message: LdapMessage = match decode_exact(&plain[..len]) {
                 Ok(message) => message,
                 Err(error) => {
                     let notice = ExtendedResponse {
@@ -105,16 +122,22 @@ impl Server {
                         response_name: Some(NOTICE_OF_DISCONNECTION_OID.to_owned()),
                         response_value: None,
                     };
-                    write(&mut stream, LdapMessage::new(0, ProtocolOp::ExtendedResponse(notice))).await?;
+                    let notice = LdapMessage::new(0, ProtocolOp::ExtendedResponse(notice));
+                    connection.send(&mut stream, &notice).await?;
                     return Ok(());
                 }
             };
-            buf.drain(..len);
+            plain.drain(..len);
             if matches!(message.protocol_op, ProtocolOp::UnbindRequest) {
                 return Ok(());
             }
             for response in connection.handle(message) {
-                write(&mut stream, response).await?;
+                connection.send(&mut stream, &response).await?;
+            }
+            // A bind changes the security layer after its response.
+            if let Some(layer) = connection.next_layer.take() {
+                connection.layer = layer;
+                connection.sealed = None;
             }
         }
     }
@@ -124,16 +147,23 @@ impl Server {
     }
 }
 
-async fn write<S: AsyncWrite + Unpin>(stream: &mut S, message: LdapMessage) -> io::Result<()> {
-    let bytes = encode_vec(&message).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    stream.write_all(&bytes).await?;
-    stream.flush().await
+fn invalid_data(error: impl ToString) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
 struct Connection<'a> {
     server: &'a Server,
     /// The DN of the bound user; `None` when anonymous.
     bound: Option<String>,
+    /// The security context of a `GSS-SPNEGO` bind in progress.
+    negotiation: Option<Acceptor>,
+    /// The security context of the SASL security layer.
+    layer: Option<Acceptor>,
+    /// Whether the client wraps its messages in the layer: known from its first bytes after the bind (a SASL
+    /// buffer starts with its length, an LDAP message with `0x30`), since a `GSS-SPNEGO` client chooses.
+    sealed: Option<bool>,
+    /// The layer to use once the responses of the current request are sent.
+    next_layer: Option<Option<Acceptor>>,
 }
 
 fn reply(id: u32, op: ProtocolOp) -> Vec<LdapMessage> {
@@ -145,6 +175,47 @@ fn outcome(result: Result<(), LdapResult>) -> LdapResult {
 }
 
 impl Connection<'_> {
+    /// Moves the LDAP bytes of `raw` to `plain`, unwrapping complete SASL buffers when the layer is in use.
+    fn unwrap_layer(&mut self, raw: &mut Vec<u8>, plain: &mut Vec<u8>) -> io::Result<()> {
+        let Some(layer) = self.layer.as_mut() else {
+            plain.append(raw);
+            return Ok(());
+        };
+        if self.sealed.is_none()
+            && let Some(&first) = raw.first()
+        {
+            self.sealed = Some(first != 0x30);
+        }
+        if self.sealed != Some(true) {
+            plain.append(raw);
+            return Ok(());
+        }
+        while let Some(header) = raw.get(..4) {
+            let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+            let len = usize::try_from(len).map_err(invalid_data)?;
+            let Some(token) = raw.get(4..4 + len) else {
+                break;
+            };
+            plain.extend(layer.unseal(token).map_err(invalid_data)?);
+            raw.drain(..4 + len);
+        }
+        Ok(())
+    }
+
+    async fn send<S: AsyncWrite + Unpin>(&mut self, stream: &mut S, message: &LdapMessage) -> io::Result<()> {
+        let mut bytes = encode_vec(message).map_err(invalid_data)?;
+        if self.sealed == Some(true)
+            && let Some(layer) = self.layer.as_mut()
+        {
+            let token = layer.seal(&bytes).map_err(invalid_data)?;
+            let len = u32::try_from(token.len()).map_err(invalid_data)?;
+            bytes = len.to_be_bytes().to_vec();
+            bytes.extend(token);
+        }
+        stream.write_all(&bytes).await?;
+        stream.flush().await
+    }
+
     fn handle(&mut self, message: LdapMessage) -> Vec<LdapMessage> {
         let id = message.message_id;
         let controls = message.controls;
@@ -234,21 +305,78 @@ impl Connection<'_> {
     }
 
     fn bind(&mut self, request: &BindRequest) -> BindResponse {
-        let result = self.simple_bind(request);
+        // A bind, failed or not, first makes the connection anonymous; the layer goes with it, unless a
+        // `GSS-SPNEGO` bind succeeds and replaces it.
+        self.bound = None;
+        self.next_layer = Some(None);
+        if let Authentication::Sasl(sasl) = &request.authentication
+            && sasl.mechanism.eq_ignore_ascii_case(GSS_SPNEGO)
+            && request.version == 3
+        {
+            return self.spnego_bind(sasl.credentials.as_deref().unwrap_or_default());
+        }
+        self.negotiation = None;
         BindResponse {
-            result,
+            result: self.simple_bind(request),
             server_sasl_creds: None,
         }
     }
 
+    fn spnego_bind(&mut self, token: &[u8]) -> BindResponse {
+        let failed = |message: String| BindResponse {
+            result: LdapResult::new(ResultCode::INVALID_CREDENTIALS, message),
+            server_sasl_creds: None,
+        };
+        let mut acceptor = match self.negotiation.take() {
+            Some(acceptor) => acceptor,
+            None => {
+                let users = self.server.read(ntlm_users);
+                let config = &self.server.config;
+                match Acceptor::new(&config.computer_name, &config.netbios_domain, &users) {
+                    Ok(acceptor) => acceptor,
+                    Err(error) => return failed(error.to_string()),
+                }
+            }
+        };
+        match acceptor.step(token) {
+            Ok(AuthStep::Continue(token)) => {
+                self.negotiation = Some(acceptor);
+                BindResponse {
+                    result: LdapResult::new(ResultCode::SASL_BIND_IN_PROGRESS, ""),
+                    server_sasl_creds: Some(token),
+                }
+            }
+            Ok(AuthStep::Done { token, account }) => {
+                self.bound = self.server.read(|d| {
+                    d.subtree("")
+                        .map(|(_, entry)| entry)
+                        .find(|entry| {
+                            entry
+                                .values(ACCOUNT_ATTRIBUTE)
+                                .iter()
+                                .any(|v| v.eq_ignore_ascii_case(account.as_bytes()))
+                        })
+                        .map(|entry| entry.dn.clone())
+                });
+                self.next_layer = Some(Some(acceptor));
+                BindResponse {
+                    result: LdapResult::success(),
+                    server_sasl_creds: (!token.is_empty()).then_some(token),
+                }
+            }
+            Err(error) => failed(error.to_string()),
+        }
+    }
+
     fn simple_bind(&mut self, request: &BindRequest) -> LdapResult {
-        // A bind, failed or not, first makes the connection anonymous.
-        self.bound = None;
         if request.version != 3 {
             return LdapResult::new(ResultCode::PROTOCOL_ERROR, "only LDAP version 3 is supported");
         }
         let Authentication::Simple(password) = &request.authentication else {
-            return LdapResult::new(ResultCode::AUTH_METHOD_NOT_SUPPORTED, "only simple binds are supported");
+            return LdapResult::new(
+                ResultCode::AUTH_METHOD_NOT_SUPPORTED,
+                "only simple and GSS-SPNEGO binds are supported",
+            );
         };
         match (request.name.is_empty(), password.is_empty()) {
             (true, true) => return LdapResult::success(),
@@ -524,6 +652,25 @@ fn response_op(request: &ProtocolOp, result: LdapResult) -> Option<ProtocolOp> {
     })
 }
 
+/// The users NTLM can authenticate: the entries with an account name and a password.
+fn ntlm_users(directory: &Directory) -> Vec<NtlmUser> {
+    directory
+        .subtree("")
+        .filter_map(|(_, entry)| {
+            let text = |attribute| {
+                entry
+                    .values(attribute)
+                    .first()
+                    .and_then(|v| String::from_utf8(v.clone()).ok())
+            };
+            Some(NtlmUser {
+                account: text(ACCOUNT_ATTRIBUTE)?,
+                password: text(PASSWORD_ATTRIBUTE)?,
+            })
+        })
+        .collect()
+}
+
 /// The rootDSE, built from the directory.
 fn root_dse(directory: &Directory) -> Entry {
     let mut attributes = vec![
@@ -531,6 +678,7 @@ fn root_dse(directory: &Directory) -> Entry {
         PartialAttribute::new("supportedLDAPVersion", ["3"]),
         PartialAttribute::new("supportedControl", [PAGED_RESULTS_OID, LDAP_SERVER_RANGE_OPTION_OID]),
         PartialAttribute::new("supportedExtension", [WHO_AM_I_OID]),
+        PartialAttribute::new("supportedSASLMechanisms", [GSS_SPNEGO]),
         PartialAttribute::new("vendorName", ["IronLDAP test server"]),
     ];
     let contexts = directory.naming_contexts();

@@ -16,10 +16,12 @@ doctest = false
 
 [dependencies]
 ironldap-pdu = { workspace = true } # public
+sspi = { version = "0.24", default-features = false }
 tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+ironldap-connector = { workspace = true }
 ironldap-tokio = { workspace = true }
 tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "macros"] }
 

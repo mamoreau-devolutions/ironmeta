@@ -3,6 +3,7 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+use ironldap_connector::{Credentials, SspiPackage};
 use ironldap_pdu::{
     AttributeValueAssertion, Change, CompareRequest, Filter, ModifyDnRequest, ModifyOperation, ModifyRequest,
     PartialAttribute, ResultCode, SearchRequest, SearchScope,
@@ -24,6 +25,7 @@ fn directory() -> Directory {
             [
                 ("objectClass", vec!["user"]),
                 ("cn", vec!["Admin"]),
+                ("sAMAccountName", vec!["admin"]),
                 ("userPassword", vec![PASSWORD]),
                 ("userAccountControl", vec!["512"]),
             ],
@@ -95,6 +97,39 @@ async fn binds() {
     client.rebind(admin()).await.unwrap();
     assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
     client.unbind().unwrap();
+}
+
+/// `GSS-SPNEGO` with NTLM: the client seals its messages on plain TCP, and the server answers through the layer.
+#[tokio::test]
+async fn ntlm_sealed() {
+    let (server, port) = start(ServerConfig::default()).await;
+    let credentials = |password: &str| Credentials::new("EXAMPLE\\Admin", password).with_package(SspiPackage::Ntlm);
+    let client = connect(port, Auth::Sasl(credentials(PASSWORD))).await.unwrap();
+    assert!(client.has_sasl_layer());
+    assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+    let request = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::parse("(cn=User*)").unwrap());
+    let (entries, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 7);
+    client
+        .delete(format!("CN=User6,CN=Users,{BASE}"), Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(server.with_directory(|d| d.len()), 10);
+
+    // A simple rebind drops the layer.
+    client.rebind(admin()).await.unwrap();
+    assert!(!client.has_sasl_layer());
+    assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+    client.unbind().unwrap();
+
+    let error = connect(port, Auth::Sasl(credentials("wrong"))).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@
 ironldap follows the layering of [IronRDP]: protocol code knows nothing about sockets or async runtimes, and
 the runtime-specific code is a thin driver. `ironldap-core`, `ironldap-pdu`, `ironldap-connector` and
 `ironldap-tokio` are implemented, with the `ironldap` meta crate that re-exports them, and `ironldap-server`, a
-test server that depends only on `ironldap-pdu` and Tokio.
+test server that depends on `ironldap-pdu`, sspi-rs (NTLM) and Tokio.
 
 ```text
 ironldap (meta) ──► ironldap-tokio ──► ironldap-connector ──► ironldap-pdu ──► ironldap-core
@@ -210,6 +210,12 @@ again (enough for a test server, not for changing data). Values are cut to range
 plain request for a large attribute comes back as its first range, as from Active Directory. Modify applies
 its changes to a copy of the entry and stores it only when every change succeeded. Modify DN rewrites the DNs
 of the whole subtree.
+
+A `GSS-SPNEGO` bind runs an sspi-rs NTLM acceptor built from the entries with an account name and a password;
+the bind maps the authenticated account back to its entry. `GSS-SPNEGO` does not negotiate the security layer:
+the client seals or not. The server finds out from the client's first bytes after the bind (a SASL buffer
+starts with its 4-byte length, an LDAP message with `0x30`) and answers the same way. Any bind replaces the
+layer after its response: a successful `GSS-SPNEGO` bind with its context, anything else with none.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511#section-5.1

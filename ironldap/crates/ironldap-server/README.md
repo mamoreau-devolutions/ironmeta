@@ -2,13 +2,14 @@
 
 A minimal in-memory LDAP server on top of Tokio, to test LDAP clients end to end without a directory server
 (the `ironldap` client is tested against it). It is not a directory server for production: no schema, no
-access control beyond "bind to write", no persistence and no TLS.
+access control beyond "bind to write", no persistence, no TLS and no Kerberos.
 
 - Entries live in a `Directory`, built in code (`with_naming_context`, `with_entry`) and shared by every
   connection; `Server::with_directory` looks at it or changes it from the test.
-- Simple binds against the `userPassword` attribute of an entry, and anonymous binds. SASL and Sicily binds
-  get `authMethodNotSupported`. Anonymous clients may search (`ServerConfig::anonymous_search`); writes need a
-  bind.
+- Simple binds against the `userPassword` attribute of an entry, anonymous binds, and SASL `GSS-SPNEGO` with
+  NTLM (through [sspi-rs]) for the entries with a `sAMAccountName` and a `userPassword`, with the sealing SASL
+  security layer when the client wraps its messages. Other mechanisms and Sicily get `authMethodNotSupported`.
+  Anonymous clients may search (`ServerConfig::anonymous_search`); writes need a bind.
 - Search with the base, one-level and subtree scopes, every filter (substrings, ordering on integers or
   strings, and Active Directory's `LDAP_MATCHING_RULE_BIT_AND` / `BIT_OR` extensible matches), attribute
   selection, `typesOnly`, the size limit, and the paged results control. A rootDSE lists the naming contexts,
@@ -32,3 +33,4 @@ tokio::spawn(async move { server.listen(listener).await });
 ```
 
 [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+[sspi-rs]: https://github.com/Devolutions/sspi-rs
