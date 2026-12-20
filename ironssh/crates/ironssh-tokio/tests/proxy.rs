@@ -284,3 +284,16 @@ async fn a_stalled_server_holds_the_client_back() {
     assert!(accepted < 8 << 20, "{accepted} bytes accepted");
     writer.abort();
 }
+
+#[tokio::test]
+async fn keyboard_interactive_to_the_proxy() {
+    let mut config = alice("proxy-pass");
+    config.auth_methods = vec![AuthMethodKind::KeyboardInteractive];
+    let (client, log) = common::connect_through_proxy(config, None, None).await;
+    let client = client.expect("keyboard-interactive to the proxy");
+    assert_eq!(client.exec("echo ki").await.expect("exec").stdout, b"ki\n");
+    assert_eq!(
+        log.lock().expect("log").logins,
+        [("alice".to_owned(), "keyboard-interactive")]
+    );
+}

@@ -16,8 +16,8 @@ use ironssh_pdu::{
     AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelExtendedData, ChannelFailure, ChannelOpen,
     ChannelOpenConfirmation, ChannelOpenFailure, ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind,
     ChannelSuccess, ChannelType, ChannelWindowAdjust, DecodeErrorKind, GlobalRequestKind, Identification, KexEcdhInit,
-    KexInit, Message, NameList, RequestSuccess, ServiceAccept, UserauthFailure, UserauthPkOk, VersionLine, encode_vec,
-    read_version_line,
+    KexInit, Message, NameList, Prompt, RequestSuccess, ServiceAccept, UserauthFailure, UserauthInfoRequest,
+    UserauthInfoResponse, UserauthPkOk, VersionLine, encode_vec, read_version_line,
 };
 
 use crate::negotiate::{NegotiatedAlgorithms, negotiate};
@@ -40,6 +40,10 @@ pub struct ServerConfig {
     pub host_key: UserKey,
     /// Accepted user names and passwords.
     pub passwords: Vec<(String, String)>,
+    /// The prompts of `keyboard-interactive` (text, and whether the client echoes the answer); empty, the
+    /// default, leaves the method out. Outside delegate mode a login succeeds when a hidden answer is the
+    /// user's password from [`Self::passwords`].
+    pub keyboard_interactive: Vec<(String, bool)>,
     /// Accepted user names and public key blobs (plain keys).
     pub authorized_keys: Vec<(String, Vec<u8>)>,
     /// `host:port` targets `direct-tcpip` channels may open (others fail with `CONNECT_FAILED`); the
@@ -74,14 +78,17 @@ impl ServerConfig {
             allow_tcpip_forward: false,
             allow_agent_forwarding: false,
             delegate: false,
+            keyboard_interactive: Vec::new(),
             auto_window_adjust: true,
             algorithms: Algorithms::default(),
         }
     }
 }
 
-/// A login attempt the application decides on, in [`ServerConfig::delegate`] mode.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A login attempt the application decides on, in [`ServerConfig::delegate`] mode. Its `Debug` hides
+/// passwords and answers.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AuthAttempt {
     Password(String),
     /// A public key whose signature already verified (the key itself is for the application to judge).
@@ -89,14 +96,31 @@ pub enum AuthAttempt {
         algorithm: String,
         public_key: Vec<u8>,
     },
+    /// The answers to [`ServerConfig::keyboard_interactive`]'s prompts, in order.
+    KeyboardInteractive(Vec<String>),
 }
 
 impl AuthAttempt {
-    /// The method name (`password`, `publickey`).
+    /// The method name (`password`, `publickey`, `keyboard-interactive`).
     pub fn method(&self) -> &'static str {
         match self {
             Self::Password(_) => "password",
             Self::PublicKey { .. } => "publickey",
+            Self::KeyboardInteractive(_) => "keyboard-interactive",
+        }
+    }
+}
+
+impl core::fmt::Debug for AuthAttempt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Password(_) => f.write_str("Password(<redacted>)"),
+            Self::PublicKey { algorithm, public_key } => f
+                .debug_struct("PublicKey")
+                .field("algorithm", algorithm)
+                .field("public_key_len", &public_key.len())
+                .finish(),
+            Self::KeyboardInteractive(answers) => write!(f, "KeyboardInteractive(<{} redacted>)", answers.len()),
         }
     }
 }
@@ -240,6 +264,8 @@ pub struct ServerConnector {
     forwards: Vec<(String, u32)>,
     /// Delegate mode: the login being decided (user and method).
     pending_auth: Option<(String, &'static str)>,
+    /// The user whose `keyboard-interactive` prompts were sent, until the answers come.
+    keyboard_interactive_user: Option<String>,
     /// Delegate mode: channel opens being decided, by the local number reserved for them.
     pending_opens: BTreeMap<u32, ChannelOpen>,
     /// Sessions that asked for agent forwarding.
@@ -274,6 +300,7 @@ impl ServerConnector {
             forwards: Vec::new(),
             agent_sessions: BTreeSet::new(),
             pending_auth: None,
+            keyboard_interactive_user: None,
             pending_opens: BTreeMap::new(),
             next_forward_port: 40000,
             events: VecDeque::new(),
@@ -560,6 +587,10 @@ impl ServerConnector {
                 }))
             }
             Message::UserauthRequest(request) => self.handle_userauth(request),
+            Message::UserauthMethod(raw) if self.keyboard_interactive_user.is_some() && !self.authenticated => {
+                let response: UserauthInfoResponse = raw.decode_as()?;
+                self.keyboard_interactive_answers(response.responses)
+            }
             _ if !self.authenticated => Err(ConnectorError::protocol("a message before authentication")),
             Message::GlobalRequest(request) if self.config.delegate => {
                 self.events.push_back(ServerEvent::GlobalRequest {
@@ -935,6 +966,32 @@ impl ServerConnector {
         if self.authenticated || request.service_name != SERVICE_CONNECTION {
             return Err(ConnectorError::protocol("unexpected authentication request"));
         }
+        self.keyboard_interactive_user = None;
+        if let AuthMethod::KeyboardInteractive { .. } = &request.method
+            && !self.config.keyboard_interactive.is_empty()
+        {
+            if self.pending_auth.is_some() {
+                return Err(ConnectorError::protocol(
+                    "an authentication request before the answer to the last",
+                ));
+            }
+            let info = UserauthInfoRequest {
+                name: String::new(),
+                instruction: String::new(),
+                language_tag: String::new(),
+                prompts: self
+                    .config
+                    .keyboard_interactive
+                    .iter()
+                    .map(|(prompt, echo)| Prompt {
+                        prompt: prompt.clone(),
+                        echo: *echo,
+                    })
+                    .collect(),
+            };
+            self.keyboard_interactive_user = Some(request.user_name);
+            return self.send_payload(&encode_vec(&info)?);
+        }
         if self.config.delegate {
             return self.delegate_userauth(request);
         }
@@ -975,10 +1032,7 @@ impl ServerConnector {
                 });
                 Ok(())
             }
-            None => self.send(&Message::UserauthFailure(UserauthFailure {
-                authentications_that_can_continue: NameList::from(["publickey", "password"]),
-                partial_success: false,
-            })),
+            None => self.auth_failure(),
         }
     }
 
@@ -1031,9 +1085,48 @@ impl ServerConnector {
         }
     }
 
+    /// The answers to the `keyboard-interactive` prompts.
+    fn keyboard_interactive_answers(&mut self, answers: Vec<String>) -> ConnectorResult<()> {
+        let user = self.keyboard_interactive_user.take().unwrap_or_default();
+        if answers.len() != self.config.keyboard_interactive.len() {
+            return self.auth_failure();
+        }
+        let attempt = AuthAttempt::KeyboardInteractive(answers);
+        if self.config.delegate {
+            self.pending_auth = Some((user.clone(), attempt.method()));
+            self.events.push_back(ServerEvent::AuthRequest { user, attempt });
+            return Ok(());
+        }
+        let AuthAttempt::KeyboardInteractive(answers) = &attempt else {
+            return self.auth_failure();
+        };
+        let accepted = self
+            .config
+            .keyboard_interactive
+            .iter()
+            .zip(answers)
+            .any(|((_, echo), answer)| {
+                !echo
+                    && self
+                        .config
+                        .passwords
+                        .iter()
+                        .any(|(name, password)| *name == user && password == answer)
+            });
+        if !accepted {
+            return self.auth_failure();
+        }
+        self.pending_auth = Some((user, attempt.method()));
+        self.accept_auth()
+    }
+
     fn auth_failure(&mut self) -> ConnectorResult<()> {
+        let mut methods = vec!["publickey", "password"];
+        if !self.config.keyboard_interactive.is_empty() {
+            methods.push("keyboard-interactive");
+        }
         self.send(&Message::UserauthFailure(UserauthFailure {
-            authentications_that_can_continue: NameList::from(["publickey", "password"]),
+            authentications_that_can_continue: methods.into_iter().collect(),
             partial_success: false,
         }))
     }

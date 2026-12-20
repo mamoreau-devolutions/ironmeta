@@ -19,8 +19,9 @@
 //!   response to [`ProxyFilter::sftp_response`]; a client stream that does not parse closes the channel.
 //!
 //! Not relayed (yet): agent forwarding (`auth-agent-req@openssh.com` is refused), `gssapi-with-mic` and agent
-//! keys upstream (give the upstream [`Config`] passwords or private keys), keyboard-interactive towards the
-//! client. Data is credited to each side only as the other side takes it, so a slow reader holds the
+//! keys upstream (give the upstream [`Config`] passwords or private keys). Towards the proxy the client may
+//! use a password, a public key, or `keyboard-interactive` with the prompts of
+//! [`ServerConfig::keyboard_interactive`]. Data is credited to each side only as the other side takes it, so a slow reader holds the
 //! writer back rather than filling the proxy's memory.
 
 use std::collections::{BTreeMap, VecDeque};

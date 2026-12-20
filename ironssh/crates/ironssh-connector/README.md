@@ -20,7 +20,7 @@ The sans-I/O SSH client sequence. Implemented so far:
   the `HostName` set so far, as OpenSSH's does) and `originalhost`, each negatable with `!`; a `Match` with
   another criterion (`exec`, `user`, ...) is reported and its section skipped.
 - `ServerConnector`: a sans-I/O SSH server for tests (`curve25519-sha256`, Ed25519 host key, strict key
-  exchange, rekeying either way, `password` and `publickey` against fixed credentials, session channels whose
+  exchange, rekeying either way, `password`, `publickey` and `keyboard-interactive` (configured prompts) against fixed credentials, session channels whose
   `exec`, `shell` and `subsystem` requests the application answers (with `pty-req`, `env`, `window-change` and `signal` reported as events), `direct-tcpip` channels to allowed targets, `tcpip-forward` with `forwarded-tcpip` channels the application
   opens back (`open_forwarded`), agent forwarding with agent channels opened back (`open_agent`). In delegate mode (`ServerConfig::delegate`,
   for proxies) logins, channel opens, channel requests and global requests become events the application

@@ -108,6 +108,8 @@ impl ProxyFilter for TestFilter {
             && match attempt {
                 AuthAttempt::Password(password) => password == "proxy-pass",
                 AuthAttempt::PublicKey { public_key, .. } => Some(public_key) == self.alice_key.as_ref(),
+                AuthAttempt::KeyboardInteractive(answers) => answers == &["proxy-pass"],
+                _ => false,
             };
         if !accepted {
             return None;
@@ -229,7 +231,9 @@ pub(crate) async fn connect_through_proxy_to(
     };
     let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
     // The proxy's own host key; the client's policy accepts any.
-    tokio::spawn(relay(proxy_end, ServerConfig::new(ed25519()), filter));
+    let mut proxy = ServerConfig::new(ed25519());
+    proxy.keyboard_interactive = vec![("Proxy password: ".to_owned(), false)];
+    tokio::spawn(relay(proxy_end, proxy, filter));
     (Client::connect_stream(client_end, client).await, log)
 }
 

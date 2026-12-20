@@ -236,3 +236,19 @@ async fn interactive_shell_with_pty_env_and_signal() {
         (b"$ signal INT\n".to_vec(), Some(130))
     );
 }
+
+#[tokio::test]
+async fn keyboard_interactive() {
+    let mut server = common::server_config(&[]);
+    server.keyboard_interactive = vec![("Login: ".to_owned(), true), ("Password: ".to_owned(), false)];
+    let mut config = password_config();
+    config.auth_methods = vec![AuthMethodKind::KeyboardInteractive];
+    let client = common::connect(server.clone(), config.clone())
+        .await
+        .expect("keyboard-interactive");
+    assert_eq!(client.exec("echo ki").await.expect("exec").stdout, b"ki\n");
+
+    config.credentials.password = Some("wrong".to_owned());
+    let error = common::connect(server, config).await.expect_err("a wrong answer");
+    assert!(error.to_string().contains("keyboard-interactive"), "{error}");
+}
