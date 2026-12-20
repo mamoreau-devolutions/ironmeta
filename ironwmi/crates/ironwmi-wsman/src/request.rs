@@ -71,6 +71,8 @@ pub struct Request {
     pub selectors: Vec<(String, String)>,
     /// The body content (inside `s:Body`), already serialized.
     pub body: String,
+    /// The options (`w:OptionSet`), by name.
+    pub options: Vec<(String, String)>,
 }
 
 impl Request {
@@ -119,6 +121,13 @@ impl Request {
             }
             x.push_str("</w:SelectorSet>");
         }
+        if !self.options.is_empty() {
+            x.push_str(r#"<w:OptionSet s:mustUnderstand="true">"#);
+            for (name, value) in &self.options {
+                let _ = write!(x, r#"<w:Option Name="{}">{}</w:Option>"#, escape(name), escape(value));
+            }
+            x.push_str("</w:OptionSet>");
+        }
         x.push_str("</s:Header><s:Body>");
         x.push_str(&self.body);
         x.push_str("</s:Body></s:Envelope>");
@@ -135,12 +144,33 @@ fn request(resource_uri: &str, action: &str, selectors: &[(&str, &str)], body: S
             .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
             .collect(),
         body,
+        options: Vec::new(),
     }
 }
 
 /// WS-Transfer `Get` of the instance with `selectors` (none for a singleton).
 pub fn get(resource_uri: &str, selectors: &[(&str, &str)]) -> Request {
     request(resource_uri, action::GET, selectors, String::new())
+}
+
+/// The resource URI of class definitions in CIM-XML ([MS-WSMV] 3.1.4.1.38, DSP0227 15.4).
+pub const CIM_XML_SCHEMA_URI: &str = "http://schemas.dmtf.org/wbem/cim-xml/2/cim-schema/2/*";
+
+/// WS-Transfer `Get` of the definition of `class` in `namespace` (`root\\cimv2`), in CIM-XML, with its
+/// qualifiers and inherited properties.
+pub fn get_class(namespace: &str, class: &str) -> Request {
+    let namespace = namespace.replace('\\', "/");
+    let mut request = request(
+        CIM_XML_SCHEMA_URI,
+        action::GET,
+        &[("__cimnamespace", namespace.trim_matches('/')), ("ClassName", class)],
+        String::new(),
+    );
+    request.options = vec![
+        ("IncludeQualifiers".to_owned(), "true".to_owned()),
+        ("IncludeInheritedElements".to_owned(), "true".to_owned()),
+    ];
+    request
 }
 
 /// WS-Transfer `Delete` of the instance with `selectors`.

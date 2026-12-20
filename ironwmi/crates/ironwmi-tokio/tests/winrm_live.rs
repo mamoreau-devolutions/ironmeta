@@ -206,3 +206,62 @@ async fn operating_system_over_https() {
     assert!(os[0].text("Caption").expect("Caption").contains("Windows"));
     client.close().await.expect("close");
 }
+
+/// Class definitions over WinRM: keys and method signatures, typed query results and typed method calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_values_over_winrm() {
+    let Some(mut client) = connect().await else { return };
+    let process = client.class_schema("Win32_Process").await.expect("class schema");
+    assert_eq!(process.superclass.as_deref(), Some("CIM_Process"));
+    assert_eq!(process.keys().collect::<Vec<_>>(), ["Handle"]);
+    let create = process.method("Create").expect("Create");
+    assert!(create.is_static);
+    assert!(create.parameters.iter().any(|p| p.name == "CommandLine" && p.input));
+    assert!(create.parameters.iter().any(|p| p.name == "ProcessId" && p.output));
+
+    let os = client
+        .query_typed("SELECT * FROM Win32_OperatingSystem")
+        .await
+        .expect("typed query");
+    assert!(matches!(os[0].get("NumberOfProcesses"), Some(CimValue::Uint32(n)) if *n > 0));
+    assert!(matches!(os[0].get("LastBootUpTime"), Some(CimValue::DateTime(_))));
+    // One element, but an array by its class.
+    assert!(matches!(os[0].get("MUILanguages"), Some(CimValue::Array(_))));
+
+    let fragment = client
+        .query_typed("SELECT Name, ProcessId FROM Win32_Process WHERE ProcessId = 4")
+        .await
+        .expect("typed fragment query");
+    assert_eq!(fragment[0].get("ProcessId"), Some(&CimValue::Uint32(4)));
+
+    let output = client
+        .invoke_typed(
+            "Win32_Process",
+            &[],
+            "Create",
+            &[(
+                "CommandLine",
+                CimValue::String("cmd.exe /c ping -n 60 127.0.0.1 > nul".into()),
+            )],
+        )
+        .await
+        .expect("typed Create");
+    assert_eq!(output[0], ("ReturnValue".to_owned(), Some(CimValue::Uint32(0))));
+    let pid = output
+        .iter()
+        .find(|(n, _)| n == "ProcessId")
+        .and_then(|(_, v)| v.as_ref())
+        .and_then(CimValue::as_u64)
+        .expect("ProcessId");
+    let output = client
+        .invoke_typed(
+            "Win32_Process",
+            &[("Handle", &pid.to_string())],
+            "Terminate",
+            &[("Reason", CimValue::Uint32(0))],
+        )
+        .await
+        .expect("typed Terminate");
+    assert_eq!(output[0].1, Some(CimValue::Uint32(0)));
+    client.close().await.expect("close");
+}

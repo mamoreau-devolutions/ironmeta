@@ -97,8 +97,11 @@ carries the `tls-server-end-point` channel binding of the server certificate (SH
 of its signature algorithm), as WinRM's `CbtHardeningLevel` `Strict` requires.
 The client also does WS-Transfer `Create`, `Put` and `Delete`.
 
-Not done yet: CredSSP,
-embedded objects in input parameters, and typing values from the class schema.
+`class_schema` fetches a class definition in CIM-XML ([MS-WSMV] 3.1.4.1.38) once per client;
+`query_typed` and `invoke_typed` use it to type values (one-element arrays included), as DCOM does from the
+class part.
+
+Not done yet: CredSSP, and embedded objects in input parameters.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [MS-WMIO]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmio/

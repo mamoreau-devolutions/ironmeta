@@ -7,6 +7,11 @@ use ironwmi_wsman::{EnumerationPage, Instance, Reference, Request, Settings, Val
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
+use std::collections::HashMap;
+
+use ironwmi_wmio::CimValue;
+use ironwmi_wsman::schema::{self, ClassSchema, TypedInstance};
+
 use crate::error::{Error, Result};
 use crate::http_auth::HttpSecurity;
 
@@ -30,6 +35,8 @@ pub struct WinRmClient {
     host: String,
     namespace: String,
     batch_size: u32,
+    /// Class definitions fetched for typing, by lowercase name.
+    classes: HashMap<String, ClassSchema>,
 }
 
 impl core::fmt::Debug for WinRmClient {
@@ -118,6 +125,7 @@ impl WinRmClient {
             host: format!("{server}:{port}"),
             namespace: namespace.to_owned(),
             batch_size: 100,
+            classes: HashMap::new(),
         };
         client.authenticate().await?;
         Ok(client)
@@ -241,6 +249,60 @@ impl WinRmClient {
         let uri = ironwmi_wsman::wmi_resource_uri(&self.namespace, class);
         let request = request::invoke(&uri, selectors, method, parameters);
         response::method_output(&self.send(&request).await?).map_err(Error::WsMan)
+    }
+
+    /// The definition of `class` (CIM-XML metadata, with qualifiers and inherited properties), fetched once
+    /// per client.
+    pub async fn class_schema(&mut self, class: &str) -> Result<ClassSchema> {
+        let key = class.to_lowercase();
+        if let Some(schema) = self.classes.get(&key) {
+            return Ok(schema.clone());
+        }
+        let document = self.send(&request::get_class(&self.namespace, class)).await?;
+        let schema = schema::decode_class(&document).map_err(Error::WsMan)?;
+        self.classes.insert(key, schema.clone());
+        Ok(schema)
+    }
+
+    /// Runs a WQL query and types the values of its instances with their class definitions (the class
+    /// after `FROM` for a query that selects properties).
+    pub async fn query_typed(&mut self, wql: &str) -> Result<Vec<TypedInstance>> {
+        let instances = self.query(wql).await?;
+        let mut typed = Vec::with_capacity(instances.len());
+        for instance in &instances {
+            let class = instance
+                .class_name
+                .clone()
+                .or_else(|| schema::wql_class(wql).map(str::to_owned))
+                .ok_or_else(|| http_error("no class to type the instance with"))?;
+            let schema = self.class_schema(&class).await?;
+            typed.push(TypedInstance::new(&schema, instance));
+        }
+        Ok(typed)
+    }
+
+    /// Calls `method` with typed input parameters and returns the typed output parameters
+    /// (`ReturnValue` first), using the class definition.
+    pub async fn invoke_typed(
+        &mut self,
+        class: &str,
+        selectors: &[(&str, &str)],
+        method: &str,
+        parameters: &[(&str, CimValue)],
+    ) -> Result<Vec<(String, Option<CimValue>)>> {
+        let schema = self.class_schema(class).await?;
+        let signature = schema
+            .method(method)
+            .ok_or_else(|| http_error(format!("{class} has no method {method}")))?
+            .clone();
+        let mut inputs = Vec::with_capacity(parameters.len());
+        for (name, value) in parameters {
+            let value = Value::from_cim(value)
+                .ok_or_else(|| http_error(format!("parameter {name} cannot be sent over WinRM")))?;
+            inputs.push((*name, value));
+        }
+        let output = self.invoke(class, selectors, &signature.name, &inputs).await?;
+        Ok(signature.type_output(&output))
     }
 
     /// Creates an instance of `class` with `properties` (WS-Transfer `Create`) and returns its reference.

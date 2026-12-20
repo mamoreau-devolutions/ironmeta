@@ -13,6 +13,10 @@ request envelopes and parses responses; the HTTP transport and authentication li
   from a `CimType`, or untyped), and the XML of input parameters and instances for `Put` / `Create`.
   WS-Management does not mark arrays: an array of one element reads as a scalar until typed with an array
   `CimType` (`Value::to_cim` wraps it).
+- `schema`: class definitions in CIM-XML (`request::get_class`: a `Get` on the `cim-xml/2/cim-schema/2/*`
+  resource with the `__cimnamespace` and `ClassName` selectors and the `IncludeQualifiers` option) as
+  `ClassSchema` (property types, keys, references, embedded objects, methods with `In` / `Out` parameters),
+  and `TypedInstance`: instance values typed with their class.
 - `encryption`: the `multipart/encrypted` framing of WinRM message encryption over HTTP (SPNEGO, Kerberos or
   CredSSP); sealing is done by the authentication package.
 - `xml`: a small element tree over `quick-xml`, by local name.
