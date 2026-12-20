@@ -5,12 +5,15 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use ironldap_pdu::ad::{Asq, ExtendedDn, ExtendedDnFormat, ShowDeleted, TreeDelete};
+use ironldap_pdu::ad::{
+    Asq, ExpectedEntryCount, ExtendedDn, ExtendedDnFormat, Notification, SearchOptions, SearchOptionsFlags,
+    ShowDeleted, TreeDelete,
+};
 use ironldap_pdu::controls::{ManageDsaIt, PagedResults, SortKey, SortRequest};
 use ironldap_pdu::{
-    AddRequest, AttributeValueAssertion, BindRequest, BindResponse, Change, CompareRequest, Control, ExtendedRequest,
-    Filter, LdapMessage, LdapResult, ModifyDnRequest, ModifyOperation, ModifyRequest, PartialAttribute, ProtocolOp,
-    ResultCode, SearchRequest, SearchResultEntry, SearchScope, encode_vec,
+    AbandonRequest, AddRequest, AttributeValueAssertion, BindRequest, BindResponse, Change, CompareRequest, Control,
+    ExtendedRequest, Filter, LdapMessage, LdapResult, ModifyDnRequest, ModifyOperation, ModifyRequest,
+    PartialAttribute, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope, encode_vec,
 };
 
 const DEFAULT_ITERATIONS: usize = 3_000;
@@ -360,6 +363,46 @@ fn message_seeds() -> Vec<Vec<u8>> {
             .with_controls([control(Control::from_value(&TreeDelete, true))]),
             search(33, "DC=example,DC=com", vec![show_deleted.clone()]),
             LdapMessage::new(34, ProtocolOp::ModifyRequest(restore)).with_controls([show_deleted]),
+        ]
+        .iter()
+        .map(|m| encode_vec(m).unwrap())
+        .collect::<Vec<_>>()
+        .concat(),
+    );
+    // A change notification search, a change it reports, its abandon, a phantom root search with domain scope,
+    // and a search with an expected entry count, as one seed.
+    let describe = ModifyRequest {
+        object: String::from("CN=Admin,DC=example,DC=com"),
+        changes: vec![Change::new(
+            ModifyOperation::Replace,
+            PartialAttribute::new("description", ["changed"]),
+        )],
+    };
+    let options = SearchOptions {
+        flags: SearchOptionsFlags::DOMAIN_SCOPE | SearchOptionsFlags::PHANTOM_ROOT,
+    };
+    seeds.push(
+        [
+            LdapMessage::new(
+                40,
+                ProtocolOp::BindRequest(BindRequest::simple("CN=Admin,DC=example,DC=com", "secret")),
+            ),
+            search(
+                41,
+                "DC=example,DC=com",
+                vec![control(Control::from_value(&Notification, true))],
+            ),
+            LdapMessage::new(42, ProtocolOp::ModifyRequest(describe)),
+            LdapMessage::new(43, ProtocolOp::AbandonRequest(AbandonRequest { message_id: 41 })),
+            search(44, "", vec![control(Control::from_value(&options, true))]),
+            search(
+                45,
+                "DC=example,DC=com",
+                vec![control(Control::from_value(
+                    &ExpectedEntryCount { min: 2, max: 3 },
+                    true,
+                ))],
+            ),
         ]
         .iter()
         .map(|m| encode_vec(m).unwrap())
