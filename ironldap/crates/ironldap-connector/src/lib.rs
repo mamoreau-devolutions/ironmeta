@@ -3,6 +3,7 @@
 mod bind;
 mod config;
 mod error;
+mod relay;
 mod root_dse;
 mod sasl;
 mod sspi_auth;
@@ -15,6 +16,9 @@ pub use config::{
     Credentials, SaslMechanism, SaslOptions, SecurityLayer, SspiBackend, SspiPackage, tls_server_end_point,
 };
 pub use error::{ConnectorError, ConnectorResult};
+pub use relay::{
+    DEFAULT_MAX_MESSAGE_LEN, Direction, MessageFilter, Output, Relay, RelayOptions, StartTlsMode, Verdict, response_to,
+};
 pub use root_dse::RootDse;
 pub use sasl::{DEFAULT_MAX_BUFFER, SASL_HEADER_LEN, SaslLayer, sasl_buffer_len};
 pub use sspi;

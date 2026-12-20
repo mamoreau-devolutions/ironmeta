@@ -9,6 +9,10 @@ The sans-I/O LDAP connection sequence:
 - `SaslLayer`: the SASL security layer (signing and sealing of every message) negotiated by a bind
 - `start_tls_request` / `check_start_tls_response`: the StartTLS extended operation
 - `RootDse`: the rootDSE search and the attributes a client needs before it binds
+- `Relay`: the core of an LDAP proxy. It frames the messages of both directions, hands each one to a
+  `MessageFilter` (forward unchanged, rewrite, deny with a result, drop, disconnect), handles StartTLS
+  (forwarded to the server or answered locally) and notices when a SASL security layer hides the messages,
+  which it then passes through unseen or refuses (`RelayOptions`)
 
 The driver (such as `ironldap-tokio`) assigns message ids, writes and reads the messages, and runs the TLS
 handshake. This crate performs no I/O, except `KdcClient`, the blocking KDC transport handed to sspi-rs.
