@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ironwmi::connector::NotificationQuery;
 use ironwmi::wmio::{CimValue, InstanceType};
-use ironwmi::wsman::{Instance, Value};
+use ironwmi::wsman::{AssociationFilter, Instance, Value};
 use ironwmi::{AuthPackage, Credentials, WinRmClient, WmiClient};
 
 const USAGE: &str = "\
@@ -19,6 +19,8 @@ Commands:
   call <path> <method> [n=v ...]    call a method of a class (static) or an instance; values are integers,
                                     true/false, or text ('quoted' to force text)
   watch <wql>                       print the events of a WQL event query as they arrive
+  associators <path>                print the instances associated with the instance at a path
+  references <path>                 print the association instances that refer to the instance at a path
 
 Options:
   -u, --user <user>          DOMAIN\\user, user@REALM or user
@@ -31,6 +33,10 @@ Options:
       --ca <file>            HTTPS: trust this CA certificate (PEM or DER)
       --insecure             HTTPS: accept any server certificate
       --count <n>            watch: stop after n events
+      --assoc-class <class>  associators: only through this association class
+      --result-class <class> associators, references: only results of this class
+      --role <role>          associators, references: only where the instance plays this role
+      --result-role <role>   associators: only results that play this role
   -v, --verbose              log protocol details (RUST_LOG also works)
 
 The host may carry a port (host:port) for the WinRM transports.
@@ -54,6 +60,7 @@ struct Args {
     ca: Option<Vec<u8>>,
     insecure: bool,
     count: Option<usize>,
+    association: AssociationFilter,
     verbose: bool,
 }
 
@@ -68,6 +75,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut ca = None;
     let mut insecure = false;
     let mut count = None;
+    let mut association = AssociationFilter::default();
     let mut verbose = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -100,6 +108,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             }
             "--insecure" => insecure = true,
             "--count" => count = Some(value(&arg)?.parse().map_err(|_| "--count needs a number".to_owned())?),
+            "--assoc-class" => association.association_class = Some(value(&arg)?),
+            "--result-class" => association.result_class = Some(value(&arg)?),
+            "--role" => association.role = Some(value(&arg)?),
+            "--result-role" => association.result_role = Some(value(&arg)?),
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => return Err(String::new()),
             flag if flag.starts_with('-') && flag.len() > 1 => return Err(format!("unknown option {flag}")),
@@ -125,6 +137,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         ca,
         insecure,
         count,
+        association,
         verbose,
     })
 }
@@ -248,8 +261,66 @@ fn print_instance(instance: &InstanceType) {
     }
 }
 
-fn print_winrm(instance: &Instance) {
-    println!("{}", instance.class_name.as_deref().unwrap_or("(selected properties)"));
+/// The WQL query of an association command: `ASSOCIATORS OF {path} WHERE ...` or `REFERENCES OF ...`.
+fn association_wql(references: bool, path: &str, filter: &AssociationFilter) -> String {
+    let mut conditions = Vec::new();
+    let mut condition = |keyword: &str, value: &Option<String>| {
+        if let Some(value) = value {
+            conditions.push(format!("{keyword}={value}"));
+        }
+    };
+    if references {
+        condition("ResultClass", &filter.result_class);
+        condition("Role", &filter.role);
+    } else {
+        condition("AssocClass", &filter.association_class);
+        condition("ResultClass", &filter.result_class);
+        condition("Role", &filter.role);
+        condition("ResultRole", &filter.result_role);
+    }
+    let kind = if references { "REFERENCES" } else { "ASSOCIATORS" };
+    if conditions.is_empty() {
+        format!("{kind} OF {{{path}}}")
+    } else {
+        format!("{kind} OF {{{path}}} WHERE {}", conditions.join(" "))
+    }
+}
+
+/// The object path of a WinRM instance from the keys of its class: `Class.Key="value"`, `Class=@` for a
+/// singleton (reference keys hold the path of the instance they refer to); `None` when a key has no value.
+fn instance_path(class: &str, keys: &[&str], instance: &Instance) -> Option<String> {
+    if keys.is_empty() {
+        return Some(format!("{class}=@"));
+    }
+    let mut path = class.to_owned();
+    for (i, key) in keys.iter().enumerate() {
+        let value = match instance.get(key)? {
+            Value::Reference(reference) => reference.to_path(),
+            _ => instance.text(key)?.to_owned(),
+        };
+        path.push(if i == 0 { '.' } else { ',' });
+        path.push_str(&format!(
+            "{key}=\"{}\"",
+            value.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+    }
+    Some(path)
+}
+
+/// Prints a WinRM instance, headed by its object path when the class definition gives its keys.
+async fn print_winrm(client: &mut WinRmClient, instance: &Instance) {
+    let header = match instance.class_name.as_deref() {
+        None => "(selected properties)".to_owned(),
+        Some(class) => match client.class_schema(class).await {
+            Ok(schema) => {
+                let keys: Vec<&str> = schema.keys().collect();
+                instance_path(class, &keys, instance).unwrap_or_else(|| class.to_owned())
+            }
+            // No class definition (a server without the CIM-XML resource): the class name alone.
+            Err(_) => class.to_owned(),
+        },
+    };
+    println!("{header}");
     for (name, value) in &instance.properties {
         println!("  {name} = {}", show_value(value));
     }
@@ -355,7 +426,10 @@ fn argument<'a>(args: &'a Args, index: usize, what: &str) -> Result<&'a str, Str
 }
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    if !matches!(args.command.as_str(), "query" | "get" | "call" | "watch") {
+    if !matches!(
+        args.command.as_str(),
+        "query" | "get" | "call" | "watch" | "associators" | "references"
+    ) {
         return Err(format!("unknown command {}", args.command).into());
     }
     let mut client = connect(&args).await?;
@@ -367,14 +441,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         ("query", Client::WinRm(client)) => {
             for instance in client.query(argument(&args, 0, "a WQL query")?).await? {
-                print_winrm(&instance);
+                print_winrm(client, &instance).await;
             }
         }
         ("get", Client::Dcom(client)) => print_instance(&client.get_instance(argument(&args, 0, "a path")?).await?),
         ("get", Client::WinRm(client)) => {
             let (class, keys) = parse_path(argument(&args, 0, "a path")?)?;
             let selectors: Vec<(&str, &str)> = keys.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
-            print_winrm(&client.get(&class, &selectors).await?);
+            let instance = client.get(&class, &selectors).await?;
+            print_winrm(client, &instance).await;
         }
         ("call", client) => {
             let path = argument(&args, 0, "a path")?;
@@ -426,11 +501,37 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             let mut seen = 0;
             while args.count.is_none_or(|count| seen < count) {
                 for event in client.next_events(&mut subscription, 10, 5000).await? {
-                    print_winrm(&event);
+                    print_winrm(client, &event).await;
                     seen += 1;
                 }
             }
             client.unsubscribe(subscription).await?;
+        }
+        (command @ ("associators" | "references"), client) => {
+            let references = command == "references";
+            let path = argument(&args, 0, "a path")?;
+            match client {
+                Client::Dcom(client) => {
+                    for instance in client
+                        .query_instances(&association_wql(references, path, &args.association))
+                        .await?
+                    {
+                        print_instance(&instance);
+                    }
+                }
+                Client::WinRm(client) => {
+                    let (class, keys) = parse_path(path)?;
+                    let selectors: Vec<(&str, &str)> = keys.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                    let instances = if references {
+                        client.references(&class, &selectors, &args.association).await?
+                    } else {
+                        client.associators(&class, &selectors, &args.association).await?
+                    };
+                    for instance in &instances {
+                        print_winrm(client, instance).await;
+                    }
+                }
+            }
         }
         _ => unreachable!("checked above"),
     }
@@ -507,6 +608,50 @@ mod tests {
             CimValue::String("cmd.exe /c x=1".into())
         );
         assert!(parse_argument("nothing").is_err());
+    }
+
+    #[test]
+    fn associations() {
+        let mut filter = AssociationFilter::default();
+        assert_eq!(
+            association_wql(false, r#"Win32_Service.Name="WinRM""#, &filter),
+            r#"ASSOCIATORS OF {Win32_Service.Name="WinRM"}"#
+        );
+        filter.association_class = Some("Win32_DependentService".into());
+        filter.role = Some("Dependent".into());
+        filter.result_role = Some("Antecedent".into());
+        assert_eq!(
+            association_wql(false, "X=@", &filter),
+            "ASSOCIATORS OF {X=@} WHERE AssocClass=Win32_DependentService Role=Dependent ResultRole=Antecedent"
+        );
+        // REFERENCES OF has no AssocClass or ResultRole.
+        assert_eq!(
+            association_wql(true, "X=@", &filter),
+            "REFERENCES OF {X=@} WHERE Role=Dependent"
+        );
+
+        let service = Instance::new("Win32_Service", "").with("Name", Value::Text(r#"a"b\c"#.into()));
+        assert_eq!(
+            instance_path("Win32_Service", &["Name"], &service).unwrap(),
+            r#"Win32_Service.Name="a\"b\\c""#
+        );
+        assert_eq!(
+            instance_path("Win32_OperatingSystem", &[], &service).unwrap(),
+            "Win32_OperatingSystem=@"
+        );
+        assert!(instance_path("Win32_Service", &["Missing"], &service).is_none());
+        let dependency = Instance::new("Win32_DependentService", "").with(
+            "Antecedent",
+            Value::Reference(ironwmi::wsman::Reference::new(
+                "root\\cimv2",
+                "Win32_Service",
+                &[("Name", "RpcSs")],
+            )),
+        );
+        assert_eq!(
+            instance_path("Win32_DependentService", &["Antecedent"], &dependency).unwrap(),
+            r#"Win32_DependentService.Antecedent="Win32_Service.Name=\"RpcSs\"""#
+        );
     }
 
     #[test]

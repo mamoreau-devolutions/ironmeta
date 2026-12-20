@@ -24,6 +24,19 @@ async fn server() -> WinRmServer {
                 .with("Handle", Value::Text(handle.into())),
         );
     }
+    let process = |handle: &str| {
+        Value::Reference(ironwmi::wsman::Reference::new(
+            "root\\cimv2",
+            "Win32_Process",
+            &[("Handle", handle)],
+        ))
+    };
+    repository.add(
+        "root\\cimv2",
+        Instance::new("Test_ProcessParent", "")
+            .with("Parent", process("4"))
+            .with("Child", process("100")),
+    );
     repository.on_method(
         "root\\cimv2",
         "Win32_Process",
@@ -88,7 +101,7 @@ async fn query_get_call_watch() {
     let (ok, out) = ironwmi(&server, &args).await;
     assert!(ok);
     assert!(
-        out.starts_with("Win32_Process\n") && out.contains("  Name = System\n"),
+        out.starts_with("Win32_Process.Handle=\"4\"\n") && out.contains("  Name = System\n"),
         "{out}"
     );
 
@@ -96,6 +109,21 @@ async fn query_get_call_watch() {
     let (ok, out) = ironwmi(&server, &args).await;
     assert!(ok);
     assert_eq!(out, "ReturnValue = 0\n", "typed by the class definition");
+
+    args = vec!["associators", r#"Win32_Process.Handle="100""#, "--role", "Child"];
+    let (ok, out) = ironwmi(&server, &args).await;
+    assert!(ok);
+    assert!(out.starts_with("Win32_Process.Handle=\"4\"\n  Name = System"), "{out}");
+    args = vec!["associators", r#"Win32_Process.Handle="100""#, "--role", "Parent"];
+    let (ok, out) = ironwmi(&server, &args).await;
+    assert!(ok && out.is_empty(), "{out}");
+    args = vec!["references", r#"Win32_Process.Handle="4""#];
+    let (ok, out) = ironwmi(&server, &args).await;
+    assert!(ok);
+    assert!(
+        out.starts_with("Test_ProcessParent\n") && out.contains(r#"Win32_Process.Handle="100""#),
+        "{out}"
+    );
 
     {
         let repository = server.repository();
