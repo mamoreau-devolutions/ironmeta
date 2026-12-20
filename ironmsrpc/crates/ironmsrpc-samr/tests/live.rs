@@ -157,7 +157,11 @@ async fn domains_and_users() {
 
     // The administrator is a member of its primary group, and of the Administrators alias of Builtin.
     let group = sam
-        .open_group(&domain, memberships[0].relative_id, access::GROUP_LIST_MEMBERS)
+        .open_group(
+            &domain,
+            memberships[0].relative_id,
+            access::GROUP_LIST_MEMBERS | access::GROUP_READ_INFORMATION,
+        )
         .await
         .expect("SamrOpenGroup");
     let members = sam.group_members(&group).await.expect("SamrGetMembersInGroup");
@@ -165,6 +169,9 @@ async fn domains_and_users() {
         members.iter().any(|m| m.relative_id == RID_ADMINISTRATOR),
         "{members:?}"
     );
+    let information = sam.group_information(&group).await.expect("SamrQueryInformationGroup");
+    assert_eq!(information.member_count as usize, members.len(), "{information:?}");
+    assert!(information.name.0.as_ref().is_some_and(|n| !n.is_empty()));
     sam.close(&group).await.expect("close the group");
     let administrator_sid = sid.with_rid(RID_ADMINISTRATOR);
     let builtin_domain = sam
@@ -181,11 +188,18 @@ async fn domains_and_users() {
         .expect("SamrGetAliasMembership");
     assert!(aliases.contains(&rid::ALIAS_ADMINS), "{aliases:?}");
     let alias = sam
-        .open_alias(&builtin_domain, rid::ALIAS_ADMINS, access::ALIAS_LIST_MEMBERS)
+        .open_alias(
+            &builtin_domain,
+            rid::ALIAS_ADMINS,
+            access::ALIAS_LIST_MEMBERS | access::ALIAS_READ_INFORMATION,
+        )
         .await
         .expect("SamrOpenAlias");
     let members = sam.alias_members(&alias).await.expect("SamrGetMembersInAlias");
     assert!(members.contains(&administrator_sid), "{members:?}");
+    let information = sam.alias_information(&alias).await.expect("SamrQueryInformationAlias");
+    assert_eq!(information.member_count as usize, members.len(), "{information:?}");
+    assert!(information.admin_comment.0.is_some(), "{information:?}");
     sam.close(&alias).await.expect("close the alias");
     sam.close(&builtin_domain).await.expect("close Builtin");
     sam.close(&domain).await.expect("close the domain");

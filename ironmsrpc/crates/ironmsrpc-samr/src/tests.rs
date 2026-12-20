@@ -202,3 +202,42 @@ fn domain_information() {
         }
     }
 }
+
+#[test]
+fn group_and_alias_information() {
+    use ironmsrpc_ndr::RpcUnicodeString;
+
+    use crate::{
+        AliasGeneralInformation, AliasInfoBuffer, GroupGeneralInformation, GroupInfoBuffer,
+        query_information_alias_response, query_information_group_response,
+    };
+
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let group = GroupInfoBuffer::General(GroupGeneralInformation {
+            name: RpcUnicodeString::from("Domain Users"),
+            attributes: 7,
+            member_count: 12,
+            admin_comment: RpcUnicodeString::from("All domain users"),
+        });
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&Some(group.clone())).unwrap();
+        e.write_value(&0u32).unwrap();
+        assert_eq!(
+            query_information_group_response(syntax, &e.into_inner()).unwrap(),
+            (Some(group), 0)
+        );
+
+        let alias = AliasInfoBuffer::General(AliasGeneralInformation {
+            name: RpcUnicodeString::from("Administrators"),
+            member_count: 3,
+            admin_comment: RpcUnicodeString(None),
+        });
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&Some(alias.clone())).unwrap();
+        e.write_value(&0u32).unwrap();
+        assert_eq!(
+            query_information_alias_response(syntax, &e.into_inner()).unwrap(),
+            (Some(alias), 0)
+        );
+    }
+}

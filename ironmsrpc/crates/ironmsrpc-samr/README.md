@@ -6,8 +6,9 @@ IronMSRPC: `SamrConnect`, `SamrCloseHandle`, `SamrEnumerateDomainsInSamServer`, 
 `SamrEnumerateUsersInDomain`, `SamrEnumerateGroupsInDomain`, `SamrEnumerateAliasesInDomain`,
 `SamrLookupNamesInDomain`, `SamrLookupIdsInDomain`, `SamrOpenUser`, `SamrQueryInformationUser2`
 (`UserAllInformation`: names, account control, logon and password times and counts), `SamrGetGroupsForUser`,
-`SamrOpenGroup`, `SamrGetMembersInGroup`, `SamrOpenAlias`, `SamrGetMembersInAlias` and `SamrGetAliasMembership`,
-with `RPC_SID` and the well-known RIDs.
+`SamrOpenGroup`, `SamrQueryInformationGroup`, `SamrGetMembersInGroup`, `SamrOpenAlias`,
+`SamrQueryInformationAlias`, `SamrGetMembersInAlias` and `SamrGetAliasMembership`, with `RPC_SID` and the
+well-known RIDs.
 
 The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
 default), `SamClient` makes the calls on an `ironmsrpc-tokio` connection, usually the `\PIPE\samr` named pipe.

@@ -40,6 +40,8 @@ pub const OPNUM_OPEN_ALIAS: u16 = 27;
 pub const OPNUM_GET_MEMBERS_IN_ALIAS: u16 = 33;
 pub const OPNUM_QUERY_INFORMATION_USER2: u16 = 47;
 pub const OPNUM_QUERY_INFORMATION_DOMAIN2: u16 = 46;
+pub const OPNUM_QUERY_INFORMATION_GROUP: u16 = 20;
+pub const OPNUM_QUERY_INFORMATION_ALIAS: u16 = 28;
 
 /// Access rights ([MS-SAMR] 2.2.1).
 pub mod access {
@@ -57,6 +59,8 @@ pub mod access {
     pub const USER_READ_ACCOUNT: u32 = 0x0010;
     pub const DOMAIN_GET_ALIAS_MEMBERSHIP: u32 = 0x0080;
     pub const GROUP_LIST_MEMBERS: u32 = 0x0010;
+    pub const GROUP_READ_INFORMATION: u32 = 0x0001;
+    pub const ALIAS_READ_INFORMATION: u32 = 0x0008;
     pub const ALIAS_LIST_MEMBERS: u32 = 0x0004;
 }
 
@@ -739,6 +743,82 @@ pub fn query_information_domain2_response(
     syntax: NdrSyntax,
     stub: &[u8],
 ) -> DecodeResult<(Option<DomainInfoBuffer>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+ndr_struct! {
+    /// `SAMPR_GROUP_GENERAL_INFORMATION`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct GroupGeneralInformation {
+        pub name: RpcUnicodeString,
+        /// `SE_GROUP_*` attributes.
+        pub attributes: u32,
+        pub member_count: u32,
+        pub admin_comment: RpcUnicodeString,
+    }
+}
+
+ndr_union! {
+    /// The arm of `SAMPR_GROUP_INFO_BUFFER` this crate decodes (`GroupGeneralInformation`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum GroupInfoBuffer: NdrEnum {
+        1 => General(GroupGeneralInformation),
+    }
+}
+
+impl Default for GroupInfoBuffer {
+    fn default() -> Self {
+        Self::General(GroupGeneralInformation::default())
+    }
+}
+
+ndr_struct! {
+    /// `SAMPR_ALIAS_GENERAL_INFORMATION`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct AliasGeneralInformation {
+        pub name: RpcUnicodeString,
+        pub member_count: u32,
+        pub admin_comment: RpcUnicodeString,
+    }
+}
+
+ndr_union! {
+    /// The arm of `SAMPR_ALIAS_INFO_BUFFER` this crate decodes (`AliasGeneralInformation`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum AliasInfoBuffer: NdrEnum {
+        1 => General(AliasGeneralInformation),
+    }
+}
+
+impl Default for AliasInfoBuffer {
+    fn default() -> Self {
+        Self::General(AliasGeneralInformation::default())
+    }
+}
+
+/// `SamrQueryInformationGroup` and `SamrQueryInformationAlias` request at the general information class.
+pub fn query_general_information_stub(syntax: NdrSyntax, handle: &ContextHandle) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(handle)?;
+    e.write_value(&NdrEnum(1))?;
+    Ok(e.into_inner())
+}
+
+/// `SamrQueryInformationGroup` response: the information and the NTSTATUS.
+pub fn query_information_group_response(
+    syntax: NdrSyntax,
+    stub: &[u8],
+) -> DecodeResult<(Option<GroupInfoBuffer>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// `SamrQueryInformationAlias` response: the information and the NTSTATUS.
+pub fn query_information_alias_response(
+    syntax: NdrSyntax,
+    stub: &[u8],
+) -> DecodeResult<(Option<AliasInfoBuffer>, u32)> {
     let mut d = NdrDecoder::new(syntax, stub);
     Ok((d.read_value()?, d.read_value()?))
 }
