@@ -280,3 +280,60 @@ async fn dirsync() {
     );
     let _ = std::fs::remove_file(&cookie);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn follow_referrals() {
+    // A second server holds OU=Remote; the first has a referral object for it.
+    let remote = format!("OU=Remote,{BASE}");
+    let admin = format!("CN=Admin,{BASE}");
+    let with_admin = |directory: Directory| {
+        directory.with_entry(
+            admin.as_str(),
+            [
+                ("objectClass", vec!["user"]),
+                ("sAMAccountName", vec!["admin"]),
+                ("userPassword", vec![PASSWORD]),
+            ],
+        )
+    };
+    let remote_port = start_with(with_admin(
+        Directory::new()
+            .with_naming_context(remote.as_str(), [("objectClass", vec!["organizationalUnit"])])
+            .with_entry(format!("CN=Far,{remote}"), [("objectClass", vec!["user"])]),
+    ))
+    .await;
+    let referral = format!("ldap://127.0.0.1:{remote_port}/{remote}");
+    let port = start_with(with_admin(
+        Directory::new()
+            .with_naming_context(BASE, [("objectClass", vec!["domain"])])
+            .with_entry(
+                remote.as_str(),
+                [("objectClass", vec!["referral"]), ("ref", vec![referral.as_str()])],
+            ),
+    ))
+    .await;
+
+    let url = format!("ldap://127.0.0.1:{port}/{BASE}?1.1?sub?(objectClass=user)");
+    let user = ["-u", "EXAMPLE\\admin", "--auth", "ntlm"];
+    let mut command = args(&["search", &url]);
+    command.extend(args(&user));
+    let output = run(command.clone()).await;
+    assert_eq!(
+        stdout(&output),
+        format!("dn: {admin}\n\n# reference: {referral}??sub\n")
+    );
+    command.push(String::from("--follow"));
+    let output = run(command).await;
+    assert_eq!(
+        stdout(&output),
+        format!("dn: {admin}\n\ndn: CN=Far,{remote}\n\n# followed: {referral}??sub\n")
+    );
+}
+
+async fn start_with(directory: Directory) -> u16 {
+    let server = Server::new(directory, ServerConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { server.listen(listener).await });
+    port
+}

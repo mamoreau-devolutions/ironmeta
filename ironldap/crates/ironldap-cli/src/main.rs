@@ -12,7 +12,7 @@ use ironldap::pdu::controls::{SortKey, SortRequest, VlvRequest, VlvResponse, Vlv
 use ironldap::pdu::{
     Control, Filter, LdapUrl, PartialAttribute, SearchRequest, SearchResultEntry, SearchScope, find_control,
 };
-use ironldap::tokio::{ClientCertificate, SearchItem};
+use ironldap::tokio::{ClientCertificate, ReferralFollower, SearchItem};
 use ironldap::{Auth, Client, ClientConfig, TlsMode};
 
 const USAGE: &str = "\
@@ -55,6 +55,8 @@ Options:
                            a virtual list view of the sorted results (needs --sort): <b> entries before the
                            target and <a> after it; the target is a 1-based position, or `=value` for the
                            first entry whose first sort key is at least the value
+      --follow             follow referrals and continuation references, with the same credentials, and print
+                           the entries of every server (not with --page, --vlv or --dirsync)
       --reset              passwd: reset the password instead of changing it
       --plain              no SASL security layer on a connection without TLS
   -v, --verbose            log protocol details (RUST_LOG also works)
@@ -73,6 +75,7 @@ struct Args {
     password: String,
     reset: bool,
     verbose: bool,
+    follow: bool,
 }
 
 fn read_file(path: &str) -> Result<Vec<u8>, String> {
@@ -98,6 +101,7 @@ fn parse_args() -> Result<Args, String> {
     let mut dirsync = None;
     let mut plain = false;
     let mut verbose = false;
+    let mut follow = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -130,6 +134,7 @@ fn parse_args() -> Result<Args, String> {
             "--dirsync" => dirsync = Some(value(&arg)?),
             "--reset" => reset = true,
             "--plain" => plain = true,
+            "--follow" => follow = true,
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => return Err(String::new()),
             _ if arg.starts_with('-') && arg.len() > 1 => return Err(format!("unknown option {arg}")),
@@ -216,6 +221,7 @@ fn parse_args() -> Result<Args, String> {
         password,
         reset,
         verbose,
+        follow,
     })
 }
 
@@ -303,6 +309,24 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                     return Err(String::from("--vlv needs --sort, and does not go with --page"));
                 }
                 controls.push(Control::from_value(vlv, true).map_err(|e| format!("--vlv: {e}"))?);
+            }
+            if args.follow {
+                if args.page.is_some() || args.vlv.is_some() || args.dirsync.is_some() {
+                    return Err(String::from("--follow does not go with --page, --vlv or --dirsync"));
+                }
+                let follower = ReferralFollower::new(args.config.clone());
+                let followed = follower.search(client, request, controls).await.map_err(error)?;
+                for entry in &followed.entries {
+                    print_entry(entry);
+                }
+                for url in &followed.followed {
+                    println!("# followed: {url}");
+                }
+                for (urls, error) in &followed.failed {
+                    println!("# not followed: {} ({error})", urls.join(" "));
+                }
+                eprintln!("{} entries", followed.entries.len());
+                return Ok(());
             }
             if let Some(path) = &args.dirsync {
                 if !controls.is_empty() || args.page.is_some() {
