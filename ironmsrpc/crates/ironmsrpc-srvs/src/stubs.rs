@@ -1,4 +1,4 @@
-//! The stubs of read-only srvsvc methods ([MS-SRVS] 3.1.4).
+//! The stubs of the srvsvc methods this crate implements ([MS-SRVS] 3.1.4).
 
 use ironmsrpc_core::{DecodeResult, EncodeResult, Uuid};
 use ironmsrpc_ndr::{NdrDecoder, NdrEncoder, NdrSyntax, WideString, ndr_struct, ndr_union};
@@ -47,6 +47,9 @@ pub mod error {
     pub const INVALID_LEVEL: u32 = 124;
     /// `NERR_NetNameNotFound`.
     pub const NET_NAME_NOT_FOUND: u32 = 2310;
+    /// `NERR_DuplicateShare`.
+    pub const DUPLICATE_SHARE: u32 = 2118;
+    pub const INVALID_PARAMETER: u32 = 87;
 }
 
 ndr_struct! {
@@ -337,6 +340,8 @@ pub fn remote_tod_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Opti
 pub const OPNUM_CONNECTION_ENUM: u16 = 8;
 pub const OPNUM_SESSION_ENUM: u16 = 12;
 pub const OPNUM_FILE_ENUM: u16 = 9;
+pub const OPNUM_SHARE_ADD: u16 = 14;
+pub const OPNUM_SHARE_DEL: u16 = 18;
 
 ndr_struct! {
     /// `SESSION_INFO_10`.
@@ -673,4 +678,44 @@ pub fn file_enum_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<EnumRe
         resume_handle: d.read_value()?,
         error: d.read_value()?,
     })
+}
+
+/// `NetrShareAdd` request at level 2: a disk share of the local `path`, with no user limit.
+pub fn share_add_stub(syntax: NdrSyntax, name: &str, path: &str, remark: &str) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&2u32)?;
+    e.write_value(&ShareInfoUnion::Level2(Some(ShareInfo2 {
+        netname: Some(WideString::from(name)),
+        share_type: share_type::DISKTREE,
+        remark: Some(WideString::from(remark)),
+        permissions: 0,
+        max_uses: u32::MAX,
+        current_uses: 0,
+        path: Some(WideString::from(path)),
+        passwd: None,
+    })))?;
+    e.write_value(&Some(0u32))?;
+    Ok(e.into_inner())
+}
+
+/// `NetrShareAdd` response: the index of the invalid parameter, if any, and the Win32 error.
+pub fn share_add_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Option<u32>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// `NetrShareDel` request.
+pub fn share_del_stub(syntax: NdrSyntax, name: &str) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&WideString::from(name))?;
+    e.write_value(&0u32)?;
+    Ok(e.into_inner())
+}
+
+/// The response of a method that returns only a Win32 error (`NetrShareDel`).
+pub fn error_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    d.read_value()
 }

@@ -1,5 +1,6 @@
-//! Live, read-only tests against a Windows server over the `srvsvc` named pipe. They do nothing unless
-//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
+//! Live tests against a Windows server over the `srvsvc` named pipe; they share `C:\Windows\Temp` as
+//! `ironmsrpc-test-<pid>` and delete the share. They do nothing unless `IRONMSRPC_TEST_SERVER`,
+//! `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -59,6 +60,42 @@ async fn shares_server_info_and_time() {
     assert!(
         matches!(missing, Err(Error::Status { status: 2310, .. })),
         "{missing:?}"
+    );
+
+    // A share of the Windows temporary directory, added and deleted.
+    let name = format!("ironmsrpc-test-{}", std::process::id());
+    let added = srvs.add_share(&name, r"C:\Windows\Temp", "ironmsrpc live test").await;
+    let again = srvs.add_share(&name, r"C:\Windows\Temp", "again").await;
+    let read = srvs.share_info(&name, 2).await;
+    if added.is_ok() {
+        srvs.delete_share(&name).await.expect("NetrShareDel");
+    }
+    added.expect("NetrShareAdd");
+    assert!(
+        matches!(
+            again,
+            Err(Error::Status {
+                status: error::DUPLICATE_SHARE,
+                ..
+            })
+        ),
+        "{again:?}"
+    );
+    let read = read.expect("NetrShareGetInfo of the new share");
+    assert_eq!(
+        (read.remark.as_str(), read.path.as_deref()),
+        ("ironmsrpc live test", Some(r"C:\Windows\Temp"))
+    );
+    let gone = srvs.share_info(&name, 1).await;
+    assert!(
+        matches!(
+            gone,
+            Err(Error::Status {
+                status: error::NET_NAME_NOT_FOUND,
+                ..
+            })
+        ),
+        "{gone:?}"
     );
 
     let info = srvs.server_info().await.expect("NetrServerGetInfo");

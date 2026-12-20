@@ -1,4 +1,4 @@
-//! The read-only srvsvc calls on an `ironmsrpc-tokio` connection.
+//! The srvsvc calls on an `ironmsrpc-tokio` connection.
 
 use ironmsrpc_core::EncodeResult;
 use ironmsrpc_ndr::NdrSyntax;
@@ -6,10 +6,12 @@ use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
     ConnectionInfo1, EnumResponse, FileInfo3, OPNUM_CONNECTION_ENUM, OPNUM_FILE_ENUM, OPNUM_REMOTE_TOD,
-    OPNUM_SERVER_GET_INFO, OPNUM_SESSION_ENUM, OPNUM_SHARE_ENUM, OPNUM_SHARE_GET_INFO, SRVSVC, ServerInfo101, Session,
-    Share, ShareEnumResponse, TimeOfDay, connection_enum_response, connection_enum_stub, error, file_enum_response,
-    file_enum_stub, remote_tod_response, remote_tod_stub, server_get_info_response, server_get_info_stub,
-    session_enum_response, session_enum_stub, share_enum_stub, share_get_info_response, share_get_info_stub,
+    OPNUM_SERVER_GET_INFO, OPNUM_SESSION_ENUM, OPNUM_SHARE_ADD, OPNUM_SHARE_DEL, OPNUM_SHARE_ENUM,
+    OPNUM_SHARE_GET_INFO, SRVSVC, ServerInfo101, Session, Share, ShareEnumResponse, TimeOfDay,
+    connection_enum_response, connection_enum_stub, error, error_response, file_enum_response, file_enum_stub,
+    remote_tod_response, remote_tod_stub, server_get_info_response, server_get_info_stub, session_enum_response,
+    session_enum_stub, share_add_response, share_add_stub, share_del_stub, share_enum_stub, share_get_info_response,
+    share_get_info_stub,
 };
 
 /// How much a share enumeration asks for at once.
@@ -151,6 +153,22 @@ impl<T: Transport> SrvsClient<T> {
         let (share, status) = share_get_info_response(syntax, &stub)?;
         check("NetrShareGetInfo", status)?;
         share.ok_or_else(|| missing("NetrShareGetInfo"))
+    }
+
+    /// `NetrShareAdd` at level 2: shares the local directory `path` (which must exist) as `name`, for
+    /// administrators.
+    pub async fn add_share(&self, name: &str, path: &str, remark: &str) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_SHARE_ADD, |s| share_add_stub(s, name, path, remark))
+            .await?;
+        let (_, status) = share_add_response(syntax, &stub)?;
+        check("NetrShareAdd", status)
+    }
+
+    /// `NetrShareDel`: stops sharing `name` (its directory stays).
+    pub async fn delete_share(&self, name: &str) -> Result<()> {
+        let (syntax, stub) = self.call(OPNUM_SHARE_DEL, |s| share_del_stub(s, name)).await?;
+        check("NetrShareDel", error_response(syntax, &stub)?)
     }
 
     /// `NetrServerGetInfo` at level 101: name, platform, version, type and comment.

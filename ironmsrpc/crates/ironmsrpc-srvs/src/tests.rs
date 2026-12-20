@@ -189,3 +189,18 @@ fn file_enum() {
         );
     }
 }
+
+#[test]
+fn share_add() {
+    let stub = crate::share_add_stub(NdrSyntax::Ndr20, "s", r"C:\", "r").unwrap();
+    // No server name, level 2, the union's discriminant 2, then the SHARE_INFO_2 pointer.
+    assert_eq!(&stub[..16], &[0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 2, 0]);
+    // netname, type, remark, permissions, max uses, current uses, path, password (null).
+    assert_eq!(&stub[16..20], &[4, 0, 2, 0]);
+    assert_eq!(&stub[20..24], &[0; 4]);
+    assert_eq!(&stub[28..40], &[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+    assert_eq!(&stub[44..48], &[0; 4]);
+    // ParmErr, asked for, ends the stub: a referent and 0.
+    assert_eq!(&stub[stub.len() - 4..], &[0; 4]);
+    assert_ne!(&stub[stub.len() - 8..stub.len() - 4], &[0; 4]);
+}
