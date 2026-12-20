@@ -1523,6 +1523,7 @@ dependencies = [
  "ironwmi-wmio",
  "ironwmi-wsman",
  "rustls",
+ "sha2",
  "tokio",
  "tokio-rustls",
  "tracing",

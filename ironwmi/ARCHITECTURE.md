@@ -92,10 +92,12 @@ text; `Value::to_cim` types them from a `CimType`, and date-times are converted 
 returns.
 
 `connect_https` (feature `winrm-tls`, rustls with aws-lc-rs) uses port 5986 with a caller-supplied
-`rustls::ClientConfig`; TLS then protects the messages and they are sent as plain SOAP after authentication.
+`rustls::ClientConfig`; TLS then protects the messages and they are sent as plain SOAP after authentication. The authentication
+carries the `tls-server-end-point` channel binding of the server certificate (SHA-256, or the SHA-384 / SHA-512
+of its signature algorithm), as WinRM's `CbtHardeningLevel` `Strict` requires.
 The client also does WS-Transfer `Create`, `Put` and `Delete`.
 
-Not done yet: channel binding tokens over HTTPS (needed when the server's CBT hardening is strict), CredSSP,
+Not done yet: CredSSP,
 embedded objects in input parameters, and typing values from the class schema.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP

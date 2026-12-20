@@ -20,7 +20,7 @@ doctest = false
 # WMI over WinRM (WS-Management over HTTP, NTLM with message encryption).
 winrm = ["dep:ironwmi-wsman", "dep:tokio"]
 # WinRM over HTTPS (port 5986) with rustls and aws-lc-rs.
-winrm-tls = ["winrm", "dep:rustls", "dep:tokio-rustls"]
+winrm-tls = ["winrm", "dep:rustls", "dep:tokio-rustls", "dep:sha2"]
 
 [dependencies]
 ironwmi-connector = { workspace = true } # public
@@ -32,6 +32,7 @@ ironwmi-wsman = { workspace = true, optional = true } # public
 tokio = { workspace = true, optional = true, features = ["net", "io-util", "time"] }
 rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"], optional = true } # public
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"], optional = true }
+sha2 = { version = "0.11", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }

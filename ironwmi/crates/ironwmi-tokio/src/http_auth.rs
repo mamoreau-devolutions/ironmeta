@@ -26,6 +26,8 @@ pub(crate) struct HttpSecurity {
     target: String,
     network: Arc<dyn NetworkClient + Send + Sync>,
     complete: bool,
+    /// A `SEC_CHANNEL_BINDINGS` structure, sent with every step over TLS.
+    channel_bindings: Option<Vec<u8>>,
     /// The `WWW-Authenticate` / `Authorization` scheme.
     pub(crate) scheme: &'static str,
     /// The protocol of the encrypted bodies.
@@ -86,9 +88,27 @@ impl HttpSecurity {
             target,
             network: Arc::new(KdcClient),
             complete: false,
+            channel_bindings: None,
             scheme,
             protocol,
         })
+    }
+
+    /// Binds the authentication to the TLS connection with the `tls-server-end-point` data ([RFC 5929] 4)
+    /// of the server certificate `certificate` (DER).
+    ///
+    /// [RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929
+    #[cfg(feature = "winrm-tls")]
+    pub(crate) fn bind_to_certificate(&mut self, certificate: &[u8]) {
+        let mut data = b"tls-server-end-point:".to_vec();
+        data.extend_from_slice(&certificate_hash(certificate));
+        let mut bindings = Vec::with_capacity(32 + data.len());
+        // Initiator and acceptor address types, lengths and offsets: all zero.
+        bindings.extend_from_slice(&[0; 24]);
+        bindings.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
+        bindings.extend_from_slice(&32u32.to_le_bytes());
+        bindings.extend_from_slice(&data);
+        self.channel_bindings = Some(bindings);
     }
 
     pub(crate) fn is_complete(&self) -> bool {
@@ -100,6 +120,9 @@ impl HttpSecurity {
         let mut input = Vec::with_capacity(1);
         if let Some(token) = server_token {
             input.push(SecurityBuffer::new(token.to_vec(), BufferType::Token));
+        }
+        if let Some(bindings) = &self.channel_bindings {
+            input.push(SecurityBuffer::new(bindings.clone(), BufferType::ChannelBindings));
         }
         let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
         let status = {
@@ -156,5 +179,30 @@ impl HttpSecurity {
         ];
         self.context.decrypt_message(&mut buffers).map_err(sspi_error)?;
         Ok(())
+    }
+}
+
+/// The hash of a certificate for `tls-server-end-point`: that of its signature algorithm, or SHA-256 for MD5,
+/// SHA-1, SHA-256 and algorithms that carry the hash in parameters (RSASSA-PSS).
+#[cfg(feature = "winrm-tls")]
+fn certificate_hash(der: &[u8]) -> Vec<u8> {
+    use sha2::Digest as _;
+
+    // DER encodings of the signature algorithm OIDs with SHA-384 and SHA-512.
+    const SHA384: [&[u8]; 2] = [
+        &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C],
+        &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03],
+    ];
+    const SHA512: [&[u8]; 2] = [
+        &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D],
+        &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04],
+    ];
+    let has = |oids: [&[u8]; 2]| oids.iter().any(|oid| der.windows(oid.len()).any(|w| w == *oid));
+    if has(SHA512) {
+        sha2::Sha512::digest(der).to_vec()
+    } else if has(SHA384) {
+        sha2::Sha384::digest(der).to_vec()
+    } else {
+        sha2::Sha256::digest(der).to_vec()
     }
 }

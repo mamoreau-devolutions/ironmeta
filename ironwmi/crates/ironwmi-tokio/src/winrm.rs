@@ -53,7 +53,7 @@ impl WinRmClient {
     pub async fn connect(host: &str, credentials: Credentials, namespace: &str) -> Result<Self> {
         let (server, port) = split_host(host, HTTP_PORT);
         let stream = TcpStream::connect((server, port)).await.map_err(Error::Io)?;
-        Self::start(Box::new(stream), "http", server, port, credentials, namespace, true).await
+        Self::start(Box::new(stream), "http", server, port, credentials, namespace, None).await
     }
 
     /// Connects to `host` (`server` or `server:port`, port 5986 by default) over HTTPS with the TLS settings
@@ -73,7 +73,22 @@ impl WinRmClient {
             .connect(name, tcp)
             .await
             .map_err(Error::Io)?;
-        Self::start(Box::new(stream), "https", server, port, credentials, namespace, false).await
+        let certificate = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            .map(|der| der.as_ref().to_vec());
+        Self::start(
+            Box::new(stream),
+            "https",
+            server,
+            port,
+            credentials,
+            namespace,
+            certificate,
+        )
+        .await
     }
 
     async fn start(
@@ -83,9 +98,18 @@ impl WinRmClient {
         port: u16,
         credentials: Credentials,
         namespace: &str,
-        encrypt: bool,
+        tls_certificate: Option<Vec<u8>>,
     ) -> Result<Self> {
-        let security = HttpSecurity::new(&credentials, format!("HTTP/{server}"))?;
+        #[cfg_attr(
+            not(feature = "winrm-tls"),
+            expect(unused_mut, reason = "bound to a certificate only with TLS")
+        )]
+        let mut security = HttpSecurity::new(&credentials, format!("HTTP/{server}"))?;
+        let encrypt = tls_certificate.is_none();
+        #[cfg(feature = "winrm-tls")]
+        if let Some(certificate) = &tls_certificate {
+            security.bind_to_certificate(certificate);
+        }
         let mut client = Self {
             stream,
             security,
