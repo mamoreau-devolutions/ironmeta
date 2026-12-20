@@ -43,7 +43,7 @@ async fn exercise<T: Transport>(scm: &ScmClient<T>) {
         .open_service(
             &manager,
             "RpcSs",
-            access::SERVICE_QUERY_STATUS | access::SERVICE_QUERY_CONFIG,
+            access::SERVICE_QUERY_STATUS | access::SERVICE_QUERY_CONFIG | access::SERVICE_ENUMERATE_DEPENDENTS,
         )
         .await
         .expect("ROpenServiceW");
@@ -52,7 +52,24 @@ async fn exercise<T: Transport>(scm: &ScmClient<T>) {
     let config = scm.query_config(&service).await.expect("RQueryServiceConfigW");
     assert!(config.binary_path_name.to_ascii_lowercase().contains("svchost"));
     assert!(!config.display_name.is_empty());
+    let process = scm.query_status_process(&service).await.expect("RQueryServiceStatusEx");
+    assert_eq!(process.status.current_state, current_state::RUNNING);
+    assert_ne!(process.process_id, 0);
+    // Many services need RPC: some of them run.
+    let dependents = scm
+        .dependent_services(&service, service_state::ACTIVE)
+        .await
+        .expect("REnumDependentServicesW");
+    assert!(!dependents.is_empty());
     scm.close(&service).await.expect("close the service");
+
+    let display = scm
+        .display_name(&manager, "RpcSs")
+        .await
+        .expect("RGetServiceDisplayNameW");
+    assert_eq!(display, config.display_name);
+    let key = scm.key_name(&manager, &display).await.expect("RGetServiceKeyNameW");
+    assert!(key.eq_ignore_ascii_case("RpcSs"), "{key}");
 
     let missing = scm
         .open_service(&manager, "NoSuchService", access::SERVICE_QUERY_STATUS)

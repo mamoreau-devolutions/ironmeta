@@ -2,7 +2,8 @@
 
 The read-only part of the Service Control Manager Remote Protocol ([MS-SCMR], interface `svcctl` v2.0) on top
 of IronMSRPC: `ROpenSCManagerW`, `ROpenServiceW`, `RCloseServiceHandle`, `RQueryServiceStatus`,
-`RQueryServiceConfigW` and `REnumServicesStatusW`.
+`RQueryServiceConfigW`, `REnumServicesStatusW`, `RQueryServiceStatusEx` (with the process), `REnumDependentServicesW`,
+`RGetServiceDisplayNameW` and `RGetServiceKeyNameW`.
 
 The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
 default), `ScmClient` makes the calls on an `ironmsrpc-tokio` connection, over TCP (the endpoint mapper gives

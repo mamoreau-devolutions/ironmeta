@@ -5,10 +5,13 @@ use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
     EnumServiceStatus, EnumServicesStatusResponse, MAX_CONFIG_BUFFER, MAX_ENUM_BUFFER, OPNUM_CLOSE_SERVICE_HANDLE,
-    OPNUM_ENUM_SERVICES_STATUS_W, OPNUM_OPEN_SC_MANAGER_W, OPNUM_OPEN_SERVICE_W, OPNUM_QUERY_SERVICE_CONFIG_W,
-    OPNUM_QUERY_SERVICE_STATUS, SVCCTL, ServiceConfig, ServiceStatus, enum_services_status_stub, error,
-    handle_response, handle_stub, open_sc_manager_stub, open_service_stub, query_service_config_response,
-    query_service_config_stub, query_service_status_response,
+    OPNUM_ENUM_DEPENDENT_SERVICES_W, OPNUM_ENUM_SERVICES_STATUS_W, OPNUM_GET_SERVICE_DISPLAY_NAME_W,
+    OPNUM_GET_SERVICE_KEY_NAME_W, OPNUM_OPEN_SC_MANAGER_W, OPNUM_OPEN_SERVICE_W, OPNUM_QUERY_SERVICE_CONFIG_W,
+    OPNUM_QUERY_SERVICE_STATUS, OPNUM_QUERY_SERVICE_STATUS_EX, SVCCTL, ServiceConfig, ServiceStatus,
+    ServiceStatusProcess, enum_dependent_services_response, enum_dependent_services_stub, enum_services_status_stub,
+    error, get_service_name_response, get_service_name_stub, handle_response, handle_stub, open_sc_manager_stub,
+    open_service_stub, query_service_config_response, query_service_config_stub, query_service_status_ex_response,
+    query_service_status_ex_stub, query_service_status_response,
 };
 
 /// A service control manager client on a connection bound to [`SVCCTL`].
@@ -137,5 +140,77 @@ impl<T: Transport> ScmClient<T> {
                 }
             }
         }
+    }
+
+    /// `RQueryServiceStatusEx`: the status and the service's process.
+    pub async fn query_status_process(&self, service: &ContextHandle) -> Result<ServiceStatusProcess> {
+        let (syntax, stub) = self
+            .call(OPNUM_QUERY_SERVICE_STATUS_EX, |s| {
+                query_service_status_ex_stub(s, service)
+            })
+            .await?;
+        let (status, error) = query_service_status_ex_response(syntax, &stub)?;
+        check("RQueryServiceStatusEx", error)?;
+        status.ok_or_else(|| Error::Protocol(String::from("RQueryServiceStatusEx returned nothing")))
+    }
+
+    /// `REnumDependentServicesW`: the services that depend on `service` (opened with
+    /// `SERVICE_ENUMERATE_DEPENDENTS`), in a [`service_state`](crate::service_state).
+    pub async fn dependent_services(
+        &self,
+        service: &ContextHandle,
+        service_state: u32,
+    ) -> Result<Vec<EnumServiceStatus>> {
+        let mut buf_size = 4096;
+        loop {
+            let (syntax, stub) = self
+                .call(OPNUM_ENUM_DEPENDENT_SERVICES_W, |s| {
+                    enum_dependent_services_stub(s, service, service_state, buf_size)
+                })
+                .await?;
+            let (services, needed, error) = enum_dependent_services_response(syntax, &stub)?;
+            match error {
+                error::MORE_DATA if needed > buf_size && needed <= MAX_ENUM_BUFFER => buf_size = needed,
+                _ => {
+                    check("REnumDependentServicesW", error)?;
+                    return Ok(services);
+                }
+            }
+        }
+    }
+
+    async fn translate(
+        &self,
+        operation: &'static str,
+        opnum: u16,
+        sc_manager: &ContextHandle,
+        name: &str,
+    ) -> Result<String> {
+        let (syntax, stub) = self.call(opnum, |s| get_service_name_stub(s, sc_manager, name)).await?;
+        let (name, error) = get_service_name_response(syntax, &stub)?;
+        check(operation, error)?;
+        Ok(name)
+    }
+
+    /// `RGetServiceDisplayNameW`: the display name of the service named `service_name`.
+    pub async fn display_name(&self, sc_manager: &ContextHandle, service_name: &str) -> Result<String> {
+        self.translate(
+            "RGetServiceDisplayNameW",
+            OPNUM_GET_SERVICE_DISPLAY_NAME_W,
+            sc_manager,
+            service_name,
+        )
+        .await
+    }
+
+    /// `RGetServiceKeyNameW`: the service name of the service displayed as `display_name`.
+    pub async fn key_name(&self, sc_manager: &ContextHandle, display_name: &str) -> Result<String> {
+        self.translate(
+            "RGetServiceKeyNameW",
+            OPNUM_GET_SERVICE_KEY_NAME_W,
+            sc_manager,
+            display_name,
+        )
+        .await
     }
 }

@@ -91,7 +91,7 @@ doing anything unless configured:
 | `ironmsrpc-connector` | sans-I/O bind, authentication, packet protection, fragmentation; endpoint mapper |
 | `ironmsrpc-dcom` | [MS-DCOM]: object references, activation, OXID resolution, `IRemUnknown` |
 | `ironmsrpc-tokio` | Tokio driver: TCP, named pipe and HTTP transports, endpoint mapper, DCOM client with pinging |
-| `ironmsrpc-scmr` | [MS-SCMR] `svcctl`, read-only: open, close, query status and configuration, enumerate services |
+| `ironmsrpc-scmr` | [MS-SCMR] `svcctl`, read-only: enumerate services and dependents, query status, process and configuration, translate names |
 | `ironmsrpc-samr` | [MS-SAMR] `samr`, read-only: domains, users, groups and aliases, name and RID lookups, a user's groups |
 | `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`, read-only: open a policy, query domain information, translate names and SIDs |
 | `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`, read-only: enumerate shares and query one, server information, time of day |

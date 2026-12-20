@@ -1,7 +1,7 @@
 //! The stubs of the read-only svcctl methods ([MS-SCMR] 3.1.4).
 
 use ironmsrpc_core::{DecodeError, DecodeResult, EncodeResult, Uuid};
-use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, WideString, ndr_struct};
+use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrEnum, NdrSyntax, WideString, ndr_struct};
 use ironmsrpc_pdu::SyntaxId;
 
 /// `svcctl` v2.0.
@@ -24,6 +24,10 @@ pub const OPNUM_ENUM_SERVICES_STATUS_W: u16 = 14;
 pub const OPNUM_OPEN_SC_MANAGER_W: u16 = 15;
 pub const OPNUM_OPEN_SERVICE_W: u16 = 16;
 pub const OPNUM_QUERY_SERVICE_CONFIG_W: u16 = 17;
+pub const OPNUM_ENUM_DEPENDENT_SERVICES_W: u16 = 13;
+pub const OPNUM_GET_SERVICE_DISPLAY_NAME_W: u16 = 20;
+pub const OPNUM_GET_SERVICE_KEY_NAME_W: u16 = 21;
+pub const OPNUM_QUERY_SERVICE_STATUS_EX: u16 = 40;
 
 /// Access rights ([MS-SCMR] 2.2.1).
 pub mod access {
@@ -326,4 +330,115 @@ impl EnumServicesStatusResponse {
             error,
         })
     }
+}
+
+/// `SERVICE_STATUS_PROCESS` ([MS-SCMR] 2.2.49): the status with the process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ServiceStatusProcess {
+    pub status: ServiceStatus,
+    /// The process the service runs in; 0 when it is stopped.
+    pub process_id: u32,
+    /// `SERVICE_RUNS_IN_SYSTEM_PROCESS` (1) for drivers and services of the system process.
+    pub service_flags: u32,
+}
+
+/// The size of `SERVICE_STATUS_PROCESS`.
+pub const STATUS_PROCESS_SIZE: u32 = 36;
+
+/// `RQueryServiceStatusEx` request at `SC_STATUS_PROCESS_INFO`.
+pub fn query_service_status_ex_stub(syntax: NdrSyntax, service: &ContextHandle) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(service)?;
+    e.write_value(&NdrEnum(0))?;
+    e.write_value(&STATUS_PROCESS_SIZE)?;
+    Ok(e.into_inner())
+}
+
+fn u32_at(buffer: &[u8], at: usize, context: &'static str) -> DecodeResult<u32> {
+    buffer
+        .get(at..at + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or_else(|| DecodeError::not_enough_bytes(context, buffer.len(), at + 4))
+}
+
+/// `RQueryServiceStatusEx` response: the status, if the buffer held one, and the Win32 error.
+pub fn query_service_status_ex_response(
+    syntax: NdrSyntax,
+    stub: &[u8],
+) -> DecodeResult<(Option<ServiceStatusProcess>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let buffer: Vec<u8> = d.read_value()?;
+    let _needed: u32 = d.read_value()?;
+    let error: u32 = d.read_value()?;
+    if error != error::SUCCESS {
+        return Ok((None, error));
+    }
+    let field = |n: usize| u32_at(&buffer, 4 * n, "SERVICE_STATUS_PROCESS");
+    let status = ServiceStatusProcess {
+        status: ServiceStatus {
+            service_type: field(0)?,
+            current_state: field(1)?,
+            controls_accepted: field(2)?,
+            win32_exit_code: field(3)?,
+            service_specific_exit_code: field(4)?,
+            check_point: field(5)?,
+            wait_hint: field(6)?,
+        },
+        process_id: field(7)?,
+        service_flags: field(8)?,
+    };
+    Ok((Some(status), error))
+}
+
+/// `REnumDependentServicesW` request: the services that depend on `service`, in `service_state`.
+pub fn enum_dependent_services_stub(
+    syntax: NdrSyntax,
+    service: &ContextHandle,
+    service_state: u32,
+    buf_size: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(service)?;
+    e.write_value(&service_state)?;
+    e.write_value(&buf_size)?;
+    Ok(e.into_inner())
+}
+
+/// `REnumDependentServicesW` response: the services, `pcbBytesNeeded` and the Win32 error
+/// (`ERROR_MORE_DATA` when the buffer was too small).
+pub fn enum_dependent_services_response(
+    syntax: NdrSyntax,
+    stub: &[u8],
+) -> DecodeResult<(Vec<EnumServiceStatus>, u32, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let buffer: Vec<u8> = d.read_value()?;
+    let needed: u32 = d.read_value()?;
+    let returned: u32 = d.read_value()?;
+    let error: u32 = d.read_value()?;
+    let services = if error == error::SUCCESS {
+        parse_enum_buffer(&buffer, returned)?
+    } else {
+        Vec::new()
+    };
+    Ok((services, needed, error))
+}
+
+/// The most characters `RGetServiceDisplayNameW` and `RGetServiceKeyNameW` return.
+pub const MAX_NAME_CHARS: u32 = 4 * 1024;
+
+/// `RGetServiceDisplayNameW` and `RGetServiceKeyNameW` request: the name to translate.
+pub fn get_service_name_stub(syntax: NdrSyntax, sc_manager: &ContextHandle, name: &str) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(sc_manager)?;
+    e.write_value(&WideString::from(name))?;
+    e.write_value(&MAX_NAME_CHARS)?;
+    Ok(e.into_inner())
+}
+
+/// `RGetServiceDisplayNameW` and `RGetServiceKeyNameW` response: the translated name and the Win32 error.
+pub fn get_service_name_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(String, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let name: WideString = d.read_value()?;
+    let _chars: u32 = d.read_value()?;
+    Ok((name.0, d.read_value()?))
 }

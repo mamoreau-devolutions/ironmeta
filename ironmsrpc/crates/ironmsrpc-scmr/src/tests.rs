@@ -102,3 +102,30 @@ fn enum_services() {
     assert_eq!(response.services[1].status.current_state, current_state::STOPPED);
     assert!(parse_enum_buffer(&buffer, 3).is_err());
 }
+
+#[test]
+fn status_ex_and_names() {
+    let stub = query_service_status_ex_stub(NdrSyntax::Ndr20, &HANDLE).unwrap();
+    // The handle, the info level as an enum (2 bytes, padded), the buffer size.
+    assert_eq!(&stub[20..], &[0, 0, 0, 0, 36, 0, 0, 0]);
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let mut buffer = Vec::new();
+        for value in [0x20u32, current_state::RUNNING, 0, 0, 0, 0, 0, 1234, 0] {
+            buffer.extend(value.to_le_bytes());
+        }
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&buffer).unwrap();
+        e.write_value(&36u32).unwrap();
+        e.write_value(&0u32).unwrap();
+        let (status, error) = query_service_status_ex_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!(error, 0);
+        assert_eq!(status.unwrap().process_id, 1234);
+
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&WideString::from("Remote Procedure Call (RPC)")).unwrap();
+        e.write_value(&27u32).unwrap();
+        e.write_value(&0u32).unwrap();
+        let (name, _) = get_service_name_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!(name, "Remote Procedure Call (RPC)");
+    }
+}
