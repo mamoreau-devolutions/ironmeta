@@ -1310,6 +1310,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironmsrpc-server"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-tokio",
+ "sspi",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ironmsrpc-srvs"
 version = "0.1.0"
 dependencies = [

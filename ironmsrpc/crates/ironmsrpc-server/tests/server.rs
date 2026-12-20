@@ -1,0 +1,276 @@
+//! The ironmsrpc-tokio client against the test server: binds with and without authentication (NTLM, SPNEGO)
+//! at each level, fragmentation both ways, alter_context, the endpoint mapper, concurrent calls and failures.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use core::future::Future;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
+use ironmsrpc_core::Uuid;
+use ironmsrpc_ndr::NdrSyntax;
+use ironmsrpc_pdu::{AuthLevel, MIN_MAX_FRAG, SyntaxId, status};
+use ironmsrpc_server::epm::{Endpoint, EndpointMapper};
+use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
+use ironmsrpc_tokio::{Error, RpcClient, TcpTransport, epm, sspi_binder};
+
+const ECHO: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
+const OTHER: SyntaxId = SyntaxId::new(Uuid::new(0x8765_4321, 0x0FED, 0xCBA9, [8, 7, 6, 5, 4, 3, 2, 1]), 2, 0);
+const UNKNOWN: SyntaxId = SyntaxId::new(Uuid::new(1, 2, 3, [4; 8]), 1, 0);
+
+const OP_ECHO: u16 = 0;
+const OP_WHOAMI: u16 = 1;
+const OP_FAIL: u16 = 2;
+const OP_SYNTAX: u16 = 3;
+const FAILURE: u32 = 0x0000_1234;
+
+/// Echoes stubs, names the client, fails on demand.
+struct Echo(SyntaxId);
+
+impl Service for Echo {
+    fn interface(&self) -> SyntaxId {
+        self.0
+    }
+
+    fn call(&self, call: &CallInfo<'_>, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        match opnum {
+            OP_ECHO => Ok(stub.to_vec()),
+            OP_WHOAMI => Ok(call.client.unwrap_or_default().as_bytes().to_vec()),
+            OP_FAIL => Err(FAILURE),
+            OP_SYNTAX => Ok(vec![u8::from(call.syntax == NdrSyntax::Ndr64), call.auth_level.0]),
+            _ => Err(status::NCA_S_OP_RNG_ERROR),
+        }
+    }
+}
+
+async fn start(config: ConnectionConfig) -> SocketAddr {
+    // The endpoint mapper names a port before the server listens: register it on a placeholder.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let mapper = EndpointMapper::new()
+        .with_endpoint(ECHO, Endpoint::Tcp(Ipv4Addr::LOCALHOST, port))
+        .with_endpoint(
+            ECHO,
+            Endpoint::Pipe {
+                pipe: String::from("\\PIPE\\echo"),
+                host: String::from("\\\\TEST"),
+            },
+        );
+    let services = Services::new(vec![Arc::new(mapper), Arc::new(Echo(ECHO)), Arc::new(Echo(OTHER))]);
+    let (address, _task) = Server::new(services, config).spawn_local().await.unwrap();
+    address
+}
+
+fn authenticator() -> Arc<SspiAuthenticator> {
+    Arc::new(SspiAuthenticator::new(
+        "TESTSERVER",
+        vec![
+            User::new("alice", "EXAMPLE", "Passw0rd!"),
+            User::new("bob", "EXAMPLE", "S3cret!"),
+        ],
+    ))
+}
+
+fn credentials(package: AuthPackage, password: &str) -> Credentials {
+    let mut credentials = Credentials::new("EXAMPLE\\alice", password);
+    credentials.package = package;
+    credentials
+}
+
+async fn connect(address: SocketAddr, binder: Binder) -> Result<RpcClient<TcpTransport>, Error> {
+    RpcClient::connect_tcp("127.0.0.1", address.port(), binder).await
+}
+
+fn authenticated(config: BindConfig, package: AuthPackage, password: &str) -> Binder {
+    sspi_binder(config, &credentials(package, password), "host/testserver").unwrap()
+}
+
+#[tokio::test]
+async fn unauthenticated_calls_and_the_endpoint_mapper() {
+    let address = start(ConnectionConfig::new(Vec::new())).await;
+    let rpc = connect(address, Binder::new(BindConfig::new(vec![ECHO, epm::EPM])).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"hello").await.unwrap(), b"hello");
+    assert_eq!(rpc.call(&ECHO, OP_WHOAMI, None, b"").await.unwrap(), b"");
+    // NDR64 is preferred when both sides support it.
+    assert_eq!(
+        rpc.call(&ECHO, OP_SYNTAX, None, b"").await.unwrap(),
+        [1, AuthLevel::NONE.0]
+    );
+    assert!(matches!(
+        rpc.call(&ECHO, OP_FAIL, None, b"").await,
+        Err(Error::Fault { status: FAILURE, .. })
+    ));
+    assert!(matches!(
+        rpc.call(&ECHO, 99, None, b"").await,
+        Err(Error::Fault {
+            status: status::NCA_S_OP_RNG_ERROR,
+            ..
+        })
+    ));
+    // ept_map: the TCP endpoint the mapper registered, and none for an unknown interface.
+    let port = epm::map_tcp_with(&rpc, ECHO).await.unwrap();
+    assert_ne!(port, 0);
+    assert!(matches!(
+        epm::map_tcp_with(&rpc, UNKNOWN).await,
+        Err(Error::EndpointNotFound)
+    ));
+    rpc.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn alter_context_and_transfer_syntaxes() {
+    let address = start(ConnectionConfig::new(Vec::new())).await;
+    let rpc = connect(
+        address,
+        Binder::new(BindConfig::new(vec![ECHO]).with_ndr64(false)).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rpc.context(&ECHO).unwrap().syntax, NdrSyntax::Ndr20);
+    assert_eq!(rpc.call(&ECHO, OP_SYNTAX, None, b"").await.unwrap()[0], 0);
+    // A second interface on the association, in NDR64.
+    let other = rpc.alter_context(OTHER, true).await.unwrap();
+    assert_eq!(other.syntax, NdrSyntax::Ndr64);
+    assert_eq!(rpc.call(&OTHER, OP_SYNTAX, None, b"").await.unwrap()[0], 1);
+    assert_eq!(rpc.call(&OTHER, OP_ECHO, None, b"x").await.unwrap(), b"x");
+    // An interface the server does not have.
+    assert!(rpc.alter_context(UNKNOWN, true).await.is_err());
+    assert!(matches!(
+        rpc.call(&UNKNOWN, OP_ECHO, None, b"").await,
+        Err(Error::InterfaceNotBound)
+    ));
+    // The first interface still works.
+    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"y").await.unwrap(), b"y");
+}
+
+async fn authenticated_round_trip(package: AuthPackage, level: AuthLevel) {
+    let address = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator())).await;
+    // Small fragments both ways: the stubs below span many of them.
+    let mut config = BindConfig::new(vec![ECHO, OTHER]).with_auth_level(level);
+    config.max_xmit_frag = MIN_MAX_FRAG;
+    config.max_recv_frag = MIN_MAX_FRAG;
+    let rpc = connect(address, authenticated(config, package, "Passw0rd!"))
+        .await
+        .unwrap_or_else(|e| panic!("{package:?} at {level:?}: {e}"));
+    assert_eq!(rpc.association().auth_level(), level);
+    let whoami = rpc.call(&ECHO, OP_WHOAMI, None, b"").await.unwrap();
+    assert_eq!(
+        String::from_utf8(whoami).unwrap().to_ascii_lowercase(),
+        "example\\alice"
+    );
+    assert_eq!(rpc.call(&ECHO, OP_SYNTAX, None, b"").await.unwrap()[1], level.0);
+    let big: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big);
+    // The second interface, bound by an alter_context after the authentication.
+    assert_eq!(rpc.call(&OTHER, OP_ECHO, None, b"other").await.unwrap(), b"other");
+    // Concurrent calls, each with its own sequence numbers.
+    let stubs: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 3000 + usize::from(i)]).collect();
+    let calls = stubs.iter().map(|stub| rpc.call(&ECHO, OP_ECHO, None, stub));
+    for (result, stub) in futures_join_all(calls).await.into_iter().zip(&stubs) {
+        assert_eq!(&result.unwrap(), stub);
+    }
+    // Faults on a protected association.
+    assert!(matches!(
+        rpc.call(&ECHO, OP_FAIL, None, b"").await,
+        Err(Error::Fault { status: FAILURE, .. })
+    ));
+    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"after").await.unwrap(), b"after");
+    rpc.close().await.unwrap();
+}
+
+/// Runs the futures concurrently on this task, in order.
+async fn futures_join_all<F: Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
+    let handles: Vec<_> = futures.map(Box::pin).collect();
+    let mut outputs = Vec::with_capacity(handles.len());
+    let mut pending: Vec<_> = handles.into_iter().map(Some).collect();
+    let mut results: Vec<Option<F::Output>> = (0..pending.len()).map(|_| None).collect();
+    core::future::poll_fn(|cx| {
+        let mut done = true;
+        for (slot, result) in pending.iter_mut().zip(results.iter_mut()) {
+            if let Some(future) = slot {
+                match future.as_mut().poll(cx) {
+                    core::task::Poll::Ready(output) => {
+                        *result = Some(output);
+                        *slot = None;
+                    }
+                    core::task::Poll::Pending => done = false,
+                }
+            }
+        }
+        if done {
+            core::task::Poll::Ready(())
+        } else {
+            core::task::Poll::Pending
+        }
+    })
+    .await;
+    outputs.extend(results.into_iter().map(Option::unwrap));
+    outputs
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ntlm_connect() {
+    authenticated_round_trip(AuthPackage::Ntlm, AuthLevel::CONNECT).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ntlm_integrity() {
+    authenticated_round_trip(AuthPackage::Ntlm, AuthLevel::PKT_INTEGRITY).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ntlm_privacy() {
+    authenticated_round_trip(AuthPackage::Ntlm, AuthLevel::PKT_PRIVACY).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spnego_privacy() {
+    authenticated_round_trip(AuthPackage::Negotiate, AuthLevel::PKT_PRIVACY).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_password() {
+    let address = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator())).await;
+    // NTLM: the auth3 is not answered, so the bind succeeds and the calls are denied.
+    let config = BindConfig::new(vec![ECHO]).with_auth_level(AuthLevel::PKT_PRIVACY);
+    let rpc = connect(address, authenticated(config.clone(), AuthPackage::Ntlm, "wrong"))
+        .await
+        .unwrap();
+    let denied = rpc.call(&ECHO, OP_ECHO, None, b"x").await;
+    assert!(
+        matches!(
+            denied,
+            Err(Error::Fault {
+                status: status::ERROR_ACCESS_DENIED,
+                ..
+            })
+        ),
+        "{denied:?}"
+    );
+    // SPNEGO: the alter_context that carries the last leg fails.
+    let bound = connect(address, authenticated(config, AuthPackage::Negotiate, "wrong")).await;
+    assert!(bound.is_err(), "SPNEGO bind with a wrong password");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn minimum_authentication_level() {
+    let config = ConnectionConfig::new(Vec::new())
+        .with_authenticator(authenticator())
+        .with_min_auth_level(AuthLevel::PKT_PRIVACY);
+    let address = start(config).await;
+    // Unauthenticated calls are denied.
+    let rpc = connect(address, Binder::new(BindConfig::new(vec![ECHO])).unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(
+        rpc.call(&ECHO, OP_ECHO, None, b"x").await,
+        Err(Error::Fault {
+            status: status::ERROR_ACCESS_DENIED,
+            ..
+        })
+    ));
+}

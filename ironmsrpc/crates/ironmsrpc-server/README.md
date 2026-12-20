@@ -1,0 +1,27 @@
+# ironmsrpc-server
+
+An MS-RPC server for testing clients without a Windows machine ([C706], [MS-RPCE]), connection-oriented
+(`ncacn_ip_tcp`, or any byte stream such as a named pipe):
+
+- `ServerConnection`, sans I/O: the bind (presentation contexts in NDR20 and NDR64, bind time feature
+  negotiation, fragment sizes, association groups), the legs of the authentication (bind, then auth3 for NTLM or
+  alter_context for SPNEGO), alter_context to add interfaces, request reassembly, packet integrity and privacy
+  with or without header signing, responses split into fragments, faults, bind_nak;
+- `SspiAuthenticator`: NTLM (`RPC_C_AUTHN_WINNT`) and SPNEGO with NTLM (`RPC_C_AUTHN_GSS_NEGOTIATE`) for a list
+  of users, with sspi-rs; other security packages plug in through `Authenticator`;
+- `Service`: the server side of an interface, one call at a time on the request stub; `Services` dispatches by
+  interface;
+- `epm::EndpointMapper`: `ept_map` for the endpoints registered with it;
+- `Server` (feature `tokio`, on by default): serves TCP connections or any byte stream.
+
+```rust,ignore
+let services = Services::new(vec![Arc::new(EndpointMapper::new()), Arc::new(MyService)]);
+let authenticator = SspiAuthenticator::new("SERVER", vec![User::new("alice", "EXAMPLE", "password")]);
+let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
+let (address, _task) = Server::new(services, config).spawn_local().await?;
+```
+
+Kerberos is not accepted yet: it needs a service key and tickets from a KDC.
+
+[C706]: https://pubs.opengroup.org/onlinepubs/9629399/
+[MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/

@@ -49,6 +49,7 @@ ironmsrpc-pdu = { path = "ironmsrpc/crates/ironmsrpc-pdu", version = "0.1.0" }
 ironmsrpc-connector = { path = "ironmsrpc/crates/ironmsrpc-connector", version = "0.1.0" }
 ironmsrpc-dcom = { path = "ironmsrpc/crates/ironmsrpc-dcom", version = "0.1.0" }
 ironmsrpc-tokio = { path = "ironmsrpc/crates/ironmsrpc-tokio", version = "0.1.0", default-features = false }
+ironmsrpc-server = { path = "ironmsrpc/crates/ironmsrpc-server", version = "0.1.0", default-features = false }
 
 # == ironssh == #
 ironssh-core = { path = "ironssh/crates/ironssh-core", version = "0.1.0" }
