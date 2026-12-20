@@ -48,7 +48,8 @@ The `exec` example runs one command, with the server and credentials taken from 
 `tests/server.rs` runs the client against the connector's in-process `ServerConnector` over
 `tokio::io::duplex` (harness in `tests/common`): exec output and exit codes, a refused password,
 `publickey`, 8 MiB down through a `ChannelStream` and 3 MiB echoed back with a rekey every MiB, 16
-concurrent channels, and keepalives. `tests/agent.rs` also logs in through a mock agent against it. The
+concurrent channels, and keepalives. `sftp_mock`'s `over_an_ssh_channel` runs `Client::sftp` through the test
+server's `subsystem` support to the in-memory SFTP server. `tests/agent.rs` also logs in through a mock agent against it. The
 live tests cover the same ground against a real server.
 
 ## Keepalives

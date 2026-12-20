@@ -1,14 +1,15 @@
 //! The in-process test server (`ServerConnector`) served over an in-memory pipe, with a few commands:
 //! `echo X` prints X, `cat` echoes its input until EOF, `flood N` sends N bytes, `exit N` exits with N;
-//! anything else exits with 127.
+//! anything else exits with 127. `connect_with_subsystems` also serves `subsystem` requests.
 
 #![allow(dead_code, reason = "each test file uses part of it")]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ironssh_connector::{ChannelId, ServerConfig, ServerConnector, ServerEvent};
 use ironssh_tokio::{Client, Config, UserKey};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, WriteHalf};
+use tokio::sync::mpsc;
 
 pub(crate) fn ed25519() -> UserKey {
     UserKey::from_picky(picky::ssh::SshPrivateKey::generate_ed25519(None, None).expect("key")).expect("key")
@@ -40,15 +41,75 @@ pub(crate) fn spawn_server(server: ServerConfig) -> DuplexStream {
     client_end
 }
 
-pub(crate) async fn serve(mut stream: DuplexStream, config: ServerConfig) {
+/// Serves a subsystem: gets the server end of a pipe whose other end is the channel.
+pub(crate) type SubsystemHandler = Box<dyn Fn(&str, DuplexStream) -> bool + Send>;
+
+/// Connects a client to a test server that hands `subsystem` channels to `subsystems`.
+pub(crate) async fn connect_with_subsystems(
+    server: ServerConfig,
+    client: Config,
+    subsystems: SubsystemHandler,
+) -> ironssh_tokio::TokioResult<Client> {
+    let (client_end, server_end) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(serve_with(server_end, server, Some(subsystems)));
+    Client::connect_stream(client_end, client).await
+}
+
+pub(crate) async fn serve(stream: DuplexStream, config: ServerConfig) {
+    serve_with(stream, config, None).await;
+}
+
+/// Data a subsystem wrote (empty: its end closed).
+type FromSubsystem = (ChannelId, Vec<u8>);
+
+async fn serve_with(mut stream: DuplexStream, config: ServerConfig, subsystems: Option<SubsystemHandler>) {
     let Ok(mut server) = ServerConnector::new(config) else {
         return;
     };
     let mut cats = HashSet::new();
+    let mut bridges: HashMap<ChannelId, WriteHalf<DuplexStream>> = HashMap::new();
+    let (from_subsystems, mut subsystem_output) = mpsc::unbounded_channel::<FromSubsystem>();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         while let Some(event) = server.poll_event() {
-            if handle(&mut server, &mut cats, event).is_err() {
+            let result = match event {
+                ServerEvent::Subsystem { channel, name } => {
+                    let (ours, theirs) = tokio::io::duplex(256 * 1024);
+                    if subsystems.as_ref().is_some_and(|handler| handler(&name, theirs)) {
+                        let (mut reader, writer) = tokio::io::split(ours);
+                        bridges.insert(channel, writer);
+                        let sender = from_subsystems.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 64 * 1024];
+                            loop {
+                                let n = reader.read(&mut buf).await.unwrap_or(0);
+                                let data = buf.get(..n).unwrap_or_default().to_vec();
+                                if sender.send((channel, data)).is_err() || n == 0 {
+                                    return;
+                                }
+                            }
+                        });
+                        Ok(())
+                    } else {
+                        server.exit_status(channel, 127).and_then(|()| server.close(channel))
+                    }
+                }
+                ServerEvent::Data { channel, data } if bridges.contains_key(&channel) => {
+                    if let Some(writer) = bridges.get_mut(&channel) {
+                        // A subsystem that went away loses the data, as a dead process would.
+                        let _ = writer.write_all(&data).await;
+                    }
+                    Ok(())
+                }
+                ServerEvent::Eof(channel) | ServerEvent::Closed(channel) if bridges.contains_key(&channel) => {
+                    if let Some(mut writer) = bridges.remove(&channel) {
+                        let _ = writer.shutdown().await;
+                    }
+                    Ok(())
+                }
+                event => handle(&mut server, &mut cats, event),
+            };
+            if result.is_err() {
                 return;
             }
         }
@@ -56,12 +117,24 @@ pub(crate) async fn serve(mut stream: DuplexStream, config: ServerConfig) {
         if !output.is_empty() && stream.write_all(&output).await.is_err() {
             return;
         }
-        let n = match stream.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => n,
-        };
-        if server.receive(&buf[..n]).is_err() {
-            return;
+        tokio::select! {
+            read = stream.read(&mut buf) => {
+                let n = match read {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                if server.receive(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+            Some((channel, data)) = subsystem_output.recv() => {
+                // The channel may be gone already (the client closed it first).
+                let _ = if data.is_empty() {
+                    server.exit_status(channel, 0).and_then(|()| server.close(channel))
+                } else {
+                    server.send_data(channel, &data)
+                };
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 //! A sans-I/O SSH server, for testing clients in-process: `curve25519-sha256` with an Ed25519 host key (strict
 //! key exchange included), rekeying either way, `password` and `publickey` authentication against fixed
-//! credentials, and session channels whose `exec` requests the application answers.
+//! credentials, and session channels whose `exec` and `subsystem` requests the
+//! application answers.
 //!
 //! It is a test double, not a server to expose: one connection, no shells, forwarding or SFTP of its own
 //! (an application may run SFTP over an exec'd channel's data), no limits beyond what the tests need.
@@ -68,6 +69,11 @@ pub enum ServerEvent {
     Exec {
         channel: ChannelId,
         command: String,
+    },
+    /// `subsystem` on a session channel (already accepted), answered like [`ServerEvent::Exec`].
+    Subsystem {
+        channel: ChannelId,
+        name: String,
     },
     Data {
         channel: ChannelId,
@@ -402,6 +408,13 @@ impl ServerConnector {
                         self.events.push_back(ServerEvent::Exec {
                             channel: ChannelId(id),
                             command,
+                        });
+                        true
+                    }
+                    ChannelRequestKind::Subsystem { name } => {
+                        self.events.push_back(ServerEvent::Subsystem {
+                            channel: ChannelId(id),
+                            name,
                         });
                         true
                     }

@@ -18,7 +18,7 @@ The sans-I/O SSH client sequence. Implemented so far:
   `RekeyLimit`). `Match` and `Include` are reported, not followed.
 - `ServerConnector`: a sans-I/O SSH server for tests (`curve25519-sha256`, Ed25519 host key, strict key
   exchange, rekeying either way, `password` and `publickey` against fixed credentials, session channels whose
-  `exec` the application answers with data, EOF and exit status, window flow control both ways). The
+  `exec` and `subsystem` requests the application answers with data, EOF and exit status, window flow control both ways). The
   `server_pair` test runs `ClientConnector` against it in memory. A test double, not a server to expose.
 - Agent forwarding: after an `auth-agent-req@openssh.com` session request (`AUTH_AGENT_REQUEST`), the
   `auth-agent@openssh.com` channels the server opens are accepted and reported as

@@ -4,6 +4,8 @@
 //! short reads), lists two directory entries per `READDIR`, and answers each batch of requests that arrive
 //! together in reverse order (so replies are matched by id, not by order).
 
+mod common;
+
 use std::collections::{BTreeMap, HashMap};
 
 use ironssh_sftp::{
@@ -527,4 +529,37 @@ async fn announced_extensions_only() {
     drop(client);
     let nodes = server.await.unwrap();
     assert!(nodes.contains_key("/b") && !nodes.contains_key("/a") && !nodes.contains_key("/c"));
+}
+
+/// The same server behind a real SSH connection: `Client::sftp` opens a session channel, asks for the
+/// `sftp` subsystem, and the test server pipes the channel to it.
+#[tokio::test]
+async fn over_an_ssh_channel() {
+    let handler: common::SubsystemHandler = Box::new(|name, stream| {
+        if name != "sftp" {
+            return false;
+        }
+        tokio::spawn(serve(stream, Server::default()));
+        true
+    });
+    let mut config = ironssh_tokio::Config::new(
+        ironssh_tokio::Credentials::password("user", "secret"),
+        ironssh_tokio::HostKeyPolicy::AcceptAny,
+    );
+    config.auth_methods = vec![ironssh_tokio::AuthMethodKind::Password];
+    let client = common::connect_with_subsystems(common::server_config(&[]), config, handler)
+        .await
+        .expect("connect");
+    let sftp = client.sftp().await.expect("sftp");
+    let data = pattern(300_000);
+    sftp.write_file("/big", &data).await.expect("write");
+    assert!(sftp.read_file("/big").await.expect("read") == data);
+    assert_eq!(sftp.stat("/big").await.expect("stat").size, Some(300_000));
+    sftp.remove("/big").await.expect("remove");
+    // A second SFTP session on the same connection, then an unknown subsystem.
+    let second = client.sftp().await.expect("second sftp");
+    assert_eq!(code(second.stat("/big").await), StatusCode::NO_SUCH_FILE);
+    let mut channel = client.open_session().await.expect("session");
+    assert!(channel.subsystem("nope").await.is_ok(), "accepted, then exits 127");
+    assert_eq!(channel.collect().await.expect("collect").exit_status, Some(127));
 }
