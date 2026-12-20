@@ -84,3 +84,15 @@ fn register_and_run() {
     );
     assert_eq!(&stub[18..], &[0; 22]);
 }
+
+#[test]
+fn task_info_and_enable() {
+    // "\t": maximum count 3, offset 0, actual count 3, then the characters and the padding to 4.
+    let stub = crate::get_task_info_stub(NdrSyntax::Ndr20, r"\t").unwrap();
+    assert_eq!(&stub[12..], &[b'\\', 0, b't', 0, 0, 0, 0, 0, 0, 0, 0, 0x10]);
+    let stub = crate::enable_task_stub(NdrSyntax::Ndr20, r"\t", false).unwrap();
+    assert_eq!(&stub[stub.len() - 4..], &[0; 4]);
+    let stub = crate::create_folder_stub(NdrSyntax::Ndr20, r"\t").unwrap();
+    // No SDDL, no flags.
+    assert_eq!(&stub[stub.len() - 8..], &[0; 8]);
+}

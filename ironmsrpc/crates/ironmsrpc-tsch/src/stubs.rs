@@ -26,6 +26,9 @@ pub const OPNUM_GET_LAST_RUN_INFO: u16 = 16;
 pub const OPNUM_REGISTER_TASK: u16 = 1;
 pub const OPNUM_RUN: u16 = 12;
 pub const OPNUM_DELETE: u16 = 13;
+pub const OPNUM_CREATE_FOLDER: u16 = 3;
+pub const OPNUM_GET_TASK_INFO: u16 = 17;
+pub const OPNUM_ENABLE_TASK: u16 = 19;
 
 /// `flags` of `SchRpcRegisterTask`.
 pub mod register_flags {
@@ -62,6 +65,15 @@ pub mod run_flags {
 pub const TASK_ENUM_HIDDEN: u32 = 0x1;
 
 /// HRESULTs the methods return.
+/// `TASK_STATE` values `SchRpcGetTaskInfo` returns.
+pub mod task_state {
+    pub const UNKNOWN: u32 = 0;
+    pub const DISABLED: u32 = 1;
+    pub const QUEUED: u32 = 2;
+    pub const READY: u32 = 3;
+    pub const RUNNING: u32 = 4;
+}
+
 pub mod hresult {
     pub const S_OK: u32 = 0;
     /// More names follow from the returned start index.
@@ -71,6 +83,8 @@ pub mod hresult {
     pub const E_ACCESSDENIED: u32 = 0x8007_0005;
     /// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)`: no such task or folder.
     pub const FILE_NOT_FOUND: u32 = 0x8007_0002;
+    /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`.
+    pub const ALREADY_EXISTS: u32 = 0x8007_00B7;
 }
 
 /// `SchRpcHighestVersion` values: major in the high word, minor in the low word.
@@ -258,4 +272,39 @@ pub fn delete_stub(syntax: NdrSyntax, path: &str) -> EncodeResult<Vec<u8>> {
 pub fn hresult_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
     let mut d = NdrDecoder::new(syntax, stub);
     d.read_value()
+}
+
+/// `SchRpcCreateFolder` request, with the default security of the parent folder.
+pub fn create_folder_stub(syntax: NdrSyntax, path: &str) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&WideString::from(path))?;
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&0u32)?;
+    Ok(e.into_inner())
+}
+
+/// `SCH_FLAG_STATE`: `SchRpcGetTaskInfo` returns the task's state (bit 3 of the specification's big-endian
+/// diagram).
+pub const SCH_FLAG_STATE: u32 = 0x1000_0000;
+
+/// `SchRpcGetTaskInfo` request, asking for the state.
+pub fn get_task_info_stub(syntax: NdrSyntax, path: &str) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&WideString::from(path))?;
+    e.write_value(&SCH_FLAG_STATE)?;
+    Ok(e.into_inner())
+}
+
+/// `SchRpcGetTaskInfo` response: whether the task is enabled, its [`task_state`] and the HRESULT.
+pub fn get_task_info_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(u32, u32, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?, d.read_value()?))
+}
+
+/// `SchRpcEnableTask` request.
+pub fn enable_task_stub(syntax: NdrSyntax, path: &str, enabled: bool) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&WideString::from(path))?;
+    e.write_value(&u32::from(enabled))?;
+    Ok(e.into_inner())
 }

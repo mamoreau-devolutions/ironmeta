@@ -2,8 +2,9 @@
 
 `ITaskSchedulerService`, the Task Scheduler Service Remoting Protocol's current interface ([MS-TSCH]), on top of
 IronMSRPC: `SchRpcHighestVersion`, `SchRpcEnumFolders`, `SchRpcEnumTasks`, `SchRpcRetrieveTask` (the task's
-XML), `SchRpcGetLastRunInfo`, and to change tasks `SchRpcRegisterTask` (from XML, without stored credentials),
-`SchRpcRun` and `SchRpcDelete`.
+XML), `SchRpcGetLastRunInfo`, `SchRpcGetTaskInfo` (enabled and state; its `SCH_FLAG_STATE` is 0x10000000), and
+to change tasks `SchRpcRegisterTask` (from XML, without stored credentials), `SchRpcEnableTask`, `SchRpcRun`,
+`SchRpcCreateFolder` and `SchRpcDelete`.
 
 The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
 default), `TaskSchedulerClient` makes the calls on an `ironmsrpc-tokio` connection: the `\PIPE\atsvc` named pipe

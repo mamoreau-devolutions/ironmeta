@@ -67,11 +67,12 @@ reads the workstation information, the logged-on users, the transports and the d
 walks and reads registry keys (retrying while RemoteRegistry starts on demand) and writes, reads back and
 deletes a volatile key, `ironmsrpc-nrpc` locates a domain controller and lists the site and domain trusts,
 `ironmsrpc-even` reads the System event log backwards and by seeking and writes an event to the Application log
-and finds it, `ironmsrpc-tsch` lists task folders and tasks, reads a task's XML, and registers, runs and deletes
-a task that runs `cmd /c exit 3` as Local System, `ironmsrpc-drsr` cracks names both ways and lists the domain
-controllers (on a domain controller only), `ironmsrpc-dssp` reads the machine role, `ironmsrpc-tsts` lists the
-terminal sessions and their users, and `ironmsrpc-rprn` lists the printers, opens each and starts, finds and
-aborts a document on those that accept one. They pass without doing anything unless configured:
+and finds it, `ironmsrpc-tsch` lists task folders and tasks, reads a task's XML, creates and deletes a folder,
+and registers, disables, enables, runs and deletes a task that runs `cmd /c exit 3` as Local System,
+`ironmsrpc-drsr` cracks names both ways and lists the domain controllers (on a domain controller only),
+`ironmsrpc-dssp` reads the machine role, `ironmsrpc-tsts` lists the terminal sessions and their users, and
+`ironmsrpc-rprn` lists the printers, opens each and starts, finds and aborts a document on those that accept
+one. They pass without doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -116,7 +117,7 @@ aborts a document on those that accept one. They pass without doing anything unl
 | `ironmsrpc-rrp` | [MS-RRP] `winreg`: open keys, query key information and values, enumerate subkeys and values, create and delete keys, set and delete values |
 | `ironmsrpc-nrpc` | [MS-NRPC] Netlogon without a secure channel: locate a DC, the site, the domain trusts |
 | `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records, write events |
-| `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`: folders, tasks, task XML, last run; register, run and delete tasks |
+| `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`: folders, tasks, task XML, last run, state; register, enable, run and delete tasks, create folders |
 | `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without replication: DsBind, name cracking, domain controller information |
 | `ironmsrpc-dssp` | [MS-DSSP] `dssetup`: the domain role of a machine and its domain's names and GUID |
 | `ironmsrpc-tsts` | [MS-TSTS] LSM session enumeration: the sessions of a server, their states and users |

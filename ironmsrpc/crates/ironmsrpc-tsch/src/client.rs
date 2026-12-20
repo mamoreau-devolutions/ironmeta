@@ -5,10 +5,12 @@ use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    EnumResponse, OPNUM_DELETE, OPNUM_ENUM_FOLDERS, OPNUM_ENUM_TASKS, OPNUM_GET_LAST_RUN_INFO, OPNUM_HIGHEST_VERSION,
-    OPNUM_REGISTER_TASK, OPNUM_RETRIEVE_TASK, OPNUM_RUN, SystemTime, TASK_SCHEDULER, delete_stub, dword_response,
-    empty_stub, enum_stub, get_last_run_info_response, get_last_run_info_stub, hresult, hresult_response,
-    register_task_response, register_task_stub, retrieve_task_response, retrieve_task_stub, run_response, run_stub,
+    EnumResponse, OPNUM_CREATE_FOLDER, OPNUM_DELETE, OPNUM_ENABLE_TASK, OPNUM_ENUM_FOLDERS, OPNUM_ENUM_TASKS,
+    OPNUM_GET_LAST_RUN_INFO, OPNUM_GET_TASK_INFO, OPNUM_HIGHEST_VERSION, OPNUM_REGISTER_TASK, OPNUM_RETRIEVE_TASK,
+    OPNUM_RUN, SystemTime, TASK_SCHEDULER, create_folder_stub, delete_stub, dword_response, empty_stub,
+    enable_task_stub, enum_stub, get_last_run_info_response, get_last_run_info_stub, get_task_info_response,
+    get_task_info_stub, hresult, hresult_response, register_task_response, register_task_stub, retrieve_task_response,
+    retrieve_task_stub, run_response, run_stub,
 };
 
 /// How many names an enumeration asks for at once.
@@ -154,5 +156,28 @@ impl<T: Transport> TaskSchedulerClient<T> {
     pub async fn delete(&self, path: &str) -> Result<()> {
         let (syntax, stub) = self.call(OPNUM_DELETE, |s| delete_stub(s, path)).await?;
         check("SchRpcDelete", hresult_response(syntax, &stub)?)
+    }
+
+    /// `SchRpcCreateFolder`: a folder at `path` with its parent's security; remove it with
+    /// [`delete`](Self::delete) once empty.
+    pub async fn create_folder(&self, path: &str) -> Result<()> {
+        let (syntax, stub) = self.call(OPNUM_CREATE_FOLDER, |s| create_folder_stub(s, path)).await?;
+        check("SchRpcCreateFolder", hresult_response(syntax, &stub)?)
+    }
+
+    /// `SchRpcGetTaskInfo`: whether the task is enabled, and its [`task_state`](crate::task_state).
+    pub async fn task_info(&self, path: &str) -> Result<(bool, u32)> {
+        let (syntax, stub) = self.call(OPNUM_GET_TASK_INFO, |s| get_task_info_stub(s, path)).await?;
+        let (enabled, state, status) = get_task_info_response(syntax, &stub)?;
+        check("SchRpcGetTaskInfo", status)?;
+        Ok((enabled != 0, state))
+    }
+
+    /// `SchRpcEnableTask`: enables or disables a task.
+    pub async fn enable(&self, path: &str, enabled: bool) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_ENABLE_TASK, |s| enable_task_stub(s, path, enabled))
+            .await?;
+        check("SchRpcEnableTask", hresult_response(syntax, &stub)?)
     }
 }

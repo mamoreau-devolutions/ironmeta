@@ -8,7 +8,8 @@
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
 use ironmsrpc_tokio::{Error, RpcClient, smb, sspi_binder};
 use ironmsrpc_tsch::{
-    PIPE, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskSchedulerClient, hresult, logon_type, register_flags, version,
+    PIPE, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskSchedulerClient, hresult, logon_type, register_flags, task_state,
+    version,
 };
 
 fn env(name: &str) -> Option<String> {
@@ -74,7 +75,42 @@ async fn list_and_read_tasks() {
         "{missing:?}"
     );
 
-    // Register a task that runs `cmd /c exit 3` as Local System, run it, read its exit code, delete it.
+    // A folder created, listed, created again and deleted.
+    let folder_name = format!("ironmsrpc-test-{}-folder", std::process::id());
+    let folder = format!(r"\{folder_name}");
+    let created = tasks.create_folder(&folder).await;
+    let twice = tasks.create_folder(&folder).await;
+    let listed = tasks.folders(r"\").await;
+    if created.is_ok() {
+        tasks.delete(&folder).await.expect("SchRpcDelete folder");
+    }
+    created.expect("SchRpcCreateFolder");
+    assert!(
+        matches!(
+            twice,
+            Err(Error::Status {
+                status: hresult::ALREADY_EXISTS,
+                ..
+            })
+        ),
+        "{twice:?}"
+    );
+    let listed = listed.expect("SchRpcEnumFolders");
+    assert!(
+        listed.iter().any(|f| f.eq_ignore_ascii_case(&folder_name)),
+        "{listed:?}"
+    );
+    assert!(
+        !tasks
+            .folders(r"\")
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&folder_name))
+    );
+
+    // Register a task that runs `cmd /c exit 3` as Local System, disable and enable it, run it, read its exit
+    // code, delete it.
     let path = format!(r"\ironmsrpc-test-{}", std::process::id());
     let registered = tasks
         .register_task(
@@ -85,6 +121,10 @@ async fn list_and_read_tasks() {
         )
         .await
         .expect("SchRpcRegisterTask");
+    let ready = tasks.task_info(&registered).await;
+    let disabled = tasks.enable(&registered, false).await;
+    let when_disabled = tasks.task_info(&registered).await;
+    let enabled = tasks.enable(&registered, true).await;
     let ran = tasks.run(&registered, &[], 0).await;
     let mut last_run = Ok(None);
     for _ in 0..50 {
@@ -96,6 +136,13 @@ async fn list_and_read_tasks() {
     }
     tasks.delete(&registered).await.expect("SchRpcDelete");
     assert!(registered.eq_ignore_ascii_case(&path), "{registered}");
+    assert_eq!(ready.expect("SchRpcGetTaskInfo"), (true, task_state::READY));
+    disabled.expect("SchRpcEnableTask false");
+    assert_eq!(
+        when_disabled.expect("SchRpcGetTaskInfo disabled"),
+        (false, task_state::DISABLED)
+    );
+    enabled.expect("SchRpcEnableTask true");
     ran.expect("SchRpcRun");
     assert_eq!(last_run.expect("SchRpcGetLastRunInfo").map(|r| r.return_code), Some(3));
     let gone = tasks.task_xml(&path).await;
