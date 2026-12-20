@@ -44,6 +44,10 @@ pub const OPNUM_QUERY_INFORMATION_GROUP: u16 = 20;
 pub const OPNUM_QUERY_INFORMATION_ALIAS: u16 = 28;
 pub const OPNUM_CREATE_USER2_IN_DOMAIN: u16 = 50;
 pub const OPNUM_DELETE_USER: u16 = 35;
+pub const OPNUM_CREATE_ALIAS_IN_DOMAIN: u16 = 14;
+pub const OPNUM_DELETE_ALIAS: u16 = 30;
+pub const OPNUM_ADD_MEMBER_TO_ALIAS: u16 = 31;
+pub const OPNUM_REMOVE_MEMBER_FROM_ALIAS: u16 = 32;
 
 /// Access rights ([MS-SAMR] 2.2.1).
 pub mod access {
@@ -65,6 +69,9 @@ pub mod access {
     pub const ALIAS_READ_INFORMATION: u32 = 0x0008;
     pub const ALIAS_LIST_MEMBERS: u32 = 0x0004;
     pub const DOMAIN_CREATE_USER: u32 = 0x0010;
+    pub const DOMAIN_CREATE_ALIAS: u32 = 0x0040;
+    pub const ALIAS_ADD_MEMBER: u32 = 0x0001;
+    pub const ALIAS_REMOVE_MEMBER: u32 = 0x0002;
     pub const DELETE: u32 = 0x0001_0000;
 }
 
@@ -849,4 +856,38 @@ pub fn create_user2_stub(
 pub fn create_user2_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(ContextHandle, u32, u32, u32)> {
     let mut d = NdrDecoder::new(syntax, stub);
     Ok((d.read_value()?, d.read_value()?, d.read_value()?, d.read_value()?))
+}
+
+/// `SamrCreateAliasInDomain` request.
+pub fn create_alias_stub(
+    syntax: NdrSyntax,
+    domain: &ContextHandle,
+    name: &str,
+    desired_access: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(domain)?;
+    e.write_value(&RpcUnicodeString::from(name))?;
+    e.write_value(&desired_access)?;
+    Ok(e.into_inner())
+}
+
+/// `SamrCreateAliasInDomain` response: the alias's handle, its RID and the NTSTATUS.
+pub fn create_alias_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(ContextHandle, u32, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?, d.read_value()?))
+}
+
+/// `SamrAddMemberToAlias` and `SamrRemoveMemberFromAlias` request.
+pub fn alias_member_stub(syntax: NdrSyntax, alias: &ContextHandle, member: &RpcSid) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(alias)?;
+    e.write_value(member)?;
+    Ok(e.into_inner())
+}
+
+/// The response of a method that returns only an NTSTATUS.
+pub fn status_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    d.read_value()
 }

@@ -230,7 +230,14 @@ async fn create_and_delete_a_user() {
     let account_domain = domains.iter().find(|d| *d != "Builtin").expect("the account domain");
     let sid = sam.lookup_domain(&server, account_domain).await.expect("lookup");
     let domain = sam
-        .open_domain(&server, &sid, access::DOMAIN_CREATE_USER | access::DOMAIN_LOOKUP)
+        .open_domain(
+            &server,
+            &sid,
+            access::DOMAIN_CREATE_USER
+                | access::DOMAIN_CREATE_ALIAS
+                | access::DOMAIN_LOOKUP
+                | access::DOMAIN_GET_ALIAS_MEMBERSHIP,
+        )
         .await
         .expect("SamrOpenDomain");
 
@@ -258,8 +265,31 @@ async fn create_and_delete_a_user() {
         .await;
     let looked_up = sam.lookup_names(&domain, &[&name]).await;
     let information = sam.user_information(&user).await;
+
+    // An alias of the same domain, with the user added and removed.
+    let user_sid = sid.with_rid(rid);
+    let (alias, alias_rid) = sam
+        .create_alias(
+            &domain,
+            &format!("{name}a"),
+            access::ALIAS_ADD_MEMBER | access::ALIAS_REMOVE_MEMBER | access::ALIAS_LIST_MEMBERS | access::DELETE,
+        )
+        .await
+        .expect("SamrCreateAliasInDomain");
+    let added = sam.add_alias_member(&alias, &user_sid).await;
+    let members = sam.alias_members(&alias).await;
+    let membership = sam.alias_membership(&domain, std::slice::from_ref(&user_sid)).await;
+    let removed = sam.remove_alias_member(&alias, &user_sid).await;
+    let after = sam.alias_members(&alias).await;
+
     // Delete before checking, so that a failed check leaves nothing behind.
+    sam.delete_alias(&alias).await.expect("SamrDeleteAlias");
     sam.delete_user(&user).await.expect("SamrDeleteUser");
+    added.expect("SamrAddMemberToAlias");
+    assert_eq!(members.expect("SamrGetMembersInAlias"), std::slice::from_ref(&user_sid));
+    assert_eq!(membership.expect("SamrGetAliasMembership"), [alias_rid]);
+    removed.expect("SamrRemoveMemberFromAlias");
+    assert!(after.expect("members after removal").is_empty());
 
     assert!(
         matches!(
