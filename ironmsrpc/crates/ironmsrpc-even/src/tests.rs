@@ -91,3 +91,17 @@ fn report_event_request() {
     // The computer name: its length leaves room for a terminator.
     assert_eq!(&stub[40..44], &[4, 0, 6, 0]);
 }
+
+#[test]
+fn log_information() {
+    use crate::{get_log_information_response, get_log_information_stub};
+
+    let stub = get_log_information_stub(NdrSyntax::Ndr20, &ironmsrpc_ndr::ContextHandle::default()).unwrap();
+    assert_eq!(&stub[20..], &[0, 0, 0, 0, 4, 0, 0, 0]);
+    // The conformant buffer (4 bytes: full), the size needed, STATUS_SUCCESS.
+    let response = [4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(
+        get_log_information_response(NdrSyntax::Ndr20, &response).unwrap(),
+        (true, 0)
+    );
+}

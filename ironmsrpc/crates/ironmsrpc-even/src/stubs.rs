@@ -28,6 +28,7 @@ pub const OPNUM_READ_ELW: u16 = 10;
 pub const OPNUM_DEREGISTER_EVENT_SOURCE: u16 = 3;
 pub const OPNUM_REGISTER_EVENT_SOURCE_W: u16 = 8;
 pub const OPNUM_REPORT_EVENT_W: u16 = 11;
+pub const OPNUM_GET_LOG_INFORMATION: u16 = 22;
 
 /// `ReadFlags` of `ElfrReadELW`: one of the first two, with one of the last two.
 pub mod read_flags {
@@ -426,4 +427,27 @@ pub fn report_event_stub(syntax: NdrSyntax, handle: &ContextHandle, event: &NewE
 pub fn report_event_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Option<u32>, Option<u32>, u32)> {
     let mut d = NdrDecoder::new(syntax, stub);
     Ok((d.read_value()?, d.read_value()?, d.read_value()?))
+}
+
+/// `ElfrGetLogInformation` request at level 0 (`EVENTLOG_FULL_INFORMATION`, 4 bytes).
+pub fn get_log_information_stub(syntax: NdrSyntax, handle: &ContextHandle) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(handle)?;
+    e.write_value(&0u32)?;
+    e.write_value(&4u32)?;
+    Ok(e.into_inner())
+}
+
+/// `ElfrGetLogInformation` response: whether the log is full, and the NTSTATUS.
+pub fn get_log_information_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(bool, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let buffer: Vec<u8> = d.read_value()?;
+    let _needed: u32 = d.read_value()?;
+    let status: u32 = d.read_value()?;
+    let full = buffer
+        .get(..4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or_default();
+    Ok((full != 0, status))
 }

@@ -6,8 +6,9 @@ use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
     EVENTLOG, EventLogRecord, MAX_READ, NewEvent, OPNUM_CLOSE_EL, OPNUM_DEREGISTER_EVENT_SOURCE,
-    OPNUM_NUMBER_OF_RECORDS, OPNUM_OLDEST_RECORD, OPNUM_OPEN_ELW, OPNUM_READ_ELW, OPNUM_REGISTER_EVENT_SOURCE_W,
-    OPNUM_REPORT_EVENT_W, ReadResponse, handle_response, handle_stub, number_response, open_elw_stub, read_elw_stub,
+    OPNUM_GET_LOG_INFORMATION, OPNUM_NUMBER_OF_RECORDS, OPNUM_OLDEST_RECORD, OPNUM_OPEN_ELW, OPNUM_READ_ELW,
+    OPNUM_REGISTER_EVENT_SOURCE_W, OPNUM_REPORT_EVENT_W, ReadResponse, get_log_information_response,
+    get_log_information_stub, handle_response, handle_stub, number_response, open_elw_stub, read_elw_stub,
     register_event_source_stub, report_event_response, report_event_stub, status,
 };
 
@@ -137,5 +138,15 @@ impl<T: Transport> EventLogClient<T> {
             .await?;
         let (_, _, status) = report_event_response(syntax, &stub)?;
         check("ElfrReportEventW", status)
+    }
+
+    /// `ElfrGetLogInformation`: whether the log is full (`EVENTLOG_FULL_INFORMATION`).
+    pub async fn is_full(&self, handle: &ContextHandle) -> Result<bool> {
+        let (syntax, stub) = self
+            .call(OPNUM_GET_LOG_INFORMATION, |s| get_log_information_stub(s, handle))
+            .await?;
+        let (full, status) = get_log_information_response(syntax, &stub)?;
+        check("ElfrGetLogInformation", status)?;
+        Ok(full)
     }
 }

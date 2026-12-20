@@ -65,6 +65,8 @@ async fn read_the_system_log() {
         .expect("ElfrReadELW seek");
     assert_eq!(first[0].record_number, oldest);
     assert!(first[0].time_written <= newest[0].time_written);
+    // The System log of a lab machine overwrites old events: never full.
+    assert!(!log.is_full(&system).await.expect("ElfrGetLogInformation"));
     log.close(&system).await.expect("ElfrCloseEL");
 
     // An event written to the Application log, then found among its newest records.
