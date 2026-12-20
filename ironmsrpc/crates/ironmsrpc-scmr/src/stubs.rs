@@ -1,0 +1,329 @@
+//! The stubs of the read-only svcctl methods ([MS-SCMR] 3.1.4).
+
+use ironmsrpc_core::{DecodeError, DecodeResult, EncodeResult, Uuid};
+use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, WideString, ndr_struct};
+use ironmsrpc_pdu::SyntaxId;
+
+/// `svcctl` v2.0.
+pub const SVCCTL: SyntaxId = SyntaxId::new(
+    Uuid::new(
+        0x367A_BB81,
+        0x9844,
+        0x35F1,
+        [0xAD, 0x32, 0x98, 0xF0, 0x38, 0x00, 0x10, 0x03],
+    ),
+    2,
+    0,
+);
+/// The well-known named pipe.
+pub const PIPE: &str = "svcctl";
+
+pub const OPNUM_CLOSE_SERVICE_HANDLE: u16 = 0;
+pub const OPNUM_QUERY_SERVICE_STATUS: u16 = 6;
+pub const OPNUM_ENUM_SERVICES_STATUS_W: u16 = 14;
+pub const OPNUM_OPEN_SC_MANAGER_W: u16 = 15;
+pub const OPNUM_OPEN_SERVICE_W: u16 = 16;
+pub const OPNUM_QUERY_SERVICE_CONFIG_W: u16 = 17;
+
+/// Access rights ([MS-SCMR] 2.2.1).
+pub mod access {
+    pub const SC_MANAGER_CONNECT: u32 = 0x0001;
+    pub const SC_MANAGER_ENUMERATE_SERVICE: u32 = 0x0004;
+    pub const SC_MANAGER_QUERY_LOCK_STATUS: u32 = 0x0010;
+    pub const SERVICE_QUERY_CONFIG: u32 = 0x0001;
+    pub const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    pub const SERVICE_ENUMERATE_DEPENDENTS: u32 = 0x0008;
+    pub const SERVICE_INTERROGATE: u32 = 0x0080;
+}
+
+/// `dwServiceType` values.
+pub mod service_type {
+    pub const KERNEL_DRIVER: u32 = 0x01;
+    pub const FILE_SYSTEM_DRIVER: u32 = 0x02;
+    pub const WIN32_OWN_PROCESS: u32 = 0x10;
+    pub const WIN32_SHARE_PROCESS: u32 = 0x20;
+    pub const INTERACTIVE_PROCESS: u32 = 0x100;
+    /// Both Win32 types, for enumeration.
+    pub const WIN32: u32 = WIN32_OWN_PROCESS | WIN32_SHARE_PROCESS;
+    pub const DRIVER: u32 = KERNEL_DRIVER | FILE_SYSTEM_DRIVER;
+}
+
+/// `dwServiceState` of an enumeration.
+pub mod service_state {
+    pub const ACTIVE: u32 = 1;
+    pub const INACTIVE: u32 = 2;
+    pub const ALL: u32 = 3;
+}
+
+/// `dwCurrentState` values.
+pub mod current_state {
+    pub const STOPPED: u32 = 1;
+    pub const START_PENDING: u32 = 2;
+    pub const STOP_PENDING: u32 = 3;
+    pub const RUNNING: u32 = 4;
+    pub const CONTINUE_PENDING: u32 = 5;
+    pub const PAUSE_PENDING: u32 = 6;
+    pub const PAUSED: u32 = 7;
+}
+
+/// `dwStartType` values.
+pub mod start_type {
+    pub const BOOT_START: u32 = 0;
+    pub const SYSTEM_START: u32 = 1;
+    pub const AUTO_START: u32 = 2;
+    pub const DEMAND_START: u32 = 3;
+    pub const DISABLED: u32 = 4;
+}
+
+/// Win32 errors the methods return.
+pub mod error {
+    pub const SUCCESS: u32 = 0;
+    pub const ACCESS_DENIED: u32 = 5;
+    pub const INVALID_HANDLE: u32 = 6;
+    pub const INSUFFICIENT_BUFFER: u32 = 122;
+    pub const MORE_DATA: u32 = 234;
+    pub const SERVICE_DOES_NOT_EXIST: u32 = 1060;
+}
+
+ndr_struct! {
+    /// `SERVICE_STATUS` ([MS-SCMR] 2.2.47).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct ServiceStatus {
+        pub service_type: u32,
+        pub current_state: u32,
+        pub controls_accepted: u32,
+        pub win32_exit_code: u32,
+        pub service_specific_exit_code: u32,
+        pub check_point: u32,
+        pub wait_hint: u32,
+    }
+}
+
+ndr_struct! {
+    /// `QUERY_SERVICE_CONFIGW` ([MS-SCMR] 2.2.15).
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct ServiceConfigNdr {
+        pub service_type: u32,
+        pub start_type: u32,
+        pub error_control: u32,
+        pub binary_path_name: Option<WideString>,
+        pub load_order_group: Option<WideString>,
+        pub tag_id: u32,
+        pub dependencies: Option<WideString>,
+        pub service_start_name: Option<WideString>,
+        pub display_name: Option<WideString>,
+    }
+}
+
+/// The configuration of a service.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServiceConfig {
+    pub service_type: u32,
+    pub start_type: u32,
+    pub error_control: u32,
+    pub binary_path_name: String,
+    pub load_order_group: String,
+    pub tag_id: u32,
+    /// Services and groups (`+` prefixed) this one depends on.
+    pub dependencies: Vec<String>,
+    pub service_start_name: String,
+    pub display_name: String,
+}
+
+fn string(s: Option<WideString>) -> String {
+    s.map(|s| s.0).unwrap_or_default()
+}
+
+impl From<ServiceConfigNdr> for ServiceConfig {
+    fn from(c: ServiceConfigNdr) -> Self {
+        Self {
+            service_type: c.service_type,
+            start_type: c.start_type,
+            error_control: c.error_control,
+            binary_path_name: string(c.binary_path_name),
+            load_order_group: string(c.load_order_group),
+            tag_id: c.tag_id,
+            // A double-null-terminated list; RQueryServiceConfigW separates the names with '/' on the wire.
+            dependencies: string(c.dependencies)
+                .split(['/', '\0'])
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect(),
+            service_start_name: string(c.service_start_name),
+            display_name: string(c.display_name),
+        }
+    }
+}
+
+/// `ROpenSCManagerW` request: `lpMachineName`, `lpDatabaseName` (null: `ServicesActive`), access.
+pub fn open_sc_manager_stub(
+    syntax: NdrSyntax,
+    machine_name: Option<&str>,
+    desired_access: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&machine_name.map(WideString::from))?;
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&desired_access)?;
+    Ok(e.into_inner())
+}
+
+/// `ROpenServiceW` request.
+pub fn open_service_stub(
+    syntax: NdrSyntax,
+    sc_manager: &ContextHandle,
+    service_name: &str,
+    desired_access: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(sc_manager)?;
+    e.write_value(&WideString::from(service_name))?;
+    e.write_value(&desired_access)?;
+    Ok(e.into_inner())
+}
+
+/// The response of a method that returns a context handle and a Win32 error (`ROpenSCManagerW`,
+/// `ROpenServiceW`, `RCloseServiceHandle`).
+pub fn handle_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(ContextHandle, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// A request whose only parameter is a context handle (`RCloseServiceHandle`, `RQueryServiceStatus`).
+pub fn handle_stub(syntax: NdrSyntax, handle: &ContextHandle) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(handle)?;
+    Ok(e.into_inner())
+}
+
+/// `RQueryServiceStatus` response.
+pub fn query_service_status_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(ServiceStatus, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// The largest `cbBufSize` of `RQueryServiceConfigW`.
+pub const MAX_CONFIG_BUFFER: u32 = 8 * 1024;
+
+/// `RQueryServiceConfigW` request.
+pub fn query_service_config_stub(syntax: NdrSyntax, service: &ContextHandle, buf_size: u32) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(service)?;
+    e.write_value(&buf_size)?;
+    Ok(e.into_inner())
+}
+
+/// `RQueryServiceConfigW` response: the configuration, `pcbBytesNeeded` and the Win32 error.
+pub fn query_service_config_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(ServiceConfig, u32, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let config: ServiceConfigNdr = d.read_value()?;
+    Ok((config.into(), d.read_value()?, d.read_value()?))
+}
+
+/// The largest `cbBufSize` of `REnumServicesStatusW`.
+pub const MAX_ENUM_BUFFER: u32 = 256 * 1024;
+
+/// `REnumServicesStatusW` request.
+pub fn enum_services_status_stub(
+    syntax: NdrSyntax,
+    sc_manager: &ContextHandle,
+    service_type: u32,
+    service_state: u32,
+    buf_size: u32,
+    resume_index: Option<u32>,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(sc_manager)?;
+    e.write_value(&service_type)?;
+    e.write_value(&service_state)?;
+    e.write_value(&buf_size)?;
+    e.write_value(&resume_index)?;
+    Ok(e.into_inner())
+}
+
+/// A service of an enumeration (`ENUM_SERVICE_STATUSW`, [MS-SCMR] 2.2.11).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EnumServiceStatus {
+    pub service_name: String,
+    pub display_name: String,
+    pub status: ServiceStatus,
+}
+
+/// `REnumServicesStatusW` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumServicesStatusResponse {
+    pub services: Vec<EnumServiceStatus>,
+    pub bytes_needed: u32,
+    pub resume_index: Option<u32>,
+    /// `ERROR_MORE_DATA` when more services follow from `resume_index`.
+    pub error: u32,
+}
+
+const ENTRY_SIZE: usize = 36;
+
+/// Reads a null-terminated UTF-16 string at `offset` of the enumeration buffer.
+fn buffer_string(buffer: &[u8], offset: u32) -> DecodeResult<String> {
+    let start = offset as usize;
+    let tail = buffer
+        .get(start..)
+        .ok_or_else(|| DecodeError::invalid_field("ENUM_SERVICE_STATUSW", "string offset", format!("{offset}")))?;
+    let units: Vec<u16> = tail
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16(&units).map_err(|e| DecodeError::invalid_field("ENUM_SERVICE_STATUSW", "string", e.to_string()))
+}
+
+/// Parses the `lpBuffer` of `REnumServicesStatusW`: `count` entries whose strings are offsets into the buffer.
+pub fn parse_enum_buffer(buffer: &[u8], count: u32) -> DecodeResult<Vec<EnumServiceStatus>> {
+    let u32_at = |at: usize| -> DecodeResult<u32> {
+        buffer
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or_else(|| DecodeError::not_enough_bytes("ENUM_SERVICE_STATUSW", buffer.len(), at + 4))
+    };
+    let mut services = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        let at = i * ENTRY_SIZE;
+        let field = |n: usize| u32_at(at + 8 + 4 * n);
+        services.push(EnumServiceStatus {
+            service_name: buffer_string(buffer, u32_at(at)?)?,
+            display_name: buffer_string(buffer, u32_at(at + 4)?)?,
+            status: ServiceStatus {
+                service_type: field(0)?,
+                current_state: field(1)?,
+                controls_accepted: field(2)?,
+                win32_exit_code: field(3)?,
+                service_specific_exit_code: field(4)?,
+                check_point: field(5)?,
+                wait_hint: field(6)?,
+            },
+        });
+    }
+    Ok(services)
+}
+
+impl EnumServicesStatusResponse {
+    pub fn from_stub(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<Self> {
+        let mut d = NdrDecoder::new(syntax, stub);
+        let buffer: Vec<u8> = d.read_value()?;
+        let bytes_needed: u32 = d.read_value()?;
+        let returned: u32 = d.read_value()?;
+        let resume_index: Option<u32> = d.read_value()?;
+        let error: u32 = d.read_value()?;
+        let services = if error == error::SUCCESS || error == error::MORE_DATA {
+            parse_enum_buffer(&buffer, returned)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            services,
+            bytes_needed,
+            resume_index,
+            error,
+        })
+    }
+}

@@ -1,0 +1,104 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::wildcard_imports)]
+
+use ironmsrpc_core::Uuid;
+use ironmsrpc_ndr::{ContextHandle, NdrEncoder, NdrSyntax, WideString};
+
+use crate::*;
+
+const HANDLE: ContextHandle = ContextHandle {
+    attributes: 0,
+    uuid: Uuid::new(1, 2, 3, [4; 8]),
+};
+
+#[test]
+fn open_requests() {
+    let stub = open_sc_manager_stub(NdrSyntax::Ndr20, None, access::SC_MANAGER_CONNECT).unwrap();
+    assert_eq!(stub, [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+
+    let stub = open_service_stub(NdrSyntax::Ndr20, &HANDLE, "Dnscache", access::SERVICE_QUERY_STATUS).unwrap();
+    assert_eq!(&stub[..20], &[&[0u8; 4][..], &HANDLE.uuid.to_le_bytes()].concat());
+    // The service name is a [string] array (no pointer): counts, then 9 characters with the terminator.
+    assert_eq!(&stub[20..32], &[9, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0]);
+    assert_eq!(&stub[32..34], b"D\0");
+    assert_eq!(&stub[stub.len() - 4..], &4u32.to_le_bytes());
+
+    let mut e = NdrEncoder::new(NdrSyntax::Ndr64);
+    e.write_value(&HANDLE).unwrap();
+    e.write_value(&0u32).unwrap();
+    assert_eq!(handle_response(NdrSyntax::Ndr64, &e.into_inner()).unwrap(), (HANDLE, 0));
+}
+
+#[test]
+fn service_config() {
+    let ndr = ServiceConfigNdr {
+        service_type: service_type::WIN32_SHARE_PROCESS,
+        start_type: start_type::AUTO_START,
+        error_control: 1,
+        binary_path_name: Some(WideString::from("C:\\Windows\\system32\\svchost.exe -k NetworkService")),
+        load_order_group: Some(WideString::from("TDI")),
+        tag_id: 0,
+        dependencies: Some(WideString::from("nsi/Tdx/")),
+        service_start_name: Some(WideString::from("NT AUTHORITY\\NetworkService")),
+        display_name: Some(WideString::from("DNS Client")),
+    };
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&ndr).unwrap();
+        e.write_value(&1000u32).unwrap();
+        e.write_value(&0u32).unwrap();
+        let (config, needed, status) = query_service_config_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!((needed, status), (1000, 0));
+        assert_eq!(config.dependencies, vec!["nsi", "Tdx"]);
+        assert_eq!(config.display_name, "DNS Client");
+        assert_eq!(config.start_type, start_type::AUTO_START);
+    }
+}
+
+fn utf16z(s: &str) -> Vec<u8> {
+    s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+}
+
+#[test]
+fn enum_services() {
+    let stub = enum_services_status_stub(
+        NdrSyntax::Ndr20,
+        &HANDLE,
+        service_type::WIN32,
+        service_state::ALL,
+        MAX_ENUM_BUFFER,
+        Some(0),
+    )
+    .unwrap();
+    assert_eq!(&stub[20..32], &[0x30, 0, 0, 0, 3, 0, 0, 0, 0, 0, 4, 0]);
+    assert_eq!(&stub[32..], &[0, 0, 2, 0, 0, 0, 0, 0]);
+
+    // Two entries, then their strings, as the server lays them out.
+    let names = ["Dnscache", "DNS Client", "W32Time", "Windows Time"];
+    let mut strings = Vec::new();
+    let mut offsets = Vec::new();
+    for name in names {
+        offsets.push(u32::try_from(72 + strings.len()).unwrap());
+        strings.extend(utf16z(name));
+    }
+    let mut buffer = Vec::new();
+    for (i, state) in [current_state::RUNNING, current_state::STOPPED].into_iter().enumerate() {
+        buffer.extend(offsets[2 * i].to_le_bytes());
+        buffer.extend(offsets[2 * i + 1].to_le_bytes());
+        for value in [0x20, state, 0, 0, 0, 0, 0] {
+            buffer.extend(u32::to_le_bytes(value));
+        }
+    }
+    buffer.extend(strings);
+    let mut e = NdrEncoder::new(NdrSyntax::Ndr20);
+    e.write_value(&buffer).unwrap();
+    e.write_value(&u32::try_from(buffer.len()).unwrap()).unwrap();
+    e.write_value(&2u32).unwrap();
+    e.write_value(&Some(0u32)).unwrap();
+    e.write_value(&0u32).unwrap();
+    let response = EnumServicesStatusResponse::from_stub(NdrSyntax::Ndr20, &e.into_inner()).unwrap();
+    assert_eq!(response.services.len(), 2);
+    assert_eq!(response.services[0].service_name, "Dnscache");
+    assert_eq!(response.services[1].display_name, "Windows Time");
+    assert_eq!(response.services[1].status.current_state, current_state::STOPPED);
+    assert!(parse_enum_buffer(&buffer, 3).is_err());
+}

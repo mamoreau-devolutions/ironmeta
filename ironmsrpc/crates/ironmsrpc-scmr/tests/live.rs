@@ -1,0 +1,108 @@
+//! Live, read-only tests against a Windows server. They do nothing unless `IRONMSRPC_TEST_SERVER`,
+//! `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. The TCP test also needs
+//! `IRONMSRPC_TEST_SCMR_TCP=1`: Windows Firewall blocks svcctl's dynamic port unless the "Remote Service
+//! Management (RPC)" rule is enabled.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use ironmsrpc_scmr::{SVCCTL, ScmClient, access, current_state, service_state, service_type};
+use ironmsrpc_tokio::connector::{BindConfig, Credentials};
+use ironmsrpc_tokio::{RpcClient, Transport, epm, smb, sspi_binder};
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
+fn settings() -> Option<(String, String, String)> {
+    let server = env("IRONMSRPC_TEST_SERVER")?;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    Some((server, env("IRONMSRPC_TEST_USER")?, env("IRONMSRPC_TEST_PASSWORD")?))
+}
+
+async fn exercise<T: Transport>(scm: &ScmClient<T>) {
+    let manager = scm
+        .open_sc_manager(access::SC_MANAGER_CONNECT | access::SC_MANAGER_ENUMERATE_SERVICE)
+        .await
+        .expect("ROpenSCManagerW");
+    let services = scm
+        .enum_services(&manager, service_type::WIN32, service_state::ALL)
+        .await
+        .expect("REnumServicesStatusW");
+    assert!(services.len() > 50, "only {} services", services.len());
+    // The RPC endpoint mapper runs on every Windows host.
+    let rpcss = services
+        .iter()
+        .find(|s| s.service_name.eq_ignore_ascii_case("RpcSs"))
+        .expect("RpcSs");
+    assert_eq!(rpcss.status.current_state, current_state::RUNNING);
+
+    let service = scm
+        .open_service(
+            &manager,
+            "RpcSs",
+            access::SERVICE_QUERY_STATUS | access::SERVICE_QUERY_CONFIG,
+        )
+        .await
+        .expect("ROpenServiceW");
+    let status = scm.query_status(&service).await.expect("RQueryServiceStatus");
+    assert_eq!(status.current_state, current_state::RUNNING);
+    let config = scm.query_config(&service).await.expect("RQueryServiceConfigW");
+    assert!(config.binary_path_name.to_ascii_lowercase().contains("svchost"));
+    assert!(!config.display_name.is_empty());
+    scm.close(&service).await.expect("close the service");
+
+    let missing = scm
+        .open_service(&manager, "NoSuchService", access::SERVICE_QUERY_STATUS)
+        .await;
+    assert!(matches!(
+        missing,
+        Err(ironmsrpc_tokio::Error::Status { status: 1060, .. })
+    ));
+    scm.close(&manager).await.expect("close the manager");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn services_over_tcp() {
+    let Some((server, user, password)) = settings() else {
+        return;
+    };
+    if env("IRONMSRPC_TEST_SCMR_TCP").is_none() {
+        return;
+    }
+    let binder = sspi_binder(
+        BindConfig::new(vec![SVCCTL]),
+        &Credentials::new(user, password),
+        &format!("host/{server}"),
+    )
+    .unwrap();
+    let rpc = epm::connect_tcp_mapped(&server, SVCCTL, binder)
+        .await
+        .expect("bind svcctl");
+    exercise(&ScmClient::new(rpc)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn services_over_named_pipe() {
+    let Some((server, user, password)) = settings() else {
+        return;
+    };
+    let client = smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
+        .await
+        .expect("SMB connect");
+    let session = client
+        .authenticate(&smb::Credentials::new(user, password))
+        .await
+        .expect("SMB session");
+    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    // The SMB session authenticates the pipe: the RPC layer needs none.
+    let binder = ironmsrpc_tokio::connector::Binder::new(BindConfig::new(vec![SVCCTL])).unwrap();
+    let rpc = RpcClient::connect_pipe(&ipc, ironmsrpc_scmr::PIPE, binder)
+        .await
+        .expect("bind svcctl");
+    let scm = ScmClient::new(rpc);
+    exercise(&scm).await;
+    scm.into_rpc().close().await.unwrap();
+}

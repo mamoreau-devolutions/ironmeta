@@ -1167,6 +1167,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironmsrpc-scmr"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-tokio",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ironmsrpc-tokio"
 version = "0.1.0"
 dependencies = [

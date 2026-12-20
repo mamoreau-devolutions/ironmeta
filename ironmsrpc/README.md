@@ -9,9 +9,10 @@ sequence are sans-I/O, and the I/O layer is a thin driver on top.
 (`ironmsrpc-connector`: bind and alter context, NDR64 preference, bind time feature negotiation, NTLM, Kerberos
 and SPNEGO through sspi-rs, packet integrity and privacy with header signing, fragmentation and reassembly, and
 an endpoint mapper client) and DCOM (`ironmsrpc-dcom`: object references, activation through
-`IRemoteSCMActivator`, and `IActivation` for servers older than COM 5.6, OXID resolution, `IRemUnknown`), and the Tokio driver (`ironmsrpc-tokio`: TCP with the
-endpoint mapper, SMB named pipes through ironsmb, RPC over HTTP v2 through an RPC proxy or straight to the
-server's `ncacn_http` endpoint, and a DCOM client with background pinging).
+`IRemoteSCMActivator`, and `IActivation` for servers older than COM 5.6, OXID resolution, `IRemUnknown`), and
+the Tokio driver (`ironmsrpc-tokio`: TCP with the endpoint mapper, SMB named pipes through ironsmb, RPC over
+HTTP v2 through an RPC proxy or straight to the server's `ncacn_http` endpoint, and a DCOM client with
+background pinging).
 
 ## Planned scope
 
@@ -26,7 +27,7 @@ server's `ncacn_http` endpoint, and a DCOM client with background pinging).
 ## Testing
 
 ```sh
-cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio
+cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr
 ```
 
 The tests check round trips and known byte layouts: the examples of [MS-RPCE] section 4 (`RPC_UNICODE_STRING`,
@@ -38,13 +39,17 @@ downgrade detection, `ept_map` stubs. The DCOM tests cover the `OBJREF` formats,
 serialization, the activation properties BLOB in both directions and the stubs of the object exporter and
 `IRemUnknown`.
 
-The live tests of `ironmsrpc-connector` (`tests/live.rs`) run an endpoint mapper lookup against a Windows
-domain controller, without authentication and with NTLM, Kerberos and SPNEGO at each authentication level. Those
-of `ironmsrpc-dcom` call `ServerAlive2`, activate the WMI service (`WbemLevel1Login`), resolve its OXID, and call
+The live tests of `ironmsrpc-connector` (`tests/live.rs`) run an endpoint mapper lookup against a Windows domain
+controller, without authentication and with NTLM, Kerberos and SPNEGO at each authentication level. Those of
+`ironmsrpc-dcom` call `ServerAlive2`, activate the WMI service (`WbemLevel1Login`), resolve its OXID, and call
 `RemQueryInterface` and `RemRelease` on its exporter, with NTLM (any Windows host where the user is an
 administrator). Those of `ironmsrpc-tokio` map an endpoint over TCP and over the `epmapper` named pipe, and run
 concurrent calls on one sealed connection, RPC over HTTP v2 and v1 to the endpoint mapper's port 593 (sealed,
-past the flow control window), and the DCOM client: activation (also through `IActivation`), concurrent `QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. They pass without doing anything unless configured:
+past the flow control window), and the DCOM client: activation (also through `IActivation`), concurrent
+`QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. Those of `ironmsrpc-scmr` enumerate the
+services and query `RpcSs` over the `svcctl` named pipe, and over TCP when `IRONMSRPC_TEST_SCMR_TCP=1` (Windows
+Firewall blocks svcctl's dynamic port unless the "Remote Service Management (RPC)" rule is enabled). They pass
+without doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -81,6 +86,7 @@ past the flow control window), and the DCOM client: activation (also through `IA
 | `ironmsrpc-connector` | sans-I/O bind, authentication, packet protection, fragmentation; endpoint mapper |
 | `ironmsrpc-dcom` | [MS-DCOM]: object references, activation, OXID resolution, `IRemUnknown` |
 | `ironmsrpc-tokio` | Tokio driver: TCP, named pipe and HTTP transports, endpoint mapper, DCOM client with pinging |
+| `ironmsrpc-scmr` | [MS-SCMR] `svcctl`, read-only: open, close, query status and configuration, enumerate services |
 | `ironmsrpc` | meta crate |
 
 ## License
@@ -95,3 +101,4 @@ option.
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [sspi-rs]: https://github.com/Devolutions/sspi-rs
 [ironsmb]: ../ironsmb
+[MS-SCMR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-scmr/
