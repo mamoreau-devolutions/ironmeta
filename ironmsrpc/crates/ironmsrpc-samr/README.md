@@ -2,7 +2,8 @@
 
 A read-only part of the Security Account Manager Remote Protocol ([MS-SAMR], interface `samr` v1.0) on top of
 IronMSRPC: `SamrConnect`, `SamrCloseHandle`, `SamrEnumerateDomainsInSamServer`, `SamrLookupDomainInSamServer`,
-`SamrOpenDomain`, `SamrEnumerateUsersInDomain`, `SamrEnumerateGroupsInDomain`, `SamrEnumerateAliasesInDomain`,
+`SamrOpenDomain`, `SamrQueryInformationDomain2` (password and lockout policies, general information),
+`SamrEnumerateUsersInDomain`, `SamrEnumerateGroupsInDomain`, `SamrEnumerateAliasesInDomain`,
 `SamrLookupNamesInDomain`, `SamrLookupIdsInDomain`, `SamrOpenUser`, `SamrQueryInformationUser2`
 (`UserAllInformation`: names, account control, logon and password times and counts), `SamrGetGroupsForUser`,
 `SamrOpenGroup`, `SamrGetMembersInGroup`, `SamrOpenAlias`, `SamrGetMembersInAlias` and `SamrGetAliasMembership`,

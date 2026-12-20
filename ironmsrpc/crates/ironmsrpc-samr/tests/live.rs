@@ -4,7 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ironmsrpc_samr::{
-    PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, SAMR, SamClient, access, account, rid, sid_type, user_account_control,
+    DomainInfoBuffer, PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, SAMR, SamClient, access, account,
+    domain_information_class, rid, sid_type, user_account_control,
 };
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{RpcClient, smb};
@@ -52,9 +53,43 @@ async fn domains_and_users() {
     assert_eq!(builtin.to_string(), "S-1-5-32");
 
     let domain = sam
-        .open_domain(&server, &sid, access::DOMAIN_LIST_ACCOUNTS | access::DOMAIN_LOOKUP)
+        .open_domain(
+            &server,
+            &sid,
+            access::DOMAIN_LIST_ACCOUNTS
+                | access::DOMAIN_LOOKUP
+                | access::DOMAIN_READ_PASSWORD_PARAMETERS
+                | access::DOMAIN_READ_OTHER_PARAMETERS,
+        )
         .await
         .expect("SamrOpenDomain");
+    // The policies of the account domain, and its counts.
+    let DomainInfoBuffer::Password(password) = sam
+        .domain_information(&domain, domain_information_class::PASSWORD)
+        .await
+        .expect("SamrQueryInformationDomain2 password")
+    else {
+        panic!("password arm");
+    };
+    assert!(password.max_password_age.get() <= 0, "{password:?}");
+    let DomainInfoBuffer::Lockout(lockout) = sam
+        .domain_information(&domain, domain_information_class::LOCKOUT)
+        .await
+        .expect("SamrQueryInformationDomain2 lockout")
+    else {
+        panic!("lockout arm");
+    };
+    assert!(lockout.lockout_duration <= 0, "{lockout:?}");
+    let DomainInfoBuffer::General(general) = sam
+        .domain_information(&domain, domain_information_class::GENERAL)
+        .await
+        .expect("SamrQueryInformationDomain2 general")
+    else {
+        panic!("general arm");
+    };
+    assert_eq!(general.domain_name.0.as_deref(), Some(account_domain.as_str()));
+    assert!(general.user_count > 0, "{general:?}");
+
     let users = sam
         .enumerate_users(&domain, account::ALL)
         .await

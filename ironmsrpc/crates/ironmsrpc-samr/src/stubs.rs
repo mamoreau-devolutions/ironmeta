@@ -39,6 +39,7 @@ pub const OPNUM_GET_MEMBERS_IN_GROUP: u16 = 25;
 pub const OPNUM_OPEN_ALIAS: u16 = 27;
 pub const OPNUM_GET_MEMBERS_IN_ALIAS: u16 = 33;
 pub const OPNUM_QUERY_INFORMATION_USER2: u16 = 47;
+pub const OPNUM_QUERY_INFORMATION_DOMAIN2: u16 = 46;
 
 /// Access rights ([MS-SAMR] 2.2.1).
 pub mod access {
@@ -46,6 +47,7 @@ pub mod access {
     pub const SAM_SERVER_ENUMERATE_DOMAINS: u32 = 0x0010;
     pub const SAM_SERVER_LOOKUP_DOMAIN: u32 = 0x0020;
     pub const DOMAIN_READ_OTHER_PARAMETERS: u32 = 0x0004;
+    pub const DOMAIN_READ_PASSWORD_PARAMETERS: u32 = 0x0001;
     pub const DOMAIN_LIST_ACCOUNTS: u32 = 0x0100;
     pub const DOMAIN_LOOKUP: u32 = 0x0200;
     pub const USER_READ_GENERAL: u32 = 0x0001;
@@ -647,4 +649,96 @@ pub fn query_information_user2_response(
     let buffer: Option<UserInfoBuffer> = d.read_value()?;
     let status = d.read_value()?;
     Ok((buffer.map(|UserInfoBuffer::All(all)| all), status))
+}
+
+/// `DOMAIN_INFORMATION_CLASS` values this crate decodes.
+pub mod domain_information_class {
+    pub const PASSWORD: u16 = 1;
+    pub const GENERAL: u16 = 2;
+    pub const LOCKOUT: u16 = 12;
+}
+
+/// `PasswordProperties` bits.
+pub mod password_properties {
+    pub const COMPLEX: u32 = 0x0000_0001;
+    pub const NO_ANON_CHANGE: u32 = 0x0000_0002;
+    pub const NO_CLEAR_CHANGE: u32 = 0x0000_0004;
+    pub const LOCKOUT_ADMINS: u32 = 0x0000_0008;
+    pub const STORE_CLEARTEXT: u32 = 0x0000_0010;
+    pub const REFUSE_PASSWORD_CHANGE: u32 = 0x0000_0020;
+}
+
+ndr_struct! {
+    /// `DOMAIN_PASSWORD_INFORMATION`. Ages are negative intervals in 100 ns units (`i64::MIN` for never).
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct DomainPasswordInformation {
+        pub min_password_length: u16,
+        pub password_history_length: u16,
+        /// [`password_properties`] bits.
+        pub password_properties: u32,
+        pub max_password_age: OldLargeInteger,
+        pub min_password_age: OldLargeInteger,
+    }
+}
+
+ndr_struct! {
+    /// `SAMPR_DOMAIN_GENERAL_INFORMATION`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct DomainGeneralInformation {
+        pub force_logoff: OldLargeInteger,
+        pub oem_information: RpcUnicodeString,
+        pub domain_name: RpcUnicodeString,
+        pub replica_source_node_name: RpcUnicodeString,
+        pub domain_modified_count: OldLargeInteger,
+        pub domain_server_state: u32,
+        pub domain_server_role: u32,
+        pub uas_compatibility_required: u8,
+        pub user_count: u32,
+        pub group_count: u32,
+        pub alias_count: u32,
+    }
+}
+
+ndr_struct! {
+    /// `SAMPR_DOMAIN_LOCKOUT_INFORMATION`. Times are negative intervals in 100 ns units.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct DomainLockoutInformation {
+        pub lockout_duration: i64,
+        pub lockout_observation_window: i64,
+        /// 0: accounts never lock out.
+        pub lockout_threshold: u16,
+    }
+}
+
+ndr_union! {
+    /// The arms of `SAMPR_DOMAIN_INFO_BUFFER` this crate decodes.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum DomainInfoBuffer: NdrEnum {
+        1 => Password(DomainPasswordInformation),
+        2 => General(DomainGeneralInformation),
+        12 => Lockout(DomainLockoutInformation),
+    }
+}
+
+impl Default for DomainInfoBuffer {
+    fn default() -> Self {
+        Self::Password(DomainPasswordInformation::default())
+    }
+}
+
+/// `SamrQueryInformationDomain2` request for a [`domain_information_class`].
+pub fn query_information_domain2_stub(syntax: NdrSyntax, domain: &ContextHandle, class: u16) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(domain)?;
+    e.write_value(&NdrEnum(class))?;
+    Ok(e.into_inner())
+}
+
+/// `SamrQueryInformationDomain2` response: the information and the NTSTATUS.
+pub fn query_information_domain2_response(
+    syntax: NdrSyntax,
+    stub: &[u8],
+) -> DecodeResult<(Option<DomainInfoBuffer>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
 }

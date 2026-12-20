@@ -168,3 +168,37 @@ fn user_all_information() {
         assert_eq!(decoded.password_last_set.get(), 0x01DA_0000_8000_0000);
     }
 }
+
+#[test]
+fn domain_information() {
+    use crate::{
+        DomainInfoBuffer, DomainLockoutInformation, DomainPasswordInformation, OldLargeInteger,
+        query_information_domain2_response,
+    };
+
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        for info in [
+            DomainInfoBuffer::Password(DomainPasswordInformation {
+                min_password_length: 7,
+                password_history_length: 24,
+                password_properties: 1,
+                max_password_age: OldLargeInteger {
+                    low_part: 0,
+                    high_part: -1,
+                },
+                ..DomainPasswordInformation::default()
+            }),
+            DomainInfoBuffer::Lockout(DomainLockoutInformation {
+                lockout_duration: -18_000_000_000,
+                lockout_observation_window: -18_000_000_000,
+                lockout_threshold: 5,
+            }),
+        ] {
+            let mut e = NdrEncoder::new(syntax);
+            e.write_value(&Some(info.clone())).unwrap();
+            e.write_value(&0u32).unwrap();
+            let (decoded, status) = query_information_domain2_response(syntax, &e.into_inner()).unwrap();
+            assert_eq!((decoded, status), (Some(info), 0));
+        }
+    }
+}

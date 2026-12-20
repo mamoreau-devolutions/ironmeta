@@ -5,17 +5,18 @@ use ironmsrpc_ndr::{ContextHandle, NdrSyntax, RpcSid};
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    Entry, EnumerationResponse, GroupMembership, LookedUp, OPNUM_CLOSE_HANDLE, OPNUM_CONNECT,
+    DomainInfoBuffer, Entry, EnumerationResponse, GroupMembership, LookedUp, OPNUM_CLOSE_HANDLE, OPNUM_CONNECT,
     OPNUM_ENUMERATE_ALIASES_IN_DOMAIN, OPNUM_ENUMERATE_DOMAINS_IN_SAM_SERVER, OPNUM_ENUMERATE_GROUPS_IN_DOMAIN,
     OPNUM_ENUMERATE_USERS_IN_DOMAIN, OPNUM_GET_ALIAS_MEMBERSHIP, OPNUM_GET_GROUPS_FOR_USER, OPNUM_GET_MEMBERS_IN_ALIAS,
     OPNUM_GET_MEMBERS_IN_GROUP, OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER, OPNUM_LOOKUP_IDS_IN_DOMAIN,
     OPNUM_LOOKUP_NAMES_IN_DOMAIN, OPNUM_OPEN_ALIAS, OPNUM_OPEN_DOMAIN, OPNUM_OPEN_GROUP, OPNUM_OPEN_USER,
-    OPNUM_QUERY_INFORMATION_USER2, SAMR, UserAllInformation, connect_stub, enumerate_domains_stub, enumerate_stub,
-    enumerate_users_stub, get_alias_membership_response, get_alias_membership_stub, get_groups_for_user_response,
-    get_members_in_alias_response, get_members_in_group_response, handle_response, handle_stub, lookup_domain_response,
-    lookup_domain_stub, lookup_ids_response, lookup_ids_stub, lookup_names_response, lookup_names_stub,
-    open_account_stub, open_domain_stub, open_user_stub, query_information_user2_response,
-    query_information_user2_stub, status,
+    OPNUM_QUERY_INFORMATION_DOMAIN2, OPNUM_QUERY_INFORMATION_USER2, SAMR, UserAllInformation, connect_stub,
+    enumerate_domains_stub, enumerate_stub, enumerate_users_stub, get_alias_membership_response,
+    get_alias_membership_stub, get_groups_for_user_response, get_members_in_alias_response,
+    get_members_in_group_response, handle_response, handle_stub, lookup_domain_response, lookup_domain_stub,
+    lookup_ids_response, lookup_ids_stub, lookup_names_response, lookup_names_stub, open_account_stub,
+    open_domain_stub, open_user_stub, query_information_domain2_response, query_information_domain2_stub,
+    query_information_user2_response, query_information_user2_stub, status,
 };
 
 /// How much an enumeration call asks for at once.
@@ -286,5 +287,18 @@ impl<T: Transport> SamClient<T> {
         let (information, status) = query_information_user2_response(syntax, &stub)?;
         check("SamrQueryInformationUser2", status)?;
         information.ok_or_else(|| Error::Protocol(String::from("SamrQueryInformationUser2 returned nothing")))
+    }
+
+    /// `SamrQueryInformationDomain2` for a [`domain_information_class`](crate::domain_information_class): the
+    /// password policy needs `DOMAIN_READ_PASSWORD_PARAMETERS`, the others `DOMAIN_READ_OTHER_PARAMETERS`.
+    pub async fn domain_information(&self, domain: &ContextHandle, class: u16) -> Result<DomainInfoBuffer> {
+        let (syntax, stub) = self
+            .call(OPNUM_QUERY_INFORMATION_DOMAIN2, |s| {
+                query_information_domain2_stub(s, domain, class)
+            })
+            .await?;
+        let (information, status) = query_information_domain2_response(syntax, &stub)?;
+        check("SamrQueryInformationDomain2", status)?;
+        information.ok_or_else(|| Error::Protocol(String::from("SamrQueryInformationDomain2 returned nothing")))
     }
 }
