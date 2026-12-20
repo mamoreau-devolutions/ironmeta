@@ -35,6 +35,14 @@ pub const OPNUM_ENUMERATE_ACCOUNTS: u16 = 11;
 pub const OPNUM_ENUMERATE_TRUSTED_DOMAINS_EX: u16 = 50;
 pub const OPNUM_ADD_ACCOUNT_RIGHTS: u16 = 37;
 pub const OPNUM_REMOVE_ACCOUNT_RIGHTS: u16 = 38;
+pub const OPNUM_CREATE_ACCOUNT: u16 = 10;
+pub const OPNUM_OPEN_ACCOUNT: u16 = 17;
+pub const OPNUM_ENUMERATE_PRIVILEGES_ACCOUNT: u16 = 18;
+pub const OPNUM_GET_SYSTEM_ACCESS_ACCOUNT: u16 = 23;
+pub const OPNUM_SET_SYSTEM_ACCESS_ACCOUNT: u16 = 24;
+pub const OPNUM_LOOKUP_PRIVILEGE_VALUE: u16 = 31;
+pub const OPNUM_LOOKUP_PRIVILEGE_NAME: u16 = 32;
+pub const OPNUM_DELETE_OBJECT: u16 = 34;
 
 /// `LSA_CLIENT_REVISION_2`: the client understands the `*_EX` translations.
 pub const CLIENT_REVISION_2: u32 = 2;
@@ -44,6 +52,24 @@ pub mod access {
     pub const POLICY_VIEW_LOCAL_INFORMATION: u32 = 0x0000_0001;
     pub const POLICY_LOOKUP_NAMES: u32 = 0x0000_0800;
     pub const POLICY_CREATE_ACCOUNT: u32 = 0x0000_0010;
+    pub const ACCOUNT_VIEW: u32 = 0x0000_0001;
+    pub const ACCOUNT_ADJUST_PRIVILEGES: u32 = 0x0000_0002;
+    pub const ACCOUNT_ADJUST_SYSTEM_ACCESS: u32 = 0x0000_0008;
+    pub const DELETE: u32 = 0x0001_0000;
+}
+
+/// The `POLICY_MODE_*` system access bits of an account object (the logon rights).
+pub mod system_access {
+    pub const INTERACTIVE: u32 = 0x0000_0001;
+    pub const NETWORK: u32 = 0x0000_0002;
+    pub const BATCH: u32 = 0x0000_0004;
+    pub const SERVICE: u32 = 0x0000_0010;
+    pub const DENY_INTERACTIVE: u32 = 0x0000_0040;
+    pub const DENY_NETWORK: u32 = 0x0000_0080;
+    pub const DENY_BATCH: u32 = 0x0000_0100;
+    pub const DENY_SERVICE: u32 = 0x0000_0200;
+    pub const REMOTE_INTERACTIVE: u32 = 0x0000_0400;
+    pub const DENY_REMOTE_INTERACTIVE: u32 = 0x0000_0800;
 }
 
 /// NTSTATUS values the methods return.
@@ -58,6 +84,7 @@ pub mod status {
     pub const NO_MORE_ENTRIES: u32 = 0x8000_001A;
     /// More entries follow from the enumeration context.
     pub const MORE_ENTRIES: u32 = 0x0000_0105;
+    pub const OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
     /// The account has no rights of its own.
     pub const OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
     /// The server does not know the right.
@@ -718,4 +745,101 @@ pub fn remove_account_rights_stub(
 pub fn status_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
     let mut d = NdrDecoder::new(syntax, stub);
     d.read_value()
+}
+
+ndr_struct! {
+    /// A `LUID`: a locally unique identifier, here of a privilege.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+    pub struct Luid {
+        pub low_part: u32,
+        pub high_part: i32,
+    }
+}
+
+ndr_struct! {
+    /// `LSAPR_LUID_AND_ATTRIBUTES`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct LuidAndAttributes {
+        pub luid: Luid,
+        pub attributes: u32,
+    }
+}
+
+ndr_struct! {
+    /// `LSAPR_PRIVILEGE_SET`, a conformant structure.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct PrivilegeSet {
+        pub privilege_count: u32,
+        pub control: u32,
+        pub privileges: Vec<LuidAndAttributes>,
+    }
+}
+
+/// `LsarCreateAccount` and `LsarOpenAccount` request.
+pub fn account_stub(
+    syntax: NdrSyntax,
+    policy: &ContextHandle,
+    sid: &RpcSid,
+    desired_access: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(policy)?;
+    e.write_value(sid)?;
+    e.write_value(&desired_access)?;
+    Ok(e.into_inner())
+}
+
+/// `LsarEnumeratePrivilegesAccount` response: the privileges and the NTSTATUS.
+pub fn enumerate_privileges_account_response(
+    syntax: NdrSyntax,
+    stub: &[u8],
+) -> DecodeResult<(Option<PrivilegeSet>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// A response with a `u32` then the NTSTATUS (`LsarGetSystemAccessAccount`).
+pub fn number_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(u32, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// `LsarSetSystemAccessAccount` request.
+pub fn set_system_access_account_stub(
+    syntax: NdrSyntax,
+    account: &ContextHandle,
+    system_access: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(account)?;
+    e.write_value(&system_access)?;
+    Ok(e.into_inner())
+}
+
+/// `LsarLookupPrivilegeValue` request.
+pub fn lookup_privilege_value_stub(syntax: NdrSyntax, policy: &ContextHandle, name: &str) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(policy)?;
+    e.write_value(&RpcUnicodeString::from(name))?;
+    Ok(e.into_inner())
+}
+
+/// `LsarLookupPrivilegeValue` response: the LUID and the NTSTATUS.
+pub fn lookup_privilege_value_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Luid, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// `LsarLookupPrivilegeName` request.
+pub fn lookup_privilege_name_stub(syntax: NdrSyntax, policy: &ContextHandle, luid: Luid) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(policy)?;
+    e.write_value(&luid)?;
+    Ok(e.into_inner())
+}
+
+/// `LsarLookupPrivilegeName` response: the name and the NTSTATUS.
+pub fn lookup_privilege_name_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Option<RpcUnicodeString>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
 }

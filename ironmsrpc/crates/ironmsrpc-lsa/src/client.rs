@@ -5,17 +5,21 @@ use ironmsrpc_ndr::{ContextHandle, NdrSyntax, RpcSid};
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    LSARPC, OPNUM_ADD_ACCOUNT_RIGHTS, OPNUM_CLOSE, OPNUM_ENUMERATE_ACCOUNT_RIGHTS, OPNUM_ENUMERATE_ACCOUNTS,
-    OPNUM_ENUMERATE_ACCOUNTS_WITH_USER_RIGHT, OPNUM_ENUMERATE_TRUSTED_DOMAINS_EX, OPNUM_GET_USER_NAME,
-    OPNUM_LOOKUP_NAMES, OPNUM_LOOKUP_NAMES3, OPNUM_LOOKUP_SIDS, OPNUM_LOOKUP_SIDS2, OPNUM_OPEN_POLICY2,
-    OPNUM_QUERY_INFORMATION_POLICY, OPNUM_REMOVE_ACCOUNT_RIGHTS, PolicyInformation, Translation,
-    TrustedDomainInformationEx, add_account_rights_stub, enumerate_account_rights_response,
+    LSARPC, Luid, LuidAndAttributes, OPNUM_ADD_ACCOUNT_RIGHTS, OPNUM_CLOSE, OPNUM_CREATE_ACCOUNT, OPNUM_DELETE_OBJECT,
+    OPNUM_ENUMERATE_ACCOUNT_RIGHTS, OPNUM_ENUMERATE_ACCOUNTS, OPNUM_ENUMERATE_ACCOUNTS_WITH_USER_RIGHT,
+    OPNUM_ENUMERATE_PRIVILEGES_ACCOUNT, OPNUM_ENUMERATE_TRUSTED_DOMAINS_EX, OPNUM_GET_SYSTEM_ACCESS_ACCOUNT,
+    OPNUM_GET_USER_NAME, OPNUM_LOOKUP_NAMES, OPNUM_LOOKUP_NAMES3, OPNUM_LOOKUP_PRIVILEGE_NAME,
+    OPNUM_LOOKUP_PRIVILEGE_VALUE, OPNUM_LOOKUP_SIDS, OPNUM_LOOKUP_SIDS2, OPNUM_OPEN_ACCOUNT, OPNUM_OPEN_POLICY2,
+    OPNUM_QUERY_INFORMATION_POLICY, OPNUM_REMOVE_ACCOUNT_RIGHTS, OPNUM_SET_SYSTEM_ACCESS_ACCOUNT, PolicyInformation,
+    Translation, TrustedDomainInformationEx, account_stub, add_account_rights_stub, enumerate_account_rights_response,
     enumerate_account_rights_stub, enumerate_accounts_response, enumerate_accounts_with_user_right_response,
-    enumerate_accounts_with_user_right_stub, enumerate_stub, enumerate_trusted_domains_ex_response,
-    get_user_name_response, get_user_name_stub, handle_response, handle_stub, lookup_names_response, lookup_names_stub,
-    lookup_names3_response, lookup_names3_stub, lookup_sids_response, lookup_sids_stub, lookup_sids2_response,
-    lookup_sids2_stub, open_policy2_stub, query_information_policy_response, query_information_policy_stub,
-    remove_account_rights_stub, status, status_response,
+    enumerate_accounts_with_user_right_stub, enumerate_privileges_account_response, enumerate_stub,
+    enumerate_trusted_domains_ex_response, get_user_name_response, get_user_name_stub, handle_response, handle_stub,
+    lookup_names_response, lookup_names_stub, lookup_names3_response, lookup_names3_stub,
+    lookup_privilege_name_response, lookup_privilege_name_stub, lookup_privilege_value_response,
+    lookup_privilege_value_stub, lookup_sids_response, lookup_sids_stub, lookup_sids2_response, lookup_sids2_stub,
+    number_response, open_policy2_stub, query_information_policy_response, query_information_policy_stub,
+    remove_account_rights_stub, set_system_access_account_stub, status, status_response,
 };
 
 /// An LSA client on a connection bound to [`LSARPC`].
@@ -255,5 +259,110 @@ impl<T: Transport> LsaClient<T> {
             })
             .await?;
         check("LsarRemoveAccountRights", status_response(syntax, &stub)?)
+    }
+
+    /// `LsarCreateAccount` (with [`POLICY_CREATE_ACCOUNT`](crate::access::POLICY_CREATE_ACCOUNT) on the
+    /// policy): an account object for `sid`, which holds its privileges and logon rights.
+    pub async fn create_account(
+        &self,
+        policy: &ContextHandle,
+        sid: &RpcSid,
+        desired_access: u32,
+    ) -> Result<ContextHandle> {
+        self.account("LsarCreateAccount", OPNUM_CREATE_ACCOUNT, policy, sid, desired_access)
+            .await
+    }
+
+    /// `LsarOpenAccount`: the account object of `sid` (`STATUS_OBJECT_NAME_NOT_FOUND` when it holds nothing).
+    pub async fn open_account(
+        &self,
+        policy: &ContextHandle,
+        sid: &RpcSid,
+        desired_access: u32,
+    ) -> Result<ContextHandle> {
+        self.account("LsarOpenAccount", OPNUM_OPEN_ACCOUNT, policy, sid, desired_access)
+            .await
+    }
+
+    async fn account(
+        &self,
+        operation: &'static str,
+        opnum: u16,
+        policy: &ContextHandle,
+        sid: &RpcSid,
+        desired_access: u32,
+    ) -> Result<ContextHandle> {
+        let (syntax, stub) = self
+            .call(opnum, |s| account_stub(s, policy, sid, desired_access))
+            .await?;
+        let (handle, status) = handle_response(syntax, &stub)?;
+        check(operation, status)?;
+        Ok(handle)
+    }
+
+    /// `LsarEnumeratePrivilegesAccount` (with [`ACCOUNT_VIEW`](crate::access::ACCOUNT_VIEW)): the account's
+    /// privileges, by LUID.
+    pub async fn account_privileges(&self, account: &ContextHandle) -> Result<Vec<LuidAndAttributes>> {
+        let (syntax, stub) = self
+            .call(OPNUM_ENUMERATE_PRIVILEGES_ACCOUNT, |s| handle_stub(s, account))
+            .await?;
+        let (set, status) = enumerate_privileges_account_response(syntax, &stub)?;
+        check("LsarEnumeratePrivilegesAccount", status)?;
+        Ok(set.map(|set| set.privileges).unwrap_or_default())
+    }
+
+    /// `LsarGetSystemAccessAccount` (with [`ACCOUNT_VIEW`](crate::access::ACCOUNT_VIEW)): the account's
+    /// [`system_access`](crate::system_access) bits.
+    pub async fn system_access(&self, account: &ContextHandle) -> Result<u32> {
+        let (syntax, stub) = self
+            .call(OPNUM_GET_SYSTEM_ACCESS_ACCOUNT, |s| handle_stub(s, account))
+            .await?;
+        let (access, status) = number_response(syntax, &stub)?;
+        check("LsarGetSystemAccessAccount", status)?;
+        Ok(access)
+    }
+
+    /// `LsarSetSystemAccessAccount` (with
+    /// [`ACCOUNT_ADJUST_SYSTEM_ACCESS`](crate::access::ACCOUNT_ADJUST_SYSTEM_ACCESS)): replaces the account's
+    /// logon rights.
+    pub async fn set_system_access(&self, account: &ContextHandle, system_access: u32) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_SET_SYSTEM_ACCESS_ACCOUNT, |s| {
+                set_system_access_account_stub(s, account, system_access)
+            })
+            .await?;
+        check("LsarSetSystemAccessAccount", status_response(syntax, &stub)?)
+    }
+
+    /// `LsarDeleteObject` (with [`DELETE`](crate::access::DELETE)): deletes the account object, with its
+    /// privileges and rights, and closes its handle.
+    pub async fn delete_object(&self, handle: &ContextHandle) -> Result<()> {
+        let (syntax, stub) = self.call(OPNUM_DELETE_OBJECT, |s| handle_stub(s, handle)).await?;
+        let (_, status) = handle_response(syntax, &stub)?;
+        check("LsarDeleteObject", status)
+    }
+
+    /// `LsarLookupPrivilegeValue`: the LUID of a privilege on this server (`SeShutdownPrivilege`, ...).
+    pub async fn privilege_value(&self, policy: &ContextHandle, name: &str) -> Result<Luid> {
+        let (syntax, stub) = self
+            .call(OPNUM_LOOKUP_PRIVILEGE_VALUE, |s| {
+                lookup_privilege_value_stub(s, policy, name)
+            })
+            .await?;
+        let (luid, status) = lookup_privilege_value_response(syntax, &stub)?;
+        check("LsarLookupPrivilegeValue", status)?;
+        Ok(luid)
+    }
+
+    /// `LsarLookupPrivilegeName`: the name of a privilege's LUID.
+    pub async fn privilege_name(&self, policy: &ContextHandle, luid: Luid) -> Result<String> {
+        let (syntax, stub) = self
+            .call(OPNUM_LOOKUP_PRIVILEGE_NAME, |s| {
+                lookup_privilege_name_stub(s, policy, luid)
+            })
+            .await?;
+        let (name, status) = lookup_privilege_name_response(syntax, &stub)?;
+        check("LsarLookupPrivilegeName", status)?;
+        Ok(name.and_then(|n| n.0).unwrap_or_default())
     }
 }

@@ -215,3 +215,32 @@ fn trusted_domains() {
         assert_eq!((context, trusts, s), (1, vec![trust], status::NO_MORE_ENTRIES));
     }
 }
+
+#[test]
+fn privileges_of_an_account() {
+    use crate::{Luid, LuidAndAttributes, PrivilegeSet, enumerate_privileges_account_response};
+
+    #[rustfmt::skip]
+    let stub = [
+        0x00, 0x00, 0x02, 0x00, // referent ID
+        1, 0, 0, 0, // the array's maximum count, ahead of the conformant structure
+        1, 0, 0, 0, // PrivilegeCount
+        0, 0, 0, 0, // Control
+        0x13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // SeShutdownPrivilege (19), attributes 0
+        0, 0, 0, 0, // STATUS_SUCCESS
+    ];
+    let (set, status) = enumerate_privileges_account_response(NdrSyntax::Ndr20, &stub).unwrap();
+    assert_eq!(status, 0);
+    let expected = PrivilegeSet {
+        privilege_count: 1,
+        control: 0,
+        privileges: vec![LuidAndAttributes {
+            luid: Luid {
+                low_part: 19,
+                high_part: 0,
+            },
+            attributes: 0,
+        }],
+    };
+    assert_eq!(set, Some(expected));
+}

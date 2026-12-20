@@ -6,6 +6,7 @@
 
 use ironmsrpc_lsa::{
     LSARPC, LsaClient, PIPE, PolicyInformation, RpcSid, access, information_class, lookup_level, sid_type, status,
+    system_access,
 };
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{Error, RpcClient, smb};
@@ -146,6 +147,63 @@ async fn policy_and_lookups() {
     assert_eq!(remaining.expect("rights remaining"), ["SeChangeNotifyPrivilege"]);
     let none = lsa.account_rights(&policy, &nobody).await.expect("rights after");
     assert!(none.is_empty(), "{none:?}");
+
+    // The same SID's account object: created, given a logon right and a privilege, read back, deleted.
+    let shutdown = lsa
+        .privilege_value(&policy, "SeShutdownPrivilege")
+        .await
+        .expect("LsarLookupPrivilegeValue");
+    assert_eq!(
+        lsa.privilege_name(&policy, shutdown)
+            .await
+            .expect("LsarLookupPrivilegeName"),
+        "SeShutdownPrivilege"
+    );
+    let no_such = lsa.privilege_value(&policy, "SeNoSuchPrivilege").await;
+    assert!(
+        matches!(
+            no_such,
+            Err(Error::Status {
+                status: status::NO_SUCH_PRIVILEGE,
+                ..
+            })
+        ),
+        "{no_such:?}"
+    );
+    let account = lsa
+        .create_account(
+            &policy,
+            &nobody,
+            access::ACCOUNT_VIEW | access::ACCOUNT_ADJUST_SYSTEM_ACCESS | access::DELETE,
+        )
+        .await
+        .expect("LsarCreateAccount");
+    let set = lsa
+        .set_system_access(&account, system_access::BATCH | system_access::DENY_NETWORK)
+        .await;
+    let added = lsa.add_account_rights(&policy, &nobody, &["SeShutdownPrivilege"]).await;
+    let read_access = lsa.system_access(&account).await;
+    let privileges = lsa.account_privileges(&account).await;
+    lsa.delete_object(&account).await.expect("LsarDeleteObject");
+    let reopened = lsa.open_account(&policy, &nobody, access::ACCOUNT_VIEW).await;
+    set.expect("LsarSetSystemAccessAccount");
+    added.expect("LsarAddAccountRights privilege");
+    assert_eq!(
+        read_access.expect("LsarGetSystemAccessAccount"),
+        system_access::BATCH | system_access::DENY_NETWORK
+    );
+    let privileges = privileges.expect("LsarEnumeratePrivilegesAccount");
+    assert_eq!(privileges.iter().map(|p| p.luid).collect::<Vec<_>>(), [shutdown]);
+    assert!(
+        matches!(
+            reopened,
+            Err(Error::Status {
+                status: status::OBJECT_NAME_NOT_FOUND,
+                ..
+            })
+        ),
+        "{reopened:?}"
+    );
 
     let accounts = lsa.accounts(&policy).await.expect("LsarEnumerateAccounts");
     assert!(accounts.contains(&administrators), "{accounts:?}");
