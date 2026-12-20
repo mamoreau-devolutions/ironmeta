@@ -75,3 +75,10 @@ path = "fuzz_targets/client.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "server"
+path = "fuzz_targets/server.rs"
+test = false
+doc = false
+bench = false

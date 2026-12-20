@@ -40,7 +40,7 @@ protocol).
 | `ironssh-sftp` | SFTP version 3 messages and framing |
 | `ironssh-tokio` | Tokio client, SFTP client |
 | `ironssh` | meta crate |
-| `ironssh-fuzzing` | fuzzing oracles (messages, packets, keys, `known_hosts`, `ssh_config`, SFTP, the client sequence), run by the cargo-fuzz targets of [`fuzz/`](fuzz) and by a stable smoke test |
+| `ironssh-fuzzing` | fuzzing oracles (messages, packets, keys, `known_hosts`, `ssh_config`, SFTP, the client and test-server sequences), run by the cargo-fuzz targets of [`fuzz/`](fuzz) and by a stable smoke test |
 
 ## Live tests
 
@@ -90,7 +90,8 @@ IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto
 Windows OpenSSH lists `keyboard-interactive` but has no device behind it (no PAM), so it rejects the method
 without prompting; the prompts are tested against the in-memory server of `ironssh-connector`'s
 `mock_server` test. The SFTP client is also tested against an in-memory SFTP server (`ironssh-tokio`'s
-`sftp_mock` test: short reads, paged listings, replies out of order, a server that ends mid-request).
+`sftp_mock` test: short reads, paged listings, replies out of order, a server that ends mid-request), and the whole stack runs in CI against `ironssh-connector`'s in-process
+`ServerConnector` (`ironssh-tokio`'s `server` test, and SFTP over an SSH channel in `sftp_mock`).
 
 ## License
 

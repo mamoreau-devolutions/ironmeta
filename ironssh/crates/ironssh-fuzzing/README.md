@@ -14,3 +14,5 @@ decode to the same value:
 - `sftp`: SFTP requests and responses (round trip), extension replies, and the packet reader fed in pieces.
 - `client`: a `ClientConnector` fed server bytes in pieces (identification line first), as a hostile server
   would send them before and during the key exchange.
+- `server`: the in-process test server (`ServerConnector`, with a throwaway host key generated for the
+  oracle) fed client bytes the same way.

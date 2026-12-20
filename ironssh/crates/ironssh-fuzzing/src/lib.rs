@@ -1,7 +1,9 @@
 #![doc = include_str!("../README.md")]
 #![expect(clippy::panic, reason = "fuzzing oracles report broken invariants by panicking")]
 
-use ironssh_connector::{ClientConnector, Config, Credentials, HostKeyPolicy, KnownHosts, SshConfig, UserKey};
+use ironssh_connector::{
+    ClientConnector, Config, Credentials, HostKeyPolicy, KnownHosts, ServerConfig, ServerConnector, SshConfig, UserKey,
+};
 use ironssh_crypto::HostKey;
 use ironssh_pdu::{Framing, Message, decode_packet, encode_vec};
 use ironssh_sftp::extensions::{Limits, StatVfs};
@@ -165,6 +167,46 @@ pub fn client(data: &[u8]) {
     }
 }
 
+/// A throwaway Ed25519 host key for the server oracle, generated for it and used nowhere else.
+const FUZZ_HOST_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACBrfVGIzzkAJJvAOqU3op4BJcu+S+MkYCnZ2DnkwTgwsAAAAJhh3/UQYd/1
+EAAAAAtzc2gtZWQyNTUxOQAAACBrfVGIzzkAJJvAOqU3op4BJcu+S+MkYCnZ2DnkwTgwsA
+AAAEC7QVg3LMO0qaQ20EKnVByzjbRwJ10tdorF6STqHED0gGt9UYjPOQAkm8A6pTeingEl
+y75L4yRgKdnYOeTBODCwAAAAD2lyb25zc2gtZnV6emluZwECAwQFBg==
+-----END OPENSSH PRIVATE KEY-----
+";
+
+/// The in-process test server (`ServerConnector`) fed client bytes in pieces whose sizes the first bytes
+/// choose, like [`client`]: it must fail cleanly, never panic.
+pub fn server(data: &[u8]) {
+    let Ok(host_key) = UserKey::from_openssh(FUZZ_HOST_KEY, None) else {
+        panic!("the fuzzing host key does not parse");
+    };
+    let mut config = ServerConfig::new(host_key);
+    config.passwords.push(("user".to_owned(), "password".to_owned()));
+    let Ok(mut server) = ServerConnector::new(config) else {
+        panic!("the server configuration is refused");
+    };
+    let _ = server.take_output();
+    if server.receive(b"SSH-2.0-fuzz\r\n").is_err() {
+        return;
+    }
+    let (sizes, mut rest) = data.split_at(data.len().min(4));
+    for &size in sizes.iter().cycle() {
+        if rest.is_empty() {
+            break;
+        }
+        let (piece, tail) = rest.split_at((usize::from(size) + 1).min(rest.len()));
+        rest = tail;
+        if server.receive(piece).is_err() {
+            break;
+        }
+        let _ = server.take_output();
+        while server.poll_event().is_some() {}
+    }
+}
+
 /// A small standard base64 decoder for the known_hosts oracle (no dependency for it).
 fn ironssh_fuzzing_base64(text: &str) -> Option<Vec<u8>> {
     let mut bits = 0u32;
@@ -203,4 +245,5 @@ pub const ORACLES: &[(&str, Oracle)] = &[
     ("ssh_config", ssh_config),
     ("sftp", sftp),
     ("client", client),
+    ("server", server),
 ];
