@@ -24,11 +24,30 @@ pub struct RootDse {
     /// Active Directory capabilities (`LDAP_CAP_*` in [`ironldap_pdu::ad`]).
     pub supported_capabilities: Vec<String>,
     pub vendor_name: Option<String>,
+    /// The DN of the server object in the configuration naming context (Active Directory).
+    pub server_name: Option<String>,
+    /// The DN of the NTDS settings object of the domain controller (Active Directory).
+    pub ds_service_name: Option<String>,
+    /// The domain, forest and domain controller functional levels (Active Directory, [MS-ADTS] 6.1.4.4):
+    /// 0 for Windows 2000, 2 for 2003, 3 for 2008, 4 for 2008 R2, 5 for 2012, 6 for 2012 R2, 7 for 2016, 10 for 2025.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub domain_functionality: Option<u32>,
+    pub forest_functionality: Option<u32>,
+    pub domain_controller_functionality: Option<u32>,
+    /// The highest update sequence number the domain controller has committed (Active Directory).
+    pub highest_committed_usn: Option<u64>,
+    /// Whether the domain controller has completed its initial replication (Active Directory).
+    pub is_synchronized: Option<bool>,
+    /// Whether the domain controller is a ready global catalog (Active Directory).
+    pub is_global_catalog_ready: Option<bool>,
+    /// The server's time, as a generalized time (`20261220173000.0Z`).
+    pub current_time: Option<String>,
 }
 
 impl RootDse {
     /// The attributes [`RootDse::request`] asks for.
-    pub const ATTRIBUTES: [&'static str; 13] = [
+    pub const ATTRIBUTES: [&'static str; 22] = [
         "namingContexts",
         "defaultNamingContext",
         "rootDomainNamingContext",
@@ -42,6 +61,15 @@ impl RootDse {
         "supportedExtension",
         "supportedCapabilities",
         "vendorName",
+        "serverName",
+        "dsServiceName",
+        "domainFunctionality",
+        "forestFunctionality",
+        "domainControllerFunctionality",
+        "highestCommittedUSN",
+        "isSynchronized",
+        "isGlobalCatalogReady",
+        "currentTime",
     ];
 
     /// The search for the rootDSE (base object `""`, scope base, `(objectClass=*)`).
@@ -58,6 +86,14 @@ impl RootDse {
                 .unwrap_or_default()
         };
         let one = |name: &str| all(name).into_iter().next();
+        let number = |name: &str| one(name).and_then(|v| v.trim().parse().ok());
+        let boolean = |name: &str| {
+            one(name).and_then(|v| match v.trim() {
+                v if v.eq_ignore_ascii_case("TRUE") => Some(true),
+                v if v.eq_ignore_ascii_case("FALSE") => Some(false),
+                _ => None,
+            })
+        };
         Self {
             naming_contexts: all("namingContexts"),
             default_naming_context: one("defaultNamingContext"),
@@ -72,6 +108,15 @@ impl RootDse {
             supported_extensions: all("supportedExtension"),
             supported_capabilities: all("supportedCapabilities"),
             vendor_name: one("vendorName"),
+            server_name: one("serverName"),
+            ds_service_name: one("dsServiceName"),
+            domain_functionality: number("domainFunctionality"),
+            forest_functionality: number("forestFunctionality"),
+            domain_controller_functionality: number("domainControllerFunctionality"),
+            highest_committed_usn: one("highestCommittedUSN").and_then(|v| v.trim().parse().ok()),
+            is_synchronized: boolean("isSynchronized"),
+            is_global_catalog_ready: boolean("isGlobalCatalogReady"),
+            current_time: one("currentTime"),
         }
     }
 
@@ -136,6 +181,10 @@ mod tests {
                 PartialAttribute::new("supportedSASLMechanisms", ["GSSAPI", "GSS-SPNEGO", "EXTERNAL"]),
                 PartialAttribute::new("dnsHostName", ["dc1.corp.example.com"]),
                 PartialAttribute::new("supportedCapabilities", ["1.2.840.113556.1.4.800"]),
+                PartialAttribute::new("domainFunctionality", ["7"]),
+                PartialAttribute::new("highestCommittedUSN", ["123456789012"]),
+                PartialAttribute::new("isGlobalCatalogReady", ["TRUE"]),
+                PartialAttribute::new("isSynchronized", ["maybe"]),
             ],
         };
         let root = RootDse::from_entry(&entry);
@@ -144,6 +193,11 @@ mod tests {
         assert!(!root.supports_sasl_mechanism("DIGEST-MD5"));
         assert!(root.has_capability(ironldap_pdu::ad::LDAP_CAP_ACTIVE_DIRECTORY_OID));
         assert_eq!(root.dns_domain().as_deref(), Some("corp.Example.com"));
+        assert_eq!(root.domain_functionality, Some(7));
+        assert_eq!(root.forest_functionality, None);
+        assert_eq!(root.highest_committed_usn, Some(123_456_789_012));
+        assert_eq!(root.is_global_catalog_ready, Some(true));
+        assert_eq!(root.is_synchronized, None);
         assert_eq!(root.kerberos_realm().as_deref(), Some("CORP.EXAMPLE.COM"));
 
         let root = RootDse {

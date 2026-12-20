@@ -354,6 +354,14 @@ fn root_dse() {
     assert!(root.supports_extension(ironldap_pdu::extended::START_TLS_OID));
     assert!(root.dns_host_name.is_some());
     assert!(root.dns_domain().is_some());
+    assert!(
+        root.domain_functionality.is_some_and(|level| level >= 2),
+        "domainFunctionality"
+    );
+    assert!(root.forest_functionality.is_some() && root.domain_controller_functionality.is_some());
+    assert!(root.highest_committed_usn.is_some_and(|usn| usn > 0));
+    assert_eq!(root.is_synchronized, Some(true));
+    assert!(root.ds_service_name.is_some() && root.server_name.is_some() && root.current_time.is_some());
     connection.unbind();
 }
 

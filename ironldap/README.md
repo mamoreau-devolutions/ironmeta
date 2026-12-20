@@ -21,7 +21,8 @@ thin driver on top.
 - Binds: anonymous, simple, SASL `GSS-SPNEGO` with NTLM, Kerberos or Negotiate, SASL `GSSAPI`, Sicily NTLM,
   and SASL `EXTERNAL` with a TLS client certificate, through [sspi-rs] or, on Windows, the system SSPI library
   (which can log in as the current user), with a sealing SASL security layer or, on TLS, the `tls-server-end-point` channel binding
-- StartTLS, and the rootDSE (SASL mechanisms, capabilities, DNS host name, Kerberos realm)
+- StartTLS, and the rootDSE (SASL mechanisms, capabilities, DNS host name, Kerberos realm, and Active Directory's
+  functional levels, highest committed USN, synchronization and global catalog state)
 - A Tokio client: LDAP, StartTLS and LDAPS, concurrent requests on one connection, streamed and paged
   searches, every operation, ranged retrieval of large attributes (`member;range=…`), rebinding an open connection, and an opt-in follower of referrals and continuation references (LDAP URLs,
   [RFC 4516])
@@ -57,7 +58,6 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 ## Planned scope
 
 - Authentication: the system security library on other platforms (GSSAPI on Linux and macOS)
-- Active Directory: typed rootDSE attributes beyond the connection's needs
 - A test server for self-tests, and integration tests against a Samba AD domain controller
 
 ## Crates
