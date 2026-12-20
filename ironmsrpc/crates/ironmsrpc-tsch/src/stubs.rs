@@ -1,4 +1,4 @@
-//! The stubs of read-only `ITaskSchedulerService` methods ([MS-TSCH] 3.2.5.4).
+//! The stubs of the `ITaskSchedulerService` methods this crate implements ([MS-TSCH] 3.2.5.4).
 
 use ironmsrpc_core::{DecodeResult, EncodeResult, Uuid};
 use ironmsrpc_ndr::{NdrDecoder, NdrEncoder, NdrSyntax, WideString, ndr_struct};
@@ -23,6 +23,40 @@ pub const OPNUM_RETRIEVE_TASK: u16 = 2;
 pub const OPNUM_ENUM_FOLDERS: u16 = 6;
 pub const OPNUM_ENUM_TASKS: u16 = 7;
 pub const OPNUM_GET_LAST_RUN_INFO: u16 = 16;
+pub const OPNUM_REGISTER_TASK: u16 = 1;
+pub const OPNUM_RUN: u16 = 12;
+pub const OPNUM_DELETE: u16 = 13;
+
+/// `flags` of `SchRpcRegisterTask`.
+pub mod register_flags {
+    pub const VALIDATE_ONLY: u32 = 0x01;
+    pub const CREATE: u32 = 0x02;
+    pub const UPDATE: u32 = 0x04;
+    pub const CREATE_OR_UPDATE: u32 = CREATE | UPDATE;
+    pub const DISABLE: u32 = 0x08;
+    pub const DONT_ADD_PRINCIPAL_ACE: u32 = 0x10;
+    pub const IGNORE_REGISTRATION_TRIGGERS: u32 = 0x20;
+}
+
+/// `logonType` of `SchRpcRegisterTask`.
+pub mod logon_type {
+    /// From the XML, or the interactive token.
+    pub const NONE: u32 = 0;
+    pub const PASSWORD: u32 = 1;
+    pub const S4U: u32 = 2;
+    pub const INTERACTIVE_TOKEN: u32 = 3;
+    pub const GROUP: u32 = 4;
+    /// Local System, Local Service or Network Service.
+    pub const SERVICE_ACCOUNT: u32 = 5;
+}
+
+/// `flags` of `SchRpcRun`.
+pub mod run_flags {
+    pub const AS_SELF: u32 = 0x01;
+    pub const IGNORE_CONSTRAINTS: u32 = 0x02;
+    pub const USE_SESSION_ID: u32 = 0x04;
+    pub const USER_SID: u32 = 0x08;
+}
 
 /// Enumeration flag: include hidden tasks.
 pub const TASK_ENUM_HIDDEN: u32 = 0x1;
@@ -137,4 +171,91 @@ pub fn get_last_run_info_stub(syntax: NdrSyntax, path: &str) -> EncodeResult<Vec
 pub fn get_last_run_info_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(SystemTime, u32, u32)> {
     let mut d = NdrDecoder::new(syntax, stub);
     Ok((d.read_value()?, d.read_value()?, d.read_value()?))
+}
+
+ndr_struct! {
+    /// `TASK_XML_ERROR_INFO`: where the server found the task XML invalid.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct TaskXmlErrorInfo {
+        pub line: u32,
+        pub column: u32,
+        pub node: Option<WideString>,
+        pub value: Option<WideString>,
+    }
+}
+
+/// `SchRpcRegisterTask` request without credentials: the account comes from the XML and `logon_type`.
+pub fn register_task_stub(
+    syntax: NdrSyntax,
+    path: Option<&str>,
+    xml: &str,
+    flags: u32,
+    logon_type: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&path.map(WideString::from))?;
+    e.write_value(&WideString::from(xml))?;
+    e.write_value(&flags)?;
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&logon_type)?;
+    e.write_value(&0u32)?;
+    e.write_value(&None::<Vec<u32>>)?;
+    Ok(e.into_inner())
+}
+
+/// `SchRpcRegisterTask` response: the path of the task, the XML error and the HRESULT.
+pub fn register_task_response(
+    syntax: NdrSyntax,
+    stub: &[u8],
+) -> DecodeResult<(Option<String>, Option<TaskXmlErrorInfo>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let path: Option<WideString> = d.read_value()?;
+    Ok((path.map(|p| p.0), d.read_value()?, d.read_value()?))
+}
+
+ndr_struct! {
+    /// A `wchar_t*` element of the `SchRpcRun` arguments.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct RunArgument {
+        pub argument: Option<WideString>,
+    }
+}
+
+/// `SchRpcRun` request: `args` replace `$(Arg0)`... in the task's actions.
+pub fn run_stub(syntax: NdrSyntax, path: &str, args: &[&str], flags: u32, session_id: u32) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&WideString::from(path))?;
+    e.write_value(&u32::try_from(args.len()).unwrap_or(u32::MAX))?;
+    let args: Option<Vec<RunArgument>> = (!args.is_empty()).then(|| {
+        args.iter()
+            .map(|a| RunArgument {
+                argument: Some(WideString::from(*a)),
+            })
+            .collect()
+    });
+    e.write_value(&args)?;
+    e.write_value(&flags)?;
+    e.write_value(&session_id)?;
+    e.write_value(&None::<WideString>)?;
+    Ok(e.into_inner())
+}
+
+/// `SchRpcRun` response: the GUID of the running instance and the HRESULT.
+pub fn run_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Uuid, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// `SchRpcDelete` request (`flags` must be 0).
+pub fn delete_stub(syntax: NdrSyntax, path: &str) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&WideString::from(path))?;
+    e.write_value(&0u32)?;
+    Ok(e.into_inner())
+}
+
+/// The response of a method that returns only an HRESULT (`SchRpcDelete`).
+pub fn hresult_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    d.read_value()
 }

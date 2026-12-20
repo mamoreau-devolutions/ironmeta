@@ -27,7 +27,7 @@ ironmsrpc-tokio = { workspace = true, optional = true } # public
 
 [dev-dependencies]
 ironmsrpc-tokio = { workspace = true, features = ["smb"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 tracing-subscriber = { workspace = true }
 
 [lints]

@@ -1,11 +1,15 @@
-//! Live, read-only tests against a Windows server over the `atsvc` named pipe. They do nothing unless
-//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
+//! Live tests against a Windows server over the `atsvc` named pipe. They do nothing unless
+//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. One
+//! registers a task `\ironmsrpc-test-<pid>` that runs `cmd /c exit 3` as Local System, runs it once and
+//! deletes it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
 use ironmsrpc_tokio::{Error, RpcClient, smb, sspi_binder};
-use ironmsrpc_tsch::{PIPE, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskSchedulerClient, hresult, version};
+use ironmsrpc_tsch::{
+    PIPE, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskSchedulerClient, hresult, logon_type, register_flags, version,
+};
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
@@ -69,5 +73,56 @@ async fn list_and_read_tasks() {
         ),
         "{missing:?}"
     );
+
+    // Register a task that runs `cmd /c exit 3` as Local System, run it, read its exit code, delete it.
+    let path = format!(r"\ironmsrpc-test-{}", std::process::id());
+    let registered = tasks
+        .register_task(
+            Some(&path),
+            TASK_XML,
+            register_flags::CREATE,
+            logon_type::SERVICE_ACCOUNT,
+        )
+        .await
+        .expect("SchRpcRegisterTask");
+    let ran = tasks.run(&registered, &[], 0).await;
+    let mut last_run = Ok(None);
+    for _ in 0..50 {
+        last_run = tasks.last_run(&registered).await;
+        if matches!(last_run, Ok(Some(ref r)) if r.return_code == 3) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    tasks.delete(&registered).await.expect("SchRpcDelete");
+    assert!(registered.eq_ignore_ascii_case(&path), "{registered}");
+    ran.expect("SchRpcRun");
+    assert_eq!(last_run.expect("SchRpcGetLastRunInfo").map(|r| r.return_code), Some(3));
+    let gone = tasks.task_xml(&path).await;
+    assert!(
+        matches!(
+            gone,
+            Err(Error::Status {
+                status: hresult::FILE_NOT_FOUND,
+                ..
+            })
+        ),
+        "{gone:?}"
+    );
+
     tasks.into_rpc().close().await.unwrap();
 }
+
+/// No triggers: the task runs only when asked.
+const TASK_XML: &str = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Created by an ironmsrpc test; safe to delete.</Description></RegistrationInfo>
+  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT1M</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>cmd.exe</Command><Arguments>/c exit 3</Arguments></Exec></Actions>
+</Task>"#;

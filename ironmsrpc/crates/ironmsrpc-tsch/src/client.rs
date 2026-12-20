@@ -1,13 +1,14 @@
-//! The read-only `ITaskSchedulerService` calls on an `ironmsrpc-tokio` connection.
+//! The `ITaskSchedulerService` calls on an `ironmsrpc-tokio` connection.
 
-use ironmsrpc_core::EncodeResult;
+use ironmsrpc_core::{EncodeResult, Uuid};
 use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    EnumResponse, OPNUM_ENUM_FOLDERS, OPNUM_ENUM_TASKS, OPNUM_GET_LAST_RUN_INFO, OPNUM_HIGHEST_VERSION,
-    OPNUM_RETRIEVE_TASK, SystemTime, TASK_SCHEDULER, dword_response, empty_stub, enum_stub, get_last_run_info_response,
-    get_last_run_info_stub, hresult, retrieve_task_response, retrieve_task_stub,
+    EnumResponse, OPNUM_DELETE, OPNUM_ENUM_FOLDERS, OPNUM_ENUM_TASKS, OPNUM_GET_LAST_RUN_INFO, OPNUM_HIGHEST_VERSION,
+    OPNUM_REGISTER_TASK, OPNUM_RETRIEVE_TASK, OPNUM_RUN, SystemTime, TASK_SCHEDULER, delete_stub, dword_response,
+    empty_stub, enum_stub, get_last_run_info_response, get_last_run_info_stub, hresult, hresult_response,
+    register_task_response, register_task_stub, retrieve_task_response, retrieve_task_stub, run_response, run_stub,
 };
 
 /// How many names an enumeration asks for at once.
@@ -115,5 +116,43 @@ impl<T: Transport> TaskSchedulerClient<T> {
         }
         check("SchRpcGetLastRunInfo", status)?;
         Ok(Some(LastRun { time, return_code }))
+    }
+
+    /// `SchRpcRegisterTask`: registers (or, with [`register_flags::UPDATE`](crate::register_flags::UPDATE),
+    /// updates) the task `xml` at `path` (the server picks a name when `None`), running as the XML's principal
+    /// with a [`logon_type`](crate::logon_type); the task's path. An invalid XML gives an
+    /// [`Error::Protocol`] naming where.
+    pub async fn register_task(&self, path: Option<&str>, xml: &str, flags: u32, logon_type: u32) -> Result<String> {
+        let (syntax, stub) = self
+            .call(OPNUM_REGISTER_TASK, |s| {
+                register_task_stub(s, path, xml, flags, logon_type)
+            })
+            .await?;
+        let (actual_path, xml_error, status) = register_task_response(syntax, &stub)?;
+        if let (Some(e), true) = (xml_error, status != hresult::S_OK) {
+            return Err(Error::Protocol(format!(
+                "SchRpcRegisterTask: {status:#010x} at line {} column {} ({:?} = {:?})",
+                e.line,
+                e.column,
+                e.node.map(|n| n.0),
+                e.value.map(|v| v.0)
+            )));
+        }
+        check("SchRpcRegisterTask", status)?;
+        actual_path.ok_or_else(|| Error::Protocol(String::from("SchRpcRegisterTask returned no path")))
+    }
+
+    /// `SchRpcRun`: starts the task at `path` now, with `args` for `$(Arg0)`...; the instance's GUID.
+    pub async fn run(&self, path: &str, args: &[&str], flags: u32) -> Result<Uuid> {
+        let (syntax, stub) = self.call(OPNUM_RUN, |s| run_stub(s, path, args, flags, 0)).await?;
+        let (guid, status) = run_response(syntax, &stub)?;
+        check("SchRpcRun", status)?;
+        Ok(guid)
+    }
+
+    /// `SchRpcDelete`: deletes the task or the empty folder at `path`.
+    pub async fn delete(&self, path: &str) -> Result<()> {
+        let (syntax, stub) = self.call(OPNUM_DELETE, |s| delete_stub(s, path)).await?;
+        check("SchRpcDelete", hresult_response(syntax, &stub)?)
     }
 }

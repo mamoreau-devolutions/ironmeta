@@ -53,3 +53,34 @@ fn task_and_last_run() {
         );
     }
 }
+
+#[test]
+fn register_and_run() {
+    use ironmsrpc_ndr::{NdrEncoder, WideString};
+
+    use crate::{TaskXmlErrorInfo, register_task_response, run_stub};
+
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let error = TaskXmlErrorInfo {
+            line: 3,
+            column: 7,
+            node: Some(WideString::from("Exec")),
+            value: None,
+        };
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&None::<WideString>).unwrap();
+        e.write_value(&Some(error.clone())).unwrap();
+        e.write_value(&0x8004_1318u32).unwrap();
+        assert_eq!(
+            register_task_response(syntax, &e.into_inner()).unwrap(),
+            (None, Some(error), 0x8004_1318)
+        );
+    }
+    // The path (padded to 4), no arguments (a count and a null pointer), flags, session and a null user.
+    let stub = run_stub(NdrSyntax::Ndr20, r"\t", &[], 0, 0).unwrap();
+    assert_eq!(
+        &stub[..18],
+        &[3, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, b'\\', 0, b't', 0, 0, 0]
+    );
+    assert_eq!(&stub[18..], &[0; 22]);
+}
