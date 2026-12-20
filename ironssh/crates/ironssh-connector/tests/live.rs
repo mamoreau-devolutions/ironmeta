@@ -234,6 +234,7 @@ fn each_kex_and_host_key_algorithm() {
     }
     assert!(tried.contains(&"curve25519-sha256"), "{tried:?}");
     assert!(tried.contains(&"ecdh-sha2-nistp256"), "{tried:?}");
+    assert!(tried.contains(&"diffie-hellman-group14-sha256"), "{tried:?}");
     let mut host_keys = Vec::new();
     for &algorithm in ironssh_crypto::host_key::HOST_KEY_ALGORITHMS {
         let mut config = config(&setup, vec![AuthMethodKind::Password]);

@@ -9,6 +9,10 @@ SSH key exchange, host keys and key derivation. Implemented so far:
   the ephemeral key (RustCrypto `p256` / `p384` / `p521`, the versions picky builds on, with their `ecdh`
   feature) and rejects peer points off the curve. `EcdhExchange` picks either family from the negotiated
   method.
+- `diffie-hellman-group14-sha256`, `diffie-hellman-group16-sha512` and `diffie-hellman-group18-sha512`
+  ([RFC 8268], the MODP groups of [RFC 3526]), client side: `FiniteFieldDh`, with a 512-bit private exponent
+  and crypto-bigint's constant-time Montgomery exponentiation; `f` outside `[2, p - 2]` is refused. Their
+  `mpint` values travel in the ECDH message fields, whose wire form is the same.
 - The exchange hash of the ECDH-shaped methods (`Transcript::ecdh_exchange_hash`) and the shared secret `K`
   in its wire encoding (`SharedSecret`, zeroed on drop).
 - The key derivation of [RFC 4253] section 7.2 (`derive_key`, `SessionKeys`).
@@ -38,3 +42,5 @@ so those come from the RustCrypto crates at the versions already in the tree (`x
 [picky]: https://github.com/Devolutions/picky-rs
 [RFC 5656]: https://www.rfc-editor.org/rfc/rfc5656
 [RFC 6668]: https://www.rfc-editor.org/rfc/rfc6668
+[RFC 8268]: https://www.rfc-editor.org/rfc/rfc8268
+[RFC 3526]: https://www.rfc-editor.org/rfc/rfc3526

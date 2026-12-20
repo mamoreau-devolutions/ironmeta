@@ -26,6 +26,9 @@ pub const CURVE25519_SHA256_LIBSSH: &str = "curve25519-sha256@libssh.org";
 pub const ECDH_SHA2_NISTP256: &str = "ecdh-sha2-nistp256";
 pub const ECDH_SHA2_NISTP384: &str = "ecdh-sha2-nistp384";
 pub const ECDH_SHA2_NISTP521: &str = "ecdh-sha2-nistp521";
+pub const DH_GROUP14_SHA256: &str = "diffie-hellman-group14-sha256";
+pub const DH_GROUP16_SHA512: &str = "diffie-hellman-group16-sha512";
+pub const DH_GROUP18_SHA512: &str = "diffie-hellman-group18-sha512";
 
 /// The hash function of a key exchange method, used for the exchange hash and the key derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,6 +70,9 @@ pub enum KexMethod {
     EcdhSha2NistP256,
     EcdhSha2NistP384,
     EcdhSha2NistP521,
+    DhGroup14Sha256,
+    DhGroup16Sha512,
+    DhGroup18Sha512,
 }
 
 impl KexMethod {
@@ -77,15 +83,18 @@ impl KexMethod {
             ECDH_SHA2_NISTP256 => Some(Self::EcdhSha2NistP256),
             ECDH_SHA2_NISTP384 => Some(Self::EcdhSha2NistP384),
             ECDH_SHA2_NISTP521 => Some(Self::EcdhSha2NistP521),
+            DH_GROUP14_SHA256 => Some(Self::DhGroup14Sha256),
+            DH_GROUP16_SHA512 => Some(Self::DhGroup16Sha512),
+            DH_GROUP18_SHA512 => Some(Self::DhGroup18Sha512),
             _ => None,
         }
     }
 
     pub fn hash(self) -> KexHash {
         match self {
-            Self::Curve25519Sha256 | Self::EcdhSha2NistP256 => KexHash::Sha256,
+            Self::Curve25519Sha256 | Self::EcdhSha2NistP256 | Self::DhGroup14Sha256 => KexHash::Sha256,
             Self::EcdhSha2NistP384 => KexHash::Sha384,
-            Self::EcdhSha2NistP521 => KexHash::Sha512,
+            Self::EcdhSha2NistP521 | Self::DhGroup16Sha512 | Self::DhGroup18Sha512 => KexHash::Sha512,
         }
     }
 
@@ -96,6 +105,9 @@ impl KexMethod {
         ECDH_SHA2_NISTP256,
         ECDH_SHA2_NISTP384,
         ECDH_SHA2_NISTP521,
+        DH_GROUP16_SHA512,
+        DH_GROUP18_SHA512,
+        DH_GROUP14_SHA256,
     ];
 }
 
@@ -297,7 +309,7 @@ impl Curve25519 {
 
 /// The client side of an ECDH-shaped exchange once `K` is known: computes `H` and checks the server's
 /// signature of it.
-fn ecdh_client_finish(
+pub(crate) fn ecdh_client_finish(
     hash: KexHash,
     transcript: &Transcript<'_>,
     reply: &KexEcdhReply,
@@ -442,12 +454,16 @@ impl fmt::Debug for NistEcdh {
 pub enum EcdhExchange {
     Curve25519(Curve25519),
     Nist(NistEcdh),
+    FiniteField(crate::kex_dh::FiniteFieldDh),
 }
 
 impl EcdhExchange {
     pub fn generate(method: KexMethod) -> CryptoResult<Self> {
         match method {
             KexMethod::Curve25519Sha256 => Ok(Self::Curve25519(Curve25519::generate()?)),
+            KexMethod::DhGroup14Sha256 | KexMethod::DhGroup16Sha512 | KexMethod::DhGroup18Sha512 => {
+                Ok(Self::FiniteField(crate::kex_dh::FiniteFieldDh::generate(method)?))
+            }
             other => Ok(Self::Nist(NistEcdh::generate(other)?)),
         }
     }
@@ -456,6 +472,7 @@ impl EcdhExchange {
         match self {
             Self::Curve25519(exchange) => exchange.init_message(),
             Self::Nist(exchange) => exchange.init_message(),
+            Self::FiniteField(exchange) => exchange.init_message(),
         }
     }
 
@@ -468,6 +485,7 @@ impl EcdhExchange {
         match self {
             Self::Curve25519(exchange) => exchange.client_finish(transcript, reply, host_key_algorithm),
             Self::Nist(exchange) => exchange.client_finish(transcript, reply, host_key_algorithm),
+            Self::FiniteField(exchange) => exchange.client_finish(transcript, reply, host_key_algorithm),
         }
     }
 }
