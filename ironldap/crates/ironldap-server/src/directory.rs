@@ -524,6 +524,12 @@ impl Directory {
 
     /// The Modify operation: every change applies, or none.
     pub fn modify(&mut self, dn: &str, changes: &[Change]) -> Result<(), LdapResult> {
+        self.modify_permissive(dn, changes, false)
+    }
+
+    /// The Modify operation; when `permissive` (Active Directory's permissive modify control), adding a value
+    /// the attribute has and deleting one it lacks are not errors.
+    pub fn modify_permissive(&mut self, dn: &str, changes: &[Change], permissive: bool) -> Result<(), LdapResult> {
         let key = key_of(dn)?;
         let Some(entry) = self.entries.get(&key) else {
             return Err(self.no_such_object(&key, dn));
@@ -535,7 +541,7 @@ impl Directory {
             match change.operation {
                 ModifyOperation::Add => {
                     for value in &attribute.values {
-                        if !entry.add_value(name, value) {
+                        if !entry.add_value(name, value) && !permissive {
                             return Err(error(
                                 ResultCode::ATTRIBUTE_OR_VALUE_EXISTS,
                                 format!("{name} already has this value"),
@@ -544,13 +550,13 @@ impl Directory {
                     }
                 }
                 ModifyOperation::Delete if attribute.values.is_empty() => {
-                    if !entry.remove_attribute(name) {
+                    if !entry.remove_attribute(name) && !permissive {
                         return Err(error(ResultCode::NO_SUCH_ATTRIBUTE, format!("no attribute {name}")));
                     }
                 }
                 ModifyOperation::Delete => {
                     for value in &attribute.values {
-                        if !entry.remove_value(name, value) {
+                        if !entry.remove_value(name, value) && !permissive {
                             return Err(error(
                                 ResultCode::NO_SUCH_ATTRIBUTE,
                                 format!("{name} has no such value"),

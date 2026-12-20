@@ -1174,3 +1174,47 @@ async fn deleted_objects() {
     );
     client.unbind().unwrap();
 }
+
+/// The permissive modify control (`LDAP_SERVER_PERMISSIVE_MODIFY_OID`): adding a value the attribute has and
+/// deleting one it lacks fail without it, and succeed with it, as on a domain controller.
+#[tokio::test]
+async fn permissive_modify() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::PermissiveModify;
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let change = |operation, value: &str| ModifyRequest {
+        object: ADMIN.to_owned(),
+        changes: vec![Change::new(operation, PartialAttribute::new("cn", [value]))],
+    };
+    let permissive = || vec![Control::from_value(&PermissiveModify, false).unwrap()];
+    let error = client
+        .modify(change(ModifyOperation::Add, "Admin"), Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::ATTRIBUTE_OR_VALUE_EXISTS));
+    let error = client
+        .modify(change(ModifyOperation::Delete, "Nobody"), Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::NO_SUCH_ATTRIBUTE));
+    client
+        .modify(change(ModifyOperation::Add, "Admin"), permissive())
+        .await
+        .unwrap();
+    client
+        .modify(change(ModifyOperation::Delete, "Nobody"), permissive())
+        .await
+        .unwrap();
+    let request = SearchRequest::new(ADMIN, SearchScope::BaseObject, Filter::default()).with_attributes(["cn"]);
+    let (entries, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(entries[0].attribute("cn").unwrap().values, [b"Admin".to_vec()]);
+    client.unbind().unwrap();
+}

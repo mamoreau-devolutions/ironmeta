@@ -1,7 +1,8 @@
 //! Live tests of the client against an Active Directory domain controller: NTLM with a sealing layer and a paged
 //! search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with a simple bind, and LDAPS with
 //! the channel binding, referrals, and, on objects the tests create and delete, password resets and changes,
-//! DirSync, attribute scoped queries, extended DNs, tree deletes and the restore of deleted objects.
+//! DirSync, attribute scoped queries, extended DNs, permissive modifies, tree deletes and the restore of deleted
+//! objects.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -1129,4 +1130,78 @@ async fn deleted_objects() {
     assert!(restored[0].object_name.eq_ignore_ascii_case(&dn));
     assert_eq!(restored[0].attribute("objectGUID").unwrap().values[0], guid);
     assert!(after.is_empty());
+}
+
+/// The permissive modify control (`LDAP_SERVER_PERMISSIVE_MODIFY_OID`) on a domain controller, on a user the
+/// test creates and deletes: adding a value the attribute has fails with `attributeOrValueExists`, and deleting
+/// one it lacks with `noSuchAttribute`, unless the control is there, which makes both succeed. Every check
+/// runs after the user is deleted.
+#[tokio::test]
+async fn permissive_modify() {
+    use ironldap_pdu::ad::PermissiveModify;
+    use ironldap_pdu::{AddRequest, Change, Control, ModifyOperation, ModifyRequest, PartialAttribute, ResultCode};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("ildperm{}", stamp % 1_000_000_000);
+    let dn = format!("CN={name},CN=Users,{base}");
+    let add = AddRequest {
+        entry: dn.clone(),
+        attributes: vec![
+            PartialAttribute::new("objectClass", ["user"]),
+            PartialAttribute::new("sAMAccountName", [name.as_str()]),
+            PartialAttribute::new("otherTelephone", ["111"]),
+        ],
+    };
+    client.add(add, Vec::new()).await.unwrap();
+    let change = |operation, value: &str| ModifyRequest {
+        object: dn.clone(),
+        changes: vec![Change::new(operation, PartialAttribute::new("otherTelephone", [value]))],
+    };
+    let permissive = || vec![Control::from_value(&PermissiveModify, false).unwrap()];
+    let code = |result: ironldap_tokio::Result<ironldap_tokio::Response>| match result {
+        Ok(_) => ResultCode::SUCCESS,
+        Err(error) => error.result_code().unwrap_or(ResultCode::OTHER),
+    };
+    let codes = [
+        code(client.modify(change(ModifyOperation::Add, "111"), Vec::new()).await),
+        code(client.modify(change(ModifyOperation::Delete, "999"), Vec::new()).await),
+        code(client.modify(change(ModifyOperation::Add, "111"), permissive()).await),
+        code(
+            client
+                .modify(change(ModifyOperation::Delete, "999"), permissive())
+                .await,
+        ),
+    ];
+    let request =
+        SearchRequest::new(&dn, SearchScope::BaseObject, Filter::default()).with_attributes(["otherTelephone"]);
+    let entry = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .map(|(e, _)| e);
+    client.delete(&dn, Vec::new()).await.unwrap();
+    client.unbind().unwrap();
+
+    assert_eq!(
+        codes,
+        [
+            ResultCode::ATTRIBUTE_OR_VALUE_EXISTS,
+            ResultCode::NO_SUCH_ATTRIBUTE,
+            ResultCode::SUCCESS,
+            ResultCode::SUCCESS
+        ]
+    );
+    let entry = entry.unwrap();
+    assert_eq!(entry[0].attribute("otherTelephone").unwrap().values, [b"111".to_vec()]);
 }

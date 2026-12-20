@@ -31,6 +31,7 @@ access control beyond "bind to write" and no persistence.
   the directory does not hold makes the result `affectsMultipleDSAs`.
   The extended DN control turns the entry's DN, and the values of DN-valued attributes such as `member`, into
   `<GUID=…>;<SID=…>;dn` from the named entries' `objectGUID` and `objectSid`, in hexadecimal or as strings.
+  With the permissive modify control, adding a value an attribute has and deleting one it lacks succeed.
   A delete with the tree delete control removes the entry's whole subtree (without it, an entry with children
   is `notAllowedOnNonLeaf`, as on a domain controller).
   A deleted entry stays as a deleted object, which searches find only with `LDAP_SERVER_SHOW_DELETED` (or

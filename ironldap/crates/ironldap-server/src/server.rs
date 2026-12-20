@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ironldap_pdu::ad::{
     Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExtendedDn, ExtendedDnFormat,
-    LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_RANGE_OPTION_OID,
-    LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_TREE_DELETE_OID, UNICODE_PWD,
-    decode_unicode_pwd, extended_dn,
+    LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_PERMISSIVE_MODIFY_OID,
+    LDAP_SERVER_RANGE_OPTION_OID, LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID,
+    LDAP_SERVER_TREE_DELETE_OID, UNICODE_PWD, decode_unicode_pwd, extended_dn,
 };
 use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
@@ -454,8 +454,11 @@ impl Connection<'_> {
                 reply(id, ProtocolOp::ModifyResponse(result))
             }
             ProtocolOp::ModifyRequest(request) => {
+                let permissive = controls
+                    .iter()
+                    .any(|c| c.control_type == LDAP_SERVER_PERMISSIVE_MODIFY_OID);
                 let result = match self.password_changes(&request.object, request.changes) {
-                    Ok(changes) => self.write(|d| d.modify(&request.object, &changes)),
+                    Ok(changes) => self.write(|d| d.modify_permissive(&request.object, &changes, permissive)),
                     Err(result) => result,
                 };
                 reply(id, ProtocolOp::ModifyResponse(result))
@@ -1642,6 +1645,7 @@ fn is_supported(oid: &str) -> bool {
         LDAP_SERVER_TREE_DELETE_OID,
         LDAP_SERVER_SHOW_DELETED_OID,
         LDAP_SERVER_SHOW_RECYCLED_OID,
+        LDAP_SERVER_PERMISSIVE_MODIFY_OID,
         MANAGE_DSA_IT_OID,
     ]
     .contains(&oid)
@@ -1802,6 +1806,7 @@ fn root_dse(directory: &Directory) -> Entry {
                 LDAP_SERVER_TREE_DELETE_OID,
                 LDAP_SERVER_SHOW_DELETED_OID,
                 LDAP_SERVER_SHOW_RECYCLED_OID,
+                LDAP_SERVER_PERMISSIVE_MODIFY_OID,
                 MANAGE_DSA_IT_OID,
             ],
         ),
