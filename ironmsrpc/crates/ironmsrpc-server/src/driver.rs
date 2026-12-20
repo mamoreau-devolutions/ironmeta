@@ -1,10 +1,12 @@
-//! The Tokio driver: serves connections over TCP or any byte stream.
+//! The Tokio driver: serves connections over TCP, any byte stream, RPC over HTTP, or any ironmsrpc-tokio
+//! transport.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use ironmsrpc_tokio::{StreamTransport, Transport as _, TransportReader as _, TransportWriter as _};
+use ironmsrpc_tokio::http::HttpChannels;
+use ironmsrpc_tokio::{StreamTransport, Transport, TransportReader as _, TransportWriter as _};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -71,14 +73,54 @@ impl Server {
         }
     }
 
+    /// Listens on 127.0.0.1 on a free port for RPC over HTTP v2 (`ncacn_http`, as on port 593) and serves every
+    /// virtual connection in the background.
+    pub async fn spawn_local_http(mut self) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        Arc::make_mut(&mut self.config).secondary_address = address.port().to_string();
+        let task = tokio::spawn(async move {
+            if let Err(error) = self.serve_http(listener).await {
+                tracing::warn!(%error, "accept failed");
+            }
+        });
+        Ok((address, task))
+    }
+
+    /// Serves RPC over HTTP v2 on `listener`: pairs the IN and OUT connections of each virtual connection and
+    /// serves it on a task of its own, until accepting fails.
+    pub async fn serve_http(&self, listener: TcpListener) -> std::io::Result<()> {
+        let channels = HttpChannels::new();
+        loop {
+            let (tcp, peer) = listener.accept().await?;
+            let _ = tcp.set_nodelay(true);
+            let (server, channels) = (self.clone(), channels.clone());
+            tokio::spawn(async move {
+                let result = match channels.offer(tcp).await {
+                    Ok(Some(transport)) => server.serve(transport).await,
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(transport_error(error)),
+                };
+                if let Err(error) = result {
+                    tracing::debug!(%peer, %error, "ncacn_http connection ended");
+                }
+            });
+        }
+    }
+
     /// Serves one connection on a byte stream (TCP, a named pipe, a TLS stream...), until the client closes it.
     pub async fn serve_stream<S>(&self, stream: S) -> ServerResult<()>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        self.serve(StreamTransport::new(stream)).await
+    }
+
+    /// Serves one connection on any transport, until the client closes it.
+    pub async fn serve<T: Transport>(&self, transport: T) -> ServerResult<()> {
         let group = self.next_group.fetch_add(1, Ordering::Relaxed);
         let mut connection = ServerConnection::new(Arc::clone(&self.config), group);
-        let (mut reader, mut writer) = StreamTransport::new(stream).split();
+        let (mut reader, mut writer) = transport.split();
         loop {
             let pdu = match reader.receive().await {
                 Ok(pdu) => pdu,

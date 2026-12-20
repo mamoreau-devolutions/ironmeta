@@ -1,0 +1,351 @@
+//! The server side of `ncacn_http` ([MS-RPCH]): what an RPC server, or a proxy accepting RPC over HTTP from its
+//! clients, does on its `ncacn_http` endpoint.
+//!
+//! - [`HttpChannels`]: RPC over HTTP v2. A client (or an RPC proxy) opens two connections, an OUT channel (CONN/A2)
+//!   and an IN channel (CONN/B2); each is offered as it is accepted, and the second of a pair yields an
+//!   [`HttpServerTransport`] after CONN/C1 and CONN/B3.
+//! - [`accept_v1`]: RPC over HTTP v1, plain RPC after the legacy server response.
+//!
+//! The server does not enforce the client's receive window on the OUT channel (the client acknowledges, and
+//! the TCP connection bounds what is in flight), and does not support channel recycling.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use ironmsrpc_core::Uuid;
+use ironmsrpc_pdu::rts::{self, RtsCommand, RtsPdu};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+
+use crate::transport::{StreamTransport, Transport, TransportReader, TransportWriter, read_pdu};
+use crate::{Error, Result};
+
+type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
+type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// The legacy server response ([MS-RPCH] 2.1.1.2.1, 2.1.2.2.1).
+const LEGACY_SERVER_RESPONSE: &[u8] = b"ncacn_http/1.0";
+/// The receive window of the IN channel the server announces.
+const RECEIVE_WINDOW: u32 = 0x1_0000;
+/// The connection time-out the server announces, in milliseconds.
+const CONNECTION_TIMEOUT: u32 = 120_000;
+/// How long the first RTS PDU of a channel may take.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Channels waiting for the other one of their virtual connection, at most.
+const MAX_PENDING: usize = 1024;
+
+/// RPC over HTTP v1: sends the legacy server response, then the connection carries plain RPC.
+pub async fn accept_v1<S>(mut stream: S) -> Result<StreamTransport<S>>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    stream.write_all(LEGACY_SERVER_RESPONSE).await?;
+    Ok(StreamTransport::new(stream))
+}
+
+enum Channel {
+    Out {
+        reader: BoxRead,
+        writer: BoxWrite,
+        version: u32,
+    },
+    In {
+        reader: BoxRead,
+        writer: BoxWrite,
+        version: u32,
+    },
+}
+
+/// Pairs the IN and OUT channels of RPC over HTTP v2 virtual connections by their connection cookie.
+#[derive(Clone, Default)]
+pub struct HttpChannels {
+    pending: Arc<Mutex<HashMap<Uuid, Channel>>>,
+}
+
+impl core::fmt::Debug for HttpChannels {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner).len();
+        f.debug_struct("HttpChannels").field("pending", &pending).finish()
+    }
+}
+
+fn version_of(pdu: &RtsPdu) -> u32 {
+    pdu.find(|c| match c {
+        RtsCommand::Version(v) => Some(*v),
+        _ => None,
+    })
+    .unwrap_or(rts::RTS_VERSION)
+}
+
+impl HttpChannels {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Takes a connection accepted on the `ncacn_http` endpoint: sends the legacy server response and reads the
+    /// channel's first RTS PDU. Returns the virtual connection once both of its channels came, `None` for the
+    /// first one. Call it on a task per connection, as both channels must be read concurrently.
+    pub async fn offer<S>(&self, mut stream: S) -> Result<Option<HttpServerTransport>>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        stream.write_all(LEGACY_SERVER_RESPONSE).await?;
+        let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_pdu(&mut stream))
+            .await
+            .map_err(|_| Error::protocol("no RTS PDU on the ncacn_http connection"))??;
+        if !RtsPdu::is_rts(&first) {
+            return Err(Error::protocol(
+                "the ncacn_http connection does not start with an RTS PDU",
+            ));
+        }
+        let rts = RtsPdu::decode(&first)?;
+        let cookies: Vec<Uuid> = rts
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                RtsCommand::Cookie(cookie) => Some(*cookie),
+                _ => None,
+            })
+            .collect();
+        let Some(&connection) = cookies.first() else {
+            return Err(Error::protocol("an RTS PDU without a connection cookie"));
+        };
+        let version = version_of(&rts);
+        let (reader, writer) = tokio::io::split(stream);
+        let (reader, writer): (BoxRead, BoxWrite) = (Box::new(reader), Box::new(writer));
+        let channel = if rts.flags & rts::flags::OUT_CHANNEL != 0 {
+            tracing::debug!(%connection, "ncacn_http OUT channel (CONN/A2)");
+            Channel::Out {
+                reader,
+                writer,
+                version,
+            }
+        } else if rts.flags & rts::flags::IN_CHANNEL != 0 {
+            tracing::debug!(%connection, "ncacn_http IN channel (CONN/B2)");
+            Channel::In {
+                reader,
+                writer,
+                version,
+            }
+        } else {
+            return Err(Error::protocol(
+                "neither CONN/A2 nor CONN/B2 on the ncacn_http connection",
+            ));
+        };
+
+        let other = {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            match pending.remove(&connection) {
+                Some(other) => other,
+                None => {
+                    if pending.len() >= MAX_PENDING {
+                        return Err(Error::protocol("too many half-open ncacn_http virtual connections"));
+                    }
+                    pending.insert(connection, channel);
+                    return Ok(None);
+                }
+            }
+        };
+        let (out_channel, in_channel) = match (channel, other) {
+            (out @ Channel::Out { .. }, inn @ Channel::In { .. })
+            | (inn @ Channel::In { .. }, out @ Channel::Out { .. }) => (out, inn),
+            _ => {
+                return Err(Error::protocol(
+                    "two channels of the same kind for one virtual connection",
+                ));
+            }
+        };
+        let (
+            Channel::Out {
+                reader: out_reader,
+                writer: mut out_writer,
+                version: out_version,
+            },
+            Channel::In {
+                reader: in_reader,
+                writer: mut in_writer,
+                version: in_version,
+            },
+        ) = (out_channel, in_channel)
+        else {
+            return Err(Error::protocol("unreachable channel pairing"));
+        };
+        let version = out_version.min(in_version).min(rts::RTS_VERSION);
+
+        let c1 = RtsPdu::new(
+            rts::flags::NONE,
+            vec![
+                RtsCommand::Version(version),
+                RtsCommand::ReceiveWindowSize(RECEIVE_WINDOW),
+                RtsCommand::ConnectionTimeout(CONNECTION_TIMEOUT),
+            ],
+        );
+        out_writer.write_all(&c1.encode()).await?;
+        let b3 = RtsPdu::new(
+            rts::flags::NONE,
+            vec![
+                RtsCommand::ReceiveWindowSize(RECEIVE_WINDOW),
+                RtsCommand::Version(version),
+            ],
+        );
+        in_writer.write_all(&b3.encode()).await?;
+        // The client sends only flow control acknowledgments on the OUT connection.
+        tokio::spawn(drain(out_reader));
+        tracing::debug!(%connection, "ncacn_http virtual connection established");
+        Ok(Some(HttpServerTransport {
+            reader: HttpServerReader { in_channel: in_reader },
+            writer: HttpServerWriter {
+                out_channel: out_writer,
+                _in_channel: in_writer,
+            },
+        }))
+    }
+}
+
+async fn drain(mut stream: BoxRead) {
+    let mut buffer = [0; 1024];
+    while let Ok(n) = stream.read(&mut buffer).await {
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+/// The server's end of an RPC over HTTP v2 virtual connection: it reads the IN channel and writes the OUT channel.
+pub struct HttpServerTransport {
+    reader: HttpServerReader,
+    writer: HttpServerWriter,
+}
+
+impl core::fmt::Debug for HttpServerTransport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HttpServerTransport").finish_non_exhaustive()
+    }
+}
+
+impl Transport for HttpServerTransport {
+    type Reader = HttpServerReader;
+    type Writer = HttpServerWriter;
+
+    fn split(self) -> (Self::Reader, Self::Writer) {
+        (self.reader, self.writer)
+    }
+}
+
+/// The IN channel, as the server reads it.
+pub struct HttpServerReader {
+    in_channel: BoxRead,
+}
+
+impl core::fmt::Debug for HttpServerReader {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HttpServerReader").finish_non_exhaustive()
+    }
+}
+
+impl TransportReader for HttpServerReader {
+    async fn receive(&mut self) -> Result<Vec<u8>> {
+        loop {
+            let pdu = read_pdu(&mut self.in_channel).await?;
+            if !RtsPdu::is_rts(&pdu) {
+                return Ok(pdu);
+            }
+            let rts = RtsPdu::decode(&pdu)?;
+            if rts.flags & rts::flags::RECYCLE_CHANNEL != 0 {
+                return Err(Error::protocol(
+                    "the client recycles the IN channel, which is not supported",
+                ));
+            }
+            tracing::trace!(?rts, "RTS PDU on the IN channel");
+        }
+    }
+}
+
+/// The OUT channel, as the server writes it.
+pub struct HttpServerWriter {
+    out_channel: BoxWrite,
+    /// Kept open until the virtual connection ends.
+    _in_channel: BoxWrite,
+}
+
+impl core::fmt::Debug for HttpServerWriter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HttpServerWriter").finish_non_exhaustive()
+    }
+}
+
+impl TransportWriter for HttpServerWriter {
+    async fn send(&mut self, pdu: &[u8]) -> Result<()> {
+        self.out_channel.write_all(pdu).await?;
+        Ok(())
+    }
+
+    async fn close(mut self) -> Result<()> {
+        let _ = self._in_channel.shutdown().await;
+        Ok(self.out_channel.shutdown().await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::http::{HttpTransport, connect_v1};
+
+    #[tokio::test]
+    async fn direct_virtual_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let channels = HttpChannels::new();
+        let (found, mut transports) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let (channels, found) = (channels.clone(), found.clone());
+                tokio::spawn(async move {
+                    if let Some(transport) = channels.offer(tcp).await.unwrap() {
+                        let _ = found.send(transport).await;
+                    }
+                });
+            }
+        });
+        let client = HttpTransport::direct("127.0.0.1", port).await.unwrap();
+        let server = transports.recv().await.unwrap();
+        let (mut client_reader, mut client_writer) = client.split();
+        let (mut server_reader, mut server_writer) = server.split();
+        // A request, then 200 responses of 1 KiB: the client acknowledges the OUT channel on the way.
+        let mut request = vec![5, 0, 0, 3, 0x10, 0, 0, 0, 24, 0, 0, 0, 1, 0, 0, 0];
+        request.extend_from_slice(&[0; 8]);
+        client_writer.send(&request).await.unwrap();
+        assert_eq!(server_reader.receive().await.unwrap(), request);
+        let mut response = vec![5, 0, 2, 3, 0x10, 0, 0, 0, 0, 4, 0, 0, 1, 0, 0, 0];
+        response.resize(1024, 0x77);
+        for _ in 0..200 {
+            server_writer.send(&response).await.unwrap();
+            assert_eq!(client_reader.receive().await.unwrap(), response);
+        }
+        client_writer.send(&request).await.unwrap();
+        assert_eq!(server_reader.receive().await.unwrap(), request);
+    }
+
+    #[tokio::test]
+    async fn version_1() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            accept_v1(tcp).await.unwrap()
+        });
+        let client = connect_v1("127.0.0.1", port).await.unwrap();
+        let server = server.await.unwrap();
+        let (_, mut writer) = client.split();
+        let (mut reader, _) = server.split();
+        let mut pdu = vec![5, 0, 0, 3, 0x10, 0, 0, 0, 16, 0, 0, 0, 9, 0, 0, 0];
+        pdu.truncate(16);
+        writer.send(&pdu).await.unwrap();
+        assert_eq!(reader.receive().await.unwrap(), pdu);
+    }
+}

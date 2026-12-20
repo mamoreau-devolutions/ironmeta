@@ -1,6 +1,8 @@
 //! The ironmsrpc-tokio client against the test server: binds with and without authentication (NTLM, SPNEGO)
-//! at each level, fragmentation both ways, alter_context, the endpoint mapper, concurrent calls and failures.
+//! at each level, fragmentation both ways, alter_context, the endpoint mapper, concurrent calls and failures,
+//! over TCP and RPC over HTTP.
 
+#![cfg(feature = "tokio")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use core::future::Future;
@@ -273,4 +275,30 @@ async fn minimum_authentication_level() {
             ..
         })
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_over_http() {
+    let services = Services::new(vec![Arc::new(Echo(ECHO)), Arc::new(Echo(OTHER))]);
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
+    let (address, _task) = Server::new(services, config).spawn_local_http().await.unwrap();
+    for level in [AuthLevel::NONE, AuthLevel::PKT_PRIVACY] {
+        let transport = ironmsrpc_tokio::http::HttpTransport::direct("127.0.0.1", address.port())
+            .await
+            .unwrap();
+        let mut config = BindConfig::new(vec![ECHO, OTHER]).with_auth_level(level);
+        config.max_xmit_frag = MIN_MAX_FRAG;
+        config.max_recv_frag = MIN_MAX_FRAG;
+        let binder = if level == AuthLevel::NONE {
+            Binder::new(config).unwrap()
+        } else {
+            authenticated(config, AuthPackage::Ntlm, "Passw0rd!")
+        };
+        let rpc = RpcClient::bind(transport, binder).await.unwrap();
+        // Enough for the client to acknowledge the OUT channel several times.
+        let big: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+        assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big, "{level:?}");
+        assert_eq!(rpc.call(&OTHER, OP_ECHO, None, b"other").await.unwrap(), b"other");
+        rpc.close().await.unwrap();
+    }
 }

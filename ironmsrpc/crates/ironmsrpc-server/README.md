@@ -1,7 +1,7 @@
 # ironmsrpc-server
 
 An MS-RPC server for testing clients without a Windows machine ([C706], [MS-RPCE]), connection-oriented
-(`ncacn_ip_tcp`, or any byte stream such as a named pipe):
+(`ncacn_ip_tcp`, `ncacn_http`, or any byte stream such as a named pipe):
 
 - `ServerConnection`, sans I/O: the bind (presentation contexts in NDR20 and NDR64, bind time feature
   negotiation, fragment sizes, association groups), the legs of the authentication (bind, then auth3 for NTLM or
@@ -12,7 +12,8 @@ An MS-RPC server for testing clients without a Windows machine ([C706], [MS-RPCE
 - `Service`: the server side of an interface, one call at a time on the request stub; `Services` dispatches by
   interface;
 - `epm::EndpointMapper`: `ept_map` for the endpoints registered with it;
-- `Server` (feature `tokio`, on by default): serves TCP connections or any byte stream.
+- `Server` (feature `tokio`, on by default): serves TCP connections (`spawn_local`, `serve_tcp`), RPC over HTTP v2
+  virtual connections (`spawn_local_http`, `serve_http`), any byte stream or any ironmsrpc-tokio transport.
 
 ```rust,ignore
 let services = Services::new(vec![Arc::new(EndpointMapper::new()), Arc::new(MyService)]);

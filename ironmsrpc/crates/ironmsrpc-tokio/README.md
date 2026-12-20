@@ -4,7 +4,9 @@ The Tokio driver of IronMSRPC, on top of `ironmsrpc-connector` and `ironmsrpc-dc
 
 - `TcpTransport` (`ncacn_ip_tcp`), `PipeTransport` (`ncacn_np`, SMB named pipes through ironsmb-tokio,
   feature `smb`, on by default) and `http::HttpTransport` (`ncacn_http`, RPC over HTTP v2 through an RPC proxy
-  or straight to the server's endpoint);
+  or straight to the server's endpoint), and the server side of `ncacn_http` for test servers and proxies:
+  `http::HttpChannels` pairs the IN and OUT connections of v2 virtual connections into an `HttpServerTransport`,
+  `http::accept_v1` serves v1;
 - `RpcClient`: bind (with sspi-rs authentication, Kerberos steps on a blocking thread), alter_context, calls;
 - `epm`: endpoint resolution through the endpoint mapper;
 - `dcom::DcomClient`: activation, ORPC calls, `QueryInterface`, `RemRelease`, and a background task that pings

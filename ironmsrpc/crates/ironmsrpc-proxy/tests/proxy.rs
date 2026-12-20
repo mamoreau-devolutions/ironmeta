@@ -3,6 +3,7 @@
 //! ironmsrpc-server. The live tests run the same through the proxy to a Windows server: they need
 //! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` and `IRONMSRPC_TEST_PASSWORD`.
 
+#![cfg(feature = "tokio")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::SocketAddr;
@@ -397,4 +398,57 @@ async fn live_through_the_proxy() {
     let (request, stub) = seen.requests.last().expect("the filter saw the call");
     assert_eq!(request.opnum, 3);
     assert!(stub.as_ref().is_some_and(|s| !s.is_empty()), "the stub is in the clear");
+}
+
+/// RPC over HTTP on both sides: the proxy accepts virtual connections and opens one to the server's
+/// `ncacn_http` endpoint for each.
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_over_http() {
+    use ironmsrpc_tokio::http::{HttpChannels, HttpTransport};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let services = Services::new(vec![Arc::new(Echo {
+        interface: ECHO,
+        calls: Arc::clone(&calls),
+    })]);
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
+    let (server, _task) = Server::new(services, config).spawn_local_http().await.unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let filter = TestFilter::default();
+    let shared = filter.clone();
+    tokio::spawn(async move {
+        let channels = HttpChannels::new();
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (channels, filter) = (channels.clone(), shared.clone());
+            tokio::spawn(async move {
+                let Some(inbound) = channels.offer(tcp).await.unwrap() else {
+                    return;
+                };
+                let outbound = HttpTransport::direct("127.0.0.1", server.port()).await.unwrap();
+                let _ = relay(inbound, outbound, Relay::new(filter)).await;
+            });
+        }
+    });
+
+    let mut config = BindConfig::new(vec![ECHO]).with_auth_level(AuthLevel::PKT_PRIVACY);
+    config.max_xmit_frag = MIN_MAX_FRAG;
+    config.max_recv_frag = MIN_MAX_FRAG;
+    let binder = sspi_binder(config, &ntlm("EXAMPLE\\alice", "Passw0rd!"), "host/testserver").unwrap();
+    let transport = HttpTransport::direct("127.0.0.1", proxy.port()).await.unwrap();
+    let rpc = RpcClient::bind(transport, binder).await.unwrap();
+    let big: Vec<u8> = (0..200_000u32).map(|i| (i % 241) as u8).collect();
+    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big);
+    let whoami = rpc.call(&ECHO, OP_WHOAMI, None, b"").await.unwrap();
+    assert_eq!(whoami.to_ascii_lowercase(), b"example\\alice");
+    rpc.close().await.unwrap();
+    let seen = filter.0.lock().unwrap();
+    assert!(
+        seen.requests
+            .iter()
+            .all(|(r, _)| r.visibility == StubVisibility::Sealed)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

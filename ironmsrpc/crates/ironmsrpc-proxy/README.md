@@ -16,9 +16,11 @@ and level, the fragment sizes. A `Filter` decides:
 - `on_response`: the end of each forwarded call, with its response stub when the relay reassembles them
   (`Relay::with_response_stubs`).
 
-`relay` (feature `tokio`, on by default) drives it between two ironmsrpc-tokio transports: a TCP connection or
-any byte stream accepted from the client (`StreamTransport`), and towards the server TCP, an SMB named pipe
-(`PipeTransport`) or RPC over HTTP (`HttpTransport`).
+`relay` (feature `tokio`, on by default) drives it between two ironmsrpc-tokio transports. From the client: a TCP
+connection or any byte stream (`StreamTransport`), or RPC over HTTP (`http::HttpChannels` pairs the two
+connections of a virtual connection into an `HttpServerTransport`). Towards the server: TCP, an SMB named pipe
+(`PipeTransport`) or RPC over HTTP (`HttpTransport`). Accepting named pipes takes an SMB server that hands the
+pipe's byte stream to the proxy; ironsmb's test server serves only `srvsvc` itself so far.
 
 ## What a relay sees
 

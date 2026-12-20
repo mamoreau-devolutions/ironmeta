@@ -9,6 +9,9 @@
 //! - [`connect_v1`]: RPC over HTTP v1 to the server's endpoint: after the legacy server response, plain
 //!   connection-oriented RPC on one TCP connection.
 //!
+//! - The server side, for an RPC server or a proxy accepting RPC over HTTP: [`HttpChannels`] pairs the IN and
+//!   OUT connections of v2 virtual connections into an [`HttpServerTransport`]; [`accept_v1`] serves v1.
+//!
 //! The transport acknowledges what it receives on the OUT channel (flow control). It does not recycle channels:
 //! a virtual connection lasts as long as the IN channel's content length (1 GiB) and the OUT channel's
 //! lifetime.
@@ -23,6 +26,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 use crate::dcom::new_cid;
+pub use crate::http_server::{HttpChannels, HttpServerReader, HttpServerTransport, HttpServerWriter, accept_v1};
 use crate::transport::{StreamTransport, TcpTransport, Transport, TransportReader, TransportWriter, read_pdu};
 use crate::{Error, Result};
 
