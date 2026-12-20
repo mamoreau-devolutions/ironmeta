@@ -16,7 +16,7 @@ use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
     VlvRequest, VlvResponse, VlvTarget,
 };
-use ironldap_pdu::extended::{NOTICE_OF_DISCONNECTION_OID, START_TLS_OID, WHO_AM_I_OID};
+use ironldap_pdu::extended::{LDAP_SERVER_FAST_BIND_OID, NOTICE_OF_DISCONNECTION_OID, START_TLS_OID, WHO_AM_I_OID};
 use ironldap_pdu::{
     Authentication, BindRequest, BindResponse, Change, Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage,
     LdapResult, ModifyOperation, PartialAttribute, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry,
@@ -250,6 +250,7 @@ impl Server {
             tls: tls.is_some(),
             client_certificate: tls.flatten(),
             start_tls: false,
+            fast_bind: false,
             server: self,
             bound: None,
             negotiation: None,
@@ -344,6 +345,9 @@ struct Connection<'a> {
     tls: bool,
     /// Whether to start TLS once the responses are sent.
     start_tls: bool,
+    /// Fast concurrent bind mode (`LDAP_SERVER_FAST_BIND_OID`): binds only check simple credentials, and the
+    /// connection stays anonymous.
+    fast_bind: bool,
     /// The certificate the client authenticated with in the TLS handshake (DER).
     client_certificate: Option<Vec<u8>>,
     /// The DN of the bound user; `None` when anonymous.
@@ -756,6 +760,24 @@ impl Connection<'_> {
         // `GSS-SPNEGO` or Sicily bind succeeds and replaces it.
         self.bound = None;
         self.next_layer = Some(None);
+        if self.fast_bind {
+            // [MS-ADTS] 3.1.1.3.4.2.1: simple binds are checked and leave the connection anonymous; others are
+            // refused.
+            let result = match &request.authentication {
+                Authentication::Simple(_) => self.simple_bind(request),
+                _ => LdapResult::new(
+                    ResultCode::UNWILLING_TO_PERFORM,
+                    "00000005: SvcErr: DSID-031A1254, problem 5003 (WILL_NOT_PERFORM): only simple binds in fast \
+                     bind mode",
+                ),
+            };
+            self.bound = None;
+            self.negotiation = None;
+            return Some(BindResponse {
+                result,
+                server_sasl_creds: None,
+            });
+        }
         if let Authentication::Sasl(sasl) = &request.authentication
             && sasl.mechanism.eq_ignore_ascii_case(GSS_SPNEGO)
             && request.version == 3
@@ -993,6 +1015,19 @@ impl Connection<'_> {
             return ExtendedResponse {
                 result,
                 response_name: Some(START_TLS_OID.to_owned()),
+                response_value: None,
+            };
+        }
+        if request.request_name == LDAP_SERVER_FAST_BIND_OID {
+            let result = if self.bound.is_some() {
+                LdapResult::new(ResultCode::UNWILLING_TO_PERFORM, "the connection is already bound")
+            } else {
+                self.fast_bind = true;
+                LdapResult::success()
+            };
+            return ExtendedResponse {
+                result,
+                response_name: Some(LDAP_SERVER_FAST_BIND_OID.to_owned()),
                 response_value: None,
             };
         }
@@ -2056,7 +2091,10 @@ fn root_dse(directory: &Directory) -> Entry {
             ],
         ),
         PartialAttribute::new("highestCommittedUSN", [directory.highest_usn().to_string()]),
-        PartialAttribute::new("supportedExtension", [WHO_AM_I_OID, START_TLS_OID]),
+        PartialAttribute::new(
+            "supportedExtension",
+            [WHO_AM_I_OID, START_TLS_OID, LDAP_SERVER_FAST_BIND_OID],
+        ),
         PartialAttribute::new("supportedSASLMechanisms", [GSS_SPNEGO, EXTERNAL]),
         PartialAttribute::new("vendorName", ["IronLDAP test server"]),
     ];

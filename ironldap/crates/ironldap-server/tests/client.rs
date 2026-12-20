@@ -1455,3 +1455,35 @@ async fn password_history() {
     );
     client.unbind().unwrap();
 }
+
+/// Fast concurrent bind mode, as on a domain controller: after the extended operation, simple binds check
+/// credentials and leave the connection anonymous, other binds are refused, and a bound connection cannot
+/// enter the mode.
+#[tokio::test]
+async fn fast_bind() {
+    let (_server, port) = start(ServerConfig::default()).await;
+    let code = |result: ironldap_tokio::Result<()>| result.err().map(|e| e.result_code());
+    let wrong = Auth::Simple {
+        name: ADMIN.to_owned(),
+        password: String::from("wrong"),
+    };
+
+    let client = connect(port, Auth::None).await.unwrap();
+    client.fast_bind().await.unwrap();
+    assert_eq!(code(client.rebind(admin()).await), None);
+    assert_eq!(client.who_am_i().await.unwrap(), "");
+    assert_eq!(
+        code(client.rebind(wrong).await),
+        Some(Some(ResultCode::INVALID_CREDENTIALS))
+    );
+    let ntlm = Auth::Sasl(Credentials::new("EXAMPLE\\Admin", PASSWORD).with_package(SspiPackage::Ntlm));
+    assert!(code(client.rebind(ntlm).await).is_some());
+    client.unbind().unwrap();
+
+    let bound = connect(port, admin()).await.unwrap();
+    assert_eq!(
+        code(bound.fast_bind().await),
+        Some(Some(ResultCode::UNWILLING_TO_PERFORM))
+    );
+    bound.unbind().unwrap();
+}

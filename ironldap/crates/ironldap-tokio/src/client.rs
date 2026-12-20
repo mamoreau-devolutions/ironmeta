@@ -388,6 +388,16 @@ impl Client {
     /// The authorization identity of the connection ("Who am I?", [RFC 4532]), such as `u:DOMAIN\user`.
     ///
     /// [RFC 4532]: https://www.rfc-editor.org/rfc/rfc4532
+    /// Puts the connection in Active Directory's fast concurrent bind mode ([MS-ADTS] 3.1.1.3.4.2.1), before any
+    /// bind: then [`Client::rebind`] with [`Auth::Simple`] checks a name and password without building a
+    /// security context, and the connection stays anonymous whatever the binds. Other binds are refused. For
+    /// validating many credentials on one connection, over TLS.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub async fn fast_bind(&self) -> Result<()> {
+        self.extended(ExtendedRequest::fast_bind(), Vec::new()).await.map(drop)
+    }
+
     pub async fn who_am_i(&self) -> Result<String> {
         let (response, _) = self.extended(ExtendedRequest::who_am_i(), Vec::new()).await?;
         Ok(response.who_am_i()?)

@@ -18,7 +18,8 @@ The Tokio LDAP client on top of `ironldap-connector`:
   `Error::Closed`.
 - `Client::read_all_values` reads every value of a large attribute, such as a group's `member`, range after
   range.
-- `Client::rebind` binds again on the open connection, replacing the SASL security layer.
+- `Client::rebind` binds again on the open connection, replacing the SASL security layer. After
+  `Client::fast_bind`, Active Directory's fast concurrent bind mode, simple rebinds only check credentials.
 - Active Directory: `Client::dirsync` runs a DirSync search in as many rounds as the server needs and returns
   the changes with the next cookie; `change_password` and `reset_password` write `unicodePwd`. A search with
   the change notification control stays open and yields the entries as they change.

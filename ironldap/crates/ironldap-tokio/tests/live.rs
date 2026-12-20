@@ -1,9 +1,9 @@
 //! Live tests of the client against an Active Directory domain controller: NTLM with a sealing layer and a
 //! paged search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with
-//! a simple bind, LDAPS with the channel binding, referrals, search scoping, the global catalog (port 3268), and,
-//! on objects the tests create and delete, password resets and changes, DirSync, change notifications, attribute
-//! scoped queries, extended DNs, expected entry counts, password policy hints, permissive modifies, tree deletes
-//! and the restore of deleted objects.
+//! a simple bind, LDAPS with the channel binding, fast binds, referrals, search scoping, the global catalog (port
+//! 3268), and, on objects the tests create and delete, password resets and changes, DirSync, change
+//! notifications, attribute scoped queries, extended DNs, expected entry counts, password policy hints,
+//! permissive modifies, tree deletes and the restore of deleted objects.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -1637,4 +1637,48 @@ async fn policy_hints() {
     assert_eq!((first, again), (None, None));
     assert_eq!(enforced, Some(Some(ResultCode::UNWILLING_TO_PERFORM)));
     assert_eq!(new, None);
+}
+
+/// Fast concurrent bind on a domain controller ([MS-ADTS] 3.1.1.3.4.2.1), over LDAPS: after the extended
+/// operation, a simple bind with the test credentials succeeds and one with a wrong password fails with
+/// `invalidCredentials`, the connection stays anonymous all along, and a SASL bind is refused. On a connection
+/// already bound, the operation itself is refused with `unwillingToPerform`.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+#[tokio::test]
+async fn fast_bind() {
+    use ironldap_pdu::ResultCode;
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let ldaps = ClientConfig::new(&lab.host)
+        .with_tls(TlsMode::Ldaps)
+        .with_port(ldaps_port())
+        .trust_server_certificate();
+    let simple = |password: &str| Auth::Simple {
+        name: lab.user.clone(),
+        password: password.to_owned(),
+    };
+    let code = |result: ironldap_tokio::Result<()>| result.err().map(|e| e.result_code());
+
+    let client = Client::connect(&ldaps).await.unwrap();
+    client.fast_bind().await.unwrap();
+    let valid = code(client.rebind(simple(&lab.password)).await);
+    let identity = client.who_am_i().await.unwrap();
+    let wrong = code(client.rebind(simple("not-the-password")).await);
+    let again = code(client.rebind(simple(&lab.password)).await);
+    let sasl = code(client.rebind(ntlm(&lab)).await);
+    client.unbind().unwrap();
+
+    let bound = Client::connect(&ldaps.clone().with_auth(ntlm(&lab))).await.unwrap();
+    let late = code(bound.fast_bind().await);
+    bound.unbind().unwrap();
+
+    assert_eq!(valid, None);
+    assert_eq!(identity, "", "a fast bind made the connection {identity:?}");
+    assert_eq!(wrong, Some(Some(ResultCode::INVALID_CREDENTIALS)));
+    assert_eq!(again, None);
+    assert!(sasl.is_some(), "a SASL bind in fast bind mode");
+    assert_eq!(late, Some(Some(ResultCode::UNWILLING_TO_PERFORM)));
 }
