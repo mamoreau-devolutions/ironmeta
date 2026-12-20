@@ -1,10 +1,12 @@
 #![doc = include_str!("../README.md")]
 
+pub mod cipher;
 mod error;
 pub mod host_key;
 pub mod kdf;
 pub mod kex;
 
+pub use cipher::{CipherAlgorithm, DirectionAlgorithms, MacAlgorithm, PacketOpener, PacketSealer};
 pub use error::{CryptoError, CryptoResult};
 pub use host_key::HostKey;
 pub use kdf::{DirectionKeys, KeySizes, SessionKeys, derive_key};

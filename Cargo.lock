@@ -238,6 +238,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
+ "cipher",
  "cpufeatures",
  "rand_core 0.10.1",
 ]
@@ -1371,12 +1372,19 @@ version = "0.1.0"
 name = "ironssh-crypto"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "aes-gcm",
+ "chacha20",
  "crypto-bigint",
+ "ctr",
  "ed25519-dalek",
  "getrandom 0.3.4",
+ "hmac",
  "ironssh-core",
  "ironssh-pdu",
  "picky",
+ "poly1305",
+ "sha2",
  "x25519-dalek",
  "zeroize",
 ]
@@ -1926,6 +1934,16 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "poly1305"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
+dependencies = [
+ "cpufeatures",
+ "universal-hash",
+]
 
 [[package]]
 name = "polyval"

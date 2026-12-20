@@ -8,14 +8,18 @@ SSH key exchange, host keys and key derivation. Implemented so far:
 - The exchange hash of the ECDH-shaped methods (`Transcript::ecdh_exchange_hash`) and the shared secret `K`
   in its wire encoding (`SharedSecret`, zeroed on drop).
 - The key derivation of [RFC 4253] section 7.2 (`derive_key`, `SessionKeys`).
+- Packet protection (`PacketSealer`, `PacketOpener`): `chacha20-poly1305@openssh.com`,
+  `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com`, and `aes256-ctr` / `aes128-ctr` with
+  `hmac-sha2-256-etm@openssh.com` or `hmac-sha2-512-etm@openssh.com`.
 - Host keys and the signature of the exchange hash: `ssh-ed25519` ([RFC 8709]) and `rsa-sha2-256` /
   `rsa-sha2-512` ([RFC 8332]); SHA-1 `ssh-rsa` signatures and RSA moduli under 1024 bits are refused.
 
-Planned: `mlkem768x25519-sha256`, ECDH on the NIST curves, ECDSA host keys, user key signatures, the packet
-ciphers (`chacha20-poly1305@openssh.com`, AES-GCM, AES-CTR) and MACs.
+Planned: `mlkem768x25519-sha256`, ECDH on the NIST curves, ECDSA host keys, user key signatures, the
+non-EtM MACs.
 
-Hashes, keys and signature checks come from [picky]. picky exposes no X25519 key agreement, so it comes from
-`x25519-dalek`, the version picky builds on. This crate performs no I/O.
+Hashes, keys and signature checks come from [picky]. picky exposes no X25519 key agreement, cipher or MAC,
+so those come from the RustCrypto crates at the versions already in the tree (`x25519-dalek`, `aes-gcm`,
+`ctr`, `chacha20`, `hmac`), plus `poly1305` for OpenSSH's ChaCha20-Poly1305. This crate performs no I/O.
 
 [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253
 [RFC 8332]: https://www.rfc-editor.org/rfc/rfc8332

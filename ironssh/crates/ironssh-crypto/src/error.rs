@@ -28,6 +28,10 @@ pub enum CryptoError {
     },
     /// The signature does not verify.
     BadSignature,
+    /// A packet could not be encrypted.
+    Seal,
+    /// A packet failed authentication (or could not be decrypted).
+    Open,
     /// The operating system random number generator failed.
     Random {
         reason: String,
@@ -59,6 +63,8 @@ impl fmt::Display for CryptoError {
             Self::InvalidHostKey { reason } => write!(f, "invalid host key: {reason}"),
             Self::InvalidSignature { reason } => write!(f, "invalid signature: {reason}"),
             Self::BadSignature => f.write_str("the signature does not verify"),
+            Self::Seal => f.write_str("cannot encrypt the packet"),
+            Self::Open => f.write_str("packet authentication failed"),
             Self::Random { reason } => write!(f, "random number generator failure: {reason}"),
             Self::Decode(e) => e.fmt(f),
             Self::Encode(e) => e.fmt(f),
