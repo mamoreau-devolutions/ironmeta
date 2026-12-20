@@ -39,6 +39,8 @@ pub struct TlsOptions {
     pub trust_server_certificate: bool,
     /// Extra trusted certificate (PEM or DER), such as a private CA.
     pub ca_certificate: Option<Vec<u8>>,
+    /// Trust only `ca_certificate`, not the system's trusted roots.
+    pub exclude_system_roots: bool,
     /// Certificate to authenticate the client with, for [`Auth::External`].
     pub client_certificate: Option<ClientCertificate>,
 }
@@ -126,6 +128,8 @@ pub struct KdcProxyOptions {
     pub ca_certificate: Option<Vec<u8>>,
     /// Accept any proxy certificate. Insecure: for development and test labs only.
     pub trust_server_certificate: bool,
+    /// Trust only `ca_certificate`, not the system's trusted roots.
+    pub exclude_system_roots: bool,
     /// Time allowed for each request to the proxy.
     pub timeout: Duration,
     /// Largest response accepted, headers included; Kerberos replies are a few kilobytes.
@@ -137,6 +141,7 @@ impl Default for KdcProxyOptions {
         Self {
             ca_certificate: None,
             trust_server_certificate: false,
+            exclude_system_roots: false,
             timeout: Duration::from_secs(15),
             max_response_size: 1024 * 1024,
         }

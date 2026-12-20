@@ -57,13 +57,14 @@ Live tests run against an Active Directory domain controller:
   `GET_STATS` and `SET_OWNER` controls.
 - The Tokio client's (`-p ironldap-tokio --test live`): binds with NTLM, Kerberos, Sicily, StartTLS, LDAPS and a
   client certificate (`EXTERNAL`, when `IRONLDAP_TEST_CLIENT_CERT` and `IRONLDAP_TEST_CLIENT_KEY` are set), through
-  the Windows SSPI library (and as the current Windows user when `IRONLDAP_TEST_CURRENT_USER` is set), rebinds and
-  fast binds; a paged search of the domain's users, ranged values, referrals, search scoping and the global catalog;
-  and, on objects the tests create and delete, password changes, resets and policy hints, DirSync, change
-  notifications, attribute scoped queries, extended DNs, expected entry counts, dynamic objects, permissive
-  modifies, tree deletes and the restore of deleted objects; and the LDAP proxy in front of the domain controller.
-  These pin down what the domain controller answers, and `ironldap-server` copies those answers, with tests of its
-  own.
+  the Windows SSPI library (and as the current Windows user when `IRONLDAP_TEST_CURRENT_USER` is set), Kerberos
+  through a real KDC proxy (when `IRONLDAP_TEST_KDC_PROXY`, its URL, and `IRONLDAP_TEST_KDC_PROXY_CA`, its CA, are
+  set), rebinds and fast binds; a paged search of the domain's users, ranged values, referrals, search scoping and
+  the global catalog; and, on objects the tests create and delete, password changes, resets and policy hints,
+  DirSync, change notifications, attribute scoped queries, extended DNs, expected entry counts, dynamic objects,
+  permissive modifies, tree deletes and the restore of deleted objects; and the LDAP proxy in front of the domain
+  controller. These pin down what the domain controller answers, and `ironldap-server` copies those answers, with
+  tests of its own.
 - The test server's (`-p ironldap-server --test kerberos --test kdc_proxy`): Kerberos binds to the test server
   with tickets from the domain controller, and Kerberos binds to the domain controller through the test
   server's KDC proxy (MS-KKDCP), over HTTP and over HTTPS with a test CA.

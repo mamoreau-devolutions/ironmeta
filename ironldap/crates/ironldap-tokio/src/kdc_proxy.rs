@@ -60,6 +60,7 @@ impl NetworkClient for KdcNetworkClient {
                 server_name: Some(host.clone()),
                 trust_server_certificate: self.options.trust_server_certificate,
                 ca_certificate: self.options.ca_certificate.clone(),
+                exclude_system_roots: self.options.exclude_system_roots,
                 client_certificate: None,
             }),
             host,

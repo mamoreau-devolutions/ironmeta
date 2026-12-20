@@ -66,11 +66,13 @@ fn client_config(options: &TlsOptions) -> io::Result<ClientConfig> {
         return with_client_auth(builder, options.client_certificate.as_ref());
     }
     let mut roots = RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    for error in &native.errors {
-        tracing::debug!(%error, "failed to load a native root certificate");
+    if !options.exclude_system_roots {
+        let native = rustls_native_certs::load_native_certs();
+        for error in &native.errors {
+            tracing::debug!(%error, "failed to load a native root certificate");
+        }
+        roots.add_parsable_certificates(native.certs);
     }
-    roots.add_parsable_certificates(native.certs);
     if let Some(ca) = &options.ca_certificate {
         for cert in parse_certificates(ca)? {
             roots

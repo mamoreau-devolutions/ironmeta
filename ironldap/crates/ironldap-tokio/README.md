@@ -11,7 +11,8 @@ The Tokio LDAP client on top of `ironldap-connector`:
   `ldap/<dnsHostName>` from the rootDSE.
 - Kerberos reaches the KDC over TCP or UDP (`tcp://`, `udp://`), or through a KDC proxy ([MS-KKDCP]) for
   `https://` and `http://` KDC URLs: the client posts the messages itself on the runtime, trusting the system's
-  roots plus an optional CA, with a timeout and a cap on the response size (`ClientConfig::kdc_proxy`).
+  roots plus an optional CA (or that CA alone, `exclude_system_roots`), with a timeout and a cap on the response
+  size (`ClientConfig::kdc_proxy`).
 - `Client`: a cloneable handle on one connection. Each request gets the next message id; an I/O task writes the
   requests and routes the responses to their request, so requests from several tasks run concurrently.
 - Searches stream their entries (`Search::next`), are abandoned when dropped, and `search_paged` runs a paged

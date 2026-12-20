@@ -2103,3 +2103,52 @@ async fn proxy_credential_injection() {
     let error = Client::connect(&config).await.unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
 }
+
+/// Kerberos through a real KDC proxy (MS-KKDCP, such as the Windows KDC Proxy service), trusting only the CA its
+/// certificate chains to (not the system's roots, which may hold it): `GSS-SPNEGO` and `GSSAPI` binds; without
+/// the CA, the client refuses the proxy. Skipped
+/// unless `IRONLDAP_TEST_KDC_PROXY` (the proxy URL, `https://host/KdcProxy`) and `IRONLDAP_TEST_KDC_PROXY_CA`
+/// (the CA: PEM, or the path of a PEM or DER file) are set.
+#[tokio::test(flavor = "multi_thread")]
+async fn kerberos_through_kdc_proxy() {
+    let Some(lab) = lab() else {
+        return;
+    };
+    let Some(url) = std::env::var("IRONLDAP_TEST_KDC_PROXY").ok().filter(|u| !u.is_empty()) else {
+        return;
+    };
+    let Some(ca) = pem_env("IRONLDAP_TEST_KDC_PROXY_CA") else {
+        return;
+    };
+    let anonymous = Client::connect(&ClientConfig::new(&lab.host).with_port(lab.port))
+        .await
+        .unwrap();
+    let realm = anonymous.root_dse().await.unwrap().kerberos_realm().unwrap();
+    anonymous.unbind().unwrap();
+    let account = lab.user.rsplit_once('\\').map_or(lab.user.as_str(), |(_, u)| u);
+    let config = |mechanism, ca: Option<Vec<u8>>| {
+        let credentials = Credentials::new(format!("{account}@{realm}"), &lab.password)
+            .with_package(SspiPackage::Kerberos)
+            .with_kdc_url(url.clone());
+        let mut config = ClientConfig::new(&lab.host)
+            .with_port(lab.port)
+            .with_auth(Auth::Sasl(credentials));
+        config.sasl_mechanism = mechanism;
+        config.kdc_proxy.ca_certificate = ca;
+        config.kdc_proxy.exclude_system_roots = true;
+        config
+    };
+
+    for mechanism in [SaslMechanism::GssSpnego, SaslMechanism::Gssapi] {
+        let client = Client::connect(&config(mechanism, Some(ca.clone()))).await.unwrap();
+        assert!(client.has_sasl_layer());
+        assert_identity(&client.who_am_i().await.unwrap(), &lab);
+        client.unbind().unwrap();
+    }
+
+    // The proxy's certificate chains to a private CA: without it, the client refuses the proxy.
+    let error = Client::connect(&config(SaslMechanism::GssSpnego, None))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("KDC proxy"), "{error}");
+}
