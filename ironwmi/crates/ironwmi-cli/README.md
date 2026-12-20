@@ -10,6 +10,9 @@ ironwmi get server.example.com 'Win32_Service.Name="WinRM"' -u 'EXAMPLE\alice' -
 ironwmi call server.example.com Win32_Process Create "CommandLine=notepad.exe" -u 'EXAMPLE\alice'
 ironwmi watch server.example.com "SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'" -u 'EXAMPLE\alice' --count 5
 ironwmi query server.example.com "SELECT * FROM Win32_Share" -u 'EXAMPLE\alice' -t https --ca ca.pem
+ironwmi create server.example.com Win32_Environment Name=Example "UserName=<SYSTEM>" VariableValue=1 -u 'EXAMPLE\alice'
+ironwmi set server.example.com 'Win32_Environment.Name="Example",UserName="<SYSTEM>"' VariableValue=2 -u 'EXAMPLE\alice'
+ironwmi delete server.example.com 'Win32_Environment.Name="Example",UserName="<SYSTEM>"' -u 'EXAMPLE\alice'
 ironwmi identify server.example.com
 ironwmi associators server.example.com 'Win32_Service.Name="Winmgmt"' --assoc-class Win32_DependentService --role Dependent -u 'EXAMPLE\alice' -t winrm
 ```
@@ -18,7 +21,9 @@ ironwmi associators server.example.com 'Win32_Service.Name="Winmgmt"' --assoc-cl
 (`'quoted'` to force text); the client converts them to the parameter types from the class definition. Over
 WinRM, `get`, `call`, `associators` and `references` take the keys of the object path as selectors, and
 instances are headed by the object path built from the key properties of their class definition.
-`associators` and `references` run `ASSOCIATORS OF` / `REFERENCES OF` over DCOM and the WS-Management
+`create` and `set` take `name=value` arguments like `call`; over DCOM they put the instance with
+`CREATE_ONLY` / `UPDATE_ONLY`, over WinRM `set` gets the instance and puts it back whole with the new values,
+as `winrm set` does. `associators` and `references` run `ASSOCIATORS OF` / `REFERENCES OF` over DCOM and the WS-Management
 association filter over WinRM.
 
 The tests run the binary against [ironwmi-server](../ironwmi-server), without Windows.

@@ -5,7 +5,8 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use ironwmi::connector::NotificationQuery;
+use ironwmi::connector::{NotificationQuery, PutInstance};
+use ironwmi::pdu::flags;
 use ironwmi::wmio::{CimValue, InstanceType};
 use ironwmi::wsman::{AssociationFilter, Instance, Value};
 use ironwmi::{AuthPackage, Credentials, WinRmClient, WmiClient};
@@ -19,6 +20,9 @@ Commands:
   call <path> <method> [n=v ...]    call a method of a class (static) or an instance; values are integers,
                                     true/false, or text ('quoted' to force text)
   watch <wql>                       print the events of a WQL event query as they arrive
+  create <class> [n=v ...]          create an instance of a class with these property values
+  set <path> n=v [n=v ...]          change properties of the instance at a path
+  delete <path>                     delete the instance at a path
   associators <path>                print the instances associated with the instance at a path
   references <path>                 print the association instances that refer to the instance at a path
   identify                          ask a WinRM server what it is (WS-Management Identify); without -u,
@@ -279,6 +283,23 @@ fn print_instance(instance: &InstanceType) {
     }
 }
 
+/// The `name=value` arguments from position `from` on.
+fn values(args: &Args, from: usize) -> Result<Vec<(String, CimValue)>, String> {
+    args.rest.iter().skip(from).map(|a| parse_argument(a)).collect()
+}
+
+/// Values for WinRM, in their text form.
+fn winrm_values(values: &[(String, CimValue)]) -> Result<Vec<(String, Value)>, String> {
+    values
+        .iter()
+        .map(|(name, value)| {
+            Value::from_cim(value)
+                .map(|v| (name.clone(), v))
+                .ok_or_else(|| format!("{name}: this value cannot be sent over WinRM"))
+        })
+        .collect()
+}
+
 fn print_identity(identity: &ironwmi::wsman::response::Identity) {
     println!("ProductVendor = {}", identity.product_vendor);
     println!("ProductVersion = {}", identity.product_version);
@@ -460,7 +481,7 @@ fn argument<'a>(args: &'a Args, index: usize, what: &str) -> Result<&'a str, Str
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if !matches!(
         args.command.as_str(),
-        "query" | "get" | "call" | "watch" | "associators" | "references" | "identify"
+        "query" | "get" | "call" | "watch" | "associators" | "references" | "identify" | "create" | "set" | "delete"
     ) {
         return Err(format!("unknown command {}", args.command).into());
     }
@@ -574,6 +595,82 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+        }
+        ("create", client) => {
+            let class = argument(&args, 0, "a class")?;
+            let values = values(&args, 1)?;
+            match client {
+                Client::Dcom(client) => {
+                    let mut instance = client.get_class(class).await?.spawn_instance();
+                    for (name, value) in &values {
+                        instance.set(name, value.clone())?;
+                    }
+                    let mut request = PutInstance::new(instance);
+                    request.flags = flags::CREATE_ONLY;
+                    client.put_instance(&request).await?;
+                    println!("created");
+                }
+                Client::WinRm(client) => {
+                    let properties = winrm_values(&values)?;
+                    let properties: Vec<(&str, Value)> =
+                        properties.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+                    let reference = client.create(class, &properties).await?;
+                    println!("created {}", reference.to_path());
+                }
+            }
+        }
+        ("set", client) => {
+            let path = argument(&args, 0, "a path")?;
+            let values = values(&args, 1)?;
+            if values.is_empty() {
+                return Err("set needs name=value arguments".into());
+            }
+            match client {
+                Client::Dcom(client) => {
+                    let mut instance = client.get_instance(path).await?;
+                    for (name, value) in &values {
+                        instance.set(name, value.clone())?;
+                    }
+                    let mut request = PutInstance::new(instance);
+                    request.flags = flags::UPDATE_ONLY;
+                    client.put_instance(&request).await?;
+                }
+                Client::WinRm(client) => {
+                    let (class, keys) = parse_path(path)?;
+                    let selectors: Vec<(&str, &str)> = keys.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                    // As `winrm set`: the whole instance, with the new values, goes back.
+                    let mut instance = client.get(&class, &selectors).await?;
+                    for (name, value) in winrm_values(&values)? {
+                        match instance
+                            .properties
+                            .iter_mut()
+                            .find(|(n, _)| n.eq_ignore_ascii_case(&name))
+                        {
+                            Some((_, existing)) => *existing = value,
+                            None => return Err(format!("{class} has no property {name}").into()),
+                        }
+                    }
+                    let properties: Vec<(&str, Value)> = instance
+                        .properties
+                        .iter()
+                        .map(|(n, v)| (n.as_str(), v.clone()))
+                        .collect();
+                    client.put(&class, &selectors, &properties).await?;
+                }
+            }
+            println!("updated");
+        }
+        ("delete", client) => {
+            let path = argument(&args, 0, "a path")?;
+            match client {
+                Client::Dcom(client) => client.delete_instance(path).await?,
+                Client::WinRm(client) => {
+                    let (class, keys) = parse_path(path)?;
+                    let selectors: Vec<(&str, &str)> = keys.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                    client.delete(&class, &selectors).await?;
+                }
+            }
+            println!("deleted");
         }
         ("identify", Client::WinRm(client)) => print_identity(&client.identify().await?),
         ("identify", Client::Dcom(_)) => unreachable!("identify uses WinRM"),

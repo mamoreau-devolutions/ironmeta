@@ -152,6 +152,24 @@ async fn query_get_call_watch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn create_set_delete() {
+    let server = server().await;
+    let (ok, out) = ironwmi(&server, &["create", "Win32_Process", "Handle='7'", "Name=new.exe"]).await;
+    assert!(ok);
+    assert_eq!(out, "created Win32_Process.Handle=\"7\"\n");
+    let (ok, out) = ironwmi(&server, &["set", r#"Win32_Process.Handle="7""#, "Name=renamed.exe"]).await;
+    assert!(ok && out == "updated\n", "{out}");
+    let (ok, out) = ironwmi(&server, &["get", r#"Win32_Process.Handle="7""#]).await;
+    assert!(ok && out.contains("  Name = renamed.exe\n"), "{out}");
+    let (ok, _) = ironwmi(&server, &["set", r#"Win32_Process.Handle="7""#, "NoSuchProperty=1"]).await;
+    assert!(!ok);
+    let (ok, out) = ironwmi(&server, &["delete", r#"Win32_Process.Handle="7""#]).await;
+    assert!(ok && out == "deleted\n", "{out}");
+    let (ok, _) = ironwmi(&server, &["get", r#"Win32_Process.Handle="7""#]).await;
+    assert!(!ok, "deleted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn identify() {
     let server = server().await;
     let (ok, out) = ironwmi(&server, &["identify"]).await;
