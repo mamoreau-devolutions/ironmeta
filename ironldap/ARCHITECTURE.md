@@ -3,7 +3,7 @@
 ironldap follows the layering of [IronRDP]: protocol code knows nothing about sockets or async runtimes, and
 the runtime-specific code is a thin driver. `ironldap-core`, `ironldap-pdu`, `ironldap-connector` and
 `ironldap-tokio` are implemented, with the `ironldap` meta crate that re-exports them, and `ironldap-server`, a
-test server that depends on `ironldap-pdu`, sspi-rs (NTLM) and Tokio.
+test server that depends on `ironldap-pdu`, sspi-rs (NTLM), rustls and Tokio.
 
 ```text
 ironldap (meta) ──► ironldap-tokio ──► ironldap-connector ──► ironldap-pdu ──► ironldap-core
@@ -216,6 +216,9 @@ the bind maps the authenticated account back to its entry. `GSS-SPNEGO` does not
 the client seals or not. The server finds out from the client's first bytes after the bind (a SASL buffer
 starts with its 4-byte length, an LDAP message with `0x30`) and answers the same way. Any bind replaces the
 layer after its response: a successful `GSS-SPNEGO` bind with its context, anything else with none.
+
+A connection is a boxed byte stream, so that StartTLS can replace the TCP stream with a TLS stream over it once
+its response is sent. StartTLS is refused when TLS or a SASL layer is already in effect.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511#section-5.1

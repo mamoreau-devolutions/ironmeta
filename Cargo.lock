@@ -1112,8 +1112,11 @@ dependencies = [
  "ironldap-connector",
  "ironldap-pdu",
  "ironldap-tokio",
+ "picky",
+ "rustls",
  "sspi",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 

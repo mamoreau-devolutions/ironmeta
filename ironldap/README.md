@@ -37,7 +37,7 @@ The tests encode and decode known wire vectors (RFC 4511 and RFC 4515 examples, 
 round-trip every operation and control, run the bind state machine against scripted responses, and run the
 Tokio client against a scripted in-memory server (multiplexing, paged searches, abandon, Notice of
 Disconnection). `ironldap-server`'s tests run the client end to end against the test server, over TCP: simple
-binds and rebinds, NTLM `GSS-SPNEGO` binds with the sealing layer, searches with every scope and Active Directory's bitwise filters, the size limit, paged
+binds and rebinds, NTLM `GSS-SPNEGO` binds with the sealing layer, LDAPS and StartTLS with a test CA, searches with every scope and Active Directory's bitwise filters, the size limit, paged
 searches, ranged retrieval, and every write operation.
 
 Live tests run the connector against an Active Directory domain controller over a blocking socket: the
@@ -60,7 +60,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 ## Planned scope
 
 - Authentication: the system security library on other platforms (GSSAPI on Linux and macOS)
-- Integration tests against a Samba AD domain controller; Kerberos, Sicily and TLS in the test server
+- Integration tests against a Samba AD domain controller; Kerberos, Sicily and `EXTERNAL` in the test server
 
 ## Crates
 

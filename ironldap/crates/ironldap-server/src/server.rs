@@ -5,7 +5,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use ironldap_pdu::ad::LDAP_SERVER_RANGE_OPTION_OID;
 use ironldap_pdu::controls::{PAGED_RESULTS_OID, PagedResults};
-use ironldap_pdu::extended::{NOTICE_OF_DISCONNECTION_OID, WHO_AM_I_OID};
+use ironldap_pdu::extended::{NOTICE_OF_DISCONNECTION_OID, START_TLS_OID, WHO_AM_I_OID};
 use ironldap_pdu::{
     Authentication, BindRequest, BindResponse, Control, ExtendedRequest, ExtendedResponse, LdapMessage, LdapResult,
     PartialAttribute, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope, ValueRange, decode_exact,
@@ -13,6 +13,9 @@ use ironldap_pdu::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::auth::{Acceptor, AuthStep, NtlmUser};
 use crate::directory::{Directory, Entry};
@@ -54,11 +57,26 @@ impl Default for ServerConfig {
     }
 }
 
+/// The byte stream of a connection: TCP, or TLS over it.
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for S {}
+
 /// An in-memory LDAP server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Server {
     directory: Arc<RwLock<Directory>>,
     config: Arc<ServerConfig>,
+    tls: Option<TlsAcceptor>,
+}
+
+impl core::fmt::Debug for Server {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Server")
+            .field("config", &self.config)
+            .field("tls", &self.tls.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Server {
@@ -66,6 +84,43 @@ impl Server {
         Self {
             directory: Arc::new(RwLock::new(directory)),
             config: Arc::new(config),
+            tls: None,
+        }
+    }
+
+    /// Enables TLS, for [`Server::listen_ldaps`] and StartTLS: `certificates` is the DER chain, the server's
+    /// certificate first, and `private_key` its PKCS#8 DER key.
+    pub fn with_tls(mut self, certificates: Vec<Vec<u8>>, private_key: Vec<u8>) -> io::Result<Self> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let certificates = certificates.into_iter().map(CertificateDer::from).collect();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(private_key));
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .and_then(|builder| builder.with_no_client_auth().with_single_cert(certificates, key))
+            .map_err(invalid_data)?;
+        self.tls = Some(TlsAcceptor::from(Arc::new(config)));
+        Ok(self)
+    }
+
+    /// Accepts LDAPS connections (TLS from the first byte) until the listener fails; needs
+    /// [`Server::with_tls`].
+    pub async fn listen_ldaps(&self, listener: TcpListener) -> io::Result<()> {
+        let Some(acceptor) = self.tls.clone() else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "TLS is not configured"));
+        };
+        loop {
+            let (stream, peer) = listener.accept().await?;
+            let server = self.clone();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let result = match acceptor.accept(stream).await {
+                    Ok(stream) => server.serve_tls(Box::new(stream), true).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    tracing::debug!(%peer, %error, "connection ended");
+                }
+            });
         }
     }
 
@@ -88,11 +143,17 @@ impl Server {
     }
 
     /// Serves one connection until the client unbinds or closes it.
-    pub async fn serve<S>(&self, mut stream: S) -> io::Result<()>
+    pub async fn serve<S>(&self, stream: S) -> io::Result<()>
     where
-        S: AsyncRead + AsyncWrite + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.serve_tls(Box::new(stream), false).await
+    }
+
+    async fn serve_tls(&self, mut stream: Box<dyn Stream>, tls: bool) -> io::Result<()> {
         let mut connection = Connection {
+            tls,
+            start_tls: false,
             server: self,
             bound: None,
             negotiation: None,
@@ -134,6 +195,17 @@ impl Server {
             for response in connection.handle(message) {
                 connection.send(&mut stream, &response).await?;
             }
+            if connection.start_tls {
+                connection.start_tls = false;
+                let Some(acceptor) = self.tls.as_ref() else {
+                    return Err(io::Error::other("StartTLS without TLS"));
+                };
+                if !raw.is_empty() || !plain.is_empty() {
+                    return Err(invalid_data("data after the StartTLS request"));
+                }
+                stream = Box::new(acceptor.accept(stream).await?);
+                connection.tls = true;
+            }
             // A bind changes the security layer after its response.
             if let Some(layer) = connection.next_layer.take() {
                 connection.layer = layer;
@@ -153,6 +225,10 @@ fn invalid_data(error: impl ToString) -> io::Error {
 
 struct Connection<'a> {
     server: &'a Server,
+    /// Whether the connection runs TLS.
+    tls: bool,
+    /// Whether to start TLS once the responses are sent.
+    start_tls: bool,
     /// The DN of the bound user; `None` when anonymous.
     bound: Option<String>,
     /// The security context of a `GSS-SPNEGO` bind in progress.
@@ -202,7 +278,7 @@ impl Connection<'_> {
         Ok(())
     }
 
-    async fn send<S: AsyncWrite + Unpin>(&mut self, stream: &mut S, message: &LdapMessage) -> io::Result<()> {
+    async fn send<S: AsyncWrite + Unpin + ?Sized>(&mut self, stream: &mut S, message: &LdapMessage) -> io::Result<()> {
         let mut bytes = encode_vec(message).map_err(invalid_data)?;
         if self.sealed == Some(true)
             && let Some(layer) = self.layer.as_mut()
@@ -402,7 +478,30 @@ impl Connection<'_> {
         }
     }
 
-    fn extended(&self, request: &ExtendedRequest) -> ExtendedResponse {
+    fn extended(&mut self, request: &ExtendedRequest) -> ExtendedResponse {
+        if request.request_name == START_TLS_OID {
+            let refused = if self.server.tls.is_none() {
+                Some("TLS is not configured")
+            } else if self.tls {
+                Some("TLS is already in effect")
+            } else if self.layer.is_some() {
+                Some("a SASL security layer is in effect")
+            } else {
+                None
+            };
+            let result = match refused {
+                Some(reason) => LdapResult::new(ResultCode::OPERATIONS_ERROR, reason),
+                None => {
+                    self.start_tls = true;
+                    LdapResult::success()
+                }
+            };
+            return ExtendedResponse {
+                result,
+                response_name: Some(START_TLS_OID.to_owned()),
+                response_value: None,
+            };
+        }
         if request.request_name == WHO_AM_I_OID {
             let identity = self.bound.as_ref().map(|dn| format!("dn:{dn}")).unwrap_or_default();
             return ExtendedResponse {
@@ -677,7 +776,7 @@ fn root_dse(directory: &Directory) -> Entry {
         PartialAttribute::new("objectClass", ["top"]),
         PartialAttribute::new("supportedLDAPVersion", ["3"]),
         PartialAttribute::new("supportedControl", [PAGED_RESULTS_OID, LDAP_SERVER_RANGE_OPTION_OID]),
-        PartialAttribute::new("supportedExtension", [WHO_AM_I_OID]),
+        PartialAttribute::new("supportedExtension", [WHO_AM_I_OID, START_TLS_OID]),
         PartialAttribute::new("supportedSASLMechanisms", [GSS_SPNEGO]),
         PartialAttribute::new("vendorName", ["IronLDAP test server"]),
     ];

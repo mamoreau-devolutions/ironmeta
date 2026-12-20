@@ -2,7 +2,7 @@
 
 A minimal in-memory LDAP server on top of Tokio, to test LDAP clients end to end without a directory server
 (the `ironldap` client is tested against it). It is not a directory server for production: no schema, no
-access control beyond "bind to write", no persistence, no TLS and no Kerberos.
+access control beyond "bind to write", no persistence and no Kerberos.
 
 - Entries live in a `Directory`, built in code (`with_naming_context`, `with_entry`) and shared by every
   connection; `Server::with_directory` looks at it or changes it from the test.
@@ -20,6 +20,8 @@ access control beyond "bind to write", no persistence, no TLS and no Kerberos.
 - Add, Delete (leaves only), Modify (add, delete, replace, increment; atomic), Modify DN (rename and move a
   subtree), Compare, the "Who am I?" extended operation, Abandon and Unbind.
 - Names and values compare without regard to ASCII case, as most Active Directory syntaxes do.
+- TLS (`Server::with_tls`, rustls on aws-lc-rs): LDAPS (`Server::listen_ldaps`) and StartTLS. NTLM binds on TLS
+  accept the client's channel binding without checking it.
 - Unknown critical controls get `unavailableCriticalExtension`; a message that does not decode gets a Notice of
   Disconnection.
 
