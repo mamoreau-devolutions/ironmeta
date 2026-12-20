@@ -310,11 +310,11 @@ async fn embedded_instance_parameter_over_winrm() {
 #[cfg(feature = "winrm-credssp")]
 #[tokio::test(flavor = "multi_thread")]
 async fn credssp_over_winrm() {
-    let (Ok(server), Ok(user), Ok(password), Ok(_)) = (
+    let (Ok(server), Ok(user), Ok(password), Ok(false)) = (
         std::env::var("IRONWMI_WINRM_SERVER"),
         std::env::var("IRONWMI_TEST_USER"),
         std::env::var("IRONWMI_TEST_PASSWORD"),
-        std::env::var("IRONWMI_WINRM_CREDSSP"),
+        std::env::var("IRONWMI_WINRM_CREDSSP").map(|v| v.is_empty()),
     ) else {
         return;
     };

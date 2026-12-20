@@ -181,6 +181,14 @@ impl WinRmClient {
             let reply = self
                 .exchange(Some(&format!("CredSSP {}", base64_encode(&records))), None, &[])
                 .await?;
+            let offered = reply
+                .header("www-authenticate")
+                .is_some_and(|v| v.split(',').any(|v| v.trim().starts_with("CredSSP")));
+            if reply.status == 401 && !offered {
+                return Err(http_error(
+                    "the server does not offer CredSSP (WSMan:\\localhost\\Service\\Auth\\CredSSP is off)",
+                ));
+            }
             let token = token_of(&reply)
                 .ok_or_else(|| http_error(format!("CredSSP TLS handshake: HTTP {} without token", reply.status)))?;
             let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
