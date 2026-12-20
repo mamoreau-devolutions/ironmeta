@@ -66,11 +66,12 @@ interface crates test the same way over their named pipe, or over TCP for `ironm
 reads the workstation information, the logged-on users, the transports and the domain joined, `ironmsrpc-rrp`
 walks and reads registry keys (retrying while RemoteRegistry starts on demand) and writes, reads back and
 deletes a volatile key, `ironmsrpc-nrpc` locates a domain controller and lists the site and domain trusts,
-`ironmsrpc-even` reads the System event log backwards and by seeking, `ironmsrpc-tsch` lists task folders and
-tasks, reads a task's XML, and registers, runs and deletes a task that runs `cmd /c exit 3` as Local System,
-`ironmsrpc-drsr` cracks names both ways and lists the domain controllers (on a domain controller only),
-`ironmsrpc-dssp` reads the machine role, `ironmsrpc-tsts` lists the terminal sessions and their users, and
-`ironmsrpc-rprn` lists the printers and opens each. They pass without doing anything unless configured:
+`ironmsrpc-even` reads the System event log backwards and by seeking and writes an event to the Application log
+and finds it, `ironmsrpc-tsch` lists task folders and tasks, reads a task's XML, and registers, runs and deletes
+a task that runs `cmd /c exit 3` as Local System, `ironmsrpc-drsr` cracks names both ways and lists the domain
+controllers (on a domain controller only), `ironmsrpc-dssp` reads the machine role, `ironmsrpc-tsts` lists the
+terminal sessions and their users, and `ironmsrpc-rprn` lists the printers and opens each. They pass without
+doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -114,7 +115,7 @@ tasks, reads a task's XML, and registers, runs and deletes a task that runs `cmd
 | `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users, transports, join status |
 | `ironmsrpc-rrp` | [MS-RRP] `winreg`: open keys, query key information and values, enumerate subkeys and values, create and delete keys, set and delete values |
 | `ironmsrpc-nrpc` | [MS-NRPC] Netlogon without a secure channel: locate a DC, the site, the domain trusts |
-| `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records |
+| `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records, write events |
 | `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`: folders, tasks, task XML, last run; register, run and delete tasks |
 | `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without replication: DsBind, name cracking, domain controller information |
 | `ironmsrpc-dssp` | [MS-DSSP] `dssetup`: the domain role of a machine and its domain's names and GUID |

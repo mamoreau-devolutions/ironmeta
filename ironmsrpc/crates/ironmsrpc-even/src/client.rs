@@ -1,12 +1,14 @@
-//! The read-only eventlog calls on an `ironmsrpc-tokio` connection.
+//! The eventlog calls on an `ironmsrpc-tokio` connection.
 
 use ironmsrpc_core::EncodeResult;
 use ironmsrpc_ndr::{ContextHandle, NdrSyntax};
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    EVENTLOG, EventLogRecord, MAX_READ, OPNUM_CLOSE_EL, OPNUM_NUMBER_OF_RECORDS, OPNUM_OLDEST_RECORD, OPNUM_OPEN_ELW,
-    OPNUM_READ_ELW, ReadResponse, handle_response, handle_stub, number_response, open_elw_stub, read_elw_stub, status,
+    EVENTLOG, EventLogRecord, MAX_READ, NewEvent, OPNUM_CLOSE_EL, OPNUM_DEREGISTER_EVENT_SOURCE,
+    OPNUM_NUMBER_OF_RECORDS, OPNUM_OLDEST_RECORD, OPNUM_OPEN_ELW, OPNUM_READ_ELW, OPNUM_REGISTER_EVENT_SOURCE_W,
+    OPNUM_REPORT_EVENT_W, ReadResponse, handle_response, handle_stub, number_response, open_elw_stub, read_elw_stub,
+    register_event_source_stub, report_event_response, report_event_stub, status,
 };
 
 /// The first room for records; reads grow it to fit a record that does not.
@@ -105,5 +107,35 @@ impl<T: Transport> EventLogClient<T> {
                 }
             }
         }
+    }
+
+    /// `ElfrRegisterEventSourceW`: a handle to write events of `source` (to the Application log when no log
+    /// registers the source).
+    pub async fn register_event_source(&self, source: &str) -> Result<ContextHandle> {
+        let (syntax, stub) = self
+            .call(OPNUM_REGISTER_EVENT_SOURCE_W, |s| register_event_source_stub(s, source))
+            .await?;
+        let (handle, status) = handle_response(syntax, &stub)?;
+        check("ElfrRegisterEventSourceW", status)?;
+        Ok(handle)
+    }
+
+    /// `ElfrDeregisterEventSource`.
+    pub async fn deregister_event_source(&self, handle: &ContextHandle) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_DEREGISTER_EVENT_SOURCE, |s| handle_stub(s, handle))
+            .await?;
+        let (_, status) = handle_response(syntax, &stub)?;
+        check("ElfrDeregisterEventSource", status)
+    }
+
+    /// `ElfrReportEventW` on a handle from [`register_event_source`](Self::register_event_source). Windows
+    /// does not report the new record's number (it returns 0): find the event by reading the log.
+    pub async fn report_event(&self, handle: &ContextHandle, event: &NewEvent<'_>) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_REPORT_EVENT_W, |s| report_event_stub(s, handle, event))
+            .await?;
+        let (_, _, status) = report_event_response(syntax, &stub)?;
+        check("ElfrReportEventW", status)
     }
 }

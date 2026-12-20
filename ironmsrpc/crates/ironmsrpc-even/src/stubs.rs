@@ -1,4 +1,4 @@
-//! The stubs of the read-only eventlog methods ([MS-EVEN] 3.1.4).
+//! The stubs of the eventlog methods this crate implements ([MS-EVEN] 3.1.4).
 
 use ironmsrpc_core::{DecodeError, DecodeResult, EncodeResult, Uuid};
 use ironmsrpc_ndr::{
@@ -25,6 +25,9 @@ pub const OPNUM_NUMBER_OF_RECORDS: u16 = 4;
 pub const OPNUM_OLDEST_RECORD: u16 = 5;
 pub const OPNUM_OPEN_ELW: u16 = 7;
 pub const OPNUM_READ_ELW: u16 = 10;
+pub const OPNUM_DEREGISTER_EVENT_SOURCE: u16 = 3;
+pub const OPNUM_REGISTER_EVENT_SOURCE_W: u16 = 8;
+pub const OPNUM_REPORT_EVENT_W: u16 = 11;
 
 /// `ReadFlags` of `ElfrReadELW`: one of the first two, with one of the last two.
 pub mod read_flags {
@@ -351,4 +354,76 @@ pub fn encode_record(record: &EventLogRecord) -> Vec<u8> {
     b.extend(tail);
     b.extend(n(length).to_le_bytes());
     b
+}
+
+/// `ElfrRegisterEventSourceW` request: `source` picks the log (the Application log for a source no log
+/// registers).
+pub fn register_event_source_stub(syntax: NdrSyntax, source: &str) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<u16>)?;
+    e.write_value(&LogName::new(source))?;
+    e.write_value(&RpcUnicodeString(None))?;
+    e.write_value(&1u32)?;
+    e.write_value(&1u32)?;
+    Ok(e.into_inner())
+}
+
+ndr_struct! {
+    /// A `PRPC_UNICODE_STRING` element of the `ElfrReportEventW` strings.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct InsertionString {
+        string: Option<LogName>,
+    }
+}
+
+/// An event to write with `ElfrReportEventW`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NewEvent<'a> {
+    /// Seconds since 1970-01-01 UTC.
+    pub time: u32,
+    /// An [`event_type`].
+    pub event_type: u16,
+    pub event_category: u16,
+    pub event_id: u32,
+    /// The computer the event comes from.
+    pub computer_name: &'a str,
+    /// The insertion strings (256 at most).
+    pub strings: &'a [&'a str],
+    /// Binary data (61440 bytes at most).
+    pub data: &'a [u8],
+}
+
+/// `ElfrReportEventW` request, without a user SID; asks for the record number and time written.
+pub fn report_event_stub(syntax: NdrSyntax, handle: &ContextHandle, event: &NewEvent<'_>) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(handle)?;
+    e.write_value(&event.time)?;
+    e.write_value(&event.event_type)?;
+    e.write_value(&event.event_category)?;
+    e.write_value(&event.event_id)?;
+    e.write_value(&u16::try_from(event.strings.len()).unwrap_or(u16::MAX))?;
+    e.write_value(&u32::try_from(event.data.len()).unwrap_or(u32::MAX))?;
+    e.write_value(&LogName::new(event.computer_name))?;
+    e.write_value(&None::<RpcSid>)?;
+    let strings: Option<Vec<InsertionString>> = (!event.strings.is_empty()).then(|| {
+        event
+            .strings
+            .iter()
+            .map(|s| InsertionString {
+                string: Some(LogName::new(s)),
+            })
+            .collect()
+    });
+    e.write_value(&strings)?;
+    e.write_value(&(!event.data.is_empty()).then(|| event.data.to_vec()))?;
+    e.write_value(&0u16)?;
+    e.write_value(&Some(0u32))?;
+    e.write_value(&Some(0u32))?;
+    Ok(e.into_inner())
+}
+
+/// `ElfrReportEventW` response: the record number, the time written and the NTSTATUS.
+pub fn report_event_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Option<u32>, Option<u32>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?, d.read_value()?))
 }

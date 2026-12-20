@@ -1,9 +1,9 @@
-//! Live, read-only tests against a Windows server over the `eventlog` named pipe. They do nothing unless
-//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
+//! Live tests against a Windows server over the `eventlog` named pipe; they write one information event of
+//! the source `ironmsrpc-test` to the Application log. They do nothing unless `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ironmsrpc_even::{EVENTLOG, EventLogClient, PIPE, read_flags};
+use ironmsrpc_even::{EVENTLOG, EventLogClient, NewEvent, PIPE, event_type, read_flags};
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
 use ironmsrpc_tokio::{RpcClient, smb, sspi_binder};
 
@@ -66,5 +66,48 @@ async fn read_the_system_log() {
     assert_eq!(first[0].record_number, oldest);
     assert!(first[0].time_written <= newest[0].time_written);
     log.close(&system).await.expect("ElfrCloseEL");
+
+    // An event written to the Application log, then found among its newest records.
+    let source = log
+        .register_event_source("ironmsrpc-test")
+        .await
+        .expect("ElfrRegisterEventSourceW");
+    let marker = format!("ironmsrpc live test {}", std::process::id());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let reported = log
+        .report_event(
+            &source,
+            &NewEvent {
+                time: u32::try_from(now).unwrap(),
+                event_type: event_type::INFORMATION,
+                event_category: 0,
+                event_id: 1000,
+                computer_name: "ironmsrpc",
+                strings: &[&marker, "second"],
+                data: &[1, 2, 3],
+            },
+        )
+        .await;
+    log.deregister_event_source(&source)
+        .await
+        .expect("ElfrDeregisterEventSource");
+    reported.expect("ElfrReportEventW");
+    let application = log.open("Application").await.expect("ElfrOpenELW Application");
+    let newest = log
+        .read(&application, read_flags::SEQUENTIAL | read_flags::BACKWARDS, 0)
+        .await
+        .expect("read Application");
+    log.close(&application).await.expect("close Application");
+    let ours = newest
+        .iter()
+        .find(|r| r.strings.first() == Some(&marker))
+        .unwrap_or_else(|| panic!("our event among {} records", newest.len()));
+    assert_eq!((ours.event_code(), ours.event_type), (1000, event_type::INFORMATION));
+    assert_eq!(ours.source_name, "ironmsrpc-test");
+    assert_eq!(ours.strings[1], "second");
+    assert_eq!(ours.data, [1, 2, 3]);
     log.into_rpc().close().await.unwrap();
 }
