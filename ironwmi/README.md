@@ -11,7 +11,7 @@ the I/O layer is a thin driver on top.
 - Objects: classes and instances in the [MS-WMIO] encoding, CIM types, qualifiers, embedded objects
 - Operations: connect to a namespace, WQL queries, get and enumerate objects, put and delete instances,
   execute methods, semisynchronous calls and enumerator paging
-- Transports: DCOM ([MS-DCOM] over MS-RPC, with [ironmsrpc]) and WS-Management ([MS-WSMV], with the WinRM
+- Transports: DCOM ([MS-DCOM] over MS-RPC, with `ironmsrpc-dcom` of [ironmsrpc]) and WS-Management ([MS-WSMV], with the WinRM
   support of [ironposh])
 - Authentication: NTLM, Kerberos and Negotiate through [sspi-rs], packet privacy
 - A test server for self-tests, and integration tests against Windows

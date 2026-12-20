@@ -1076,6 +1076,10 @@ name = "ironmsrpc-core"
 version = "0.1.0"
 
 [[package]]
+name = "ironmsrpc-dcom"
+version = "0.1.0"
+
+[[package]]
 name = "ironmsrpc-ndr"
 version = "0.1.0"
 

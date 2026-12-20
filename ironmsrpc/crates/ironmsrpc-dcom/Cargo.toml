@@ -1,0 +1,22 @@
+[package]
+name = "ironmsrpc-dcom"
+version = "0.1.0"
+readme = "README.md"
+description = "MS-DCOM on top of MS-RPC: ORPC headers, object references, activation and OXID resolution"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["msrpc", "dcom", "com", "rpc", "protocol"]
+categories = ["network-programming"]
+# Not published until there is an implementation.
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true

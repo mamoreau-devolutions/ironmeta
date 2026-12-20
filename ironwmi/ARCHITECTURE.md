@@ -5,21 +5,22 @@ the runtime-specific code is a thin driver. Nothing is implemented yet; this is 
 
 ```text
 ironwmi (meta) ──► ironwmi-tokio ──► ironwmi-connector ──► ironwmi-pdu ──► ironwmi-wmio ──► ironwmi-core
-                         │                                       │
-                         ├──► ironmsrpc-tokio (DCOM)             └──► ironmsrpc-ndr
+                         │                   │                   │
+                         │                   └───────────────────┴──► ironmsrpc-dcom ──► ironmsrpc-ndr
+                         ├──► ironmsrpc-tokio (DCOM)
                          └──► ironposh-winrm (WS-Management)
 ```
 
 - `ironwmi-core`: `ReadCursor` / `WriteBuf`, the encode and decode traits and their errors.
 - `ironwmi-wmio`: the [MS-WMIO] encoding: class and instance parts, heaps, qualifier sets, CIM values.
-- `ironwmi-pdu`: the [MS-WMI] interface methods, with their NDR stubs on `ironmsrpc-ndr`.
-- `ironwmi-connector`: a sans-I/O state machine: activation of `WbemLevel1Login`, `NTLMLogin`, calls on
-  `IWbemServices`, enumerator paging, call results.
+- `ironwmi-pdu`: the [MS-WMI] interface methods, with their NDR stubs on `ironmsrpc-ndr` and the ORPC
+  headers and object references of `ironmsrpc-dcom`.
+- `ironwmi-connector`: a sans-I/O state machine: activation of `WbemLevel1Login` (through the activation
+  sequence of `ironmsrpc-dcom`), `NTLMLogin`, calls on `IWbemServices`, enumerator paging, call results.
 - `ironwmi-tokio`: the DCOM transport through ironmsrpc and the WS-Management transport through ironposh.
 
-Open question: [MS-DCOM] (object activation, OXID resolution, `IRemUnknown`, ORPC headers) sits between
-MS-RPC and the WMI interfaces. Other DCOM interfaces need it too, so it likely belongs in ironmsrpc rather than
-here.
+DCOM itself ([MS-DCOM]: activation, OXID resolution, `IRemUnknown`, pinging) lives in ironmsrpc as
+`ironmsrpc-dcom`, so that other DCOM interfaces can use it too.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [MS-WMIO]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmio/
