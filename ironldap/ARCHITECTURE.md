@@ -2,7 +2,7 @@
 
 ironldap follows the layering of [IronRDP]: protocol code knows nothing about sockets or async runtimes, and
 the runtime-specific code is a thin driver. `ironldap-core`, `ironldap-pdu`, `ironldap-connector` and
-`ironldap-tokio` are implemented; the meta crate is planned.
+`ironldap-tokio` are implemented, with the `ironldap` meta crate that re-exports them.
 
 ```text
 ironldap (meta) ──► ironldap-tokio ──► ironldap-connector ──► ironldap-pdu ──► ironldap-core

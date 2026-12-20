@@ -5,8 +5,7 @@ architecture of [IronRDP]: message encoding and the connection sequence are sans
 thin driver on top.
 
 **Status: in progress.** Message encoding (`ironldap-core`, `ironldap-pdu`), the connection sequence
-(`ironldap-connector`) and the Tokio client (`ironldap-tokio`) are implemented; the meta crate is not written
-yet.
+(`ironldap-connector`), the Tokio client (`ironldap-tokio`) and the `ironldap` meta crate are implemented.
 
 ## Implemented
 
@@ -54,7 +53,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 ## Planned scope
 
 - Authentication: SASL `EXTERNAL`, Sicily NTLM, the system security library (current user)
-- Rebinding an open connection, referral chasing, the meta crate
+- Rebinding an open connection, referral chasing
 - Active Directory: rootDSE, ranged attributes
 - A test server for self-tests, and integration tests against a Samba AD domain controller
 
@@ -66,7 +65,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 | `ironldap-pdu` | LDAPv3 messages, filters and controls |
 | `ironldap-connector` | sans-I/O bind, SASL security layer, StartTLS and rootDSE |
 | `ironldap-tokio` | Tokio client: transports, multiplexing, searches |
-| `ironldap` | meta crate (not implemented) |
+| `ironldap` | meta crate: re-exports the crates above |
 
 ## License
 

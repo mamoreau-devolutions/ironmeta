@@ -10,13 +10,21 @@ repository.workspace = true
 authors.workspace = true
 keywords = ["ldap", "active-directory", "directory", "protocol"]
 categories = ["network-programming", "authentication"]
-# Not published until there is an implementation.
-publish = false
 
 [lib]
 doctest = false
 
+[features]
+default = ["tokio", "kdc-proxy"]
+tokio = ["dep:ironldap-tokio"]
+# Kerberos through a KDC proxy (`https://` KDC URLs).
+kdc-proxy = ["ironldap-connector/kdc-proxy"]
+
 [dependencies]
+ironldap-core = { workspace = true } # public
+ironldap-pdu = { workspace = true } # public
+ironldap-connector = { workspace = true } # public
+ironldap-tokio = { workspace = true, optional = true } # public
 
 [lints]
 workspace = true

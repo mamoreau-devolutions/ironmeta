@@ -1047,6 +1047,12 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "ironldap"
 version = "0.1.0"
+dependencies = [
+ "ironldap-connector",
+ "ironldap-core",
+ "ironldap-pdu",
+ "ironldap-tokio",
+]
 
 [[package]]
 name = "ironldap-connector"
