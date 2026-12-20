@@ -1,0 +1,643 @@
+//! OpenSSH client configuration files (`~/.ssh/config`, `ssh_config(5)`): the options of a host, and their
+//! application to a [`Config`].
+//!
+//! Supported: `Host` sections with `*` / `?` wildcards and `!` negation (case-insensitive), `Keyword value` and
+//! `Keyword=value`, double-quoted arguments, comments, and the first-value-wins rule. The `%h`, `%n`, `%p`,
+//! `%r` and `%%` tokens are expanded in `HostName`, `IdentityFile`, `CertificateFile` and
+//! `UserKnownHostsFile`; a leading `~` is left to the caller, which knows the home directory. `Match` sections
+//! are skipped and `Include` is not followed (the caller may parse the included files and resolve them in
+//! turn); both are reported as warnings, as are keywords this module does not know.
+
+use crate::known_hosts::wildcard_match;
+use crate::{AuthMethodKind, Config};
+
+/// A parsed configuration file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SshConfig {
+    sections: Vec<Section>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Section {
+    /// `None` for the options before the first `Host`, which apply to every host.
+    patterns: Option<Vec<String>>,
+    options: Vec<(Keyword, Vec<String>)>,
+}
+
+/// The keywords that [`HostConfig`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keyword {
+    HostName,
+    Port,
+    User,
+    IdentityFile,
+    CertificateFile,
+    IdentitiesOnly,
+    ProxyJump,
+    UserKnownHostsFile,
+    StrictHostKeyChecking,
+    ServerAliveInterval,
+    ServerAliveCountMax,
+    Ciphers,
+    Macs,
+    KexAlgorithms,
+    HostKeyAlgorithms,
+    PreferredAuthentications,
+    ForwardAgent,
+    RekeyLimit,
+    ConnectTimeout,
+    GssapiAuthentication,
+}
+
+impl Keyword {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "hostname" => Self::HostName,
+            "port" => Self::Port,
+            "user" => Self::User,
+            "identityfile" => Self::IdentityFile,
+            "certificatefile" => Self::CertificateFile,
+            "identitiesonly" => Self::IdentitiesOnly,
+            "proxyjump" => Self::ProxyJump,
+            "userknownhostsfile" => Self::UserKnownHostsFile,
+            "stricthostkeychecking" => Self::StrictHostKeyChecking,
+            "serveraliveinterval" => Self::ServerAliveInterval,
+            "serveralivecountmax" => Self::ServerAliveCountMax,
+            "ciphers" => Self::Ciphers,
+            "macs" => Self::Macs,
+            "kexalgorithms" => Self::KexAlgorithms,
+            "hostkeyalgorithms" => Self::HostKeyAlgorithms,
+            "preferredauthentications" => Self::PreferredAuthentications,
+            "forwardagent" => Self::ForwardAgent,
+            "rekeylimit" => Self::RekeyLimit,
+            "connecttimeout" => Self::ConnectTimeout,
+            "gssapiauthentication" => Self::GssapiAuthentication,
+            _ => return None,
+        })
+    }
+
+    /// Keywords that may appear more than once, every value kept in order.
+    fn accumulates(self) -> bool {
+        matches!(self, Self::IdentityFile | Self::CertificateFile)
+    }
+}
+
+/// A line the parser did not take into account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshConfigWarning {
+    /// 1-based.
+    pub line: usize,
+    pub message: String,
+}
+
+/// The options of one host, as [`SshConfig::resolve`] gives them. `None` (or empty) means not set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostConfig {
+    /// The name to connect to (`HostName`), or the host as given.
+    pub host_name: String,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    pub identity_files: Vec<String>,
+    pub certificate_files: Vec<String>,
+    pub identities_only: Option<bool>,
+    /// `ProxyJump`: jump hosts in order (`[user@]host[:port]`), or empty (also for `none`).
+    pub proxy_jump: Vec<String>,
+    pub user_known_hosts_files: Vec<String>,
+    /// `yes`, `no`, `ask`, `accept-new` or `off`, as written.
+    pub strict_host_key_checking: Option<String>,
+    /// Seconds; 0 disables.
+    pub server_alive_interval: Option<u64>,
+    pub server_alive_count_max: Option<u32>,
+    /// Algorithm lists as written, with OpenSSH's `+`, `-` and `^` modifiers.
+    pub ciphers: Option<String>,
+    pub macs: Option<String>,
+    pub kex_algorithms: Option<String>,
+    pub host_key_algorithms: Option<String>,
+    pub preferred_authentications: Option<Vec<String>>,
+    pub forward_agent: Option<bool>,
+    pub gssapi_authentication: Option<bool>,
+    /// Bytes; `None` for `default` or unset.
+    pub rekey_limit: Option<u64>,
+    /// Seconds.
+    pub connect_timeout: Option<u64>,
+}
+
+impl SshConfig {
+    /// Parses a configuration file. Malformed and unsupported lines are skipped, with a warning each.
+    pub fn parse(text: &str) -> (Self, Vec<SshConfigWarning>) {
+        let mut sections = vec![Section {
+            patterns: None,
+            options: Vec::new(),
+        }];
+        let mut warnings = Vec::new();
+        // Inside a `Match` section, whose lines are skipped.
+        let mut in_match = false;
+        for (index, raw) in text.lines().enumerate() {
+            let line = index + 1;
+            let mut warn = |message: String| warnings.push(SshConfigWarning { line, message });
+            let Some((keyword, args)) = split_line(raw) else {
+                continue;
+            };
+            let args = match args {
+                Ok(args) => args,
+                Err(message) => {
+                    warn(message);
+                    continue;
+                }
+            };
+            match keyword.to_ascii_lowercase().as_str() {
+                "host" => {
+                    in_match = false;
+                    if args.is_empty() {
+                        warn("`Host` without patterns".to_owned());
+                    }
+                    sections.push(Section {
+                        patterns: Some(args),
+                        options: Vec::new(),
+                    });
+                }
+                "match" => {
+                    in_match = true;
+                    warn("`Match` sections are not supported: skipped".to_owned());
+                }
+                _ if in_match => {}
+                "include" => warn("`Include` is not followed".to_owned()),
+                _ => match Keyword::parse(&keyword) {
+                    Some(_) if args.is_empty() => warn(format!("`{keyword}` without a value")),
+                    Some(keyword) => {
+                        if let Some(section) = sections.last_mut() {
+                            section.options.push((keyword, args));
+                        }
+                    }
+                    None => warn(format!("`{keyword}` is not supported: ignored")),
+                },
+            }
+        }
+        (Self { sections }, warnings)
+    }
+
+    /// The options for `host` (the name given on the command line), from every section that matches it, the
+    /// first value of each option winning.
+    pub fn resolve(&self, host: &str) -> HostConfig {
+        let mut values: Vec<(Keyword, &[String])> = Vec::new();
+        for section in &self.sections {
+            if section
+                .patterns
+                .as_ref()
+                .is_some_and(|patterns| !patterns_match(patterns, host))
+            {
+                continue;
+            }
+            for (keyword, args) in &section.options {
+                if keyword.accumulates() || !values.iter().any(|(k, _)| k == keyword) {
+                    values.push((*keyword, args));
+                }
+            }
+        }
+        let first = |keyword: Keyword| values.iter().find(|(k, _)| *k == keyword).map(|(_, args)| *args);
+        let word = |keyword| first(keyword).and_then(|args| args.first().cloned());
+        let flag = |keyword| word(keyword).and_then(|value| parse_flag(&value));
+        let number = |keyword| word(keyword).and_then(|value| value.parse::<u64>().ok());
+
+        let host_name =
+            word(Keyword::HostName).map_or_else(|| host.to_owned(), |name| expand(&name, host, host, None, None));
+        let port = word(Keyword::Port).and_then(|port| port.parse().ok());
+        let user = word(Keyword::User);
+        let expand_path = |path: &str| expand(path, host, &host_name, port, user.as_deref());
+        let all = |keyword: Keyword| {
+            values
+                .iter()
+                .filter(|(k, _)| *k == keyword)
+                .flat_map(|(_, args)| args.iter())
+                .filter(|path| !path.eq_ignore_ascii_case("none"))
+                .map(|path| expand_path(path))
+                .collect::<Vec<_>>()
+        };
+        HostConfig {
+            identity_files: all(Keyword::IdentityFile),
+            certificate_files: all(Keyword::CertificateFile),
+            identities_only: flag(Keyword::IdentitiesOnly),
+            proxy_jump: word(Keyword::ProxyJump)
+                .filter(|jump| !jump.eq_ignore_ascii_case("none"))
+                .map(|jump| jump.split(',').map(str::to_owned).collect())
+                .unwrap_or_default(),
+            user_known_hosts_files: first(Keyword::UserKnownHostsFile)
+                .map(|paths| paths.iter().map(|path| expand_path(path)).collect())
+                .unwrap_or_default(),
+            strict_host_key_checking: word(Keyword::StrictHostKeyChecking),
+            server_alive_interval: number(Keyword::ServerAliveInterval),
+            server_alive_count_max: number(Keyword::ServerAliveCountMax).and_then(|n| u32::try_from(n).ok()),
+            ciphers: word(Keyword::Ciphers),
+            macs: word(Keyword::Macs),
+            kex_algorithms: word(Keyword::KexAlgorithms),
+            host_key_algorithms: word(Keyword::HostKeyAlgorithms),
+            preferred_authentications: word(Keyword::PreferredAuthentications)
+                .map(|list| list.split(',').map(str::to_owned).collect()),
+            forward_agent: flag(Keyword::ForwardAgent),
+            gssapi_authentication: flag(Keyword::GssapiAuthentication),
+            rekey_limit: word(Keyword::RekeyLimit).and_then(|limit| parse_size(&limit)),
+            connect_timeout: number(Keyword::ConnectTimeout),
+            host_name,
+            port,
+            user,
+        }
+    }
+}
+
+impl HostConfig {
+    /// Applies the options that map onto `config`: the algorithm lists (keeping only the names this crate
+    /// supports), `PreferredAuthentications` (with `GSSAPIAuthentication no` dropping `gssapi-with-mic`),
+    /// `ServerAliveInterval` / `ServerAliveCountMax` and `RekeyLimit`. Host name, port, user, keys, known hosts
+    /// files, jump hosts and agent forwarding are for the caller, which does the I/O.
+    ///
+    /// Fails if an algorithm list leaves nothing this crate supports.
+    pub fn apply(&self, config: &mut Config) -> Result<(), String> {
+        let algorithms = &mut config.algorithms;
+        let supported_host_keys: Vec<&str> = ironssh_crypto::host_key::HOST_KEY_ALGORITHMS
+            .iter()
+            .chain(ironssh_crypto::host_key::HOST_CERT_ALGORITHMS)
+            .copied()
+            .collect();
+        for (name, list, value, supported) in [
+            (
+                "Ciphers",
+                &mut algorithms.ciphers,
+                &self.ciphers,
+                ironssh_crypto::cipher::CIPHERS,
+            ),
+            ("MACs", &mut algorithms.macs, &self.macs, ironssh_crypto::cipher::MACS),
+            (
+                "KexAlgorithms",
+                &mut algorithms.kex,
+                &self.kex_algorithms,
+                ironssh_crypto::kex::KexMethod::NAMES,
+            ),
+            (
+                "HostKeyAlgorithms",
+                &mut algorithms.host_key,
+                &self.host_key_algorithms,
+                supported_host_keys.as_slice(),
+            ),
+        ] {
+            if let Some(value) = value {
+                let updated = apply_algorithm_list(list, value, supported);
+                if updated.is_empty() {
+                    return Err(format!("{name} `{value}` leaves no supported algorithm"));
+                }
+                *list = updated;
+            }
+        }
+        if let Some(preferred) = &self.preferred_authentications {
+            let methods = [
+                AuthMethodKind::GssapiWithMic,
+                AuthMethodKind::PublicKey,
+                AuthMethodKind::KeyboardInteractive,
+                AuthMethodKind::Password,
+            ];
+            config.auth_methods = preferred
+                .iter()
+                .filter_map(|name| methods.iter().copied().find(|method| method.name() == name))
+                .collect();
+        }
+        match self.gssapi_authentication {
+            Some(false) => config
+                .auth_methods
+                .retain(|&method| method != AuthMethodKind::GssapiWithMic),
+            Some(true)
+                if !config.auth_methods.contains(&AuthMethodKind::GssapiWithMic)
+                    && self.preferred_authentications.is_none() =>
+            {
+                // OpenSSH tries gssapi-with-mic first when it is enabled.
+                config.auth_methods.insert(0, AuthMethodKind::GssapiWithMic);
+            }
+            _ => {}
+        }
+        if let Some(interval) = self.server_alive_interval {
+            config.keepalive_interval = (interval > 0).then(|| core::time::Duration::from_secs(interval));
+        }
+        if let Some(count) = self.server_alive_count_max {
+            config.keepalive_count_max = count;
+        }
+        if let Some(limit) = self.rekey_limit {
+            config.rekey_after_bytes = Some(limit);
+        }
+        Ok(())
+    }
+}
+
+/// OpenSSH's algorithm list syntax: `+a,b` appends to the current list, `-a,b` removes (wildcards allowed),
+/// `^a,b` puts first, anything else replaces. Unsupported names are dropped.
+fn apply_algorithm_list(current: &[String], value: &str, supported: &[&str]) -> Vec<String> {
+    let (modifier, list) = match value.chars().next() {
+        Some(c @ ('+' | '-' | '^')) => (Some(c), value.get(1..).unwrap_or_default()),
+        _ => (None, value),
+    };
+    let names: Vec<&str> = list.split(',').filter(|name| !name.is_empty()).collect();
+    let supported_names = |names: &[&str]| -> Vec<String> {
+        names
+            .iter()
+            .filter(|name| supported.contains(name))
+            .map(|&name| name.to_owned())
+            .collect()
+    };
+    match modifier {
+        Some('+') => {
+            let mut updated = current.to_vec();
+            for name in supported_names(&names) {
+                if !updated.contains(&name) {
+                    updated.push(name);
+                }
+            }
+            updated
+        }
+        Some('-') => current
+            .iter()
+            .filter(|algorithm| !names.iter().any(|pattern| wildcard_match(pattern, algorithm)))
+            .cloned()
+            .collect(),
+        Some(_) => {
+            let first = supported_names(&names);
+            let rest = current.iter().filter(|algorithm| !first.contains(algorithm)).cloned();
+            let rest: Vec<String> = rest.collect();
+            [first, rest].concat()
+        }
+        None => supported_names(&names),
+    }
+}
+
+/// Splits a line into its keyword and arguments; `None` for a blank line or a comment.
+fn split_line(line: &str) -> Option<(String, Result<Vec<String>, String>)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let end = line.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(line.len());
+    let (keyword, rest) = line.split_at_checked(end)?;
+    let keyword = keyword.to_owned();
+    let mut rest = rest.trim_start();
+    // One `=` may separate the keyword from its arguments.
+    if let Some(after) = rest.strip_prefix('=') {
+        rest = after.trim_start();
+    }
+    Some((keyword, split_args(rest)))
+}
+
+/// Whitespace-separated arguments, with double quotes around arguments that contain spaces.
+fn split_args(text: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut chars = text.chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        let Some(&first) = chars.peek() else {
+            return Ok(args);
+        };
+        if first == '#' {
+            return Ok(args);
+        }
+        let mut arg = String::new();
+        if first == '"' {
+            chars.next();
+            loop {
+                match chars.next() {
+                    Some('"') => break,
+                    Some(c) => arg.push(c),
+                    None => return Err("unterminated quote".to_owned()),
+                }
+            }
+        } else {
+            while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
+                arg.push(c);
+            }
+        }
+        args.push(arg);
+    }
+}
+
+/// Whether `host` matches a `Host` pattern list: one positive pattern matches and no negated one does.
+fn patterns_match(patterns: &[String], host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let mut matched = false;
+    for pattern in patterns {
+        let pattern = pattern.to_ascii_lowercase();
+        if let Some(negated) = pattern.strip_prefix('!') {
+            if wildcard_match(negated, &host) {
+                return false;
+            }
+        } else if wildcard_match(&pattern, &host) {
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// Expands `%%`, `%n` (the host as given), `%h` (the host name), `%p` (the port, 22 by default) and `%r` (the
+/// remote user, when set). Other tokens are kept as written.
+fn expand(text: &str, original: &str, host_name: &str, port: Option<u16>, user: Option<&str>) -> String {
+    let mut expanded = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            expanded.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => expanded.push('%'),
+            Some('n') => expanded.push_str(original),
+            Some('h') => expanded.push_str(host_name),
+            Some('p') => expanded.push_str(&port.unwrap_or(22).to_string()),
+            Some('r') if user.is_some() => expanded.push_str(user.unwrap_or_default()),
+            Some(other) => {
+                expanded.push('%');
+                expanded.push(other);
+            }
+            None => expanded.push('%'),
+        }
+    }
+    expanded
+}
+
+fn parse_flag(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "yes" | "true" => Some(true),
+        "no" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// `RekeyLimit`'s first argument: bytes with an optional `K`, `M` or `G` suffix; `default` is `None`.
+fn parse_size(value: &str) -> Option<u64> {
+    let multiplier = match value.chars().last()?.to_ascii_uppercase() {
+        'K' => 1 << 10,
+        'M' => 1 << 20,
+        'G' => 1 << 30,
+        _ => 1,
+    };
+    // The suffix is ASCII: one byte.
+    let digits = if multiplier == 1 {
+        value
+    } else {
+        value.get(..value.len() - 1)?
+    };
+    digits.parse::<u64>().ok()?.checked_mul(multiplier)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Credentials, HostKeyPolicy};
+
+    const CONFIG: &str = r#"
+# Defaults first? No: OpenSSH takes the first value, so specific hosts come first.
+Host web-* !web-test
+    HostName %h.example.com
+    User deploy
+    Port 2222
+    IdentityFile ~/.ssh/id_%r_%h
+    ProxyJump bastion,admin@gateway:2200
+
+Host web-test
+    HostName test.example.com
+    Ciphers -aes128*,chacha20*
+    StrictHostKeyChecking accept-new
+
+Match host foo
+    User ignored
+
+Host *
+    User nobody
+    IdentityFile "~/.ssh/my key"
+    UserKnownHostsFile ~/.ssh/known_hosts ~/.ssh/known_hosts2
+    ServerAliveInterval=15
+    ServerAliveCountMax 4
+    RekeyLimit 512M 1h
+    PreferredAuthentications publickey,keyboard-interactive,unknown
+    Ciphers aes256-gcm@openssh.com,not-a-cipher
+    MACs +hmac-sha2-512
+    KexAlgorithms ^diffie-hellman-group14-sha256
+    ForwardAgent yes
+    Include other.conf
+    VisualHostKey yes
+"#;
+
+    #[test]
+    fn parses_and_resolves() {
+        let (config, warnings) = SshConfig::parse(CONFIG);
+        let messages: Vec<_> = warnings.iter().map(|w| (w.line, w.message.as_str())).collect();
+        assert_eq!(
+            messages,
+            [
+                (15, "`Match` sections are not supported: skipped"),
+                (30, "`Include` is not followed"),
+                (31, "`VisualHostKey` is not supported: ignored"),
+            ]
+        );
+
+        let web = config.resolve("web-1");
+        assert_eq!(web.host_name, "web-1.example.com");
+        assert_eq!(web.user.as_deref(), Some("deploy"));
+        assert_eq!(web.port, Some(2222));
+        // Accumulated in order, with tokens expanded; the quoted path keeps its space.
+        assert_eq!(
+            web.identity_files,
+            ["~/.ssh/id_deploy_web-1.example.com", "~/.ssh/my key"]
+        );
+        assert_eq!(web.proxy_jump, ["bastion", "admin@gateway:2200"]);
+        assert_eq!(
+            web.user_known_hosts_files,
+            ["~/.ssh/known_hosts", "~/.ssh/known_hosts2"]
+        );
+        assert_eq!(web.server_alive_interval, Some(15));
+        assert_eq!(web.server_alive_count_max, Some(4));
+        assert_eq!(web.rekey_limit, Some(512 << 20));
+        assert_eq!(web.forward_agent, Some(true));
+        assert_eq!(web.strict_host_key_checking, None);
+
+        // Negated out of the first section; case-insensitive.
+        let test = config.resolve("WEB-TEST");
+        assert_eq!(test.host_name, "test.example.com");
+        assert_eq!(test.user.as_deref(), Some("nobody"));
+        assert_eq!(test.port, None);
+        assert_eq!(test.ciphers.as_deref(), Some("-aes128*,chacha20*"));
+        assert_eq!(test.strict_host_key_checking.as_deref(), Some("accept-new"));
+        assert!(test.proxy_jump.is_empty());
+
+        let other = config.resolve("db");
+        assert_eq!(other.host_name, "db");
+        assert_eq!(other.identity_files, ["~/.ssh/my key"]);
+        assert_eq!(
+            SshConfig::parse("").0.resolve("x"),
+            HostConfig {
+                host_name: "x".to_owned(),
+                ..HostConfig::default()
+            }
+        );
+    }
+
+    #[test]
+    fn applies_to_a_config() {
+        let (ssh_config, _) = SshConfig::parse(CONFIG);
+        let mut config = Config::new(Credentials::password("u", "p"), HostKeyPolicy::AcceptAny);
+        let defaults = config.algorithms.clone();
+        ssh_config.resolve("db").apply(&mut config).unwrap();
+        // Unsupported names are dropped.
+        assert_eq!(config.algorithms.ciphers, ["aes256-gcm@openssh.com"]);
+        // Already in the default list: unchanged.
+        assert_eq!(config.algorithms.macs, defaults.macs);
+        assert_eq!(config.algorithms.kex[0], "diffie-hellman-group14-sha256");
+        assert_eq!(config.algorithms.kex.len(), defaults.kex.len());
+        assert_eq!(config.algorithms.host_key, defaults.host_key);
+        assert_eq!(
+            config.auth_methods,
+            [AuthMethodKind::PublicKey, AuthMethodKind::KeyboardInteractive]
+        );
+        assert_eq!(config.keepalive_interval, Some(core::time::Duration::from_secs(15)));
+        assert_eq!(config.keepalive_count_max, 4);
+        assert_eq!(config.rekey_after_bytes, Some(512 << 20));
+
+        // `-` with wildcards removes from the current list (`Host web-test` comes before `Host *`).
+        let mut config = Config::new(Credentials::password("u", "p"), HostKeyPolicy::AcceptAny);
+        ssh_config.resolve("web-test").apply(&mut config).unwrap();
+        assert!(
+            config
+                .algorithms
+                .ciphers
+                .iter()
+                .all(|c| !c.starts_with("aes128") && !c.starts_with("chacha20"))
+        );
+        assert!(config.algorithms.ciphers.contains(&"aes256-gcm@openssh.com".to_owned()));
+
+        let none = HostConfig {
+            ciphers: Some("3des-cbc".to_owned()),
+            ..HostConfig::default()
+        };
+        assert!(none.apply(&mut config).is_err());
+
+        let gssapi = HostConfig {
+            gssapi_authentication: Some(true),
+            server_alive_interval: Some(0),
+            ..HostConfig::default()
+        };
+        gssapi.apply(&mut config).unwrap();
+        assert_eq!(config.auth_methods[0], AuthMethodKind::GssapiWithMic);
+        assert_eq!(config.keepalive_interval, None);
+        let no_gssapi = HostConfig {
+            gssapi_authentication: Some(false),
+            ..HostConfig::default()
+        };
+        no_gssapi.apply(&mut config).unwrap();
+        assert!(!config.auth_methods.contains(&AuthMethodKind::GssapiWithMic));
+    }
+
+    #[test]
+    fn lines_and_tokens() {
+        assert_eq!(split_args(r#"a "b c" d # comment"#).unwrap(), ["a", "b c", "d"]);
+        assert!(split_args(r#""open"#).is_err());
+        let (config, warnings) = SshConfig::parse("Host a\n  IdentityFile \"x\n  Port\nHost\n");
+        assert_eq!(warnings.len(), 3);
+        assert_eq!(config.resolve("a").port, None);
+        assert_eq!(expand("%%h=%h %n:%p %r %x", "n", "h", None, None), "%h=h n:22 %r %x");
+        assert_eq!(parse_size("1G"), Some(1 << 30));
+        assert_eq!(parse_size("default"), None);
+        assert_eq!(parse_size("100"), Some(100));
+    }
+}

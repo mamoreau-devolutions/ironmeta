@@ -7,6 +7,7 @@ mod kerberos;
 mod known_hosts;
 mod negotiate;
 mod packet;
+mod ssh_config;
 
 pub use client::{AUTH_AGENT_CHANNEL, AUTH_AGENT_REQUEST, ChannelId, ClientConnector, Event, bound_port};
 pub use config::{Algorithms, AuthMethodKind, Config, Credentials, HostKeyPolicy};
@@ -15,3 +16,4 @@ pub use ironssh_crypto::UserKey;
 pub use kerberos::{KerberosContext, KerberosSettings};
 pub use known_hosts::{KnownHostStatus, KnownHosts, host_name};
 pub use negotiate::NegotiatedAlgorithms;
+pub use ssh_config::{HostConfig, SshConfig, SshConfigWarning};

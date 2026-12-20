@@ -10,6 +10,12 @@ The sans-I/O SSH client sequence. Implemented so far:
   `ironssh-crypto`.
 - Strict key exchange (`kex-strict-c-v00@openssh.com`), `ext-info-c` and the server's `server-sig-algs`
   ([RFC 8308]), rekeying started by either side.
+- OpenSSH client configuration files (`SshConfig`, `ssh_config(5)`): `Host` sections with wildcards and
+  negation, first value wins, `%h` / `%n` / `%p` / `%r` tokens; `SshConfig::resolve(host)` gives a
+  `HostConfig` (host name, port, user, identity and certificate files, `ProxyJump`, known hosts files,
+  keepalives, algorithm lists, ...), and `HostConfig::apply` sets what maps onto `Config` (algorithm lists
+  with the `+` / `-` / `^` modifiers, `PreferredAuthentications`, `GSSAPIAuthentication`, keepalives,
+  `RekeyLimit`). `Match` and `Include` are reported, not followed.
 - Agent forwarding: after an `auth-agent-req@openssh.com` session request (`AUTH_AGENT_REQUEST`), the
   `auth-agent@openssh.com` channels the server opens are accepted and reported as
   `Event::AgentChannelOpened`; before, they are refused like any other channel the server opens.
