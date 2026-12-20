@@ -5,11 +5,14 @@ use ironmsrpc_ndr::{ContextHandle, NdrSyntax, RpcSid};
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    LSARPC, OPNUM_CLOSE, OPNUM_GET_USER_NAME, OPNUM_LOOKUP_NAMES, OPNUM_LOOKUP_NAMES3, OPNUM_LOOKUP_SIDS,
-    OPNUM_LOOKUP_SIDS2, OPNUM_OPEN_POLICY2, OPNUM_QUERY_INFORMATION_POLICY, PolicyInformation, Translation,
-    get_user_name_response, get_user_name_stub, handle_response, handle_stub, lookup_names_response, lookup_names_stub,
-    lookup_names3_response, lookup_names3_stub, lookup_sids_response, lookup_sids_stub, lookup_sids2_response,
-    lookup_sids2_stub, open_policy2_stub, query_information_policy_response, query_information_policy_stub, status,
+    LSARPC, OPNUM_CLOSE, OPNUM_ENUMERATE_ACCOUNT_RIGHTS, OPNUM_ENUMERATE_ACCOUNTS_WITH_USER_RIGHT, OPNUM_GET_USER_NAME,
+    OPNUM_LOOKUP_NAMES, OPNUM_LOOKUP_NAMES3, OPNUM_LOOKUP_SIDS, OPNUM_LOOKUP_SIDS2, OPNUM_OPEN_POLICY2,
+    OPNUM_QUERY_INFORMATION_POLICY, PolicyInformation, Translation, enumerate_account_rights_response,
+    enumerate_account_rights_stub, enumerate_accounts_with_user_right_response,
+    enumerate_accounts_with_user_right_stub, get_user_name_response, get_user_name_stub, handle_response, handle_stub,
+    lookup_names_response, lookup_names_stub, lookup_names3_response, lookup_names3_stub, lookup_sids_response,
+    lookup_sids_stub, lookup_sids2_response, lookup_sids2_stub, open_policy2_stub, query_information_policy_response,
+    query_information_policy_stub, status,
 };
 
 /// An LSA client on a connection bound to [`LSARPC`].
@@ -135,5 +138,40 @@ impl<T: Transport> LsaClient<T> {
         let (translations, status) = lookup_sids2_response(syntax, &stub, sids)?;
         check_lookup("LsarLookupSids2", status)?;
         Ok(translations)
+    }
+
+    /// `LsarEnumerateAccountsWithUserRight`: the accounts that hold the privilege or logon right `right`
+    /// (empty when none does), with [`POLICY_VIEW_LOCAL_INFORMATION`] and [`POLICY_LOOKUP_NAMES`] access.
+    ///
+    /// [`POLICY_VIEW_LOCAL_INFORMATION`]: crate::access::POLICY_VIEW_LOCAL_INFORMATION
+    /// [`POLICY_LOOKUP_NAMES`]: crate::access::POLICY_LOOKUP_NAMES
+    pub async fn accounts_with_right(&self, policy: &ContextHandle, right: &str) -> Result<Vec<RpcSid>> {
+        let (syntax, stub) = self
+            .call(OPNUM_ENUMERATE_ACCOUNTS_WITH_USER_RIGHT, |s| {
+                enumerate_accounts_with_user_right_stub(s, policy, right)
+            })
+            .await?;
+        let (sids, status) = enumerate_accounts_with_user_right_response(syntax, &stub)?;
+        if status == status::NO_MORE_ENTRIES {
+            return Ok(Vec::new());
+        }
+        check("LsarEnumerateAccountsWithUserRight", status)?;
+        Ok(sids)
+    }
+
+    /// `LsarEnumerateAccountRights`: the privileges and logon rights given to `sid` itself (not through its
+    /// groups); empty when it has none.
+    pub async fn account_rights(&self, policy: &ContextHandle, sid: &RpcSid) -> Result<Vec<String>> {
+        let (syntax, stub) = self
+            .call(OPNUM_ENUMERATE_ACCOUNT_RIGHTS, |s| {
+                enumerate_account_rights_stub(s, policy, sid)
+            })
+            .await?;
+        let (rights, status) = enumerate_account_rights_response(syntax, &stub)?;
+        if status == status::OBJECT_NAME_NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        check("LsarEnumerateAccountRights", status)?;
+        Ok(rights)
     }
 }

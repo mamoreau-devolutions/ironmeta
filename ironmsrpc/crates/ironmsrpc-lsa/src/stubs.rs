@@ -29,6 +29,8 @@ pub const OPNUM_OPEN_POLICY2: u16 = 44;
 pub const OPNUM_GET_USER_NAME: u16 = 45;
 pub const OPNUM_LOOKUP_SIDS2: u16 = 57;
 pub const OPNUM_LOOKUP_NAMES3: u16 = 68;
+pub const OPNUM_ENUMERATE_ACCOUNTS_WITH_USER_RIGHT: u16 = 35;
+pub const OPNUM_ENUMERATE_ACCOUNT_RIGHTS: u16 = 36;
 
 /// `LSA_CLIENT_REVISION_2`: the client understands the `*_EX` translations.
 pub const CLIENT_REVISION_2: u32 = 2;
@@ -47,6 +49,12 @@ pub mod status {
     pub const ACCESS_DENIED: u32 = 0xC000_0022;
     /// None of the names or SIDs were translated.
     pub const NONE_MAPPED: u32 = 0xC000_0073;
+    /// No account holds the right.
+    pub const NO_MORE_ENTRIES: u32 = 0x8000_001A;
+    /// The account has no rights of its own.
+    pub const OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
+    /// The server does not know the right.
+    pub const NO_SUCH_PRIVILEGE: u32 = 0xC000_0060;
 }
 
 /// `SID_NAME_USE`: what a translated name or SID is.
@@ -512,4 +520,77 @@ pub fn lookup_sids2_response(syntax: NdrSyntax, stub: &[u8], sids: &[RpcSid]) ->
         })
         .collect();
     Ok((translations, status))
+}
+
+ndr_struct! {
+    /// `LSAPR_ACCOUNT_INFORMATION`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct AccountInformation {
+        pub sid: Option<RpcSid>,
+    }
+}
+
+ndr_struct! {
+    /// `LSAPR_ACCOUNT_ENUM_BUFFER`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct AccountEnumBuffer {
+        pub entries_read: u32,
+        pub information: Option<Vec<AccountInformation>>,
+    }
+}
+
+ndr_struct! {
+    /// `LSAPR_USER_RIGHT_SET`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct UserRightSet {
+        pub entries: u32,
+        pub user_rights: Option<Vec<RpcUnicodeString>>,
+    }
+}
+
+/// `LsarEnumerateAccountsWithUserRight` request: the accounts that hold `right` (a privilege such as
+/// `SeBackupPrivilege` or a logon right such as `SeRemoteInteractiveLogonRight`).
+pub fn enumerate_accounts_with_user_right_stub(
+    syntax: NdrSyntax,
+    policy: &ContextHandle,
+    right: &str,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(policy)?;
+    e.write_value(&Some(RpcUnicodeString::from(right)))?;
+    Ok(e.into_inner())
+}
+
+/// `LsarEnumerateAccountsWithUserRight` response: the SIDs and the NTSTATUS.
+pub fn enumerate_accounts_with_user_right_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Vec<RpcSid>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let buffer: AccountEnumBuffer = d.read_value()?;
+    let sids = buffer
+        .information
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|a| a.sid)
+        .collect();
+    Ok((sids, d.read_value()?))
+}
+
+/// `LsarEnumerateAccountRights` request.
+pub fn enumerate_account_rights_stub(syntax: NdrSyntax, policy: &ContextHandle, sid: &RpcSid) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(policy)?;
+    e.write_value(sid)?;
+    Ok(e.into_inner())
+}
+
+/// `LsarEnumerateAccountRights` response: the names of the rights and the NTSTATUS.
+pub fn enumerate_account_rights_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Vec<String>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let set: UserRightSet = d.read_value()?;
+    let rights = set
+        .user_rights
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| r.0)
+        .collect();
+    Ok((rights, d.read_value()?))
 }

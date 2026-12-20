@@ -54,16 +54,16 @@ services and query `RpcSs` over the `svcctl` named pipe, and over TCP when `IRON
 Firewall blocks svcctl's dynamic port unless the "Remote Service Management (RPC)" rule is enabled). Those of
 `ironmsrpc-samr` list the domains and the users, groups and aliases of the account domain, look names and RIDs
 up, and read the administrator's groups and the members of its group and of `Administrators` over the `samr`
-named pipe, and those of `ironmsrpc-lsa` query the domain policy and translate names to SIDs and back over the
-`lsarpc` named pipe, and those of `ironmsrpc-srvs` list the shares, read the server's information and clock, and
-find their own SMB session and tree connection over the `srvsvc` named pipe. The other interface crates test the
-same way over their named pipe, or over TCP for `ironmsrpc-drsr`: `ironmsrpc-wkst` reads the workstation
-information and the logged-on users, `ironmsrpc-rrp` walks and reads registry keys (retrying while
-RemoteRegistry starts on demand), `ironmsrpc-nrpc` locates a domain controller and lists the site and domain
-trusts, `ironmsrpc-even` reads the System event log backwards and by seeking, `ironmsrpc-tsch` lists task
-folders and tasks and reads a task's XML, `ironmsrpc-drsr` cracks names both ways and lists the domain
-controllers (on a domain controller only), and `ironmsrpc-dssp` reads the machine role. They pass without doing
-anything unless configured:
+named pipe, and those of `ironmsrpc-lsa` query the domain policy and translate names to SIDs and back and read
+who holds a privilege over the `lsarpc` named pipe, and those of `ironmsrpc-srvs` list the shares, read the
+server's information and clock, and find their own SMB session and tree connection over the `srvsvc` named pipe.
+The other interface crates test the same way over their named pipe, or over TCP for `ironmsrpc-drsr`:
+`ironmsrpc-wkst` reads the workstation information and the logged-on users, `ironmsrpc-rrp` walks and reads
+registry keys (retrying while RemoteRegistry starts on demand), `ironmsrpc-nrpc` locates a domain controller and
+lists the site and domain trusts, `ironmsrpc-even` reads the System event log backwards and by seeking,
+`ironmsrpc-tsch` lists task folders and tasks and reads a task's XML, `ironmsrpc-drsr` cracks names both ways
+and lists the domain controllers (on a domain controller only), and `ironmsrpc-dssp` reads the machine role.
+They pass without doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -102,7 +102,7 @@ anything unless configured:
 | `ironmsrpc-tokio` | Tokio driver: TCP, named pipe and HTTP transports, endpoint mapper, DCOM client with pinging |
 | `ironmsrpc-scmr` | [MS-SCMR] `svcctl`, read-only: enumerate services and dependents, query status, process and configuration, translate names |
 | `ironmsrpc-samr` | [MS-SAMR] `samr`, read-only: domains, users, groups and aliases, lookups, memberships both ways |
-| `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`, read-only: open a policy, query domain information, translate names and SIDs |
+| `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`, read-only: domain information, name and SID translation, account rights |
 | `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`, read-only: shares, server information, time of day, sessions, connections |
 | `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users |
 | `ironmsrpc-rrp` | [MS-RRP] `winreg`, read-only: open keys, query key information and values, enumerate subkeys and values |

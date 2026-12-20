@@ -4,10 +4,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ironmsrpc_lsa::{
-    LSARPC, LsaClient, PIPE, PolicyInformation, RpcSid, access, information_class, lookup_level, sid_type,
+    LSARPC, LsaClient, PIPE, PolicyInformation, RpcSid, access, information_class, lookup_level, sid_type, status,
 };
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
-use ironmsrpc_tokio::{RpcClient, smb};
+use ironmsrpc_tokio::{Error, RpcClient, smb};
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
@@ -92,6 +92,35 @@ async fn policy_and_lookups() {
         .await
         .expect("LsarLookupSids2");
     assert_eq!(back, names_v1);
+
+    // Administrators (S-1-5-32-544) hold SeBackupPrivilege everywhere; nobody holds SeCreateTokenPrivilege.
+    let administrators = RpcSid::new(5, vec![32, 544]);
+    let holders = lsa
+        .accounts_with_right(&policy, "SeBackupPrivilege")
+        .await
+        .expect("LsarEnumerateAccountsWithUserRight");
+    assert!(holders.contains(&administrators), "{holders:?}");
+    let none = lsa
+        .accounts_with_right(&policy, "SeCreateTokenPrivilege")
+        .await
+        .expect("a right nobody holds");
+    assert!(none.is_empty(), "{none:?}");
+    let unknown = lsa.accounts_with_right(&policy, "SeNoSuchRightIronmsrpc").await;
+    assert!(
+        matches!(
+            unknown,
+            Err(Error::Status {
+                status: status::NO_SUCH_PRIVILEGE,
+                ..
+            })
+        ),
+        "{unknown:?}"
+    );
+    let rights = lsa
+        .account_rights(&policy, &administrators)
+        .await
+        .expect("LsarEnumerateAccountRights");
+    assert!(rights.iter().any(|r| r == "SeBackupPrivilege"), "{rights:?}");
 
     lsa.close(&policy).await.expect("LsarClose");
     lsa.into_rpc().close().await.unwrap();

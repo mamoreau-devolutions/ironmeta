@@ -149,3 +149,41 @@ fn lookups_ex() {
         assert_eq!(t[0].name, "Administrator");
     }
 }
+
+#[test]
+fn account_rights() {
+    use ironmsrpc_ndr::{NdrEncoder, RpcUnicodeString};
+
+    use crate::{
+        AccountEnumBuffer, AccountInformation, UserRightSet, enumerate_account_rights_response,
+        enumerate_accounts_with_user_right_response,
+    };
+
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let administrators = RpcSid::new(5, vec![32, 544]);
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&AccountEnumBuffer {
+            entries_read: 1,
+            information: Some(vec![AccountInformation {
+                sid: Some(administrators.clone()),
+            }]),
+        })
+        .unwrap();
+        e.write_value(&0u32).unwrap();
+        let (sids, status) = enumerate_accounts_with_user_right_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!((sids, status), (vec![administrators], 0));
+
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&UserRightSet {
+            entries: 2,
+            user_rights: Some(vec![
+                RpcUnicodeString::from("SeBackupPrivilege"),
+                RpcUnicodeString::from("SeInteractiveLogonRight"),
+            ]),
+        })
+        .unwrap();
+        e.write_value(&0u32).unwrap();
+        let (rights, _) = enumerate_account_rights_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!(rights, ["SeBackupPrivilege", "SeInteractiveLogonRight"]);
+    }
+}
