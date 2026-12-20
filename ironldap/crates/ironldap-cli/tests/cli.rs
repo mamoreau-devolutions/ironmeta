@@ -243,3 +243,40 @@ async fn passwd() {
     ]);
     assert!(run(whoami).await.status.success());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dirsync() {
+    let port = start().await;
+    let url = format!("ldap://127.0.0.1:{port}/{BASE}??sub?(objectClass=user)");
+    let cookie = std::env::temp_dir().join(format!("ironldap-dirsync-{}-{port}.cookie", std::process::id()));
+    let _ = std::fs::remove_file(&cookie);
+    let cookie_arg = cookie.to_str().unwrap().to_owned();
+    let sync = || {
+        run(args(&[
+            "search",
+            &url,
+            "--dirsync",
+            &cookie_arg,
+            "-u",
+            "EXAMPLE\\admin",
+            "--auth",
+            "ntlm",
+        ]))
+    };
+    let output = sync().await;
+    assert_eq!(stdout(&output).matches("dn: ").count(), 6);
+    assert!(cookie.exists());
+    let output = sync().await;
+    assert_eq!(stdout(&output), "");
+
+    let change = format!("dn: CN=Admin,{BASE}\nchangetype: modify\nreplace: description\ndescription: changed\n-\n");
+    let mut command = args(&["modify", &format!("ldap://127.0.0.1:{port}/"), "-"]);
+    command.extend(args(&["-u", "EXAMPLE\\admin", "--auth", "ntlm"]));
+    assert!(run_with_input(command, change).await.status.success());
+    let output = sync().await;
+    assert_eq!(
+        stdout(&output),
+        format!("dn: CN=Admin,{BASE}\ndescription: changed\n\n")
+    );
+    let _ = std::fs::remove_file(&cookie);
+}

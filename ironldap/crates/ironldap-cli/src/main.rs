@@ -7,6 +7,7 @@ mod ldif;
 use std::process::ExitCode;
 
 use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
+use ironldap::pdu::ad::{DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse};
 use ironldap::pdu::controls::{SortKey, SortRequest, VlvRequest, VlvResponse, VlvTarget};
 use ironldap::pdu::{
     Control, Filter, LdapUrl, PartialAttribute, SearchRequest, SearchResultEntry, SearchScope, find_control,
@@ -47,6 +48,9 @@ Options:
       --page <size>        page the search with this page size
       --sort <keys>        sort on the server (RFC 2891): attributes separated by commas, `-` before one to
                            reverse its order, as in `--sort sn,-whenCreated`
+      --dirsync <file>     a DirSync search (Active Directory's change tracking; the URL's DN must be a naming
+                           context): only what changed since the cookie in <file> (everything when it does not
+                           exist yet), then the new cookie goes back to <file>
       --vlv <b>,<a>,<target>
                            a virtual list view of the sorted results (needs --sort): <b> entries before the
                            target and <a> after it; the target is a 1-based position, or `=value` for the
@@ -64,6 +68,7 @@ struct Args {
     page: Option<u32>,
     sort: Vec<SortKey>,
     vlv: Option<VlvRequest>,
+    dirsync: Option<String>,
     /// The bind password: the old password for `passwd`.
     password: String,
     reset: bool,
@@ -90,6 +95,7 @@ fn parse_args() -> Result<Args, String> {
     let mut sort = Vec::new();
     let mut reset = false;
     let mut vlv = None;
+    let mut dirsync = None;
     let mut plain = false;
     let mut verbose = false;
 
@@ -121,6 +127,7 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--vlv" => vlv = Some(parse_vlv(&value(&arg)?)?),
+            "--dirsync" => dirsync = Some(value(&arg)?),
             "--reset" => reset = true,
             "--plain" => plain = true,
             "-v" | "--verbose" => verbose = true,
@@ -205,6 +212,7 @@ fn parse_args() -> Result<Args, String> {
         page,
         sort,
         vlv,
+        dirsync,
         password,
         reset,
         verbose,
@@ -295,6 +303,40 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                     return Err(String::from("--vlv needs --sort, and does not go with --page"));
                 }
                 controls.push(Control::from_value(vlv, true).map_err(|e| format!("--vlv: {e}"))?);
+            }
+            if let Some(path) = &args.dirsync {
+                if !controls.is_empty() || args.page.is_some() {
+                    return Err(String::from("--dirsync goes alone, without --sort, --vlv or --page"));
+                }
+                let mut cookie = match std::fs::read(path) {
+                    Ok(cookie) => cookie,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(e) => return Err(format!("{path}: {e}")),
+                };
+                // Rounds until the server has nothing more; the cookie is saved only when all went well.
+                loop {
+                    let control = DirSyncRequest(DirSyncRequestValue {
+                        flags: DirSyncFlags::empty(),
+                        max_bytes: 0,
+                        cookie,
+                    });
+                    let control = Control::from_value(&control, true).map_err(|e| format!("--dirsync: {e}"))?;
+                    let mut search = client.search(request.clone(), vec![control]).await.map_err(error)?;
+                    while let Some(item) = search.next().await.map_err(error)? {
+                        handle_item(item, &mut count, &mut references);
+                    }
+                    let response = search
+                        .done()
+                        .and_then(|done| find_control::<DirSyncResponse>(&done.controls).ok().flatten())
+                        .ok_or("the server answered without a DirSync response")?;
+                    cookie = response.cookie;
+                    if !response.more_results {
+                        break;
+                    }
+                }
+                std::fs::write(path, &cookie).map_err(|e| format!("{path}: {e}"))?;
+                eprintln!("{count} changed entries");
+                return Ok(());
             }
             match args.page {
                 Some(page) => {
