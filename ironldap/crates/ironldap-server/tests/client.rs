@@ -1401,3 +1401,57 @@ async fn expected_entry_count() {
     assert_eq!(count(0, 0).await, (1, Some(ResultCode::CONSTRAINT_VIOLATION)));
     client.unbind().unwrap();
 }
+
+/// The password history, as on a domain controller with `pwdHistoryLength` set: a user's change to a password
+/// in the history fails with `constraintViolation`; an administrator's reset ignores the history, unless
+/// `LDAP_SERVER_POLICY_HINTS_OID` asks for it, and then fails with `unwillingToPerform`.
+#[tokio::test]
+async fn password_history() {
+    use ironldap_pdu::ad::PolicyHints;
+    use ironldap_pdu::{Control, ModifyRequest};
+
+    let config = ServerConfig {
+        password_history: 2,
+        ..ServerConfig::default()
+    };
+    let (_server, port) = start(config).await;
+    let code = |result: ironldap_tokio::Result<()>| match result {
+        Ok(()) => ResultCode::SUCCESS,
+        Err(ironldap_tokio::Error::Operation { result, .. }) => result.result_code,
+        Err(other) => panic!("{other:?}"),
+    };
+    let client = connect(
+        port,
+        Auth::Sasl(Credentials::new("EXAMPLE\\Admin", PASSWORD).with_package(SspiPackage::Ntlm)),
+    )
+    .await
+    .unwrap();
+    let hinted = |password: &str| {
+        let request = ModifyRequest::reset_password(ADMIN, password);
+        let hints = Control::from_value(
+            &PolicyHints {
+                flags: PolicyHints::ENFORCE,
+            },
+            true,
+        )
+        .unwrap();
+        let modify = client.modify(request, vec![hints]);
+        async move { modify.await.map(drop) }
+    };
+    // The current password is in the history.
+    assert_eq!(
+        code(client.change_password(ADMIN, PASSWORD, PASSWORD).await),
+        ResultCode::CONSTRAINT_VIOLATION
+    );
+    assert_eq!(code(hinted(PASSWORD).await), ResultCode::UNWILLING_TO_PERFORM);
+    assert_eq!(code(client.reset_password(ADMIN, PASSWORD).await), ResultCode::SUCCESS);
+    // A history of 2: the previous password too, but not the one before.
+    client.change_password(ADMIN, PASSWORD, "Second-1").await.unwrap();
+    client.change_password(ADMIN, "Second-1", "Third-1").await.unwrap();
+    assert_eq!(code(hinted("Second-1").await), ResultCode::UNWILLING_TO_PERFORM);
+    assert_eq!(
+        code(client.change_password(ADMIN, "Third-1", PASSWORD).await),
+        ResultCode::SUCCESS
+    );
+    client.unbind().unwrap();
+}

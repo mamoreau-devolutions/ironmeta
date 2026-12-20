@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use ironldap_pdu::{Change, LdapResult, ModifyOperation, PartialAttribute, ResultCode};
 
-use crate::dn;
+use crate::{PASSWORD_ATTRIBUTE, dn};
 
 /// An entry: its DN as it was added, and its attributes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +103,8 @@ pub struct Directory {
     tombstones: Vec<Tombstone>,
     /// For each entry (by key), the values added to and removed from its linked attributes, in order.
     link_changes: BTreeMap<String, Vec<LinkChange>>,
+    /// For each entry (by key), its previous passwords, the latest last.
+    password_history: BTreeMap<String, Vec<Vec<u8>>>,
 }
 
 /// The attributes whose values DirSync can return one by one (`LDAP_DIRSYNC_INCREMENTAL_VALUES`): forward
@@ -304,6 +306,38 @@ impl Directory {
     }
 
     /// The entry `dn`, if it exists.
+    /// Whether `password` is the entry's password or one of its `length - 1` previous ones: the password
+    /// history of Active Directory, which counts the current password.
+    pub(crate) fn in_password_history(&self, dn: &str, password: &[u8], length: usize) -> bool {
+        let Some(key) = dn::normalize(dn) else {
+            return false;
+        };
+        let current = self
+            .entries
+            .get(&key)
+            .and_then(|e| e.values(PASSWORD_ATTRIBUTE).first().cloned());
+        let previous = self.password_history.get(&key).map(Vec::as_slice).unwrap_or_default();
+        current
+            .into_iter()
+            .chain(previous.iter().rev().take(length.saturating_sub(1)).cloned())
+            .take(length)
+            .any(|old| old == password)
+    }
+
+    /// Keeps the entry's current password in its history, before a change replaces it.
+    pub(crate) fn remember_password(&mut self, dn: &str) {
+        let Some(key) = dn::normalize(dn) else {
+            return;
+        };
+        if let Some(current) = self
+            .entries
+            .get(&key)
+            .and_then(|e| e.values(PASSWORD_ATTRIBUTE).first().cloned())
+        {
+            self.password_history.entry(key).or_default().push(current);
+        }
+    }
+
     pub fn get(&self, dn: &str) -> Option<&Entry> {
         self.entries.get(&dn::normalize(dn)?)
     }

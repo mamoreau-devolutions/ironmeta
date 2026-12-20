@@ -7,8 +7,9 @@ use ironldap_pdu::ad::{
     Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExpectedEntryCount,
     ExtendedDn, ExtendedDnFormat, LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_DOMAIN_SCOPE_OID,
     LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_NOTIFICATION_OID,
-    LDAP_SERVER_PERMISSIVE_MODIFY_OID, LDAP_SERVER_RANGE_OPTION_OID, LDAP_SERVER_SEARCH_OPTIONS_OID,
-    LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_TREE_DELETE_OID, SearchOptions,
+    LDAP_SERVER_PERMISSIVE_MODIFY_OID, LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID, LDAP_SERVER_POLICY_HINTS_OID,
+    LDAP_SERVER_RANGE_OPTION_OID, LDAP_SERVER_SEARCH_OPTIONS_OID, LDAP_SERVER_SHOW_DELETED_OID,
+    LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_TREE_DELETE_OID, PolicyHints, PolicyHintsDeprecated, SearchOptions,
     SearchOptionsFlags, UNICODE_PWD, decode_unicode_pwd, extended_dn,
 };
 use ironldap_pdu::controls::{
@@ -63,6 +64,10 @@ pub struct ServerConfig {
     pub netbios_domain: String,
     /// A Kerberos service whose tickets `GSS-SPNEGO` binds accept, next to NTLM; `None` for NTLM only.
     pub kerberos: Option<KerberosService>,
+    /// The password history (`pwdHistoryLength`), counting the current password: a user's change to one of
+    /// these passwords fails, and so does an administrator's reset with `LDAP_SERVER_POLICY_HINTS_OID`. 0, the
+    /// default, keeps none.
+    pub password_history: usize,
 }
 
 /// A service principal and its key: the test server accepts Kerberos tickets for it, issued by a real KDC.
@@ -117,6 +122,7 @@ impl Default for ServerConfig {
             computer_name: String::from("DC"),
             netbios_domain: String::from("EXAMPLE"),
             kerberos: None,
+            password_history: 0,
         }
     }
 }
@@ -488,8 +494,17 @@ impl Connection<'_> {
                 let permissive = controls
                     .iter()
                     .any(|c| c.control_type == LDAP_SERVER_PERMISSIVE_MODIFY_OID);
-                let result = match self.password_changes(&request.object, request.changes) {
-                    Ok(changes) => self.write(|d| d.modify_permissive(&request.object, &changes, permissive)),
+                let sets_password = request
+                    .changes
+                    .iter()
+                    .any(|c| c.modification.attr_type.eq_ignore_ascii_case(UNICODE_PWD));
+                let result = match self.password_changes(&request.object, request.changes, &controls) {
+                    Ok(changes) => self.write(|d| {
+                        if sets_password {
+                            d.remember_password(&request.object);
+                        }
+                        d.modify_permissive(&request.object, &changes, permissive)
+                    }),
                     Err(result) => result,
                 };
                 reply(id, ProtocolOp::ModifyResponse(result))
@@ -553,7 +568,12 @@ impl Connection<'_> {
     /// (the old one must match), a replace resets it. Either needs an encrypted connection.
     ///
     /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
-    fn password_changes(&self, dn: &str, changes: Vec<Change>) -> Result<Vec<Change>, LdapResult> {
+    fn password_changes(
+        &self,
+        dn: &str,
+        changes: Vec<Change>,
+        controls: &[Control],
+    ) -> Result<Vec<Change>, LdapResult> {
         let is_password = |change: &Change| change.modification.attr_type.eq_ignore_ascii_case(UNICODE_PWD);
         if !changes.iter().any(is_password) {
             return Ok(changes);
@@ -594,9 +614,39 @@ impl Connection<'_> {
                         "00000056: AtrErr: DSID-03190F80, #1: the old password does not match",
                     ));
                 }
-                value(add)?
+                let new_password = value(add)?;
+                if self.in_history(dn, &new_password) {
+                    return Err(LdapResult::new(
+                        ResultCode::CONSTRAINT_VIOLATION,
+                        "0000052D: Constr: DSID-03191083, problem 1005 (CONSTRAINT_ATT_TYPE): the password is in \
+                         the history",
+                    ));
+                }
+                new_password
             }
-            [replace] if replace.operation == ModifyOperation::Replace => value(replace)?,
+            [replace] if replace.operation == ModifyOperation::Replace => {
+                let new_password = value(replace)?;
+                // An administrator's reset ignores the history, unless the policy hints ask for it.
+                let hints = find_control::<PolicyHints>(controls)
+                    .ok()
+                    .flatten()
+                    .map(|h| h.flags)
+                    .or_else(|| {
+                        find_control::<PolicyHintsDeprecated>(controls)
+                            .ok()
+                            .flatten()
+                            .map(|h| h.flags)
+                    })
+                    .unwrap_or_default();
+                if hints & PolicyHints::ENFORCE != 0 && self.in_history(dn, &new_password) {
+                    return Err(LdapResult::new(
+                        ResultCode::UNWILLING_TO_PERFORM,
+                        "0000052D: SvcErr: DSID-031A126C, problem 5003 (WILL_NOT_PERFORM): the password is in the \
+                         history",
+                    ));
+                }
+                new_password
+            }
             _ => {
                 return Err(LdapResult::new(
                     ResultCode::UNWILLING_TO_PERFORM,
@@ -608,6 +658,15 @@ impl Connection<'_> {
             ModifyOperation::Replace,
             PartialAttribute::new(PASSWORD_ATTRIBUTE, [new_password]),
         )])
+    }
+
+    /// Whether `password` is in the entry's password history, as long as the configuration keeps.
+    fn in_history(&self, dn: &str, password: &str) -> bool {
+        let length = self.server.config.password_history;
+        length > 0
+            && self
+                .server
+                .read(|d| d.in_password_history(dn, password.as_bytes(), length))
     }
 
     fn write(&self, f: impl FnOnce(&mut Directory) -> Result<(), LdapResult>) -> LdapResult {
@@ -1824,6 +1883,8 @@ fn is_supported(oid: &str) -> bool {
         LDAP_SERVER_DOMAIN_SCOPE_OID,
         LDAP_SERVER_SEARCH_OPTIONS_OID,
         LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID,
+        LDAP_SERVER_POLICY_HINTS_OID,
+        LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID,
         MANAGE_DSA_IT_OID,
     ]
     .contains(&oid)
@@ -1989,6 +2050,8 @@ fn root_dse(directory: &Directory) -> Entry {
                 LDAP_SERVER_DOMAIN_SCOPE_OID,
                 LDAP_SERVER_SEARCH_OPTIONS_OID,
                 LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID,
+                LDAP_SERVER_POLICY_HINTS_OID,
+                LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID,
                 MANAGE_DSA_IT_OID,
             ],
         ),

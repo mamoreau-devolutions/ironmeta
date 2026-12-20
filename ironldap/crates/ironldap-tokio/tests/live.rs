@@ -2,8 +2,8 @@
 //! paged search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with
 //! a simple bind, LDAPS with the channel binding, referrals, search scoping, the global catalog (port 3268), and,
 //! on objects the tests create and delete, password resets and changes, DirSync, change notifications, attribute
-//! scoped queries, extended DNs, expected entry counts, permissive modifies, tree deletes and the restore of
-//! deleted objects.
+//! scoped queries, extended DNs, expected entry counts, password policy hints, permissive modifies, tree deletes
+//! and the restore of deleted objects.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -1548,4 +1548,93 @@ async fn change_notifications_deletions() {
             "{what}"
         );
     }
+}
+
+/// `LDAP_SERVER_POLICY_HINTS_OID` on a domain controller, on a user the test creates with a fine-grained
+/// password policy of its own (a history of 5) and deletes: an administrator's password reset ignores the
+/// password history, so resetting to the current password works, but with the policy hints control the history
+/// is enforced and the same reset fails with `unwillingToPerform` (not the `constraintViolation` of a user's
+/// own change), while a new password is taken.
+#[tokio::test]
+async fn policy_hints() {
+    use ironldap_pdu::ad::PolicyHints;
+    use ironldap_pdu::{AddRequest, Control, ModifyRequest, PartialAttribute, ResultCode};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let admin = Client::connect(&config).await.unwrap();
+    let base = admin.root_dse().await.unwrap().default_naming_context.unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let account = format!("ildhint{}", stamp % 1_000_000_000);
+    let dn = format!("CN={account},CN=Users,{base}");
+    let policy = format!("CN={account},CN=Password Settings Container,CN=System,{base}");
+    let password = format!("Ir0n-{stamp:x}-h!");
+    let other = format!("Ir0n-{stamp:x}-i?");
+    let add = AddRequest {
+        entry: dn.clone(),
+        attributes: vec![
+            PartialAttribute::new("objectClass", ["user"]),
+            PartialAttribute::new("sAMAccountName", [account.as_str()]),
+            PartialAttribute::new("userAccountControl", ["514"]),
+        ],
+    };
+    admin.add(add, Vec::new()).await.unwrap();
+    // Durations are negative counts of 100 ns.
+    let settings = AddRequest {
+        entry: policy.clone(),
+        attributes: vec![
+            PartialAttribute::new("objectClass", ["msDS-PasswordSettings"]),
+            PartialAttribute::new("msDS-PasswordSettingsPrecedence", ["1"]),
+            PartialAttribute::new("msDS-PasswordReversibleEncryptionEnabled", ["FALSE"]),
+            PartialAttribute::new("msDS-PasswordHistoryLength", ["5"]),
+            PartialAttribute::new("msDS-PasswordComplexityEnabled", ["FALSE"]),
+            PartialAttribute::new("msDS-MinimumPasswordLength", ["0"]),
+            PartialAttribute::new("msDS-MinimumPasswordAge", ["0"]),
+            PartialAttribute::new("msDS-MaximumPasswordAge", ["-864000000000"]),
+            PartialAttribute::new("msDS-LockoutThreshold", ["0"]),
+            PartialAttribute::new("msDS-LockoutObservationWindow", ["-18000000000"]),
+            PartialAttribute::new("msDS-LockoutDuration", ["-18000000000"]),
+            PartialAttribute::new("msDS-PSOAppliesTo", [dn.as_str()]),
+        ],
+    };
+    let reset = |password: &str, hints: bool| {
+        let request = ModifyRequest::reset_password(&dn, password);
+        let controls = if hints {
+            vec![
+                Control::from_value(
+                    &PolicyHints {
+                        flags: PolicyHints::ENFORCE,
+                    },
+                    true,
+                )
+                .unwrap(),
+            ]
+        } else {
+            Vec::new()
+        };
+        let modify = admin.modify(request, controls);
+        async move { modify.await.err().map(|e| e.result_code()) }
+    };
+    let outcome = async {
+        admin.add(settings, Vec::new()).await?;
+        let first = reset(&password, false).await;
+        let again = reset(&password, false).await;
+        let enforced = reset(&password, true).await;
+        let new = reset(&other, true).await;
+        ironldap_tokio::Result::Ok((first, again, enforced, new))
+    }
+    .await;
+    let _ = admin.delete(&policy, Vec::new()).await;
+    admin.delete(&dn, Vec::new()).await.unwrap();
+    admin.unbind().unwrap();
+
+    let (first, again, enforced, new) = outcome.unwrap();
+    assert_eq!((first, again), (None, None));
+    assert_eq!(enforced, Some(Some(ResultCode::UNWILLING_TO_PERFORM)));
+    assert_eq!(new, None);
 }
