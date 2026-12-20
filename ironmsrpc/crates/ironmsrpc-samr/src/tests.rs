@@ -109,3 +109,31 @@ fn lookups_and_groups() {
         assert_eq!(groups[0].relative_id, 513);
     }
 }
+
+#[test]
+fn members() {
+    use ironmsrpc_ndr::{NdrEncoder, RpcSid};
+
+    use crate::{GetMembersBuffer, SidArray, get_members_in_alias_response, get_members_in_group_response};
+
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&Some(GetMembersBuffer {
+            member_count: 2,
+            members: Some(vec![500, 1104]),
+            attributes: Some(vec![7, 7]),
+        }))
+        .unwrap();
+        e.write_value(&0u32).unwrap();
+        let (members, status) = get_members_in_group_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!((members[1].relative_id, members[1].attributes), (1104, 7));
+
+        let sids = [RpcSid::new(5, vec![21, 1, 2, 3, 500]), RpcSid::new(5, vec![11])];
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&SidArray::new(&sids)).unwrap();
+        e.write_value(&0u32).unwrap();
+        let (members, _) = get_members_in_alias_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!(members, sids);
+    }
+}

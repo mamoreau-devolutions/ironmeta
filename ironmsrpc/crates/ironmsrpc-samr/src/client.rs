@@ -7,11 +7,14 @@ use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 use crate::stubs::{
     Entry, EnumerationResponse, GroupMembership, LookedUp, OPNUM_CLOSE_HANDLE, OPNUM_CONNECT,
     OPNUM_ENUMERATE_ALIASES_IN_DOMAIN, OPNUM_ENUMERATE_DOMAINS_IN_SAM_SERVER, OPNUM_ENUMERATE_GROUPS_IN_DOMAIN,
-    OPNUM_ENUMERATE_USERS_IN_DOMAIN, OPNUM_GET_GROUPS_FOR_USER, OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER,
-    OPNUM_LOOKUP_IDS_IN_DOMAIN, OPNUM_LOOKUP_NAMES_IN_DOMAIN, OPNUM_OPEN_DOMAIN, OPNUM_OPEN_USER, SAMR, connect_stub,
-    enumerate_domains_stub, enumerate_stub, enumerate_users_stub, get_groups_for_user_response, handle_response,
-    handle_stub, lookup_domain_response, lookup_domain_stub, lookup_ids_response, lookup_ids_stub,
-    lookup_names_response, lookup_names_stub, open_domain_stub, open_user_stub, status,
+    OPNUM_ENUMERATE_USERS_IN_DOMAIN, OPNUM_GET_ALIAS_MEMBERSHIP, OPNUM_GET_GROUPS_FOR_USER, OPNUM_GET_MEMBERS_IN_ALIAS,
+    OPNUM_GET_MEMBERS_IN_GROUP, OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER, OPNUM_LOOKUP_IDS_IN_DOMAIN,
+    OPNUM_LOOKUP_NAMES_IN_DOMAIN, OPNUM_OPEN_ALIAS, OPNUM_OPEN_DOMAIN, OPNUM_OPEN_GROUP, OPNUM_OPEN_USER, SAMR,
+    connect_stub, enumerate_domains_stub, enumerate_stub, enumerate_users_stub, get_alias_membership_response,
+    get_alias_membership_stub, get_groups_for_user_response, get_members_in_alias_response,
+    get_members_in_group_response, handle_response, handle_stub, lookup_domain_response, lookup_domain_stub,
+    lookup_ids_response, lookup_ids_stub, lookup_names_response, lookup_names_stub, open_account_stub,
+    open_domain_stub, open_user_stub, status,
 };
 
 /// How much an enumeration call asks for at once.
@@ -206,5 +209,70 @@ impl<T: Transport> SamClient<T> {
         let (groups, status) = get_groups_for_user_response(syntax, &stub)?;
         check("SamrGetGroupsForUser", status)?;
         Ok(groups)
+    }
+
+    async fn open_account(
+        &self,
+        operation: &'static str,
+        opnum: u16,
+        domain: &ContextHandle,
+        rid: u32,
+        desired_access: u32,
+    ) -> Result<ContextHandle> {
+        let (syntax, stub) = self
+            .call(opnum, |s| open_account_stub(s, domain, desired_access, rid))
+            .await?;
+        let (handle, status) = handle_response(syntax, &stub)?;
+        check(operation, status)?;
+        Ok(handle)
+    }
+
+    /// `SamrOpenGroup`.
+    pub async fn open_group(&self, domain: &ContextHandle, rid: u32, desired_access: u32) -> Result<ContextHandle> {
+        self.open_account("SamrOpenGroup", OPNUM_OPEN_GROUP, domain, rid, desired_access)
+            .await
+    }
+
+    /// `SamrOpenAlias`.
+    pub async fn open_alias(&self, domain: &ContextHandle, rid: u32, desired_access: u32) -> Result<ContextHandle> {
+        self.open_account("SamrOpenAlias", OPNUM_OPEN_ALIAS, domain, rid, desired_access)
+            .await
+    }
+
+    /// `SamrGetMembersInGroup`: the RIDs (in the group's domain) of the group's members, with
+    /// [`GROUP_LIST_MEMBERS`] access.
+    ///
+    /// [`GROUP_LIST_MEMBERS`]: crate::access::GROUP_LIST_MEMBERS
+    pub async fn group_members(&self, group: &ContextHandle) -> Result<Vec<GroupMembership>> {
+        let (syntax, stub) = self.call(OPNUM_GET_MEMBERS_IN_GROUP, |s| handle_stub(s, group)).await?;
+        let (members, status) = get_members_in_group_response(syntax, &stub)?;
+        check("SamrGetMembersInGroup", status)?;
+        Ok(members)
+    }
+
+    /// `SamrGetMembersInAlias`: the SIDs of the alias's members, which can be from any domain, with
+    /// [`ALIAS_LIST_MEMBERS`] access.
+    ///
+    /// [`ALIAS_LIST_MEMBERS`]: crate::access::ALIAS_LIST_MEMBERS
+    pub async fn alias_members(&self, alias: &ContextHandle) -> Result<Vec<RpcSid>> {
+        let (syntax, stub) = self.call(OPNUM_GET_MEMBERS_IN_ALIAS, |s| handle_stub(s, alias)).await?;
+        let (members, status) = get_members_in_alias_response(syntax, &stub)?;
+        check("SamrGetMembersInAlias", status)?;
+        Ok(members)
+    }
+
+    /// `SamrGetAliasMembership`: the RIDs of the aliases of `domain` that directly hold any of `sids`, with
+    /// [`DOMAIN_GET_ALIAS_MEMBERSHIP`] access.
+    ///
+    /// [`DOMAIN_GET_ALIAS_MEMBERSHIP`]: crate::access::DOMAIN_GET_ALIAS_MEMBERSHIP
+    pub async fn alias_membership(&self, domain: &ContextHandle, sids: &[RpcSid]) -> Result<Vec<u32>> {
+        let (syntax, stub) = self
+            .call(OPNUM_GET_ALIAS_MEMBERSHIP, |s| {
+                get_alias_membership_stub(s, domain, sids)
+            })
+            .await?;
+        let (aliases, status) = get_alias_membership_response(syntax, &stub)?;
+        check("SamrGetAliasMembership", status)?;
+        Ok(aliases)
     }
 }

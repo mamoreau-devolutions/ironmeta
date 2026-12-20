@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ironmsrpc_samr::{PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, SAMR, SamClient, access, account, sid_type};
+use ironmsrpc_samr::{PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, SAMR, SamClient, access, account, rid, sid_type};
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{RpcClient, smb};
 
@@ -100,6 +100,40 @@ async fn domains_and_users() {
     let memberships = sam.groups_for_user(&user).await.expect("SamrGetGroupsForUser");
     assert!(!memberships.is_empty());
     sam.close(&user).await.expect("close the user");
+
+    // The administrator is a member of its primary group, and of the Administrators alias of Builtin.
+    let group = sam
+        .open_group(&domain, memberships[0].relative_id, access::GROUP_LIST_MEMBERS)
+        .await
+        .expect("SamrOpenGroup");
+    let members = sam.group_members(&group).await.expect("SamrGetMembersInGroup");
+    assert!(
+        members.iter().any(|m| m.relative_id == RID_ADMINISTRATOR),
+        "{members:?}"
+    );
+    sam.close(&group).await.expect("close the group");
+    let administrator_sid = sid.with_rid(RID_ADMINISTRATOR);
+    let builtin_domain = sam
+        .open_domain(
+            &server,
+            &builtin,
+            access::DOMAIN_LOOKUP | access::DOMAIN_GET_ALIAS_MEMBERSHIP,
+        )
+        .await
+        .expect("SamrOpenDomain Builtin");
+    let aliases = sam
+        .alias_membership(&builtin_domain, std::slice::from_ref(&administrator_sid))
+        .await
+        .expect("SamrGetAliasMembership");
+    assert!(aliases.contains(&rid::ALIAS_ADMINS), "{aliases:?}");
+    let alias = sam
+        .open_alias(&builtin_domain, rid::ALIAS_ADMINS, access::ALIAS_LIST_MEMBERS)
+        .await
+        .expect("SamrOpenAlias");
+    let members = sam.alias_members(&alias).await.expect("SamrGetMembersInAlias");
+    assert!(members.contains(&administrator_sid), "{members:?}");
+    sam.close(&alias).await.expect("close the alias");
+    sam.close(&builtin_domain).await.expect("close Builtin");
     sam.close(&domain).await.expect("close the domain");
     sam.close(&server).await.expect("close the server");
     sam.into_rpc().close().await.unwrap();

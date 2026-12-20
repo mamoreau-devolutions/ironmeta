@@ -33,6 +33,11 @@ pub const OPNUM_LOOKUP_NAMES_IN_DOMAIN: u16 = 17;
 pub const OPNUM_LOOKUP_IDS_IN_DOMAIN: u16 = 18;
 pub const OPNUM_OPEN_USER: u16 = 34;
 pub const OPNUM_GET_GROUPS_FOR_USER: u16 = 39;
+pub const OPNUM_GET_ALIAS_MEMBERSHIP: u16 = 16;
+pub const OPNUM_OPEN_GROUP: u16 = 19;
+pub const OPNUM_GET_MEMBERS_IN_GROUP: u16 = 25;
+pub const OPNUM_OPEN_ALIAS: u16 = 27;
+pub const OPNUM_GET_MEMBERS_IN_ALIAS: u16 = 33;
 
 /// Access rights ([MS-SAMR] 2.2.1).
 pub mod access {
@@ -44,6 +49,22 @@ pub mod access {
     pub const DOMAIN_LOOKUP: u32 = 0x0200;
     pub const USER_READ_GENERAL: u32 = 0x0001;
     pub const USER_LIST_GROUPS: u32 = 0x0100;
+    pub const DOMAIN_GET_ALIAS_MEMBERSHIP: u32 = 0x0080;
+    pub const GROUP_LIST_MEMBERS: u32 = 0x0010;
+    pub const ALIAS_LIST_MEMBERS: u32 = 0x0004;
+}
+
+/// Well-known RIDs: groups of an account domain, and aliases of the `Builtin` domain (S-1-5-32).
+pub mod rid {
+    pub const DOMAIN_ADMINS: u32 = 512;
+    pub const DOMAIN_USERS: u32 = 513;
+    pub const DOMAIN_COMPUTERS: u32 = 515;
+    pub const DOMAIN_CONTROLLERS: u32 = 516;
+    pub const ALIAS_ADMINS: u32 = 544;
+    pub const ALIAS_USERS: u32 = 545;
+    pub const ALIAS_GUESTS: u32 = 546;
+    pub const ALIAS_REMOTE_DESKTOP_USERS: u32 = 555;
+    pub const ALIAS_REMOTE_MANAGEMENT_USERS: u32 = 580;
 }
 
 /// `UserAccountControl` filters of `SamrEnumerateUsersInDomain` ([MS-SAMR] 2.2.1.12).
@@ -378,4 +399,102 @@ pub fn get_groups_for_user_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeRes
     let buffer: Option<GetGroupsBuffer> = d.read_value()?;
     let status = d.read_value()?;
     Ok((buffer.and_then(|b| b.groups).unwrap_or_default(), status))
+}
+
+/// `SamrOpenGroup`, `SamrOpenAlias` and `SamrOpenUser` request: the account `rid` of `domain`.
+pub fn open_account_stub(
+    syntax: NdrSyntax,
+    domain: &ContextHandle,
+    desired_access: u32,
+    rid: u32,
+) -> EncodeResult<Vec<u8>> {
+    open_user_stub(syntax, domain, desired_access, rid)
+}
+
+ndr_struct! {
+    /// `SAMPR_GET_MEMBERS_BUFFER`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct GetMembersBuffer {
+        pub member_count: u32,
+        pub members: Option<Vec<u32>>,
+        pub attributes: Option<Vec<u32>>,
+    }
+}
+
+/// `SamrGetMembersInGroup` response: the members' RIDs with their attributes, and the NTSTATUS.
+pub fn get_members_in_group_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Vec<GroupMembership>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let buffer: Option<GetMembersBuffer> = d.read_value()?;
+    let status = d.read_value()?;
+    let members = buffer
+        .map(|b| {
+            let attributes = b.attributes.unwrap_or_default();
+            b.members
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+                .map(|(i, relative_id)| GroupMembership {
+                    relative_id,
+                    attributes: attributes.get(i).copied().unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((members, status))
+}
+
+ndr_struct! {
+    /// `SAMPR_SID_INFORMATION`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct SidInformation {
+        pub sid: Option<RpcSid>,
+    }
+}
+
+ndr_struct! {
+    /// `SAMPR_PSID_ARRAY` and `SAMPR_PSID_ARRAY_OUT`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct SidArray {
+        pub count: u32,
+        pub sids: Option<Vec<SidInformation>>,
+    }
+}
+
+impl SidArray {
+    pub fn new(sids: &[RpcSid]) -> Self {
+        Self {
+            count: u32::try_from(sids.len()).unwrap_or(u32::MAX),
+            sids: Some(sids.iter().map(|s| SidInformation { sid: Some(s.clone()) }).collect()),
+        }
+    }
+
+    pub fn into_sids(self) -> Vec<RpcSid> {
+        self.sids
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| s.sid)
+            .collect()
+    }
+}
+
+/// `SamrGetMembersInAlias` response: the members' SIDs (from any domain) and the NTSTATUS.
+pub fn get_members_in_alias_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Vec<RpcSid>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let members: SidArray = d.read_value()?;
+    Ok((members.into_sids(), d.read_value()?))
+}
+
+/// `SamrGetAliasMembership` request: the aliases of `domain` that hold any of `sids`, directly.
+pub fn get_alias_membership_stub(syntax: NdrSyntax, domain: &ContextHandle, sids: &[RpcSid]) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(domain)?;
+    e.write_value(&SidArray::new(sids))?;
+    Ok(e.into_inner())
+}
+
+/// `SamrGetAliasMembership` response: the RIDs of the aliases and the NTSTATUS.
+pub fn get_alias_membership_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Vec<u32>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let membership: UlongArray = d.read_value()?;
+    Ok((membership.element.unwrap_or_default(), d.read_value()?))
 }
