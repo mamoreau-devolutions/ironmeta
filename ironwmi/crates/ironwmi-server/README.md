@@ -1,0 +1,25 @@
+# ironwmi-server
+
+A minimal in-memory WinRM (WS-Management) server for WMI, to test WMI clients end to end without a Windows
+machine. It is not a WMI implementation: it serves the instances, methods and events a test puts in its
+`Repository`.
+
+- HTTP with NTLM (`Negotiate` scheme, through sspi-rs) and WinRM message encryption
+  (`HTTP-SPNEGO-session-encrypted`); unencrypted messages are refused.
+- WS-Transfer `Get`, `Put`, `Create` and `Delete`, selected by matching selectors against properties
+  (`Repository::set_keys` gives the selectors of the reference `Create` returns).
+- WS-Enumeration `Enumerate` (plain, or with a WQL filter: `SELECT * | props FROM Class [WHERE p = 'v' [AND
+  ...]]`, the projection as `w:XmlFragment`), optimized or not, `Pull` and `Release`.
+- Methods (`{resource URI}/{method}` actions) through `Repository::on_method` handlers.
+- WS-Eventing `Subscribe` with pull delivery: events queued with `Repository::raise_event` go to the
+  subscriptions whose query selects them (conditions on `TargetInstance.Prop` included); a `Pull` with no
+  event answers `w:TimedOut` at once. `Unsubscribe` takes the identifier in reference properties, as WinRM.
+
+```rust,ignore
+let mut repository = Repository::new();
+repository.add("root\\cimv2", Instance::new("Win32_OperatingSystem", "").with("Caption", Value::Text("Test OS".into())));
+let server = WinRmServer::start(ServerConfig::with_user("alice", "secret"), repository).await?;
+let client = WinRmClient::connect_ntlm(&server.address().to_string(), credentials, "root\\cimv2").await?;
+```
+
+`Responder` is the sans-I/O part: request envelope in, response envelope out.

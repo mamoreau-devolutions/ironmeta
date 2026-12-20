@@ -1,0 +1,633 @@
+//! The sans-I/O WS-Management responder: one request envelope in, one response envelope out.
+
+use core::fmt::Write as _;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ironwmi_wsman::cim::properties_xml;
+use ironwmi_wsman::request::{WMI_RESOURCE_PREFIX, WQL_DIALECT, action, ns};
+use ironwmi_wsman::xml::{Element, escape, parse};
+use ironwmi_wsman::{Fault, Instance, Reference, Value, wmi_resource_uri};
+
+use crate::repository::{Repository, normalize};
+use crate::wql;
+
+/// The namespace of `WSManFault` details.
+const WSMAN_FAULT: &str = "http://schemas.microsoft.com/wbem/wsman/1/wsmanfault";
+/// WBEM_E_NOT_FOUND and WBEM_E_INVALID_QUERY.
+const WBEM_E_NOT_FOUND: u32 = 0x8004_1002;
+const WBEM_E_INVALID_QUERY: u32 = 0x8004_1017;
+const WBEM_E_INVALID_METHOD: u32 = 0x8004_1055;
+
+/// An enumeration in progress: its remaining items and their resource URI.
+struct Enumeration {
+    items: Vec<String>,
+}
+
+/// An event subscription: its namespace and query.
+struct Subscription {
+    namespace: String,
+    query: wql::Query,
+}
+
+/// Answers request envelopes from a shared [`Repository`]; keeps the enumerations and subscriptions of its
+/// connections.
+pub struct Responder {
+    repository: Arc<Mutex<Repository>>,
+    enumerations: HashMap<String, Enumeration>,
+    subscriptions: HashMap<String, Subscription>,
+    next_id: u64,
+}
+
+impl core::fmt::Debug for Responder {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Responder")
+            .field("enumerations", &self.enumerations.len())
+            .field("subscriptions", &self.subscriptions.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The header fields of a request.
+struct Header {
+    action: String,
+    resource_uri: String,
+    message_id: String,
+    selectors: Vec<(String, String)>,
+    /// The `wse:Identifier` of an `Unsubscribe`.
+    identifier: Option<String>,
+}
+
+fn fault(code: &str, subcode: &str, reason: &str, wsman_code: Option<u32>) -> Fault {
+    Fault {
+        code: code.to_owned(),
+        subcode: Some(subcode.to_owned()),
+        reason: reason.to_owned(),
+        wsman_code,
+        message: None,
+    }
+}
+
+fn not_found(what: &str) -> Fault {
+    fault(
+        "s:Sender",
+        "w:InvalidSelectors",
+        &format!("{what} not found"),
+        Some(WBEM_E_NOT_FOUND),
+    )
+}
+
+/// `(namespace, class)` of a WMI resource URI; the class is `*` for WQL enumerations.
+fn split_resource_uri(uri: &str) -> Result<(String, String), Fault> {
+    uri.strip_prefix(WMI_RESOURCE_PREFIX)
+        .and_then(|path| path.rsplit_once('/'))
+        .map(|(namespace, class)| (namespace.to_owned(), class.to_owned()))
+        .ok_or_else(|| {
+            fault(
+                "s:Sender",
+                "a:DestinationUnreachable",
+                "The resource URI is missing or it has an incorrect format.",
+                Some(0x8033_8000),
+            )
+        })
+}
+
+fn instance_body(instance: &Instance, resource_uri: &str) -> String {
+    let properties: Vec<(&str, Value)> = instance
+        .properties
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.clone()))
+        .collect();
+    match &instance.class_name {
+        Some(class) => properties_xml(class, resource_uri, &properties),
+        None => {
+            // A projection: `w:XmlFragment`, whose properties are in the class namespace.
+            let inner = properties_xml("X", resource_uri, &properties);
+            let start = inner.find('>').map_or(0, |i| i + 1);
+            let end = inner.rfind("</p:X>").unwrap_or(inner.len());
+            format!(
+                r#"<w:XmlFragment xmlns:p="{}">{}</w:XmlFragment>"#,
+                escape(resource_uri),
+                inner.get(start..end).unwrap_or_default()
+            )
+        }
+    }
+}
+
+fn reference_xml(reference: &Reference) -> String {
+    let mut x = format!(
+        "<a:Address>{}</a:Address><a:ReferenceParameters><w:ResourceURI>{}</w:ResourceURI><w:SelectorSet>",
+        escape(&reference.address),
+        escape(&reference.resource_uri)
+    );
+    for (name, value) in &reference.selectors {
+        let _ = write!(
+            x,
+            r#"<w:Selector Name="{}">{}</w:Selector>"#,
+            escape(name),
+            escape(value)
+        );
+    }
+    x.push_str("</w:SelectorSet></a:ReferenceParameters>");
+    x
+}
+
+impl Responder {
+    pub fn new(repository: Arc<Mutex<Repository>>) -> Self {
+        Self {
+            repository,
+            enumerations: HashMap::new(),
+            subscriptions: HashMap::new(),
+            next_id: 1,
+        }
+    }
+
+    fn new_id(&mut self) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        format!("uuid:00000000-0000-0000-0000-{id:012X}")
+    }
+
+    /// The response envelope to the request envelope `request`: a result or a SOAP fault.
+    pub fn respond(&mut self, request: &str) -> String {
+        let (header, body) = match parse_request(request) {
+            Ok(parsed) => parsed,
+            Err(f) => return self.envelope("http://schemas.dmtf.org/wbem/wsman/1/wsman/fault", "", &fault_xml(&f)),
+        };
+        match self.dispatch(&header, &body) {
+            Ok(response) => self.envelope(&format!("{}Response", header.action), &header.message_id, &response),
+            Err(f) => self.envelope(
+                "http://schemas.dmtf.org/wbem/wsman/1/wsman/fault",
+                &header.message_id,
+                &fault_xml(&f),
+            ),
+        }
+    }
+
+    fn envelope(&mut self, action: &str, relates_to: &str, body: &str) -> String {
+        let id = self.new_id();
+        format!(
+            concat!(
+                r#"<s:Envelope xmlns:s="{soap}" xmlns:a="{addressing}" xmlns:w="{wsman}" xmlns:n="{enumeration}" "#,
+                r#"xmlns:t="{transfer}" xmlns:e="{eventing}" xmlns:xsi="{xsi}" xml:lang="en-US"><s:Header>"#,
+                r#"<a:Action>{action}</a:Action><a:MessageID>{id}</a:MessageID>"#,
+                r#"<a:To>{anonymous}</a:To><a:RelatesTo>{relates}</a:RelatesTo></s:Header>"#,
+                r#"<s:Body>{body}</s:Body></s:Envelope>"#
+            ),
+            soap = ns::SOAP,
+            addressing = ns::ADDRESSING,
+            wsman = ns::WSMAN,
+            enumeration = ns::ENUMERATION,
+            transfer = ns::TRANSFER,
+            eventing = ns::EVENTING,
+            xsi = ns::XSI,
+            action = escape(action),
+            id = id,
+            anonymous = ns::ANONYMOUS,
+            relates = escape(relates_to),
+            body = body,
+        )
+    }
+
+    fn repository(&self) -> std::sync::MutexGuard<'_, Repository> {
+        self.repository.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn dispatch(&mut self, header: &Header, body: &Element) -> Result<String, Fault> {
+        match header.action.as_str() {
+            action::GET => {
+                let (namespace, class) = split_resource_uri(&header.resource_uri)?;
+                let mut repository = self.repository();
+                let instance = repository
+                    .find_mut(&namespace, &class, &header.selectors)
+                    .ok_or_else(|| not_found(&class))?;
+                Ok(instance_body(instance, &header.resource_uri))
+            }
+            action::DELETE => {
+                let (namespace, class) = split_resource_uri(&header.resource_uri)?;
+                if self.repository().remove(&namespace, &class, &header.selectors) {
+                    Ok(String::new())
+                } else {
+                    Err(not_found(&class))
+                }
+            }
+            action::PUT => {
+                let (namespace, class) = split_resource_uri(&header.resource_uri)?;
+                let update = body
+                    .children
+                    .first()
+                    .map(Instance::from_element)
+                    .ok_or_else(|| fault("s:Sender", "w:SchemaValidationError", "empty Put", None))?;
+                let mut repository = self.repository();
+                let instance = repository
+                    .find_mut(&namespace, &class, &header.selectors)
+                    .ok_or_else(|| not_found(&class))?;
+                for (name, value) in update.properties {
+                    match instance
+                        .properties
+                        .iter_mut()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(&name))
+                    {
+                        Some((_, existing)) => *existing = value,
+                        None => instance.properties.push((name, value)),
+                    }
+                }
+                Ok(instance_body(instance, &header.resource_uri))
+            }
+            action::CREATE => {
+                let (namespace, class) = split_resource_uri(&header.resource_uri)?;
+                let mut instance = body
+                    .children
+                    .first()
+                    .map(Instance::from_element)
+                    .ok_or_else(|| fault("s:Sender", "w:SchemaValidationError", "empty Create", None))?;
+                instance.class_name = Some(class.clone());
+                let mut repository = self.repository();
+                let keys = repository.keys(&namespace, &class).to_vec();
+                let selectors = instance
+                    .properties
+                    .iter()
+                    .filter(|(n, _)| keys.is_empty() || keys.iter().any(|k| k.eq_ignore_ascii_case(n)))
+                    .filter_map(|(n, v)| crate::repository::value_text(v).map(|t| (n.clone(), t.to_owned())))
+                    .collect();
+                repository.add(&namespace, instance);
+                let reference = Reference {
+                    address: ns::ANONYMOUS.to_owned(),
+                    resource_uri: header.resource_uri.clone(),
+                    selectors,
+                };
+                Ok(format!(
+                    "<t:ResourceCreated>{}</t:ResourceCreated>",
+                    reference_xml(&reference)
+                ))
+            }
+            action::ENUMERATE => self.enumerate(header, body),
+            action::PULL => self.pull(body),
+            action::RELEASE => {
+                let context = body.path(&["EnumerationContext"]).map(|c| c.text.trim().to_owned());
+                if let Some(context) = context {
+                    self.enumerations.remove(&context);
+                    self.subscriptions.remove(&context);
+                }
+                Ok(String::new())
+            }
+            action::SUBSCRIBE => self.subscribe(header, body),
+            action::UNSUBSCRIBE => {
+                let identifier = header.identifier.clone().unwrap_or_default();
+                if self.subscriptions.remove(&identifier).is_some() {
+                    Ok(String::new())
+                } else {
+                    Err(fault("s:Sender", "e:InvalidMessage", "unknown subscription", None))
+                }
+            }
+            other => match other
+                .strip_prefix(header.resource_uri.as_str())
+                .and_then(|m| m.strip_prefix('/'))
+            {
+                Some(method) if !method.is_empty() => self.invoke(header, method, body),
+                _ => Err(fault(
+                    "s:Sender",
+                    "a:ActionNotSupported",
+                    &format!("the action {other} is not supported"),
+                    None,
+                )),
+            },
+        }
+    }
+
+    fn enumerate(&mut self, header: &Header, body: &Element) -> Result<String, Fault> {
+        let enumerate = body
+            .child("Enumerate")
+            .ok_or_else(|| fault("s:Sender", "w:SchemaValidationError", "no n:Enumerate", None))?;
+        let (namespace, class) = split_resource_uri(&header.resource_uri)?;
+        let query = match enumerate.child("Filter") {
+            Some(filter) => {
+                if filter.attribute("Dialect") != Some(WQL_DIALECT) {
+                    return Err(fault(
+                        "s:Sender",
+                        "w:FilteringRequestedUnavailable",
+                        "unknown dialect",
+                        None,
+                    ));
+                }
+                wql::parse(filter.text.trim()).ok_or_else(|| {
+                    fault(
+                        "s:Sender",
+                        "w:CannotProcessFilter",
+                        "invalid query",
+                        Some(WBEM_E_INVALID_QUERY),
+                    )
+                })?
+            }
+            None => wql::Query {
+                properties: None,
+                class,
+                conditions: Vec::new(),
+            },
+        };
+        let uri = wmi_resource_uri(&namespace, &query.class);
+        let items: Vec<String> = self
+            .repository()
+            .instances(&namespace, &query.class)
+            .filter(|i| query.selects(i))
+            .map(|i| instance_body(&query.project(i), &uri))
+            .collect();
+        let context = self.new_id();
+        self.enumerations.insert(context.clone(), Enumeration { items });
+        if enumerate.child("OptimizeEnumeration").is_some() {
+            let max = max_elements(enumerate);
+            let page = self.page(&context, max);
+            Ok(format!("<n:EnumerateResponse>{page}</n:EnumerateResponse>"))
+        } else {
+            Ok(format!(
+                "<n:EnumerateResponse><n:EnumerationContext>{context}</n:EnumerationContext></n:EnumerateResponse>"
+            ))
+        }
+    }
+
+    /// The next `max` items of the enumeration `context`, with the context or the end of sequence.
+    fn page(&mut self, context: &str, max: usize) -> String {
+        let Some(enumeration) = self.enumerations.get_mut(context) else {
+            return String::new();
+        };
+        let rest = enumeration.items.split_off(max.min(enumeration.items.len()));
+        let items = core::mem::replace(&mut enumeration.items, rest);
+        let mut x = String::new();
+        if enumeration.items.is_empty() {
+            self.enumerations.remove(context);
+            x.push_str("<w:Items>");
+            x.extend(items);
+            x.push_str("</w:Items><w:EndOfSequence/>");
+        } else {
+            let _ = write!(x, "<n:EnumerationContext>{context}</n:EnumerationContext><w:Items>");
+            x.extend(items);
+            x.push_str("</w:Items>");
+        }
+        x
+    }
+
+    fn pull(&mut self, body: &Element) -> Result<String, Fault> {
+        let pull = body
+            .child("Pull")
+            .ok_or_else(|| fault("s:Sender", "w:SchemaValidationError", "no n:Pull", None))?;
+        let context = pull
+            .child("EnumerationContext")
+            .map(|c| c.text.trim().to_owned())
+            .unwrap_or_default();
+        let max = max_elements(pull);
+        if let Some(subscription) = self.subscriptions.get(&context) {
+            let namespace = normalize(&subscription.namespace);
+            let query = subscription.query.clone();
+            let mut repository = self.repository();
+            let pending = repository.events.entry(namespace.clone()).or_default();
+            let mut selected = Vec::new();
+            let mut i = 0;
+            while i < pending.len() && selected.len() < max {
+                if crate::repository::is_of(&pending[i], &query.class) && query.selects(&pending[i]) {
+                    selected.push(pending.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            drop(repository);
+            if selected.is_empty() {
+                return Err(fault("s:Receiver", "w:TimedOut", "The operation timed out.", None));
+            }
+            let uri = wmi_resource_uri(&namespace, &query.class);
+            let mut x = format!("<n:PullResponse><n:EnumerationContext>{context}</n:EnumerationContext><w:Items>");
+            for event in &selected {
+                x.push_str(&instance_body(&query.project(event), &uri));
+            }
+            x.push_str("</w:Items></n:PullResponse>");
+            return Ok(x);
+        }
+        if !self.enumerations.contains_key(&context) {
+            return Err(fault(
+                "s:Sender",
+                "n:InvalidEnumerationContext",
+                "The enumeration context supplied in the message is not valid.",
+                None,
+            ));
+        }
+        let page = self.page(&context, max);
+        Ok(format!("<n:PullResponse>{page}</n:PullResponse>"))
+    }
+
+    fn subscribe(&mut self, header: &Header, body: &Element) -> Result<String, Fault> {
+        let subscribe = body
+            .child("Subscribe")
+            .ok_or_else(|| fault("s:Sender", "w:SchemaValidationError", "no e:Subscribe", None))?;
+        let (namespace, _) = split_resource_uri(&header.resource_uri)?;
+        let filter = subscribe
+            .child("Filter")
+            .filter(|f| f.attribute("Dialect") == Some(WQL_DIALECT))
+            .ok_or_else(|| {
+                fault(
+                    "s:Sender",
+                    "w:FilteringRequestedUnavailable",
+                    "a WQL filter is needed",
+                    None,
+                )
+            })?;
+        let query = wql::parse(filter.text.trim()).ok_or_else(|| {
+            fault(
+                "s:Sender",
+                "e:EventSourceUnableToProcess",
+                "invalid query",
+                Some(WBEM_E_INVALID_QUERY),
+            )
+        })?;
+        let identifier = self.new_id();
+        self.subscriptions
+            .insert(identifier.clone(), Subscription { namespace, query });
+        // As WinRM: the identifier in reference properties, used both for Unsubscribe and as the context.
+        Ok(format!(
+            concat!(
+                "<e:SubscribeResponse><e:SubscriptionManager><a:Address>{anonymous}</a:Address>",
+                "<a:ReferenceProperties><e:Identifier>{id}</e:Identifier></a:ReferenceProperties>",
+                "</e:SubscriptionManager><e:Expires>PT600S</e:Expires>",
+                "<n:EnumerationContext>{id}</n:EnumerationContext></e:SubscribeResponse>"
+            ),
+            anonymous = ns::ANONYMOUS,
+            id = identifier
+        ))
+    }
+
+    fn invoke(&mut self, header: &Header, method: &str, body: &Element) -> Result<String, Fault> {
+        let (namespace, class) = split_resource_uri(&header.resource_uri)?;
+        let input = body.children.first().map(Instance::from_element).unwrap_or_default();
+        let repository = self.repository();
+        let handler = repository.method(&namespace, &class, method).ok_or_else(|| {
+            fault(
+                "s:Sender",
+                "w:ActionNotSupported",
+                &format!("{class}.{method} is not implemented"),
+                Some(WBEM_E_INVALID_METHOD),
+            )
+        })?;
+        let target = if header.selectors.is_empty() {
+            None
+        } else {
+            let target = repository
+                .instances(&namespace, &class)
+                .find(|i| crate::repository::matches(i, &header.selectors))
+                .ok_or_else(|| not_found(&class))?;
+            Some(target)
+        };
+        let output = handler(target, &input)?;
+        let output: Vec<(&str, Value)> = output.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+        Ok(properties_xml(
+            &format!("{method}_OUTPUT"),
+            &header.resource_uri,
+            &output,
+        ))
+    }
+}
+
+fn max_elements(element: &Element) -> usize {
+    element
+        .child("MaxElements")
+        .and_then(|m| m.text.trim().parse().ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
+fn parse_request(request: &str) -> Result<(Header, Element), Fault> {
+    let invalid = |reason: &str| fault("s:Sender", "w:SchemaValidationError", reason, None);
+    let envelope = parse(request).map_err(|e| invalid(&e.to_string()))?;
+    let mut header = None;
+    let mut body = None;
+    for child in envelope.children {
+        match child.name.as_str() {
+            "Header" => header = Some(child),
+            "Body" => body = Some(child),
+            _ => {}
+        }
+    }
+    let header = header.ok_or_else(|| invalid("no s:Header"))?;
+    let body = body.ok_or_else(|| invalid("no s:Body"))?;
+    let text = |name: &str| header.child(name).map(|e| e.text.trim().to_owned());
+    Ok((
+        Header {
+            action: text("Action").ok_or_else(|| invalid("no a:Action"))?,
+            resource_uri: text("ResourceURI").unwrap_or_default(),
+            message_id: text("MessageID").unwrap_or_default(),
+            selectors: header
+                .child("SelectorSet")
+                .map(|set| {
+                    set.children_named("Selector")
+                        .map(|s| (s.attribute("Name").unwrap_or_default().to_owned(), s.text.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            identifier: text("Identifier"),
+        },
+        body,
+    ))
+}
+
+fn fault_xml(fault: &Fault) -> String {
+    let mut x = format!("<s:Fault><s:Code><s:Value>{}</s:Value>", escape(&fault.code));
+    if let Some(subcode) = &fault.subcode {
+        let _ = write!(x, "<s:Subcode><s:Value>{}</s:Value></s:Subcode>", escape(subcode));
+    }
+    let _ = write!(
+        x,
+        r#"</s:Code><s:Reason><s:Text xml:lang="en-US">{}</s:Text></s:Reason>"#,
+        escape(&fault.reason)
+    );
+    if let Some(code) = fault.wsman_code {
+        let _ = write!(
+            x,
+            r#"<s:Detail><f:WSManFault xmlns:f="{WSMAN_FAULT}" Code="{code}"><f:Message>{}</f:Message></f:WSManFault></s:Detail>"#,
+            escape(fault.message.as_deref().unwrap_or(&fault.reason))
+        );
+    }
+    x.push_str("</s:Fault>");
+    x
+}
+
+#[cfg(test)]
+mod tests {
+    use ironwmi_wsman::response::{self, EnumerationPage};
+    use ironwmi_wsman::{Error, Settings, request};
+
+    use super::*;
+
+    fn settings() -> Settings {
+        Settings::new("http://localhost:5985/wsman")
+    }
+
+    fn responder() -> Responder {
+        let mut repository = Repository::new();
+        for (name, pid) in [("System", "4"), ("cmd.exe", "100"), ("notepad.exe", "200")] {
+            repository.add(
+                "root\\cimv2",
+                Instance::new("Win32_Process", "")
+                    .with("Name", Value::Text(name.into()))
+                    .with("Handle", Value::Text(pid.into())),
+            );
+        }
+        repository.on_method(
+            "root/cimv2",
+            "Win32_Process",
+            "Terminate",
+            Box::new(|target, _| {
+                assert!(target.is_some());
+                Ok(vec![("ReturnValue".into(), Value::Text("0".into()))])
+            }),
+        );
+        Responder::new(Arc::new(Mutex::new(repository)))
+    }
+
+    fn send(responder: &mut Responder, request: &request::Request) -> String {
+        responder.respond(&request.envelope(&settings(), "uuid:1"))
+    }
+
+    #[test]
+    fn enumerate_pull_get_invoke_delete() {
+        let mut r = responder();
+        let page = EnumerationPage::decode(&send(
+            &mut r,
+            &request::enumerate_wql("root\\cimv2", "SELECT * FROM Win32_Process", 2),
+        ))
+        .unwrap();
+        assert_eq!(page.items.len(), 2);
+        let context = page.context.unwrap();
+        let uri = wmi_resource_uri("root\\cimv2", "*");
+        let last = EnumerationPage::decode(&send(&mut r, &request::pull(&uri, &context, 2))).unwrap();
+        assert_eq!(last.items.len(), 1);
+        assert!(last.context.is_none());
+
+        let fragment = EnumerationPage::decode(&send(
+            &mut r,
+            &request::enumerate_wql(
+                "root\\cimv2",
+                "SELECT Handle FROM Win32_Process WHERE Name = 'CMD.EXE'",
+                10,
+            ),
+        ))
+        .unwrap();
+        assert_eq!(fragment.items.len(), 1);
+        assert_eq!(fragment.items[0].class_name, None);
+        assert_eq!(fragment.items[0].text("Handle"), Some("100"));
+
+        let class_uri = wmi_resource_uri("root\\cimv2", "Win32_Process");
+        let got = response::instance(&send(&mut r, &request::get(&class_uri, &[("Handle", "200")]))).unwrap();
+        assert_eq!(got.text("Name"), Some("notepad.exe"));
+        let output = response::method_output(&send(
+            &mut r,
+            &request::invoke(&class_uri, &[("Handle", "200")], "Terminate", &[]),
+        ))
+        .unwrap();
+        assert_eq!(output.text("ReturnValue"), Some("0"));
+        response::body(&send(&mut r, &request::delete(&class_uri, &[("Handle", "200")]))).unwrap();
+        let missing = response::instance(&send(&mut r, &request::get(&class_uri, &[("Handle", "200")])));
+        let Err(Error::Fault(fault)) = missing else {
+            panic!("{missing:?}")
+        };
+        assert_eq!(fault.wsman_code, Some(WBEM_E_NOT_FOUND));
+        let unknown = response::method_output(&send(&mut r, &request::invoke(&class_uri, &[], "Create", &[])));
+        assert!(matches!(unknown, Err(Error::Fault(_))));
+    }
+}

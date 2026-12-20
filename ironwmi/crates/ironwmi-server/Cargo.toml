@@ -1,0 +1,29 @@
+[package]
+name = "ironwmi-server"
+version = "0.1.0"
+readme = "README.md"
+description = "Minimal in-memory WinRM (WS-Management) WMI server, for end-to-end testing of WMI clients"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["wmi", "winrm", "wsman", "testing"]
+categories = ["network-programming"]
+# Not published until the transport is complete.
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ironwmi-wsman = { workspace = true } # public
+sspi = { version = "0.24", default-features = false }
+tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "macros"] }
+
+[lints]
+workspace = true

@@ -124,3 +124,14 @@ verifies, so the client offers PKCS #1 and ECDSA signature schemes only.
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
 [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/
 [MS-CSSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/
+
+### Test server
+
+`ironwmi-server` serves an in-memory `Repository` over WinRM, so that `WinRmClient` is tested end to end in CI
+(`ironwmi-tokio/tests/winrm_server.rs`) without Windows. The sans-I/O `Responder` turns request envelopes into
+response envelopes (WS-Transfer, WS-Enumeration with a WQL subset, methods through handlers, pull-mode
+WS-Eventing); the tokio part does HTTP, the `Negotiate` exchange and message encryption with sspi-rs. WinRM
+clients send raw NTLM under the `Negotiate` scheme, so the acceptor is raw NTLM when the first token is an NTLM
+message and SPNEGO otherwise. sspi-rs checks the NTLMv2 response with the user name and domain of its
+credentials handle, so before the AUTHENTICATE message the server puts there those of the message (with the
+password of the matching account).

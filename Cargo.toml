@@ -71,6 +71,7 @@ ironwmi-pdu = { path = "ironwmi/crates/ironwmi-pdu", version = "0.1.0" }
 ironwmi-connector = { path = "ironwmi/crates/ironwmi-connector", version = "0.1.0" }
 ironwmi-tokio = { path = "ironwmi/crates/ironwmi-tokio", version = "0.1.0" }
 ironwmi-wsman = { path = "ironwmi/crates/ironwmi-wsman", version = "0.1.0" }
+ironwmi-server = { path = "ironwmi/crates/ironwmi-server", version = "0.1.0" }
 
 # == ironldap, ironmsrpc, ironwmi, ironssh == #
 # Skeletons: their crates are added here once one of them depends on another.
