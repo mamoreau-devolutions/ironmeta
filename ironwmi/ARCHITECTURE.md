@@ -192,5 +192,11 @@ terminates both sides. The pieces are separate so that a gateway can take only t
   server (credential injection). The server connection opens at the first request, so a refused first request
   costs no upstream authentication.
 
+Over DCOM, `ironwmi_pdu::inspect::WmiCall::decode` is the counterpart of `RequestInfo` for an RPC relay that
+sees the stubs in the clear (ironmsrpc-proxy's terminate-and-reoriginate mode): from the interface, the
+opnum and the request stub it reads the login namespace, the WQL text, the object path and method name, or the
+class of an enumeration or of the object put. A DCOM proxy also has to follow activation and OXID resolution
+across connections, which belongs to ironmsrpc.
+
 Client-side authentication is ironwmi-server's NTLM acceptor; Kerberos and HTTPS on the client side would come
 with a production acceptor.

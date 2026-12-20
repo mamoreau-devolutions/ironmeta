@@ -25,3 +25,6 @@ and opnums, `BSTR`, the `WBEMSTATUS` codes, and the calls of a WQL query:
 This crate performs no I/O.
 
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
+
+`inspect::WmiCall::decode` reads what a request asks (login namespace, WQL text, object path and method name,
+class), from its interface, opnum and stub, for a proxy that filters WMI calls over DCOM.

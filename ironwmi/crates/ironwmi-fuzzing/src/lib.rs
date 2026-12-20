@@ -60,6 +60,10 @@ pub fn dcom_response(data: &[u8]) {
     let Some((&selector, stub)) = data.split_first() else {
         return;
     };
+    // The same bytes as a request stub, as a DCOM proxy reads it.
+    let opnum = u16::from(selector % 32);
+    let _ = ironwmi_pdu::inspect::WmiCall::decode(ironwmi_pdu::IID_IWBEM_SERVICES, opnum, stub);
+    let _ = ironwmi_pdu::inspect::WmiCall::decode(ironwmi_pdu::IID_IWBEM_LEVEL1_LOGIN, opnum, stub);
     match selector % 12 {
         0 => {
             if let Ok(response) = ObjectResponse::decode(stub)

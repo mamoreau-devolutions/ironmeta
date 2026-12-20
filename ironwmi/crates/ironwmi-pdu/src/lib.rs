@@ -4,6 +4,7 @@ mod bstr;
 mod calls;
 mod constants;
 mod context;
+pub mod inspect;
 mod services;
 mod smart_enum;
 mod status;
