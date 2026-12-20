@@ -1204,6 +1204,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironmsrpc-nrpc"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-tokio",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ironmsrpc-pdu"
 version = "0.1.0"
 dependencies = [
