@@ -19,7 +19,11 @@ ironwmi (meta) ──► ironwmi-tokio ──► ironwmi-connector ──► iro
   response stubs (after the ORPC headers of `ironmsrpc-dcom`) of `IWbemLevel1Login::NTLMLogin`,
   `IWbemServices::ExecQuery` and `IEnumWbemClassObject::Next`, and of the synchronous object calls
   (`GetObject`, `ExecMethod`, `PutInstance`, `DeleteInstance`, `CreateInstanceEnum`, `CreateClassEnum`):
-  `pCtx` and `ppCallResult` NULL, `[in, out]` object pointers sent as a pointer to a NULL pointer. `IWbemClassObject` pointers are custom
+  `[in, out]` object pointers sent as a pointer to a NULL pointer, `ppCallResult` NULL unless the call is
+  semisynchronous (`RETURN_IMMEDIATELY`), and `pCtx` an optional `WbemContext` (IWbemContextBuffer custom
+  marshaling, [MS-WMI] 2.2.13). Also the `IWbemCallResult` calls, `PutClass` / `DeleteClass`, and the smart
+  enumerator: `GetSmartEnum`, `IWbemWCOSmartEnum::Next` and `ObjectArrayDecoder`, which keeps the class parts
+  of an enumeration by class ID to complete `WBEMOBJECT_INSTANCE_NOCLASS` objects of later pages. `IWbemClassObject` pointers are custom
   OBJREFs (unmarshaler CLSID `4590F812-...`) whose object data is an [MS-WMIO] `EncodingUnit`:
   `class_object_from_interface` decodes it.
 - `ironwmi-connector`: the sans-I/O steps of a session, each a request builder and a response parser that
@@ -31,7 +35,10 @@ ironwmi (meta) ──► ironwmi-tokio ──► ironwmi-connector ──► iro
 - `ironwmi-tokio`: `WmiClient` drives those steps over the `DcomClient` and `ComObject` of
   `ironmsrpc-tokio`: activation, then `ComObject::call` with each stub, and `ComObject::unmarshal` of each
   returned OBJREF (the objects share the connection of the login). It releases the login object after
-  `NTLMLogin`, the enumerator after its last page, and `IWbemServices` in `close`. The WS-Management
+  `NTLMLogin`, the enumerator after its last page, and `IWbemServices` in `close`. Enumerations query
+`IWbemFetchSmartEnum` on the enumerator and page through `IWbemWCOSmartEnum` when the server offers it,
+falling back to `IEnumWbemClassObject::Next`. Semisynchronous calls return a `PendingCall` wrapping the
+`IWbemCallResult`. The WS-Management
   transport through ironposh is planned.
 
 ## ironwmi-wmio
