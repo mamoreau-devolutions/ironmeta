@@ -1088,12 +1088,112 @@ impl crate::ModifyRequest {
     }
 }
 
+/// The dashed string of an `objectGUID` value ([RFC 4122] 3, with the first three fields little-endian as
+/// Windows stores them), such as `bdbfd4b3-453c-42ee-98e2-7b4a698a61b8`; `None` unless it has 16 bytes.
+///
+/// [RFC 4122]: https://www.rfc-editor.org/rfc/rfc4122
+pub fn guid_string(guid: &[u8]) -> Option<String> {
+    let guid: &[u8; 16] = guid.try_into().ok()?;
+    let [a0, a1, a2, a3, b0, b1, c0, c1, rest @ ..] = *guid;
+    let [d0, d1, e @ ..] = rest;
+    let tail: String = e.iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!(
+        "{a3:02x}{a2:02x}{a1:02x}{a0:02x}-{b1:02x}{b0:02x}-{c1:02x}{c0:02x}-{d0:02x}{d1:02x}-{tail}"
+    ))
+}
+
+/// The SDDL string of an `objectSid` value ([MS-DTYP] 2.4.2.1), such as `S-1-5-21-…-500`; `None` when the
+/// bytes are not a SID.
+///
+/// [MS-DTYP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/
+pub fn sid_string(sid: &[u8]) -> Option<String> {
+    let [revision, count, rest @ ..] = sid else {
+        return None;
+    };
+    let (authority, sub_authorities) = rest.split_at_checked(6)?;
+    if sub_authorities.len() != usize::from(*count) * 4 {
+        return None;
+    }
+    let authority = authority
+        .iter()
+        .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
+    let mut text = if authority < 1 << 32 {
+        format!("S-{revision}-{authority}")
+    } else {
+        format!("S-{revision}-0x{authority:012X}")
+    };
+    for sub_authority in sub_authorities.as_chunks::<4>().0 {
+        text.push_str(&format!("-{}", u32::from_le_bytes(*sub_authority)));
+    }
+    Some(text)
+}
+
+/// The extended form of a DN that [`ExtendedDn`] asks for: `<GUID=…>;<SID=…>;dn`, each part present when the
+/// object has the attribute (`objectGUID`, `objectSid`), in hexadecimal or as strings.
+pub fn extended_dn(format: ExtendedDnFormat, guid: Option<&[u8]>, sid: Option<&[u8]>, dn: &str) -> String {
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut text = String::new();
+    if let Some(guid) = guid {
+        let value = match format {
+            ExtendedDnFormat::Hex => Some(hex(guid)),
+            ExtendedDnFormat::String => guid_string(guid),
+        };
+        if let Some(value) = value {
+            text.push_str(&format!("<GUID={value}>;"));
+        }
+    }
+    if let Some(sid) = sid {
+        let value = match format {
+            ExtendedDnFormat::Hex => Some(hex(sid)),
+            ExtendedDnFormat::String => sid_string(sid),
+        };
+        if let Some(value) = value {
+            text.push_str(&format!("<SID={value}>;"));
+        }
+    }
+    text.push_str(dn);
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use ironldap_core::{decode_exact, encode_vec};
 
     use super::*;
     use crate::controls::{Control, find_control};
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(text.get(i..i + 2).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    /// The example of [MS-ADTS] 3.1.1.3.4.1.5.
+    #[test]
+    fn extended_dn_strings() {
+        let guid = unhex("b3d4bfbd3c45ee4298e27b4a698a61b8");
+        let sid = unhex("01050000000000051500000061eb5b8c50ef705befda808bf4010000");
+        let dn = "CN=Administrator,CN=Users,DC=Fabrikam,DC=com";
+        assert_eq!(guid_string(&guid).unwrap(), "bdbfd4b3-453c-42ee-98e2-7b4a698a61b8");
+        assert_eq!(
+            sid_string(&sid).unwrap(),
+            "S-1-5-21-2354834273-1534127952-2340477679-500"
+        );
+        assert_eq!(
+            extended_dn(ExtendedDnFormat::Hex, Some(&guid), Some(&sid), dn),
+            format!(
+                "<GUID=b3d4bfbd3c45ee4298e27b4a698a61b8>;<SID=01050000000000051500000061eb5b8c50ef705befda808bf4010000>;{dn}"
+            )
+        );
+        assert_eq!(
+            extended_dn(ExtendedDnFormat::String, Some(&guid), None, dn),
+            format!("<GUID=bdbfd4b3-453c-42ee-98e2-7b4a698a61b8>;{dn}")
+        );
+        assert_eq!(guid_string(&guid[1..]), None);
+        assert_eq!(sid_string(&sid[..sid.len() - 1]), None);
+        assert_eq!(sid_string(&unhex("010100000000000512000000")).unwrap(), "S-1-5-18");
+    }
 
     fn roundtrip<T: ControlValue + PartialEq + core::fmt::Debug>(value: &T) -> Option<Vec<u8>> {
         let control = Control::from_value(value, true).unwrap();

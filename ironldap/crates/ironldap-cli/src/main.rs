@@ -7,7 +7,9 @@ mod ldif;
 use std::process::ExitCode;
 
 use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
-use ironldap::pdu::ad::{Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse};
+use ironldap::pdu::ad::{
+    Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExtendedDn, ExtendedDnFormat,
+};
 use ironldap::pdu::controls::{SortKey, SortRequest, VlvRequest, VlvResponse, VlvTarget};
 use ironldap::pdu::{
     Control, Filter, LdapUrl, PartialAttribute, ResultCode, SearchRequest, SearchResultEntry, SearchScope, find_control,
@@ -57,6 +59,7 @@ Options:
                            first entry whose first sort key is at least the value
       --asq <attribute>    an attribute scoped query (Active Directory): search the entries that a DN-valued
                            attribute of the URL's DN names, such as the members of a group (scope base)
+      --extended-dn        DNs as <GUID=…>;<SID=…>;dn (Active Directory's extended DN control)
       --follow             follow referrals and continuation references, with the same credentials, and print
                            the entries of every server (not with --page, --vlv or --dirsync)
       --reset              passwd: reset the password instead of changing it
@@ -79,6 +82,7 @@ struct Args {
     verbose: bool,
     follow: bool,
     asq: Option<String>,
+    extended_dn: bool,
 }
 
 fn read_file(path: &str) -> Result<Vec<u8>, String> {
@@ -106,6 +110,7 @@ fn parse_args() -> Result<Args, String> {
     let mut verbose = false;
     let mut follow = false;
     let mut asq = None;
+    let mut extended_dn = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -140,6 +145,7 @@ fn parse_args() -> Result<Args, String> {
             "--plain" => plain = true,
             "--follow" => follow = true,
             "--asq" => asq = Some(value(&arg)?),
+            "--extended-dn" => extended_dn = true,
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => return Err(String::new()),
             _ if arg.starts_with('-') && arg.len() > 1 => return Err(format!("unknown option {arg}")),
@@ -228,6 +234,7 @@ fn parse_args() -> Result<Args, String> {
         verbose,
         follow,
         asq,
+        extended_dn,
     })
 }
 
@@ -315,6 +322,12 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                     return Err(String::from("--vlv needs --sort, and does not go with --page"));
                 }
                 controls.push(Control::from_value(vlv, true).map_err(|e| format!("--vlv: {e}"))?);
+            }
+            if args.extended_dn {
+                let extended = ExtendedDn {
+                    format: Some(ExtendedDnFormat::String),
+                };
+                controls.push(Control::from_value(&extended, true).map_err(|e| format!("--extended-dn: {e}"))?);
             }
             if let Some(attribute) = &args.asq {
                 let asq = Asq {

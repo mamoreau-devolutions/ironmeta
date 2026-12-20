@@ -968,3 +968,92 @@ async fn attribute_scoped_query() {
     assert_eq!(managers, Ok((Vec::new(), ok)));
     client.unbind().unwrap();
 }
+
+/// The extended DN control (`LDAP_SERVER_EXTENDED_DN_OID`), as a domain controller answers it: the entry's DN
+/// and the DN values of `member` become `<GUID=…>;<SID=…>;dn` from the named entries' `objectGUID` and
+/// `objectSid`, as strings or (without a control value) in hexadecimal.
+#[tokio::test]
+async fn extended_dn() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::{ExtendedDn, ExtendedDnFormat};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let group = format!("CN=Group,{BASE}");
+    let user1 = format!("CN=User1,CN=Users,{BASE}");
+    // The example values of [MS-ADTS] 3.1.1.3.4.1.5.
+    let guid: Vec<u8> = vec![
+        0xb3, 0xd4, 0xbf, 0xbd, 0x3c, 0x45, 0xee, 0x42, 0x98, 0xe2, 0x7b, 0x4a, 0x69, 0x8a, 0x61, 0xb8,
+    ];
+    let sid: Vec<u8> = vec![
+        0x01, 0x05, 0, 0, 0, 0, 0, 0x05, 0x15, 0, 0, 0, 0x61, 0xeb, 0x5b, 0x8c, 0x50, 0xef, 0x70, 0x5b, 0xef, 0xda,
+        0x80, 0x8b, 0xf4, 0x01, 0, 0,
+    ];
+    let mut group_guid = guid.clone();
+    group_guid[0] = 0x00;
+    for (dn, attributes) in [
+        (
+            user1.clone(),
+            vec![
+                PartialAttribute::new("objectGUID", [guid.clone()]),
+                PartialAttribute::new("objectSid", [sid]),
+            ],
+        ),
+        (group.clone(), vec![PartialAttribute::new("objectGUID", [group_guid])]),
+    ] {
+        let modify = ModifyRequest {
+            object: dn,
+            changes: attributes
+                .into_iter()
+                .map(|a| Change::new(ModifyOperation::Replace, a))
+                .collect(),
+        };
+        client.modify(modify, Vec::new()).await.unwrap();
+    }
+    let search = |format: Option<ExtendedDnFormat>| {
+        let request = SearchRequest::new(
+            &group,
+            SearchScope::BaseObject,
+            Filter::parse("(objectClass=*)").unwrap(),
+        )
+        .with_attributes(["member"]);
+        let control = Control::from_value(&ExtendedDn { format }, true).unwrap();
+        let client = client.clone();
+        async move {
+            let (entries, _) = client
+                .search(request, vec![control])
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let entry = entries.into_iter().next().unwrap();
+            let members: Vec<String> = entry
+                .attribute("member")
+                .unwrap()
+                .str_values()
+                .map(str::to_owned)
+                .collect();
+            (entry.object_name, members)
+        }
+    };
+
+    let (name, members) = search(Some(ExtendedDnFormat::String)).await;
+    assert_eq!(name, format!("<GUID=bdbfd400-453c-42ee-98e2-7b4a698a61b8>;{group}"));
+    assert_eq!(
+        members[1],
+        format!(
+            "<GUID=bdbfd4b3-453c-42ee-98e2-7b4a698a61b8>;<SID=S-1-5-21-2354834273-1534127952-2340477679-500>;{user1}"
+        )
+    );
+    // Entries without objectGUID keep their DN.
+    assert_eq!(members[0], format!("CN=User0,CN=Users,{BASE}"));
+    let (_, members) = search(None).await;
+    assert_eq!(
+        members[1],
+        format!(
+            "<GUID=b3d4bfbd3c45ee4298e27b4a698a61b8>;<SID=01050000000000051500000061eb5b8c50ef705befda808bf4010000>;{user1}"
+        )
+    );
+    client.unbind().unwrap();
+}

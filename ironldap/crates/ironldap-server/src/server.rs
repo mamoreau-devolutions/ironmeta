@@ -4,8 +4,9 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ironldap_pdu::ad::{
-    Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_ASQ_OID,
-    LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_RANGE_OPTION_OID, UNICODE_PWD, decode_unicode_pwd,
+    Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExtendedDn, ExtendedDnFormat,
+    LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_RANGE_OPTION_OID,
+    UNICODE_PWD, decode_unicode_pwd, extended_dn,
 };
 use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
@@ -921,15 +922,29 @@ impl Connection<'_> {
         let config = &self.server.config;
         let manage = controls.iter().any(|c| c.control_type == MANAGE_DSA_IT_OID);
         let asq_attribute = asq.as_ref().map(|asq| asq.source_attribute.as_str());
+        let extended = match find_control::<ExtendedDn>(controls) {
+            Ok(extended) => extended.map(|e| e.format.unwrap_or(ExtendedDnFormat::Hex)),
+            Err(error) => {
+                return vec![done(
+                    LdapResult::new(ResultCode::PROTOCOL_ERROR, error.to_string()),
+                    Vec::new(),
+                )];
+            }
+        };
         let Selection {
             entries,
             view,
             references,
             asq,
-        } = match self
-            .server
-            .read(|d| self.select(d, request, sort.as_ref(), vlv.as_ref(), manage, asq_attribute))
-        {
+        } = match self.server.read(|d| {
+            let mut selection = self.select(d, request, sort.as_ref(), vlv.as_ref(), manage, asq_attribute)?;
+            if let Some(format) = extended {
+                for entry in &mut selection.entries {
+                    extend_dns(d, format, entry);
+                }
+            }
+            Ok(selection)
+        }) {
             Ok(selected) => selected,
             Err(result) => return vec![done(result, Vec::new())],
         };
@@ -1372,6 +1387,31 @@ fn reference_message(id: u32, uris: Vec<String>) -> LdapMessage {
     LdapMessage::new(id, ProtocolOp::SearchResultReference(SearchResultReference { uris }))
 }
 
+/// The extended DN control (`LDAP_SERVER_EXTENDED_DN_OID`): the entry's DN and the values of its DN-valued
+/// attributes ([`DN_ATTRIBUTES`]) that name entries of the directory become `<GUID=…>;<SID=…>;dn`, from those
+/// entries' `objectGUID` and `objectSid`.
+fn extend_dns(directory: &Directory, format: ExtendedDnFormat, entry: &mut SearchResultEntry) {
+    let extend = |dn: &str| {
+        let entry = directory.entry_by_key(&dn::normalize(dn)?)?;
+        let first = |name| entry.values(name).first().map(Vec::as_slice);
+        Some(extended_dn(format, first("objectGUID"), first("objectSid"), &entry.dn))
+    };
+    if let Some(name) = extend(&entry.object_name) {
+        entry.object_name = name;
+    }
+    for attribute in &mut entry.attributes {
+        let name = attribute.attr_type.split(';').next().unwrap_or_default();
+        if !DN_ATTRIBUTES.iter().any(|a| a.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        for value in &mut attribute.values {
+            if let Some(extended) = core::str::from_utf8(value).ok().and_then(extend) {
+                *value = extended.into_bytes();
+            }
+        }
+    }
+}
+
 /// What a search selects.
 struct Selection {
     entries: Vec<SearchResultEntry>,
@@ -1506,6 +1546,7 @@ fn is_supported(oid: &str) -> bool {
         LDAP_SERVER_RANGE_OPTION_OID,
         LDAP_SERVER_DIRSYNC_OID,
         LDAP_SERVER_ASQ_OID,
+        LDAP_SERVER_EXTENDED_DN_OID,
         MANAGE_DSA_IT_OID,
     ]
     .contains(&oid)
@@ -1662,6 +1703,7 @@ fn root_dse(directory: &Directory) -> Entry {
                 LDAP_SERVER_RANGE_OPTION_OID,
                 LDAP_SERVER_DIRSYNC_OID,
                 LDAP_SERVER_ASQ_OID,
+                LDAP_SERVER_EXTENDED_DN_OID,
                 MANAGE_DSA_IT_OID,
             ],
         ),

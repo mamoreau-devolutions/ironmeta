@@ -29,6 +29,8 @@ access control beyond "bind to write" and no persistence.
   as a domain controller does: another scope than base, or an attribute that is not DN-valued, fails the search
   with `unavailableCriticalExtension` and the reason in the response control (critical or not), and a value
   the directory does not hold makes the result `affectsMultipleDSAs`.
+  The extended DN control turns the entry's DN, and the values of DN-valued attributes such as `member`, into
+  `<GUID=…>;<SID=…>;dn` from the named entries' `objectGUID` and `objectSid`, in hexadecimal or as strings.
   Referral objects ([RFC 3296]): an entry of class `referral` with `ref` URLs. A search that meets one in its
   scope returns a continuation reference (with the scope `base` or `sub`) and does not look below it; an
   operation on the object or below it gets a `referral` result whose URLs carry the DN asked for. The

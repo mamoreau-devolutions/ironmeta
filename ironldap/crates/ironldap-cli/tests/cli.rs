@@ -356,3 +356,21 @@ async fn attribute_scoped_query() {
     let expected: String = (0..5).map(|i| format!("dn: CN=User{i},{BASE}\n\n")).collect();
     assert_eq!(stdout(&output), expected);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extended_dn() {
+    let port = start().await;
+    let url = format!("ldap://127.0.0.1:{port}/CN=Admin,{BASE}?1.1?base?(objectClass=*)");
+    let output = run(args(&[
+        "search",
+        &url,
+        "--extended-dn",
+        "-u",
+        "EXAMPLE\\admin",
+        "--auth",
+        "ntlm",
+    ]))
+    .await;
+    // objectGUID dd 3e f5 00, too short for a GUID: the DN stays as it is.
+    assert_eq!(stdout(&output), format!("dn: CN=Admin,{BASE}\n\n"));
+}

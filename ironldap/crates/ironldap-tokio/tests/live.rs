@@ -846,3 +846,116 @@ async fn attribute_scoped_query() {
         "one level, not critical"
     );
 }
+
+/// The extended DN control (`LDAP_SERVER_EXTENDED_DN_OID`) on a domain controller: the entry's DN comes back as
+/// `<GUID=…>;<SID=…>;dn` built from its `objectGUID` and `objectSid` (as strings or in hexadecimal), without
+/// the SID for an object that has none, and so do the values of DN-valued attributes, as in the `member` of a
+/// group the test creates and deletes. Every check runs after the group is deleted.
+#[tokio::test]
+async fn extended_dn() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::{ExtendedDn, ExtendedDnFormat, extended_dn};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let account = lab
+        .user
+        .rsplit_once('\\')
+        .map_or(lab.user.as_str(), |(_, u)| u)
+        .to_owned();
+    // A search with the extended DN control: the entries' names and attributes.
+    let search = |dn: String, scope: SearchScope, filter: String, attributes: &'static [&'static str], format| {
+        let client = client.clone();
+        async move {
+            let request = SearchRequest::new(&dn, scope, filter.parse::<Filter>().unwrap())
+                .with_attributes(attributes.iter().copied());
+            let control = Control::from_value(&ExtendedDn { format }, false).unwrap();
+            let (entries, _) = client.search(request, vec![control]).await?.collect().await?;
+            ironldap_tokio::Result::Ok(entries)
+        }
+    };
+    let ids = ["objectGUID", "objectSid"].as_slice();
+    let plain = |format| {
+        search(
+            base.clone(),
+            SearchScope::WholeSubtree,
+            format!("(sAMAccountName={account})"),
+            ids,
+            format,
+        )
+    };
+    let users = [
+        plain(Some(ExtendedDnFormat::String)).await.unwrap(),
+        plain(None).await.unwrap(),
+    ];
+    let container = search(
+        format!("CN=Users,{base}"),
+        SearchScope::BaseObject,
+        String::from("(objectClass=*)"),
+        ids,
+        Some(ExtendedDnFormat::String),
+    )
+    .await
+    .unwrap();
+
+    let user = &users[0][0];
+    let dn = user.object_name.rsplit(">;").next().unwrap().to_owned();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("ildxdn{}", stamp % 1_000_000_000);
+    let group_dn = format!("CN={name},CN=Users,{base}");
+    let add = ironldap_pdu::AddRequest {
+        entry: group_dn.clone(),
+        attributes: vec![
+            ironldap_pdu::PartialAttribute::new("objectClass", ["group"]),
+            ironldap_pdu::PartialAttribute::new("sAMAccountName", [name.as_str()]),
+            ironldap_pdu::PartialAttribute::new("member", [dn.as_str()]),
+        ],
+    };
+    client.add(add, Vec::new()).await.unwrap();
+    let group = search(
+        group_dn.clone(),
+        SearchScope::BaseObject,
+        String::from("(objectClass=*)"),
+        &["member", "objectGUID", "objectSid"],
+        Some(ExtendedDnFormat::String),
+    )
+    .await;
+    client.delete(&group_dn, Vec::new()).await.unwrap();
+    client.unbind().unwrap();
+    let group = group.unwrap();
+
+    let id = |entry: &ironldap_pdu::SearchResultEntry, name: &str| entry.attribute(name).map(|a| a.values[0].clone());
+    for (entries, format) in users.iter().zip([ExtendedDnFormat::String, ExtendedDnFormat::Hex]) {
+        let entry = &entries[0];
+        let (guid, sid) = (id(entry, "objectGUID"), id(entry, "objectSid"));
+        assert!(guid.is_some() && sid.is_some());
+        assert_eq!(
+            entry.object_name,
+            extended_dn(format, guid.as_deref(), sid.as_deref(), &dn)
+        );
+    }
+    let container = &container[0];
+    assert!(container.attribute("objectSid").is_none());
+    assert_eq!(
+        container.object_name,
+        extended_dn(
+            ExtendedDnFormat::String,
+            id(container, "objectGUID").as_deref(),
+            None,
+            &format!("CN=Users,{base}")
+        )
+    );
+    let group = &group[0];
+    assert_eq!(
+        group.attribute("member").unwrap().values,
+        [user.object_name.clone().into_bytes()]
+    );
+    assert!(group.object_name.starts_with("<GUID=") && group.object_name.contains(">;<SID=S-1-5-21-"));
+}
