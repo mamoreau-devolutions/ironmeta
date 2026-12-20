@@ -1,8 +1,8 @@
 # Architecture
 
 ironldap follows the layering of [IronRDP]: protocol code knows nothing about sockets or async runtimes, and
-the runtime-specific code is a thin driver. `ironldap-core` and `ironldap-pdu` are implemented; the connector,
-the Tokio driver and the meta crate are planned.
+the runtime-specific code is a thin driver. `ironldap-core`, `ironldap-pdu` and `ironldap-connector` are
+implemented; the Tokio driver and the meta crate are planned.
 
 ```text
 ironldap (meta) ──► ironldap-tokio ──► ironldap-connector ──► ironldap-pdu ──► ironldap-core
@@ -14,8 +14,8 @@ ironldap (meta) ──► ironldap-tokio ──► ironldap-connector ──► 
   `Encode` / `Decode` traits, decode and encode errors.
 - `ironldap-pdu`: `LdapMessage` and its protocol operations, search filters, controls (standard and Active
   Directory), extended operations.
-- `ironldap-connector` (planned): a sans-I/O state machine for the bind sequence (simple, SASL through
-  sspi-rs, Sicily), StartTLS, and the SASL security layer (signing and sealing) once bound.
+- `ironldap-connector`: the bind state machine (anonymous, simple, SASL `GSS-SPNEGO` through sspi-rs), the
+  SASL security layer once bound, StartTLS, and the rootDSE.
 - `ironldap-tokio` (planned): transports (TCP, TLS, StartTLS upgrade), message ID multiplexing, search result
   streaming.
 
@@ -75,6 +75,47 @@ signed 32-bit `INTEGER` Windows sends, and either form is accepted.
 `ExtendedRequest`, `ExtendedResponse` and `IntermediateResponse` are raw (name, value). The `extended` module
 holds the OIDs of the well-known operations, constructors for their requests (`start_tls`, `who_am_i`,
 `fast_bind`, `cancel`, `ttl_refresh`, `password_modify`, `batch`) and decoders for their response values.
+
+## The connection sequence in `ironldap-connector`
+
+The connector never touches the network and does not assign message ids: the driver wraps each request it
+hands out in an `LdapMessage` with the next id, writes it, and passes the matching response back. A typical
+sequence is: read the rootDSE anonymously (`RootDse::request`, `RootDse::from_entry`) to learn the SASL
+mechanisms, the DNS host name and the Kerberos realm; optionally run StartTLS (`start_tls_request`, then
+`check_start_tls_response` and the TLS handshake); then bind.
+
+### Binds
+
+`Bind` is one state machine for the three methods: `start` returns the first `BindRequest`, `handle_response`
+returns either the next request (`BindStep::Send`) or the end (`BindStep::Done(Bound)`); a non-success result
+becomes `ConnectorError::Refused` with the server's `LdapResult`. A simple bind with an empty password is refused
+locally: servers treat it as an unauthenticated bind (RFC 4513 5.1.2), which would hide a missing password.
+
+SASL binds use `GSS-SPNEGO`, the mechanism Windows clients use with Active Directory: the SPNEGO tokens of the
+sspi-rs `Negotiate` provider, restricted to NTLM, Kerberos or both, travel in `SaslCredentials` until the server
+answers `success` instead of `saslBindInProgress`. The final token of that answer completes the context. The
+SSPI code is a copy of `ironsmb-connector`'s portable path (the system SSPI backend is not ported yet), as is
+`KdcClient`, the blocking KDC transport; `Bind::may_block` tells the driver a step can talk to the KDC.
+
+The context requirements follow the security layer, because Active Directory expects a layer whenever the context
+has integrity: with `SecurityLayer::Seal` the client asks for integrity and confidentiality; with
+`SecurityLayer::None`, for TLS connections, it asks for neither (AD refuses a layer on TLS, [MS-ADTS]
+5.1.1.1.2). Without integrity, Windows ends SPNEGO with accept-completed and no `mechListMIC`; sspi-rs keeps
+waiting for one, so the connector accepts a successful bind with an incomplete context only when there is no
+security layer.
+
+Channel bindings (`SaslOptions::channel_bindings`, `tls_server_end_point`) go to sspi-rs as a
+`SEC_CHANNEL_BINDINGS` structure carrying only application data; the driver hashes the server certificate
+(RFC 5929). A domain controller that enforces channel binding refuses a wrong one with `invalidCredentials`.
+
+### SASL security layer
+
+`Bound::security_layer` is a `SaslLayer` when the bind negotiated one. From then on every message, in both
+directions, is a SASL buffer: a four-byte big-endian length and the output of SSPI `EncryptMessage` (the
+security trailer, then the encrypted data: the NTLM signature or the Kerberos wrap token header first, as
+Windows sends them). `wrap` builds a buffer, `buffer_len` frames incoming bytes (rejecting buffers over 10 MB,
+AD's default `MaxReceiveBuffer`), `unwrap` verifies and decrypts one. Only sealing is offered: sspi-rs's
+Kerberos `EncryptMessage` always encrypts, and sealing satisfies the policy that requires LDAP signing.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511#section-5.1

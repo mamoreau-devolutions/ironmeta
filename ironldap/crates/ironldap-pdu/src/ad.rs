@@ -1,4 +1,4 @@
-//! Active Directory controls ([MS-ADTS] 3.1.1.3.4.1).
+//! Active Directory controls ([MS-ADTS] 3.1.1.3.4.1) and capabilities (3.1.1.3.4.3).
 //!
 //! The constants keep the names of the specification. Paged results, server-side sorting and virtual list
 //! views, which Active Directory implements from RFCs, are in [`crate::controls`].
@@ -59,6 +59,18 @@ pub const LDAP_SERVER_THREAD_TRACE_OVERRIDE_OID: &str = "1.2.840.113556.1.4.2354
 pub const REQUIRE_SORT_INDEX_HINT_OID: &str = "1.2.840.113556.1.4.2207";
 /// Search hint "Soft Size Limit" of [`SearchHints`].
 pub const SOFT_SIZE_LIMIT_HINT_OID: &str = "1.2.840.113556.1.4.2210";
+
+// Capabilities advertised in the rootDSE `supportedCapabilities` attribute ([MS-ADTS] 3.1.1.3.4.3).
+pub const LDAP_CAP_ACTIVE_DIRECTORY_OID: &str = "1.2.840.113556.1.4.800";
+/// A client can bind again on a connection with a SASL security layer ([MS-ADTS] 5.1.1.1.2).
+pub const LDAP_CAP_ACTIVE_DIRECTORY_LDAP_INTEG_OID: &str = "1.2.840.113556.1.4.1791";
+pub const LDAP_CAP_ACTIVE_DIRECTORY_V51_OID: &str = "1.2.840.113556.1.4.1670";
+pub const LDAP_CAP_ACTIVE_DIRECTORY_ADAM_DIGEST_OID: &str = "1.2.840.113556.1.4.1880";
+pub const LDAP_CAP_ACTIVE_DIRECTORY_ADAM_OID: &str = "1.2.840.113556.1.4.1851";
+pub const LDAP_CAP_ACTIVE_DIRECTORY_PARTIAL_SECRETS_OID: &str = "1.2.840.113556.1.4.1920";
+pub const LDAP_CAP_ACTIVE_DIRECTORY_V60_OID: &str = "1.2.840.113556.1.4.1935";
+pub const LDAP_CAP_ACTIVE_DIRECTORY_V61_R2_OID: &str = "1.2.840.113556.1.4.2080";
+pub const LDAP_CAP_ACTIVE_DIRECTORY_W8_OID: &str = "1.2.840.113556.1.4.2237";
 
 /// Writes a 32-bit flags field as the `INTEGER` Windows sends: the bits as a signed 32-bit value, so that
 /// `0x8000_0000` is encoded on four bytes.

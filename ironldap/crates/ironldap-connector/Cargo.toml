@@ -10,13 +10,25 @@ repository.workspace = true
 authors.workspace = true
 keywords = ["ldap", "active-directory", "directory", "protocol"]
 categories = ["network-programming", "authentication"]
-# Not published until there is an implementation.
-publish = false
 
 [lib]
 doctest = false
 
+[features]
+default = ["kdc-proxy"]
+# Kerberos through a KDC proxy ([MS-KKDCP], `https://` KDC URLs): sspi's HTTPS client, reqwest with rustls
+# and the aws-lc-rs crypto provider.
+kdc-proxy = ["sspi/network_client", "sspi/aws-lc-rs"]
+
 [dependencies]
+ironldap-pdu = { workspace = true } # public
+sspi = { version = "0.24", default-features = false } # public
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# Live tests only: TLS for LDAPS and StartTLS, and the tls-server-end-point channel binding hash.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+sha2 = "0.11"
 
 [lints]
 workspace = true

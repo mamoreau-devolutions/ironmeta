@@ -4,8 +4,8 @@ A Rust implementation of LDAPv3 ([RFC 4511]) and its Active Directory extensions
 architecture of [IronRDP]: message encoding and the connection sequence are sans-I/O, and the I/O layer is a
 thin driver on top.
 
-**Status: in progress.** Message encoding (`ironldap-core`, `ironldap-pdu`) is implemented; the connector
-and the Tokio client are not written yet.
+**Status: in progress.** Message encoding (`ironldap-core`, `ironldap-pdu`) and the connection sequence
+(`ironldap-connector`) are implemented; the Tokio client is not written yet.
 
 ## Implemented
 
@@ -18,21 +18,35 @@ and the Tokio client are not written yet.
   `LDAP_SERVER_*` controls of [MS-ADTS]
 - Extended operations: StartTLS, "Who am I?", fast bind, TTL refresh, batched requests, password modify,
   cancel, Notice of Disconnection
+- Binds: anonymous, simple, and SASL `GSS-SPNEGO` with NTLM, Kerberos or Negotiate through [sspi-rs], with a
+  sealing SASL security layer or, on TLS, the `tls-server-end-point` channel binding
+- StartTLS, and the rootDSE (SASL mechanisms, capabilities, DNS host name, Kerberos realm)
 
 ## Testing
 
 ```sh
-cargo test -p ironldap-core -p ironldap-pdu
+cargo test -p ironldap-core -p ironldap-pdu -p ironldap-connector
 ```
 
-The tests encode and decode known wire vectors (RFC 4511 and RFC 4515 examples, Active Directory encodings)
-and round-trip every operation and control.
+The tests encode and decode known wire vectors (RFC 4511 and RFC 4515 examples, Active Directory encodings),
+round-trip every operation and control, and run the bind state machine against scripted responses.
+
+Live tests run the connector against an Active Directory domain controller over a blocking socket: the
+rootDSE, NTLM and Kerberos binds with a sealing layer (and a paged search through it), a wrong password,
+StartTLS with a simple bind, and LDAPS binds with channel binding. They are skipped unless
+`IRONLDAP_TEST_SERVER` is set (`host` or `host:port`); the binds also need `IRONLDAP_TEST_USER`
+(`DOMAIN\user`) and `IRONLDAP_TEST_PASSWORD`. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`)
+and Kerberos the KDC on port 88 of that host. The tests accept any server certificate.
+
+```sh
+IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP_TEST_PASSWORD=... \
+  cargo test -p ironldap-connector --test live
+```
 
 ## Planned scope
 
-- Authentication: simple bind, SASL with GSS-SPNEGO and GSSAPI (NTLM, Kerberos, Negotiate through [sspi-rs]),
-  SASL signing and sealing, TLS channel binding
-- Transport: LDAP with StartTLS, LDAPS, Kerberos through a KDC proxy
+- Authentication: SASL `GSSAPI` and `EXTERNAL`, Sicily NTLM, the system security library (current user)
+- Transport: the Tokio client (LDAP with StartTLS, LDAPS), Kerberos through a KDC proxy
 - Active Directory: rootDSE, ranged attributes
 - A test server for self-tests, and integration tests against a Samba AD domain controller
 
@@ -42,7 +56,7 @@ and round-trip every operation and control.
 | --- | --- |
 | `ironldap-core` | byte cursors, BER primitives, errors |
 | `ironldap-pdu` | LDAPv3 messages, filters and controls |
-| `ironldap-connector` | sans-I/O bind and StartTLS sequence (not implemented) |
+| `ironldap-connector` | sans-I/O bind, SASL security layer, StartTLS and rootDSE |
 | `ironldap-tokio` | Tokio client (not implemented) |
 | `ironldap` | meta crate (not implemented) |
 

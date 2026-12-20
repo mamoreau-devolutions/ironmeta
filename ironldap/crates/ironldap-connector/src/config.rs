@@ -1,0 +1,189 @@
+//! Credentials and SASL options.
+
+use core::fmt;
+use core::str::FromStr;
+
+use crate::{ConnectorError, ConnectorResult};
+
+/// SSPI security package used by a `GSS-SPNEGO` bind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SspiPackage {
+    /// SPNEGO: Kerberos when a KDC is known, NTLM otherwise.
+    #[default]
+    Negotiate,
+    Kerberos,
+    Ntlm,
+}
+
+impl FromStr for SspiPackage {
+    type Err = ConnectorError;
+
+    fn from_str(s: &str) -> ConnectorResult<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "negotiate" | "spnego" | "auto" => Ok(Self::Negotiate),
+            "kerberos" | "krb5" => Ok(Self::Kerberos),
+            "ntlm" => Ok(Self::Ntlm),
+            other => Err(ConnectorError::config(format!("unknown SSPI package `{other}`"))),
+        }
+    }
+}
+
+/// Credentials of a SASL bind.
+#[derive(Clone, Default)]
+pub struct Credentials {
+    pub package: SspiPackage,
+    /// User name, as `user`, `DOMAIN\user` or `user@REALM`.
+    pub username: String,
+    pub password: String,
+    /// NetBIOS domain name, when not part of `username`.
+    pub domain: Option<String>,
+    /// KDC address, such as `tcp://dc.example.com:88`, or a KDC proxy URL such as
+    /// `https://gateway.example.com/KdcProxy` (with the `kdc-proxy` feature). Without it, `Negotiate` starts with
+    /// NTLM and switches to Kerberos only when sspi-rs discovers a KDC for the realm.
+    pub kdc_url: Option<String>,
+    /// Service principal name. Defaults to `ldap/<server name>`.
+    pub spn: Option<String>,
+}
+
+impl Credentials {
+    /// Credentials for `username` (`user`, `DOMAIN\user` or `user@REALM`).
+    pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            username: username.into(),
+            password: password.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_package(mut self, package: SspiPackage) -> Self {
+        self.package = package;
+        self
+    }
+
+    pub fn with_kdc_url(mut self, kdc_url: impl Into<String>) -> Self {
+        self.kdc_url = Some(kdc_url.into());
+        self
+    }
+
+    pub fn with_spn(mut self, spn: impl Into<String>) -> Self {
+        self.spn = Some(spn.into());
+        self
+    }
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("package", &self.package)
+            .field("username", &self.username)
+            .field("password", &"***")
+            .field("domain", &self.domain)
+            .field("kdc_url", &self.kdc_url)
+            .field("spn", &self.spn)
+            .finish()
+    }
+}
+
+/// Protection of the messages that follow a SASL bind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SecurityLayer {
+    /// No SASL security layer: for connections already protected by TLS. Active Directory refuses a layer on a
+    /// TLS connection ([MS-ADTS] 5.1.1.1.2).
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    None,
+    /// Sign and encrypt every message after the bind (SSPI `EncryptMessage`). This also meets the domain
+    /// controller policy that requires LDAP signing.
+    #[default]
+    Seal,
+}
+
+/// Options of a SASL (`GSS-SPNEGO`) bind.
+#[derive(Debug, Clone)]
+pub struct SaslOptions {
+    pub security_layer: SecurityLayer,
+    /// Channel binding application data for a TLS connection, such as [`tls_server_end_point`]
+    /// (required when the domain controller enforces LDAP channel binding).
+    pub channel_bindings: Option<Vec<u8>>,
+    /// Workstation name sent with NTLM.
+    pub client_name: String,
+}
+
+impl Default for SaslOptions {
+    fn default() -> Self {
+        Self {
+            security_layer: SecurityLayer::default(),
+            channel_bindings: None,
+            client_name: default_client_name(),
+        }
+    }
+}
+
+impl SaslOptions {
+    /// Options for a connection protected by TLS: no security layer, and the `tls-server-end-point` channel
+    /// binding when `certificate_hash` is given (see [`tls_server_end_point`]).
+    pub fn tls(certificate_hash: Option<&[u8]>) -> Self {
+        Self {
+            security_layer: SecurityLayer::None,
+            channel_bindings: certificate_hash.map(tls_server_end_point),
+            ..Self::default()
+        }
+    }
+}
+
+fn default_client_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| String::from("IRONLDAP"))
+}
+
+/// The `tls-server-end-point` channel binding data ([RFC 5929] 4) of a server certificate, given the hash of
+/// its DER encoding: with the certificate's signature hash algorithm, or SHA-256 when that is MD5 or SHA-1.
+///
+/// [RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929
+pub fn tls_server_end_point(certificate_hash: &[u8]) -> Vec<u8> {
+    let mut data = b"tls-server-end-point:".to_vec();
+    data.extend_from_slice(certificate_hash);
+    data
+}
+
+/// A `SEC_CHANNEL_BINDINGS` structure carrying only application data, the form SSPI takes channel bindings in.
+pub(crate) fn sec_channel_bindings(application_data: &[u8]) -> ConnectorResult<Vec<u8>> {
+    const HEADER_LEN: u32 = 32;
+    let len =
+        u32::try_from(application_data.len()).map_err(|_| ConnectorError::config("channel binding data too long"))?;
+    let mut buf = Vec::with_capacity(32 + application_data.len());
+    // Initiator and acceptor address types, lengths and offsets: all zero.
+    buf.extend_from_slice(&[0u8; 24]);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(&HEADER_LEN.to_le_bytes());
+    buf.extend_from_slice(application_data);
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_redact() {
+        assert_eq!("NTLM".parse::<SspiPackage>().unwrap(), SspiPackage::Ntlm);
+        assert!("digest".parse::<SspiPackage>().is_err());
+        assert!(!format!("{:?}", Credentials::new("u", "secret")).contains("secret"));
+    }
+
+    #[test]
+    fn channel_bindings_layout() {
+        let data = tls_server_end_point(&[0xAA; 32]);
+        assert_eq!(data.len(), 21 + 32);
+        let cb = sec_channel_bindings(&data).unwrap();
+        assert_eq!(cb.len(), 32 + data.len());
+        assert_eq!(cb[24..28], u32::try_from(data.len()).unwrap().to_le_bytes());
+        assert_eq!(cb[28..32], 32u32.to_le_bytes());
+        assert_eq!(cb[32..], data[..]);
+        assert_eq!(
+            SaslOptions::tls(Some(&[1, 2])).channel_bindings.as_deref(),
+            Some(&b"tls-server-end-point:\x01\x02"[..])
+        );
+    }
+}

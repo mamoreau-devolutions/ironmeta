@@ -1,0 +1,315 @@
+//! The bind exchange ([RFC 4511] 4.2): anonymous, simple and SASL `GSS-SPNEGO` binds.
+//!
+//! [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
+
+use std::sync::Arc;
+
+use ironldap_pdu::{BindRequest, BindResponse, LdapResult, ResultCode};
+use sspi::network_client::NetworkClient;
+
+use crate::config::{Credentials, SaslOptions, SecurityLayer};
+use crate::sasl::SaslLayer;
+use crate::sspi_auth::SspiSession;
+use crate::{ConnectorError, ConnectorResult};
+
+/// The SASL mechanism of SSPI binds ([MS-ADTS] 3.1.1.3.4.5.2).
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+pub const GSS_SPNEGO: &str = "GSS-SPNEGO";
+
+/// What the driver does next.
+#[derive(Debug)]
+pub enum BindStep {
+    /// Send this bind request, in a new message, and pass the response to [`Bind::handle_response`].
+    Send(BindRequest),
+    /// The bind succeeded.
+    Done(Bound),
+}
+
+/// A successful bind.
+#[derive(Debug)]
+pub struct Bound {
+    /// The server's final result.
+    pub result: LdapResult,
+    /// The SASL security layer that protects every message from now on, in both directions; `None` without one.
+    pub security_layer: Option<SaslLayer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Initial,
+    AwaitingResponse,
+    Done,
+}
+
+#[derive(Debug)]
+enum Method {
+    Request(Option<BindRequest>),
+    Sasl {
+        sspi: Box<SspiSession>,
+        security_layer: SecurityLayer,
+    },
+}
+
+/// Client side of the bind exchange.
+///
+/// The driver assigns the message ids and sends the requests like any other message: through the security layer
+/// of an earlier bind, if there is one. Active Directory accepts a new bind on a connection with a security layer
+/// only when its rootDSE lists `LDAP_CAP_ACTIVE_DIRECTORY_LDAP_INTEG_OID` ([MS-ADTS] 5.1.1.1.2).
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+#[derive(Debug)]
+pub struct Bind {
+    method: Method,
+    state: State,
+}
+
+impl Bind {
+    /// An anonymous bind (empty name and password).
+    pub fn anonymous() -> Self {
+        Self::request(BindRequest::anonymous())
+    }
+
+    /// A simple bind with a DN (or, with Active Directory, a UPN or `DOMAIN\user`) and a password. Send it only on
+    /// a TLS connection: the password goes in clear.
+    pub fn simple(name: impl Into<String>, password: impl Into<Vec<u8>>) -> ConnectorResult<Self> {
+        let password = password.into();
+        if password.is_empty() {
+            // An unauthenticated bind ([RFC 4513] 5.1.2): servers treat it as anonymous, which hides a missing
+            // password.
+            return Err(ConnectorError::config("a simple bind needs a password"));
+        }
+        Ok(Self::request(BindRequest::simple(name, password)))
+    }
+
+    /// A SASL `GSS-SPNEGO` bind through sspi-rs, to the server `server_name` (the host name in the default SPN,
+    /// `ldap/<server_name>`). `network` reaches the KDC for Kerberos, such as [`KdcClient`](crate::KdcClient).
+    pub fn sasl(
+        credentials: &Credentials,
+        server_name: &str,
+        options: &SaslOptions,
+        network: Arc<dyn NetworkClient + Send + Sync>,
+    ) -> ConnectorResult<Self> {
+        let target = credentials.spn.clone().unwrap_or_else(|| format!("ldap/{server_name}"));
+        let sspi = SspiSession::new(
+            credentials,
+            target,
+            &options.client_name,
+            options.security_layer == SecurityLayer::Seal,
+            options.channel_bindings.as_deref(),
+            network,
+        )?;
+        Ok(Self {
+            method: Method::Sasl {
+                sspi: Box::new(sspi),
+                security_layer: options.security_layer,
+            },
+            state: State::Initial,
+        })
+    }
+
+    fn request(request: BindRequest) -> Self {
+        Self {
+            method: Method::Request(Some(request)),
+            state: State::Initial,
+        }
+    }
+
+    /// `true` when a step may block while talking to the KDC (Kerberos): run it outside an async executor.
+    pub fn may_block(&self) -> bool {
+        matches!(&self.method, Method::Sasl { sspi, .. } if sspi.may_block())
+    }
+
+    /// The first bind request.
+    pub fn start(&mut self) -> ConnectorResult<BindRequest> {
+        if self.state != State::Initial {
+            return Err(ConnectorError::InvalidState("the bind already started"));
+        }
+        let request = match &mut self.method {
+            Method::Request(request) => request.take().ok_or(ConnectorError::InvalidState("no bind request"))?,
+            Method::Sasl { sspi, .. } => {
+                let token = sspi.step(None)?;
+                BindRequest::sasl(GSS_SPNEGO, Some(token))
+            }
+        };
+        self.state = State::AwaitingResponse;
+        Ok(request)
+    }
+
+    /// Handles the response to the last request.
+    pub fn handle_response(&mut self, response: BindResponse) -> ConnectorResult<BindStep> {
+        if self.state != State::AwaitingResponse {
+            return Err(ConnectorError::InvalidState(
+                "no bind request is waiting for a response",
+            ));
+        }
+        let BindResponse {
+            result,
+            server_sasl_creds,
+        } = response;
+        let code = result.result_code;
+
+        let Method::Sasl { sspi, .. } = &mut self.method else {
+            self.state = State::Done;
+            return if code == ResultCode::SUCCESS {
+                Ok(BindStep::Done(Bound {
+                    result,
+                    security_layer: None,
+                }))
+            } else {
+                Err(refused(result))
+            };
+        };
+
+        if code == ResultCode::SASL_BIND_IN_PROGRESS {
+            if sspi.is_complete() {
+                self.state = State::Done;
+                return Err(ConnectorError::protocol(
+                    "the server continues a SASL bind whose security context is complete",
+                ));
+            }
+            let server_token = server_sasl_creds.unwrap_or_default();
+            let token = sspi
+                .step(Some(&server_token))
+                .inspect_err(|_| self.state = State::Done)?;
+            return Ok(BindStep::Send(BindRequest::sasl(GSS_SPNEGO, Some(token))));
+        }
+
+        self.state = State::Done;
+        if code != ResultCode::SUCCESS {
+            return Err(refused(result));
+        }
+        // The final token (SPNEGO accept-completed with mechListMIC, Kerberos AP-REP) completes the context.
+        let final_token = server_sasl_creds.filter(|t| !t.is_empty());
+        let had_final_token = final_token.is_some();
+        if let Some(token) = final_token
+            && !sspi.is_complete()
+        {
+            sspi.step(Some(&token))?;
+        }
+
+        let Method::Sasl { sspi, security_layer } = core::mem::replace(&mut self.method, Method::Request(None)) else {
+            return Err(ConnectorError::InvalidState("not a SASL bind"));
+        };
+        if !sspi.is_complete() {
+            // Without integrity (no security layer, over TLS), Windows ends SPNEGO with accept-completed and no
+            // mechListMIC, which is optional when the client's preferred mechanism was chosen ([RFC 4178] 5).
+            // sspi-rs then waits for a MIC that never comes; that only matters when the context protects messages.
+            //
+            // [RFC 4178]: https://www.rfc-editor.org/rfc/rfc4178
+            if security_layer == SecurityLayer::Seal || !had_final_token {
+                return Err(ConnectorError::protocol(
+                    "the server accepted the SASL bind before the security context completed",
+                ));
+            }
+            tracing::debug!("SASL bind accepted without the server's mechListMIC");
+        }
+        let security_layer = match security_layer {
+            SecurityLayer::None => None,
+            SecurityLayer::Seal => Some(SaslLayer::new(sspi)),
+        };
+        Ok(BindStep::Done(Bound { result, security_layer }))
+    }
+}
+
+fn refused(result: LdapResult) -> ConnectorError {
+    ConnectorError::Refused {
+        operation: "bind",
+        result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironldap_pdu::Authentication;
+
+    use super::*;
+    use crate::{KdcClient, SspiPackage};
+
+    fn response(code: ResultCode, creds: Option<&[u8]>) -> BindResponse {
+        BindResponse {
+            result: LdapResult::new(code, ""),
+            server_sasl_creds: creds.map(<[u8]>::to_vec),
+        }
+    }
+
+    #[test]
+    fn simple_bind() {
+        let mut bind = Bind::simple("cn=admin,dc=example,dc=com", "secret").unwrap();
+        assert!(!bind.may_block());
+        let request = bind.start().unwrap();
+        assert!(matches!(request.authentication, Authentication::Simple(ref p) if p == b"secret"));
+        assert!(bind.start().is_err());
+        let BindStep::Done(bound) = bind.handle_response(response(ResultCode::SUCCESS, None)).unwrap() else {
+            panic!("expected the end of the bind");
+        };
+        assert!(bound.security_layer.is_none());
+        assert!(bind.handle_response(response(ResultCode::SUCCESS, None)).is_err());
+
+        assert!(Bind::simple("cn=admin", "").is_err());
+    }
+
+    #[test]
+    fn refused_bind() {
+        let mut bind = Bind::anonymous();
+        assert_eq!(bind.start().unwrap(), BindRequest::anonymous());
+        let error = bind
+            .handle_response(response(ResultCode::INVALID_CREDENTIALS, None))
+            .unwrap_err();
+        assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS));
+        assert!(error.to_string().contains("invalidCredentials"), "{error}");
+    }
+
+    fn ntlm_bind() -> Bind {
+        let credentials = Credentials::new("CONTOSO\\alice", "password").with_package(SspiPackage::Ntlm);
+        Bind::sasl(
+            &credentials,
+            "dc.contoso.com",
+            &SaslOptions::default(),
+            Arc::new(KdcClient),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn sasl_first_request() {
+        let mut bind = ntlm_bind();
+        assert!(!bind.may_block());
+        let request = bind.start().unwrap();
+        let Authentication::Sasl(sasl) = &request.authentication else {
+            panic!("expected a SASL bind");
+        };
+        assert_eq!(sasl.mechanism, GSS_SPNEGO);
+        assert_eq!(sasl.credentials.as_ref().and_then(|c| c.first()), Some(&0x60));
+        assert!(request.name.is_empty());
+    }
+
+    #[test]
+    fn sasl_protocol_errors() {
+        // Success before the context completes.
+        let mut bind = ntlm_bind();
+        bind.start().unwrap();
+        let error = bind.handle_response(response(ResultCode::SUCCESS, None)).unwrap_err();
+        assert!(matches!(error, ConnectorError::Protocol(_)), "{error}");
+
+        // A garbage challenge.
+        let mut bind = ntlm_bind();
+        bind.start().unwrap();
+        assert!(
+            bind.handle_response(response(
+                ResultCode::SASL_BIND_IN_PROGRESS,
+                Some(&[0xA1, 0x03, 0x30, 0x01, 0x00])
+            ))
+            .is_err()
+        );
+        assert!(bind.handle_response(response(ResultCode::SUCCESS, None)).is_err());
+
+        // The server's refusal comes back as such.
+        let mut bind = ntlm_bind();
+        bind.start().unwrap();
+        let error = bind
+            .handle_response(response(ResultCode::STRONGER_AUTH_REQUIRED, None))
+            .unwrap_err();
+        assert_eq!(error.result_code(), Some(ResultCode::STRONGER_AUTH_REQUIRED));
+    }
+}
