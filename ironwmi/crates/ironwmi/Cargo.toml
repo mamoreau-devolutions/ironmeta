@@ -16,6 +16,12 @@ publish = false
 [lib]
 doctest = false
 
+[features]
+# WMI over WinRM (HTTP with message encryption).
+winrm = ["ironwmi-tokio/winrm"]
+# WinRM over HTTPS (rustls with aws-lc-rs).
+winrm-tls = ["ironwmi-tokio/winrm-tls"]
+
 [dependencies]
 ironwmi-tokio = { workspace = true } # public
 
