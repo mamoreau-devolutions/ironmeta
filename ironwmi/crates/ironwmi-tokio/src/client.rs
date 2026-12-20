@@ -11,7 +11,10 @@ use ironwmi_connector::{ClassEnum, DeleteClass, NotificationQuery, OpenNamespace
 use ironwmi_pdu::{
     CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_FETCH_SMART_ENUM, IID_IWBEM_LEVEL1_LOGIN, WbemContext, WbemStatus,
 };
-use ironwmi_wmio::{ClassType, Encoding, EncodingUnit, InstanceType};
+use ironwmi_wmio::{CimValue, ClassType, Encoding, EncodingUnit, InstanceType};
+
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 use crate::error::{Error, Result};
 
@@ -23,6 +26,8 @@ pub struct WmiClient {
     namespace: String,
     smart_enum: bool,
     context: Option<WbemContext>,
+    /// Classes fetched for [`WmiClient::call_method`], by lowercase name.
+    classes: Mutex<HashMap<String, ClassType>>,
 }
 
 impl WmiClient {
@@ -50,6 +55,7 @@ impl WmiClient {
             namespace: login.namespace,
             smart_enum: true,
             context: None,
+            classes: Mutex::default(),
         })
     }
 
@@ -150,6 +156,7 @@ impl WmiClient {
             namespace: format!("{}\\{namespace}", self.namespace),
             smart_enum: self.smart_enum,
             context: self.context.clone(),
+            classes: Mutex::default(),
         })
     }
 
@@ -292,6 +299,63 @@ impl WmiClient {
             .call(DeleteInstance::OPNUM, &request.request(&orpc_this())?)
             .await?;
         self.pending(&DeleteInstance::call_result(&response)?).await
+    }
+
+    /// Calls `method` on the class or instance at `path` with the input parameters `args`, and returns its
+    /// output parameters: fetches the class named by `path` (once per client), fills an instance of the
+    /// input signature of the method, then calls `ExecMethod`.
+    ///
+    /// ```rust,ignore
+    /// let output = client
+    ///     .call_method("Win32_Process", "Create", [("CommandLine", CimValue::String("notepad.exe".into()))])
+    ///     .await?;
+    /// ```
+    pub async fn call_method<'a>(
+        &self,
+        path: &str,
+        method: &str,
+        args: impl IntoIterator<Item = (&'a str, CimValue)>,
+    ) -> Result<Option<InstanceType>> {
+        let class_name = path
+            .split(['.', '='])
+            .next()
+            .unwrap_or(path)
+            .rsplit(':')
+            .next()
+            .unwrap_or(path);
+        let key = class_name.to_lowercase();
+        let cached = self.classes.lock().ok().and_then(|classes| classes.get(&key).cloned());
+        let class = match cached {
+            Some(class) => class,
+            None => {
+                let class = self.get_class(class_name).await?;
+                if let Ok(mut classes) = self.classes.lock() {
+                    classes.insert(key, class.clone());
+                }
+                class
+            }
+        };
+        let signature = class.method(method).ok_or_else(|| {
+            Error::Wmi(ironwmi_connector::Error::Protocol(format!(
+                "{class_name} has no method {method}"
+            )))
+        })?;
+        let mut args = args.into_iter().peekable();
+        let input = match signature.input_parameters() {
+            Some(mut input) => {
+                for (name, value) in args {
+                    input.set(name, value)?;
+                }
+                Some(input)
+            }
+            None if args.peek().is_some() => {
+                return Err(Error::Wmi(ironwmi_connector::Error::Protocol(format!(
+                    "{class_name}.{method} takes no input parameters"
+                ))));
+            }
+            None => None,
+        };
+        self.exec_method(path, method, input).await
     }
 
     /// Calls `method` on the class or instance at `path` and returns its output parameters (`ExecMethod`).

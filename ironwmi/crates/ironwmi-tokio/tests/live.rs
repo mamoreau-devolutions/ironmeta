@@ -505,3 +505,37 @@ async fn relative_paths_and_concurrent_calls() {
     assert!(c.expect("class").method("Create").is_some());
     client.close().await.expect("close");
 }
+
+/// `call_method`: input parameters by name, a static method then an instance method of the same class.
+#[tokio::test(flavor = "multi_thread")]
+async fn call_method_by_name() {
+    let Some(client) = connect().await else { return };
+    let output = client
+        .call_method(
+            "Win32_Process",
+            "Create",
+            [(
+                "CommandLine",
+                CimValue::String("cmd.exe /c ping -n 60 127.0.0.1 > nul".into()),
+            )],
+        )
+        .await
+        .expect("Create")
+        .expect("output");
+    assert_eq!(output.get("ReturnValue").and_then(CimValue::as_u64), Some(0));
+    let pid = output.get("ProcessId").and_then(CimValue::as_u64).expect("ProcessId");
+
+    let output = client
+        .call_method(
+            &format!("Win32_Process.Handle=\"{pid}\""),
+            "Terminate",
+            [("Reason", CimValue::Sint32(0))],
+        )
+        .await
+        .expect("Terminate")
+        .expect("output");
+    assert_eq!(output.get("ReturnValue").and_then(CimValue::as_u64), Some(0));
+
+    assert!(client.call_method("Win32_Process", "NoSuchMethod", []).await.is_err());
+    client.close().await.expect("close");
+}
