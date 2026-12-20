@@ -5,6 +5,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use ironldap_pdu::ad::{Asq, ExtendedDn, ExtendedDnFormat, ShowDeleted, TreeDelete};
 use ironldap_pdu::controls::{ManageDsaIt, PagedResults, SortKey, SortRequest};
 use ironldap_pdu::{
     AddRequest, AttributeValueAssertion, BindRequest, BindResponse, Change, CompareRequest, Control, ExtendedRequest,
@@ -298,6 +299,67 @@ fn message_seeds() -> Vec<Vec<u8>> {
             search(22, "CN=Far,OU=Remote,DC=example,DC=com", Vec::new()),
             search(23, "OU=Remote,DC=example,DC=com", vec![manage]),
             LdapMessage::new(24, ProtocolOp::ModifyRequest(modify)),
+        ]
+        .iter()
+        .map(|m| encode_vec(m).unwrap())
+        .collect::<Vec<_>>()
+        .concat(),
+    );
+    // Active Directory controls the test server implements: an attribute scoped query, extended DNs, a tree
+    // delete, then a search for the deleted objects and a restore, as one seed.
+    let control = |value: Result<Control, _>| value.unwrap();
+    let asq = control(Control::from_value(
+        &Asq {
+            source_attribute: String::from("member"),
+        },
+        true,
+    ));
+    let extended = control(Control::from_value(
+        &ExtendedDn {
+            format: Some(ExtendedDnFormat::String),
+        },
+        false,
+    ));
+    let show_deleted = control(Control::from_value(&ShowDeleted, true));
+    let restore = ModifyRequest {
+        object: String::from(
+            "CN=Admin\\0ADEL:00000000-0000-0000-0000-000000000003,CN=Deleted Objects,DC=example,DC=com",
+        ),
+        changes: vec![
+            Change::new(
+                ModifyOperation::Delete,
+                PartialAttribute::new("isDeleted", Vec::<Vec<u8>>::new()),
+            ),
+            Change::new(
+                ModifyOperation::Replace,
+                PartialAttribute::new("distinguishedName", ["CN=Admin,DC=example,DC=com"]),
+            ),
+        ],
+    };
+    seeds.push(
+        [
+            LdapMessage::new(
+                30,
+                ProtocolOp::BindRequest(BindRequest::simple("CN=Admin,DC=example,DC=com", "secret")),
+            ),
+            LdapMessage::new(
+                31,
+                ProtocolOp::SearchRequest(SearchRequest::new(
+                    "CN=Admin,DC=example,DC=com",
+                    SearchScope::BaseObject,
+                    Filter::default(),
+                )),
+            )
+            .with_controls([asq, extended]),
+            LdapMessage::new(
+                32,
+                ProtocolOp::DelRequest(ironldap_pdu::DelRequest {
+                    entry: String::from("DC=example,DC=com"),
+                }),
+            )
+            .with_controls([control(Control::from_value(&TreeDelete, true))]),
+            search(33, "DC=example,DC=com", vec![show_deleted.clone()]),
+            LdapMessage::new(34, ProtocolOp::ModifyRequest(restore)).with_controls([show_deleted]),
         ]
         .iter()
         .map(|m| encode_vec(m).unwrap())
