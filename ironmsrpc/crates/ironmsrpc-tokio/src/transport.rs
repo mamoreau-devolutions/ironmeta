@@ -1,20 +1,36 @@
-//! Transports: they carry whole PDUs.
+//! Transports: they carry whole PDUs, in two halves so that responses are read while requests are written.
 
 use core::future::Future;
+#[cfg(feature = "smb")]
+use std::sync::Arc;
 
 use ironmsrpc_pdu::{HEADER_SIZE, frame_len};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 
 use crate::{Error, Result};
 
-/// A connection-oriented RPC transport.
-pub trait Transport: Send {
+/// A connection-oriented RPC transport, split into a reading and a writing half.
+pub trait Transport: Send + 'static {
+    type Reader: TransportReader;
+    type Writer: TransportWriter;
+
+    fn split(self) -> (Self::Reader, Self::Writer);
+}
+
+/// The reading half of a transport.
+pub trait TransportReader: Send + 'static {
+    /// Receives one PDU.
+    fn receive(&mut self) -> impl Future<Output = Result<Vec<u8>>> + Send;
+}
+
+/// The writing half of a transport.
+pub trait TransportWriter: Send + 'static {
     /// Sends one PDU.
     fn send(&mut self, pdu: &[u8]) -> impl Future<Output = Result<()>> + Send;
 
-    /// Receives one PDU.
-    fn receive(&mut self) -> impl Future<Output = Result<Vec<u8>>> + Send;
+    /// Closes the transport, once the reading half is dropped.
+    fn close(self) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// Checks a PDU's `frag_length`.
@@ -24,6 +40,19 @@ fn checked_len(header: &[u8]) -> Result<usize> {
         return Err(Error::protocol("frag_length shorter than the PDU header"));
     }
     Ok(len)
+}
+
+/// Reads one PDU from a byte stream.
+pub(crate) async fn read_pdu<R: AsyncRead + Unpin>(stream: &mut R) -> Result<Vec<u8>> {
+    let mut pdu = vec![0; HEADER_SIZE];
+    match stream.read_exact(&mut pdu).await {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(Error::Closed),
+        result => result?,
+    };
+    let len = checked_len(&pdu)?;
+    pdu.resize(len, 0);
+    stream.read_exact(&mut pdu[HEADER_SIZE..]).await?;
+    Ok(pdu)
 }
 
 /// `ncacn_ip_tcp`, or any byte stream: PDUs are delimited by their `frag_length`.
@@ -54,22 +83,38 @@ impl TcpTransport {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin + Send> Transport for StreamTransport<S> {
+/// The reading half of a [`StreamTransport`].
+#[derive(Debug)]
+pub struct StreamReader<S>(ReadHalf<S>);
+
+/// The writing half of a [`StreamTransport`].
+#[derive(Debug)]
+pub struct StreamWriter<S>(WriteHalf<S>);
+
+impl<S: AsyncRead + AsyncWrite + Send + 'static> Transport for StreamTransport<S> {
+    type Reader = StreamReader<S>;
+    type Writer = StreamWriter<S>;
+
+    fn split(self) -> (Self::Reader, Self::Writer) {
+        let (reader, writer) = tokio::io::split(self.stream);
+        (StreamReader(reader), StreamWriter(writer))
+    }
+}
+
+impl<S: AsyncRead + Send + 'static> TransportReader for StreamReader<S> {
+    async fn receive(&mut self) -> Result<Vec<u8>> {
+        read_pdu(&mut self.0).await
+    }
+}
+
+impl<S: AsyncWrite + Send + 'static> TransportWriter for StreamWriter<S> {
     async fn send(&mut self, pdu: &[u8]) -> Result<()> {
-        self.stream.write_all(pdu).await?;
+        self.0.write_all(pdu).await?;
         Ok(())
     }
 
-    async fn receive(&mut self) -> Result<Vec<u8>> {
-        let mut pdu = vec![0; HEADER_SIZE];
-        match self.stream.read_exact(&mut pdu).await {
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(Error::Closed),
-            result => result?,
-        };
-        let len = checked_len(&pdu)?;
-        pdu.resize(len, 0);
-        self.stream.read_exact(&mut pdu[HEADER_SIZE..]).await?;
-        Ok(pdu)
+    async fn close(mut self) -> Result<()> {
+        Ok(self.0.shutdown().await?)
     }
 }
 
@@ -78,7 +123,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Transport for StreamTransport<S> 
 #[derive(Debug)]
 pub struct PipeTransport {
     pipe: ironsmb_tokio::File,
-    buffer: Vec<u8>,
 }
 
 #[cfg(feature = "smb")]
@@ -87,10 +131,7 @@ impl PipeTransport {
     const READ_SIZE: u32 = 0x1_0000;
 
     pub fn new(pipe: ironsmb_tokio::File) -> Self {
-        Self {
-            pipe,
-            buffer: Vec::new(),
-        }
+        Self { pipe }
     }
 
     /// Opens `pipe` (such as `lsarpc`, without `\PIPE\`) on a tree connected to `IPC$`.
@@ -98,20 +139,42 @@ impl PipeTransport {
         let options = ironsmb_tokio::OpenOptions::new().read(true).write(true);
         Ok(Self::new(ipc.open(pipe, &options).await?))
     }
+}
 
-    /// Closes the pipe.
-    pub async fn close(self) -> Result<()> {
-        Ok(self.pipe.close().await?)
-    }
+/// The reading half of a [`PipeTransport`].
+#[cfg(feature = "smb")]
+#[derive(Debug)]
+pub struct PipeReader {
+    pipe: Arc<ironsmb_tokio::File>,
+    buffer: Vec<u8>,
+}
+
+/// The writing half of a [`PipeTransport`].
+#[cfg(feature = "smb")]
+#[derive(Debug)]
+pub struct PipeWriter {
+    pipe: Arc<ironsmb_tokio::File>,
 }
 
 #[cfg(feature = "smb")]
 impl Transport for PipeTransport {
-    async fn send(&mut self, pdu: &[u8]) -> Result<()> {
-        self.pipe.write_all_at(0, pdu).await?;
-        Ok(())
-    }
+    type Reader = PipeReader;
+    type Writer = PipeWriter;
 
+    fn split(self) -> (Self::Reader, Self::Writer) {
+        let pipe = Arc::new(self.pipe);
+        (
+            PipeReader {
+                pipe: Arc::clone(&pipe),
+                buffer: Vec::new(),
+            },
+            PipeWriter { pipe },
+        )
+    }
+}
+
+#[cfg(feature = "smb")]
+impl TransportReader for PipeReader {
     async fn receive(&mut self) -> Result<Vec<u8>> {
         loop {
             if self.buffer.len() >= HEADER_SIZE {
@@ -120,11 +183,26 @@ impl Transport for PipeTransport {
                     return Ok(self.buffer.drain(..len).collect());
                 }
             }
-            let more = self.pipe.read_at(0, Self::READ_SIZE).await?;
+            let more = self.pipe.read_at(0, PipeTransport::READ_SIZE).await?;
             if more.is_empty() {
                 return Err(Error::Closed);
             }
             self.buffer.extend_from_slice(&more);
+        }
+    }
+}
+
+#[cfg(feature = "smb")]
+impl TransportWriter for PipeWriter {
+    async fn send(&mut self, pdu: &[u8]) -> Result<()> {
+        self.pipe.write_all_at(0, pdu).await?;
+        Ok(())
+    }
+
+    async fn close(self) -> Result<()> {
+        match Arc::try_unwrap(self.pipe) {
+            Ok(pipe) => Ok(pipe.close().await?),
+            Err(_) => Err(Error::protocol("the pipe is still being read")),
         }
     }
 }
@@ -146,7 +224,7 @@ mod tests {
     #[tokio::test]
     async fn stream_framing() {
         let (client, mut server) = tokio::io::duplex(64);
-        let mut transport = StreamTransport::new(client);
+        let (mut transport, _writer) = StreamTransport::new(client).split();
         let (a, b) = (pdu(24, 0xAA), pdu(40, 0xBB));
         let mut bytes = a.clone();
         bytes.extend_from_slice(&b);
@@ -166,7 +244,7 @@ mod tests {
     #[tokio::test]
     async fn short_frag_length() {
         let (client, mut server) = tokio::io::duplex(64);
-        let mut transport = StreamTransport::new(client);
+        let (mut transport, _writer) = StreamTransport::new(client).split();
         let mut bad = pdu(16, 0);
         bad[8..10].copy_from_slice(&8u16.to_le_bytes());
         server.write_all(&bad).await.unwrap();

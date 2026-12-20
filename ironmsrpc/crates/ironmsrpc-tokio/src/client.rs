@@ -1,6 +1,8 @@
 //! A bound association on a transport.
 
-use std::sync::Arc;
+use core::fmt;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 
 use ironmsrpc_connector::{
     Association, BindConfig, BindStep, Binder, Credentials, KdcClient, PresentationContext, Received, SspiProvider,
@@ -9,7 +11,9 @@ use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{NdrDecode, NdrEncode};
 use ironmsrpc_pdu::SyntaxId;
 
-use crate::transport::{TcpTransport, Transport};
+use tokio::sync::{Mutex, oneshot};
+
+use crate::transport::{TcpTransport, Transport, TransportReader, TransportWriter};
 use crate::{Error, Result};
 
 /// A binder that authenticates with sspi-rs, to `spn` (`host/server.example.com` for most servers).
@@ -18,11 +22,129 @@ pub fn sspi_binder(config: BindConfig, credentials: &Credentials, spn: &str) -> 
     Ok(Binder::with_security(config, Box::new(provider))?)
 }
 
-/// An RPC client: an association bound on a transport. Calls are sequential.
-#[derive(Debug)]
-pub struct RpcClient<T> {
-    transport: T,
-    association: Association,
+/// An RPC client: an association bound on a transport. Calls may run concurrently: a reader task routes each
+/// response to its call by call ID, and the requests' fragments are written one call at a time.
+pub struct RpcClient<T: Transport> {
+    shared: Arc<Shared>,
+    writer: Mutex<Option<T::Writer>>,
+    /// One alter_context at a time.
+    altering: Mutex<()>,
+    reader: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl<T: Transport> fmt::Debug for RpcClient<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpcClient").finish_non_exhaustive()
+    }
+}
+
+type Waiter = oneshot::Sender<Result<Received>>;
+
+struct Shared {
+    association: StdMutex<Association>,
+    waiters: StdMutex<Waiters>,
+}
+
+#[derive(Default)]
+struct Waiters {
+    calls: HashMap<u32, Waiter>,
+    alter: Option<(u32, Waiter)>,
+    /// Why the connection is unusable.
+    failure: Option<Failure>,
+}
+
+#[derive(Clone)]
+enum Failure {
+    Closed,
+    Other(String),
+}
+
+impl Failure {
+    fn error(&self) -> Error {
+        match self {
+            Self::Closed => Error::Closed,
+            Self::Other(reason) => Error::protocol(format!("the connection failed: {reason}")),
+        }
+    }
+}
+
+fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    fn dispatch(&self, call_id: u32, received: Received) {
+        let mut waiters = lock(&self.waiters);
+        if let Some(waiter) = waiters.calls.remove(&call_id) {
+            let _ = waiter.send(Ok(received));
+        } else if waiters.alter.as_ref().is_some_and(|(id, _)| *id == call_id)
+            && let Some((_, waiter)) = waiters.alter.take()
+        {
+            let _ = waiter.send(Ok(received));
+        } else {
+            tracing::debug!(call_id, "answer to a call nobody waits for");
+        }
+    }
+
+    fn fail(&self, failure: Failure) {
+        let mut waiters = lock(&self.waiters);
+        for (_, waiter) in waiters.calls.drain() {
+            let _ = waiter.send(Err(failure.error()));
+        }
+        if let Some((_, waiter)) = waiters.alter.take() {
+            let _ = waiter.send(Err(failure.error()));
+        }
+        waiters.failure.get_or_insert(failure);
+    }
+
+    /// Registers a waiter for `call_id`, unless the connection failed.
+    fn wait(&self, call_id: u32, alter: bool) -> Result<oneshot::Receiver<Result<Received>>> {
+        let mut waiters = lock(&self.waiters);
+        if let Some(failure) = &waiters.failure {
+            return Err(failure.error());
+        }
+        let (tx, rx) = oneshot::channel();
+        if alter {
+            waiters.alter = Some((call_id, tx));
+        } else {
+            waiters.calls.insert(call_id, tx);
+        }
+        Ok(rx)
+    }
+}
+
+async fn read_loop<R: TransportReader>(mut reader: R, shared: Arc<Shared>) {
+    let failure = loop {
+        let pdu = match reader.receive().await {
+            Ok(pdu) => pdu,
+            Err(Error::Closed) => break Failure::Closed,
+            Err(error) => break Failure::Other(error.to_string()),
+        };
+        let received = lock(&shared.association).receive(&pdu);
+        match received {
+            Ok(Received::Fragment { .. }) => {}
+            Ok(received @ Received::Response { call_id, .. }) => shared.dispatch(call_id, received),
+            Ok(Received::Fault { call_id: 0, status }) => {
+                break Failure::Other(format!("fault 0x{status:08X} on the connection"));
+            }
+            Ok(received @ Received::Fault { call_id, .. }) => shared.dispatch(call_id, received),
+            Ok(received @ Received::ContextsAltered(_)) => {
+                let alter = lock(&shared.waiters).alter.take();
+                match alter {
+                    Some((_, waiter)) => {
+                        let _ = waiter.send(Ok(received));
+                    }
+                    None => tracing::debug!("alter_context_resp nobody waits for"),
+                }
+            }
+            Ok(Received::Shutdown) => break Failure::Closed,
+            Err(error) => break Failure::Other(error.to_string()),
+        }
+    };
+    if let Failure::Other(reason) = &failure {
+        tracing::debug!(%reason, "RPC connection failed");
+    }
+    shared.fail(failure);
 }
 
 impl RpcClient<TcpTransport> {
@@ -59,61 +181,89 @@ async fn run_step<R: Send + 'static>(
     }
 }
 
+/// The call ID of a PDU.
+fn call_id_of(pdu: &[u8]) -> u32 {
+    pdu.get(12..16)
+        .and_then(|id| id.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
 impl<T: Transport> RpcClient<T> {
-    /// Binds on `transport`, authenticating if the binder has a security provider.
-    pub async fn bind(mut transport: T, binder: Binder) -> Result<Self> {
+    /// Binds on `transport`, authenticating if the binder has a security provider, then starts reading.
+    pub async fn bind(transport: T, binder: Binder) -> Result<Self> {
+        let (mut reader, mut writer) = transport.split();
         let (mut binder, bind) = run_step(binder, Binder::start).await?;
-        transport.send(&bind).await?;
-        loop {
-            let reply = transport.receive().await?;
+        writer.send(&bind).await?;
+        let association = loop {
+            let reply = reader.receive().await?;
             let (next, step) = run_step(binder, move |b| b.step(&reply)).await?;
             binder = next;
             match step {
                 BindStep::Send(pdus) => {
                     for pdu in &pdus {
-                        transport.send(pdu).await?;
+                        writer.send(pdu).await?;
                     }
                 }
                 BindStep::Done { auth3, association } => {
                     if let Some(auth3) = auth3 {
-                        transport.send(&auth3).await?;
+                        writer.send(&auth3).await?;
                     }
-                    return Ok(Self {
-                        transport,
-                        association: *association,
-                    });
+                    break *association;
                 }
             }
-        }
+        };
+        let shared = Arc::new(Shared {
+            association: StdMutex::new(association),
+            waiters: StdMutex::new(Waiters::default()),
+        });
+        let reader = tokio::spawn(read_loop(reader, Arc::clone(&shared)));
+        Ok(Self {
+            shared,
+            writer: Mutex::new(Some(writer)),
+            altering: Mutex::new(()),
+            reader: Some(reader),
+        })
     }
 
-    pub fn association(&self) -> &Association {
-        &self.association
-    }
-
-    pub fn transport(&self) -> &T {
-        &self.transport
-    }
-
-    pub fn into_transport(self) -> T {
-        self.transport
+    /// The association, locked: do not hold it across an `.await`.
+    pub fn association(&self) -> MutexGuard<'_, Association> {
+        lock(&self.shared.association)
     }
 
     /// The presentation context of `interface`.
     pub fn context(&self, interface: &SyntaxId) -> Result<PresentationContext> {
-        self.association
+        self.association()
             .context(interface)
             .copied()
             .ok_or(Error::InterfaceNotBound)
     }
 
+    /// Sends PDUs built under the writer's lock, so that they go out in the order they were protected.
+    async fn send_with<R>(&self, build: impl FnOnce(&Shared) -> Result<(Vec<Vec<u8>>, R)>) -> Result<R> {
+        let mut writer = self.writer.lock().await;
+        let writer = writer.as_mut().ok_or(Error::Closed)?;
+        let (pdus, result) = build(&self.shared)?;
+        for pdu in &pdus {
+            if let Err(error) = writer.send(pdu).await {
+                self.shared.fail(Failure::Other(error.to_string()));
+                return Err(error);
+            }
+        }
+        Ok(result)
+    }
+
     /// Adds `interface` to the association; fails with [`Error::InterfaceNotBound`] if the server rejects it.
-    pub async fn alter_context(&mut self, interface: SyntaxId, ndr64: bool) -> Result<PresentationContext> {
-        let pdu = self.association.alter_context(interface, ndr64)?;
-        self.transport.send(&pdu).await?;
-        match self.association.receive(&self.transport.receive().await?)? {
+    pub async fn alter_context(&self, interface: SyntaxId, ndr64: bool) -> Result<PresentationContext> {
+        let _altering = self.altering.lock().await;
+        let answer = self
+            .send_with(|shared| {
+                let pdu = lock(&shared.association).alter_context(interface, ndr64)?;
+                let answer = shared.wait(call_id_of(&pdu), true)?;
+                Ok((vec![pdu], answer))
+            })
+            .await?;
+        match answer.await.map_err(|_| Error::Closed)?? {
             Received::ContextsAltered(added) => added.into_iter().next().ok_or(Error::InterfaceNotBound),
-            Received::Shutdown => Err(Error::Closed),
             Received::Fault { status, .. } => Err(Error::Fault { opnum: 0, status }),
             other => Err(Error::protocol(format!("unexpected {other:?} during alter_context"))),
         }
@@ -121,34 +271,25 @@ impl<T: Transport> RpcClient<T> {
 
     /// Calls `opnum` of `interface` with a marshaled stub, on `object` (an IPID for DCOM); returns the response
     /// stub.
-    pub async fn call(
-        &mut self,
-        interface: &SyntaxId,
-        opnum: u16,
-        object: Option<Uuid>,
-        stub: &[u8],
-    ) -> Result<Vec<u8>> {
+    pub async fn call(&self, interface: &SyntaxId, opnum: u16, object: Option<Uuid>, stub: &[u8]) -> Result<Vec<u8>> {
         let context = self.context(interface)?;
-        let call = self.association.request(context.context_id, opnum, object, stub)?;
-        for fragment in &call.fragments {
-            self.transport.send(fragment).await?;
-        }
-        loop {
-            match self.association.receive(&self.transport.receive().await?)? {
-                Received::Fragment { .. } => {}
-                Received::Response { call_id, stub_data, .. } if call_id == call.call_id => return Ok(stub_data),
-                Received::Fault { call_id, status } if call_id == call.call_id || call_id == 0 => {
-                    return Err(Error::Fault { opnum, status });
-                }
-                Received::Shutdown => return Err(Error::Closed),
-                other => return Err(Error::protocol(format!("unexpected {other:?} in a call"))),
-            }
+        let answer = self
+            .send_with(|shared| {
+                let call = lock(&shared.association).request(context.context_id, opnum, object, stub)?;
+                let answer = shared.wait(call.call_id, false)?;
+                Ok((call.fragments, answer))
+            })
+            .await?;
+        match answer.await.map_err(|_| Error::Closed)?? {
+            Received::Response { stub_data, .. } => Ok(stub_data),
+            Received::Fault { status, .. } => Err(Error::Fault { opnum, status }),
+            other => Err(Error::protocol(format!("unexpected {other:?} in a call"))),
         }
     }
 
     /// Calls `opnum` with `request` marshaled in the context's transfer syntax, and decodes the response as `R`.
     pub async fn call_ndr<Q: NdrEncode + ?Sized, R: NdrDecode>(
-        &mut self,
+        &self,
         interface: &SyntaxId,
         opnum: u16,
         request: &Q,
@@ -157,5 +298,27 @@ impl<T: Transport> RpcClient<T> {
         let stub = ironmsrpc_ndr::encode(syntax, request)?;
         let response = self.call(interface, opnum, None, &stub).await?;
         Ok(ironmsrpc_ndr::decode(syntax, &response)?)
+    }
+
+    /// Stops reading and closes the transport (for a named pipe, the SMB handle).
+    pub async fn close(mut self) -> Result<()> {
+        let writer = self.writer.lock().await.take();
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+            // The reader task holds the reading half until it ends.
+            let _ = reader.await;
+        }
+        match writer {
+            Some(writer) => writer.close().await,
+            None => Ok(()),
+        }
+    }
+}
+
+impl<T: Transport> Drop for RpcClient<T> {
+    fn drop(&mut self) {
+        if let Some(reader) = &self.reader {
+            reader.abort();
+        }
     }
 }

@@ -80,12 +80,46 @@ async fn endpoint_mapper_over_named_pipe() {
         .expect("SMB session");
     let ipc = session.tree_connect("IPC$").await.expect("IPC$");
     let binder = Binder::new(BindConfig::new(vec![epm::EPM])).unwrap();
-    let mut rpc = RpcClient::connect_pipe(&ipc, "epmapper", binder)
+    let rpc = RpcClient::connect_pipe(&ipc, "epmapper", binder)
         .await
         .expect("bind on the pipe");
-    let port = epm::map_tcp_with(&mut rpc, DRSUAPI).await.expect("ept_map");
-    assert!(port > 1024);
-    rpc.into_transport().close().await.unwrap();
+    let (a, b) = tokio::join!(epm::map_tcp_with(&rpc, DRSUAPI), epm::map_tcp_with(&rpc, DRSUAPI));
+    assert_eq!(a.expect("ept_map"), b.expect("ept_map"));
+    rpc.close().await.unwrap();
+}
+
+/// Concurrent calls on one sealed connection: the requests are protected and sent in order, and the
+/// responses are routed by call ID.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_calls_on_one_connection() {
+    let Some(server) = server() else { return };
+    let Some((user, password)) = user() else { return };
+    let binder = ironmsrpc_tokio::sspi_binder(
+        BindConfig::new(vec![epm::EPM]),
+        &Credentials::new(user, password),
+        &format!("host/{server}"),
+    )
+    .unwrap();
+    let rpc = RpcClient::connect_tcp(&server, epm::EPM_PORT, binder)
+        .await
+        .expect("bind");
+    let unknown = SyntaxId::new(Uuid::new(1, 2, 3, [4; 8]), 1, 0);
+    let (a, b, c, d, e, f) = tokio::join!(
+        epm::map_tcp_with(&rpc, DRSUAPI),
+        epm::map_tcp_with(&rpc, unknown),
+        epm::map_tcp_with(&rpc, DRSUAPI),
+        epm::map_tcp_with(&rpc, unknown),
+        epm::map_tcp_with(&rpc, DRSUAPI),
+        epm::map_tcp_with(&rpc, DRSUAPI),
+    );
+    let port = a.expect("ept_map");
+    for other in [c, e, f] {
+        assert_eq!(other.expect("ept_map"), port);
+    }
+    assert!(matches!(b, Err(Error::EndpointNotFound)));
+    assert!(matches!(d, Err(Error::EndpointNotFound)));
+    assert_eq!(rpc.association().outstanding_calls(), 0);
+    rpc.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -100,6 +134,15 @@ async fn dcom_activation_and_pinging() {
         .expect("activation");
     assert_ne!(login.oid(), 0);
     let unknown = login.query_interface(IID_IUNKNOWN).await.expect("QueryInterface");
+    // Concurrent ORPC calls on the exporter connection.
+    let (q1, q2, q3) = tokio::join!(
+        unknown.query_interface(IID_IUNKNOWN),
+        login.query_interface(IID_IUNKNOWN),
+        unknown.query_interface(IID_IUNKNOWN),
+    );
+    for q in [q1, q2, q3] {
+        q.expect("concurrent QueryInterface").release().await.expect("release");
+    }
     assert_eq!(unknown.oid(), login.oid());
     assert_eq!(unknown.oxid(), login.oxid());
 

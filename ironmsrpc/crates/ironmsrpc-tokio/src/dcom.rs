@@ -30,7 +30,7 @@ use ironmsrpc_dcom::{
     StdObjRef, hresult,
 };
 use ironmsrpc_pdu::{AuthLevel, SyntaxId};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 
 use crate::client::{RpcClient, sspi_binder};
 use crate::transport::TcpTransport;
@@ -192,7 +192,7 @@ impl DcomClient {
             tracing::debug!(%iid, "the object exporter rejected the interface");
         }
         Ok(Arc::new(Exporter {
-            client: Mutex::new(client),
+            client,
             oxid,
             ipid_rem_unknown,
         }))
@@ -217,7 +217,7 @@ impl DcomClient {
             .std()
             .ok_or_else(|| Error::protocol("only standard OBJREFs can be unmarshaled"))?;
         let binder = self.settings.binder(vec![IOBJECT_EXPORTER])?;
-        let mut resolver = RpcClient::connect_tcp(&self.settings.host, OBJECT_RESOLVER_PORT, binder).await?;
+        let resolver = RpcClient::connect_tcp(&self.settings.host, OBJECT_RESOLVER_PORT, binder).await?;
         let syntax = resolver.context(&IOBJECT_EXPORTER)?.syntax;
         let stub = ResolveOxid2Request::new(std.oxid).to_stub(syntax)?;
         let stub = resolver
@@ -244,7 +244,7 @@ impl DcomClient {
     /// `RemoteCreateInstance` on the object resolver: the raw activation result.
     pub async fn create_instance(&self, clsid: Uuid, iids: Vec<Uuid>) -> Result<ActivationResult> {
         let binder = self.settings.binder(vec![IREMOTE_SCM_ACTIVATOR])?;
-        let mut resolver = RpcClient::connect_tcp(&self.settings.host, OBJECT_RESOLVER_PORT, binder).await?;
+        let resolver = RpcClient::connect_tcp(&self.settings.host, OBJECT_RESOLVER_PORT, binder).await?;
         let stub = ActivationRequest::new(clsid, iids).to_stub(&orpc_this(), OPNUM_REMOTE_CREATE_INSTANCE)?;
         let stub = resolver
             .call(&IREMOTE_SCM_ACTIVATOR, OPNUM_REMOTE_CREATE_INSTANCE, None, &stub)
@@ -261,7 +261,7 @@ impl DcomClient {
 
 /// A connection to an object exporter (one OXID).
 struct Exporter {
-    client: Mutex<RpcClient<TcpTransport>>,
+    client: RpcClient<TcpTransport>,
     oxid: u64,
     ipid_rem_unknown: Uuid,
 }
@@ -311,32 +311,25 @@ impl ComObject {
     /// response stub, to read with [`ironmsrpc_dcom::OrpcResponse::decode`].
     pub async fn call(&self, opnum: u16, stub: &[u8]) -> Result<Vec<u8>> {
         let interface = SyntaxId::new(self.iid, 0, 0);
-        let mut client = self.exporter.client.lock().await;
-        client.call(&interface, opnum, Some(self.std.ipid), stub).await
+        self.exporter
+            .client
+            .call(&interface, opnum, Some(self.std.ipid), stub)
+            .await
     }
 
     /// `QueryInterface` through `RemQueryInterface`: another interface of the same object.
     pub async fn query_interface(&self, iid: Uuid) -> Result<ComObject> {
         let stub = rem_query_interface_stub(&orpc_this(), self.std.ipid, 1, &[iid])?;
-        let stub = {
-            let mut client = self.exporter.client.lock().await;
-            let stub = client
-                .call(
-                    &IREM_UNKNOWN2,
-                    OPNUM_REM_QUERY_INTERFACE,
-                    Some(self.exporter.ipid_rem_unknown),
-                    &stub,
-                )
-                .await?;
-            let interface = SyntaxId::new(iid, 0, 0);
-            if client.context(&interface).is_err() {
-                // IUnknown and the like need no context of their own: only their IPID matters.
-                if let Err(error) = client.alter_context(interface, false).await {
-                    tracing::debug!(%iid, %error, "no presentation context for the interface");
-                }
-            }
-            stub
-        };
+        let stub = self
+            .exporter
+            .client
+            .call(
+                &IREM_UNKNOWN2,
+                OPNUM_REM_QUERY_INTERFACE,
+                Some(self.exporter.ipid_rem_unknown),
+                &stub,
+            )
+            .await?;
         let response = RemQueryInterfaceResponse::from_stub(&stub)?;
         if !hresult::failed(response.hresult) {
             self.ensure_context(iid).await;
@@ -375,7 +368,7 @@ impl ComObject {
     /// Adds a presentation context for `iid` on the exporter connection if it has none.
     async fn ensure_context(&self, iid: Uuid) {
         let interface = SyntaxId::new(iid, 0, 0);
-        let mut client = self.exporter.client.lock().await;
+        let client = &self.exporter.client;
         if client.context(&interface).is_err() {
             // IUnknown and the like need no context of their own: only their IPID matters.
             if let Err(error) = client.alter_context(interface, false).await {
@@ -397,8 +390,6 @@ impl ComObject {
         let stub = self
             .exporter
             .client
-            .lock()
-            .await
             .call(
                 &IREM_UNKNOWN2,
                 OPNUM_REM_RELEASE,

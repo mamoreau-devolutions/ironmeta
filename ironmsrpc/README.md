@@ -43,7 +43,7 @@ domain controller, without authentication and with NTLM, Kerberos and SPNEGO at 
 of `ironmsrpc-dcom` call `ServerAlive2`, activate the WMI service (`WbemLevel1Login`), resolve its OXID, and call
 `RemQueryInterface` and `RemRelease` on its exporter, with NTLM (any Windows host where the user is an
 administrator). Those of `ironmsrpc-tokio` map an endpoint over TCP and over the `epmapper` named pipe, and run
-the DCOM client: activation, `QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. They pass without doing anything unless configured:
+concurrent calls on one sealed connection, and the DCOM client: activation, concurrent `QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. They pass without doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -62,8 +62,8 @@ the DCOM client: activation, `QueryInterface`, pings (`ComplexPing` then `Simple
 - One security context per association (no security context multiplexing), and alter_context PDUs that add
   interfaces carry no authentication; client side only.
 - DCOM: client side only, no `IActivation` (pre-5.6 servers). The DCOM client connects to the host it was given,
-  on the port of the exporter's TCP binding (the bindings name the server by its own names), keeps one exporter
-  connection per activated object, and makes its calls one at a time on it.
+  on the port of the exporter's TCP binding (the bindings name the server by its own names) and keeps one exporter
+  connection per activated object (shared by the interfaces and objects unmarshaled from it).
 - No `ncacn_http` ([MS-RPCH]) transport yet.
 
 ## Crates

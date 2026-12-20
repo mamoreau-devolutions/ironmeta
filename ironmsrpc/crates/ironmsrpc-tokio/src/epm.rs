@@ -12,12 +12,12 @@ use crate::{Error, Result};
 /// The TCP port of `interface` on `host`, from an unauthenticated `ept_map`.
 pub async fn map_tcp(host: &str, interface: SyntaxId) -> Result<u16> {
     let binder = Binder::new(BindConfig::new(vec![EPM]))?;
-    let mut client = RpcClient::connect_tcp(host, EPM_PORT, binder).await?;
-    map_tcp_with(&mut client, interface).await
+    let client = RpcClient::connect_tcp(host, EPM_PORT, binder).await?;
+    map_tcp_with(&client, interface).await
 }
 
 /// The TCP port of `interface`, through an endpoint mapper association.
-pub async fn map_tcp_with<T: crate::Transport>(client: &mut RpcClient<T>, interface: SyntaxId) -> Result<u16> {
+pub async fn map_tcp_with<T: crate::Transport>(client: &RpcClient<T>, interface: SyntaxId) -> Result<u16> {
     let syntax = client.context(&EPM)?.syntax;
     let stub = EptMapRequest::tcp(interface).to_stub(syntax)?;
     let response = client.call(&EPM, OPNUM_EPT_MAP, None, &stub).await?;

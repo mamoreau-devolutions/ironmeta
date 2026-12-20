@@ -195,7 +195,7 @@ fn bind_offers_both_syntaxes_and_prefers_ndr64() {
     let mut binder = Binder::new(BindConfig::new(vec![IFACE_A, IFACE_B])).unwrap();
     let bind = decode(&binder.start().unwrap());
     assert_eq!(bind.call_id, 1);
-    assert_eq!(bind.flags, PfcFlags::SINGLE_FRAG);
+    assert_eq!(bind.flags, PfcFlags::SINGLE_FRAG | PfcFlags::CONC_MPX);
     assert!(bind.auth.is_none());
     // The bind holds the first interface only.
     let btfn = SyntaxId::bind_time_feature_negotiation(BindTimeFeatures::all());

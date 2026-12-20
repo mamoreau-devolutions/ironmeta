@@ -106,9 +106,13 @@ layer runs those steps on a blocking thread.
 - `Transport` carries whole PDUs: `StreamTransport` (TCP, any byte stream) reads the header and then
   `frag_length` bytes; `PipeTransport` (feature `smb`) writes each PDU to an ironsmb named pipe and splits what
   it reads on `frag_length`.
-- `RpcClient<T>` runs the `Binder` on a transport (authenticated steps on `spawn_blocking`), then makes calls
-  one at a time: it sends the request fragments and feeds the answers to the `Association` until the response
-  or a fault. `epm::map_tcp` resolves a dynamic port with an unauthenticated `ept_map`.
+- `Transport::split` gives a reading and a writing half. `RpcClient<T>` runs the `Binder` on them
+  (authenticated steps on `spawn_blocking`), then hands the reading half to a task that feeds every PDU to the
+  `Association` and routes each response or fault to the call waiting for its call ID. Calls run
+  concurrently: a call protects its request and writes its fragments under the writer's lock, so that the
+  fragments of two calls never interleave and the NTLM sequence numbers go out in order. The bind sets
+  `PFC_CONC_MPX`, as Windows clients do: without it Windows answers a second outstanding request with
+  `nca_s_proto_error`. When the connection fails, every waiting call gets the error. `epm::map_tcp` resolves a dynamic port with an unauthenticated `ept_map`.
 - `dcom::DcomClient` activates on the object resolver, connects to the exporter that the activation names and
   binds `IRemUnknown2` with the object's interface (NDR20). `ComObject` makes ORPC calls on its IPID,
   `query_interface` adds an interface (with an alter_context when it needs a context), `unmarshal` turns an

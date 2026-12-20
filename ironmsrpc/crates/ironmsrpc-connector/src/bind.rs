@@ -146,7 +146,10 @@ impl Binder {
             assoc_group_id: self.config.assoc_group_id,
             contexts,
         };
-        let mut pdu = Pdu::new(BIND_CALL_ID, PduBody::Bind(bind));
+        // Several calls may be outstanding on the connection, as Windows clients announce: without the flag,
+        // Windows answers a second outstanding request with nca_s_proto_error.
+        let mut pdu =
+            Pdu::new(BIND_CALL_ID, PduBody::Bind(bind)).with_flags(PfcFlags::SINGLE_FRAG | PfcFlags::CONC_MPX);
         if let Some(security) = &mut self.security {
             let output = security.step(None)?;
             pdu.auth = Some(verifier(security.as_ref(), self.level, output.token));
