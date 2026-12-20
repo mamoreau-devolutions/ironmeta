@@ -15,9 +15,12 @@ categories = ["network-programming"]
 doctest = false
 
 [features]
-default = ["smb"]
+default = ["smb", "kdc-proxy"]
 # `ncacn_np`: RPC over SMB named pipes, through ironsmb-tokio.
 smb = ["dep:ironsmb-tokio"]
+# Kerberos through a KDC proxy ([MS-KKDCP], `https://` KDC URLs), for the RPC binds and, with `smb`, the SMB
+# session of named pipes.
+kdc-proxy = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs", "ironsmb-tokio?/kdc-proxy"]
 
 [dependencies]
 ironmsrpc-core = { workspace = true }
@@ -28,10 +31,18 @@ ironmsrpc-dcom = { workspace = true } # public
 ironsmb-tokio = { workspace = true, optional = true } # public
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "sync", "macros"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+# aws-lc-rs is the crypto provider; ring is never used.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"], optional = true }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "rt-multi-thread", "macros"] }
 tracing-subscriber = { workspace = true }
+# The in-test KDC proxy of `tests/kdc_proxy.rs`: its TLS server and test certificates.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 
 [lints]
 workspace = true

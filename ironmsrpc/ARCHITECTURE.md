@@ -99,7 +99,9 @@ holds `InstantiationInfoData`, `ActivationContextInfoData`, `LocationInfoData` a
 the response is read by CLSID (`ScmReplyInfoData`, `PropsOutInfo`).
 
 Kerberos may block in `Binder::start` and `step` (sspi-rs calls the KDC through the `NetworkClient`); the Tokio
-layer runs those steps on a blocking thread.
+layer runs those steps on a blocking thread. Its `KdcNetworkClient` serves KDC proxy URLs ([MS-KKDCP]): it spawns
+the HTTP(S) POST on the runtime and waits for it on that blocking thread; the sans-I/O connector's `KdcClient`
+only speaks TCP and UDP.
 
 ## Tokio driver
 
@@ -157,3 +159,4 @@ remote clients only under the "Allow Print Spooler to accept client connections"
 (`STATUS_OBJECT_NAME_NOT_FOUND` otherwise). Its `DOC_INFO_CONTAINER` is a structure holding a non-encapsulated
 union: NDR64 aligns the union and its pointer arm to 8, and a hand-rolled discriminant field gets
 `nca_s_fault_invalid_tag`.
+[MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/

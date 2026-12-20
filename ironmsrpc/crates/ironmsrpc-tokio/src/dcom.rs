@@ -33,9 +33,10 @@ use ironmsrpc_dcom::{
 use ironmsrpc_pdu::{AuthLevel, SyntaxId};
 use tokio::sync::mpsc;
 
-use crate::client::{RpcClient, sspi_binder};
+use crate::client::{RpcClient, default_network_client, sspi_binder_with};
 use crate::transport::TcpTransport;
 use crate::{Error, Result};
+use ironmsrpc_connector::sspi::network_client::NetworkClient;
 
 /// How often the pinger pings by default: objects are collected after three missed periods of 120 s.
 pub const PING_PERIOD: Duration = Duration::from_secs(120);
@@ -67,6 +68,7 @@ struct Settings {
     credentials: Credentials,
     spn: String,
     auth_level: AuthLevel,
+    network: Arc<dyn NetworkClient + Send + Sync>,
 }
 
 impl Settings {
@@ -75,7 +77,7 @@ impl Settings {
         let config = BindConfig::new(interfaces)
             .with_ndr64(false)
             .with_auth_level(self.auth_level);
-        sspi_binder(config, &self.credentials, &self.spn)
+        sspi_binder_with(config, &self.credentials, &self.spn, Arc::clone(&self.network))
     }
 }
 
@@ -103,6 +105,7 @@ impl DcomClient {
             host,
             credentials,
             auth_level: AuthLevel::PKT_PRIVACY,
+            network: default_network_client(),
         })
     }
 
@@ -120,6 +123,7 @@ impl DcomClient {
             credentials: self.settings.credentials.clone(),
             spn: self.settings.spn.clone(),
             auth_level: self.settings.auth_level,
+            network: Arc::clone(&self.settings.network),
         };
         f(&mut settings);
         let period = self.pinger.period;
@@ -139,6 +143,14 @@ impl DcomClient {
     #[must_use]
     pub fn with_auth_level(self, level: AuthLevel) -> Self {
         self.rebuild(|s| s.auth_level = level)
+    }
+
+    /// The client that reaches the KDC (by default [`default_network_client`]), such as a
+    /// [`KdcNetworkClient`](crate::kdc_proxy::KdcNetworkClient) with an extra trusted CA for a KDC proxy. Call
+    /// before activating.
+    #[must_use]
+    pub fn with_network_client(self, network: Arc<dyn NetworkClient + Send + Sync>) -> Self {
+        self.rebuild(|s| s.network = network)
     }
 
     /// How often to ping the objects (by default [`PING_PERIOD`]). Call before activating.

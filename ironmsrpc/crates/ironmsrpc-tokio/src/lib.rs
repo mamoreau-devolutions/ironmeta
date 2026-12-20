@@ -5,9 +5,11 @@ pub mod dcom;
 pub mod epm;
 mod error;
 pub mod http;
+#[cfg(feature = "kdc-proxy")]
+pub mod kdc_proxy;
 mod transport;
 
-pub use client::{RpcClient, sspi_binder};
+pub use client::{RpcClient, default_network_client, sspi_binder, sspi_binder_with};
 pub use error::{Error, Result};
 #[cfg(feature = "smb")]
 pub use ironsmb_tokio as smb;

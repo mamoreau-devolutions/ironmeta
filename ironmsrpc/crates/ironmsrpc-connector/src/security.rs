@@ -264,7 +264,10 @@ fn parse_username(username: &str, domain: Option<&str>) -> ConnectorResult<Usern
 const KDC_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_KDC_PORT: u16 = 88;
 
-/// A blocking [`NetworkClient`] that talks to the KDC directly over TCP or UDP.
+/// A blocking [`NetworkClient`] that talks to the KDC directly over TCP or UDP. KDC proxy URLs ([MS-KKDCP]) need
+/// an HTTP client: ironmsrpc-tokio's `KdcNetworkClient` serves them and hands the rest to this one.
+///
+/// [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KdcClient;
 
@@ -330,7 +333,7 @@ impl NetworkClient for KdcClient {
             NetworkProtocol::Tcp => Self::send_tcp(request),
             NetworkProtocol::Udp => Self::send_udp(request),
             NetworkProtocol::Http | NetworkProtocol::Https => Err(kdc_error_message(
-                "KDC proxy URLs are not supported: use a tcp:// or udp:// KDC URL",
+                "KDC proxy URLs need an asynchronous client, such as ironmsrpc-tokio's KdcNetworkClient",
             )),
         }
     }

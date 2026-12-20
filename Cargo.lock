@@ -1331,7 +1331,11 @@ dependencies = [
  "ironmsrpc-ndr",
  "ironmsrpc-pdu",
  "ironsmb-tokio",
+ "picky",
+ "rustls",
+ "rustls-native-certs",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]

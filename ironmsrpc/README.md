@@ -23,7 +23,8 @@ without replication (`ironmsrpc-drsr`), `dssetup` (`ironmsrpc-dssp`), terminal s
 
 - PDUs: bind, bind ack and nak, alter context, request, response, fault, auth3, shutdown; fragmentation
 - Marshaling: NDR20 and NDR64, with the interface definitions written on top
-- Authentication: NTLM, Kerberos and Negotiate through [sspi-rs], packet integrity and privacy
+- Authentication: NTLM, Kerberos and Negotiate through [sspi-rs], packet integrity and privacy; the KDC directly
+  (`tcp://`, `udp://`) or through a KDC proxy (`https://.../KdcProxy`, [MS-KKDCP])
 - DCOM ([MS-DCOM]): ORPC headers, object references, activation, OXID resolution, `IRemUnknown`, pinging
 - Transports: `ncacn_ip_tcp` with the endpoint mapper, `ncacn_np` over SMB named pipes (with [ironsmb]),
   `ncacn_http` ([MS-RPCH])
@@ -81,7 +82,7 @@ one. They pass without doing anything unless configured:
 | --- | --- |
 | `IRONMSRPC_TEST_SERVER` | a domain controller's host name or address |
 | `IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` | domain credentials: `DOMAIN\user` for NTLM, `user@REALM` for Kerberos |
-| `IRONMSRPC_TEST_KDC`, `IRONMSRPC_TEST_SPN` | `tcp://dc:88` and `host/dc.example.com`: enable the Kerberos and SPNEGO tests |
+| `IRONMSRPC_TEST_KDC`, `IRONMSRPC_TEST_SPN` | `tcp://dc:88` and `host/dc.example.com`: enable the Kerberos and SPNEGO tests (the KDC proxy test of ironmsrpc-tokio defaults them to the server) |
 
 ## Known limitations
 
@@ -153,3 +154,4 @@ option.
 [MS-DSSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dssp/
 [MS-TSTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tsts/
 [MS-RPRN]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rprn/
+[MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/

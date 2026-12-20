@@ -65,6 +65,7 @@ async fn endpoint_mapper_over_tcp() {
     ));
 }
 
+#[cfg(feature = "smb")]
 #[tokio::test]
 async fn endpoint_mapper_over_named_pipe() {
     let Some(server) = server() else { return };

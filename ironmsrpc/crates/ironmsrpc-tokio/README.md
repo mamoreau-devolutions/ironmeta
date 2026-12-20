@@ -8,7 +8,19 @@ The Tokio driver of IronMSRPC, on top of `ironmsrpc-connector` and `ironmsrpc-dc
 - `RpcClient`: bind (with sspi-rs authentication, Kerberos steps on a blocking thread), alter_context, calls;
 - `epm`: endpoint resolution through the endpoint mapper;
 - `dcom::DcomClient`: activation, ORPC calls, `QueryInterface`, `RemRelease`, and a background task that pings
-  the live objects.
+  the live objects;
+- `kdc_proxy` (feature `kdc-proxy`, on by default): Kerberos through a KDC proxy ([MS-KKDCP]). A KDC URL such as
+  `https://gateway.example.com/KdcProxy` in `Credentials::kdc_url` works for every bind (`sspi_binder`,
+  `DcomClient`): `KdcNetworkClient` POSTs the `KDC-PROXY-MESSAGE`s sspi-rs makes on the Tokio runtime, over
+  rustls with the aws-lc-rs provider, checking the proxy against the system's roots and an optional extra CA,
+  with a time-out and a cap on the response size (`KdcProxyOptions`; pass a client with
+  `sspi_binder_with` or `DcomClient::with_network_client`). `tcp://` and `udp://` URLs still go straight to the
+  KDC. With `smb`, the feature also turns on ironsmb's KDC proxy support for the SMB session of named pipes
+  (ironsmb's own client, with the system's roots).
+
+`tests/kdc_proxy.rs` runs an MS-KKDCP proxy in the test that forwards to a KDC over TCP: an HTTPS round trip
+with a test CA everywhere, and against a Windows server a Kerberos bind with the KDC reached only through the
+proxy, over HTTP and HTTPS (`IRONMSRPC_TEST_KDC` names the KDC, by default the server).
 
 ```rust,ignore
 use ironmsrpc_tokio::connector::Credentials;
@@ -23,4 +35,5 @@ let response = object.call(opnum, &stub).await?;
 object.release().await?;
 ```
 
+[MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
 [MS-RPCH]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpch/

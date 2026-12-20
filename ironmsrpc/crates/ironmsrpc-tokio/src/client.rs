@@ -4,8 +4,9 @@ use core::fmt;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 
+use ironmsrpc_connector::sspi::network_client::NetworkClient;
 use ironmsrpc_connector::{
-    Association, BindConfig, BindStep, Binder, Credentials, KdcClient, PresentationContext, Received, SspiProvider,
+    Association, BindConfig, BindStep, Binder, Credentials, PresentationContext, Received, SspiProvider,
 };
 use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{NdrDecode, NdrEncode};
@@ -17,9 +18,38 @@ use crate::transport::{TcpTransport, Transport, TransportReader, TransportWriter
 use crate::{Error, Result};
 
 /// A binder that authenticates with sspi-rs, to `spn` (`host/server.example.com` for most servers).
+///
+/// The KDC is reached through [`default_network_client`]: with the `kdc-proxy` feature, `credentials.kdc_url`
+/// may be a KDC proxy URL (`https://gateway.example.com/KdcProxy`), requested on the current Tokio runtime.
 pub fn sspi_binder(config: BindConfig, credentials: &Credentials, spn: &str) -> Result<Binder> {
-    let provider = SspiProvider::new(credentials, spn, Arc::new(KdcClient))?;
+    sspi_binder_with(config, credentials, spn, default_network_client())
+}
+
+/// [`sspi_binder`] with the client that reaches the KDC, such as a
+/// [`KdcNetworkClient`](crate::kdc_proxy::KdcNetworkClient) with an extra trusted CA for the KDC proxy.
+pub fn sspi_binder_with(
+    config: BindConfig,
+    credentials: &Credentials,
+    spn: &str,
+    network: Arc<dyn NetworkClient + Send + Sync>,
+) -> Result<Binder> {
+    let provider = SspiProvider::new(credentials, spn, network)?;
     Ok(Binder::with_security(config, Box::new(provider))?)
+}
+
+/// The client that reaches the KDC by default: KDC proxy URLs on the current Tokio runtime with the `kdc-proxy`
+/// feature, and `tcp://` / `udp://` URLs directly.
+pub fn default_network_client() -> Arc<dyn NetworkClient + Send + Sync> {
+    #[cfg(feature = "kdc-proxy")]
+    {
+        Arc::new(crate::kdc_proxy::KdcNetworkClient::new(
+            crate::kdc_proxy::KdcProxyOptions::default(),
+        ))
+    }
+    #[cfg(not(feature = "kdc-proxy"))]
+    {
+        Arc::new(ironmsrpc_connector::KdcClient)
+    }
 }
 
 /// An RPC client: an association bound on a transport. Calls may run concurrently: a reader task routes each
