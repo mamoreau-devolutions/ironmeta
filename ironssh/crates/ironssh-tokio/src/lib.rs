@@ -13,8 +13,8 @@ pub use agent::WINDOWS_AGENT_PIPE;
 pub use agent::{Agent, AgentIdentity};
 pub use error::{TokioError, TokioResult};
 pub use ironssh_connector::{
-    AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostKeyPolicy, KerberosSettings,
-    NegotiatedAlgorithms, UserKey,
+    AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostConfig, HostKeyPolicy, KerberosSettings,
+    KnownHostStatus, KnownHosts, NegotiatedAlgorithms, SshConfig, SshConfigWarning, UserKey,
 };
 use std::net::SocketAddr;
 
