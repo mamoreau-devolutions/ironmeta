@@ -8,8 +8,8 @@ use std::process::ExitCode;
 
 use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
 use ironldap::pdu::ad::{
-    Asq, AsqResponse, DirSyncFlags, ExtendedDn, ExtendedDnFormat, Notification, PermissiveModify, ShowDeleted,
-    TreeDelete,
+    Asq, AsqResponse, DirSyncFlags, ExtendedDn, ExtendedDnFormat, Notification, PermissiveModify, SearchOptions,
+    SearchOptionsFlags, ShowDeleted, TreeDelete,
 };
 use ironldap::pdu::controls::{SortKey, SortRequest, VlvRequest, VlvResponse, VlvTarget};
 use ironldap::pdu::{
@@ -63,6 +63,9 @@ Options:
       --notify             keep the search open and print the entries of its scope as they change (Active
                            Directory's change notifications; the filter must be (objectClass=*))
       --show-deleted       search deleted objects too (Active Directory: under CN=Deleted Objects)
+      --domain-scope       no continuation references to other naming contexts (Active Directory)
+      --phantom-root       from the empty base, search every naming context (Active Directory; on port 389
+                           that base holds nothing below it otherwise)
       --extended-dn        DNs as <GUID=…>;<SID=…>;dn (Active Directory's extended DN control)
       --follow             follow referrals and continuation references, with the same credentials, and print
                            the entries of every server (not with --page, --vlv or --dirsync)
@@ -91,6 +94,8 @@ struct Args {
     asq: Option<String>,
     extended_dn: bool,
     show_deleted: bool,
+    domain_scope: bool,
+    phantom_root: bool,
     notify: bool,
     tree_delete: bool,
     permissive: bool,
@@ -123,6 +128,8 @@ fn parse_args() -> Result<Args, String> {
     let mut asq = None;
     let mut extended_dn = false;
     let mut show_deleted = false;
+    let mut domain_scope = false;
+    let mut phantom_root = false;
     let mut notify = false;
     let mut tree_delete = false;
     let mut permissive = false;
@@ -162,6 +169,8 @@ fn parse_args() -> Result<Args, String> {
             "--asq" => asq = Some(value(&arg)?),
             "--extended-dn" => extended_dn = true,
             "--show-deleted" => show_deleted = true,
+            "--domain-scope" => domain_scope = true,
+            "--phantom-root" => phantom_root = true,
             "--notify" => notify = true,
             "--tree-delete" => tree_delete = true,
             "--permissive" => permissive = true,
@@ -255,6 +264,8 @@ fn parse_args() -> Result<Args, String> {
         asq,
         extended_dn,
         show_deleted,
+        domain_scope,
+        phantom_root,
         notify,
         tree_delete,
         permissive,
@@ -345,6 +356,13 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                     return Err(String::from("--vlv needs --sort, and does not go with --page"));
                 }
                 controls.push(Control::from_value(vlv, true).map_err(|e| format!("--vlv: {e}"))?);
+            }
+            let mut options = SearchOptionsFlags::empty();
+            options.set(SearchOptionsFlags::DOMAIN_SCOPE, args.domain_scope);
+            options.set(SearchOptionsFlags::PHANTOM_ROOT, args.phantom_root);
+            if !options.is_empty() {
+                let control = SearchOptions { flags: options };
+                controls.push(Control::from_value(&control, true).map_err(|e| format!("search options: {e}"))?);
             }
             if args.show_deleted {
                 controls.push(Control::from_value(&ShowDeleted, true).map_err(|e| format!("--show-deleted: {e}"))?);

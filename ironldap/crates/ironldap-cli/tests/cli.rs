@@ -467,3 +467,20 @@ async fn notify() {
     let description = received.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert!(description.starts_with("description: round "), "{description}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn phantom_root() {
+    let port = start().await;
+    let search = |flags: &[&str]| {
+        let mut command = args(&["search", &format!("ldap://127.0.0.1:{port}/?1.1?sub?(objectClass=*)")]);
+        command.extend(args(&["-u", "EXAMPLE\\admin", "--auth", "ntlm"]));
+        command.extend(args(flags));
+        run(command)
+    };
+    // The empty base holds nothing below it, unless every naming context is asked for.
+    let refused = search(&[]).await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("noSuchObject"));
+    let found = stdout(&search(&["--phantom-root", "--domain-scope"]).await);
+    assert!(found.contains(&format!("dn: CN=User1,{BASE}\n")), "{found}");
+}
