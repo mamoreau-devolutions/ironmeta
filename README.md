@@ -16,6 +16,7 @@ is updated once for all of them, and the same patterns apply everywhere.
 | [sspi-rs](sspi-rs) | Windows authentication: NTLM, Kerberos, Negotiate, smart cards, LAPS (git submodule, see below) |
 | [ironrdp](ironrdp) | [IronRDP], the Remote Desktop Protocol: client, server, codecs, web client (git submodule, see below) |
 | [picky-rs](picky-rs) | ASN.1 (DER), X.509, PKCS, keys, signatures and hashes, Kerberos messages (git submodule, see below) |
+| [devolutions-gateway](devolutions-gateway) | [Devolutions Gateway], the relay and proxy these protocol crates are built to serve (git submodule, see below) |
 
 ## Layout
 
@@ -32,6 +33,7 @@ ironposh/              git submodule (Devolutions/ironposh, branch ironmeta)
 sspi-rs/               git submodule (Devolutions/sspi-rs, branch ironmeta)
 ironrdp/               git submodule (Devolutions/IronRDP, branch ironmeta)
 picky-rs/              git submodule (Devolutions/picky-rs, branch ironmeta)
+devolutions-gateway/   git submodule (Devolutions/devolutions-gateway, branch ironmeta)
 <project>/
   README.md            what the project does, how to test it, known limitations
   ARCHITECTURE.md      crate layering and design notes
@@ -42,7 +44,7 @@ picky-rs/              git submodule (Devolutions/picky-rs, branch ironmeta)
 
 ## Submodules
 
-[ironposh], [sspi-rs], [IronRDP] and [picky] remain their own repositories, with their own workspaces,
+[ironposh], [sspi-rs], [IronRDP], [picky] and [Devolutions Gateway] remain their own repositories, with their own workspaces,
 lockfiles, lints and CI. They are git submodules that follow an `ironmeta` branch of each repository, so
 changes made from here go to that branch, never straight to `master`:
 
@@ -111,6 +113,7 @@ option.
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
 [RFC 4251]: https://www.rfc-editor.org/rfc/rfc4251
 [MS-PSRP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-psrp/
+[Devolutions Gateway]: https://github.com/Devolutions/devolutions-gateway
 [ironposh]: https://github.com/Devolutions/ironposh
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [rustls]: https://github.com/rustls/rustls

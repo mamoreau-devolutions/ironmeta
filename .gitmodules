@@ -14,3 +14,7 @@
 	path = picky-rs
 	url = https://github.com/Devolutions/picky-rs.git
 	branch = ironmeta
+[submodule "devolutions-gateway"]
+	path = devolutions-gateway
+	url = https://github.com/Devolutions/devolutions-gateway.git
+	branch = ironmeta

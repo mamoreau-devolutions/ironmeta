@@ -77,7 +77,7 @@ cargo test -p ironldap-core -p ironldap-pdu
 
 ## Submodules
 
-`ironposh`, `sspi-rs`, `ironrdp` and `picky-rs` are separate repositories on their `ironmeta` branch, with
+`ironposh`, `sspi-rs`, `ironrdp`, `picky-rs` and `devolutions-gateway` are separate repositories on their `ironmeta` branch, with
 their own workspace, lockfile, lints and toolchain. Work in one only when the task names it, one session per
 submodule: commit inside the submodule on its `ironmeta` branch. Bumping the submodule pointer in ironmeta is
 a shared-file change (see above).
