@@ -63,6 +63,7 @@ ironldap-core = { path = "ironldap/crates/ironldap-core", version = "0.1.0" }
 ironldap-pdu = { path = "ironldap/crates/ironldap-pdu", version = "0.1.0" }
 ironldap-connector = { path = "ironldap/crates/ironldap-connector", version = "0.1.0" }
 ironldap-tokio = { path = "ironldap/crates/ironldap-tokio", version = "0.1.0" }
+ironldap = { path = "ironldap/crates/ironldap", version = "0.1.0", default-features = false }
 
 # == ironwmi == #
 ironwmi-core = { path = "ironwmi/crates/ironwmi-core", version = "0.1.0" }

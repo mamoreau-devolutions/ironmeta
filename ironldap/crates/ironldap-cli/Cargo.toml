@@ -1,0 +1,25 @@
+[package]
+name = "ironldap-cli"
+version = "0.1.0"
+readme = "README.md"
+description = "Command-line LDAP client built on ironldap"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["ldap", "active-directory", "directory", "protocol"]
+categories = ["network-programming", "command-line-utilities"]
+publish = false
+
+[[bin]]
+name = "ironldap"
+path = "src/main.rs"
+
+[dependencies]
+ironldap = { workspace = true, features = ["tokio", "kdc-proxy"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

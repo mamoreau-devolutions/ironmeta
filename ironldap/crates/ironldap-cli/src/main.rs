@@ -1,0 +1,327 @@
+//! `ironldap`: a small LDAP command-line client.
+
+#![expect(clippy::print_stdout, clippy::print_stderr, reason = "command-line tool")]
+
+use std::process::ExitCode;
+
+use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
+use ironldap::pdu::{Filter, LdapUrl, PartialAttribute, SearchRequest, SearchResultEntry, SearchScope};
+use ironldap::tokio::{ClientCertificate, SearchItem};
+use ironldap::{Auth, Client, ClientConfig, TlsMode};
+
+const USAGE: &str = "\
+Usage: ironldap <command> <ldap-url> [attribute] [options]
+
+The URL names the server and, for search, the base, attributes, scope and filter (RFC 4516):
+  ldaps://dc.example.com/DC=example,DC=com?cn,mail?sub?(objectClass=user)
+
+Commands:
+  rootdse              print the rootDSE
+  whoami               bind and print the identity the server sees
+  search               search, printing LDIF (scope base when the URL has none)
+  values <attribute>   print every value of an attribute of the URL's entry, in ranges if needed
+
+Options:
+  -u, --user <user>        user name: a DN for simple binds, DOMAIN\\user or user@REALM otherwise
+  -p, --password <pass>    password (default: $IRONLDAP_PASSWORD)
+      --auth <method>      anonymous, simple, negotiate, ntlm, kerberos, gssapi, sicily or external
+                           (default: negotiate with --user, anonymous without; negotiate without a user
+                           logs in as the current Windows user)
+      --starttls           run StartTLS on an ldap:// URL
+      --insecure           accept any server certificate
+      --ca <file>          trust this CA certificate (PEM or DER)
+      --cert <file>        client certificate (PEM or DER), for --auth external
+      --key <file>         its private key (PEM or PKCS#8 DER)
+      --kdc <url>          KDC URL, such as tcp://dc.example.com:88 or a KDC proxy
+      --sspi <library>     auto (default), sspi-rs or system
+      --page <size>        page the search with this page size
+      --plain              no SASL security layer on a connection without TLS
+  -v, --verbose            log protocol details (RUST_LOG also works)
+";
+
+struct Args {
+    command: String,
+    url: LdapUrl,
+    attribute: Option<String>,
+    config: ClientConfig,
+    page: Option<u32>,
+    verbose: bool,
+}
+
+fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut positional = Vec::new();
+    let mut user = None;
+    let mut password = std::env::var("IRONLDAP_PASSWORD").ok();
+    let mut auth = None;
+    let mut start_tls = false;
+    let mut insecure = false;
+    let mut ca = None;
+    let mut cert = None;
+    let mut key = None;
+    let mut kdc = None;
+    let mut backend = SspiBackend::Auto;
+    let mut page = None;
+    let mut plain = false;
+    let mut verbose = false;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+        match arg.as_str() {
+            "-u" | "--user" => user = Some(value(&arg)?),
+            "-p" | "--password" => password = Some(value(&arg)?),
+            "--auth" => auth = Some(value(&arg)?.to_ascii_lowercase()),
+            "--starttls" => start_tls = true,
+            "--insecure" => insecure = true,
+            "--ca" => ca = Some(read_file(&value(&arg)?)?),
+            "--cert" => cert = Some(read_file(&value(&arg)?)?),
+            "--key" => key = Some(read_file(&value(&arg)?)?),
+            "--kdc" => kdc = Some(value(&arg)?),
+            "--sspi" => backend = value(&arg)?.parse().map_err(|e| format!("--sspi: {e}"))?,
+            "--page" => page = Some(value(&arg)?.parse().map_err(|e| format!("--page: {e}"))?),
+            "--plain" => plain = true,
+            "-v" | "--verbose" => verbose = true,
+            "-h" | "--help" => return Err(String::new()),
+            _ if arg.starts_with('-') && arg.len() > 1 => return Err(format!("unknown option {arg}")),
+            _ => positional.push(arg),
+        }
+    }
+    let mut positional = positional.into_iter();
+    let command = positional.next().ok_or_else(String::new)?;
+    let url = positional.next().ok_or("missing the LDAP URL")?;
+    let attribute = positional.next();
+    if let Some(extra) = positional.next() {
+        return Err(format!("unexpected argument {extra}"));
+    }
+    let url = LdapUrl::parse(&url).map_err(|e| format!("{url}: {e}"))?;
+    let host = url.host.clone().ok_or("the URL names no server")?;
+
+    let tls = match (url.secure, start_tls) {
+        (true, _) => TlsMode::Ldaps,
+        (false, true) => TlsMode::StartTls,
+        (false, false) => TlsMode::None,
+    };
+    let mut config = ClientConfig::new(host).with_port(url.port_or_default()).with_tls(tls);
+    config.tls_options.trust_server_certificate = insecure;
+    config.tls_options.ca_certificate = ca;
+    if plain {
+        config.security_layer = ironldap::connector::SecurityLayer::None;
+    }
+
+    let password = password.unwrap_or_default();
+    let credentials = |package: SspiPackage| {
+        let mut credentials = match &user {
+            Some(user) => Credentials::new(user, &password),
+            None => Credentials::current_user(),
+        };
+        credentials = credentials.with_package(package).with_backend(backend);
+        if let Some(kdc) = &kdc {
+            credentials = credentials.with_kdc_url(kdc);
+        }
+        credentials
+    };
+    let method = auth.unwrap_or_else(|| String::from(if user.is_some() { "negotiate" } else { "anonymous" }));
+    config.auth = match method.as_str() {
+        "anonymous" => Auth::Anonymous,
+        "simple" => {
+            let name = user.clone().ok_or("--auth simple needs --user")?;
+            if tls == TlsMode::None {
+                config.allow_cleartext_password = true;
+                eprintln!("warning: a simple bind without TLS sends the password in clear");
+            }
+            Auth::Simple {
+                name,
+                password: password.clone(),
+            }
+        }
+        "negotiate" => Auth::Sasl(credentials(SspiPackage::Negotiate)),
+        "ntlm" => Auth::Sasl(credentials(SspiPackage::Ntlm)),
+        "kerberos" => Auth::Sasl(credentials(SspiPackage::Kerberos)),
+        "gssapi" => {
+            config.sasl_mechanism = SaslMechanism::Gssapi;
+            Auth::Sasl(credentials(SspiPackage::Kerberos))
+        }
+        "sicily" => Auth::Sicily(credentials(SspiPackage::Ntlm)),
+        "external" => {
+            let (Some(certificates), Some(private_key)) = (cert, key) else {
+                return Err(String::from("--auth external needs --cert and --key"));
+            };
+            config.tls_options.client_certificate = Some(ClientCertificate {
+                certificates,
+                private_key,
+            });
+            Auth::External { authorization_id: None }
+        }
+        other => return Err(format!("unknown authentication method {other}")),
+    };
+    Ok(Args {
+        command,
+        url,
+        attribute,
+        config,
+        page,
+        verbose,
+    })
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(error) => {
+            if !error.is_empty() {
+                eprintln!("error: {error}\n");
+            }
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.verbose || std::env::var_os("RUST_LOG").is_some() {
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug"));
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+    }
+    match run(args).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: Args) -> Result<(), String> {
+    let client = Client::connect(&args.config).await.map_err(|e| e.to_string())?;
+    let result = command(&client, &args).await;
+    let _ = client.unbind();
+    result
+}
+
+async fn command(client: &Client, args: &Args) -> Result<(), String> {
+    let error = |e: ironldap::Error| e.to_string();
+    match args.command.as_str() {
+        "rootdse" => {
+            let request = SearchRequest::root_dse(["*", "+"]);
+            let (entries, _) = client
+                .search(request, Vec::new())
+                .await
+                .map_err(error)?
+                .collect()
+                .await
+                .map_err(error)?;
+            entries.iter().for_each(print_entry);
+        }
+        "whoami" => {
+            let identity = client.who_am_i().await.map_err(error)?;
+            println!(
+                "{}",
+                if identity.is_empty() {
+                    "anonymous"
+                } else {
+                    identity.as_str()
+                }
+            );
+        }
+        "search" => {
+            let filter = match &args.url.filter {
+                Some(filter) => Filter::parse(filter).map_err(|e| format!("filter: {e}"))?,
+                None => Filter::default(),
+            };
+            let scope = args.url.scope.unwrap_or(SearchScope::BaseObject);
+            let request = SearchRequest::new(args.url.dn.as_str(), scope, filter)
+                .with_attributes(args.url.attributes.iter().cloned());
+            let mut count = 0usize;
+            let mut references = Vec::new();
+            match args.page {
+                Some(page) => {
+                    let mut search = client.search_paged(request, page, Vec::new());
+                    while let Some(item) = search.next().await.map_err(error)? {
+                        handle_item(item, &mut count, &mut references);
+                    }
+                }
+                None => {
+                    let mut search = client.search(request, Vec::new()).await.map_err(error)?;
+                    while let Some(item) = search.next().await.map_err(error)? {
+                        handle_item(item, &mut count, &mut references);
+                    }
+                }
+            }
+            for uris in references {
+                println!("# reference: {}", uris.join(" "));
+            }
+            eprintln!("{count} entries");
+        }
+        "values" => {
+            let attribute = args.attribute.as_deref().ok_or("values needs an attribute")?;
+            let values = client
+                .read_all_values(&args.url.dn, attribute, None)
+                .await
+                .map_err(error)?;
+            for value in &values {
+                print_value(attribute, value);
+            }
+            eprintln!("{} values", values.len());
+        }
+        other => return Err(format!("unknown command {other}")),
+    }
+    Ok(())
+}
+
+fn handle_item(item: SearchItem, count: &mut usize, references: &mut Vec<Vec<String>>) {
+    match item {
+        SearchItem::Entry(entry) => {
+            *count += 1;
+            print_entry(&entry);
+        }
+        SearchItem::Reference(uris) => references.push(uris),
+    }
+}
+
+fn print_entry(entry: &SearchResultEntry) {
+    print_value("dn", entry.object_name.as_bytes());
+    for PartialAttribute { attr_type, values } in &entry.attributes {
+        for value in values {
+            print_value(attr_type, value);
+        }
+    }
+    println!();
+}
+
+/// An LDIF line (RFC 2849): the value as is when it is a safe string, else in base64 after `::`.
+fn print_value(attribute: &str, value: &[u8]) {
+    let safe = core::str::from_utf8(value).ok().filter(|text| {
+        !text.starts_with([' ', ':', '<']) && !text.ends_with(' ') && !text.chars().any(|c| c.is_control())
+    });
+    match safe {
+        Some(text) => println!("{attribute}: {text}"),
+        None => println!("{attribute}:: {}", base64(value)),
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> shift) & 0x3f) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}

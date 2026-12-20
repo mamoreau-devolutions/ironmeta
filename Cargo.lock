@@ -1082,6 +1082,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironldap-cli"
+version = "0.1.0"
+dependencies = [
+ "ironldap",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ironldap-connector"
 version = "0.1.0"
 dependencies = [
