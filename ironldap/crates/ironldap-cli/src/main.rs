@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
 use ironldap::pdu::ad::{
     Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExtendedDn, ExtendedDnFormat,
+    PermissiveModify, ShowDeleted, TreeDelete,
 };
 use ironldap::pdu::controls::{SortKey, SortRequest, VlvRequest, VlvResponse, VlvTarget};
 use ironldap::pdu::{
@@ -59,10 +60,14 @@ Options:
                            first entry whose first sort key is at least the value
       --asq <attribute>    an attribute scoped query (Active Directory): search the entries that a DN-valued
                            attribute of the URL's DN names, such as the members of a group (scope base)
+      --show-deleted       search deleted objects too (Active Directory: under CN=Deleted Objects)
       --extended-dn        DNs as <GUID=…>;<SID=…>;dn (Active Directory's extended DN control)
       --follow             follow referrals and continuation references, with the same credentials, and print
                            the entries of every server (not with --page, --vlv or --dirsync)
       --reset              passwd: reset the password instead of changing it
+      --tree-delete        modify: a delete removes the entry's whole subtree (Active Directory)
+      --permissive         modify: adding a value an attribute has, or deleting one it lacks, is no error
+                           (Active Directory)
       --plain              no SASL security layer on a connection without TLS
   -v, --verbose            log protocol details (RUST_LOG also works)
 ";
@@ -83,6 +88,9 @@ struct Args {
     follow: bool,
     asq: Option<String>,
     extended_dn: bool,
+    show_deleted: bool,
+    tree_delete: bool,
+    permissive: bool,
 }
 
 fn read_file(path: &str) -> Result<Vec<u8>, String> {
@@ -111,6 +119,9 @@ fn parse_args() -> Result<Args, String> {
     let mut follow = false;
     let mut asq = None;
     let mut extended_dn = false;
+    let mut show_deleted = false;
+    let mut tree_delete = false;
+    let mut permissive = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -146,6 +157,9 @@ fn parse_args() -> Result<Args, String> {
             "--follow" => follow = true,
             "--asq" => asq = Some(value(&arg)?),
             "--extended-dn" => extended_dn = true,
+            "--show-deleted" => show_deleted = true,
+            "--tree-delete" => tree_delete = true,
+            "--permissive" => permissive = true,
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => return Err(String::new()),
             _ if arg.starts_with('-') && arg.len() > 1 => return Err(format!("unknown option {arg}")),
@@ -235,6 +249,9 @@ fn parse_args() -> Result<Args, String> {
         follow,
         asq,
         extended_dn,
+        show_deleted,
+        tree_delete,
+        permissive,
     })
 }
 
@@ -322,6 +339,9 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                     return Err(String::from("--vlv needs --sort, and does not go with --page"));
                 }
                 controls.push(Control::from_value(vlv, true).map_err(|e| format!("--vlv: {e}"))?);
+            }
+            if args.show_deleted {
+                controls.push(Control::from_value(&ShowDeleted, true).map_err(|e| format!("--show-deleted: {e}"))?);
             }
             if args.extended_dn {
                 let extended = ExtendedDn {
@@ -455,12 +475,24 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                 std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?
             };
             let records = ldif::parse(&text)?;
+            let tree: Vec<Control> = if args.tree_delete {
+                vec![Control::from_value(&TreeDelete, true).map_err(|e| format!("--tree-delete: {e}"))?]
+            } else {
+                Vec::new()
+            };
+            let permissive: Vec<Control> = if args.permissive {
+                vec![Control::from_value(&PermissiveModify, false).map_err(|e| format!("--permissive: {e}"))?]
+            } else {
+                Vec::new()
+            };
             for record in records {
                 let dn = record.dn().to_owned();
                 let done = match record {
                     ldif::Record::Add(request) => client.add(request, Vec::new()).await.map(|_| "added"),
-                    ldif::Record::Delete(dn) => client.delete(dn, Vec::new()).await.map(|_| "deleted"),
-                    ldif::Record::Modify(request) => client.modify(request, Vec::new()).await.map(|_| "modified"),
+                    ldif::Record::Delete(dn) => client.delete(dn, tree.clone()).await.map(|_| "deleted"),
+                    ldif::Record::Modify(request) => {
+                        client.modify(request, permissive.clone()).await.map(|_| "modified")
+                    }
                     ldif::Record::ModifyDn(request) => client.modify_dn(request, Vec::new()).await.map(|_| "renamed"),
                 };
                 let done = done.map_err(|e| format!("{dn}: {e}"))?;

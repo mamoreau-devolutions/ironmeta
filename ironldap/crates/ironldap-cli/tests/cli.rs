@@ -374,3 +374,46 @@ async fn extended_dn() {
     // objectGUID dd 3e f5 00, too short for a GUID: the DN stays as it is.
     assert_eq!(stdout(&output), format!("dn: CN=Admin,{BASE}\n\n"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tree_delete_show_deleted_permissive() {
+    let port = start().await;
+    let server = format!("ldap://127.0.0.1:{port}/");
+    let user = ["-u", "EXAMPLE\\admin", "--auth", "ntlm"];
+    let modify = |ldif: String, flags: &[&str]| {
+        let mut command = args(&["modify", &server, "-"]);
+        command.extend(args(&user));
+        command.extend(args(flags));
+        run_with_input(command, ldif)
+    };
+    let unit = format!("OU=Unit,{BASE}");
+    let add = format!(
+        "dn: {unit}\nchangetype: add\nobjectClass: organizationalUnit\n\ndn: CN=Child,{unit}\nchangetype: add\nobjectClass: user\n"
+    );
+    assert!(modify(add, &[]).await.status.success());
+
+    // Adding a value the entry has: an error, unless permissive.
+    let again = format!("dn: {unit}\nchangetype: modify\nadd: objectClass\nobjectClass: organizationalUnit\n-\n");
+    assert!(!modify(again.clone(), &[]).await.status.success());
+    assert!(modify(again, &["--permissive"]).await.status.success());
+
+    // A unit with a child: deleted only as a tree.
+    let delete = format!("dn: {unit}\nchangetype: delete\n");
+    assert!(!modify(delete.clone(), &[]).await.status.success());
+    assert!(modify(delete, &["--tree-delete"]).await.status.success());
+
+    // Both deleted objects show up with --show-deleted only.
+    let url = format!("ldap://127.0.0.1:{port}/{BASE}?1.1?sub?(|(ou=Unit)(cn=Child))");
+    let mut search = args(&["search", &url]);
+    search.extend(args(&user));
+    assert_eq!(stdout(&run(search.clone()).await), "");
+    search.push(String::from("--show-deleted"));
+    let output = stdout(&run(search).await);
+    let names: Vec<&str> = output.lines().filter(|l| l.starts_with("dn: ")).collect();
+    assert_eq!(names.len(), 2, "{output}");
+    assert!(
+        names
+            .iter()
+            .all(|n| n.contains("\\0ADEL:") && n.ends_with(&format!(",CN=Deleted Objects,{BASE}")))
+    );
+}
