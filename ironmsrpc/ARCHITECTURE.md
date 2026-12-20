@@ -113,6 +113,13 @@ layer runs those steps on a blocking thread.
   fragments of two calls never interleave and the NTLM sequence numbers go out in order. The bind sets
   `PFC_CONC_MPX`, as Windows clients do: without it Windows answers a second outstanding request with
   `nca_s_proto_error`. When the connection fails, every waiting call gets the error. `epm::map_tcp` resolves a dynamic port with an unauthenticated `ept_map`.
+- `http::HttpTransport` is RPC over HTTP v2: the OUT channel is the reading half, the IN channel the writing
+  half. Through a proxy it sends `RPC_OUT_DATA` with CONN/A1 and `RPC_IN_DATA` with CONN/B1, then reads the
+  HTTP 200, CONN/A3 and CONN/C2; `direct` plays the proxies' part toward the server's `ncacn_http` endpoint
+  (legacy server response, CONN/A2, CONN/B2, CONN/C1). The reader skips RTS PDUs and acknowledges the OUT
+  channel's data every half window (FlowControlAckWithDestination through the IN channel to the outbound
+  proxy, FlowControlAck on the OUT connection when direct). The RTS PDUs are in `ironmsrpc-pdu` (`rts`).
+  `http::connect_v1` is RPC over HTTP v1 to the endpoint: plain RPC after the legacy server response.
 - `dcom::DcomClient` activates on the object resolver, connects to the exporter that the activation names and
   binds `IRemUnknown2` with the object's interface (NDR20). `ComObject` makes ORPC calls on its IPID,
   `query_interface` adds an interface (with an alter_context when it needs a context), `unmarshal` turns an

@@ -178,3 +178,39 @@ async fn dcom_activation_and_pinging() {
     unknown.release().await.expect("release IUnknown");
     login.release().await.expect("release IWbemLevel1Login");
 }
+
+/// `ncacn_http` to the endpoint mapper's port 593: RPC over HTTP v2 (the client in the proxies' part) and v1.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_over_http() {
+    use ironmsrpc_tokio::http::{HttpTransport, connect_v1};
+
+    let Some(server) = server() else { return };
+    let transport = HttpTransport::direct(&server, 593).await.expect("virtual connection");
+    let binder = Binder::new(BindConfig::new(vec![epm::EPM])).unwrap();
+    let rpc = RpcClient::bind(transport, binder).await.expect("bind over HTTP v2");
+    let (a, b) = tokio::join!(epm::map_tcp_with(&rpc, DRSUAPI), epm::map_tcp_with(&rpc, DRSUAPI));
+    assert_eq!(a.expect("ept_map"), b.expect("ept_map"));
+
+    // Authenticated and sealed, with enough calls to need flow control acknowledgments.
+    if let Some((user, password)) = user() {
+        let transport = HttpTransport::direct(&server, 593).await.expect("virtual connection");
+        let binder = ironmsrpc_tokio::sspi_binder(
+            BindConfig::new(vec![epm::EPM]),
+            &Credentials::new(user, password),
+            &format!("host/{server}"),
+        )
+        .unwrap();
+        let rpc = RpcClient::bind(transport, binder)
+            .await
+            .expect("authenticated bind over HTTP v2");
+        for _ in 0..1000 {
+            epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map");
+        }
+        rpc.close().await.unwrap();
+    }
+
+    let transport = connect_v1(&server, 593).await.expect("legacy server response");
+    let binder = Binder::new(BindConfig::new(vec![epm::EPM])).unwrap();
+    let rpc = RpcClient::bind(transport, binder).await.expect("bind over HTTP v1");
+    epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map over HTTP v1");
+}

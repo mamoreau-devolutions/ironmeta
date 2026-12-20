@@ -10,8 +10,8 @@ sequence are sans-I/O, and the I/O layer is a thin driver on top.
 and SPNEGO through sspi-rs, packet integrity and privacy with header signing, fragmentation and reassembly, and
 an endpoint mapper client) and DCOM (`ironmsrpc-dcom`: object references, activation through
 `IRemoteSCMActivator`, OXID resolution, `IRemUnknown`), and the Tokio driver (`ironmsrpc-tokio`: TCP with the
-endpoint mapper, SMB named pipes through ironsmb, and a DCOM client with background pinging). `ncacn_http` is
-not implemented yet.
+endpoint mapper, SMB named pipes through ironsmb, RPC over HTTP v2 through an RPC proxy or straight to the
+server's `ncacn_http` endpoint, and a DCOM client with background pinging).
 
 ## Planned scope
 
@@ -43,7 +43,8 @@ domain controller, without authentication and with NTLM, Kerberos and SPNEGO at 
 of `ironmsrpc-dcom` call `ServerAlive2`, activate the WMI service (`WbemLevel1Login`), resolve its OXID, and call
 `RemQueryInterface` and `RemRelease` on its exporter, with NTLM (any Windows host where the user is an
 administrator). Those of `ironmsrpc-tokio` map an endpoint over TCP and over the `epmapper` named pipe, and run
-concurrent calls on one sealed connection, and the DCOM client: activation, concurrent `QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. They pass without doing anything unless configured:
+concurrent calls on one sealed connection, RPC over HTTP v2 and v1 to the endpoint mapper's port 593 (sealed,
+past the flow control window), and the DCOM client: activation, concurrent `QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. They pass without doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -64,7 +65,11 @@ concurrent calls on one sealed connection, and the DCOM client: activation, conc
 - DCOM: client side only, no `IActivation` (pre-5.6 servers). The DCOM client connects to the host it was given,
   on the port of the exporter's TCP binding (the bindings name the server by its own names) and keeps one exporter
   connection per activated object (shared by the interfaces and objects unmarshaled from it).
-- No `ncacn_http` ([MS-RPCH]) transport yet.
+- RPC over HTTP ([MS-RPCH]): no channel recycling (a virtual connection ends when its IN channel's 1 GiB
+  content length is used up or the server recycles the OUT channel), no HTTP authentication other than a
+  caller-provided `Authorization` header (Basic), TLS left to the caller (who provides the two connections to
+  the proxy), and the IN channel ignores the server's receive window. The proxy path is tested against a mock
+  proxy only.
 
 ## Crates
 
@@ -75,7 +80,7 @@ concurrent calls on one sealed connection, and the DCOM client: activation, conc
 | `ironmsrpc-pdu` | connection-oriented DCE/RPC PDUs |
 | `ironmsrpc-connector` | sans-I/O bind, authentication, packet protection, fragmentation; endpoint mapper |
 | `ironmsrpc-dcom` | [MS-DCOM]: object references, activation, OXID resolution, `IRemUnknown` |
-| `ironmsrpc-tokio` | Tokio driver: TCP and named pipe transports, endpoint mapper, DCOM client with pinging |
+| `ironmsrpc-tokio` | Tokio driver: TCP, named pipe and HTTP transports, endpoint mapper, DCOM client with pinging |
 | `ironmsrpc` | meta crate |
 
 ## License

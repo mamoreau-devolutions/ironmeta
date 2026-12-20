@@ -5,6 +5,7 @@ mod bind;
 mod call;
 mod header;
 mod pdu;
+pub mod rts;
 mod syntax;
 
 pub use auth::{AuthLevel, AuthType, AuthVerifier};

@@ -485,3 +485,61 @@ fn windows_endpoint_mapper_bind() {
     assert_eq!(body.bind_time_features(), Some(features));
     assert_eq!(encode_vec(&ack).unwrap(), ack_bytes);
 }
+
+#[test]
+fn rts_pdus() {
+    use crate::rts::{self, FlowControlAck, RtsCommand, RtsPdu};
+
+    let connection = Uuid::new(1, 2, 3, [4; 8]);
+    let channel = Uuid::new(5, 6, 7, [8; 8]);
+    // CONN/A1 is 76 bytes: the Content-Length of an OUT channel request ([MS-RPCH] 2.1.2.1.2).
+    let a1 = RtsPdu::conn_a1(connection, channel, 0x1_0000).encode();
+    assert_eq!(a1.len(), 76);
+    assert_eq!(&a1[..4], &[5, 0, 20, 3]);
+    assert_eq!(&a1[8..10], &76u16.to_le_bytes());
+    assert_eq!(&a1[16..20], &[0, 0, 4, 0]);
+    assert_eq!(&a1[20..28], &[6, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(&a1[28..32], &[3, 0, 0, 0]);
+    assert_eq!(&a1[32..48], &connection.to_le_bytes());
+    assert_eq!(
+        RtsPdu::decode(&a1).unwrap(),
+        RtsPdu::conn_a1(connection, channel, 0x1_0000)
+    );
+
+    let b2 = RtsPdu::conn_b2(
+        connection,
+        channel,
+        0x1_0000,
+        120_000,
+        connection,
+        "192.0.2.1".parse().unwrap(),
+    );
+    let bytes = b2.encode();
+    // Seven commands: 8 + 20 + 20 + 8 + 8 + 20 + 24.
+    assert_eq!(bytes.len(), 20 + 108);
+    assert_eq!(&bytes[16..18], &rts::flags::IN_CHANNEL.to_le_bytes());
+    assert_eq!(RtsPdu::decode(&bytes).unwrap(), b2);
+
+    let ack = RtsPdu::flow_control_ack_to(
+        rts::destination::OUT_PROXY,
+        FlowControlAck {
+            bytes_received: 100,
+            available_window: 200,
+            channel_cookie: channel,
+        },
+    );
+    let bytes = ack.encode();
+    assert_eq!(bytes.len(), 20 + 8 + 28);
+    let decoded = RtsPdu::decode(&bytes).unwrap();
+    assert_eq!(decoded, ack);
+    assert_eq!(
+        decoded.find(|c| match c {
+            RtsCommand::FlowControlAck(a) => Some(a.bytes_received),
+            _ => None,
+        }),
+        Some(100)
+    );
+    let padded = RtsPdu::new(rts::flags::NONE, vec![RtsCommand::Padding(3), RtsCommand::Empty]);
+    assert_eq!(RtsPdu::decode(&padded.encode()).unwrap(), padded);
+    assert!(RtsPdu::decode(&bytes[..30]).is_err());
+}
