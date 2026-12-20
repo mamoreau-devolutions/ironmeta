@@ -143,6 +143,13 @@ pub struct Config {
     ///
     /// [`ClientConnector::consume`]: crate::ClientConnector::consume
     pub auto_window_adjust: bool,
+    /// Starts a rekey once this many payload bytes have gone either way since the last key exchange
+    /// ([RFC 4253] section 9 recommends about 1 GB); `None` leaves rekeying to the server and
+    /// [`ClientConnector::rekey`]. Default: 1 GiB.
+    ///
+    /// [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253#section-9
+    /// [`ClientConnector::rekey`]: crate::ClientConnector::rekey
+    pub rekey_after_bytes: Option<u64>,
     /// The Kerberos context settings for `gssapi-with-mic`. The connector does not use them itself: the I/O
     /// layer (ironssh-tokio) builds a [`KerberosContext`](crate::KerberosContext) from them.
     pub kerberos: Option<KerberosSettings>,
@@ -161,6 +168,7 @@ impl Config {
                 AuthMethodKind::KeyboardInteractive,
             ],
             auto_window_adjust: true,
+            rekey_after_bytes: Some(1 << 30),
             kerberos: None,
         }
     }

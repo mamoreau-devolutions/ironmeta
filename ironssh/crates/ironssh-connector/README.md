@@ -17,7 +17,9 @@ The sans-I/O SSH client sequence. Implemented so far:
   `exec` and other channel requests, data and extended data with window
   flow control, EOF, close, exit status and exit signal.
 
-Planned: shells and pseudo-terminals through the generic channel request, automatic rekeying by data volume.
+- Automatic rekeying after `Config::rekey_after_bytes` (1 GiB by default).
+
+Planned: shells and pseudo-terminals through the generic channel request.
 
 ```rust,ignore
 let mut connector = ClientConnector::new(config)?;

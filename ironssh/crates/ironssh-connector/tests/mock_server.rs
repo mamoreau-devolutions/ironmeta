@@ -831,3 +831,27 @@ fn remote_forwarding_accepts_only_requested_ports() {
     assert_eq!(server.client_channel, Some(channel.0));
     assert_eq!(server.refused_opens, [6]);
 }
+
+#[test]
+fn rekeys_after_the_byte_limit() {
+    let mut server = MockServer::new();
+    let mut config = config(vec![AuthMethodKind::Password], PASSWORD);
+    config.rekey_after_bytes = Some(100);
+    let mut client = ClientConnector::new(config).unwrap();
+    // The authentication messages alone pass the limit: a rekey may already run during login.
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(events.last(), Some(&Event::Authenticated));
+    let kex_before = server.kex_count;
+    let channel = client.open_session().unwrap();
+    pump(&mut client, &mut server).unwrap();
+    client.exec(channel, "cat").unwrap();
+    // More than the limit, through the server's small window: a rekey runs in the middle, once.
+    let message = vec![b'x'; 150];
+    client.send_data(channel, &message).unwrap();
+    client.send_eof(channel).unwrap();
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(server.received_data, message);
+    assert!(events.contains(&Event::KeyExchangeDone), "{events:?}");
+    assert!(server.kex_count > kex_before);
+    assert!(client.bytes_since_kex() < 100 + 32);
+}

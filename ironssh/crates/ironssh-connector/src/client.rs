@@ -195,6 +195,8 @@ pub struct ClientConnector {
     /// The next private key `publickey` tries.
     next_key: usize,
     gssapi: Option<GssapiPhase>,
+    /// Payload bytes sent and received since the last key exchange started.
+    bytes_since_kex: u64,
     /// Global requests sent with `want_reply` and not answered yet, with the `tcpip-forward` port each asked
     /// for (`Some` only for those).
     pending_global: VecDeque<Option<u32>>,
@@ -246,6 +248,7 @@ impl ClientConnector {
             tried_methods: Vec::new(),
             next_key: 0,
             gssapi: None,
+            bytes_since_kex: 0,
             pending_global: VecDeque::new(),
             remote_forwards: Vec::new(),
             can_continue: NameList::new(),
@@ -307,14 +310,42 @@ impl ClientConnector {
             return Ok(());
         }
         let mut input = core::mem::take(&mut self.input);
-        let result = (|| {
+        let result: ConnectorResult<()> = (|| {
             while let Some((seq, payload)) = self.packets.receive(&mut input)? {
+                // Key exchange messages do not count, or a small limit would rekey after every exchange.
+                if !is_kex_message(payload.first().copied().unwrap_or_default()) {
+                    self.count_bytes(payload.len());
+                }
                 self.handle_packet(seq, &payload)?;
             }
             Ok(())
         })();
         self.input = input;
-        result
+        result?;
+        self.rekey_if_due()
+    }
+
+    fn count_bytes(&mut self, len: usize) {
+        self.bytes_since_kex = self
+            .bytes_since_kex
+            .saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+    }
+
+    /// Starts a rekey when [`Config::rekey_after_bytes`] have gone either way since the last one.
+    fn rekey_if_due(&mut self) -> ConnectorResult<()> {
+        let due = self
+            .config
+            .rekey_after_bytes
+            .is_some_and(|limit| self.bytes_since_kex >= limit);
+        if due && self.initial_kex_done && matches!(self.kex, KexState::Idle) {
+            self.start_kex()?;
+        }
+        Ok(())
+    }
+
+    /// Payload bytes sent and received since the last key exchange started.
+    pub fn bytes_since_kex(&self) -> u64 {
+        self.bytes_since_kex
     }
 
     /// Starts a key exchange (rekeying), if none is running.
@@ -382,7 +413,11 @@ impl ClientConnector {
             self.deferred.push(payload);
             return Ok(());
         }
-        self.packets.send(&payload, &mut self.output)
+        if !is_kex_message(number) {
+            self.count_bytes(payload.len());
+        }
+        self.packets.send(&payload, &mut self.output)?;
+        self.rekey_if_due()
     }
 
     fn client_kexinit(&self) -> ConnectorResult<KexInit> {
@@ -419,6 +454,7 @@ impl ClientConnector {
         let ours = encode_vec(&kexinit)?;
         self.packets.send(&ours, &mut self.output)?;
         self.kex = KexState::AwaitKexInit { ours };
+        self.bytes_since_kex = 0;
         Ok(())
     }
 
@@ -560,6 +596,7 @@ impl ClientConnector {
                 let ours = encode_vec(&self.client_kexinit()?)?;
                 self.packets.send(&ours, &mut self.output)?;
                 self.kex = KexState::AwaitKexInit { ours };
+                self.bytes_since_kex = 0;
                 self.handle_kex(Message::KexInit(theirs), payload)
             }
             (KexState::AwaitKexInit { ours }, Message::KexInit(server)) => {

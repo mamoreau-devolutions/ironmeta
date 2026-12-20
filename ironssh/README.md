@@ -58,7 +58,8 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   needs `GSSAPIAuthentication yes` (off by default in OpenSSH, Windows included). Local port forwarding
   to the server's own SSH port, twice through one listener, and a `direct-tcpip` channel to a closed port.
   Remote port forwarding from a loopback port the server chooses to a service on the test machine, which
-  PowerShell on the server connects to (so this one assumes a Windows server).
+  PowerShell on the server connects to (so this one assumes a Windows server). Automatic rekeying with a
+  128 KiB limit over 4 MiB of output and 256 KiB echoed through `findstr`.
 
 ```sh
 IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto -p ironssh-connector -p ironssh-tokio --test live

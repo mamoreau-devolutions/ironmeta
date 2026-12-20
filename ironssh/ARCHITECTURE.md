@@ -88,6 +88,9 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   ([RFC 4121] section 4.2.6.1) is built from the context's key with picky-krb's `MicToken` and keyed checksum:
   sspi-rs always protects per-message tokens with the acceptor's subkey from the AP-REP, so the token carries
   the `AcceptorSubkey` flag and the sequence number the authenticator announced (`next_seq_number`).
+- Automatic rekeying: the connector counts the payload bytes of non key exchange messages both ways and
+  starts a key exchange past `Config::rekey_after_bytes` (1 GiB by default, as [RFC 4253] section 9
+  suggests). Time-based rekeying is left to the application (`rekey`), since the connector has no clock.
 - Global requests get their answers in order (`Event::GlobalRequestResult`). After a successful
   `tcpip-forward` the connector accepts the server's `forwarded-tcpip` opens for that bound port, as
   `Event::ForwardedChannelOpened` on an already open channel, and refuses other ports and channel types.

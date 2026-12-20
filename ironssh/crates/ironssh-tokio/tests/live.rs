@@ -322,3 +322,48 @@ async fn remote_port_forwarding() {
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "PING", "{output:?}");
     forwarder.abort();
 }
+
+/// Automatic rekeying: with a 128 KiB limit, 4 MiB of output and 256 KiB of input echoed back go through many
+/// key exchanges started by the client, with nothing lost.
+#[tokio::test]
+async fn rekeys_by_data_volume() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let Some((server, mut config)) = setup() else {
+        return;
+    };
+    config.rekey_after_bytes = Some(128 * 1024);
+    let client = Client::connect(&server, config).await.expect("connect");
+    let mut channel = client.open_session().await.expect("open");
+    const LEN: usize = 4 * 1024 * 1024;
+    channel
+        .exec(&format!(
+            "powershell -NoProfile -Command \"[Console]::Out.Write('x' * {LEN}); [Console]::Out.Flush()\""
+        ))
+        .await
+        .expect("exec");
+    let mut stream = channel.into_stream();
+    let mut output = Vec::new();
+    stream.read_to_end(&mut output).await.expect("read");
+    assert_eq!(output.len(), LEN);
+    assert_eq!(stream.wait().await.expect("wait"), Some(0));
+
+    // The other way: lines through `findstr`, which echoes them back.
+    let mut channel = client.open_session().await.expect("open");
+    channel.exec("findstr ironssh").await.expect("exec");
+    let stream = channel.into_stream();
+    // 256 KiB: 1 MiB through `findstr` stalls on the lab's Windows OpenSSH, rekeying or not (under study).
+    const LINES: usize = 256 * 1024 / 8;
+    let input = b"ironssh\n".repeat(LINES);
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let write = async {
+        writer.write_all(&input).await.expect("write");
+        writer.shutdown().await.expect("shutdown");
+    };
+    let mut output = Vec::new();
+    let read = reader.read_to_end(&mut output);
+    let ((), read) = tokio::join!(write, read);
+    read.expect("read");
+    let echoed = String::from_utf8_lossy(&output);
+    assert_eq!(echoed.lines().filter(|line| line.trim() == "ironssh").count(), LINES);
+}
