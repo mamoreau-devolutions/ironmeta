@@ -352,7 +352,8 @@ async fn rekeys_by_data_volume() {
     let mut channel = client.open_session().await.expect("open");
     channel.exec("findstr ironssh").await.expect("exec");
     let stream = channel.into_stream();
-    // 256 KiB: 1 MiB through `findstr` stalls on the lab's Windows OpenSSH, rekeying or not (under study).
+    // 256 KiB: Windows OpenSSH 9.5 stops forwarding a streaming command's output after about 600 KiB when
+    // input and output flow at once (OpenSSH's own client stalls the same way).
     const LINES: usize = 256 * 1024 / 8;
     let input = b"ironssh\n".repeat(LINES);
     let (mut reader, mut writer) = tokio::io::split(stream);

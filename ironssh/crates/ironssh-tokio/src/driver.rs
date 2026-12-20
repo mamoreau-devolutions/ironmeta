@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use ironssh_connector::{ChannelId, ClientConnector, Config, ConnectorError, Event, KerberosContext, KerberosSettings};
 use ironssh_pdu::{ChannelRequestKind, ChannelType};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{ChannelEvent, ConnectionInfo, TokioError, TokioResult};
@@ -61,7 +61,11 @@ pub(crate) enum Command {
 }
 
 struct Driver<S> {
-    stream: S,
+    reader: ReadHalf<S>,
+    writer: WriteHalf<S>,
+    /// Connector output not written to the stream yet. The session loop writes it a piece at a time while
+    /// it keeps reading, so a server that stops reading until we read cannot deadlock the connection.
+    out: Vec<u8>,
     connector: ClientConnector,
     /// Channels being opened, with the sender their events will go to.
     opening: HashMap<ChannelId, (OpenReply, PendingChannel)>,
@@ -102,23 +106,35 @@ struct PendingChannel {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
+    /// Writes all pending output, without reading meanwhile: for authentication and the end of the connection.
     async fn flush(&mut self) -> TokioResult<()> {
-        if self.connector.has_output() {
-            let output = self.connector.take_output();
-            self.stream.write_all(&output).await?;
-            self.stream.flush().await?;
+        self.collect_output();
+        if !self.out.is_empty() {
+            self.writer.write_all(&self.out).await?;
+            self.out.clear();
+            self.writer.flush().await?;
         }
         Ok(())
     }
 
+    fn collect_output(&mut self) {
+        if self.connector.has_output() {
+            self.out.extend_from_slice(&self.connector.take_output());
+        }
+    }
+
     async fn read(&mut self, buf: &mut [u8]) -> TokioResult<()> {
-        let n = self.stream.read(buf).await?;
-        if n == 0 {
+        let n = self.reader.read(buf).await?;
+        self.received(&buf[..n])
+    }
+
+    fn received(&mut self, data: &[u8]) -> TokioResult<()> {
+        if data.is_empty() {
             return Err(TokioError::Closed {
                 reason: Some("the server closed the connection".to_owned()),
             });
         }
-        self.connector.receive(&buf[..n])?;
+        self.connector.receive(data)?;
         Ok(())
     }
 
@@ -417,8 +433,11 @@ pub(crate) async fn run<S>(
             return;
         }
     };
+    let (reader, writer) = tokio::io::split(stream);
     let mut driver = Driver {
-        stream,
+        reader,
+        writer,
+        out: Vec::new(),
         connector,
         opening: HashMap::new(),
         channels: HashMap::new(),
@@ -490,9 +509,7 @@ pub(crate) async fn run<S>(
     // The session.
     let mut ignored_banners = Vec::new();
     let reason = loop {
-        if let Err(e) = driver.flush().await {
-            break e.to_string();
-        }
+        driver.collect_output();
         driver.dispatch(&mut ignored_banners);
         driver.release_writes();
         if let Some(e) = driver.failure.take() {
@@ -508,13 +525,25 @@ pub(crate) async fn run<S>(
                 };
                 if !driver.command(command) {
                     let _ = driver.flush().await;
-                    let _ = driver.stream.shutdown().await;
+                    let _ = driver.writer.shutdown().await;
                     break "disconnected by the client".to_owned();
                 }
             }
-            result = driver.read(&mut buf) => {
-                if let Err(e) = result {
+            result = driver.reader.read(&mut buf) => {
+                if let Err(e) = result.map_err(TokioError::from).and_then(|n| driver.received(&buf[..n])) {
                     break e.to_string();
+                }
+            }
+            result = driver.writer.write(&driver.out), if !driver.out.is_empty() => {
+                match result {
+                    Ok(0) => break "the connection closed while writing".to_owned(),
+                    Ok(n) => {
+                        driver.out.drain(..n);
+                        if driver.out.is_empty() && let Err(e) = driver.writer.flush().await {
+                            break e.to_string();
+                        }
+                    }
+                    Err(e) => break e.to_string(),
                 }
             }
         }

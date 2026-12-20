@@ -107,6 +107,9 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
 - One spawned task per connection owns the stream and the `ClientConnector`. `Client` and `Channel` send it
   commands over an unbounded channel, with a oneshot for each reply; it `select!`s between commands and
   reads, and writes the connector's output after each step.
+- After authentication the task never blocks on a write: it keeps the connector's output in a buffer and
+  `select!`s between commands, reads and partial writes (on the halves of `tokio::io::split`), so a server
+  that stops reading until it can send cannot deadlock the connection.
 - Each channel has its own event queue, so a slow reader of one channel does not hold up the others. The
   driver turns the connector's `auto_window_adjust` off and credits the window (`ClientConnector::consume`)
   as `Channel::next_event` or `ChannelStream` hands data to the application, so a queue never holds more than
