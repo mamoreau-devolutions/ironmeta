@@ -1648,6 +1648,7 @@ dependencies = [
  "ironssh-connector",
  "ironssh-pdu",
  "ironssh-sftp",
+ "picky",
  "tokio",
 ]
 
