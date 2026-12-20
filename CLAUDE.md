@@ -51,7 +51,8 @@ cargo test -p ironldap-core -p ironldap-pdu
 - Never `git add -A`, `git add .`, `git commit -a`, `git stash`, `git reset`, `git checkout -- .`,
   `git restore .`, `git clean`, `git rebase`, `git commit --amend` of a commit you did not just make, or
   create branches.
-- Never `git push`; the user pushes.
+- Never `git push`. The coordinating session checks master against CI (fmt, clippy, tests, no-ring, on a
+  clean export) and pushes it as work lands, so commit each working milestone and it will go out.
 - If git reports that `.git/index.lock` exists, another git command is running: wait a few seconds and
   retry. Never delete the lock file.
 
