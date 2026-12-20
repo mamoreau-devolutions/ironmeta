@@ -19,6 +19,8 @@ use ironwmi_wsman::schema::{self, ClassSchema, TypedInstance};
 
 use crate::error::{Error, Result};
 use crate::http_auth::HttpSecurity;
+use crate::kdc::{KdcNetwork, KdcProxyConfig};
+use ironmsrpc_tokio::connector::sspi::network_client::NetworkClient;
 
 /// The default WinRM HTTP port.
 pub const HTTP_PORT: u16 = 5985;
@@ -63,6 +65,7 @@ struct Connector {
     port: u16,
     credentials: Credentials,
     transport: Transport,
+    kdc_proxy: KdcProxyConfig,
 }
 
 #[derive(Clone)]
@@ -72,6 +75,71 @@ enum Transport {
     Https(std::sync::Arc<rustls::ClientConfig>),
     #[cfg(feature = "winrm-credssp")]
     CredSsp,
+}
+
+/// How to connect a [`WinRmClient`], for the settings the `connect` functions leave at their defaults:
+///
+/// ```no_run
+/// # async fn f(credentials: ironwmi_tokio::Credentials) -> ironwmi_tokio::Result<()> {
+/// use ironwmi_tokio::{KdcProxyConfig, WinRmConnector};
+///
+/// let credentials = ironwmi_tokio::Credentials {
+///     kdc_url: Some("https://gateway.example.com/KdcProxy".into()),
+///     ..credentials
+/// };
+/// let ca = std::fs::read("enterprise-ca.pem")?;
+/// let client = WinRmConnector::http("server.example.com", credentials)
+///     .with_kdc_proxy(KdcProxyConfig {
+///         ca_certificate: Some(ca),
+///         ..KdcProxyConfig::default()
+///     })
+///     .connect("root\\cimv2")
+///     .await?;
+/// # Ok(()) }
+/// ```
+#[derive(Clone)]
+pub struct WinRmConnector(Connector);
+
+impl core::fmt::Debug for WinRmConnector {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WinRmConnector")
+            .field("server", &self.0.server)
+            .field("port", &self.0.port)
+            .field("kdc_proxy", &self.0.kdc_proxy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WinRmConnector {
+    /// HTTP with message encryption, as [`WinRmClient::connect`].
+    pub fn http(host: &str, credentials: Credentials) -> Self {
+        Self(Connector::new(host, HTTP_PORT, credentials, Transport::Http))
+    }
+
+    /// HTTPS, as [`WinRmClient::connect_https`].
+    #[cfg(feature = "winrm-tls")]
+    pub fn https(host: &str, credentials: Credentials, tls: std::sync::Arc<rustls::ClientConfig>) -> Self {
+        Self(Connector::new(host, HTTPS_PORT, credentials, Transport::Https(tls)))
+    }
+
+    /// CredSSP, as [`WinRmClient::connect_credssp`].
+    #[cfg(feature = "winrm-credssp")]
+    pub fn credssp(host: &str, credentials: Credentials) -> Self {
+        Self(Connector::new(host, HTTP_PORT, credentials, Transport::CredSsp))
+    }
+
+    /// How a KDC proxy is reached when the KDC URL of the credentials is `https://server/KdcProxy` (or
+    /// `http://`); also used when the client reconnects.
+    #[must_use]
+    pub fn with_kdc_proxy(mut self, config: KdcProxyConfig) -> Self {
+        self.0.kdc_proxy = config;
+        self
+    }
+
+    /// Opens the connection, authenticates, and works in `namespace`.
+    pub async fn connect(self, namespace: &str) -> Result<WinRmClient> {
+        WinRmClient::open(self.0, namespace).await
+    }
 }
 
 /// The longest a TCP connection may take to open.
@@ -173,7 +241,8 @@ impl WinRmClient {
             #[cfg(feature = "winrm-credssp")]
             Transport::CredSsp => {
                 let stream = tcp_connect(server, port).await?;
-                let security = HttpSecurity::new(&connector.credentials, format!("HTTP/{server}"))?;
+                let security =
+                    HttpSecurity::new(&connector.credentials, format!("HTTP/{server}"), connector.network())?;
                 let credssp = crate::credssp::CredSspSession::new(server)?;
                 let mut client = Self::new(Box::new(stream), security, "http", connector, namespace);
                 client.credssp = Some(Box::new(credssp));
@@ -217,7 +286,11 @@ impl WinRmClient {
             not(feature = "winrm-tls"),
             expect(unused_mut, reason = "bound to a certificate only with TLS")
         )]
-        let mut security = HttpSecurity::new(&connector.credentials, format!("HTTP/{}", connector.server))?;
+        let mut security = HttpSecurity::new(
+            &connector.credentials,
+            format!("HTTP/{}", connector.server),
+            connector.network(),
+        )?;
         #[cfg(feature = "winrm-tls")]
         if let Some(certificate) = &tls_certificate {
             security.bind_to_certificate(certificate);
@@ -280,7 +353,8 @@ impl WinRmClient {
         if session.is_handshaking() {
             return Err(http_error("CredSSP TLS handshake did not complete"));
         }
-        let mut exchange = CredSspExchange::new(credentials, server, session.server_public_key()?)?;
+        let network = self.connector.network();
+        let mut exchange = CredSspExchange::new(credentials, server, session.server_public_key()?, network)?;
         let mut server_request: Option<Vec<u8>> = None;
         for _ in 0..8 {
             let (request, last) = exchange.step(server_request.as_deref())?;
@@ -828,7 +902,20 @@ impl Connector {
             port,
             credentials,
             transport,
+            kdc_proxy: KdcProxyConfig::default(),
         }
+    }
+
+    /// What reaches the KDC: a KDC proxy for `http(s)://` KDC URLs, over HTTPS trusted as the WinRM server
+    /// unless configured otherwise.
+    fn network(&self) -> std::sync::Arc<dyn NetworkClient + Send + Sync> {
+        #[cfg_attr(not(feature = "winrm-tls"), expect(unused_mut, reason = "set only with TLS"))]
+        let mut config = self.kdc_proxy.clone();
+        #[cfg(feature = "winrm-tls")]
+        if let (None, None, Transport::Https(tls)) = (&config.tls, &config.ca_certificate, &self.transport) {
+            config.tls = Some(std::sync::Arc::clone(tls));
+        }
+        std::sync::Arc::new(KdcNetwork::new(config))
     }
 }
 

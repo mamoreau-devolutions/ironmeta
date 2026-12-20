@@ -8,10 +8,11 @@
 use std::io::{Read as _, Write as _};
 use std::sync::Arc;
 
+use ironmsrpc_tokio::connector::Credentials;
 use ironmsrpc_tokio::connector::sspi::credssp::{ClientMode, ClientState, CredSspClient, CredSspMode, TsRequest};
+use ironmsrpc_tokio::connector::sspi::network_client::NetworkClient;
 use ironmsrpc_tokio::connector::sspi::ntlm::NtlmConfig;
 use ironmsrpc_tokio::connector::sspi::{self, AuthIdentity, KerberosConfig, NegotiateConfig, Username};
-use ironmsrpc_tokio::connector::{Credentials, KdcClient};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -188,10 +189,16 @@ fn subject_public_key(certificate: &[u8]) -> Option<Vec<u8>> {
 /// The CredSSP exchange over the TLS session.
 pub(crate) struct CredSspExchange {
     client: CredSspClient,
+    network: Arc<dyn NetworkClient + Send + Sync>,
 }
 
 impl CredSspExchange {
-    pub(crate) fn new(credentials: &Credentials, server: &str, public_key: Vec<u8>) -> Result<Self> {
+    pub(crate) fn new(
+        credentials: &Credentials,
+        server: &str,
+        public_key: Vec<u8>,
+        network: Arc<dyn NetworkClient + Send + Sync>,
+    ) -> Result<Self> {
         let sspi_error = |e: sspi::Error| Error::Http(format!("CredSSP: {e}"));
         let username = match credentials.username.split_once('\\') {
             Some((domain, user)) => Username::new_down_level_logon_name(user, domain),
@@ -216,7 +223,7 @@ impl CredSspExchange {
             format!("HTTP/{server}"),
         )
         .map_err(sspi_error)?;
-        Ok(Self { client })
+        Ok(Self { client, network })
     }
 
     /// Processes the server's `TSRequest` (an empty one to start); returns the encoded `TSRequest` to send
@@ -229,7 +236,7 @@ impl CredSspExchange {
         let state = self
             .client
             .process(request)
-            .resolve_with_client(&KdcClient)
+            .resolve_with_client(self.network.as_ref())
             .map_err(|e| Error::Http(format!("CredSSP: {e}")))?;
         let (reply, last) = match state {
             ClientState::ReplyNeeded(reply) => (reply, false),

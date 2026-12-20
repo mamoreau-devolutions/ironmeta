@@ -539,3 +539,128 @@ async fn envelope_size_and_operation_timeout() {
     );
     client.close().await.expect("close");
 }
+
+/// Kerberos through a KDC proxy ([MS-KKDCP]): an in-test proxy relays to `IRONWMI_TEST_KDC`, over HTTP and,
+/// with a test CA, over HTTPS; CredSSP too when `IRONWMI_WINRM_CREDSSP` is set.
+#[tokio::test(flavor = "multi_thread")]
+async fn kerberos_through_a_kdc_proxy() {
+    let (Ok(server), Ok(user), Ok(password), Ok(kdc)) = (
+        std::env::var("IRONWMI_WINRM_SERVER"),
+        std::env::var("IRONWMI_TEST_USER"),
+        std::env::var("IRONWMI_TEST_PASSWORD"),
+        std::env::var("IRONWMI_TEST_KDC"),
+    ) else {
+        return;
+    };
+    let kdc = kdc.trim_start_matches("tcp://").to_owned();
+    let proxy = ironwmi_server::KdcProxyServer::start(kdc.clone())
+        .await
+        .expect("KDC proxy");
+    let credentials = |package, url: String| {
+        let mut credentials = Credentials::new(user.clone(), password.clone()).with_package(package);
+        credentials.kdc_url = Some(url);
+        credentials
+    };
+    for package in [AuthPackage::Kerberos, AuthPackage::Negotiate] {
+        let before = proxy.requests();
+        let mut client = WinRmClient::connect(&server, credentials(package, proxy.url(false)), "root\\cimv2")
+            .await
+            .unwrap_or_else(|e| panic!("connect with {package:?} through the KDC proxy: {e}"));
+        let os = client
+            .query("SELECT Caption FROM Win32_OperatingSystem")
+            .await
+            .expect("query");
+        assert!(os[0].text("Caption").expect("Caption").contains("Windows"));
+        client.close().await.expect("close");
+        // AS-REQ (twice, with pre-authentication) and TGS-REQ.
+        assert!(
+            proxy.requests() >= before + 2,
+            "{package:?}: {} relayed",
+            proxy.requests() - before
+        );
+    }
+
+    #[cfg(feature = "winrm-tls")]
+    {
+        let (ca, chain, key) = proxy_certificates();
+        let https = ironwmi_server::KdcProxyServer::start_tls(kdc.clone(), chain, key)
+            .await
+            .expect("HTTPS proxy");
+        let url = format!("https://localhost:{}/KdcProxy", https.address().port());
+        let trusting = ironwmi_tokio::KdcProxyConfig {
+            ca_certificate: Some(ca),
+            ..ironwmi_tokio::KdcProxyConfig::default()
+        };
+        let mut client = ironwmi_tokio::WinRmConnector::http(&server, credentials(AuthPackage::Kerberos, url.clone()))
+            .with_kdc_proxy(trusting.clone())
+            .connect("root\\cimv2")
+            .await
+            .expect("connect through the HTTPS KDC proxy");
+        client
+            .query("SELECT Caption FROM Win32_OperatingSystem")
+            .await
+            .expect("query");
+        client.close().await.expect("close");
+        assert!(https.requests() >= 2);
+
+        // Without the CA, the proxy is not trusted and nothing reaches the KDC.
+        let relayed = https.requests();
+        let refused =
+            WinRmClient::connect(&server, credentials(AuthPackage::Kerberos, url.clone()), "root\\cimv2").await;
+        assert!(refused.is_err());
+        assert_eq!(https.requests(), relayed);
+
+        #[cfg(feature = "winrm-credssp")]
+        if std::env::var_os("IRONWMI_WINRM_CREDSSP").is_some() {
+            let mut client = ironwmi_tokio::WinRmConnector::credssp(&server, credentials(AuthPackage::Negotiate, url))
+                .with_kdc_proxy(trusting)
+                .connect("root\\cimv2")
+                .await
+                .expect("CredSSP through the HTTPS KDC proxy");
+            client
+                .query("SELECT Caption FROM Win32_OperatingSystem")
+                .await
+                .expect("query");
+            client.close().await.expect("close");
+            assert!(https.requests() > relayed);
+        }
+    }
+}
+
+/// A test CA (DER), and a `localhost` chain with its PKCS #8 key, for the HTTPS KDC proxy.
+#[cfg(feature = "winrm-tls")]
+fn proxy_certificates() -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
+    use picky::hash::HashAlgorithm;
+    use picky::key::{EcCurve, PrivateKey};
+    use picky::signature::SignatureAlgorithm;
+    use picky::x509::certificate::CertificateBuilder;
+    use picky::x509::date::UtcDate;
+    use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
+
+    let ecdsa = SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256);
+    let validity = || (UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2090, 1, 1).unwrap());
+    let ca_key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+    let (from, to) = validity();
+    let ca = CertificateBuilder::new()
+        .validity(from, to)
+        .self_signed(DirectoryName::new_common_name("IronWMI KDC proxy CA"), &ca_key)
+        .signature_hash_type(ecdsa)
+        .ca(true)
+        .build()
+        .unwrap();
+    let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+    let (from, to) = validity();
+    let leaf = CertificateBuilder::new()
+        .validity(from, to)
+        .subject(
+            DirectoryName::new_common_name("localhost"),
+            key.to_public_key().unwrap(),
+        )
+        .subject_alt_name(GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap()))
+        .issuer_cert(&ca, &ca_key)
+        .signature_hash_type(ecdsa)
+        .build()
+        .unwrap();
+    let ca = ca.to_der().unwrap();
+    (ca.clone(), vec![leaf.to_der().unwrap(), ca], key.to_pkcs8().unwrap())
+}

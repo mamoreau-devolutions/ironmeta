@@ -147,6 +147,18 @@ verifies, so the client offers PKCS #1 and ECDSA signature schemes only.
 [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/
 [MS-CSSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/
 
+### KDC proxy
+
+sspi-rs asks its network client for every KDC exchange. For `http(s)://` KDC URLs it hands over a
+`KDC-PROXY-MESSAGE` ([MS-KKDCP]) to POST. `kdc::KdcNetwork` makes that POST on a thread of its own with a
+current-thread runtime, since sspi-rs calls it synchronously from inside an authentication step that runs on the
+caller's runtime (which may be a current-thread one); `tcp://` and `udp://` go to ironmsrpc's `KdcClient`.
+The connector keeps the `KdcProxyConfig`, so reconnects use it too. Over HTTPS without an explicit CA the
+WinRM TLS settings are reused, as the proxy is often the same gateway. No system roots are loaded, so that no
+new dependency is needed; the in-test `KdcProxyServer` of ironwmi-server relays to a real KDC for live tests.
+
+[MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
+
 ### Test server
 
 `ironwmi-server` serves an in-memory `Repository` over WinRM, so that `WinRmClient` is tested end to end in CI

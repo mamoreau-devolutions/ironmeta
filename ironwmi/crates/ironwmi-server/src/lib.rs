@@ -3,6 +3,7 @@
 mod auth;
 mod base64;
 mod http;
+pub mod kdc_proxy;
 pub mod repository;
 pub mod responder;
 mod wql;
@@ -10,6 +11,7 @@ mod wql;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+pub use kdc_proxy::KdcProxyServer;
 pub use repository::{MethodHandler, Repository};
 pub use responder::Responder;
 use tokio::net::TcpListener;

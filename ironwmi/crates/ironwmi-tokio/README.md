@@ -55,8 +55,25 @@ for os in client.query("SELECT * FROM Win32_OperatingSystem").await? {
 }
 ```
 
+Kerberos reaches the KDC given by the `kdc_url` of the `Credentials`: `tcp://` or `udp://`, or a KDC proxy
+([MS-KKDCP], `https://gateway.example.com/KdcProxy` or `http://`) on every WinRM path (Negotiate, Kerberos,
+CredSSP). `WinRmConnector` sets how the proxy is reached (`KdcProxyConfig`: the CA certificate to trust it
+through, a timeout, a response size cap); over HTTPS the WinRM TLS settings are used by default. System roots
+are not loaded. KDC proxies for DCOM come with ironmsrpc's network client.
+
+```rust,ignore
+let credentials = Credentials { kdc_url: Some("https://gateway/KdcProxy".into()), ..credentials };
+let client = WinRmConnector::http("server.example.com", credentials)
+    .with_kdc_proxy(KdcProxyConfig { ca_certificate: Some(ca), ..KdcProxyConfig::default() })
+    .connect("root\\cimv2")
+    .await?;
+```
+
+[MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
+
 Its live test runs with `--features winrm` when `IRONWMI_WINRM_SERVER`, `IRONWMI_TEST_USER` and
-`IRONWMI_TEST_PASSWORD` are set; the Kerberos test also needs `IRONWMI_TEST_KDC` (`tcp://kdc:88`) and an FQDN, the HTTPS test
+`IRONWMI_TEST_PASSWORD` are set; the Kerberos test also needs `IRONWMI_TEST_KDC` (`tcp://kdc:88`) and an FQDN (it also goes through an in-test KDC proxy relaying to that
+KDC, over HTTP and HTTPS), the HTTPS test
 (`--features winrm-tls`) `IRONWMI_WINRM_HTTPS_SERVER`, and the CredSSP test (`--features winrm-credssp`, CredSSP
 enabled on the server) `IRONWMI_WINRM_CREDSSP=1`.
 

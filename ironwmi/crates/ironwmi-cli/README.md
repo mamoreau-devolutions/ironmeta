@@ -14,6 +14,7 @@ ironwmi create server.example.com Win32_Environment Name=Example "UserName=<SYST
 ironwmi set server.example.com 'Win32_Environment.Name="Example",UserName="<SYSTEM>"' VariableValue=2 -u 'EXAMPLE\alice'
 ironwmi delete server.example.com 'Win32_Environment.Name="Example",UserName="<SYSTEM>"' -u 'EXAMPLE\alice'
 ironwmi identify server.example.com
+ironwmi query server.example.com "SELECT * FROM Win32_Bios" -u alice@EXAMPLE.COM --auth kerberos -t winrm --kdc https://gateway.example.com/KdcProxy --kdc-ca ca.pem
 ironwmi associators server.example.com 'Win32_Service.Name="Winmgmt"' --assoc-class Win32_DependentService --role Dependent -u 'EXAMPLE\alice' -t winrm
 ```
 
@@ -25,5 +26,10 @@ instances are headed by the object path built from the key properties of their c
 `CREATE_ONLY` / `UPDATE_ONLY`, over WinRM `set` gets the instance and puts it back whole with the new values,
 as `winrm set` does. `associators` and `references` run `ASSOCIATORS OF` / `REFERENCES OF` over DCOM and the WS-Management
 association filter over WinRM.
+
+`--kdc` takes a KDC proxy URL ([MS-KKDCP]) as well as `tcp://` / `udp://` over the WinRM transports;
+`--kdc-ca` is the CA its certificate is trusted through (over `-t https`, `--ca` serves when it is not given).
+
+[MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
 
 The tests run the binary against [ironwmi-server](../ironwmi-server), without Windows.

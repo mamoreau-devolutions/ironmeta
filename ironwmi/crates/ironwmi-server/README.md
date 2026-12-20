@@ -36,3 +36,9 @@ let client = WinRmClient::connect_ntlm(&server.address().to_string(), credential
 ```
 
 `Responder` is the sans-I/O part: request envelope in, response envelope out.
+
+`KdcProxyServer` is a KDC proxy ([MS-KKDCP]) for tests: it takes `KDC-PROXY-MESSAGE`s POSTed over HTTP or
+HTTPS (`start_tls` with a certificate chain), relays the Kerberos message inside to a KDC over TCP, and counts
+what it relayed, so a test can check that a client went through it.
+
+[MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/

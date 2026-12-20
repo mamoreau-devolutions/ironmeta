@@ -15,10 +15,14 @@ mod credssp;
 #[cfg(feature = "winrm")]
 mod http_auth;
 #[cfg(feature = "winrm")]
+mod kdc;
+#[cfg(feature = "winrm")]
+pub use kdc::KdcProxyConfig;
+#[cfg(feature = "winrm")]
 pub mod winrm;
 #[cfg(feature = "winrm")]
 pub use ironwmi_wsman as wsman;
 #[cfg(feature = "winrm-tls")]
 pub use winrm::identify_https;
 #[cfg(feature = "winrm")]
-pub use winrm::{WinRmClient, WinRmSubscription, identify};
+pub use winrm::{WinRmClient, WinRmConnector, WinRmSubscription, identify};

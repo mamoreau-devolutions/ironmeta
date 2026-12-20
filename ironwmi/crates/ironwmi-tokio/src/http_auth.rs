@@ -11,7 +11,7 @@ use ironmsrpc_tokio::connector::sspi::{
     EncryptionFlags, Kerberos, KerberosConfig, Negotiate, NegotiateConfig, Ntlm, SecurityBuffer, SecurityBufferRef,
     SecurityStatus, Sspi as _, SspiImpl as _, Username,
 };
-use ironmsrpc_tokio::connector::{AuthPackage, Credentials, KdcClient};
+use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
 use ironwmi_wsman::encryption::Protocol;
 
 use crate::error::{Error, Result};
@@ -35,8 +35,12 @@ pub(crate) struct HttpSecurity {
 }
 
 impl HttpSecurity {
-    /// A client context for the SPN `target` (`HTTP/server.example.com`).
-    pub(crate) fn new(credentials: &Credentials, target: String) -> Result<Self> {
+    /// A client context for the SPN `target` (`HTTP/server.example.com`); `network` reaches the KDC.
+    pub(crate) fn new(
+        credentials: &Credentials,
+        target: String,
+        network: Arc<dyn NetworkClient + Send + Sync>,
+    ) -> Result<Self> {
         let username = match credentials.username.split_once('\\') {
             Some((domain, user)) => Username::new_down_level_logon_name(user, domain),
             None => Username::new(&credentials.username, credentials.domain.as_deref()),
@@ -86,7 +90,7 @@ impl HttpSecurity {
             context,
             credentials: handle,
             target,
-            network: Arc::new(KdcClient),
+            network,
             complete: false,
             channel_bindings: None,
             scheme,

@@ -9,7 +9,7 @@ use ironwmi::connector::{NotificationQuery, PutInstance};
 use ironwmi::pdu::flags;
 use ironwmi::wmio::{CimValue, InstanceType};
 use ironwmi::wsman::{AssociationFilter, Instance, Value};
-use ironwmi::{AuthPackage, Credentials, WinRmClient, WmiClient};
+use ironwmi::{AuthPackage, Credentials, KdcProxyConfig, WinRmClient, WinRmConnector, WmiClient};
 
 const USAGE: &str = "\
 Usage: ironwmi <command> <host> [arguments] [options]
@@ -35,7 +35,9 @@ Options:
   -t, --transport <t>        dcom (default), winrm (HTTP, port 5985, message encryption), https (port 5986)
                              or credssp (HTTP with CredSSP, which delegates the credentials)
       --auth <package>       negotiate (default), ntlm or kerberos
-      --kdc <url>            KDC URL for Kerberos, such as tcp://dc.example.com:88
+      --kdc <url>            KDC URL for Kerberos, such as tcp://dc.example.com:88, or a KDC proxy
+                             (WinRM transports): https://gateway.example.com/KdcProxy
+      --kdc-ca <file>        trust this CA certificate (PEM or DER) for an https:// KDC proxy
       --ca <file>            HTTPS: trust this CA certificate (PEM or DER)
       --insecure             HTTPS: accept any server certificate
       --count <n>            watch: stop after n events
@@ -65,6 +67,8 @@ struct Args {
     credentials: Credentials,
     transport: Transport,
     ca: Option<Vec<u8>>,
+    /// The CA of an `https://` KDC proxy.
+    kdc_ca: Option<Vec<u8>>,
     insecure: bool,
     count: Option<usize>,
     /// WinRM operation timeout, in seconds.
@@ -83,6 +87,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut transport = Transport::Dcom;
     let mut package = AuthPackage::Negotiate;
     let mut kdc = None;
+    let mut kdc_ca = None;
     let mut ca = None;
     let mut insecure = false;
     let mut count = None;
@@ -114,6 +119,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 }
             }
             "--kdc" => kdc = Some(value(&arg)?),
+            "--kdc-ca" => {
+                let path = value(&arg)?;
+                kdc_ca = Some(std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?);
+            }
             "--ca" => {
                 let path = value(&arg)?;
                 ca = Some(std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?);
@@ -169,6 +178,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         credentials,
         transport,
         ca,
+        kdc_ca,
         insecure,
         count,
         timeout,
@@ -470,18 +480,22 @@ async fn connect(args: &Args) -> Result<Client, Box<dyn std::error::Error>> {
         Transport::Dcom => Client::Dcom(Box::new(
             WmiClient::connect(&args.host, credentials, &args.namespace).await?,
         )),
-        Transport::WinRm => Client::WinRm(Box::new(
-            WinRmClient::connect(&args.host, credentials, &args.namespace).await?,
-        )),
-        Transport::Https => {
-            let tls = tls_config(args.ca.as_deref(), args.insecure)?;
+        Transport::WinRm | Transport::Https | Transport::CredSsp => {
+            let connector = match args.transport {
+                Transport::Https => {
+                    WinRmConnector::https(&args.host, credentials, tls_config(args.ca.as_deref(), args.insecure)?)
+                }
+                Transport::CredSsp => WinRmConnector::credssp(&args.host, credentials),
+                _ => WinRmConnector::http(&args.host, credentials),
+            };
+            let kdc_proxy = KdcProxyConfig {
+                ca_certificate: args.kdc_ca.clone(),
+                ..KdcProxyConfig::default()
+            };
             Client::WinRm(Box::new(
-                WinRmClient::connect_https(&args.host, credentials, &args.namespace, tls).await?,
+                connector.with_kdc_proxy(kdc_proxy).connect(&args.namespace).await?,
             ))
         }
-        Transport::CredSsp => Client::WinRm(Box::new(
-            WinRmClient::connect_credssp(&args.host, credentials, &args.namespace).await?,
-        )),
     };
     if let (Some(seconds), Client::WinRm(client)) = (args.timeout, &mut client) {
         client.set_operation_timeout(std::time::Duration::from_secs(seconds));
