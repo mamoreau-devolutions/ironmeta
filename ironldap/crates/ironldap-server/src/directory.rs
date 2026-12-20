@@ -294,7 +294,10 @@ impl Directory {
             }
         }
         // The modify must not remove the RDN's value (an entry built in code may never have had it).
-        let had_rdn = self.entries.get(&key).is_some_and(|before| missing_rdn(before).is_none());
+        let had_rdn = self
+            .entries
+            .get(&key)
+            .is_some_and(|before| missing_rdn(before).is_none());
         if had_rdn && let Some(attr) = missing_rdn(&entry) {
             return Err(error(ResultCode::NOT_ALLOWED_ON_RDN, format!("{attr} holds the RDN")));
         }
