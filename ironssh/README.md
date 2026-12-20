@@ -27,7 +27,7 @@ protocol).
   Kerberos (`gssapi-with-mic`, [RFC 4462]) through [sspi-rs]
 - Connection: sessions (exec, shell, subsystems), pseudo-terminals, local and remote port forwarding
 - SFTP version 3 client
-- Later: a test server for self-tests
+- An in-process test server (`ServerConnector`, sans-I/O) for self-tests without a live server
 
 ## Crates
 
