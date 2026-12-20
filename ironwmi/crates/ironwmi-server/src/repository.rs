@@ -132,6 +132,19 @@ impl Repository {
             .filter(move |i| is_of(i, class))
     }
 
+    /// All the instances of `namespace`.
+    pub(crate) fn instances_in<'a>(&'a self, namespace: &str) -> impl Iterator<Item = &'a Instance> + 'a {
+        self.instances.get(&normalize(namespace)).into_iter().flatten()
+    }
+
+    /// The instance of `class` whose properties match all `selectors` (by text, ASCII case-insensitive).
+    pub(crate) fn find(&self, namespace: &str, class: &str, selectors: &[(String, String)]) -> Option<&Instance> {
+        self.instances
+            .get(&normalize(namespace))?
+            .iter()
+            .find(|i| is_of(i, class) && matches(i, selectors))
+    }
+
     /// The instance of `class` whose properties match all `selectors` (by text, ASCII case-insensitive).
     pub(crate) fn find_mut(
         &mut self,

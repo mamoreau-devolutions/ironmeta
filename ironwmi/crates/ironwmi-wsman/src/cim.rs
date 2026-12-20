@@ -48,7 +48,8 @@ pub struct Reference {
 }
 
 impl Reference {
-    pub(crate) fn from_element(element: &Element) -> Option<Self> {
+    /// Reads an endpoint reference: the element that holds `a:Address` and `a:ReferenceParameters`.
+    pub fn from_element(element: &Element) -> Option<Self> {
         let parameters = element.child("ReferenceParameters")?;
         Some(Self {
             address: element
@@ -262,6 +263,45 @@ impl Value {
 }
 
 impl Reference {
+    /// The WS-Addressing anonymous address, used when a reference names no endpoint.
+    pub const ANONYMOUS: &'static str = "http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous";
+
+    /// A reference to the instance of `class` in the WMI `namespace` with the key values `selectors`.
+    pub fn new(namespace: &str, class: &str, selectors: &[(&str, &str)]) -> Self {
+        Self {
+            address: Self::ANONYMOUS.to_owned(),
+            resource_uri: crate::wmi_resource_uri(namespace, class),
+            selectors: selectors
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        }
+    }
+
+    /// The content of an `a:EndpointReference` for the reference: `a:Address` and `a:ReferenceParameters`.
+    pub fn epr_xml(&self) -> String {
+        let address = if self.address.is_empty() {
+            Self::ANONYMOUS
+        } else {
+            &self.address
+        };
+        let mut x = format!(
+            "<a:Address>{}</a:Address><a:ReferenceParameters><w:ResourceURI>{}</w:ResourceURI><w:SelectorSet>",
+            escape(address),
+            escape(&self.resource_uri)
+        );
+        for (key, value) in &self.selectors {
+            let _ = write!(
+                x,
+                r#"<w:Selector Name="{}">{}</w:Selector>"#,
+                escape(key),
+                escape(value)
+            );
+        }
+        x.push_str("</w:SelectorSet></a:ReferenceParameters>");
+        x
+    }
+
     /// A WMI object path for the reference: `Class.Key="value",...`.
     pub fn to_path(&self) -> String {
         let mut path = self.class_name().to_owned();
@@ -301,21 +341,7 @@ fn write_value(x: &mut String, prefix: &str, depth: usize, name: &str, value: &V
             }
         }
         Value::Reference(reference) => {
-            let _ = write!(
-                x,
-                "<{prefix}:{name}><a:Address>{}</a:Address><a:ReferenceParameters><w:ResourceURI>{}</w:ResourceURI><w:SelectorSet>",
-                escape(&reference.address),
-                escape(&reference.resource_uri)
-            );
-            for (key, value) in &reference.selectors {
-                let _ = write!(
-                    x,
-                    r#"<w:Selector Name="{}">{}</w:Selector>"#,
-                    escape(key),
-                    escape(value)
-                );
-            }
-            let _ = write!(x, "</w:SelectorSet></a:ReferenceParameters></{prefix}:{name}>");
+            let _ = write!(x, "<{prefix}:{name}>{}</{prefix}:{name}>", reference.epr_xml());
         }
         Value::Instance(instance) => {
             let class = instance.class_name.as_deref().unwrap_or(name);

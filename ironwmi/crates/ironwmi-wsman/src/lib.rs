@@ -10,6 +10,6 @@ pub mod xml;
 
 pub use cim::{Instance, Reference, Value, instance_xml};
 pub use error::{Error, Fault, Result};
-pub use request::{Request, Settings, wmi_resource_uri};
+pub use request::{AssociationFilter, AssociationKind, Request, Settings, wmi_resource_uri};
 pub use response::EnumerationPage;
 pub use schema::{ClassSchema, MethodSchema, PropertySchema, TypedInstance};

@@ -395,3 +395,64 @@ async fn process_creation_event_over_winrm() {
     assert!(seen, "no creation event for process {pid}");
     client.close().await.expect("close");
 }
+
+/// Association queries: what Winmgmt depends on (RpcSs), and the `Win32_DependentService` associations that
+/// refer to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn associations_over_winrm() {
+    use ironwmi_tokio::wsman::AssociationFilter;
+    let Some(mut client) = connect().await else { return };
+    let antecedents = client
+        .associators(
+            "Win32_Service",
+            &[("Name", "Winmgmt")],
+            &AssociationFilter {
+                association_class: Some("Win32_DependentService".into()),
+                role: Some("Dependent".into()),
+                ..AssociationFilter::default()
+            },
+        )
+        .await
+        .expect("associators");
+    assert!(
+        antecedents.iter().any(|s| s.text("Name") == Some("RpcSs")),
+        "{antecedents:?}"
+    );
+    assert!(
+        antecedents
+            .iter()
+            .all(|s| s.class_name.as_deref() == Some("Win32_Service"))
+    );
+
+    let all = client
+        .associators("Win32_Service", &[("Name", "Winmgmt")], &AssociationFilter::default())
+        .await
+        .expect("unfiltered associators");
+    assert!(all.len() >= antecedents.len());
+
+    let references = client
+        .references(
+            "Win32_Service",
+            &[("Name", "Winmgmt")],
+            &AssociationFilter {
+                result_class: Some("Win32_DependentService".into()),
+                ..AssociationFilter::default()
+            },
+        )
+        .await
+        .expect("references");
+    assert!(!references.is_empty());
+    for association in &references {
+        assert_eq!(association.class_name.as_deref(), Some("Win32_DependentService"));
+        let names: Vec<String> = ["Antecedent", "Dependent"]
+            .iter()
+            .filter_map(|role| match association.get(role) {
+                Some(Value::Reference(reference)) => Some(reference.to_path()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names.len(), 2, "{association:?}");
+        assert!(names.iter().any(|path| path.contains("\"Winmgmt\"")), "{names:?}");
+    }
+    client.close().await.expect("close");
+}

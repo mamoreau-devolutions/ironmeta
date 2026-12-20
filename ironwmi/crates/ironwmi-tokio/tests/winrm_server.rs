@@ -333,3 +333,119 @@ async fn typed_values_from_class_definitions() {
     assert!(missing.is_err());
     client.close().await.expect("close");
 }
+
+/// Association queries (DSP0227 8.2): services and their `Win32_DependentService` associations.
+#[tokio::test(flavor = "multi_thread")]
+async fn associations() {
+    use ironwmi_tokio::wsman::{AssociationFilter, Reference};
+    let service = |name: &str| Instance::new("Win32_Service", "").with("Name", Value::Text(name.into()));
+    let reference = |class: &str, name: &str| Value::Reference(Reference::new(NAMESPACE, class, &[("Name", name)]));
+    let dependency = |antecedent: &str, dependent: &str| {
+        Instance::new("Win32_DependentService", "")
+            .with("Antecedent", reference("Win32_Service", antecedent))
+            .with("Dependent", reference("Win32_Service", dependent))
+    };
+    let mut repository = Repository::new();
+    for name in ["Winmgmt", "RpcSs", "RpcEptMapper", "Other"] {
+        repository.add(NAMESPACE, service(name));
+    }
+    repository.add(
+        NAMESPACE,
+        Instance::new("Win32_ComputerSystem", "").with("Name", Value::Text("HOST".into())),
+    );
+    repository.add(NAMESPACE, dependency("RpcSs", "Winmgmt"));
+    repository.add(NAMESPACE, dependency("RpcEptMapper", "RpcSs"));
+    repository.add(NAMESPACE, dependency("Winmgmt", "Other"));
+    repository.add(
+        NAMESPACE,
+        Instance::new("Win32_SystemServices", "")
+            .with("GroupComponent", reference("Win32_ComputerSystem", "HOST"))
+            .with("PartComponent", reference("Win32_Service", "Winmgmt")),
+    );
+    let server = WinRmServer::start(ServerConfig::with_user("alice", "s3cret!"), repository)
+        .await
+        .expect("start the server");
+    let mut client = connect(&server).await;
+    let winmgmt = [("Name", "winmgmt")];
+    let names = |instances: &[Instance]| {
+        let mut names: Vec<String> = instances
+            .iter()
+            .map(|i| i.text("Name").unwrap_or_default().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let all = client
+        .associators("Win32_Service", &winmgmt, &AssociationFilter::default())
+        .await
+        .expect("associators");
+    assert_eq!(names(&all), ["HOST", "Other", "RpcSs"]);
+    let filter =
+        |association: Option<&str>, role: Option<&str>, result_class: Option<&str>, result_role: Option<&str>| {
+            AssociationFilter {
+                association_class: association.map(Into::into),
+                role: role.map(Into::into),
+                result_class: result_class.map(Into::into),
+                result_role: result_role.map(Into::into),
+            }
+        };
+    let antecedents = client
+        .associators(
+            "Win32_Service",
+            &winmgmt,
+            &filter(Some("Win32_DependentService"), Some("Dependent"), None, None),
+        )
+        .await
+        .expect("antecedents");
+    assert_eq!(names(&antecedents), ["RpcSs"]);
+    let dependents = client
+        .associators("Win32_Service", &winmgmt, &filter(None, None, None, Some("Dependent")))
+        .await
+        .expect("dependents");
+    assert_eq!(names(&dependents), ["Other"]);
+    let systems = client
+        .associators(
+            "Win32_Service",
+            &winmgmt,
+            &filter(None, None, Some("Win32_ComputerSystem"), None),
+        )
+        .await
+        .expect("computer systems");
+    assert_eq!(systems[0].class_name.as_deref(), Some("Win32_ComputerSystem"));
+    assert_eq!(systems.len(), 1);
+
+    let references = client
+        .references(
+            "Win32_Service",
+            &winmgmt,
+            &filter(None, None, Some("Win32_DependentService"), None),
+        )
+        .await
+        .expect("references");
+    assert_eq!(references.len(), 2);
+    assert!(
+        references
+            .iter()
+            .all(|r| matches!(r.get("Antecedent"), Some(Value::Reference(_))))
+    );
+    let as_dependent = client
+        .references("Win32_Service", &winmgmt, &filter(None, Some("Dependent"), None, None))
+        .await
+        .expect("references by role");
+    assert_eq!(as_dependent.len(), 1);
+    let Some(Value::Reference(antecedent)) = as_dependent[0].get("Antecedent") else {
+        panic!("{as_dependent:?}");
+    };
+    assert_eq!(antecedent.to_path(), r#"Win32_Service.Name="RpcSs""#);
+
+    let none = client
+        .associators(
+            "Win32_Service",
+            &[("Name", "NoSuchService")],
+            &AssociationFilter::default(),
+        )
+        .await
+        .expect("no associators");
+    assert!(none.is_empty());
+}

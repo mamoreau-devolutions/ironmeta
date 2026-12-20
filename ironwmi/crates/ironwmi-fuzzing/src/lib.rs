@@ -192,6 +192,26 @@ pub fn server_request(data: &[u8]) {
             .with("Name", Value::Text("cmd.exe".into()))
             .with("Handle", Value::Text("4".into())),
     );
+    repository.add(
+        "root\\cimv2",
+        Instance::new("Win32_SessionProcess", "")
+            .with(
+                "Dependent",
+                Value::Reference(ironwmi_wsman::Reference::new(
+                    "root\\cimv2",
+                    "Win32_Process",
+                    &[("Handle", "4")],
+                )),
+            )
+            .with(
+                "Antecedent",
+                Value::Reference(ironwmi_wsman::Reference::new(
+                    "root\\cimv2",
+                    "Win32_LogonSession",
+                    &[("LogonId", "1")],
+                )),
+            ),
+    );
     let mut responder = ironwmi_server::Responder::new(Arc::new(Mutex::new(repository)));
     let response = responder.respond(request);
     if let Err(e) = response::body(&response) {

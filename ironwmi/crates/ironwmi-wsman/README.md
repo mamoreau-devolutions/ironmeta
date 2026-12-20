@@ -6,6 +6,9 @@ request envelopes and parses responses; the HTTP transport and authentication li
 - `request`: SOAP envelopes for WS-Transfer `Get` / `Put` / `Create` / `Delete`, WS-Enumeration `Enumerate`
   (WQL filter dialect, optimized enumeration), `Pull` and `Release`, and method calls (custom actions with a
   `Method_INPUT` body). `wmi_resource_uri` builds CIM resource URIs from a namespace and a class.
+- Association queries (DSP0227 8.2): `request::enumerate_associated` with an `AssociationKind`
+  (associators or references) and an `AssociationFilter` (association class, roles, result class), around
+  a `Reference` (`Reference::new(namespace, class, selectors)`).
 - WS-Eventing with pull delivery: `request::subscribe_wql` (WQL event query on the all-classes resource URI),
   `pull_events` (with `MaxTime`) and `unsubscribe` (to the subscription manager, with its `wse:Identifier`);
   `response::Subscription` and `response::events` (a `w:TimedOut` fault is an empty page).

@@ -3,7 +3,10 @@
 
 use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
 use ironwmi_wsman::encryption;
-use ironwmi_wsman::{EnumerationPage, Instance, Reference, Request, Settings, Value, request, response};
+use ironwmi_wsman::{
+    AssociationFilter, AssociationKind, EnumerationPage, Instance, Reference, Request, Settings, Value, request,
+    response,
+};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
@@ -362,8 +365,51 @@ impl WinRmClient {
     /// Runs a WQL query and returns all its instances (`Enumerate`, then `Pull` until the end).
     pub async fn query(&mut self, wql: &str) -> Result<Vec<Instance>> {
         let enumerate = request::enumerate_wql(&self.namespace, wql, self.batch_size);
+        self.enumerate_all(&enumerate).await
+    }
+
+    /// The instances associated with the instance of `class` with `selectors`, like WQL `ASSOCIATORS OF`
+    /// (DSP0227 association query).
+    pub async fn associators(
+        &mut self,
+        class: &str,
+        selectors: &[(&str, &str)],
+        filter: &AssociationFilter,
+    ) -> Result<Vec<Instance>> {
+        let object = Reference::new(&self.namespace, class, selectors);
+        let enumerate = request::enumerate_associated(
+            &self.namespace,
+            &object,
+            AssociationKind::Associators,
+            filter,
+            self.batch_size,
+        );
+        self.enumerate_all(&enumerate).await
+    }
+
+    /// The association instances that refer to the instance of `class` with `selectors`, like WQL
+    /// `REFERENCES OF` (DSP0227 association query).
+    pub async fn references(
+        &mut self,
+        class: &str,
+        selectors: &[(&str, &str)],
+        filter: &AssociationFilter,
+    ) -> Result<Vec<Instance>> {
+        let object = Reference::new(&self.namespace, class, selectors);
+        let enumerate = request::enumerate_associated(
+            &self.namespace,
+            &object,
+            AssociationKind::References,
+            filter,
+            self.batch_size,
+        );
+        self.enumerate_all(&enumerate).await
+    }
+
+    /// Sends an `Enumerate`, then `Pull`s until the end.
+    async fn enumerate_all(&mut self, enumerate: &Request) -> Result<Vec<Instance>> {
         let resource_uri = enumerate.resource_uri.clone();
-        let mut page = EnumerationPage::decode(&self.send(&enumerate).await?).map_err(Error::WsMan)?;
+        let mut page = EnumerationPage::decode(&self.send(enumerate).await?).map_err(Error::WsMan)?;
         let mut instances = core::mem::take(&mut page.items);
         while let Some(context) = page.context.take() {
             let pull = request::pull(&resource_uri, &context, self.batch_size);

@@ -211,6 +211,76 @@ pub fn enumerate_wql(namespace: &str, query: &str, max_elements: u32) -> Request
     )
 }
 
+/// The association query dialect of the WS-Management CIM binding (DSP0227 8.2), which WinRM supports on
+/// CIM resource URIs ([MS-WSMV] 3.1.4.1.13).
+pub const ASSOCIATION_DIALECT: &str = "http://schemas.dmtf.org/wbem/wsman/1/cimbinding/associationFilter";
+
+/// The namespace of the WS-Management CIM binding elements (`wsmb`).
+pub const CIM_BINDING: &str = "http://schemas.dmtf.org/wbem/wsman/1/cimbinding.xsd";
+
+/// What an association query returns, like WQL `ASSOCIATORS OF` and `REFERENCES OF`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssociationKind {
+    /// The instances associated with the object (`wsmb:AssociatedInstances`).
+    Associators,
+    /// The association instances that refer to the object (`wsmb:AssociationInstances`).
+    References,
+}
+
+/// The optional conditions of an association query (DSP0227 8.2.1): each one left `None` is not applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssociationFilter {
+    /// The association class through which the instances are associated (associators only; for
+    /// references, use `result_class`).
+    pub association_class: Option<String>,
+    /// The role of the object in the association.
+    pub role: Option<String>,
+    /// The class of the results: the associated class, or for references the association class.
+    pub result_class: Option<String>,
+    /// The role of the results in the association (associators only).
+    pub result_role: Option<String>,
+}
+
+/// WS-Enumeration `Enumerate` of the instances associated with `object`, or of the associations that refer
+/// to it, in `namespace` (DSP0227 8.2).
+pub fn enumerate_associated(
+    namespace: &str,
+    object: &crate::Reference,
+    kind: AssociationKind,
+    filter: &AssociationFilter,
+    max_elements: u32,
+) -> Request {
+    let mut conditions = String::new();
+    let mut condition = |name: &str, value: &Option<String>| {
+        if let Some(value) = value {
+            let _ = write!(conditions, "<b:{name}>{}</b:{name}>", escape(value));
+        }
+    };
+    let element = match kind {
+        AssociationKind::Associators => {
+            condition("AssociationClassName", &filter.association_class);
+            condition("Role", &filter.role);
+            condition("ResultClassName", &filter.result_class);
+            condition("ResultRole", &filter.result_role);
+            "AssociatedInstances"
+        }
+        AssociationKind::References => {
+            condition("ResultClassName", &filter.result_class);
+            condition("Role", &filter.role);
+            "AssociationInstances"
+        }
+    };
+    request(
+        &wmi_resource_uri(namespace, "*"),
+        action::ENUMERATE,
+        &[],
+        format!(
+            r#"<n:Enumerate><w:OptimizeEnumeration/><w:MaxElements>{max_elements}</w:MaxElements><w:Filter Dialect="{ASSOCIATION_DIALECT}"><b:{element} xmlns:b="{CIM_BINDING}"><b:Object>{}</b:Object>{conditions}</b:{element}></w:Filter></n:Enumerate>"#,
+            object.epr_xml()
+        ),
+    )
+}
+
 /// WS-Enumeration `Enumerate` of all the instances of the class at `resource_uri`.
 pub fn enumerate(resource_uri: &str, max_elements: u32) -> Request {
     request(

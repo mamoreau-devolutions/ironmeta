@@ -107,6 +107,12 @@ properties in the namespace of the class's resource URI), and method calls carry
 parameter" (21) for any embedded instance. This was found by comparing with the CIM cmdlets' requests in the
 WinRM analytic log; MS-WSMV does not document the option.
 
+`associators` and `references` enumerate with the association filter of the WS-Management CIM binding
+(DSP0227 8.2, `b:AssociatedInstances` / `b:AssociationInstances` around the object's endpoint reference),
+which WinRM supports on CIM resource URIs ([MS-WSMV] 3.1.4.1.13) and which `Get-CimAssociatedInstance` uses.
+WinRM's WQL dialect also accepts `ASSOCIATORS OF` and `REFERENCES OF` queries; the filter needs no object
+path quoting.
+
 Event queries use WS-Eventing with pull delivery (`subscribe`, `next_events`, `unsubscribe`): WinRM returns
 the subscription manager's `Identifier` in WS-Addressing reference properties, without a resource URI, so
 `Unsubscribe` goes to the subscription's own resource URI with that identifier as a header.

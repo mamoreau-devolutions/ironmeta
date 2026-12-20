@@ -175,6 +175,18 @@ fn requests() -> Vec<Vec<u8>> {
             "SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance.Name = 'x'",
         ),
         request::get_class("root\\cimv2", "Win32_Process"),
+        request::enumerate_associated(
+            "root\\cimv2",
+            &ironwmi_wsman::Reference::new("root\\cimv2", "Win32_Process", &[("Handle", "4")]),
+            ironwmi_wsman::AssociationKind::Associators,
+            &ironwmi_wsman::AssociationFilter {
+                association_class: Some("Win32_SessionProcess".into()),
+                role: Some("Dependent".into()),
+                result_class: Some("Win32_LogonSession".into()),
+                result_role: Some("Antecedent".into()),
+            },
+            10,
+        ),
     ]
     .iter()
     .map(|r| r.envelope(&settings, "uuid:1").into_bytes())

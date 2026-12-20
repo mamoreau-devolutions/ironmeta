@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ironwmi_wsman::cim::properties_xml;
-use ironwmi_wsman::request::{CIM_XML_SCHEMA_URI, WMI_RESOURCE_PREFIX, WQL_DIALECT, action, ns};
+use ironwmi_wsman::request::{ASSOCIATION_DIALECT, CIM_XML_SCHEMA_URI, WMI_RESOURCE_PREFIX, WQL_DIALECT, action, ns};
 use ironwmi_wsman::xml::{Element, escape, parse};
 use ironwmi_wsman::{Fault, Instance, Reference, Value, wmi_resource_uri};
 
@@ -112,24 +112,6 @@ fn instance_body(instance: &Instance, resource_uri: &str) -> String {
             )
         }
     }
-}
-
-fn reference_xml(reference: &Reference) -> String {
-    let mut x = format!(
-        "<a:Address>{}</a:Address><a:ReferenceParameters><w:ResourceURI>{}</w:ResourceURI><w:SelectorSet>",
-        escape(&reference.address),
-        escape(&reference.resource_uri)
-    );
-    for (name, value) in &reference.selectors {
-        let _ = write!(
-            x,
-            r#"<w:Selector Name="{}">{}</w:Selector>"#,
-            escape(name),
-            escape(value)
-        );
-    }
-    x.push_str("</w:SelectorSet></a:ReferenceParameters>");
-    x
 }
 
 impl Responder {
@@ -273,7 +255,7 @@ impl Responder {
                 };
                 Ok(format!(
                     "<t:ResourceCreated>{}</t:ResourceCreated>",
-                    reference_xml(&reference)
+                    reference.epr_xml()
                 ))
             }
             action::ENUMERATE => self.enumerate(header, body),
@@ -316,6 +298,10 @@ impl Responder {
             .ok_or_else(|| fault("s:Sender", "w:SchemaValidationError", "no n:Enumerate", None))?;
         let (namespace, class) = split_resource_uri(&header.resource_uri)?;
         let query = match enumerate.child("Filter") {
+            Some(filter) if filter.attribute("Dialect") == Some(ASSOCIATION_DIALECT) => {
+                let items = self.associations(&namespace, filter)?;
+                return Ok(self.start_enumeration(enumerate, items));
+            }
             Some(filter) => {
                 if filter.attribute("Dialect") != Some(WQL_DIALECT) {
                     return Err(fault(
@@ -347,17 +333,107 @@ impl Responder {
             .filter(|i| query.selects(i))
             .map(|i| instance_body(&query.project(i), &uri))
             .collect();
+        Ok(self.start_enumeration(enumerate, items))
+    }
+
+    /// Keeps `items` as a new enumeration and answers the `Enumerate` with its first page (optimized
+    /// enumeration) or its context.
+    fn start_enumeration(&mut self, enumerate: &Element, items: Vec<String>) -> String {
         let context = self.new_id();
         self.enumerations.insert(context.clone(), Enumeration { items });
         if enumerate.child("OptimizeEnumeration").is_some() {
             let max = max_elements(enumerate);
             let page = self.page(&context, max);
-            Ok(format!("<n:EnumerateResponse>{page}</n:EnumerateResponse>"))
+            format!("<n:EnumerateResponse>{page}</n:EnumerateResponse>")
         } else {
-            Ok(format!(
-                "<n:EnumerateResponse><n:EnumerationContext>{context}</n:EnumerationContext></n:EnumerateResponse>"
-            ))
+            format!("<n:EnumerateResponse><n:EnumerationContext>{context}</n:EnumerationContext></n:EnumerateResponse>")
         }
+    }
+
+    /// An association query (DSP0227 8.2): the association instances of `namespace` with a reference to the
+    /// object, or the instances they associate it with.
+    fn associations(&mut self, namespace: &str, filter: &Element) -> Result<Vec<String>, Fault> {
+        let invalid = |reason: &str| fault("s:Sender", "w:CannotProcessFilter", reason, Some(WBEM_E_INVALID_QUERY));
+        let (query, associators) = match (
+            filter.child("AssociatedInstances"),
+            filter.child("AssociationInstances"),
+        ) {
+            (Some(query), None) => (query, true),
+            (None, Some(query)) => (query, false),
+            _ => return Err(invalid("expected one b:AssociatedInstances or b:AssociationInstances")),
+        };
+        let object = query
+            .child("Object")
+            .and_then(Reference::from_element)
+            .ok_or_else(|| invalid("no valid b:Object"))?;
+        let condition = |name: &str| query.child(name).map(|e| e.text.trim().to_owned());
+        let role = condition("Role");
+        let result_class = condition("ResultClassName");
+        let (association_class, result_role) = if associators {
+            (condition("AssociationClassName"), condition("ResultRole"))
+        } else {
+            (None, None)
+        };
+        let same = |a: &Option<String>, b: &str| a.as_ref().is_none_or(|a| a.eq_ignore_ascii_case(b));
+        let refers_to_object = |reference: &Reference| {
+            reference.class_name().eq_ignore_ascii_case(object.class_name())
+                && reference.selectors.len() == object.selectors.len()
+                && object.selectors.iter().all(|(name, value)| {
+                    reference
+                        .selectors
+                        .iter()
+                        .any(|(n, v)| n.eq_ignore_ascii_case(name) && v.eq_ignore_ascii_case(value))
+                })
+        };
+        let repository = self.repository();
+        let mut items = Vec::new();
+        let mut seen = Vec::new();
+        for association in repository.instances_in(namespace) {
+            let Some(association_name) = association.class_name.as_deref() else {
+                continue;
+            };
+            // The role through which the association refers to the object.
+            let Some((object_role, _)) = association
+                .properties
+                .iter()
+                .find(|(name, value)| matches!(value, Value::Reference(r) if refers_to_object(r)) && same(&role, name))
+            else {
+                continue;
+            };
+            if !associators {
+                if same(&result_class, association_name) {
+                    items.push(instance_body(
+                        association,
+                        &wmi_resource_uri(namespace, association_name),
+                    ));
+                }
+                continue;
+            }
+            if !same(&association_class, association_name) {
+                continue;
+            }
+            for (name, value) in &association.properties {
+                let Value::Reference(other) = value else { continue };
+                if name.eq_ignore_ascii_case(object_role)
+                    || !same(&result_role, name)
+                    || !same(&result_class, other.class_name())
+                {
+                    continue;
+                }
+                let Some(instance) = repository.find(namespace, other.class_name(), &other.selectors) else {
+                    continue;
+                };
+                let path = other.to_path().to_ascii_lowercase();
+                if !seen.contains(&path) {
+                    seen.push(path);
+                    items.push(instance_body(
+                        instance,
+                        &wmi_resource_uri(namespace, other.class_name()),
+                    ));
+                }
+            }
+        }
+        Ok(items)
     }
 
     /// The next `max` items of the enumeration `context`, with the context or the end of sequence.
