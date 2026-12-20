@@ -13,10 +13,11 @@ use ironssh_crypto::{Curve25519, HostKey, PacketOpener, PacketSealer, SessionKey
 use ironssh_pdu::kex::{KEX_STRICT_C, KEX_STRICT_S};
 use ironssh_pdu::transport::{SERVICE_CONNECTION, SERVICE_USERAUTH};
 use ironssh_pdu::{
-    AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelFailure, ChannelOpen, ChannelOpenConfirmation,
-    ChannelOpenFailure, ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind, ChannelSuccess, ChannelType,
-    ChannelWindowAdjust, DecodeErrorKind, GlobalRequestKind, Identification, KexEcdhInit, KexInit, Message, NameList,
-    RequestSuccess, ServiceAccept, UserauthFailure, VersionLine, encode_vec, read_version_line,
+    AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelExtendedData, ChannelFailure, ChannelOpen,
+    ChannelOpenConfirmation, ChannelOpenFailure, ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind,
+    ChannelSuccess, ChannelType, ChannelWindowAdjust, DecodeErrorKind, GlobalRequestKind, Identification, KexEcdhInit,
+    KexInit, Message, NameList, RequestSuccess, ServiceAccept, UserauthFailure, UserauthPkOk, VersionLine, encode_vec,
+    read_version_line,
 };
 
 use crate::negotiate::{NegotiatedAlgorithms, negotiate};
@@ -28,6 +29,8 @@ const HOST_KEY_ALGORITHM: &str = "ssh-ed25519";
 const LOCAL_WINDOW: u32 = 1 << 20;
 const LOCAL_MAX_PACKET: u32 = 32 * 1024;
 const MAX_PREAMBLE: usize = 64 * 1024;
+/// `SSH_EXTENDED_DATA_STDERR`.
+const EXTENDED_DATA_STDERR: u32 = 1;
 
 /// What the test server accepts.
 #[derive(Debug, Clone)]
@@ -48,6 +51,11 @@ pub struct ServerConfig {
     /// Whether `auth-agent-req@openssh.com` is accepted; the application then opens agent channels with
     /// [`ServerConnector::open_agent`].
     pub allow_agent_forwarding: bool,
+    /// Proxy mode: authentication, channel opens, channel requests and global requests become events
+    /// ([`ServerEvent::AuthRequest`], [`ServerEvent::ChannelOpenRequest`], [`ServerEvent::ChannelRequest`],
+    /// [`ServerEvent::GlobalRequest`]) for the application to answer, instead of the fixed lists and
+    /// behaviours above (which are then unused).
+    pub delegate: bool,
     /// Ciphers and MACs offered (the key exchange and host key algorithms are fixed).
     pub algorithms: Algorithms,
 }
@@ -62,7 +70,29 @@ impl ServerConfig {
             direct_tcpip_targets: Vec::new(),
             allow_tcpip_forward: false,
             allow_agent_forwarding: false,
+            delegate: false,
             algorithms: Algorithms::default(),
+        }
+    }
+}
+
+/// A login attempt the application decides on, in [`ServerConfig::delegate`] mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthAttempt {
+    Password(String),
+    /// A public key whose signature already verified (the key itself is for the application to judge).
+    PublicKey {
+        algorithm: String,
+        public_key: Vec<u8>,
+    },
+}
+
+impl AuthAttempt {
+    /// The method name (`password`, `publickey`).
+    pub fn method(&self) -> &'static str {
+        match self {
+            Self::Password(_) => "password",
+            Self::PublicKey { .. } => "publickey",
         }
     }
 }
@@ -96,6 +126,33 @@ pub enum ServerEvent {
     CancelTcpipForward {
         address: String,
         port: u32,
+    },
+    /// Delegate mode: answer with [`ServerConnector::accept_auth`] or [`ServerConnector::reject_auth`].
+    AuthRequest {
+        user: String,
+        attempt: AuthAttempt,
+    },
+    /// Delegate mode: answer with [`ServerConnector::accept_channel`] or [`ServerConnector::reject_channel`].
+    ChannelOpenRequest {
+        channel: ChannelId,
+        channel_type: ChannelType,
+    },
+    /// Delegate mode: answer with [`ServerConnector::request_reply`] when `want_reply` is set, in order.
+    ChannelRequest {
+        channel: ChannelId,
+        request: ChannelRequestKind,
+        want_reply: bool,
+    },
+    /// Delegate mode: answer with [`ServerConnector::global_reply`] when `want_reply` is set, in order.
+    GlobalRequest {
+        request: GlobalRequestKind,
+        want_reply: bool,
+    },
+    /// Extended (standard error) data from the client (rare).
+    ExtendedData {
+        channel: ChannelId,
+        data_type_code: u32,
+        data: Vec<u8>,
     },
     /// A session asked for agent forwarding (accepted).
     AgentForwardingRequested(ChannelId),
@@ -145,6 +202,7 @@ struct Channel {
     /// Bytes received since the last window adjust.
     consumed: u32,
     pending: VecDeque<u8>,
+    pending_stderr: VecDeque<u8>,
     eof_requested: bool,
     eof_sent: bool,
     close_requested: bool,
@@ -169,6 +227,10 @@ pub struct ServerConnector {
     channels: BTreeMap<u32, Channel>,
     /// Bound `tcpip-forward` addresses and ports.
     forwards: Vec<(String, u32)>,
+    /// Delegate mode: the login being decided (user and method).
+    pending_auth: Option<(String, &'static str)>,
+    /// Delegate mode: channel opens being decided, by the local number reserved for them.
+    pending_opens: BTreeMap<u32, ChannelOpen>,
     /// Sessions that asked for agent forwarding.
     agent_sessions: BTreeSet<u32>,
     next_forward_port: u32,
@@ -200,6 +262,8 @@ impl ServerConnector {
             channels: BTreeMap::new(),
             forwards: Vec::new(),
             agent_sessions: BTreeSet::new(),
+            pending_auth: None,
+            pending_opens: BTreeMap::new(),
             next_forward_port: 40000,
             events: VecDeque::new(),
         };
@@ -301,6 +365,7 @@ impl ServerConnector {
         }
         open.close_sent = true;
         open.pending.clear();
+        open.pending_stderr.clear();
         let remote_id = open.remote_id;
         self.send(&Message::ChannelClose(ChannelClose {
             recipient_channel: remote_id,
@@ -355,6 +420,7 @@ impl ServerConnector {
                 remote_max_packet: 1,
                 consumed: 0,
                 pending: VecDeque::new(),
+                pending_stderr: VecDeque::new(),
                 eof_requested: false,
                 eof_sent: false,
                 close_requested: false,
@@ -484,6 +550,13 @@ impl ServerConnector {
             }
             Message::UserauthRequest(request) => self.handle_userauth(request),
             _ if !self.authenticated => Err(ConnectorError::protocol("a message before authentication")),
+            Message::GlobalRequest(request) if self.config.delegate => {
+                self.events.push_back(ServerEvent::GlobalRequest {
+                    request: request.request,
+                    want_reply: request.want_reply,
+                });
+                Ok(())
+            }
             Message::GlobalRequest(request) => {
                 let (reply, event) = match request.request {
                     GlobalRequestKind::TcpipForward {
@@ -562,6 +635,18 @@ impl ServerConnector {
                 self.events.push_back(ServerEvent::ChannelRefused(ChannelId(id)));
                 Ok(())
             }
+            Message::ChannelOpen(open) if self.config.delegate => {
+                // The number is reserved now, so the application can name the channel in its answer.
+                let id = (0..=u32::MAX)
+                    .find(|id| !self.channels.contains_key(id) && !self.pending_opens.contains_key(id))
+                    .ok_or_else(|| ConnectorError::protocol("no channel number left"))?;
+                self.events.push_back(ServerEvent::ChannelOpenRequest {
+                    channel: ChannelId(id),
+                    channel_type: open.channel_type.clone(),
+                });
+                self.pending_opens.insert(id, open);
+                Ok(())
+            }
             Message::ChannelOpen(open) => {
                 let refusal = match &open.channel_type {
                     ChannelType::Session => None,
@@ -600,6 +685,7 @@ impl ServerConnector {
                         remote_max_packet: open.maximum_packet_size.max(1),
                         consumed: 0,
                         pending: VecDeque::new(),
+                        pending_stderr: VecDeque::new(),
                         eof_requested: false,
                         eof_sent: false,
                         close_requested: false,
@@ -625,6 +711,26 @@ impl ServerConnector {
                     maximum_packet_size: LOCAL_MAX_PACKET,
                     data: Vec::new(),
                 }))
+            }
+            Message::ChannelRequest(request) if self.config.delegate => {
+                let id = request.recipient_channel;
+                self.channel_mut(id)?;
+                self.events.push_back(ServerEvent::ChannelRequest {
+                    channel: ChannelId(id),
+                    request: request.request,
+                    want_reply: request.want_reply,
+                });
+                Ok(())
+            }
+            Message::ChannelExtendedData(data) => {
+                let id = data.recipient_channel;
+                self.channel_mut(id)?;
+                self.events.push_back(ServerEvent::ExtendedData {
+                    channel: ChannelId(id),
+                    data_type_code: data.data_type_code,
+                    data: data.data,
+                });
+                Ok(())
             }
             Message::ChannelRequest(request) => {
                 let id = request.recipient_channel;
@@ -809,6 +915,9 @@ impl ServerConnector {
         if self.authenticated || request.service_name != SERVICE_CONNECTION {
             return Err(ConnectorError::protocol("unexpected authentication request"));
         }
+        if self.config.delegate {
+            return self.delegate_userauth(request);
+        }
         let user = request.user_name.clone();
         let method = match &request.method {
             AuthMethod::Password(password) => self
@@ -853,6 +962,203 @@ impl ServerConnector {
         }
     }
 
+    fn delegate_userauth(&mut self, request: ironssh_pdu::UserauthRequest) -> ConnectorResult<()> {
+        if self.pending_auth.is_some() {
+            return Err(ConnectorError::protocol(
+                "an authentication request before the answer to the last",
+            ));
+        }
+        let attempt = match &request.method {
+            AuthMethod::Password(password) => Some(AuthAttempt::Password(password.password.clone())),
+            // A query: any key may be tried; the signed attempt is what the application judges.
+            AuthMethod::PublicKey {
+                algorithm,
+                public_key,
+                signature: None,
+            } => {
+                let pk_ok = UserauthPkOk {
+                    algorithm: algorithm.clone(),
+                    public_key: public_key.clone(),
+                };
+                return self.send_payload(&encode_vec(&pk_ok)?);
+            }
+            AuthMethod::PublicKey {
+                algorithm,
+                public_key,
+                signature: Some(signature),
+            } => {
+                let session_id = self.session_id.clone().unwrap_or_default();
+                let verified = request.signed_data(&session_id).is_ok_and(|data| {
+                    HostKey::parse(public_key).is_ok_and(|key| key.verify(algorithm, &data, signature).is_ok())
+                });
+                verified.then(|| AuthAttempt::PublicKey {
+                    algorithm: algorithm.clone(),
+                    public_key: public_key.clone(),
+                })
+            }
+            _ => None,
+        };
+        match attempt {
+            Some(attempt) => {
+                self.pending_auth = Some((request.user_name.clone(), attempt.method()));
+                self.events.push_back(ServerEvent::AuthRequest {
+                    user: request.user_name,
+                    attempt,
+                });
+                Ok(())
+            }
+            None => self.auth_failure(),
+        }
+    }
+
+    fn auth_failure(&mut self) -> ConnectorResult<()> {
+        self.send(&Message::UserauthFailure(UserauthFailure {
+            authentications_that_can_continue: NameList::from(["publickey", "password"]),
+            partial_success: false,
+        }))
+    }
+
+    /// Delegate mode: accepts the login of the last [`ServerEvent::AuthRequest`].
+    pub fn accept_auth(&mut self) -> ConnectorResult<()> {
+        let (user, method) = self.pending_auth.take().ok_or(ConnectorError::InvalidState {
+            reason: "no authentication request to answer",
+        })?;
+        self.authenticated = true;
+        self.send(&Message::UserauthSuccess)?;
+        self.events.push_back(ServerEvent::Authenticated {
+            user,
+            method: method.to_owned(),
+        });
+        Ok(())
+    }
+
+    /// Delegate mode: refuses the login of the last [`ServerEvent::AuthRequest`]; the client may try again.
+    pub fn reject_auth(&mut self) -> ConnectorResult<()> {
+        self.pending_auth.take().ok_or(ConnectorError::InvalidState {
+            reason: "no authentication request to answer",
+        })?;
+        self.auth_failure()
+    }
+
+    /// Delegate mode: confirms a channel of [`ServerEvent::ChannelOpenRequest`].
+    pub fn accept_channel(&mut self, channel: ChannelId) -> ConnectorResult<()> {
+        let open = self
+            .pending_opens
+            .remove(&channel.0)
+            .ok_or(ConnectorError::InvalidState {
+                reason: "no channel open request with that number",
+            })?;
+        self.channels.insert(
+            channel.0,
+            Channel {
+                confirmed: true,
+                remote_id: open.sender_channel,
+                remote_window: open.initial_window_size,
+                remote_max_packet: open.maximum_packet_size.max(1),
+                consumed: 0,
+                pending: VecDeque::new(),
+                pending_stderr: VecDeque::new(),
+                eof_requested: false,
+                eof_sent: false,
+                close_requested: false,
+                close_sent: false,
+            },
+        );
+        self.send(&Message::ChannelOpenConfirmation(ChannelOpenConfirmation {
+            recipient_channel: open.sender_channel,
+            sender_channel: channel.0,
+            initial_window_size: LOCAL_WINDOW,
+            maximum_packet_size: LOCAL_MAX_PACKET,
+            data: Vec::new(),
+        }))
+    }
+
+    /// Delegate mode: refuses a channel of [`ServerEvent::ChannelOpenRequest`].
+    pub fn reject_channel(
+        &mut self,
+        channel: ChannelId,
+        reason_code: ChannelOpenFailureReason,
+        description: &str,
+    ) -> ConnectorResult<()> {
+        let open = self
+            .pending_opens
+            .remove(&channel.0)
+            .ok_or(ConnectorError::InvalidState {
+                reason: "no channel open request with that number",
+            })?;
+        self.send(&Message::ChannelOpenFailure(ChannelOpenFailure {
+            recipient_channel: open.sender_channel,
+            reason_code,
+            description: description.to_owned(),
+            language_tag: String::new(),
+        }))
+    }
+
+    /// Delegate mode: answers a [`ServerEvent::ChannelRequest`] that wants a reply (in order, per channel).
+    pub fn request_reply(&mut self, channel: ChannelId, success: bool) -> ConnectorResult<()> {
+        let recipient_channel = self.channel_mut(channel.0)?.remote_id;
+        if success {
+            self.send(&Message::ChannelSuccess(ChannelSuccess { recipient_channel }))
+        } else {
+            self.send(&Message::ChannelFailure(ChannelFailure { recipient_channel }))
+        }
+    }
+
+    /// Delegate mode: answers a [`ServerEvent::GlobalRequest`] that wants a reply (in order): `Some` with the
+    /// request-specific data of a success (such as the bound port of `tcpip-forward` for port 0), or `None`.
+    pub fn global_reply(&mut self, success: Option<Vec<u8>>) -> ConnectorResult<()> {
+        match success {
+            Some(data) => self.send(&Message::RequestSuccess(RequestSuccess { data })),
+            None => self.send(&Message::RequestFailure),
+        }
+    }
+
+    /// Delegate mode: records a `tcpip-forward` the application set up, so that
+    /// [`open_forwarded`](Self::open_forwarded) accepts its address and port.
+    pub fn add_forward(&mut self, address: &str, port: u32) {
+        self.forwards.push((address.to_owned(), port));
+    }
+
+    /// Delegate mode: forgets a `tcpip-forward` (after `cancel-tcpip-forward`).
+    pub fn remove_forward(&mut self, address: &str, port: u32) {
+        self.forwards.retain(|(a, p)| a != address || *p != port);
+    }
+
+    /// Sends a channel request (such as `exit-signal`, or one relayed from elsewhere).
+    pub fn send_channel_request(
+        &mut self,
+        channel: ChannelId,
+        request: ChannelRequestKind,
+        want_reply: bool,
+    ) -> ConnectorResult<()> {
+        let recipient_channel = self.channel_mut(channel.0)?.remote_id;
+        self.send(&Message::ChannelRequest(ChannelRequest {
+            recipient_channel,
+            want_reply,
+            request,
+        }))
+    }
+
+    /// Bytes queued on a channel (standard output and error) that the client's window has not let out yet; 0
+    /// for an unknown channel. A relay holds its other side back while this grows.
+    pub fn queued_len(&self, channel: ChannelId) -> usize {
+        self.channels
+            .get(&channel.0)
+            .map_or(0, |open| open.pending.len() + open.pending_stderr.len())
+    }
+
+    /// Queues standard error data (`SSH_EXTENDED_DATA_STDERR`), sent after the queued standard output.
+    pub fn send_stderr(&mut self, channel: ChannelId, data: &[u8]) -> ConnectorResult<()> {
+        let open = self.channel_mut(channel.0)?;
+        if open.eof_requested {
+            return Err(ConnectorError::InvalidState {
+                reason: "EOF already sent on the channel",
+            });
+        }
+        open.pending_stderr.extend(data);
+        self.flush_channel(channel.0)
+    }
+
     /// Sends what the client's window allows of a channel's queued data, then EOF if asked.
     fn flush_channel(&mut self, id: u32) -> ConnectorResult<()> {
         loop {
@@ -866,12 +1172,17 @@ impl ServerConnector {
             if channel.close_sent || !channel.confirmed {
                 return Ok(());
             }
-            let len = channel
-                .pending
-                .len()
-                .min(usize::try_from(channel.remote_window.min(channel.remote_max_packet)).unwrap_or(usize::MAX));
+            // Standard output first, then standard error (`SSH_EXTENDED_DATA_STDERR`).
+            let stderr = channel.pending.is_empty() && !channel.pending_stderr.is_empty();
+            let queued = if stderr {
+                channel.pending_stderr.len()
+            } else {
+                channel.pending.len()
+            };
+            let len =
+                queued.min(usize::try_from(channel.remote_window.min(channel.remote_max_packet)).unwrap_or(usize::MAX));
             if len == 0 {
-                if !channel.pending.is_empty() {
+                if queued != 0 {
                     return Ok(());
                 }
                 let remote_id = channel.remote_id;
@@ -887,13 +1198,26 @@ impl ServerConnector {
                 }
                 return Ok(());
             }
-            let data: Vec<u8> = channel.pending.drain(..len).collect();
+            let queue = if stderr {
+                &mut channel.pending_stderr
+            } else {
+                &mut channel.pending
+            };
+            let data: Vec<u8> = queue.drain(..len).collect();
             channel.remote_window -= u32::try_from(len).unwrap_or(u32::MAX);
-            let remote_id = channel.remote_id;
-            self.send(&Message::ChannelData(ChannelData {
-                recipient_channel: remote_id,
-                data,
-            }))?;
+            let recipient_channel = channel.remote_id;
+            if stderr {
+                self.send(&Message::ChannelExtendedData(ChannelExtendedData {
+                    recipient_channel,
+                    data_type_code: EXTENDED_DATA_STDERR,
+                    data,
+                }))?;
+            } else {
+                self.send(&Message::ChannelData(ChannelData {
+                    recipient_channel,
+                    data,
+                }))?;
+            }
         }
     }
 }

@@ -5,6 +5,7 @@ mod config_file;
 mod driver;
 mod error;
 mod kdc_proxy;
+pub mod proxy;
 mod sftp;
 mod stream;
 

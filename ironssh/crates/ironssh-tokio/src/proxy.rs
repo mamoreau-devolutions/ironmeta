@@ -1,0 +1,516 @@
+//! Building blocks for an SSH proxy that terminates both sides: a client connects to the proxy (a
+//! [`ServerConnector`] in delegate mode), the proxy logs in to the real server with its own credentials (a
+//! [`ClientConnector`]), and [`relay`] carries channels, requests and data across, asking a [`ProxyFilter`]
+//! at each step.
+//!
+//! SSH encrypts end to end, so a proxy that inspects or filters must be both a server and a client. What
+//! goes through:
+//! - authentication: the client's login is the filter's to judge ([`ProxyFilter::authenticate`]), and the
+//!   filter gives the upstream connection and credentials (credential injection);
+//! - channel opens of any type in both directions (session, `direct-tcpip`, `forwarded-tcpip`, ...),
+//!   [`ProxyFilter::channel_open`];
+//! - channel requests (`exec`, `subsystem`, `pty-req`, `shell`, `env`, `signal`, ...) with their replies,
+//!   [`ProxyFilter::channel_request`]; `exit-status` and `exit-signal` come back;
+//! - global requests (`tcpip-forward`, `cancel-tcpip-forward`, ...) with their replies, and the forwarded
+//!   channels that follow, [`ProxyFilter::global_request`];
+//! - data, EOF and close; [`ProxyFilter::data`] sees every byte each way (session recording, SFTP inspection
+//!   with [`ironssh_sftp::PacketReader`]).
+//!
+//! Not relayed (yet): agent forwarding (`auth-agent-req@openssh.com` is refused), `gssapi-with-mic` and agent
+//! keys upstream (give the upstream [`Config`] passwords or private keys), keyboard-interactive towards the
+//! client. Data from the server is credited upstream only as the client takes it, so a slow client holds
+//! the server back; data from the client is not held back the same way yet.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use ironssh_connector::{
+    AuthAttempt, ChannelId, ClientConnector, Config, ConnectorError, Event, ServerConfig, ServerConnector, ServerEvent,
+    bound_port,
+};
+use ironssh_pdu::{ChannelOpenFailureReason, ChannelRequestKind, ChannelType, GlobalRequestKind};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+
+use crate::{TokioError, TokioResult};
+
+/// Data queued towards the client above which the server's data is no longer credited upstream.
+const MAX_QUEUED_DOWNSTREAM: usize = 1 << 20;
+const AGENT_REQUEST: &str = ironssh_connector::AUTH_AGENT_REQUEST;
+
+/// A byte stream for either side of the proxy.
+pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> ProxyStream for T {}
+
+/// Where and how the proxy logs in for an accepted client.
+pub struct Upstream {
+    /// The connection to the real server (a `TcpStream`, or anything else).
+    pub stream: Box<dyn ProxyStream>,
+    /// The upstream login: its credentials need not be the client's (credential injection). Its
+    /// `auto_window_adjust` is turned off by the relay.
+    pub config: Config,
+}
+
+impl core::fmt::Debug for Upstream {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Upstream").finish_non_exhaustive()
+    }
+}
+
+/// Which way data goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// From the client to the server.
+    ToServer,
+    /// From the server to the client.
+    ToClient,
+}
+
+/// The proxy's policy and observer. Channel numbers given to it are the client side's, stable for the
+/// connection. Every method but [`authenticate`](Self::authenticate) has a permissive default.
+pub trait ProxyFilter: Send {
+    /// The client's login attempt (a password, or a public key whose signature verified). `Some` accepts it
+    /// and gives the upstream connection, which the relay logs in to before telling the client; `None`
+    /// refuses it (the client may try again).
+    fn authenticate(&mut self, user: &str, attempt: &AuthAttempt) -> impl Future<Output = Option<Upstream>> + Send;
+
+    /// A channel either side opens: from the client (session, `direct-tcpip`, ...) or from the server
+    /// (`forwarded-tcpip`). `false` refuses it.
+    fn channel_open(&mut self, channel_type: &ChannelType) -> bool {
+        let _ = channel_type;
+        true
+    }
+
+    /// A channel the filter let through is open on both sides.
+    fn channel_opened(&mut self, channel: ChannelId, channel_type: &ChannelType) {
+        let _ = (channel, channel_type);
+    }
+
+    /// A request from the client on a channel (`exec`, `subsystem`, `pty-req`, ...). `false` refuses it.
+    fn channel_request(&mut self, channel: ChannelId, request: &ChannelRequestKind) -> bool {
+        let _ = (channel, request);
+        true
+    }
+
+    /// A global request from the client (`tcpip-forward`, ...). `false` refuses it.
+    fn global_request(&mut self, request: &GlobalRequestKind) -> bool {
+        let _ = request;
+        true
+    }
+
+    /// Data on a channel, before it is passed on (standard error from the server included).
+    fn data(&mut self, channel: ChannelId, direction: Direction, data: &[u8]) {
+        let _ = (channel, direction, data);
+    }
+
+    /// A channel is closed on both sides.
+    fn channel_closed(&mut self, channel: ChannelId) {
+        let _ = channel;
+    }
+}
+
+/// One channel open on both sides.
+#[derive(Debug)]
+struct Link {
+    down: ChannelId,
+    up: ChannelId,
+    channel_type: ChannelType,
+    down_closed: bool,
+    up_closed: bool,
+    /// Server data passed to the client but not yet credited upstream.
+    owed: usize,
+}
+
+struct Upside {
+    connector: ClientConnector,
+    reader: tokio::io::ReadHalf<Box<dyn ProxyStream>>,
+    writer: tokio::io::WriteHalf<Box<dyn ProxyStream>>,
+}
+
+struct Relay<F> {
+    server: ServerConnector,
+    filter: F,
+    up: Option<Upside>,
+    /// Upstream channels being opened for the client, with the client's channel number.
+    opening: BTreeMap<u32, (ChannelId, ChannelType)>,
+    links: Vec<Link>,
+    /// Global requests sent upstream that wait for an answer: the `tcpip-forward` or cancellation each is.
+    globals: VecDeque<Option<GlobalRequestKind>>,
+}
+
+/// Runs a proxy session on `downstream` (a client's connection) until either side ends. `config.delegate` is
+/// set by the relay; its host key is the proxy's own.
+pub async fn relay<S, F>(downstream: S, mut config: ServerConfig, filter: F) -> TokioResult<()>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin,
+    F: ProxyFilter,
+{
+    config.delegate = true;
+    let mut relay = Relay {
+        server: ServerConnector::new(config)?,
+        filter,
+        up: None,
+        opening: BTreeMap::new(),
+        links: Vec::new(),
+        globals: VecDeque::new(),
+    };
+    let (mut down_reader, mut down_writer) = tokio::io::split(downstream);
+    let mut down_buf = vec![0u8; 64 * 1024];
+    let mut up_buf = vec![0u8; 64 * 1024];
+    loop {
+        relay.step().await?;
+        let output = relay.server.take_output();
+        if !output.is_empty() {
+            down_writer.write_all(&output).await?;
+        }
+        if let Some(up) = &mut relay.up {
+            let output = up.connector.take_output();
+            if !output.is_empty() {
+                up.writer.write_all(&output).await?;
+            }
+        }
+        let up_reader = relay.up.as_mut().map(|up| &mut up.reader);
+        tokio::select! {
+            read = down_reader.read(&mut down_buf) => {
+                let n = read?;
+                if n == 0 {
+                    return Ok(());
+                }
+                relay.server.receive(down_buf.get(..n).unwrap_or_default())?;
+            }
+            read = read_optional(up_reader, &mut up_buf) => {
+                let n = read?;
+                if n == 0 {
+                    return Ok(());
+                }
+                if let Some(up) = &mut relay.up {
+                    up.connector.receive(up_buf.get(..n).unwrap_or_default())?;
+                }
+            }
+        }
+    }
+}
+
+/// Reads from the upstream side, or waits forever when there is none yet.
+async fn read_optional<R: AsyncRead + Unpin>(reader: Option<&mut R>, buf: &mut [u8]) -> std::io::Result<usize> {
+    match reader {
+        Some(reader) => reader.read(buf).await,
+        None => core::future::pending().await,
+    }
+}
+
+/// Errors on a channel that the other side already closed are not the session's: the data is dropped.
+fn lenient(result: Result<(), ConnectorError>) -> TokioResult<()> {
+    match result {
+        Err(ConnectorError::InvalidState { .. }) | Ok(()) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl<F: ProxyFilter> Relay<F> {
+    /// Handles the events of both sides until neither has any.
+    async fn step(&mut self) -> TokioResult<()> {
+        loop {
+            let mut idle = true;
+            while let Some(event) = self.server.poll_event() {
+                idle = false;
+                self.downstream_event(event).await?;
+            }
+            while let Some(event) = self.up.as_mut().and_then(|up| up.connector.poll_event()) {
+                idle = false;
+                self.upstream_event(event)?;
+            }
+            self.credit_upstream()?;
+            if idle {
+                return Ok(());
+            }
+        }
+    }
+
+    fn up(&mut self) -> TokioResult<&mut ClientConnector> {
+        self.up
+            .as_mut()
+            .map(|up| &mut up.connector)
+            .ok_or_else(|| TokioError::Closed {
+                reason: Some("no upstream connection".to_owned()),
+            })
+    }
+
+    fn link_by_down(&mut self, down: ChannelId) -> Option<&mut Link> {
+        self.links.iter_mut().find(|link| link.down == down)
+    }
+
+    fn link_by_up(&mut self, up: ChannelId) -> Option<&mut Link> {
+        self.links.iter_mut().find(|link| link.up == up)
+    }
+
+    async fn downstream_event(&mut self, event: ServerEvent) -> TokioResult<()> {
+        match event {
+            ServerEvent::AuthRequest { user, attempt } => match self.filter.authenticate(&user, &attempt).await {
+                Some(upstream) => {
+                    let mut config = upstream.config;
+                    config.auto_window_adjust = false;
+                    let connector = ClientConnector::new(config)?;
+                    let (reader, writer) = tokio::io::split(upstream.stream);
+                    // The client's login is answered once the upstream login is done.
+                    self.up = Some(Upside {
+                        connector,
+                        reader,
+                        writer,
+                    });
+                }
+                None => self.server.reject_auth()?,
+            },
+            ServerEvent::ChannelOpenRequest { channel, channel_type } => {
+                if !self.filter.channel_open(&channel_type) {
+                    self.server.reject_channel(
+                        channel,
+                        ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
+                        "refused by the proxy",
+                    )?;
+                    return Ok(());
+                }
+                let up = self.up()?.open_channel(channel_type.clone())?;
+                self.opening.insert(up.0, (channel, channel_type));
+            }
+            ServerEvent::ChannelRequest {
+                channel,
+                request,
+                want_reply,
+            } => {
+                let up = self.link_by_down(channel).map(|link| link.up);
+                let refused = matches!(&request, ChannelRequestKind::Other { name, .. } if name == AGENT_REQUEST);
+                match up {
+                    Some(up) if !refused && self.filter.channel_request(channel, &request) => {
+                        self.up()?.channel_request(up, request, want_reply)?;
+                    }
+                    _ if want_reply => self.server.request_reply(channel, false)?,
+                    _ => {}
+                }
+            }
+            ServerEvent::GlobalRequest { request, want_reply } => {
+                if self.filter.global_request(&request) {
+                    if want_reply {
+                        let forward = matches!(
+                            request,
+                            GlobalRequestKind::TcpipForward { .. } | GlobalRequestKind::CancelTcpipForward { .. }
+                        );
+                        self.globals.push_back(forward.then(|| request.clone()));
+                    }
+                    self.up()?.global_request(request, want_reply)?;
+                } else if want_reply {
+                    self.server.global_reply(None)?;
+                }
+            }
+            ServerEvent::Data { channel, data } | ServerEvent::ExtendedData { channel, data, .. } => {
+                if let Some(up) = self.link_by_down(channel).map(|link| link.up) {
+                    self.filter.data(channel, Direction::ToServer, &data);
+                    lenient(self.up()?.send_data(up, &data))?;
+                }
+            }
+            ServerEvent::Eof(channel) => {
+                if let Some(up) = self.link_by_down(channel).map(|link| link.up) {
+                    lenient(self.up()?.send_eof(up))?;
+                }
+            }
+            ServerEvent::Closed(channel) => {
+                if let Some(link) = self.link_by_down(channel) {
+                    link.down_closed = true;
+                    let (up, up_closed) = (link.up, link.up_closed);
+                    if !up_closed {
+                        lenient(self.up()?.close_channel(up))?;
+                    }
+                    self.forget_closed();
+                }
+            }
+            ServerEvent::ChannelRefused(channel) => {
+                if let Some(link) = self.link_by_down(channel) {
+                    link.down_closed = true;
+                    let up = link.up;
+                    lenient(self.up()?.close_channel(up))?;
+                }
+            }
+            ServerEvent::ChannelConfirmed(channel) => {
+                if let Some(link) = self.link_by_down(channel) {
+                    let channel_type = link.channel_type.clone();
+                    self.filter.channel_opened(channel, &channel_type);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn upstream_event(&mut self, event: Event) -> TokioResult<()> {
+        match event {
+            Event::Authenticated => self.server.accept_auth()?,
+            Event::ChannelOpened(up) => {
+                if let Some((down, channel_type)) = self.opening.remove(&up.0) {
+                    self.server.accept_channel(down)?;
+                    self.filter.channel_opened(down, &channel_type);
+                    self.links.push(Link {
+                        down,
+                        up,
+                        channel_type,
+                        down_closed: false,
+                        up_closed: false,
+                        owed: 0,
+                    });
+                }
+            }
+            Event::ChannelOpenFailed {
+                channel,
+                reason,
+                description,
+            } => {
+                if let Some((down, _)) = self.opening.remove(&channel.0) {
+                    self.server.reject_channel(down, reason, &description)?;
+                }
+            }
+            Event::ForwardedChannelOpened {
+                channel,
+                connected_address,
+                connected_port,
+                originator_address,
+                originator_port,
+            } => {
+                let channel_type = ChannelType::ForwardedTcpip {
+                    connected_address: connected_address.clone(),
+                    connected_port,
+                    originator_address: originator_address.clone(),
+                    originator_port,
+                };
+                if !self.filter.channel_open(&channel_type) {
+                    return lenient(self.up()?.close_channel(channel));
+                }
+                match self.server.open_forwarded(
+                    &connected_address,
+                    connected_port,
+                    &originator_address,
+                    originator_port,
+                ) {
+                    Ok(down) => self.links.push(Link {
+                        down,
+                        up: channel,
+                        channel_type,
+                        down_closed: false,
+                        up_closed: false,
+                        owed: 0,
+                    }),
+                    Err(_) => lenient(self.up()?.close_channel(channel))?,
+                }
+            }
+            Event::AgentChannelOpened(channel) => lenient(self.up()?.close_channel(channel))?,
+            Event::ChannelData { channel, data } => self.pass_to_client(channel, &data, false)?,
+            Event::ChannelExtendedData { channel, data, .. } => self.pass_to_client(channel, &data, true)?,
+            Event::ChannelRequestResult { channel, success } => {
+                if let Some(down) = self.link_by_up(channel).map(|link| link.down) {
+                    lenient(self.server.request_reply(down, success))?;
+                }
+            }
+            Event::ExitStatus { channel, status } => {
+                if let Some(down) = self.link_by_up(channel).map(|link| link.down) {
+                    lenient(self.server.exit_status(down, status))?;
+                }
+            }
+            Event::ExitSignal {
+                channel,
+                signal,
+                core_dumped,
+                message,
+            } => {
+                if let Some(down) = self.link_by_up(channel).map(|link| link.down) {
+                    let request = ChannelRequestKind::ExitSignal {
+                        signal_name: signal,
+                        core_dumped,
+                        error_message: message,
+                        language_tag: String::new(),
+                    };
+                    lenient(self.server.send_channel_request(down, request, false))?;
+                }
+            }
+            Event::ChannelEof(channel) => {
+                if let Some(down) = self.link_by_up(channel).map(|link| link.down) {
+                    lenient(self.server.send_eof(down))?;
+                }
+            }
+            Event::ChannelClosed(channel) => {
+                if let Some(link) = self.link_by_up(channel) {
+                    link.up_closed = true;
+                    let (down, down_closed) = (link.down, link.down_closed);
+                    if !down_closed {
+                        // The client gets what is queued first, then EOF and the close.
+                        lenient(self.server.close(down))?;
+                    }
+                    self.forget_closed();
+                }
+            }
+            Event::GlobalRequestResult { success, data } => {
+                if let Some(request) = self.globals.pop_front().flatten() {
+                    match request {
+                        GlobalRequestKind::TcpipForward {
+                            address_to_bind,
+                            port_to_bind,
+                        } if success => {
+                            let port = if port_to_bind == 0 {
+                                bound_port(&data).unwrap_or(0)
+                            } else {
+                                port_to_bind
+                            };
+                            self.server.add_forward(&address_to_bind, port);
+                        }
+                        GlobalRequestKind::CancelTcpipForward {
+                            address_to_bind,
+                            port_to_bind,
+                        } if success => self.server.remove_forward(&address_to_bind, port_to_bind),
+                        _ => {}
+                    }
+                }
+                self.server.global_reply(success.then_some(data))?;
+            }
+            Event::SignRequest { .. } => self.up()?.sign_failed()?,
+            Event::GssapiStep { .. } => self.up()?.gssapi_failed()?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Passes server data to the client, crediting it upstream later ([`Self::credit_upstream`]).
+    fn pass_to_client(&mut self, up: ChannelId, data: &[u8], stderr: bool) -> TokioResult<()> {
+        let Some(link) = self.link_by_up(up) else {
+            return Ok(());
+        };
+        link.owed += data.len();
+        let down = link.down;
+        self.filter.data(down, Direction::ToClient, data);
+        if stderr {
+            lenient(self.server.send_stderr(down, data))
+        } else {
+            lenient(self.server.send_data(down, data))
+        }
+    }
+
+    /// Credits upstream the server data the client has taken, for channels whose queue towards the client
+    /// is short enough.
+    fn credit_upstream(&mut self) -> TokioResult<()> {
+        let Some(up) = self.up.as_mut() else {
+            return Ok(());
+        };
+        for link in &mut self.links {
+            if link.owed > 0 && !link.up_closed && self.server.queued_len(link.down) < MAX_QUEUED_DOWNSTREAM {
+                lenient(up.connector.consume(link.up, core::mem::take(&mut link.owed)))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn forget_closed(&mut self) {
+        let filter = &mut self.filter;
+        self.links.retain(|link| {
+            let done = link.down_closed && link.up_closed;
+            if done {
+                filter.channel_closed(link.down);
+            }
+            !done
+        });
+    }
+}

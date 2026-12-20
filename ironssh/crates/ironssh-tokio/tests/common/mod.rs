@@ -8,8 +8,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ironssh_connector::{ChannelId, ServerConfig, ServerConnector, ServerEvent};
-use ironssh_tokio::{Client, Config, UserKey};
+use ironssh_connector::{AuthAttempt, ChannelId, ServerConfig, ServerConnector, ServerEvent};
+use ironssh_pdu::{ChannelRequestKind, ChannelType, GlobalRequestKind};
+use ironssh_tokio::proxy::{Direction, ProxyFilter, Upstream, relay};
+use ironssh_tokio::{AuthMethodKind, Client, Config, Credentials, HostKeyPolicy, UserKey};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, WriteHalf};
 use tokio::sync::mpsc;
 
@@ -58,6 +60,152 @@ pub(crate) async fn connect_with_subsystems(
     let (client_end, server_end) = tokio::io::duplex(256 * 1024);
     tokio::spawn(serve_with(server_end, server, Some(subsystems)));
     Client::connect_stream(client_end, client).await
+}
+
+/// The other end of a pipe for a test server that hands `subsystem` channels to `subsystems`.
+pub(crate) fn spawn_server_with(server: ServerConfig, subsystems: Option<SubsystemHandler>) -> DuplexStream {
+    let (client_end, server_end) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(serve_with(server_end, server, subsystems));
+    client_end
+}
+
+/// What the test proxy saw.
+#[derive(Debug, Default)]
+pub(crate) struct ProxyLog {
+    pub(crate) logins: Vec<(String, &'static str)>,
+    pub(crate) opened: Vec<String>,
+    pub(crate) requests: Vec<String>,
+    pub(crate) refused: Vec<String>,
+    pub(crate) to_server: usize,
+    pub(crate) to_client: usize,
+    pub(crate) closed: usize,
+}
+
+/// The test proxy's policy: `alice` / `proxy-pass` (or `alice` with `alice_key`) logs in, and the proxy logs
+/// in upstream as `user` / `secret` (credential injection). It refuses `exec forbidden`, the `nope`
+/// subsystem, `direct-tcpip` to `blocked`, and `tcpip-forward` on port 7777, and records everything.
+pub(crate) struct TestFilter {
+    pub(crate) log: std::sync::Arc<std::sync::Mutex<ProxyLog>>,
+    pub(crate) alice_key: Option<Vec<u8>>,
+    /// Makes the upstream connection: the test server, or a real one.
+    pub(crate) upstream: Box<dyn Fn() -> Option<Upstream> + Send>,
+}
+
+impl TestFilter {
+    fn log(&self) -> std::sync::MutexGuard<'_, ProxyLog> {
+        self.log.lock().expect("log")
+    }
+}
+
+impl ProxyFilter for TestFilter {
+    async fn authenticate(&mut self, user: &str, attempt: &AuthAttempt) -> Option<Upstream> {
+        let accepted = user == "alice"
+            && match attempt {
+                AuthAttempt::Password(password) => password == "proxy-pass",
+                AuthAttempt::PublicKey { public_key, .. } => Some(public_key) == self.alice_key.as_ref(),
+            };
+        if !accepted {
+            return None;
+        }
+        self.log().logins.push((user.to_owned(), attempt.method()));
+        (self.upstream)()
+    }
+
+    fn channel_open(&mut self, channel_type: &ChannelType) -> bool {
+        let allowed =
+            !matches!(channel_type, ChannelType::DirectTcpip { host_to_connect, .. } if host_to_connect == "blocked");
+        if !allowed {
+            self.log().refused.push(format!("{channel_type:?}"));
+        }
+        allowed
+    }
+
+    fn channel_opened(&mut self, _channel: ChannelId, channel_type: &ChannelType) {
+        self.log().opened.push(format!("{channel_type:?}"));
+    }
+
+    fn channel_request(&mut self, _channel: ChannelId, request: &ChannelRequestKind) -> bool {
+        let allowed = match request {
+            ChannelRequestKind::Exec { command } => command != "forbidden",
+            ChannelRequestKind::Subsystem { name } => name != "nope",
+            _ => true,
+        };
+        let entry = format!("{request:?}");
+        if allowed {
+            self.log().requests.push(entry);
+        } else {
+            self.log().refused.push(entry);
+        }
+        allowed
+    }
+
+    fn global_request(&mut self, request: &GlobalRequestKind) -> bool {
+        let allowed = !matches!(request, GlobalRequestKind::TcpipForward { port_to_bind: 7777, .. });
+        if !allowed {
+            self.log().refused.push(format!("{request:?}"));
+        }
+        allowed
+    }
+
+    fn data(&mut self, _channel: ChannelId, direction: Direction, data: &[u8]) {
+        let mut log = self.log();
+        match direction {
+            Direction::ToServer => log.to_server += data.len(),
+            Direction::ToClient => log.to_client += data.len(),
+        }
+    }
+
+    fn channel_closed(&mut self, _channel: ChannelId) {
+        self.log().closed += 1;
+    }
+}
+
+/// The upstream login the test proxy injects for the test server.
+pub(crate) fn injected_config() -> Config {
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    config
+}
+
+/// Connects `client` to a proxy (running [`relay`] with [`TestFilter`]) in front of a test server.
+pub(crate) async fn connect_through_proxy(
+    client: Config,
+    subsystems: Option<SubsystemHandler>,
+    alice_key: Option<Vec<u8>>,
+) -> (
+    ironssh_tokio::TokioResult<Client>,
+    std::sync::Arc<std::sync::Mutex<ProxyLog>>,
+) {
+    let subsystems = std::sync::Arc::new(std::sync::Mutex::new(subsystems));
+    let upstream = move || {
+        let handler = subsystems.lock().expect("handler").take();
+        Some(Upstream {
+            stream: Box::new(spawn_server_with(server_config(&[]), handler)),
+            config: injected_config(),
+        })
+    };
+    connect_through_proxy_to(client, Box::new(upstream), alice_key).await
+}
+
+/// [`connect_through_proxy`] with any upstream.
+pub(crate) async fn connect_through_proxy_to(
+    client: Config,
+    upstream: Box<dyn Fn() -> Option<Upstream> + Send>,
+    alice_key: Option<Vec<u8>>,
+) -> (
+    ironssh_tokio::TokioResult<Client>,
+    std::sync::Arc<std::sync::Mutex<ProxyLog>>,
+) {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(ProxyLog::default()));
+    let filter = TestFilter {
+        log: std::sync::Arc::clone(&log),
+        alice_key,
+        upstream,
+    };
+    let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
+    // The proxy's own host key; the client's policy accepts any.
+    tokio::spawn(relay(proxy_end, ServerConfig::new(ed25519()), filter));
+    (Client::connect_stream(client_end, client).await, log)
 }
 
 pub(crate) async fn serve(stream: DuplexStream, config: ServerConfig) {

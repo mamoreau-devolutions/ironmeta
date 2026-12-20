@@ -57,6 +57,19 @@ server's `subsystem` support to the in-memory SFTP server. `tests/agent.rs` also
 lab's Windows OpenSSH refuses agent forwarding, so this is where its success path runs). The
 live tests cover the same ground against a real server.
 
+## Proxy building blocks
+
+`proxy::relay` runs one proxied connection: the client logs in to the proxy (a `ServerConnector` in
+delegate mode) and the proxy logs in to the real server with the connection and credentials its
+`ProxyFilter::authenticate` returns (credential injection). Channel opens of any type in both directions,
+channel requests with their replies, global requests (`tcpip-forward`) with the forwarded channels that
+follow, data, EOF, close, `exit-status` and `exit-signal` are carried across; the filter can refuse opens
+and requests, and sees every byte each way (`ProxyFilter::data`: session recording, SFTP inspection). Server
+data is credited upstream only as the client takes it. Not relayed yet: agent forwarding, `gssapi-with-mic`
+or agent keys upstream, keyboard-interactive towards the client. `tests/proxy.rs`: client -> proxy -> test
+server (injection, publickey to the proxy, refusals, 6 MiB down and 3 MiB echoed, local and remote
+forwarding) and, live, to the lab's OpenSSH (exec and SFTP).
+
 ## OpenSSH configuration files
 
 `load_ssh_config(path)` reads a client configuration file and parses it with the connector's

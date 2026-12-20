@@ -1,0 +1,223 @@
+//! Client -> proxy (`proxy::relay`) -> server: the in-process test server, and the lab's OpenSSH when
+//! `IRONSSH_TEST_SERVER`, `RDP_USERNAME` and `RDP_PASSWORD` are set. The proxy authenticates the client
+//! itself and logs in upstream with other credentials, filters requests, and counts the data it relays.
+
+mod common;
+
+use std::time::Duration;
+
+use ironssh_tokio::proxy::Upstream;
+use ironssh_tokio::{AuthMethodKind, Config, Credentials, HostKeyPolicy, TokioError};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+fn alice(password: &str) -> Config {
+    let mut config = Config::new(Credentials::password("alice", password), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    config
+}
+
+#[tokio::test]
+async fn credential_injection_exec_and_filtering() {
+    let (client, log) = common::connect_through_proxy(alice("proxy-pass"), None, None).await;
+    let client = client.expect("login through the proxy");
+    let output = client.exec("echo hello").await.expect("exec");
+    assert_eq!((output.stdout, output.exit_status), (b"hello\n".to_vec(), Some(0)));
+    assert_eq!(client.exec("exit 3").await.expect("exec").exit_status, Some(3));
+
+    // The filter refuses `exec forbidden`: the server never sees it.
+    let mut channel = client.open_session().await.expect("session");
+    assert!(matches!(
+        channel.exec("forbidden").await,
+        Err(TokioError::RequestRefused)
+    ));
+    drop(channel);
+
+    let log = log.lock().expect("log");
+    assert_eq!(log.logins, [("alice".to_owned(), "password")]);
+    assert!(
+        log.requests.iter().any(|r| r.contains("echo hello")),
+        "{:?}",
+        log.requests
+    );
+    assert!(log.refused.iter().any(|r| r.contains("forbidden")), "{:?}", log.refused);
+    assert!(log.to_client >= 6);
+}
+
+#[tokio::test]
+async fn the_proxy_judges_the_client_login() {
+    let (client, log) = common::connect_through_proxy(alice("wrong"), None, None).await;
+    let Err(error) = client else {
+        panic!("a wrong proxy password must be refused");
+    };
+    assert!(error.to_string().contains("authentication"), "{error}");
+    assert!(log.lock().expect("log").logins.is_empty());
+
+    // A public key the proxy knows, while the upstream login stays a password.
+    let key = common::ed25519();
+    let mut config = Config::new(
+        Credentials {
+            username: "alice".to_owned(),
+            password: None,
+            private_keys: vec![common::ed25519(), key.clone()],
+            external_keys: Vec::new(),
+        },
+        HostKeyPolicy::AcceptAny,
+    );
+    config.auth_methods = vec![AuthMethodKind::PublicKey];
+    let (client, log) = common::connect_through_proxy(config, None, Some(key.public_key_blob().to_vec())).await;
+    let client = client.expect("publickey to the proxy");
+    assert_eq!(client.exec("echo key").await.expect("exec").stdout, b"key\n");
+    assert_eq!(log.lock().expect("log").logins, [("alice".to_owned(), "publickey")]);
+
+    // An upstream that refuses the injected credentials fails the client's login.
+    let upstream = || {
+        let mut config = common::injected_config();
+        config.credentials.password = Some("not-the-secret".to_owned());
+        Some(Upstream {
+            stream: Box::new(common::spawn_server(common::server_config(&[]))),
+            config,
+        })
+    };
+    let (client, _) = common::connect_through_proxy_to(alice("proxy-pass"), Box::new(upstream), None).await;
+    assert!(client.is_err());
+}
+
+#[tokio::test]
+async fn large_streams_both_ways_with_backpressure() {
+    let (client, log) = common::connect_through_proxy(alice("proxy-pass"), None, None).await;
+    let client = client.expect("login");
+    // 6 MiB down, read slowly at first: the proxy holds the server back rather than buffering it all.
+    let mut channel = client.open_session().await.expect("session");
+    channel.exec("flood 6291456").await.expect("exec");
+    let mut stream = channel.into_stream();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut received = Vec::new();
+    stream.read_to_end(&mut received).await.expect("read");
+    assert_eq!(received.len(), 6 << 20);
+
+    // 3 MiB up and echoed back.
+    let input: Vec<u8> = (0..3u32 << 20).map(|i| (i % 251) as u8).collect();
+    let mut channel = client.open_session().await.expect("session");
+    channel.exec("cat").await.expect("exec");
+    let run = async {
+        for chunk in input.chunks(64 * 1024) {
+            channel.write(chunk).await.expect("write");
+        }
+        channel.eof().await.expect("eof");
+        channel.collect().await.expect("collect")
+    };
+    let output = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("no stall");
+    assert!(
+        output.stdout == input,
+        "echoed {} of {}",
+        output.stdout.len(),
+        input.len()
+    );
+    assert_eq!(output.exit_status, Some(0));
+
+    let log = log.lock().expect("log");
+    assert_eq!(log.to_server, 3 << 20);
+    assert_eq!(log.to_client, (6 << 20) + (3 << 20));
+}
+
+#[tokio::test]
+async fn port_forwarding_through_the_proxy() {
+    let (client, log) = common::connect_through_proxy(alice("proxy-pass"), None, None).await;
+    let client = client.expect("login");
+    // Local forwarding to the server's echo target; `blocked` is refused by the proxy.
+    let originator = "127.0.0.1:50000".parse().expect("address");
+    let refused = client.open_direct_tcpip("blocked", 7, originator).await;
+    assert!(
+        matches!(refused, Err(TokioError::ChannelOpenFailed { reason: 1, .. })),
+        "{refused:?}"
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let forwarding = client.forward_local(listener, "echo", 7);
+    let mut socket = tokio::net::TcpStream::connect(address).await.expect("connect");
+    let data = vec![7u8; 300_000];
+    socket.write_all(&data).await.expect("write");
+    let mut echoed = vec![0; data.len()];
+    socket.read_exact(&mut echoed).await.expect("read");
+    assert!(echoed == data);
+    drop(socket);
+    forwarding.abort();
+
+    // Remote forwarding: the server's connection back comes through the proxy as a forwarded channel.
+    let mut listener = client.forward_remote("127.0.0.1", 0).await.expect("tcpip-forward");
+    let port = listener.port();
+    let (channel, originator) = listener.accept().await.expect("forwarded channel");
+    assert_eq!(originator, ("198.51.100.7".to_owned(), 5555));
+    let mut received = Vec::new();
+    channel.into_stream().read_to_end(&mut received).await.expect("read");
+    assert_eq!(received, format!("forwarded to 127.0.0.1:{port}\n").into_bytes());
+    // Port 7777 is the proxy's to refuse.
+    assert!(client.forward_remote("127.0.0.1", 7777).await.is_err());
+
+    let log = log.lock().expect("log");
+    assert!(log.refused.iter().any(|r| r.contains("blocked")));
+    assert!(log.refused.iter().any(|r| r.contains("7777")));
+    assert!(
+        log.opened.iter().any(|o| o.contains("ForwardedTcpip")),
+        "{:?}",
+        log.opened
+    );
+}
+
+/// Live: through the proxy to the lab's OpenSSH, which the proxy logs in to with the lab account while the
+/// client only knows the proxy's own password.
+#[tokio::test]
+async fn through_the_proxy_to_a_real_server() {
+    let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+    let (Some(server), Some(username), Some(password)) =
+        (var("IRONSSH_TEST_SERVER"), var("RDP_USERNAME"), var("RDP_PASSWORD"))
+    else {
+        return;
+    };
+    let server = if server.contains(':') {
+        server
+    } else {
+        format!("{server}:22")
+    };
+    let (server_for_upstream, account) = (server.clone(), username.clone());
+    let upstream = move || {
+        // The filter's `authenticate` is async in the trait; this test's upstream connects synchronously.
+        let tcp = std::net::TcpStream::connect(&server_for_upstream).ok()?;
+        tcp.set_nonblocking(true).ok()?;
+        let stream = tokio::net::TcpStream::from_std(tcp).ok()?;
+        let config = Config::new(
+            Credentials::password(account.clone(), password.clone()),
+            HostKeyPolicy::AcceptAny,
+        );
+        Some(Upstream {
+            stream: Box::new(stream),
+            config,
+        })
+    };
+    let (client, log) = common::connect_through_proxy_to(alice("proxy-pass"), Box::new(upstream), None).await;
+    let client = client.expect("login through the proxy to the real server");
+    let output = client.exec("whoami").await.expect("exec");
+    let account = username.rsplit_once('\\').map_or(username.as_str(), |(_, user)| user);
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .to_lowercase()
+            .contains(&account.to_lowercase())
+    );
+    assert_eq!(output.exit_status, Some(0));
+
+    // SFTP through the proxy: a file written, read back and removed.
+    let sftp = client.sftp().await.expect("sftp");
+    let home = sftp.realpath(".").await.expect("realpath");
+    let path = format!(
+        "{}/ironssh-proxy-{}.bin",
+        home.trim_end_matches('/'),
+        std::process::id()
+    );
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+    sftp.write_file(&path, &data).await.expect("write");
+    assert!(sftp.read_file(&path).await.expect("read") == data);
+    sftp.remove(&path).await.expect("remove");
+    assert!(log.lock().expect("log").requests.iter().any(|r| r.contains("sftp")));
+}
