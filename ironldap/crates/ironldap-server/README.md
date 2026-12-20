@@ -10,7 +10,8 @@ access control beyond "bind to write", no persistence and no Kerberos.
   NTLM (through [sspi-rs]) for the entries with a `sAMAccountName` and a `userPassword`, with the sealing SASL
   security layer when the client wraps its messages. SASL `EXTERNAL` on TLS, for the entry whose
   `userCertificate` holds the client's certificate (with an optional `dn:` authorization identity naming that
-  entry). Other mechanisms and Sicily get `authMethodNotSupported`.
+  entry). Sicily NTLM binds ([MS-ADTS] 5.1.1.1.3), with the challenge in the matchedDN and the same sealing
+  layer. Other SASL mechanisms get `authMethodNotSupported`.
   Anonymous clients may search (`ServerConfig::anonymous_search`); writes need a bind.
 - Search with the base, one-level and subtree scopes, every filter (substrings, ordering on integers or
   strings, and Active Directory's `LDAP_MATCHING_RULE_BIT_AND` / `BIT_OR` extensible matches), attribute

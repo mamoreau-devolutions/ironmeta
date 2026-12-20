@@ -122,7 +122,8 @@ fn external(authorization_id: Option<&str>) -> Auth {
 async fn tls() {
     let (pki, plain, ldaps) = start().await;
     for (port, mode) in [(plain, TlsMode::StartTls), (ldaps, TlsMode::Ldaps)] {
-        for auth in [simple(), ntlm()] {
+        let sicily = Auth::Sicily(Credentials::new("EXAMPLE\\admin", PASSWORD));
+        for auth in [simple(), ntlm(), sicily] {
             let client = Client::connect(&config(&pki.ca, port, mode, auth)).await.unwrap();
             assert!(client.is_tls());
             assert!(!client.has_sasl_layer(), "TLS protects the connection");

@@ -9,7 +9,7 @@ use ironldap_pdu::extended::{NOTICE_OF_DISCONNECTION_OID, START_TLS_OID, WHO_AM_
 use ironldap_pdu::{
     Authentication, BindRequest, BindResponse, Control, ExtendedRequest, ExtendedResponse, LdapMessage, LdapResult,
     PartialAttribute, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope, ValueRange, decode_exact,
-    encode_vec, find_control, message_len,
+    encode_sicily_response, encode_vec, find_control, message_len,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -17,7 +17,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
-use crate::auth::{Acceptor, AuthStep, NtlmUser};
+use crate::auth::{Acceptor, AuthStep, NtlmUser, authenticate_user};
 use crate::directory::{Directory, Entry};
 use crate::{dn, matching};
 
@@ -187,6 +187,7 @@ impl Server {
             layer: None,
             sealed: None,
             next_layer: None,
+            raw_reply: None,
         };
         // Bytes as received, and LDAP messages once a security layer has unwrapped them.
         let mut raw = Vec::new();
@@ -221,6 +222,9 @@ impl Server {
             }
             for response in connection.handle(message) {
                 connection.send(&mut stream, &response).await?;
+            }
+            if let Some(bytes) = connection.raw_reply.take() {
+                connection.send_bytes(&mut stream, bytes).await?;
             }
             if connection.start_tls {
                 connection.start_tls = false;
@@ -271,6 +275,8 @@ struct Connection<'a> {
     sealed: Option<bool>,
     /// The layer to use once the responses of the current request are sent.
     next_layer: Option<Option<Acceptor>>,
+    /// An encoded response that [`LdapMessage`] cannot express (a Sicily challenge).
+    raw_reply: Option<Vec<u8>>,
 }
 
 fn reply(id: u32, op: ProtocolOp) -> Vec<LdapMessage> {
@@ -310,7 +316,15 @@ impl Connection<'_> {
     }
 
     async fn send<S: AsyncWrite + Unpin + ?Sized>(&mut self, stream: &mut S, message: &LdapMessage) -> io::Result<()> {
-        let mut bytes = encode_vec(message).map_err(invalid_data)?;
+        let bytes = encode_vec(message).map_err(invalid_data)?;
+        self.send_bytes(stream, bytes).await
+    }
+
+    async fn send_bytes<S: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        stream: &mut S,
+        mut bytes: Vec<u8>,
+    ) -> io::Result<()> {
         if self.sealed == Some(true)
             && let Some(layer) = self.layer.as_mut()
         {
@@ -340,7 +354,10 @@ impl Connection<'_> {
             };
         }
         match message.protocol_op {
-            ProtocolOp::BindRequest(request) => reply(id, ProtocolOp::BindResponse(self.bind(&request))),
+            ProtocolOp::BindRequest(request) => match self.bind(id, &request) {
+                Some(response) => reply(id, ProtocolOp::BindResponse(response)),
+                None => Vec::new(),
+            },
             ProtocolOp::SearchRequest(request) => self.search(id, &request, &controls),
             ProtocolOp::AddRequest(request) => {
                 let result = self.write(|d| d.add(&request.entry, request.attributes));
@@ -411,31 +428,105 @@ impl Connection<'_> {
         outcome(self.server.with_directory(f))
     }
 
-    fn bind(&mut self, request: &BindRequest) -> BindResponse {
-        // A bind, failed or not, first makes the connection anonymous; the layer goes with it, unless a
-        // `GSS-SPNEGO` bind succeeds and replaces it.
+    /// Answers a bind; `None` when the response is in [`Connection::raw_reply`].
+    fn bind(&mut self, id: u32, request: &BindRequest) -> Option<BindResponse> {
+        // A bind, failed or not, makes the connection anonymous; when it ends, the layer goes with it, unless a
+        // `GSS-SPNEGO` or Sicily bind succeeds and replaces it.
         self.bound = None;
         self.next_layer = Some(None);
         if let Authentication::Sasl(sasl) = &request.authentication
             && sasl.mechanism.eq_ignore_ascii_case(GSS_SPNEGO)
             && request.version == 3
         {
-            return self.spnego_bind(sasl.credentials.as_deref().unwrap_or_default());
+            return Some(self.spnego_bind(sasl.credentials.as_deref().unwrap_or_default()));
+        }
+        match &request.authentication {
+            Authentication::SicilyPackageDiscovery(_) => {
+                self.negotiation = None;
+                self.next_layer = None;
+                return self.sicily_reply(id, ResultCode::SUCCESS, b"NTLM");
+            }
+            Authentication::SicilyNegotiate(token) => {
+                let mut acceptor = Acceptor::ntlm(&self.server.config.computer_name);
+                return match acceptor.step(token) {
+                    Ok(AuthStep::Continue(challenge)) => {
+                        // The layer in effect stays until the bind ends.
+                        self.next_layer = None;
+                        self.negotiation = Some(acceptor);
+                        self.sicily_reply(id, ResultCode::SUCCESS, &challenge)
+                    }
+                    Ok(AuthStep::Done { .. }) => Some(failed_bind("unexpected end of the NTLM exchange")),
+                    Err(error) => Some(failed_bind(&error.to_string())),
+                };
+            }
+            Authentication::SicilyResponse(token) => return Some(self.sicily_authenticate(token)),
+            _ => {}
         }
         if let Authentication::Sasl(sasl) = &request.authentication
             && sasl.mechanism.eq_ignore_ascii_case(EXTERNAL)
             && request.version == 3
         {
             self.negotiation = None;
-            return BindResponse {
+            return Some(BindResponse {
                 result: self.external_bind(sasl.credentials.as_deref().unwrap_or_default()),
                 server_sasl_creds: None,
-            };
+            });
         }
         self.negotiation = None;
-        BindResponse {
+        Some(BindResponse {
             result: self.simple_bind(request),
             server_sasl_creds: None,
+        })
+    }
+
+    /// A Sicily response with `server_creds` in place of the matchedDN ([MS-ADTS] 5.1.1.1.3).
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    fn sicily_reply(&mut self, id: u32, result_code: ResultCode, server_creds: &[u8]) -> Option<BindResponse> {
+        match encode_sicily_response(id, result_code, "", server_creds) {
+            Ok(bytes) => {
+                self.raw_reply = Some(bytes);
+                None
+            }
+            Err(error) => Some(failed_bind(&error.to_string())),
+        }
+    }
+
+    /// The AUTHENTICATE step of a Sicily bind: the user it names must have an account name and a password.
+    fn sicily_authenticate(&mut self, token: &[u8]) -> BindResponse {
+        let Some(mut acceptor) = self.negotiation.take() else {
+            return failed_bind("no Sicily negotiation in progress");
+        };
+        let Some((user, domain)) = authenticate_user(token) else {
+            return failed_bind("not an NTLM AUTHENTICATE message");
+        };
+        let found = self.server.read(|d| {
+            d.subtree("").map(|(_, entry)| entry).find_map(|entry| {
+                let account = entry.values(ACCOUNT_ATTRIBUTE).first()?;
+                let password = entry.values(PASSWORD_ATTRIBUTE).first()?;
+                account
+                    .eq_ignore_ascii_case(user.as_bytes())
+                    .then(|| Some((entry.dn.clone(), String::from_utf8(password.clone()).ok()?)))
+                    .flatten()
+            })
+        });
+        let Some((dn, password)) = found else {
+            return failed_bind("unknown user");
+        };
+        if let Err(error) = acceptor.set_ntlm_user(&user, &domain, &password) {
+            return failed_bind(&error.to_string());
+        }
+        match acceptor.step(token) {
+            Ok(AuthStep::Done { .. }) => {
+                self.bound = Some(dn);
+                self.next_layer = Some(Some(acceptor));
+                BindResponse {
+                    result: LdapResult::success(),
+                    server_sasl_creds: None,
+                }
+            }
+            Ok(AuthStep::Continue(_)) => failed_bind("unexpected NTLM step"),
+            Err(error) => failed_bind(&error.to_string()),
         }
     }
 
@@ -457,6 +548,8 @@ impl Connection<'_> {
         };
         match acceptor.step(token) {
             Ok(AuthStep::Continue(token)) => {
+                // The layer in effect stays until the bind ends.
+                self.next_layer = None;
                 self.negotiation = Some(acceptor);
                 BindResponse {
                     result: LdapResult::new(ResultCode::SASL_BIND_IN_PROGRESS, ""),
@@ -802,6 +895,13 @@ fn client_certificate<S>(stream: &tokio_rustls::server::TlsStream<S>) -> Option<
 
 fn entry_message(id: u32, entry: SearchResultEntry) -> LdapMessage {
     LdapMessage::new(id, ProtocolOp::SearchResultEntry(entry))
+}
+
+fn failed_bind(message: &str) -> BindResponse {
+    BindResponse {
+        result: LdapResult::new(ResultCode::INVALID_CREDENTIALS, message),
+        server_sasl_creds: None,
+    }
 }
 
 fn insufficient_access() -> LdapResult {

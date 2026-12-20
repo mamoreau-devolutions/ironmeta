@@ -122,6 +122,11 @@ async fn ntlm_sealed() {
         .unwrap();
     assert_eq!(server.with_directory(|d| d.len()), 10);
 
+    // A GSS-SPNEGO rebind runs through the layer in effect, then replaces it.
+    client.rebind(Auth::Sasl(credentials(PASSWORD))).await.unwrap();
+    assert!(client.has_sasl_layer());
+    assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+
     // A simple rebind drops the layer.
     client.rebind(admin()).await.unwrap();
     assert!(!client.has_sasl_layer());
@@ -129,6 +134,34 @@ async fn ntlm_sealed() {
     client.unbind().unwrap();
 
     let error = connect(port, Auth::Sasl(credentials("wrong"))).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
+}
+
+/// Sicily NTLM: the challenge travels in the matchedDN, then the client seals as with `GSS-SPNEGO`.
+#[tokio::test]
+async fn sicily_sealed() {
+    let (_server, port) = start(ServerConfig::default()).await;
+    let credentials = |password: &str| Credentials::new("EXAMPLE\\Admin", password);
+    let client = connect(port, Auth::Sicily(credentials(PASSWORD))).await.unwrap();
+    assert!(client.has_sasl_layer());
+    assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+    let request = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::parse("(cn=User*)").unwrap());
+    let (entries, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 7);
+
+    // A Sicily rebind replaces the layer with its own.
+    client.rebind(Auth::Sicily(credentials(PASSWORD))).await.unwrap();
+    assert!(client.has_sasl_layer());
+    assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+    client.unbind().unwrap();
+
+    let error = connect(port, Auth::Sicily(credentials("wrong"))).await.unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
 }
 

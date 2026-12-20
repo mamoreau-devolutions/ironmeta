@@ -214,8 +214,12 @@ of the whole subtree.
 A `GSS-SPNEGO` bind runs an sspi-rs NTLM acceptor built from the entries with an account name and a password;
 the bind maps the authenticated account back to its entry. `GSS-SPNEGO` does not negotiate the security layer:
 the client seals or not. The server finds out from the client's first bytes after the bind (a SASL buffer
-starts with its 4-byte length, an LDAP message with `0x30`) and answers the same way. Any bind replaces the
-layer after its response: a successful `GSS-SPNEGO` bind with its context, anything else with none.
+starts with its 4-byte length, an LDAP message with `0x30`) and answers the same way. The layer in effect
+stays for the steps of a bind and is replaced after its last response: by the context of a successful
+`GSS-SPNEGO` or Sicily bind, else by none. Sicily uses sspi-rs's raw NTLM acceptor, which checks a single
+identity: the server reads the user name from the AUTHENTICATE message and gives the acceptor that user's
+credentials before the last step. Its challenge goes out in the matchedDN, encoded by
+`encode_sicily_response`.
 
 A connection is a boxed byte stream, so that StartTLS can replace the TCP stream with a TLS stream over it once
 its response is sent. StartTLS is refused when TLS or a SASL layer is already in effect.
