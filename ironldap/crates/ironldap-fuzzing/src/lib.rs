@@ -124,7 +124,16 @@ pub fn server(data: &[u8]) {
                     ("userPassword", vec!["secret"]),
                     ("member", vec!["CN=a", "CN=b", "CN=c"]),
                 ],
-            );
+            )
+            // A referral object (RFC 3296) and an entry below it, which only ManageDsaIT shows.
+            .with_entry(
+                "OU=Remote,DC=example,DC=com",
+                [
+                    ("objectClass", vec!["referral"]),
+                    ("ref", vec!["ldap://remote.example.com/OU=Remote,DC=example,DC=com"]),
+                ],
+            )
+            .with_entry("CN=Far,OU=Remote,DC=example,DC=com", [("objectClass", vec!["user"])]);
         // Kerberos next to NTLM, so that SPNEGO tokens also reach the Kerberos acceptor (any key will do: no
         // ticket decrypts, but every token is parsed).
         let config = ironldap_server::ServerConfig {

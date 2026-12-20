@@ -5,7 +5,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use ironldap_pdu::controls::{PagedResults, SortKey, SortRequest};
+use ironldap_pdu::controls::{ManageDsaIt, PagedResults, SortKey, SortRequest};
 use ironldap_pdu::{
     AddRequest, AttributeValueAssertion, BindRequest, BindResponse, Change, CompareRequest, Control, ExtendedRequest,
     Filter, LdapMessage, LdapResult, ModifyDnRequest, ModifyOperation, ModifyRequest, PartialAttribute, ProtocolOp,
@@ -274,6 +274,36 @@ fn message_seeds() -> Vec<Vec<u8>> {
         )
     };
     let mut seeds: Vec<Vec<u8>> = messages().iter().map(|m| encode_vec(m).unwrap()).collect();
+    // A simple bind, then searches and an update that meet the server's referral object, with and without
+    // ManageDsaIT, as one seed.
+    let search = |id, base: &str, controls: Vec<Control>| {
+        let request = SearchRequest::new(base, SearchScope::WholeSubtree, Filter::default());
+        LdapMessage::new(id, ProtocolOp::SearchRequest(request)).with_controls(controls)
+    };
+    let manage = Control::from_value(&ManageDsaIt, true).unwrap();
+    let modify = ModifyRequest {
+        object: String::from("CN=Far,OU=Remote,DC=example,DC=com"),
+        changes: vec![Change::new(
+            ModifyOperation::Replace,
+            PartialAttribute::new("description", ["x"]),
+        )],
+    };
+    seeds.push(
+        [
+            LdapMessage::new(
+                20,
+                ProtocolOp::BindRequest(BindRequest::simple("CN=Admin,DC=example,DC=com", "secret")),
+            ),
+            search(21, "DC=example,DC=com", Vec::new()),
+            search(22, "CN=Far,OU=Remote,DC=example,DC=com", Vec::new()),
+            search(23, "OU=Remote,DC=example,DC=com", vec![manage]),
+            LdapMessage::new(24, ProtocolOp::ModifyRequest(modify)),
+        ]
+        .iter()
+        .map(|m| encode_vec(m).unwrap())
+        .collect::<Vec<_>>()
+        .concat(),
+    );
     // A Kerberos bind in two messages, as one seed so that the server sees both.
     seeds.push(
         [
