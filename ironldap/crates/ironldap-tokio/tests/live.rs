@@ -1518,6 +1518,9 @@ async fn change_notifications_deletions() {
     let outcome = async {
         let mut plain = watch(false).await?;
         let mut shown = watch(true).await?;
+        // Sending a search does not wait for the server to register it: give it time (nothing comes before a
+        // change).
+        assert!(next(&mut shown, Duration::from_millis(500)).await.is_none());
         client.delete(format!("CN=a,{unit}"), Vec::new()).await?;
         let deleted = next(&mut shown, Duration::from_secs(10)).await;
         let unseen = next(&mut plain, Duration::from_secs(2)).await;
