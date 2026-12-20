@@ -1,8 +1,16 @@
 # ironwmi-connector
 
-The sans-I/O client sequence: DCOM activation of the WMI service (through `ironmsrpc-dcom`), `NTLMLogin` to a namespace, WQL queries,
-object retrieval, method execution and enumerator paging, with the error and status mapping.
+The sans-I/O WMI client sequence over DCOM ([MS-WMI]): the stubs to send and the handling of the responses,
+for a driver that owns the DCOM objects (`ironwmi-tokio` with `ironmsrpc-tokio`).
+
+1. Activate `CLSID_WbemLevel1Login` for `IWbemLevel1Login` (DCOM activation, done by the driver).
+2. `Login`: `NTLMLogin` to a namespace → the `IWbemServices` reference.
+3. `Query`: `ExecQuery` (semisynchronous, forward-only) → the `IEnumWbemClassObject` reference.
+4. `QueryEnumeration`: pages of `IEnumWbemClassObject::Next` until `WBEM_S_FALSE`, each object decoded with
+   `ironwmi-wmio`.
+
+Failure HRESULTs become `Error::Wbem` with their `WBEMSTATUS` name.
 
 This crate performs no I/O.
 
-Not implemented yet.
+[MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/

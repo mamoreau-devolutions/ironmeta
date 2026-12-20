@@ -1,8 +1,8 @@
 # Architecture
 
 ironwmi follows the layering of [IronRDP]: protocol code knows nothing about sockets or async runtimes, and
-the runtime-specific code is a thin driver. `ironwmi-core` and `ironwmi-wmio` are implemented; the crates
-above them are planned.
+the runtime-specific code is a thin driver. All crates are implemented for WQL queries over DCOM; the
+WS-Management transport is planned.
 
 ```text
 ironwmi (meta) ──► ironwmi-tokio ──► ironwmi-connector ──► ironwmi-pdu ──► ironwmi-wmio ──► ironwmi-core
@@ -15,11 +15,21 @@ ironwmi (meta) ──► ironwmi-tokio ──► ironwmi-connector ──► iro
 - `ironwmi-core`: `ReadCursor` / `WriteBuf`, the encode and decode traits and their errors.
 - `ironwmi-wmio`: the [MS-WMIO] encoding: class and instance parts, heaps, qualifier sets, CIM values.
   It has no dependency on DCOM, so it was built first.
-- `ironwmi-pdu`: the [MS-WMI] interface methods, with their NDR stubs on `ironmsrpc-ndr` and the ORPC
-  headers and object references of `ironmsrpc-dcom`.
-- `ironwmi-connector`: a sans-I/O state machine: activation of `WbemLevel1Login` (through the activation
-  sequence of `ironmsrpc-dcom`), `NTLMLogin`, calls on `IWbemServices`, enumerator paging, call results.
-- `ironwmi-tokio`: the DCOM transport through ironmsrpc and the WS-Management transport through ironposh.
+- `ironwmi-pdu`: the [MS-WMI] CLSIDs, IIDs, opnums and flags, `WbemStatus`, `BSTR`, and the request and
+  response stubs (after the ORPC headers of `ironmsrpc-dcom`) of `IWbemLevel1Login::NTLMLogin`,
+  `IWbemServices::ExecQuery` and `IEnumWbemClassObject::Next`. `IWbemClassObject` pointers are custom
+  OBJREFs (unmarshaler CLSID `4590F812-...`) whose object data is an [MS-WMIO] `EncodingUnit`:
+  `class_object_from_interface` decodes it.
+- `ironwmi-connector`: the sans-I/O steps of a session, each a request builder and a response parser that
+  maps `WBEMSTATUS` failures to `Error::Wbem`: `Login` (namespace to `//./root/...`, returns the
+  `IWbemServices` OBJREF), `Query` (WQL, `WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY`, returns
+  the enumerator OBJREF) and `QueryEnumeration` (paging state: `WBEM_S_FALSE` ends it, `WBEM_S_TIMEDOUT`
+  continues it). It never touches a socket or a COM object.
+- `ironwmi-tokio`: `WmiClient` drives those steps over the `DcomClient` and `ComObject` of
+  `ironmsrpc-tokio`: activation, then `ComObject::call` with each stub, and `ComObject::unmarshal` of each
+  returned OBJREF (the objects share the connection of the login). It releases the login object after
+  `NTLMLogin`, the enumerator after its last page, and `IWbemServices` in `close`. The WS-Management
+  transport through ironposh is planned.
 
 ## ironwmi-wmio
 

@@ -2,7 +2,7 @@
 name = "ironwmi-tokio"
 version = "0.1.0"
 readme = "README.md"
-description = "Tokio driver for IronWMI: WMI over DCOM and over WinRM"
+description = "Tokio driver for IronWMI: WMI over DCOM"
 edition.workspace = true
 rust-version = "1.88"
 license.workspace = true
@@ -10,13 +10,22 @@ repository.workspace = true
 authors.workspace = true
 keywords = ["wmi", "cim", "dcom", "windows", "protocol"]
 categories = ["network-programming"]
-# Not published until there is an implementation.
+# Not published until the transport is complete.
 publish = false
 
 [lib]
 doctest = false
 
 [dependencies]
+ironwmi-connector = { workspace = true } # public
+ironwmi-pdu = { workspace = true } # public
+ironwmi-wmio = { workspace = true } # public
+ironmsrpc-tokio = { workspace = true } # public
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

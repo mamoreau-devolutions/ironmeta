@@ -1,6 +1,4 @@
 # ironwmi
 
-Meta crate of [IronWMI](https://github.com/mamoreau-devolutions/ironmeta/tree/master/ironwmi): re-exports the
-IronWMI crates.
-
-Not implemented yet.
+Meta crate of [IronWMI](https://github.com/mamoreau-devolutions/ironmeta/tree/master/ironwmi): re-exports
+`ironwmi-tokio`, the WMI client over DCOM, and through it the lower crates (`connector`, `pdu`, `wmio`).

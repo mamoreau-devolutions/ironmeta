@@ -4,10 +4,21 @@ A Rust implementation of WMI remoting: the [MS-WMI] DCOM interfaces with the [MS
 CIM over WinRM, following the architecture of [IronRDP]: encoding and the client sequence are sans-I/O, and
 the I/O layer is a thin driver on top.
 
-**Status: encoding implemented, transport not started.** `ironwmi-core` and `ironwmi-wmio` (the [MS-WMIO]
-object encoding of classes and instances) are implemented and tested against the examples of [MS-WMIO].
-`ironwmi-pdu`, `ironwmi-connector` and `ironwmi-tokio` are skeletons: they wait on the NDR and DCOM layers
-of [ironmsrpc].
+**Status: WQL queries over DCOM work against Windows.** `ironwmi-wmio` (the [MS-WMIO] object encoding of
+classes and instances) is tested against the examples of [MS-WMIO]. Over DCOM, the client activates
+`WbemLevel1Login`, logs in to a namespace with `NTLMLogin`, runs `IWbemServices::ExecQuery` and pages the
+results through `IEnumWbemClassObject::Next`, decoding each object. Other `IWbemServices` methods, the smart
+enumerator, the WS-Management transport and a test server are not done yet.
+
+```rust,ignore
+let client = ironwmi::WmiClient::connect("server", ironwmi::Credentials::new("DOMAIN\\user", "password"), "root\\cimv2").await?;
+for os in client.query_instances("SELECT * FROM Win32_OperatingSystem").await? {
+    println!("{:?}", os.get("Caption"));
+}
+```
+
+Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TEST_USER` (`DOMAIN\user`) and
+`IRONWMI_TEST_PASSWORD` are set: `cargo test -p ironwmi-tokio --test live`.
 
 ## Planned scope
 
@@ -25,10 +36,10 @@ of [ironmsrpc].
 | --- | --- |
 | `ironwmi-core` | byte cursors, encode and decode traits, errors (implemented) |
 | `ironwmi-wmio` | [MS-WMIO] classes and instances (implemented) |
-| `ironwmi-pdu` | [MS-WMI] interface requests and responses |
-| `ironwmi-connector` | sans-I/O login, queries, methods and enumerations |
-| `ironwmi-tokio` | Tokio client over DCOM and WinRM |
-| `ironwmi` | meta crate |
+| `ironwmi-pdu` | [MS-WMI] identifiers, `WBEMSTATUS`, NDR stubs of `NTLMLogin`, `ExecQuery`, `Next` (implemented) |
+| `ironwmi-connector` | sans-I/O login, queries and enumerator paging (implemented; methods planned) |
+| `ironwmi-tokio` | Tokio client over DCOM (implemented); WinRM planned |
+| `ironwmi` | meta crate: re-exports `ironwmi-tokio` |
 
 ## License
 

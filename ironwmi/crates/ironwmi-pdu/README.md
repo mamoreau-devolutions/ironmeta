@@ -1,11 +1,13 @@
 # ironwmi-pdu
 
-The requests and responses of the [MS-WMI] interfaces (`IWbemLevel1Login`, `IWbemServices`,
-`IEnumWbemClassObject`, `IWbemCallResult`, `IWbemFetchSmartEnum`), marshaled with `ironmsrpc-ndr`, with the
-ORPC headers and object references of `ironmsrpc-dcom`.
+Requests and responses of the [MS-WMI] DCOM interfaces, as ORPC stubs for `ironmsrpc-dcom`: the identifiers
+and opnums, `BSTR`, the `WBEMSTATUS` codes, and the calls of a WQL query:
+
+- `IWbemLevel1Login::NTLMLogin` → `IWbemServices`;
+- `IWbemServices::ExecQuery` → `IEnumWbemClassObject`;
+- `IEnumWbemClassObject::Next` → objects, decoded from their custom-marshaled `IWbemClassObject` references
+  with `ironwmi-wmio`.
 
 This crate performs no I/O.
 
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
-
-Not implemented yet.

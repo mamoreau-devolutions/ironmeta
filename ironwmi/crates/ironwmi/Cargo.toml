@@ -2,7 +2,7 @@
 name = "ironwmi"
 version = "0.1.0"
 readme = "README.md"
-description = "A Rust implementation of WMI remoting (MS-WMI over DCOM, CIM over WinRM)"
+description = "A Rust implementation of WMI remoting (MS-WMI over DCOM)"
 edition.workspace = true
 rust-version = "1.88"
 license.workspace = true
@@ -10,13 +10,14 @@ repository.workspace = true
 authors.workspace = true
 keywords = ["wmi", "cim", "dcom", "windows", "protocol"]
 categories = ["network-programming"]
-# Not published until there is an implementation.
+# Not published until the transport is complete.
 publish = false
 
 [lib]
 doctest = false
 
 [dependencies]
+ironwmi-tokio = { workspace = true } # public
 
 [lints]
 workspace = true

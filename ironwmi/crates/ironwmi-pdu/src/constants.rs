@@ -1,0 +1,94 @@
+//! Class and interface identifiers, opnums and flags ([MS-WMI] 1.9, 2.2.4, 3.1.4).
+
+use ironmsrpc_core::Uuid;
+
+/// `CLSID_WbemLevel1Login`: the class activated to log in ([MS-WMI] 1.9).
+pub const CLSID_WBEM_LEVEL1_LOGIN: Uuid = Uuid::new(
+    0x8BC3_F05E,
+    0xD86B,
+    0x11D0,
+    [0xA0, 0x75, 0x00, 0xC0, 0x4F, 0xB6, 0x88, 0x20],
+);
+/// The unmarshaler CLSID of custom-marshaled `IWbemClassObject` references ([MS-WMI] 2.2.4).
+pub const CLSID_WBEM_CLASS_OBJECT_UNMARSHALER: Uuid = Uuid::new(
+    0x4590_F812,
+    0x1D3A,
+    0x11D0,
+    [0x89, 0x1F, 0x00, 0xAA, 0x00, 0x4B, 0x2E, 0x24],
+);
+
+pub const IID_IWBEM_LEVEL1_LOGIN: Uuid = Uuid::new(
+    0xF309_AD18,
+    0xD86A,
+    0x11D0,
+    [0xA0, 0x75, 0x00, 0xC0, 0x4F, 0xB6, 0x88, 0x20],
+);
+pub const IID_IWBEM_SERVICES: Uuid = Uuid::new(
+    0x9556_DC99,
+    0x828C,
+    0x11CF,
+    [0xA3, 0x7E, 0x00, 0xAA, 0x00, 0x32, 0x40, 0xC7],
+);
+pub const IID_IENUM_WBEM_CLASS_OBJECT: Uuid = Uuid::new(
+    0x0279_47E1,
+    0xD731,
+    0x11CE,
+    [0xA3, 0x57, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+);
+pub const IID_IWBEM_CLASS_OBJECT: Uuid = Uuid::new(
+    0xDC12_A681,
+    0x737F,
+    0x11CF,
+    [0x88, 0x4D, 0x00, 0xAA, 0x00, 0x4B, 0x2E, 0x24],
+);
+pub const IID_IWBEM_CONTEXT: Uuid = Uuid::new(
+    0x44AC_A674,
+    0xE8FC,
+    0x11D0,
+    [0xA0, 0x7C, 0x00, 0xC0, 0x4F, 0xB6, 0x88, 0x20],
+);
+pub const IID_IWBEM_CALL_RESULT: Uuid = Uuid::new(
+    0x44AC_A675,
+    0xE8FC,
+    0x11D0,
+    [0xA0, 0x7C, 0x00, 0xC0, 0x4F, 0xB6, 0x88, 0x20],
+);
+pub const IID_IWBEM_FETCH_SMART_ENUM: Uuid = Uuid::new(
+    0x1C1C_45EE,
+    0x4395,
+    0x11D2,
+    [0xB6, 0x0B, 0x00, 0x10, 0x4B, 0x70, 0x3E, 0xFD],
+);
+pub const IID_IWBEM_WCO_SMART_ENUM: Uuid = Uuid::new(
+    0x423E_C01E,
+    0x2E35,
+    0x11D2,
+    [0xB6, 0x04, 0x00, 0x10, 0x4B, 0x70, 0x3E, 0xFD],
+);
+
+/// `IWbemLevel1Login::NTLMLogin` ([MS-WMI] 3.1.4.1.4).
+pub const OPNUM_NTLM_LOGIN: u16 = 6;
+/// `IWbemServices::GetObject` ([MS-WMI] 3.1.4.3.4).
+pub const OPNUM_GET_OBJECT: u16 = 6;
+/// `IWbemServices::ExecQuery` ([MS-WMI] 3.1.4.3.18).
+pub const OPNUM_EXEC_QUERY: u16 = 20;
+/// `IWbemServices::ExecMethod` ([MS-WMI] 3.1.4.3.22).
+pub const OPNUM_EXEC_METHOD: u16 = 24;
+/// `IEnumWbemClassObject::Reset` ([MS-WMI] 3.1.4.4.1).
+pub const OPNUM_ENUM_RESET: u16 = 3;
+/// `IEnumWbemClassObject::Next` ([MS-WMI] 3.1.4.4.2).
+pub const OPNUM_ENUM_NEXT: u16 = 4;
+
+/// `WBEM_GENERIC_FLAG_TYPE` and `WBEM_QUERY_FLAG_TYPE` values ([MS-WMI] 2.2.6, 2.2.9).
+pub mod flags {
+    /// Semisynchronous call: the result comes through an enumerator.
+    pub const RETURN_IMMEDIATELY: i32 = 0x10;
+    /// An enumerator without `Reset`, which lets the server free returned objects.
+    pub const FORWARD_ONLY: i32 = 0x20;
+    pub const DIRECT_READ: i32 = 0x200;
+    pub const PROTOTYPE: i32 = 0x2;
+    pub const USE_AMENDED_QUALIFIERS: i32 = 0x0002_0000;
+}
+
+/// `WBEM_INFINITE`: no timeout for `IEnumWbemClassObject::Next` ([MS-WMI] 2.2.8).
+pub const WBEM_INFINITE: i32 = -1;

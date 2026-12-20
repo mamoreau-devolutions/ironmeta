@@ -10,13 +10,18 @@ repository.workspace = true
 authors.workspace = true
 keywords = ["wmi", "cim", "dcom", "windows", "protocol"]
 categories = ["network-programming"]
-# Not published until there is an implementation.
+# Not published until the transport is complete.
 publish = false
 
 [lib]
 doctest = false
 
 [dependencies]
+ironwmi-core = { workspace = true } # public
+ironwmi-wmio = { workspace = true } # public
+ironmsrpc-core = { workspace = true } # public
+ironmsrpc-ndr = { workspace = true } # public
+ironmsrpc-dcom = { workspace = true } # public
 
 [lints]
 workspace = true

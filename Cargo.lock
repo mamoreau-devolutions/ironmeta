@@ -1385,10 +1385,20 @@ version = "0.1.0"
 [[package]]
 name = "ironwmi"
 version = "0.1.0"
+dependencies = [
+ "ironwmi-tokio",
+]
 
 [[package]]
 name = "ironwmi-connector"
 version = "0.1.0"
+dependencies = [
+ "ironmsrpc-core",
+ "ironmsrpc-dcom",
+ "ironmsrpc-ndr",
+ "ironwmi-pdu",
+ "ironwmi-wmio",
+]
 
 [[package]]
 name = "ironwmi-core"
@@ -1397,10 +1407,26 @@ version = "0.1.0"
 [[package]]
 name = "ironwmi-pdu"
 version = "0.1.0"
+dependencies = [
+ "ironmsrpc-core",
+ "ironmsrpc-dcom",
+ "ironmsrpc-ndr",
+ "ironwmi-core",
+ "ironwmi-wmio",
+]
 
 [[package]]
 name = "ironwmi-tokio"
 version = "0.1.0"
+dependencies = [
+ "ironmsrpc-tokio",
+ "ironwmi-connector",
+ "ironwmi-pdu",
+ "ironwmi-wmio",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "ironwmi-wmio"
