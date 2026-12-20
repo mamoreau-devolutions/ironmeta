@@ -71,8 +71,33 @@ fn enum_printers() {
         e.write_value(&1u32).unwrap();
         e.write_value(&0u32).unwrap();
         assert_eq!(
-            enum_printers_response(syntax, &e.into_inner()).unwrap(),
+            enum_response(syntax, &e.into_inner()).unwrap(),
             (vec![1, 2, 3], 3, 1, 0)
         );
     }
+}
+
+#[test]
+fn driver_and_port_info() {
+    let mut buffer = vec![0u8; 24];
+    buffer[..4].copy_from_slice(&3u32.to_le_bytes());
+    for (field, text) in [(4, "Microsoft Print To PDF"), (8, "Windows x64")] {
+        let offset = u32::try_from(buffer.len()).unwrap();
+        buffer[field..field + 4].copy_from_slice(&offset.to_le_bytes());
+        buffer.extend(utf16z(text));
+    }
+    let driver = parse_driver_info_2(&buffer, 1).unwrap().pop().unwrap();
+    assert_eq!(driver.version, 3);
+    assert_eq!(driver.name.as_deref(), Some("Microsoft Print To PDF"));
+    assert_eq!(driver.environment.as_deref(), Some(ENVIRONMENT_X64));
+    assert_eq!(driver.driver_path, None);
+
+    // Two port names; the offsets count from each structure.
+    let mut buffer = vec![0u8; 8];
+    buffer[..4].copy_from_slice(&8u32.to_le_bytes());
+    buffer.extend(utf16z("LPT1:"));
+    let second = u32::try_from(buffer.len() - 4).unwrap();
+    buffer[4..8].copy_from_slice(&second.to_le_bytes());
+    buffer.extend(utf16z("PORTPROMPT:"));
+    assert_eq!(parse_port_info_1(&buffer, 2).unwrap(), ["LPT1:", "PORTPROMPT:"]);
 }

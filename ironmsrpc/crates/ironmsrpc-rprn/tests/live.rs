@@ -67,6 +67,21 @@ async fn printers_over_tcp() {
         assert_eq!(again.driver_name, printer.driver_name);
     }
 
+    // Every printer's driver and port are installed.
+    let drivers = print.enum_printer_drivers(None).await.expect("RpcEnumPrinterDrivers");
+    let ports = print.enum_ports().await.expect("RpcEnumPorts");
+    for printer in &detailed {
+        assert!(drivers.iter().any(|d| d.name == printer.driver_name), "{drivers:?}");
+        let port = printer.port_name.as_deref().unwrap();
+        assert!(ports.iter().any(|p| p == port), "{ports:?}");
+    }
+    assert!(
+        drivers
+            .iter()
+            .all(|d| d.environment.is_some() && d.driver_path.is_some()),
+        "{drivers:?}"
+    );
+
     // The print server itself.
     let server_handle = print
         .open_printer(None, access::SERVER_ACCESS_ENUMERATE)

@@ -116,7 +116,7 @@ doing anything unless configured:
 | `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without replication: DsBind, name cracking, domain controller information |
 | `ironmsrpc-dssp` | [MS-DSSP] `dssetup`: the domain role of a machine and its domain's names and GUID |
 | `ironmsrpc-tsts` | [MS-TSTS] LSM session enumeration: the sessions of a server, their states and users |
-| `ironmsrpc-rprn` | [MS-RPRN] `winspool`: enumerate printers, open one, read its configuration |
+| `ironmsrpc-rprn` | [MS-RPRN] `winspool`: enumerate printers, drivers and ports, open a printer, read its configuration |
 | `ironmsrpc` | meta crate |
 
 ## License

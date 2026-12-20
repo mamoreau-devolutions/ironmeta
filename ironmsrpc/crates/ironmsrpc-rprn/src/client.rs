@@ -4,9 +4,11 @@ use ironmsrpc_ndr::ContextHandle;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    OPNUM_CLOSE_PRINTER, OPNUM_ENUM_PRINTERS, OPNUM_GET_PRINTER, OPNUM_OPEN_PRINTER, PrinterInfo1, PrinterInfo2,
-    SPOOLSS, close_printer_stub, enum_printers_response, enum_printers_stub, error, get_printer_response,
-    get_printer_stub, handle_response, open_printer_stub, parse_printer_info_1, parse_printer_info_2,
+    DriverInfo2, OPNUM_CLOSE_PRINTER, OPNUM_ENUM_PORTS, OPNUM_ENUM_PRINTER_DRIVERS, OPNUM_ENUM_PRINTERS,
+    OPNUM_GET_PRINTER, OPNUM_OPEN_PRINTER, PrinterInfo1, PrinterInfo2, SPOOLSS, close_printer_stub, enum_ports_stub,
+    enum_printer_drivers_stub, enum_printers_stub, enum_response, error, get_printer_response, get_printer_stub,
+    handle_response, open_printer_stub, parse_driver_info_2, parse_port_info_1, parse_printer_info_1,
+    parse_printer_info_2,
 };
 
 /// A print system client on a connection bound to [`SPOOLSS`].
@@ -46,22 +48,52 @@ impl<T: Transport> PrintClient<T> {
         Ok((syntax, self.rpc.call(&SPOOLSS, opnum, None, &stub).await?))
     }
 
-    /// `RpcEnumPrinters`: asks the size, then fetches; the buffer and the number of structures.
-    pub async fn enum_printers_raw(&self, flags: u32, name: Option<&str>, level: u32) -> Result<(Vec<u8>, u32)> {
+    /// Runs an enumeration: asks the size, then fetches; the buffer and the number of structures.
+    async fn enumerate(
+        &self,
+        operation: &'static str,
+        opnum: u16,
+        stub: impl Fn(ironmsrpc_ndr::NdrSyntax, u32) -> ironmsrpc_core::EncodeResult<Vec<u8>>,
+    ) -> Result<(Vec<u8>, u32)> {
         let mut size = 0;
         loop {
-            let (syntax, stub) = self
-                .call(OPNUM_ENUM_PRINTERS, |s| enum_printers_stub(s, flags, name, level, size))
-                .await?;
-            let (buffer, needed, count, status) = enum_printers_response(syntax, &stub)?;
+            let (syntax, bytes) = self.call(opnum, |s| stub(s, size)).await?;
+            let (buffer, needed, count, status) = enum_response(syntax, &bytes)?;
             match status {
                 error::INSUFFICIENT_BUFFER if needed > size => size = needed,
                 _ => {
-                    check("RpcEnumPrinters", status)?;
+                    check(operation, status)?;
                     return Ok((buffer, count));
                 }
             }
         }
+    }
+
+    /// `RpcEnumPrinters` at any level: the buffer and the number of structures.
+    pub async fn enum_printers_raw(&self, flags: u32, name: Option<&str>, level: u32) -> Result<(Vec<u8>, u32)> {
+        self.enumerate("RpcEnumPrinters", OPNUM_ENUM_PRINTERS, |s, size| {
+            enum_printers_stub(s, flags, name, level, size)
+        })
+        .await
+    }
+
+    /// `RpcEnumPrinterDrivers` at level 2: the drivers installed for `environment` (such as
+    /// [`ENVIRONMENT_X64`](crate::ENVIRONMENT_X64)), or for the server's own when `None`.
+    pub async fn enum_printer_drivers(&self, environment: Option<&str>) -> Result<Vec<DriverInfo2>> {
+        let (buffer, count) = self
+            .enumerate("RpcEnumPrinterDrivers", OPNUM_ENUM_PRINTER_DRIVERS, |s, size| {
+                enum_printer_drivers_stub(s, environment, 2, size)
+            })
+            .await?;
+        Ok(parse_driver_info_2(&buffer, count)?)
+    }
+
+    /// `RpcEnumPorts` at level 1: the port names.
+    pub async fn enum_ports(&self) -> Result<Vec<String>> {
+        let (buffer, count) = self
+            .enumerate("RpcEnumPorts", OPNUM_ENUM_PORTS, |s, size| enum_ports_stub(s, 1, size))
+            .await?;
+        Ok(parse_port_info_1(&buffer, count)?)
     }
 
     /// `RpcEnumPrinters` at level 1: names, descriptions and comments.

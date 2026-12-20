@@ -23,6 +23,11 @@ pub const OPNUM_ENUM_PRINTERS: u16 = 0;
 pub const OPNUM_OPEN_PRINTER: u16 = 1;
 pub const OPNUM_GET_PRINTER: u16 = 8;
 pub const OPNUM_CLOSE_PRINTER: u16 = 29;
+pub const OPNUM_ENUM_PRINTER_DRIVERS: u16 = 10;
+pub const OPNUM_ENUM_PORTS: u16 = 35;
+
+/// The `pEnvironment` of 64-bit Windows drivers.
+pub const ENVIRONMENT_X64: &str = "Windows x64";
 
 /// Printer enumeration flags ([MS-RPRN] 2.2.3.7).
 pub mod enum_flags {
@@ -64,6 +69,10 @@ pub mod error {
 const PRINTER_INFO_1_SIZE: usize = 16;
 /// The size of a `_PRINTER_INFO_2` fixed portion.
 const PRINTER_INFO_2_SIZE: usize = 84;
+/// The size of a `_DRIVER_INFO_2` fixed portion.
+const DRIVER_INFO_2_SIZE: usize = 24;
+/// The size of a `_PORT_INFO_1` fixed portion.
+const PORT_INFO_1_SIZE: usize = 4;
 
 /// A `_PRINTER_INFO_1` ([MS-RPRN] 2.2.2.9.2).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -175,6 +184,43 @@ pub fn parse_printer_info_2(buffer: &[u8], count: u32) -> DecodeResult<Vec<Print
         .collect()
 }
 
+/// A `_DRIVER_INFO_2` ([MS-RPRN] 2.2.2.4.2).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DriverInfo2 {
+    /// The driver version (3 for user-mode drivers, 4 for class drivers).
+    pub version: u32,
+    pub name: Option<String>,
+    pub environment: Option<String>,
+    pub driver_path: Option<String>,
+    pub data_file: Option<String>,
+    pub config_file: Option<String>,
+}
+
+/// Parses `count` `_DRIVER_INFO_2` structures.
+pub fn parse_driver_info_2(buffer: &[u8], count: u32) -> DecodeResult<Vec<DriverInfo2>> {
+    (0..count as usize)
+        .map(|i| {
+            let s = i * DRIVER_INFO_2_SIZE;
+            let string = |field| string_at(buffer, s, field, "DRIVER_INFO_2");
+            Ok(DriverInfo2 {
+                version: u32_at(buffer, s, "DRIVER_INFO_2")?,
+                name: string(4)?,
+                environment: string(8)?,
+                driver_path: string(12)?,
+                data_file: string(16)?,
+                config_file: string(20)?,
+            })
+        })
+        .collect()
+}
+
+/// Parses `count` `_PORT_INFO_1` structures: the port names.
+pub fn parse_port_info_1(buffer: &[u8], count: u32) -> DecodeResult<Vec<String>> {
+    (0..count as usize)
+        .map(|i| Ok(string_at(buffer, i * PORT_INFO_1_SIZE, 0, "PORT_INFO_1")?.unwrap_or_default()))
+        .collect()
+}
+
 /// `RpcEnumPrinters` request; `buffer_size` 0 asks for the size needed.
 pub fn enum_printers_stub(
     syntax: NdrSyntax,
@@ -192,8 +238,9 @@ pub fn enum_printers_stub(
     Ok(e.into_inner())
 }
 
-/// `RpcEnumPrinters` response: the buffer, the size needed, the number of structures and the Win32 error.
-pub fn enum_printers_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Vec<u8>, u32, u32, u32)> {
+/// The response of an enumeration (`RpcEnumPrinters`, `RpcEnumPrinterDrivers`, `RpcEnumPorts`): the buffer,
+/// the size needed, the number of structures and the Win32 error.
+pub fn enum_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Vec<u8>, u32, u32, u32)> {
     let mut d = NdrDecoder::new(syntax, stub);
     let buffer: Option<Vec<u8>> = d.read_value()?;
     Ok((
@@ -257,4 +304,30 @@ pub fn get_printer_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Vec
     let mut d = NdrDecoder::new(syntax, stub);
     let buffer: Option<Vec<u8>> = d.read_value()?;
     Ok((buffer.unwrap_or_default(), d.read_value()?, d.read_value()?))
+}
+
+/// `RpcEnumPrinterDrivers` request; `buffer_size` 0 asks for the size needed.
+pub fn enum_printer_drivers_stub(
+    syntax: NdrSyntax,
+    environment: Option<&str>,
+    level: u32,
+    buffer_size: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&environment.map(WideString::from))?;
+    e.write_value(&level)?;
+    e.write_value(&(buffer_size > 0).then(|| vec![0u8; buffer_size as usize]))?;
+    e.write_value(&buffer_size)?;
+    Ok(e.into_inner())
+}
+
+/// `RpcEnumPorts` request; `buffer_size` 0 asks for the size needed.
+pub fn enum_ports_stub(syntax: NdrSyntax, level: u32, buffer_size: u32) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&level)?;
+    e.write_value(&(buffer_size > 0).then(|| vec![0u8; buffer_size as usize]))?;
+    e.write_value(&buffer_size)?;
+    Ok(e.into_inner())
 }

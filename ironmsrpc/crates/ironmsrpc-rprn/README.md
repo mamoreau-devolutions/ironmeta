@@ -1,9 +1,10 @@
 # ironmsrpc-rprn
 
-Part of the Print System Remote Protocol ([MS-RPRN], interface `winspool` v1.0, the `\PIPE\spoolss` named
-pipe) on top of IronMSRPC: `RpcEnumPrinters` (levels 1 and 2 parsed, any level raw), `RpcOpenPrinter`,
-`RpcGetPrinter` (level 2 parsed, any level raw) and `RpcClosePrinter`. The custom-marshaled `PRINTER_INFO`
-buffers are parsed by offset; device modes and security descriptors are left out.
+Part of the Print System Remote Protocol ([MS-RPRN], interface `winspool` v1.0, the `\PIPE\spoolss` named pipe)
+on top of IronMSRPC: `RpcEnumPrinters` (levels 1 and 2 parsed, any level raw), `RpcOpenPrinter`, `RpcGetPrinter`
+(level 2 parsed, any level raw), `RpcClosePrinter`, `RpcEnumPrinterDrivers` (level 2) and `RpcEnumPorts` (level
+1). The custom-marshaled `PRINTER_INFO` buffers are parsed by offset; device modes and security descriptors are
+left out.
 
 The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
 default), `PrintClient` makes the calls on an `ironmsrpc-tokio` connection. Use TCP (the endpoint mapper gives
