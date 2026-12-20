@@ -1,0 +1,456 @@
+//! The connector against an in-memory server built from ironssh-pdu and ironssh-crypto: strict key exchange,
+//! `ext-info`, `keyboard-interactive`, a rekey, and a channel whose small window forces flow control.
+
+use ed25519_dalek::{Signer, SigningKey};
+use ironssh_connector::{AuthMethodKind, ClientConnector, Config, ConnectorError, Credentials, Event, HostKeyPolicy};
+use ironssh_crypto::host_key::{SSH_ED25519, encode_ed25519_public_key, encode_signature};
+use ironssh_crypto::{
+    CipherAlgorithm, Curve25519, DirectionAlgorithms, HostKey, KexOutput, PacketOpener, PacketSealer, SessionKeys,
+    Transcript,
+};
+use ironssh_pdu::kex::{EXT_INFO_S, KEX_STRICT_S};
+use ironssh_pdu::{
+    AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelOpenConfirmation, ChannelRequest, ChannelRequestKind,
+    ChannelSuccess, ChannelType, ChannelWindowAdjust, ExtInfo, Extension, Identification, KexEcdhInit, KexInit,
+    Message, NameList, Prompt, ServiceAccept, UserauthFailure, UserauthInfoRequest, UserauthInfoResponse, VersionLine,
+    WriteBuf, decode_packet, encode_packet, encode_vec, read_version_line,
+};
+
+const USER: &str = "alice";
+const PASSWORD: &str = "correct horse";
+const SERVER_CHANNEL: u32 = 77;
+/// A tiny window and packet size, so the client must split and queue its data.
+const SERVER_WINDOW: u32 = 10;
+const SERVER_MAX_PACKET: u32 = 4;
+
+fn algorithms() -> DirectionAlgorithms {
+    DirectionAlgorithms {
+        cipher: CipherAlgorithm::ChaCha20Poly1305,
+        mac: None,
+    }
+}
+
+struct MockServer {
+    signing_key: SigningKey,
+    identification: Identification,
+    client_identification: Option<String>,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    sealer: PacketSealer,
+    opener: PacketOpener,
+    send_seq: u32,
+    recv_seq: u32,
+    our_kexinit: Vec<u8>,
+    client_kexinit: Vec<u8>,
+    session_id: Option<Vec<u8>>,
+    pending_keys: Option<SessionKeys>,
+    kex_count: usize,
+    client_channel: Option<u32>,
+    received_data: Vec<u8>,
+    client_eof: bool,
+    info_round: usize,
+    /// Whether our KEXINIT went out and the client's has not come yet.
+    kexinit_sent: bool,
+}
+
+impl MockServer {
+    fn new() -> Self {
+        let mut server = Self {
+            signing_key: SigningKey::from_bytes(&[9; 32]),
+            identification: Identification::new("MockSSH_1.0"),
+            client_identification: None,
+            input: Vec::new(),
+            output: Vec::new(),
+            sealer: PacketSealer::none(),
+            opener: PacketOpener::none(),
+            send_seq: 0,
+            recv_seq: 0,
+            our_kexinit: Vec::new(),
+            client_kexinit: Vec::new(),
+            session_id: None,
+            pending_keys: None,
+            kex_count: 0,
+            client_channel: None,
+            received_data: Vec::new(),
+            client_eof: false,
+            info_round: 0,
+            kexinit_sent: false,
+        };
+        let line = encode_vec(&server.identification).expect("mock server");
+        server.output.extend_from_slice(&line);
+        server.send_kexinit();
+        server
+    }
+
+    fn host_key_blob(&self) -> Vec<u8> {
+        encode_ed25519_public_key(self.signing_key.verifying_key().as_bytes())
+    }
+
+    fn send(&mut self, message: &Message) {
+        let payload = encode_vec(message).expect("mock server");
+        self.send_payload(&payload);
+    }
+
+    fn send_payload(&mut self, payload: &[u8]) {
+        let framing = self.sealer.framing();
+        let padding = vec![0; framing.padding_len(payload.len())];
+        let mut dst = WriteBuf::new();
+        encode_packet(&mut dst, &framing, payload, &padding).expect("mock server");
+        let mut packet = dst.into_inner();
+        self.sealer.seal(self.send_seq, &mut packet).expect("mock server");
+        self.send_seq = self.send_seq.wrapping_add(1);
+        self.output.extend_from_slice(&packet);
+    }
+
+    fn send_kexinit(&mut self) {
+        let kexinit = KexInit {
+            cookie: [1; 16],
+            kex_algorithms: NameList::from(["curve25519-sha256", EXT_INFO_S, KEX_STRICT_S]),
+            server_host_key_algorithms: NameList::from([SSH_ED25519]),
+            encryption_algorithms_client_to_server: NameList::from(["chacha20-poly1305@openssh.com"]),
+            encryption_algorithms_server_to_client: NameList::from(["chacha20-poly1305@openssh.com"]),
+            mac_algorithms_client_to_server: NameList::from(["hmac-sha2-256-etm@openssh.com"]),
+            mac_algorithms_server_to_client: NameList::from(["hmac-sha2-256-etm@openssh.com"]),
+            compression_algorithms_client_to_server: NameList::from(["none"]),
+            compression_algorithms_server_to_client: NameList::from(["none"]),
+            ..KexInit::default()
+        };
+        self.our_kexinit = encode_vec(&kexinit).expect("mock server");
+        let payload = self.our_kexinit.clone();
+        self.send_payload(&payload);
+        self.kexinit_sent = true;
+    }
+
+    fn receive(&mut self, data: &[u8]) {
+        self.input.extend_from_slice(data);
+        if self.client_identification.is_none() {
+            let Ok((VersionLine::Identification(identification), consumed)) = read_version_line(&self.input) else {
+                return;
+            };
+            self.client_identification = Some(identification.to_line());
+            self.input.drain(..consumed);
+        }
+        while self.input.len() >= 4 {
+            let framing = self.opener.framing();
+            let length = self
+                .opener
+                .packet_length(self.recv_seq, self.input[..4].try_into().expect("mock server"));
+            let wire_len = framing.wire_len_for(length).expect("mock server");
+            if self.input.len() < wire_len {
+                return;
+            }
+            let mut wire: Vec<u8> = self.input.drain(..wire_len).collect();
+            self.opener.open(self.recv_seq, &mut wire).expect("mock server");
+            self.recv_seq = self.recv_seq.wrapping_add(1);
+            let payload = decode_packet(&wire, &framing).expect("mock server").0.payload.to_vec();
+            self.handle(&payload);
+        }
+    }
+
+    fn handle(&mut self, payload: &[u8]) {
+        match Message::decode_payload(payload).expect("mock server") {
+            Message::KexInit(_) => {
+                if !self.kexinit_sent {
+                    // The client starts a rekey: answer with ours.
+                    self.send_kexinit();
+                }
+                self.kexinit_sent = false;
+                self.client_kexinit = payload.to_vec();
+            }
+            Message::KexMethod(raw) => {
+                let init: KexEcdhInit = raw.decode_as().expect("mock server");
+                let exchange = Curve25519::from_secret_bytes([5; 32]);
+                let client_line = self.client_identification.clone().expect("mock server");
+                let server_line = self.identification.to_line();
+                let transcript = Transcript {
+                    client_identification: client_line.as_bytes(),
+                    server_identification: server_line.as_bytes(),
+                    client_kexinit: &self.client_kexinit,
+                    server_kexinit: &self.our_kexinit,
+                };
+                let host_key = self.host_key_blob();
+                let signing_key = self.signing_key.clone();
+                let (reply, output): (_, KexOutput) = exchange
+                    .server_reply(&transcript, &init, &host_key, |h| {
+                        encode_signature(SSH_ED25519, &signing_key.sign(h).to_bytes())
+                    })
+                    .expect("mock server");
+                let session_id = self
+                    .session_id
+                    .get_or_insert_with(|| output.exchange_hash.clone())
+                    .clone();
+                let sizes = algorithms().key_sizes();
+                self.pending_keys = Some(SessionKeys::derive(&output, &session_id, sizes, sizes));
+                self.send(&Message::KexMethod(ironssh_pdu::RawMessage {
+                    number: 31,
+                    data: encode_vec(&reply).expect("mock server")[1..].to_vec(),
+                }));
+                self.send(&Message::NewKeys);
+                let keys = self.pending_keys.as_ref().expect("mock server");
+                self.sealer = PacketSealer::new(algorithms(), &keys.server_to_client).expect("mock server");
+                self.send_seq = 0;
+                if self.kex_count == 0 {
+                    // RFC 8308: EXT_INFO right after the first NEWKEYS.
+                    self.send(&Message::ExtInfo(ExtInfo {
+                        extensions: vec![
+                            Extension::with_name_list(
+                                ironssh_pdu::ext_info::SERVER_SIG_ALGS,
+                                &NameList::from(["ssh-ed25519"]),
+                            )
+                            .expect("mock server"),
+                        ],
+                    }));
+                }
+            }
+            Message::NewKeys => {
+                let keys = self.pending_keys.take().expect("mock server");
+                self.opener = PacketOpener::new(algorithms(), &keys.client_to_server).expect("mock server");
+                self.recv_seq = 0;
+                self.kex_count += 1;
+            }
+            Message::ServiceRequest(request) => {
+                assert_eq!(request.service_name, "ssh-userauth");
+                self.send(&Message::ServiceAccept(ServiceAccept {
+                    service_name: request.service_name,
+                }));
+            }
+            Message::UserauthRequest(request) => {
+                assert_eq!(request.user_name, USER);
+                match request.method {
+                    AuthMethod::KeyboardInteractive { .. } => {
+                        self.info_round = 1;
+                        self.send_payload(
+                            &encode_vec(&UserauthInfoRequest {
+                                name: "Login".to_owned(),
+                                instruction: String::new(),
+                                language_tag: String::new(),
+                                prompts: vec![
+                                    Prompt {
+                                        prompt: "User: ".to_owned(),
+                                        echo: true,
+                                    },
+                                    Prompt {
+                                        prompt: "Password: ".to_owned(),
+                                        echo: false,
+                                    },
+                                ],
+                            })
+                            .expect("mock server"),
+                        );
+                    }
+                    AuthMethod::Password(password) if password.password == PASSWORD => {
+                        self.send(&Message::UserauthSuccess);
+                    }
+                    _ => self.send(&Message::UserauthFailure(UserauthFailure {
+                        authentications_that_can_continue: NameList::from(["password", "keyboard-interactive"]),
+                        partial_success: false,
+                    })),
+                }
+            }
+            Message::UserauthMethod(raw) => {
+                let mut payload = vec![raw.number];
+                payload.extend_from_slice(&raw.data);
+                let response: UserauthInfoResponse = ironssh_pdu::decode_exact(&payload).expect("mock server");
+                if self.info_round == 1 {
+                    assert_eq!(response.responses, [USER, PASSWORD]);
+                    // A second round with no prompts, as some servers send.
+                    self.info_round = 2;
+                    self.send_payload(
+                        &encode_vec(&UserauthInfoRequest {
+                            name: String::new(),
+                            instruction: String::new(),
+                            language_tag: String::new(),
+                            prompts: Vec::new(),
+                        })
+                        .expect("mock server"),
+                    );
+                } else {
+                    assert!(response.responses.is_empty());
+                    self.send(&Message::UserauthSuccess);
+                }
+            }
+            Message::ChannelOpen(open) => {
+                assert_eq!(open.channel_type, ChannelType::Session);
+                self.client_channel = Some(open.sender_channel);
+                self.send(&Message::ChannelOpenConfirmation(ChannelOpenConfirmation {
+                    recipient_channel: open.sender_channel,
+                    sender_channel: SERVER_CHANNEL,
+                    initial_window_size: SERVER_WINDOW,
+                    maximum_packet_size: SERVER_MAX_PACKET,
+                    data: Vec::new(),
+                }));
+            }
+            Message::ChannelRequest(request) => {
+                assert_eq!(request.recipient_channel, SERVER_CHANNEL);
+                let client = self.client_channel.expect("mock server");
+                assert_eq!(
+                    request.request,
+                    ChannelRequestKind::Exec {
+                        command: "cat".to_owned()
+                    }
+                );
+                self.send(&Message::ChannelSuccess(ChannelSuccess {
+                    recipient_channel: client,
+                }));
+                // Keep-alive request that the client must refuse.
+                self.send(&Message::ChannelRequest(ChannelRequest {
+                    recipient_channel: client,
+                    want_reply: true,
+                    request: ChannelRequestKind::Other {
+                        name: "keepalive@openssh.com".to_owned(),
+                        data: Vec::new(),
+                    },
+                }));
+            }
+            Message::ChannelData(data) => {
+                assert!(data.data.len() <= SERVER_MAX_PACKET as usize);
+                self.received_data.extend_from_slice(&data.data);
+                // Grant window back as the data is consumed.
+                self.send(&Message::ChannelWindowAdjust(ChannelWindowAdjust {
+                    recipient_channel: self.client_channel.expect("mock server"),
+                    bytes_to_add: u32::try_from(data.data.len()).expect("mock server"),
+                }));
+            }
+            Message::ChannelEof(_) => {
+                self.client_eof = true;
+                let client = self.client_channel.expect("mock server");
+                let echoed = self.received_data.clone();
+                self.send(&Message::ChannelData(ChannelData {
+                    recipient_channel: client,
+                    data: echoed,
+                }));
+                self.send(&Message::ChannelRequest(ChannelRequest {
+                    recipient_channel: client,
+                    want_reply: false,
+                    request: ChannelRequestKind::ExitStatus { exit_status: 0 },
+                }));
+                self.send(&Message::ChannelEof(ChannelEof {
+                    recipient_channel: client,
+                }));
+                self.send(&Message::ChannelClose(ChannelClose {
+                    recipient_channel: client,
+                }));
+            }
+            Message::ChannelFailure(_) | Message::ChannelClose(_) | Message::Disconnect(_) => {}
+            other => panic!("mock server: unexpected {other:?}"),
+        }
+    }
+}
+
+/// Exchanges bytes until both sides are quiet, then returns the client's events.
+fn pump(client: &mut ClientConnector, server: &mut MockServer) -> Result<Vec<Event>, ConnectorError> {
+    loop {
+        let to_server = client.take_output();
+        let to_client = core::mem::take(&mut server.output);
+        if to_server.is_empty() && to_client.is_empty() {
+            break;
+        }
+        server.receive(&to_server);
+        client.receive(&to_client)?;
+    }
+    Ok(core::iter::from_fn(|| client.poll_event()).collect())
+}
+
+fn config(methods: Vec<AuthMethodKind>, password: &str) -> Config {
+    let mut config = Config::new(
+        Credentials {
+            username: USER.to_owned(),
+            password: Some(password.to_owned()),
+        },
+        HostKeyPolicy::Sha256Fingerprints(vec![
+            HostKey::parse(&MockServer::new().host_key_blob())
+                .expect("mock server")
+                .fingerprint_sha256(),
+        ]),
+    );
+    config.auth_methods = methods;
+    config
+}
+
+#[test]
+fn keyboard_interactive_exec_and_flow_control() {
+    let mut server = MockServer::new();
+    let mut client = ClientConnector::new(config(vec![AuthMethodKind::KeyboardInteractive], PASSWORD)).unwrap();
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(events, [Event::KeyExchangeDone, Event::Authenticated]);
+    assert!(client.negotiated().unwrap().strict_kex);
+    assert_eq!(client.server_sig_algs(), Some(&NameList::from(["ssh-ed25519"])));
+
+    let channel = client.open_session().unwrap();
+    assert_eq!(pump(&mut client, &mut server).unwrap(), [Event::ChannelOpened(channel)]);
+    client.exec(channel, "cat").unwrap();
+    let message = b"twenty-six bytes of input!";
+    client.send_data(channel, message).unwrap();
+    // Only the first window's worth leaves before the server grants more.
+    assert_eq!(client.pending_data(channel), message.len() - SERVER_WINDOW as usize);
+    client.send_eof(channel).unwrap();
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(server.received_data, message);
+    assert!(server.client_eof);
+    assert_eq!(
+        events,
+        [
+            Event::ChannelRequestResult { channel, success: true },
+            Event::ChannelData {
+                channel,
+                data: message.to_vec()
+            },
+            Event::ExitStatus { channel, status: 0 },
+            Event::ChannelEof(channel),
+            Event::ChannelClosed(channel),
+        ]
+    );
+}
+
+#[test]
+fn rekey_keeps_the_session() {
+    let mut server = MockServer::new();
+    let mut client = ClientConnector::new(config(vec![AuthMethodKind::Password], PASSWORD)).unwrap();
+    pump(&mut client, &mut server).unwrap();
+    assert!(client.is_authenticated());
+    let session_id = client.session_id().unwrap().to_vec();
+
+    // Server-initiated rekey, with a channel opened while it runs: the open waits for the new keys.
+    server.send_kexinit();
+    client.receive(&core::mem::take(&mut server.output)).unwrap();
+    let channel = client.open_session().unwrap();
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(events, [Event::KeyExchangeDone, Event::ChannelOpened(channel)]);
+    assert_eq!(server.kex_count, 2);
+    assert_eq!(client.session_id(), Some(session_id.as_slice()));
+
+    // Client-initiated rekey.
+    client.rekey().unwrap();
+    assert_eq!(pump(&mut client, &mut server).unwrap(), [Event::KeyExchangeDone]);
+    assert_eq!(server.kex_count, 3);
+}
+
+#[test]
+fn wrong_password_fails_over_every_method() {
+    let mut server = MockServer::new();
+    let mut client = ClientConnector::new(config(vec![AuthMethodKind::Password], "wrong")).unwrap();
+    assert_eq!(
+        pump(&mut client, &mut server),
+        Err(ConnectorError::AuthenticationFailed {
+            methods_that_can_continue: vec!["password".to_owned(), "keyboard-interactive".to_owned()],
+        })
+    );
+}
+
+#[test]
+fn unknown_host_key_is_rejected() {
+    let mut server = MockServer::new();
+    let mut config = config(vec![AuthMethodKind::Password], PASSWORD);
+    config.host_key_policy = HostKeyPolicy::Sha256Fingerprints(vec![vec![0; 32]]);
+    let mut client = ClientConnector::new(config).unwrap();
+    assert!(matches!(
+        pump(&mut client, &mut server),
+        Err(ConnectorError::HostKeyRejected { .. })
+    ));
+}
+
+#[test]
+fn credentials_debug_hides_the_password() {
+    let config = config(vec![AuthMethodKind::Password], PASSWORD);
+    assert!(!format!("{config:?}").contains(PASSWORD));
+}

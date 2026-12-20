@@ -17,6 +17,12 @@ publish = false
 doctest = false
 
 [dependencies]
+ironssh-pdu = { workspace = true } # public
+ironssh-crypto = { workspace = true } # public
+getrandom = "0.3"
+
+[dev-dependencies]
+ed25519-dalek = "3"
 
 [lints]
 workspace = true

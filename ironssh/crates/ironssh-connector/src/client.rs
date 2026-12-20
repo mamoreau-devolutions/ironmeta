@@ -1,0 +1,999 @@
+//! The client connection state machine.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use ironssh_crypto::{Curve25519, HostKey, KexMethod, PacketOpener, PacketSealer, SessionKeys, Transcript};
+use ironssh_pdu::kex::KEX_STRICT_C;
+use ironssh_pdu::transport::SERVICE_USERAUTH;
+use ironssh_pdu::{
+    AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelFailure, ChannelOpen, ChannelOpenFailure,
+    ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind, ChannelType, ChannelWindowAdjust, DecodeErrorKind,
+    Disconnect, DisconnectReason, Identification, KexEcdhReply, KexInit, Message, NameList, PasswordAuth,
+    ServiceRequest, Unimplemented, UserauthInfoRequest, UserauthInfoResponse, UserauthRequest, VersionLine, encode_vec,
+    read_version_line,
+};
+
+use crate::negotiate::{NegotiatedAlgorithms, negotiate, wrong_guess};
+use crate::packet::PacketLayer;
+use crate::{AuthMethodKind, Config, ConnectorError, ConnectorResult, HostKeyPolicy};
+
+/// The window this client grants each channel, and the size it tops it back up to.
+const LOCAL_WINDOW: u32 = 2 * 1024 * 1024;
+/// The largest data packet this client accepts.
+const LOCAL_MAX_PACKET: u32 = 32 * 1024;
+/// Rounds of `keyboard-interactive` prompts answered before giving up on the method.
+const MAX_INFO_REQUESTS: usize = 8;
+/// The longest server preamble (lines before its identification) accepted.
+const MAX_PREAMBLE: usize = 64 * 1024;
+
+/// A channel, by the number this client gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChannelId(pub u32);
+
+/// Something that happened on the connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Event {
+    /// A key exchange finished; the first one comes before authentication starts.
+    KeyExchangeDone,
+    /// A message the server wants shown to the user before authentication.
+    Banner(String),
+    /// The user is authenticated: channels can be opened.
+    Authenticated,
+    ChannelOpened(ChannelId),
+    ChannelOpenFailed {
+        channel: ChannelId,
+        reason: ChannelOpenFailureReason,
+        description: String,
+    },
+    ChannelData {
+        channel: ChannelId,
+        data: Vec<u8>,
+    },
+    /// Extended data, such as standard error (`data_type` 1).
+    ChannelExtendedData {
+        channel: ChannelId,
+        data_type: u32,
+        data: Vec<u8>,
+    },
+    ChannelEof(ChannelId),
+    /// The server answered a channel request sent with `want_reply`.
+    ChannelRequestResult {
+        channel: ChannelId,
+        success: bool,
+    },
+    ExitStatus {
+        channel: ChannelId,
+        status: u32,
+    },
+    ExitSignal {
+        channel: ChannelId,
+        signal: String,
+        core_dumped: bool,
+        message: String,
+    },
+    /// Both sides closed the channel; its number may be reused.
+    ChannelClosed(ChannelId),
+}
+
+enum KexState {
+    /// No key exchange in progress.
+    Idle,
+    /// Our `KEXINIT` is sent, the server's is awaited.
+    AwaitKexInit { ours: Vec<u8> },
+    AwaitReply {
+        ours: Vec<u8>,
+        theirs: Vec<u8>,
+        negotiated: NegotiatedAlgorithms,
+        exchange: Curve25519,
+        skip_next: bool,
+    },
+    AwaitNewKeys {
+        negotiated: NegotiatedAlgorithms,
+        opener: PacketOpener,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthState {
+    /// The first key exchange is still running.
+    NotStarted,
+    AwaitServiceAccept,
+    /// A request is outstanding; `None` is the initial `none` request.
+    Pending {
+        method: Option<AuthMethodKind>,
+        info_requests: usize,
+    },
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelState {
+    Opening,
+    Open,
+}
+
+struct Channel {
+    state: ChannelState,
+    remote_id: u32,
+    remote_window: u32,
+    remote_max_packet: u32,
+    local_window: u32,
+    /// Data not sent yet for lack of window.
+    pending: VecDeque<u8>,
+    eof_requested: bool,
+    eof_sent: bool,
+    close_sent: bool,
+    eof_received: bool,
+    /// Channel requests sent with `want_reply`, awaiting an answer, in order.
+    outstanding_requests: usize,
+}
+
+/// A sans-I/O SSH client connection.
+///
+/// Feed it what the server sends with [`receive`](Self::receive), write what [`take_output`](Self::take_output)
+/// returns to the server, and handle the [`Event`]s from [`poll_event`](Self::poll_event). Errors are fatal:
+/// after one, drop the connection.
+pub struct ClientConnector {
+    config: Config,
+    identification: Identification,
+    server_identification: Option<String>,
+    preamble_len: usize,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    packets: PacketLayer,
+    kex: KexState,
+    /// Whether the first key exchange finished.
+    initial_kex_done: bool,
+    strict_kex: bool,
+    session_id: Option<Vec<u8>>,
+    host_key: Option<HostKey>,
+    negotiated: Option<NegotiatedAlgorithms>,
+    server_sig_algs: Option<NameList>,
+    /// Messages held back while a key exchange runs.
+    deferred: Vec<Vec<u8>>,
+    auth: AuthState,
+    tried_methods: Vec<AuthMethodKind>,
+    channels: BTreeMap<u32, Channel>,
+    events: VecDeque<Event>,
+}
+
+impl core::fmt::Debug for ClientConnector {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ClientConnector")
+            .field("server_identification", &self.server_identification)
+            .field("negotiated", &self.negotiated)
+            .field("auth", &self.auth)
+            .finish_non_exhaustive()
+    }
+}
+
+fn is_kex_message(number: u8) -> bool {
+    // Transport layer generic (except the service messages) and key exchange messages may be sent while a key
+    // exchange runs (RFC 4253 section 7.1).
+    matches!(number, 1..=4 | 20..=49)
+}
+
+impl ClientConnector {
+    /// Starts a connection: the identification line and the first `KEXINIT` are ready to send right away.
+    pub fn new(config: Config) -> ConnectorResult<Self> {
+        let identification = Identification::new(config.software_version.clone());
+        let mut connector = Self {
+            config,
+            identification,
+            server_identification: None,
+            preamble_len: 0,
+            input: Vec::new(),
+            output: Vec::new(),
+            packets: PacketLayer::new(),
+            kex: KexState::Idle,
+            initial_kex_done: false,
+            strict_kex: false,
+            session_id: None,
+            host_key: None,
+            negotiated: None,
+            server_sig_algs: None,
+            deferred: Vec::new(),
+            auth: AuthState::NotStarted,
+            tried_methods: Vec::new(),
+            channels: BTreeMap::new(),
+            events: VecDeque::new(),
+        };
+        let line = encode_vec(&connector.identification)?;
+        connector.output.extend_from_slice(&line);
+        connector.start_kex()?;
+        Ok(connector)
+    }
+
+    /// Bytes to write to the server.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.output)
+    }
+
+    pub fn has_output(&self) -> bool {
+        !self.output.is_empty()
+    }
+
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.auth == AuthState::Done
+    }
+
+    /// The server's identification line, once received.
+    pub fn server_identification(&self) -> Option<&str> {
+        self.server_identification.as_deref()
+    }
+
+    /// The server's host key, once the first key exchange checked it.
+    pub fn host_key(&self) -> Option<&HostKey> {
+        self.host_key.as_ref()
+    }
+
+    /// The algorithms of the last key exchange.
+    pub fn negotiated(&self) -> Option<&NegotiatedAlgorithms> {
+        self.negotiated.as_ref()
+    }
+
+    /// The signature algorithms the server accepts for user authentication (`server-sig-algs`), if it said.
+    pub fn server_sig_algs(&self) -> Option<&NameList> {
+        self.server_sig_algs.as_ref()
+    }
+
+    /// The session identifier (the exchange hash of the first key exchange).
+    pub fn session_id(&self) -> Option<&[u8]> {
+        self.session_id.as_deref()
+    }
+
+    /// Processes bytes received from the server.
+    pub fn receive(&mut self, data: &[u8]) -> ConnectorResult<()> {
+        self.input.extend_from_slice(data);
+        if self.server_identification.is_none() && !self.read_identification()? {
+            return Ok(());
+        }
+        let mut input = core::mem::take(&mut self.input);
+        let result = (|| {
+            while let Some((seq, payload)) = self.packets.receive(&mut input)? {
+                self.handle_packet(seq, &payload)?;
+            }
+            Ok(())
+        })();
+        self.input = input;
+        result
+    }
+
+    /// Starts a key exchange (rekeying), if none is running.
+    pub fn rekey(&mut self) -> ConnectorResult<()> {
+        if !self.initial_kex_done {
+            return Err(ConnectorError::InvalidState {
+                reason: "the first key exchange is not done",
+            });
+        }
+        if matches!(self.kex, KexState::Idle) {
+            self.start_kex()?;
+        }
+        Ok(())
+    }
+
+    /// Sends `SSH_MSG_DISCONNECT`. Close the connection once the output is written.
+    pub fn disconnect(&mut self, description: &str) -> ConnectorResult<()> {
+        self.send(&Message::Disconnect(Disconnect {
+            reason_code: DisconnectReason::BY_APPLICATION,
+            description: description.to_owned(),
+            language_tag: String::new(),
+        }))
+    }
+
+    fn read_identification(&mut self) -> ConnectorResult<bool> {
+        loop {
+            match read_version_line(&self.input) {
+                Ok((line, consumed)) => {
+                    let identification = match line {
+                        VersionLine::Identification(identification) => Some(identification.to_line()),
+                        VersionLine::Other(_) => None,
+                    };
+                    self.input.drain(..consumed);
+                    self.preamble_len += consumed;
+                    if let Some(line) = identification {
+                        if !line.starts_with("SSH-2.0-") && !line.starts_with("SSH-1.99-") {
+                            return Err(ConnectorError::protocol("the server does not speak SSH 2.0"));
+                        }
+                        self.server_identification = Some(line);
+                        return Ok(true);
+                    }
+                    if self.preamble_len > MAX_PREAMBLE {
+                        return Err(ConnectorError::protocol("no identification line from the server"));
+                    }
+                }
+                Err(e) if matches!(e.kind, DecodeErrorKind::NotEnoughBytes { .. }) => {
+                    if self.input.len() > MAX_PREAMBLE {
+                        return Err(ConnectorError::protocol("no identification line from the server"));
+                    }
+                    return Ok(false);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Sends a message now, or holds it back until the running key exchange ends.
+    fn send(&mut self, message: &Message) -> ConnectorResult<()> {
+        self.send_payload(encode_vec(message)?)
+    }
+
+    fn send_payload(&mut self, payload: Vec<u8>) -> ConnectorResult<()> {
+        let number = payload.first().copied().unwrap_or_default();
+        if !matches!(self.kex, KexState::Idle) && !is_kex_message(number) {
+            self.deferred.push(payload);
+            return Ok(());
+        }
+        self.packets.send(&payload, &mut self.output)
+    }
+
+    fn client_kexinit(&self) -> ConnectorResult<KexInit> {
+        let mut cookie = [0u8; 16];
+        getrandom::fill(&mut cookie)
+            .map_err(|e| ConnectorError::Crypto(ironssh_crypto::CryptoError::Random { reason: e.to_string() }))?;
+        let algorithms = &self.config.algorithms;
+        let list = |names: &[String]| names.iter().map(String::as_str).collect::<NameList>();
+        let kex = if self.initial_kex_done {
+            // The extension markers are only sent in the first key exchange.
+            list(&algorithms.kex)
+        } else {
+            algorithms.kex_list()
+        };
+        Ok(KexInit {
+            cookie,
+            kex_algorithms: kex,
+            server_host_key_algorithms: list(&algorithms.host_key),
+            encryption_algorithms_client_to_server: list(&algorithms.ciphers),
+            encryption_algorithms_server_to_client: list(&algorithms.ciphers),
+            mac_algorithms_client_to_server: list(&algorithms.macs),
+            mac_algorithms_server_to_client: list(&algorithms.macs),
+            compression_algorithms_client_to_server: NameList::from(["none"]),
+            compression_algorithms_server_to_client: NameList::from(["none"]),
+            languages_client_to_server: NameList::new(),
+            languages_server_to_client: NameList::new(),
+            first_kex_packet_follows: false,
+            reserved: 0,
+        })
+    }
+
+    fn start_kex(&mut self) -> ConnectorResult<()> {
+        let kexinit = self.client_kexinit()?;
+        let ours = encode_vec(&kexinit)?;
+        self.packets.send(&ours, &mut self.output)?;
+        self.kex = KexState::AwaitKexInit { ours };
+        Ok(())
+    }
+
+    fn handle_packet(&mut self, seq: u32, payload: &[u8]) -> ConnectorResult<()> {
+        let message = Message::decode_payload(payload)?;
+
+        match &message {
+            Message::Disconnect(m) => {
+                return Err(ConnectorError::Disconnected {
+                    reason: m.reason_code,
+                    description: m.description.clone(),
+                });
+            }
+            Message::Ignore(_) | Message::Debug(_) | Message::Unimplemented(_) => {
+                // A strict key exchange tolerates nothing but the expected messages until the first NEWKEYS.
+                if !self.initial_kex_done && self.strict_kex {
+                    return Err(ConnectorError::protocol(
+                        "unexpected message during a strict key exchange",
+                    ));
+                }
+                return Ok(());
+            }
+            Message::KexInit(_) | Message::KexMethod(_) | Message::NewKeys => {
+                return self.handle_kex(message, payload);
+            }
+            _ => {}
+        }
+        if !self.initial_kex_done {
+            return Err(ConnectorError::protocol(format!(
+                "message {} before the first key exchange ended",
+                message.number()
+            )));
+        }
+        match message {
+            Message::ExtInfo(ext_info) => {
+                if let Some(algs) = ext_info.server_sig_algs() {
+                    self.server_sig_algs = Some(algs);
+                }
+                Ok(())
+            }
+            Message::ServiceAccept(_) => self.handle_service_accept(),
+            Message::UserauthBanner(banner) => {
+                self.events.push_back(Event::Banner(banner.message));
+                Ok(())
+            }
+            Message::UserauthFailure(failure) => self.handle_auth_failure(&failure.authentications_that_can_continue),
+            Message::UserauthSuccess => self.handle_auth_success(),
+            Message::UserauthMethod(raw) => self.handle_auth_method(&raw),
+            Message::GlobalRequest(request) => {
+                if request.want_reply {
+                    self.send(&Message::RequestFailure)?;
+                }
+                Ok(())
+            }
+            Message::ChannelOpen(open) => self.send(&Message::ChannelOpenFailure(ChannelOpenFailure {
+                recipient_channel: open.sender_channel,
+                reason_code: ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
+                description: "channels from the server are not accepted".to_owned(),
+                language_tag: String::new(),
+            })),
+            Message::ChannelOpenConfirmation(m) => {
+                let channel = self.channel_mut(m.recipient_channel)?;
+                if channel.state != ChannelState::Opening {
+                    return Err(ConnectorError::protocol("channel confirmed twice"));
+                }
+                channel.state = ChannelState::Open;
+                channel.remote_id = m.sender_channel;
+                channel.remote_window = m.initial_window_size;
+                channel.remote_max_packet = m.maximum_packet_size;
+                self.events
+                    .push_back(Event::ChannelOpened(ChannelId(m.recipient_channel)));
+                Ok(())
+            }
+            Message::ChannelOpenFailure(m) => {
+                if self.channel_mut(m.recipient_channel)?.state != ChannelState::Opening {
+                    return Err(ConnectorError::protocol("open failure for an open channel"));
+                }
+                self.channels.remove(&m.recipient_channel);
+                self.events.push_back(Event::ChannelOpenFailed {
+                    channel: ChannelId(m.recipient_channel),
+                    reason: m.reason_code,
+                    description: m.description,
+                });
+                Ok(())
+            }
+            Message::ChannelWindowAdjust(m) => {
+                let channel = self.open_channel_mut(m.recipient_channel)?;
+                channel.remote_window = channel.remote_window.saturating_add(m.bytes_to_add);
+                self.flush_channel(m.recipient_channel)
+            }
+            Message::ChannelData(m) => {
+                self.consume_window(m.recipient_channel, m.data.len())?;
+                self.events.push_back(Event::ChannelData {
+                    channel: ChannelId(m.recipient_channel),
+                    data: m.data,
+                });
+                Ok(())
+            }
+            Message::ChannelExtendedData(m) => {
+                self.consume_window(m.recipient_channel, m.data.len())?;
+                self.events.push_back(Event::ChannelExtendedData {
+                    channel: ChannelId(m.recipient_channel),
+                    data_type: m.data_type_code,
+                    data: m.data,
+                });
+                Ok(())
+            }
+            Message::ChannelEof(m) => {
+                self.open_channel_mut(m.recipient_channel)?.eof_received = true;
+                self.events.push_back(Event::ChannelEof(ChannelId(m.recipient_channel)));
+                Ok(())
+            }
+            Message::ChannelClose(m) => {
+                let channel = self.open_channel_mut(m.recipient_channel)?;
+                let (remote_id, close_sent) = (channel.remote_id, channel.close_sent);
+                if !close_sent {
+                    self.send(&Message::ChannelClose(ChannelClose {
+                        recipient_channel: remote_id,
+                    }))?;
+                }
+                self.channels.remove(&m.recipient_channel);
+                self.events
+                    .push_back(Event::ChannelClosed(ChannelId(m.recipient_channel)));
+                Ok(())
+            }
+            Message::ChannelRequest(m) => self.handle_channel_request(m),
+            Message::ChannelSuccess(m) => self.handle_request_result(m.recipient_channel, true),
+            Message::ChannelFailure(m) => self.handle_request_result(m.recipient_channel, false),
+            Message::RequestSuccess(_) | Message::RequestFailure => Ok(()),
+            Message::Unknown(_) => self.send(&Message::Unimplemented(Unimplemented { sequence_number: seq })),
+            other => Err(ConnectorError::protocol(format!(
+                "unexpected message {} from the server",
+                other.number()
+            ))),
+        }
+    }
+
+    fn handle_kex(&mut self, message: Message, payload: &[u8]) -> ConnectorResult<()> {
+        let state = core::mem::replace(&mut self.kex, KexState::Idle);
+        match (state, message) {
+            (KexState::Idle, Message::KexInit(theirs)) => {
+                // The server starts a rekey: answer with ours.
+                let ours = encode_vec(&self.client_kexinit()?)?;
+                self.packets.send(&ours, &mut self.output)?;
+                self.kex = KexState::AwaitKexInit { ours };
+                self.handle_kex(Message::KexInit(theirs), payload)
+            }
+            (KexState::AwaitKexInit { ours }, Message::KexInit(server)) => {
+                let client = Message::decode_payload(&ours)?;
+                let Message::KexInit(client) = client else {
+                    unreachable!("our own KEXINIT");
+                };
+                let negotiated = negotiate(&client, &server)?;
+                if !self.initial_kex_done {
+                    self.strict_kex = negotiated.strict_kex && client.kex_algorithms.contains(KEX_STRICT_C);
+                }
+                let exchange = match negotiated.kex {
+                    KexMethod::Curve25519Sha256 => Curve25519::generate()?,
+                    _ => {
+                        return Err(ConnectorError::NoCommonAlgorithm {
+                            category: "key exchange",
+                        });
+                    }
+                };
+                self.packets
+                    .send(&encode_vec(&exchange.init_message())?, &mut self.output)?;
+                let skip_next = wrong_guess(&server, &negotiated);
+                self.kex = KexState::AwaitReply {
+                    ours,
+                    theirs: payload.to_vec(),
+                    negotiated,
+                    exchange,
+                    skip_next,
+                };
+                Ok(())
+            }
+            (
+                KexState::AwaitReply {
+                    ours,
+                    theirs,
+                    negotiated,
+                    exchange,
+                    skip_next: true,
+                },
+                Message::KexMethod(_),
+            ) => {
+                self.kex = KexState::AwaitReply {
+                    ours,
+                    theirs,
+                    negotiated,
+                    exchange,
+                    skip_next: false,
+                };
+                Ok(())
+            }
+            (
+                KexState::AwaitReply {
+                    ours,
+                    theirs,
+                    negotiated,
+                    exchange,
+                    ..
+                },
+                Message::KexMethod(raw),
+            ) => {
+                let reply: KexEcdhReply = raw.decode_as()?;
+                let server_identification = self.server_identification.clone().unwrap_or_default();
+                let client_identification = self.identification.to_line();
+                let transcript = Transcript {
+                    client_identification: client_identification.as_bytes(),
+                    server_identification: server_identification.as_bytes(),
+                    client_kexinit: &ours,
+                    server_kexinit: &theirs,
+                };
+                let (host_key, output) = exchange.client_finish(&transcript, &reply, &negotiated.host_key)?;
+                self.check_host_key(&host_key)?;
+                let session_id = self
+                    .session_id
+                    .get_or_insert_with(|| output.exchange_hash.clone())
+                    .clone();
+                let keys = SessionKeys::derive(
+                    &output,
+                    &session_id,
+                    negotiated.client_to_server.key_sizes(),
+                    negotiated.server_to_client.key_sizes(),
+                );
+                let sealer = PacketSealer::new(negotiated.client_to_server, &keys.client_to_server)?;
+                let opener = PacketOpener::new(negotiated.server_to_client, &keys.server_to_client)?;
+                self.packets.send(&encode_vec(&Message::NewKeys)?, &mut self.output)?;
+                self.packets.set_sealer(sealer, self.strict_kex);
+                if self.host_key.is_none() {
+                    self.host_key = Some(host_key);
+                }
+                self.kex = KexState::AwaitNewKeys { negotiated, opener };
+                Ok(())
+            }
+            (KexState::AwaitNewKeys { negotiated, opener }, Message::NewKeys) => {
+                self.packets.set_opener(opener, self.strict_kex);
+                self.negotiated = Some(negotiated);
+                let first = !self.initial_kex_done;
+                self.initial_kex_done = true;
+                for payload in core::mem::take(&mut self.deferred) {
+                    self.packets.send(&payload, &mut self.output)?;
+                }
+                self.events.push_back(Event::KeyExchangeDone);
+                if first {
+                    self.auth = AuthState::AwaitServiceAccept;
+                    self.send(&Message::ServiceRequest(ServiceRequest {
+                        service_name: SERVICE_USERAUTH.to_owned(),
+                    }))?;
+                }
+                Ok(())
+            }
+            (_, message) => Err(ConnectorError::protocol(format!(
+                "unexpected key exchange message {}",
+                message.number()
+            ))),
+        }
+    }
+
+    fn check_host_key(&self, host_key: &HostKey) -> ConnectorResult<()> {
+        if let Some(known) = &self.host_key {
+            // A rekey must not change the server's identity.
+            if known.blob() != host_key.blob() {
+                return Err(ConnectorError::HostKeyRejected {
+                    fingerprint_sha256: host_key.fingerprint_sha256(),
+                });
+            }
+            return Ok(());
+        }
+        match &self.config.host_key_policy {
+            HostKeyPolicy::AcceptAny => Ok(()),
+            HostKeyPolicy::Sha256Fingerprints(allowed) => {
+                let fingerprint = host_key.fingerprint_sha256();
+                if allowed.contains(&fingerprint) {
+                    Ok(())
+                } else {
+                    Err(ConnectorError::HostKeyRejected {
+                        fingerprint_sha256: fingerprint,
+                    })
+                }
+            }
+        }
+    }
+
+    // ---- User authentication ----
+
+    fn auth_request(&self, method: AuthMethod) -> Message {
+        Message::UserauthRequest(UserauthRequest {
+            user_name: self.config.credentials.username.clone(),
+            service_name: ironssh_pdu::transport::SERVICE_CONNECTION.to_owned(),
+            method,
+        })
+    }
+
+    fn handle_service_accept(&mut self) -> ConnectorResult<()> {
+        if self.auth != AuthState::AwaitServiceAccept {
+            return Err(ConnectorError::protocol("unexpected SSH_MSG_SERVICE_ACCEPT"));
+        }
+        // Start with `none` to learn which methods the server accepts.
+        self.auth = AuthState::Pending {
+            method: None,
+            info_requests: 0,
+        };
+        self.send(&self.auth_request(AuthMethod::None))
+    }
+
+    fn handle_auth_failure(&mut self, can_continue: &NameList) -> ConnectorResult<()> {
+        let AuthState::Pending { method, .. } = self.auth else {
+            return Err(ConnectorError::protocol("unexpected SSH_MSG_USERAUTH_FAILURE"));
+        };
+        if let Some(method) = method {
+            self.tried_methods.push(method);
+        }
+        self.try_next_method(can_continue)
+    }
+
+    fn try_next_method(&mut self, can_continue: &NameList) -> ConnectorResult<()> {
+        let next = self.config.auth_methods.iter().copied().find(|method| {
+            !self.tried_methods.contains(method)
+                && can_continue.contains(method.name())
+                && self.config.credentials.password.is_some()
+        });
+        let Some(next) = next else {
+            return Err(ConnectorError::AuthenticationFailed {
+                methods_that_can_continue: can_continue.iter().map(str::to_owned).collect(),
+            });
+        };
+        self.auth = AuthState::Pending {
+            method: Some(next),
+            info_requests: 0,
+        };
+        let password = self.config.credentials.password.clone().unwrap_or_default();
+        let method = match next {
+            AuthMethodKind::Password => AuthMethod::Password(PasswordAuth {
+                password,
+                new_password: None,
+            }),
+            AuthMethodKind::KeyboardInteractive => AuthMethod::KeyboardInteractive {
+                language_tag: String::new(),
+                submethods: String::new(),
+            },
+        };
+        self.send(&self.auth_request(method))
+    }
+
+    fn handle_auth_success(&mut self) -> ConnectorResult<()> {
+        if !matches!(self.auth, AuthState::Pending { .. }) {
+            return Err(ConnectorError::protocol("unexpected SSH_MSG_USERAUTH_SUCCESS"));
+        }
+        self.auth = AuthState::Done;
+        self.events.push_back(Event::Authenticated);
+        Ok(())
+    }
+
+    fn handle_auth_method(&mut self, raw: &ironssh_pdu::RawMessage) -> ConnectorResult<()> {
+        match self.auth {
+            AuthState::Pending {
+                method: Some(AuthMethodKind::KeyboardInteractive),
+                info_requests,
+            } => {
+                let request: UserauthInfoRequest = raw.decode_as()?;
+                if info_requests >= MAX_INFO_REQUESTS {
+                    return Err(ConnectorError::AuthenticationFailed {
+                        methods_that_can_continue: Vec::new(),
+                    });
+                }
+                self.auth = AuthState::Pending {
+                    method: Some(AuthMethodKind::KeyboardInteractive),
+                    info_requests: info_requests + 1,
+                };
+                let credentials = &self.config.credentials;
+                let responses = request
+                    .prompts
+                    .iter()
+                    .map(|prompt| {
+                        if prompt.echo {
+                            credentials.username.clone()
+                        } else {
+                            credentials.password.clone().unwrap_or_default()
+                        }
+                    })
+                    .collect();
+                self.send_payload(encode_vec(&UserauthInfoResponse { responses })?)
+            }
+            AuthState::Pending {
+                method: Some(AuthMethodKind::Password),
+                ..
+            } => {
+                // SSH_MSG_USERAUTH_PASSWD_CHANGEREQ: changing the password is not supported, try another method.
+                self.tried_methods.push(AuthMethodKind::Password);
+                let all: NameList = self.config.auth_methods.iter().map(|m| m.name()).collect();
+                self.try_next_method(&all)
+            }
+            _ => Err(ConnectorError::protocol(format!(
+                "unexpected user authentication message {}",
+                raw.number
+            ))),
+        }
+    }
+
+    // ---- Channels ----
+
+    fn channel_mut(&mut self, id: u32) -> ConnectorResult<&mut Channel> {
+        self.channels
+            .get_mut(&id)
+            .ok_or_else(|| ConnectorError::protocol(format!("unknown channel {id}")))
+    }
+
+    fn open_channel_mut(&mut self, id: u32) -> ConnectorResult<&mut Channel> {
+        let channel = self.channel_mut(id)?;
+        if channel.state != ChannelState::Open {
+            return Err(ConnectorError::protocol(format!("channel {id} is not open")));
+        }
+        Ok(channel)
+    }
+
+    fn user_channel(&mut self, id: ChannelId) -> ConnectorResult<&mut Channel> {
+        match self.channels.get_mut(&id.0) {
+            Some(channel) if channel.state == ChannelState::Open && !channel.close_sent => Ok(channel),
+            _ => Err(ConnectorError::InvalidState {
+                reason: "the channel is not open",
+            }),
+        }
+    }
+
+    fn consume_window(&mut self, id: u32, len: usize) -> ConnectorResult<()> {
+        let channel = self.open_channel_mut(id)?;
+        let len = u32::try_from(len).map_err(|_| ConnectorError::protocol("data too long"))?;
+        if len > channel.local_window || len > LOCAL_MAX_PACKET {
+            return Err(ConnectorError::protocol("the server overran the channel window"));
+        }
+        channel.local_window -= len;
+        if channel.local_window < LOCAL_WINDOW / 2 && !channel.close_sent {
+            let bytes_to_add = LOCAL_WINDOW - channel.local_window;
+            channel.local_window = LOCAL_WINDOW;
+            let remote_id = channel.remote_id;
+            self.send(&Message::ChannelWindowAdjust(ChannelWindowAdjust {
+                recipient_channel: remote_id,
+                bytes_to_add,
+            }))?;
+        }
+        Ok(())
+    }
+
+    /// Sends as much pending data as the remote window allows, then a requested EOF.
+    fn flush_channel(&mut self, id: u32) -> ConnectorResult<()> {
+        loop {
+            let Some(channel) = self.channels.get_mut(&id) else {
+                return Ok(());
+            };
+            if channel.close_sent {
+                return Ok(());
+            }
+            if channel.pending.is_empty() {
+                if channel.eof_requested && !channel.eof_sent {
+                    channel.eof_sent = true;
+                    let remote_id = channel.remote_id;
+                    self.send(&Message::ChannelEof(ChannelEof {
+                        recipient_channel: remote_id,
+                    }))?;
+                }
+                return Ok(());
+            }
+            let chunk = (channel.remote_window.min(channel.remote_max_packet) as usize).min(channel.pending.len());
+            if chunk == 0 {
+                return Ok(());
+            }
+            let data: Vec<u8> = channel.pending.drain(..chunk).collect();
+            channel.remote_window -= chunk as u32;
+            let remote_id = channel.remote_id;
+            self.send(&Message::ChannelData(ChannelData {
+                recipient_channel: remote_id,
+                data,
+            }))?;
+        }
+    }
+
+    fn handle_channel_request(&mut self, request: ChannelRequest) -> ConnectorResult<()> {
+        let id = request.recipient_channel;
+        let remote_id = self.open_channel_mut(id)?.remote_id;
+        let channel = ChannelId(id);
+        match request.request {
+            ChannelRequestKind::ExitStatus { exit_status } => {
+                self.events.push_back(Event::ExitStatus {
+                    channel,
+                    status: exit_status,
+                });
+            }
+            ChannelRequestKind::ExitSignal {
+                signal_name,
+                core_dumped,
+                error_message,
+                ..
+            } => {
+                self.events.push_back(Event::ExitSignal {
+                    channel,
+                    signal: signal_name,
+                    core_dumped,
+                    message: error_message,
+                });
+            }
+            _ => {}
+        }
+        if request.want_reply {
+            self.send(&Message::ChannelFailure(ChannelFailure {
+                recipient_channel: remote_id,
+            }))?;
+        }
+        Ok(())
+    }
+
+    fn handle_request_result(&mut self, id: u32, success: bool) -> ConnectorResult<()> {
+        let channel = self.open_channel_mut(id)?;
+        if channel.outstanding_requests == 0 {
+            return Err(ConnectorError::protocol("channel request answer without a request"));
+        }
+        channel.outstanding_requests -= 1;
+        self.events.push_back(Event::ChannelRequestResult {
+            channel: ChannelId(id),
+            success,
+        });
+        Ok(())
+    }
+
+    /// Opens a `session` channel. [`Event::ChannelOpened`] or [`Event::ChannelOpenFailed`] follows.
+    pub fn open_session(&mut self) -> ConnectorResult<ChannelId> {
+        if !self.is_authenticated() {
+            return Err(ConnectorError::InvalidState {
+                reason: "not authenticated",
+            });
+        }
+        let id = (0..=u32::MAX)
+            .find(|id| !self.channels.contains_key(id))
+            .ok_or(ConnectorError::InvalidState {
+                reason: "no channel number left",
+            })?;
+        self.channels.insert(
+            id,
+            Channel {
+                state: ChannelState::Opening,
+                remote_id: 0,
+                remote_window: 0,
+                remote_max_packet: 0,
+                local_window: LOCAL_WINDOW,
+                pending: VecDeque::new(),
+                eof_requested: false,
+                eof_sent: false,
+                close_sent: false,
+                eof_received: false,
+                outstanding_requests: 0,
+            },
+        );
+        self.send(&Message::ChannelOpen(ChannelOpen {
+            sender_channel: id,
+            initial_window_size: LOCAL_WINDOW,
+            maximum_packet_size: LOCAL_MAX_PACKET,
+            channel_type: ChannelType::Session,
+        }))?;
+        Ok(ChannelId(id))
+    }
+
+    /// Sends a channel request; with `want_reply`, [`Event::ChannelRequestResult`] follows.
+    pub fn channel_request(
+        &mut self,
+        id: ChannelId,
+        request: ChannelRequestKind,
+        want_reply: bool,
+    ) -> ConnectorResult<()> {
+        let channel = self.user_channel(id)?;
+        if want_reply {
+            channel.outstanding_requests += 1;
+        }
+        let remote_id = channel.remote_id;
+        self.send(&Message::ChannelRequest(ChannelRequest {
+            recipient_channel: remote_id,
+            want_reply,
+            request,
+        }))
+    }
+
+    /// Runs `command` on a session channel (`exec` with `want_reply`).
+    pub fn exec(&mut self, id: ChannelId, command: &str) -> ConnectorResult<()> {
+        self.channel_request(
+            id,
+            ChannelRequestKind::Exec {
+                command: command.to_owned(),
+            },
+            true,
+        )
+    }
+
+    /// Queues data for the channel; it goes out as the server's window allows.
+    pub fn send_data(&mut self, id: ChannelId, data: &[u8]) -> ConnectorResult<()> {
+        let channel = self.user_channel(id)?;
+        if channel.eof_requested {
+            return Err(ConnectorError::InvalidState {
+                reason: "EOF already sent on the channel",
+            });
+        }
+        channel.pending.extend(data);
+        self.flush_channel(id.0)
+    }
+
+    /// Sends EOF once the queued data is out.
+    pub fn send_eof(&mut self, id: ChannelId) -> ConnectorResult<()> {
+        self.user_channel(id)?.eof_requested = true;
+        self.flush_channel(id.0)
+    }
+
+    /// Closes the channel. [`Event::ChannelClosed`] follows when the server closes it too.
+    pub fn close_channel(&mut self, id: ChannelId) -> ConnectorResult<()> {
+        let channel = self.user_channel(id)?;
+        channel.close_sent = true;
+        channel.pending.clear();
+        let remote_id = channel.remote_id;
+        self.send(&Message::ChannelClose(ChannelClose {
+            recipient_channel: remote_id,
+        }))
+    }
+
+    /// Bytes queued on a channel, waiting for window.
+    pub fn pending_data(&self, id: ChannelId) -> usize {
+        self.channels.get(&id.0).map_or(0, |channel| channel.pending.len())
+    }
+
+    /// Whether the server sent EOF on the channel.
+    pub fn eof_received(&self, id: ChannelId) -> bool {
+        self.channels.get(&id.0).is_some_and(|channel| channel.eof_received)
+    }
+}

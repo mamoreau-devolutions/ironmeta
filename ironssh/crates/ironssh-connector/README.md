@@ -1,11 +1,34 @@
 # ironssh-connector
 
-The sans-I/O client sequence: version exchange, key exchange and rekeying, host key verification, user
-authentication (password, public key, keyboard-interactive, Kerberos through `gssapi-with-mic` and
-[sspi-rs]) and channel multiplexing with flow control.
+The sans-I/O SSH client sequence. Implemented so far:
+
+- Version exchange, algorithm negotiation ([RFC 4253] section 7.1), the `curve25519-sha256` key exchange
+  with host key checking by SHA-256 fingerprint, `NEWKEYS` and the switch to the packet ciphers of
+  `ironssh-crypto`.
+- Strict key exchange (`kex-strict-c-v00@openssh.com`), `ext-info-c` and the server's `server-sig-algs`
+  ([RFC 8308]), rekeying started by either side.
+- User authentication ([RFC 4252]): `password` and `keyboard-interactive` ([RFC 4256]), with banners.
+- Session channels ([RFC 4254]): `exec` and other channel requests, data and extended data with window
+  flow control, EOF, close, exit status and exit signal.
+
+Planned: public key and `gssapi-with-mic` authentication (Kerberos through [sspi-rs]), shells and
+pseudo-terminals through the generic channel request, port forwarding, automatic rekeying by data volume.
+
+```rust,ignore
+let mut connector = ClientConnector::new(config)?;
+loop {
+    stream.write_all(&connector.take_output())?;
+    while let Some(event) = connector.poll_event() { /* ... */ }
+    let n = stream.read(&mut buf)?;
+    connector.receive(&buf[..n])?;
+}
+```
 
 This crate performs no I/O.
 
+[RFC 4252]: https://www.rfc-editor.org/rfc/rfc4252
+[RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253#section-7.1
+[RFC 4254]: https://www.rfc-editor.org/rfc/rfc4254
+[RFC 4256]: https://www.rfc-editor.org/rfc/rfc4256
+[RFC 8308]: https://www.rfc-editor.org/rfc/rfc8308
 [sspi-rs]: https://github.com/Devolutions/sspi-rs
-
-Not implemented yet.

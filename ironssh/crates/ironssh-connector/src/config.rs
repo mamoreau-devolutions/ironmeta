@@ -1,0 +1,113 @@
+//! Client configuration.
+
+use core::fmt;
+
+use ironssh_crypto::cipher::{CIPHERS, MACS};
+use ironssh_crypto::host_key::HOST_KEY_ALGORITHMS;
+use ironssh_crypto::kex::KexMethod;
+use ironssh_pdu::NameList;
+use ironssh_pdu::kex::{EXT_INFO_C, KEX_STRICT_C};
+
+/// How the server's host key is checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKeyPolicy {
+    /// Accept any key. Vulnerable to man-in-the-middle attacks: for tests and first contact only.
+    AcceptAny,
+    /// Accept only keys whose blob has one of these SHA-256 fingerprints.
+    Sha256Fingerprints(Vec<Vec<u8>>),
+}
+
+/// What the client authenticates with. `Debug` does not print the password.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credentials {
+    pub username: String,
+    /// Used for the `password` method and for the hidden prompts of `keyboard-interactive`.
+    pub password: Option<String>,
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// The algorithms offered in `KEXINIT`, in order of preference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Algorithms {
+    /// Key exchange methods; `ext-info-c` and the strict key exchange marker are added automatically.
+    pub kex: Vec<String>,
+    pub host_key: Vec<String>,
+    pub ciphers: Vec<String>,
+    pub macs: Vec<String>,
+}
+
+impl Default for Algorithms {
+    fn default() -> Self {
+        let owned = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect();
+        Self {
+            kex: owned(KexMethod::NAMES),
+            host_key: owned(HOST_KEY_ALGORITHMS),
+            ciphers: owned(CIPHERS),
+            macs: owned(MACS),
+        }
+    }
+}
+
+impl Algorithms {
+    pub(crate) fn kex_list(&self) -> NameList {
+        self.kex
+            .iter()
+            .map(String::as_str)
+            .chain([EXT_INFO_C, KEX_STRICT_C])
+            .collect()
+    }
+}
+
+/// A user authentication method the client can try.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuthMethodKind {
+    /// `password` ([RFC 4252] section 8).
+    ///
+    /// [RFC 4252]: https://www.rfc-editor.org/rfc/rfc4252#section-8
+    Password,
+    /// `keyboard-interactive` ([RFC 4256]), answering hidden prompts with the password.
+    ///
+    /// [RFC 4256]: https://www.rfc-editor.org/rfc/rfc4256
+    KeyboardInteractive,
+}
+
+impl AuthMethodKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Password => ironssh_pdu::userauth::METHOD_PASSWORD,
+            Self::KeyboardInteractive => ironssh_pdu::userauth::METHOD_KEYBOARD_INTERACTIVE,
+        }
+    }
+}
+
+/// Client configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// Software version of the identification line (`SSH-2.0-<software_version>`).
+    pub software_version: String,
+    pub credentials: Credentials,
+    pub host_key_policy: HostKeyPolicy,
+    pub algorithms: Algorithms,
+    /// The methods to try, in order, among those the server accepts.
+    pub auth_methods: Vec<AuthMethodKind>,
+}
+
+impl Config {
+    pub fn new(credentials: Credentials, host_key_policy: HostKeyPolicy) -> Self {
+        Self {
+            software_version: concat!("IronSSH_", env!("CARGO_PKG_VERSION")).to_owned(),
+            credentials,
+            host_key_policy,
+            algorithms: Algorithms::default(),
+            auth_methods: vec![AuthMethodKind::Password, AuthMethodKind::KeyboardInteractive],
+        }
+    }
+}

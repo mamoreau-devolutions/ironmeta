@@ -1,0 +1,189 @@
+//! Live tests against a real SSH server: key exchange, `password` and `keyboard-interactive` authentication,
+//! and a command on a session channel.
+//!
+//! Skipped unless `IRONSSH_TEST_SERVER` (`host` or `host:port`, port 22 by default), `RDP_USERNAME` and
+//! `RDP_PASSWORD` are set. The credentials are only sent to the server, never printed.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+use ironssh_connector::{AuthMethodKind, ClientConnector, Config, Credentials, Event, HostKeyPolicy};
+use ironssh_crypto::cipher::CIPHERS;
+
+struct Setup {
+    server: String,
+    username: String,
+    password: String,
+}
+
+fn setup() -> Option<Setup> {
+    let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+    let server = var("IRONSSH_TEST_SERVER")?;
+    let server = if server.contains(':') {
+        server
+    } else {
+        format!("{server}:22")
+    };
+    Some(Setup {
+        server,
+        username: var("RDP_USERNAME")?,
+        password: var("RDP_PASSWORD")?,
+    })
+}
+
+struct Driver {
+    stream: TcpStream,
+    connector: ClientConnector,
+}
+
+fn config(setup: &Setup, methods: Vec<AuthMethodKind>) -> Config {
+    let mut config = Config::new(
+        Credentials {
+            username: setup.username.clone(),
+            password: Some(setup.password.clone()),
+        },
+        HostKeyPolicy::AcceptAny,
+    );
+    config.auth_methods = methods;
+    config
+}
+
+impl Driver {
+    fn connect(setup: &Setup, config: Config) -> Self {
+        let stream = TcpStream::connect(&setup.server).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(15))).expect("timeout");
+        let connector = ClientConnector::new(config).expect("connector");
+        Self { stream, connector }
+    }
+
+    /// Writes pending output, then reads and processes until an event is available.
+    fn next_event(&mut self) -> Event {
+        loop {
+            if self.connector.has_output() {
+                self.stream.write_all(&self.connector.take_output()).expect("write");
+            }
+            if let Some(event) = self.connector.poll_event() {
+                return event;
+            }
+            let mut buf = [0u8; 16 * 1024];
+            let n = self.stream.read(&mut buf).expect("read");
+            assert!(n > 0, "the server closed the connection");
+            // Errors carry no credentials, so they can be shown.
+            self.connector
+                .receive(&buf[..n])
+                .unwrap_or_else(|e| panic!("connection error: {e}"));
+        }
+    }
+
+    fn authenticate(&mut self) {
+        loop {
+            match self.next_event() {
+                Event::Authenticated => return,
+                Event::KeyExchangeDone | Event::Banner(_) => {}
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+    }
+
+    /// Runs `command` and returns its standard output and exit status.
+    fn exec(&mut self, command: &str) -> (Vec<u8>, Option<u32>) {
+        let channel = self.connector.open_session().expect("open session");
+        loop {
+            match self.next_event() {
+                Event::KeyExchangeDone => {}
+                event => {
+                    assert_eq!(event, Event::ChannelOpened(channel));
+                    break;
+                }
+            }
+        }
+        self.connector.exec(channel, command).expect("exec");
+        let mut stdout = Vec::new();
+        let mut status = None;
+        loop {
+            match self.next_event() {
+                Event::ChannelRequestResult { channel: c, success } => {
+                    assert_eq!(c, channel);
+                    assert!(success, "exec refused");
+                }
+                Event::ChannelData { channel: c, data } if c == channel => stdout.extend_from_slice(&data),
+                Event::ChannelExtendedData { .. } => {}
+                Event::ChannelEof(c) if c == channel => {}
+                Event::ExitStatus { channel: c, status: s } if c == channel => status = Some(s),
+                Event::ChannelClosed(c) if c == channel => return (stdout, status),
+                Event::KeyExchangeDone => {}
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+    }
+}
+
+/// The user name part of `DOMAIN\user`, lowercase.
+fn short_user(username: &str) -> String {
+    username.rsplit('\\').next().unwrap_or(username).to_lowercase()
+}
+
+#[test]
+fn password_and_exec() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let mut driver = Driver::connect(&setup, config(&setup, vec![AuthMethodKind::Password]));
+    driver.authenticate();
+    assert!(driver.connector.host_key().is_some());
+    assert_eq!(driver.connector.session_id().map(<[u8]>::len), Some(32));
+
+    let (stdout, status) = driver.exec("whoami");
+    assert_eq!(status, Some(0));
+    let stdout = String::from_utf8_lossy(&stdout).to_lowercase();
+    assert!(
+        stdout.contains(&short_user(&setup.username)),
+        "whoami printed {stdout:?}"
+    );
+
+    // A second channel on the same connection, after a rekey.
+    driver.connector.rekey().expect("rekey");
+    let (stdout, status) = driver.exec("echo ironssh");
+    assert_eq!(status, Some(0));
+    assert!(String::from_utf8_lossy(&stdout).contains("ironssh"));
+    driver.connector.disconnect("done").expect("disconnect");
+    driver.stream.write_all(&driver.connector.take_output()).expect("write");
+}
+
+/// Windows OpenSSH lists `keyboard-interactive` but has no device behind it (no PAM): it fails without a
+/// prompt, and the client must move on to `password`. The prompts themselves are covered by the mock server test.
+#[test]
+fn keyboard_interactive_then_password() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let mut driver = Driver::connect(
+        &setup,
+        config(
+            &setup,
+            vec![AuthMethodKind::KeyboardInteractive, AuthMethodKind::Password],
+        ),
+    );
+    driver.authenticate();
+    let (_, status) = driver.exec("exit 3");
+    assert_eq!(status, Some(3));
+}
+
+#[test]
+fn each_cipher() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    for &cipher in CIPHERS {
+        let mut config = config(&setup, vec![AuthMethodKind::Password]);
+        config.algorithms.ciphers = vec![cipher.to_owned()];
+        let mut driver = Driver::connect(&setup, config);
+        driver.authenticate();
+        let negotiated = driver.connector.negotiated().expect("negotiated");
+        assert_eq!(negotiated.client_to_server.cipher.name(), cipher);
+        let (stdout, status) = driver.exec("echo ok");
+        assert_eq!(status, Some(0), "{cipher}");
+        assert!(String::from_utf8_lossy(&stdout).contains("ok"), "{cipher}");
+    }
+}

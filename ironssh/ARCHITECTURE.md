@@ -58,5 +58,28 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   was negotiated, and SHA-1 `ssh-rsa` signatures are refused outright.
 - Randomness comes from `getrandom`; `Curve25519::from_secret_bytes` makes tests deterministic.
 
+## ironssh-connector
+
+- `ClientConnector` is one state machine for the whole client connection: `receive` takes the server's bytes,
+  `take_output` gives the bytes to write, `poll_event` the `Event`s (key exchange done, banner,
+  authenticated, channel events). Every error is fatal to the connection.
+- The identification line and the first `KEXINIT` are queued by `new`, before anything is received. The
+  `KEXINIT` payloads are kept as sent for the exchange hash.
+- While a key exchange runs, only transport messages (1 to 4, 20 to 49) go out; anything else (channel
+  data, a channel open) waits in a queue and is sent, in order, once the server's `NEWKEYS` arrives.
+  A server `KEXINIT` outside a key exchange starts a rekey; `rekey()` starts one from the client. The
+  host key must stay the same across rekeys, and the session identifier is the first exchange hash.
+- Strict key exchange (`kex-strict-*-v00@openssh.com`): when both sides announce it, sequence numbers reset at
+  each `NEWKEYS`, and any message other than the key exchange's own during the first one is an error.
+- Authentication starts with `none` to learn the server's methods, then tries the configured methods in
+  order among those it accepts. `keyboard-interactive` answers hidden prompts with the password and echoed
+  ones with the user name; a password change request moves on to the next method.
+- Channels: the client grants 2 MiB of window and tops it up when half is used; outgoing data is split to
+  the server's maximum packet size and queued while its window is exhausted, and EOF goes out after the
+  queue drains. Requests from the server with `want_reply` (keep-alives) are refused; `exit-status` and
+  `exit-signal` become events. Channels and global requests the server opens are refused.
+- The host key check is a policy in the configuration (`AcceptAny` for tests, or SHA-256 fingerprints);
+  known-hosts files belong to a higher layer.
+
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253

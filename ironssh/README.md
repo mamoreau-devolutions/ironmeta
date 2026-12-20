@@ -7,8 +7,10 @@ top.
 **Status: in progress.** `ironssh-core` (SSH data types) and `ironssh-pdu` (binary packet framing and the
 messages of the transport, authentication and connection layers) are implemented. `ironssh-crypto` has the
 `curve25519-sha256` key exchange, the key derivation, the `ssh-ed25519` / `rsa-sha2-*` host key
-signatures and the packet ciphers (ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC-SHA2 EtM); the connector
-and the Tokio crates are still to come.
+signatures and the packet ciphers (ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC-SHA2 EtM).
+`ironssh-connector` runs a client connection up to session channels: key exchange (strict, with rekeying),
+`password` and `keyboard-interactive` authentication, `exec` and flow-controlled channel data. The Tokio
+crate is still to come.
 
 ## Planned scope
 
@@ -34,17 +36,23 @@ and the Tokio crates are still to come.
 
 ## Live tests
 
-The live tests need no credentials and are skipped unless `IRONSSH_TEST_SERVER` is set to `host` or
-`host:port`:
+The live tests are skipped unless `IRONSSH_TEST_SERVER` is set to `host` or `host:port`; the connector's
+also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
 
 - `ironssh-pdu`: the version exchange and the server's `KEXINIT`.
 - `ironssh-crypto`: a whole `curve25519-sha256` key exchange, checking the server's signature of the exchange
   hash once per host key algorithm it offers (`ssh-ed25519`, `rsa-sha2-512`, `rsa-sha2-256`), then an
   encrypted service request once per cipher and MAC it offers.
+- `ironssh-connector`: `password` login, `whoami` and a second command after a rekey, a login falling back
+  from `keyboard-interactive` to `password`, and a command over each cipher.
 
 ```sh
-IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto --test live
+IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto -p ironssh-connector --test live
 ```
+
+Windows OpenSSH lists `keyboard-interactive` but has no device behind it (no PAM), so it rejects the method
+without prompting; the prompts are tested against the in-memory server of `ironssh-connector`'s
+`mock_server` test.
 
 ## License
 
