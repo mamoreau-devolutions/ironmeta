@@ -1,0 +1,400 @@
+//! Client -> proxy -> server: the relay (allow, deny, rewrite, held stubs, bind filtering) at each
+//! authentication level, and terminate-and-reoriginate with injected credentials, against the test server of
+//! ironmsrpc-server. The live tests run the same through the proxy to a Windows server: they need
+//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` and `IRONMSRPC_TEST_PASSWORD`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
+use ironmsrpc_core::Uuid;
+use ironmsrpc_pdu::{AuthLevel, MIN_MAX_FRAG, SyntaxId, status};
+use ironmsrpc_proxy::{BindInfo, Filter, Relay, RequestInfo, StubVisibility, Verdict, relay, reoriginate};
+use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
+use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, TcpTransport, epm, sspi_binder};
+use tokio::net::TcpListener;
+
+const ECHO: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
+const FORBIDDEN: SyntaxId = SyntaxId::new(Uuid::new(0x8765_4321, 0x0FED, 0xCBA9, [8, 7, 6, 5, 4, 3, 2, 1]), 2, 0);
+const OP_ECHO: u16 = 0;
+const OP_WHOAMI: u16 = 1;
+/// The filter denies it.
+const OP_DENIED: u16 = 7;
+/// The filter holds its stub and rewrites `secret` into `public`.
+const OP_REWRITTEN: u16 = 8;
+
+/// Echoes stubs and names the client; counts the calls it serves.
+struct Echo {
+    interface: SyntaxId,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Service for Echo {
+    fn interface(&self) -> SyntaxId {
+        self.interface
+    }
+
+    fn call(&self, call: &CallInfo<'_>, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match opnum {
+            OP_ECHO | OP_DENIED | OP_REWRITTEN => Ok(stub.to_vec()),
+            OP_WHOAMI => Ok(call.client.unwrap_or_default().as_bytes().to_vec()),
+            _ => Err(status::NCA_S_OP_RNG_ERROR),
+        }
+    }
+}
+
+/// What the filter saw.
+#[derive(Debug, Default)]
+struct Seen {
+    binds: Vec<BindInfo>,
+    requests: Vec<(RequestInfo, Option<Vec<u8>>)>,
+    responses: usize,
+}
+
+#[derive(Clone, Default)]
+struct TestFilter(Arc<Mutex<Seen>>);
+
+impl Filter for TestFilter {
+    fn on_bind(&mut self, bind: &BindInfo) -> bool {
+        self.0.lock().unwrap().binds.push(bind.clone());
+        !bind.interfaces.contains(&FORBIDDEN)
+    }
+
+    fn wants_stub(&mut self, request: &RequestInfo) -> bool {
+        request.opnum == OP_REWRITTEN || request.opnum == OP_ECHO
+    }
+
+    fn on_request(&mut self, request: &RequestInfo, stub: Option<&[u8]>) -> Verdict {
+        self.0
+            .lock()
+            .unwrap()
+            .requests
+            .push((request.clone(), stub.map(<[u8]>::to_vec)));
+        match request.opnum {
+            OP_DENIED => Verdict::deny(),
+            OP_REWRITTEN => match stub {
+                Some(stub) => Verdict::Rewrite(String::from_utf8_lossy(stub).replace("secret", "public").into_bytes()),
+                None => Verdict::Rewrite(b"public".to_vec()),
+            },
+            _ => Verdict::Allow,
+        }
+    }
+
+    fn on_response(&mut self, _request: &RequestInfo, _result: Result<Option<&[u8]>, u32>) {
+        self.0.lock().unwrap().responses += 1;
+    }
+}
+
+fn authenticator() -> Arc<SspiAuthenticator> {
+    Arc::new(SspiAuthenticator::new(
+        "TESTSERVER",
+        vec![User::new("alice", "EXAMPLE", "Passw0rd!")],
+    ))
+}
+
+/// The test server, and the number of calls it served.
+async fn start_server() -> (SocketAddr, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let services = Services::new(vec![
+        Arc::new(Echo {
+            interface: ECHO,
+            calls: Arc::clone(&calls),
+        }),
+        Arc::new(Echo {
+            interface: FORBIDDEN,
+            calls: Arc::clone(&calls),
+        }),
+    ]);
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
+    let (address, _task) = Server::new(services, config).spawn_local().await.unwrap();
+    (address, calls)
+}
+
+/// A relaying proxy to `server` (`host:port`) with `filter`: one outbound TCP connection per client connection.
+async fn start_relay(server: String, filter: TestFilter) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (server, filter) = (server.clone(), filter.clone());
+            tokio::spawn(async move {
+                let (host, port) = server.rsplit_once(':').unwrap();
+                let outbound = TcpTransport::connect(host, port.parse().unwrap()).await.unwrap();
+                let result = relay(
+                    StreamTransport::new(tcp),
+                    outbound,
+                    Relay::new(filter).with_response_stubs(),
+                )
+                .await;
+                if let Err(error) = result {
+                    tracing::debug!(%error, "relay ended");
+                }
+            });
+        }
+    });
+    address
+}
+
+fn ntlm(user: &str, password: &str) -> Credentials {
+    let mut credentials = Credentials::new(user, password);
+    credentials.package = AuthPackage::Ntlm;
+    credentials
+}
+
+async fn client(
+    proxy: SocketAddr,
+    level: AuthLevel,
+    interfaces: Vec<SyntaxId>,
+) -> Result<RpcClient<TcpTransport>, Error> {
+    let mut config = BindConfig::new(interfaces).with_auth_level(level);
+    config.max_xmit_frag = MIN_MAX_FRAG;
+    config.max_recv_frag = MIN_MAX_FRAG;
+    let binder = if level == AuthLevel::NONE {
+        Binder::new(config).unwrap()
+    } else {
+        sspi_binder(config, &ntlm("EXAMPLE\\alice", "Passw0rd!"), "host/testserver").unwrap()
+    };
+    RpcClient::connect_tcp("127.0.0.1", proxy.port(), binder).await
+}
+
+fn is_denied<T: core::fmt::Debug>(result: &Result<T, Error>) -> bool {
+    matches!(
+        result,
+        Err(Error::Fault {
+            status: status::ERROR_ACCESS_DENIED,
+            ..
+        })
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_at_each_level() {
+    let (server, served) = start_server().await;
+    for level in [
+        AuthLevel::NONE,
+        AuthLevel::CONNECT,
+        AuthLevel::PKT_INTEGRITY,
+        AuthLevel::PKT_PRIVACY,
+    ] {
+        let filter = TestFilter::default();
+        let proxy = start_relay(server.to_string(), filter.clone()).await;
+        let rpc = client(proxy, level, vec![ECHO]).await.unwrap();
+        let visibility = StubVisibility::of(level);
+
+        // Allowed, through the relay byte for byte; held for the filter unless sealed.
+        let big: Vec<u8> = (0..20_000u32).map(|i| (i % 249) as u8).collect();
+        assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big, "{level:?}");
+        let whoami = rpc.call(&ECHO, OP_WHOAMI, None, b"").await.unwrap();
+        let expected: &[u8] = if level == AuthLevel::NONE {
+            b""
+        } else {
+            b"EXAMPLE\\alice"
+        };
+        assert_eq!(whoami.to_ascii_lowercase(), expected.to_ascii_lowercase());
+
+        // Denied: a fault from the proxy, nothing reaches the server. A protected association is then closed:
+        // the server would reject the client's next PDU, its sequence number having skipped the denied ones.
+        let before = served.load(Ordering::SeqCst);
+        assert!(is_denied(&rpc.call(&ECHO, OP_DENIED, None, &big).await), "{level:?}");
+        assert_eq!(served.load(Ordering::SeqCst), before);
+        let rpc = if visibility == StubVisibility::Clear {
+            rpc
+        } else {
+            assert!(
+                rpc.call(&ECHO, OP_ECHO, None, b"x").await.is_err(),
+                "{level:?}: still open"
+            );
+            client(proxy, level, vec![ECHO]).await.unwrap()
+        };
+
+        // Rewritten when the stub is in the clear (and cut into fragments again); denied otherwise.
+        let mut secret = b"the secret word is secret".repeat(200);
+        secret.extend_from_slice(b"!");
+        let rewritten = rpc.call(&ECHO, OP_REWRITTEN, None, &secret).await;
+        if visibility == StubVisibility::Clear {
+            let expected = String::from_utf8_lossy(&secret)
+                .replace("secret", "public")
+                .into_bytes();
+            assert_eq!(rewritten.unwrap(), expected);
+        } else {
+            assert!(is_denied(&rewritten), "{level:?}: {rewritten:?}");
+        }
+        let rpc = if visibility == StubVisibility::Clear {
+            rpc
+        } else {
+            client(proxy, level, vec![ECHO]).await.unwrap()
+        };
+        // The association survives all of that.
+        assert_eq!(
+            rpc.call(&ECHO, OP_ECHO, None, b"still here").await.unwrap(),
+            b"still here"
+        );
+        rpc.close().await.unwrap();
+
+        let seen = filter.0.lock().unwrap();
+        assert_eq!(seen.binds[0].interfaces, vec![ECHO]);
+        let expected_auth = (level != AuthLevel::NONE).then_some(level);
+        assert_eq!(seen.binds[0].auth.map(|(_, level)| level), expected_auth);
+        for (request, _) in &seen.requests {
+            assert_eq!(
+                request.interface,
+                Some(ECHO),
+                "the opnum and interface are always visible"
+            );
+            assert_eq!(request.visibility, visibility);
+        }
+        // The first call: the filter saw its plaintext stub, unless it was sealed.
+        let (first, stub) = &seen.requests[0];
+        assert_eq!(first.opnum, OP_ECHO);
+        assert_eq!(
+            stub.as_deref(),
+            (visibility != StubVisibility::Sealed).then_some(&big[..])
+        );
+        assert!(seen.responses >= 3, "{level:?}: {} responses", seen.responses);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bind_filtering() {
+    let (server, _) = start_server().await;
+    let proxy = start_relay(server.to_string(), TestFilter::default()).await;
+    // A bind with a forbidden interface gets a bind_nak.
+    assert!(matches!(
+        client(proxy, AuthLevel::NONE, vec![FORBIDDEN]).await,
+        Err(Error::Connector(_))
+    ));
+    // An alter_context that adds it gets a fault; the association goes on (alter_context PDUs are not numbered).
+    let rpc = client(proxy, AuthLevel::PKT_PRIVACY, vec![ECHO]).await.unwrap();
+    assert!(rpc.alter_context(FORBIDDEN, false).await.is_err());
+    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"ok").await.unwrap(), b"ok");
+}
+
+/// A proxy that terminates unauthenticated clients and calls `server` with `credentials` at `PKT_PRIVACY`.
+async fn start_reoriginating(
+    server: String,
+    spn: String,
+    credentials: Credentials,
+    interfaces: Vec<SyntaxId>,
+) -> (SocketAddr, TestFilter) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let filter = TestFilter::default();
+    let shared = filter.clone();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (server, spn, credentials, interfaces, mut filter) = (
+                server.clone(),
+                spn.clone(),
+                credentials.clone(),
+                interfaces.clone(),
+                shared.clone(),
+            );
+            tokio::spawn(async move {
+                let (host, port) = server.rsplit_once(':').unwrap();
+                let config = BindConfig::new(interfaces.clone())
+                    .with_ndr64(false)
+                    .with_auth_level(AuthLevel::PKT_PRIVACY);
+                let binder = sspi_binder(config, &credentials, &spn).unwrap();
+                let outbound = RpcClient::connect_tcp(host, port.parse().unwrap(), binder)
+                    .await
+                    .unwrap();
+                let inbound = ConnectionConfig::new(interfaces);
+                let result = reoriginate(StreamTransport::new(tcp), &outbound, inbound, &mut filter).await;
+                if let Err(error) = result {
+                    tracing::debug!(%error, "reoriginating proxy ended");
+                }
+                let _ = outbound.close().await;
+            });
+        }
+    });
+    (address, filter)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reoriginate_with_injected_credentials() {
+    let (server, served) = start_server().await;
+    let (proxy, filter) = start_reoriginating(
+        server.to_string(),
+        String::from("host/testserver"),
+        ntlm("EXAMPLE\\alice", "Passw0rd!"),
+        vec![ECHO],
+    )
+    .await;
+    // The client does not authenticate; the server sees the proxy's identity.
+    let rpc = client(proxy, AuthLevel::NONE, vec![ECHO]).await.unwrap();
+    let whoami = rpc.call(&ECHO, OP_WHOAMI, None, b"").await.unwrap();
+    assert_eq!(whoami.to_ascii_lowercase(), b"example\\alice");
+    let big = vec![0x5Au8; 50_000];
+    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big);
+    // The stub is in the clear for the filter, so it can be rewritten although the server side is sealed.
+    assert_eq!(
+        rpc.call(&ECHO, OP_REWRITTEN, None, b"a secret").await.unwrap(),
+        b"a public"
+    );
+    let before = served.load(Ordering::SeqCst);
+    assert!(is_denied(&rpc.call(&ECHO, OP_DENIED, None, b"x").await));
+    assert_eq!(served.load(Ordering::SeqCst), before);
+    rpc.close().await.unwrap();
+    let seen = filter.0.lock().unwrap();
+    assert!(
+        seen.requests
+            .iter()
+            .all(|(r, stub)| r.visibility == StubVisibility::Clear && stub.is_some())
+    );
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_through_the_proxy() {
+    let Some(server) = env("IRONMSRPC_TEST_SERVER") else {
+        return;
+    };
+    let (Some(user), Some(password)) = (env("IRONMSRPC_TEST_USER"), env("IRONMSRPC_TEST_PASSWORD")) else {
+        return;
+    };
+    let target = format!("{server}:{}", epm::EPM_PORT);
+
+    // A transparent relay, the client authenticating end to end with packet privacy.
+    let filter = TestFilter::default();
+    let proxy = start_relay(target.clone(), filter.clone()).await;
+    let config = BindConfig::new(vec![epm::EPM]).with_auth_level(AuthLevel::PKT_PRIVACY);
+    let binder = sspi_binder(config, &ntlm(&user, &password), &format!("host/{server}")).unwrap();
+    let rpc = RpcClient::connect_tcp("127.0.0.1", proxy.port(), binder).await.unwrap();
+    let mapped = epm::map_tcp_with(&rpc, epm::EPM).await;
+    assert!(matches!(mapped, Ok(_) | Err(Error::EndpointNotFound)), "{mapped:?}");
+    rpc.close().await.unwrap();
+    {
+        let seen = filter.0.lock().unwrap();
+        let (request, stub) = seen.requests.last().expect("the filter saw the call");
+        assert_eq!((request.interface, request.opnum), (Some(epm::EPM), 3));
+        assert_eq!(request.visibility, StubVisibility::Sealed);
+        assert!(stub.is_none());
+    }
+
+    // Terminate and reoriginate: an unauthenticated client, the proxy's credentials towards the server.
+    let (proxy, filter) =
+        start_reoriginating(target, format!("host/{server}"), ntlm(&user, &password), vec![epm::EPM]).await;
+    let rpc = RpcClient::connect_tcp(
+        "127.0.0.1",
+        proxy.port(),
+        Binder::new(BindConfig::new(vec![epm::EPM]).with_ndr64(false)).unwrap(),
+    )
+    .await
+    .unwrap();
+    let mapped = epm::map_tcp_with(&rpc, epm::EPM).await;
+    assert!(matches!(mapped, Ok(_) | Err(Error::EndpointNotFound)), "{mapped:?}");
+    rpc.close().await.unwrap();
+    let seen = filter.0.lock().unwrap();
+    let (request, stub) = seen.requests.last().expect("the filter saw the call");
+    assert_eq!(request.opnum, 3);
+    assert!(stub.as_ref().is_some_and(|s| !s.is_empty()), "the stub is in the clear");
+}

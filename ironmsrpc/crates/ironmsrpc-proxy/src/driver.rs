@@ -1,0 +1,211 @@
+//! The Tokio drivers of a proxy.
+//!
+//! - [`relay`]: forwards the PDUs of one client connection to one server connection and back, through a
+//!   [`Relay`] and its [`Filter`]. Both sides are any [`Transport`] of ironmsrpc-tokio: TCP or any byte stream
+//!   ([`StreamTransport`], also for a pipe or TLS stream accepted from a client), an SMB named pipe
+//!   (`PipeTransport`) or RPC over HTTP (`HttpTransport`) towards the server.
+//! - [`reoriginate`]: terminates the client's association on the proxy (an ironmsrpc-server
+//!   [`ServerConnection`], authenticating the client or not) and makes each allowed call again on an
+//!   association the proxy opened to the server with its own credentials (credential injection). The filter
+//!   sees every stub in the clear, whatever the authentication levels.
+
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+
+use ironmsrpc_ndr::NdrSyntax;
+use ironmsrpc_server::{ConnectionConfig, Event, ServerConnection};
+use ironmsrpc_tokio::{Error, RpcClient, Transport, TransportReader, TransportWriter};
+use tokio::sync::Mutex;
+
+use crate::filter::{Filter, RequestInfo, StubVisibility, Verdict};
+use crate::relay::{Output, Relay};
+
+/// Why a proxied connection ended.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ProxyError {
+    /// A transport failed.
+    Transport(Error),
+    /// The relay or the terminated association failed.
+    Protocol(String),
+}
+
+impl core::fmt::Display for ProxyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Transport(e) => write!(f, "transport: {e}"),
+            Self::Protocol(reason) => write!(f, "{reason}"),
+        }
+    }
+}
+
+impl core::error::Error for ProxyError {}
+
+impl From<Error> for ProxyError {
+    fn from(e: Error) -> Self {
+        Self::Transport(e)
+    }
+}
+
+async fn send_all<W: TransportWriter>(writer: &Mutex<W>, pdus: Vec<Vec<u8>>) -> Result<(), ProxyError> {
+    if pdus.is_empty() {
+        return Ok(());
+    }
+    let mut writer = writer.lock().await;
+    for pdu in pdus {
+        writer.send(&pdu).await?;
+    }
+    Ok(())
+}
+
+/// Relays one connection until either side closes it, or until a denied call on a protected association
+/// ([`Output::close`](crate::Output::close)); returns the relay, with its filter.
+pub async fn relay<C, S, F>(client: C, server: S, relay: Relay<F>) -> Result<Relay<F>, ProxyError>
+where
+    C: Transport,
+    S: Transport,
+    F: Filter + 'static,
+{
+    let (mut client_reader, client_writer) = client.split();
+    let (mut server_reader, server_writer) = server.split();
+    let client_writer = Mutex::new(client_writer);
+    let server_writer = Mutex::new(server_writer);
+    let relay = StdMutex::new(relay);
+    let process =
+        |output: Result<Output, crate::relay::RelayError>| output.map_err(|e| ProxyError::Protocol(e.to_string()));
+
+    let upstream = async {
+        loop {
+            let pdu = client_reader.receive().await?;
+            let output = process(relay.lock().unwrap_or_else(PoisonError::into_inner).from_client(&pdu))?;
+            send_all(&client_writer, output.to_client).await?;
+            send_all(&server_writer, output.to_server).await?;
+            if output.close {
+                return Ok(());
+            }
+        }
+    };
+    let downstream = async {
+        loop {
+            let pdu = server_reader.receive().await?;
+            let output = process(relay.lock().unwrap_or_else(PoisonError::into_inner).from_server(&pdu))?;
+            send_all(&client_writer, output.to_client).await?;
+            send_all(&server_writer, output.to_server).await?;
+        }
+    };
+    let result: Result<(), ProxyError> = tokio::select! {
+        result = upstream => result,
+        result = downstream => result,
+    };
+    let _ = client_writer.into_inner().close().await;
+    let _ = server_writer.into_inner().close().await;
+    let relay = relay.into_inner().unwrap_or_else(PoisonError::into_inner);
+    match result {
+        Ok(()) | Err(ProxyError::Transport(Error::Closed)) => Ok(relay),
+        Err(error) => Err(error),
+    }
+}
+
+/// Terminates the client's association and makes each call again on `outbound`, which the proxy bound to the
+/// server with its own credentials. Runs until the client closes the connection.
+///
+/// `inbound` says which interfaces the client may bind and how it authenticates to the proxy (without an
+/// authenticator, it does not). The stubs are forwarded as they are, so both associations must use the same
+/// transfer syntax: the inbound side offers only NDR20 unless `inbound.syntaxes` says otherwise, and the
+/// outbound association needs a context of that syntax for each interface (bind it with `with_ndr64(false)`).
+pub async fn reoriginate<C, S, F>(
+    client: C,
+    outbound: &RpcClient<S>,
+    mut inbound: ConnectionConfig,
+    filter: &mut F,
+) -> Result<(), ProxyError>
+where
+    C: Transport,
+    S: Transport,
+    F: Filter,
+{
+    if inbound.syntaxes == ConnectionConfig::new(Vec::new()).syntaxes {
+        inbound.syntaxes = vec![NdrSyntax::Ndr20];
+    }
+    let mut connection = ServerConnection::new(Arc::new(inbound), 0x5150);
+    let (mut reader, mut writer) = client.split();
+    loop {
+        let pdu = match reader.receive().await {
+            Ok(pdu) => pdu,
+            Err(Error::Closed) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let events = connection
+            .receive(&pdu)
+            .map_err(|e| ProxyError::Protocol(e.to_string()))?;
+        for event in events {
+            match event {
+                Event::Send(pdu) => writer.send(&pdu).await?,
+                Event::Close => {
+                    let _ = writer.close().await;
+                    return Ok(());
+                }
+                Event::Call(call) => {
+                    let info = RequestInfo {
+                        call_id: call.call_id,
+                        context_id: call.context.context_id,
+                        interface: Some(call.context.interface),
+                        syntax: Some(call.context.syntax),
+                        opnum: call.opnum,
+                        object: call.object,
+                        auth_level: connection.auth_level(),
+                        // The proxy terminated the association: the stub is in the clear.
+                        visibility: StubVisibility::Clear,
+                    };
+                    let stub = match filter.on_request(&info, Some(&call.stub)) {
+                        Verdict::Allow => Ok(call.stub.clone()),
+                        Verdict::Rewrite(stub) => Ok(stub),
+                        Verdict::Deny(status) => Err(status),
+                    };
+                    let result = match stub {
+                        Ok(stub) => forward(outbound, &call.context.interface, call.context.syntax, &info, &stub).await,
+                        Err(status) => Err(status),
+                    };
+                    filter.on_response(&info, result.as_ref().map(|s| Some(s.as_slice())).map_err(|s| *s));
+                    let fragments = connection
+                        .respond(&call, result)
+                        .map_err(|e| ProxyError::Protocol(e.to_string()))?;
+                    for fragment in fragments {
+                        writer.send(&fragment).await?;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Makes a call on the outbound association: its response stub, or a fault status for the client.
+async fn forward<S: Transport>(
+    outbound: &RpcClient<S>,
+    interface: &ironmsrpc_pdu::SyntaxId,
+    syntax: NdrSyntax,
+    info: &RequestInfo,
+    stub: &[u8],
+) -> Result<Vec<u8>, u32> {
+    let context = match outbound.context(interface) {
+        Ok(context) => context,
+        Err(_) => match outbound.alter_context(*interface, syntax == NdrSyntax::Ndr64).await {
+            Ok(context) => context,
+            Err(error) => {
+                tracing::debug!(%error, "the server does not offer the interface");
+                return Err(ironmsrpc_pdu::status::NCA_S_UNK_IF);
+            }
+        },
+    };
+    if context.syntax != syntax {
+        tracing::warn!(?syntax, outbound = ?context.syntax, "the two associations use different transfer syntaxes");
+        return Err(ironmsrpc_pdu::status::NCA_S_UNSUPPORTED_TYPE);
+    }
+    match outbound.call(interface, info.opnum, info.object, stub).await {
+        Ok(response) => Ok(response),
+        Err(Error::Fault { status, .. }) => Err(status),
+        Err(error) => {
+            tracing::debug!(%error, "the outbound call failed");
+            Err(ironmsrpc_pdu::status::NCA_S_FAULT_UNSPEC)
+        }
+    }
+}

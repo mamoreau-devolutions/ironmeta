@@ -112,7 +112,9 @@ one. They pass without doing anything unless configured:
 | `ironmsrpc-pdu` | connection-oriented DCE/RPC PDUs |
 | `ironmsrpc-connector` | sans-I/O bind, authentication, packet protection, fragmentation; endpoint mapper |
 | `ironmsrpc-dcom` | [MS-DCOM]: object references, activation, OXID resolution, `IRemUnknown` |
-| `ironmsrpc-tokio` | Tokio driver: TCP, named pipe and HTTP transports, endpoint mapper, DCOM client with pinging |
+| `ironmsrpc-tokio` | Tokio driver: TCP, named pipe and HTTP transports, endpoint mapper, DCOM client with pinging, KDC proxy ([MS-KKDCP]) |
+| `ironmsrpc-server` | an RPC server for tests: binds, NTLM and SPNEGO acceptance, packet protection, fragmentation, endpoint mapper, dispatch to services |
+| `ironmsrpc-proxy` | proxy building blocks: a sans-I/O relay with a filter (allow, deny, rewrite), its Tokio driver, terminate and re-originate with injected credentials |
 | `ironmsrpc-scmr` | [MS-SCMR] `svcctl`: enumerate and query services, create, configure, start, control and delete them, read and write their security |
 | `ironmsrpc-samr` | [MS-SAMR] `samr`: domains and their policies, users, groups and aliases, lookups, memberships both ways; create, change and delete users, groups and aliases, change their members |
 | `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`: domain information, name and SID translation, accounts and trusts, privileges; grant and revoke account rights, account objects |
