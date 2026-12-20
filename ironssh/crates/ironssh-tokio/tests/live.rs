@@ -515,3 +515,67 @@ async fn sftp_round_trip() {
     sftp.rmdir(&dir).await.expect("rmdir");
     assert!(sftp.stat(&dir).await.is_err());
 }
+
+/// Keepalives: an idle connection with a short interval stays usable (the server answers each one), and one
+/// whose server goes silent (a local proxy stops relaying its bytes) is closed after `keepalive_count_max`
+/// unanswered keepalives.
+#[tokio::test]
+async fn keepalives() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let Some((server, mut config)) = setup() else {
+        return;
+    };
+    config.keepalive_interval = Some(Duration::from_millis(200));
+    config.keepalive_count_max = 2;
+
+    let client = connect(&server, config.clone()).await.expect("connect");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let output = client.exec("echo alive").await.expect("exec after idle keepalives");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("alive"));
+    drop(client);
+
+    // A proxy that drops the server's bytes once `silent` is set, keeping the connection open.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let proxy_address = listener.local_addr().expect("address").to_string();
+    let silent = Arc::new(AtomicBool::new(false));
+    let silent_flag = Arc::clone(&silent);
+    let upstream_address = server.clone();
+    tokio::spawn(async move {
+        let (downstream, _) = listener.accept().await.expect("accept");
+        let upstream = tokio::net::TcpStream::connect(&upstream_address)
+            .await
+            .expect("upstream");
+        let (mut down_read, mut down_write) = downstream.into_split();
+        let (mut up_read, mut up_write) = upstream.into_split();
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut down_read, &mut up_write).await;
+        });
+        let mut buf = vec![0u8; 16 * 1024];
+        while let Ok(n) = up_read.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if !silent_flag.load(Ordering::Relaxed) && down_write.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+        // Hold the client side open until the client gives up.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    let client = connect(&proxy_address, config)
+        .await
+        .expect("connect through the proxy");
+    silent.store(true, Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(10), client.exec("echo never")).await;
+    let error = result
+        .expect("the client must give up before the timeout")
+        .expect_err("silent server");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(error.to_string().contains("keepalive"), "{error}");
+}

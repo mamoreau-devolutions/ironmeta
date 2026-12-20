@@ -77,8 +77,11 @@ struct Driver<S> {
     failure: Option<TokioError>,
     /// A `gssapi-with-mic` step the connector asked for, with the server's token.
     gssapi_request: Option<Option<Vec<u8>>>,
-    /// Global requests awaiting their answer, in order: `tcpip-forward` ones carry their reply.
+    /// Global requests awaiting their answer, in order: `tcpip-forward` ones carry their reply, keepalives
+    /// nothing.
     globals: std::collections::VecDeque<Option<PendingForward>>,
+    /// Keepalives sent since the server was last heard from.
+    keepalives_unanswered: u32,
     /// Bound ports of remote forwardings, with where their channels go.
     remote_listeners: HashMap<u32, mpsc::UnboundedSender<Incoming>>,
 }
@@ -445,6 +448,7 @@ pub(crate) async fn run<S>(
         failure: None,
         gssapi_request: None,
         globals: std::collections::VecDeque::new(),
+        keepalives_unanswered: 0,
         remote_listeners: HashMap::new(),
     };
     let mut buf = vec![0u8; 64 * 1024];
@@ -508,6 +512,11 @@ pub(crate) async fn run<S>(
 
     // The session.
     let mut ignored_banners = Vec::new();
+    let keepalive_interval = driver.connector.config().keepalive_interval;
+    let keepalive_count_max = driver.connector.config().keepalive_count_max;
+    let far_future = tokio::time::Instant::now() + std::time::Duration::from_secs(365 * 24 * 3600);
+    let next_keepalive = |now: tokio::time::Instant| keepalive_interval.map_or(far_future, |interval| now + interval);
+    let mut keepalive_at = next_keepalive(tokio::time::Instant::now());
     let reason = loop {
         driver.collect_output();
         driver.dispatch(&mut ignored_banners);
@@ -533,6 +542,20 @@ pub(crate) async fn run<S>(
                 if let Err(e) = result.map_err(TokioError::from).and_then(|n| driver.received(&buf[..n])) {
                     break e.to_string();
                 }
+                // The server is alive: start the interval again.
+                driver.keepalives_unanswered = 0;
+                keepalive_at = next_keepalive(tokio::time::Instant::now());
+            }
+            () = tokio::time::sleep_until(keepalive_at), if keepalive_interval.is_some() => {
+                if driver.keepalives_unanswered >= keepalive_count_max {
+                    break format!("no answer from the server to {keepalive_count_max} keepalives");
+                }
+                if let Err(e) = driver.connector.keepalive() {
+                    break e.to_string();
+                }
+                driver.globals.push_back(None);
+                driver.keepalives_unanswered += 1;
+                keepalive_at = next_keepalive(tokio::time::Instant::now());
             }
             result = driver.writer.write(&driver.out), if !driver.out.is_empty() => {
                 match result {

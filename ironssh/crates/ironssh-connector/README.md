@@ -20,6 +20,9 @@ The sans-I/O SSH client sequence. Implemented so far:
   flow control, EOF, close, exit status and exit signal.
 
 - Automatic rekeying after `Config::rekey_after_bytes` (1 GiB by default).
+- `keepalive()` sends a `keepalive@openssh.com` global request; `Config::keepalive_interval` and
+  `keepalive_count_max` tell the I/O layer when to send them and when to give up (the connector keeps no
+  time).
 
 Shells, pseudo-terminals and subsystems go through `channel_request` (helpers in ironssh-tokio).
 

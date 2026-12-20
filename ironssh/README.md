@@ -64,6 +64,8 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   with the KDC at `IRONSSH_TEST_KDC` (`tcp://host:88`, by default port 88 of the realm's name). The server
   needs `GSSAPIAuthentication yes` (off by default in OpenSSH, Windows included). Local port forwarding
   to the server's own SSH port, twice through one listener, and a `direct-tcpip` channel to a closed port.
+  Keepalives on an idle connection, and a connection closed after its keepalives go unanswered (through a
+  local proxy that stops relaying the server's bytes).
   Remote port forwarding from a loopback port the server chooses to a service on the test machine, which
   PowerShell on the server connects to (so this one assumes a Windows server). Automatic rekeying with a
   128 KiB limit over 4 MiB of output and 256 KiB echoed through `findstr`. An interactive shell on a

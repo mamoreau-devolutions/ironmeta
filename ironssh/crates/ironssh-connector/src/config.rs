@@ -162,6 +162,13 @@ pub struct Config {
     /// The Kerberos context settings for `gssapi-with-mic`. The connector does not use them itself: the I/O
     /// layer (ironssh-tokio) builds a [`KerberosContext`](crate::KerberosContext) from them.
     pub kerberos: Option<KerberosSettings>,
+    /// When nothing arrives from the server for this long, the I/O layer sends a `keepalive@openssh.com`
+    /// global request (like OpenSSH's `ServerAliveInterval`); `None` (the default) sends none. The connector
+    /// does not keep time itself.
+    pub keepalive_interval: Option<core::time::Duration>,
+    /// The connection is closed when this many keepalives in a row get no answer (OpenSSH's
+    /// `ServerAliveCountMax`). Default: 3.
+    pub keepalive_count_max: u32,
 }
 
 impl Config {
@@ -179,6 +186,8 @@ impl Config {
             auto_window_adjust: true,
             rekey_after_bytes: Some(1 << 30),
             kerberos: None,
+            keepalive_interval: None,
+            keepalive_count_max: 3,
         }
     }
 }

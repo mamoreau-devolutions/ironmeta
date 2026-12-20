@@ -28,3 +28,9 @@ The `exec` example runs one command, with the server and credentials taken from 
   `read_file` / `write_file` with pipelined requests, and `open` for an `SftpFile` (ranged `read` / `write`,
   `stat`, `close`). `SftpClient::start_on` runs over any async byte stream; the `sftp_mock` test uses it
   with an in-memory server that returns short reads, pages directory listings and answers out of order.
+
+## Keepalives
+
+With `Config::keepalive_interval` set, the driver sends a `keepalive@openssh.com` request whenever nothing
+has arrived from the server for that long, and closes the connection after `keepalive_count_max` (3)
+unanswered ones in a row, like OpenSSH's `ServerAliveInterval` / `ServerAliveCountMax`. Off by default.

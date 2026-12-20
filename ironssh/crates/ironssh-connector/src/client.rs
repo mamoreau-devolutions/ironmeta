@@ -348,6 +348,24 @@ impl ClientConnector {
         self.bytes_since_kex
     }
 
+    /// The configuration the connector was created with.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Sends a `keepalive@openssh.com` global request asking for a reply: any answer (servers answer it
+    /// with `SSH_MSG_REQUEST_FAILURE`) shows the connection is alive. The reply comes as
+    /// [`Event::GlobalRequestResult`], in order with the other global requests.
+    pub fn keepalive(&mut self) -> ConnectorResult<()> {
+        self.global_request(
+            GlobalRequestKind::Other {
+                name: "keepalive@openssh.com".to_owned(),
+                data: Vec::new(),
+            },
+            true,
+        )
+    }
+
     /// Starts a key exchange (rekeying), if none is running.
     pub fn rekey(&mut self) -> ConnectorResult<()> {
         if !self.initial_kex_done {
