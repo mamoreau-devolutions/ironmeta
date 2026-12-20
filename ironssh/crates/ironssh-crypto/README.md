@@ -24,6 +24,9 @@ SSH key exchange, host keys and key derivation. Implemented so far:
 - Host keys and the signature of the exchange hash: `ssh-ed25519` ([RFC 8709]), `rsa-sha2-256` /
   `rsa-sha2-512` ([RFC 8332]) and `ecdsa-sha2-nistp256` / `-nistp384` / `-nistp521` ([RFC 5656], the
   `mpint r, s` signature converted to DER for picky); SHA-1 `ssh-rsa` signatures and RSA moduli under 1024 bits are refused.
+  OpenSSH host certificates (`*-cert-v01@openssh.com`, `HOST_CERT_ALGORITHMS`) parse into the certified key
+  and a `HostCertificate` (CA key, type, principals, validity) once their CA signature is checked; whether
+  the CA is trusted is the caller's decision.
 
 - User keys (`UserKey`): OpenSSH private key files (encrypted or not) through picky, signing for `publickey`
   authentication with `ssh-ed25519`, `rsa-sha2-256` / `rsa-sha2-512`, `ecdsa-sha2-nistp256` and

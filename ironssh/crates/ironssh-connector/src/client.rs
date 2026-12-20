@@ -448,13 +448,23 @@ impl ClientConnector {
             port,
         } = &self.config.host_key_policy
         {
-            let types = known_hosts.key_types(&crate::host_name(host, *port));
+            let name = crate::host_name(host, *port);
+            let types = known_hosts.key_types(&name);
             // A stable sort keeps the configured order within each group.
             algorithms.sort_by_key(|algorithm| {
                 !types
                     .iter()
                     .any(|t| t == crate::known_hosts::key_type_of_algorithm(algorithm))
             });
+            // A CA trusted for the host: ask for a certificate first, as OpenSSH does.
+            if known_hosts.has_cert_authority(&name) {
+                let certificates = ironssh_crypto::host_key::HOST_CERT_ALGORITHMS
+                    .iter()
+                    .map(|&name| name.to_owned())
+                    .filter(|name| !algorithms.contains(name))
+                    .collect::<Vec<_>>();
+                algorithms = certificates.into_iter().chain(algorithms).collect();
+            }
         }
         algorithms
     }

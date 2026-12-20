@@ -5,7 +5,8 @@ The sans-I/O SSH client sequence. Implemented so far:
 - Version exchange, algorithm negotiation ([RFC 4253] section 7.1), the `curve25519-sha256`,
   `ecdh-sha2-nistp*` and `diffie-hellman-group14/16/18` key exchanges with host key checking by SHA-256 fingerprint or against an OpenSSH
   `known_hosts` file (`KnownHosts`: wildcard and negated patterns, `[host]:port`, hashed names,
-  `@revoked`; the host key types it lists are offered first), `NEWKEYS` and the switch to the packet ciphers of
+  `@revoked`, and `@cert-authority` for host certificates, checked for host type, principal and validity;
+  the host key types it lists are offered first, and the certificate algorithms when a CA covers the host), `NEWKEYS` and the switch to the packet ciphers of
   `ironssh-crypto`.
 - Strict key exchange (`kex-strict-c-v00@openssh.com`), `ext-info-c` and the server's `server-sig-algs`
   ([RFC 8308]), rekeying started by either side.

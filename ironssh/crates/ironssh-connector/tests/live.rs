@@ -311,3 +311,50 @@ fn each_mac() {
         assert!(String::from_utf8_lossy(&stdout).contains("ok"), "{mac}");
     }
 }
+
+/// A host certificate: with `IRONSSH_TEST_HOST_CA` (the public key file of a CA that signed the server's
+/// host certificate for the name in `IRONSSH_TEST_SERVER`, configured with `HostCertificate`), a
+/// `@cert-authority` line for that CA lets the client in and makes it negotiate the certificate; a line for
+/// another CA does not. Skipped when unset.
+#[test]
+fn host_certificate() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let Some(ca_path) = std::env::var_os("IRONSSH_TEST_HOST_CA") else {
+        return;
+    };
+    let ca_line = std::fs::read_to_string(ca_path).expect("CA public key file");
+    let (host, port) = setup.server.rsplit_once(':').expect("host:port");
+    let port: u16 = port.parse().expect("port");
+    let pattern = ironssh_connector::host_name(host, port);
+    let policy = |text: String| HostKeyPolicy::KnownHosts {
+        known_hosts: KnownHosts::parse(&text).0,
+        host: host.to_owned(),
+        port,
+    };
+
+    let mut trusted = config(&setup, vec![AuthMethodKind::Password]);
+    trusted.host_key_policy = policy(format!("@cert-authority {pattern} {}", ca_line.trim()));
+    let mut driver = Driver::connect(&setup, trusted);
+    driver.authenticate();
+    let negotiated = driver.connector.negotiated().expect("negotiated").host_key.clone();
+    assert!(negotiated.ends_with("-cert-v01@openssh.com"), "{negotiated}");
+    let certificate = driver
+        .connector
+        .host_key()
+        .expect("host key")
+        .certificate()
+        .expect("certificate");
+    assert!(certificate.is_host());
+    drop(driver);
+
+    let other_ca =
+        ironssh_crypto::HostKey::parse(&ironssh_crypto::host_key::encode_ed25519_public_key(&[9; 32])).expect("key");
+    let mut untrusted = config(&setup, vec![AuthMethodKind::Password]);
+    untrusted.host_key_policy = policy(KnownHosts::cert_authority_line(&pattern, &other_ca));
+    let error = Driver::connect(&setup, untrusted)
+        .try_authenticate()
+        .expect_err("a certificate from another CA must be refused");
+    assert!(error.contains("host key"), "{error}");
+}

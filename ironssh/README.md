@@ -52,7 +52,10 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
 - `ironssh-connector`: `password` login, `whoami` and a second command after a rekey, a login falling back
   from `keyboard-interactive` to `password`, a command over each cipher and each MAC, and a login with each key exchange
   method and each host key algorithm the server offers (expecting `ecdh-sha2-nistp256`, `diffie-hellman-group14-sha256` and an ECDSA key),
-  and a `known_hosts` policy accepting the learned key and refusing another.
+  and a `known_hosts` policy accepting the learned key and refusing another. With `IRONSSH_TEST_HOST_CA`
+  (the public key file of a CA that signed the server's `HostCertificate` for the name in
+  `IRONSSH_TEST_SERVER`), a `@cert-authority` line for it negotiates and trusts the certificate, and one
+  for another CA is refused.
 - `ironssh-tokio`: `exec` with standard output, standard error and exit status, four concurrent channels and
   a rekey, 40 KB streamed to a command's standard input, 8 MiB read through a `ChannelStream` after a
   stall, and a wrong password (one failed login per run). With `IRONSSH_TEST_KEYS` (OpenSSH private key

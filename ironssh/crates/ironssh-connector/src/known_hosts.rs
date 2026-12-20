@@ -1,8 +1,9 @@
 //! OpenSSH `known_hosts` files: which host keys a client trusts for which hosts.
 //!
 //! Supported: comma-separated host patterns with `*` and `?` wildcards and `!` negation, `[host]:port` for
-//! ports other than 22, hashed entries (`|1|salt|hash`, HMAC-SHA1), the `@revoked` marker, and comments.
-//! `@cert-authority` lines are kept but never match, since certificates are not supported.
+//! ports other than 22, hashed entries (`|1|salt|hash`, HMAC-SHA1), the `@revoked` marker, comments, and
+//! `@cert-authority` lines: a host certificate signed by such a CA is trusted for the hosts of the line when
+//! it is a host certificate, names the host among its principals and is within its validity period.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -18,8 +19,11 @@ pub enum KnownHostStatus {
     Changed,
     /// The host is not listed.
     Unknown,
-    /// A `@revoked` line lists this key.
+    /// A `@revoked` line lists this key, or the CA of its certificate.
     Revoked,
+    /// A host certificate from a CA trusted for the host, but not valid for it: a user certificate, a host
+    /// name missing from its principals, or outside its validity period.
+    InvalidCertificate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +51,23 @@ struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KnownHosts {
     entries: Vec<Entry>,
+}
+
+/// The host of a [`host_name`]: without the brackets and port.
+fn bare_host(name: &str) -> &str {
+    name.strip_prefix('[')
+        .and_then(|rest| rest.rsplit_once("]:"))
+        .map_or(name, |(host, _)| host)
+}
+
+impl KnownHostStatus {
+    /// A revoked key stays revoked even with a valid certificate; anything else a valid certificate trusts.
+    fn max_trusted(self) -> Self {
+        match self {
+            Self::Revoked => Self::Revoked,
+            _ => Self::Trusted,
+        }
+    }
 }
 
 /// The name a host is listed under: `host` on port 22, `[host]:port` otherwise.
@@ -94,12 +115,51 @@ impl KnownHosts {
         self.entries.extend(other.entries);
     }
 
-    /// Looks up `key` for the host `name` (as [`host_name`] gives it).
+    /// Looks up `key` for the host `name` (as [`host_name`] gives it), at the current time.
     pub fn check(&self, name: &str, key: &HostKey) -> KnownHostStatus {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        self.check_at(name, key, now)
+    }
+
+    /// Like [`check`](Self::check), at `now` (seconds since the Unix epoch).
+    pub fn check_at(&self, name: &str, key: &HostKey, now: u64) -> KnownHostStatus {
+        if let Some(certificate) = key.certificate() {
+            let revoked_ca = self
+                .entries
+                .iter()
+                .any(|entry| entry.marker == Marker::Revoked && entry.blob == certificate.ca_key());
+            if revoked_ca {
+                return KnownHostStatus::Revoked;
+            }
+            let trusted_ca = self.entries.iter().any(|entry| {
+                entry.marker == Marker::CertAuthority && entry.blob == certificate.ca_key() && entry.hosts.matches(name)
+            });
+            if trusted_ca {
+                // Principals name the host without the port.
+                let host = bare_host(name);
+                let named = certificate
+                    .principals()
+                    .iter()
+                    .any(|principal| principal.eq_ignore_ascii_case(host));
+                if certificate.is_host() && named && certificate.is_valid_at(now) {
+                    return self.check_plain(name, key).max_trusted();
+                }
+                return KnownHostStatus::InvalidCertificate;
+            }
+        }
+        // A plain key, or a certificate no trusted CA signed: the key itself must be listed.
+        self.check_plain(name, key)
+    }
+
+    /// The CA lines decide nothing here: only plain lines (and revocations) for the key itself.
+    fn check_plain(&self, name: &str, key: &HostKey) -> KnownHostStatus {
+        let key_blob = key.public_key_blob();
         let mut listed = false;
         let mut trusted = false;
         for entry in self.entries.iter().filter(|entry| entry.hosts.matches(name)) {
-            let same_key = entry.blob == key.blob();
+            let same_key = entry.blob == key_blob;
             match entry.marker {
                 Marker::Revoked if same_key => return KnownHostStatus::Revoked,
                 Marker::Revoked | Marker::CertAuthority => {}
@@ -113,7 +173,7 @@ impl KnownHosts {
         if self
             .entries
             .iter()
-            .any(|entry| entry.marker == Marker::Revoked && entry.hosts.is_wildcard() && entry.blob == key.blob())
+            .any(|entry| entry.marker == Marker::Revoked && entry.hosts.is_wildcard() && entry.blob == key_blob)
         {
             return KnownHostStatus::Revoked;
         }
@@ -135,9 +195,25 @@ impl KnownHosts {
         types
     }
 
-    /// A line to append to a `known_hosts` file for `key` on `name` (unhashed).
+    /// Whether a `@cert-authority` line covers `name`, so that host certificates can be checked.
+    pub fn has_cert_authority(&self, name: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.marker == Marker::CertAuthority && entry.hosts.matches(name))
+    }
+
+    /// A line to append to a `known_hosts` file for `key` on `name` (unhashed); for a certificate, its key.
     pub fn line(name: &str, key: &HostKey) -> String {
-        format!("{name} {} {}", key.key_type(), BASE64.encode(key.blob()))
+        format!("{name} {} {}", key.key_type(), BASE64.encode(key.public_key_blob()))
+    }
+
+    /// A `@cert-authority` line trusting the CA key `ca` for the hosts `patterns` (comma-separated).
+    pub fn cert_authority_line(patterns: &str, ca: &HostKey) -> String {
+        format!(
+            "@cert-authority {patterns} {} {}",
+            ca.key_type(),
+            BASE64.encode(ca.public_key_blob())
+        )
     }
 }
 
@@ -314,5 +390,103 @@ mod tests {
         assert!(wildcard_match("*.b.*", "x.b.y"));
         assert!(!wildcard_match("*.b", "x.c"));
         assert!(wildcard_match("10.0.*", "10.0.0.1"));
+    }
+
+    // Made with ssh-keygen: two throwaway CAs and a host key (public parts only). The host certificates are
+    // for `server.example` and `10.0.0.1`, the user certificate for `server.example`; all are valid from
+    // 2020-01-01 to 2030-01-01.
+    const CA: &str = "AAAAC3NzaC1lZDI1NTE5AAAAICCUuBJw6pDNXiCfXNbKLe1N1uXfrlR95MPlxzkuKVHY";
+    const CA2: &str = "AAAAC3NzaC1lZDI1NTE5AAAAINJh3jafXpE1ksbVrHoX3YD6B6IqJqEKu2rQDR9OJNTP";
+    const HOST_KEY: &str = "AAAAC3NzaC1lZDI1NTE5AAAAILdaoHFOy03paiUSbui7gLKoAY5gd8KVRqZKRY2oU4C/";
+    const HOST_CERT_CA: &str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIDHX4KiGTAI/yJGvuiZrVuo8l2X4zn11CWS+ORE4DIScAAAAILdaoHFOy03paiUSbui7gLKoAY5gd8KVRqZKRY2oU4C/AAAAAAAAAAAAAAACAAAACXRlc3QtaG9zdAAAAB4AAAAOc2VydmVyLmV4YW1wbGUAAAAIMTAuMC4wLjEAAAAAXgwnUAAAAABw3B7QAAAAAAAAAAAAAAAAAAAAMwAAAAtzc2gtZWQyNTUxOQAAACAglLgScOqQzV4gn1zWyi3tTdbl365UfeTD5cc5LilR2AAAAFMAAAALc3NoLWVkMjU1MTkAAABAx4lA3ZZxiqMDFZLvN33NbcZjKBqChw+sBh5t/Bz8zy0uIvnWYdLwP3zWZT0ZRFXZd7JjvyXgdh5qcOQOjqnMBQ==";
+    const USER_CERT_CA: &str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIORSM2iX9w42YY9sfYwEDontrqB0dbzDGVRMvsgvzNRvAAAAILdaoHFOy03paiUSbui7gLKoAY5gd8KVRqZKRY2oU4C/AAAAAAAAAAAAAAABAAAACXRlc3QtdXNlcgAAABIAAAAOc2VydmVyLmV4YW1wbGUAAAAAXgwnUAAAAABw3B7QAAAAAAAAAAAAAAAAAAAAMwAAAAtzc2gtZWQyNTUxOQAAACAglLgScOqQzV4gn1zWyi3tTdbl365UfeTD5cc5LilR2AAAAFMAAAALc3NoLWVkMjU1MTkAAABAHTBjo9RZchfMYu3uJcwTJADhKlr9hgMRO//EMlh495ZgPtouoX4xiPDj2qXc9ZAGGCuYMDgo9Ak4ayiPOFFbBw==";
+    const HOST_CERT_CA2: &str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIK8gjnjWCH+eZTXu/pkTmm3GrEikL8J8z3n82s0tVWOPAAAAILdaoHFOy03paiUSbui7gLKoAY5gd8KVRqZKRY2oU4C/AAAAAAAAAAAAAAACAAAACG90aGVyLWNhAAAAEgAAAA5zZXJ2ZXIuZXhhbXBsZQAAAABeDCdQAAAAAHDcHtAAAAAAAAAAAAAAAAAAAAAzAAAAC3NzaC1lZDI1NTE5AAAAINJh3jafXpE1ksbVrHoX3YD6B6IqJqEKu2rQDR9OJNTPAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEBqZvx3Z/9VnZKMf1TqGe8UMIOP4egfFz503Lch1rc0zvwb7kwVf2kDXx+UStRsnG9hjUOTGiRSNL1ZcvkDTSsL";
+    const IN_2023: u64 = 1_700_000_000;
+
+    fn key(base64: &str) -> HostKey {
+        HostKey::parse(&BASE64.decode(base64).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn cert_authority() {
+        let text = format!("@cert-authority *.example,[10.0.0.*]:2222 ssh-ed25519 {CA}\n");
+        let (known, skipped) = KnownHosts::parse(&text);
+        assert_eq!(skipped, 0);
+        let certificate = key(HOST_CERT_CA);
+        assert!(known.has_cert_authority("server.example"));
+        assert!(!known.has_cert_authority("other.org"));
+        assert_eq!(
+            known.check_at("server.example", &certificate, IN_2023),
+            KnownHostStatus::Trusted
+        );
+        assert_eq!(
+            known.check_at("[10.0.0.1]:2222", &certificate, IN_2023),
+            KnownHostStatus::Trusted
+        );
+        // Not a principal, expired, not yet valid, a user certificate.
+        assert_eq!(
+            known.check_at("other.example", &certificate, IN_2023),
+            KnownHostStatus::InvalidCertificate
+        );
+        assert_eq!(
+            known.check_at("server.example", &certificate, 1_900_000_000),
+            KnownHostStatus::InvalidCertificate
+        );
+        assert_eq!(
+            known.check_at("server.example", &certificate, 1_500_000_000),
+            KnownHostStatus::InvalidCertificate
+        );
+        assert_eq!(
+            known.check_at("server.example", &key(USER_CERT_CA), IN_2023),
+            KnownHostStatus::InvalidCertificate
+        );
+        // Another CA is not trusted; nor is the plain key, which no line lists.
+        assert_eq!(
+            known.check_at("server.example", &key(HOST_CERT_CA2), IN_2023),
+            KnownHostStatus::Unknown
+        );
+        assert_eq!(
+            known.check_at("server.example", &key(HOST_KEY), IN_2023),
+            KnownHostStatus::Unknown
+        );
+        assert_eq!(known.check("server.example", &certificate), KnownHostStatus::Trusted);
+    }
+
+    #[test]
+    fn certificates_and_plain_lines() {
+        // A certificate from an unknown CA still passes when its key is listed; a revoked CA or key does not.
+        let plain = format!("server.example ssh-ed25519 {HOST_KEY}\n");
+        assert_eq!(
+            KnownHosts::parse(&plain)
+                .0
+                .check_at("server.example", &key(HOST_CERT_CA2), IN_2023),
+            KnownHostStatus::Trusted
+        );
+        let revoked_ca = format!("@cert-authority * ssh-ed25519 {CA}\n@revoked * ssh-ed25519 {CA}\n");
+        assert_eq!(
+            KnownHosts::parse(&revoked_ca)
+                .0
+                .check_at("server.example", &key(HOST_CERT_CA), IN_2023),
+            KnownHostStatus::Revoked
+        );
+        let revoked_key = format!("@cert-authority * ssh-ed25519 {CA}\n@revoked * ssh-ed25519 {HOST_KEY}\n");
+        assert_eq!(
+            KnownHosts::parse(&revoked_key)
+                .0
+                .check_at("server.example", &key(HOST_CERT_CA), IN_2023),
+            KnownHostStatus::Revoked
+        );
+        // Lines are written for the certified key; the CA line for the CA.
+        let certificate = key(HOST_CERT_CA);
+        assert_eq!(
+            KnownHosts::line("server.example", &certificate),
+            format!("server.example ssh-ed25519 {HOST_KEY}")
+        );
+        assert_eq!(
+            KnownHosts::cert_authority_line("*.example", &key(CA2)),
+            format!("@cert-authority *.example ssh-ed25519 {CA2}")
+        );
+        assert_eq!(bare_host("[h]:22"), "h");
+        assert_eq!(bare_host("h"), "h");
     }
 }

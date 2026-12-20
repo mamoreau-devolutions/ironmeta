@@ -84,19 +84,158 @@ enum Key {
     },
 }
 
-/// A server host key (`K_S`), parsed from its blob.
+/// The suffix of the OpenSSH certificate key types and algorithms (`PROTOCOL.certkeys`).
+pub const CERT_SUFFIX: &str = "-cert-v01@openssh.com";
+
+/// The host certificate algorithms this crate verifies, in order of preference. They are offered only when
+/// the client can check a certificate (a `known_hosts` `@cert-authority` line for the host).
+pub const HOST_CERT_ALGORITHMS: &[&str] = &[
+    "ssh-ed25519-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+    "rsa-sha2-512-cert-v01@openssh.com",
+    "rsa-sha2-256-cert-v01@openssh.com",
+];
+
+const SSH_CERT_TYPE_HOST: u32 = 2;
+
+/// An OpenSSH certificate presented as a host key. Its CA signature is checked when it is parsed; whether
+/// the CA is trusted, and the principals and validity, are for the caller (see the connector's `known_hosts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCertificate {
+    ca_key: Vec<u8>,
+    is_host: bool,
+    key_id: String,
+    principals: Vec<String>,
+    valid_after: u64,
+    valid_before: u64,
+}
+
+impl HostCertificate {
+    /// The blob of the CA key that signed the certificate.
+    pub fn ca_key(&self) -> &[u8] {
+        &self.ca_key
+    }
+
+    /// Whether it is a host certificate (not a user certificate).
+    pub fn is_host(&self) -> bool {
+        self.is_host
+    }
+
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// The host names the certificate is valid for.
+    pub fn principals(&self) -> &[String] {
+        &self.principals
+    }
+
+    /// Whether `now` (seconds since the Unix epoch) is within the validity period.
+    pub fn is_valid_at(&self, now: u64) -> bool {
+        self.valid_after <= now && now < self.valid_before
+    }
+}
+
+/// A server host key (`K_S`), parsed from its blob: a plain key or an OpenSSH host certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostKey {
     blob: Vec<u8>,
+    /// The plain public key blob: `blob` itself, or the key a certificate certifies.
+    public_key: Vec<u8>,
     key: Key,
+    certificate: Option<HostCertificate>,
 }
 
 impl HostKey {
-    /// Parses a public key blob (`string key type` followed by the key fields).
+    /// Parses a public key blob (`string key type` followed by the key fields), or an OpenSSH certificate,
+    /// whose CA signature is checked.
     pub fn parse(blob: &[u8]) -> CryptoResult<Self> {
         let mut src = ReadCursor::new(blob);
         let key_type = src.read_utf8()?;
-        let key = match key_type {
+        if let Some(plain_type) = key_type.strip_suffix(CERT_SUFFIX) {
+            return Self::parse_certificate(blob, plain_type);
+        }
+        let key = parse_key(key_type, &mut src)?;
+        if !src.is_empty() {
+            return Err(CryptoError::invalid_host_key("trailing bytes after the key"));
+        }
+        Ok(Self {
+            blob: blob.to_vec(),
+            public_key: blob.to_vec(),
+            key,
+            certificate: None,
+        })
+    }
+
+    fn parse_certificate(blob: &[u8], plain_type: &str) -> CryptoResult<Self> {
+        let mut src = ReadCursor::new(blob);
+        src.read_utf8()?;
+        let _nonce = src.read_string()?;
+        let fields_start = src.pos();
+        let key = parse_key(plain_type, &mut src)?;
+        let mut public_key = WriteBuf::new();
+        public_key.write_utf8(plain_type)?;
+        public_key.write_slice(&blob[fields_start..src.pos()]);
+        let _serial = src.read_u64()?;
+        let cert_type = src.read_u32()?;
+        let key_id = src.read_utf8()?.to_owned();
+        let mut principals = Vec::new();
+        let mut list = ReadCursor::new(src.read_string()?);
+        while !list.is_empty() {
+            principals.push(list.read_utf8()?.to_owned());
+        }
+        let valid_after = src.read_u64()?;
+        let valid_before = src.read_u64()?;
+        // No critical option is defined for host certificates: one the client cannot honour voids it.
+        if !src.read_string()?.is_empty() {
+            return Err(CryptoError::invalid_host_key("host certificate with critical options"));
+        }
+        let _extensions = src.read_string()?;
+        let _reserved = src.read_string()?;
+        let ca_key = src.read_string()?;
+        let signed_len = src.pos();
+        let signature = src.read_string()?;
+        if !src.is_empty() {
+            return Err(CryptoError::invalid_host_key("trailing bytes after the certificate"));
+        }
+        let ca = Self::parse(ca_key)?;
+        if ca.certificate.is_some() {
+            return Err(CryptoError::invalid_host_key("a certificate signed by a certificate"));
+        }
+        let signature_algorithm = ReadCursor::new(signature).read_utf8()?;
+        ca.verify(signature_algorithm, &blob[..signed_len], signature)?;
+        Ok(Self {
+            blob: blob.to_vec(),
+            public_key: public_key.into_inner(),
+            key,
+            certificate: Some(HostCertificate {
+                ca_key: ca_key.to_vec(),
+                is_host: cert_type == SSH_CERT_TYPE_HOST,
+                key_id,
+                principals,
+                valid_after,
+                valid_before,
+            }),
+        })
+    }
+
+    /// The certificate, when the host key is one.
+    pub fn certificate(&self) -> Option<&HostCertificate> {
+        self.certificate.as_ref()
+    }
+
+    /// The plain public key blob: the blob itself, or the key a certificate certifies.
+    pub fn public_key_blob(&self) -> &[u8] {
+        &self.public_key
+    }
+}
+
+/// Reads the fields of a plain key of type `key_type`.
+fn parse_key(key_type: &str, src: &mut ReadCursor<'_>) -> CryptoResult<Key> {
+    let key = {
+        match key_type {
             SSH_ED25519 => {
                 let key = src.read_string()?;
                 if key.len() != ED25519_KEY_LEN {
@@ -151,17 +290,13 @@ impl HostKey {
                     hash,
                 }
             }
-        };
-        if !src.is_empty() {
-            return Err(CryptoError::invalid_host_key("trailing bytes after the key"));
         }
-        Ok(Self {
-            blob: blob.to_vec(),
-            key,
-        })
-    }
+    };
+    Ok(key)
+}
 
-    /// The key type, such as `ssh-ed25519` or `ssh-rsa`.
+impl HostKey {
+    /// The type of the (certified) key, such as `ssh-ed25519` or `ssh-rsa`.
     pub fn key_type(&self) -> &'static str {
         match self.key {
             Key::Ed25519(_) => SSH_ED25519,
@@ -175,9 +310,10 @@ impl HostKey {
         &self.blob
     }
 
-    /// SHA-256 of the blob: the fingerprint OpenSSH shows (in base64) and known hosts checks can compare.
+    /// SHA-256 of the plain key blob (for a certificate, of the key it certifies): the fingerprint OpenSSH
+    /// shows (in base64) and known hosts checks can compare.
     pub fn fingerprint_sha256(&self) -> Vec<u8> {
-        KexHash::Sha256.digest(&self.blob)
+        KexHash::Sha256.digest(&self.public_key)
     }
 
     /// The RSA modulus size in bits, for an RSA key.
@@ -191,7 +327,24 @@ impl HostKey {
     /// Checks a signature blob (`string algorithm`, `string signature`) over `data`.
     ///
     /// `algorithm` is the negotiated host key algorithm: the blob must use it, and it must suit the key.
+    ///
+    /// For a certificate the negotiated algorithm is the certificate one (`ssh-ed25519-cert-v01@openssh.com`)
+    /// and the signature uses the plain one (`ssh-ed25519`), made with the certified key.
     pub fn verify(&self, algorithm: &str, data: &[u8], signature_blob: &[u8]) -> CryptoResult<()> {
+        let algorithm = match (&self.certificate, algorithm.strip_suffix(CERT_SUFFIX)) {
+            (Some(_), Some(plain)) => plain,
+            (None, None) => algorithm,
+            _ => {
+                return Err(CryptoError::unsupported(format!(
+                    "host key algorithm `{algorithm}` with this {} host key",
+                    if self.certificate.is_some() {
+                        "certificate"
+                    } else {
+                        "plain"
+                    }
+                )));
+            }
+        };
         let mut src = ReadCursor::new(signature_blob);
         let blob_algorithm = src.read_utf8()?;
         let signature = src.read_string()?;
@@ -456,5 +609,66 @@ mod tests {
     fn fingerprint() {
         let key = host_key();
         assert_eq!(key.fingerprint_sha256(), KexHash::Sha256.digest(key.blob()));
+    }
+
+    #[test]
+    fn host_certificate() {
+        use base64::Engine as _;
+        use picky::ssh::SshPrivateKey;
+        use picky::ssh::certificate::{SshCertKeyType, SshCertType, SshCertificateBuilder};
+
+        let host = SshPrivateKey::generate_ed25519(None, None).unwrap();
+        let build = |cert_type: SshCertType, principals: Vec<String>| {
+            let builder = SshCertificateBuilder::init();
+            builder.cert_key_type(SshCertKeyType::SshEd25519V01);
+            builder.key(host.public_key().clone());
+            builder.cert_type(cert_type);
+            builder.key_id("host-id".to_owned());
+            builder.principals(principals);
+            builder.valid_after(100u64);
+            builder.valid_before(200u64);
+            builder.signature_key(SshPrivateKey::generate_ed25519(None, None).unwrap());
+            let line = builder.build().unwrap().to_string().unwrap();
+            base64::engine::general_purpose::STANDARD
+                .decode(line.split_whitespace().nth(1).unwrap())
+                .unwrap()
+        };
+        let blob = build(SshCertType::Host, vec!["server.example".to_owned()]);
+        let key = HostKey::parse(&blob).unwrap();
+        let certificate = key.certificate().unwrap();
+        assert!(certificate.is_host());
+        assert_eq!(certificate.key_id(), "host-id");
+        assert_eq!(certificate.principals(), ["server.example"]);
+        assert!(certificate.is_valid_at(150) && !certificate.is_valid_at(99) && !certificate.is_valid_at(200));
+        assert_eq!(key.key_type(), SSH_ED25519);
+        assert_eq!(key.blob(), blob);
+        assert_eq!(ReadCursor::new(key.public_key_blob()).read_utf8().unwrap(), SSH_ED25519);
+        assert_eq!(key.fingerprint_sha256(), KexHash::Sha256.digest(key.public_key_blob()));
+
+        // The exchange hash is signed with the certified key, under the plain algorithm name.
+        let user_key = crate::UserKey::from_picky(host.clone()).unwrap();
+        let signature = user_key.sign(SSH_ED25519, b"hash").unwrap();
+        key.verify("ssh-ed25519-cert-v01@openssh.com", b"hash", &signature)
+            .unwrap();
+        assert!(key.verify(SSH_ED25519, b"hash", &signature).is_err());
+        let plain = HostKey::parse(key.public_key_blob()).unwrap();
+        assert!(
+            plain
+                .verify("ssh-ed25519-cert-v01@openssh.com", b"hash", &signature)
+                .is_err()
+        );
+
+        // A user certificate parses (the caller refuses it); a tampered one fails the CA signature.
+        assert!(
+            !HostKey::parse(&build(SshCertType::Client, Vec::new()))
+                .unwrap()
+                .certificate()
+                .unwrap()
+                .is_host()
+        );
+        let mut tampered = blob;
+        let at = tampered.windows(14).position(|w| w == b"server.example").unwrap();
+        tampered[at] = b'S';
+        assert!(HostKey::parse(&tampered).is_err());
     }
 }
