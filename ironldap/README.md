@@ -33,7 +33,8 @@ round-trip every operation and control, and run the bind state machine against s
 
 Live tests run the connector against an Active Directory domain controller over a blocking socket: the
 rootDSE, NTLM and Kerberos binds with a sealing layer (and a paged search through it), a wrong password,
-StartTLS with a simple bind, and LDAPS binds with channel binding. They are skipped unless
+StartTLS with a simple bind, LDAPS binds with channel binding, and the wire forms of the `GET_STATS` and
+`SET_OWNER` controls (the latter adds and deletes a contact in `CN=Users`). They are skipped unless
 `IRONLDAP_TEST_SERVER` is set (`host` or `host:port`); the binds also need `IRONLDAP_TEST_USER`
 (`DOMAIN\user`) and `IRONLDAP_TEST_PASSWORD`. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`)
 and Kerberos the KDC on port 88 of that host. The tests accept any server certificate.

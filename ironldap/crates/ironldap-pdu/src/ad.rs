@@ -458,8 +458,9 @@ bitflags! {
 
 /// `LDAP_SERVER_GET_STATS_OID`, as a request: the response carries [`GetStatsResponse`].
 ///
-/// The value is a 32-bit unsigned integer that is not BER-encoded; it is sent little-endian, as Windows
-/// lays out integers.
+/// The value is a 32-bit unsigned integer that is not BER-encoded, sent little-endian: checked against a
+/// Windows Server domain controller, which answers `SO_STATS | SO_EXTENDED_FMT` (`05 00 00 00`) in the named
+/// format, and ignores a BER `INTEGER`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct GetStats {
     /// `None` omits the value, which means `SO_STATS`.
@@ -958,7 +959,11 @@ impl ControlValue for ExpectedEntryCount {
 
 /// `LDAP_SERVER_SET_OWNER_OID`: the owner of an object being added.
 ///
-/// The value is a BER `OCTET STRING` (not in a `SEQUENCE`) holding the SDDL form of the SID.
+/// The value is the SDDL form of the SID as raw UTF-8, not BER-encoded. [MS-ADTS] 3.1.1.3.4.1.34 describes a
+/// BER `OCTET STRING`, but Windows Server refuses that (and a `SEQUENCE` around it) with
+/// `ERROR_INVALID_PARAMETER`, and applies the raw string: checked against a Windows Server domain controller.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct SetOwner {
     /// SDDL SID string, such as `S-1-5-21-…-500`.
@@ -969,16 +974,12 @@ impl ControlValue for SetOwner {
     const OID: &'static str = LDAP_SERVER_SET_OWNER_OID;
 
     fn encode_value(&self) -> EncodeResult<Option<Vec<u8>>> {
-        let mut buf = WriteBuf::new();
-        buf.write_octet_string(Tag::OCTET_STRING, self.sid.as_bytes());
-        Ok(Some(buf.into_inner()))
+        Ok(Some(self.sid.as_bytes().to_vec()))
     }
 
     fn decode_value(value: Option<&[u8]>) -> DecodeResult<Self> {
-        crate::controls::element_value(value, "SetOwner", Tag::OCTET_STRING, |c| {
-            Ok(Self {
-                sid: utf8(c.read_remaining(), "SetOwner", "SID")?,
-            })
+        Ok(Self {
+            sid: utf8(required(value, "SetOwner")?, "SetOwner", "SID")?,
         })
     }
 }
@@ -1084,7 +1085,7 @@ mod tests {
             roundtrip(&SetOwner {
                 sid: "S-1-5-32-544".into()
             }),
-            Some([&[0x04, 0x0C][..], b"S-1-5-32-544"].concat())
+            Some(b"S-1-5-32-544".to_vec())
         );
         assert_eq!(
             roundtrip(&GetStats {

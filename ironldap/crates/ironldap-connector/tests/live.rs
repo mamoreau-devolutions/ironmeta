@@ -1,5 +1,6 @@
 //! Live tests against an Active Directory domain controller: rootDSE, NTLM and Kerberos `GSS-SPNEGO` binds with
-//! a sealing security layer, a wrong password, StartTLS with a simple bind, and LDAPS with channel binding.
+//! a sealing security layer, a wrong password, StartTLS with a simple bind, LDAPS with channel binding, and the
+//! encodings of the `GET_STATS` and `SET_OWNER` controls (the latter adds and deletes a contact in `CN=Users`).
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` is set (`host` or `host:port`, port 389 by default). The bind tests
 //! also need `IRONLDAP_TEST_USER` (`DOMAIN\user`) and `IRONLDAP_TEST_PASSWORD`. LDAPS uses port 636 of the same
@@ -17,10 +18,11 @@ use ironldap_connector::{
     Bind, BindStep, Bound, Credentials, KdcClient, RootDse, SaslLayer, SaslOptions, SecurityLayer, SspiPackage,
     check_start_tls_response, start_tls_request,
 };
+use ironldap_pdu::ad::{GetStats, GetStatsFlags, GetStatsResponse, SdFlags, SecurityInformation, SetOwner, StatName};
 use ironldap_pdu::controls::PagedResults;
 use ironldap_pdu::{
-    Control, ExtendedRequest, Filter, LdapMessage, ProtocolOp, ResultCode, SearchRequest, SearchScope, decode_exact,
-    encode_vec, find_control, message_len,
+    AddRequest, Control, DelRequest, ExtendedRequest, Filter, LdapMessage, LdapResult, PartialAttribute, ProtocolOp,
+    ResultCode, SearchRequest, SearchResultEntry, SearchScope, decode_exact, encode_vec, find_control, message_len,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -494,5 +496,141 @@ fn ldaps_kerberos_channel_binding() {
     let options = SaslOptions::tls(Some(&connection.certificate_hash()));
     sasl_bind(&mut connection, &credentials, &options, &host).expect("bind");
     assert_identity(&connection.who_am_i(), &user);
+    connection.unbind();
+}
+
+/// Runs a search and returns its entries, result and response controls.
+fn search(
+    connection: &mut Connection,
+    request: SearchRequest,
+    controls: Vec<Control>,
+) -> (Vec<SearchResultEntry>, LdapResult, Vec<Control>) {
+    let id = connection.send(ProtocolOp::SearchRequest(request), controls);
+    let mut entries = Vec::new();
+    loop {
+        let message = connection.recv_for(id);
+        match message.protocol_op {
+            ProtocolOp::SearchResultEntry(entry) => entries.push(entry),
+            ProtocolOp::SearchResultReference(_) => {}
+            ProtocolOp::SearchResultDone(result) => return (entries, result, message.controls),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+/// A binary SID ([MS-DTYP] 2.4.2.2) in its string form.
+fn sid_string(sid: &[u8]) -> String {
+    let mut authority = [0u8; 8];
+    authority[2..].copy_from_slice(&sid[2..8]);
+    let mut text = format!("S-{}-{}", sid[0], u64::from_be_bytes(authority));
+    for sub in sid[8..].as_chunks::<4>().0.iter().take(usize::from(sid[1])) {
+        text += &format!("-{}", u32::from_le_bytes(*sub));
+    }
+    text
+}
+
+/// Binds with NTLM and a sealing layer; returns the connection and the default naming context.
+fn bound_connection(server: &Server, user: &User) -> (Connection, String) {
+    let mut connection = Connection::connect(&server.host, server.port);
+    let base = connection
+        .root_dse()
+        .default_naming_context
+        .expect("defaultNamingContext");
+    sasl_bind(&mut connection, &ntlm(user), &SaslOptions::default(), &server.host).expect("bind");
+    (connection, base)
+}
+
+/// `LDAP_SERVER_GET_STATS_OID` takes a little-endian 32-bit value: `SO_STATS | SO_EXTENDED_FMT` gets the named
+/// (V4) format, and the default the positional one.
+#[test]
+fn get_stats() {
+    let (Some(server), Some(user)) = (server(), user()) else {
+        return;
+    };
+    let (mut connection, base) = bound_connection(&server, &user);
+    let request =
+        || SearchRequest::new(&base, SearchScope::SingleLevel, Filter::present("objectClass")).with_attributes(["cn"]);
+
+    let extended = GetStats {
+        flags: Some(GetStatsFlags::STATS | GetStatsFlags::EXTENDED_FMT),
+    };
+    let (_, result, controls) = search(
+        &mut connection,
+        request(),
+        vec![Control::from_value(&extended, false).unwrap()],
+    );
+    assert!(result.is_success(), "{}", result.result_code);
+    let stats: GetStatsResponse = find_control(&controls).unwrap().expect("stats");
+    assert!(!stats.stats.is_empty());
+    assert!(stats.stats.iter().all(|s| matches!(s.name, StatName::Name(_))));
+
+    let (_, _, controls) = search(
+        &mut connection,
+        request(),
+        vec![Control::from_value(&GetStats::default(), false).unwrap()],
+    );
+    let stats: GetStatsResponse = find_control(&controls).unwrap().expect("stats");
+    assert!(!stats.stats.is_empty());
+    assert!(stats.stats.iter().all(|s| matches!(s.name, StatName::Tag(_))));
+    connection.unbind();
+}
+
+/// `LDAP_SERVER_SET_OWNER_OID` takes the SDDL SID as raw UTF-8: adds a contact owned by the test user (the
+/// default owner of objects an administrator creates is Domain Admins), checks the owner, deletes it.
+#[test]
+fn set_owner() {
+    let (Some(server), Some(user)) = (server(), user()) else {
+        return;
+    };
+    let (mut connection, base) = bound_connection(&server, &user);
+    let account = user.name.rsplit_once('\\').map_or(user.name.as_str(), |(_, u)| u);
+    let (entries, _, _) = search(
+        &mut connection,
+        SearchRequest::new(&base, SearchScope::WholeSubtree, Filter::eq("sAMAccountName", account))
+            .with_attributes(["objectSid"]),
+        Vec::new(),
+    );
+    let sid = sid_string(
+        entries[0]
+            .attribute("objectSid")
+            .and_then(|a| a.first_value())
+            .expect("objectSid"),
+    );
+
+    let dn = format!("CN=ironldap-set-owner-{},CN=Users,{base}", std::process::id());
+    let add = AddRequest {
+        entry: dn.clone(),
+        attributes: vec![PartialAttribute::new("objectClass", ["contact"])],
+    };
+    let control = Control::from_value(&SetOwner { sid: sid.clone() }, true).unwrap();
+    let id = connection.send(ProtocolOp::AddRequest(add), vec![control]);
+    let ProtocolOp::AddResponse(result) = connection.recv_for(id).protocol_op else {
+        panic!("expected an add response");
+    };
+    assert!(result.is_success(), "{}", result.result_code);
+
+    let sd_flags = SdFlags {
+        flags: SecurityInformation::OWNER,
+    };
+    let (entries, _, _) = search(
+        &mut connection,
+        SearchRequest::new(&dn, SearchScope::BaseObject, Filter::default()).with_attributes(["nTSecurityDescriptor"]),
+        vec![Control::from_value(&sd_flags, true).unwrap()],
+    );
+    let descriptor = entries[0]
+        .attribute("nTSecurityDescriptor")
+        .and_then(|a| a.first_value())
+        .expect("nTSecurityDescriptor")
+        .to_vec();
+
+    let id = connection.send(ProtocolOp::DelRequest(DelRequest { entry: dn }), Vec::new());
+    let ProtocolOp::DelResponse(deleted) = connection.recv_for(id).protocol_op else {
+        panic!("expected a delete response");
+    };
+    assert!(deleted.is_success(), "{}", deleted.result_code);
+
+    // Self-relative SECURITY_DESCRIPTOR: OffsetOwner at byte 4.
+    let owner = usize::try_from(u32::from_le_bytes(descriptor[4..8].try_into().unwrap())).unwrap();
+    assert_eq!(sid_string(&descriptor[owner..]), sid);
     connection.unbind();
 }
