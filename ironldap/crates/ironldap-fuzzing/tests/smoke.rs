@@ -430,6 +430,46 @@ fn message_seeds() -> Vec<Vec<u8>> {
         .collect::<Vec<_>>()
         .concat(),
     );
+    // A dynamic object, a search for its entryTTL and TTL refreshes of it and of a static entry, as one seed.
+    let dynamic = AddRequest {
+        entry: String::from("CN=Dynamic,DC=example,DC=com"),
+        attributes: vec![
+            PartialAttribute::new("objectClass", ["contact", "dynamicObject"]),
+            PartialAttribute::new("entryTTL", ["1000"]),
+        ],
+    };
+    seeds.push(
+        [
+            LdapMessage::new(
+                60,
+                ProtocolOp::BindRequest(BindRequest::simple("CN=Admin,DC=example,DC=com", "secret")),
+            ),
+            LdapMessage::new(61, ProtocolOp::AddRequest(dynamic)),
+            LdapMessage::new(
+                62,
+                ProtocolOp::SearchRequest(
+                    SearchRequest::new(
+                        "CN=Dynamic,DC=example,DC=com",
+                        SearchScope::BaseObject,
+                        Filter::default(),
+                    )
+                    .with_attributes(["entryTTL"]),
+                ),
+            ),
+            LdapMessage::new(
+                63,
+                ProtocolOp::ExtendedRequest(ExtendedRequest::ttl_refresh("CN=Dynamic,DC=example,DC=com", 10)),
+            ),
+            LdapMessage::new(
+                64,
+                ProtocolOp::ExtendedRequest(ExtendedRequest::ttl_refresh("CN=Admin,DC=example,DC=com", 1000)),
+            ),
+        ]
+        .iter()
+        .map(|m| encode_vec(m).unwrap())
+        .collect::<Vec<_>>()
+        .concat(),
+    );
     // A Kerberos bind in two messages, as one seed so that the server sees both.
     seeds.push(
         [
