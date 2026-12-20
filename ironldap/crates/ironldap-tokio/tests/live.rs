@@ -1,6 +1,7 @@
 //! Live tests of the client against an Active Directory domain controller: NTLM with a sealing layer and a paged
 //! search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with a simple bind, and LDAPS with
-//! the channel binding, referrals, and password resets and changes of a user the test creates and deletes.
+//! the channel binding, referrals, and password resets and changes and DirSync, on users the test creates and
+//! deletes.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -491,4 +492,113 @@ async fn passwords() {
     admin.delete(&dn, Vec::new()).await.unwrap();
     admin.unbind().unwrap();
     outcome.unwrap();
+}
+
+/// DirSync on a domain controller, against a user the test creates and deletes: after a synchronization, the
+/// creation, a change of one attribute and the deletion each come back, the change as that attribute only and
+/// the deletion as a tombstone. Every check runs after the user is deleted.
+#[tokio::test]
+async fn dirsync() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::{DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    // Every DirSync round until the server has no more: the entries and the last cookie.
+    let sync = |cookie: Vec<u8>, attributes: &'static [&'static str]| {
+        let (client, base) = (client.clone(), base.clone());
+        async move {
+            let mut cookie = cookie;
+            let mut all = Vec::new();
+            loop {
+                let control = DirSyncRequest(DirSyncRequestValue {
+                    flags: DirSyncFlags::empty(),
+                    max_bytes: 0,
+                    cookie,
+                });
+                let request = SearchRequest::new(
+                    &base,
+                    SearchScope::WholeSubtree,
+                    "(objectClass=user)".parse::<Filter>().unwrap(),
+                )
+                .with_attributes(attributes.iter().copied());
+                let (entries, done) = client
+                    .search(request, vec![Control::from_value(&control, true)?])
+                    .await?
+                    .collect()
+                    .await?;
+                all.extend(entries);
+                let response: DirSyncResponse = ironldap_pdu::find_control(&done.controls)?
+                    .ok_or_else(|| ironldap_tokio::Error::Protocol(String::from("no DirSync response")))?;
+                cookie = response.cookie;
+                if !response.more_results {
+                    return ironldap_tokio::Result::Ok((all, cookie));
+                }
+            }
+        }
+    };
+    let (_, start) = sync(Vec::new(), &["description"]).await.unwrap();
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let account = format!("ildsync{}", stamp % 1_000_000_000);
+    let dn = format!("CN={account},CN=Users,{base}");
+    let add = ironldap_pdu::AddRequest {
+        entry: dn.clone(),
+        attributes: vec![
+            ironldap_pdu::PartialAttribute::new("objectClass", ["user"]),
+            ironldap_pdu::PartialAttribute::new("sAMAccountName", [account.as_str()]),
+        ],
+    };
+    client.add(add, Vec::new()).await.unwrap();
+    let outcome = async {
+        // Asking for description only, the creation (no description) is not a change; asking for every
+        // attribute, it is.
+        let (only_description, _) = sync(start.clone(), &["description"]).await?;
+        let (every_attribute, _) = sync(start.clone(), &[]).await?;
+        let modify = ironldap_pdu::ModifyRequest {
+            object: dn.clone(),
+            changes: vec![ironldap_pdu::Change::new(
+                ironldap_pdu::ModifyOperation::Replace,
+                ironldap_pdu::PartialAttribute::new("description", ["changed by ironldap"]),
+            )],
+        };
+        let (_, before_change) = sync(start.clone(), &["description"]).await?;
+        client.modify(modify, Vec::new()).await?;
+        let (changed, after_change) = sync(before_change, &["description"]).await?;
+        ironldap_tokio::Result::Ok((only_description, every_attribute, changed, after_change))
+    }
+    .await;
+    client.delete(&dn, Vec::new()).await.unwrap();
+    let (only_description, every_attribute, changed, after_change) = outcome.unwrap();
+    let (deleted, _) = sync(after_change, &[]).await.unwrap();
+    client.unbind().unwrap();
+
+    let is_user = |e: &&ironldap_pdu::SearchResultEntry| e.object_name.eq_ignore_ascii_case(&dn);
+    assert!(
+        !only_description.iter().any(|e| is_user(&e)),
+        "a creation without the asked attribute"
+    );
+    let created = every_attribute.iter().find(is_user).expect("the creation");
+    assert!(created.attribute("sAMAccountName").is_some());
+    let changed = changed.iter().find(is_user).expect("the change");
+    assert_eq!(
+        changed.attribute("description").unwrap().values,
+        [b"changed by ironldap".to_vec()]
+    );
+    assert!(
+        changed.attribute("sAMAccountName").is_none(),
+        "an attribute that did not change"
+    );
+    let tombstone = deleted
+        .iter()
+        .find(|e| e.attribute("isDeleted").is_some() && e.object_name.contains(&account))
+        .expect("a tombstone of the deleted user");
+    assert_eq!(tombstone.attribute("isDeleted").unwrap().values, [b"TRUE".to_vec()]);
 }

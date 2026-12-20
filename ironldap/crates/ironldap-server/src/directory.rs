@@ -78,6 +78,19 @@ pub(crate) fn values_equal(a: &[u8], b: &[u8]) -> bool {
 pub struct Directory {
     entries: BTreeMap<String, Entry>,
     naming_contexts: Vec<String>,
+    /// The update sequence number of the last change, as `highestCommittedUSN`.
+    usn: u64,
+    /// For each entry (by key), the USN of the last change of each attribute (by lowercase name).
+    changes: BTreeMap<String, BTreeMap<String, u64>>,
+    /// The deleted entries, in the order of their deletion.
+    tombstones: Vec<Tombstone>,
+}
+
+/// What remains of a deleted entry, for DirSync: its DN, its object classes, and the USN of its deletion.
+#[derive(Debug, Clone)]
+pub(crate) struct Tombstone {
+    pub(crate) entry: Entry,
+    pub(crate) usn: u64,
 }
 
 fn error(code: ResultCode, message: impl Into<String>) -> LdapResult {
@@ -125,7 +138,50 @@ impl Directory {
             .map(|(name, values)| PartialAttribute::new(name, values))
             .collect();
         let key = dn::normalize(&dn).unwrap_or_else(|| dn.to_ascii_lowercase());
-        self.entries.insert(key, Entry { dn, attributes });
+        let entry = Entry { dn, attributes };
+        self.touch_all(&key, &entry);
+        self.entries.insert(key, entry);
+    }
+
+    /// Records a change of `attributes` of the entry at `key`, with a new USN.
+    fn touch<'a>(&mut self, key: &str, attributes: impl IntoIterator<Item = &'a str>) {
+        self.usn += 1;
+        let usn = self.usn;
+        let changes = self.changes.entry(key.to_owned()).or_default();
+        for attribute in attributes {
+            changes.insert(attribute.to_ascii_lowercase(), usn);
+        }
+    }
+
+    /// Records the creation of an entry: every attribute changes.
+    fn touch_all(&mut self, key: &str, entry: &Entry) {
+        self.changes.remove(key);
+        let names: Vec<String> = entry.attributes.iter().map(|a| a.attr_type.clone()).collect();
+        self.touch(key, names.iter().map(String::as_str));
+    }
+
+    /// The highest USN: every change so far.
+    pub fn highest_usn(&self) -> u64 {
+        self.usn
+    }
+
+    /// The attributes of the entry at `key` that changed after `usn` (lowercase names).
+    pub(crate) fn changed_attributes(&self, key: &str, usn: u64) -> Vec<&str> {
+        self.changes
+            .get(key)
+            .map(|changes| {
+                changes
+                    .iter()
+                    .filter(|&(_, &changed)| changed > usn)
+                    .map(|(name, _)| name.as_str())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The entries deleted after `usn`.
+    pub(crate) fn tombstones_after(&self, usn: u64) -> impl Iterator<Item = &Tombstone> {
+        self.tombstones.iter().filter(move |t| t.usn > usn)
     }
 
     /// The naming contexts, as the rootDSE lists them.
@@ -215,6 +271,7 @@ impl Directory {
         if let Some((attr, value)) = dn::rdns(dn).first().and_then(|rdn| dn::split_rdn(rdn)) {
             entry.add_value(attr, value.as_bytes());
         }
+        self.touch_all(&key, &entry);
         self.entries.insert(key, entry);
         Ok(())
     }
@@ -228,7 +285,20 @@ impl Directory {
         if self.subtree(&key).any(|(k, _)| k != key) {
             return Err(error(ResultCode::NOT_ALLOWED_ON_NON_LEAF, format!("{dn} has children")));
         }
-        self.entries.remove(&key);
+        if let Some(entry) = self.entries.remove(&key) {
+            self.changes.remove(&key);
+            self.usn += 1;
+            // A tombstone keeps the DN and the object classes ([MS-ADTS] 3.1.1.5.5.1.1 keeps more).
+            let mut kept = vec![PartialAttribute::new("isDeleted", ["TRUE"])];
+            kept.extend(entry.attribute("objectClass").cloned());
+            self.tombstones.push(Tombstone {
+                entry: Entry {
+                    dn: entry.dn,
+                    attributes: kept,
+                },
+                usn: self.usn,
+            });
+        }
         Ok(())
     }
 
@@ -301,6 +371,7 @@ impl Directory {
         if had_rdn && let Some(attr) = missing_rdn(&entry) {
             return Err(error(ResultCode::NOT_ALLOWED_ON_RDN, format!("{attr} holds the RDN")));
         }
+        self.touch(&key, changes.iter().map(|c| c.modification.attr_type.as_str()));
         self.entries.insert(key, entry);
         Ok(())
     }
@@ -351,6 +422,10 @@ impl Directory {
         }
 
         let mut entry = entry.clone();
+        let old_rdn_attr = old_rdns
+            .first()
+            .and_then(|rdn| dn::split_rdn(rdn))
+            .map(|(a, _)| a.to_owned());
         if delete_old_rdn && let Some((old_attr, old_value)) = old_rdns.first().and_then(|rdn| dn::split_rdn(rdn)) {
             let (old_attr, old_value) = (old_attr.to_owned(), old_value.to_owned());
             entry.remove_value(&old_attr, old_value.as_bytes());
@@ -367,11 +442,22 @@ impl Directory {
                 let depth = dn::rdns(&child_key).len() - dn::rdns(&key).len();
                 let child_rdns = dn::rdns(&child.dn)[..depth].join(",");
                 child.dn = format!("{child_rdns},{new_dn}");
-                let child_key = key_of(&child.dn)?;
-                self.entries.insert(child_key, child);
+                let new_child_key = key_of(&child.dn)?;
+                if let Some(changes) = self.changes.remove(&child_key) {
+                    self.changes.insert(new_child_key.clone(), changes);
+                }
+                self.entries.insert(new_child_key, child);
             }
         }
         self.entries.remove(&key);
+        if let Some(changes) = self.changes.remove(&key) {
+            self.changes.insert(new_key.clone(), changes);
+        }
+        // A rename changes the naming attribute (this server keeps no `name`); DirSync shows the entry under its
+        // new DN.
+        let mut renamed = vec![new_attr.to_owned()];
+        renamed.extend(old_rdn_attr);
+        self.touch(&new_key, renamed.iter().map(String::as_str));
         entry.dn = new_dn;
         self.entries.insert(new_key, entry);
         Ok(())

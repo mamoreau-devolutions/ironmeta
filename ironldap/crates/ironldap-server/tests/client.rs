@@ -640,3 +640,140 @@ async fn virtual_list_views() {
     }
     client.unbind().unwrap();
 }
+
+/// DirSync: a first search returns every entry, the next only what changed since its cookie (changed
+/// attributes only, new and renamed entries, and tombstones of deleted ones).
+#[tokio::test]
+async fn dirsync() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::{DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let sync_attributes = |cookie: Vec<u8>, attributes: &'static [&'static str]| {
+        let client = client.clone();
+        async move {
+            let control = DirSyncRequest(DirSyncRequestValue {
+                flags: DirSyncFlags::empty(),
+                max_bytes: 0,
+                cookie,
+            });
+            let request = SearchRequest::new(
+                BASE,
+                SearchScope::WholeSubtree,
+                Filter::parse("(objectClass=user)").unwrap(),
+            )
+            .with_attributes(attributes.iter().copied());
+            let (entries, done) = client
+                .search(request, vec![Control::from_value(&control, true).unwrap()])
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let response: DirSyncResponse = ironldap_pdu::find_control(&done.controls).unwrap().unwrap();
+            assert!(!response.more_results);
+            (entries, response.cookie)
+        }
+    };
+    let sync = |cookie: Vec<u8>| sync_attributes(cookie, &[]);
+    let attribute_names = |entry: &ironldap_pdu::SearchResultEntry| -> Vec<String> {
+        let mut names: Vec<String> = entry
+            .attributes
+            .iter()
+            .map(|a| a.attr_type.to_ascii_lowercase())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let (entries, cookie) = sync(Vec::new()).await;
+    assert_eq!(entries.len(), 8);
+    let admin_entry = entries.iter().find(|e| e.object_name == ADMIN).unwrap();
+    assert!(admin_entry.attribute("userPassword").is_none());
+    assert!(admin_entry.attribute("sAMAccountName").is_some());
+    let (entries, cookie) = sync(cookie).await;
+    assert!(entries.is_empty());
+
+    let user = |i: u32| format!("CN=User{i},CN=Users,{BASE}");
+    let modify = ModifyRequest {
+        object: user(1),
+        changes: vec![Change::new(
+            ModifyOperation::Add,
+            PartialAttribute::new("description", ["changed"]),
+        )],
+    };
+    client.modify(modify, Vec::new()).await.unwrap();
+    client.delete(user(2), Vec::new()).await.unwrap();
+    let add = ironldap_pdu::AddRequest {
+        entry: user(7),
+        attributes: vec![PartialAttribute::new("objectClass", ["user"])],
+    };
+    client.add(add, Vec::new()).await.unwrap();
+    let rename = ModifyDnRequest {
+        entry: user(3),
+        new_rdn: String::from("CN=User9"),
+        delete_old_rdn: true,
+        new_superior: None,
+    };
+    client.modify_dn(rename, Vec::new()).await.unwrap();
+    // Not a user: filtered out.
+    let modify = ModifyRequest {
+        object: format!("CN=Group,{BASE}"),
+        changes: vec![Change::new(
+            ModifyOperation::Add,
+            PartialAttribute::new("description", ["changed"]),
+        )],
+    };
+    client.modify(modify, Vec::new()).await.unwrap();
+
+    // Asking for description only: the one entry whose description changed, not the deletion or the others.
+    let (entries, _) = sync_attributes(cookie.clone(), &["description"]).await;
+    assert_eq!(names(&entries), [user(1)]);
+
+    let (entries, cookie) = sync(cookie).await;
+    let by_dn = |dn: &str| entries.iter().find(|e| e.object_name == dn).unwrap();
+    assert_eq!(entries.len(), 4, "{entries:?}");
+    assert_eq!(attribute_names(by_dn(&user(1))), ["description"]);
+    assert_eq!(attribute_names(by_dn(&user(7))), ["cn", "objectclass"]);
+    assert_eq!(attribute_names(by_dn(&user(9))), ["cn"]);
+    let tombstone = by_dn(&user(2));
+    assert_eq!(tombstone.attribute("isDeleted").unwrap().values, [b"TRUE".to_vec()]);
+    assert!(sync(cookie).await.0.is_empty());
+
+    // A DirSync search starts at a naming context, and its cookie is the server's.
+    let control = DirSyncRequest(DirSyncRequestValue {
+        flags: DirSyncFlags::empty(),
+        max_bytes: 0,
+        cookie: vec![1, 2, 3],
+    });
+    for (base, control) in [
+        (
+            format!("CN=Users,{BASE}"),
+            DirSyncRequest(DirSyncRequestValue {
+                cookie: Vec::new(),
+                ..control.0.clone()
+            }),
+        ),
+        (BASE.to_owned(), control),
+    ] {
+        let request = SearchRequest::new(
+            base,
+            SearchScope::WholeSubtree,
+            Filter::parse("(objectClass=*)").unwrap(),
+        );
+        let result = client
+            .search(request, vec![Control::from_value(&control, true).unwrap()])
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        match result {
+            Err(ironldap_tokio::Error::Operation { result, .. }) => {
+                assert_eq!(result.result_code, ResultCode::UNWILLING_TO_PERFORM);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    client.unbind().unwrap();
+}

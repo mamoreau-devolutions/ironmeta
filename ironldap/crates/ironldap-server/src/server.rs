@@ -3,7 +3,10 @@
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use ironldap_pdu::ad::{LDAP_SERVER_RANGE_OPTION_OID, UNICODE_PWD, decode_unicode_pwd};
+use ironldap_pdu::ad::{
+    DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_RANGE_OPTION_OID,
+    UNICODE_PWD, decode_unicode_pwd,
+};
 use ironldap_pdu::controls::{
     PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID, VlvRequest,
     VlvResponse, VlvTarget,
@@ -813,6 +816,16 @@ impl Connection<'_> {
         if !self.may_read() {
             return vec![done(insufficient_access(), Vec::new())];
         }
+        match find_control::<DirSyncRequest>(controls) {
+            Ok(Some(dirsync)) => return self.dirsync(id, request, &dirsync.0),
+            Ok(None) => {}
+            Err(error) => {
+                return vec![done(
+                    LdapResult::new(ResultCode::PROTOCOL_ERROR, error.to_string()),
+                    Vec::new(),
+                )];
+            }
+        }
         let paged = match find_control::<PagedResults>(controls) {
             Ok(paged) => paged,
             Err(error) => {
@@ -955,6 +968,109 @@ impl Connection<'_> {
                 LdapResult::success(),
                 sorted.into_iter().chain([control]).collect(),
             )),
+            Err(error) => messages.push(done(
+                LdapResult::new(ResultCode::OPERATIONS_ERROR, error.to_string()),
+                Vec::new(),
+            )),
+        }
+        messages
+    }
+
+    /// A DirSync search ([MS-ADTS] 3.1.1.3.4.1.3): the entries of the naming context that changed since the
+    /// cookie (a USN), with only their changed attributes among those asked for (an attribute that went away
+    /// comes back without values), then the entries deleted since, as tombstones with `isDeleted: TRUE`. As on a
+    /// domain controller, an entry comes back only if an attribute asked for changed: a search for
+    /// `description` misses a deletion, a search for every attribute does not. The new cookie is the highest USN. The base must be a naming context; the scope is always the subtree.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    fn dirsync(&self, id: u32, request: &SearchRequest, value: &DirSyncRequestValue) -> Vec<LdapMessage> {
+        let done = |result: LdapResult, controls: Vec<Control>| {
+            LdapMessage::new(id, ProtocolOp::SearchResultDone(result)).with_controls(controls)
+        };
+        let since = match value.cookie.as_slice() {
+            [] => 0,
+            cookie => match <[u8; 8]>::try_from(cookie) {
+                Ok(bytes) => u64::from_be_bytes(bytes),
+                Err(_) => {
+                    let result = LdapResult::new(ResultCode::UNWILLING_TO_PERFORM, "invalid DirSync cookie");
+                    return vec![done(result, Vec::new())];
+                }
+            },
+        };
+        let wanted = |name: &str| {
+            !name.eq_ignore_ascii_case(PASSWORD_ATTRIBUTE)
+                && (request.attributes.is_empty()
+                    || request
+                        .attributes
+                        .iter()
+                        .any(|a| a == "*" || a.eq_ignore_ascii_case(name)))
+        };
+        let selected = self.server.read(|directory| {
+            let Some(base) = dn::normalize(&request.base_object) else {
+                return Err(LdapResult::new(ResultCode::INVALID_DN_SYNTAX, "invalid base DN"));
+            };
+            let is_context = directory
+                .naming_contexts()
+                .iter()
+                .any(|context| dn::normalize(context).as_deref() == Some(base.as_str()));
+            if !is_context {
+                return Err(LdapResult::new(
+                    ResultCode::UNWILLING_TO_PERFORM,
+                    "a DirSync search starts at the root of a naming context",
+                ));
+            }
+            let mut entries = Vec::new();
+            for (key, entry) in directory.subtree(&base) {
+                let changed = directory.changed_attributes(key, since);
+                if changed.is_empty() || !matching::matches(&request.filter, entry) {
+                    continue;
+                }
+                let attributes: Vec<PartialAttribute> = changed
+                    .into_iter()
+                    .filter(|name| wanted(name))
+                    .map(|name| match entry.attribute(name) {
+                        Some(attribute) => attribute.clone(),
+                        None => PartialAttribute::new(name, Vec::<Vec<u8>>::new()),
+                    })
+                    .collect();
+                // As on a domain controller, an entry comes back only when an attribute asked for changed.
+                if attributes.is_empty() {
+                    continue;
+                }
+                entries.push(SearchResultEntry {
+                    object_name: entry.dn.clone(),
+                    attributes,
+                });
+            }
+            for tombstone in directory.tombstones_after(since) {
+                let under = dn::normalize(&tombstone.entry.dn).is_some_and(|key| dn::is_under(&key, &base));
+                let attributes: Vec<PartialAttribute> = tombstone
+                    .entry
+                    .attributes
+                    .iter()
+                    .filter(|a| wanted(&a.attr_type))
+                    .cloned()
+                    .collect();
+                if under && !attributes.is_empty() && matching::matches(&request.filter, &tombstone.entry) {
+                    entries.push(SearchResultEntry {
+                        object_name: tombstone.entry.dn.clone(),
+                        attributes,
+                    });
+                }
+            }
+            Ok((entries, directory.highest_usn()))
+        });
+        let (entries, usn) = match selected {
+            Ok(selected) => selected,
+            Err(result) => return vec![done(result, Vec::new())],
+        };
+        let mut messages: Vec<LdapMessage> = entries.into_iter().map(|e| entry_message(id, e)).collect();
+        let response = DirSyncResponse {
+            more_results: false,
+            cookie: usn.to_be_bytes().to_vec(),
+        };
+        match Control::from_value(&response, false) {
+            Ok(control) => messages.push(done(LdapResult::success(), vec![control])),
             Err(error) => messages.push(done(
                 LdapResult::new(ResultCode::OPERATIONS_ERROR, error.to_string()),
                 Vec::new(),
@@ -1135,6 +1251,7 @@ fn is_supported(oid: &str) -> bool {
         SORT_REQUEST_OID,
         VLV_REQUEST_OID,
         LDAP_SERVER_RANGE_OPTION_OID,
+        LDAP_SERVER_DIRSYNC_OID,
     ]
     .contains(&oid)
 }
@@ -1288,8 +1405,10 @@ fn root_dse(directory: &Directory) -> Entry {
                 SORT_REQUEST_OID,
                 VLV_REQUEST_OID,
                 LDAP_SERVER_RANGE_OPTION_OID,
+                LDAP_SERVER_DIRSYNC_OID,
             ],
         ),
+        PartialAttribute::new("highestCommittedUSN", [directory.highest_usn().to_string()]),
         PartialAttribute::new("supportedExtension", [WHO_AM_I_OID, START_TLS_OID]),
         PartialAttribute::new("supportedSASLMechanisms", [GSS_SPNEGO, EXTERNAL]),
         PartialAttribute::new("vendorName", ["IronLDAP test server"]),

@@ -19,8 +19,10 @@ access control beyond "bind to write" and no persistence.
 - Search with the base, one-level and subtree scopes, every filter (substrings, ordering on integers or
   strings, and Active Directory's `LDAP_MATCHING_RULE_BIT_AND` / `BIT_OR` extensible matches), attribute
   selection, `typesOnly`, the size limit, the paged results control, server-side sorting ([RFC 2891]),
-  and virtual list views over a sorted search (an offset of 0 or past the end is the last entry, as on Active
-  Directory).
+  virtual list views over a sorted search (an offset of 0 or past the end is the last entry, as on Active
+  Directory), and DirSync ([MS-ADTS] 3.1.1.3.4.1.3): the directory counts changes in update sequence numbers
+  (`highestCommittedUSN` in the rootDSE), and a DirSync search returns the entries whose asked-for attributes
+  changed since its cookie, with those attributes only, and tombstones of deleted entries.
   Modify of `unicodePwd` changes or resets an entry's `userPassword` as a domain controller does (only with TLS
   or the sealing layer). A rootDSE lists the naming contexts,
   controls and extensions.
