@@ -26,4 +26,5 @@ The `exec` example runs one command, with the server and credentials taken from 
 - SFTP: `Client::sftp` (or `SftpClient::start` on a channel) gives a cloneable `SftpClient`: `stat`,
   `lstat`, `setstat`, `realpath`, `read_dir`, `mkdir`, `rmdir`, `remove`, `rename`, `readlink`, `symlink`,
   `read_file` / `write_file` with pipelined requests, and `open` for an `SftpFile` (ranged `read` / `write`,
-  `stat`, `close`).
+  `stat`, `close`). `SftpClient::start_on` runs over any async byte stream; the `sftp_mock` test uses it
+  with an in-memory server that returns short reads, pages directory listings and answers out of order.

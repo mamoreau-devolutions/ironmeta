@@ -25,7 +25,8 @@ protocol).
 - Authentication: password, public key (including OpenSSH certificates), keyboard-interactive, and
   Kerberos (`gssapi-with-mic`, [RFC 4462]) through [sspi-rs]
 - Connection: sessions (exec, shell, subsystems), pseudo-terminals, local and remote port forwarding
-- Later: SFTP, and a test server for self-tests; integration tests against OpenSSH
+- SFTP version 3 client
+- Later: a test server for self-tests
 
 ## Crates
 
@@ -74,7 +75,8 @@ IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto
 
 Windows OpenSSH lists `keyboard-interactive` but has no device behind it (no PAM), so it rejects the method
 without prompting; the prompts are tested against the in-memory server of `ironssh-connector`'s
-`mock_server` test.
+`mock_server` test. The SFTP client is also tested against an in-memory SFTP server (`ironssh-tokio`'s
+`sftp_mock` test: short reads, paged listings, replies out of order, a server that ends mid-request).
 
 ## License
 

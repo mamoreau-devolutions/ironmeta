@@ -7,10 +7,10 @@ use ironssh_sftp::{
     DEFAULT_READ_LEN, FileAttributes, Hello, NameEntry, OpenFlags, PacketReader, Request, Response, StatusCode,
     packet_type,
 };
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{Channel, ChannelStream, TokioError, TokioResult};
+use crate::{Channel, TokioError, TokioResult};
 
 /// Requests kept in flight by [`SftpClient::read_file`] and [`SftpClient::write_file`].
 const PIPELINE: usize = 16;
@@ -47,8 +47,12 @@ impl SftpClient {
         Self::start_on(channel.into_stream()).await
     }
 
-    /// Runs SFTP on a stream whose server side already speaks it (such as a channel running `sftp-server`).
-    pub async fn start_on(mut stream: ChannelStream) -> TokioResult<Self> {
+    /// Runs SFTP on a stream whose other end already speaks it: a channel running `sftp-server`, or any
+    /// byte stream (such as an in-memory pipe to a test server).
+    pub async fn start_on<S>(mut stream: S) -> TokioResult<Self>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
         stream
             .write_all(&encode(Hello::init().encode_packet(packet_type::INIT))?)
             .await?;
@@ -417,8 +421,8 @@ fn unexpected(response: Response) -> TokioError {
 }
 
 /// Sends the requests, registering each reply before its request leaves.
-async fn write_loop(
-    mut writer: tokio::io::WriteHalf<ChannelStream>,
+async fn write_loop<S: AsyncWrite>(
+    mut writer: tokio::io::WriteHalf<S>,
     mut requests: mpsc::UnboundedReceiver<(Request, ReplySender)>,
     pending: PendingMap,
 ) {
@@ -451,8 +455,8 @@ async fn write_loop(
 }
 
 /// Reads the replies and hands each to its request; when the stream ends, fails whatever is still waiting.
-async fn read_loop(
-    mut reader_half: tokio::io::ReadHalf<ChannelStream>,
+async fn read_loop<S: AsyncRead>(
+    mut reader_half: tokio::io::ReadHalf<S>,
     mut reader: PacketReader,
     mut buf: Vec<u8>,
     pending: PendingMap,
