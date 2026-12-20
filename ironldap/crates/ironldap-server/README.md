@@ -57,6 +57,8 @@ access control beyond "bind to write" and no persistence.
   (deleted ones under their deleted name, with or without show deleted) until the client abandons it; as on a
   domain controller, the filter must be `(objectClass=*)`.
   With the permissive modify control, adding a value an attribute has and deleting one it lacks succeed.
+  An add or modify whose verify name control names a global catalog outside `ServerConfig::global_catalogs`
+  fails with `unavailable`, as on a domain controller; the DN input control is accepted and ignored.
   A delete with the tree delete control removes the entry's whole subtree (without it, an entry with children
   is `notAllowedOnNonLeaf`, as on a domain controller).
   A deleted entry stays as a deleted object, which searches find only with `LDAP_SERVER_SHOW_DELETED` (or

@@ -2213,3 +2213,97 @@ async fn proxy_sasl_binds() {
     let names = seen.lock().unwrap().clone();
     assert!(names.contains(&"ExtendedRequest"), "{names:?}");
 }
+
+/// The verify name control (`LDAP_SERVER_VERIFY_NAME_OID`) on a group the test creates and deletes: adding a
+/// member while naming the domain controller (a global catalog) as the verifier works; naming a server that does
+/// not exist fails with `unavailable`, even for a member in the domain; a member outside the forest is
+/// `noSuchObject` either way. The DN input control (`LDAP_SERVER_DN_INPUT_OID`) is accepted, and on a writable
+/// domain controller's computer object `msDS-IsUserCachableAtRodc` (for read-only DCs only) stays empty.
+#[tokio::test]
+async fn verify_name_and_dn_input() {
+    use ironldap_pdu::ad::{DnInput, VerifyName};
+    use ironldap_pdu::{AddRequest, Change, Control, ModifyOperation, ModifyRequest, PartialAttribute, ResultCode};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let root = client.root_dse().await.unwrap();
+    let base = root.default_naming_context.clone().unwrap();
+    let dc = root.dns_host_name.clone().unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("ildvn{}", stamp % 1_000_000_000);
+    let group = format!("CN={name},CN=Users,{base}");
+    let add = AddRequest {
+        entry: group.clone(),
+        attributes: vec![
+            PartialAttribute::new("objectClass", ["group"]),
+            PartialAttribute::new("sAMAccountName", [name.as_str()]),
+        ],
+    };
+    client.add(add, Vec::new()).await.unwrap();
+    let code = |result: ironldap_tokio::Result<ironldap_tokio::Response>| match result {
+        Ok(_) => ResultCode::SUCCESS,
+        Err(error) => error.result_code().unwrap_or(ResultCode::OTHER),
+    };
+    let verify = |server: &str| {
+        let value = VerifyName {
+            flags: 0,
+            server_name: server.to_owned(),
+        };
+        vec![Control::from_value(&value, true).unwrap()]
+    };
+    let member = |operation, dn: &str| ModifyRequest {
+        object: group.clone(),
+        changes: vec![Change::new(operation, PartialAttribute::new("member", [dn]))],
+    };
+    let foreign = "CN=Nobody,DC=elsewhere,DC=invalid";
+    let local = format!("CN=Administrator,CN=Users,{base}");
+    let codes = [
+        code(
+            client
+                .modify(member(ModifyOperation::Add, &local), verify("nogc.invalid"))
+                .await,
+        ),
+        code(client.modify(member(ModifyOperation::Add, &local), verify(&dc)).await),
+        code(client.modify(member(ModifyOperation::Add, foreign), Vec::new()).await),
+        code(client.modify(member(ModifyOperation::Add, foreign), verify(&dc)).await),
+    ];
+
+    let request = SearchRequest {
+        attributes: vec![String::from("msDS-IsUserCachableAtRodc")],
+        ..SearchRequest::new(
+            base.clone(),
+            SearchScope::WholeSubtree,
+            Filter::eq("dNSHostName", dc.as_str()),
+        )
+    };
+    let input = DnInput {
+        input_dn: local.clone(),
+    };
+    let found = client
+        .search(request, vec![Control::from_value(&input, false).unwrap()])
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    client.delete(group, Vec::new()).await.unwrap();
+    client.unbind().unwrap();
+
+    assert_eq!(
+        codes,
+        [
+            ResultCode::UNAVAILABLE,
+            ResultCode::SUCCESS,
+            ResultCode::NO_SUCH_OBJECT,
+            ResultCode::NO_SUCH_OBJECT,
+        ]
+    );
+    let (entries, _) = found.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].attributes.is_empty(), "{:?}", entries[0].attributes);
+}

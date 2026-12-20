@@ -1219,6 +1219,60 @@ async fn permissive_modify() {
     client.unbind().unwrap();
 }
 
+/// The verify name control (`LDAP_SERVER_VERIFY_NAME_OID`): an add or modify naming a global catalog the server
+/// knows proceeds, one naming another fails with `unavailable`, as on a domain controller; the DN input control
+/// (`LDAP_SERVER_DN_INPUT_OID`) is accepted, even critical.
+#[tokio::test]
+async fn verify_name_and_dn_input() {
+    use ironldap_pdu::AddRequest;
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::{DnInput, VerifyName};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let change = |value: &str| ModifyRequest {
+        object: ADMIN.to_owned(),
+        changes: vec![Change::new(
+            ModifyOperation::Replace,
+            PartialAttribute::new("description", [value]),
+        )],
+    };
+    let verify = |server: &str| {
+        let value = VerifyName {
+            flags: 0,
+            server_name: server.to_owned(),
+        };
+        vec![Control::from_value(&value, true).unwrap()]
+    };
+    client.modify(change("known"), verify("DC.Example.com")).await.unwrap();
+    let error = client
+        .modify(change("unknown"), verify("gc.elsewhere.invalid"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::UNAVAILABLE));
+    let add = AddRequest {
+        entry: format!("CN=Verified,{BASE}"),
+        attributes: vec![PartialAttribute::new("objectClass", ["group"])],
+    };
+    let error = client.add(add, verify("gc.elsewhere.invalid")).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::UNAVAILABLE));
+
+    let input = DnInput {
+        input_dn: ADMIN.to_owned(),
+    };
+    let request =
+        SearchRequest::new(ADMIN, SearchScope::BaseObject, Filter::default()).with_attributes(["description"]);
+    let (entries, _) = client
+        .search(request, vec![Control::from_value(&input, true).unwrap()])
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(entries[0].attribute("description").unwrap().values, [b"known".to_vec()]);
+    client.unbind().unwrap();
+}
+
 /// Change notifications (`LDAP_SERVER_NOTIFICATION_OID`), as a domain controller sends them: a search with the
 /// control stays open and sends the entries in its scope that change (with the attributes asked for), deleted
 /// ones under their deleted name, and nothing for changes elsewhere; a filter other than `(objectClass=*)` is

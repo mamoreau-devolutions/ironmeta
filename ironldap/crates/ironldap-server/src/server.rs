@@ -5,13 +5,14 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ironldap_pdu::ad::{
     Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExpectedEntryCount,
-    ExtendedDn, ExtendedDnFormat, LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_DOMAIN_SCOPE_OID,
-    LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_LAZY_COMMIT_OID,
-    LDAP_SERVER_NOTIFICATION_OID, LDAP_SERVER_PERMISSIVE_MODIFY_OID, LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID,
-    LDAP_SERVER_POLICY_HINTS_OID, LDAP_SERVER_RANGE_OPTION_OID, LDAP_SERVER_SD_FLAGS_OID,
-    LDAP_SERVER_SEARCH_OPTIONS_OID, LDAP_SERVER_SET_CORRELATION_ID_OID, LDAP_SERVER_SHOW_DELETED_OID,
-    LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_TREE_DELETE_OID, PolicyHints, PolicyHintsDeprecated, SdFlags,
-    SearchOptions, SearchOptionsFlags, UNICODE_PWD, decode_unicode_pwd, extended_dn, filter_security_descriptor,
+    ExtendedDn, ExtendedDnFormat, LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_DN_INPUT_OID,
+    LDAP_SERVER_DOMAIN_SCOPE_OID, LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID, LDAP_SERVER_EXTENDED_DN_OID,
+    LDAP_SERVER_LAZY_COMMIT_OID, LDAP_SERVER_NOTIFICATION_OID, LDAP_SERVER_PERMISSIVE_MODIFY_OID,
+    LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID, LDAP_SERVER_POLICY_HINTS_OID, LDAP_SERVER_RANGE_OPTION_OID,
+    LDAP_SERVER_SD_FLAGS_OID, LDAP_SERVER_SEARCH_OPTIONS_OID, LDAP_SERVER_SET_CORRELATION_ID_OID,
+    LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_TREE_DELETE_OID,
+    LDAP_SERVER_VERIFY_NAME_OID, PolicyHints, PolicyHintsDeprecated, SdFlags, SearchOptions, SearchOptionsFlags,
+    UNICODE_PWD, VerifyName, decode_unicode_pwd, extended_dn, filter_security_descriptor,
 };
 use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
@@ -72,6 +73,10 @@ pub struct ServerConfig {
     /// these passwords fails, and so does an administrator's reset with `LDAP_SERVER_POLICY_HINTS_OID`. 0, the
     /// default, keeps none.
     pub password_history: usize,
+    /// The global catalogs an add or modify may name in `LDAP_SERVER_VERIFY_NAME_OID` (DNS names, case
+    /// ignored); naming any other fails the operation with `unavailable`, as Active Directory does with a GC it
+    /// cannot reach.
+    pub global_catalogs: Vec<String>,
 }
 
 /// A service principal and its key: the test server accepts Kerberos tickets for it, issued by a real KDC.
@@ -127,6 +132,7 @@ impl Default for ServerConfig {
             netbios_domain: String::from("EXAMPLE"),
             kerberos: None,
             password_history: 0,
+            global_catalogs: vec![String::from("dc.example.com")],
         }
     }
 }
@@ -471,6 +477,16 @@ impl Connection<'_> {
                 None => Vec::new(),
             };
         }
+        if matches!(
+            message.protocol_op,
+            ProtocolOp::AddRequest(_) | ProtocolOp::ModifyRequest(_)
+        ) && let Some(result) = self.verify_name(&controls)
+        {
+            return match response_op(&message.protocol_op, result) {
+                Some(op) => reply(id, op),
+                None => Vec::new(),
+            };
+        }
         match message.protocol_op {
             ProtocolOp::BindRequest(request) => match self.bind(id, &request) {
                 Some(response) => reply(id, ProtocolOp::BindResponse(response)),
@@ -679,6 +695,29 @@ impl Connection<'_> {
             && self
                 .server
                 .read(|d| d.in_password_history(dn, password.as_bytes(), length))
+    }
+
+    /// The failure of an add or modify whose `LDAP_SERVER_VERIFY_NAME_OID` control names a global catalog the
+    /// server does not know, or carries a malformed value.
+    fn verify_name(&self, controls: &[Control]) -> Option<LdapResult> {
+        match find_control::<VerifyName>(controls) {
+            Ok(None) => None,
+            Ok(Some(verify)) => {
+                let known = self
+                    .server
+                    .config
+                    .global_catalogs
+                    .iter()
+                    .any(|gc| gc.eq_ignore_ascii_case(&verify.server_name));
+                (!known).then(|| {
+                    LdapResult::new(
+                        ResultCode::UNAVAILABLE,
+                        format!("global catalog {} unavailable", verify.server_name),
+                    )
+                })
+            }
+            Err(error) => Some(LdapResult::new(ResultCode::PROTOCOL_ERROR, error.to_string())),
+        }
     }
 
     fn write(&self, f: impl FnOnce(&mut Directory) -> Result<(), LdapResult>) -> LdapResult {
@@ -1986,7 +2025,10 @@ fn is_supported(oid: &str) -> bool {
         LDAP_SERVER_POLICY_HINTS_OID,
         LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID,
         LDAP_SERVER_SD_FLAGS_OID,
-        // Accepted and ignored, as nothing a client sees depends on them.
+        LDAP_SERVER_VERIFY_NAME_OID,
+        // Accepted and ignored, as nothing a client sees depends on them (the input DN only matters to the
+        // constructed attributes of read-only domain controllers, which the test server has none of).
+        LDAP_SERVER_DN_INPUT_OID,
         LDAP_SERVER_LAZY_COMMIT_OID,
         LDAP_SERVER_SET_CORRELATION_ID_OID,
         MANAGE_DSA_IT_OID,
@@ -2157,6 +2199,8 @@ fn root_dse(directory: &Directory) -> Entry {
                 LDAP_SERVER_POLICY_HINTS_OID,
                 LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID,
                 LDAP_SERVER_SD_FLAGS_OID,
+                LDAP_SERVER_VERIFY_NAME_OID,
+                LDAP_SERVER_DN_INPUT_OID,
                 LDAP_SERVER_LAZY_COMMIT_OID,
                 LDAP_SERVER_SET_CORRELATION_ID_OID,
                 MANAGE_DSA_IT_OID,
