@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use ironldap_pdu::ad::{
     Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExtendedDn, ExtendedDnFormat,
     LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_RANGE_OPTION_OID,
-    UNICODE_PWD, decode_unicode_pwd, extended_dn,
+    LDAP_SERVER_TREE_DELETE_OID, UNICODE_PWD, decode_unicode_pwd, extended_dn,
 };
 use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
@@ -432,7 +432,15 @@ impl Connection<'_> {
                 reply(id, ProtocolOp::AddResponse(result))
             }
             ProtocolOp::DelRequest(request) => {
-                let result = self.write(|d| d.delete(&request.entry));
+                // The tree delete control removes the entry's subtree with it.
+                let tree = controls.iter().any(|c| c.control_type == LDAP_SERVER_TREE_DELETE_OID);
+                let result = self.write(|d| {
+                    if tree {
+                        d.delete_tree(&request.entry)
+                    } else {
+                        d.delete(&request.entry)
+                    }
+                });
                 reply(id, ProtocolOp::DelResponse(result))
             }
             ProtocolOp::ModifyRequest(request) => {
@@ -1547,6 +1555,7 @@ fn is_supported(oid: &str) -> bool {
         LDAP_SERVER_DIRSYNC_OID,
         LDAP_SERVER_ASQ_OID,
         LDAP_SERVER_EXTENDED_DN_OID,
+        LDAP_SERVER_TREE_DELETE_OID,
         MANAGE_DSA_IT_OID,
     ]
     .contains(&oid)
@@ -1704,6 +1713,7 @@ fn root_dse(directory: &Directory) -> Entry {
                 LDAP_SERVER_DIRSYNC_OID,
                 LDAP_SERVER_ASQ_OID,
                 LDAP_SERVER_EXTENDED_DN_OID,
+                LDAP_SERVER_TREE_DELETE_OID,
                 MANAGE_DSA_IT_OID,
             ],
         ),

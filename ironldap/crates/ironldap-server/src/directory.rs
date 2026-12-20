@@ -390,9 +390,29 @@ impl Directory {
         if self.subtree(&key).any(|(k, _)| k != key) {
             return Err(error(ResultCode::NOT_ALLOWED_ON_NON_LEAF, format!("{dn} has children")));
         }
-        if let Some(entry) = self.entries.remove(&key) {
-            self.changes.remove(&key);
-            self.link_changes.remove(&key);
+        self.remove(&key);
+        Ok(())
+    }
+
+    /// The Delete operation with the tree delete control: the entry and everything below it, deepest first.
+    pub fn delete_tree(&mut self, dn: &str) -> Result<(), LdapResult> {
+        let key = key_of(dn)?;
+        if !self.entries.contains_key(&key) {
+            return Err(self.no_such_object(&key, dn));
+        }
+        let mut keys: Vec<String> = self.subtree(&key).map(|(k, _)| k.to_owned()).collect();
+        keys.sort_by_key(|k| core::cmp::Reverse(dn::rdns(k).len()));
+        for key in keys {
+            self.remove(&key);
+        }
+        Ok(())
+    }
+
+    /// Removes the entry at `key`, leaving a tombstone.
+    fn remove(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.changes.remove(key);
+            self.link_changes.remove(key);
             self.usn += 1;
             // A tombstone keeps the DN and the object classes ([MS-ADTS] 3.1.1.5.5.1.1 keeps more).
             let mut kept = vec![PartialAttribute::new("isDeleted", ["TRUE"])];
@@ -405,7 +425,6 @@ impl Directory {
                 usn: self.usn,
             });
         }
-        Ok(())
     }
 
     /// The Modify operation: every change applies, or none.

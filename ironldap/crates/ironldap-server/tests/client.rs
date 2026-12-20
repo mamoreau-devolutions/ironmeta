@@ -1057,3 +1057,35 @@ async fn extended_dn() {
     );
     client.unbind().unwrap();
 }
+
+/// The tree delete control (`LDAP_SERVER_TREE_DELETE_OID`): a delete of an entry with children fails with
+/// `notAllowedOnNonLeaf` without it, and removes the whole subtree with it, as on a domain controller.
+#[tokio::test]
+async fn tree_delete() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::TreeDelete;
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let users = format!("CN=Users,{BASE}");
+    let error = client.delete(&users, Vec::new()).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::NOT_ALLOWED_ON_NON_LEAF));
+
+    let control = Control::from_value(&TreeDelete, true).unwrap();
+    client.delete(&users, vec![control]).await.unwrap();
+    let request = SearchRequest::new(
+        BASE,
+        SearchScope::WholeSubtree,
+        Filter::parse("(objectClass=*)").unwrap(),
+    )
+    .with_attributes(["1.1"]);
+    let (entries, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(names(&entries), [format!("CN=Group,{BASE}"), BASE.to_owned()]);
+    client.unbind().unwrap();
+}

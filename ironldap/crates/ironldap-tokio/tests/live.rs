@@ -959,3 +959,73 @@ async fn extended_dn() {
     );
     assert!(group.object_name.starts_with("<GUID=") && group.object_name.contains(">;<SID=S-1-5-21-"));
 }
+
+/// The tree delete control (`LDAP_SERVER_TREE_DELETE_OID`) on a domain controller, on an organizational unit the
+/// test creates with a user and a nested unit: deleting the unit fails with `notAllowedOnNonLeaf`, and
+/// succeeds with the control, which removes the whole subtree.
+#[tokio::test]
+async fn tree_delete() {
+    use ironldap_pdu::ad::TreeDelete;
+    use ironldap_pdu::{AddRequest, Control, PartialAttribute, ResultCode};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("ildtree{}", stamp % 1_000_000_000);
+    let unit = format!("OU={name},{base}");
+    let nested = format!("OU=Nested,{unit}");
+    let user = format!("CN={name},{nested}");
+    let entries = [
+        (unit.clone(), "organizationalUnit"),
+        (nested.clone(), "organizationalUnit"),
+        (user.clone(), "user"),
+    ];
+    for (dn, class) in &entries {
+        let mut attributes = vec![PartialAttribute::new("objectClass", [*class])];
+        if *class == "user" {
+            attributes.push(PartialAttribute::new("sAMAccountName", [name.as_str()]));
+        }
+        let add = AddRequest {
+            entry: dn.clone(),
+            attributes,
+        };
+        client.add(add, Vec::new()).await.unwrap();
+    }
+    let plain = client.delete(&unit, Vec::new()).await.map(|_| ());
+    let control = Control::from_value(&TreeDelete, true).unwrap();
+    let tree = client.delete(&unit, vec![control]).await.map(|_| ());
+    // Whatever happened, nothing stays behind.
+    if tree.is_err() {
+        for (dn, _) in entries.iter().rev() {
+            let _ = client.delete(dn, Vec::new()).await;
+        }
+    }
+    let request = SearchRequest::new(
+        &base,
+        SearchScope::WholeSubtree,
+        format!("(|(ou={name})(cn={name}))").parse::<Filter>().unwrap(),
+    )
+    .with_attributes(["1.1"]);
+    let (left, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    client.unbind().unwrap();
+
+    assert_eq!(
+        plain.unwrap_err().result_code(),
+        Some(ResultCode::NOT_ALLOWED_ON_NON_LEAF)
+    );
+    tree.unwrap();
+    assert!(left.is_empty());
+}
