@@ -5,9 +5,11 @@ use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    OPNUM_REMOTE_TOD, OPNUM_SERVER_GET_INFO, OPNUM_SHARE_ENUM, OPNUM_SHARE_GET_INFO, SRVSVC, ServerInfo101, Share,
-    ShareEnumResponse, TimeOfDay, error, remote_tod_response, remote_tod_stub, server_get_info_response,
-    server_get_info_stub, share_enum_stub, share_get_info_response, share_get_info_stub,
+    ConnectionInfo1, EnumResponse, OPNUM_CONNECTION_ENUM, OPNUM_REMOTE_TOD, OPNUM_SERVER_GET_INFO, OPNUM_SESSION_ENUM,
+    OPNUM_SHARE_ENUM, OPNUM_SHARE_GET_INFO, SRVSVC, ServerInfo101, Session, Share, ShareEnumResponse, TimeOfDay,
+    connection_enum_response, connection_enum_stub, error, remote_tod_response, remote_tod_stub,
+    server_get_info_response, server_get_info_stub, session_enum_response, session_enum_stub, share_enum_stub,
+    share_get_info_response, share_get_info_stub,
 };
 
 /// How much a share enumeration asks for at once.
@@ -79,6 +81,54 @@ impl<T: Transport> SrvsClient<T> {
                 }
             }
         }
+    }
+
+    /// Runs an enumeration, following its resume handle until every entry is listed.
+    async fn enumerate<E>(
+        &self,
+        operation: &'static str,
+        opnum: u16,
+        stub: impl Fn(NdrSyntax, Option<u32>) -> EncodeResult<Vec<u8>>,
+        response: impl Fn(NdrSyntax, &[u8]) -> ironmsrpc_core::DecodeResult<EnumResponse<E>>,
+    ) -> Result<Vec<E>> {
+        let mut entries = Vec::new();
+        let mut resume = Some(0);
+        loop {
+            let (syntax, bytes) = self.call(opnum, |s| stub(s, resume)).await?;
+            let page = response(syntax, &bytes)?;
+            let progressed = !page.entries.is_empty();
+            entries.extend(page.entries);
+            match page.error {
+                error::SUCCESS => return Ok(entries),
+                error::MORE_DATA if progressed => resume = page.resume_handle,
+                status => return Err(Error::Status { operation, status }),
+            }
+        }
+    }
+
+    /// `NetrSessionEnum` at `level` 10 (client, user, times) or 502 (also open files, client type and
+    /// transport): every SMB session, or those of the `client` (`\\name`) or `user` given. Windows lets only
+    /// administrators enumerate sessions.
+    pub async fn enum_sessions(&self, client: Option<&str>, user: Option<&str>, level: u32) -> Result<Vec<Session>> {
+        self.enumerate(
+            "NetrSessionEnum",
+            OPNUM_SESSION_ENUM,
+            |s, resume| session_enum_stub(s, client, user, level, PREFERRED_LENGTH, resume),
+            session_enum_response,
+        )
+        .await
+    }
+
+    /// `NetrConnectionEnum` at level 1: the tree connections to the share `qualifier` (each with its client
+    /// in `netname`), or those of the client `\\computer` (each with its share).
+    pub async fn enum_connections(&self, qualifier: &str) -> Result<Vec<ConnectionInfo1>> {
+        self.enumerate(
+            "NetrConnectionEnum",
+            OPNUM_CONNECTION_ENUM,
+            |s, resume| connection_enum_stub(s, qualifier, PREFERRED_LENGTH, resume),
+            connection_enum_response,
+        )
+        .await
     }
 
     /// `NetrShareGetInfo` at `level` 1 or 2.

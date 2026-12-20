@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ironmsrpc_srvs::{PIPE, SRVSVC, SrvsClient, share_type};
+use ironmsrpc_srvs::{PIPE, SRVSVC, SrvsClient, error, share_type};
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{Error, RpcClient, smb};
 
@@ -24,7 +24,7 @@ async fn shares_server_info_and_time() {
         .await
         .expect("SMB connect");
     let session = client
-        .authenticate(&smb::Credentials::new(user, password))
+        .authenticate(&smb::Credentials::new(user.clone(), password))
         .await
         .expect("SMB session");
     let ipc = session.tree_connect("IPC$").await.expect("IPC$");
@@ -76,6 +76,36 @@ async fn shares_server_info_and_time() {
         "clock skew: {} vs {now}",
         tod.elapsed
     );
+
+    // Our own SMB session and its IPC$ tree connection (administrators only: skipped when denied).
+    let account = user.rsplit('\\').next().unwrap().to_lowercase();
+    match srvs.enum_sessions(None, None, 502).await {
+        Ok(sessions) => {
+            let ours = sessions
+                .iter()
+                .find(|s| s.user.to_lowercase() == account)
+                .unwrap_or_else(|| panic!("our session among {sessions:?}"));
+            // A bare address for SMB2 clients; level 502 fields are present, if empty.
+            assert!(!ours.client.is_empty() && ours.num_opens.is_some(), "{ours:?}");
+            let filtered = srvs
+                .enum_sessions(None, Some(&account), 10)
+                .await
+                .expect("NetrSessionEnum by user");
+            assert!(!filtered.is_empty() && filtered.iter().all(|s| s.user.to_lowercase() == account));
+            let connections = srvs.enum_connections("IPC$").await.expect("NetrConnectionEnum");
+            assert!(
+                connections
+                    .iter()
+                    .any(|c| c.username.as_ref().is_some_and(|u| u.0.to_lowercase() == account)),
+                "{connections:?}"
+            );
+        }
+        Err(Error::Status {
+            status: error::ACCESS_DENIED,
+            ..
+        }) => {}
+        Err(other) => panic!("NetrSessionEnum: {other}"),
+    }
 
     srvs.into_rpc().close().await.unwrap();
 }

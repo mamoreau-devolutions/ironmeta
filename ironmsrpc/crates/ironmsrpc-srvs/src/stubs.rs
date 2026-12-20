@@ -333,3 +333,256 @@ pub fn remote_tod_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Opti
     let mut d = NdrDecoder::new(syntax, stub);
     Ok((d.read_value()?, d.read_value()?))
 }
+
+pub const OPNUM_CONNECTION_ENUM: u16 = 8;
+pub const OPNUM_SESSION_ENUM: u16 = 12;
+
+ndr_struct! {
+    /// `SESSION_INFO_10`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct SessionInfo10 {
+        pub cname: Option<WideString>,
+        pub username: Option<WideString>,
+        pub time: u32,
+        pub idle_time: u32,
+    }
+}
+
+ndr_struct! {
+    /// `SESSION_INFO_502`, which needs administrative rights.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct SessionInfo502 {
+        pub cname: Option<WideString>,
+        pub username: Option<WideString>,
+        pub num_opens: u32,
+        pub time: u32,
+        pub idle_time: u32,
+        pub user_flags: u32,
+        pub cltype_name: Option<WideString>,
+        pub transport: Option<WideString>,
+    }
+}
+
+ndr_struct! {
+    /// `SESSION_INFO_10_CONTAINER`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct SessionInfo10Container {
+        pub entries_read: u32,
+        pub buffer: Option<Vec<SessionInfo10>>,
+    }
+}
+
+ndr_struct! {
+    /// `SESSION_INFO_502_CONTAINER`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct SessionInfo502Container {
+        pub entries_read: u32,
+        pub buffer: Option<Vec<SessionInfo502>>,
+    }
+}
+
+ndr_union! {
+    /// The arms of `SESSION_ENUM_UNION` this crate handles.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum SessionEnumUnion: u32 {
+        10 => Level10(Option<SessionInfo10Container>),
+        502 => Level502(Option<SessionInfo502Container>),
+    }
+}
+
+impl Default for SessionEnumUnion {
+    fn default() -> Self {
+        Self::Level10(None)
+    }
+}
+
+ndr_struct! {
+    /// `SESSION_ENUM_STRUCT`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct SessionEnumStruct {
+        pub level: u32,
+        pub session_info: SessionEnumUnion,
+    }
+}
+
+/// An SMB session on the server, from level 10 or level 502.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Session {
+    /// The client: its computer name or address (Windows gives SMB2 clients' address bare, as `10.0.0.5`).
+    pub client: String,
+    /// The user name, without its domain.
+    pub user: String,
+    /// Seconds since the session started, and since it was last used.
+    pub time: u32,
+    pub idle_time: u32,
+    /// Level 502 only: open files, the client type and the transport (both empty for SMB2 sessions).
+    pub num_opens: Option<u32>,
+    pub client_type: Option<String>,
+    pub transport: Option<String>,
+}
+
+impl From<SessionInfo10> for Session {
+    fn from(s: SessionInfo10) -> Self {
+        Self {
+            client: string(s.cname),
+            user: string(s.username),
+            time: s.time,
+            idle_time: s.idle_time,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<SessionInfo502> for Session {
+    fn from(s: SessionInfo502) -> Self {
+        Self {
+            client: string(s.cname),
+            user: string(s.username),
+            time: s.time,
+            idle_time: s.idle_time,
+            num_opens: Some(s.num_opens),
+            client_type: s.cltype_name.map(|s| s.0),
+            transport: s.transport.map(|s| s.0),
+        }
+    }
+}
+
+/// `NetrSessionEnum` request at level 10 or 502, for every session (or those of `client` or `user`).
+pub fn session_enum_stub(
+    syntax: NdrSyntax,
+    client: Option<&str>,
+    user: Option<&str>,
+    level: u32,
+    max_length: u32,
+    resume_handle: Option<u32>,
+) -> EncodeResult<Vec<u8>> {
+    let session_info = match level {
+        502 => SessionEnumUnion::Level502(Some(SessionInfo502Container::default())),
+        _ => SessionEnumUnion::Level10(Some(SessionInfo10Container::default())),
+    };
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&client.map(WideString::from))?;
+    e.write_value(&user.map(WideString::from))?;
+    e.write_value(&SessionEnumStruct { level, session_info })?;
+    e.write_value(&max_length)?;
+    e.write_value(&resume_handle)?;
+    Ok(e.into_inner())
+}
+
+/// The response of an enumeration: the entries, the total, the resume handle and the Win32 error
+/// (`ERROR_MORE_DATA` when more entries follow from the resume handle).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumResponse<T> {
+    pub entries: Vec<T>,
+    pub total_entries: u32,
+    pub resume_handle: Option<u32>,
+    pub error: u32,
+}
+
+fn entries<C, I, T: From<I>>(container: Option<C>, buffer: impl FnOnce(C) -> Option<Vec<I>>) -> Vec<T> {
+    container
+        .and_then(buffer)
+        .unwrap_or_default()
+        .into_iter()
+        .map(T::from)
+        .collect()
+}
+
+/// `NetrSessionEnum` response.
+pub fn session_enum_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<EnumResponse<Session>> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let info: SessionEnumStruct = d.read_value()?;
+    let entries = match info.session_info {
+        SessionEnumUnion::Level10(c) => entries(c, |c| c.buffer),
+        SessionEnumUnion::Level502(c) => entries(c, |c| c.buffer),
+    };
+    Ok(EnumResponse {
+        entries,
+        total_entries: d.read_value()?,
+        resume_handle: d.read_value()?,
+        error: d.read_value()?,
+    })
+}
+
+ndr_struct! {
+    /// `CONNECTION_INFO_1`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct ConnectionInfo1 {
+        pub id: u32,
+        /// A [`share_type`].
+        pub connection_type: u32,
+        pub num_opens: u32,
+        pub num_users: u32,
+        /// Seconds since the connection was made.
+        pub time: u32,
+        pub username: Option<WideString>,
+        /// The share, or the client when the qualifier names a share.
+        pub netname: Option<WideString>,
+    }
+}
+
+ndr_struct! {
+    /// `CONNECT_INFO_1_CONTAINER`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct ConnectInfo1Container {
+        pub entries_read: u32,
+        pub buffer: Option<Vec<ConnectionInfo1>>,
+    }
+}
+
+ndr_union! {
+    /// The arm of `CONNECT_ENUM_UNION` this crate handles.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ConnectEnumUnion: u32 {
+        1 => Level1(Option<ConnectInfo1Container>),
+    }
+}
+
+impl Default for ConnectEnumUnion {
+    fn default() -> Self {
+        Self::Level1(None)
+    }
+}
+
+ndr_struct! {
+    /// `CONNECT_ENUM_STRUCT`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct ConnectEnumStruct {
+        pub level: u32,
+        pub connect_info: ConnectEnumUnion,
+    }
+}
+
+/// `NetrConnectionEnum` request at level 1: the tree connections to the share `qualifier`, or those of the
+/// client `\\computer`.
+pub fn connection_enum_stub(
+    syntax: NdrSyntax,
+    qualifier: &str,
+    max_length: u32,
+    resume_handle: Option<u32>,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&Some(WideString::from(qualifier)))?;
+    e.write_value(&ConnectEnumStruct {
+        level: 1,
+        connect_info: ConnectEnumUnion::Level1(Some(ConnectInfo1Container::default())),
+    })?;
+    e.write_value(&max_length)?;
+    e.write_value(&resume_handle)?;
+    Ok(e.into_inner())
+}
+
+/// `NetrConnectionEnum` response.
+pub fn connection_enum_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<EnumResponse<ConnectionInfo1>> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let info: ConnectEnumStruct = d.read_value()?;
+    let ConnectEnumUnion::Level1(c) = info.connect_info;
+    Ok(EnumResponse {
+        entries: entries(c, |c| c.buffer),
+        total_entries: d.read_value()?,
+        resume_handle: d.read_value()?,
+        error: d.read_value()?,
+    })
+}

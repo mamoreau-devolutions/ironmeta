@@ -102,3 +102,58 @@ fn server_info_and_time() {
         assert_eq!(remote_tod_response(syntax, &e.into_inner()).unwrap(), (Some(tod), 0));
     }
 }
+
+#[test]
+fn sessions_and_connections() {
+    use crate::{
+        ConnectEnumStruct, ConnectEnumUnion, ConnectInfo1Container, ConnectionInfo1, SessionEnumStruct,
+        SessionEnumUnion, SessionInfo502, SessionInfo502Container, connection_enum_response, session_enum_response,
+    };
+
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&SessionEnumStruct {
+            level: 502,
+            session_info: SessionEnumUnion::Level502(Some(SessionInfo502Container {
+                entries_read: 1,
+                buffer: Some(vec![SessionInfo502 {
+                    cname: Some(WideString::from("\\\\10.0.0.5")),
+                    username: Some(WideString::from("alice")),
+                    num_opens: 2,
+                    time: 60,
+                    transport: Some(WideString::from("\\Device\\NetbiosSmb")),
+                    ..SessionInfo502::default()
+                }]),
+            })),
+        })
+        .unwrap();
+        e.write_value(&1u32).unwrap();
+        e.write_value(&None::<u32>).unwrap();
+        e.write_value(&0u32).unwrap();
+        let response = session_enum_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!(response.entries[0].user, "alice");
+        assert_eq!(response.entries[0].num_opens, Some(2));
+        assert_eq!(response.total_entries, 1);
+
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&ConnectEnumStruct {
+            level: 1,
+            connect_info: ConnectEnumUnion::Level1(Some(ConnectInfo1Container {
+                entries_read: 1,
+                buffer: Some(vec![ConnectionInfo1 {
+                    id: 7,
+                    username: Some(WideString::from("alice")),
+                    netname: Some(WideString::from("10.0.0.5")),
+                    ..ConnectionInfo1::default()
+                }]),
+            })),
+        })
+        .unwrap();
+        e.write_value(&1u32).unwrap();
+        e.write_value(&Some(0u32)).unwrap();
+        e.write_value(&0u32).unwrap();
+        let response = connection_enum_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!(response.entries[0].id, 7);
+        assert_eq!(response.resume_handle, Some(0));
+    }
+}
