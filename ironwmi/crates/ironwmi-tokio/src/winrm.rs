@@ -640,20 +640,24 @@ async fn read_chunked(stream: &mut Stream, mut buffer: Vec<u8>) -> Result<Vec<u8
             if let Some(i) = buffer.windows(2).position(|w| w == b"\r\n") {
                 break i;
             }
+            if buffer.len() > MAX_HEAD {
+                return Err(http_error("chunk size line too long"));
+            }
             fill(stream, &mut buffer).await?;
         };
         let size_text = String::from_utf8_lossy(&buffer[..line_end]).into_owned();
         let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
             .map_err(|_| http_error("bad chunk size"))?;
         buffer.drain(..line_end + 2);
+        // Checked before reading, so a hostile size neither overflows nor makes us buffer without bound.
+        if size > MAX_BODY - body.len() {
+            return Err(http_error("response body too large"));
+        }
         while buffer.len() < size + 2 {
             fill(stream, &mut buffer).await?;
         }
         if size == 0 {
             return Ok(body);
-        }
-        if body.len() + size > MAX_BODY {
-            return Err(http_error("response body too large"));
         }
         body.extend_from_slice(&buffer[..size]);
         buffer.drain(..size + 2);
@@ -719,5 +723,56 @@ mod tests {
         }
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64_encode(b"fo"), "Zm8=");
+    }
+
+    /// Reads a reply that a peer writes, then hangs up (or keeps the connection open with `hold`).
+    async fn reply_of(data: Vec<u8>, hold: bool) -> Result<Reply> {
+        use tokio::io::AsyncWriteExt as _;
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let writer = tokio::spawn(async move {
+            // A peer that never stops sending would block here; the reader must give up first.
+            let _ = server.write_all(&data).await;
+            if hold {
+                loop {
+                    if server.write_all(&[b'a'; 4096]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let mut stream: Stream = Box::new(client);
+        let reply = read_reply(&mut stream).await;
+        drop(stream);
+        let _ = writer.await;
+        reply
+    }
+
+    #[tokio::test]
+    async fn hostile_replies_are_refused() {
+        let ok = reply_of(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x\r\nde\r\n0\r\n\r\n".to_vec(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!((ok.status, ok.body.as_slice()), (200, &b"abcde"[..]));
+        // A chunk size near usize::MAX must neither overflow nor be buffered.
+        let huge = reply_of(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n".to_vec(),
+            true,
+        )
+        .await;
+        assert!(huge.is_err_and(|e| e.to_string().contains("too large")));
+        // A chunk size line that never ends.
+        let endless = reply_of(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(), true).await;
+        assert!(endless.is_err_and(|e| e.to_string().contains("too long")));
+        let length = reply_of(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 999999999999\r\n\r\n".to_vec(),
+            true,
+        )
+        .await;
+        assert!(length.is_err_and(|e| e.to_string().contains("too large")));
+        // A head that never ends.
+        assert!(reply_of(b"HTTP/1.1 200 OK\r\n".to_vec(), true).await.is_err());
     }
 }

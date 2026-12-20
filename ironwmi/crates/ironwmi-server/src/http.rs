@@ -25,6 +25,10 @@ impl HttpRequest {
     }
 }
 
+/// The largest request head and body the server reads.
+const MAX_HEAD: usize = 64 * 1024;
+const MAX_BODY: usize = 16 * 1024 * 1024;
+
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for S {}
 
@@ -32,6 +36,12 @@ async fn read_request(stream: &mut impl Stream, buffer: &mut Vec<u8>) -> std::io
     let end = loop {
         if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
             break end;
+        }
+        if buffer.len() > MAX_HEAD {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "request head too large",
+            ));
         }
         let mut chunk = [0u8; 8192];
         let n = stream.read(&mut chunk).await?;
@@ -52,6 +62,12 @@ async fn read_request(stream: &mut impl Stream, buffer: &mut Vec<u8>) -> std::io
         .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(0);
+    if length > MAX_BODY {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request body too large",
+        ));
+    }
     buffer.drain(..end + 4);
     while buffer.len() < length {
         let mut chunk = [0u8; 8192];
