@@ -5,11 +5,13 @@ use ironmsrpc_ndr::{ContextHandle, NdrSyntax, RpcSid};
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    LSARPC, OPNUM_CLOSE, OPNUM_ENUMERATE_ACCOUNT_RIGHTS, OPNUM_ENUMERATE_ACCOUNTS_WITH_USER_RIGHT, OPNUM_GET_USER_NAME,
+    LSARPC, OPNUM_CLOSE, OPNUM_ENUMERATE_ACCOUNT_RIGHTS, OPNUM_ENUMERATE_ACCOUNTS,
+    OPNUM_ENUMERATE_ACCOUNTS_WITH_USER_RIGHT, OPNUM_ENUMERATE_TRUSTED_DOMAINS_EX, OPNUM_GET_USER_NAME,
     OPNUM_LOOKUP_NAMES, OPNUM_LOOKUP_NAMES3, OPNUM_LOOKUP_SIDS, OPNUM_LOOKUP_SIDS2, OPNUM_OPEN_POLICY2,
-    OPNUM_QUERY_INFORMATION_POLICY, PolicyInformation, Translation, enumerate_account_rights_response,
-    enumerate_account_rights_stub, enumerate_accounts_with_user_right_response,
-    enumerate_accounts_with_user_right_stub, get_user_name_response, get_user_name_stub, handle_response, handle_stub,
+    OPNUM_QUERY_INFORMATION_POLICY, PolicyInformation, Translation, TrustedDomainInformationEx,
+    enumerate_account_rights_response, enumerate_account_rights_stub, enumerate_accounts_response,
+    enumerate_accounts_with_user_right_response, enumerate_accounts_with_user_right_stub, enumerate_stub,
+    enumerate_trusted_domains_ex_response, get_user_name_response, get_user_name_stub, handle_response, handle_stub,
     lookup_names_response, lookup_names_stub, lookup_names3_response, lookup_names3_stub, lookup_sids_response,
     lookup_sids_stub, lookup_sids2_response, lookup_sids2_stub, open_policy2_stub, query_information_policy_response,
     query_information_policy_stub, status,
@@ -173,5 +175,55 @@ impl<T: Transport> LsaClient<T> {
         }
         check("LsarEnumerateAccountRights", status)?;
         Ok(rights)
+    }
+
+    /// Runs an LSA enumeration until `STATUS_NO_MORE_ENTRIES`.
+    async fn enumerate<E>(
+        &self,
+        operation: &'static str,
+        opnum: u16,
+        policy: &ContextHandle,
+        response: impl Fn(NdrSyntax, &[u8]) -> ironmsrpc_core::DecodeResult<(u32, Vec<E>, u32)>,
+    ) -> Result<Vec<E>> {
+        let mut entries = Vec::new();
+        let mut context = 0;
+        loop {
+            let (syntax, stub) = self
+                .call(opnum, |s| enumerate_stub(s, policy, context, 0x1_0000))
+                .await?;
+            let (next, page, status) = response(syntax, &stub)?;
+            let progressed = !page.is_empty();
+            entries.extend(page);
+            match status {
+                status::NO_MORE_ENTRIES => return Ok(entries),
+                status::SUCCESS | status::MORE_ENTRIES if progressed => context = next,
+                status::SUCCESS => return Ok(entries),
+                status => return Err(Error::Status { operation, status }),
+            }
+        }
+    }
+
+    /// `LsarEnumerateAccounts`: the SIDs of every account object (those given privileges or rights), with
+    /// [`POLICY_VIEW_LOCAL_INFORMATION`](crate::access::POLICY_VIEW_LOCAL_INFORMATION) access.
+    pub async fn accounts(&self, policy: &ContextHandle) -> Result<Vec<RpcSid>> {
+        self.enumerate(
+            "LsarEnumerateAccounts",
+            OPNUM_ENUMERATE_ACCOUNTS,
+            policy,
+            enumerate_accounts_response,
+        )
+        .await
+    }
+
+    /// `LsarEnumerateTrustedDomainsEx`: the domains this one trusts or is trusted by, with
+    /// [`POLICY_VIEW_LOCAL_INFORMATION`](crate::access::POLICY_VIEW_LOCAL_INFORMATION) access.
+    pub async fn trusted_domains(&self, policy: &ContextHandle) -> Result<Vec<TrustedDomainInformationEx>> {
+        self.enumerate(
+            "LsarEnumerateTrustedDomainsEx",
+            OPNUM_ENUMERATE_TRUSTED_DOMAINS_EX,
+            policy,
+            enumerate_trusted_domains_ex_response,
+        )
+        .await
     }
 }

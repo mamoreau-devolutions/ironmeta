@@ -187,3 +187,31 @@ fn account_rights() {
         assert_eq!(rights, ["SeBackupPrivilege", "SeInteractiveLogonRight"]);
     }
 }
+
+#[test]
+fn trusted_domains() {
+    use ironmsrpc_ndr::{NdrEncoder, RpcUnicodeString};
+
+    use crate::{TrustedDomainInformationEx, TrustedEnumBufferEx, enumerate_trusted_domains_ex_response, status};
+
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let trust = TrustedDomainInformationEx {
+            name: RpcUnicodeString::from("fabrikam.com"),
+            flat_name: RpcUnicodeString::from("FABRIKAM"),
+            sid: Some(RpcSid::new(5, vec![21, 1, 2, 3])),
+            trust_direction: 3,
+            trust_type: 2,
+            trust_attributes: 8,
+        };
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&1u32).unwrap();
+        e.write_value(&TrustedEnumBufferEx {
+            entries_read: 1,
+            enumeration_buffer: Some(vec![trust.clone()]),
+        })
+        .unwrap();
+        e.write_value(&status::NO_MORE_ENTRIES).unwrap();
+        let (context, trusts, s) = enumerate_trusted_domains_ex_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!((context, trusts, s), (1, vec![trust], status::NO_MORE_ENTRIES));
+    }
+}

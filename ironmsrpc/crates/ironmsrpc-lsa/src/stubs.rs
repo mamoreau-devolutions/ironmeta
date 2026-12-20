@@ -31,6 +31,8 @@ pub const OPNUM_LOOKUP_SIDS2: u16 = 57;
 pub const OPNUM_LOOKUP_NAMES3: u16 = 68;
 pub const OPNUM_ENUMERATE_ACCOUNTS_WITH_USER_RIGHT: u16 = 35;
 pub const OPNUM_ENUMERATE_ACCOUNT_RIGHTS: u16 = 36;
+pub const OPNUM_ENUMERATE_ACCOUNTS: u16 = 11;
+pub const OPNUM_ENUMERATE_TRUSTED_DOMAINS_EX: u16 = 50;
 
 /// `LSA_CLIENT_REVISION_2`: the client understands the `*_EX` translations.
 pub const CLIENT_REVISION_2: u32 = 2;
@@ -49,8 +51,10 @@ pub mod status {
     pub const ACCESS_DENIED: u32 = 0xC000_0022;
     /// None of the names or SIDs were translated.
     pub const NONE_MAPPED: u32 = 0xC000_0073;
-    /// No account holds the right.
+    /// No account holds the right; an enumeration is complete.
     pub const NO_MORE_ENTRIES: u32 = 0x8000_001A;
+    /// More entries follow from the enumeration context.
+    pub const MORE_ENTRIES: u32 = 0x0000_0105;
     /// The account has no rights of its own.
     pub const OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
     /// The server does not know the right.
@@ -593,4 +597,76 @@ pub fn enumerate_account_rights_response(syntax: NdrSyntax, stub: &[u8]) -> Deco
         .filter_map(|r| r.0)
         .collect();
     Ok((rights, d.read_value()?))
+}
+
+/// `TrustDirection` values.
+pub mod trust_direction {
+    pub const DISABLED: u32 = 0;
+    pub const INBOUND: u32 = 1;
+    pub const OUTBOUND: u32 = 2;
+    pub const BIDIRECTIONAL: u32 = 3;
+}
+
+ndr_struct! {
+    /// `LSAPR_TRUSTED_DOMAIN_INFORMATION_EX`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct TrustedDomainInformationEx {
+        /// The DNS name.
+        pub name: RpcUnicodeString,
+        /// The NetBIOS name.
+        pub flat_name: RpcUnicodeString,
+        pub sid: Option<RpcSid>,
+        /// A [`trust_direction`].
+        pub trust_direction: u32,
+        pub trust_type: u32,
+        pub trust_attributes: u32,
+    }
+}
+
+ndr_struct! {
+    /// `LSAPR_TRUSTED_ENUM_BUFFER_EX`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct TrustedEnumBufferEx {
+        pub entries_read: u32,
+        pub enumeration_buffer: Option<Vec<TrustedDomainInformationEx>>,
+    }
+}
+
+/// `LsarEnumerateAccounts` and `LsarEnumerateTrustedDomainsEx` request.
+pub fn enumerate_stub(
+    syntax: NdrSyntax,
+    policy: &ContextHandle,
+    context: u32,
+    max_length: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(policy)?;
+    e.write_value(&context)?;
+    e.write_value(&max_length)?;
+    Ok(e.into_inner())
+}
+
+/// `LsarEnumerateAccounts` response: the next context, the SIDs and the NTSTATUS.
+pub fn enumerate_accounts_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(u32, Vec<RpcSid>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let context = d.read_value()?;
+    let buffer: AccountEnumBuffer = d.read_value()?;
+    let sids = buffer
+        .information
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|a| a.sid)
+        .collect();
+    Ok((context, sids, d.read_value()?))
+}
+
+/// `LsarEnumerateTrustedDomainsEx` response: the next context, the trusts and the NTSTATUS.
+pub fn enumerate_trusted_domains_ex_response(
+    syntax: NdrSyntax,
+    stub: &[u8],
+) -> DecodeResult<(u32, Vec<TrustedDomainInformationEx>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let context = d.read_value()?;
+    let buffer: TrustedEnumBufferEx = d.read_value()?;
+    Ok((context, buffer.enumeration_buffer.unwrap_or_default(), d.read_value()?))
 }

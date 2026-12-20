@@ -122,6 +122,18 @@ async fn policy_and_lookups() {
         .expect("LsarEnumerateAccountRights");
     assert!(rights.iter().any(|r| r == "SeBackupPrivilege"), "{rights:?}");
 
+    let accounts = lsa.accounts(&policy).await.expect("LsarEnumerateAccounts");
+    assert!(accounts.contains(&administrators), "{accounts:?}");
+    // The lab may have no trusts: check the call, and the fields of any trust it returns.
+    let trusts = lsa
+        .trusted_domains(&policy)
+        .await
+        .expect("LsarEnumerateTrustedDomainsEx");
+    assert!(
+        trusts.iter().all(|t| t.flat_name.0.is_some() && t.sid.is_some()),
+        "{trusts:?}"
+    );
+
     lsa.close(&policy).await.expect("LsarClose");
     lsa.into_rpc().close().await.unwrap();
 }
