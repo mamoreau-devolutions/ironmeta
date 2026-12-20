@@ -659,19 +659,29 @@ impl Connection<'_> {
         for watch in &mut watches {
             let (changed, highest) = self.server.read(|d| {
                 let depth = dn::rdns(&watch.base).len();
-                let changed: Vec<SearchResultEntry> = d
-                    .changed_since(watch.seen)
-                    .filter(|(key, _)| dn::is_under(key, &watch.base))
-                    .filter(|(key, _)| {
+                let in_scope = |key: &str| {
+                    dn::is_under(key, &watch.base) && {
                         let below = dn::rdns(key).len() - depth;
                         match watch.request.scope {
                             SearchScope::BaseObject => below == 0,
                             SearchScope::SingleLevel => below == 1,
                             _ => true,
                         }
-                    })
+                    }
+                };
+                let mut changed: Vec<SearchResultEntry> = d
+                    .changed_since(watch.seen)
+                    .filter(|(key, _)| in_scope(key))
                     .map(|(_, entry)| self.project(entry, &watch.request))
                     .collect();
+                // As on a domain controller, a deletion in scope comes under the deleted object's name, whether
+                // the search shows deleted objects or not.
+                changed.extend(
+                    d.tombstones_after(watch.seen)
+                        .filter(|t| dn::normalize(&t.entry.dn).is_some_and(|key| in_scope(&key)))
+                        .filter_map(|t| t.deleted.as_ref())
+                        .map(|deleted| self.project(deleted, &watch.request)),
+                );
                 (changed, d.highest_usn())
             });
             watch.seen = highest;

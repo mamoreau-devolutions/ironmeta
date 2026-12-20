@@ -39,7 +39,8 @@ access control beyond "bind to write" and no persistence.
   With `LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID`, a search whose count falls outside the range ends with
   `constraintViolation` after its entries (not with paged results or a virtual list view).
   A search with the change notification control stays open and sends the entries of its scope that change
-  (the filter must be `(objectClass=*)`, as on a domain controller) until the client abandons it.
+  (deleted ones under their deleted name, with or without show deleted) until the client abandons it; as on a
+  domain controller, the filter must be `(objectClass=*)`.
   With the permissive modify control, adding a value an attribute has and deleting one it lacks succeed.
   A delete with the tree delete control removes the entry's whole subtree (without it, an entry with children
   is `notAllowedOnNonLeaf`, as on a domain controller).

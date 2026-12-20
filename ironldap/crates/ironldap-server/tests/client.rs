@@ -1220,8 +1220,9 @@ async fn permissive_modify() {
 }
 
 /// Change notifications (`LDAP_SERVER_NOTIFICATION_OID`), as a domain controller sends them: a search with the
-/// control stays open and sends the entries in its scope that change (with the attributes asked for), and
-/// nothing for changes elsewhere; a filter other than `(objectClass=*)` is refused.
+/// control stays open and sends the entries in its scope that change (with the attributes asked for), deleted
+/// ones under their deleted name, and nothing for changes elsewhere; a filter other than `(objectClass=*)` is
+/// refused.
 #[tokio::test]
 async fn change_notifications() {
     use std::time::Duration;
@@ -1288,6 +1289,15 @@ async fn change_notifications() {
     let added = next(&mut search).await.unwrap();
     assert_eq!(added.object_name, format!("CN=New,{users}"));
     assert!(added.attribute("description").is_none());
+    // A deletion comes under the deleted object's name.
+    client.delete(format!("CN=New,{users}"), Vec::new()).await.unwrap();
+    let deleted = next(&mut search).await.unwrap();
+    assert!(
+        deleted.object_name.starts_with("CN=New\\0ADEL:")
+            && deleted.object_name.ends_with(&format!(",CN=Deleted Objects,{BASE}")),
+        "{}",
+        deleted.object_name
+    );
     drop(search);
     client.unbind().unwrap();
     watcher.unbind().unwrap();

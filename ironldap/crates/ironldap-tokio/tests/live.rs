@@ -1461,3 +1461,91 @@ async fn expected_entry_count() {
     assert_eq!(below, (1, Some(ResultCode::CONSTRAINT_VIOLATION)));
     assert_eq!(above, (1, Some(ResultCode::CONSTRAINT_VIOLATION)));
 }
+
+/// Change notifications of deletions on a domain controller: deleting a contact under the watched unit sends its
+/// entry again, now under its deleted name in `CN=Deleted Objects` with `isDeleted` set, whether
+/// `LDAP_SERVER_SHOW_DELETED_OID` comes with the notification control or not.
+#[tokio::test]
+async fn change_notifications_deletions() {
+    use std::time::Duration;
+
+    use ironldap_pdu::ad::{Notification, ShowDeleted, TreeDelete};
+    use ironldap_pdu::{AddRequest, Control, PartialAttribute, SearchResultEntry};
+
+    async fn next(search: &mut ironldap_tokio::Search, wait: Duration) -> Option<SearchResultEntry> {
+        match tokio::time::timeout(wait, search.next()).await {
+            Ok(Ok(Some(SearchItem::Entry(entry)))) => Some(entry),
+            _ => None,
+        }
+    }
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let watcher = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("ildnotdel{}", stamp % 1_000_000_000);
+    let unit = format!("OU={name},{base}");
+    let add = |dn: String, class: &str| AddRequest {
+        entry: dn,
+        attributes: vec![PartialAttribute::new("objectClass", [class])],
+    };
+    client
+        .add(add(unit.clone(), "organizationalUnit"), Vec::new())
+        .await
+        .unwrap();
+    for user in ["a", "b"] {
+        client
+            .add(add(format!("CN={user},{unit}"), "contact"), Vec::new())
+            .await
+            .unwrap();
+    }
+    let watch = |show_deleted: bool| {
+        let request = SearchRequest::new(&unit, SearchScope::SingleLevel, Filter::default())
+            .with_attributes(["isDeleted", "name"]);
+        let mut controls = vec![Control::from_value(&Notification, true).unwrap()];
+        if show_deleted {
+            controls.push(Control::from_value(&ShowDeleted, true).unwrap());
+        }
+        watcher.search(request, controls)
+    };
+    let outcome = async {
+        let mut plain = watch(false).await?;
+        let mut shown = watch(true).await?;
+        client.delete(format!("CN=a,{unit}"), Vec::new()).await?;
+        let deleted = next(&mut shown, Duration::from_secs(10)).await;
+        let unseen = next(&mut plain, Duration::from_secs(2)).await;
+        drop((plain, shown));
+        ironldap_tokio::Result::Ok((deleted, unseen))
+    }
+    .await;
+    let tree = vec![Control::from_value(&TreeDelete, true).unwrap()];
+    client.delete(&unit, tree).await.unwrap();
+    client.unbind().unwrap();
+    watcher.unbind().unwrap();
+
+    let (deleted, unseen) = outcome.unwrap();
+    // Show deleted or not, the deletion comes under the deleted name.
+    for (deleted, what) in [(deleted, "with show deleted"), (unseen, "without show deleted")] {
+        let deleted = deleted.unwrap_or_else(|| panic!("no notification of the deletion {what}"));
+        assert!(deleted.object_name.contains("\\0ADEL:"), "{what}");
+        assert!(
+            deleted
+                .object_name
+                .to_ascii_lowercase()
+                .contains(",cn=deleted objects,"),
+            "{what}"
+        );
+        assert_eq!(
+            deleted.attribute("isDeleted").unwrap().values,
+            [b"TRUE".to_vec()],
+            "{what}"
+        );
+    }
+}
