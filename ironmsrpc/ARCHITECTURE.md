@@ -136,8 +136,8 @@ layer runs those steps on a blocking thread.
 ## Interface crates
 
 The interface crates (`ironmsrpc-scmr`, `-samr`, `-lsa`, `-srvs`, `-wkst`, `-rrp`, `-nrpc`, `-even`, `-tsch`,
-`-drsr`, `-dssp`) follow one pattern. A `stubs` module holds the interface's `SyntaxId`, pipe name, opnums and
-constants, the `ndr_struct!`/`ndr_union!` types of the IDL, and for each method a request function
+`-drsr`, `-dssp`, `-tsts`) follow one pattern. A `stubs` module holds the interface's `SyntaxId`, pipe name,
+opnums and constants, the `ndr_struct!`/`ndr_union!` types of the IDL, and for each method a request function
 `fn(NdrSyntax, ...) -> EncodeResult<Vec<u8>>` that writes each `[in]` parameter with `NdrEncoder::write_value`,
 and a response function that reads each `[out]` parameter and the return value with `NdrDecoder::read_value`.
 Top-level `[ref]` pointers are written as their referent, `[unique]` ones as `Option`. A client type behind the
@@ -149,4 +149,5 @@ Windows quirks the interface crates handle: `winreg` takes `RRP_UNICODE_STRING`s
 terminator, and its pipe is unavailable until RemoteRegistry starts on demand; `eventlog` refuses calls on an
 unauthenticated binding (fault 5), even over an authenticated pipe, and answers `STATUS_INVALID_PARAMETER` to a
 log name without room for a terminator (`MaximumLength` must exceed `Length`); `ITaskSchedulerService` is also
-served on the `atsvc` pipe, and wants an authenticated binding there too.
+served on the `atsvc` pipe, and wants an authenticated binding there too, as do the LSM interfaces of
+`ironmsrpc-tsts`.

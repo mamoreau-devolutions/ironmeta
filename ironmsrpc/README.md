@@ -15,7 +15,8 @@ HTTP v2 through an RPC proxy or straight to the server's `ncacn_http` endpoint, 
 background pinging). The interface crates, read-only so far, are `svcctl` (`ironmsrpc-scmr`), `samr`
 (`ironmsrpc-samr`), `lsarpc` (`ironmsrpc-lsa`), `srvsvc` (`ironmsrpc-srvs`), `wkssvc` (`ironmsrpc-wkst`),
 `winreg` (`ironmsrpc-rrp`), Netlogon (`ironmsrpc-nrpc`), `eventlog` (`ironmsrpc-even`), the task scheduler
-(`ironmsrpc-tsch`), `drsuapi` without replication (`ironmsrpc-drsr`) and `dssetup` (`ironmsrpc-dssp`).
+(`ironmsrpc-tsch`), `drsuapi` without replication (`ironmsrpc-drsr`), `dssetup` (`ironmsrpc-dssp`) and terminal
+session enumeration (`ironmsrpc-tsts`).
 
 ## Planned scope
 
@@ -30,7 +31,7 @@ background pinging). The interface crates, read-only so far, are `svcctl` (`iron
 ## Testing
 
 ```sh
-cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even -p ironmsrpc-tsch -p ironmsrpc-drsr -p ironmsrpc-dssp
+cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even -p ironmsrpc-tsch -p ironmsrpc-drsr -p ironmsrpc-dssp -p ironmsrpc-tsts
 ```
 
 The tests check round trips and known byte layouts: the examples of [MS-RPCE] section 4 (`RPC_UNICODE_STRING`,
@@ -62,8 +63,9 @@ The other interface crates test the same way over their named pipe, or over TCP 
 registry keys (retrying while RemoteRegistry starts on demand), `ironmsrpc-nrpc` locates a domain controller and
 lists the site and domain trusts, `ironmsrpc-even` reads the System event log backwards and by seeking,
 `ironmsrpc-tsch` lists task folders and tasks and reads a task's XML, `ironmsrpc-drsr` cracks names both ways
-and lists the domain controllers (on a domain controller only), and `ironmsrpc-dssp` reads the machine role.
-They pass without doing anything unless configured:
+and lists the domain controllers (on a domain controller only), `ironmsrpc-dssp` reads the machine role, and
+`ironmsrpc-tsts` lists the terminal sessions and their users. They pass without doing anything unless
+configured:
 
 | Variable | Value |
 | --- | --- |
@@ -111,6 +113,7 @@ They pass without doing anything unless configured:
 | `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`, read-only: folders, tasks, task XML, last run |
 | `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without replication: DsBind, name cracking, domain controller information |
 | `ironmsrpc-dssp` | [MS-DSSP] `dssetup`: the domain role of a machine and its domain's names and GUID |
+| `ironmsrpc-tsts` | [MS-TSTS] LSM session enumeration: the sessions of a server, their states and users |
 | `ironmsrpc` | meta crate |
 
 ## License
@@ -137,3 +140,4 @@ option.
 [MS-TSCH]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tsch/
 [MS-DRSR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-drsr/
 [MS-DSSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dssp/
+[MS-TSTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tsts/
