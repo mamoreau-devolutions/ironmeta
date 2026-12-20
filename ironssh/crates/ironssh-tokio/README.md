@@ -20,6 +20,9 @@ connector; `Client` and `Channel` are handles that talk to it.
   standard input, shutdown sends EOF.
 - Flow control both ways: the server may send at most the 2 MiB channel window beyond what the application
   has read, and writes wait while more than 256 KiB is queued for lack of the server's window.
+- Jump hosts: `Client::connect_via(host, port, config)` connects to another SSH server through this one,
+  over a `direct-tcpip` channel (OpenSSH's `ProxyJump`), with its own key exchange, host key check and
+  authentication.
 - Local port forwarding: `Client::forward_local(listener, host, port)` forwards each accepted connection
   through its own `direct-tcpip` channel; `Client::open_direct_tcpip` opens one channel directly.
 - Remote port forwarding: `Client::forward_remote(address, port)` gives a `RemoteListener` whose `accept`

@@ -580,3 +580,35 @@ async fn keepalives() {
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     assert!(error.to_string().contains("keepalive"), "{error}");
 }
+
+/// A jump host: a second connection to the same server through a `direct-tcpip` channel of the first, to
+/// its own SSH port (as `ProxyJump` does). Both see the same host key, and the inner one runs commands.
+#[tokio::test]
+async fn connect_via_a_jump_host() {
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let jump = connect(&server, config.clone())
+        .await
+        .expect("connect to the jump host");
+    let port = server
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok())
+        .expect("port");
+    let inner = jump
+        .connect_via("localhost", port, config)
+        .await
+        .expect("connect through the jump host");
+    assert_eq!(
+        inner.info().host_key_fingerprint_sha256,
+        jump.info().host_key_fingerprint_sha256
+    );
+    let output = inner.exec("echo jumped").await.expect("exec through the jump host");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("jumped"));
+    inner.disconnect().await.expect("disconnect the inner connection");
+    let output = jump
+        .exec("echo still-here")
+        .await
+        .expect("the jump connection outlives the inner one");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("still-here"));
+}

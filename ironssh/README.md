@@ -70,6 +70,7 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   with the KDC at `IRONSSH_TEST_KDC` (`tcp://host:88`, by default port 88 of the realm's name). The server
   needs `GSSAPIAuthentication yes` (off by default in OpenSSH, Windows included). Local port forwarding
   to the server's own SSH port, twice through one listener, and a `direct-tcpip` channel to a closed port.
+  A second connection through the first to the server's own SSH port (a jump host).
   Keepalives on an idle connection, and a connection closed after its keepalives go unanswered (through a
   local proxy that stops relaying the server's bytes).
   Remote port forwarding from a loopback port the server chooses to a service on the test machine, which

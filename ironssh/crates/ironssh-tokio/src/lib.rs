@@ -167,6 +167,16 @@ impl Client {
         .await
     }
 
+    /// Connects to the SSH server at `host:port` through this one, as OpenSSH's `ProxyJump` does: the new
+    /// connection runs over a `direct-tcpip` channel, end to end encrypted, with its own host key check and
+    /// authentication from `config`. It ends when this connection does.
+    pub async fn connect_via(&self, host: &str, port: u16, config: Config) -> TokioResult<Client> {
+        let channel = self
+            .open_direct_tcpip(host, port, SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await?;
+        Self::connect_stream(channel.into_stream(), config).await
+    }
+
     /// Forwards the connections `listener` accepts to `host:port` through the server, until the connection
     /// to the server ends or the returned task is aborted. Each accepted connection gets its own
     /// `direct-tcpip` channel; one the server refuses is closed.
