@@ -563,3 +563,42 @@ async fn over_an_ssh_channel() {
     assert!(channel.subsystem("nope").await.is_ok(), "accepted, then exits 127");
     assert_eq!(channel.collect().await.expect("collect").exit_status, Some(127));
 }
+
+/// SFTP through the proxy (`proxy::relay`) to the same server: the proxy sees every request and response,
+/// and refuses removals under `/protected` itself.
+#[tokio::test]
+async fn through_the_proxy() {
+    let handler: common::SubsystemHandler = Box::new(|name, stream| {
+        if name != "sftp" {
+            return false;
+        }
+        tokio::spawn(serve(stream, Server::default()));
+        true
+    });
+    let mut config = ironssh_tokio::Config::new(
+        ironssh_tokio::Credentials::password("alice", "proxy-pass"),
+        ironssh_tokio::HostKeyPolicy::AcceptAny,
+    );
+    config.auth_methods = vec![ironssh_tokio::AuthMethodKind::Password];
+    let (client, log) = common::connect_through_proxy(config, Some(handler), None).await;
+    let client = client.expect("login through the proxy");
+    let sftp = client.sftp().await.expect("sftp");
+    let data = pattern(200_000);
+    sftp.write_file("/protected-data", &data).await.expect("write");
+    sftp.write_file("/scratch", b"x").await.expect("write");
+    assert!(sftp.read_file("/protected-data").await.expect("read") == data);
+    assert_eq!(
+        code(sftp.remove("/protected-data").await),
+        StatusCode::PERMISSION_DENIED
+    );
+    sftp.remove("/scratch").await.expect("an unprotected path is removed");
+    // The refused removal never reached the server: the file is still there.
+    assert_eq!(sftp.stat("/protected-data").await.expect("stat").size, Some(200_000));
+
+    let log = log.lock().expect("log");
+    assert_eq!(log.sftp_refused, ["Remove /protected-data"]);
+    assert!(log.sftp.iter().any(|r| r == "Remove /scratch"), "{:?}", log.sftp);
+    assert!(log.sftp.iter().any(|r| r == "Open /protected-data"));
+    // Every request let through got its response back through the proxy.
+    assert_eq!(log.sftp_responses, log.sftp.len());
+}

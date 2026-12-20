@@ -79,11 +79,15 @@ pub(crate) struct ProxyLog {
     pub(crate) to_server: usize,
     pub(crate) to_client: usize,
     pub(crate) closed: usize,
+    /// SFTP requests let through and refused (`Open /path`, ...), and responses seen.
+    pub(crate) sftp: Vec<String>,
+    pub(crate) sftp_refused: Vec<String>,
+    pub(crate) sftp_responses: usize,
 }
 
 /// The test proxy's policy: `alice` / `proxy-pass` (or `alice` with `alice_key`) logs in, and the proxy logs
 /// in upstream as `user` / `secret` (credential injection). It refuses `exec forbidden`, the `nope`
-/// subsystem, `direct-tcpip` to `blocked`, and `tcpip-forward` on port 7777, and records everything.
+/// subsystem, SFTP removals under `/protected`, `direct-tcpip` to `blocked`, and `tcpip-forward` on port 7777, and records everything.
 pub(crate) struct TestFilter {
     pub(crate) log: std::sync::Arc<std::sync::Mutex<ProxyLog>>,
     pub(crate) alice_key: Option<Vec<u8>>,
@@ -153,6 +157,26 @@ impl ProxyFilter for TestFilter {
             Direction::ToServer => log.to_server += data.len(),
             Direction::ToClient => log.to_client += data.len(),
         }
+    }
+
+    /// Removing anything under `/protected` is refused.
+    fn sftp_request(&mut self, _channel: ChannelId, _id: u32, request: &ironssh_sftp::Request) -> bool {
+        let (entry, allowed) = match request {
+            ironssh_sftp::Request::Remove { path } => (format!("Remove {path}"), !path.starts_with("/protected")),
+            ironssh_sftp::Request::Open { path, .. } => (format!("Open {path}"), true),
+            other => (format!("{other:?}").chars().take(40).collect(), true),
+        };
+        let mut log = self.log();
+        if allowed {
+            log.sftp.push(entry);
+        } else {
+            log.sftp_refused.push(entry);
+        }
+        allowed
+    }
+
+    fn sftp_response(&mut self, _channel: ChannelId, _id: u32, _response: &ironssh_sftp::Response) {
+        self.log().sftp_responses += 1;
     }
 
     fn channel_closed(&mut self, _channel: ChannelId) {

@@ -13,8 +13,10 @@
 //!   [`ProxyFilter::channel_request`]; `exit-status` and `exit-signal` come back;
 //! - global requests (`tcpip-forward`, `cancel-tcpip-forward`, ...) with their replies, and the forwarded
 //!   channels that follow, [`ProxyFilter::global_request`];
-//! - data, EOF and close; [`ProxyFilter::data`] sees every byte each way (session recording, SFTP inspection
-//!   with [`ironssh_sftp::PacketReader`]).
+//! - data, EOF and close; [`ProxyFilter::data`] sees every byte each way (session recording);
+//! - SFTP: on a channel where the `sftp` subsystem was let through, each request goes to
+//!   [`ProxyFilter::sftp_request`] (a refused one gets `SSH_FX_PERMISSION_DENIED` from the proxy) and each
+//!   response to [`ProxyFilter::sftp_response`]; a client stream that does not parse closes the channel.
 //!
 //! Not relayed (yet): agent forwarding (`auth-agent-req@openssh.com` is refused), `gssapi-with-mic` and agent
 //! keys upstream (give the upstream [`Config`] passwords or private keys), keyboard-interactive towards the
@@ -28,6 +30,7 @@ use ironssh_connector::{
     bound_port,
 };
 use ironssh_pdu::{ChannelOpenFailureReason, ChannelRequestKind, ChannelType, GlobalRequestKind};
+use ironssh_sftp::{PacketReader, Request, Response, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::{TokioError, TokioResult};
@@ -102,6 +105,18 @@ pub trait ProxyFilter: Send {
         let _ = (channel, direction, data);
     }
 
+    /// An SFTP request from the client, on a channel where the `sftp` subsystem was let through. `false`
+    /// refuses it: the proxy answers `SSH_FX_PERMISSION_DENIED` itself and the server never sees it.
+    fn sftp_request(&mut self, channel: ChannelId, id: u32, request: &Request) -> bool {
+        let _ = (channel, id, request);
+        true
+    }
+
+    /// An SFTP response from the server (passed on unchanged).
+    fn sftp_response(&mut self, channel: ChannelId, id: u32, response: &Response) {
+        let _ = (channel, id, response);
+    }
+
     /// A channel is closed on both sides.
     fn channel_closed(&mut self, channel: ChannelId) {
         let _ = channel;
@@ -118,6 +133,33 @@ struct Link {
     up_closed: bool,
     /// Server data passed to the client but not yet credited upstream.
     owed: usize,
+    /// SFTP parsing, once the `sftp` subsystem is requested.
+    sftp: Option<SftpInspector>,
+}
+
+/// The SFTP packets of a channel, both ways.
+#[derive(Debug, Default)]
+struct SftpInspector {
+    to_server: PacketReader,
+    to_client: PacketReader,
+    /// Whether `SSH_FXP_INIT` (and `SSH_FXP_VERSION`) went by.
+    init_seen: bool,
+    version_seen: bool,
+    /// Responses that did not parse: they are passed on without inspection from then on.
+    to_client_broken: bool,
+}
+
+/// What became of client data on an SFTP channel.
+enum SftpVerdict {
+    /// Pass these bytes on to the server.
+    Forward(Vec<u8>),
+    /// The stream does not parse: close the channel.
+    Malformed,
+}
+
+fn framed(packet: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(packet.len()).unwrap_or(u32::MAX);
+    [&len.to_be_bytes()[..], packet].concat()
 }
 
 struct Upside {
@@ -281,6 +323,11 @@ impl<F: ProxyFilter> Relay<F> {
                 let refused = matches!(&request, ChannelRequestKind::Other { name, .. } if name == AGENT_REQUEST);
                 match up {
                     Some(up) if !refused && self.filter.channel_request(channel, &request) => {
+                        if matches!(&request, ChannelRequestKind::Subsystem { name } if name == "sftp")
+                            && let Some(link) = self.link_by_down(channel)
+                        {
+                            link.sftp = Some(SftpInspector::default());
+                        }
                         self.up()?.channel_request(up, request, want_reply)?;
                     }
                     _ if want_reply => self.server.request_reply(channel, false)?,
@@ -304,7 +351,14 @@ impl<F: ProxyFilter> Relay<F> {
             ServerEvent::Data { channel, data } | ServerEvent::ExtendedData { channel, data, .. } => {
                 if let Some(up) = self.link_by_down(channel).map(|link| link.up) {
                     self.filter.data(channel, Direction::ToServer, &data);
-                    lenient(self.up()?.send_data(up, &data))?;
+                    match self.inspect_sftp_requests(channel, &data)? {
+                        SftpVerdict::Forward(data) if !data.is_empty() => lenient(self.up()?.send_data(up, &data))?,
+                        SftpVerdict::Forward(_) => {}
+                        SftpVerdict::Malformed => {
+                            lenient(self.server.close(channel))?;
+                            lenient(self.up()?.close_channel(up))?;
+                        }
+                    }
                 }
             }
             ServerEvent::Eof(channel) => {
@@ -354,6 +408,7 @@ impl<F: ProxyFilter> Relay<F> {
                         down_closed: false,
                         up_closed: false,
                         owed: 0,
+                        sftp: None,
                     });
                 }
             }
@@ -395,6 +450,7 @@ impl<F: ProxyFilter> Relay<F> {
                         down_closed: false,
                         up_closed: false,
                         owed: 0,
+                        sftp: None,
                     }),
                     Err(_) => lenient(self.up()?.close_channel(channel))?,
                 }
@@ -482,6 +538,7 @@ impl<F: ProxyFilter> Relay<F> {
         link.owed += data.len();
         let down = link.down;
         self.filter.data(down, Direction::ToClient, data);
+        self.inspect_sftp_responses(down, data);
         if stderr {
             lenient(self.server.send_stderr(down, data))
         } else {
@@ -501,6 +558,85 @@ impl<F: ProxyFilter> Relay<F> {
             }
         }
         Ok(())
+    }
+
+    /// Client data on a channel: unchanged, or for SFTP, the requests the filter lets through (the others
+    /// are answered here).
+    fn inspect_sftp_requests(&mut self, channel: ChannelId, data: &[u8]) -> TokioResult<SftpVerdict> {
+        let Some(link) = self.links.iter_mut().find(|link| link.down == channel) else {
+            return Ok(SftpVerdict::Forward(data.to_vec()));
+        };
+        let Some(sftp) = &mut link.sftp else {
+            return Ok(SftpVerdict::Forward(data.to_vec()));
+        };
+        sftp.to_server.push(data);
+        let mut forward = Vec::new();
+        let mut denials = Vec::new();
+        loop {
+            let packet = match sftp.to_server.next_packet() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                Err(_) => return Ok(SftpVerdict::Malformed),
+            };
+            if !sftp.init_seen {
+                sftp.init_seen = true;
+                forward.extend(framed(&packet));
+                continue;
+            }
+            match Request::decode_packet(&packet) {
+                Ok((id, request)) => {
+                    if self.filter.sftp_request(channel, id, &request) {
+                        forward.extend(framed(&packet));
+                    } else {
+                        denials.push(id);
+                    }
+                }
+                Err(_) => return Ok(SftpVerdict::Malformed),
+            }
+        }
+        for id in denials {
+            let status = Response::Status {
+                code: StatusCode::PERMISSION_DENIED,
+                message: "refused by the proxy".to_owned(),
+                language_tag: String::new(),
+            };
+            let packet = status.encode_packet(id).map_err(ConnectorError::from)?;
+            lenient(self.server.send_data(channel, &packet))?;
+        }
+        Ok(SftpVerdict::Forward(forward))
+    }
+
+    /// Server data on an SFTP channel: its responses, for the filter.
+    fn inspect_sftp_responses(&mut self, channel: ChannelId, data: &[u8]) {
+        let Some(link) = self.links.iter_mut().find(|link| link.down == channel) else {
+            return;
+        };
+        let Some(sftp) = link.sftp.as_mut().filter(|sftp| !sftp.to_client_broken) else {
+            return;
+        };
+        sftp.to_client.push(data);
+        loop {
+            let packet = match sftp.to_client.next_packet() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => return,
+                // A framing error stops the inspection, not the data.
+                Err(_) => {
+                    sftp.to_client_broken = true;
+                    return;
+                }
+            };
+            if !sftp.version_seen {
+                sftp.version_seen = true;
+                continue;
+            }
+            match Response::decode_packet(&packet) {
+                Ok((id, response)) => self.filter.sftp_response(channel, id, &response),
+                Err(_) => {
+                    sftp.to_client_broken = true;
+                    return;
+                }
+            }
+        }
     }
 
     fn forget_closed(&mut self) {

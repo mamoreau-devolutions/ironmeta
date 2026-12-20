@@ -64,7 +64,10 @@ delegate mode) and the proxy logs in to the real server with the connection and 
 `ProxyFilter::authenticate` returns (credential injection). Channel opens of any type in both directions,
 channel requests with their replies, global requests (`tcpip-forward`) with the forwarded channels that
 follow, data, EOF, close, `exit-status` and `exit-signal` are carried across; the filter can refuse opens
-and requests, and sees every byte each way (`ProxyFilter::data`: session recording, SFTP inspection). Server
+and requests, and sees every byte each way (`ProxyFilter::data`: session recording). On a channel running the `sftp`
+subsystem, each SFTP request goes to `ProxyFilter::sftp_request` (a refused one is answered
+`SSH_FX_PERMISSION_DENIED` by the proxy and never reaches the server) and each response to `sftp_response`;
+a client SFTP stream that does not parse closes the channel. `sftp_mock`'s `through_the_proxy` checks it. Server
 data is credited upstream only as the client takes it. Not relayed yet: agent forwarding, `gssapi-with-mic`
 or agent keys upstream, keyboard-interactive towards the client. `tests/proxy.rs`: client -> proxy -> test
 server (injection, publickey to the proxy, refusals, 6 MiB down and 3 MiB echoed, local and remote
