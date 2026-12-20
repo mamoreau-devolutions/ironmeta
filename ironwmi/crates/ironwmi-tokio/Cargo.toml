@@ -40,3 +40,7 @@ tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "winrm_wql"
+required-features = ["winrm"]

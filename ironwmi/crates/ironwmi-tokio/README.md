@@ -57,6 +57,8 @@ Its live test runs with `--features winrm` when `IRONWMI_WINRM_SERVER`, `IRONWMI
 `IRONWMI_TEST_PASSWORD` are set; the Kerberos test also needs `IRONWMI_TEST_KDC` (`tcp://kdc:88`) and an FQDN, and the HTTPS test
 (`--features winrm-tls`) `IRONWMI_WINRM_HTTPS_SERVER`.
 
+The `winrm_wql` example (`--features winrm`) runs a query over WinRM.
+
 The `wql` example runs a query and prints each instance with its properties:
 
 ```sh

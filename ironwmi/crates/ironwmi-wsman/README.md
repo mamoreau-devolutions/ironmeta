@@ -11,6 +11,8 @@ request envelopes and parses responses; the HTTP transport and authentication li
 - `cim`: CIM instance XML as `Instance` / `Value` (text, `cim:Datetime`, `cim:Interval`, endpoint references,
   embedded instances, arrays as repeated elements, `xsi:nil`), its mapping to `ironwmi_wmio::CimValue` (typed
   from a `CimType`, or untyped), and the XML of input parameters and instances for `Put` / `Create`.
+  WS-Management does not mark arrays: an array of one element reads as a scalar until typed with an array
+  `CimType` (`Value::to_cim` wraps it).
 - `encryption`: the `multipart/encrypted` framing of WinRM message encryption over HTTP (SPNEGO, Kerberos or
   CredSSP); sealing is done by the authentication package.
 - `xml`: a small element tree over `quick-xml`, by local name.
