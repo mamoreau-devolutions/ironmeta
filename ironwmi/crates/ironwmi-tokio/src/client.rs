@@ -4,10 +4,12 @@ use ironmsrpc_tokio::connector::Credentials;
 use ironmsrpc_tokio::dcom::{ComObject, DcomClient, new_cid, orpc_this};
 use ironmsrpc_tokio::dcom_pdu::ObjRef;
 use ironwmi_connector::{
-    DeleteInstance, ExecMethod, GetObject, InstanceEnum, Login, Page, PutInstance, Query, QueryEnumeration,
-    SmartEnumeration,
+    CallResult, DeleteInstance, ExecMethod, GetObject, InstanceEnum, Login, Page, Poll, PutInstance, Query,
+    QueryEnumeration, SmartEnumeration,
 };
-use ironwmi_pdu::{CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_FETCH_SMART_ENUM, IID_IWBEM_LEVEL1_LOGIN, WbemContext};
+use ironwmi_pdu::{
+    CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_FETCH_SMART_ENUM, IID_IWBEM_LEVEL1_LOGIN, WbemContext, WbemStatus,
+};
 use ironwmi_wmio::{ClassType, Encoding, EncodingUnit, InstanceType};
 
 use crate::error::{Error, Result};
@@ -166,6 +168,64 @@ impl WmiClient {
         })
     }
 
+    async fn pending(&self, objref: &ObjRef) -> Result<PendingCall> {
+        Ok(PendingCall {
+            call_result: self.services.unmarshal(objref).await?,
+        })
+    }
+
+    /// Starts a semisynchronous `GetObject`; read the object with [`PendingCall::object`].
+    pub async fn get_object_semisync(&self, path: &str) -> Result<PendingCall> {
+        let mut request = GetObject::new(path).semisync();
+        request.context = self.context.clone();
+        let response = self
+            .services
+            .call(GetObject::OPNUM, &request.request(&orpc_this())?)
+            .await?;
+        self.pending(&GetObject::call_result(&response)?).await
+    }
+
+    /// Starts a semisynchronous `ExecMethod`; read the output parameters with [`PendingCall::object`].
+    pub async fn exec_method_semisync(
+        &self,
+        path: &str,
+        method: &str,
+        input: Option<InstanceType>,
+    ) -> Result<PendingCall> {
+        let mut request = ExecMethod::new(path, method, input).semisync();
+        request.context = self.context.clone();
+        let response = self
+            .services
+            .call(ExecMethod::OPNUM, &request.request(&orpc_this())?)
+            .await?;
+        self.pending(&ExecMethod::call_result(&response)?).await
+    }
+
+    /// Starts a semisynchronous `PutInstance`; read the path of the instance with [`PendingCall::string`].
+    pub async fn put_instance_semisync(&self, request: &PutInstance) -> Result<PendingCall> {
+        let request = PutInstance {
+            context: self.context_or_default(&request.context),
+            ..request.clone()
+        }
+        .semisync();
+        let response = self
+            .services
+            .call(PutInstance::OPNUM, &request.request(&orpc_this())?)
+            .await?;
+        self.pending(&PutInstance::call_result(&response)?).await
+    }
+
+    /// Starts a semisynchronous `DeleteInstance`; wait for it with [`PendingCall::status`].
+    pub async fn delete_instance_semisync(&self, path: &str) -> Result<PendingCall> {
+        let mut request = DeleteInstance::new(path).semisync();
+        request.context = self.context.clone();
+        let response = self
+            .services
+            .call(DeleteInstance::OPNUM, &request.request(&orpc_this())?)
+            .await?;
+        self.pending(&DeleteInstance::call_result(&response)?).await
+    }
+
     /// Calls `method` on the class or instance at `path` and returns its output parameters (`ExecMethod`).
     ///
     /// Build `input` from the class: `client.get_class("Win32_Process").await?.method("Create")` then
@@ -322,5 +382,48 @@ impl QueryResults {
             enumerator.release().await?;
         }
         Ok(())
+    }
+}
+
+/// A semisynchronous operation: the `IWbemCallResult` of a call made with `WBEM_FLAG_RETURN_IMMEDIATELY`.
+/// Each method waits at most `timeout` milliseconds ([`WBEM_INFINITE`](ironwmi_pdu::WBEM_INFINITE) for no
+/// limit) and returns [`Poll::Pending`] if the operation is still running; a failed operation returns the
+/// error of the synchronous call.
+#[derive(Debug)]
+pub struct PendingCall {
+    call_result: ComObject,
+}
+
+impl PendingCall {
+    /// The object of `GetObject`, or the output parameters of `ExecMethod`.
+    pub async fn object(&self, timeout: i32) -> Result<Poll<Option<EncodingUnit>>> {
+        let response = self
+            .call_result
+            .call(CallResult::OBJECT_OPNUM, &CallResult::request(&orpc_this(), timeout)?)
+            .await?;
+        Ok(CallResult::object_response(&response)?)
+    }
+
+    /// The path of the instance written by `PutInstance`.
+    pub async fn string(&self, timeout: i32) -> Result<Poll<String>> {
+        let response = self
+            .call_result
+            .call(CallResult::STRING_OPNUM, &CallResult::request(&orpc_this(), timeout)?)
+            .await?;
+        Ok(CallResult::string_response(&response)?)
+    }
+
+    /// The status of the operation.
+    pub async fn status(&self, timeout: i32) -> Result<Poll<WbemStatus>> {
+        let response = self
+            .call_result
+            .call(CallResult::STATUS_OPNUM, &CallResult::request(&orpc_this(), timeout)?)
+            .await?;
+        Ok(CallResult::status_response(&response)?)
+    }
+
+    /// Releases the `IWbemCallResult`.
+    pub async fn release(self) -> Result<()> {
+        Ok(self.call_result.release().await?)
     }
 }

@@ -1,8 +1,9 @@
 //! Stubs of the synchronous object calls of `IWbemServices`: `GetObject`, `PutInstance`, `DeleteInstance`,
 //! `CreateClassEnum`, `CreateInstanceEnum` and `ExecMethod` ([MS-WMI] 3.1.4.3).
 //!
-//! Calls are made with an optional context (`pCtx`) and without `IWbemCallResult` (`ppCallResult` NULL), so
-//! that the server answers synchronously; do not pass [`flags::RETURN_IMMEDIATELY`](crate::flags) to them.
+//! Calls take an optional context (`pCtx`). They are synchronous, unless `flags` has
+//! [`RETURN_IMMEDIATELY`](crate::flags::RETURN_IMMEDIATELY): then the response carries an `IWbemCallResult`
+//! from which to read the result ([MS-WMI] 3.1.4.5).
 
 use ironmsrpc_core::{DecodeResult, EncodeError, EncodeResult};
 use ironmsrpc_dcom::{MInterfacePointer, ObjRef, ObjRefKind, OrpcResponse, OrpcThis, orpc_request};
@@ -39,9 +40,15 @@ fn object_out(e: &mut NdrEncoder) -> EncodeResult<()> {
     e.write_value(&Some(None::<MInterfacePointer>))
 }
 
-/// `[in, out, unique] IWbemCallResult** ppCallResult`: NULL, for a synchronous call.
-fn no_call_result(e: &mut NdrEncoder) -> EncodeResult<()> {
-    e.write_value(&None::<Option<MInterfacePointer>>)
+/// `[in, out, unique] IWbemCallResult** ppCallResult`: NULL for a synchronous call; for a semisynchronous one
+/// (`flags` with [`RETURN_IMMEDIATELY`](crate::flags::RETURN_IMMEDIATELY)), a pointer to a NULL pointer that
+/// the server fills with an `IWbemCallResult`.
+fn call_result_out(e: &mut NdrEncoder, flags: i32) -> EncodeResult<()> {
+    if flags & crate::flags::RETURN_IMMEDIATELY != 0 {
+        e.write_value(&Some(None::<MInterfacePointer>))
+    } else {
+        e.write_value(&None::<Option<MInterfacePointer>>)
+    }
 }
 
 /// The stub of `IWbemServices::GetObject`: the class or instance at `path`, such as `Win32_Process` or
@@ -57,7 +64,7 @@ pub fn get_object_request(
         e.write_i32(flags);
         write_context(e, context)?;
         object_out(e)?;
-        no_call_result(e)
+        call_result_out(e, flags)
     })
 }
 
@@ -75,8 +82,47 @@ pub fn put_instance_request(
         e.write_value(&Some(pointer))?;
         e.write_i32(flags);
         write_context(e, context)?;
-        no_call_result(e)
+        call_result_out(e, flags)
     })
+}
+
+/// The stub of `IWbemCallResult::GetResultObject`, `GetResultString`, `GetResultServices` or
+/// `GetCallStatus` (all take only a timeout in milliseconds, [`WBEM_INFINITE`](crate::WBEM_INFINITE) to wait
+/// for the end of the operation).
+pub fn call_result_request(orpc_this: &OrpcThis, timeout: i32) -> EncodeResult<Vec<u8>> {
+    orpc_request(orpc_this, |e| {
+        e.write_i32(timeout);
+        Ok(())
+    })
+}
+
+/// The response of `IWbemCallResult::GetResultObject`.
+pub fn decode_result_object(stub: &[u8]) -> DecodeResult<(Option<EncodingUnit>, WbemStatus)> {
+    let mut response = OrpcResponse::decode(stub)?;
+    let d = &mut response.decoder;
+    let pointer: Option<MInterfacePointer> = d.read_value()?;
+    let status = WbemStatus(d.read_u32()?);
+    let object = match pointer {
+        Some(pointer) if !status.is_error() => Some(class_object_from_interface(&pointer)?),
+        _ => None,
+    };
+    Ok((object, status))
+}
+
+/// The response of `IWbemCallResult::GetResultString`.
+pub fn decode_result_string(stub: &[u8]) -> DecodeResult<(String, WbemStatus)> {
+    let mut response = OrpcResponse::decode(stub)?;
+    let d = &mut response.decoder;
+    let string = Bstr::read(d)?;
+    Ok((string.0, WbemStatus(d.read_u32()?)))
+}
+
+/// The response of `IWbemCallResult::GetCallStatus`: the status of the operation, then that of the call.
+pub fn decode_call_status(stub: &[u8]) -> DecodeResult<(WbemStatus, WbemStatus)> {
+    let mut response = OrpcResponse::decode(stub)?;
+    let d = &mut response.decoder;
+    let operation = WbemStatus(d.read_u32()?);
+    Ok((operation, WbemStatus(d.read_u32()?)))
 }
 
 /// The stub of `IWbemServices::DeleteInstance`: deletes the instance at `path`.
@@ -90,7 +136,7 @@ pub fn delete_instance_request(
         Bstr::from(path).write(e)?;
         e.write_i32(flags);
         write_context(e, context)?;
-        no_call_result(e)
+        call_result_out(e, flags)
     })
 }
 
@@ -142,15 +188,18 @@ pub fn exec_method_request(
         write_context(e, context)?;
         e.write_value(&input)?;
         object_out(e)?;
-        no_call_result(e)
+        call_result_out(e, flags)
     })
 }
 
 /// The response of `GetObject` (the object) or `ExecMethod` (the output parameters).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObjectResponse {
-    /// The returned object; `None` on failure, or for a method without output parameters.
+    /// The returned object; `None` on failure, for a method without output parameters, or for a
+    /// semisynchronous call.
     pub object: Option<EncodingUnit>,
+    /// The `IWbemCallResult` of a semisynchronous call.
+    pub call_result: Option<ObjRef>,
     pub status: WbemStatus,
 }
 
@@ -159,20 +208,27 @@ impl ObjectResponse {
         let mut response = OrpcResponse::decode(stub)?;
         let d = &mut response.decoder;
         let pointer: Option<Option<MInterfacePointer>> = d.read_value()?;
-        let _call_result: Option<Option<MInterfacePointer>> = d.read_value()?;
+        let call_result: Option<Option<MInterfacePointer>> = d.read_value()?;
         let status = WbemStatus(d.read_u32()?);
+        let call_result = call_result.flatten().map(|p| p.objref()).transpose()?;
         let object = match pointer.flatten() {
             // A failed call can leave garbage behind; only decode the object of a successful one.
             Some(pointer) if !status.is_error() => Some(class_object_from_interface(&pointer)?),
             _ => None,
         };
-        Ok(Self { object, status })
+        Ok(Self {
+            object,
+            call_result,
+            status,
+        })
     }
 }
 
 /// The response of `PutInstance` or `DeleteInstance`: only a status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusResponse {
+    /// The `IWbemCallResult` of a semisynchronous call.
+    pub call_result: Option<ObjRef>,
     pub status: WbemStatus,
 }
 
@@ -180,9 +236,11 @@ impl StatusResponse {
     pub fn decode(stub: &[u8]) -> DecodeResult<Self> {
         let mut response = OrpcResponse::decode(stub)?;
         let d = &mut response.decoder;
-        let _call_result: Option<Option<MInterfacePointer>> = d.read_value()?;
+        let call_result: Option<Option<MInterfacePointer>> = d.read_value()?;
+        let status = WbemStatus(d.read_u32()?);
         Ok(Self {
-            status: WbemStatus(d.read_u32()?),
+            call_result: call_result.flatten().map(|p| p.objref()).transpose()?,
+            status,
         })
     }
 }

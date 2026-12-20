@@ -11,7 +11,8 @@ results through the network-optimized enumerator (`IWbemWCOSmartEnum`, falling b
 `IEnumWbemClassObject::Next`), decoding each object. It gets classes and instances
 (`GetObject`), calls methods (`ExecMethod`, such as `Win32_Process.Create`), creates, updates and deletes
 instances (`PutInstance`, `DeleteInstance`) and enumerates instances (`CreateInstanceEnum`), with an optional
-`IWbemContext` on every call. Asynchronous calls, `IWbemCallResult`, class changes, the WS-Management transport and a test server are not
+`IWbemContext` on every call, synchronously or semisynchronously (`IWbemCallResult`). Asynchronous calls
+(`IWbemObjectSink`), class changes, the WS-Management transport and a test server are not
 done yet.
 
 ```rust,ignore

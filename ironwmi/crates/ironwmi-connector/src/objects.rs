@@ -9,6 +9,7 @@ use ironwmi_pdu::{
 };
 use ironwmi_wmio::{EncodingUnit, InstanceType};
 
+use crate::call_result::{object_call_result, status_call_result};
 use crate::error::{Error, Result, check};
 use ironwmi_pdu::WbemContext;
 
@@ -39,6 +40,19 @@ impl GetObject {
             self.flags,
             self.context.as_ref(),
         )?)
+    }
+
+    /// Makes the call semisynchronous: its response carries an `IWbemCallResult` (see
+    /// [`Self::call_result`] and [`CallResult`](crate::CallResult)).
+    #[must_use]
+    pub fn semisync(mut self) -> Self {
+        self.flags |= flags::RETURN_IMMEDIATELY;
+        self
+    }
+
+    /// The `IWbemCallResult` of the response of a semisynchronous call; the caller owns its references.
+    pub fn call_result(stub: &[u8]) -> Result<ObjRef> {
+        object_call_result("IWbemServices::GetObject", stub)
     }
 
     pub fn response(stub: &[u8]) -> Result<EncodingUnit> {
@@ -89,6 +103,19 @@ impl ExecMethod {
         )?)
     }
 
+    /// Makes the call semisynchronous: its response carries an `IWbemCallResult` (see
+    /// [`Self::call_result`] and [`CallResult`](crate::CallResult)).
+    #[must_use]
+    pub fn semisync(mut self) -> Self {
+        self.flags |= flags::RETURN_IMMEDIATELY;
+        self
+    }
+
+    /// The `IWbemCallResult` of the response of a semisynchronous call; the caller owns its references.
+    pub fn call_result(stub: &[u8]) -> Result<ObjRef> {
+        object_call_result("IWbemServices::ExecMethod", stub)
+    }
+
     /// The output parameters (with the `ReturnValue`), `None` for a method without output.
     pub fn response(stub: &[u8]) -> Result<Option<InstanceType>> {
         let response = ObjectResponse::decode(stub)?;
@@ -134,6 +161,19 @@ impl PutInstance {
         )?)
     }
 
+    /// Makes the call semisynchronous: its response carries an `IWbemCallResult` (see
+    /// [`Self::call_result`] and [`CallResult`](crate::CallResult)).
+    #[must_use]
+    pub fn semisync(mut self) -> Self {
+        self.flags |= flags::RETURN_IMMEDIATELY;
+        self
+    }
+
+    /// The `IWbemCallResult` of the response of a semisynchronous call; the caller owns its references.
+    pub fn call_result(stub: &[u8]) -> Result<ObjRef> {
+        status_call_result("IWbemServices::PutInstance", stub)
+    }
+
     pub fn response(stub: &[u8]) -> Result<()> {
         check("IWbemServices::PutInstance", StatusResponse::decode(stub)?.status)
     }
@@ -166,6 +206,19 @@ impl DeleteInstance {
             self.flags,
             self.context.as_ref(),
         )?)
+    }
+
+    /// Makes the call semisynchronous: its response carries an `IWbemCallResult` (see
+    /// [`Self::call_result`] and [`CallResult`](crate::CallResult)).
+    #[must_use]
+    pub fn semisync(mut self) -> Self {
+        self.flags |= flags::RETURN_IMMEDIATELY;
+        self
+    }
+
+    /// The `IWbemCallResult` of the response of a semisynchronous call; the caller owns its references.
+    pub fn call_result(stub: &[u8]) -> Result<ObjRef> {
+        status_call_result("IWbemServices::DeleteInstance", stub)
     }
 
     pub fn response(stub: &[u8]) -> Result<()> {

@@ -26,6 +26,10 @@ let output = client.exec_method("Win32_Process", "Create", Some(input)).await?;
  The WS-Management transport (through
 ironposh) is not implemented yet.
 
+Semisynchronous calls (`get_object_semisync`, `exec_method_semisync`, `put_instance_semisync`,
+`delete_instance_semisync`) return a `PendingCall` (an `IWbemCallResult`) whose `object`, `string` and
+`status` wait up to a timeout for the result.
+
 `WmiClient::set_context` sets the `IWbemContext` sent with every call whose request has none, for example
 `__ProviderArchitecture` 32 to reach the 32-bit view of the registry through `StdRegProv`.
 

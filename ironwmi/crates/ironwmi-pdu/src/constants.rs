@@ -89,6 +89,14 @@ pub const OPNUM_CREATE_INSTANCE_ENUM: u16 = 18;
 pub const OPNUM_EXEC_QUERY: u16 = 20;
 /// `IWbemServices::ExecMethod` ([MS-WMI] 3.1.4.3.22).
 pub const OPNUM_EXEC_METHOD: u16 = 24;
+/// `IWbemCallResult::GetResultObject` ([MS-WMI] 3.1.4.5.1).
+pub const OPNUM_GET_RESULT_OBJECT: u16 = 3;
+/// `IWbemCallResult::GetResultString` ([MS-WMI] 3.1.4.5.2).
+pub const OPNUM_GET_RESULT_STRING: u16 = 4;
+/// `IWbemCallResult::GetResultServices` ([MS-WMI] 3.1.4.5.3).
+pub const OPNUM_GET_RESULT_SERVICES: u16 = 5;
+/// `IWbemCallResult::GetCallStatus` ([MS-WMI] 3.1.4.5.4).
+pub const OPNUM_GET_CALL_STATUS: u16 = 6;
 /// `IWbemFetchSmartEnum::GetSmartEnum` ([MS-WMI] 3.1.4.6.1).
 pub const OPNUM_GET_SMART_ENUM: u16 = 3;
 /// `IWbemWCOSmartEnum::Next` ([MS-WMI] 3.1.4.7.1).

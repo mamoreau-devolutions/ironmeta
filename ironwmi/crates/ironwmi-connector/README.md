@@ -16,6 +16,10 @@ Object calls, each a request builder and a response parser: `GetObject` (a class
 `ExecMethod` (input parameters → output parameters), `PutInstance`, `DeleteInstance`, and `InstanceEnum`
 (`CreateInstanceEnum`, read with a `QueryEnumeration`).
 
+`semisync()` makes `GetObject`, `ExecMethod`, `PutInstance` or `DeleteInstance` semisynchronous: its
+`call_result` parser returns the `IWbemCallResult`, and `CallResult` reads the outcome (`Poll::Pending` on
+`WBEM_S_TIMEDOUT`).
+
 Each call step has a `context: Option<WbemContext>` field, sent as `pCtx`.
 
 Failure HRESULTs become `Error::Wbem` with their `WBEMSTATUS` name.

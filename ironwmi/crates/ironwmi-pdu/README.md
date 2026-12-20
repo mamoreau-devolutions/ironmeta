@@ -10,7 +10,9 @@ and opnums, `BSTR`, the `WBEMSTATUS` codes, and the calls of a WQL query:
 - `IWbemServices::GetObject` and `ExecMethod` → an object (`ObjectResponse`); `PutInstance` and
   `DeleteInstance` → a status (`StatusResponse`); `CreateInstanceEnum` and `CreateClassEnum` →
   `IEnumWbemClassObject`. Input objects are custom-marshaled with `class_object_interface`. These calls are
-  synchronous (no `IWbemCallResult`) and take an optional context;
+  synchronous, or semisynchronous with `flags::RETURN_IMMEDIATELY` (the response then carries an
+  `IWbemCallResult`, read with `call_result_request` and `decode_result_object`, `decode_result_string`,
+  `decode_call_status`), and take an optional context;
 - `WbemContext`: the `IWbemContext` property bag (`ContextValue` VARIANTs and arrays of them), custom-marshaled
   as an IWbemContextBuffer ([MS-WMI] 2.2.13), such as `__ProviderArchitecture`;
 - the network-optimized enumerator: `IWbemFetchSmartEnum::GetSmartEnum` → `IWbemWCOSmartEnum`, whose `Next`

@@ -3,7 +3,7 @@
 mod client;
 mod error;
 
-pub use client::{QueryResults, WmiClient};
+pub use client::{PendingCall, QueryResults, WmiClient};
 pub use error::{Error, Result};
 pub use ironmsrpc_tokio::connector::Credentials;
 pub use ironmsrpc_tokio::dcom::DcomClient;

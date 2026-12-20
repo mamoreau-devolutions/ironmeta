@@ -17,7 +17,8 @@ pub use constants::*;
 pub use context::{ContextValue, WbemContext};
 pub use ironmsrpc_core::Uuid;
 pub use services::{
-    ObjectResponse, StatusResponse, class_object_interface, create_class_enum_request, create_instance_enum_request,
+    ObjectResponse, StatusResponse, call_result_request, class_object_interface, create_class_enum_request,
+    create_instance_enum_request, decode_call_status, decode_result_object, decode_result_string,
     delete_instance_request, exec_method_request, get_object_request, put_instance_request,
 };
 pub use smart_enum::{ObjectArrayDecoder, SmartNextResponse, get_smart_enum_request, smart_next_request};

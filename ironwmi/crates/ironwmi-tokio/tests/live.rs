@@ -265,3 +265,54 @@ async fn context_selects_provider_architecture() {
 fn context_guid() -> ironwmi_tokio::pdu::Uuid {
     ironwmi_tokio::pdu::Uuid::new(std::process::id(), 0x1BE, 0x11F1, *b"ironwmi!")
 }
+
+fn ready<T>(poll: ironwmi_tokio::connector::Poll<T>) -> T {
+    match poll {
+        ironwmi_tokio::connector::Poll::Ready(value) => value,
+        ironwmi_tokio::connector::Poll::Pending => panic!("still pending after WBEM_INFINITE"),
+    }
+}
+
+/// Semisynchronous calls: `PutInstance` (the new path through `GetResultString`), `GetObject` (through
+/// `GetResultObject`), `DeleteInstance` (through `GetCallStatus`), and a failure through `GetResultObject`.
+#[tokio::test(flavor = "multi_thread")]
+async fn semisynchronous_calls() {
+    use ironwmi_tokio::pdu::WBEM_INFINITE;
+
+    let Some(client) = connect().await else { return };
+    let name = format!("IRONWMI_SEMISYNC_{}", std::process::id());
+    let path = format!("Win32_Environment.Name=\"{name}\",UserName=\"<SYSTEM>\"");
+    let mut variable = client
+        .get_class("Win32_Environment")
+        .await
+        .expect("class")
+        .spawn_instance();
+    variable.set("Name", CimValue::String(name.clone())).expect("Name");
+    variable.set("UserName", CimValue::String("<SYSTEM>".into())).expect("UserName");
+    variable.set("VariableValue", CimValue::String("semisync".into())).expect("VariableValue");
+
+    let put = client
+        .put_instance_semisync(&ironwmi_tokio::connector::PutInstance::new(variable))
+        .await
+        .expect("PutInstance");
+    let written = ready(put.string(WBEM_INFINITE).await.expect("GetResultString"));
+    assert!(written.contains(&name), "{written}");
+    put.release().await.expect("release");
+
+    let get = client.get_object_semisync(&path).await.expect("GetObject");
+    let object = ready(get.object(WBEM_INFINITE).await.expect("GetResultObject")).expect("object");
+    let stored = object.object.as_instance().expect("instance");
+    assert_eq!(stored.get("VariableValue").and_then(CimValue::as_str), Some("semisync"));
+    get.release().await.expect("release");
+
+    let delete = client.delete_instance_semisync(&path).await.expect("DeleteInstance");
+    ready(delete.status(WBEM_INFINITE).await.expect("GetCallStatus"));
+    delete.release().await.expect("release");
+
+    let missing = client.get_object_semisync(&path).await.expect("GetObject");
+    let error = missing.object(WBEM_INFINITE).await.expect_err("deleted");
+    assert!(not_found(&error), "{error}");
+    missing.release().await.expect("release");
+
+    client.close().await.expect("close");
+}

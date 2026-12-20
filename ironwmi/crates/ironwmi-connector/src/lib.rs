@@ -1,10 +1,12 @@
 #![doc = include_str!("../README.md")]
 
+mod call_result;
 mod error;
 mod login;
 mod objects;
 mod query;
 
+pub use call_result::{CallResult, Poll};
 pub use error::{Error, Result};
 pub use login::Login;
 pub use objects::{DeleteInstance, ExecMethod, GetObject, InstanceEnum, PutInstance};
