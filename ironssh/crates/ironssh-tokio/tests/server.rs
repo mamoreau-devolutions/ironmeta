@@ -1,0 +1,139 @@
+//! The Tokio client against the in-process test server (`ServerConnector`) over an in-memory pipe: what the
+//! live tests check against a real server, without one, so CI runs it.
+
+mod common;
+
+use std::time::Duration;
+
+use ironssh_tokio::{AuthMethodKind, Config, Credentials, HostKeyPolicy};
+use tokio::io::AsyncReadExt as _;
+
+fn password_config() -> Config {
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    config
+}
+
+#[tokio::test]
+async fn exec_output_and_exit_status() {
+    let client = common::connect(common::server_config(&[]), password_config())
+        .await
+        .expect("connect");
+    assert!(client.info().server_identification.starts_with("SSH-2.0-"));
+    let output = client.exec("echo hello").await.expect("exec");
+    assert_eq!((output.stdout, output.exit_status), (b"hello\n".to_vec(), Some(0)));
+    assert_eq!(client.exec("exit 3").await.expect("exec").exit_status, Some(3));
+    assert_eq!(client.exec("nope").await.expect("exec").exit_status, Some(127));
+    client.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test]
+async fn wrong_password_and_publickey() {
+    let mut config = password_config();
+    config.credentials.password = Some("wrong".to_owned());
+    let Err(error) = common::connect(common::server_config(&[]), config).await else {
+        panic!("a wrong password must be refused");
+    };
+    assert!(error.to_string().contains("authentication"), "{error}");
+
+    let key = common::ed25519();
+    let mut config = Config::new(
+        Credentials {
+            username: "user".to_owned(),
+            password: None,
+            private_keys: vec![common::ed25519(), key.clone()],
+            external_keys: Vec::new(),
+        },
+        HostKeyPolicy::AcceptAny,
+    );
+    config.auth_methods = vec![AuthMethodKind::PublicKey];
+    let client = common::connect(common::server_config(&[&key]), config)
+        .await
+        .expect("publickey");
+    assert_eq!(client.exec("echo key").await.expect("exec").stdout, b"key\n");
+}
+
+#[tokio::test]
+async fn large_streams_both_ways_with_rekeys() {
+    let mut config = password_config();
+    // A rekey every 1 MiB: several during each transfer.
+    config.rekey_after_bytes = Some(1 << 20);
+    let client = common::connect(common::server_config(&[]), config)
+        .await
+        .expect("connect");
+
+    // 8 MiB down through a ChannelStream, read slowly at first so the window fills.
+    let mut channel = client.open_session().await.expect("session");
+    channel.exec("flood 8388608").await.expect("exec");
+    let mut stream = channel.into_stream();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut received = Vec::new();
+    stream.read_to_end(&mut received).await.expect("read");
+    assert_eq!(received.len(), 8 << 20);
+
+    // 3 MiB up and echoed back.
+    let input: Vec<u8> = (0..3u32 << 20).map(|i| (i % 251) as u8).collect();
+    let mut channel = client.open_session().await.expect("session");
+    channel.exec("cat").await.expect("exec");
+    let writer = async {
+        for chunk in input.chunks(64 * 1024) {
+            channel.write(chunk).await.expect("write");
+        }
+        channel.eof().await.expect("eof");
+        channel.collect().await.expect("collect")
+    };
+    let output = tokio::time::timeout(Duration::from_secs(60), writer)
+        .await
+        .expect("no stall");
+    assert!(
+        output.stdout == input,
+        "echoed {} of {} bytes",
+        output.stdout.len(),
+        input.len()
+    );
+    assert_eq!(output.exit_status, Some(0));
+
+    client.rekey().await.expect("explicit rekey");
+    assert_eq!(client.exec("echo after").await.expect("exec").stdout, b"after\n");
+}
+
+#[tokio::test]
+async fn concurrent_channels() {
+    let client = common::connect(common::server_config(&[]), password_config())
+        .await
+        .expect("connect");
+    let runs = (0..16).map(|i| {
+        let client = client.clone();
+        async move { client.exec(&format!("echo {i}")).await.expect("exec").stdout }
+    });
+    let outputs = futures_join_all(runs).await;
+    for (i, output) in outputs.into_iter().enumerate() {
+        assert_eq!(output, format!("{i}\n").into_bytes());
+    }
+}
+
+#[tokio::test]
+async fn keepalives_are_answered() {
+    let mut config = password_config();
+    config.keepalive_interval = Some(Duration::from_millis(100));
+    config.keepalive_count_max = 2;
+    let client = common::connect(common::server_config(&[]), config)
+        .await
+        .expect("connect");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(client.exec("echo alive").await.expect("exec").stdout, b"alive\n");
+}
+
+/// Joins futures without a dependency on the `futures` crate.
+async fn futures_join_all<F>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let handles: Vec<_> = futures.into_iter().map(tokio::spawn).collect();
+    let mut outputs = Vec::new();
+    for handle in handles {
+        outputs.push(handle.await.expect("task"));
+    }
+    outputs
+}

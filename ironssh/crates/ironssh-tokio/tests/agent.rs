@@ -1,6 +1,8 @@
 //! The SSH agent client, against an in-memory agent; and, with `IRONSSH_TEST_SERVER`, `RDP_USERNAME` and
 //! `IRONSSH_TEST_KEYS` set (see `live.rs`), `publickey` through that agent against a real server.
 
+mod common;
+
 use ironssh_pdu::{ReadCursor, WriteBuf};
 use ironssh_tokio::{Agent, AuthMethodKind, Client, Config, Credentials, HostKeyPolicy, TokioError, UserKey};
 use picky::ssh::SshPrivateKey;
@@ -244,4 +246,31 @@ async fn agent_forwarding() {
     );
     assert_eq!(output.exit_status, Some(0));
     forwarding.abort();
+}
+
+/// `publickey` through the agent against the in-process test server: a key the agent refuses, an RSA key
+/// the server does not know, then the authorized key.
+#[tokio::test]
+async fn agent_login_against_the_test_server() {
+    let authorized = ed25519();
+    let agent = mock_agent(vec![
+        (ed25519(), Behaviour::Refuse),
+        (rsa(), Behaviour::Sign),
+        (authorized.clone(), Behaviour::Sign),
+    ]);
+    let mut config = Config::new(
+        Credentials {
+            username: "user".to_owned(),
+            password: None,
+            private_keys: Vec::new(),
+            external_keys: Vec::new(),
+        },
+        HostKeyPolicy::AcceptAny,
+    );
+    config.auth_methods = vec![AuthMethodKind::PublicKey];
+    let stream = common::spawn_server(common::server_config(&[&authorized]));
+    let client = Client::connect_stream_with_agent(stream, config, agent)
+        .await
+        .expect("publickey through the agent");
+    assert_eq!(client.exec("echo agent").await.expect("exec").stdout, b"agent\n");
 }

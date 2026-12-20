@@ -43,6 +43,14 @@ The `exec` example runs one command, with the server and credentials taken from 
   `SftpFile::fsync` / `statvfs`. `SftpClient::start_on` runs over any async byte stream; the `sftp_mock` test uses it
   with an in-memory server that returns short reads, pages directory listings and answers out of order.
 
+## Tests without a server
+
+`tests/server.rs` runs the client against the connector's in-process `ServerConnector` over
+`tokio::io::duplex` (harness in `tests/common`): exec output and exit codes, a refused password,
+`publickey`, 8 MiB down through a `ChannelStream` and 3 MiB echoed back with a rekey every MiB, 16
+concurrent channels, and keepalives. `tests/agent.rs` also logs in through a mock agent against it. The
+live tests cover the same ground against a real server.
+
 ## Keepalives
 
 With `Config::keepalive_interval` set, the driver sends a `keepalive@openssh.com` request whenever nothing

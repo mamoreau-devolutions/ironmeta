@@ -105,6 +105,7 @@ struct Channel {
     pending: VecDeque<u8>,
     eof_requested: bool,
     eof_sent: bool,
+    close_requested: bool,
     close_sent: bool,
 }
 
@@ -223,17 +224,23 @@ impl ServerConnector {
         self.flush_channel(channel.0)
     }
 
-    /// Sends EOF (after the queued data) and closes the channel.
+    /// Closes the channel once the queued data is out (EOF first).
     pub fn close(&mut self, channel: ChannelId) -> ConnectorResult<()> {
-        self.send_eof(channel)?;
         let open = self.channel_mut(channel.0)?;
+        open.eof_requested = true;
+        open.close_requested = true;
+        self.flush_channel(channel.0)
+    }
+
+    /// Sends `SSH_MSG_CHANNEL_CLOSE` now, dropping what is still queued.
+    fn close_now(&mut self, id: u32) -> ConnectorResult<()> {
+        let open = self.channel_mut(id)?;
         if open.close_sent {
             return Ok(());
         }
         open.close_sent = true;
-        let remote_id = open.remote_id;
-        // Pending data would be lost: a test closes after its data is out (or does not care).
         open.pending.clear();
+        let remote_id = open.remote_id;
         self.send(&Message::ChannelClose(ChannelClose {
             recipient_channel: remote_id,
         }))
@@ -375,6 +382,7 @@ impl ServerConnector {
                         pending: VecDeque::new(),
                         eof_requested: false,
                         eof_sent: false,
+                        close_requested: false,
                         close_sent: false,
                     },
                 );
@@ -447,10 +455,7 @@ impl ServerConnector {
             }
             Message::ChannelClose(close) => {
                 let id = close.recipient_channel;
-                let close_sent = self.channel_mut(id)?.close_sent;
-                if !close_sent {
-                    self.close(ChannelId(id))?;
-                }
+                self.close_now(id)?;
                 self.channels.remove(&id);
                 self.events.push_back(ServerEvent::Closed(ChannelId(id)));
                 Ok(())
@@ -618,12 +623,19 @@ impl ServerConnector {
                 .len()
                 .min(usize::try_from(channel.remote_window.min(channel.remote_max_packet)).unwrap_or(usize::MAX));
             if len == 0 {
-                if channel.pending.is_empty() && channel.eof_requested && !channel.eof_sent {
+                if !channel.pending.is_empty() {
+                    return Ok(());
+                }
+                let remote_id = channel.remote_id;
+                let close = channel.close_requested;
+                if channel.eof_requested && !channel.eof_sent {
                     channel.eof_sent = true;
-                    let remote_id = channel.remote_id;
                     self.send(&Message::ChannelEof(ChannelEof {
                         recipient_channel: remote_id,
                     }))?;
+                }
+                if close {
+                    self.close_now(id)?;
                 }
                 return Ok(());
             }
