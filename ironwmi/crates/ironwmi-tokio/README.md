@@ -41,6 +41,13 @@ Semisynchronous calls (`get_object_semisync`, `exec_method_semisync`, `put_insta
 `WmiClient::set_context` sets the `IWbemContext` sent with every call whose request has none, for example
 `__ProviderArchitecture` 32 to reach the 32-bit view of the registry through `StdRegProv`.
 
+The `wql` example runs a query and prints each instance with its properties:
+
+```sh
+IRONWMI_SERVER=host IRONWMI_USER='DOMAIN\user' IRONWMI_PASSWORD=... \
+    cargo run -p ironwmi-tokio --example wql -- "SELECT * FROM Win32_OperatingSystem"
+```
+
 Live tests (`tests/live.rs`: a query, paging, `Win32_Process.Create` and `Terminate`, `PutInstance` and
 `DeleteInstance` of a system environment variable, `CreateInstanceEnum`, the smart enumerator, a context
 selecting the 32-bit registry provider, semisynchronous calls, `PutClass` / `DeleteClass` in a

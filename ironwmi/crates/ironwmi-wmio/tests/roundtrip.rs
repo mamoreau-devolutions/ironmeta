@@ -355,3 +355,14 @@ fn conform_values() {
     );
     assert_eq!(CimValue::Uint16(7).as_u64(), Some(7));
 }
+
+#[test]
+fn instance_properties_iterate_in_order() {
+    let instance = widget_instance();
+    let names: Vec<_> = instance.properties().map(|(name, _)| name).collect();
+    let expected: Vec<_> = instance.class.properties.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, expected);
+    for (name, value) in instance.properties() {
+        assert_eq!(value, instance.get(name));
+    }
+}

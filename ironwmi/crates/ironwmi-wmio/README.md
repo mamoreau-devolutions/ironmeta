@@ -11,7 +11,7 @@ in the object arrays of [MS-WMI], with qualifiers, properties, methods and CIM v
   qualifiers, properties with their NdTable flags and default values) and `Method` (qualifiers and the
   `__PARAMETERS` input and output signatures).
 - Instances: `InstanceType` (class part and `InstancePart`: class name, values, instance and property
-  qualifiers); `InstanceType::get` resolves class defaults. `ClassType::spawn_instance` and
+  qualifiers); `InstanceType::get` resolves class defaults and `InstanceType::properties` iterates over the values. `ClassType::spawn_instance` and
   `Method::input_parameters` create instances to fill with `InstanceType::set`, which checks and converts
   the type of the value (`CimValue::conform`).
 - `ObjectPath` builds relative object paths (`Class.Key="value"`, `Class=@`) with WMI escaping, and

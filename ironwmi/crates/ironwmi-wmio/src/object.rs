@@ -144,6 +144,15 @@ impl InstanceType {
         Self { class, instance }
     }
 
+    /// The properties of the instance, in property order, with their effective values (as
+    /// [`InstanceType::get`]).
+    pub fn properties(&self) -> impl Iterator<Item = (&str, Option<&CimValue>)> {
+        self.class
+            .properties
+            .iter()
+            .map(|property| (property.name.as_str(), self.get(&property.name)))
+    }
+
     /// The name of the class of the instance.
     pub fn class_name(&self) -> &str {
         &self.instance.class_name
