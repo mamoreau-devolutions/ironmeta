@@ -7,7 +7,7 @@ use ironwmi_connector::{
     DeleteInstance, ExecMethod, GetObject, InstanceEnum, Login, Page, PutInstance, Query, QueryEnumeration,
     SmartEnumeration,
 };
-use ironwmi_pdu::{CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_FETCH_SMART_ENUM, IID_IWBEM_LEVEL1_LOGIN};
+use ironwmi_pdu::{CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_FETCH_SMART_ENUM, IID_IWBEM_LEVEL1_LOGIN, WbemContext};
 use ironwmi_wmio::{ClassType, Encoding, EncodingUnit, InstanceType};
 
 use crate::error::{Error, Result};
@@ -19,6 +19,7 @@ pub struct WmiClient {
     services: ComObject,
     namespace: String,
     smart_enum: bool,
+    context: Option<WbemContext>,
 }
 
 impl WmiClient {
@@ -45,6 +46,7 @@ impl WmiClient {
             services: result?,
             namespace: login.namespace,
             smart_enum: true,
+            context: None,
         })
     }
 
@@ -52,6 +54,20 @@ impl WmiClient {
     /// offers it, which sends each class once per enumeration; on by default.
     pub fn set_smart_enum(&mut self, enabled: bool) {
         self.smart_enum = enabled;
+    }
+
+    /// The `IWbemContext` sent with the calls of this client whose request has none; `None` by default.
+    pub fn set_context(&mut self, context: Option<WbemContext>) {
+        self.context = context;
+    }
+
+    pub fn context(&self) -> Option<&WbemContext> {
+        self.context.as_ref()
+    }
+
+    /// `context` if set, otherwise the context of the client.
+    fn context_or_default(&self, context: &Option<WbemContext>) -> Option<WbemContext> {
+        context.clone().or_else(|| self.context.clone())
     }
 
     pub fn namespace(&self) -> &str {
@@ -64,6 +80,10 @@ impl WmiClient {
 
     /// Starts a WQL query; read the results with [`QueryResults::next_page`].
     pub async fn exec_query(&self, query: &Query, batch_size: u32) -> Result<QueryResults> {
+        let query = Query {
+            context: self.context_or_default(&query.context),
+            ..query.clone()
+        };
         let response = self.services.call(Query::OPNUM, &query.request(&orpc_this())?).await?;
         self.enumerate(&Query::response(&response)?, batch_size).await
     }
@@ -71,6 +91,10 @@ impl WmiClient {
     /// Enumerates the instances of `class` (`CreateInstanceEnum`); read the results with
     /// [`QueryResults::next_page`].
     pub async fn instance_enum(&self, request: &InstanceEnum, batch_size: u32) -> Result<QueryResults> {
+        let request = InstanceEnum {
+            context: self.context_or_default(&request.context),
+            ..request.clone()
+        };
         let response = self
             .services
             .call(InstanceEnum::OPNUM, &request.request(&orpc_this())?)
@@ -114,7 +138,8 @@ impl WmiClient {
 
     /// The class or instance at `path` (`GetObject`).
     pub async fn get_object(&self, path: &str) -> Result<EncodingUnit> {
-        let request = GetObject::new(path);
+        let mut request = GetObject::new(path);
+        request.context = self.context.clone();
         let response = self
             .services
             .call(GetObject::OPNUM, &request.request(&orpc_this())?)
@@ -151,7 +176,8 @@ impl WmiClient {
         method: &str,
         input: Option<InstanceType>,
     ) -> Result<Option<InstanceType>> {
-        let request = ExecMethod::new(path, method, input);
+        let mut request = ExecMethod::new(path, method, input);
+        request.context = self.context.clone();
         let response = self
             .services
             .call(ExecMethod::OPNUM, &request.request(&orpc_this())?)
@@ -161,6 +187,10 @@ impl WmiClient {
 
     /// Creates or updates an instance (`PutInstance`), according to the flags of `request`.
     pub async fn put_instance(&self, request: &PutInstance) -> Result<()> {
+        let request = PutInstance {
+            context: self.context_or_default(&request.context),
+            ..request.clone()
+        };
         let response = self
             .services
             .call(PutInstance::OPNUM, &request.request(&orpc_this())?)
@@ -170,7 +200,8 @@ impl WmiClient {
 
     /// Deletes the instance at `path` (`DeleteInstance`).
     pub async fn delete_instance(&self, path: &str) -> Result<()> {
-        let request = DeleteInstance::new(path);
+        let mut request = DeleteInstance::new(path);
+        request.context = self.context.clone();
         let response = self
             .services
             .call(DeleteInstance::OPNUM, &request.request(&orpc_this())?)

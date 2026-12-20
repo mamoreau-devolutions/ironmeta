@@ -10,8 +10,8 @@ classes and instances) is tested against the examples of [MS-WMIO]. Over DCOM, t
 results through the network-optimized enumerator (`IWbemWCOSmartEnum`, falling back to
 `IEnumWbemClassObject::Next`), decoding each object. It gets classes and instances
 (`GetObject`), calls methods (`ExecMethod`, such as `Win32_Process.Create`), creates, updates and deletes
-instances (`PutInstance`, `DeleteInstance`) and enumerates instances (`CreateInstanceEnum`). Asynchronous
-calls, `IWbemCallResult`, contexts, class changes, the WS-Management transport and a test server are not
+instances (`PutInstance`, `DeleteInstance`) and enumerates instances (`CreateInstanceEnum`), with an optional
+`IWbemContext` on every call. Asynchronous calls, `IWbemCallResult`, class changes, the WS-Management transport and a test server are not
 done yet.
 
 ```rust,ignore

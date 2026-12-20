@@ -1,7 +1,7 @@
 //! Stubs of the synchronous object calls of `IWbemServices`: `GetObject`, `PutInstance`, `DeleteInstance`,
 //! `CreateClassEnum`, `CreateInstanceEnum` and `ExecMethod` ([MS-WMI] 3.1.4.3).
 //!
-//! Calls are made without context (`pCtx` NULL) and without `IWbemCallResult` (`ppCallResult` NULL), so
+//! Calls are made with an optional context (`pCtx`) and without `IWbemCallResult` (`ppCallResult` NULL), so
 //! that the server answers synchronously; do not pass [`flags::RETURN_IMMEDIATELY`](crate::flags) to them.
 
 use ironmsrpc_core::{DecodeResult, EncodeError, EncodeResult};
@@ -11,6 +11,7 @@ use ironwmi_wmio::{EncodingUnit, encode_vec};
 
 use crate::bstr::Bstr;
 use crate::calls::class_object_from_interface;
+use crate::context::WbemContext;
 use crate::status::WbemStatus;
 use crate::{CLSID_WBEM_CLASS_OBJECT_UNMARSHALER, IID_IWBEM_CLASS_OBJECT};
 
@@ -28,9 +29,9 @@ pub fn class_object_interface(object: &EncodingUnit) -> EncodeResult<MInterfaceP
     }))
 }
 
-/// `[in] IWbemContext* pCtx`: NULL.
-fn no_context(e: &mut NdrEncoder) -> EncodeResult<()> {
-    e.write_value(&None::<MInterfacePointer>)
+/// `[in] IWbemContext* pCtx`.
+pub(crate) fn write_context(e: &mut NdrEncoder, context: Option<&WbemContext>) -> EncodeResult<()> {
+    e.write_value(&context.map(WbemContext::to_interface).transpose()?)
 }
 
 /// `[in, out, unique] IWbemClassObject**` that asks for the object: a pointer to a NULL interface pointer.
@@ -45,11 +46,16 @@ fn no_call_result(e: &mut NdrEncoder) -> EncodeResult<()> {
 
 /// The stub of `IWbemServices::GetObject`: the class or instance at `path`, such as `Win32_Process` or
 /// `Win32_Process.Handle="4"`.
-pub fn get_object_request(orpc_this: &OrpcThis, path: &str, flags: i32) -> EncodeResult<Vec<u8>> {
+pub fn get_object_request(
+    orpc_this: &OrpcThis,
+    path: &str,
+    flags: i32,
+    context: Option<&WbemContext>,
+) -> EncodeResult<Vec<u8>> {
     orpc_request(orpc_this, |e| {
         Bstr::from(path).write(e)?;
         e.write_i32(flags);
-        no_context(e)?;
+        write_context(e, context)?;
         object_out(e)?;
         no_call_result(e)
     })
@@ -58,44 +64,64 @@ pub fn get_object_request(orpc_this: &OrpcThis, path: &str, flags: i32) -> Encod
 /// The stub of `IWbemServices::PutInstance`: creates or updates `instance`, according to `flags`
 /// ([`CREATE_OR_UPDATE`](crate::flags::CREATE_OR_UPDATE), [`UPDATE_ONLY`](crate::flags::UPDATE_ONLY),
 /// [`CREATE_ONLY`](crate::flags::CREATE_ONLY)).
-pub fn put_instance_request(orpc_this: &OrpcThis, instance: &EncodingUnit, flags: i32) -> EncodeResult<Vec<u8>> {
+pub fn put_instance_request(
+    orpc_this: &OrpcThis,
+    instance: &EncodingUnit,
+    flags: i32,
+    context: Option<&WbemContext>,
+) -> EncodeResult<Vec<u8>> {
     let pointer = class_object_interface(instance)?;
     orpc_request(orpc_this, |e| {
         e.write_value(&Some(pointer))?;
         e.write_i32(flags);
-        no_context(e)?;
+        write_context(e, context)?;
         no_call_result(e)
     })
 }
 
 /// The stub of `IWbemServices::DeleteInstance`: deletes the instance at `path`.
-pub fn delete_instance_request(orpc_this: &OrpcThis, path: &str, flags: i32) -> EncodeResult<Vec<u8>> {
+pub fn delete_instance_request(
+    orpc_this: &OrpcThis,
+    path: &str,
+    flags: i32,
+    context: Option<&WbemContext>,
+) -> EncodeResult<Vec<u8>> {
     orpc_request(orpc_this, |e| {
         Bstr::from(path).write(e)?;
         e.write_i32(flags);
-        no_context(e)?;
+        write_context(e, context)?;
         no_call_result(e)
     })
 }
 
-fn enum_request(orpc_this: &OrpcThis, class: &str, flags: i32) -> EncodeResult<Vec<u8>> {
+fn enum_request(orpc_this: &OrpcThis, class: &str, flags: i32, context: Option<&WbemContext>) -> EncodeResult<Vec<u8>> {
     orpc_request(orpc_this, |e| {
         Bstr::from(class).write(e)?;
         e.write_i32(flags);
-        no_context(e)
+        write_context(e, context)
     })
 }
 
 /// The stub of `IWbemServices::CreateClassEnum`: the subclasses of `superclass` (all classes when empty).
 /// The response is an [`InterfaceResponse`](crate::InterfaceResponse) carrying an `IEnumWbemClassObject`.
-pub fn create_class_enum_request(orpc_this: &OrpcThis, superclass: &str, flags: i32) -> EncodeResult<Vec<u8>> {
-    enum_request(orpc_this, superclass, flags)
+pub fn create_class_enum_request(
+    orpc_this: &OrpcThis,
+    superclass: &str,
+    flags: i32,
+    context: Option<&WbemContext>,
+) -> EncodeResult<Vec<u8>> {
+    enum_request(orpc_this, superclass, flags, context)
 }
 
 /// The stub of `IWbemServices::CreateInstanceEnum`: the instances of `class`. The response is an
 /// [`InterfaceResponse`](crate::InterfaceResponse) carrying an `IEnumWbemClassObject`.
-pub fn create_instance_enum_request(orpc_this: &OrpcThis, class: &str, flags: i32) -> EncodeResult<Vec<u8>> {
-    enum_request(orpc_this, class, flags)
+pub fn create_instance_enum_request(
+    orpc_this: &OrpcThis,
+    class: &str,
+    flags: i32,
+    context: Option<&WbemContext>,
+) -> EncodeResult<Vec<u8>> {
+    enum_request(orpc_this, class, flags, context)
 }
 
 /// The stub of `IWbemServices::ExecMethod`: calls `method` on the class or instance at `path`, with
@@ -106,13 +132,14 @@ pub fn exec_method_request(
     method: &str,
     flags: i32,
     input: Option<&EncodingUnit>,
+    context: Option<&WbemContext>,
 ) -> EncodeResult<Vec<u8>> {
     let input = input.map(class_object_interface).transpose()?;
     orpc_request(orpc_this, |e| {
         Bstr::from(path).write(e)?;
         Bstr::from(method).write(e)?;
         e.write_i32(flags);
-        no_context(e)?;
+        write_context(e, context)?;
         e.write_value(&input)?;
         object_out(e)?;
         no_call_result(e)
@@ -202,14 +229,14 @@ mod tests {
     fn requests_end_with_out_pointers() {
         let this = OrpcThis::new(Uuid::new(1, 0, 0, [0; 8]));
         // pCtx NULL, ppObject -> NULL, ppCallResult NULL.
-        let get = get_object_request(&this, "Win32_Process", 0).unwrap();
+        let get = get_object_request(&this, "Win32_Process", 0, None).unwrap();
         assert_eq!(get[get.len() - 16..get.len() - 12], [0, 0, 0, 0]);
         assert_ne!(get[get.len() - 12..get.len() - 8], [0, 0, 0, 0]);
         assert_eq!(get[get.len() - 8..], [0; 8]);
-        let delete = delete_instance_request(&this, "Win32_Environment.Name=\"X\"", 0).unwrap();
+        let delete = delete_instance_request(&this, "Win32_Environment.Name=\"X\"", 0, None).unwrap();
         assert_eq!(delete[delete.len() - 8..], [0; 8]);
-        let method = exec_method_request(&this, "Win32_Process", "Create", 0, Some(&sample())).unwrap();
-        let put = put_instance_request(&this, &sample(), crate::flags::CREATE_ONLY).unwrap();
+        let method = exec_method_request(&this, "Win32_Process", "Create", 0, Some(&sample()), None).unwrap();
+        let put = put_instance_request(&this, &sample(), crate::flags::CREATE_ONLY, None).unwrap();
         assert!(method.len() > put.len());
     }
 

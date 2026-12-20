@@ -10,13 +10,16 @@ use ironwmi_pdu::{
 use ironwmi_wmio::{Encoding, EncodingUnit, InstanceType};
 
 use crate::error::{Error, Result, check};
+use ironwmi_pdu::WbemContext;
 
 /// A WQL query, run semisynchronously with a forward-only enumerator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Query {
     pub text: String,
     /// `lFlags` of `ExecQuery`: `RETURN_IMMEDIATELY | FORWARD_ONLY` by default.
     pub flags: i32,
+    /// The `IWbemContext` sent with the call.
+    pub context: Option<WbemContext>,
 }
 
 impl Query {
@@ -26,12 +29,19 @@ impl Query {
         Self {
             text: text.into(),
             flags: flags::RETURN_IMMEDIATELY | flags::FORWARD_ONLY,
+            context: None,
         }
     }
 
     /// The stub of the `ExecQuery` request.
     pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
-        Ok(exec_query_request(orpc_this, "WQL", &self.text, self.flags)?)
+        Ok(exec_query_request(
+            orpc_this,
+            "WQL",
+            &self.text,
+            self.flags,
+            self.context.as_ref(),
+        )?)
     }
 
     /// The `IEnumWbemClassObject` reference of the response; the caller owns its references.

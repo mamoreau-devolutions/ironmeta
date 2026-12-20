@@ -16,6 +16,8 @@ Object calls, each a request builder and a response parser: `GetObject` (a class
 `ExecMethod` (input parameters → output parameters), `PutInstance`, `DeleteInstance`, and `InstanceEnum`
 (`CreateInstanceEnum`, read with a `QueryEnumeration`).
 
+Each call step has a `context: Option<WbemContext>` field, sent as `pCtx`.
+
 Failure HRESULTs become `Error::Wbem` with their `WBEMSTATUS` name.
 
 This crate performs no I/O.

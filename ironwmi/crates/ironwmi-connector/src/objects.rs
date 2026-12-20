@@ -10,12 +10,15 @@ use ironwmi_pdu::{
 use ironwmi_wmio::{EncodingUnit, InstanceType};
 
 use crate::error::{Error, Result, check};
+use ironwmi_pdu::WbemContext;
 
 /// `IWbemServices::GetObject`: a class (`Win32_Process`) or an instance (`Win32_Process.Handle="4"`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GetObject {
     pub path: String,
     pub flags: i32,
+    /// The `IWbemContext` sent with the call.
+    pub context: Option<WbemContext>,
 }
 
 impl GetObject {
@@ -25,11 +28,17 @@ impl GetObject {
         Self {
             path: path.into(),
             flags: 0,
+            context: None,
         }
     }
 
     pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
-        Ok(get_object_request(orpc_this, &self.path, self.flags)?)
+        Ok(get_object_request(
+            orpc_this,
+            &self.path,
+            self.flags,
+            self.context.as_ref(),
+        )?)
     }
 
     pub fn response(stub: &[u8]) -> Result<EncodingUnit> {
@@ -52,6 +61,8 @@ pub struct ExecMethod {
     /// [`Method::input_parameters`](ironwmi_wmio::Method::input_parameters)).
     pub input: Option<EncodingUnit>,
     pub flags: i32,
+    /// The `IWbemContext` sent with the call.
+    pub context: Option<WbemContext>,
 }
 
 impl ExecMethod {
@@ -63,6 +74,7 @@ impl ExecMethod {
             method: method.into(),
             input: input.map(EncodingUnit::from),
             flags: 0,
+            context: None,
         }
     }
 
@@ -73,6 +85,7 @@ impl ExecMethod {
             &self.method,
             self.flags,
             self.input.as_ref(),
+            self.context.as_ref(),
         )?)
     }
 
@@ -97,6 +110,8 @@ pub struct PutInstance {
     pub instance: EncodingUnit,
     /// [`flags::CREATE_OR_UPDATE`] by default.
     pub flags: i32,
+    /// The `IWbemContext` sent with the call.
+    pub context: Option<WbemContext>,
 }
 
 impl PutInstance {
@@ -106,11 +121,17 @@ impl PutInstance {
         Self {
             instance: instance.into(),
             flags: flags::CREATE_OR_UPDATE,
+            context: None,
         }
     }
 
     pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
-        Ok(put_instance_request(orpc_this, &self.instance, self.flags)?)
+        Ok(put_instance_request(
+            orpc_this,
+            &self.instance,
+            self.flags,
+            self.context.as_ref(),
+        )?)
     }
 
     pub fn response(stub: &[u8]) -> Result<()> {
@@ -119,10 +140,12 @@ impl PutInstance {
 }
 
 /// `IWbemServices::DeleteInstance`: deletes the instance at a path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DeleteInstance {
     pub path: String,
     pub flags: i32,
+    /// The `IWbemContext` sent with the call.
+    pub context: Option<WbemContext>,
 }
 
 impl DeleteInstance {
@@ -132,11 +155,17 @@ impl DeleteInstance {
         Self {
             path: path.into(),
             flags: 0,
+            context: None,
         }
     }
 
     pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
-        Ok(delete_instance_request(orpc_this, &self.path, self.flags)?)
+        Ok(delete_instance_request(
+            orpc_this,
+            &self.path,
+            self.flags,
+            self.context.as_ref(),
+        )?)
     }
 
     pub fn response(stub: &[u8]) -> Result<()> {
@@ -146,11 +175,13 @@ impl DeleteInstance {
 
 /// `IWbemServices::CreateInstanceEnum`: the instances of a class (and of its subclasses unless
 /// [`flags::SHALLOW`]), read with a [`QueryEnumeration`](crate::QueryEnumeration).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InstanceEnum {
     pub class: String,
     /// `RETURN_IMMEDIATELY | FORWARD_ONLY` by default.
     pub flags: i32,
+    /// The `IWbemContext` sent with the call.
+    pub context: Option<WbemContext>,
 }
 
 impl InstanceEnum {
@@ -160,11 +191,17 @@ impl InstanceEnum {
         Self {
             class: class.into(),
             flags: flags::RETURN_IMMEDIATELY | flags::FORWARD_ONLY,
+            context: None,
         }
     }
 
     pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
-        Ok(create_instance_enum_request(orpc_this, &self.class, self.flags)?)
+        Ok(create_instance_enum_request(
+            orpc_this,
+            &self.class,
+            self.flags,
+            self.context.as_ref(),
+        )?)
     }
 
     /// The `IEnumWbemClassObject` reference of the response; the caller owns its references.

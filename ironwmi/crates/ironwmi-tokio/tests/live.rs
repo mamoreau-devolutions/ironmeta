@@ -211,3 +211,57 @@ async fn smart_enumeration() {
     assert_eq!(smart, standard);
     client.close().await.expect("close");
 }
+
+const HKEY_LOCAL_MACHINE: u32 = 0x8000_0002;
+
+async fn registry(client: &WmiClient, method: &str, key: &str) -> ironwmi_tokio::wmio::InstanceType {
+    let class = client.get_class("StdRegProv").await.expect("StdRegProv");
+    let mut input = class.method(method).expect("method").input_parameters().expect("input");
+    input
+        .set("hDefKey", CimValue::Uint32(HKEY_LOCAL_MACHINE))
+        .expect("hDefKey");
+    input
+        .set("sSubKeyName", CimValue::String(key.into()))
+        .expect("sSubKeyName");
+    client
+        .exec_method("StdRegProv", method, Some(input))
+        .await
+        .expect("StdRegProv")
+        .expect("output")
+}
+
+/// An `IWbemContext` asking for the 32-bit registry provider: a key it creates under `SOFTWARE` lands in
+/// the 32-bit view (`SOFTWARE\WOW6432Node`) of a 64-bit server.
+#[tokio::test(flavor = "multi_thread")]
+async fn context_selects_provider_architecture() {
+    use ironwmi_tokio::{ContextValue, WbemContext};
+
+    let Some(mut client) = connect().await else { return };
+    let name = format!("IronWmiTest{}", std::process::id());
+    let wow32 = WbemContext::new(context_guid())
+        .with("__ProviderArchitecture", ContextValue::I4(32))
+        .with("__RequiredArchitecture", ContextValue::Bool(true));
+
+    client.set_context(Some(wow32.clone()));
+    let created = registry(&client, "CreateKey", &format!("SOFTWARE\\{name}")).await;
+    assert_eq!(created.get("ReturnValue").and_then(CimValue::as_u64), Some(0));
+
+    client.set_context(None);
+    let listed = registry(&client, "EnumKey", "SOFTWARE\\WOW6432Node").await;
+    let Some(CimValue::Array(names)) = listed.get("sNames") else {
+        panic!("no sNames")
+    };
+    assert!(
+        names.iter().any(|n| n.as_str() == Some(name.as_str())),
+        "{name} not in WOW6432Node"
+    );
+
+    client.set_context(Some(wow32));
+    let deleted = registry(&client, "DeleteKey", &format!("SOFTWARE\\{name}")).await;
+    assert_eq!(deleted.get("ReturnValue").and_then(CimValue::as_u64), Some(0));
+    client.close().await.expect("close");
+}
+
+fn context_guid() -> ironwmi_tokio::pdu::Uuid {
+    ironwmi_tokio::pdu::Uuid::new(std::process::id(), 0x1BE, 0x11F1, *b"ironwmi!")
+}

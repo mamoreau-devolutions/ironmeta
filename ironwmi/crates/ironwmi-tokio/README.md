@@ -26,6 +26,9 @@ let output = client.exec_method("Win32_Process", "Create", Some(input)).await?;
  The WS-Management transport (through
 ironposh) is not implemented yet.
 
+`WmiClient::set_context` sets the `IWbemContext` sent with every call whose request has none, for example
+`__ProviderArchitecture` 32 to reach the 32-bit view of the registry through `StdRegProv`.
+
 Live tests (`tests/live.rs`: a query, paging, `Win32_Process.Create` and `Terminate`, `PutInstance` and
 `DeleteInstance` of a system environment variable, `CreateInstanceEnum`) run when `IRONWMI_TEST_SERVER`, `IRONWMI_TEST_USER` and `IRONWMI_TEST_PASSWORD`
 are set.

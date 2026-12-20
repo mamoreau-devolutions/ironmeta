@@ -9,6 +9,13 @@ pub const CLSID_WBEM_LEVEL1_LOGIN: Uuid = Uuid::new(
     0x11D0,
     [0xA0, 0x75, 0x00, 0xC0, 0x4F, 0xB6, 0x88, 0x20],
 );
+/// The unmarshaler CLSID of custom-marshaled `IWbemContext` references ([MS-WMI] 2.2.13).
+pub const CLSID_WBEM_CONTEXT_UNMARSHALER: Uuid = Uuid::new(
+    0x674B_6698,
+    0xEE92,
+    0x11D0,
+    [0xAD, 0x71, 0x00, 0xC0, 0x4F, 0xD8, 0xFD, 0xFF],
+);
 /// The unmarshaler CLSID of custom-marshaled `IWbemClassObject` references ([MS-WMI] 2.2.4).
 pub const CLSID_WBEM_CLASS_OBJECT_UNMARSHALER: Uuid = Uuid::new(
     0x4590_F812,

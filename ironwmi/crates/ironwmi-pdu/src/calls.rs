@@ -9,6 +9,7 @@ use ironmsrpc_ndr::{ConformantVaryingArray, NdrDecoder, WideString};
 use ironwmi_wmio::{Decode as _, EncodingUnit, ReadCursor};
 
 use crate::bstr::Bstr;
+use crate::context::WbemContext;
 use crate::status::WbemStatus;
 
 /// The stub of `IWbemLevel1Login::NTLMLogin`: log in to `namespace` (such as `//./root/cimv2`), with an
@@ -22,14 +23,20 @@ pub fn ntlm_login_request(orpc_this: &OrpcThis, namespace: &str, locale: Option<
     })
 }
 
-/// The stub of `IWbemServices::ExecQuery` with no context; `flags` are those of
+/// The stub of `IWbemServices::ExecQuery`; `flags` are those of
 /// [`flags`](crate::flags).
-pub fn exec_query_request(orpc_this: &OrpcThis, language: &str, query: &str, flags: i32) -> EncodeResult<Vec<u8>> {
+pub fn exec_query_request(
+    orpc_this: &OrpcThis,
+    language: &str,
+    query: &str,
+    flags: i32,
+    context: Option<&WbemContext>,
+) -> EncodeResult<Vec<u8>> {
     orpc_request(orpc_this, |e| {
         Bstr::from(language).write(e)?;
         Bstr::from(query).write(e)?;
         e.write_i32(flags);
-        e.write_value(&None::<MInterfacePointer>)
+        crate::services::write_context(e, context)
     })
 }
 
@@ -170,7 +177,7 @@ mod tests {
         let login = ntlm_login_request(&this, "//./root/cimv2", None).unwrap();
         let namespace: Vec<u8> = "//./root/cimv2".encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert!(login.windows(namespace.len()).any(|w| w == namespace));
-        let query = exec_query_request(&this, "WQL", "SELECT * FROM Win32_OperatingSystem", 0x30).unwrap();
+        let query = exec_query_request(&this, "WQL", "SELECT * FROM Win32_OperatingSystem", 0x30, None).unwrap();
         assert!(query.len() > login.len());
         let next = enum_next_request(&this, -1, 10).unwrap();
         assert_eq!(next[next.len() - 8..], [0xFF, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0]);
