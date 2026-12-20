@@ -180,6 +180,16 @@ fn bind_windows_like(config: BindConfig) -> Association {
     }
 }
 
+fn contexts_of(pdu: &Pdu) -> Vec<(u16, SyntaxId, Vec<SyntaxId>)> {
+    let (PduBody::Bind(bind) | PduBody::AlterContext(bind)) = &pdu.body else {
+        panic!("{pdu:?}")
+    };
+    bind.contexts
+        .iter()
+        .map(|c| (c.context_id, c.abstract_syntax, c.transfer_syntaxes.clone()))
+        .collect()
+}
+
 #[test]
 fn bind_offers_both_syntaxes_and_prefers_ndr64() {
     let mut binder = Binder::new(BindConfig::new(vec![IFACE_A, IFACE_B])).unwrap();
@@ -187,40 +197,46 @@ fn bind_offers_both_syntaxes_and_prefers_ndr64() {
     assert_eq!(bind.call_id, 1);
     assert_eq!(bind.flags, PfcFlags::SINGLE_FRAG);
     assert!(bind.auth.is_none());
-    let PduBody::Bind(bind) = bind.body else { panic!() };
-    let offered: Vec<_> = bind
-        .contexts
-        .iter()
-        .map(|c| (c.context_id, c.abstract_syntax, c.transfer_syntaxes.clone()))
-        .collect();
+    // The bind holds the first interface only.
     let btfn = SyntaxId::bind_time_feature_negotiation(BindTimeFeatures::all());
     assert_eq!(
-        offered,
+        contexts_of(&bind),
         vec![
             (0, IFACE_A, vec![NDR20]),
             (1, IFACE_A, vec![NDR64]),
-            (2, IFACE_B, vec![NDR20]),
-            (3, IFACE_B, vec![NDR64]),
-            (4, IFACE_A, vec![btfn]),
+            (2, IFACE_A, vec![btfn]),
         ]
     );
-
-    // IFACE_A in NDR64; IFACE_B only in NDR20.
     let ack = bind_ack(vec![
-        ContextResult::accepted(NDR20),
-        ContextResult::accepted(NDR64),
-        ContextResult::accepted(NDR20),
         ContextResult::rejected(ProviderReason::PROPOSED_TRANSFER_SYNTAXES_NOT_SUPPORTED),
+        ContextResult::accepted(NDR64),
         ContextResult::negotiate_ack(BindTimeFeatures::SECURITY_CONTEXT_MULTIPLEXING),
     ]);
-    let BindStep::Done { auth3, association } = binder.step(&server_pdu(Pdu::new(1, PduBody::BindAck(ack)))).unwrap()
+    // Then an alter_context adds the second.
+    let BindStep::Send(pdus) = binder.step(&server_pdu(Pdu::new(1, PduBody::BindAck(ack)))).unwrap() else {
+        panic!()
+    };
+    assert_eq!(pdus.len(), 1);
+    let alter = decode(&pdus[0]);
+    assert_eq!(alter.call_id, 1);
+    assert_eq!(
+        contexts_of(&alter),
+        vec![(3, IFACE_B, vec![NDR20]), (4, IFACE_B, vec![NDR64])]
+    );
+    let response = bind_ack(vec![
+        ContextResult::accepted(NDR20),
+        ContextResult::rejected(ProviderReason::PROPOSED_TRANSFER_SYNTAXES_NOT_SUPPORTED),
+    ]);
+    let BindStep::Done { auth3, association } = binder
+        .step(&server_pdu(Pdu::new(1, PduBody::AlterContextResponse(response))))
+        .unwrap()
     else {
         panic!()
     };
     assert!(auth3.is_none());
     assert_eq!(association.context(&IFACE_A).unwrap().context_id, 1);
     assert_eq!(association.context(&IFACE_A).unwrap().syntax, NdrSyntax::Ndr64);
-    assert_eq!(association.context(&IFACE_B).unwrap().context_id, 2);
+    assert_eq!(association.context(&IFACE_B).unwrap().context_id, 3);
     assert_eq!(association.context(&IFACE_B).unwrap().syntax, NdrSyntax::Ndr20);
     assert_eq!(
         association.bind_time_features(),
@@ -229,6 +245,30 @@ fn bind_offers_both_syntaxes_and_prefers_ndr64() {
     assert_eq!(association.assoc_group_id(), 0x1AD0);
     assert_eq!(association.secondary_address(), "135");
     assert_eq!(association.auth_level(), AuthLevel::NONE);
+}
+
+#[test]
+fn rejected_additional_interface_is_left_out() {
+    let mut binder = Binder::new(BindConfig::new(vec![IFACE_A, IFACE_B]).with_ndr64(false)).unwrap();
+    binder.start().unwrap();
+    let ack = bind_ack(vec![
+        ContextResult::accepted(NDR20),
+        ContextResult::negotiate_ack(BindTimeFeatures::all()),
+    ]);
+    let BindStep::Send(_) = binder.step(&server_pdu(Pdu::new(1, PduBody::BindAck(ack)))).unwrap() else {
+        panic!()
+    };
+    let response = bind_ack(vec![ContextResult::rejected(
+        ProviderReason::ABSTRACT_SYNTAX_NOT_SUPPORTED,
+    )]);
+    let BindStep::Done { association, .. } = binder
+        .step(&server_pdu(Pdu::new(1, PduBody::AlterContextResponse(response))))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(association.context(&IFACE_A).is_some());
+    assert!(association.context(&IFACE_B).is_none());
 }
 
 #[test]
@@ -343,6 +383,38 @@ fn three_leg_authentication_ends_with_auth3() {
 }
 
 #[test]
+fn auth3_precedes_the_alter_context_of_another_interface() {
+    let config = BindConfig::new(vec![IFACE_A, IFACE_B]);
+    let mut binder = Binder::with_security(config, Box::new(MockProvider::three_leg())).unwrap();
+    binder.start().unwrap();
+    let ack = Pdu::new(1, PduBody::BindAck(bind_ack(accept_ndr64()))).with_auth(auth(AuthType::WINNT, b"CHALLENGE"));
+    let BindStep::Send(pdus) = binder.step(&server_pdu(ack)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(pdus.len(), 2);
+    assert_eq!(decode(&pdus[0]).body, PduBody::Auth3);
+    let alter = decode(&pdus[1]);
+    // Interfaces are added without authentication: the association's security context covers them.
+    assert!(alter.auth.is_none());
+    assert_eq!(contexts_of(&alter)[0].1, IFACE_B);
+    let response = bind_ack(vec![
+        ContextResult::rejected(ProviderReason::PROPOSED_TRANSFER_SYNTAXES_NOT_SUPPORTED),
+        ContextResult::accepted(NDR64),
+    ]);
+    let BindStep::Done {
+        auth3: None,
+        association,
+    } = binder
+        .step(&server_pdu(Pdu::new(1, PduBody::AlterContextResponse(response))))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(association.context(&IFACE_B).unwrap().context_id, 4);
+    assert_eq!(association.auth_level(), AuthLevel::PKT_PRIVACY);
+}
+
+#[test]
 fn four_leg_authentication_uses_alter_context() {
     let config = BindConfig {
         header_signing: false,
@@ -355,10 +427,11 @@ fn four_leg_authentication_uses_alter_context() {
 
     let ack =
         Pdu::new(1, PduBody::BindAck(bind_ack(accept_ndr64()))).with_auth(auth(AuthType::GSS_NEGOTIATE, b"AP-REP"));
-    let BindStep::Send(alter) = binder.step(&server_pdu(ack)).unwrap() else {
+    let BindStep::Send(mut pdus) = binder.step(&server_pdu(ack)).unwrap() else {
         panic!()
     };
-    let alter = decode(&alter);
+    assert_eq!(pdus.len(), 1);
+    let alter = decode(&pdus.remove(0));
     let PduBody::AlterContext(body) = &alter.body else {
         panic!()
     };
@@ -620,7 +693,7 @@ fn protected_responses_are_checked() {
 #[test]
 fn alter_context_adds_interfaces() {
     let mut association = bind_windows_like(BindConfig::new(vec![IFACE_A]));
-    let alter = decode(&association.alter_context(&[IFACE_B], true).unwrap());
+    let alter = decode(&association.alter_context(IFACE_B, true).unwrap());
     assert_eq!(alter.call_id, 2);
     let PduBody::AlterContext(body) = &alter.body else {
         panic!()
@@ -628,7 +701,7 @@ fn alter_context_adds_interfaces() {
     // The bind used context IDs 0 to 2.
     let ids: Vec<_> = body.contexts.iter().map(|c| c.context_id).collect();
     assert_eq!(ids, vec![3, 4]);
-    assert!(association.alter_context(&[IFACE_B], true).is_err());
+    assert!(association.alter_context(IFACE_B, true).is_err());
 
     let response = bind_ack(vec![
         ContextResult::rejected(ProviderReason::PROPOSED_TRANSFER_SYNTAXES_NOT_SUPPORTED),

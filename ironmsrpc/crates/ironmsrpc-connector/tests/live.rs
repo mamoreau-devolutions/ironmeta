@@ -83,7 +83,7 @@ impl Connection {
         loop {
             let reply = self.receive();
             match binder.step(&reply).expect("bind step") {
-                BindStep::Send(pdu) => self.send(&pdu),
+                BindStep::Send(pdus) => pdus.iter().for_each(|pdu| self.send(pdu)),
                 BindStep::Done { auth3, association } => {
                     if let Some(auth3) = auth3 {
                         self.send(&auth3);

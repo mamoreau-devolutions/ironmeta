@@ -8,7 +8,8 @@ sequence are sans-I/O, and the I/O layer is a thin driver on top.
 (`ironmsrpc-ndr`), the connection-oriented PDUs (`ironmsrpc-pdu`) and the association state machine
 (`ironmsrpc-connector`: bind and alter context, NDR64 preference, bind time feature negotiation, NTLM, Kerberos
 and SPNEGO through sspi-rs, packet integrity and privacy with header signing, fragmentation and reassembly, and
-an endpoint mapper client). DCOM and the transports are not implemented yet.
+an endpoint mapper client) and DCOM (`ironmsrpc-dcom`: object references, activation through
+`IRemoteSCMActivator`, OXID resolution, `IRemUnknown`). The Tokio transports are not implemented yet.
 
 ## Planned scope
 
@@ -23,18 +24,23 @@ an endpoint mapper client). DCOM and the transports are not implemented yet.
 ## Testing
 
 ```sh
-cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector
+cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom
 ```
 
 The tests check round trips and known byte layouts: the examples of [MS-RPCE] section 4 (`RPC_UNICODE_STRING`,
 the NDR64 trailing gap), an srvsvc `NetrShareEnum` call in NDR20 and NDR64, endpoint mapper bind and bind_ack
 PDUs captured from Windows, authenticated PDUs and bind time feature negotiation. The connector is tested
 against a mock security provider: context selection, three-leg (auth3) and four-leg (alter_context)
-authentication, fragmentation, reassembly, sealing, tampering and downgrade detection, `ept_map` stubs.
+authentication, one alter_context per additional interface, fragmentation, reassembly, sealing, tampering and
+downgrade detection, `ept_map` stubs. The DCOM tests cover the `OBJREF` formats, `DUALSTRINGARRAY`, type
+serialization, the activation properties BLOB in both directions and the stubs of the object exporter and
+`IRemUnknown`.
 
 The live tests of `ironmsrpc-connector` (`tests/live.rs`) run an endpoint mapper lookup against a Windows
-domain controller, without authentication and with NTLM, Kerberos and SPNEGO at each authentication level. They
-pass without doing anything unless configured:
+domain controller, without authentication and with NTLM, Kerberos and SPNEGO at each authentication level. Those
+of `ironmsrpc-dcom` call `ServerAlive2`, activate the WMI service (`WbemLevel1Login`), resolve its OXID, and call
+`RemQueryInterface` and `RemRelease` on its exporter, with NTLM (any Windows host where the user is an
+administrator). They pass without doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -52,6 +58,8 @@ pass without doing anything unless configured:
   work at `PKT_PRIVACY` (the default) and `CONNECT`.
 - One security context per association (no security context multiplexing), and alter_context PDUs that add
   interfaces carry no authentication; client side only.
+- DCOM: client side only, no pinging state machine (the stubs of `SimplePing` are there, `ComplexPing` is not),
+  no `IActivation` (pre-5.6 servers).
 
 ## Crates
 
@@ -61,7 +69,7 @@ pass without doing anything unless configured:
 | `ironmsrpc-ndr` | NDR20 and NDR64 marshaling |
 | `ironmsrpc-pdu` | connection-oriented DCE/RPC PDUs |
 | `ironmsrpc-connector` | sans-I/O bind, authentication, packet protection, fragmentation; endpoint mapper |
-| `ironmsrpc-dcom` | [MS-DCOM]: object references, activation, OXID resolution (not implemented yet) |
+| `ironmsrpc-dcom` | [MS-DCOM]: object references, activation, OXID resolution, `IRemUnknown` |
 | `ironmsrpc-tokio` | Tokio transports (not implemented yet) |
 | `ironmsrpc` | meta crate |
 

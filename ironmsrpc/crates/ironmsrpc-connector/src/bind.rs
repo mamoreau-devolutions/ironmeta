@@ -1,5 +1,13 @@
-//! The bind exchange: bind and bind_ack, then the legs of the authentication (alter_context and
-//! alter_context_resp, or auth3) ([C706] 12.4, [MS-RPCE] 3.3.1.5.2 and 3.3.1.5.3).
+//! The bind exchange: bind and bind_ack, the legs of the authentication (alter_context and
+//! alter_context_resp, or auth3), then one alter_context per additional interface (\[C706\] 12.4,
+//! [MS-RPCE] 3.3.1.5.2, 3.3.1.5.3 and 3.3.1.5.6).
+//!
+//! The context elements of a bind or alter_context are the transfer syntaxes proposed for one interface: Windows
+//! accepts at most one of them ([MS-RPCE] 3.3.1.5.6) and rejects the contexts of a second interface. So the bind
+//! offers the first interface (in NDR20 and NDR64, with bind time feature negotiation), and each other interface
+//! gets an alter_context of its own.
+
+use std::collections::VecDeque;
 
 use ironmsrpc_core::{Decode as _, ReadCursor, encode_vec};
 use ironmsrpc_ndr::NdrSyntax;
@@ -19,8 +27,9 @@ const BIND_CALL_ID: u32 = 1;
 /// What the driver does next.
 #[derive(Debug)]
 pub enum BindStep {
-    /// Send this PDU and pass the server's answer to [`Binder::step`].
-    Send(Vec<u8>),
+    /// Send these PDUs in order, then pass the server's answer to [`Binder::step`]. Only the last one is
+    /// answered (an auth3 may precede it).
+    Send(Vec<Vec<u8>>),
     /// The association is ready. Send `auth3` first when there is one: the server does not answer it.
     Done {
         auth3: Option<Vec<u8>>,
@@ -32,7 +41,10 @@ pub enum BindStep {
 enum State {
     Initial,
     AwaitingBindAck,
-    AwaitingAlterContextResponse,
+    /// A leg of the authentication was sent in an alter_context.
+    AwaitingAuthentication,
+    /// An alter_context that adds an interface was sent.
+    AwaitingInterface,
     Done,
 }
 
@@ -55,6 +67,13 @@ pub struct Binder {
     offers: Vec<Offer>,
     ack: Option<BindAck>,
     sign_header: bool,
+    /// The contexts accepted so far.
+    contexts: Vec<PresentationContext>,
+    /// Interfaces still to add with alter_context.
+    remaining: VecDeque<SyntaxId>,
+    /// The contexts of the alter_context in flight.
+    altering: Vec<ContextElement>,
+    next_context_id: u16,
 }
 
 impl Binder {
@@ -69,9 +88,9 @@ impl Binder {
     }
 
     fn build(config: BindConfig, security: Option<Box<dyn SecurityProvider>>) -> ConnectorResult<Self> {
-        if config.interfaces.is_empty() {
+        let Some((&first, others)) = config.interfaces.split_first() else {
             return Err(ConnectorError::config("no interface to bind"));
-        }
+        };
         let level = if security.is_some() {
             config.effective_auth_level()
         } else {
@@ -82,8 +101,10 @@ impl Binder {
                 "an authenticated bind needs a level of CONNECT or more",
             ));
         }
-        let offers = offers(&config)?;
+        let offers = offers(&config, first);
+        let remaining = others.iter().copied().collect();
         Ok(Self {
+            next_context_id: u16::try_from(offers.len()).unwrap_or(u16::MAX),
             config,
             security,
             level,
@@ -91,10 +112,13 @@ impl Binder {
             offers,
             ack: None,
             sign_header: false,
+            contexts: Vec::new(),
+            remaining,
+            altering: Vec::new(),
         })
     }
 
-    /// `true` when the next step may block (Kerberos talking to the KDC).
+    /// `true` when the steps may block (Kerberos talking to the KDC).
     pub fn is_authenticated(&self) -> bool {
         self.security.is_some()
     }
@@ -152,6 +176,7 @@ impl Binder {
                         self.offers.len()
                     )));
                 }
+                self.contexts = select_contexts(&self.offers, &ack.results)?;
                 self.sign_header = self.security.is_some()
                     && self.config.header_signing
                     && pdu.flags.contains(PfcFlags::SUPPORT_HEADER_SIGN);
@@ -162,8 +187,17 @@ impl Binder {
                 self.state = State::Done;
                 Err(ConnectorError::BindNak(nak.reject_reason))
             }
-            (State::AwaitingAlterContextResponse, PduBody::AlterContextResponse(_)) => {
-                self.continue_authentication(pdu.auth)
+            (State::AwaitingAuthentication, PduBody::AlterContextResponse(_)) => self.continue_authentication(pdu.auth),
+            (State::AwaitingInterface, PduBody::AlterContextResponse(ack)) => {
+                let offered = core::mem::take(&mut self.altering);
+                match select_altered(&offered, &ack.results) {
+                    Ok(added) => self.contexts.extend(added),
+                    Err(ConnectorError::NoContextAccepted) => {
+                        tracing::debug!(interface = ?offered.first().map(|c| c.abstract_syntax), "interface rejected");
+                    }
+                    Err(error) => return Err(error),
+                }
+                self.next_interface(None)
             }
             (_, PduBody::Fault(fault)) => {
                 self.state = State::Done;
@@ -183,7 +217,7 @@ impl Binder {
     /// Runs the next leg of the authentication with the server's token, if the context is not established.
     fn continue_authentication(&mut self, auth: Option<AuthVerifier>) -> ConnectorResult<BindStep> {
         let Some(security) = &mut self.security else {
-            return self.finish(None);
+            return self.next_interface(None);
         };
         let server_token = match auth {
             Some(auth) if auth.auth_type != security.auth_type() => {
@@ -196,8 +230,8 @@ impl Binder {
         };
         if server_token.is_empty() {
             // The context is established when the server has nothing more to say.
-            return if self.state == State::AwaitingAlterContextResponse {
-                self.finish(None)
+            return if self.state == State::AwaitingAuthentication {
+                self.next_interface(None)
             } else {
                 Err(ConnectorError::protocol("the bind_ack has no authentication token"))
             };
@@ -205,7 +239,7 @@ impl Binder {
         let output = security.step(Some(&server_token))?;
         if output.token.is_empty() {
             return if output.complete {
-                self.finish(None)
+                self.next_interface(None)
             } else {
                 Err(ConnectorError::protocol(
                     "the security provider needs more data but has nothing to send",
@@ -213,40 +247,55 @@ impl Binder {
             };
         }
         let auth = verifier(security.as_ref(), self.level, output.token);
+        if output.complete && security.auth_type() == AuthType::WINNT {
+            // Three-leg NTLM ends with auth3, which the server does not answer.
+            let pdu = Pdu::new(BIND_CALL_ID, PduBody::Auth3)
+                .with_flags(self.auth_flags())
+                .with_auth(auth);
+            return self.next_interface(Some(encode_vec(&pdu)?));
+        }
+        let contexts = self
+            .contexts
+            .iter()
+            .map(|c| ContextElement::new(c.context_id, c.interface, vec![SyntaxId::from(c.syntax)]))
+            .collect();
+        let pdu = Pdu::new(BIND_CALL_ID, PduBody::AlterContext(self.alter_body(contexts)))
+            .with_flags(self.auth_flags())
+            .with_auth(auth);
+        self.state = State::AwaitingAuthentication;
+        Ok(BindStep::Send(vec![encode_vec(&pdu)?]))
+    }
+
+    fn auth_flags(&self) -> PfcFlags {
         let mut flags = PfcFlags::SINGLE_FRAG;
         if self.sign_header {
             flags |= PfcFlags::SUPPORT_HEADER_SIGN;
         }
-        if output.complete && security.auth_type() == AuthType::WINNT {
-            // Three-leg NTLM ends with auth3, which the server does not answer.
-            let pdu = Pdu::new(BIND_CALL_ID, PduBody::Auth3).with_flags(flags).with_auth(auth);
-            return self.finish(Some(encode_vec(&pdu)?));
-        }
-        let contexts = self.accepted_contexts();
-        let pdu = Pdu::new(
-            BIND_CALL_ID,
-            PduBody::AlterContext(Bind {
-                max_xmit_frag: self.config.max_xmit_frag,
-                max_recv_frag: self.config.max_recv_frag,
-                assoc_group_id: self.ack.as_ref().map_or(0, |ack| ack.assoc_group_id),
-                contexts,
-            }),
-        )
-        .with_flags(flags)
-        .with_auth(auth);
-        self.state = State::AwaitingAlterContextResponse;
-        Ok(BindStep::Send(encode_vec(&pdu)?))
+        flags
     }
 
-    /// The contexts the server accepted, for the alter_context legs of the authentication.
-    fn accepted_contexts(&self) -> Vec<ContextElement> {
-        let Some(ack) = &self.ack else { return Vec::new() };
-        self.offers
-            .iter()
-            .zip(&ack.results)
-            .filter(|(offer, result)| offer.syntax.is_some() && result.is_accepted())
-            .map(|(offer, result)| ContextElement::new(offer.context_id, offer.interface, vec![result.transfer_syntax]))
-            .collect()
+    fn alter_body(&self, contexts: Vec<ContextElement>) -> Bind {
+        Bind {
+            max_xmit_frag: self.config.max_xmit_frag,
+            max_recv_frag: self.config.max_recv_frag,
+            assoc_group_id: self.ack.as_ref().map_or(0, |ack| ack.assoc_group_id),
+            contexts,
+        }
+    }
+
+    /// Sends the alter_context of the next interface (after the auth3, if there is one), or finishes.
+    fn next_interface(&mut self, auth3: Option<Vec<u8>>) -> ConnectorResult<BindStep> {
+        let Some(interface) = self.remaining.pop_front() else {
+            return self.finish(auth3);
+        };
+        let offered = alter_offers(interface, self.config.ndr64, self.next_context_id)?;
+        self.next_context_id = next_id(self.next_context_id, offered.len())?;
+        let pdu = Pdu::new(BIND_CALL_ID, PduBody::AlterContext(self.alter_body(offered.clone())));
+        self.altering = offered;
+        self.state = State::AwaitingInterface;
+        let mut pdus: Vec<Vec<u8>> = auth3.into_iter().collect();
+        pdus.push(encode_vec(&pdu)?);
+        Ok(BindStep::Send(pdus))
     }
 
     fn finish(&mut self, auth3: Option<Vec<u8>>) -> ConnectorResult<BindStep> {
@@ -254,7 +303,6 @@ impl Binder {
             .ack
             .take()
             .ok_or(ConnectorError::InvalidState("the bind_ack has not been received"))?;
-        let contexts = select_contexts(&self.offers, &ack.results)?;
         let security = match self.security.take() {
             Some(mut provider) => {
                 let token_size = if self.level >= AuthLevel::PKT_INTEGRITY {
@@ -273,6 +321,7 @@ impl Binder {
         };
         self.state = State::Done;
         let features = ack.bind_time_features().unwrap_or_default() & self.config.bind_time_features;
+        let contexts = core::mem::take(&mut self.contexts);
         tracing::debug!(
             assoc_group_id = ack.assoc_group_id,
             ?contexts,
@@ -287,7 +336,7 @@ impl Binder {
             self.config.max_recv_frag,
             features,
             security,
-            u16::try_from(self.offers.len()).unwrap_or(u16::MAX),
+            self.next_context_id,
         );
         Ok(BindStep::Done {
             auth3,
@@ -306,30 +355,30 @@ fn verifier(security: &dyn SecurityProvider, level: AuthLevel, token: Vec<u8>) -
     }
 }
 
-/// One context per interface and transfer syntax, as Windows offers them, then the feature negotiation context.
-fn offers(config: &BindConfig) -> ConnectorResult<Vec<Offer>> {
-    let mut syntaxes = vec![NdrSyntax::Ndr20];
+fn next_id(id: u16, count: usize) -> ConnectorResult<u16> {
+    u16::try_from(count)
+        .ok()
+        .and_then(|count| id.checked_add(count))
+        .ok_or_else(|| ConnectorError::config("too many presentation contexts"))
+}
+
+/// The contexts of the bind: the first interface in each transfer syntax, as Windows offers them, then the
+/// feature negotiation context.
+fn offers(config: &BindConfig, interface: SyntaxId) -> Vec<Offer> {
+    let mut syntaxes = vec![Some(NdrSyntax::Ndr20)];
     if config.ndr64 {
-        syntaxes.push(NdrSyntax::Ndr64);
-    }
-    let mut offers = Vec::new();
-    for interface in &config.interfaces {
-        for syntax in &syntaxes {
-            offers.push((*interface, Some(*syntax)));
-        }
+        syntaxes.push(Some(NdrSyntax::Ndr64));
     }
     if !config.bind_time_features.is_empty() {
-        offers.push((config.interfaces[0], None));
+        syntaxes.push(None);
     }
-    offers
+    syntaxes
         .into_iter()
-        .enumerate()
-        .map(|(id, (interface, syntax))| {
-            Ok(Offer {
-                context_id: u16::try_from(id).map_err(|_| ConnectorError::config("too many presentation contexts"))?,
-                interface,
-                syntax,
-            })
+        .zip(0u16..)
+        .map(|(syntax, context_id)| Offer {
+            context_id,
+            interface,
+            syntax,
         })
         .collect()
 }
@@ -340,6 +389,13 @@ fn select_contexts(offers: &[Offer], results: &[ContextResult]) -> ConnectorResu
     for (offer, result) in offers.iter().zip(results) {
         let Some(syntax) = offer.syntax else { continue };
         if !result.is_accepted() {
+            tracing::debug!(
+                context_id = offer.context_id,
+                ?syntax,
+                result = result.result.0,
+                reason = result.reason,
+                "presentation context rejected"
+            );
             continue;
         }
         if result.transfer_syntax != SyntaxId::from(syntax) {
@@ -364,27 +420,19 @@ fn select_contexts(offers: &[Offer], results: &[ContextResult]) -> ConnectorResu
     Ok(contexts)
 }
 
-/// Builds the contexts of an alter_context that adds `interfaces` to an association, from `first_id` on.
-pub(crate) fn alter_offers(
-    interfaces: &[SyntaxId],
-    ndr64: bool,
-    first_id: u16,
-) -> ConnectorResult<Vec<ContextElement>> {
-    let mut contexts = Vec::new();
+/// The contexts of an alter_context that adds `interface`, from `first_id` on.
+pub(crate) fn alter_offers(interface: SyntaxId, ndr64: bool, first_id: u16) -> ConnectorResult<Vec<ContextElement>> {
+    let syntaxes: &[SyntaxId] = if ndr64 { &[NDR20, NDR64] } else { &[NDR20] };
+    let mut contexts = Vec::with_capacity(syntaxes.len());
     let mut id = first_id;
-    for interface in interfaces {
-        let syntaxes: &[SyntaxId] = if ndr64 { &[NDR20, NDR64] } else { &[NDR20] };
-        for syntax in syntaxes {
-            contexts.push(ContextElement::new(id, *interface, vec![*syntax]));
-            id = id
-                .checked_add(1)
-                .ok_or_else(|| ConnectorError::config("too many presentation contexts"))?;
-        }
+    for syntax in syntaxes {
+        contexts.push(ContextElement::new(id, interface, vec![*syntax]));
+        id = next_id(id, 1)?;
     }
     Ok(contexts)
 }
 
-/// The accepted contexts of an alter_context_resp, NDR64 first.
+/// The accepted context of an alter_context_resp, NDR64 first.
 pub(crate) fn select_altered(
     offered: &[ContextElement],
     results: &[ContextResult],

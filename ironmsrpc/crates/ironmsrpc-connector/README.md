@@ -7,12 +7,15 @@ mapper client (`epm`).
 
 This crate performs no I/O: `Binder` and `Association` take the PDUs received and return the PDUs to send.
 
+The bind negotiates the first interface; the others are added with one alter_context each, because Windows
+accepts at most one of the presentation contexts offered together.
+
 ```ignore
 let mut binder = Binder::new(BindConfig::new(vec![epm::EPM]))?;
 transport.send(&binder.start()?)?;
 let mut association = loop {
     match binder.step(&transport.receive()?)? {
-        BindStep::Send(pdu) => transport.send(&pdu)?,
+        BindStep::Send(pdus) => pdus.iter().try_for_each(|pdu| transport.send(pdu))?,
         BindStep::Done { auth3, association } => {
             if let Some(auth3) = auth3 {
                 transport.send(&auth3)?;

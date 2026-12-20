@@ -67,10 +67,13 @@ parses the body before it. The PDU layer stays a codec:
 
 `ironmsrpc-connector` is sans-I/O: the caller moves bytes, the connector says what to send.
 
-- `Binder` runs the bind. `start` returns the bind PDU; `step` takes each answer and returns `Send` (an
-  alter_context leg) or `Done` with the `Association` and, for three-leg NTLM, the auth3 PDU to send (which the
-  server does not answer). Each interface is offered twice, NDR20 then NDR64, as Windows does, plus one bind time
-  feature negotiation context; the association keeps one context per interface, NDR64 when accepted.
+- `Binder` runs the bind. `start` returns the bind PDU; `step` takes each answer and returns `Send` (PDUs to
+  send, the last of which is answered) or `Done` with the `Association` and, for three-leg NTLM, the auth3 PDU to
+  send (which the server does not answer). The bind offers the first interface twice, NDR20 then NDR64, as
+  Windows does, plus one bind time feature negotiation context; the association keeps NDR64 when accepted.
+  Windows treats the contexts of one bind or alter_context as alternatives and accepts at most one
+  ([MS-RPCE] 3.3.1.5.6), so every other interface gets an alter_context of its own once the authentication is
+  done (sent after the auth3, unauthenticated: the association's security context covers it).
 - Authentication goes through the `SecurityProvider` trait (token exchange, token size, protect, unprotect);
   `SspiProvider` implements it with sspi-rs (NTLM, Kerberos, SPNEGO, with `KdcClient` reaching the KDC over TCP
   or UDP) and the tests use a mock. The provider gets each PDU split into header, body (stub and padding),
@@ -84,6 +87,16 @@ parses the body before it. The PDU layer stays a codec:
   alter_context answers and shutdown. Faults are verified when they carry a verifier, and reported either way.
 - `epm` holds the endpoint mapper client: towers and `ept_map`, whose parameters are marshaled one by one (a
   parameter list is not a structure: conformance is not hoisted).
+
+## DCOM
+
+`ironmsrpc-dcom` builds and reads the stubs of the DCOM calls; the connector carries them. `OBJREF` and
+`DUALSTRINGARRAY` are hand-marshaled byte layouts (`ObjRef`); everything else is NDR20 through `ndr_struct!`.
+Parameter lists are marshaled one parameter at a time with `NdrEncoder::write_value`, and `ORPCTHIS` /
+`ORPCTHAT` frame every ORPC call (`orpc_request`, `OrpcResponse`). The activation properties BLOB is a
+`CustomHeader` and properties, each serialized on its own with NDR type serialization version 1; the request
+holds `InstantiationInfoData`, `ActivationContextInfoData`, `LocationInfoData` and `ScmRequestInfoData`, and
+the response is read by CLSID (`ScmReplyInfoData`, `PropsOutInfo`).
 
 Kerberos may block in `Binder::start` and `step` (sspi-rs calls the KDC through the `NetworkClient`); the Tokio
 layer is expected to run those steps on a blocking thread.

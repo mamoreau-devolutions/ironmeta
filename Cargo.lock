@@ -1097,6 +1097,13 @@ version = "0.1.0"
 [[package]]
 name = "ironmsrpc-dcom"
 version = "0.1.0"
+dependencies = [
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "ironmsrpc-ndr"

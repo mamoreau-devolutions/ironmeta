@@ -46,6 +46,8 @@ ironsmb = { path = "ironsmb/crates/ironsmb", version = "0.1.0", default-features
 ironmsrpc-core = { path = "ironmsrpc/crates/ironmsrpc-core", version = "0.1.0" }
 ironmsrpc-ndr = { path = "ironmsrpc/crates/ironmsrpc-ndr", version = "0.1.0" }
 ironmsrpc-pdu = { path = "ironmsrpc/crates/ironmsrpc-pdu", version = "0.1.0" }
+ironmsrpc-connector = { path = "ironmsrpc/crates/ironmsrpc-connector", version = "0.1.0" }
+ironmsrpc-dcom = { path = "ironmsrpc/crates/ironmsrpc-dcom", version = "0.1.0" }
 
 # == ironssh == #
 ironssh-core = { path = "ironssh/crates/ironssh-core", version = "0.1.0" }

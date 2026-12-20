@@ -64,7 +64,7 @@ pub enum Received {
     },
     /// The call failed.
     Fault { call_id: u32, status: u32 },
-    /// The server answered an alter_context: these contexts were added.
+    /// The server answered an alter_context: these contexts were added (none if it rejected the interface).
     ContextsAltered(Vec<PresentationContext>),
     /// The server asks the client to close the connection.
     Shutdown,
@@ -284,14 +284,18 @@ impl Association {
         }
     }
 
-    /// Adds presentation contexts for `interfaces` with an alter_context PDU; the answer comes back through
-    /// [`Association::receive`] as [`Received::ContextsAltered`].
-    pub fn alter_context(&mut self, interfaces: &[SyntaxId], ndr64: bool) -> ConnectorResult<Vec<u8>> {
+    /// Adds a presentation context for `interface` with an alter_context PDU, offering NDR20 and, with `ndr64`,
+    /// NDR64; the answer comes back through [`Association::receive`] as [`Received::ContextsAltered`], empty when
+    /// the server rejected the interface.
+    ///
+    /// One interface per alter_context: Windows accepts at most one context of those offered together
+    /// ([MS-RPCE] 3.3.1.5.6).
+    pub fn alter_context(&mut self, interface: SyntaxId, ndr64: bool) -> ConnectorResult<Vec<u8>> {
         if self.alter.is_some() {
             return Err(ConnectorError::InvalidState("an alter_context is already in progress"));
         }
         let first_id = self.next_context_id;
-        let offered = alter_offers(interfaces, ndr64, first_id)?;
+        let offered = alter_offers(interface, ndr64, first_id)?;
         self.next_context_id = first_id
             .checked_add(u16::try_from(offered.len()).unwrap_or(u16::MAX))
             .ok_or_else(|| ConnectorError::config("too many presentation contexts"))?;
@@ -404,7 +408,10 @@ impl Association {
                     .take()
                     .filter(|alter| alter.call_id == call_id)
                     .ok_or_else(|| ConnectorError::protocol("unexpected alter_context_resp"))?;
-                let added = select_altered(&alter.offered, &ack.results)?;
+                let added = match select_altered(&alter.offered, &ack.results) {
+                    Err(ConnectorError::NoContextAccepted) => Vec::new(),
+                    result => result?,
+                };
                 for context in &added {
                     self.contexts.retain(|c| c.interface != context.interface);
                     self.contexts.push(*context);
