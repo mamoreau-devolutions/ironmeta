@@ -521,3 +521,20 @@ async fn refresh_and_policy_hints() {
     let output = run_with(passwd, PASSWORD, PASSWORD).await;
     assert_eq!(stdout(&output), format!("reset the password of CN=Admin,{BASE}\n"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sd_flags() {
+    let port = start().await;
+    let search = |parts: &str| {
+        let mut command = args(&[
+            "search",
+            &format!("ldap://127.0.0.1:{port}/{BASE}?nTSecurityDescriptor?base"),
+        ]);
+        command.extend(args(&["-u", "EXAMPLE\\admin", "--auth", "ntlm", "--sd-flags", parts]));
+        run(command)
+    };
+    assert!(search("owner,group,dacl").await.status.success());
+    let refused = search("owner,bogus").await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("unknown part \"bogus\""));
+}

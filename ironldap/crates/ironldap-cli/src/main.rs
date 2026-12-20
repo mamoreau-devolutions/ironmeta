@@ -8,8 +8,8 @@ use std::process::ExitCode;
 
 use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
 use ironldap::pdu::ad::{
-    Asq, AsqResponse, DirSyncFlags, ExtendedDn, ExtendedDnFormat, Notification, PermissiveModify, PolicyHints,
-    SearchOptions, SearchOptionsFlags, ShowDeleted, TreeDelete,
+    Asq, AsqResponse, DirSyncFlags, ExtendedDn, ExtendedDnFormat, Notification, PermissiveModify, PolicyHints, SdFlags,
+    SearchOptions, SearchOptionsFlags, SecurityInformation, ShowDeleted, TreeDelete,
 };
 use ironldap::pdu::controls::{SortKey, SortRequest, VlvRequest, VlvResponse, VlvTarget};
 use ironldap::pdu::{
@@ -67,6 +67,8 @@ Options:
                            Directory's change notifications; the filter must be (objectClass=*))
       --show-deleted       search deleted objects too (Active Directory: under CN=Deleted Objects)
       --domain-scope       no continuation references to other naming contexts (Active Directory)
+      --sd-flags <parts>   the parts of nTSecurityDescriptor to read: owner, group, dacl, sacl, comma-separated
+                           (Active Directory; reading the SACL needs the security privilege)
       --phantom-root       from the empty base, search every naming context (Active Directory; on port 389
                            that base holds nothing below it otherwise)
       --extended-dn        DNs as <GUID=…>;<SID=…>;dn (Active Directory's extended DN control)
@@ -100,6 +102,7 @@ struct Args {
     extended_dn: bool,
     show_deleted: bool,
     domain_scope: bool,
+    sd_flags: Option<SecurityInformation>,
     phantom_root: bool,
     notify: bool,
     tree_delete: bool,
@@ -135,6 +138,7 @@ fn parse_args() -> Result<Args, String> {
     let mut extended_dn = false;
     let mut show_deleted = false;
     let mut domain_scope = false;
+    let mut sd_flags = None;
     let mut phantom_root = false;
     let mut notify = false;
     let mut tree_delete = false;
@@ -177,6 +181,19 @@ fn parse_args() -> Result<Args, String> {
             "--extended-dn" => extended_dn = true,
             "--show-deleted" => show_deleted = true,
             "--domain-scope" => domain_scope = true,
+            "--sd-flags" => {
+                let mut flags = SecurityInformation::empty();
+                for part in value(&arg)?.split(',') {
+                    flags |= match part.trim().to_ascii_lowercase().as_str() {
+                        "owner" => SecurityInformation::OWNER,
+                        "group" => SecurityInformation::GROUP,
+                        "dacl" => SecurityInformation::DACL,
+                        "sacl" => SecurityInformation::SACL,
+                        other => return Err(format!("--sd-flags: unknown part {other:?}")),
+                    };
+                }
+                sd_flags = Some(flags);
+            }
             "--phantom-root" => phantom_root = true,
             "--notify" => notify = true,
             "--tree-delete" => tree_delete = true,
@@ -273,6 +290,7 @@ fn parse_args() -> Result<Args, String> {
         extended_dn,
         show_deleted,
         domain_scope,
+        sd_flags,
         phantom_root,
         notify,
         tree_delete,
@@ -371,6 +389,9 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
             if !options.is_empty() {
                 let control = SearchOptions { flags: options };
                 controls.push(Control::from_value(&control, true).map_err(|e| format!("search options: {e}"))?);
+            }
+            if let Some(flags) = args.sd_flags {
+                controls.push(Control::from_value(&SdFlags { flags }, true).map_err(|e| format!("--sd-flags: {e}"))?);
             }
             if args.show_deleted {
                 controls.push(Control::from_value(&ShowDeleted, true).map_err(|e| format!("--show-deleted: {e}"))?);
