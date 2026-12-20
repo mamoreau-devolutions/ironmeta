@@ -69,8 +69,10 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   authenticated, channel events). Every error is fatal to the connection.
 - The identification line and the first `KEXINIT` are queued by `new`, before anything is received. The
   `KEXINIT` payloads are kept as sent for the exchange hash.
-- While a key exchange runs, only transport messages (1 to 4, 20 to 49) go out; anything else (channel
-  data, a channel open) waits in a queue and is sent, in order, once the server's `NEWKEYS` arrives.
+- While a key exchange runs, only transport messages (1 to 4, 20 to 49) go out; anything else (a channel
+  open, a request) waits in a queue and is sent, in order, once the server's `NEWKEYS` arrives. Channel
+  data is not queued there: it stays in its channel's pending buffer, so the application's writes keep their
+  backpressure during the exchange, and every channel is flushed after the queue.
   A server `KEXINIT` outside a key exchange starts a rekey; `rekey()` starts one from the client. The
   host key must stay the same across rekeys, and the session identifier is the first exchange hash.
 - Strict key exchange (`kex-strict-*-v00@openssh.com`): when both sides announce it, sequence numbers reset at

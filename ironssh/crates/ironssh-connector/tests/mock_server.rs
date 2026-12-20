@@ -838,9 +838,9 @@ fn rekeys_after_the_byte_limit() {
     let mut config = config(vec![AuthMethodKind::Password], PASSWORD);
     config.rekey_after_bytes = Some(100);
     let mut client = ClientConnector::new(config).unwrap();
-    // The authentication messages alone pass the limit: a rekey may already run during login.
+    // The authentication messages alone pass the limit: rekeys may already run during login.
     let events = pump(&mut client, &mut server).unwrap();
-    assert_eq!(events.last(), Some(&Event::Authenticated));
+    assert!(events.contains(&Event::Authenticated), "{events:?}");
     let kex_before = server.kex_count;
     let channel = client.open_session().unwrap();
     pump(&mut client, &mut server).unwrap();
@@ -854,4 +854,30 @@ fn rekeys_after_the_byte_limit() {
     assert!(events.contains(&Event::KeyExchangeDone), "{events:?}");
     assert!(server.kex_count > kex_before);
     assert!(client.bytes_since_kex() < 100 + 32);
+}
+
+/// Channel data written during a key exchange stays pending (keeping the application's backpressure) and is
+/// sent once the exchange ends, before the EOF that followed it.
+#[test]
+fn data_written_during_a_rekey_waits_for_newkeys() {
+    let mut server = MockServer::new();
+    let mut config = config(vec![AuthMethodKind::Password], PASSWORD);
+    config.rekey_after_bytes = None;
+    let mut client = ClientConnector::new(config).unwrap();
+    pump(&mut client, &mut server).unwrap();
+    let channel = client.open_session().unwrap();
+    pump(&mut client, &mut server).unwrap();
+    client.exec(channel, "cat").unwrap();
+    pump(&mut client, &mut server).unwrap();
+    let kex_before = server.kex_count;
+    client.rekey().unwrap();
+    client.send_data(channel, b"hello").unwrap();
+    client.send_eof(channel).unwrap();
+    // Within the window, but held back by the key exchange.
+    assert_eq!(client.pending_data(channel), 5);
+    let events = pump(&mut client, &mut server).unwrap();
+    assert!(events.contains(&Event::KeyExchangeDone), "{events:?}");
+    assert_eq!(server.kex_count, kex_before + 1);
+    assert_eq!(client.pending_data(channel), 0);
+    assert_eq!(server.received_data, b"hello");
 }

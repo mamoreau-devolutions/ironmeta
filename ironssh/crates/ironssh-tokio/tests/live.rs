@@ -24,12 +24,28 @@ fn setup() -> Option<(String, Config)> {
     Some((server, config))
 }
 
+/// Connects, retrying a connection the server resets before the login: with the default `MaxStartups
+/// 10:30:100`, sshd drops some new connections while more than 10 are unauthenticated, which these tests,
+/// run in parallel, reach.
+async fn connect(server: &str, config: Config) -> Result<Client, TokioError> {
+    let mut attempt = 0;
+    loop {
+        match Client::connect(server, config.clone()).await {
+            Err(TokioError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionReset && attempt < 5 => {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(200 * attempt)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 #[tokio::test]
 async fn exec_streams_and_exit_status() {
     let Some((server, config)) = setup() else {
         return;
     };
-    let client = Client::connect(&server, config).await.expect("connect");
+    let client = connect(&server, config).await.expect("connect");
     assert!(client.info().server_identification.starts_with("SSH-2.0-"));
     assert_eq!(client.info().host_key_fingerprint_sha256.len(), 32);
 
@@ -47,7 +63,7 @@ async fn concurrent_channels_on_one_connection() {
     let Some((server, config)) = setup() else {
         return;
     };
-    let client = Client::connect(&server, config).await.expect("connect");
+    let client = connect(&server, config).await.expect("connect");
     let tasks: Vec<_> = (0..4)
         .map(|i| {
             let client = client.clone();
@@ -70,7 +86,7 @@ async fn stdin_is_streamed() {
     let Some((server, config)) = setup() else {
         return;
     };
-    let client = Client::connect(&server, config).await.expect("connect");
+    let client = connect(&server, config).await.expect("connect");
     let mut channel = client.open_session().await.expect("open");
     // `findstr` echoes the matching lines of its input.
     channel.exec("findstr ironssh").await.expect("exec");
@@ -100,7 +116,7 @@ async fn wrong_password_is_reported() {
     };
     config.credentials.password = Some("not the password".to_owned());
     config.auth_methods = vec![ironssh_tokio::AuthMethodKind::Password];
-    let error = Client::connect(&server, config).await.expect_err("wrong password");
+    let error = connect(&server, config).await.expect_err("wrong password");
     assert!(
         matches!(
             error,
@@ -117,7 +133,7 @@ async fn large_output_read_slowly_through_a_stream() {
     let Some((server, config)) = setup() else {
         return;
     };
-    let client = Client::connect(&server, config).await.expect("connect");
+    let client = connect(&server, config).await.expect("connect");
     let mut channel = client.open_session().await.expect("open");
     const LEN: usize = 8 * 1024 * 1024;
     channel
@@ -143,7 +159,7 @@ async fn stream_write_and_read_concurrently() {
     let Some((server, config)) = setup() else {
         return;
     };
-    let client = Client::connect(&server, config).await.expect("connect");
+    let client = connect(&server, config).await.expect("connect");
     let mut channel = client.open_session().await.expect("open");
     channel.exec("findstr ironssh").await.expect("exec");
     let (mut reader, mut writer) = tokio::io::split(channel.into_stream());
@@ -182,7 +198,7 @@ async fn publickey_with_each_key() {
         config.credentials.password = None;
         config.credentials.private_keys = vec![key];
         config.auth_methods = vec![ironssh_tokio::AuthMethodKind::PublicKey];
-        let client = Client::connect(&server, config)
+        let client = connect(&server, config)
             .await
             .unwrap_or_else(|e| panic!("{key_type}: {e}"));
         let output = client.exec("echo key-ok").await.expect("exec");
@@ -220,7 +236,7 @@ async fn kerberos_gssapi_with_mic() {
     // Kerberos only: no password fallback.
     config.credentials.password = None;
     config.auth_methods = vec![ironssh_tokio::AuthMethodKind::GssapiWithMic];
-    let client = Client::connect(&server, config).await.unwrap_or_else(|e| panic!("{e}"));
+    let client = connect(&server, config).await.unwrap_or_else(|e| panic!("{e}"));
     let output = client.exec("whoami").await.expect("exec");
     assert_eq!(output.exit_status, Some(0));
     assert!(
@@ -239,7 +255,7 @@ async fn local_port_forwarding() {
     let Some((server, config)) = setup() else {
         return;
     };
-    let client = Client::connect(&server, config).await.expect("connect");
+    let client = connect(&server, config).await.expect("connect");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let local = listener.local_addr().expect("local address");
     let forwarder = client.forward_local(listener, "127.0.0.1", 22);
@@ -304,7 +320,7 @@ async fn remote_port_forwarding() {
             });
         }
     });
-    let client = Client::connect(&server, config).await.expect("connect");
+    let client = connect(&server, config).await.expect("connect");
     let (port, forwarder) = client
         .forward_remote_to("127.0.0.1", 0, target)
         .await
@@ -333,7 +349,7 @@ async fn rekeys_by_data_volume() {
         return;
     };
     config.rekey_after_bytes = Some(128 * 1024);
-    let client = Client::connect(&server, config).await.expect("connect");
+    let client = connect(&server, config).await.expect("connect");
     let mut channel = client.open_session().await.expect("open");
     const LEN: usize = 4 * 1024 * 1024;
     channel
@@ -352,13 +368,17 @@ async fn rekeys_by_data_volume() {
     let mut channel = client.open_session().await.expect("open");
     channel.exec("findstr ironssh").await.expect("exec");
     let stream = channel.into_stream();
-    // 256 KiB: Windows OpenSSH 9.5 stops forwarding a streaming command's output after about 600 KiB when
-    // input and output flow at once (OpenSSH's own client stalls the same way).
+    // 256 KiB, written 8 KiB at a time: Windows OpenSSH 9.5 stops forwarding a streaming command's output
+    // after about 600 KiB when input and output flow at once (OpenSSH's own client stalls the same way), and
+    // its whole session can freeze when a burst of input lands right after a rekey while the command's output
+    // is backed up (seen with the 256 KiB as one write; the client side was traced and is valid).
     const LINES: usize = 256 * 1024 / 8;
     let input = b"ironssh\n".repeat(LINES);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let write = async {
-        writer.write_all(&input).await.expect("write");
+        for chunk in input.chunks(8 * 1024) {
+            writer.write_all(chunk).await.expect("write");
+        }
         writer.shutdown().await.expect("shutdown");
     };
     let mut output = Vec::new();
@@ -378,7 +398,7 @@ async fn shell_on_a_pty() {
     let Some((server, config)) = setup() else {
         return;
     };
-    let client = Client::connect(&server, config).await.expect("connect");
+    let client = connect(&server, config).await.expect("connect");
     let mut channel = client.open_session().await.expect("open");
     channel.request_pty("xterm-256color", 120, 40).await.expect("pty-req");
     channel.env("IRONSSH_TEST", "1").await.expect("env");
@@ -421,7 +441,7 @@ async fn sftp_round_trip() {
     let Some((server, config)) = setup() else {
         return;
     };
-    let client = Client::connect(&server, config).await.expect("connect");
+    let client = connect(&server, config).await.expect("connect");
     let sftp = client.sftp().await.expect("sftp");
     assert!(sftp.version() >= 3);
     let home = sftp.realpath(".").await.expect("realpath");

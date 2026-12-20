@@ -709,8 +709,12 @@ impl ClientConnector {
                 let first = !self.initial_kex_done;
                 self.initial_kex_done = true;
                 for payload in core::mem::take(&mut self.deferred) {
+                    if !is_kex_message(payload.first().copied().unwrap_or_default()) {
+                        self.count_bytes(payload.len());
+                    }
                     self.packets.send(&payload, &mut self.output)?;
                 }
+                self.flush_channels()?;
                 self.events.push_back(Event::KeyExchangeDone);
                 if first {
                     self.auth = AuthState::AwaitServiceAccept;
@@ -1068,9 +1072,25 @@ impl ClientConnector {
         Ok(())
     }
 
+    /// Flushes every channel's pending data, after a key exchange.
+    fn flush_channels(&mut self) -> ConnectorResult<()> {
+        let ids: Vec<u32> = self.channels.keys().copied().collect();
+        for id in ids {
+            self.flush_channel(id)?;
+        }
+        Ok(())
+    }
+
     /// Sends as much pending data as the remote window allows, then a requested EOF.
+    ///
+    /// During a key exchange the data stays pending, so the application's writes keep their backpressure
+    /// instead of piling up in the deferred messages; [`Self::flush_channels`] sends it after `NEWKEYS`.
     fn flush_channel(&mut self, id: u32) -> ConnectorResult<()> {
         loop {
+            // A data packet can start a rekey (`rekey_after_bytes`): check before each one.
+            if !matches!(self.kex, KexState::Idle) {
+                return Ok(());
+            }
             let Some(channel) = self.channels.get_mut(&id) else {
                 return Ok(());
             };
