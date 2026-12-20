@@ -296,6 +296,9 @@ impl Filter {
                         }
                     });
                 }
+                if substrings.is_empty() {
+                    return Err(DecodeError::invalid_field(CTX, "substrings", "empty (SIZE (1..MAX))"));
+                }
                 Self::Substrings(SubstringFilter { attr_type, substrings })
             }
             7 => {
@@ -505,6 +508,10 @@ fn parse_item(item: &[u8], offset: usize) -> Result<Filter, FilterParseError> {
                     });
                 }
                 part_offset += part.len() + 1;
+            }
+            if substrings.is_empty() {
+                // `(cn=**)`: RFC 4511 needs at least one substring, and this one would print as a presence filter.
+                return Err(FilterParseError::new(value_offset, "a substring filter needs a value"));
             }
             Filter::Substrings(SubstringFilter {
                 attr_type: attr,
@@ -793,6 +800,7 @@ mod tests {
             "(cn=a))",
             "(=a)",
             "(cn=a\\4)",
+            "(cn=**)",
             "(cn=a\\zz)",
             "(cn=a(b)",
             "(:=a)",

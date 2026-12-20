@@ -100,7 +100,18 @@ impl Acceptor {
         Ok(())
     }
 
+    /// Runs one step. A panic in sspi-rs (picky-krb unwraps some malformed SPNEGO tokens) fails the step instead
+    /// of the connection.
     pub(crate) fn step(&mut self, token: &[u8]) -> sspi::Result<AuthStep> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.step_unguarded(token))).unwrap_or_else(|_| {
+            Err(sspi::Error::new(
+                sspi::ErrorKind::InvalidToken,
+                "the security package panicked on this token",
+            ))
+        })
+    }
+
+    fn step_unguarded(&mut self, token: &[u8]) -> sspi::Result<AuthStep> {
         let mut input = [SecurityBuffer::new(token.to_vec(), BufferType::Token)];
         let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
         let status = with_provider!(self, (provider, handle) => {
