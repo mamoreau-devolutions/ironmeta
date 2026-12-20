@@ -5,11 +5,11 @@ use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    ConnectionInfo1, EnumResponse, OPNUM_CONNECTION_ENUM, OPNUM_REMOTE_TOD, OPNUM_SERVER_GET_INFO, OPNUM_SESSION_ENUM,
-    OPNUM_SHARE_ENUM, OPNUM_SHARE_GET_INFO, SRVSVC, ServerInfo101, Session, Share, ShareEnumResponse, TimeOfDay,
-    connection_enum_response, connection_enum_stub, error, remote_tod_response, remote_tod_stub,
-    server_get_info_response, server_get_info_stub, session_enum_response, session_enum_stub, share_enum_stub,
-    share_get_info_response, share_get_info_stub,
+    ConnectionInfo1, EnumResponse, FileInfo3, OPNUM_CONNECTION_ENUM, OPNUM_FILE_ENUM, OPNUM_REMOTE_TOD,
+    OPNUM_SERVER_GET_INFO, OPNUM_SESSION_ENUM, OPNUM_SHARE_ENUM, OPNUM_SHARE_GET_INFO, SRVSVC, ServerInfo101, Session,
+    Share, ShareEnumResponse, TimeOfDay, connection_enum_response, connection_enum_stub, error, file_enum_response,
+    file_enum_stub, remote_tod_response, remote_tod_stub, server_get_info_response, server_get_info_stub,
+    session_enum_response, session_enum_stub, share_enum_stub, share_get_info_response, share_get_info_stub,
 };
 
 /// How much a share enumeration asks for at once.
@@ -115,6 +115,18 @@ impl<T: Transport> SrvsClient<T> {
             OPNUM_SESSION_ENUM,
             |s, resume| session_enum_stub(s, client, user, level, PREFERRED_LENGTH, resume),
             session_enum_response,
+        )
+        .await
+    }
+
+    /// `NetrFileEnum` at level 3: the files, devices and pipes open on the server, under `base_path` (a local
+    /// path prefix) and of `user` when given. Windows lets only administrators enumerate them.
+    pub async fn enum_files(&self, base_path: Option<&str>, user: Option<&str>) -> Result<Vec<FileInfo3>> {
+        self.enumerate(
+            "NetrFileEnum",
+            OPNUM_FILE_ENUM,
+            |s, resume| file_enum_stub(s, base_path, user, PREFERRED_LENGTH, resume),
+            file_enum_response,
         )
         .await
     }

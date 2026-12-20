@@ -157,3 +157,35 @@ fn sessions_and_connections() {
         assert_eq!(response.resume_handle, Some(0));
     }
 }
+
+#[test]
+fn file_enum() {
+    use crate::{FileEnumStruct, FileEnumUnion, FileInfo3, FileInfo3Container, file_enum_response};
+
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let file = FileInfo3 {
+            id: 7,
+            permissions: 3,
+            num_locks: 0,
+            pathname: Some(WideString::from(r"\PIPE\srvsvc")),
+            username: Some(WideString::from("admin")),
+        };
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&FileEnumStruct {
+            level: 3,
+            file_info: FileEnumUnion::Level3(Some(FileInfo3Container {
+                entries_read: 1,
+                buffer: Some(vec![file.clone()]),
+            })),
+        })
+        .unwrap();
+        e.write_value(&1u32).unwrap();
+        e.write_value(&Some(0u32)).unwrap();
+        e.write_value(&0u32).unwrap();
+        let response = file_enum_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!(
+            (response.entries, response.total_entries, response.error),
+            (vec![file], 1, 0)
+        );
+    }
+}

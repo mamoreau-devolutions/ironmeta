@@ -99,6 +99,15 @@ async fn shares_server_info_and_time() {
                     .any(|c| c.username.as_ref().is_some_and(|u| u.0.to_lowercase() == account)),
                 "{connections:?}"
             );
+            // This very srvsvc pipe is one of our open files, named without `\PIPE` over SMB2.
+            let files = srvs.enum_files(None, Some(&account)).await.expect("NetrFileEnum");
+            assert!(
+                files.iter().any(|f| f
+                    .pathname
+                    .as_ref()
+                    .is_some_and(|p| p.0.eq_ignore_ascii_case(r"\srvsvc"))),
+                "{files:?}"
+            );
         }
         Err(Error::Status {
             status: error::ACCESS_DENIED,

@@ -336,6 +336,7 @@ pub fn remote_tod_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Opti
 
 pub const OPNUM_CONNECTION_ENUM: u16 = 8;
 pub const OPNUM_SESSION_ENUM: u16 = 12;
+pub const OPNUM_FILE_ENUM: u16 = 9;
 
 ndr_struct! {
     /// `SESSION_INFO_10`.
@@ -579,6 +580,93 @@ pub fn connection_enum_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<
     let mut d = NdrDecoder::new(syntax, stub);
     let info: ConnectEnumStruct = d.read_value()?;
     let ConnectEnumUnion::Level1(c) = info.connect_info;
+    Ok(EnumResponse {
+        entries: entries(c, |c| c.buffer),
+        total_entries: d.read_value()?,
+        resume_handle: d.read_value()?,
+        error: d.read_value()?,
+    })
+}
+
+/// `fi3_permissions` bits.
+pub mod file_permissions {
+    pub const READ: u32 = 0x01;
+    pub const WRITE: u32 = 0x02;
+    pub const CREATE: u32 = 0x04;
+}
+
+ndr_struct! {
+    /// `FILE_INFO_3`: an open file, device or pipe.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct FileInfo3 {
+        pub id: u32,
+        /// [`file_permissions`] bits.
+        pub permissions: u32,
+        pub num_locks: u32,
+        /// The local path, or `\name` for a pipe opened over SMB2.
+        pub pathname: Option<WideString>,
+        pub username: Option<WideString>,
+    }
+}
+
+ndr_struct! {
+    /// `FILE_INFO_3_CONTAINER`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct FileInfo3Container {
+        pub entries_read: u32,
+        pub buffer: Option<Vec<FileInfo3>>,
+    }
+}
+
+ndr_union! {
+    /// The arm of `FILE_ENUM_UNION` this crate handles.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum FileEnumUnion: u32 {
+        3 => Level3(Option<FileInfo3Container>),
+    }
+}
+
+impl Default for FileEnumUnion {
+    fn default() -> Self {
+        Self::Level3(None)
+    }
+}
+
+ndr_struct! {
+    /// `FILE_ENUM_STRUCT`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct FileEnumStruct {
+        pub level: u32,
+        pub file_info: FileEnumUnion,
+    }
+}
+
+/// `NetrFileEnum` request at level 3: the open files under `base_path` and of `user`, when given.
+pub fn file_enum_stub(
+    syntax: NdrSyntax,
+    base_path: Option<&str>,
+    user: Option<&str>,
+    max_length: u32,
+    resume_handle: Option<u32>,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&base_path.map(WideString::from))?;
+    e.write_value(&user.map(WideString::from))?;
+    e.write_value(&FileEnumStruct {
+        level: 3,
+        file_info: FileEnumUnion::Level3(Some(FileInfo3Container::default())),
+    })?;
+    e.write_value(&max_length)?;
+    e.write_value(&resume_handle)?;
+    Ok(e.into_inner())
+}
+
+/// `NetrFileEnum` response.
+pub fn file_enum_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<EnumResponse<FileInfo3>> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let info: FileEnumStruct = d.read_value()?;
+    let FileEnumUnion::Level3(c) = info.file_info;
     Ok(EnumResponse {
         entries: entries(c, |c| c.buffer),
         total_entries: d.read_value()?,

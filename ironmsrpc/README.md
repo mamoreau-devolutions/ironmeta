@@ -58,10 +58,10 @@ read the password and lockout policies, list the users, groups and aliases of th
 RIDs up, and read the administrator's information and groups and the members of its group and of
 `Administrators` over the `samr` named pipe, and those of `ironmsrpc-lsa` query the domain policy and translate
 names to SIDs and back and read who holds a privilege over the `lsarpc` named pipe, and those of
-`ironmsrpc-srvs` list the shares, read the server's information and clock, and find their own SMB session and
-tree connection over the `srvsvc` named pipe. The other interface crates test the same way over their named
-pipe, or over TCP for `ironmsrpc-drsr`: `ironmsrpc-wkst` reads the workstation information, the logged-on users,
-the transports and the domain joined, `ironmsrpc-rrp` walks and reads registry keys (retrying while
+`ironmsrpc-srvs` list the shares, read the server's information and clock, and find their own SMB session, open
+pipe and tree connection over the `srvsvc` named pipe. The other interface crates test the same way over their
+named pipe, or over TCP for `ironmsrpc-drsr`: `ironmsrpc-wkst` reads the workstation information, the logged-on
+users, the transports and the domain joined, `ironmsrpc-rrp` walks and reads registry keys (retrying while
 RemoteRegistry starts on demand), `ironmsrpc-nrpc` locates a domain controller and lists the site and domain
 trusts, `ironmsrpc-even` reads the System event log backwards and by seeking, `ironmsrpc-tsch` lists task
 folders and tasks and reads a task's XML, `ironmsrpc-drsr` cracks names both ways and lists the domain
@@ -107,7 +107,7 @@ doing anything unless configured:
 | `ironmsrpc-scmr` | [MS-SCMR] `svcctl`: enumerate and query services, create, start, control and delete them |
 | `ironmsrpc-samr` | [MS-SAMR] `samr`, read-only: domains, users, groups and aliases, lookups, memberships both ways |
 | `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`, read-only: domain information, name and SID translation, account rights |
-| `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`, read-only: shares, server information, time of day, sessions, connections |
+| `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`, read-only: shares, server information, time of day, sessions, connections, open files |
 | `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users, transports, join status |
 | `ironmsrpc-rrp` | [MS-RRP] `winreg`, read-only: open keys, query key information and values, enumerate subkeys and values |
 | `ironmsrpc-nrpc` | [MS-NRPC] Netlogon without a secure channel: locate a DC, the site, the domain trusts |
