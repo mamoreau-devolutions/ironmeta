@@ -144,7 +144,16 @@ atomic counter in the handle; the command channel keeps them in order. An unsoli
 error or the end of the stream closes the connection and fails every request in progress. A dropped `Search`
 sends an abandon request, and the task forgets its channel.
 
-Rebinding an open connection is not supported: the bind happens once, before the task starts.
+### Rebind
+
+`Client::rebind` binds again on the open connection, one rebind at a time. Its requests go through the I/O task
+like any other, marked as bind requests. When the final response of the bind arrives (anything but
+`saslBindInProgress`), the task routes it and stops reading: the bytes after it may already use the new
+security layer, and only the client's bind state machine knows what that layer is. The client handles the
+response and sends `EndBind` with the new layer; the task moves the bytes it has not unwrapped or decoded to the
+new layer's buffer and reads again. A drop guard sends `EndBind` too when the rebind fails or its future is
+dropped. When the server refused the bind the layer is removed, as Active Directory does (the next message is in
+clear and anonymous); when the client gave up before the server's final response, the layer stays.
 
 ### Referrals
 
