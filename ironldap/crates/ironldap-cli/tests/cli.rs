@@ -276,7 +276,7 @@ async fn dirsync() {
     let output = sync().await;
     assert_eq!(
         stdout(&output),
-        format!("dn: CN=Admin,{BASE}\ndescription: changed\n\n")
+        format!("dn: CN=Admin,{BASE}\nobjectGUID:: 3T71AA==\ndescription: changed\n\n")
     );
     let _ = std::fs::remove_file(&cookie);
 }
