@@ -48,6 +48,7 @@ pub const OPNUM_CREATE_ALIAS_IN_DOMAIN: u16 = 14;
 pub const OPNUM_DELETE_ALIAS: u16 = 30;
 pub const OPNUM_ADD_MEMBER_TO_ALIAS: u16 = 31;
 pub const OPNUM_REMOVE_MEMBER_FROM_ALIAS: u16 = 32;
+pub const OPNUM_SET_INFORMATION_USER2: u16 = 58;
 
 /// Access rights ([MS-SAMR] 2.2.1).
 pub mod access {
@@ -72,6 +73,8 @@ pub mod access {
     pub const DOMAIN_CREATE_ALIAS: u32 = 0x0040;
     pub const ALIAS_ADD_MEMBER: u32 = 0x0001;
     pub const ALIAS_REMOVE_MEMBER: u32 = 0x0002;
+    pub const USER_WRITE_PREFERENCES: u32 = 0x0004;
+    pub const USER_WRITE_ACCOUNT: u32 = 0x0020;
     pub const DELETE: u32 = 0x0001_0000;
 }
 
@@ -890,4 +893,41 @@ pub fn alias_member_stub(syntax: NdrSyntax, alias: &ContextHandle, member: &RpcS
 pub fn status_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
     let mut d = NdrDecoder::new(syntax, stub);
     d.read_value()
+}
+
+ndr_union! {
+    /// The arms of `SAMPR_USER_INFO_BUFFER` this crate writes with `SamrSetInformationUser2`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum UserInfoUpdate: NdrEnum {
+        /// `UserFullNameInformation`.
+        8 => FullName(RpcUnicodeString),
+        /// `UserAdminCommentInformation`: the description.
+        13 => AdminComment(RpcUnicodeString),
+        /// `UserControlInformation`: the [`user_account_control`] bits.
+        16 => Control(u32),
+    }
+}
+
+impl Default for UserInfoUpdate {
+    fn default() -> Self {
+        Self::Control(0)
+    }
+}
+
+/// `SamrSetInformationUser2` request.
+pub fn set_information_user2_stub(
+    syntax: NdrSyntax,
+    user: &ContextHandle,
+    update: &UserInfoUpdate,
+) -> EncodeResult<Vec<u8>> {
+    let class = match update {
+        UserInfoUpdate::FullName(_) => 8,
+        UserInfoUpdate::AdminComment(_) => 13,
+        UserInfoUpdate::Control(_) => 16,
+    };
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(user)?;
+    e.write_value(&NdrEnum(class))?;
+    e.write_value(update)?;
+    Ok(e.into_inner())
 }

@@ -6,8 +6,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ironmsrpc_samr::{
-    DomainInfoBuffer, PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, SAMR, SamClient, access, account,
-    domain_information_class, rid, sid_type, status, user_account_control,
+    DomainInfoBuffer, PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, RpcUnicodeString, SAMR, SamClient, UserInfoUpdate,
+    access, account, domain_information_class, rid, sid_type, status, user_account_control,
 };
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{Error, PipeTransport, RpcClient, smb};
@@ -251,6 +251,7 @@ async fn create_and_delete_a_user() {
                 | access::USER_READ_PREFERENCES
                 | access::USER_READ_LOGON
                 | access::USER_READ_ACCOUNT
+                | access::USER_WRITE_ACCOUNT
                 | access::DELETE,
         )
         .await
@@ -264,6 +265,25 @@ async fn create_and_delete_a_user() {
         )
         .await;
     let looked_up = sam.lookup_names(&domain, &[&name]).await;
+    let commented = sam
+        .set_user_information(
+            &user,
+            &UserInfoUpdate::AdminComment(RpcUnicodeString::from("ironmsrpc live test")),
+        )
+        .await;
+    let named = sam
+        .set_user_information(&user, &UserInfoUpdate::FullName(RpcUnicodeString::from("Test User")))
+        .await;
+    let controlled = sam
+        .set_user_information(
+            &user,
+            &UserInfoUpdate::Control(
+                user_account_control::NORMAL_ACCOUNT
+                    | user_account_control::ACCOUNT_DISABLED
+                    | user_account_control::DONT_EXPIRE_PASSWORD,
+            ),
+        )
+        .await;
     let information = sam.user_information(&user).await;
 
     // An alias of the same domain, with the user added and removed.
@@ -302,7 +322,16 @@ async fn create_and_delete_a_user() {
         "{again:?}"
     );
     assert_eq!(looked_up.expect("SamrLookupNamesInDomain")[0].rid, rid);
+    commented.expect("SamrSetInformationUser2 comment");
+    named.expect("SamrSetInformationUser2 full name");
+    controlled.expect("SamrSetInformationUser2 control");
     let information = information.expect("SamrQueryInformationUser2");
+    assert_eq!(information.admin_comment.0.as_deref(), Some("ironmsrpc live test"));
+    assert_eq!(information.full_name.0.as_deref(), Some("Test User"));
+    assert_ne!(
+        information.user_account_control & user_account_control::DONT_EXPIRE_PASSWORD,
+        0
+    );
     assert_eq!(information.user_name.0.as_deref(), Some(name.as_str()));
     assert_ne!(
         information.user_account_control & user_account_control::ACCOUNT_DISABLED,

@@ -9,5 +9,5 @@ mod tests;
 
 #[cfg(feature = "tokio")]
 pub use client::SamClient;
-pub use ironmsrpc_ndr::RpcSid;
+pub use ironmsrpc_ndr::{RpcSid, RpcUnicodeString};
 pub use stubs::*;

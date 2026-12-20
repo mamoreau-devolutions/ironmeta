@@ -241,3 +241,15 @@ fn group_and_alias_information() {
         );
     }
 }
+
+#[test]
+fn set_user_information() {
+    use crate::{UserInfoUpdate, set_information_user2_stub};
+
+    let user = ContextHandle::default();
+    // The class, then the union's discriminant (both 16-bit enums), then the bits, aligned to 4.
+    let stub = set_information_user2_stub(NdrSyntax::Ndr20, &user, &UserInfoUpdate::Control(0x211)).unwrap();
+    assert_eq!(&stub[20..], &[16, 0, 16, 0, 0x11, 2, 0, 0]);
+    let stub = set_information_user2_stub(NdrSyntax::Ndr20, &user, &UserInfoUpdate::AdminComment("x".into())).unwrap();
+    assert_eq!(&stub[20..24], &[13, 0, 13, 0]);
+}

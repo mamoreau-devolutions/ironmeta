@@ -13,15 +13,16 @@ use crate::stubs::{
     OPNUM_GET_MEMBERS_IN_GROUP, OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER, OPNUM_LOOKUP_IDS_IN_DOMAIN,
     OPNUM_LOOKUP_NAMES_IN_DOMAIN, OPNUM_OPEN_ALIAS, OPNUM_OPEN_DOMAIN, OPNUM_OPEN_GROUP, OPNUM_OPEN_USER,
     OPNUM_QUERY_INFORMATION_ALIAS, OPNUM_QUERY_INFORMATION_DOMAIN2, OPNUM_QUERY_INFORMATION_GROUP,
-    OPNUM_QUERY_INFORMATION_USER2, OPNUM_REMOVE_MEMBER_FROM_ALIAS, SAMR, UserAllInformation, alias_member_stub,
-    connect_stub, create_alias_response, create_alias_stub, create_user2_response, create_user2_stub,
-    enumerate_domains_stub, enumerate_stub, enumerate_users_stub, get_alias_membership_response,
-    get_alias_membership_stub, get_groups_for_user_response, get_members_in_alias_response,
-    get_members_in_group_response, handle_response, handle_stub, lookup_domain_response, lookup_domain_stub,
-    lookup_ids_response, lookup_ids_stub, lookup_names_response, lookup_names_stub, open_account_stub,
-    open_domain_stub, open_user_stub, query_general_information_stub, query_information_alias_response,
-    query_information_domain2_response, query_information_domain2_stub, query_information_group_response,
-    query_information_user2_response, query_information_user2_stub, status, status_response,
+    OPNUM_QUERY_INFORMATION_USER2, OPNUM_REMOVE_MEMBER_FROM_ALIAS, OPNUM_SET_INFORMATION_USER2, SAMR,
+    UserAllInformation, UserInfoUpdate, alias_member_stub, connect_stub, create_alias_response, create_alias_stub,
+    create_user2_response, create_user2_stub, enumerate_domains_stub, enumerate_stub, enumerate_users_stub,
+    get_alias_membership_response, get_alias_membership_stub, get_groups_for_user_response,
+    get_members_in_alias_response, get_members_in_group_response, handle_response, handle_stub, lookup_domain_response,
+    lookup_domain_stub, lookup_ids_response, lookup_ids_stub, lookup_names_response, lookup_names_stub,
+    open_account_stub, open_domain_stub, open_user_stub, query_general_information_stub,
+    query_information_alias_response, query_information_domain2_response, query_information_domain2_stub,
+    query_information_group_response, query_information_user2_response, query_information_user2_stub,
+    set_information_user2_stub, status, status_response,
 };
 
 /// How much an enumeration call asks for at once.
@@ -406,5 +407,16 @@ impl<T: Transport> SamClient<T> {
             .call(OPNUM_REMOVE_MEMBER_FROM_ALIAS, |s| alias_member_stub(s, alias, member))
             .await?;
         check("SamrRemoveMemberFromAlias", status_response(syntax, &stub)?)
+    }
+
+    /// `SamrSetInformationUser2`: changes the full name, the description or the account control bits, with
+    /// [`USER_WRITE_ACCOUNT`](crate::access::USER_WRITE_ACCOUNT) access.
+    pub async fn set_user_information(&self, user: &ContextHandle, update: &UserInfoUpdate) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_SET_INFORMATION_USER2, |s| {
+                set_information_user2_stub(s, user, update)
+            })
+            .await?;
+        check("SamrSetInformationUser2", status_response(syntax, &stub)?)
     }
 }
