@@ -27,7 +27,7 @@ instances are headed by the object path built from the key properties of their c
 as `winrm set` does. `associators` and `references` run `ASSOCIATORS OF` / `REFERENCES OF` over DCOM and the WS-Management
 association filter over WinRM.
 
-`--kdc` takes a KDC proxy URL ([MS-KKDCP]) as well as `tcp://` / `udp://` over the WinRM transports;
+`--kdc` takes a KDC proxy URL ([MS-KKDCP]) as well as `tcp://` / `udp://`, over DCOM and WinRM;
 `--kdc-ca` is the CA its certificate is trusted through (over `-t https`, `--ca` serves when it is not given).
 
 [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/

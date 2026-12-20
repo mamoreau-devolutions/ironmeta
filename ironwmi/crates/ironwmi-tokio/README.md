@@ -56,10 +56,10 @@ for os in client.query("SELECT * FROM Win32_OperatingSystem").await? {
 ```
 
 Kerberos reaches the KDC given by the `kdc_url` of the `Credentials`: `tcp://` or `udp://`, or a KDC proxy
-([MS-KKDCP], `https://gateway.example.com/KdcProxy` or `http://`) on every WinRM path (Negotiate, Kerberos,
-CredSSP). `WinRmConnector` sets how the proxy is reached (`KdcProxyConfig`: the CA certificate to trust it
+([MS-KKDCP], `https://gateway.example.com/KdcProxy` or `http://`) over DCOM and on every WinRM path
+(Negotiate, Kerberos, CredSSP); `WmiClient::connect_with_kdc_proxy` takes the same settings for DCOM. `WinRmConnector` sets how the proxy is reached (`KdcProxyConfig`: the CA certificate to trust it
 through, a timeout, a response size cap); over HTTPS the WinRM TLS settings are used by default. System roots
-are not loaded. KDC proxies for DCOM come with ironmsrpc's network client.
+are not loaded; `https://` proxies need the `winrm-tls` feature.
 
 ```rust,ignore
 let credentials = Credentials { kdc_url: Some("https://gateway/KdcProxy".into()), ..credentials };

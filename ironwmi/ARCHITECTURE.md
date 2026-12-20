@@ -153,7 +153,8 @@ sspi-rs asks its network client for every KDC exchange. For `http(s)://` KDC URL
 `KDC-PROXY-MESSAGE` ([MS-KKDCP]) to POST. `kdc::KdcNetwork` makes that POST on a thread of its own with a
 current-thread runtime, since sspi-rs calls it synchronously from inside an authentication step that runs on the
 caller's runtime (which may be a current-thread one); `tcp://` and `udp://` go to ironmsrpc's `KdcClient`.
-The connector keeps the `KdcProxyConfig`, so reconnects use it too. Over HTTPS without an explicit CA the
+The connector keeps the `KdcProxyConfig`, so reconnects use it too; for DCOM the same client is given to
+ironmsrpc's `DcomClient::with_network_client`, which uses it for every RPC bind. Over HTTPS without an explicit CA the
 WinRM TLS settings are reused, as the proxy is often the same gateway. No system roots are loaded, so that no
 new dependency is needed; the in-test `KdcProxyServer` of ironwmi-server relays to a real KDC for live tests.
 

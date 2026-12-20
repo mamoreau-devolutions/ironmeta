@@ -1,15 +1,14 @@
 //! The HTTP side: one task per connection, `Negotiate` authentication, then encrypted SOAP messages.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use ironwmi_wsman::encryption::{self, Protocol};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use crate::ServerConfig;
+use crate::Session;
 use crate::auth::{Acceptor, AuthStep};
-use crate::repository::Repository;
-use crate::responder::Responder;
 
 struct HttpRequest {
     headers: Vec<(String, String)>,
@@ -109,16 +108,16 @@ pub(crate) struct Tls {
 pub(crate) async fn serve(
     stream: TcpStream,
     config: Arc<ServerConfig>,
-    repository: Arc<Mutex<Repository>>,
+    service: Arc<dyn crate::Service>,
     tls: Option<Arc<Tls>>,
 ) {
     let result = match tls {
         None => {
             let mut stream = stream;
-            connection(&mut stream, &config, repository, None).await
+            connection(&mut stream, &config, service.as_ref(), None).await
         }
         Some(tls) => match tls.acceptor.accept(stream).await {
-            Ok(mut stream) => connection(&mut stream, &config, repository, Some(&tls.bindings)).await,
+            Ok(mut stream) => connection(&mut stream, &config, service.as_ref(), Some(&tls.bindings)).await,
             Err(error) => Err(error),
         },
     };
@@ -131,13 +130,13 @@ pub(crate) async fn serve(
 async fn connection(
     stream: &mut impl Stream,
     config: &ServerConfig,
-    repository: Arc<Mutex<Repository>>,
+    service: &dyn crate::Service,
     bindings: Option<&[u8]>,
 ) -> std::io::Result<()> {
     let mut buffer = Vec::new();
     let mut acceptor: Option<Acceptor> = None;
     let mut authenticated = false;
-    let mut responder = Responder::new(repository);
+    let mut session: Option<Box<dyn Session>> = None;
     let challenge = || vec![("WWW-Authenticate", "Negotiate".to_owned())];
     let mut served = 0usize;
     loop {
@@ -181,6 +180,7 @@ async fn connection(
                 }
                 Ok(AuthStep::Done(token)) => {
                     authenticated = true;
+                    session = Some(service.session(context.user()));
                     let headers = if token.is_empty() {
                         Vec::new()
                     } else {
@@ -199,7 +199,7 @@ async fn connection(
             }
             continue;
         }
-        let (Some(context), true) = (acceptor.as_mut(), authenticated) else {
+        let (Some(context), Some(session), true) = (acceptor.as_mut(), session.as_mut(), authenticated) else {
             write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
             continue;
         };
@@ -209,7 +209,7 @@ async fn connection(
                 .is_some_and(|t| t.starts_with("application/soap+xml"))
         {
             // HTTPS: TLS protects the messages.
-            let response = responder.respond(&String::from_utf8_lossy(&request.body));
+            let response = session.respond(&String::from_utf8_lossy(&request.body)).await;
             let status = if response.contains("<s:Fault>") {
                 "500 Internal Server Error"
             } else {
@@ -244,7 +244,7 @@ async fn connection(
             continue;
         };
         plain.truncate(part.plain_length);
-        let response = responder.respond(&String::from_utf8_lossy(&plain));
+        let response = session.respond(&String::from_utf8_lossy(&plain)).await;
         let status = if response.contains("<s:Fault>") {
             "500 Internal Server Error"
         } else {

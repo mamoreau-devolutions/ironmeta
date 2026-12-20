@@ -539,3 +539,35 @@ async fn call_method_by_name() {
     assert!(client.call_method("Win32_Process", "NoSuchMethod", []).await.is_err());
     client.close().await.expect("close");
 }
+
+/// Kerberos through a KDC proxy ([MS-KKDCP]) when `IRONWMI_TEST_KDC` (`tcp://kdc:88`) is set: an in-test proxy
+/// relays to it. `IRONWMI_TEST_SERVER` must then be the server's FQDN.
+#[tokio::test(flavor = "multi_thread")]
+async fn kerberos_through_a_kdc_proxy() {
+    let (Some((server, credentials)), Some(kdc)) = (target(), env("IRONWMI_TEST_KDC")) else {
+        return;
+    };
+    let proxy = ironwmi_server::KdcProxyServer::start(kdc.trim_start_matches("tcp://"))
+        .await
+        .expect("KDC proxy");
+    for package in [
+        ironwmi_tokio::AuthPackage::Kerberos,
+        ironwmi_tokio::AuthPackage::Negotiate,
+    ] {
+        let before = proxy.requests();
+        let credentials = credentials.clone().with_package(package).with_kdc_url(proxy.url(false));
+        let client = WmiClient::connect(&server, credentials, "root\\cimv2")
+            .await
+            .unwrap_or_else(|e| panic!("connect with {package:?} through the KDC proxy: {e}"));
+        let os = client
+            .query("SELECT Caption FROM Win32_OperatingSystem")
+            .await
+            .expect("query");
+        assert_eq!(os.len(), 1);
+        assert!(
+            proxy.requests() >= before + 2,
+            "{package:?}: {} relayed",
+            proxy.requests() - before
+        );
+    }
+}

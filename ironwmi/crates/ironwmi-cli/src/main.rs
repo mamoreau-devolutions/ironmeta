@@ -36,7 +36,7 @@ Options:
                              or credssp (HTTP with CredSSP, which delegates the credentials)
       --auth <package>       negotiate (default), ntlm or kerberos
       --kdc <url>            KDC URL for Kerberos, such as tcp://dc.example.com:88, or a KDC proxy
-                             (WinRM transports): https://gateway.example.com/KdcProxy
+                             such as https://gateway.example.com/KdcProxy
       --kdc-ca <file>        trust this CA certificate (PEM or DER) for an https:// KDC proxy
       --ca <file>            HTTPS: trust this CA certificate (PEM or DER)
       --insecure             HTTPS: accept any server certificate
@@ -476,9 +476,13 @@ enum Client {
 
 async fn connect(args: &Args) -> Result<Client, Box<dyn std::error::Error>> {
     let credentials = args.credentials.clone();
+    let kdc_proxy = KdcProxyConfig {
+        ca_certificate: args.kdc_ca.clone(),
+        ..KdcProxyConfig::default()
+    };
     let mut client = match args.transport {
         Transport::Dcom => Client::Dcom(Box::new(
-            WmiClient::connect(&args.host, credentials, &args.namespace).await?,
+            WmiClient::connect_with_kdc_proxy(&args.host, credentials, &args.namespace, kdc_proxy).await?,
         )),
         Transport::WinRm | Transport::Https | Transport::CredSsp => {
             let connector = match args.transport {
@@ -487,10 +491,6 @@ async fn connect(args: &Args) -> Result<Client, Box<dyn std::error::Error>> {
                 }
                 Transport::CredSsp => WinRmConnector::credssp(&args.host, credentials),
                 _ => WinRmConnector::http(&args.host, credentials),
-            };
-            let kdc_proxy = KdcProxyConfig {
-                ca_certificate: args.kdc_ca.clone(),
-                ..KdcProxyConfig::default()
             };
             Client::WinRm(Box::new(
                 connector.with_kdc_proxy(kdc_proxy).connect(&args.namespace).await?,

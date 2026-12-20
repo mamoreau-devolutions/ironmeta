@@ -474,7 +474,7 @@ async fn reconnects() {
                 }),
             );
             let mut config = ServerConfig::with_user("alice", "s3cret!");
-            config.idle_timeout = Some(std::time::Duration::from_millis(300));
+            config.idle_timeout = Some(std::time::Duration::from_millis(800));
             config.requests_per_connection = Some(2);
             let server = WinRmServer::start(config, repository).await.expect("start the server");
             sender.send(server.address()).expect("send the address");
@@ -494,7 +494,7 @@ async fn reconnects() {
         assert_eq!(processes.len(), 1, "round {round}");
         if round == 2 {
             // Idle for longer than the server keeps the connection.
-            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         }
     }
 

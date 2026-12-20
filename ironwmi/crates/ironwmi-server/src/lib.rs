@@ -8,7 +8,9 @@ pub mod repository;
 pub mod responder;
 mod wql;
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 pub use kdc_proxy::KdcProxyServer;
@@ -16,6 +18,37 @@ pub use repository::{MethodHandler, Repository};
 pub use responder::Responder;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+
+/// A boxed future, as [`Session::respond`] returns.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// What answers the WS-Management requests of authenticated connections: the [`Repository`] of a
+/// [`WinRmServer`], or something else on top of the same HTTP and authentication layer (a proxy, say).
+pub trait Service: Send + Sync + 'static {
+    /// The session of a connection, once `user` (`DOMAIN\user` or `user`) has authenticated.
+    fn session(&self, user: &str) -> Box<dyn Session>;
+}
+
+/// The requests of one authenticated connection.
+pub trait Session: Send {
+    /// The SOAP envelope answering `envelope` (a fault is answered with HTTP status 500).
+    fn respond<'a>(&'a mut self, envelope: &'a str) -> BoxFuture<'a, String>;
+}
+
+struct RepositoryService(Arc<Mutex<Repository>>);
+
+impl Service for RepositoryService {
+    fn session(&self, _user: &str) -> Box<dyn Session> {
+        Box::new(Responder::new(Arc::clone(&self.0)))
+    }
+}
+
+impl Session for Responder {
+    fn respond<'a>(&'a mut self, envelope: &'a str) -> BoxFuture<'a, String> {
+        let response = Responder::respond(self, envelope);
+        Box::pin(async move { response })
+    }
+}
 
 /// An account the server accepts (NTLM).
 #[derive(Debug, Clone)]
@@ -78,7 +111,20 @@ impl WinRmServer {
 
     /// Listens on `address`.
     pub async fn bind(address: SocketAddr, config: ServerConfig, repository: Repository) -> std::io::Result<Self> {
-        Self::listen(address, config, repository, None).await
+        let repository = Arc::new(Mutex::new(repository));
+        let service = Arc::new(RepositoryService(Arc::clone(&repository)));
+        Self::listen(address, config, repository, service, None).await
+    }
+
+    /// Listens on `address` over HTTP with `service` answering the requests, after the same authentication
+    /// and message encryption as the repository server.
+    pub async fn bind_service(
+        address: SocketAddr,
+        config: ServerConfig,
+        service: Arc<dyn Service>,
+    ) -> std::io::Result<Self> {
+        let repository = Arc::new(Mutex::new(Repository::default()));
+        Self::listen(address, config, repository, service, None).await
     }
 
     /// Listens over HTTPS on `127.0.0.1` on a free port, with the certificate chain `chain` (DER, the server
@@ -106,24 +152,25 @@ impl WinRmServer {
             bindings,
         };
         let address = "127.0.0.1:0".parse().map_err(std::io::Error::other)?;
-        Self::listen(address, config, repository, Some(Arc::new(tls))).await
+        let repository = Arc::new(Mutex::new(repository));
+        let service = Arc::new(RepositoryService(Arc::clone(&repository)));
+        Self::listen(address, config, repository, service, Some(Arc::new(tls))).await
     }
 
     async fn listen(
         address: SocketAddr,
         config: ServerConfig,
-        repository: Repository,
+        repository: Arc<Mutex<Repository>>,
+        service: Arc<dyn Service>,
         tls: Option<Arc<http::Tls>>,
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
-        let repository = Arc::new(Mutex::new(repository));
         let config = Arc::new(config);
-        let shared = Arc::clone(&repository);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let tls = tls.as_ref().map(Arc::clone);
-                tokio::spawn(http::serve(stream, Arc::clone(&config), Arc::clone(&shared), tls));
+                tokio::spawn(http::serve(stream, Arc::clone(&config), Arc::clone(&service), tls));
             }
         });
         Ok(Self {

@@ -22,6 +22,8 @@ pub(crate) struct Acceptor {
     context: Context,
     users: Vec<User>,
     domain: String,
+    /// The user of the AUTHENTICATE message, `DOMAIN\user` or `user`.
+    user: String,
 }
 
 enum Context {
@@ -160,6 +162,7 @@ impl Acceptor {
                 context: Context::Ntlm(Box::new(ntlm), handle),
                 users: users.to_vec(),
                 domain: domain.to_owned(),
+                user: String::new(),
             });
         }
         let mut negotiate = Negotiate::new_server(
@@ -181,13 +184,14 @@ impl Acceptor {
             context: Context::Negotiate(Box::new(negotiate), handle),
             users: users.to_vec(),
             domain: domain.to_owned(),
+            user: String::new(),
         })
     }
 
     /// The identity of the AUTHENTICATE message in `token`, if there is one: its user name and domain, with the
     /// password of that user. sspi-rs checks the response with the user name and domain of the credentials
     /// handle, so the handle must hold those of the message.
-    fn wire_identity(&self, token: &[u8]) -> sspi::Result<Option<AuthIdentity>> {
+    fn wire_identity(&mut self, token: &[u8]) -> sspi::Result<Option<AuthIdentity>> {
         let Some((user, wire_domain)) = authenticate_names(token) else {
             return Ok(None);
         };
@@ -197,6 +201,11 @@ impl Acceptor {
         });
         let Some(known) = known else {
             return Err(sspi::Error::new(sspi::ErrorKind::LogonDenied, "unknown user"));
+        };
+        self.user = if wire_domain.is_empty() {
+            known.username.clone()
+        } else {
+            format!("{}\\{}", self.domain, known.username)
         };
         Ok(Some(AuthIdentity {
             username: Username::new(&user, (!wire_domain.is_empty()).then_some(wire_domain.as_str()))
@@ -221,6 +230,11 @@ impl Acceptor {
                 accept(&mut **context, handle, token, bindings)
             }
         }
+    }
+
+    /// The authenticated user, `DOMAIN\user` or `user` as the client gave it.
+    pub(crate) fn user(&self) -> &str {
+        &self.user
     }
 
     /// Seals `plain`; returns the signature (security trailer) and the sealed bytes.

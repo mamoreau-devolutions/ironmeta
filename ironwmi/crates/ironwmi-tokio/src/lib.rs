@@ -14,9 +14,7 @@ pub use {ironwmi_connector as connector, ironwmi_pdu as pdu, ironwmi_wmio as wmi
 mod credssp;
 #[cfg(feature = "winrm")]
 mod http_auth;
-#[cfg(feature = "winrm")]
 mod kdc;
-#[cfg(feature = "winrm")]
 pub use kdc::KdcProxyConfig;
 #[cfg(feature = "winrm")]
 pub mod winrm;

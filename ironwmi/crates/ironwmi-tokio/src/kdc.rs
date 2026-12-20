@@ -25,13 +25,22 @@ pub struct KdcProxyConfig {
     /// `https://` proxy is refused, unless [`KdcProxyConfig::tls`] is given.
     pub ca_certificate: Option<Vec<u8>>,
     /// Complete TLS settings for `https://` proxies, used instead of `ca_certificate`; over HTTPS the
-    /// WinRM connection's settings are used when neither is given.
+    /// WinRM connection's settings are used when neither is given. `https://` proxies need the `winrm-tls`
+    /// feature.
     #[cfg(feature = "winrm-tls")]
     pub tls: Option<std::sync::Arc<rustls::ClientConfig>>,
     /// The longest one exchange with the proxy may take (15 s by default).
     pub timeout: Duration,
     /// The largest response accepted (1 MiB by default; Kerberos replies take a few kilobytes).
     pub max_response: usize,
+}
+
+impl KdcProxyConfig {
+    /// The client that reaches the KDC with these settings, for a
+    /// [`DcomClient`](crate::DcomClient::with_network_client) built by hand.
+    pub fn network_client(&self) -> std::sync::Arc<dyn NetworkClient + Send + Sync> {
+        std::sync::Arc::new(KdcNetwork::new(self.clone()))
+    }
 }
 
 impl core::fmt::Debug for KdcProxyConfig {

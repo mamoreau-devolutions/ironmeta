@@ -16,6 +16,7 @@ use ironwmi_wmio::{CimValue, ClassType, Encoding, EncodingUnit, InstanceType};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use crate::KdcProxyConfig;
 use crate::error::{Error, Result};
 
 /// A connection to one WMI namespace of a server: the `IWbemServices` object of a login.
@@ -32,8 +33,25 @@ pub struct WmiClient {
 
 impl WmiClient {
     /// Connects to `namespace` (such as `root\cimv2`) of `host` as `credentials`, at `PKT_PRIVACY`.
+    ///
+    /// Kerberos reaches the KDC URL of `credentials`: `tcp://`, `udp://`, or a KDC proxy (`https://`, see
+    /// [`WmiClient::connect_with_kdc_proxy`]).
     pub async fn connect(host: &str, credentials: Credentials, namespace: &str) -> Result<Self> {
-        Self::connect_with(DcomClient::new(host, credentials), Login::new(namespace)).await
+        Self::connect_with_kdc_proxy(host, credentials, namespace, KdcProxyConfig::default()).await
+    }
+
+    /// [`WmiClient::connect`], reaching a KDC proxy ([MS-KKDCP]) as `kdc_proxy` says when the KDC URL of
+    /// `credentials` is `https://server/KdcProxy` (or `http://`).
+    ///
+    /// [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
+    pub async fn connect_with_kdc_proxy(
+        host: &str,
+        credentials: Credentials,
+        namespace: &str,
+        kdc_proxy: KdcProxyConfig,
+    ) -> Result<Self> {
+        let dcom = DcomClient::new(host, credentials).with_network_client(kdc_proxy.network_client());
+        Self::connect_with(dcom, Login::new(namespace)).await
     }
 
     /// Logs in with `login` through `dcom`: activates `WbemLevel1Login`, calls `NTLMLogin`, and releases the
