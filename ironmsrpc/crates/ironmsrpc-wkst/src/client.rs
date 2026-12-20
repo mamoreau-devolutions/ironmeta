@@ -5,10 +5,11 @@ use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    LoggedOnUser, OPNUM_GET_JOIN_INFORMATION, OPNUM_WKSTA_GET_INFO, OPNUM_WKSTA_TRANSPORT_ENUM, OPNUM_WKSTA_USER_ENUM,
-    WKSSVC, WkstaInfo100, WkstaTransportInfo0, WkstaUserEnumResponse, error, get_join_information_response,
-    get_join_information_stub, wksta_get_info_response, wksta_get_info_stub, wksta_transport_enum_response,
-    wksta_transport_enum_stub, wksta_user_enum_stub,
+    LoggedOnUser, OPNUM_ENUMERATE_COMPUTER_NAMES, OPNUM_GET_JOIN_INFORMATION, OPNUM_WKSTA_GET_INFO,
+    OPNUM_WKSTA_TRANSPORT_ENUM, OPNUM_WKSTA_USER_ENUM, WKSSVC, WkstaInfo100, WkstaTransportInfo0,
+    WkstaUserEnumResponse, enumerate_computer_names_response, enumerate_computer_names_stub, error,
+    get_join_information_response, get_join_information_stub, wksta_get_info_response, wksta_get_info_stub,
+    wksta_transport_enum_response, wksta_transport_enum_stub, wksta_user_enum_stub,
 };
 
 /// How much a user enumeration asks for at once.
@@ -120,5 +121,23 @@ impl<T: Transport> WkstClient<T> {
                 }
             }
         }
+    }
+
+    /// `NetrEnumerateComputerNames` (administrators only): the machine's primary, alternate or all
+    /// ([`computer_name_type`](crate::computer_name_type)) DNS names.
+    pub async fn computer_names(&self, name_type: u16) -> Result<Vec<String>> {
+        let (syntax, stub) = self
+            .call(OPNUM_ENUMERATE_COMPUTER_NAMES, |s| {
+                enumerate_computer_names_stub(s, name_type)
+            })
+            .await?;
+        let (names, status) = enumerate_computer_names_response(syntax, &stub)?;
+        if status != error::SUCCESS {
+            return Err(Error::Status {
+                operation: "NetrEnumerateComputerNames",
+                status,
+            });
+        }
+        Ok(names)
     }
 }

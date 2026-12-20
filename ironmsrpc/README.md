@@ -65,16 +65,17 @@ domain policy and translate names to SIDs and back and read who holds a privileg
 and those of `ironmsrpc-srvs` add a share, change its remark and delete it, list the shares, read the server's
 information and clock, and find their own SMB session, open pipe and tree connection over the `srvsvc` named
 pipe. The other interface crates test the same way over their named pipe, or over TCP for `ironmsrpc-drsr`:
-`ironmsrpc-wkst` reads the workstation information, the logged-on users, the transports and the domain joined,
-`ironmsrpc-rrp` walks and reads registry keys, reads the security descriptor of `HKLM\SOFTWARE` (retrying while
-RemoteRegistry starts on demand) and writes, reads back and deletes a volatile key, `ironmsrpc-nrpc` locates a
-domain controller and lists the site and domain trusts, `ironmsrpc-even` reads the System event log backwards
-and by seeking and writes an event to the Application log and finds it, `ironmsrpc-tsch` lists task folders and
-tasks, reads a task's XML, creates and deletes a folder, and registers, disables, enables, runs and deletes a
-task that runs `cmd /c exit 3` as Local System, `ironmsrpc-drsr` cracks names both ways and lists the domain
-controllers (on a domain controller only), `ironmsrpc-dssp` reads the machine role, `ironmsrpc-tsts` lists the
-terminal sessions and their users, and `ironmsrpc-rprn` lists the printers, opens each and starts, finds and
-aborts a document on those that accept one. They pass without doing anything unless configured:
+`ironmsrpc-wkst` reads the workstation information, the logged-on users, the transports, the domain joined and
+the computer's DNS name, `ironmsrpc-rrp` walks and reads registry keys, reads the security descriptor of
+`HKLM\SOFTWARE` (retrying while RemoteRegistry starts on demand) and writes, reads back and deletes a volatile
+key, `ironmsrpc-nrpc` locates a domain controller and lists the site and domain trusts, `ironmsrpc-even` reads
+the System event log backwards and by seeking and writes an event to the Application log and finds it,
+`ironmsrpc-tsch` lists task folders and tasks, reads a task's XML, creates and deletes a folder, and registers,
+disables, enables, runs and deletes a task that runs `cmd /c exit 3` as Local System, `ironmsrpc-drsr` cracks
+names both ways and lists the domain controllers (on a domain controller only), `ironmsrpc-dssp` reads the
+machine role, `ironmsrpc-tsts` lists the terminal sessions and their users, and `ironmsrpc-rprn` lists the
+printers, opens each and starts, finds and aborts a document on those that accept one. They pass without doing
+anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -115,7 +116,7 @@ aborts a document on those that accept one. They pass without doing anything unl
 | `ironmsrpc-samr` | [MS-SAMR] `samr`: domains and their policies, users, groups and aliases, lookups, memberships both ways; create, change and delete users, groups and aliases, change their members |
 | `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`: domain information, name and SID translation, accounts and trusts, privileges; grant and revoke account rights, account objects |
 | `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`: shares (also added and deleted), server information, time of day, sessions, connections, open files |
-| `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users, transports, join status |
+| `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users, transports, join status, computer names |
 | `ironmsrpc-rrp` | [MS-RRP] `winreg`: open keys, query key information and values, enumerate subkeys and values, create, flush and delete keys, set and delete values, key security, version |
 | `ironmsrpc-nrpc` | [MS-NRPC] Netlogon without a secure channel: locate a DC, the site, the domain trusts |
 | `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records, write events |

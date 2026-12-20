@@ -99,3 +99,24 @@ fn join_and_transports() {
         assert_eq!((transports.len(), resume, error), (1, None, 0));
     }
 }
+
+#[test]
+fn computer_names() {
+    use ironmsrpc_ndr::RpcUnicodeString;
+
+    use crate::{
+        ComputerNameArray, computer_name_type, enumerate_computer_names_response, enumerate_computer_names_stub,
+    };
+
+    let stub = enumerate_computer_names_stub(NdrSyntax::Ndr20, computer_name_type::ALL).unwrap();
+    assert_eq!(stub, [0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+    let mut e = NdrEncoder::new(NdrSyntax::Ndr20);
+    let names = ComputerNameArray {
+        entry_count: 1,
+        computer_names: Some(vec![RpcUnicodeString::from("pc.example.test")]),
+    };
+    e.write_value(&Some(names)).unwrap();
+    e.write_value(&0u32).unwrap();
+    let (names, status) = enumerate_computer_names_response(NdrSyntax::Ndr20, &e.into_inner()).unwrap();
+    assert_eq!((names, status), (vec![String::from("pc.example.test")], 0));
+}

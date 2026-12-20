@@ -5,7 +5,7 @@
 
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{Error, RpcClient, smb};
-use ironmsrpc_wkst::{PIPE, WKSSVC, WkstClient, join_status};
+use ironmsrpc_wkst::{PIPE, WKSSVC, WkstClient, computer_name_type, join_status};
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
@@ -52,5 +52,16 @@ async fn info_and_users() {
     assert_eq!(status, join_status::DOMAIN_NAME);
     assert!(joined.is_some_and(|j| j.eq_ignore_ascii_case(&domain)));
     let _transports = wkst.transports().await.expect("NetrWkstaTransportEnum");
+    // Administrators only: the primary name is the DNS name of the computer.
+    let names = wkst
+        .computer_names(computer_name_type::PRIMARY)
+        .await
+        .expect("NetrEnumerateComputerNames");
+    assert!(
+        names.iter().any(|n| n
+            .to_ascii_uppercase()
+            .starts_with(&format!("{}.", computer.to_ascii_uppercase()))),
+        "{names:?}"
+    );
     wkst.into_rpc().close().await.unwrap();
 }

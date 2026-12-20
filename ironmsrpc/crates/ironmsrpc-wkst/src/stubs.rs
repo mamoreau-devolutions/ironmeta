@@ -1,7 +1,7 @@
 //! The stubs of read-only wkssvc methods ([MS-WKST] 3.2.4).
 
 use ironmsrpc_core::{DecodeResult, EncodeResult, Uuid};
-use ironmsrpc_ndr::{NdrDecoder, NdrEncoder, NdrEnum, NdrSyntax, WideString, ndr_struct, ndr_union};
+use ironmsrpc_ndr::{NdrDecoder, NdrEncoder, NdrEnum, NdrSyntax, RpcUnicodeString, WideString, ndr_struct, ndr_union};
 use ironmsrpc_pdu::SyntaxId;
 
 /// `wkssvc` v1.0.
@@ -22,6 +22,14 @@ pub const OPNUM_WKSTA_GET_INFO: u16 = 0;
 pub const OPNUM_WKSTA_USER_ENUM: u16 = 2;
 pub const OPNUM_WKSTA_TRANSPORT_ENUM: u16 = 5;
 pub const OPNUM_GET_JOIN_INFORMATION: u16 = 20;
+pub const OPNUM_ENUMERATE_COMPUTER_NAMES: u16 = 30;
+
+/// `NET_COMPUTER_NAME_TYPE`.
+pub mod computer_name_type {
+    pub const PRIMARY: u16 = 0;
+    pub const ALTERNATE: u16 = 1;
+    pub const ALL: u16 = 2;
+}
 
 /// `NETSETUP_JOIN_STATUS`.
 pub mod join_status {
@@ -284,4 +292,35 @@ pub fn wksta_transport_enum_response(
     let error = d.read_value()?;
     let WkstaTransportEnumUnion::Level0(container) = info.info;
     Ok((container.and_then(|c| c.buffer).unwrap_or_default(), resume, error))
+}
+
+/// `NetrEnumerateComputerNames` request.
+pub fn enumerate_computer_names_stub(syntax: NdrSyntax, name_type: u16) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&NdrEnum(name_type))?;
+    e.write_value(&0u32)?;
+    Ok(e.into_inner())
+}
+
+ndr_struct! {
+    /// `NET_COMPUTER_NAME_ARRAY`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct ComputerNameArray {
+        pub entry_count: u32,
+        pub computer_names: Option<Vec<RpcUnicodeString>>,
+    }
+}
+
+/// `NetrEnumerateComputerNames` response: the names and the Win32 error.
+pub fn enumerate_computer_names_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Vec<String>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let names: Option<ComputerNameArray> = d.read_value()?;
+    let names = names
+        .and_then(|n| n.computer_names)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|n| n.0)
+        .collect();
+    Ok((names, d.read_value()?))
 }
