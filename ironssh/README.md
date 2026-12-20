@@ -30,6 +30,15 @@ Tokio crates are still empty.
 | `ironssh-tokio` | Tokio client |
 | `ironssh` | meta crate |
 
+## Live tests
+
+`ironssh-pdu` has a live test of the version exchange and the server's `KEXINIT` (no credentials needed). It
+is skipped unless `IRONSSH_TEST_SERVER` is set to `host` or `host:port`:
+
+```sh
+IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu --test live
+```
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](../LICENSE-APACHE) or [MIT license](../LICENSE-MIT) at your
