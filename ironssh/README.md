@@ -4,7 +4,9 @@ A Rust implementation of the SSH-2 protocol ([RFC 4251] to [RFC 4254]), followin
 [IronRDP]: message encoding and the connection sequence are sans-I/O, and the I/O layer is a thin driver on
 top.
 
-**Status: skeleton.** The crates exist, but nothing is implemented yet.
+**Status: in progress.** `ironssh-core` (SSH data types) and `ironssh-pdu` (binary packet framing and the
+messages of the transport, authentication and connection layers) are implemented; the crypto, connector and
+Tokio crates are still empty.
 
 ## Planned scope
 
@@ -21,8 +23,8 @@ top.
 
 | Crate | Purpose |
 | --- | --- |
-| `ironssh-core` | byte cursors, SSH data types, errors |
-| `ironssh-pdu` | transport, authentication and connection messages |
+| `ironssh-core` | byte cursors, SSH data types (`mpint`, `name-list`, ...), errors |
+| `ironssh-pdu` | version exchange, binary packet framing, transport, authentication and connection messages |
 | `ironssh-crypto` | key exchange, host keys, ciphers, MACs |
 | `ironssh-connector` | sans-I/O key exchange, authentication and channels |
 | `ironssh-tokio` | Tokio client |

@@ -1319,6 +1319,9 @@ version = "0.1.0"
 [[package]]
 name = "ironssh-pdu"
 version = "0.1.0"
+dependencies = [
+ "ironssh-core",
+]
 
 [[package]]
 name = "ironssh-tokio"

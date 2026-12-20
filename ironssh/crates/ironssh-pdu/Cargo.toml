@@ -17,6 +17,7 @@ publish = false
 doctest = false
 
 [dependencies]
+ironssh-core = { workspace = true } # public
 
 [lints]
 workspace = true
