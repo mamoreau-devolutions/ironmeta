@@ -1,0 +1,446 @@
+//! CIM instances as WS-Management XML ([MS-WSMV] 2.2.4.13, DSP0230), and their mapping to
+//! [`ironwmi_wmio::CimValue`].
+
+use core::fmt::Write as _;
+
+use ironwmi_wmio::{CimBaseType, CimType, CimValue};
+
+use crate::xml::{Element, escape};
+
+/// The namespace of `cim:Datetime` and `cim:Interval`.
+pub const CIM_COMMON: &str = "http://schemas.dmtf.org/wbem/wscim/1/common";
+
+/// A property value as WS-Management carries it: text, with no type unless the schema is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    Null,
+    /// The text of a scalar of any type but date-time and reference.
+    Text(String),
+    /// An `xs:dateTime` (`cim:Datetime`), such as `2026-12-20T08:45:29.557429-05:00`.
+    DateTime(String),
+    /// An `xs:duration` (`cim:Interval`), such as `P1DT2H`.
+    Interval(String),
+    /// An embedded instance.
+    Instance(Instance),
+    /// An endpoint reference to an instance.
+    Reference(Reference),
+    /// The elements of an array (repeated property elements).
+    Array(Vec<Value>),
+}
+
+/// A CIM instance: its class name, when the element tells it, and its properties in document order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Instance {
+    /// The class name; `None` for a `w:XmlFragment` (a WQL query that selects properties).
+    pub class_name: Option<String>,
+    pub properties: Vec<(String, Value)>,
+}
+
+/// An endpoint reference (`a:EndpointReference` content): the address, the resource URI and the selectors.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reference {
+    pub address: String,
+    pub resource_uri: String,
+    pub selectors: Vec<(String, String)>,
+}
+
+impl Reference {
+    pub(crate) fn from_element(element: &Element) -> Option<Self> {
+        let parameters = element.child("ReferenceParameters")?;
+        Some(Self {
+            address: element
+                .child("Address")
+                .map(|a| a.text.trim().to_owned())
+                .unwrap_or_default(),
+            resource_uri: parameters.child("ResourceURI")?.text.trim().to_owned(),
+            selectors: parameters
+                .child("SelectorSet")
+                .map(|set| {
+                    set.children_named("Selector")
+                        .map(|s| (s.attribute("Name").unwrap_or_default().to_owned(), s.text.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+
+    /// The class name: the last segment of the resource URI.
+    pub fn class_name(&self) -> &str {
+        self.resource_uri.rsplit('/').next().unwrap_or_default()
+    }
+}
+
+impl Instance {
+    /// The instance of `element`, the child of `s:Body` or of `w:Items`.
+    pub fn from_element(element: &Element) -> Self {
+        let class_name = match element.name.as_str() {
+            "XmlFragment" => None,
+            name => Some(name.to_owned()),
+        };
+        let mut properties: Vec<(String, Value)> = Vec::new();
+        for child in &element.children {
+            let value = Value::from_element(child);
+            match properties.iter_mut().find(|(name, _)| *name == child.name) {
+                Some((_, Value::Array(items))) => items.push(value),
+                Some((_, existing)) => {
+                    let first = core::mem::replace(existing, Value::Null);
+                    *existing = Value::Array(vec![first, value]);
+                }
+                None => properties.push((child.name.clone(), value)),
+            }
+        }
+        Self { class_name, properties }
+    }
+
+    /// The value of the property `name` (ASCII case-insensitive); `None` if absent.
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.properties
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    }
+
+    /// The text of the scalar property `name`.
+    pub fn text(&self, name: &str) -> Option<&str> {
+        match self.get(name)? {
+            Value::Text(s) | Value::DateTime(s) | Value::Interval(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+impl Value {
+    fn from_element(element: &Element) -> Self {
+        if element.is_nil() {
+            return Self::Null;
+        }
+        if let Some(datetime) = element.child("Datetime") {
+            return Self::DateTime(datetime.text.trim().to_owned());
+        }
+        if let Some(interval) = element.child("Interval") {
+            return Self::Interval(interval.text.trim().to_owned());
+        }
+        if let Some(reference) = Reference::from_element(element) {
+            return Self::Reference(reference);
+        }
+        if element.children.is_empty() {
+            return Self::Text(element.text.clone());
+        }
+        let mut instance = Instance::from_element(element);
+        instance.class_name = element
+            .attribute("type")
+            .map(|t| t.rsplit(':').next().unwrap_or(t).trim_end_matches("_Type").to_owned());
+        Self::Instance(instance)
+    }
+
+    /// The value as a [`CimValue`] of type `ty`: text parsed by type, date-times converted to the DMTF
+    /// form (`yyyymmddHHMMSS.mmmmmmsUUU`). `None` for a NULL, or for text that does not parse as `ty`.
+    /// Embedded instances have no `CimValue` form without their class, and give `None`.
+    pub fn to_cim(&self, ty: CimType) -> Option<CimValue> {
+        if ty.array {
+            let scalar = CimType { array: false, ..ty };
+            return Some(CimValue::Array(match self {
+                Self::Null => return None,
+                Self::Array(items) => items.iter().map(|v| v.to_cim(scalar)).collect::<Option<_>>()?,
+                single => vec![single.to_cim(scalar)?],
+            }));
+        }
+        let text = match self {
+            Self::Null | Self::Instance(_) | Self::Array(_) => return None,
+            Self::DateTime(s) => return Some(CimValue::DateTime(datetime_to_dmtf(s)?)),
+            Self::Interval(s) => return Some(CimValue::DateTime(s.clone())),
+            Self::Reference(r) => return Some(CimValue::Reference(r.to_path())),
+            Self::Text(s) => s.as_str(),
+        };
+        let t = text.trim();
+        Some(match ty.base {
+            CimBaseType::Sint8 => CimValue::Sint8(t.parse().ok()?),
+            CimBaseType::Uint8 => CimValue::Uint8(t.parse().ok()?),
+            CimBaseType::Sint16 => CimValue::Sint16(t.parse().ok()?),
+            CimBaseType::Uint16 => CimValue::Uint16(t.parse().ok()?),
+            CimBaseType::Sint32 => CimValue::Sint32(t.parse().ok()?),
+            CimBaseType::Uint32 => CimValue::Uint32(t.parse().ok()?),
+            CimBaseType::Sint64 => CimValue::Sint64(t.parse().ok()?),
+            CimBaseType::Uint64 => CimValue::Uint64(t.parse().ok()?),
+            CimBaseType::Real32 => CimValue::Real32(t.parse().ok()?),
+            CimBaseType::Real64 => CimValue::Real64(t.parse().ok()?),
+            CimBaseType::Boolean => CimValue::Boolean(match t {
+                "true" | "1" | "TRUE" | "True" => true,
+                "false" | "0" | "FALSE" | "False" => false,
+                _ => return None,
+            }),
+            CimBaseType::Char16 => CimValue::Char16(u16::try_from(u32::from(t.chars().next()?)).ok()?),
+            CimBaseType::DateTime => CimValue::DateTime(datetime_to_dmtf(t).unwrap_or_else(|| t.to_owned())),
+            CimBaseType::Reference => CimValue::Reference(text.to_owned()),
+            CimBaseType::String => CimValue::String(text.to_owned()),
+            CimBaseType::Object => return None,
+        })
+    }
+
+    /// The value as a [`CimValue`] without a schema: text as strings, date-times in the DMTF form.
+    pub fn to_cim_untyped(&self) -> Option<CimValue> {
+        match self {
+            Self::Array(items) => Some(CimValue::Array(
+                items.iter().map(Self::to_cim_untyped).collect::<Option<_>>()?,
+            )),
+            Self::DateTime(_) => self.to_cim(CimBaseType::DateTime.into()),
+            other => other.to_cim(CimBaseType::String.into()),
+        }
+    }
+
+    /// The WS-Management form of a [`CimValue`] (for input parameters and `Put` / `Create`). Embedded objects
+    /// are not supported and give `None`.
+    pub fn from_cim(value: &CimValue) -> Option<Self> {
+        Some(match value {
+            CimValue::Array(items) => Self::Array(items.iter().map(Self::from_cim).collect::<Option<_>>()?),
+            CimValue::DateTime(s) => dmtf_to_datetime(s).map_or_else(|| Self::Text(s.clone()), Self::DateTime),
+            CimValue::Boolean(b) => Self::Text(if *b { "true" } else { "false" }.to_owned()),
+            CimValue::Char16(c) => Self::Text(char::from_u32(u32::from(*c))?.to_string()),
+            CimValue::Real32(v) => Self::Text(v.to_string()),
+            CimValue::Real64(v) => Self::Text(v.to_string()),
+            CimValue::String(s) | CimValue::Reference(s) => Self::Text(s.clone()),
+            CimValue::Object(_) => return None,
+            integer => Self::Text(
+                integer
+                    .as_i64()
+                    .map(|n| n.to_string())
+                    .or_else(|| integer.as_u64().map(|n| n.to_string()))?,
+            ),
+        })
+    }
+}
+
+impl Reference {
+    /// A WMI object path for the reference: `Class.Key="value",...`.
+    pub fn to_path(&self) -> String {
+        let mut path = self.class_name().to_owned();
+        for (i, (name, value)) in self.selectors.iter().enumerate() {
+            path.push(if i == 0 { '.' } else { ',' });
+            let _ = write!(path, "{name}=\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
+        }
+        path
+    }
+}
+
+fn write_value(x: &mut String, name: &str, value: &Value) {
+    match value {
+        Value::Null => {
+            let _ = write!(x, r#"<p:{name} xsi:nil="true"/>"#);
+        }
+        Value::Text(text) => {
+            let _ = write!(x, "<p:{name}>{}</p:{name}>", escape(text));
+        }
+        Value::DateTime(text) => {
+            let _ = write!(
+                x,
+                r#"<p:{name}><cim:Datetime xmlns:cim="{CIM_COMMON}">{}</cim:Datetime></p:{name}>"#,
+                escape(text)
+            );
+        }
+        Value::Interval(text) => {
+            let _ = write!(
+                x,
+                r#"<p:{name}><cim:Interval xmlns:cim="{CIM_COMMON}">{}</cim:Interval></p:{name}>"#,
+                escape(text)
+            );
+        }
+        Value::Array(items) => {
+            for item in items {
+                write_value(x, name, item);
+            }
+        }
+        Value::Reference(reference) => {
+            let _ = write!(
+                x,
+                "<p:{name}><a:Address>{}</a:Address><a:ReferenceParameters><w:ResourceURI>{}</w:ResourceURI><w:SelectorSet>",
+                escape(&reference.address),
+                escape(&reference.resource_uri)
+            );
+            for (key, value) in &reference.selectors {
+                let _ = write!(
+                    x,
+                    r#"<w:Selector Name="{}">{}</w:Selector>"#,
+                    escape(key),
+                    escape(value)
+                );
+            }
+            let _ = write!(x, "</w:SelectorSet></a:ReferenceParameters></p:{name}>");
+        }
+        Value::Instance(instance) => {
+            let class = instance.class_name.as_deref().unwrap_or(name);
+            let _ = write!(x, r#"<p:{name} xsi:type="{class}_Type">"#);
+            for (property, value) in &instance.properties {
+                write_value(x, property, value);
+            }
+            let _ = write!(x, "</p:{name}>");
+        }
+    }
+}
+
+/// An element `element` in the namespace `resource_uri` holding `properties`: the body of a `Put`, a
+/// `Create` (with the class name as element) or a method call (`Method_INPUT`).
+pub fn properties_xml(element: &str, resource_uri: &str, properties: &[(&str, Value)]) -> String {
+    let mut x = format!(r#"<p:{element} xmlns:p="{}">"#, escape(resource_uri));
+    for (name, value) in properties {
+        write_value(&mut x, name, value);
+    }
+    let _ = write!(x, "</p:{element}>");
+    x
+}
+
+/// The body of a `Put` or `Create` of an instance of `class`.
+pub fn instance_xml(class: &str, resource_uri: &str, properties: &[(&str, Value)]) -> String {
+    properties_xml(class, resource_uri, properties)
+}
+
+fn digits(s: &str) -> Option<&str> {
+    s.bytes().all(|b| b.is_ascii_digit()).then_some(s)
+}
+
+/// `2026-12-20T08:45:29.557429-05:00` → `20261220084529.557429-300`.
+pub fn datetime_to_dmtf(s: &str) -> Option<String> {
+    let (date, time) = s.split_once('T')?;
+    let mut date_parts = date.split('-');
+    let (y, mo, d) = (date_parts.next()?, date_parts.next()?, date_parts.next()?);
+    let (clock, offset_minutes) = if let Some(clock) = time.strip_suffix('Z') {
+        (clock, 0)
+    } else {
+        let at = time.rfind(['+', '-']).filter(|&i| i >= 8)?;
+        let (clock, zone) = time.split_at(at);
+        let (h, m) = zone.get(1..)?.split_once(':')?;
+        let minutes = digits(h)?.parse::<i32>().ok()? * 60 + digits(m)?.parse::<i32>().ok()?;
+        (clock, if zone.starts_with('-') { -minutes } else { minutes })
+    };
+    let (hms, fraction) = clock.split_once('.').unwrap_or((clock, ""));
+    let mut hms_parts = hms.split(':');
+    let (h, mi, sec) = (hms_parts.next()?, hms_parts.next()?, hms_parts.next()?);
+    let mut micro = digits(fraction)?.to_owned();
+    micro.truncate(6);
+    while micro.len() < 6 {
+        micro.push('0');
+    }
+    for (part, len) in [(y, 4), (mo, 2), (d, 2), (h, 2), (mi, 2), (sec, 2)] {
+        if digits(part)?.len() != len {
+            return None;
+        }
+    }
+    let sign = if offset_minutes < 0 { '-' } else { '+' };
+    Some(format!(
+        "{y}{mo}{d}{h}{mi}{sec}.{micro}{sign}{:03}",
+        offset_minutes.unsigned_abs()
+    ))
+}
+
+/// `20261220084529.557429-300` → `2026-12-20T08:45:29.557429-05:00`; `None` for an interval or wildcards.
+pub fn dmtf_to_datetime(s: &str) -> Option<String> {
+    if s.len() != 25 || s.as_bytes().get(14) != Some(&b'.') {
+        return None;
+    }
+    let field = |range: core::ops::Range<usize>| s.get(range).and_then(digits);
+    let (y, mo, d, h, mi, sec, micro) = (
+        field(0..4)?,
+        field(4..6)?,
+        field(6..8)?,
+        field(8..10)?,
+        field(10..12)?,
+        field(12..14)?,
+        field(15..21)?,
+    );
+    let sign = match s.as_bytes()[21] {
+        b'+' => '+',
+        b'-' => '-',
+        _ => return None,
+    };
+    let minutes: u32 = field(22..25)?.parse().ok()?;
+    Some(format!(
+        "{y}-{mo}-{d}T{h}:{mi}:{sec}.{micro}{sign}{:02}:{:02}",
+        minutes / 60,
+        minutes % 60
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xml::parse;
+
+    #[test]
+    fn datetimes() {
+        assert_eq!(
+            datetime_to_dmtf("2026-12-20T08:45:29.557429-05:00").unwrap(),
+            "20261220084529.557429-300"
+        );
+        assert_eq!(
+            datetime_to_dmtf("2026-12-20T08:45:29Z").unwrap(),
+            "20261220084529.000000+000"
+        );
+        assert_eq!(
+            datetime_to_dmtf("2026-12-20T08:45:29.5+05:30").unwrap(),
+            "20261220084529.500000+330"
+        );
+        assert_eq!(
+            dmtf_to_datetime("20261220084529.557429-300").unwrap(),
+            "2026-12-20T08:45:29.557429-05:00"
+        );
+        assert_eq!(dmtf_to_datetime("00000001000000.000000:000"), None);
+    }
+
+    #[test]
+    fn instance_values() {
+        let element = parse(
+            r#"<p:Win32_Thing xmlns:p="u" xmlns:cim="c" xmlns:xsi="x" xsi:type="p:Win32_Thing_Type">
+            <p:Name>a &amp; b</p:Name><p:Count>42</p:Count><p:Tags>x</p:Tags><p:Tags>y</p:Tags>
+            <p:Empty xsi:nil="true"/><p:When><cim:Datetime>2026-12-20T08:45:29.557429-05:00</cim:Datetime></p:When>
+            <p:Ref><a:Address>http://x</a:Address><a:ReferenceParameters><w:ResourceURI>http://r/Win32_Service</w:ResourceURI>
+            <w:SelectorSet><w:Selector Name="Name">Winmgmt</w:Selector></w:SelectorSet></a:ReferenceParameters></p:Ref>
+            <p:Inner xsi:type="p:Inner_Type"><p:V>1</p:V></p:Inner></p:Win32_Thing>"#,
+        )
+        .unwrap();
+        let instance = Instance::from_element(&element);
+        assert_eq!(instance.class_name.as_deref(), Some("Win32_Thing"));
+        assert_eq!(instance.text("name"), Some("a & b"));
+        assert_eq!(
+            instance.get("Count").unwrap().to_cim(CimBaseType::Uint32.into()),
+            Some(CimValue::Uint32(42))
+        );
+        assert_eq!(
+            instance.get("Tags").unwrap().to_cim_untyped(),
+            Some(CimValue::Array(vec![
+                CimValue::String("x".into()),
+                CimValue::String("y".into())
+            ]))
+        );
+        assert_eq!(instance.get("Empty"), Some(&Value::Null));
+        assert_eq!(
+            instance.get("When").unwrap().to_cim_untyped(),
+            Some(CimValue::DateTime("20261220084529.557429-300".into()))
+        );
+        let Some(Value::Reference(reference)) = instance.get("Ref") else {
+            panic!()
+        };
+        assert_eq!(reference.to_path(), "Win32_Service.Name=\"Winmgmt\"");
+        let Some(Value::Instance(inner)) = instance.get("Inner") else {
+            panic!()
+        };
+        assert_eq!(inner.class_name.as_deref(), Some("Inner"));
+        assert_eq!(inner.text("V"), Some("1"));
+    }
+
+    #[test]
+    fn properties_roundtrip() {
+        let x = properties_xml(
+            "Create_INPUT",
+            "http://r/Win32_Process",
+            &[
+                ("CommandLine", Value::from_cim(&CimValue::String("a<b".into())).unwrap()),
+                ("Flags", Value::from_cim(&CimValue::Uint32(3)).unwrap()),
+                ("Nothing", Value::Null),
+            ],
+        );
+        let wrapped = format!(r#"<r xmlns:xsi="x">{x}</r>"#);
+        let instance = Instance::from_element(&parse(&wrapped).unwrap().children[0]);
+        assert_eq!(instance.text("CommandLine"), Some("a<b"));
+        assert_eq!(instance.text("Flags"), Some("3"));
+        assert_eq!(instance.get("Nothing"), Some(&Value::Null));
+    }
+}

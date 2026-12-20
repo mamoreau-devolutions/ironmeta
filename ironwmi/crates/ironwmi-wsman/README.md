@@ -1,0 +1,18 @@
+# ironwmi-wsman
+
+WS-Management messages for WMI over WinRM ([MS-WSMV], DMTF DSP0226 / DSP0230), sans I/O: this crate builds
+request envelopes and parses responses; the HTTP transport and authentication live in `ironwmi-tokio`.
+
+- `request`: SOAP envelopes for WS-Transfer `Get` / `Put` / `Create` / `Delete`, WS-Enumeration `Enumerate`
+  (WQL filter dialect, optimized enumeration), `Pull` and `Release`, and method calls (custom actions with a
+  `Method_INPUT` body). `wmi_resource_uri` builds CIM resource URIs from a namespace and a class.
+- `response`: the `s:Body` of a response, SOAP faults as `Error::Fault` (code, subcode, reason, and the
+  `WSManFault` code and message), enumeration pages, `Get` / method output instances, `Create` references.
+- `cim`: CIM instance XML as `Instance` / `Value` (text, `cim:Datetime`, `cim:Interval`, endpoint references,
+  embedded instances, arrays as repeated elements, `xsi:nil`), its mapping to `ironwmi_wmio::CimValue` (typed
+  from a `CimType`, or untyped), and the XML of input parameters and instances for `Put` / `Create`.
+- `encryption`: the `multipart/encrypted` framing of WinRM message encryption over HTTP (SPNEGO, Kerberos or
+  CredSSP); sealing is done by the authentication package.
+- `xml`: a small element tree over `quick-xml`, by local name.
+
+Message IDs are passed in by the caller, so the crate has no randomness or clock.

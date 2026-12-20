@@ -1,0 +1,24 @@
+[package]
+name = "ironwmi-wsman"
+version = "0.1.0"
+readme = "README.md"
+description = "WS-Management (WinRM) messages for WMI: SOAP envelopes, WS-Transfer, WS-Enumeration, CIM instances"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["wmi", "winrm", "wsman", "cim", "windows"]
+categories = ["network-programming"]
+# Not published until the transport is complete.
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ironwmi-wmio = { workspace = true } # public
+quick-xml = "0.42"
+
+[lints]
+workspace = true
