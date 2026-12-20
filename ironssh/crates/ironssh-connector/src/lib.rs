@@ -14,8 +14,10 @@ pub use client::{AUTH_AGENT_CHANNEL, AUTH_AGENT_REQUEST, ChannelId, ClientConnec
 pub use config::{Algorithms, AuthMethodKind, Config, Credentials, HostKeyPolicy};
 pub use error::{ConnectorError, ConnectorResult};
 pub use ironssh_crypto::UserKey;
-pub use kerberos::{KerberosContext, KerberosSettings};
+pub use kerberos::{KdcClient, KerberosContext, KerberosSettings};
 pub use known_hosts::{KnownHostStatus, KnownHosts, host_name};
 pub use negotiate::NegotiatedAlgorithms;
 pub use server::{ServerConfig, ServerConnector, ServerEvent};
 pub use ssh_config::{HostConfig, SshConfig, SshConfigWarning};
+/// sspi-rs, whose network client types ([`KerberosContext::step_with`]) are part of this API.
+pub use sspi;

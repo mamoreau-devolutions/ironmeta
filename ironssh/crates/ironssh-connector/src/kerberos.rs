@@ -42,10 +42,16 @@ pub struct KerberosSettings {
     pub password: String,
     /// The server's host name: the service principal is `host/<service_host>`.
     pub service_host: String,
-    /// The KDC (`tcp://kdc.example.com:88` or `udp://...`); `None` lets sspi-rs find it from the realm.
+    /// The KDC: `tcp://kdc.example.com:88`, `udp://...`, or a KDC proxy (MS-KKDCP,
+    /// `https://proxy.example.com/KdcProxy`); `None` lets sspi-rs find it from the realm. [`KdcClient`] (and
+    /// [`KerberosContext::step`]) speaks TCP and UDP only: proxies need a network client that makes HTTP
+    /// requests, such as ironssh-tokio's, given to [`KerberosContext::step_with`].
     pub kdc_url: Option<String>,
     /// The name of this computer, sent to the KDC.
     pub client_computer_name: String,
+    /// An extra trusted CA certificate (DER, or PEM with one or more certificates) for an `https://` KDC
+    /// proxy, besides the system's roots. Used by the network client, not the context.
+    pub kdc_proxy_ca_certificate: Option<Vec<u8>>,
 }
 
 impl core::fmt::Debug for KerberosSettings {
@@ -56,6 +62,10 @@ impl core::fmt::Debug for KerberosSettings {
             .field("service_host", &self.service_host)
             .field("kdc_url", &self.kdc_url)
             .field("client_computer_name", &self.client_computer_name)
+            .field(
+                "kdc_proxy_ca_certificate",
+                &self.kdc_proxy_ca_certificate.as_ref().map(Vec::len),
+            )
             .finish()
     }
 }
@@ -115,8 +125,15 @@ impl KerberosContext {
     }
 
     /// Runs one `GSS_Init_sec_context` step with the server's token (none for the first step) and returns the
-    /// token for the server, which may be empty. Blocks while talking to the KDC.
+    /// token for the server, which may be empty. Blocks while talking to the KDC, over TCP or UDP only
+    /// ([`KdcClient`]); see [`step_with`](Self::step_with) for KDC proxies.
     pub fn step(&mut self, server_token: Option<&[u8]>) -> ConnectorResult<Vec<u8>> {
+        self.step_with(server_token, &KdcClient)
+    }
+
+    /// [`step`](Self::step) with the network client that carries the KDC exchanges (sspi-rs calls it
+    /// synchronously, from this thread).
+    pub fn step_with(&mut self, server_token: Option<&[u8]>, network: &dyn NetworkClient) -> ConnectorResult<Vec<u8>> {
         let mut input = Vec::with_capacity(1);
         if let Some(token) = server_token {
             input.push(SecurityBuffer::new(token.to_vec(), BufferType::Token));
@@ -137,7 +154,7 @@ impl KerberosContext {
         let status = provider
             .initialize_security_context_impl(&mut builder)
             .map_err(sspi_error)?
-            .resolve_with_client(&KdcClient)
+            .resolve_with_client(network)
             .map_err(sspi_error)?
             .status;
         self.complete = match status {
@@ -194,9 +211,10 @@ impl KerberosContext {
     }
 }
 
-/// A blocking KDC client over TCP or UDP with `std::net`.
+/// A blocking KDC client over TCP or UDP with `std::net` (10 s timeouts). It refuses `http://` and `https://`
+/// (KDC proxy) requests: a network client that makes them can hand the others to this one.
 #[derive(Debug, Clone, Copy, Default)]
-struct KdcClient;
+pub struct KdcClient;
 
 fn kdc_error(e: impl core::fmt::Display) -> sspi::Error {
     sspi::Error::new(sspi::ErrorKind::NoAuthenticatingAuthority, format!("KDC: {e}"))
@@ -254,7 +272,7 @@ impl NetworkClient for KdcClient {
             NetworkProtocol::Tcp => Self::send_tcp(request),
             NetworkProtocol::Udp => Self::send_udp(request),
             NetworkProtocol::Http | NetworkProtocol::Https => Err(kdc_error(
-                "KDC proxies are not supported; use a tcp:// or udp:// KDC URL",
+                "this network client does not reach KDC proxies; use a tcp:// or udp:// KDC URL",
             )),
         }
     }
@@ -272,6 +290,7 @@ mod tests {
             service_host: "ssh.example.test".to_owned(),
             kdc_url: Some("tcp://127.0.0.1:1".to_owned()),
             client_computer_name: "client".to_owned(),
+            kdc_proxy_ca_certificate: None,
         })
         .unwrap();
         assert!(context.get_mic(b"data").is_err());

@@ -264,6 +264,7 @@ async fn kerberos_gssapi_with_mic() {
         service_host: host,
         kdc_url: Some(var("IRONSSH_TEST_KDC").unwrap_or_else(|| format!("tcp://{realm}:88"))),
         client_computer_name: "ironssh-test".to_owned(),
+        kdc_proxy_ca_certificate: None,
     });
     // Kerberos only: no password fallback.
     config.credentials.password = None;

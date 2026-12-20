@@ -21,11 +21,18 @@ ironssh-connector = { workspace = true } # public
 ironssh-pdu = { workspace = true } # public
 ironssh-sftp = { workspace = true } # public
 tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros", "time"] }
+# KDC proxy (MS-KKDCP) over HTTPS: rustls with the aws-lc-rs provider (never ring), the system's roots plus an
+# optional CA. Same versions and features as the rest of the workspace.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+rustls-native-certs = "0.8"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "time", "macros"] }
-# Test keys for the mock SSH agent.
-picky = { version = "7.0.0-rc.31", default-features = false, features = ["ssh"] }
+# Test keys for the mock SSH agent; the KDC proxy test's TLS certificates.
+picky = { version = "7.0.0-rc.31", default-features = false, features = ["ssh", "x509"] }
+# The KDC proxy test's MS-KKDCP forwarder.
+picky-krb = "0.13"
 
 [lints]
 workspace = true

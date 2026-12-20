@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::kdc_proxy::KdcNetworkClient;
 use ironssh_connector::{ChannelId, ClientConnector, Config, ConnectorError, Event, KerberosContext, KerberosSettings};
 use ironssh_pdu::{ChannelRequestKind, ChannelType};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -422,9 +423,11 @@ async fn gssapi_step(
         }
     };
     let mic_data = connector.gssapi_mic_data()?;
+    // KDC proxy requests (`https://` KDC URLs) are made on this runtime while the step blocks its thread.
+    let network = KdcNetworkClient::new(settings.and_then(|s| s.kdc_proxy_ca_certificate.clone()));
     let joined = tokio::task::spawn_blocking(move || {
         let mut current = current;
-        let result = current.step(server_token.as_deref()).and_then(|token| {
+        let result = current.step_with(server_token.as_deref(), &network).and_then(|token| {
             let mic = if current.is_complete() {
                 Some(current.get_mic(&mic_data)?)
             } else {

@@ -70,7 +70,9 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   key; Windows OpenSSH's sshd refuses the request, which is all the test checks there). With `IRONSSH_TEST_KERBEROS_HOST` (the server's DNS name, for the `host/` service principal) and
   `IRONSSH_TEST_KERBEROS_REALM`, a `gssapi-with-mic` login as the account of `RDP_USERNAME` at that realm,
   with the KDC at `IRONSSH_TEST_KDC` (`tcp://host:88`, by default port 88 of the realm's name). The server
-  needs `GSSAPIAuthentication yes` (off by default in OpenSSH, Windows included). Local port forwarding
+  needs `GSSAPIAuthentication yes` (off by default in OpenSSH, Windows included). With the same variables,
+  `ironssh-tokio`'s `kdc_proxy` test logs in through an in-test MS-KKDCP forwarder to that KDC, over HTTP and
+  over HTTPS (trusted through a test CA, refused without it). Local port forwarding
   to the server's own SSH port, twice through one listener, and a `direct-tcpip` channel to a closed port.
   A second connection through the first to the server's own SSH port (a jump host).
   Keepalives on an idle connection, and a connection closed after its keepalives go unanswered (through a

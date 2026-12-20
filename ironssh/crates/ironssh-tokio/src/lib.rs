@@ -4,6 +4,7 @@ mod agent;
 mod config_file;
 mod driver;
 mod error;
+mod kdc_proxy;
 mod sftp;
 mod stream;
 

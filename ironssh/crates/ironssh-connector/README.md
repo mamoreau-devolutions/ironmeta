@@ -32,7 +32,9 @@ The sans-I/O SSH client sequence. Implemented so far:
   `Event::SignRequest`, from an SSH agent say, with `sign_response` or `sign_failed`), `password` and
   `keyboard-interactive` ([RFC 4256]), with banners; `gssapi-with-mic` ([RFC 4462]) with the application
   running the GSS-API context, and `KerberosContext`, a Kerberos context through [sspi-rs] that builds the
-  MIC token itself.
+  MIC token itself. `KerberosContext::step` reaches the KDC over TCP or UDP (`KdcClient`); `step_with` takes
+  any sspi-rs network client, such as ironssh-tokio's, which also reaches KDC proxies (MS-KKDCP,
+  `https://host/KdcProxy` in `KerberosSettings::kdc_url`, with `kdc_proxy_ca_certificate` as an extra CA).
 - Global requests, and remote forwarding: `tcpip_forward`, then the `forwarded-tcpip` channels the server
   opens for the bound port.
 - Channels ([RFC 4254]): `session`, `direct-tcpip` (local forwarding) or any type with `open_channel`;

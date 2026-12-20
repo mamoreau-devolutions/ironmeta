@@ -5,7 +5,9 @@ connector; `Client` and `Channel` are handles that talk to it.
 
 - `Client::connect` (or `connect_stream` over any `AsyncRead + AsyncWrite`) runs the key exchange and
   authenticates (`publickey`, `password`, `keyboard-interactive`, and Kerberos `gssapi-with-mic` when
-  `Config::kerberos` is set and the method is listed; its KDC exchanges run on a blocking thread).
+  `Config::kerberos` is set and the method is listed; its KDC exchanges run on a blocking thread). The KDC may be a KDC proxy (MS-KKDCP, `http://` or
+  `https://host/KdcProxy`): the POSTs are made on the runtime, over TLS with rustls and aws-lc-rs trusting
+  the system's roots plus `KerberosSettings::kdc_proxy_ca_certificate`, within 15 s and 1 MiB per exchange.
 - `Agent`, a client of an SSH agent (`Agent::connect_default`: `SSH_AUTH_SOCK`, or on Windows the OpenSSH
   agent's `\\.\pipe\openssh-ssh-agent`; any stream with `Agent::new`). `Client::connect_with_agent` tries
   the keys it holds for `publickey`, after the configured ones; a key the agent refuses to use is skipped,
