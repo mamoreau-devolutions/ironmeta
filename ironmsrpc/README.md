@@ -60,19 +60,19 @@ RIDs up, and read the administrator's information and groups and the members of 
 `Administrators`, and create and delete a disabled account `irt<pid>` and an alias it joins and leaves, over the
 `samr` named pipe, and those of `ironmsrpc-lsa` grant rights to a SID of no real domain and revoke them, query
 the domain policy and translate names to SIDs and back and read who holds a privilege over the `lsarpc` named
-pipe, and those of `ironmsrpc-srvs` add and delete a share, list the shares, read the server's information and
-clock, and find their own SMB session, open pipe and tree connection over the `srvsvc` named pipe. The other
-interface crates test the same way over their named pipe, or over TCP for `ironmsrpc-drsr`: `ironmsrpc-wkst`
-reads the workstation information, the logged-on users, the transports and the domain joined, `ironmsrpc-rrp`
-walks and reads registry keys (retrying while RemoteRegistry starts on demand) and writes, reads back and
-deletes a volatile key, `ironmsrpc-nrpc` locates a domain controller and lists the site and domain trusts,
-`ironmsrpc-even` reads the System event log backwards and by seeking and writes an event to the Application log
-and finds it, `ironmsrpc-tsch` lists task folders and tasks, reads a task's XML, creates and deletes a folder,
-and registers, disables, enables, runs and deletes a task that runs `cmd /c exit 3` as Local System,
-`ironmsrpc-drsr` cracks names both ways and lists the domain controllers (on a domain controller only),
-`ironmsrpc-dssp` reads the machine role, `ironmsrpc-tsts` lists the terminal sessions and their users, and
-`ironmsrpc-rprn` lists the printers, opens each and starts, finds and aborts a document on those that accept
-one. They pass without doing anything unless configured:
+pipe, and those of `ironmsrpc-srvs` add a share, change its remark and delete it, list the shares, read the
+server's information and clock, and find their own SMB session, open pipe and tree connection over the `srvsvc`
+named pipe. The other interface crates test the same way over their named pipe, or over TCP for
+`ironmsrpc-drsr`: `ironmsrpc-wkst` reads the workstation information, the logged-on users, the transports and
+the domain joined, `ironmsrpc-rrp` walks and reads registry keys (retrying while RemoteRegistry starts on
+demand) and writes, reads back and deletes a volatile key, `ironmsrpc-nrpc` locates a domain controller and
+lists the site and domain trusts, `ironmsrpc-even` reads the System event log backwards and by seeking and
+writes an event to the Application log and finds it, `ironmsrpc-tsch` lists task folders and tasks, reads a
+task's XML, creates and deletes a folder, and registers, disables, enables, runs and deletes a task that runs
+`cmd /c exit 3` as Local System, `ironmsrpc-drsr` cracks names both ways and lists the domain controllers (on a
+domain controller only), `ironmsrpc-dssp` reads the machine role, `ironmsrpc-tsts` lists the terminal sessions
+and their users, and `ironmsrpc-rprn` lists the printers, opens each and starts, finds and aborts a document on
+those that accept one. They pass without doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |

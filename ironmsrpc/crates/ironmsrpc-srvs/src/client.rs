@@ -7,11 +7,11 @@ use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 use crate::stubs::{
     ConnectionInfo1, EnumResponse, FileInfo3, OPNUM_CONNECTION_ENUM, OPNUM_FILE_ENUM, OPNUM_REMOTE_TOD,
     OPNUM_SERVER_GET_INFO, OPNUM_SESSION_ENUM, OPNUM_SHARE_ADD, OPNUM_SHARE_DEL, OPNUM_SHARE_ENUM,
-    OPNUM_SHARE_GET_INFO, SRVSVC, ServerInfo101, Session, Share, ShareEnumResponse, TimeOfDay,
+    OPNUM_SHARE_GET_INFO, OPNUM_SHARE_SET_INFO, SRVSVC, ServerInfo101, Session, Share, ShareEnumResponse, TimeOfDay,
     connection_enum_response, connection_enum_stub, error, error_response, file_enum_response, file_enum_stub,
     remote_tod_response, remote_tod_stub, server_get_info_response, server_get_info_stub, session_enum_response,
     session_enum_stub, share_add_response, share_add_stub, share_del_stub, share_enum_stub, share_get_info_response,
-    share_get_info_stub,
+    share_get_info_stub, share_set_remark_stub,
 };
 
 /// How much a share enumeration asks for at once.
@@ -163,6 +163,16 @@ impl<T: Transport> SrvsClient<T> {
             .await?;
         let (_, status) = share_add_response(syntax, &stub)?;
         check("NetrShareAdd", status)
+    }
+
+    /// `NetrShareSetInfo` at level 1004: changes a share's remark.
+    pub async fn set_share_remark(&self, name: &str, remark: &str) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_SHARE_SET_INFO, |s| share_set_remark_stub(s, name, remark))
+            .await?;
+        // The response is `ParmErr` then the status, as for `NetrShareAdd`.
+        let (_, status) = share_add_response(syntax, &stub)?;
+        check("NetrShareSetInfo", status)
     }
 
     /// `NetrShareDel`: stops sharing `name` (its directory stays).

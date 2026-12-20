@@ -342,6 +342,7 @@ pub const OPNUM_SESSION_ENUM: u16 = 12;
 pub const OPNUM_FILE_ENUM: u16 = 9;
 pub const OPNUM_SHARE_ADD: u16 = 14;
 pub const OPNUM_SHARE_DEL: u16 = 18;
+pub const OPNUM_SHARE_SET_INFO: u16 = 17;
 
 ndr_struct! {
     /// `SESSION_INFO_10`.
@@ -718,4 +719,39 @@ pub fn share_del_stub(syntax: NdrSyntax, name: &str) -> EncodeResult<Vec<u8>> {
 pub fn error_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
     let mut d = NdrDecoder::new(syntax, stub);
     d.read_value()
+}
+
+ndr_struct! {
+    /// `SHARE_INFO_1004`: a share's remark.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct ShareInfo1004 {
+        pub remark: Option<WideString>,
+    }
+}
+
+ndr_union! {
+    /// The arm of `SHARE_INFO` this crate writes with `NetrShareSetInfo`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ShareInfoUpdate: u32 {
+        1004 => Remark(Option<ShareInfo1004>),
+    }
+}
+
+impl Default for ShareInfoUpdate {
+    fn default() -> Self {
+        Self::Remark(None)
+    }
+}
+
+/// `NetrShareSetInfo` request at level 1004: the share's new remark.
+pub fn share_set_remark_stub(syntax: NdrSyntax, name: &str, remark: &str) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&WideString::from(name))?;
+    e.write_value(&1004u32)?;
+    e.write_value(&ShareInfoUpdate::Remark(Some(ShareInfo1004 {
+        remark: Some(WideString::from(remark)),
+    })))?;
+    e.write_value(&Some(0u32))?;
+    Ok(e.into_inner())
 }

@@ -204,3 +204,11 @@ fn share_add() {
     assert_eq!(&stub[stub.len() - 4..], &[0; 4]);
     assert_ne!(&stub[stub.len() - 8..stub.len() - 4], &[0; 4]);
 }
+
+#[test]
+fn share_set_remark() {
+    let stub = crate::share_set_remark_stub(NdrSyntax::Ndr20, "s", "r").unwrap();
+    // No server name, then "s" (counts 2, 0, 2, two characters), level 1004, the discriminant and the referent.
+    assert_eq!(&stub[..4], &[0; 4]);
+    assert_eq!(&stub[20..32], &[0xEC, 3, 0, 0, 0xEC, 3, 0, 0, 0, 0, 2, 0]);
+}

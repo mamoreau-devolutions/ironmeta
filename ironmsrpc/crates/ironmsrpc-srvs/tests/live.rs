@@ -66,6 +66,7 @@ async fn shares_server_info_and_time() {
     let name = format!("ironmsrpc-test-{}", std::process::id());
     let added = srvs.add_share(&name, r"C:\Windows\Temp", "ironmsrpc live test").await;
     let again = srvs.add_share(&name, r"C:\Windows\Temp", "again").await;
+    let remarked = srvs.set_share_remark(&name, "changed remark").await;
     let read = srvs.share_info(&name, 2).await;
     if added.is_ok() {
         srvs.delete_share(&name).await.expect("NetrShareDel");
@@ -81,10 +82,11 @@ async fn shares_server_info_and_time() {
         ),
         "{again:?}"
     );
+    remarked.expect("NetrShareSetInfo");
     let read = read.expect("NetrShareGetInfo of the new share");
     assert_eq!(
         (read.remark.as_str(), read.path.as_deref()),
-        ("ironmsrpc live test", Some(r"C:\Windows\Temp"))
+        ("changed remark", Some(r"C:\Windows\Temp"))
     );
     let gone = srvs.share_info(&name, 1).await;
     assert!(
