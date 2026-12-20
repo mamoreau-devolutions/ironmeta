@@ -51,6 +51,10 @@ struct MockServer {
     info_round: usize,
     /// Whether our KEXINIT went out and the client's has not come yet.
     kexinit_sent: bool,
+    /// The window the client granted us, and the bytes `flood` still has to send.
+    client_window: u32,
+    flood_remaining: usize,
+    window_adjusts: usize,
 }
 
 impl MockServer {
@@ -75,6 +79,9 @@ impl MockServer {
             client_eof: false,
             info_round: 0,
             kexinit_sent: false,
+            client_window: 0,
+            flood_remaining: 0,
+            window_adjusts: 0,
         };
         let line = encode_vec(&server.identification).expect("mock server");
         server.output.extend_from_slice(&line);
@@ -272,6 +279,7 @@ impl MockServer {
             Message::ChannelOpen(open) => {
                 assert_eq!(open.channel_type, ChannelType::Session);
                 self.client_channel = Some(open.sender_channel);
+                self.client_window = open.initial_window_size;
                 self.send(&Message::ChannelOpenConfirmation(ChannelOpenConfirmation {
                     recipient_channel: open.sender_channel,
                     sender_channel: SERVER_CHANNEL,
@@ -283,6 +291,16 @@ impl MockServer {
             Message::ChannelRequest(request) => {
                 assert_eq!(request.recipient_channel, SERVER_CHANNEL);
                 let client = self.client_channel.expect("mock server");
+                if let ChannelRequestKind::Exec { command } = &request.request
+                    && let Some(len) = command.strip_prefix("flood ")
+                {
+                    self.send(&Message::ChannelSuccess(ChannelSuccess {
+                        recipient_channel: client,
+                    }));
+                    self.flood_remaining = len.parse().expect("mock server");
+                    self.flood();
+                    return;
+                }
                 assert_eq!(
                     request.request,
                     ChannelRequestKind::Exec {
@@ -331,8 +349,29 @@ impl MockServer {
                     recipient_channel: client,
                 }));
             }
+            Message::ChannelWindowAdjust(adjust) => {
+                self.window_adjusts += 1;
+                self.client_window += adjust.bytes_to_add;
+                self.flood();
+            }
             Message::ChannelFailure(_) | Message::ChannelClose(_) | Message::Disconnect(_) => {}
             other => panic!("mock server: unexpected {other:?}"),
+        }
+    }
+}
+
+impl MockServer {
+    /// Sends `flood_remaining` bytes in 32 KiB packets, as far as the client's window allows.
+    fn flood(&mut self) {
+        let client = self.client_channel.expect("mock server");
+        while self.flood_remaining > 0 && self.client_window > 0 {
+            let len = self.flood_remaining.min(32 * 1024).min(self.client_window as usize);
+            self.send(&Message::ChannelData(ChannelData {
+                recipient_channel: client,
+                data: vec![b'x'; len],
+            }));
+            self.flood_remaining -= len;
+            self.client_window -= u32::try_from(len).expect("mock server");
         }
     }
 }
@@ -453,4 +492,47 @@ fn unknown_host_key_is_rejected() {
 fn credentials_debug_hides_the_password() {
     let config = config(vec![AuthMethodKind::Password], PASSWORD);
     assert!(!format!("{config:?}").contains(PASSWORD));
+}
+
+fn received(events: &[Event]) -> usize {
+    events
+        .iter()
+        .map(|e| match e {
+            Event::ChannelData { data, .. } => data.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+#[test]
+fn window_follows_consumption() {
+    const WINDOW: usize = 2 * 1024 * 1024;
+    let mut server = MockServer::new();
+    let mut config = config(vec![AuthMethodKind::Password], PASSWORD);
+    config.auto_window_adjust = false;
+    let mut client = ClientConnector::new(config).unwrap();
+    pump(&mut client, &mut server).unwrap();
+    let channel = client.open_session().unwrap();
+    pump(&mut client, &mut server).unwrap();
+    client.exec(channel, &format!("flood {}", 3 * WINDOW)).unwrap();
+
+    // The server stops once the window is used up, and gets none back until the data is consumed.
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(received(&events), WINDOW);
+    assert_eq!(server.window_adjusts, 0);
+
+    // Less than half a window consumed: still nothing.
+    client.consume(channel, WINDOW / 4).unwrap();
+    assert!(pump(&mut client, &mut server).unwrap().is_empty());
+    let mut total = WINDOW;
+    for _ in 0..16 {
+        client.consume(channel, WINDOW).unwrap();
+        let events = pump(&mut client, &mut server).unwrap();
+        total += received(&events);
+        if total == 3 * WINDOW {
+            break;
+        }
+    }
+    assert_eq!(total, 3 * WINDOW);
+    assert!(server.window_adjusts >= 2);
 }

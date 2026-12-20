@@ -2,6 +2,7 @@
 
 mod driver;
 mod error;
+mod stream;
 
 use std::collections::VecDeque;
 
@@ -10,6 +11,7 @@ pub use ironssh_connector::{
     AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostKeyPolicy, NegotiatedAlgorithms,
 };
 use ironssh_pdu::ChannelRequestKind;
+pub use stream::ChannelStream;
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::{mpsc, oneshot};
 
@@ -139,14 +141,18 @@ impl Client {
 }
 
 /// A channel. Its events come in order from [`next_event`](Self::next_event).
+///
+/// The server may send at most 2 MiB beyond what the application has read: data is credited back to the
+/// server's window as `next_event` (or the [`ChannelStream`]) hands it out. Writes return once the data is
+/// queued, and wait while more than 256 KiB is queued for lack of window.
 #[derive(Debug)]
 pub struct Channel {
-    id: ChannelId,
-    commands: mpsc::UnboundedSender<Command>,
-    events: mpsc::UnboundedReceiver<ChannelEvent>,
+    pub(crate) id: ChannelId,
+    pub(crate) commands: mpsc::UnboundedSender<Command>,
+    pub(crate) events: mpsc::UnboundedReceiver<ChannelEvent>,
     /// Events read while waiting for a request result.
-    buffered: VecDeque<ChannelEvent>,
-    closed: bool,
+    pub(crate) buffered: VecDeque<ChannelEvent>,
+    pub(crate) closed: bool,
 }
 
 impl Channel {
@@ -162,17 +168,35 @@ impl Channel {
 
     /// The next event, or `None` once the channel is closed.
     pub async fn next_event(&mut self) -> Option<ChannelEvent> {
-        if let Some(event) = self.buffered.pop_front() {
-            return Some(event);
+        core::future::poll_fn(|cx| self.poll_event(cx)).await
+    }
+
+    /// Polls for the next event, crediting the server's window for the data handed out.
+    pub(crate) fn poll_event(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<Option<ChannelEvent>> {
+        let event = if let Some(event) = self.buffered.pop_front() {
+            Some(event)
+        } else if self.closed {
+            None
+        } else {
+            let event = core::task::ready!(self.events.poll_recv(cx));
+            if matches!(event, Some(ChannelEvent::Closed) | None) {
+                self.closed = true;
+            }
+            event
+        };
+        if let Some(ChannelEvent::Data(data) | ChannelEvent::ExtendedData { data, .. }) = &event {
+            let _ = self.commands.send(Command::Consumed {
+                id: self.id,
+                len: data.len(),
+            });
         }
-        if self.closed {
-            return None;
-        }
-        let event = self.events.recv().await;
-        if matches!(event, Some(ChannelEvent::Closed) | None) {
-            self.closed = true;
-        }
-        event
+        core::task::Poll::Ready(event)
+    }
+
+    /// Turns the channel into an [`AsyncRead`](tokio::io::AsyncRead) / [`AsyncWrite`](tokio::io::AsyncWrite)
+    /// stream over its standard input and output.
+    pub fn into_stream(self) -> ChannelStream {
+        ChannelStream::new(self)
     }
 
     /// Sends a channel request; with `want_reply`, waits for the answer and returns whether it succeeded.
@@ -225,7 +249,8 @@ impl Channel {
         }
     }
 
-    /// Queues data for the server; it goes out as the server's window allows.
+    /// Queues data for the server; it goes out as the server's window allows, and this waits while too much
+    /// is queued.
     pub async fn write(&self, data: &[u8]) -> TokioResult<()> {
         let id = self.id;
         let data = data.to_vec();

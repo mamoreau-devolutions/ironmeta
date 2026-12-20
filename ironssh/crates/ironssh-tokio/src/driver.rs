@@ -31,6 +31,11 @@ pub(crate) enum Command {
         id: ChannelId,
         reply: Reply<()>,
     },
+    /// The application took `len` bytes of the channel's data.
+    Consumed {
+        id: ChannelId,
+        len: usize,
+    },
     Close {
         id: ChannelId,
         reply: Reply<()>,
@@ -49,7 +54,15 @@ struct Driver<S> {
     /// Channels being opened, with the sender their events will go to.
     opening: HashMap<ChannelId, (OpenReply, PendingChannel)>,
     channels: HashMap<ChannelId, mpsc::UnboundedSender<ChannelEvent>>,
+    /// Writes not acknowledged yet: their reply waits until the channel's queue drains below
+    /// [`WRITE_HIGH_WATER`].
+    writes: HashMap<ChannelId, Vec<Reply<()>>>,
+    /// An error from a command without a reply, which ends the connection.
+    failure: Option<TokioError>,
 }
+
+/// Queued outgoing bytes per channel above which writers wait.
+const WRITE_HIGH_WATER: usize = 256 * 1024;
 
 struct PendingChannel {
     sender: mpsc::UnboundedSender<ChannelEvent>,
@@ -75,6 +88,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         }
         self.connector.receive(&buf[..n])?;
         Ok(())
+    }
+
+    /// Acknowledges the writes of channels whose queue drained, and fails those of closed channels.
+    fn release_writes(&mut self) {
+        let connector = &self.connector;
+        let channels = &self.channels;
+        self.writes.retain(|id, replies| {
+            if !channels.contains_key(id) {
+                for reply in replies.drain(..) {
+                    let _ = reply.send(Err(TokioError::closed()));
+                }
+                false
+            } else if connector.pending_data(*id) <= WRITE_HIGH_WATER {
+                for reply in replies.drain(..) {
+                    let _ = reply.send(Ok(()));
+                }
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Delivers connection events; returns `true` on `Authenticated`.
@@ -172,8 +206,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                         .map_err(Into::into),
                 );
             }
-            Command::Data { id, data, reply } => {
-                let _ = reply.send(self.connector.send_data(id, &data).map_err(Into::into));
+            Command::Data { id, data, reply } => match self.connector.send_data(id, &data) {
+                Ok(()) => self.writes.entry(id).or_default().push(reply),
+                Err(e) => {
+                    let _ = reply.send(Err(e.into()));
+                }
+            },
+            Command::Consumed { id, len } => {
+                if let Err(e) = self.connector.consume(id, len) {
+                    self.failure = Some(e.into());
+                }
             }
             Command::Eof { id, reply } => {
                 let _ = reply.send(self.connector.send_eof(id).map_err(Into::into));
@@ -213,6 +255,9 @@ pub(crate) async fn run<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let mut config = config;
+    // The window follows what the application reads (`Command::Consumed`).
+    config.auto_window_adjust = false;
     let connector = match ClientConnector::new(config) {
         Ok(connector) => connector,
         Err(e) => {
@@ -225,6 +270,8 @@ pub(crate) async fn run<S>(
         connector,
         opening: HashMap::new(),
         channels: HashMap::new(),
+        writes: HashMap::new(),
+        failure: None,
     };
     let mut buf = vec![0u8; 64 * 1024];
 
@@ -270,6 +317,10 @@ pub(crate) async fn run<S>(
             break e.to_string();
         }
         driver.dispatch(&mut ignored_banners);
+        driver.release_writes();
+        if let Some(e) = driver.failure.take() {
+            break e.to_string();
+        }
         tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else {
@@ -298,6 +349,8 @@ pub(crate) async fn run<S>(
             reason: Some(reason.clone()),
         }));
     }
+    driver.channels.clear();
+    driver.release_writes();
     drop(driver.channels);
     while let Ok(command) = commands.try_recv() {
         drop(command);

@@ -119,6 +119,8 @@ struct Channel {
     remote_window: u32,
     remote_max_packet: u32,
     local_window: u32,
+    /// Bytes the application consumed that the server has not been granted again yet.
+    consumed: u32,
     /// Data not sent yet for lack of window.
     pending: VecDeque<u8>,
     eof_requested: bool,
@@ -799,9 +801,22 @@ impl ClientConnector {
             return Err(ConnectorError::protocol("the server overran the channel window"));
         }
         channel.local_window -= len;
-        if channel.local_window < LOCAL_WINDOW / 2 && !channel.close_sent {
-            let bytes_to_add = LOCAL_WINDOW - channel.local_window;
-            channel.local_window = LOCAL_WINDOW;
+        if self.config.auto_window_adjust {
+            self.credit(id, len)?;
+        }
+        Ok(())
+    }
+
+    /// Grants the server window again for `len` consumed bytes, in steps of half the window.
+    fn credit(&mut self, id: u32, len: u32) -> ConnectorResult<()> {
+        let Some(channel) = self.channels.get_mut(&id) else {
+            return Ok(());
+        };
+        let outstanding = LOCAL_WINDOW - channel.local_window - channel.consumed;
+        channel.consumed += len.min(outstanding);
+        if channel.consumed >= LOCAL_WINDOW / 2 && channel.state == ChannelState::Open && !channel.close_sent {
+            let bytes_to_add = core::mem::take(&mut channel.consumed);
+            channel.local_window += bytes_to_add;
             let remote_id = channel.remote_id;
             self.send(&Message::ChannelWindowAdjust(ChannelWindowAdjust {
                 recipient_channel: remote_id,
@@ -911,6 +926,7 @@ impl ClientConnector {
                 remote_window: 0,
                 remote_max_packet: 0,
                 local_window: LOCAL_WINDOW,
+                consumed: 0,
                 pending: VecDeque::new(),
                 eof_requested: false,
                 eof_sent: false,
@@ -985,6 +1001,15 @@ impl ClientConnector {
         self.send(&Message::ChannelClose(ChannelClose {
             recipient_channel: remote_id,
         }))
+    }
+
+    /// Reports that the application consumed `len` bytes of the channel's data (standard output or extended
+    /// data), so the server may send more. Only needed when [`Config::auto_window_adjust`] is off; unknown or
+    /// closed channels are ignored.
+    ///
+    /// [`Config::auto_window_adjust`]: crate::Config::auto_window_adjust
+    pub fn consume(&mut self, id: ChannelId, len: usize) -> ConnectorResult<()> {
+        self.credit(id.0, u32::try_from(len).unwrap_or(u32::MAX))
     }
 
     /// Bytes queued on a channel, waiting for window.

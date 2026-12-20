@@ -74,7 +74,8 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
 - Authentication starts with `none` to learn the server's methods, then tries the configured methods in
   order among those it accepts. `keyboard-interactive` answers hidden prompts with the password and echoed
   ones with the user name; a password change request moves on to the next method.
-- Channels: the client grants 2 MiB of window and tops it up when half is used; outgoing data is split to
+- Channels: the client grants 2 MiB of window and tops it up when half is used (as data arrives, or as the
+  application reports it consumed with `consume` when `auto_window_adjust` is off); outgoing data is split to
   the server's maximum packet size and queued while its window is exhausted, and EOF goes out after the
   queue drains. Requests from the server with `want_reply` (keep-alives) are refused; `exit-status` and
   `exit-signal` become events. Channels and global requests the server opens are refused.
@@ -86,8 +87,10 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
 - One spawned task per connection owns the stream and the `ClientConnector`. `Client` and `Channel` send it
   commands over an unbounded channel, with a oneshot for each reply; it `select!`s between commands and
   reads, and writes the connector's output after each step.
-- Each channel has its own event queue, so a slow reader of one channel does not hold up the others; the
-  window of a channel is topped up as its data is received by the driver, not as the application reads it.
+- Each channel has its own event queue, so a slow reader of one channel does not hold up the others. The
+  driver turns the connector's `auto_window_adjust` off and credits the window (`ClientConnector::consume`)
+  as `Channel::next_event` or `ChannelStream` hands data to the application, so a queue never holds more than
+  the 2 MiB window. Write acknowledgements are held while more than 256 KiB waits for the server's window.
 - `Channel::request` with `want_reply` waits for the answer and keeps the events that arrive meanwhile for
   `next_event`. Dropping a `Channel` closes it; the connection ends when the last handle is dropped.
 - Errors that end the connection reach the authentication caller directly and later callers as

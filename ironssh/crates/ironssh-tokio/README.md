@@ -9,7 +9,10 @@ connector; `Client` and `Channel` are handles that talk to it.
 - `Client::open_session` gives a `Channel`: channel requests (`exec`, or any `ChannelRequestKind` such as a
   pseudo-terminal, shell or subsystem), `write` with flow control, `eof`, `close`, and the events in order
   from `next_event`. Any number of channels share one connection, and `Client` clones freely.
+- `Channel::into_stream` gives a `ChannelStream`: `AsyncRead` over standard output, `AsyncWrite` to
+  standard input, shutdown sends EOF.
+- Flow control both ways: the server may send at most the 2 MiB channel window beyond what the application
+  has read, and writes wait while more than 256 KiB is queued for lack of the server's window.
 - `Client::rekey` and `Client::disconnect`. The connection closes when the last handle goes away.
 
-Planned: public key and Kerberos authentication, port forwarding, `AsyncRead` / `AsyncWrite` channel
-adapters.
+Planned: public key and Kerberos authentication, port forwarding.

@@ -98,6 +98,12 @@ pub struct Config {
     pub algorithms: Algorithms,
     /// The methods to try, in order, among those the server accepts.
     pub auth_methods: Vec<AuthMethodKind>,
+    /// Whether the server is granted channel window again as soon as data arrives. When off, the application
+    /// reports what it consumed with [`ClientConnector::consume`], and the server stops sending once the 2 MiB
+    /// window is used: received data stays bounded by what the application keeps up with.
+    ///
+    /// [`ClientConnector::consume`]: crate::ClientConnector::consume
+    pub auto_window_adjust: bool,
 }
 
 impl Config {
@@ -108,6 +114,7 @@ impl Config {
             host_key_policy,
             algorithms: Algorithms::default(),
             auth_methods: vec![AuthMethodKind::Password, AuthMethodKind::KeyboardInteractive],
+            auto_window_adjust: true,
         }
     }
 }

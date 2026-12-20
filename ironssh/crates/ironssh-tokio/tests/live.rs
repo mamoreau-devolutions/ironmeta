@@ -108,3 +108,56 @@ async fn wrong_password_is_reported() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn large_output_read_slowly_through_a_stream() {
+    use tokio::io::AsyncReadExt;
+
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let client = Client::connect(&server, config).await.expect("connect");
+    let mut channel = client.open_session().await.expect("open");
+    const LEN: usize = 8 * 1024 * 1024;
+    channel
+        .exec(&format!(
+            "powershell -NoProfile -Command \"[Console]::Out.Write('x' * {LEN}); [Console]::Out.Flush()\""
+        ))
+        .await
+        .expect("exec");
+    let mut stream = channel.into_stream();
+    // Stall first: the server must stop at the window rather than the client buffering everything.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let mut output = Vec::new();
+    stream.read_to_end(&mut output).await.expect("read");
+    assert_eq!(output.len(), LEN);
+    assert!(output.iter().all(|&b| b == b'x'));
+    assert_eq!(stream.wait().await.expect("wait"), Some(0));
+}
+
+#[tokio::test]
+async fn stream_write_and_read_concurrently() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let client = Client::connect(&server, config).await.expect("connect");
+    let mut channel = client.open_session().await.expect("open");
+    channel.exec("findstr ironssh").await.expect("exec");
+    let (mut reader, mut writer) = tokio::io::split(channel.into_stream());
+    const LINES: usize = 50_000;
+    let writer = tokio::spawn(async move {
+        for i in 0..LINES {
+            writer
+                .write_all(format!("line {i} ironssh\r\n").as_bytes())
+                .await
+                .expect("write");
+        }
+        writer.shutdown().await.expect("shutdown");
+    });
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output).await.expect("read");
+    writer.await.expect("writer");
+    assert_eq!(String::from_utf8_lossy(&output).matches("ironssh").count(), LINES);
+}
