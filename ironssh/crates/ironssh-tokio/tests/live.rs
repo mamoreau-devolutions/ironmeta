@@ -3,7 +3,7 @@
 //! Skipped unless `IRONSSH_TEST_SERVER` (`host` or `host:port`, port 22 by default), `RDP_USERNAME` and
 //! `RDP_PASSWORD` are set. The credentials are only sent to the server, never printed.
 
-use ironssh_tokio::{ChannelEvent, Client, Config, Credentials, HostKeyPolicy, TokioError};
+use ironssh_tokio::{ChannelEvent, Client, Config, Credentials, HostKeyPolicy, TokioError, UserKey};
 
 fn setup() -> Option<(String, Config)> {
     let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
@@ -192,7 +192,7 @@ async fn publickey_with_each_key() {
     let mut tested = 0;
     for path in std::env::split_paths(&paths) {
         let pem = std::fs::read_to_string(&path).expect("key file");
-        let key = ironssh_tokio::UserKey::from_openssh(&pem, None).expect("OpenSSH private key");
+        let key = UserKey::from_openssh(&pem, None).expect("OpenSSH private key");
         let key_type = key.key_type();
         let mut config = config.clone();
         config.credentials.password = None;
@@ -206,6 +206,37 @@ async fn publickey_with_each_key() {
         tested += 1;
     }
     assert!(tested > 0);
+}
+
+/// `publickey` with an OpenSSH user certificate: `IRONSSH_TEST_CERT_KEY` is an unencrypted private key file
+/// whose certificate is beside it (`<path>-cert.pub`), signed by a CA the server trusts
+/// (`TrustedUserCAKeys`) for `RDP_USERNAME`. The key alone must not be authorized, so only the certificate
+/// can let the client in. Skipped when unset.
+#[tokio::test]
+async fn publickey_with_certificate() {
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let Some(path) = std::env::var_os("IRONSSH_TEST_CERT_KEY") else {
+        return;
+    };
+    let pem = std::fs::read_to_string(&path).expect("key file");
+    let mut cert_path = path.clone();
+    cert_path.push("-cert.pub");
+    let line = std::fs::read_to_string(&cert_path).expect("certificate file");
+    let key = UserKey::from_openssh(&pem, None).expect("OpenSSH private key");
+    let mut config = config.clone();
+    config.credentials.password = None;
+    config.auth_methods = vec![ironssh_tokio::AuthMethodKind::PublicKey];
+
+    // Without the certificate the key is refused.
+    config.credentials.private_keys = vec![key.clone()];
+    assert!(connect(&server, config.clone()).await.is_err());
+
+    config.credentials.private_keys = vec![key.with_certificate(&line).expect("certificate")];
+    let client = connect(&server, config).await.unwrap_or_else(|e| panic!("{e}"));
+    let output = client.exec("echo cert-ok").await.expect("exec");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("cert-ok"));
 }
 
 /// `gssapi-with-mic` with Kerberos. Needs `IRONSSH_TEST_KERBEROS_HOST` (the server's DNS name, for the

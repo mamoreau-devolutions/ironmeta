@@ -4,10 +4,12 @@
 
 use core::fmt;
 
+use base64::Engine as _;
 use ironssh_core::{Mpint, ReadCursor, WriteBuf};
 use picky::hash::HashAlgorithm;
 use picky::signature::SignatureAlgorithm;
 use picky::ssh::SshPrivateKey;
+use picky::ssh::certificate::{SshCertType, SshCertificate};
 use picky::ssh::encode::SshComplexTypeEncode as _;
 use picky::ssh::private_key::SshBasePrivateKey;
 
@@ -17,12 +19,45 @@ use crate::{CryptoError, CryptoResult};
 pub const ECDSA_SHA2_NISTP256: &str = "ecdsa-sha2-nistp256";
 pub const ECDSA_SHA2_NISTP384: &str = "ecdsa-sha2-nistp384";
 
-/// A private key for user authentication. `Debug` shows the key type and public key fingerprint only.
+/// An OpenSSH user certificate (`PROTOCOL.certkeys`) attached to a [`UserKey`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserCertificate {
+    blob: Vec<u8>,
+    key_id: String,
+    principals: Vec<String>,
+    valid_after: u64,
+    valid_before: u64,
+}
+
+impl UserCertificate {
+    /// The certificate blob, sent as the public key of the authentication request.
+    pub fn blob(&self) -> &[u8] {
+        &self.blob
+    }
+
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// The user names the certificate is valid for; empty means any.
+    pub fn principals(&self) -> &[String] {
+        &self.principals
+    }
+
+    /// Validity, in seconds since the Unix epoch (`valid_before` is `u64::MAX` when it never expires).
+    pub fn validity(&self) -> (u64, u64) {
+        (self.valid_after, self.valid_before)
+    }
+}
+
+/// A private key for user authentication, with an optional certificate. `Debug` shows the key type and
+/// public key fingerprint only.
 #[derive(Clone, PartialEq, Eq)]
 pub struct UserKey {
     key: SshPrivateKey,
     key_type: &'static str,
     public_key: Vec<u8>,
+    certificate: Option<UserCertificate>,
 }
 
 impl UserKey {
@@ -52,7 +87,66 @@ impl UserKey {
             key,
             key_type,
             public_key,
+            certificate: None,
         })
+    }
+
+    /// Attaches an OpenSSH user certificate for this key, from its `-cert.pub` file (`<type> <base64>
+    /// [comment]`). The certificate must be a user (not host) certificate of this very key; the server checks
+    /// the CA signature, the principals and the validity.
+    pub fn with_certificate(mut self, line: &str) -> CryptoResult<Self> {
+        let invalid = |reason: String| CryptoError::InvalidUserKey { reason };
+        let certificate: SshCertificate = line
+            .trim()
+            .parse()
+            .map_err(|e: picky::ssh::certificate::SshCertificateError| invalid(e.to_string()))?;
+        if certificate.cert_type != SshCertType::Client {
+            return Err(invalid("a host certificate, not a user certificate".to_owned()));
+        }
+        let mut certified_key = Vec::new();
+        certificate
+            .public_key
+            .inner_key
+            .encode(&mut certified_key)
+            .map_err(|e| invalid(e.to_string()))?;
+        if certified_key != self.public_key {
+            return Err(invalid("the certificate is for another key".to_owned()));
+        }
+        let encoded = line
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(|| invalid("no base64 field in the certificate line".to_owned()))?;
+        let blob = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|e| invalid(e.to_string()))?;
+        self.certificate = Some(UserCertificate {
+            blob,
+            key_id: certificate.key_id,
+            principals: certificate.valid_principals,
+            valid_after: certificate.valid_after.0,
+            valid_before: certificate.valid_before.0,
+        });
+        Ok(self)
+    }
+
+    /// The attached certificate, if any.
+    pub fn certificate(&self) -> Option<&UserCertificate> {
+        self.certificate.as_ref()
+    }
+
+    /// The public key algorithm of the authentication request for the signature `algorithm`: the algorithm
+    /// itself, or its `-cert-v01@openssh.com` form with a certificate.
+    pub fn userauth_algorithm(&self, algorithm: &str) -> String {
+        if self.certificate.is_some() {
+            format!("{algorithm}-cert-v01@openssh.com")
+        } else {
+            algorithm.to_owned()
+        }
+    }
+
+    /// The public key blob of the authentication request: the certificate when there is one.
+    pub fn userauth_public_key(&self) -> &[u8] {
+        self.certificate.as_ref().map_or(&self.public_key, |c| &c.blob)
     }
 
     /// The key type (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256`, ...).
@@ -130,6 +224,10 @@ impl fmt::Debug for UserKey {
         f.debug_struct("UserKey")
             .field("key_type", &self.key_type)
             .field("public_key_sha256", &fingerprint)
+            .field(
+                "certificate_key_id",
+                &self.certificate.as_ref().map(UserCertificate::key_id),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -264,5 +362,58 @@ mod tests {
             [0, 0, 0, 2, 0x00, 0x80, 0, 0, 0, 1, 0x01]
         );
         assert!(ecdsa_der_to_ssh(&der[..5]).is_err());
+    }
+
+    fn certificate_line(key: &UserKey, cert_type: SshCertType) -> String {
+        use picky::ssh::certificate::{SshCertKeyType, SshCertificateBuilder};
+        let ca = SshPrivateKey::generate_ed25519(None, Some("ca".to_owned())).unwrap();
+        let builder = SshCertificateBuilder::init();
+        builder.cert_key_type(SshCertKeyType::SshEd25519V01);
+        builder.key(key.key.public_key().clone());
+        builder.cert_type(cert_type);
+        builder.key_id("test-id".to_owned());
+        builder.principals(vec!["alice".to_owned()]);
+        builder.valid_after(0u64);
+        builder.valid_before(u64::MAX);
+        builder.signature_key(ca);
+        builder.build().unwrap().to_string().unwrap()
+    }
+
+    #[test]
+    fn user_certificate() {
+        let key = generated("ed25519");
+        assert_eq!(key.userauth_algorithm(SSH_ED25519), SSH_ED25519);
+        assert_eq!(key.userauth_public_key(), key.public_key_blob());
+
+        let line = certificate_line(&key, SshCertType::Client);
+        let certified = key.clone().with_certificate(&line).unwrap();
+        let certificate = certified.certificate().unwrap();
+        assert_eq!(certificate.key_id(), "test-id");
+        assert_eq!(certificate.principals(), ["alice"]);
+        assert_eq!(certificate.validity(), (0, u64::MAX));
+        assert_eq!(
+            certified.userauth_algorithm(SSH_ED25519),
+            "ssh-ed25519-cert-v01@openssh.com"
+        );
+        let blob = certified.userauth_public_key();
+        assert_eq!(blob, certificate.blob());
+        assert_eq!(
+            ReadCursor::new(blob).read_utf8().unwrap(),
+            "ssh-ed25519-cert-v01@openssh.com"
+        );
+        // The signature keeps the plain algorithm and still verifies with the key.
+        let signature = certified.sign(SSH_ED25519, b"data").unwrap();
+        crate::HostKey::parse(key.public_key_blob())
+            .unwrap()
+            .verify(SSH_ED25519, b"data", &signature)
+            .unwrap();
+        assert!(format!("{certified:?}").contains("test-id"));
+
+        // A certificate of another key, a host certificate and garbage are refused.
+        let other = generated("ed25519");
+        assert!(other.with_certificate(&line).is_err());
+        let host = certificate_line(&key, SshCertType::Host);
+        assert!(key.clone().with_certificate(&host).is_err());
+        assert!(key.with_certificate("ssh-ed25519-cert-v01@openssh.com AAAA").is_err());
     }
 }

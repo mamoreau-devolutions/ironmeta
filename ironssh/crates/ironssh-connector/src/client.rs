@@ -859,9 +859,11 @@ impl ClientConnector {
         let mut request = UserauthRequest {
             user_name: self.config.credentials.username.clone(),
             service_name: ironssh_pdu::transport::SERVICE_CONNECTION.to_owned(),
+            // With a certificate, the request names the certificate algorithm and carries the certificate;
+            // the signature itself keeps the plain algorithm.
             method: AuthMethod::PublicKey {
-                algorithm: algorithm.to_owned(),
-                public_key: key.public_key_blob().to_vec(),
+                algorithm: key.userauth_algorithm(algorithm),
+                public_key: key.userauth_public_key().to_vec(),
                 signature: None,
             },
         };
