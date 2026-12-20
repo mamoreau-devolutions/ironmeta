@@ -4,12 +4,14 @@ use ironmsrpc_ndr::ContextHandle;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    EnumServiceStatus, EnumServicesStatusResponse, MAX_CONFIG_BUFFER, MAX_CONFIG2_BUFFER, MAX_ENUM_BUFFER, NewService,
-    OPNUM_CLOSE_SERVICE_HANDLE, OPNUM_CONTROL_SERVICE, OPNUM_CREATE_SERVICE_W, OPNUM_DELETE_SERVICE,
-    OPNUM_ENUM_DEPENDENT_SERVICES_W, OPNUM_ENUM_SERVICES_STATUS_W, OPNUM_GET_SERVICE_DISPLAY_NAME_W,
-    OPNUM_GET_SERVICE_KEY_NAME_W, OPNUM_OPEN_SC_MANAGER_W, OPNUM_OPEN_SERVICE_W, OPNUM_QUERY_SERVICE_CONFIG_W,
-    OPNUM_QUERY_SERVICE_CONFIG2_W, OPNUM_QUERY_SERVICE_STATUS, OPNUM_QUERY_SERVICE_STATUS_EX, OPNUM_START_SERVICE_W,
-    SVCCTL, ServiceConfig, ServiceStatus, ServiceStatusProcess, config2_level, control_service_stub,
+    ConfigInfo, EnumServiceStatus, EnumServicesStatusResponse, MAX_CONFIG_BUFFER, MAX_CONFIG2_BUFFER, MAX_ENUM_BUFFER,
+    NewService, OPNUM_CHANGE_SERVICE_CONFIG_W, OPNUM_CHANGE_SERVICE_CONFIG2_W, OPNUM_CLOSE_SERVICE_HANDLE,
+    OPNUM_CONTROL_SERVICE, OPNUM_CREATE_SERVICE_W, OPNUM_DELETE_SERVICE, OPNUM_ENUM_DEPENDENT_SERVICES_W,
+    OPNUM_ENUM_SERVICES_STATUS_W, OPNUM_GET_SERVICE_DISPLAY_NAME_W, OPNUM_GET_SERVICE_KEY_NAME_W,
+    OPNUM_OPEN_SC_MANAGER_W, OPNUM_OPEN_SERVICE_W, OPNUM_QUERY_SERVICE_CONFIG_W, OPNUM_QUERY_SERVICE_CONFIG2_W,
+    OPNUM_QUERY_SERVICE_STATUS, OPNUM_QUERY_SERVICE_STATUS_EX, OPNUM_START_SERVICE_W, SVCCTL, ServiceConfig,
+    ServiceConfigChange, ServiceStatus, ServiceStatusProcess, change_service_config_response,
+    change_service_config_stub, change_service_config2_stub, config2_level, control_service_stub,
     create_service_response, create_service_stub, enum_dependent_services_response, enum_dependent_services_stub,
     enum_services_status_stub, error, error_response, get_service_name_response, get_service_name_stub,
     handle_response, handle_stub, open_sc_manager_stub, open_service_stub, parse_delayed_auto_start, parse_description,
@@ -108,6 +110,28 @@ impl<T: Transport> ScmClient<T> {
         let (_, handle, status) = create_service_response(syntax, &stub)?;
         check("RCreateServiceW", status)?;
         Ok(handle)
+    }
+
+    /// `RChangeServiceConfigW` (with `SERVICE_CHANGE_CONFIG` access).
+    pub async fn change_config(&self, service: &ContextHandle, change: &ServiceConfigChange<'_>) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_CHANGE_SERVICE_CONFIG_W, |s| {
+                change_service_config_stub(s, service, change)
+            })
+            .await?;
+        let (_, status) = change_service_config_response(syntax, &stub)?;
+        check("RChangeServiceConfigW", status)
+    }
+
+    /// `RChangeServiceConfig2W` (with `SERVICE_CHANGE_CONFIG` access), such as
+    /// [`ConfigInfo::description`].
+    pub async fn change_config2(&self, service: &ContextHandle, info: &ConfigInfo) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_CHANGE_SERVICE_CONFIG2_W, |s| {
+                change_service_config2_stub(s, service, info)
+            })
+            .await?;
+        check("RChangeServiceConfig2W", error_response(syntax, &stub)?)
     }
 
     /// `RDeleteService` (with `DELETE` access): the service goes once every handle to it is closed.

@@ -142,3 +142,13 @@ fn config2() {
     assert!(parse_description(&[0x40, 0, 0, 0]).is_err());
     assert!(parse_delayed_auto_start(&[1, 0, 0, 0]).unwrap());
 }
+
+#[test]
+fn change_config2() {
+    // Handle, level 1, the union's discriminant 1, the SERVICE_DESCRIPTIONW pointer, then its string pointer.
+    let stub = change_service_config2_stub(NdrSyntax::Ndr20, &HANDLE, &ConfigInfo::description(Some("x"))).unwrap();
+    assert_eq!(&stub[20..36], &[1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 4, 0, 2, 0]);
+    assert_eq!(&stub[36..], &[2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, b'x', 0, 0, 0]);
+    let stub = change_service_config2_stub(NdrSyntax::Ndr20, &HANDLE, &ConfigInfo::delayed_auto_start(true)).unwrap();
+    assert_eq!(&stub[20..], &[3, 0, 0, 0, 3, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0]);
+}

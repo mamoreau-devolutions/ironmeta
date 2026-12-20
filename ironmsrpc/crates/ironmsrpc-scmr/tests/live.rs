@@ -7,8 +7,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ironmsrpc_scmr::{
-    NewService, SVCCTL, ScmClient, access, control, current_state, error, error_control, service_state, service_type,
-    start_type,
+    ConfigInfo, NewService, SVCCTL, ScmClient, ServiceConfigChange, access, control, current_state, error,
+    error_control, service_state, service_type, start_type,
 };
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
 use ironmsrpc_tokio::{Error, RpcClient, Transport, epm, smb, sspi_binder};
@@ -200,18 +200,44 @@ async fn create_control_and_delete_over_named_pipe() {
                 binary_path_name: r"%SystemRoot%\System32\cmd.exe /c exit 0",
                 service_start_name: None,
             },
-            access::SERVICE_QUERY_CONFIG | access::SERVICE_QUERY_STATUS | access::DELETE,
+            access::SERVICE_QUERY_CONFIG
+                | access::SERVICE_CHANGE_CONFIG
+                | access::SERVICE_QUERY_STATUS
+                | access::DELETE,
         )
         .await
         .expect("RCreateServiceW");
+    let changed = scm
+        .change_config(
+            &created,
+            &ServiceConfigChange {
+                start_type: start_type::DISABLED,
+                display_name: Some("ironmsrpc live test (changed)"),
+                ..ServiceConfigChange::default()
+            },
+        )
+        .await;
+    let described = scm
+        .change_config2(
+            &created,
+            &ConfigInfo::description(Some("Created by a test; safe to delete.")),
+        )
+        .await;
     let config = scm.query_config(&created).await;
+    let description = scm.description(&created).await;
     let status = scm.query_status(&created).await;
     // Delete first, so that a failed check leaves nothing behind.
     scm.delete_service(&created).await.expect("RDeleteService");
     scm.close(&created).await.expect("close the new service");
+    changed.expect("RChangeServiceConfigW");
+    described.expect("RChangeServiceConfig2W");
     let config = config.expect("RQueryServiceConfigW");
-    assert_eq!(config.display_name, "ironmsrpc live test");
-    assert_eq!(config.start_type, start_type::DEMAND_START);
+    assert_eq!(config.display_name, "ironmsrpc live test (changed)");
+    assert_eq!(config.start_type, start_type::DISABLED);
+    assert_eq!(
+        description.expect("RQueryServiceConfig2W").as_deref(),
+        Some("Created by a test; safe to delete.")
+    );
     assert!(config.binary_path_name.ends_with("cmd.exe /c exit 0"), "{config:?}");
     assert_eq!(
         status.expect("RQueryServiceStatus").current_state,

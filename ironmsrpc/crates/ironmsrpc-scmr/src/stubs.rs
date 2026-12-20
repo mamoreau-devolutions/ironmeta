@@ -1,7 +1,7 @@
 //! The stubs of the svcctl methods this crate implements ([MS-SCMR] 3.1.4).
 
 use ironmsrpc_core::{DecodeError, DecodeResult, EncodeResult, Uuid};
-use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrEnum, NdrSyntax, WideString, ndr_struct};
+use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrEnum, NdrSyntax, WideString, ndr_struct, ndr_union};
 use ironmsrpc_pdu::SyntaxId;
 
 /// `svcctl` v2.0.
@@ -33,6 +33,11 @@ pub const OPNUM_CONTROL_SERVICE: u16 = 1;
 pub const OPNUM_DELETE_SERVICE: u16 = 2;
 pub const OPNUM_CREATE_SERVICE_W: u16 = 12;
 pub const OPNUM_START_SERVICE_W: u16 = 19;
+pub const OPNUM_CHANGE_SERVICE_CONFIG_W: u16 = 11;
+pub const OPNUM_CHANGE_SERVICE_CONFIG2_W: u16 = 37;
+
+/// The `dwServiceType`, `dwStartType` or `dwErrorControl` of `RChangeServiceConfigW` that keeps the value.
+pub const SERVICE_NO_CHANGE: u32 = 0xFFFF_FFFF;
 
 /// `dwControl` values of `RControlService`.
 pub mod control {
@@ -619,5 +624,133 @@ pub fn control_service_stub(syntax: NdrSyntax, service: &ContextHandle, control:
     let mut e = NdrEncoder::new(syntax);
     e.write_value(service)?;
     e.write_value(&control)?;
+    Ok(e.into_inner())
+}
+
+/// The changes `RChangeServiceConfigW` makes: [`SERVICE_NO_CHANGE`] and `None` keep a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceConfigChange<'a> {
+    pub service_type: u32,
+    pub start_type: u32,
+    pub error_control: u32,
+    pub binary_path_name: Option<&'a str>,
+    pub display_name: Option<&'a str>,
+}
+
+impl Default for ServiceConfigChange<'_> {
+    /// Changes nothing.
+    fn default() -> Self {
+        Self {
+            service_type: SERVICE_NO_CHANGE,
+            start_type: SERVICE_NO_CHANGE,
+            error_control: SERVICE_NO_CHANGE,
+            binary_path_name: None,
+            display_name: None,
+        }
+    }
+}
+
+/// `RChangeServiceConfigW` request: no load order group, tag, dependencies, account or password change.
+pub fn change_service_config_stub(
+    syntax: NdrSyntax,
+    service: &ContextHandle,
+    change: &ServiceConfigChange<'_>,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(service)?;
+    e.write_value(&change.service_type)?;
+    e.write_value(&change.start_type)?;
+    e.write_value(&change.error_control)?;
+    e.write_value(&change.binary_path_name.map(WideString::from))?;
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&None::<u32>)?;
+    e.write_value(&None::<Vec<u8>>)?;
+    e.write_value(&0u32)?;
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&None::<Vec<u8>>)?;
+    e.write_value(&0u32)?;
+    e.write_value(&change.display_name.map(WideString::from))?;
+    Ok(e.into_inner())
+}
+
+/// `RChangeServiceConfigW` response: the tag and the Win32 error.
+pub fn change_service_config_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Option<u32>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+ndr_struct! {
+    /// `SERVICE_DESCRIPTIONW`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct ServiceDescription {
+        pub description: Option<WideString>,
+    }
+}
+
+ndr_struct! {
+    /// `SERVICE_DELAYED_AUTO_START_INFO`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct DelayedAutoStartInfo {
+        /// A `BOOL`.
+        pub delayed_auto_start: u32,
+    }
+}
+
+ndr_union! {
+    /// The arms of the `SC_RPC_CONFIG_INFOW` union this crate writes.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Config2Info: u32 {
+        1 => Description(Option<ServiceDescription>),
+        3 => DelayedAutoStart(Option<DelayedAutoStartInfo>),
+    }
+}
+
+impl Default for Config2Info {
+    fn default() -> Self {
+        Self::Description(None)
+    }
+}
+
+ndr_struct! {
+    /// `SC_RPC_CONFIG_INFOW`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct ConfigInfo {
+        /// A [`config2_level`].
+        pub info_level: u32,
+        pub info: Config2Info,
+    }
+}
+
+impl ConfigInfo {
+    /// A description, or none to clear it.
+    pub fn description(description: Option<&str>) -> Self {
+        Self {
+            info_level: config2_level::DESCRIPTION,
+            info: Config2Info::Description(Some(ServiceDescription {
+                description: Some(WideString::from(description.unwrap_or_default())),
+            })),
+        }
+    }
+
+    /// Whether an automatic-start service starts after the others.
+    pub fn delayed_auto_start(delayed: bool) -> Self {
+        Self {
+            info_level: config2_level::DELAYED_AUTO_START_INFO,
+            info: Config2Info::DelayedAutoStart(Some(DelayedAutoStartInfo {
+                delayed_auto_start: u32::from(delayed),
+            })),
+        }
+    }
+}
+
+/// `RChangeServiceConfig2W` request.
+pub fn change_service_config2_stub(
+    syntax: NdrSyntax,
+    service: &ContextHandle,
+    info: &ConfigInfo,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(service)?;
+    e.write_value(info)?;
     Ok(e.into_inner())
 }

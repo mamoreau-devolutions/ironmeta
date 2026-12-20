@@ -5,7 +5,8 @@ The Service Control Manager Remote Protocol ([MS-SCMR], interface `svcctl` v2.0)
 `REnumServicesStatusW`, `RQueryServiceStatusEx` (with the process), `REnumDependentServicesW`,
 `RGetServiceDisplayNameW`, `RGetServiceKeyNameW` and `RQueryServiceConfig2W` (the raw buffer of any level, and
 the description and delayed automatic start parsed), and to change services `RCreateServiceW`, `RDeleteService`,
-`RStartServiceW` and `RControlService`.
+`RStartServiceW`, `RControlService`, `RChangeServiceConfigW` and `RChangeServiceConfig2W` (description and
+delayed automatic start).
 
 The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
 default), `ScmClient` makes the calls on an `ironmsrpc-tokio` connection, over TCP (the endpoint mapper gives
