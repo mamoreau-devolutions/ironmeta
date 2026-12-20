@@ -1262,6 +1262,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironmsrpc-proxy"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-server",
+ "ironmsrpc-tokio",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ironmsrpc-rprn"
 version = "0.1.0"
 dependencies = [
