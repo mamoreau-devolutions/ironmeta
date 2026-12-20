@@ -1,0 +1,68 @@
+use core::fmt;
+
+use ironssh_connector::ConnectorError;
+
+/// An error of the Tokio client.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum TokioError {
+    Io(std::io::Error),
+    /// The SSH connection failed (protocol, authentication, host key, ...).
+    Connector(ConnectorError),
+    /// The connection is closed; `reason` is the error that closed it, if any.
+    Closed {
+        reason: Option<String>,
+    },
+    /// The server refused a channel request.
+    RequestRefused,
+    /// The server refused to open a channel.
+    ChannelOpenFailed {
+        reason: u32,
+        description: String,
+    },
+}
+
+impl TokioError {
+    pub(crate) fn closed() -> Self {
+        Self::Closed { reason: None }
+    }
+}
+
+impl fmt::Display for TokioError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Connector(e) => e.fmt(f),
+            Self::Closed { reason: Some(reason) } => write!(f, "connection closed: {reason}"),
+            Self::Closed { reason: None } => f.write_str("connection closed"),
+            Self::RequestRefused => f.write_str("the server refused the channel request"),
+            Self::ChannelOpenFailed { reason, description } => {
+                write!(f, "the server refused to open the channel ({reason}): {description}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TokioError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Connector(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for TokioError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<ConnectorError> for TokioError {
+    fn from(e: ConnectorError) -> Self {
+        Self::Connector(e)
+    }
+}
+
+pub type TokioResult<T> = Result<T, TokioError>;

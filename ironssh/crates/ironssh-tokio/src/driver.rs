@@ -1,0 +1,305 @@
+//! The background task that owns the stream and the connector.
+
+use std::collections::HashMap;
+
+use ironssh_connector::{ChannelId, ClientConnector, Config, Event};
+use ironssh_pdu::ChannelRequestKind;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{ChannelEvent, ConnectionInfo, TokioError, TokioResult};
+
+type Reply<T> = oneshot::Sender<TokioResult<T>>;
+type OpenReply = Reply<(ChannelId, mpsc::UnboundedReceiver<ChannelEvent>)>;
+
+pub(crate) enum Command {
+    OpenSession {
+        reply: OpenReply,
+    },
+    Request {
+        id: ChannelId,
+        request: ChannelRequestKind,
+        want_reply: bool,
+        reply: Reply<()>,
+    },
+    Data {
+        id: ChannelId,
+        data: Vec<u8>,
+        reply: Reply<()>,
+    },
+    Eof {
+        id: ChannelId,
+        reply: Reply<()>,
+    },
+    Close {
+        id: ChannelId,
+        reply: Reply<()>,
+    },
+    Rekey {
+        reply: Reply<()>,
+    },
+    Disconnect {
+        reply: Reply<()>,
+    },
+}
+
+struct Driver<S> {
+    stream: S,
+    connector: ClientConnector,
+    /// Channels being opened, with the sender their events will go to.
+    opening: HashMap<ChannelId, (OpenReply, PendingChannel)>,
+    channels: HashMap<ChannelId, mpsc::UnboundedSender<ChannelEvent>>,
+}
+
+struct PendingChannel {
+    sender: mpsc::UnboundedSender<ChannelEvent>,
+    receiver: mpsc::UnboundedReceiver<ChannelEvent>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
+    async fn flush(&mut self) -> TokioResult<()> {
+        if self.connector.has_output() {
+            let output = self.connector.take_output();
+            self.stream.write_all(&output).await?;
+            self.stream.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn read(&mut self, buf: &mut [u8]) -> TokioResult<()> {
+        let n = self.stream.read(buf).await?;
+        if n == 0 {
+            return Err(TokioError::Closed {
+                reason: Some("the server closed the connection".to_owned()),
+            });
+        }
+        self.connector.receive(&buf[..n])?;
+        Ok(())
+    }
+
+    /// Delivers connection events; returns `true` on `Authenticated`.
+    fn dispatch(&mut self, banners: &mut Vec<String>) -> bool {
+        let mut authenticated = false;
+        while let Some(event) = self.connector.poll_event() {
+            let (id, channel_event) = match event {
+                Event::Authenticated => {
+                    authenticated = true;
+                    continue;
+                }
+                Event::Banner(banner) => {
+                    banners.push(banner);
+                    continue;
+                }
+                Event::ChannelOpened(id) => {
+                    if let Some((reply, pending)) = self.opening.remove(&id) {
+                        self.channels.insert(id, pending.sender);
+                        let _ = reply.send(Ok((id, pending.receiver)));
+                    }
+                    continue;
+                }
+                Event::ChannelOpenFailed {
+                    channel,
+                    reason,
+                    description,
+                } => {
+                    if let Some((reply, _)) = self.opening.remove(&channel) {
+                        let _ = reply.send(Err(TokioError::ChannelOpenFailed {
+                            reason: reason.0,
+                            description,
+                        }));
+                    }
+                    continue;
+                }
+                Event::ChannelData { channel, data } => (channel, ChannelEvent::Data(data)),
+                Event::ChannelExtendedData {
+                    channel,
+                    data_type,
+                    data,
+                } => (channel, ChannelEvent::ExtendedData { data_type, data }),
+                Event::ChannelEof(channel) => (channel, ChannelEvent::Eof),
+                Event::ChannelRequestResult { channel, success } => (channel, ChannelEvent::RequestResult { success }),
+                Event::ExitStatus { channel, status } => (channel, ChannelEvent::ExitStatus(status)),
+                Event::ExitSignal {
+                    channel,
+                    signal,
+                    core_dumped,
+                    message,
+                } => (
+                    channel,
+                    ChannelEvent::ExitSignal {
+                        signal,
+                        core_dumped,
+                        message,
+                    },
+                ),
+                Event::ChannelClosed(channel) => {
+                    if let Some(sender) = self.channels.remove(&channel) {
+                        let _ = sender.send(ChannelEvent::Closed);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Some(sender) = self.channels.get(&id) {
+                // A dropped `Channel` closes itself; its late events are discarded.
+                let _ = sender.send(channel_event);
+            }
+        }
+        authenticated
+    }
+
+    /// Runs one command. Returns `false` when the connection must end.
+    fn command(&mut self, command: Command) -> bool {
+        match command {
+            Command::OpenSession { reply } => match self.connector.open_session() {
+                Ok(id) => {
+                    let (sender, receiver) = mpsc::unbounded_channel();
+                    self.opening.insert(id, (reply, PendingChannel { sender, receiver }));
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e.into()));
+                }
+            },
+            Command::Request {
+                id,
+                request,
+                want_reply,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.connector
+                        .channel_request(id, request, want_reply)
+                        .map_err(Into::into),
+                );
+            }
+            Command::Data { id, data, reply } => {
+                let _ = reply.send(self.connector.send_data(id, &data).map_err(Into::into));
+            }
+            Command::Eof { id, reply } => {
+                let _ = reply.send(self.connector.send_eof(id).map_err(Into::into));
+            }
+            Command::Close { id, reply } => {
+                // Closing an already closed channel (such as from `Drop`) is not an error.
+                let result = if self.channels.contains_key(&id) {
+                    self.connector.close_channel(id).map_err(Into::into)
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            Command::Rekey { reply } => {
+                let _ = reply.send(self.connector.rekey().map_err(Into::into));
+            }
+            Command::Disconnect { reply } => {
+                let _ = reply.send(
+                    self.connector
+                        .disconnect("disconnected by the client")
+                        .map_err(Into::into),
+                );
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Runs the connection: authentication first (reported on `ready`), then commands and events until the
+/// connection ends.
+pub(crate) async fn run<S>(
+    stream: S,
+    config: Config,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    ready: oneshot::Sender<TokioResult<(ConnectionInfo, Vec<String>)>>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let connector = match ClientConnector::new(config) {
+        Ok(connector) => connector,
+        Err(e) => {
+            let _ = ready.send(Err(e.into()));
+            return;
+        }
+    };
+    let mut driver = Driver {
+        stream,
+        connector,
+        opening: HashMap::new(),
+        channels: HashMap::new(),
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+
+    // Key exchange and authentication.
+    let mut banners = Vec::new();
+    let result = async {
+        loop {
+            driver.flush().await?;
+            if driver.dispatch(&mut banners) {
+                return Ok(());
+            }
+            driver.read(&mut buf).await?;
+        }
+    }
+    .await;
+    if let Err(e) = result {
+        let _ = ready.send(Err(e));
+        return;
+    }
+    let connector = &driver.connector;
+    let (Some(server_identification), Some(host_key), Some(negotiated)) = (
+        connector.server_identification(),
+        connector.host_key(),
+        connector.negotiated(),
+    ) else {
+        let _ = ready.send(Err(TokioError::closed()));
+        return;
+    };
+    let info = ConnectionInfo {
+        server_identification: server_identification.to_owned(),
+        host_key_type: host_key.key_type(),
+        host_key_fingerprint_sha256: host_key.fingerprint_sha256(),
+        negotiated: negotiated.clone(),
+    };
+    if ready.send(Ok((info, banners))).is_err() {
+        return;
+    }
+
+    // The session.
+    let mut ignored_banners = Vec::new();
+    let reason = loop {
+        if let Err(e) = driver.flush().await {
+            break e.to_string();
+        }
+        driver.dispatch(&mut ignored_banners);
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else {
+                    // Every handle is gone.
+                    let _ = driver.connector.disconnect("disconnected by the client");
+                    let _ = driver.flush().await;
+                    return;
+                };
+                if !driver.command(command) {
+                    let _ = driver.flush().await;
+                    let _ = driver.stream.shutdown().await;
+                    break "disconnected by the client".to_owned();
+                }
+            }
+            result = driver.read(&mut buf) => {
+                if let Err(e) = result {
+                    break e.to_string();
+                }
+            }
+        }
+    };
+
+    // Fail whatever is still waiting.
+    for (_, (reply, _)) in driver.opening.drain() {
+        let _ = reply.send(Err(TokioError::Closed {
+            reason: Some(reason.clone()),
+        }));
+    }
+    drop(driver.channels);
+    while let Ok(command) = commands.try_recv() {
+        drop(command);
+    }
+}

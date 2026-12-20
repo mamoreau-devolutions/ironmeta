@@ -1,1 +1,271 @@
 #![doc = include_str!("../README.md")]
+
+mod driver;
+mod error;
+
+use std::collections::VecDeque;
+
+pub use error::{TokioError, TokioResult};
+pub use ironssh_connector::{
+    AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostKeyPolicy, NegotiatedAlgorithms,
+};
+use ironssh_pdu::ChannelRequestKind;
+use tokio::net::{TcpStream, ToSocketAddrs};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::driver::Command;
+
+/// Something that happened on a channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChannelEvent {
+    /// Standard output.
+    Data(Vec<u8>),
+    /// Extended data; `data_type` 1 is standard error.
+    ExtendedData {
+        data_type: u32,
+        data: Vec<u8>,
+    },
+    Eof,
+    /// The answer to a request sent with `want_reply`.
+    RequestResult {
+        success: bool,
+    },
+    ExitStatus(u32),
+    ExitSignal {
+        signal: String,
+        core_dumped: bool,
+        message: String,
+    },
+    /// The channel is closed; no event follows.
+    Closed,
+}
+
+/// What [`Client::exec`] collects.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// `None` when the server sent no exit status (such as when the command was killed by a signal).
+    pub exit_status: Option<u32>,
+    pub exit_signal: Option<String>,
+}
+
+/// Information about the connection, fixed once authenticated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionInfo {
+    pub server_identification: String,
+    pub host_key_type: &'static str,
+    pub host_key_fingerprint_sha256: Vec<u8>,
+    pub negotiated: NegotiatedAlgorithms,
+}
+
+/// An authenticated SSH connection. Cloning gives another handle to the same connection; it closes when the
+/// last handle and channel are dropped, or on [`disconnect`](Self::disconnect).
+#[derive(Debug, Clone)]
+pub struct Client {
+    commands: mpsc::UnboundedSender<Command>,
+    info: ConnectionInfo,
+    banners: Vec<String>,
+}
+
+impl Client {
+    /// Connects over TCP, runs the key exchange and authenticates.
+    pub async fn connect(addr: impl ToSocketAddrs, config: Config) -> TokioResult<Self> {
+        let stream = TcpStream::connect(addr).await?;
+        stream.set_nodelay(true)?;
+        Self::connect_stream(stream, config).await
+    }
+
+    /// Runs the key exchange and authentication over an established stream.
+    pub async fn connect_stream<S>(stream: S, config: Config) -> TokioResult<Self>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        tokio::spawn(driver::run(stream, config, receiver, ready_tx));
+        let (info, banners) = ready_rx.await.map_err(|_| TokioError::closed())??;
+        Ok(Self {
+            commands,
+            info,
+            banners,
+        })
+    }
+
+    pub fn info(&self) -> &ConnectionInfo {
+        &self.info
+    }
+
+    /// Banners the server sent during authentication.
+    pub fn banners(&self) -> &[String] {
+        &self.banners
+    }
+
+    async fn call<T>(&self, command: impl FnOnce(oneshot::Sender<TokioResult<T>>) -> Command) -> TokioResult<T> {
+        let (reply, response) = oneshot::channel();
+        self.commands.send(command(reply)).map_err(|_| TokioError::closed())?;
+        response.await.map_err(|_| TokioError::closed())?
+    }
+
+    /// Opens a session channel.
+    pub async fn open_session(&self) -> TokioResult<Channel> {
+        let (id, events) = self.call(|reply| Command::OpenSession { reply }).await?;
+        Ok(Channel {
+            id,
+            commands: self.commands.clone(),
+            events,
+            buffered: VecDeque::new(),
+            closed: false,
+        })
+    }
+
+    /// Runs `command` on a new session channel and collects its output.
+    pub async fn exec(&self, command: &str) -> TokioResult<ExecOutput> {
+        let mut channel = self.open_session().await?;
+        channel.exec(command).await?;
+        channel.collect().await
+    }
+
+    /// Starts a key exchange.
+    pub async fn rekey(&self) -> TokioResult<()> {
+        self.call(|reply| Command::Rekey { reply }).await
+    }
+
+    /// Sends `SSH_MSG_DISCONNECT` and closes the connection.
+    pub async fn disconnect(self) -> TokioResult<()> {
+        self.call(|reply| Command::Disconnect { reply }).await
+    }
+}
+
+/// A channel. Its events come in order from [`next_event`](Self::next_event).
+#[derive(Debug)]
+pub struct Channel {
+    id: ChannelId,
+    commands: mpsc::UnboundedSender<Command>,
+    events: mpsc::UnboundedReceiver<ChannelEvent>,
+    /// Events read while waiting for a request result.
+    buffered: VecDeque<ChannelEvent>,
+    closed: bool,
+}
+
+impl Channel {
+    pub fn id(&self) -> ChannelId {
+        self.id
+    }
+
+    async fn call<T>(&self, command: impl FnOnce(oneshot::Sender<TokioResult<T>>) -> Command) -> TokioResult<T> {
+        let (reply, response) = oneshot::channel();
+        self.commands.send(command(reply)).map_err(|_| TokioError::closed())?;
+        response.await.map_err(|_| TokioError::closed())?
+    }
+
+    /// The next event, or `None` once the channel is closed.
+    pub async fn next_event(&mut self) -> Option<ChannelEvent> {
+        if let Some(event) = self.buffered.pop_front() {
+            return Some(event);
+        }
+        if self.closed {
+            return None;
+        }
+        let event = self.events.recv().await;
+        if matches!(event, Some(ChannelEvent::Closed) | None) {
+            self.closed = true;
+        }
+        event
+    }
+
+    /// Sends a channel request; with `want_reply`, waits for the answer and returns whether it succeeded.
+    pub async fn request(&mut self, request: ChannelRequestKind, want_reply: bool) -> TokioResult<bool> {
+        let id = self.id;
+        self.call(|reply| Command::Request {
+            id,
+            request,
+            want_reply,
+            reply,
+        })
+        .await?;
+        if !want_reply {
+            return Ok(true);
+        }
+        loop {
+            if self.closed {
+                return Err(TokioError::closed());
+            }
+            match self.events.recv().await {
+                Some(ChannelEvent::RequestResult { success }) => return Ok(success),
+                Some(event) => {
+                    if event == ChannelEvent::Closed {
+                        self.closed = true;
+                    }
+                    self.buffered.push_back(event);
+                }
+                None => {
+                    self.closed = true;
+                    return Err(TokioError::closed());
+                }
+            }
+        }
+    }
+
+    /// Starts `command` (`exec`); fails if the server refuses it.
+    pub async fn exec(&mut self, command: &str) -> TokioResult<()> {
+        let accepted = self
+            .request(
+                ChannelRequestKind::Exec {
+                    command: command.to_owned(),
+                },
+                true,
+            )
+            .await?;
+        if accepted {
+            Ok(())
+        } else {
+            Err(TokioError::RequestRefused)
+        }
+    }
+
+    /// Queues data for the server; it goes out as the server's window allows.
+    pub async fn write(&self, data: &[u8]) -> TokioResult<()> {
+        let id = self.id;
+        let data = data.to_vec();
+        self.call(|reply| Command::Data { id, data, reply }).await
+    }
+
+    /// Sends EOF after the queued data.
+    pub async fn eof(&self) -> TokioResult<()> {
+        let id = self.id;
+        self.call(|reply| Command::Eof { id, reply }).await
+    }
+
+    /// Closes the channel; [`ChannelEvent::Closed`] follows.
+    pub async fn close(&self) -> TokioResult<()> {
+        let id = self.id;
+        self.call(|reply| Command::Close { id, reply }).await
+    }
+
+    /// Reads events until the channel closes and collects the output and exit status.
+    pub async fn collect(&mut self) -> TokioResult<ExecOutput> {
+        let mut output = ExecOutput::default();
+        while let Some(event) = self.next_event().await {
+            match event {
+                ChannelEvent::Data(data) => output.stdout.extend_from_slice(&data),
+                ChannelEvent::ExtendedData { data_type: 1, data } => output.stderr.extend_from_slice(&data),
+                ChannelEvent::ExitStatus(status) => output.exit_status = Some(status),
+                ChannelEvent::ExitSignal { signal, .. } => output.exit_signal = Some(signal),
+                ChannelEvent::Closed => return Ok(output),
+                _ => {}
+            }
+        }
+        Err(TokioError::closed())
+    }
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        if !self.closed {
+            let (reply, _) = oneshot::channel();
+            let _ = self.commands.send(Command::Close { id: self.id, reply });
+        }
+    }
+}

@@ -81,5 +81,17 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
 - The host key check is a policy in the configuration (`AcceptAny` for tests, or SHA-256 fingerprints);
   known-hosts files belong to a higher layer.
 
+## ironssh-tokio
+
+- One spawned task per connection owns the stream and the `ClientConnector`. `Client` and `Channel` send it
+  commands over an unbounded channel, with a oneshot for each reply; it `select!`s between commands and
+  reads, and writes the connector's output after each step.
+- Each channel has its own event queue, so a slow reader of one channel does not hold up the others; the
+  window of a channel is topped up as its data is received by the driver, not as the application reads it.
+- `Channel::request` with `want_reply` waits for the answer and keeps the events that arrive meanwhile for
+  `next_event`. Dropping a `Channel` closes it; the connection ends when the last handle is dropped.
+- Errors that end the connection reach the authentication caller directly and later callers as
+  `TokioError::Closed`.
+
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253

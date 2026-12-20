@@ -16,7 +16,16 @@ publish = false
 [lib]
 doctest = false
 
+[features]
+default = ["tokio"]
+tokio = ["dep:ironssh-tokio"]
+
 [dependencies]
+ironssh-core = { workspace = true } # public
+ironssh-pdu = { workspace = true } # public
+ironssh-crypto = { workspace = true } # public
+ironssh-connector = { workspace = true } # public
+ironssh-tokio = { workspace = true, optional = true } # public
 
 [lints]
 workspace = true

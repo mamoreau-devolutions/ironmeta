@@ -1,0 +1,110 @@
+//! Live tests against a real SSH server.
+//!
+//! Skipped unless `IRONSSH_TEST_SERVER` (`host` or `host:port`, port 22 by default), `RDP_USERNAME` and
+//! `RDP_PASSWORD` are set. The credentials are only sent to the server, never printed.
+
+use ironssh_tokio::{ChannelEvent, Client, Config, Credentials, HostKeyPolicy, TokioError};
+
+fn setup() -> Option<(String, Config)> {
+    let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+    let server = var("IRONSSH_TEST_SERVER")?;
+    let server = if server.contains(':') {
+        server
+    } else {
+        format!("{server}:22")
+    };
+    let config = Config::new(
+        Credentials {
+            username: var("RDP_USERNAME")?,
+            password: Some(var("RDP_PASSWORD")?),
+        },
+        HostKeyPolicy::AcceptAny,
+    );
+    Some((server, config))
+}
+
+#[tokio::test]
+async fn exec_streams_and_exit_status() {
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let client = Client::connect(&server, config).await.expect("connect");
+    assert!(client.info().server_identification.starts_with("SSH-2.0-"));
+    assert_eq!(client.info().host_key_fingerprint_sha256.len(), 32);
+
+    // The default shell on Windows is cmd.exe.
+    let output = client.exec("echo out & echo err 1>&2 & exit 7").await.expect("exec");
+    assert_eq!(output.exit_status, Some(7));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("out"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("err"));
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test]
+async fn concurrent_channels_on_one_connection() {
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let client = Client::connect(&server, config).await.expect("connect");
+    let tasks: Vec<_> = (0..4)
+        .map(|i| {
+            let client = client.clone();
+            tokio::spawn(async move { (i, client.exec(&format!("echo channel{i}")).await) })
+        })
+        .collect();
+    for task in tasks {
+        let (i, output) = task.await.expect("task");
+        let output = output.expect("exec");
+        assert_eq!(output.exit_status, Some(0));
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("channel{i}")));
+    }
+    client.rekey().await.expect("rekey");
+    let output = client.exec("echo after-rekey").await.expect("exec after rekey");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("after-rekey"));
+}
+
+#[tokio::test]
+async fn stdin_is_streamed() {
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let client = Client::connect(&server, config).await.expect("connect");
+    let mut channel = client.open_session().await.expect("open");
+    // `findstr` echoes the matching lines of its input.
+    channel.exec("findstr ironssh").await.expect("exec");
+    let input: Vec<u8> = (0..2000)
+        .flat_map(|i| format!("line {i} ironssh\r\n").into_bytes())
+        .collect();
+    channel.write(&input).await.expect("write");
+    channel.eof().await.expect("eof");
+    let mut stdout = Vec::new();
+    let mut status = None;
+    while let Some(event) = channel.next_event().await {
+        match event {
+            ChannelEvent::Data(data) => stdout.extend_from_slice(&data),
+            ChannelEvent::ExitStatus(s) => status = Some(s),
+            _ => {}
+        }
+    }
+    assert_eq!(status, Some(0));
+    let text = String::from_utf8_lossy(&stdout);
+    assert_eq!(text.matches("ironssh").count(), 2000);
+}
+
+#[tokio::test]
+async fn wrong_password_is_reported() {
+    let Some((server, mut config)) = setup() else {
+        return;
+    };
+    config.credentials.password = Some("not the password".to_owned());
+    config.auth_methods = vec![ironssh_tokio::AuthMethodKind::Password];
+    let error = Client::connect(&server, config).await.expect_err("wrong password");
+    assert!(
+        matches!(
+            error,
+            TokioError::Connector(ironssh_tokio::ConnectorError::AuthenticationFailed { .. })
+        ),
+        "{error}"
+    );
+}

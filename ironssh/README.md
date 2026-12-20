@@ -9,8 +9,9 @@ messages of the transport, authentication and connection layers) are implemented
 `curve25519-sha256` key exchange, the key derivation, the `ssh-ed25519` / `rsa-sha2-*` host key
 signatures and the packet ciphers (ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC-SHA2 EtM).
 `ironssh-connector` runs a client connection up to session channels: key exchange (strict, with rekeying),
-`password` and `keyboard-interactive` authentication, `exec` and flow-controlled channel data. The Tokio
-crate is still to come.
+`password` and `keyboard-interactive` authentication, `exec` and flow-controlled channel data.
+`ironssh-tokio` is the async client on top: `Client::connect`, `exec` with standard output, standard error
+and exit status, and any number of concurrent channels on one connection.
 
 ## Planned scope
 
@@ -45,9 +46,11 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   encrypted service request once per cipher and MAC it offers.
 - `ironssh-connector`: `password` login, `whoami` and a second command after a rekey, a login falling back
   from `keyboard-interactive` to `password`, and a command over each cipher.
+- `ironssh-tokio`: `exec` with standard output, standard error and exit status, four concurrent channels and
+  a rekey, 40 KB streamed to a command's standard input, and a wrong password (one failed login per run).
 
 ```sh
-IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto -p ironssh-connector --test live
+IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto -p ironssh-connector -p ironssh-tokio --test live
 ```
 
 Windows OpenSSH lists `keyboard-interactive` but has no device behind it (no PAM), so it rejects the method

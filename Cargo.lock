@@ -1359,6 +1359,13 @@ dependencies = [
 [[package]]
 name = "ironssh"
 version = "0.1.0"
+dependencies = [
+ "ironssh-connector",
+ "ironssh-core",
+ "ironssh-crypto",
+ "ironssh-pdu",
+ "ironssh-tokio",
+]
 
 [[package]]
 name = "ironssh-connector"
@@ -1405,6 +1412,11 @@ dependencies = [
 [[package]]
 name = "ironssh-tokio"
 version = "0.1.0"
+dependencies = [
+ "ironssh-connector",
+ "ironssh-pdu",
+ "tokio",
+]
 
 [[package]]
 name = "ironwmi"

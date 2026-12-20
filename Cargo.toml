@@ -54,6 +54,8 @@ ironmsrpc-tokio = { path = "ironmsrpc/crates/ironmsrpc-tokio", version = "0.1.0"
 ironssh-core = { path = "ironssh/crates/ironssh-core", version = "0.1.0" }
 ironssh-pdu = { path = "ironssh/crates/ironssh-pdu", version = "0.1.0" }
 ironssh-crypto = { path = "ironssh/crates/ironssh-crypto", version = "0.1.0" }
+ironssh-connector = { path = "ironssh/crates/ironssh-connector", version = "0.1.0" }
+ironssh-tokio = { path = "ironssh/crates/ironssh-tokio", version = "0.1.0" }
 
 # == ironldap == #
 ironldap-core = { path = "ironldap/crates/ironldap-core", version = "0.1.0" }
