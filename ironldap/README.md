@@ -40,7 +40,7 @@ round-trip every operation and control, run the bind state machine against scrip
 Tokio client against a scripted in-memory server (multiplexing, paged searches, abandon, Notice of
 Disconnection). `ironldap-server`'s tests run the client end to end against the test server, over TCP: simple
 binds and rebinds, NTLM `GSS-SPNEGO` and Sicily binds and rebinds with the sealing layer, LDAPS and StartTLS with a test CA, `EXTERNAL` with a client certificate, searches with every scope and Active Directory's bitwise filters, the size limit, paged
-and sorted searches, ranged retrieval, password changes and resets through `unicodePwd`, and every write operation.
+and sorted searches, virtual list views, ranged retrieval, password changes and resets through `unicodePwd`, and every write operation.
 
 Live tests run the connector against an Active Directory domain controller over a blocking socket: the
 rootDSE, NTLM and Kerberos (`GSS-SPNEGO` and `GSSAPI`) and Sicily NTLM binds with a sealing layer (and a paged search through it), a wrong password,
@@ -75,7 +75,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 | `ironldap` | meta crate: re-exports the crates above |
 | `ironldap-server` | in-memory LDAP server for end-to-end tests of clients |
 | `ironldap-fuzzing` | fuzzing oracles: decoders, controls, filters and URLs, the test server (cargo-fuzz targets in `fuzz/`) |
-| `ironldap-cli` | `ironldap` command-line client: rootDSE, who am I, LDIF searches (paged, sorted) and changes, ranged values, passwords |
+| `ironldap-cli` | `ironldap` command-line client: rootDSE, who am I, LDIF searches (paged, sorted, virtual list views) and changes, ranged values, passwords |
 
 ## License
 

@@ -118,6 +118,23 @@ async fn commands() {
         "{out}"
     );
 
+    // A virtual list view of one entry: the first by sAMAccountName (only the admin has one).
+    let output = run(args(&[
+        "search",
+        &url(&format!("{BASE}?sAMAccountName?sub?(objectClass=user)")),
+        "--sort",
+        "sAMAccountName",
+        "--vlv",
+        "0,0,1",
+    ]))
+    .await;
+    let out = stdout(&output);
+    assert_eq!(
+        out,
+        format!("dn: CN=Admin,{BASE}\nsAMAccountName: admin\n\n# view: entry 1 of 6\n"),
+        "{out}"
+    );
+
     let out = stdout(&run(args(&["values", &url(&format!("CN=Group,{BASE}")), "member"])).await);
     assert_eq!(out.lines().count(), 5, "{out}");
 

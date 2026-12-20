@@ -548,3 +548,95 @@ async fn sorting() {
     assert!(entries.iter().skip(8).all(|e| e.attribute("cn").is_none()));
     client.unbind().unwrap();
 }
+
+/// Virtual list views: windows by offset (exact and scaled from an estimate) and by value, over a sorted list,
+/// offsets 0 and past the end, and the error without a sort.
+#[tokio::test]
+async fn virtual_list_views() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::controls::{SortKey, SortRequest, VlvRequest, VlvResponse, VlvTarget};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let sort = Control::from_value(
+        &SortRequest {
+            keys: vec![SortKey::new("cn")],
+        },
+        true,
+    )
+    .unwrap();
+    let view = |before: u32, after: u32, target: VlvTarget| {
+        let request = VlvRequest {
+            before_count: before,
+            after_count: after,
+            target,
+            context_id: None,
+        };
+        Control::from_value(&request, true).unwrap()
+    };
+    let run = |controls: Vec<Control>| {
+        let client = client.clone();
+        async move {
+            let request = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::parse("(cn=User*)").unwrap())
+                .with_attributes(["cn"]);
+            let mut search = client.search(request, controls).await.unwrap();
+            let mut cns = Vec::new();
+            // The final controls, whether the search succeeded or not.
+            let controls = loop {
+                match search.next().await {
+                    Ok(Some(ironldap_tokio::SearchItem::Entry(entry))) => {
+                        cns.push(entry.attribute("cn").unwrap().str_values().next().unwrap().to_owned());
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break search.done().unwrap().controls.clone(),
+                    Err(ironldap_tokio::Error::Operation { controls, .. }) => break controls,
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            (cns, controls)
+        }
+    };
+    let response = |controls: &[Control]| -> VlvResponse { ironldap_pdu::find_control(controls).unwrap().unwrap() };
+
+    let by_offset = |offset, content_count| VlvTarget::ByOffset { offset, content_count };
+    let (cns, done) = run(vec![sort.clone(), view(1, 1, by_offset(3, 0))]).await;
+    assert_eq!(cns, ["User1", "User2", "User3"]);
+    let vlv = response(&done);
+    assert_eq!(
+        (vlv.target_position, vlv.content_count, vlv.result),
+        (3, 7, ResultCode::SUCCESS)
+    );
+
+    // The client thinks the list holds 100 entries: the middle of it is the 4th of 7.
+    let (cns, done) = run(vec![sort.clone(), view(0, 0, by_offset(50, 100))]).await;
+    assert_eq!(cns, ["User3"]);
+    assert_eq!(response(&done).target_position, 4);
+
+    let (cns, done) = run(vec![
+        sort.clone(),
+        view(0, 5, VlvTarget::GreaterThanOrEqual(b"user5".to_vec())),
+    ])
+    .await;
+    assert_eq!(cns, ["User5", "User6"]);
+    assert_eq!(response(&done).target_position, 6);
+
+    // Past the end: the target is one after the last entry, the window holds the ones before it.
+    let (cns, done) = run(vec![
+        sort.clone(),
+        view(2, 2, VlvTarget::GreaterThanOrEqual(b"zzz".to_vec())),
+    ])
+    .await;
+    assert_eq!(cns, ["User5", "User6"]);
+    assert_eq!(response(&done).target_position, 8);
+
+    let (cns, done) = run(vec![view(0, 1, by_offset(1, 0))]).await;
+    assert!(cns.is_empty());
+    assert_eq!(response(&done).result, ResultCode::SORT_CONTROL_MISSING);
+    // Offsets 0 and past the end are the last entry, as on Active Directory.
+    for offset in [0, 100] {
+        let (cns, done) = run(vec![sort.clone(), view(1, 1, by_offset(offset, 0))]).await;
+        assert_eq!(cns, ["User5", "User6"], "{offset}");
+        assert_eq!(response(&done).target_position, 7);
+    }
+    client.unbind().unwrap();
+}

@@ -7,8 +7,10 @@ mod ldif;
 use std::process::ExitCode;
 
 use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
-use ironldap::pdu::controls::{SortKey, SortRequest};
-use ironldap::pdu::{Control, Filter, LdapUrl, PartialAttribute, SearchRequest, SearchResultEntry, SearchScope};
+use ironldap::pdu::controls::{SortKey, SortRequest, VlvRequest, VlvResponse, VlvTarget};
+use ironldap::pdu::{
+    Control, Filter, LdapUrl, PartialAttribute, SearchRequest, SearchResultEntry, SearchScope, find_control,
+};
 use ironldap::tokio::{ClientCertificate, SearchItem};
 use ironldap::{Auth, Client, ClientConfig, TlsMode};
 
@@ -45,6 +47,10 @@ Options:
       --page <size>        page the search with this page size
       --sort <keys>        sort on the server (RFC 2891): attributes separated by commas, `-` before one to
                            reverse its order, as in `--sort sn,-whenCreated`
+      --vlv <b>,<a>,<target>
+                           a virtual list view of the sorted results (needs --sort): <b> entries before the
+                           target and <a> after it; the target is a 1-based position, or `=value` for the
+                           first entry whose first sort key is at least the value
       --reset              passwd: reset the password instead of changing it
       --plain              no SASL security layer on a connection without TLS
   -v, --verbose            log protocol details (RUST_LOG also works)
@@ -57,6 +63,7 @@ struct Args {
     config: ClientConfig,
     page: Option<u32>,
     sort: Vec<SortKey>,
+    vlv: Option<VlvRequest>,
     /// The bind password: the old password for `passwd`.
     password: String,
     reset: bool,
@@ -82,6 +89,7 @@ fn parse_args() -> Result<Args, String> {
     let mut page = None;
     let mut sort = Vec::new();
     let mut reset = false;
+    let mut vlv = None;
     let mut plain = false;
     let mut verbose = false;
 
@@ -112,6 +120,7 @@ fn parse_args() -> Result<Args, String> {
                     });
                 }
             }
+            "--vlv" => vlv = Some(parse_vlv(&value(&arg)?)?),
             "--reset" => reset = true,
             "--plain" => plain = true,
             "-v" | "--verbose" => verbose = true,
@@ -195,6 +204,7 @@ fn parse_args() -> Result<Args, String> {
         config,
         page,
         sort,
+        vlv,
         password,
         reset,
         verbose,
@@ -272,7 +282,7 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                 .with_attributes(args.url.attributes.iter().cloned());
             let mut count = 0usize;
             let mut references = Vec::new();
-            let controls = if args.sort.is_empty() {
+            let mut controls = if args.sort.is_empty() {
                 Vec::new()
             } else {
                 let sort = SortRequest {
@@ -280,6 +290,12 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                 };
                 vec![Control::from_value(&sort, true).map_err(|e| format!("--sort: {e}"))?]
             };
+            if let Some(vlv) = &args.vlv {
+                if args.sort.is_empty() || args.page.is_some() {
+                    return Err(String::from("--vlv needs --sort, and does not go with --page"));
+                }
+                controls.push(Control::from_value(vlv, true).map_err(|e| format!("--vlv: {e}"))?);
+            }
             match args.page {
                 Some(page) => {
                     let mut search = client.search_paged(request, page, controls);
@@ -291,6 +307,10 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                     let mut search = client.search(request, controls).await.map_err(error)?;
                     while let Some(item) = search.next().await.map_err(error)? {
                         handle_item(item, &mut count, &mut references);
+                    }
+                    let view = search.done().map(|done| find_control::<VlvResponse>(&done.controls));
+                    if let Some(Ok(Some(view))) = view {
+                        println!("# view: entry {} of {}", view.target_position, view.content_count);
                     }
                 }
             }
@@ -403,4 +423,29 @@ fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Parses `--vlv <before>,<after>,<target>`: a 1-based offset, or `=value`.
+fn parse_vlv(text: &str) -> Result<VlvRequest, String> {
+    let mut parts = text.splitn(3, ',');
+    let mut count = |what: &str| -> Result<u32, String> {
+        let part = parts.next().ok_or_else(|| format!("--vlv: missing {what}"))?;
+        part.trim().parse().map_err(|e| format!("--vlv {what}: {e}"))
+    };
+    let before_count = count("the count before")?;
+    let after_count = count("the count after")?;
+    let target = parts.next().ok_or("--vlv: missing the target")?;
+    let target = match target.strip_prefix('=') {
+        Some(value) => VlvTarget::GreaterThanOrEqual(value.as_bytes().to_vec()),
+        None => VlvTarget::ByOffset {
+            offset: target.trim().parse().map_err(|e| format!("--vlv target: {e}"))?,
+            content_count: 0,
+        },
+    };
+    Ok(VlvRequest {
+        before_count,
+        after_count,
+        target,
+        context_id: None,
+    })
 }

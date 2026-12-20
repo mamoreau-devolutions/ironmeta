@@ -18,7 +18,9 @@ access control beyond "bind to write" and no persistence.
   Anonymous clients may search (`ServerConfig::anonymous_search`); writes need a bind.
 - Search with the base, one-level and subtree scopes, every filter (substrings, ordering on integers or
   strings, and Active Directory's `LDAP_MATCHING_RULE_BIT_AND` / `BIT_OR` extensible matches), attribute
-  selection, `typesOnly`, the size limit, the paged results control, and server-side sorting ([RFC 2891]).
+  selection, `typesOnly`, the size limit, the paged results control, server-side sorting ([RFC 2891]),
+  and virtual list views over a sorted search (an offset of 0 or past the end is the last entry, as on Active
+  Directory).
   Modify of `unicodePwd` changes or resets an entry's `userPassword` as a domain controller does (only with TLS
   or the sealing layer). A rootDSE lists the naming contexts,
   controls and extensions.
