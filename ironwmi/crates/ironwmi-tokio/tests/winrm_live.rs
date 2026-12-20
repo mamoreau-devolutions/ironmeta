@@ -664,3 +664,69 @@ fn proxy_certificates() -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
     let ca = ca.to_der().unwrap();
     (ca.clone(), vec![leaf.to_der().unwrap(), ca], key.to_pkcs8().unwrap())
 }
+
+/// Kerberos through a real KDC proxy (such as Windows' KPSSVC) when `IRONWMI_TEST_KDC_PROXY`
+/// (`https://server/KdcProxy`) and `IRONWMI_TEST_KDC_PROXY_CA` (the file of the CA that issued its
+/// certificate, DER or PEM) are set: WinRM, CredSSP when `IRONWMI_WINRM_CREDSSP` is set, and DCOM.
+#[cfg(feature = "winrm-tls")]
+#[tokio::test(flavor = "multi_thread")]
+async fn kerberos_through_a_real_kdc_proxy() {
+    let (Ok(server), Ok(user), Ok(password), Ok(proxy), Ok(ca)) = (
+        std::env::var("IRONWMI_WINRM_SERVER"),
+        std::env::var("IRONWMI_TEST_USER"),
+        std::env::var("IRONWMI_TEST_PASSWORD"),
+        std::env::var("IRONWMI_TEST_KDC_PROXY"),
+        std::env::var("IRONWMI_TEST_KDC_PROXY_CA"),
+    ) else {
+        return;
+    };
+    let config = ironwmi_tokio::KdcProxyConfig {
+        ca_certificate: Some(std::fs::read(ca).expect("CA certificate")),
+        ..ironwmi_tokio::KdcProxyConfig::default()
+    };
+    let credentials = |package| {
+        Credentials::new(user.clone(), password.clone())
+            .with_package(package)
+            .with_kdc_url(proxy.clone())
+    };
+    let mut client = ironwmi_tokio::WinRmConnector::http(&server, credentials(AuthPackage::Kerberos))
+        .with_kdc_proxy(config.clone())
+        .connect("root\\cimv2")
+        .await
+        .expect("WinRM through the KDC proxy");
+    client
+        .query("SELECT Caption FROM Win32_OperatingSystem")
+        .await
+        .expect("query");
+    client.close().await.expect("close");
+
+    #[cfg(feature = "winrm-credssp")]
+    if std::env::var_os("IRONWMI_WINRM_CREDSSP").is_some() {
+        let mut client = ironwmi_tokio::WinRmConnector::credssp(&server, credentials(AuthPackage::Negotiate))
+            .with_kdc_proxy(config.clone())
+            .connect("root\\cimv2")
+            .await
+            .expect("CredSSP through the KDC proxy");
+        client
+            .query("SELECT Caption FROM Win32_OperatingSystem")
+            .await
+            .expect("query");
+        client.close().await.expect("close");
+    }
+
+    let dcom = ironwmi_tokio::WmiClient::connect_with_kdc_proxy(
+        &server,
+        credentials(AuthPackage::Kerberos),
+        "root\\cimv2",
+        config,
+    )
+    .await
+    .expect("DCOM through the KDC proxy");
+    assert_eq!(
+        dcom.query("SELECT Caption FROM Win32_OperatingSystem")
+            .await
+            .expect("query")
+            .len(),
+        1
+    );
+}

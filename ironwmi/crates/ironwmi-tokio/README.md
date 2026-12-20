@@ -73,7 +73,8 @@ let client = WinRmConnector::http("server.example.com", credentials)
 
 Its live test runs with `--features winrm` when `IRONWMI_WINRM_SERVER`, `IRONWMI_TEST_USER` and
 `IRONWMI_TEST_PASSWORD` are set; the Kerberos test also needs `IRONWMI_TEST_KDC` (`tcp://kdc:88`) and an FQDN (it also goes through an in-test KDC proxy relaying to that
-KDC, over HTTP and HTTPS), the HTTPS test
+KDC, over HTTP and HTTPS; a real KDC proxy such as KPSSVC with `IRONWMI_TEST_KDC_PROXY`
+(`https://server/KdcProxy`) and `IRONWMI_TEST_KDC_PROXY_CA`, its CA certificate file), the HTTPS test
 (`--features winrm-tls`) `IRONWMI_WINRM_HTTPS_SERVER`, and the CredSSP test (`--features winrm-credssp`, CredSSP
 enabled on the server) `IRONWMI_WINRM_CREDSSP=1`.
 
