@@ -125,6 +125,29 @@ pub fn decode_call_status(stub: &[u8]) -> DecodeResult<(WbemStatus, WbemStatus)>
     Ok((operation, WbemStatus(d.read_u32()?)))
 }
 
+/// The stub of `IWbemServices::PutClass`: creates or updates the class `class`, according to `flags`
+/// ([`CREATE_OR_UPDATE`](crate::flags::CREATE_OR_UPDATE), [`UPDATE_ONLY`](crate::flags::UPDATE_ONLY),
+/// [`CREATE_ONLY`](crate::flags::CREATE_ONLY)). The request has the layout of `PutInstance`.
+pub fn put_class_request(
+    orpc_this: &OrpcThis,
+    class: &EncodingUnit,
+    flags: i32,
+    context: Option<&WbemContext>,
+) -> EncodeResult<Vec<u8>> {
+    put_instance_request(orpc_this, class, flags, context)
+}
+
+/// The stub of `IWbemServices::DeleteClass`: deletes the class `class`, its subclasses and their instances.
+/// The request has the layout of `DeleteInstance`.
+pub fn delete_class_request(
+    orpc_this: &OrpcThis,
+    class: &str,
+    flags: i32,
+    context: Option<&WbemContext>,
+) -> EncodeResult<Vec<u8>> {
+    delete_instance_request(orpc_this, class, flags, context)
+}
+
 /// The stub of `IWbemServices::DeleteInstance`: deletes the instance at `path`.
 pub fn delete_instance_request(
     orpc_this: &OrpcThis,

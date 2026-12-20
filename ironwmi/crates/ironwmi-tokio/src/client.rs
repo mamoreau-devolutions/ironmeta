@@ -7,6 +7,7 @@ use ironwmi_connector::{
     CallResult, DeleteInstance, ExecMethod, GetObject, InstanceEnum, Login, Page, Poll, PutInstance, Query,
     QueryEnumeration, SmartEnumeration,
 };
+use ironwmi_connector::{DeleteClass, PutClass};
 use ironwmi_pdu::{
     CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_FETCH_SMART_ENUM, IID_IWBEM_LEVEL1_LOGIN, WbemContext, WbemStatus,
 };
@@ -256,6 +257,30 @@ impl WmiClient {
             .call(PutInstance::OPNUM, &request.request(&orpc_this())?)
             .await?;
         Ok(PutInstance::response(&response)?)
+    }
+
+    /// Creates or updates a class (`PutClass`), according to the flags of `request`.
+    pub async fn put_class(&self, request: &PutClass) -> Result<()> {
+        let request = PutClass {
+            context: self.context_or_default(&request.context),
+            ..request.clone()
+        };
+        let response = self
+            .services
+            .call(PutClass::OPNUM, &request.request(&orpc_this())?)
+            .await?;
+        Ok(PutClass::response(&response)?)
+    }
+
+    /// Deletes the class `name`, its subclasses and their instances (`DeleteClass`).
+    pub async fn delete_class(&self, name: &str) -> Result<()> {
+        let mut request = DeleteClass::new(name);
+        request.context = self.context.clone();
+        let response = self
+            .services
+            .call(DeleteClass::OPNUM, &request.request(&orpc_this())?)
+            .await?;
+        Ok(DeleteClass::response(&response)?)
     }
 
     /// Deletes the instance at `path` (`DeleteInstance`).

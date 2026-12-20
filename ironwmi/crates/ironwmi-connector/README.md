@@ -13,7 +13,8 @@ for a driver that owns the DCOM objects (`ironwmi-tokio` with `ironmsrpc-tokio`)
 `IWbemFetchSmartEnum`.
 
 Object calls, each a request builder and a response parser: `GetObject` (a class or an instance by path),
-`ExecMethod` (input parameters → output parameters), `PutInstance`, `DeleteInstance`, and `InstanceEnum`
+`ExecMethod` (input parameters → output parameters), `PutInstance`, `DeleteInstance`, `PutClass`,
+`DeleteClass`, and `InstanceEnum`
 (`CreateInstanceEnum`, read with a `QueryEnumeration`).
 
 `semisync()` makes `GetObject`, `ExecMethod`, `PutInstance` or `DeleteInstance` semisynchronous: its

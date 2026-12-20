@@ -9,5 +9,5 @@ mod query;
 pub use call_result::{CallResult, Poll};
 pub use error::{Error, Result};
 pub use login::Login;
-pub use objects::{DeleteInstance, ExecMethod, GetObject, InstanceEnum, PutInstance};
+pub use objects::{DeleteClass, DeleteInstance, ExecMethod, GetObject, InstanceEnum, PutClass, PutInstance};
 pub use query::{Page, Query, QueryEnumeration, SmartEnumeration};

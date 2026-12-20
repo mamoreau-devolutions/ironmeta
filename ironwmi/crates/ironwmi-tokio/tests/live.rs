@@ -288,8 +288,12 @@ async fn semisynchronous_calls() {
         .expect("class")
         .spawn_instance();
     variable.set("Name", CimValue::String(name.clone())).expect("Name");
-    variable.set("UserName", CimValue::String("<SYSTEM>".into())).expect("UserName");
-    variable.set("VariableValue", CimValue::String("semisync".into())).expect("VariableValue");
+    variable
+        .set("UserName", CimValue::String("<SYSTEM>".into()))
+        .expect("UserName");
+    variable
+        .set("VariableValue", CimValue::String("semisync".into()))
+        .expect("VariableValue");
 
     let put = client
         .put_instance_semisync(&ironwmi_tokio::connector::PutInstance::new(variable))
@@ -315,4 +319,76 @@ async fn semisynchronous_calls() {
     missing.release().await.expect("release");
 
     client.close().await.expect("close");
+}
+
+/// `PutClass` of a static class in a throwaway namespace, an instance of it, then `DeleteClass` and the
+/// deletion of the namespace.
+#[tokio::test(flavor = "multi_thread")]
+async fn class_put_and_delete() {
+    use ironwmi_tokio::connector::{PutClass, PutInstance};
+    use ironwmi_tokio::wmio::{
+        CimBaseType, ClassAndMethods, ClassPart, ClassType, Property, Qualifier, QualifierFlavor,
+    };
+
+    let Some((server, credentials)) = target() else { return };
+    let namespace = format!("IronWmiTest{}", std::process::id());
+    let root = WmiClient::connect(&server, credentials.clone(), "root")
+        .await
+        .expect("connect root");
+    let mut ns = root
+        .get_class("__NAMESPACE")
+        .await
+        .expect("__NAMESPACE")
+        .spawn_instance();
+    ns.set("Name", CimValue::String(namespace.clone())).expect("Name");
+    root.put_instance(&PutInstance::new(ns))
+        .await
+        .expect("create namespace");
+
+    let client = WmiClient::connect(&server, credentials, &format!("root\\{namespace}"))
+        .await
+        .expect("connect test namespace");
+    let mut name = Property::new("Name", CimBaseType::String.into(), 0, 0);
+    name.qualifiers.push(Qualifier::flag("key", QualifierFlavor::empty()));
+    let count = Property::new("Count", CimBaseType::Uint32.into(), 1, 0);
+    let mut class = ClassPart {
+        name: Some("IronWmi_Thing".into()),
+        properties: vec![name, count],
+        ..ClassPart::default()
+    };
+    class.sort_properties();
+    client
+        .put_class(&PutClass::new(ClassType {
+            parent: ClassAndMethods::default(),
+            current: ClassAndMethods { class, methods: vec![] },
+        }))
+        .await
+        .expect("PutClass");
+
+    let stored = client.get_class("IronWmi_Thing").await.expect("stored class");
+    assert!(stored.current.class.property("Name").is_some());
+    assert_eq!(
+        stored.current.class.property("Count").map(|p| p.cim_type),
+        Some(CimBaseType::Uint32.into())
+    );
+
+    let mut thing = stored.spawn_instance();
+    thing.set("Name", CimValue::String("a".into())).expect("Name");
+    thing.set("Count", CimValue::Uint32(3)).expect("Count");
+    client
+        .put_instance(&PutInstance::new(thing))
+        .await
+        .expect("PutInstance");
+    let read = client.get_instance("IronWmi_Thing.Name=\"a\"").await.expect("instance");
+    assert_eq!(read.get("Count").and_then(CimValue::as_u64), Some(3));
+
+    client.delete_class("IronWmi_Thing").await.expect("DeleteClass");
+    let error = client.get_class("IronWmi_Thing").await.expect_err("deleted class");
+    assert!(error.status().is_some(), "{error}");
+    client.close().await.expect("close");
+
+    root.delete_instance(&format!("__NAMESPACE.Name=\"{namespace}\""))
+        .await
+        .expect("delete namespace");
+    root.close().await.expect("close root");
 }

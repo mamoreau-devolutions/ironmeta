@@ -7,7 +7,8 @@ use ironwmi_pdu::{
     OPNUM_PUT_INSTANCE, ObjectResponse, StatusResponse, create_instance_enum_request, delete_instance_request,
     exec_method_request, flags, get_object_request, put_instance_request,
 };
-use ironwmi_wmio::{EncodingUnit, InstanceType};
+use ironwmi_pdu::{OPNUM_DELETE_CLASS, OPNUM_PUT_CLASS, delete_class_request, put_class_request};
+use ironwmi_wmio::{ClassType, EncodingUnit, InstanceType, ObjectBlock};
 
 use crate::call_result::{object_call_result, status_call_result};
 use crate::error::{Error, Result, check};
@@ -264,5 +265,74 @@ impl InstanceEnum {
         response
             .interface
             .ok_or_else(|| Error::Protocol("CreateInstanceEnum succeeded without IEnumWbemClassObject".into()))
+    }
+}
+
+/// `IWbemServices::PutClass`: creates or updates a class.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PutClass {
+    pub class: EncodingUnit,
+    /// [`flags::CREATE_OR_UPDATE`] by default.
+    pub flags: i32,
+    /// The `IWbemContext` sent with the call.
+    pub context: Option<WbemContext>,
+}
+
+impl PutClass {
+    pub const OPNUM: u16 = OPNUM_PUT_CLASS;
+
+    pub fn new(class: ClassType) -> Self {
+        Self {
+            class: EncodingUnit::new(ObjectBlock::class(class)),
+            flags: flags::CREATE_OR_UPDATE,
+            context: None,
+        }
+    }
+
+    pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
+        Ok(put_class_request(
+            orpc_this,
+            &self.class,
+            self.flags,
+            self.context.as_ref(),
+        )?)
+    }
+
+    pub fn response(stub: &[u8]) -> Result<()> {
+        check("IWbemServices::PutClass", StatusResponse::decode(stub)?.status)
+    }
+}
+
+/// `IWbemServices::DeleteClass`: deletes a class, its subclasses and their instances.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeleteClass {
+    pub class: String,
+    pub flags: i32,
+    /// The `IWbemContext` sent with the call.
+    pub context: Option<WbemContext>,
+}
+
+impl DeleteClass {
+    pub const OPNUM: u16 = OPNUM_DELETE_CLASS;
+
+    pub fn new(class: impl Into<String>) -> Self {
+        Self {
+            class: class.into(),
+            flags: 0,
+            context: None,
+        }
+    }
+
+    pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
+        Ok(delete_class_request(
+            orpc_this,
+            &self.class,
+            self.flags,
+            self.context.as_ref(),
+        )?)
+    }
+
+    pub fn response(stub: &[u8]) -> Result<()> {
+        check("IWbemServices::DeleteClass", StatusResponse::decode(stub)?.status)
     }
 }

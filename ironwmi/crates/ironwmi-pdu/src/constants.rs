@@ -77,6 +77,10 @@ pub const IID_IWBEM_WCO_SMART_ENUM: Uuid = Uuid::new(
 pub const OPNUM_NTLM_LOGIN: u16 = 6;
 /// `IWbemServices::GetObject` ([MS-WMI] 3.1.4.3.4).
 pub const OPNUM_GET_OBJECT: u16 = 6;
+/// `IWbemServices::PutClass` ([MS-WMI] 3.1.4.3.6).
+pub const OPNUM_PUT_CLASS: u16 = 8;
+/// `IWbemServices::DeleteClass` ([MS-WMI] 3.1.4.3.8).
+pub const OPNUM_DELETE_CLASS: u16 = 10;
 /// `IWbemServices::CreateClassEnum` ([MS-WMI] 3.1.4.3.10).
 pub const OPNUM_CREATE_CLASS_ENUM: u16 = 12;
 /// `IWbemServices::PutInstance` ([MS-WMI] 3.1.4.3.12).
