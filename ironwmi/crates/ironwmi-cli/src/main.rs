@@ -39,6 +39,7 @@ Options:
       --ca <file>            HTTPS: trust this CA certificate (PEM or DER)
       --insecure             HTTPS: accept any server certificate
       --count <n>            watch: stop after n events
+      --timeout <seconds>    WinRM: the operation timeout the server applies (default 60)
       --assoc-class <class>  associators: only through this association class
       --result-class <class> associators, references: only results of this class
       --role <role>          associators, references: only where the instance plays this role
@@ -66,6 +67,8 @@ struct Args {
     ca: Option<Vec<u8>>,
     insecure: bool,
     count: Option<usize>,
+    /// WinRM operation timeout, in seconds.
+    timeout: Option<u64>,
     /// identify without credentials.
     anonymous: bool,
     association: AssociationFilter,
@@ -83,6 +86,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut ca = None;
     let mut insecure = false;
     let mut count = None;
+    let mut timeout = None;
     let mut association = AssociationFilter::default();
     let mut verbose = false;
     let mut args = args.into_iter();
@@ -120,6 +124,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--result-class" => association.result_class = Some(value(&arg)?),
             "--role" => association.role = Some(value(&arg)?),
             "--result-role" => association.result_role = Some(value(&arg)?),
+            "--timeout" => {
+                timeout = Some(
+                    value(&arg)?
+                        .parse()
+                        .ok()
+                        .filter(|&t| t > 0)
+                        .ok_or("--timeout needs a number of seconds")?,
+                );
+            }
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => return Err(String::new()),
             flag if flag.starts_with('-') && flag.len() > 1 => return Err(format!("unknown option {flag}")),
@@ -158,6 +171,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         ca,
         insecure,
         count,
+        timeout,
         anonymous,
         association,
         verbose,
@@ -452,7 +466,7 @@ enum Client {
 
 async fn connect(args: &Args) -> Result<Client, Box<dyn std::error::Error>> {
     let credentials = args.credentials.clone();
-    Ok(match args.transport {
+    let mut client = match args.transport {
         Transport::Dcom => Client::Dcom(Box::new(
             WmiClient::connect(&args.host, credentials, &args.namespace).await?,
         )),
@@ -468,7 +482,11 @@ async fn connect(args: &Args) -> Result<Client, Box<dyn std::error::Error>> {
         Transport::CredSsp => Client::WinRm(Box::new(
             WinRmClient::connect_credssp(&args.host, credentials, &args.namespace).await?,
         )),
-    })
+    };
+    if let (Some(seconds), Client::WinRm(client)) = (args.timeout, &mut client) {
+        client.set_operation_timeout(std::time::Duration::from_secs(seconds));
+    }
+    Ok(client)
 }
 
 fn argument<'a>(args: &'a Args, index: usize, what: &str) -> Result<&'a str, String> {
@@ -816,5 +834,9 @@ mod tests {
         assert_eq!(args.transport, Transport::Https);
         assert_eq!(args.rest, ["SELECT * FROM X"]);
         assert!(parse_args(["query", "host", "-t", "smoke"].map(String::from)).is_err());
+        let with_timeout =
+            parse_args(["query", "h", "-u", "u", "-p", "p", "--timeout", "300"].map(String::from)).unwrap();
+        assert_eq!(with_timeout.timeout, Some(300));
+        assert!(parse_args(["query", "h", "-u", "u", "-p", "p", "--timeout", "0"].map(String::from)).is_err());
     }
 }
