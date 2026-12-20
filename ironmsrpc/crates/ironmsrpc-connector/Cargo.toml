@@ -10,13 +10,19 @@ repository.workspace = true
 authors.workspace = true
 keywords = ["msrpc", "dcerpc", "rpc", "ndr", "protocol"]
 categories = ["network-programming"]
-# Not published until there is an implementation.
-publish = false
 
 [lib]
 doctest = false
 
 [dependencies]
+ironmsrpc-core = { workspace = true } # public
+ironmsrpc-ndr = { workspace = true } # public
+ironmsrpc-pdu = { workspace = true } # public
+sspi = { version = "0.24", default-features = false } # public
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

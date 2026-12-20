@@ -1081,6 +1081,14 @@ version = "0.1.0"
 [[package]]
 name = "ironmsrpc-connector"
 version = "0.1.0"
+dependencies = [
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "sspi",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "ironmsrpc-core"

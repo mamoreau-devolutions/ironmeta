@@ -63,5 +63,30 @@ parses the body before it. The PDU layer stays a codec:
 - Bind time feature negotiation is a presentation context like the others; `ContextElement` and
   `ContextResult` have constructors and accessors for its bitmasks.
 
+## Connector
+
+`ironmsrpc-connector` is sans-I/O: the caller moves bytes, the connector says what to send.
+
+- `Binder` runs the bind. `start` returns the bind PDU; `step` takes each answer and returns `Send` (an
+  alter_context leg) or `Done` with the `Association` and, for three-leg NTLM, the auth3 PDU to send (which the
+  server does not answer). Each interface is offered twice, NDR20 then NDR64, as Windows does, plus one bind time
+  feature negotiation context; the association keeps one context per interface, NDR64 when accepted.
+- Authentication goes through the `SecurityProvider` trait (token exchange, token size, protect, unprotect);
+  `SspiProvider` implements it with sspi-rs (NTLM, Kerberos, SPNEGO, with `KdcClient` reaching the KDC over TCP
+  or UDP) and the tests use a mock. The provider gets each PDU split into header, body (stub and padding),
+  `sec_trailer` and token ([MS-RPCE] 3.3.1.5.2.2): NTLM always signs the header and trailer, Kerberos and SPNEGO
+  only when header signing (`PFC_SUPPORT_HEADER_SIGN`) was negotiated.
+- `Association::request` assigns the call ID, splits the stub into fragments that fit `max_xmit_frag` (a
+  multiple of 16 bytes when protected, so that only the last fragment is padded), and protects each fragment in
+  place. Fragments carry sequence numbers and are sent in order.
+- `Association::receive` takes one PDU: it verifies and unseals responses (an unprotected response on a
+  protected association is rejected as a downgrade), reassembles fragments per call ID, and reports faults,
+  alter_context answers and shutdown. Faults are verified when they carry a verifier, and reported either way.
+- `epm` holds the endpoint mapper client: towers and `ept_map`, whose parameters are marshaled one by one (a
+  parameter list is not a structure: conformance is not hoisted).
+
+Kerberos may block in `Binder::start` and `step` (sspi-rs calls the KDC through the `NetworkClient`); the Tokio
+layer is expected to run those steps on a blocking thread.
+
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/

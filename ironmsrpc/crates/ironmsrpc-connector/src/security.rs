@@ -1,0 +1,337 @@
+//! Authentication and packet protection ([MS-RPCE] 3.3.1.5.2), through a [`SecurityProvider`].
+//!
+//! [`SspiProvider`] implements it with sspi-rs; tests and other security libraries can bring their own.
+
+use core::fmt;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpStream, ToSocketAddrs as _, UdpSocket};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ironmsrpc_pdu::AuthType;
+use sspi::credssp::SspiContext;
+use sspi::network_client::NetworkClient;
+use sspi::ntlm::NtlmConfig;
+use sspi::{
+    AuthIdentity, BufferType, ClientRequestFlags, CredentialUse, CredentialsBuffers, DataRepresentation,
+    EncryptionFlags, Kerberos, KerberosConfig, Negotiate, NegotiateConfig, NetworkProtocol, NetworkRequest, Ntlm,
+    SecurityBuffer, SecurityBufferFlags, SecurityBufferRef, SecurityStatus, Sspi as _, SspiImpl as _, Username,
+};
+
+use crate::config::{AuthPackage, Credentials};
+use crate::{ConnectorError, ConnectorResult};
+
+/// The output of one step of the security context exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityToken {
+    /// The token for the server; may be empty.
+    pub token: Vec<u8>,
+    /// The context is established on the client side.
+    pub complete: bool,
+}
+
+/// One PDU split into the parts packet protection handles separately ([MS-RPCE] 3.3.1.5.2.2).
+#[derive(Debug)]
+pub struct ProtectedPdu<'a> {
+    /// The common header and the fixed fields of the body (24 bytes for a request or a response, 40 with an
+    /// object UUID).
+    pub header: &'a mut [u8],
+    /// The stub data and the authentication padding: encrypted under packet privacy.
+    pub body: &'a mut [u8],
+    /// The 8-byte `sec_trailer`.
+    pub trailer: &'a mut [u8],
+    /// The token: the signature, or the GSS wrap token.
+    pub token: &'a mut [u8],
+    /// Header signing was negotiated: the header and the trailer are covered by the signature.
+    pub sign_header: bool,
+    /// Packet privacy: the body is encrypted. Otherwise it is only signed.
+    pub seal: bool,
+}
+
+/// A client security context: the token exchange, then the signing and sealing of PDUs.
+pub trait SecurityProvider: fmt::Debug + Send {
+    /// The `auth_type` of the `sec_trailer`.
+    fn auth_type(&self) -> AuthType;
+
+    /// Runs one step of the exchange with the server's token (none for the first step).
+    ///
+    /// Kerberos may talk to the KDC here, which blocks.
+    fn step(&mut self, server_token: Option<&[u8]>) -> ConnectorResult<SecurityToken>;
+
+    /// Size of the token that protects a PDU, once the context is established.
+    fn token_size(&mut self) -> ConnectorResult<usize>;
+
+    /// Signs (and seals) an outgoing PDU in place.
+    fn protect(&mut self, pdu: ProtectedPdu<'_>) -> ConnectorResult<()>;
+
+    /// Verifies (and unseals) an incoming PDU in place.
+    fn unprotect(&mut self, pdu: ProtectedPdu<'_>) -> ConnectorResult<()>;
+}
+
+/// A [`SecurityProvider`] backed by sspi-rs: NTLM, Kerberos or SPNEGO.
+pub struct SspiProvider {
+    context: SspiContext,
+    credentials: Option<CredentialsBuffers>,
+    auth_type: AuthType,
+    target: String,
+    network: Arc<dyn NetworkClient + Send + Sync>,
+}
+
+impl fmt::Debug for SspiProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SspiProvider")
+            .field("package", &self.context.package_name())
+            .field("auth_type", &self.auth_type)
+            .field("target", &self.target)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SspiProvider {
+    /// A client context for `target`, the server's SPN (`host/server.example.com` for most RPC servers).
+    ///
+    /// `network` reaches the KDC for Kerberos; [`KdcClient`] does it over TCP and UDP.
+    pub fn new(
+        credentials: &Credentials,
+        target: impl Into<String>,
+        network: Arc<dyn NetworkClient + Send + Sync>,
+    ) -> ConnectorResult<Self> {
+        let username = parse_username(&credentials.username, credentials.domain.as_deref())?;
+        let identity = AuthIdentity {
+            username,
+            password: credentials.password.clone().into(),
+        };
+        let client = credentials.client_name.clone();
+        let kerberos_config = || match &credentials.kdc_url {
+            Some(url) => KerberosConfig::new_with_kdc_url(url, client.clone()),
+            None => KerberosConfig::new(sspi::KdcResolution::KdcUrl(None), client.clone()),
+        };
+        let (mut context, auth_type) = match credentials.package {
+            AuthPackage::Ntlm => (
+                SspiContext::Ntlm(Ntlm::with_config(NtlmConfig::new(client.clone()))),
+                AuthType::WINNT,
+            ),
+            AuthPackage::Kerberos => (
+                SspiContext::Kerberos(Kerberos::new_client_from_config(kerberos_config())?),
+                AuthType::GSS_KERBEROS,
+            ),
+            AuthPackage::Negotiate => {
+                // Without an explicit KDC, start from NTLM: sspi-rs switches to Kerberos when it finds a KDC.
+                let config: Box<dyn sspi::negotiate::ProtocolConfig> = match &credentials.kdc_url {
+                    Some(_) => Box::new(kerberos_config()),
+                    None => Box::new(NtlmConfig::new(client.clone())),
+                };
+                let config = NegotiateConfig::new(config, Some(String::from("kerberos,ntlm")), client.clone());
+                (
+                    SspiContext::Negotiate(Negotiate::new_client(config)?),
+                    AuthType::GSS_NEGOTIATE,
+                )
+            }
+        };
+        let handle = context
+            .acquire_credentials_handle()
+            .with_credential_use(CredentialUse::Outbound)
+            .with_auth_data(&sspi::Credentials::AuthIdentity(identity))
+            .execute(&mut context)?
+            .credentials_handle;
+        Ok(Self {
+            context,
+            credentials: handle,
+            auth_type,
+            target: target.into(),
+            network,
+        })
+    }
+
+    /// The buffers of a PDU, in the layout of [MS-RPCE] 3.3.1.5.2.2.
+    ///
+    /// The header and the trailer are always given to NTLM, which signs them whether or not header signing was
+    /// negotiated (as Windows does); Kerberos and SPNEGO get them only with header signing.
+    fn buffers<'a>(&self, pdu: &'a mut ProtectedPdu<'_>) -> Vec<SecurityBufferRef<'a>> {
+        let readonly = if pdu.sign_header {
+            SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM
+        } else {
+            SecurityBufferFlags::SECBUFFER_READONLY
+        };
+        let body_flags = if pdu.seal { SecurityBufferFlags::NONE } else { readonly };
+        let with_header = pdu.sign_header || self.auth_type == AuthType::WINNT;
+        let mut buffers = Vec::with_capacity(4);
+        if with_header {
+            buffers.push(SecurityBufferRef::data_buf(pdu.header).with_flags(readonly));
+        }
+        buffers.push(SecurityBufferRef::data_buf(pdu.body).with_flags(body_flags));
+        if with_header {
+            buffers.push(SecurityBufferRef::data_buf(pdu.trailer).with_flags(readonly));
+        }
+        buffers.push(SecurityBufferRef::token_buf(pdu.token));
+        buffers
+    }
+
+    fn check_level(&self, pdu: &ProtectedPdu<'_>) -> ConnectorResult<()> {
+        if !pdu.seal && self.auth_type != AuthType::WINNT {
+            return Err(ConnectorError::config(
+                "packet integrity without privacy is only supported with NTLM: use PKT_PRIVACY",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl SecurityProvider for SspiProvider {
+    fn auth_type(&self) -> AuthType {
+        self.auth_type
+    }
+
+    fn step(&mut self, server_token: Option<&[u8]>) -> ConnectorResult<SecurityToken> {
+        let mut input = Vec::with_capacity(1);
+        if let Some(token) = server_token {
+            input.push(SecurityBuffer::new(token.to_vec(), BufferType::Token));
+        }
+        let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+        let status = {
+            let mut builder = self
+                .context
+                .initialize_security_context()
+                .with_credentials_handle(&mut self.credentials)
+                .with_context_requirements(
+                    // As the sspi-rs DPAPI client does: DCE style, mutual authentication, signing and sealing.
+                    // USE_SESSION_KEY would start Kerberos user-to-user, which servers reject.
+                    ClientRequestFlags::MUTUAL_AUTH
+                        | ClientRequestFlags::INTEGRITY
+                        | ClientRequestFlags::CONFIDENTIALITY
+                        | ClientRequestFlags::USE_DCE_STYLE
+                        | ClientRequestFlags::SEQUENCE_DETECT
+                        | ClientRequestFlags::REPLAY_DETECT,
+                )
+                .with_target_data_representation(DataRepresentation::Native)
+                .with_target_name(&self.target)
+                .with_input(&mut input)
+                .with_output(&mut output);
+            self.context
+                .initialize_security_context_impl(&mut builder)?
+                .resolve_with_client(self.network.as_ref())?
+                .status
+        };
+        let complete = match status {
+            SecurityStatus::Ok | SecurityStatus::CompleteNeeded => true,
+            SecurityStatus::ContinueNeeded | SecurityStatus::CompleteAndContinue => false,
+            other => return Err(ConnectorError::protocol(format!("unexpected SSPI status {other:?}"))),
+        };
+        let [output] = output;
+        tracing::debug!(
+            ?status,
+            token_len = output.buffer.len(),
+            "SSPI InitializeSecurityContext"
+        );
+        Ok(SecurityToken {
+            token: output.buffer,
+            complete,
+        })
+    }
+
+    fn token_size(&mut self) -> ConnectorResult<usize> {
+        let sizes = self.context.query_context_sizes()?;
+        usize::try_from(sizes.security_trailer).map_err(|_| ConnectorError::protocol("token size too large"))
+    }
+
+    fn protect(&mut self, mut pdu: ProtectedPdu<'_>) -> ConnectorResult<()> {
+        self.check_level(&pdu)?;
+        let mut buffers = self.buffers(&mut pdu);
+        self.context.encrypt_message(EncryptionFlags::empty(), &mut buffers)?;
+        Ok(())
+    }
+
+    fn unprotect(&mut self, mut pdu: ProtectedPdu<'_>) -> ConnectorResult<()> {
+        self.check_level(&pdu)?;
+        let mut buffers = self.buffers(&mut pdu);
+        self.context.decrypt_message(&mut buffers)?;
+        Ok(())
+    }
+}
+
+/// Parses `DOMAIN\user`, `user@REALM` or `user` (with an optional separate domain).
+fn parse_username(username: &str, domain: Option<&str>) -> ConnectorResult<Username> {
+    let result = if let Some((domain, user)) = username.split_once('\\') {
+        Username::new_down_level_logon_name(user, domain)
+    } else if let Some(domain) = domain {
+        Username::new(username, Some(domain))
+    } else {
+        Username::parse(username)
+    };
+    result.map_err(|e| ConnectorError::config(format!("invalid user name `{username}`: {e}")))
+}
+
+const KDC_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_KDC_PORT: u16 = 88;
+
+/// A blocking [`NetworkClient`] that talks to the KDC directly over TCP or UDP.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KdcClient;
+
+impl KdcClient {
+    fn address(request: &NetworkRequest) -> sspi::Result<String> {
+        let host = request
+            .url
+            .host_str()
+            .ok_or_else(|| kdc_error_message("KDC URL without a host"))?;
+        Ok(format!("{host}:{}", request.url.port().unwrap_or(DEFAULT_KDC_PORT)))
+    }
+
+    fn send_tcp(request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
+        let address = Self::address(request)?;
+        let address = address
+            .to_socket_addrs()
+            .map_err(kdc_error)?
+            .next()
+            .ok_or_else(|| kdc_error_message("KDC host did not resolve"))?;
+        let mut stream = TcpStream::connect_timeout(&address, KDC_TIMEOUT).map_err(kdc_error)?;
+        stream.set_read_timeout(Some(KDC_TIMEOUT)).map_err(kdc_error)?;
+        stream.set_write_timeout(Some(KDC_TIMEOUT)).map_err(kdc_error)?;
+        // The request is already framed with its 4-byte big-endian length.
+        stream.write_all(&request.data).map_err(kdc_error)?;
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).map_err(kdc_error)?;
+        let body_len = usize::try_from(u32::from_be_bytes(len)).map_err(|_| kdc_error_message("KDC reply too long"))?;
+        let mut reply = vec![0u8; 4 + body_len];
+        reply[..4].copy_from_slice(&len);
+        stream.read_exact(&mut reply[4..]).map_err(kdc_error)?;
+        Ok(reply)
+    }
+
+    fn send_udp(request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
+        let address = Self::address(request)?;
+        let socket = UdpSocket::bind("0.0.0.0:0")
+            .or_else(|_| UdpSocket::bind("[::]:0"))
+            .map_err(kdc_error)?;
+        socket.set_read_timeout(Some(KDC_TIMEOUT)).map_err(kdc_error)?;
+        socket.send_to(&request.data, address).map_err(kdc_error)?;
+        let mut buf = vec![0u8; 0xFFFF];
+        let n = socket.recv(&mut buf).map_err(kdc_error)?;
+        let n_u32 = u32::try_from(n).map_err(|_| kdc_error_message("KDC reply too long"))?;
+        // sspi expects the reply framed like a TCP reply.
+        let mut reply = Vec::with_capacity(n + 4);
+        reply.extend_from_slice(&n_u32.to_be_bytes());
+        reply.extend_from_slice(&buf[..n]);
+        Ok(reply)
+    }
+}
+
+fn kdc_error(e: std::io::Error) -> sspi::Error {
+    kdc_error_message(format!("KDC I/O error: {e}"))
+}
+
+fn kdc_error_message(message: impl Into<String>) -> sspi::Error {
+    sspi::Error::new(sspi::ErrorKind::NoAuthenticatingAuthority, message.into())
+}
+
+impl NetworkClient for KdcClient {
+    fn send(&self, request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
+        match request.protocol {
+            NetworkProtocol::Tcp => Self::send_tcp(request),
+            NetworkProtocol::Udp => Self::send_udp(request),
+            NetworkProtocol::Http | NetworkProtocol::Https => Err(kdc_error_message(
+                "KDC proxy URLs are not supported: use a tcp:// or udp:// KDC URL",
+            )),
+        }
+    }
+}

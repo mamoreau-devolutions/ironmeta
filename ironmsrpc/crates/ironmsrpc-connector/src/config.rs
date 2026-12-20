@@ -1,0 +1,139 @@
+//! Bind settings and credentials.
+
+use core::fmt;
+
+use ironmsrpc_pdu::{AuthLevel, BindTimeFeatures, DEFAULT_MAX_FRAG, SyntaxId};
+
+/// The settings of a bind.
+#[derive(Debug, Clone)]
+pub struct BindConfig {
+    /// The interfaces to bind, each with its version. Each gets one presentation context per transfer syntax.
+    pub interfaces: Vec<SyntaxId>,
+    /// Offer NDR64 next to NDR. When the server accepts both, the association uses NDR64, as Windows does.
+    pub ndr64: bool,
+    /// Bind time features to offer ([MS-RPCE] 3.3.1.5.3); empty to not negotiate.
+    pub bind_time_features: BindTimeFeatures,
+    pub max_xmit_frag: u16,
+    pub max_recv_frag: u16,
+    /// 0 for a new association group, or the group to join.
+    pub assoc_group_id: u32,
+    /// The protection of the calls, when the bind is authenticated. `PKT` and `CALL` are raised to
+    /// `PKT_INTEGRITY`, and `DEFAULT` means `CONNECT` ([MS-RPCE] 2.2.1.1.8).
+    pub auth_level: AuthLevel,
+    /// Offer header signing (`PFC_SUPPORT_HEADER_SIGN`): the protection then covers the PDU headers too.
+    pub header_signing: bool,
+}
+
+impl BindConfig {
+    pub fn new(interfaces: Vec<SyntaxId>) -> Self {
+        Self {
+            interfaces,
+            ndr64: true,
+            bind_time_features: BindTimeFeatures::SECURITY_CONTEXT_MULTIPLEXING
+                | BindTimeFeatures::KEEP_CONNECTION_ON_ORPHAN,
+            max_xmit_frag: DEFAULT_MAX_FRAG,
+            max_recv_frag: DEFAULT_MAX_FRAG,
+            assoc_group_id: 0,
+            auth_level: AuthLevel::PKT_PRIVACY,
+            header_signing: true,
+        }
+    }
+
+    #[must_use]
+    pub fn with_auth_level(mut self, level: AuthLevel) -> Self {
+        self.auth_level = level;
+        self
+    }
+
+    #[must_use]
+    pub fn with_ndr64(mut self, ndr64: bool) -> Self {
+        self.ndr64 = ndr64;
+        self
+    }
+
+    #[must_use]
+    pub fn with_assoc_group_id(mut self, assoc_group_id: u32) -> Self {
+        self.assoc_group_id = assoc_group_id;
+        self
+    }
+
+    /// The level the association applies: `PKT` and `CALL` become `PKT_INTEGRITY`, `DEFAULT` becomes `CONNECT`.
+    pub(crate) fn effective_auth_level(&self) -> AuthLevel {
+        match self.auth_level {
+            AuthLevel::DEFAULT => AuthLevel::CONNECT,
+            AuthLevel::CALL | AuthLevel::PKT => AuthLevel::PKT_INTEGRITY,
+            level => level,
+        }
+    }
+}
+
+/// The security package to authenticate with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuthPackage {
+    /// SPNEGO (`RPC_C_AUTHN_GSS_NEGOTIATE`): Kerberos when a KDC is reachable, NTLM otherwise.
+    Negotiate,
+    /// Raw NTLM (`RPC_C_AUTHN_WINNT`), finished with an auth3 PDU.
+    #[default]
+    Ntlm,
+    /// Raw Kerberos (`RPC_C_AUTHN_GSS_KERBEROS`), in the DCE style of [MS-KILE] 3.4.5.1.
+    Kerberos,
+}
+
+/// The user to authenticate as.
+#[derive(Clone)]
+pub struct Credentials {
+    /// `DOMAIN\user`, `user@REALM` or `user`.
+    pub username: String,
+    pub password: String,
+    /// The domain of a plain `user`.
+    pub domain: Option<String>,
+    pub package: AuthPackage,
+    /// The KDC for Kerberos (`tcp://kdc.example.com:88`), found through DNS when `None`.
+    pub kdc_url: Option<String>,
+    /// The workstation name sent with NTLM and Kerberos.
+    pub client_name: String,
+}
+
+impl Credentials {
+    pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            username: username.into(),
+            password: password.into(),
+            domain: None,
+            package: AuthPackage::default(),
+            kdc_url: None,
+            client_name: default_client_name(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_package(mut self, package: AuthPackage) -> Self {
+        self.package = package;
+        self
+    }
+
+    #[must_use]
+    pub fn with_kdc_url(mut self, kdc_url: impl Into<String>) -> Self {
+        self.kdc_url = Some(kdc_url.into());
+        self
+    }
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("domain", &self.domain)
+            .field("package", &self.package)
+            .field("kdc_url", &self.kdc_url)
+            .field("client_name", &self.client_name)
+            .finish()
+    }
+}
+
+fn default_client_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| String::from("ironmsrpc"))
+}
