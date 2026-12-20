@@ -18,8 +18,8 @@ thin driver on top.
   `LDAP_SERVER_*` controls of [MS-ADTS]
 - Extended operations: StartTLS, "Who am I?", fast bind, TTL refresh, batched requests, password modify,
   cancel, Notice of Disconnection
-- Binds: anonymous, simple, SASL `GSS-SPNEGO` with NTLM, Kerberos or Negotiate, SASL `GSSAPI`, and Sicily NTLM,
-  through
+- Binds: anonymous, simple, SASL `GSS-SPNEGO` with NTLM, Kerberos or Negotiate, SASL `GSSAPI`, Sicily NTLM,
+  and SASL `EXTERNAL` with a TLS client certificate, through
   [sspi-rs], with a sealing SASL security layer or, on TLS, the `tls-server-end-point` channel binding
 - StartTLS, and the rootDSE (SASL mechanisms, capabilities, DNS host name, Kerberos realm)
 - A Tokio client: LDAP, StartTLS and LDAPS, concurrent requests on one connection, streamed and paged
@@ -42,7 +42,8 @@ rootDSE, NTLM and Kerberos (`GSS-SPNEGO` and `GSSAPI`) and Sicily NTLM binds wit
 StartTLS with a simple bind, LDAPS binds with channel binding, and the wire forms of the `GET_STATS` and
 `SET_OWNER` controls (the latter adds and deletes a contact in `CN=Users`). The Tokio client's live tests
 (`-p ironldap-tokio --test live`) bind with NTLM, Kerberos, StartTLS and LDAPS, run a paged search of the
-domain's users, rebind (NTLM, Kerberos, a refused password, StartTLS), and follow the continuation references of a search from the domain root. They are skipped unless
+domain's users, rebind (NTLM, Kerberos, a refused password, StartTLS), bind with Sicily NTLM and with a
+client certificate (`EXTERNAL`, when `IRONLDAP_TEST_CLIENT_CERT` and `IRONLDAP_TEST_CLIENT_KEY` are set), and follow the continuation references of a search from the domain root. They are skipped unless
 `IRONLDAP_TEST_SERVER` is set (`host` or `host:port`); the binds also need `IRONLDAP_TEST_USER`
 (`DOMAIN\user`) and `IRONLDAP_TEST_PASSWORD`. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`)
 and Kerberos the KDC on port 88 of that host. The tests accept any server certificate.
@@ -54,7 +55,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 
 ## Planned scope
 
-- Authentication: SASL `EXTERNAL`, the system security library (current user)
+- Authentication: the system security library (current user)
 - Active Directory: rootDSE, ranged attributes
 - A test server for self-tests, and integration tests against a Samba AD domain controller
 

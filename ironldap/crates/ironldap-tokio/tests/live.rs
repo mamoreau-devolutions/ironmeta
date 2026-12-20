@@ -4,7 +4,9 @@
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
-//! the KDC on port 88 of that host. The tests accept any server certificate.
+//! the KDC on port 88 of that host. The tests accept any server certificate. The SASL `EXTERNAL` test also
+//! needs `IRONLDAP_TEST_CLIENT_CERT` and `IRONLDAP_TEST_CLIENT_KEY` (PEM, or the path of a PEM file): a
+//! certificate the domain maps to the test user, such as one from the `User` template of an enterprise CA.
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
@@ -12,7 +14,7 @@ use ironldap_connector::{Credentials, SaslMechanism, SspiPackage};
 use ironldap_pdu::{Filter, SearchRequest, SearchScope};
 use std::sync::Arc;
 
-use ironldap_tokio::{Auth, Client, ClientConfig, ReferralFollower, SearchItem, TlsMode};
+use ironldap_tokio::{Auth, Client, ClientCertificate, ClientConfig, ReferralFollower, SearchItem, TlsMode};
 
 struct Lab {
     host: String,
@@ -301,4 +303,66 @@ async fn sicily_sealed() {
     assert!(client.has_sasl_layer());
     assert_identity(&client.who_am_i().await.unwrap(), &lab);
     client.unbind().unwrap();
+}
+
+fn pem_env(name: &str) -> Option<Vec<u8>> {
+    let value = std::env::var(name).ok().filter(|v| !v.is_empty())?;
+    if value.starts_with("-----BEGIN") {
+        Some(value.into_bytes())
+    } else {
+        Some(std::fs::read(&value).expect(name))
+    }
+}
+
+/// SASL `EXTERNAL` over StartTLS and LDAPS with a client certificate.
+#[tokio::test]
+async fn external_client_certificate() {
+    let Some(lab) = lab() else {
+        return;
+    };
+    let (Some(certificates), Some(private_key)) = (
+        pem_env("IRONLDAP_TEST_CLIENT_CERT"),
+        pem_env("IRONLDAP_TEST_CLIENT_KEY"),
+    ) else {
+        return;
+    };
+    let config_for = |tls: TlsMode, port: u16| {
+        let mut config = ClientConfig::new(&lab.host)
+            .with_port(port)
+            .with_tls(tls)
+            .trust_server_certificate()
+            .with_auth(Auth::External { authorization_id: None });
+        config.tls_options.client_certificate = Some(ClientCertificate {
+            certificates: certificates.clone(),
+            private_key: private_key.clone(),
+        });
+        config
+    };
+
+    let client = Client::connect(&config_for(TlsMode::StartTls, lab.port)).await.unwrap();
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    client.unbind().unwrap();
+
+    // On LDAPS, Active Directory refuses the EXTERNAL bind; the handshake binds the connection when the DC maps
+    // the certificate there, and the connection fails otherwise (never silently anonymous).
+    match Client::connect(&config_for(TlsMode::Ldaps, ldaps_port())).await {
+        Ok(client) => {
+            assert_identity(&client.who_am_i().await.unwrap(), &lab);
+            client.unbind().unwrap();
+        }
+        Err(error) => assert_eq!(
+            error.result_code(),
+            Some(ironldap_pdu::ResultCode::AUTH_METHOD_NOT_SUPPORTED),
+            "{error}"
+        ),
+    }
+
+    // Without TLS, the bind is refused before anything is sent.
+    let config = ClientConfig::new(&lab.host)
+        .with_port(lab.port)
+        .with_auth(Auth::External { authorization_id: None });
+    assert!(matches!(
+        Client::connect(&config).await,
+        Err(ironldap_tokio::Error::Config(_))
+    ));
 }

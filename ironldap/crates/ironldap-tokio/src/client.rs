@@ -16,7 +16,9 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::config::{Auth, ClientConfig, TlsMode};
-use crate::connection::{Command, Setup, blocking, into_parts, needs_dns_host_name, new_bind, run};
+use crate::connection::{
+    Command, Setup, blocking, bound_by_certificate, into_parts, needs_dns_host_name, new_bind, run,
+};
 use crate::{Error, Result, tls};
 
 /// The final result of an operation and its response controls.
@@ -158,7 +160,16 @@ impl Client {
         };
         let bind = new_bind(&config, context.certificate_hash.clone(), dns_host_name)?
             .ok_or_else(|| Error::Config(String::from("a rebind needs authentication (not Auth::None)")))?;
+        match self.run_rebind(bind).await {
+            Err(error) if bound_by_certificate(&config, &error) => match self.who_am_i().await {
+                Ok(identity) if !identity.is_empty() => Ok(()),
+                _ => Err(error),
+            },
+            other => other,
+        }
+    }
 
+    async fn run_rebind(&self, bind: Bind) -> Result<()> {
         // Until the end, a failure (or the future being dropped) lets the I/O task read again with its layer.
         let mut guard = EndBindGuard {
             client: self,

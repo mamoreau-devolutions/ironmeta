@@ -128,6 +128,15 @@ second request carries the AUTHENTICATE message as `sicilyResponse`, with an emp
 the same as for SASL: Active Directory accepts a sealed Sicily bind on a connection that requires signing, and
 the channel binding on LDAPS.
 
+### EXTERNAL
+
+`Auth::External` sends a SASL `EXTERNAL` bind on a TLS connection whose handshake presented
+`TlsOptions::client_certificate`. With Active Directory ([MS-ADTS] 5.1.1.1.3) that is the StartTLS path: the
+bind maps the certificate to its account. On LDAPS the DC binds the connection during the handshake and refuses
+the `EXTERNAL` bind with `authMethodNotSupported`; the client accepts that refusal only when "Who am I?" then
+shows an identity. The lab DC left LDAPS connections anonymous even with a certificate it maps on StartTLS, so the
+bind fails there rather than going on anonymously.
+
 ### SASL security layer
 
 `Bound::security_layer` is a `SaslLayer` when the bind negotiated one. From then on every message, in both

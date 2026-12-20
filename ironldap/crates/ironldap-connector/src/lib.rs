@@ -8,7 +8,7 @@ mod sasl;
 mod sspi_auth;
 mod start_tls;
 
-pub use bind::{Bind, BindStep, Bound, GSS_SPNEGO, GSSAPI, SICILY_NTLM};
+pub use bind::{Bind, BindStep, Bound, EXTERNAL, GSS_SPNEGO, GSSAPI, SICILY_NTLM};
 pub use config::{Credentials, SaslMechanism, SaslOptions, SecurityLayer, SspiPackage, tls_server_end_point};
 pub use error::{ConnectorError, ConnectorResult};
 pub use root_dse::RootDse;

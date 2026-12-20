@@ -69,6 +69,12 @@ enum GssapiPhase {
 /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
 pub const SICILY_NTLM: &str = "NTLM";
 
+/// The SASL mechanism that takes the identity the transport established, such as a TLS client certificate
+/// ([RFC 4422] appendix A).
+///
+/// [RFC 4422]: https://www.rfc-editor.org/rfc/rfc4422
+pub const EXTERNAL: &str = "EXTERNAL";
+
 #[derive(Debug)]
 enum Method {
     Request(Option<BindRequest>),
@@ -178,6 +184,18 @@ impl Bind {
             },
             state: State::Initial,
         })
+    }
+
+    /// A SASL `EXTERNAL` bind ([RFC 4513] 5.2.3): the server authenticates the client with the TLS client
+    /// certificate. `authorization_id` asks for another identity (`dn:...` or `u:...`); `None` takes the
+    /// certificate's.
+    ///
+    /// [RFC 4513]: https://www.rfc-editor.org/rfc/rfc4513
+    pub fn external(authorization_id: Option<&str>) -> Self {
+        Self::request(BindRequest::sasl(
+            EXTERNAL,
+            authorization_id.map(|id| id.as_bytes().to_vec()),
+        ))
     }
 
     fn request(request: BindRequest) -> Self {

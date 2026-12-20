@@ -8,11 +8,11 @@ use picky::signature::SignatureAlgorithm;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::net::TcpStream;
 
-use crate::config::TlsOptions;
+use crate::config::{ClientCertificate, TlsOptions};
 
 pub(crate) type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
 
@@ -36,10 +36,10 @@ fn client_config(options: &TlsOptions) -> io::Result<ClientConfig> {
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?;
     if options.trust_server_certificate {
-        return Ok(builder
+        let builder = builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerifier(provider)))
-            .with_no_client_auth());
+            .with_custom_certificate_verifier(Arc::new(NoVerifier(provider)));
+        return with_client_auth(builder, options.client_certificate.as_ref());
     }
     let mut roots = RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
@@ -54,7 +54,29 @@ fn client_config(options: &TlsOptions) -> io::Result<ClientConfig> {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         }
     }
-    Ok(builder.with_root_certificates(roots).with_no_client_auth())
+    with_client_auth(
+        builder.with_root_certificates(roots),
+        options.client_certificate.as_ref(),
+    )
+}
+
+fn with_client_auth(
+    builder: rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>,
+    certificate: Option<&ClientCertificate>,
+) -> io::Result<ClientConfig> {
+    let Some(certificate) = certificate else {
+        return Ok(builder.with_no_client_auth());
+    };
+    let chain = parse_certificates(&certificate.certificates)?;
+    let key = if certificate.private_key.starts_with(b"-----BEGIN") {
+        PrivateKeyDer::from_pem_slice(&certificate.private_key)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+    } else {
+        PrivateKeyDer::Pkcs8(certificate.private_key.clone().into())
+    };
+    builder
+        .with_client_auth_cert(chain, key)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 fn parse_certificates(data: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> {

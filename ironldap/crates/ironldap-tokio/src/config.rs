@@ -39,6 +39,25 @@ pub struct TlsOptions {
     pub trust_server_certificate: bool,
     /// Extra trusted certificate (PEM or DER), such as a private CA.
     pub ca_certificate: Option<Vec<u8>>,
+    /// Certificate to authenticate the client with, for [`Auth::External`].
+    pub client_certificate: Option<ClientCertificate>,
+}
+
+/// A TLS client certificate and its private key.
+#[derive(Clone)]
+pub struct ClientCertificate {
+    /// The certificate, then its issuers: PEM, or one DER certificate.
+    pub certificates: Vec<u8>,
+    /// The private key: PEM (PKCS#8, PKCS#1 or SEC1), or PKCS#8 DER.
+    pub private_key: Vec<u8>,
+}
+
+impl core::fmt::Debug for ClientCertificate {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ClientCertificate")
+            .field("certificates", &self.certificates.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// How the client authenticates.
@@ -60,6 +79,14 @@ pub enum Auth {
     ///
     /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
     Sicily(Credentials),
+    /// A SASL `EXTERNAL` bind: the server maps the TLS client certificate
+    /// ([`TlsOptions::client_certificate`]) to an account. Needs TLS. `authorization_id` asks for another
+    /// identity (Active Directory takes only `dn:` and the certificate's own). On LDAPS, Active Directory binds
+    /// the connection with the certificate during the handshake and refuses the `EXTERNAL` bind
+    /// (`authMethodNotSupported`), which the client then ignores if "Who am I?" shows an identity. A domain
+    /// controller that does not map the certificate on LDAPS leaves the connection anonymous: the bind fails.
+    /// StartTLS, where the `EXTERNAL` bind maps the certificate, is the reliable choice with Active Directory.
+    External { authorization_id: Option<String> },
 }
 
 /// Settings of an LDAP client connection.

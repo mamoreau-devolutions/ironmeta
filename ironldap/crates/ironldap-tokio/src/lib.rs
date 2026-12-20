@@ -8,7 +8,7 @@ mod referral;
 mod tls;
 
 pub use client::{Client, PagedSearch, Response, Search, SearchItem};
-pub use config::{Auth, ClientConfig, TlsMode, TlsOptions};
+pub use config::{Auth, ClientCertificate, ClientConfig, TlsMode, TlsOptions};
 pub use error::{Error, Result};
 pub use referral::{AddressMap, FollowedSearch, ReferralFollower};
 pub use tls::certificate_hash;

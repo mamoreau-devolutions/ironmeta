@@ -9,12 +9,13 @@ use ironldap_connector::{
 };
 use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
 use ironldap_pdu::{
-    AbandonRequest, Control, LdapMessage, ProtocolOp, ResultCode, decode_exact, encode_vec, message_len,
+    AbandonRequest, Control, ExtendedRequest, LdapMessage, ProtocolOp, ResultCode, decode_exact, encode_vec,
+    message_len,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
-use crate::config::{Auth, ClientConfig};
+use crate::config::{Auth, ClientConfig, TlsMode};
 use crate::{Error, Result};
 
 /// The largest LDAP message accepted: 64 MiB.
@@ -185,7 +186,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
             None
         };
         match new_bind(config, certificate_hash, dns_host_name)? {
-            Some(bind) => self.run_bind(bind).await,
+            Some(bind) => match self.run_bind(bind).await {
+                Err(error) if bound_by_certificate(config, &error) => {
+                    // Only if the handshake did bind the connection.
+                    let messages = self
+                        .exchange(ProtocolOp::ExtendedRequest(ExtendedRequest::who_am_i()))
+                        .await?;
+                    match messages.into_iter().last().map(|m| m.protocol_op) {
+                        Some(ProtocolOp::ExtendedResponse(response)) if !response.who_am_i()?.is_empty() => Ok(()),
+                        _ => Err(error),
+                    }
+                }
+                other => other,
+            },
             None => Ok(()),
         }
     }
@@ -213,6 +226,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
     }
 }
 
+/// `true` when `error` may be Active Directory refusing an `EXTERNAL` bind on LDAPS (`authMethodNotSupported`)
+/// because the client certificate already bound the connection during the handshake ([MS-ADTS] 5.1.1.1.3); the
+/// caller checks with "Who am I?". Other servers take the bind.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+pub(crate) fn bound_by_certificate(config: &ClientConfig, error: &Error) -> bool {
+    matches!(config.auth, Auth::External { .. })
+        && config.tls == TlsMode::Ldaps
+        && error.result_code() == Some(ResultCode::AUTH_METHOD_NOT_SUPPORTED)
+}
+
 /// `true` when the bind needs the server's DNS name: a SASL bind without an explicit SPN (Kerberos needs the
 /// DNS name, which the rootDSE gives).
 pub(crate) fn needs_dns_host_name(auth: &Auth) -> bool {
@@ -229,6 +253,17 @@ pub(crate) fn new_bind(
     let bind = match &config.auth {
         Auth::None => return Ok(None),
         Auth::Anonymous => Bind::anonymous(),
+        Auth::External { authorization_id } => {
+            if !tls {
+                return Err(Error::Config(String::from("a SASL EXTERNAL bind needs TLS")));
+            }
+            if config.tls_options.client_certificate.is_none() {
+                return Err(Error::Config(String::from(
+                    "a SASL EXTERNAL bind needs a client certificate (TlsOptions::client_certificate)",
+                )));
+            }
+            Bind::external(authorization_id.as_deref())
+        }
         Auth::Simple { name, password } => {
             if !tls && !config.allow_cleartext_password {
                 return Err(Error::Config(String::from(
