@@ -70,8 +70,8 @@ deletes a volatile key, `ironmsrpc-nrpc` locates a domain controller and lists t
 and finds it, `ironmsrpc-tsch` lists task folders and tasks, reads a task's XML, and registers, runs and deletes
 a task that runs `cmd /c exit 3` as Local System, `ironmsrpc-drsr` cracks names both ways and lists the domain
 controllers (on a domain controller only), `ironmsrpc-dssp` reads the machine role, `ironmsrpc-tsts` lists the
-terminal sessions and their users, and `ironmsrpc-rprn` lists the printers and opens each. They pass without
-doing anything unless configured:
+terminal sessions and their users, and `ironmsrpc-rprn` lists the printers, opens each and starts, finds and
+aborts a document on those that accept one. They pass without doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -120,7 +120,7 @@ doing anything unless configured:
 | `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without replication: DsBind, name cracking, domain controller information |
 | `ironmsrpc-dssp` | [MS-DSSP] `dssetup`: the domain role of a machine and its domain's names and GUID |
 | `ironmsrpc-tsts` | [MS-TSTS] LSM session enumeration: the sessions of a server, their states and users |
-| `ironmsrpc-rprn` | [MS-RPRN] `winspool`: enumerate printers, drivers and ports, open a printer, read its configuration |
+| `ironmsrpc-rprn` | [MS-RPRN] `winspool`: enumerate printers, drivers and ports, open a printer, read its configuration, list, start and abort jobs |
 | `ironmsrpc` | meta crate |
 
 ## License

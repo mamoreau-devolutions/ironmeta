@@ -2,7 +2,7 @@
 //! `PRINTER_INFO` buffers they return ([MS-RPRN] 2.2.2).
 
 use ironmsrpc_core::{DecodeError, DecodeResult, EncodeResult, Uuid};
-use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, WideString, ndr_struct};
+use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, WideString, ndr_struct, ndr_union};
 use ironmsrpc_pdu::SyntaxId;
 
 /// `winspool` (spoolss) v1.0.
@@ -25,6 +25,9 @@ pub const OPNUM_GET_PRINTER: u16 = 8;
 pub const OPNUM_CLOSE_PRINTER: u16 = 29;
 pub const OPNUM_ENUM_PRINTER_DRIVERS: u16 = 10;
 pub const OPNUM_ENUM_PORTS: u16 = 35;
+pub const OPNUM_ENUM_JOBS: u16 = 4;
+pub const OPNUM_START_DOC_PRINTER: u16 = 17;
+pub const OPNUM_ABORT_PRINTER: u16 = 21;
 
 /// The `pEnvironment` of 64-bit Windows drivers.
 pub const ENVIRONMENT_X64: &str = "Windows x64";
@@ -64,6 +67,9 @@ pub mod error {
     pub const INSUFFICIENT_BUFFER: u32 = 122;
     pub const INVALID_PRINTER_NAME: u32 = 1801;
 }
+
+/// The size of a `_JOB_INFO_1` fixed portion: 13 `DWORD`s and offsets, then a `SYSTEMTIME`.
+const JOB_INFO_1_SIZE: usize = 64;
 
 /// The size of a `_PRINTER_INFO_1` fixed portion.
 const PRINTER_INFO_1_SIZE: usize = 16;
@@ -277,7 +283,7 @@ pub fn handle_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(ContextH
     Ok((d.read_value()?, d.read_value()?))
 }
 
-/// `RpcClosePrinter` request.
+/// `RpcClosePrinter` and `RpcAbortPrinter` request: the printer handle alone.
 pub fn close_printer_stub(syntax: NdrSyntax, handle: &ContextHandle) -> EncodeResult<Vec<u8>> {
     let mut e = NdrEncoder::new(syntax);
     e.write_value(handle)?;
@@ -330,4 +336,162 @@ pub fn enum_ports_stub(syntax: NdrSyntax, level: u32, buffer_size: u32) -> Encod
     e.write_value(&(buffer_size > 0).then(|| vec![0u8; buffer_size as usize]))?;
     e.write_value(&buffer_size)?;
     Ok(e.into_inner())
+}
+
+/// A `SYSTEMTIME` ([MS-DTYP] 2.3.13), in UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SystemTime {
+    pub year: u16,
+    pub month: u16,
+    pub day_of_week: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub second: u16,
+    pub milliseconds: u16,
+}
+
+/// A `_JOB_INFO_1` ([MS-RPRN] 2.2.2.6.1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct JobInfo1 {
+    pub job_id: u32,
+    pub printer_name: Option<String>,
+    pub machine_name: Option<String>,
+    pub user_name: Option<String>,
+    pub document: Option<String>,
+    pub datatype: Option<String>,
+    /// A status the print processor reports in text, if any.
+    pub status_text: Option<String>,
+    /// [`job_status`] bits.
+    pub status: u32,
+    pub priority: u32,
+    pub position: u32,
+    pub total_pages: u32,
+    pub pages_printed: u32,
+    pub submitted: SystemTime,
+}
+
+/// `JOB_STATUS` bits.
+pub mod job_status {
+    pub const PAUSED: u32 = 0x0000_0001;
+    pub const ERROR: u32 = 0x0000_0002;
+    pub const DELETING: u32 = 0x0000_0004;
+    pub const SPOOLING: u32 = 0x0000_0008;
+    pub const PRINTING: u32 = 0x0000_0010;
+    pub const OFFLINE: u32 = 0x0000_0020;
+    pub const PAPEROUT: u32 = 0x0000_0040;
+    pub const PRINTED: u32 = 0x0000_0080;
+    pub const DELETED: u32 = 0x0000_0100;
+}
+
+/// Parses `count` `_JOB_INFO_1` structures.
+pub fn parse_job_info_1(buffer: &[u8], count: u32) -> DecodeResult<Vec<JobInfo1>> {
+    (0..count as usize)
+        .map(|i| {
+            let s = i * JOB_INFO_1_SIZE;
+            let time = buffer
+                .get(s + 48..s + 64)
+                .ok_or_else(|| DecodeError::not_enough_bytes("JOB_INFO_1 Submitted", buffer.len(), s + 64))?;
+            let w = |n: usize| u16::from_le_bytes([time[2 * n], time[2 * n + 1]]);
+            Ok(JobInfo1 {
+                job_id: u32_at(buffer, s, "JOB_INFO_1")?,
+                printer_name: string_at(buffer, s, 4, "JOB_INFO_1 printer")?,
+                machine_name: string_at(buffer, s, 8, "JOB_INFO_1 machine")?,
+                user_name: string_at(buffer, s, 12, "JOB_INFO_1 user")?,
+                document: string_at(buffer, s, 16, "JOB_INFO_1 document")?,
+                datatype: string_at(buffer, s, 20, "JOB_INFO_1 datatype")?,
+                status_text: string_at(buffer, s, 24, "JOB_INFO_1 status")?,
+                status: u32_at(buffer, s + 28, "JOB_INFO_1 Status")?,
+                priority: u32_at(buffer, s + 32, "JOB_INFO_1 Priority")?,
+                position: u32_at(buffer, s + 36, "JOB_INFO_1 Position")?,
+                total_pages: u32_at(buffer, s + 40, "JOB_INFO_1 TotalPages")?,
+                pages_printed: u32_at(buffer, s + 44, "JOB_INFO_1 PagesPrinted")?,
+                submitted: SystemTime {
+                    year: w(0),
+                    month: w(1),
+                    day_of_week: w(2),
+                    day: w(3),
+                    hour: w(4),
+                    minute: w(5),
+                    second: w(6),
+                    milliseconds: w(7),
+                },
+            })
+        })
+        .collect()
+}
+
+/// `RpcEnumJobs` request: `count` jobs from the `first` (0-based) at `level`; `buffer_size` 0 asks for the size.
+pub fn enum_jobs_stub(
+    syntax: NdrSyntax,
+    handle: &ContextHandle,
+    first: u32,
+    count: u32,
+    level: u32,
+    buffer_size: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(handle)?;
+    e.write_value(&first)?;
+    e.write_value(&count)?;
+    e.write_value(&level)?;
+    e.write_value(&(buffer_size > 0).then(|| vec![0u8; buffer_size as usize]))?;
+    e.write_value(&buffer_size)?;
+    Ok(e.into_inner())
+}
+
+ndr_struct! {
+    /// `DOC_INFO_1`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct DocInfo1 {
+        pub doc_name: Option<WideString>,
+        pub output_file: Option<WideString>,
+        pub datatype: Option<WideString>,
+    }
+}
+
+ndr_union! {
+    /// The `DocInfo` union of `DOC_INFO_CONTAINER`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum DocInfo: u32 {
+        1 => Level1(Option<DocInfo1>),
+    }
+}
+
+impl Default for DocInfo {
+    fn default() -> Self {
+        Self::Level1(None)
+    }
+}
+
+ndr_struct! {
+    /// `DOC_INFO_CONTAINER`: a non-encapsulated union, so NDR64 aligns its discriminant and arm to 8.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct DocInfoContainer {
+        level: u32,
+        doc_info: DocInfo,
+    }
+}
+
+/// `RpcStartDocPrinter` request at level 1.
+pub fn start_doc_printer_stub(syntax: NdrSyntax, handle: &ContextHandle, doc: &DocInfo1) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(handle)?;
+    e.write_value(&DocInfoContainer {
+        level: 1,
+        doc_info: DocInfo::Level1(Some(doc.clone())),
+    })?;
+    Ok(e.into_inner())
+}
+
+/// `RpcStartDocPrinter` response: the job ID and the Win32 error.
+pub fn start_doc_printer_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(u32, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// The response of a method that returns only a Win32 error (`RpcAbortPrinter`).
+pub fn error_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    d.read_value()
 }

@@ -9,4 +9,5 @@ mod tests;
 
 #[cfg(feature = "tokio")]
 pub use client::PrintClient;
+pub use ironmsrpc_ndr::WideString;
 pub use stubs::*;

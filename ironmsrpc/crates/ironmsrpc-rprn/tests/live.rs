@@ -5,7 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ironmsrpc_rprn::{PrintClient, SPOOLSS, access, enum_flags};
+use ironmsrpc_rprn::{DocInfo1, PrintClient, SPOOLSS, WideString, access, enum_flags, job_status};
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
 use ironmsrpc_tokio::{Error, epm, sspi_binder};
 
@@ -61,7 +61,42 @@ async fn printers_over_tcp() {
             .await
             .expect("RpcOpenPrinter");
         let again = print.get_printer(&handle).await;
+        // A document started, found among the printer's jobs, then aborted. Printers with a v4 driver or a
+        // prompting port (Microsoft Print to PDF) refuse with ERROR_NOT_SUPPORTED.
+        let document = format!("ironmsrpc-test-{}", std::process::id());
+        let doc = DocInfo1 {
+            doc_name: Some(WideString::from(document.as_str())),
+            output_file: None,
+            datatype: None,
+        };
+        let started = print.start_doc(&handle, &doc).await;
+        let jobs = print.enum_jobs(&handle, 0, 100).await;
+        if started.is_ok() {
+            print.abort(&handle).await.expect("RpcAbortPrinter");
+        }
+        let after = print.enum_jobs(&handle, 0, 100).await;
         print.close(&handle).await.expect("RpcClosePrinter");
+        let jobs = jobs.expect("RpcEnumJobs");
+        match started {
+            Err(Error::Status { status: 50, .. }) => {}
+            started => {
+                let job_id = started.expect("RpcStartDocPrinter");
+                let job = jobs
+                    .iter()
+                    .find(|j| j.job_id == job_id)
+                    .unwrap_or_else(|| panic!("job {job_id} among {jobs:?}"));
+                assert_eq!(job.document.as_deref(), Some(document.as_str()));
+                assert_eq!(job.printer_name.as_deref(), Some(name));
+                assert!(job.submitted.year >= 2024, "{job:?}");
+                let after = after.expect("RpcEnumJobs after abort");
+                assert!(
+                    after
+                        .iter()
+                        .all(|j| j.job_id != job_id || j.status & job_status::DELETING != 0),
+                    "{after:?}"
+                );
+            }
+        }
         let again = again.expect("RpcGetPrinter");
         assert_eq!(again.printer_name.as_deref(), Some(name));
         assert_eq!(again.driver_name, printer.driver_name);

@@ -154,4 +154,6 @@ served on the `atsvc` pipe, and wants an authenticated binding there too, as do 
 service is starting answers `STATUS_PIPE_NOT_AVAILABLE`: `PipeTransport::open` retries for up to ten seconds, as
 `WaitNamedPipe` would. `winspool` wants packet privacy and is reached over TCP: Windows opens `\PIPE\spoolss` to
 remote clients only under the "Allow Print Spooler to accept client connections" policy
-(`STATUS_OBJECT_NAME_NOT_FOUND` otherwise).
+(`STATUS_OBJECT_NAME_NOT_FOUND` otherwise). Its `DOC_INFO_CONTAINER` is a structure holding a non-encapsulated
+union: NDR64 aligns the union and its pointer arm to 8, and a hand-rolled discriminant field gets
+`nca_s_fault_invalid_tag`.

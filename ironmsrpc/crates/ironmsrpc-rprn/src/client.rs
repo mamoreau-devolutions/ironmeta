@@ -4,11 +4,12 @@ use ironmsrpc_ndr::ContextHandle;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    DriverInfo2, OPNUM_CLOSE_PRINTER, OPNUM_ENUM_PORTS, OPNUM_ENUM_PRINTER_DRIVERS, OPNUM_ENUM_PRINTERS,
-    OPNUM_GET_PRINTER, OPNUM_OPEN_PRINTER, PrinterInfo1, PrinterInfo2, SPOOLSS, close_printer_stub, enum_ports_stub,
-    enum_printer_drivers_stub, enum_printers_stub, enum_response, error, get_printer_response, get_printer_stub,
-    handle_response, open_printer_stub, parse_driver_info_2, parse_port_info_1, parse_printer_info_1,
-    parse_printer_info_2,
+    DocInfo1, DriverInfo2, JobInfo1, OPNUM_ABORT_PRINTER, OPNUM_CLOSE_PRINTER, OPNUM_ENUM_JOBS, OPNUM_ENUM_PORTS,
+    OPNUM_ENUM_PRINTER_DRIVERS, OPNUM_ENUM_PRINTERS, OPNUM_GET_PRINTER, OPNUM_OPEN_PRINTER, OPNUM_START_DOC_PRINTER,
+    PrinterInfo1, PrinterInfo2, SPOOLSS, close_printer_stub, enum_jobs_stub, enum_ports_stub,
+    enum_printer_drivers_stub, enum_printers_stub, enum_response, error, error_response, get_printer_response,
+    get_printer_stub, handle_response, open_printer_stub, parse_driver_info_2, parse_job_info_1, parse_port_info_1,
+    parse_printer_info_1, parse_printer_info_2, start_doc_printer_response, start_doc_printer_stub,
 };
 
 /// A print system client on a connection bound to [`SPOOLSS`].
@@ -151,5 +152,34 @@ impl<T: Transport> PrintClient<T> {
             .await?;
         let (_, status) = handle_response(syntax, &stub)?;
         check("RpcClosePrinter", status)
+    }
+
+    /// `RpcEnumJobs` at level 1: up to `count` jobs of a printer, from the `first` (0-based).
+    pub async fn enum_jobs(&self, handle: &ContextHandle, first: u32, count: u32) -> Result<Vec<JobInfo1>> {
+        let (buffer, returned) = self
+            .enumerate("RpcEnumJobs", OPNUM_ENUM_JOBS, |s, size| {
+                enum_jobs_stub(s, handle, first, count, 1, size)
+            })
+            .await?;
+        Ok(parse_job_info_1(&buffer, returned)?)
+    }
+
+    /// `RpcStartDocPrinter` at level 1 on a printer opened with
+    /// [`PRINTER_ACCESS_USE`](crate::access::PRINTER_ACCESS_USE): the ID of the new job.
+    pub async fn start_doc(&self, handle: &ContextHandle, doc: &DocInfo1) -> Result<u32> {
+        let (syntax, stub) = self
+            .call(OPNUM_START_DOC_PRINTER, |s| start_doc_printer_stub(s, handle, doc))
+            .await?;
+        let (job_id, status) = start_doc_printer_response(syntax, &stub)?;
+        check("RpcStartDocPrinter", status)?;
+        Ok(job_id)
+    }
+
+    /// `RpcAbortPrinter`: deletes the job [`start_doc`](Self::start_doc) started on this handle.
+    pub async fn abort(&self, handle: &ContextHandle) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_ABORT_PRINTER, |s| close_printer_stub(s, handle))
+            .await?;
+        check("RpcAbortPrinter", error_response(syntax, &stub)?)
     }
 }

@@ -101,3 +101,42 @@ fn driver_and_port_info() {
     buffer.extend(utf16z("PORTPROMPT:"));
     assert_eq!(parse_port_info_1(&buffer, 2).unwrap(), ["LPT1:", "PORTPROMPT:"]);
 }
+
+#[test]
+fn start_doc_request() {
+    let doc = DocInfo1 {
+        doc_name: Some(WideString::from("d")),
+        output_file: None,
+        datatype: None,
+    };
+    let handle = ironmsrpc_ndr::ContextHandle::default();
+    let stub = start_doc_printer_stub(NdrSyntax::Ndr20, &handle, &doc).unwrap();
+    // Level, the union's discriminant, then the DOC_INFO_1 referent.
+    assert_eq!(&stub[20..32], &[1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0]);
+    let stub = start_doc_printer_stub(NdrSyntax::Ndr64, &handle, &doc).unwrap();
+    // NDR64 aligns the structure, the union and its pointer arm to 8.
+    #[rustfmt::skip]
+    assert_eq!(&stub[20..48], &[
+        0, 0, 0, 0, 1, 0, 0, 0,
+        0, 0, 0, 0, 1, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0,
+    ][..]);
+}
+
+#[test]
+fn job_info_1() {
+    let mut buffer = vec![0u8; 64];
+    buffer[0] = 7;
+    buffer[16..20].copy_from_slice(&64u32.to_le_bytes());
+    buffer[28] = job_status::SPOOLING as u8;
+    buffer[48..50].copy_from_slice(&2026u16.to_le_bytes());
+    buffer[50] = 12;
+    buffer.extend_from_slice(b"d\0o\0c\0\0\0");
+    let jobs = parse_job_info_1(&buffer, 1).unwrap();
+    assert_eq!(jobs[0].job_id, 7);
+    assert_eq!(jobs[0].document.as_deref(), Some("doc"));
+    assert_eq!(jobs[0].printer_name, None);
+    assert_eq!(jobs[0].status, job_status::SPOOLING);
+    assert_eq!((jobs[0].submitted.year, jobs[0].submitted.month), (2026, 12));
+    assert!(parse_job_info_1(&buffer[..60], 1).is_err());
+}
