@@ -20,6 +20,9 @@ connector; `Client` and `Channel` are handles that talk to it.
   standard input, shutdown sends EOF.
 - Flow control both ways: the server may send at most the 2 MiB channel window beyond what the application
   has read, and writes wait while more than 256 KiB is queued for lack of the server's window.
+- Agent forwarding: `Channel::request_agent_forwarding` on a session and `Client::forward_agent(connect)`,
+  which joins each `auth-agent@openssh.com` channel the server opens to a new agent connection (such as
+  `Agent::connect_default`). Windows OpenSSH's sshd refuses the request.
 - Jump hosts: `Client::connect_via(host, port, config)` connects to another SSH server through this one,
   over a `direct-tcpip` channel (OpenSSH's `ProxyJump`), with its own key exchange, host key check and
   authentication.

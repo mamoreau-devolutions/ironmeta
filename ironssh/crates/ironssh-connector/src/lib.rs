@@ -8,7 +8,7 @@ mod known_hosts;
 mod negotiate;
 mod packet;
 
-pub use client::{ChannelId, ClientConnector, Event, bound_port};
+pub use client::{AUTH_AGENT_CHANNEL, AUTH_AGENT_REQUEST, ChannelId, ClientConnector, Event, bound_port};
 pub use config::{Algorithms, AuthMethodKind, Config, Credentials, HostKeyPolicy};
 pub use error::{ConnectorError, ConnectorResult};
 pub use ironssh_crypto::UserKey;

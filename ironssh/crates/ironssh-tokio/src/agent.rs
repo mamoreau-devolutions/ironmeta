@@ -107,6 +107,11 @@ impl Agent {
         }
     }
 
+    /// The connection itself, for relaying a forwarded agent channel.
+    pub(crate) fn into_stream(self) -> impl AsyncRead + AsyncWrite + Send + Unpin {
+        self.stream
+    }
+
     /// The keys the agent holds.
     pub async fn identities(&mut self) -> TokioResult<Vec<AgentIdentity>> {
         let reply = self.request(&[SSH_AGENTC_REQUEST_IDENTITIES]).await?;

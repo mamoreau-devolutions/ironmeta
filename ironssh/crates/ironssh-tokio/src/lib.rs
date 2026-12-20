@@ -226,6 +226,46 @@ impl Client {
         })
     }
 
+    /// Agent forwarding: each agent connection a program on the server makes, on a session where
+    /// [`Channel::request_agent_forwarding`] was sent, is joined to a new connection from `connect` (such as
+    /// [`Agent::connect_default`]). Runs until the connection to the server ends or the task is aborted; until
+    /// this is called, agent channels are refused.
+    ///
+    /// The server's programs can then use the agent's keys (not read them) while the session lasts: forward
+    /// the agent only to servers trusted with that.
+    pub fn forward_agent<F, Fut>(&self, connect: F) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = TokioResult<Agent>> + Send + 'static,
+    {
+        let (incoming, mut receiver) = mpsc::unbounded_channel();
+        let _ = self.commands.send(Command::ForwardAgent {
+            incoming: Some(incoming),
+        });
+        let commands = self.commands.clone();
+        let connect = std::sync::Arc::new(connect);
+        tokio::spawn(async move {
+            while let Some(incoming) = receiver.recv().await {
+                let channel = Channel {
+                    id: incoming.id,
+                    commands: commands.clone(),
+                    events: incoming.events,
+                    buffered: VecDeque::new(),
+                    closed: false,
+                };
+                let connect = std::sync::Arc::clone(&connect);
+                tokio::spawn(async move {
+                    // An agent that cannot be reached closes the channel (dropping it).
+                    if let Ok(agent) = connect().await {
+                        let mut agent = agent.into_stream();
+                        let mut stream = channel.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut agent, &mut stream).await;
+                    }
+                });
+            }
+        })
+    }
+
     /// Remote port forwarding to a local service: the server listens on `address:port`, and each connection
     /// to it is joined to a new TCP connection to `target` from this machine. Returns the bound port and the
     /// task, which runs until the connection to the server ends or it is aborted.
@@ -382,6 +422,17 @@ impl Channel {
     pub async fn exec(&mut self, command: &str) -> TokioResult<()> {
         self.require(ChannelRequestKind::Exec {
             command: command.to_owned(),
+        })
+        .await
+    }
+
+    /// Asks the server to forward agent connections from this session (`auth-agent-req@openssh.com`): its
+    /// programs see an `SSH_AUTH_SOCK` leading to the agent given to [`Client::forward_agent`]. Call before
+    /// [`shell`](Self::shell) or [`exec`](Self::exec); fails if the server refuses.
+    pub async fn request_agent_forwarding(&mut self) -> TokioResult<()> {
+        self.require(ChannelRequestKind::Other {
+            name: ironssh_connector::AUTH_AGENT_REQUEST.to_owned(),
+            data: Vec::new(),
         })
         .await
     }

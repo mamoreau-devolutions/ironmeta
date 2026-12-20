@@ -436,6 +436,11 @@ impl MockServer {
                     self.flood();
                     return;
                 }
+                // Agent forwarding is accepted silently (no reply asked for in the tests).
+                if matches!(&request.request, ChannelRequestKind::Other { name, .. } if name == "auth-agent-req@openssh.com")
+                {
+                    return;
+                }
                 assert_eq!(
                     request.request,
                     ChannelRequestKind::Exec {
@@ -925,4 +930,47 @@ fn external_keys_sign_through_the_application() {
     assert_eq!(events, [Event::Authenticated]);
     assert_eq!(signed, ["ssh-ed25519", "rsa-sha2-256", "ssh-ed25519"]);
     assert_eq!(server.checked_signatures, ["rsa-sha2-256", "ssh-ed25519"]);
+}
+
+#[test]
+fn agent_channels_need_an_agent_forwarding_request() {
+    let mut server = MockServer::new();
+    let mut client = ClientConnector::new(config(vec![AuthMethodKind::Password], PASSWORD)).unwrap();
+    pump(&mut client, &mut server).unwrap();
+    let agent_open = |sender_channel| {
+        Message::ChannelOpen(ChannelOpen {
+            sender_channel,
+            initial_window_size: 1024,
+            maximum_packet_size: 1024,
+            channel_type: ChannelType::Other {
+                name: ironssh_connector::AUTH_AGENT_CHANNEL.to_owned(),
+                data: Vec::new(),
+            },
+        })
+    };
+    // Not asked for: refused.
+    server.send(&agent_open(7));
+    assert_eq!(pump(&mut client, &mut server).unwrap(), []);
+    assert_eq!(server.refused_opens, [7]);
+
+    let session = client.open_session().unwrap();
+    pump(&mut client, &mut server).unwrap();
+    client
+        .channel_request(
+            session,
+            ChannelRequestKind::Other {
+                name: ironssh_connector::AUTH_AGENT_REQUEST.to_owned(),
+                data: Vec::new(),
+            },
+            false,
+        )
+        .unwrap();
+    server.send(&agent_open(8));
+    let events = pump(&mut client, &mut server).unwrap();
+    let [Event::AgentChannelOpened(channel)] = events[..] else {
+        panic!("{events:?}");
+    };
+    assert_ne!(channel, session);
+    assert_eq!(server.client_channel, Some(channel.0));
+    assert_eq!(server.refused_opens, [7]);
 }

@@ -52,6 +52,10 @@ pub(crate) enum Command {
         address: String,
         port: u32,
     },
+    /// Agent channels the server opens go to `incoming` (`None` refuses them again).
+    ForwardAgent {
+        incoming: Option<mpsc::UnboundedSender<Incoming>>,
+    },
     Rekey {
         reply: Reply<()>,
     },
@@ -86,6 +90,8 @@ struct Driver<S> {
     keepalives_unanswered: u32,
     /// Bound ports of remote forwardings, with where their channels go.
     remote_listeners: HashMap<u32, mpsc::UnboundedSender<Incoming>>,
+    /// Where forwarded agent channels go.
+    agent_listener: Option<mpsc::UnboundedSender<Incoming>>,
 }
 
 struct PendingForward {
@@ -225,6 +231,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                     }
                     continue;
                 }
+                Event::AgentChannelOpened(channel) => {
+                    let (sender, events) = mpsc::unbounded_channel();
+                    let delivered = self.agent_listener.as_ref().is_some_and(|listener| {
+                        listener
+                            .send(Incoming {
+                                id: channel,
+                                events,
+                                originator_address: String::new(),
+                                originator_port: 0,
+                            })
+                            .is_ok()
+                    });
+                    if delivered {
+                        self.channels.insert(channel, sender);
+                    } else if let Err(e) = self.connector.close_channel(channel) {
+                        self.failure = Some(e.into());
+                    }
+                    continue;
+                }
                 Event::ForwardedChannelOpened {
                     channel,
                     connected_port,
@@ -346,6 +371,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                     let _ = reply.send(Err(e.into()));
                 }
             },
+            Command::ForwardAgent { incoming } => self.agent_listener = incoming,
             Command::CancelForwardRemote { address, port } => {
                 self.remote_listeners.remove(&port);
                 let request = ironssh_pdu::GlobalRequestKind::CancelTcpipForward {
@@ -462,6 +488,7 @@ pub(crate) async fn run<S>(
         globals: std::collections::VecDeque::new(),
         keepalives_unanswered: 0,
         remote_listeners: HashMap::new(),
+        agent_listener: None,
     };
     let mut buf = vec![0u8; 64 * 1024];
 

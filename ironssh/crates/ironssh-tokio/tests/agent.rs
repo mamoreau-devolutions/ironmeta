@@ -2,7 +2,7 @@
 //! `IRONSSH_TEST_KEYS` set (see `live.rs`), `publickey` through that agent against a real server.
 
 use ironssh_pdu::{ReadCursor, WriteBuf};
-use ironssh_tokio::{Agent, AuthMethodKind, Client, Config, Credentials, HostKeyPolicy, UserKey};
+use ironssh_tokio::{Agent, AuthMethodKind, Client, Config, Credentials, HostKeyPolicy, TokioError, UserKey};
 use picky::ssh::SshPrivateKey;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
@@ -41,7 +41,9 @@ async fn serve(mut stream: DuplexStream, keys: Vec<(UserKey, Behaviour)>) {
                 reply.write_u32(u32::try_from(keys.len()).expect("mock agent"));
                 for (key, _) in &keys {
                     reply.write_string(key.public_key_blob()).expect("mock agent");
-                    reply.write_utf8(key.key_type()).expect("mock agent");
+                    reply
+                        .write_utf8(&format!("mock {}", key.key_type()))
+                        .expect("mock agent");
                 }
             }
             13 => {
@@ -116,7 +118,7 @@ async fn lists_keys_and_signs() {
     let identities = agent.identities().await.unwrap();
     assert_eq!(identities.len(), 2);
     assert_eq!(identities[0].public_key, ed.public_key_blob());
-    assert_eq!(identities[0].comment, "ssh-ed25519");
+    assert_eq!(identities[0].comment, "mock ssh-ed25519");
     assert_eq!(identities[1].public_key, rsa.public_key_blob());
 
     // Ed25519 signatures are deterministic: the agent's equals the one made here.
@@ -193,4 +195,53 @@ async fn publickey_through_an_agent() {
         .expect("publickey through the agent");
     let output = client.exec("echo agent-ok").await.expect("exec");
     assert!(String::from_utf8_lossy(&output.stdout).contains("agent-ok"));
+}
+
+/// Agent forwarding: `ssh-add -l` on the server, in a session with agent forwarding, lists the key of the
+/// in-memory agent here. Needs `IRONSSH_TEST_SERVER`, `RDP_USERNAME` and `RDP_PASSWORD`.
+///
+/// Windows OpenSSH's sshd (9.5) refuses `auth-agent-req@openssh.com` even with `AllowAgentForwarding yes`:
+/// against it the test only checks that the refusal is reported, so the relay itself is covered by the
+/// connector's mock tests there.
+#[tokio::test]
+async fn agent_forwarding() {
+    let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+    let (Some(server), Some(username), Some(password)) =
+        (var("IRONSSH_TEST_SERVER"), var("RDP_USERNAME"), var("RDP_PASSWORD"))
+    else {
+        return;
+    };
+    let server = if server.contains(':') {
+        server
+    } else {
+        format!("{server}:22")
+    };
+    let client = Client::connect(
+        &server,
+        Config::new(Credentials::password(username, password), HostKeyPolicy::AcceptAny),
+    )
+    .await
+    .expect("connect");
+    let keys = vec![(ed25519(), Behaviour::Sign)];
+    let forwarding = client.forward_agent(move || {
+        let keys = keys.clone();
+        async move { Ok(mock_agent(keys)) }
+    });
+    let mut session = client.open_session().await.expect("session");
+    match session.request_agent_forwarding().await {
+        Ok(()) => {}
+        Err(TokioError::RequestRefused) if client.info().server_identification.contains("Windows") => return,
+        Err(e) => panic!("agent forwarding: {e}"),
+    }
+    session.exec("ssh-add -l").await.expect("exec");
+    let output = session.collect().await.expect("output");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // `256 SHA256:... mock ssh-ed25519 (ED25519)`: the comment comes from the agent here.
+    assert!(
+        stdout.contains("mock ssh-ed25519"),
+        "{stdout} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.exit_status, Some(0));
+    forwarding.abort();
 }

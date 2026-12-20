@@ -97,6 +97,10 @@ pub enum Event {
         success: bool,
         data: Vec<u8>,
     },
+    /// The server opened an `auth-agent@openssh.com` channel after [`AUTH_AGENT_REQUEST`] on a session: a
+    /// program on the server wants the client's SSH agent. The channel is open; relay its data to and from an
+    /// agent connection, and close it when done.
+    AgentChannelOpened(ChannelId),
     /// The server opened a `forwarded-tcpip` channel for a connection to a port it listens on for us (remote
     /// forwarding). The channel is open and its data comes as [`Event::ChannelData`].
     ForwardedChannelOpened {
@@ -107,6 +111,14 @@ pub enum Event {
         originator_port: u32,
     },
 }
+
+/// The session channel request asking the server to forward agent connections (OpenSSH `PROTOCOL`, section
+/// 2.8 of `PROTOCOL.agent`); send it with [`ClientConnector::channel_request`]. The server then opens
+/// [`AUTH_AGENT_CHANNEL`] channels, reported as [`Event::AgentChannelOpened`].
+pub const AUTH_AGENT_REQUEST: &str = "auth-agent-req@openssh.com";
+
+/// The channel type of a forwarded agent connection.
+pub const AUTH_AGENT_CHANNEL: &str = "auth-agent@openssh.com";
 
 /// Where `gssapi-with-mic` stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +225,8 @@ pub struct ClientConnector {
     pending_global: VecDeque<Option<u32>>,
     /// Ports the server listens on for us: `forwarded-tcpip` channels to other ports are refused.
     remote_forwards: Vec<u32>,
+    /// An `auth-agent-req@openssh.com` was sent: the server may open agent channels.
+    agent_forwarding: bool,
     /// The methods the server last said can continue.
     can_continue: NameList,
     channels: BTreeMap<u32, Channel>,
@@ -263,6 +277,7 @@ impl ClientConnector {
             bytes_since_kex: 0,
             pending_global: VecDeque::new(),
             remote_forwards: Vec::new(),
+            agent_forwarding: false,
             can_continue: NameList::new(),
             channels: BTreeMap::new(),
             events: VecDeque::new(),
@@ -1376,24 +1391,43 @@ impl ClientConnector {
                 language_tag: String::new(),
             })
         };
-        let ChannelType::ForwardedTcpip {
-            connected_address,
-            connected_port,
-            originator_address,
-            originator_port,
-        } = open.channel_type.clone()
-        else {
-            return self.send(&refuse(
-                ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
-                "channels from the server are not accepted",
-            ));
+        let event: Box<dyn FnOnce(ChannelId) -> Event> = match open.channel_type.clone() {
+            ChannelType::ForwardedTcpip {
+                connected_address,
+                connected_port,
+                originator_address,
+                originator_port,
+            } => {
+                if !self.remote_forwards.contains(&connected_port) {
+                    return self.send(&refuse(
+                        ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
+                        "no forwarding was requested for this port",
+                    ));
+                }
+                Box::new(move |channel| Event::ForwardedChannelOpened {
+                    channel,
+                    connected_address,
+                    connected_port,
+                    originator_address,
+                    originator_port,
+                })
+            }
+            ChannelType::Other { name, .. } if name == AUTH_AGENT_CHANNEL => {
+                if !self.agent_forwarding {
+                    return self.send(&refuse(
+                        ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
+                        "agent forwarding was not requested",
+                    ));
+                }
+                Box::new(Event::AgentChannelOpened)
+            }
+            _ => {
+                return self.send(&refuse(
+                    ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
+                    "channels from the server are not accepted",
+                ));
+            }
         };
-        if !self.remote_forwards.contains(&connected_port) {
-            return self.send(&refuse(
-                ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
-                "no forwarding was requested for this port",
-            ));
-        }
         let Some(id) = (0..=u32::MAX).find(|id| !self.channels.contains_key(id)) else {
             return self.send(&refuse(
                 ChannelOpenFailureReason::RESOURCE_SHORTAGE,
@@ -1424,13 +1458,7 @@ impl ClientConnector {
             maximum_packet_size: LOCAL_MAX_PACKET,
             data: Vec::new(),
         }))?;
-        self.events.push_back(Event::ForwardedChannelOpened {
-            channel: ChannelId(id),
-            connected_address,
-            connected_port,
-            originator_address,
-            originator_port,
-        });
+        self.events.push_back(event(ChannelId(id)));
         Ok(())
     }
 
@@ -1484,6 +1512,9 @@ impl ClientConnector {
             channel.outstanding_requests += 1;
         }
         let remote_id = channel.remote_id;
+        if request.name() == AUTH_AGENT_REQUEST {
+            self.agent_forwarding = true;
+        }
         self.send(&Message::ChannelRequest(ChannelRequest {
             recipient_channel: remote_id,
             want_reply,

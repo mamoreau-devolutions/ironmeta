@@ -65,7 +65,8 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   certificate is `<path>-cert.pub`, signed by a CA in the server's `TrustedUserCAKeys` for the user), the
   key refused alone and accepted with its certificate. The agent tests (`tests/agent.rs`) run against an
   in-memory agent; with `IRONSSH_TEST_KEYS` that agent also holds those keys for a `publickey` login
-  through it, after a key it refuses. With `IRONSSH_TEST_KERBEROS_HOST` (the server's DNS name, for the `host/` service principal) and
+  through it, after a key it refuses, and agent forwarding (`ssh-add -l` on the server listing that agent's
+  key; Windows OpenSSH's sshd refuses the request, which is all the test checks there). With `IRONSSH_TEST_KERBEROS_HOST` (the server's DNS name, for the `host/` service principal) and
   `IRONSSH_TEST_KERBEROS_REALM`, a `gssapi-with-mic` login as the account of `RDP_USERNAME` at that realm,
   with the KDC at `IRONSSH_TEST_KDC` (`tcp://host:88`, by default port 88 of the realm's name). The server
   needs `GSSAPIAuthentication yes` (off by default in OpenSSH, Windows included). Local port forwarding
