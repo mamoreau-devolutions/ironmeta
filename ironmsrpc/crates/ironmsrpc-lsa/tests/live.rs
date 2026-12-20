@@ -70,14 +70,28 @@ async fn policy_and_lookups() {
     // Back again, with the domain's administrator.
     let caller = translations[0].sid.clone().unwrap();
     let sids = [caller, domain_sid.with_rid(500), RpcSid::new(5, vec![32, 544])];
-    let names = lsa
+    let names_v1 = lsa
         .lookup_sids(&policy, &sids, lookup_level::WKSTA)
         .await
         .expect("LsarLookupSids");
-    assert!(names[0].name.eq_ignore_ascii_case(&account), "{names:?}");
-    assert_eq!(names[1].sid_type, sid_type::USER);
-    assert_eq!(names[2].sid_type, sid_type::ALIAS);
-    assert_eq!(names[2].name, "Administrators");
+    assert!(names_v1[0].name.eq_ignore_ascii_case(&account), "{names_v1:?}");
+    assert_eq!(names_v1[1].sid_type, sid_type::USER);
+    assert_eq!(names_v1[2].sid_type, sid_type::ALIAS);
+    assert_eq!(names_v1[2].name, "Administrators");
+
+    // The same through LsarLookupNames3 and LsarLookupSids2, with whole SIDs.
+    let names = [account.as_str(), "BUILTIN\\Administrators"];
+    let translations = lsa
+        .lookup_names3(&policy, &names, lookup_level::WKSTA)
+        .await
+        .expect("LsarLookupNames3");
+    assert_eq!(translations[0].sid, Some(sids[0].clone()));
+    assert_eq!(translations[1].sid.as_ref().unwrap().to_string(), "S-1-5-32-544");
+    let back = lsa
+        .lookup_sids2(&policy, &sids, lookup_level::WKSTA)
+        .await
+        .expect("LsarLookupSids2");
+    assert_eq!(back, names_v1);
 
     lsa.close(&policy).await.expect("LsarClose");
     lsa.into_rpc().close().await.unwrap();

@@ -109,3 +109,43 @@ fn policy_information_and_user_name() {
     }
     let _ = ContextHandle::default();
 }
+
+#[test]
+fn lookups_ex() {
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&domain_list()).unwrap();
+        e.write_value(&crate::TranslatedSidsEx2 {
+            entries: 1,
+            sids: Some(vec![crate::TranslatedSidEx2 {
+                sid_type: NdrEnum(sid_type::WELL_KNOWN_GROUP),
+                sid: Some(RpcSid::new(1, vec![0])),
+                domain_index: 0,
+                flags: 0,
+            }]),
+        })
+        .unwrap();
+        e.write_value(&1u32).unwrap();
+        e.write_value(&0u32).unwrap();
+        let (t, _) = crate::lookup_names3_response(syntax, &e.into_inner(), &["Everyone"]).unwrap();
+        assert_eq!(t[0].sid.as_ref().unwrap().to_string(), "S-1-1-0");
+
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&domain_list()).unwrap();
+        e.write_value(&crate::TranslatedNamesEx {
+            entries: 1,
+            names: Some(vec![crate::TranslatedNameEx {
+                sid_type: NdrEnum(sid_type::USER),
+                name: RpcUnicodeString::from("Administrator"),
+                domain_index: 0,
+                flags: 0,
+            }]),
+        })
+        .unwrap();
+        e.write_value(&1u32).unwrap();
+        e.write_value(&0u32).unwrap();
+        let sid = RpcSid::new(5, vec![21, 1, 2, 3, 500]);
+        let (t, _) = crate::lookup_sids2_response(syntax, &e.into_inner(), &[sid]).unwrap();
+        assert_eq!(t[0].name, "Administrator");
+    }
+}

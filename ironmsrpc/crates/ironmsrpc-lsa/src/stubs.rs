@@ -27,6 +27,11 @@ pub const OPNUM_LOOKUP_NAMES: u16 = 14;
 pub const OPNUM_LOOKUP_SIDS: u16 = 15;
 pub const OPNUM_OPEN_POLICY2: u16 = 44;
 pub const OPNUM_GET_USER_NAME: u16 = 45;
+pub const OPNUM_LOOKUP_SIDS2: u16 = 57;
+pub const OPNUM_LOOKUP_NAMES3: u16 = 68;
+
+/// `LSA_CLIENT_REVISION_2`: the client understands the `*_EX` translations.
+pub const CLIENT_REVISION_2: u32 = 2;
 
 /// Access rights of a policy handle ([MS-LSAD] 2.2.1.1.2).
 pub mod access {
@@ -378,4 +383,133 @@ pub fn get_user_name_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(S
         domain.flatten().and_then(|d| d.0),
         status,
     ))
+}
+
+ndr_struct! {
+    /// `LSAPR_TRANSLATED_SID_EX2`: a whole SID rather than a RID.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct TranslatedSidEx2 {
+        pub sid_type: NdrEnum,
+        pub sid: Option<RpcSid>,
+        pub domain_index: i32,
+        pub flags: u32,
+    }
+}
+
+ndr_struct! {
+    /// `LSAPR_TRANSLATED_SIDS_EX2`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct TranslatedSidsEx2 {
+        pub entries: u32,
+        pub sids: Option<Vec<TranslatedSidEx2>>,
+    }
+}
+
+ndr_struct! {
+    /// `LSAPR_TRANSLATED_NAME_EX`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct TranslatedNameEx {
+        pub sid_type: NdrEnum,
+        pub name: RpcUnicodeString,
+        pub domain_index: i32,
+        pub flags: u32,
+    }
+}
+
+ndr_struct! {
+    /// `LSAPR_TRANSLATED_NAMES_EX`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct TranslatedNamesEx {
+        pub entries: u32,
+        pub names: Option<Vec<TranslatedNameEx>>,
+    }
+}
+
+/// `LsarLookupNames3` request.
+pub fn lookup_names3_stub(
+    syntax: NdrSyntax,
+    policy: &ContextHandle,
+    names: &[&str],
+    level: u16,
+) -> EncodeResult<Vec<u8>> {
+    let names: Vec<RpcUnicodeString> = names.iter().map(|&n| RpcUnicodeString::from(n)).collect();
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(policy)?;
+    e.write_value(&u32::try_from(names.len()).unwrap_or(u32::MAX))?;
+    e.write_value(&names)?;
+    e.write_value(&TranslatedSidsEx2::default())?;
+    e.write_value(&NdrEnum(level))?;
+    e.write_value(&0u32)?;
+    e.write_value(&0u32)?;
+    e.write_value(&CLIENT_REVISION_2)?;
+    Ok(e.into_inner())
+}
+
+/// `LsarLookupNames3` response: a translation for each name, in order, with the SIDs the server returned
+/// whole, and the NTSTATUS.
+pub fn lookup_names3_response(syntax: NdrSyntax, stub: &[u8], names: &[&str]) -> DecodeResult<(Vec<Translation>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let list: Option<ReferencedDomainList> = d.read_value()?;
+    let sids: TranslatedSidsEx2 = d.read_value()?;
+    let _mapped: u32 = d.read_value()?;
+    let status = d.read_value()?;
+    let domains = domains(list);
+    let translations = sids
+        .sids
+        .unwrap_or_default()
+        .into_iter()
+        .zip(names)
+        .map(|(t, &name)| Translation {
+            sid_type: t.sid_type.0,
+            name: name.rsplit('\\').next().unwrap_or(name).to_owned(),
+            domain: domain(&domains, t.domain_index).and_then(|d| d.name.0.clone()),
+            sid: t.sid,
+        })
+        .collect();
+    Ok((translations, status))
+}
+
+/// `LsarLookupSids2` request.
+pub fn lookup_sids2_stub(
+    syntax: NdrSyntax,
+    policy: &ContextHandle,
+    sids: &[RpcSid],
+    level: u16,
+) -> EncodeResult<Vec<u8>> {
+    let buffer = SidEnumBuffer {
+        entries: u32::try_from(sids.len()).unwrap_or(u32::MAX),
+        sid_info: Some(sids.iter().map(|s| SidInformation { sid: Some(s.clone()) }).collect()),
+    };
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(policy)?;
+    e.write_value(&buffer)?;
+    e.write_value(&TranslatedNamesEx::default())?;
+    e.write_value(&NdrEnum(level))?;
+    e.write_value(&0u32)?;
+    e.write_value(&0u32)?;
+    e.write_value(&CLIENT_REVISION_2)?;
+    Ok(e.into_inner())
+}
+
+/// `LsarLookupSids2` response: a translation for each SID, in order, and the NTSTATUS.
+pub fn lookup_sids2_response(syntax: NdrSyntax, stub: &[u8], sids: &[RpcSid]) -> DecodeResult<(Vec<Translation>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let list: Option<ReferencedDomainList> = d.read_value()?;
+    let names: TranslatedNamesEx = d.read_value()?;
+    let _mapped: u32 = d.read_value()?;
+    let status = d.read_value()?;
+    let domains = domains(list);
+    let translations = names
+        .names
+        .unwrap_or_default()
+        .into_iter()
+        .zip(sids)
+        .map(|(t, sid)| Translation {
+            sid_type: t.sid_type.0,
+            name: t.name.0.unwrap_or_default(),
+            domain: domain(&domains, t.domain_index).and_then(|d| d.name.0.clone()),
+            sid: Some(sid.clone()),
+        })
+        .collect();
+    Ok((translations, status))
 }

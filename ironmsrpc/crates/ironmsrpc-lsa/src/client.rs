@@ -5,10 +5,11 @@ use ironmsrpc_ndr::{ContextHandle, NdrSyntax, RpcSid};
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    LSARPC, OPNUM_CLOSE, OPNUM_GET_USER_NAME, OPNUM_LOOKUP_NAMES, OPNUM_LOOKUP_SIDS, OPNUM_OPEN_POLICY2,
-    OPNUM_QUERY_INFORMATION_POLICY, PolicyInformation, Translation, get_user_name_response, get_user_name_stub,
-    handle_response, handle_stub, lookup_names_response, lookup_names_stub, lookup_sids_response, lookup_sids_stub,
-    open_policy2_stub, query_information_policy_response, query_information_policy_stub, status,
+    LSARPC, OPNUM_CLOSE, OPNUM_GET_USER_NAME, OPNUM_LOOKUP_NAMES, OPNUM_LOOKUP_NAMES3, OPNUM_LOOKUP_SIDS,
+    OPNUM_LOOKUP_SIDS2, OPNUM_OPEN_POLICY2, OPNUM_QUERY_INFORMATION_POLICY, PolicyInformation, Translation,
+    get_user_name_response, get_user_name_stub, handle_response, handle_stub, lookup_names_response, lookup_names_stub,
+    lookup_names3_response, lookup_names3_stub, lookup_sids_response, lookup_sids_stub, lookup_sids2_response,
+    lookup_sids2_stub, open_policy2_stub, query_information_policy_response, query_information_policy_stub, status,
 };
 
 /// An LSA client on a connection bound to [`LSARPC`].
@@ -111,5 +112,28 @@ impl<T: Transport> LsaClient<T> {
         let (user, domain, status) = get_user_name_response(syntax, &stub)?;
         check("LsarGetUserName", status)?;
         Ok((user, domain))
+    }
+
+    /// `LsarLookupNames3`: like [`lookup_names`](Self::lookup_names), with the whole SIDs from the server
+    /// (also those outside the referenced domains, such as forest lookups at [`lookup_level::GC`]).
+    ///
+    /// [`lookup_level::GC`]: crate::lookup_level::GC
+    pub async fn lookup_names3(&self, policy: &ContextHandle, names: &[&str], level: u16) -> Result<Vec<Translation>> {
+        let (syntax, stub) = self
+            .call(OPNUM_LOOKUP_NAMES3, |s| lookup_names3_stub(s, policy, names, level))
+            .await?;
+        let (translations, status) = lookup_names3_response(syntax, &stub, names)?;
+        check_lookup("LsarLookupNames3", status)?;
+        Ok(translations)
+    }
+
+    /// `LsarLookupSids2`: like [`lookup_sids`](Self::lookup_sids), with `LSA_CLIENT_REVISION_2`.
+    pub async fn lookup_sids2(&self, policy: &ContextHandle, sids: &[RpcSid], level: u16) -> Result<Vec<Translation>> {
+        let (syntax, stub) = self
+            .call(OPNUM_LOOKUP_SIDS2, |s| lookup_sids2_stub(s, policy, sids, level))
+            .await?;
+        let (translations, status) = lookup_sids2_response(syntax, &stub, sids)?;
+        check_lookup("LsarLookupSids2", status)?;
+        Ok(translations)
     }
 }
