@@ -111,8 +111,10 @@ layer runs those steps on a blocking thread.
   or a fault. `epm::map_tcp` resolves a dynamic port with an unauthenticated `ept_map`.
 - `dcom::DcomClient` activates on the object resolver, connects to the exporter that the activation names and
   binds `IRemUnknown2` with the object's interface (NDR20). `ComObject` makes ORPC calls on its IPID,
-  `query_interface` adds an interface (with an alter_context when it needs a context) and `release` calls
-  `RemRelease`. A `Pinger` task per client, started with the first object, owns a connection to the object
+  `query_interface` adds an interface (with an alter_context when it needs a context), `unmarshal` turns an
+  OBJREF that a call returned into a `ComObject` (on the same connection for the same OXID, through
+  `ResolveOxid2` and a new connection otherwise) and `release` calls `RemRelease`. The ping set counts the
+  `ComObject`s of each OID, so that dropping one handle does not stop pinging an object others still use. A `Pinger` task per client, started with the first object, owns a connection to the object
   resolver: on each period it sends a `ComplexPing` when OIDs were added or removed since the last one (which
   also creates the set), a `SimplePing` otherwise; after a failure it reconnects and builds a new set.
 

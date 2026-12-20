@@ -6,7 +6,7 @@
 //! `ComplexPing` and `SimplePing` on the object resolver ([MS-DCOM] 3.2.6.2).
 
 use core::fmt;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -18,15 +18,16 @@ use ironmsrpc_dcom::activation::{
     ActivationRequest, ActivationResponse, ActivationResult, OPNUM_REMOTE_CREATE_INSTANCE,
 };
 use ironmsrpc_dcom::exporter::{
-    ComplexPingRequest, ComplexPingResponse, OPNUM_COMPLEX_PING, OPNUM_SIMPLE_PING, simple_ping_stub, status_from_stub,
+    ComplexPingRequest, ComplexPingResponse, OPNUM_COMPLEX_PING, OPNUM_RESOLVE_OXID2, OPNUM_SIMPLE_PING,
+    ResolveOxid2Request, ResolveOxid2Response, simple_ping_stub, status_from_stub,
 };
 use ironmsrpc_dcom::remunknown::{
     OPNUM_REM_QUERY_INTERFACE, OPNUM_REM_RELEASE, RemQueryInterfaceResponse, RemReleaseResponse,
     rem_query_interface_stub, rem_release_stub,
 };
 use ironmsrpc_dcom::{
-    IOBJECT_EXPORTER, IREM_UNKNOWN2, IREMOTE_SCM_ACTIVATOR, OBJECT_RESOLVER_PORT, OrpcThis, RemInterfaceRef, StdObjRef,
-    hresult,
+    IOBJECT_EXPORTER, IREM_UNKNOWN2, IREMOTE_SCM_ACTIVATOR, OBJECT_RESOLVER_PORT, ObjRef, OrpcThis, RemInterfaceRef,
+    StdObjRef, hresult,
 };
 use ironmsrpc_pdu::{AuthLevel, SyntaxId};
 use tokio::sync::{Mutex, mpsc};
@@ -176,25 +177,68 @@ impl DcomClient {
             .and_then(|binding| binding.tcp_port())
             .ok_or_else(|| Error::protocol("the object exporter has no TCP binding"))?;
 
+        let exporter = self
+            .connect_exporter(port, result.oxid, result.ipid_rem_unknown, iid)
+            .await?;
+        Ok(self.object(exporter, iid, std))
+    }
+
+    /// Connects to an object exporter on `port`, binding `IRemUnknown2` and `iid`.
+    async fn connect_exporter(&self, port: u16, oxid: u64, ipid_rem_unknown: Uuid, iid: Uuid) -> Result<Arc<Exporter>> {
         // The bindings name the server by its own names: connect to the address the caller gave instead.
         let binder = self.settings.binder(vec![IREM_UNKNOWN2, SyntaxId::new(iid, 0, 0)])?;
         let client = RpcClient::connect_tcp(&self.settings.host, port, binder).await?;
         if client.context(&SyntaxId::new(iid, 0, 0)).is_err() {
             tracing::debug!(%iid, "the object exporter rejected the interface");
         }
-        let exporter = Arc::new(Exporter {
+        Ok(Arc::new(Exporter {
             client: Mutex::new(client),
-            oxid: result.oxid,
-            ipid_rem_unknown: result.ipid_rem_unknown,
-        });
+            oxid,
+            ipid_rem_unknown,
+        }))
+    }
+
+    fn object(&self, exporter: Arc<Exporter>, iid: Uuid, std: StdObjRef) -> ComObject {
         self.pinger.add(std.oid);
-        Ok(ComObject {
+        ComObject {
             dcom: self.clone(),
             exporter,
             iid,
             std,
             released: false,
-        })
+        }
+    }
+
+    /// An object from a standard `OBJREF` that another call returned, on an exporter of this client's host:
+    /// its OXID is resolved with `ResolveOxid2` on the object resolver. Objects of an exporter that is
+    /// already connected are better unmarshaled with [`ComObject::unmarshal`], which shares the connection.
+    pub async fn unmarshal(&self, objref: &ObjRef) -> Result<ComObject> {
+        let std = *objref
+            .std()
+            .ok_or_else(|| Error::protocol("only standard OBJREFs can be unmarshaled"))?;
+        let binder = self.settings.binder(vec![IOBJECT_EXPORTER])?;
+        let mut resolver = RpcClient::connect_tcp(&self.settings.host, OBJECT_RESOLVER_PORT, binder).await?;
+        let syntax = resolver.context(&IOBJECT_EXPORTER)?.syntax;
+        let stub = ResolveOxid2Request::new(std.oxid).to_stub(syntax)?;
+        let stub = resolver
+            .call(&IOBJECT_EXPORTER, OPNUM_RESOLVE_OXID2, None, &stub)
+            .await?;
+        let resolved = ResolveOxid2Response::from_stub(syntax, &stub)?;
+        if resolved.status != 0 {
+            return Err(Error::Status {
+                operation: "ResolveOxid2",
+                status: resolved.status,
+            });
+        }
+        let port = resolved
+            .bindings
+            .tcp_binding()
+            .and_then(|binding| binding.tcp_port())
+            .ok_or_else(|| Error::protocol("the object exporter has no TCP binding"))?;
+        let exporter = self
+            .connect_exporter(port, std.oxid, resolved.ipid_rem_unknown, objref.iid)
+            .await?;
+        Ok(self.object(exporter, objref.iid, std))
     }
 
     /// `RemoteCreateInstance` on the object resolver: the raw activation result.
@@ -294,6 +338,9 @@ impl ComObject {
             stub
         };
         let response = RemQueryInterfaceResponse::from_stub(&stub)?;
+        if !hresult::failed(response.hresult) {
+            self.ensure_context(iid).await;
+        }
         let result = response.results.first().copied().ok_or(Error::Status {
             operation: "RemQueryInterface",
             status: response.hresult,
@@ -308,14 +355,33 @@ impl ComObject {
                 },
             });
         }
-        self.dcom.pinger.add(result.std.oid);
-        Ok(ComObject {
-            dcom: self.dcom.clone(),
-            exporter: Arc::clone(&self.exporter),
-            iid,
-            std: result.std,
-            released: false,
-        })
+        Ok(self.dcom.object(Arc::clone(&self.exporter), iid, result.std))
+    }
+
+    /// An object from a standard `OBJREF` that a call on this object returned (an interface pointer out
+    /// parameter). On the same exporter (OXID) it shares this object's connection, adding a presentation
+    /// context for its interface; otherwise it goes through [`DcomClient::unmarshal`].
+    pub async fn unmarshal(&self, objref: &ObjRef) -> Result<ComObject> {
+        let std = *objref
+            .std()
+            .ok_or_else(|| Error::protocol("only standard OBJREFs can be unmarshaled"))?;
+        if std.oxid != self.exporter.oxid {
+            return self.dcom.unmarshal(objref).await;
+        }
+        self.ensure_context(objref.iid).await;
+        Ok(self.dcom.object(Arc::clone(&self.exporter), objref.iid, std))
+    }
+
+    /// Adds a presentation context for `iid` on the exporter connection if it has none.
+    async fn ensure_context(&self, iid: Uuid) {
+        let interface = SyntaxId::new(iid, 0, 0);
+        let mut client = self.exporter.client.lock().await;
+        if client.context(&interface).is_err() {
+            // IUnknown and the like need no context of their own: only their IPID matters.
+            if let Err(error) = client.alter_context(interface, false).await {
+                tracing::debug!(%iid, %error, "no presentation context for the interface");
+            }
+        }
     }
 
     /// Releases the references (`RemRelease`) and stops pinging the object.
@@ -395,7 +461,7 @@ impl Pinger {
                 client: None,
                 set_id: 0,
                 sequence: 0,
-                oids: BTreeSet::new(),
+                oids: BTreeMap::new(),
                 added: Vec::new(),
                 removed: Vec::new(),
             };
@@ -436,8 +502,8 @@ struct PingState {
     client: Option<RpcClient<TcpTransport>>,
     set_id: u64,
     sequence: u16,
-    /// The OIDs in the set, and the changes not sent yet.
-    oids: BTreeSet<u64>,
+    /// The OIDs in the set with the number of live `ComObject`s on each, and the changes not sent yet.
+    oids: BTreeMap<u64, usize>,
     added: Vec<u64>,
     removed: Vec<u64>,
 }
@@ -453,15 +519,21 @@ impl PingState {
                 command = commands.recv() => match command {
                     Some(PingCommand::Add(oid)) => {
                         // An OID is in the set once, however many interfaces share it.
-                        if self.oids.insert(oid) {
+                        let count = self.oids.entry(oid).or_insert(0);
+                        *count += 1;
+                        if *count == 1 {
                             self.removed.retain(|&o| o != oid);
                             self.added.push(oid);
                         }
                     }
                     Some(PingCommand::Remove(oid)) => {
-                        if self.oids.remove(&oid) {
-                            self.added.retain(|&o| o != oid);
-                            self.removed.push(oid);
+                        if let Some(count) = self.oids.get_mut(&oid) {
+                            *count -= 1;
+                            if *count == 0 {
+                                self.oids.remove(&oid);
+                                self.added.retain(|&o| o != oid);
+                                self.removed.push(oid);
+                            }
                         }
                     }
                     None => return,
@@ -477,7 +549,7 @@ impl PingState {
                             // Reconnect next time, and send the whole set again in a new ping set.
                             self.client = None;
                             self.set_id = 0;
-                            self.added = self.oids.iter().copied().collect();
+                            self.added = self.oids.keys().copied().collect();
                             self.removed.clear();
                         }
                     }

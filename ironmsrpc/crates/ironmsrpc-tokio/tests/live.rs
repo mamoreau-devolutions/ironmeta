@@ -112,6 +112,26 @@ async fn dcom_activation_and_pinging() {
     .await
     .expect("three pings");
 
+    // An OBJREF of the same object: unmarshaled on the shared connection, and through ResolveOxid2.
+    let objref = ironmsrpc_dcom::ObjRef {
+        iid: IID_IUNKNOWN,
+        kind: ironmsrpc_dcom::ObjRefKind::Standard {
+            std: *unknown.std_objref(),
+            resolver_address: ironmsrpc_dcom::DualStringArray::default(),
+        },
+    };
+    let shared = login.unmarshal(&objref).await.expect("unmarshal on the connection");
+    assert_eq!(shared.ipid(), unknown.ipid());
+    let resolved = dcom.unmarshal(&objref).await.expect("unmarshal through ResolveOxid2");
+    let again = resolved
+        .query_interface(IID_IUNKNOWN)
+        .await
+        .expect("QueryInterface on a new connection");
+    assert_eq!(again.oid(), login.oid());
+    again.release().await.expect("release");
+    // `shared` and `resolved` use the references of `unknown`: drop them without releasing.
+    drop((shared, resolved));
+
     unknown.release().await.expect("release IUnknown");
     login.release().await.expect("release IWbemLevel1Login");
 }
