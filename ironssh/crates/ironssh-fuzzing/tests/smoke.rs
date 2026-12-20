@@ -2,6 +2,12 @@
 //! them without cargo-fuzz.
 
 use ironssh_fuzzing::ORACLES;
+use ironssh_pdu::{
+    ChannelData, ChannelOpen, ChannelRequest, ChannelRequestKind, ChannelType, ChannelWindowAdjust, Message, NameList,
+    ServiceAccept, UserauthFailure, encode_vec,
+};
+use ironssh_sftp::extensions::ExtendedRequest;
+use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, Request, Response};
 
 /// A deterministic xorshift generator: the same inputs on every run.
 struct Rng(u64);
@@ -52,7 +58,80 @@ fn seeds() -> Vec<Vec<u8>> {
         packet.extend_from_slice(&vec![0; padding]);
         packet
     };
-    vec![
+    let messages: Vec<Message> = vec![
+        ServiceAccept {
+            service_name: "ssh-userauth".to_owned(),
+        }
+        .into(),
+        UserauthFailure {
+            authentications_that_can_continue: NameList::from(["publickey", "password"]),
+            partial_success: false,
+        }
+        .into(),
+        ChannelOpen {
+            sender_channel: 0,
+            initial_window_size: 2 << 20,
+            maximum_packet_size: 32 << 10,
+            channel_type: ChannelType::Session,
+        }
+        .into(),
+        Message::ChannelRequest(ChannelRequest {
+            recipient_channel: 0,
+            want_reply: true,
+            request: ChannelRequestKind::Exec {
+                command: "whoami".to_owned(),
+            },
+        }),
+        ChannelData {
+            recipient_channel: 0,
+            data: b"data".to_vec(),
+        }
+        .into(),
+        ChannelWindowAdjust {
+            recipient_channel: 0,
+            bytes_to_add: 1 << 20,
+        }
+        .into(),
+    ];
+    let sftp = [
+        Request::Open {
+            path: "/a".to_owned(),
+            flags: OpenFlags::READ,
+            attrs: FileAttributes::default(),
+        },
+        Request::Read {
+            handle: vec![1],
+            offset: 0,
+            len: 32 << 10,
+        },
+        ExtendedRequest::PosixRename {
+            from: "/a".to_owned(),
+            to: "/b".to_owned(),
+        }
+        .to_request()
+        .expect("seed"),
+    ]
+    .into_iter()
+    .map(|request| request.encode_packet(7).expect("seed")[4..].to_vec())
+    .chain([Response::Name(vec![NameEntry {
+        filename: "a".to_owned(),
+        longname: "-rw-r--r-- a".to_owned(),
+        attrs: FileAttributes::default(),
+    }])
+    .encode_packet(7)
+    .expect("seed")[4..]
+        .to_vec()]);
+    let mut seeds: Vec<Vec<u8>> = messages
+        .iter()
+        .map(|message| {
+            let bytes = encode_vec(message).expect("seed");
+            // A seed that no longer decodes would only test the error paths.
+            assert_eq!(&Message::decode_payload(&bytes).expect("seed decodes"), message);
+            bytes
+        })
+        .chain(sftp)
+        .collect();
+    seeds.extend([
         Vec::new(),
         kexinit,
         packet.clone(),
@@ -64,7 +143,8 @@ fn seeds() -> Vec<Vec<u8>> {
         vec![3, 0, 0, 0, 1, 0, 0, 0, 1, b'a', 0, 0, 0, 1, 0, 0, 0, 0],
         vec![101, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----\n".to_vec(),
-    ]
+    ]);
+    seeds
 }
 
 #[test]
