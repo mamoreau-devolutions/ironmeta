@@ -250,3 +250,37 @@ async fn interactive_shell_through_the_proxy() {
         );
     }
 }
+
+/// A server that stops reading a channel holds the client back through the proxy, instead of the proxy
+/// buffering everything the client writes.
+#[tokio::test]
+async fn a_stalled_server_holds_the_client_back() {
+    let upstream = || {
+        // This server never reopens a client's window: past its first 1 MiB, nothing more may come.
+        let mut server = common::server_config(&[]);
+        server.auto_window_adjust = false;
+        Some(Upstream {
+            stream: Box::new(common::spawn_server_with(server, None)),
+            config: common::injected_config(),
+        })
+    };
+    let (client, _) = common::connect_through_proxy_to(alice("proxy-pass"), Box::new(upstream), None).await;
+    let client = client.expect("login");
+    let mut channel = client.open_session().await.expect("session");
+    channel.exec("cat").await.expect("exec");
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&accepted);
+    let writer = tokio::spawn(async move {
+        let chunk = vec![0u8; 64 * 1024];
+        for _ in 0..256 {
+            channel.write(&chunk).await.expect("write");
+            counter.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let accepted = accepted.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(!writer.is_finished(), "all 16 MiB went through a stalled server");
+    // The server's window, the proxy's queue and the client's own window and queue: a few MiB at most.
+    assert!(accepted < 8 << 20, "{accepted} bytes accepted");
+    writer.abort();
+}

@@ -67,8 +67,8 @@ follow, data, EOF, close, `exit-status` and `exit-signal` are carried across; th
 and requests, and sees every byte each way (`ProxyFilter::data`: session recording). On a channel running the `sftp`
 subsystem, each SFTP request goes to `ProxyFilter::sftp_request` (a refused one is answered
 `SSH_FX_PERMISSION_DENIED` by the proxy and never reaches the server) and each response to `sftp_response`;
-a client SFTP stream that does not parse closes the channel. `sftp_mock`'s `through_the_proxy` checks it. Server
-data is credited upstream only as the client takes it. Not relayed yet: agent forwarding, `gssapi-with-mic`
+a client SFTP stream that does not parse closes the channel. `sftp_mock`'s `through_the_proxy` checks it. Data
+is credited to each side only as the other side takes it, so a slow reader holds the writer back. Not relayed yet: agent forwarding, `gssapi-with-mic`
 or agent keys upstream, keyboard-interactive towards the client. `tests/proxy.rs`: client -> proxy -> test
 server (injection, publickey to the proxy, refusals, 6 MiB down and 3 MiB echoed, local and remote
 forwarding) and, live, to the lab's OpenSSH (exec and SFTP).

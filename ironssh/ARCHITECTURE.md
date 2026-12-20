@@ -123,8 +123,9 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   channels by pairs (client-side number, upstream number); the client side's numbers are what the filter
   sees. A client channel is confirmed only once its upstream twin is open, and a request is answered with
   the upstream answer, so the client sees the real server's decisions unless the filter refuses first.
-  Upstream `auto_window_adjust` is off: server data is credited upstream once the client side's queue for
-  that channel (`ServerConnector::queued_len`) is under 1 MiB.
+  `auto_window_adjust` is off on both sides: server data is credited upstream once the client side's queue
+  for that channel (`ServerConnector::queued_len`) is under 1 MiB, and client data is credited to the client
+  once the upstream queue (`ClientConnector::pending_data`) is under 1 MiB.
 
 - One spawned task per connection owns the stream and the `ClientConnector`. `Client` and `Channel` send it
   commands over an unbounded channel, with a oneshot for each reply; it `select!`s between commands and

@@ -20,8 +20,8 @@
 //!
 //! Not relayed (yet): agent forwarding (`auth-agent-req@openssh.com` is refused), `gssapi-with-mic` and agent
 //! keys upstream (give the upstream [`Config`] passwords or private keys), keyboard-interactive towards the
-//! client. Data from the server is credited upstream only as the client takes it, so a slow client holds
-//! the server back; data from the client is not held back the same way yet.
+//! client. Data is credited to each side only as the other side takes it, so a slow reader holds the
+//! writer back rather than filling the proxy's memory.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -35,8 +35,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::{TokioError, TokioResult};
 
-/// Data queued towards the client above which the server's data is no longer credited upstream.
-const MAX_QUEUED_DOWNSTREAM: usize = 1 << 20;
+/// Data queued towards one side above which the other side's data is no longer credited.
+const MAX_QUEUED: usize = 1 << 20;
 const AGENT_REQUEST: &str = ironssh_connector::AUTH_AGENT_REQUEST;
 
 /// A byte stream for either side of the proxy.
@@ -133,6 +133,8 @@ struct Link {
     up_closed: bool,
     /// Server data passed to the client but not yet credited upstream.
     owed: usize,
+    /// Client data passed upstream but not yet credited to the client.
+    owed_down: usize,
     /// SFTP parsing, once the `sftp` subsystem is requested.
     sftp: Option<SftpInspector>,
 }
@@ -187,6 +189,7 @@ where
     F: ProxyFilter,
 {
     config.delegate = true;
+    config.auto_window_adjust = false;
     let mut relay = Relay {
         server: ServerConnector::new(config)?,
         filter,
@@ -349,6 +352,9 @@ impl<F: ProxyFilter> Relay<F> {
                 }
             }
             ServerEvent::Data { channel, data } | ServerEvent::ExtendedData { channel, data, .. } => {
+                if let Some(link) = self.link_by_down(channel) {
+                    link.owed_down += data.len();
+                }
                 if let Some(up) = self.link_by_down(channel).map(|link| link.up) {
                     self.filter.data(channel, Direction::ToServer, &data);
                     match self.inspect_sftp_requests(channel, &data)? {
@@ -408,6 +414,7 @@ impl<F: ProxyFilter> Relay<F> {
                         down_closed: false,
                         up_closed: false,
                         owed: 0,
+                        owed_down: 0,
                         sftp: None,
                     });
                 }
@@ -450,6 +457,7 @@ impl<F: ProxyFilter> Relay<F> {
                         down_closed: false,
                         up_closed: false,
                         owed: 0,
+                        owed_down: 0,
                         sftp: None,
                     }),
                     Err(_) => lenient(self.up()?.close_channel(channel))?,
@@ -546,15 +554,18 @@ impl<F: ProxyFilter> Relay<F> {
         }
     }
 
-    /// Credits upstream the server data the client has taken, for channels whose queue towards the client
-    /// is short enough.
+    /// Credits each side with the data passed on to the other, for channels whose queue on that other side
+    /// is short enough: a slow reader on either side holds the writer back instead of filling the proxy.
     fn credit_upstream(&mut self) -> TokioResult<()> {
         let Some(up) = self.up.as_mut() else {
             return Ok(());
         };
         for link in &mut self.links {
-            if link.owed > 0 && !link.up_closed && self.server.queued_len(link.down) < MAX_QUEUED_DOWNSTREAM {
+            if link.owed > 0 && !link.up_closed && self.server.queued_len(link.down) < MAX_QUEUED {
                 lenient(up.connector.consume(link.up, core::mem::take(&mut link.owed)))?;
+            }
+            if link.owed_down > 0 && !link.down_closed && up.connector.pending_data(link.up) < MAX_QUEUED {
+                self.server.consume(link.down, core::mem::take(&mut link.owed_down))?;
             }
         }
         Ok(())

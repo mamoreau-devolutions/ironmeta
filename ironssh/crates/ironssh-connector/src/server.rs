@@ -56,6 +56,9 @@ pub struct ServerConfig {
     /// [`ServerEvent::GlobalRequest`]) for the application to answer, instead of the fixed lists and
     /// behaviours above (which are then unused).
     pub delegate: bool,
+    /// Whether the client's window is reopened as data arrives (the default). When `false`, only
+    /// [`ServerConnector::consume`] reopens it: a proxy credits data once it passed it on.
+    pub auto_window_adjust: bool,
     /// Ciphers and MACs offered (the key exchange and host key algorithms are fixed).
     pub algorithms: Algorithms,
 }
@@ -71,6 +74,7 @@ impl ServerConfig {
             allow_tcpip_forward: false,
             allow_agent_forwarding: false,
             delegate: false,
+            auto_window_adjust: true,
             algorithms: Algorithms::default(),
         }
     }
@@ -732,6 +736,9 @@ impl ServerConnector {
             Message::ChannelExtendedData(data) => {
                 let id = data.recipient_channel;
                 self.channel_mut(id)?;
+                if self.config.auto_window_adjust {
+                    self.credit(id, data.data.len())?;
+                }
                 self.events.push_back(ServerEvent::ExtendedData {
                     channel: ChannelId(id),
                     data_type_code: data.data_type_code,
@@ -796,17 +803,10 @@ impl ServerConnector {
             }
             Message::ChannelData(data) => {
                 let id = data.recipient_channel;
-                let channel = self.channel_mut(id)?;
-                let len = u32::try_from(data.data.len()).unwrap_or(u32::MAX);
-                channel.consumed = channel.consumed.saturating_add(len);
+                self.channel_mut(id)?;
                 // Keep the client's window open: the application takes the data from the events.
-                if channel.consumed >= LOCAL_WINDOW / 2 {
-                    let bytes_to_add = core::mem::take(&mut channel.consumed);
-                    let remote_id = channel.remote_id;
-                    self.send(&Message::ChannelWindowAdjust(ChannelWindowAdjust {
-                        recipient_channel: remote_id,
-                        bytes_to_add,
-                    }))?;
+                if self.config.auto_window_adjust {
+                    self.credit(id, data.data.len())?;
                 }
                 self.events.push_back(ServerEvent::Data {
                     channel: ChannelId(id),
@@ -1157,6 +1157,30 @@ impl ServerConnector {
             want_reply,
             request,
         }))
+    }
+
+    /// Reopens the client's window by `len` bytes of channel data the application has taken, with
+    /// [`ServerConfig::auto_window_adjust`] off. An unknown or closed channel is ignored.
+    pub fn consume(&mut self, channel: ChannelId, len: usize) -> ConnectorResult<()> {
+        if self.channels.contains_key(&channel.0) {
+            self.credit(channel.0, len)?;
+        }
+        Ok(())
+    }
+
+    /// Counts consumed data and sends a window adjust once half the window is used.
+    fn credit(&mut self, id: u32, len: usize) -> ConnectorResult<()> {
+        let channel = self.channel_mut(id)?;
+        channel.consumed = channel.consumed.saturating_add(u32::try_from(len).unwrap_or(u32::MAX));
+        if channel.consumed >= LOCAL_WINDOW / 2 {
+            let bytes_to_add = core::mem::take(&mut channel.consumed);
+            let remote_id = channel.remote_id;
+            self.send(&Message::ChannelWindowAdjust(ChannelWindowAdjust {
+                recipient_channel: remote_id,
+                bytes_to_add,
+            }))?;
+        }
+        Ok(())
     }
 
     /// Bytes queued on a channel (standard output and error) that the client's window has not let out yet; 0
