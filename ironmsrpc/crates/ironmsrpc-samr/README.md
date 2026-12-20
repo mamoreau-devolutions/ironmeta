@@ -1,0 +1,19 @@
+# ironmsrpc-samr
+
+A read-only part of the Security Account Manager Remote Protocol ([MS-SAMR], interface `samr` v1.0) on top of
+IronMSRPC: `SamrConnect`, `SamrCloseHandle`, `SamrEnumerateDomainsInSamServer`,
+`SamrLookupDomainInSamServer`, `SamrOpenDomain` and `SamrEnumerateUsersInDomain`, with `RPC_SID`.
+
+The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
+default), `SamClient` makes the calls on an `ironmsrpc-tokio` connection, usually the `\PIPE\samr` named pipe.
+
+```rust,ignore
+let sam = SamClient::new(RpcClient::connect_pipe(&ipc, PIPE, Binder::new(BindConfig::new(vec![SAMR]))?).await?);
+let server = sam.connect(access::SAM_SERVER_CONNECT | access::SAM_SERVER_ENUMERATE_DOMAINS | access::SAM_SERVER_LOOKUP_DOMAIN).await?;
+for name in sam.enumerate_domains(&server).await? {
+    let sid = sam.lookup_domain(&server, &name).await?;
+    println!("{name}: {sid}");
+}
+```
+
+[MS-SAMR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-samr/
