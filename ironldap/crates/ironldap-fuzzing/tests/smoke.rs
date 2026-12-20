@@ -182,8 +182,107 @@ fn messages() -> Vec<LdapMessage> {
     ]
 }
 
+/// A DER element: tag, short or long length, contents.
+fn der(tag: u8, contents: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match u8::try_from(contents.len()) {
+        Ok(len) if len < 0x80 => out.push(len),
+        _ => {
+            let len = u16::try_from(contents.len()).unwrap();
+            out.push(0x82);
+            out.extend(len.to_be_bytes());
+        }
+    }
+    out.extend_from_slice(contents);
+    out
+}
+
+/// The two tokens of a SPNEGO exchange that offers Kerberos: a `NegTokenInit` with a Kerberos `AP-REQ` as its
+/// optimistic mechanism token (krb5 OID, token ID 01 00, then the `AP-REQ`, whose ticket and authenticator hold
+/// random ciphertext), then a `NegTokenResp` with the same token. sspi-rs's acceptor answers the first with
+/// accept-incomplete and parses the second as another `NegTokenInit`; mutations of both explore its SPNEGO and
+/// Kerberos token parsing.
+fn kerberos_spnego() -> [Vec<u8>; 2] {
+    const SPNEGO: [u8; 8] = [0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02];
+    const KRB5: [u8; 11] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
+    let integer = |value: u8| [0x02, 0x01, value];
+    // EncryptedData: AES256-CTS-HMAC-SHA1-96 (18), key version 2, ciphertext.
+    let encrypted = der(
+        0x30,
+        &[
+            der(0xa0, &integer(18)),
+            der(0xa1, &integer(2)),
+            der(0xa2, &der(0x04, &[0x55; 48])),
+        ]
+        .concat(),
+    );
+    let sname = der(
+        0x30,
+        &[
+            der(0xa0, &integer(2)),
+            der(
+                0xa1,
+                &der(0x30, &[der(0x1b, b"ldap"), der(0x1b, b"dc.example.com")].concat()),
+            ),
+        ]
+        .concat(),
+    );
+    let ticket = der(
+        0x61,
+        &der(
+            0x30,
+            &[
+                der(0xa0, &integer(5)),
+                der(0xa1, &der(0x1b, b"EXAMPLE.COM")),
+                der(0xa2, &sname),
+                der(0xa3, &encrypted),
+            ]
+            .concat(),
+        ),
+    );
+    let ap_req = der(
+        0x6e,
+        &der(
+            0x30,
+            &[
+                der(0xa0, &integer(5)),
+                der(0xa1, &integer(14)),
+                der(0xa2, &[0x03, 0x05, 0x00, 0x20, 0x00, 0x00, 0x00]),
+                der(0xa3, &ticket),
+                der(0xa4, &encrypted),
+            ]
+            .concat(),
+        ),
+    );
+    let mech_token = der(0x60, &[KRB5.as_slice(), &[0x01, 0x00], &ap_req].concat());
+    // The acceptor answers the init with accept-incomplete; the `AP-REQ` then goes in a `NegTokenResp`.
+    let response = der(0xa1, &der(0x30, &der(0xa2, &der(0x04, &mech_token))));
+    let init = der(
+        0x30,
+        &[der(0xa0, &der(0x30, &KRB5)), der(0xa2, &der(0x04, &mech_token))].concat(),
+    );
+    let init = der(0x60, &[SPNEGO.as_slice(), &der(0xa0, &init)].concat());
+    [init, response]
+}
+
 fn message_seeds() -> Vec<Vec<u8>> {
-    messages().iter().map(|m| encode_vec(m).unwrap()).collect()
+    let [init, response] = kerberos_spnego();
+    let bind = |id, token| {
+        LdapMessage::new(
+            id,
+            ProtocolOp::BindRequest(BindRequest::sasl("GSS-SPNEGO", Some(token))),
+        )
+    };
+    let mut seeds: Vec<Vec<u8>> = messages().iter().map(|m| encode_vec(m).unwrap()).collect();
+    // A Kerberos bind in two messages, as one seed so that the server sees both.
+    seeds.push(
+        [
+            encode_vec(&bind(12, init)).unwrap(),
+            encode_vec(&bind(13, response)).unwrap(),
+        ]
+        .concat(),
+    );
+    seeds
 }
 
 #[test]

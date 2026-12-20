@@ -125,8 +125,14 @@ pub fn server(data: &[u8]) {
                     ("member", vec!["CN=a", "CN=b", "CN=c"]),
                 ],
             );
+        // Kerberos next to NTLM, so that SPNEGO tokens also reach the Kerberos acceptor (any key will do: no
+        // ticket decrypts, but every token is parsed).
         let config = ironldap_server::ServerConfig {
             max_value_range: 2,
+            kerberos: Some(ironldap_server::KerberosService::new(
+                "ldap/dc.example.com",
+                vec![0x11; 32],
+            )),
             ..ironldap_server::ServerConfig::default()
         };
         let server = ironldap_server::Server::new(directory, config);
