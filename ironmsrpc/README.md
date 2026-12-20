@@ -29,7 +29,7 @@ background pinging). The first interface crates are read-only `svcctl` (`ironmsr
 ## Testing
 
 ```sh
-cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even -p ironmsrpc-tsch
+cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even -p ironmsrpc-tsch -p ironmsrpc-drsr
 ```
 
 The tests check round trips and known byte layouts: the examples of [MS-RPCE] section 4 (`RPC_UNICODE_STRING`,
@@ -101,6 +101,7 @@ doing anything unless configured:
 | `ironmsrpc-nrpc` | [MS-NRPC] Netlogon without a secure channel: locate a DC, the site, the domain trusts |
 | `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records |
 | `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`, read-only: folders, tasks, task XML, last run |
+| `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without replication: DsBind, name cracking, domain controller information |
 | `ironmsrpc` | meta crate |
 
 ## License
@@ -125,3 +126,4 @@ option.
 [MS-NRPC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nrpc/
 [MS-EVEN]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-even/
 [MS-TSCH]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tsch/
+[MS-DRSR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-drsr/
