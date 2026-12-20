@@ -1671,7 +1671,11 @@ dependencies = [
  "ironssh-pdu",
  "ironssh-sftp",
  "picky",
+ "picky-krb",
+ "rustls",
+ "rustls-native-certs",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
