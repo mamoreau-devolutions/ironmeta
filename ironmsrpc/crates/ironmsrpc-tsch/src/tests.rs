@@ -1,0 +1,55 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use ironmsrpc_ndr::{NdrEncoder, NdrSyntax, WideString};
+
+use crate::{EnumResponse, SystemTime, enum_stub, get_last_run_info_response, hresult, retrieve_task_response};
+
+#[test]
+fn enumeration() {
+    let stub = enum_stub(NdrSyntax::Ndr20, "\\", 0, 0, 256).unwrap();
+    // The path as a [string] array (2 characters with the terminator), then flags, start index, count.
+    assert_eq!(&stub[..12], &[2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
+    assert_eq!(&stub[16..], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]);
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&2u32).unwrap();
+        e.write_value(&2u32).unwrap();
+        e.write_value(&Some(vec![
+            Some(WideString::from("Microsoft")),
+            Some(WideString::from("Other")),
+        ]))
+        .unwrap();
+        e.write_value(&hresult::S_FALSE).unwrap();
+        let response = EnumResponse::from_stub(syntax, &e.into_inner()).unwrap();
+        assert_eq!(response.names, ["Microsoft", "Other"]);
+        assert_eq!((response.start_index, response.hresult), (2, hresult::S_FALSE));
+    }
+}
+
+#[test]
+fn task_and_last_run() {
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&Some(WideString::from("<?xml version=\"1.0\"?><Task/>")))
+            .unwrap();
+        e.write_value(&0u32).unwrap();
+        let (xml, status) = retrieve_task_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!(status, 0);
+        assert!(xml.unwrap().contains("<Task"));
+
+        let time = SystemTime {
+            year: 2026,
+            month: 12,
+            day: 20,
+            ..SystemTime::default()
+        };
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&time).unwrap();
+        e.write_value(&0u32).unwrap();
+        e.write_value(&0u32).unwrap();
+        assert_eq!(
+            get_last_run_info_response(syntax, &e.into_inner()).unwrap(),
+            (time, 0, 0)
+        );
+    }
+}
