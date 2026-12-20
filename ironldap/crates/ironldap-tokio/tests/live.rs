@@ -1,8 +1,8 @@
-//! Live tests of the client against an Active Directory domain controller: NTLM with a sealing layer and a paged
-//! search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with a simple bind, and LDAPS with
-//! the channel binding, referrals, the global catalog (port 3268), and, on objects the tests create and delete, password resets and changes,
-//! DirSync, change notifications, attribute scoped queries, extended DNs, permissive modifies, tree deletes and
-//! the restore of deleted objects.
+//! Live tests of the client against an Active Directory domain controller: NTLM with a sealing layer and a
+//! paged search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with
+//! a simple bind, LDAPS with the channel binding, referrals, the global catalog (port 3268), and, on objects the
+//! tests create and delete, password resets and changes, DirSync, change notifications, attribute scoped
+//! queries, extended DNs, permissive modifies, tree deletes and the restore of deleted objects.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
