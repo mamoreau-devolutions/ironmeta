@@ -186,6 +186,20 @@ pub fn server_request(data: &[u8]) {
     let Ok(request) = core::str::from_utf8(data) else {
         return;
     };
+    // What a proxy reads of the request, and its rewrites: a rewritten envelope still parses, with the new
+    // text in place.
+    if let Ok(info) = ironwmi_wsman::inspect::RequestInfo::parse(request) {
+        let _ = ironwmi_wsman::inspect::fault_envelope(&info.message_id, &ironwmi_wsman::inspect::access_denied("x"));
+        if let Some(rewritten) =
+            ironwmi_wsman::inspect::replace_text(request, &["Header", "To"], "http://upstream/wsman")
+        {
+            let reread = ironwmi_wsman::inspect::RequestInfo::parse(&rewritten);
+            assert!(
+                reread.is_ok_and(|r| r.to == "http://upstream/wsman"),
+                "rewrite broke {request:?}"
+            );
+        }
+    }
     let mut repository = ironwmi_server::Repository::new();
     repository.add(
         "root\\cimv2",

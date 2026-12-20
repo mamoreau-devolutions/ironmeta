@@ -1,0 +1,505 @@
+//! What a WS-Management request asks, read from its envelope, for a proxy or a gateway to check before it
+//! forwards the request; and the envelopes it answers with when it refuses one.
+//!
+//! ```
+//! use ironwmi_wsman::inspect::{Operation, RequestInfo};
+//! use ironwmi_wsman::{Settings, request};
+//!
+//! let envelope = request::enumerate_wql("root\\cimv2", "SELECT * FROM Win32_Process", 32)
+//!     .envelope(&Settings::new("http://server:5985/wsman"), "uuid:1");
+//! let info = RequestInfo::parse(&envelope).unwrap();
+//! assert_eq!(info.operation, Operation::Enumerate);
+//! assert_eq!(info.namespace.as_deref(), Some("root/cimv2"));
+//! assert_eq!(info.query(), Some("SELECT * FROM Win32_Process"));
+//! ```
+
+use core::fmt::Write as _;
+
+use crate::cim::Reference;
+use crate::request::{
+    ASSOCIATION_DIALECT, AssociationFilter, AssociationKind, WMI_RESOURCE_PREFIX, WQL_DIALECT, action, ns,
+};
+use crate::xml::{Element, escape, parse};
+use crate::{Error, Fault, Result};
+
+/// The WS-Management operation of a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Operation {
+    Get,
+    Put,
+    Create,
+    Delete,
+    Enumerate,
+    Pull,
+    Release,
+    Subscribe,
+    Unsubscribe,
+    /// A method call: the method name, the last segment of the action.
+    Invoke(String),
+    /// `Identify` (DSP0226 11), whose envelope has no action.
+    Identify,
+    /// Any other action (WS-Eventing `Renew`, shell actions, ...).
+    Other,
+}
+
+impl Operation {
+    /// Whether the operation only reads: `Get`, `Enumerate`, `Pull`, `Release`, `Identify`. Methods,
+    /// subscriptions and writes are not.
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Get | Self::Enumerate | Self::Pull | Self::Release | Self::Identify
+        )
+    }
+}
+
+/// The filter of an `Enumerate` or a `Subscribe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestFilter {
+    /// A WQL query (data or event query).
+    Wql(String),
+    /// An association filter (DSP0227 8.2): the object, and the conditions.
+    Association {
+        kind: AssociationKind,
+        object: Reference,
+        filter: AssociationFilter,
+    },
+    /// Another dialect, with the filter's text.
+    Other { dialect: String, text: String },
+}
+
+/// What a request asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestInfo {
+    /// The `a:Action` URI.
+    pub action: String,
+    pub operation: Operation,
+    /// The `w:ResourceURI`.
+    pub resource_uri: String,
+    /// For a WMI resource URI, the namespace with `/` separators (`root/cimv2`) ...
+    pub namespace: Option<String>,
+    /// ... and the class (`*` for a namespace-wide query).
+    pub class: Option<String>,
+    /// The `w:SelectorSet`, by name; a reference-valued selector as the object path it refers to.
+    pub selectors: Vec<(String, String)>,
+    pub filter: Option<RequestFilter>,
+    /// The input parameters of a method call, by name, in their text form (an embedded object or a
+    /// reference as its XML text content).
+    pub arguments: Vec<(String, String)>,
+    /// The `a:MessageID`, which a refusal relates to.
+    pub message_id: String,
+    /// The `a:To` address.
+    pub to: String,
+}
+
+impl RequestInfo {
+    /// Reads the request envelope `envelope`.
+    pub fn parse(envelope: &str) -> Result<Self> {
+        let envelope = parse(envelope)?;
+        let header = envelope
+            .child("Header")
+            .ok_or_else(|| Error::Xml("no s:Header".to_owned()))?;
+        let body = envelope
+            .child("Body")
+            .ok_or_else(|| Error::Xml("no s:Body".to_owned()))?;
+        let text = |name: &str| header.child(name).map(|e| e.text.trim().to_owned()).unwrap_or_default();
+        let action = text("Action");
+        let resource_uri = text("ResourceURI");
+        let (namespace, class) = match resource_uri
+            .strip_prefix(WMI_RESOURCE_PREFIX)
+            .and_then(|path| path.rsplit_once('/'))
+        {
+            Some((namespace, class)) => (Some(namespace.to_owned()), Some(class.to_owned())),
+            None => (None, None),
+        };
+        let selectors = header
+            .child("SelectorSet")
+            .map(|set| {
+                set.children_named("Selector")
+                    .map(|s| {
+                        let value = s
+                            .child("EndpointReference")
+                            .and_then(Reference::from_element)
+                            .map_or_else(|| s.text.clone(), |r| r.to_path());
+                        (s.attribute("Name").unwrap_or_default().to_owned(), value)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let operation = match action.as_str() {
+            "" if body.child("Identify").is_some() => Operation::Identify,
+            action::GET => Operation::Get,
+            action::PUT => Operation::Put,
+            action::CREATE => Operation::Create,
+            action::DELETE => Operation::Delete,
+            action::ENUMERATE => Operation::Enumerate,
+            action::PULL => Operation::Pull,
+            action::RELEASE => Operation::Release,
+            action::SUBSCRIBE => Operation::Subscribe,
+            action::UNSUBSCRIBE => Operation::Unsubscribe,
+            other => match other
+                .strip_prefix(resource_uri.as_str())
+                .and_then(|m| m.strip_prefix('/'))
+            {
+                Some(method) if !resource_uri.is_empty() && !method.is_empty() && !method.contains('/') => {
+                    Operation::Invoke(method.to_owned())
+                }
+                _ => Operation::Other,
+            },
+        };
+        let filter = match operation {
+            Operation::Enumerate => body.path(&["Enumerate", "Filter"]).map(read_filter),
+            Operation::Subscribe => body.path(&["Subscribe", "Filter"]).map(read_filter),
+            _ => None,
+        };
+        let arguments = match &operation {
+            Operation::Invoke(method) => body
+                .child(&format!("{method}_INPUT"))
+                .map(|input| {
+                    input
+                        .children
+                        .iter()
+                        .map(|argument| (argument.name.clone(), element_text(argument)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        Ok(Self {
+            action,
+            operation,
+            resource_uri,
+            namespace,
+            class,
+            selectors,
+            filter,
+            arguments,
+            message_id: text("MessageID"),
+            to: text("To"),
+        })
+    }
+
+    /// The WQL text of a query or event subscription.
+    pub fn query(&self) -> Option<&str> {
+        match &self.filter {
+            Some(RequestFilter::Wql(query)) => Some(query),
+            _ => None,
+        }
+    }
+
+    /// The value of the selector `name` (ASCII case-insensitive, as WMI key names are).
+    pub fn selector(&self, name: &str) -> Option<&str> {
+        self.selectors
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// The text of `element` and of its descendants, in document order.
+fn element_text(element: &Element) -> String {
+    let mut text = element.text.clone();
+    for child in &element.children {
+        text.push_str(&element_text(child));
+    }
+    text
+}
+
+fn read_filter(filter: &Element) -> RequestFilter {
+    let dialect = filter.attribute("Dialect").unwrap_or(WQL_DIALECT);
+    if dialect.eq_ignore_ascii_case(WQL_DIALECT) {
+        return RequestFilter::Wql(filter.text.trim().to_owned());
+    }
+    if dialect == ASSOCIATION_DIALECT {
+        for (name, kind) in [
+            ("AssociatedInstances", AssociationKind::Associators),
+            ("AssociationInstances", AssociationKind::References),
+        ] {
+            let Some(element) = filter.child(name) else { continue };
+            let Some(object) = element.child("Object").and_then(Reference::from_element) else {
+                continue;
+            };
+            let condition = |name: &str| element.child(name).map(|e| e.text.trim().to_owned());
+            return RequestFilter::Association {
+                kind,
+                object,
+                filter: AssociationFilter {
+                    association_class: condition("AssociationClassName"),
+                    role: condition("Role"),
+                    result_class: condition("ResultClassName"),
+                    result_role: condition("ResultRole"),
+                },
+            };
+        }
+    }
+    RequestFilter::Other {
+        dialect: dialect.to_owned(),
+        text: element_text(filter),
+    }
+}
+
+/// The `w:AccessDenied` fault ([MS-WSMV] 2.2.4.x, `ERROR_ACCESS_DENIED`) a refused request is answered with.
+pub fn access_denied(reason: &str) -> Fault {
+    Fault {
+        code: "s:Sender".to_owned(),
+        subcode: Some("w:AccessDenied".to_owned()),
+        reason: reason.to_owned(),
+        wsman_code: Some(5),
+        message: None,
+    }
+}
+
+/// The envelope of `fault`, in reply to the request whose `a:MessageID` is `relates_to`.
+pub fn fault_envelope(relates_to: &str, fault: &Fault) -> String {
+    let mut x = format!(
+        r#"<s:Envelope xmlns:s="{}" xmlns:a="{}" xmlns:w="{}"><s:Header><a:Action>{}</a:Action><a:MessageID>uuid:{}</a:MessageID><a:RelatesTo>{}</a:RelatesTo></s:Header><s:Body><s:Fault><s:Code><s:Value>{}</s:Value>"#,
+        ns::SOAP,
+        ns::ADDRESSING,
+        ns::WSMAN,
+        "http://schemas.dmtf.org/wbem/wsman/1/wsman/fault",
+        message_number(relates_to),
+        escape(relates_to),
+        escape(&fault.code)
+    );
+    if let Some(subcode) = &fault.subcode {
+        let _ = write!(x, "<s:Subcode><s:Value>{}</s:Value></s:Subcode>", escape(subcode));
+    }
+    let _ = write!(
+        x,
+        r#"</s:Code><s:Reason><s:Text xml:lang="en-US">{}</s:Text></s:Reason>"#,
+        escape(&fault.reason)
+    );
+    if let Some(code) = fault.wsman_code {
+        let _ = write!(
+            x,
+            r#"<s:Detail><f:WSManFault xmlns:f="http://schemas.microsoft.com/wbem/wsman/1/wsmanfault" Code="{code}"><f:Message>{}</f:Message></f:WSManFault></s:Detail>"#,
+            escape(fault.message.as_deref().unwrap_or(&fault.reason))
+        );
+    }
+    x.push_str("</s:Fault></s:Body></s:Envelope>");
+    x
+}
+
+/// A message ID for a reply, derived from the request's (no randomness needed: it only has to differ from
+/// it).
+fn message_number(relates_to: &str) -> String {
+    let hash = relates_to.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!(
+        "{:08X}-{:04X}-{:04X}-{:04X}-{:012X}",
+        hash >> 32,
+        (hash >> 16) & 0xffff,
+        hash & 0xffff,
+        (hash >> 48) & 0xffff,
+        hash & 0xffff_ffff_ffff
+    )
+}
+
+/// Replaces the text of the element at `path` (local names below the envelope's root, such as
+/// `["Header", "To"]` or `["Body", "Enumerate", "Filter"]`) by `text` (escaped), for a proxy that rewrites a
+/// request. At each step the first child of that name is taken, as [`RequestInfo::parse`] reads it, so what
+/// was checked is what gets rewritten; comments and CDATA are not mistaken for elements. The element must
+/// hold text only. `None` when there is no such element, or when the document is not well-formed up to it.
+pub fn replace_text(envelope: &str, path: &[&str], text: &str) -> Option<String> {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    fn local(name: &str) -> Option<&str> {
+        Some(name.rsplit(':').next().unwrap_or(name))
+    }
+
+    if path.is_empty() {
+        return None;
+    }
+    let mut reader = Reader::from_str(envelope);
+    let position = |reader: &Reader<&[u8]>| usize::try_from(reader.buffer_position()).ok();
+    // The depth below the root of the current element (0: the root), and how many steps of `path` the open
+    // elements match.
+    let mut depth = 0usize;
+    let mut matched = 0usize;
+    let mut root_seen = false;
+    loop {
+        let before = position(&reader)?;
+        let event = reader.read_event().ok()?;
+        let after = position(&reader)?;
+        match event {
+            Event::Start(_) if !root_seen => root_seen = true,
+            Event::Empty(_) if !root_seen => return None,
+            Event::Start(e) => {
+                depth += 1;
+                if depth == matched + 1 && local(e.name().as_ref())? == path[matched] {
+                    matched += 1;
+                    if matched == path.len() {
+                        // The content runs to the end tag; refused if it holds an element.
+                        loop {
+                            let end = position(&reader)?;
+                            match reader.read_event().ok()? {
+                                Event::Start(_) | Event::Empty(_) | Event::Eof => return None,
+                                Event::End(_) => {
+                                    let mut out = String::with_capacity(envelope.len() + text.len());
+                                    out.push_str(envelope.get(..after)?);
+                                    out.push_str(&escape(text));
+                                    out.push_str(envelope.get(end..)?);
+                                    return Some(out);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Event::Empty(e) => {
+                if depth == matched && local(e.name().as_ref())? == path[matched] {
+                    if matched + 1 != path.len() {
+                        // The first element of this step has no children.
+                        return None;
+                    }
+                    let raw = envelope.get(before..after)?;
+                    let name = e.name();
+                    let qname: &str = name.as_ref();
+                    let mut out = String::with_capacity(envelope.len() + text.len() + qname.len() + 3);
+                    out.push_str(envelope.get(..before)?);
+                    out.push_str(raw.strip_suffix("/>")?.trim_end());
+                    let _ = write!(out, ">{}</{qname}>", escape(text));
+                    out.push_str(envelope.get(after..)?);
+                    return Some(out);
+                }
+            }
+            Event::End(_) => {
+                // The first element of a step ended without the next step: as parse reads it, there is none.
+                if depth == 0 || depth == matched {
+                    return None;
+                }
+                depth -= 1;
+            }
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request::{self, Settings};
+    use crate::{Value, response};
+
+    fn envelope(request: &request::Request) -> String {
+        request.envelope(&Settings::new("http://proxy:5985/wsman"), "uuid:42")
+    }
+
+    #[test]
+    fn operations() {
+        let service = crate::wmi_resource_uri("root\\cimv2", "Win32_Service");
+        let get = RequestInfo::parse(&envelope(&request::get(&service, &[("Name", "WinRM")]))).unwrap();
+        assert_eq!(get.operation, Operation::Get);
+        assert_eq!(get.class.as_deref(), Some("Win32_Service"));
+        assert_eq!(get.selector("name"), Some("WinRM"));
+        assert_eq!(get.message_id, "uuid:42");
+        assert_eq!(get.to, "http://proxy:5985/wsman");
+        assert!(get.operation.is_read_only());
+
+        let process = crate::wmi_resource_uri("root\\cimv2", "Win32_Process");
+        let invoke = RequestInfo::parse(&envelope(&request::invoke(
+            &process,
+            &[],
+            "Create",
+            &[("CommandLine", Value::Text("notepad.exe".into()))],
+        )))
+        .unwrap();
+        assert_eq!(invoke.operation, Operation::Invoke("Create".into()));
+        assert_eq!(invoke.arguments, [("CommandLine".to_owned(), "notepad.exe".to_owned())]);
+        assert!(!invoke.operation.is_read_only());
+
+        let environment = crate::wmi_resource_uri("root\\cimv2", "Win32_Environment");
+        let delete = RequestInfo::parse(&envelope(&request::delete(
+            &environment,
+            &[("Name", "X"), ("UserName", "<SYSTEM>")],
+        )))
+        .unwrap();
+        assert_eq!(delete.operation, Operation::Delete);
+        assert_eq!(delete.selector("UserName"), Some("<SYSTEM>"));
+
+        let subscribe = RequestInfo::parse(&envelope(&request::subscribe_wql(
+            "root\\cimv2",
+            "SELECT * FROM __InstanceCreationEvent WITHIN 1",
+        )))
+        .unwrap();
+        assert_eq!(subscribe.operation, Operation::Subscribe);
+        assert_eq!(
+            subscribe.query(),
+            Some("SELECT * FROM __InstanceCreationEvent WITHIN 1")
+        );
+
+        let identify = RequestInfo::parse(&request::identify_envelope()).unwrap();
+        assert_eq!(identify.operation, Operation::Identify);
+    }
+
+    #[test]
+    fn association_filters() {
+        let object = Reference::new("root\\cimv2", "Win32_Service", &[("Name", "Winmgmt")]);
+        let filter = AssociationFilter {
+            association_class: Some("Win32_DependentService".into()),
+            role: Some("Dependent".into()),
+            ..AssociationFilter::default()
+        };
+        let request = request::enumerate_associated("root\\cimv2", &object, AssociationKind::Associators, &filter, 10);
+        let info = RequestInfo::parse(&envelope(&request)).unwrap();
+        let Some(RequestFilter::Association {
+            kind,
+            object: read,
+            filter: conditions,
+        }) = info.filter
+        else {
+            panic!("{:?}", info.filter)
+        };
+        assert_eq!(kind, AssociationKind::Associators);
+        assert_eq!(read.to_path(), object.to_path());
+        assert_eq!(conditions, filter);
+    }
+
+    #[test]
+    fn refusals_and_rewrites() {
+        let Err(Error::Fault(fault)) = response::body(&fault_envelope("uuid:42", &access_denied("not allowed <here>")))
+        else {
+            panic!("not a fault")
+        };
+        assert_eq!(fault.subcode.as_deref(), Some("w:AccessDenied"));
+        assert_eq!(fault.reason, "not allowed <here>");
+
+        let original = envelope(&request::enumerate_wql("root\\cimv2", "SELECT * FROM Win32_Process", 5));
+        let filter = ["Body", "Enumerate", "Filter"];
+        let rewritten = replace_text(&original, &filter, "SELECT Name FROM Win32_Process WHERE Handle = '4'").unwrap();
+        let info = RequestInfo::parse(&rewritten).unwrap();
+        assert_eq!(info.query(), Some("SELECT Name FROM Win32_Process WHERE Handle = '4'"));
+        let moved = replace_text(&rewritten, &["Header", "To"], "http://server:5985/wsman").unwrap();
+        assert_eq!(RequestInfo::parse(&moved).unwrap().to, "http://server:5985/wsman");
+        assert_eq!(replace_text(&original, &["Header"], "x"), None, "not text only");
+        assert_eq!(replace_text(&original, &["Header", "NoSuchElement"], "x"), None);
+        let empty = replace_text("<a><b:OptimizeEnumeration/></a>", &["OptimizeEnumeration"], "1").unwrap();
+        assert_eq!(empty, "<a><b:OptimizeEnumeration>1</b:OptimizeEnumeration></a>");
+
+        // A decoy in a comment, in CDATA or in a second Header is not what gets rewritten.
+        let decoy = "<s:E><!-- <s:Header><a:To>decoy</a:To></s:Header> --><s:Header><x/><a:To><![CDATA[<a:To>]]>real</a:To></s:Header><s:Header><a:To>second</a:To></s:Header><s:Body/></s:E>";
+        let rewritten = replace_text(decoy, &["Header", "To"], "new").unwrap();
+        assert_eq!(
+            rewritten,
+            "<s:E><!-- <s:Header><a:To>decoy</a:To></s:Header> --><s:Header><x/><a:To>new</a:To></s:Header><s:Header><a:To>second</a:To></s:Header><s:Body/></s:E>"
+        );
+        assert_eq!(RequestInfo::parse(&rewritten).unwrap().to, "new");
+        // Only in a later Header: parse reads the first one, which has none.
+        assert_eq!(
+            replace_text("<E><Header/><Header><To>x</To></Header></E>", &["Header", "To"], "y"),
+            None
+        );
+        assert_eq!(
+            replace_text(
+                "<E><Header><Y/></Header><Header><To>x</To></Header></E>",
+                &["Header", "To"],
+                "y"
+            ),
+            None
+        );
+    }
+}

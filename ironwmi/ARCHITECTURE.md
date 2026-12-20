@@ -171,3 +171,26 @@ message and SPNEGO otherwise. sspi-rs checks the NTLMv2 response with the user n
 credentials handle, so before the AUTHENTICATE message the server puts there those of the message (with the
 password of the matching account). Over HTTPS the acceptor gets the `tls-server-end-point` bindings of the
 server certificate, so the NTLM check of the client's channel binding hash is tested too.
+
+The HTTP and authentication layer answers through a `Service` / `Session` pair: the repository's `Responder` is
+one session per connection, and `WinRmServer::bind_service` puts anything else behind the same layer.
+
+## Proxy
+
+WinRM protects its messages (message encryption over HTTP, TLS over HTTPS), so a proxy that inspects requests
+terminates both sides. The pieces are separate so that a gateway can take only those it needs:
+
+- `ironwmi_wsman::inspect` (sans-I/O): `RequestInfo::parse` reads the operation, resource URI (namespace and
+  class), selectors, WQL text or association filter, method name and arguments of a request envelope;
+  `fault_envelope` / `access_denied` build the refusal; `replace_text` rewrites a text element in place
+  (the rest of the envelope is forwarded byte for byte).
+- `WinRmClient::forward` sends an envelope as it is and returns the response as it is, faults included, with
+  the client's reconnects.
+- `ironwmi-proxy`: a `Session` per client connection that checks each request with a `Policy`
+  (`Allow` / `Deny` / `Rewrite`, and a look at each response), rewrites `a:To`, and forwards on a
+  `WinRmClient` that `Upstream` builds for the authenticated user, with the proxy's credentials for the
+  server (credential injection). The server connection opens at the first request, so a refused first request
+  costs no upstream authentication.
+
+Client-side authentication is ironwmi-server's NTLM acceptor; Kerberos and HTTPS on the client side would come
+with a production acceptor.

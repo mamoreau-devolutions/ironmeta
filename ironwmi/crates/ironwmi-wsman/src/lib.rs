@@ -3,6 +3,7 @@
 pub mod cim;
 pub mod encryption;
 mod error;
+pub mod inspect;
 pub mod request;
 pub mod response;
 pub mod schema;

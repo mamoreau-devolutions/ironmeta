@@ -482,6 +482,19 @@ impl WinRmClient {
             .await
     }
 
+    /// Sends the request envelope `envelope` as it is, and returns the response envelope as it is, faults
+    /// included: for a proxy that relays requests, after checking them with
+    /// [`RequestInfo`](ironwmi_wsman::inspect::RequestInfo). Give the envelope the `a:To` of
+    /// [`WinRmClient::endpoint`] (see [`replace_text`](ironwmi_wsman::inspect::replace_text)).
+    pub async fn forward(&mut self, envelope: &str) -> Result<String> {
+        self.send_envelope(envelope.as_bytes().to_vec()).await
+    }
+
+    /// The address requests go to, such as `http://server:5985/wsman`.
+    pub fn endpoint(&self) -> &str {
+        &self.settings.to
+    }
+
     /// What the server is (`Identify`, DSP0226 11), asked on the authenticated connection: WinRM then gives
     /// its OS version and the enabled security profiles. [`identify`] asks without credentials.
     pub async fn identify(&mut self) -> Result<Identity> {

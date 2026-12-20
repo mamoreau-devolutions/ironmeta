@@ -1,0 +1,36 @@
+[package]
+name = "ironwmi-proxy"
+version = "0.1.0"
+readme = "README.md"
+description = "WinRM (WS-Management) proxy building blocks: terminate, inspect and filter, then forward with other credentials"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["wmi", "winrm", "wsman", "proxy"]
+categories = ["network-programming"]
+# Not published until the client-side authentication is complete (NTLM only, through ironwmi-server).
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ironwmi-server = { workspace = true } # public
+ironwmi-tokio = { workspace = true, features = ["winrm"] } # public
+ironwmi-wsman = { workspace = true } # public
+tokio = { workspace = true, features = ["sync"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+
+[features]
+# HTTPS upstreams.
+tls = ["ironwmi-tokio/winrm-tls"]
+# CredSSP upstreams.
+credssp = ["ironwmi-tokio/winrm-credssp"]
+
+[lints]
+workspace = true

@@ -48,6 +48,7 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 | `ironwmi-cli` | `ironwmi` command-line client: query, get, call and watch over DCOM, WinRM, HTTPS or CredSSP (implemented) |
 | `ironwmi-fuzzing` | fuzzing oracles (objects, DCOM and WS-Man responses, the test server), run on stable in CI; cargo-fuzz targets in `fuzz/` |
 | `ironwmi-server` | in-memory WinRM server for tests: NTLM with message encryption, transfer, enumeration with WQL, methods, events (implemented) |
+| `ironwmi-proxy` | WinRM proxy building blocks: terminate, inspect and filter each request (`Policy`), forward with injected credentials (implemented, NTLM on the client side) |
 | `ironwmi-tokio` | Tokio client over DCOM (implemented) and over WinRM (feature `winrm`: NTLM, Kerberos, Negotiate or CredSSP with `winrm-credssp`; HTTP with message encryption or HTTPS with `winrm-tls`;
 queries, `Get` / `Put` / `Create` / `Delete`, methods) |
 | `ironwmi` | meta crate: re-exports `ironwmi-tokio` |

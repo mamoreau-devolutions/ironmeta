@@ -1,0 +1,240 @@
+//! A client through the proxy to ironwmi-server, and to a Windows server when the live variables are set.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ironwmi_proxy::{AllowAll, Decision, Policy, WinRmProxy};
+use ironwmi_server::{Repository, ServerConfig, WinRmServer};
+use ironwmi_tokio::wsman::inspect::{Operation, RequestInfo, replace_text};
+use ironwmi_tokio::wsman::{Instance, Value};
+use ironwmi_tokio::{Credentials, Error, WinRmClient, WinRmConnector};
+
+const NAMESPACE: &str = "root\\cimv2";
+
+async fn server() -> WinRmServer {
+    let mut repository = Repository::new();
+    for (name, handle) in [("System", "4"), ("cmd.exe", "100")] {
+        repository.add(
+            NAMESPACE,
+            Instance::new("Win32_Process", "")
+                .with("Name", Value::Text(name.into()))
+                .with("Handle", Value::Text(handle.into())),
+        );
+    }
+    repository.on_method(
+        NAMESPACE,
+        "Win32_Process",
+        "Terminate",
+        Box::new(|_, _| Ok(vec![("ReturnValue".into(), Value::Text("0".into()))])),
+    );
+    // The server's account, which only the proxy knows.
+    WinRmServer::start(ServerConfig::with_user("service", "server secret"), repository)
+        .await
+        .unwrap()
+}
+
+async fn connect(proxy: &WinRmProxy, user: &str, password: &str) -> Result<WinRmClient, Error> {
+    WinRmClient::connect_ntlm(
+        &proxy.address().to_string(),
+        Credentials::new(user.to_owned(), password.to_owned()),
+        NAMESPACE,
+    )
+    .await
+}
+
+fn upstream(server: &WinRmServer) -> WinRmConnector {
+    WinRmConnector::http(
+        &server.address().to_string(),
+        Credentials::new("service".to_owned(), "server secret".to_owned()),
+    )
+}
+
+/// Queries, gets and method calls go through with the proxy's credentials; the client's are the proxy's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn relays_with_injected_credentials() {
+    let server = server().await;
+    let proxy = WinRmProxy::start(
+        ServerConfig::with_user("alice", "proxy secret"),
+        upstream(&server),
+        AllowAll,
+    )
+    .await
+    .unwrap();
+    let mut client = connect(&proxy, "alice", "proxy secret")
+        .await
+        .expect("connect to the proxy");
+    let processes = client.query("SELECT * FROM Win32_Process").await.expect("query");
+    assert_eq!(processes.len(), 2);
+    client.set_batch_size(1);
+    assert_eq!(
+        client
+            .query("SELECT Name FROM Win32_Process")
+            .await
+            .expect("paged")
+            .len(),
+        2
+    );
+    let system = client.get("Win32_Process", &[("Handle", "4")]).await.expect("get");
+    assert_eq!(system.text("Name"), Some("System"));
+    let output = client
+        .invoke("Win32_Process", &[("Handle", "100")], "Terminate", &[])
+        .await
+        .expect("invoke");
+    assert_eq!(output.text("ReturnValue"), Some("0"));
+    let fault = client.get("Win32_Process", &[("Handle", "999")]).await;
+    assert!(
+        matches!(fault, Err(Error::WsMan(ironwmi_tokio::wsman::Error::Fault(_)))),
+        "{fault:?}"
+    );
+
+    // The server's credentials do not open the proxy, nor the proxy's the server.
+    assert!(connect(&proxy, "service", "server secret").await.is_err());
+    let direct = WinRmClient::connect_ntlm(
+        &server.address().to_string(),
+        Credentials::new("alice".to_owned(), "proxy secret".to_owned()),
+        NAMESPACE,
+    )
+    .await;
+    assert!(direct.is_err());
+}
+
+/// Read-only access: writes and method calls are refused at the proxy and never reach the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn denies() {
+    let server = server().await;
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&forwarded);
+    let policy = move |user: &str, request: &RequestInfo, _: &str| {
+        if request.operation.is_read_only() {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Decision::Allow
+        } else {
+            Decision::Deny(format!("{user} may only read"))
+        }
+    };
+    let proxy = WinRmProxy::start(
+        ServerConfig::with_user("alice", "proxy secret"),
+        upstream(&server),
+        policy,
+    )
+    .await
+    .unwrap();
+    let mut client = connect(&proxy, "alice", "proxy secret").await.unwrap();
+    assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 2);
+    let denied = client
+        .invoke("Win32_Process", &[("Handle", "100")], "Terminate", &[])
+        .await;
+    let Err(Error::WsMan(ironwmi_tokio::wsman::Error::Fault(fault))) = denied else {
+        panic!("{denied:?}")
+    };
+    assert_eq!(fault.subcode.as_deref(), Some("w:AccessDenied"));
+    assert_eq!(fault.reason, "alice may only read");
+    assert!(client.delete("Win32_Process", &[("Handle", "4")]).await.is_err());
+    // Both processes are still there.
+    let mut direct = WinRmClient::connect_ntlm(
+        &server.address().to_string(),
+        Credentials::new("service".to_owned(), "server secret".to_owned()),
+        NAMESPACE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(direct.query("SELECT * FROM Win32_Process").await.unwrap().len(), 2);
+    // The query (one Enumerate: the results fit in its response).
+    assert_eq!(forwarded.load(Ordering::Relaxed), 1);
+}
+
+/// A policy that rewrites queries, sees responses, and per-user upstreams.
+#[tokio::test(flavor = "multi_thread")]
+async fn rewrites_and_routes() {
+    struct OnlyCmd;
+    impl Policy for OnlyCmd {
+        fn request(&self, _user: &str, request: &RequestInfo, envelope: &str) -> Decision {
+            match (&request.operation, request.query()) {
+                (Operation::Enumerate, Some(_)) => Decision::Rewrite(
+                    replace_text(
+                        envelope,
+                        &["Body", "Enumerate", "Filter"],
+                        "SELECT * FROM Win32_Process WHERE Name = 'cmd.exe'",
+                    )
+                    .unwrap(),
+                ),
+                _ => Decision::Allow,
+            }
+        }
+
+        fn response(&self, _user: &str, _request: &RequestInfo, response: &mut String) {
+            *response = response.replace("cmd.exe", "redacted.exe");
+        }
+    }
+    let server = server().await;
+    let connector = upstream(&server);
+    let routes = move |user: &str| (user == "alice").then(|| connector.clone());
+    let mut config = ServerConfig::with_user("alice", "proxy secret");
+    config.users.push(ironwmi_server::User {
+        username: "bob".into(),
+        password: "bob secret".into(),
+    });
+    let proxy = WinRmProxy::start(config.clone(), routes, OnlyCmd).await.unwrap();
+    let mut alice = connect(&proxy, "alice", "proxy secret").await.unwrap();
+    let processes = alice.query("SELECT * FROM Win32_Process").await.unwrap();
+    assert_eq!(processes.len(), 1);
+    assert_eq!(processes[0].text("Name"), Some("redacted.exe"));
+
+    let mut bob = connect(&proxy, "bob", "bob secret").await.unwrap();
+    let refused = bob.query("SELECT * FROM Win32_Process").await;
+    assert!(
+        matches!(&refused, Err(Error::WsMan(ironwmi_tokio::wsman::Error::Fault(f))) if f.subcode.as_deref() == Some("w:AccessDenied")),
+        "{refused:?}"
+    );
+}
+
+/// Through the proxy to a Windows server, with the lab's credentials held by the proxy only.
+#[tokio::test(flavor = "multi_thread")]
+async fn relays_to_windows() {
+    let (Ok(server), Ok(user), Ok(password)) = (
+        std::env::var("IRONWMI_WINRM_SERVER"),
+        std::env::var("IRONWMI_TEST_USER"),
+        std::env::var("IRONWMI_TEST_PASSWORD"),
+    ) else {
+        return;
+    };
+    let mut credentials = Credentials::new(user, password);
+    if let Ok(kdc) = std::env::var("IRONWMI_TEST_KDC") {
+        credentials.kdc_url = Some(kdc);
+    }
+    let upstream = WinRmConnector::http(&server, credentials);
+    let policy = |_: &str, request: &RequestInfo, _: &str| {
+        if request.class.as_deref() == Some("Win32_Process") && !request.operation.is_read_only() {
+            Decision::Deny("no process changes through this proxy".into())
+        } else {
+            Decision::Allow
+        }
+    };
+    let proxy = WinRmProxy::start(ServerConfig::with_user("alice", "proxy secret"), upstream, policy)
+        .await
+        .unwrap();
+    let mut client = connect(&proxy, "alice", "proxy secret")
+        .await
+        .expect("connect to the proxy");
+    let os = client
+        .query("SELECT Caption FROM Win32_OperatingSystem")
+        .await
+        .expect("query through the proxy");
+    assert!(os[0].text("Caption").unwrap().contains("Windows"));
+    let winrm = client.get("Win32_Service", &[("Name", "WinRM")]).await.expect("get");
+    assert_eq!(winrm.text("State"), Some("Running"));
+    let identity = client.identify().await.expect("identify through the proxy");
+    assert!(identity.product_vendor.contains("Microsoft"), "{identity:?}");
+    let denied = client
+        .invoke(
+            "Win32_Process",
+            &[],
+            "Create",
+            &[("CommandLine", Value::Text("notepad.exe".into()))],
+        )
+        .await;
+    assert!(denied.is_err());
+    client.close().await.expect("close");
+}
