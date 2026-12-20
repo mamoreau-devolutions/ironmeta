@@ -25,6 +25,9 @@ Commands:
   values <attribute>   print every value of an attribute of the URL's entry, in ranges if needed
   modify <file>        apply the change records of an LDIF file (add, delete, modify, modrdn), in order,
                        stopping at the first failure; `-` reads standard input
+  passwd               set the Active Directory password of the URL's entry to $IRONLDAP_NEW_PASSWORD: a
+                       change from the bind password (your own), or with --reset a reset (needs the right);
+                       the connection must be encrypted (TLS, or the default sealing layer)
 
 Options:
   -u, --user <user>        user name: a DN for simple binds, DOMAIN\\user or user@REALM otherwise
@@ -42,6 +45,7 @@ Options:
       --page <size>        page the search with this page size
       --sort <keys>        sort on the server (RFC 2891): attributes separated by commas, `-` before one to
                            reverse its order, as in `--sort sn,-whenCreated`
+      --reset              passwd: reset the password instead of changing it
       --plain              no SASL security layer on a connection without TLS
   -v, --verbose            log protocol details (RUST_LOG also works)
 ";
@@ -53,6 +57,9 @@ struct Args {
     config: ClientConfig,
     page: Option<u32>,
     sort: Vec<SortKey>,
+    /// The bind password: the old password for `passwd`.
+    password: String,
+    reset: bool,
     verbose: bool,
 }
 
@@ -74,6 +81,7 @@ fn parse_args() -> Result<Args, String> {
     let mut backend = SspiBackend::Auto;
     let mut page = None;
     let mut sort = Vec::new();
+    let mut reset = false;
     let mut plain = false;
     let mut verbose = false;
 
@@ -104,6 +112,7 @@ fn parse_args() -> Result<Args, String> {
                     });
                 }
             }
+            "--reset" => reset = true,
             "--plain" => plain = true,
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => return Err(String::new()),
@@ -186,6 +195,8 @@ fn parse_args() -> Result<Args, String> {
         config,
         page,
         sort,
+        password,
+        reset,
         verbose,
     })
 }
@@ -298,6 +309,24 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                 print_value(attribute, value);
             }
             eprintln!("{} values", values.len());
+        }
+        "passwd" => {
+            let new_password = std::env::var("IRONLDAP_NEW_PASSWORD")
+                .map_err(|_| "passwd takes the new password from $IRONLDAP_NEW_PASSWORD")?;
+            let dn = args.url.dn.as_str();
+            if dn.is_empty() {
+                return Err(String::from("passwd needs the DN of the account in the URL"));
+            }
+            if args.reset {
+                client.reset_password(dn, &new_password).await.map_err(error)?;
+                println!("reset the password of {dn}");
+            } else {
+                client
+                    .change_password(dn, &args.password, &new_password)
+                    .await
+                    .map_err(error)?;
+                println!("changed the password of {dn}");
+            }
         }
         "modify" => {
             let path = args.attribute.as_deref().ok_or("modify needs an LDIF file")?;

@@ -183,3 +183,46 @@ async fn modify() {
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("CN=Nobody"), "{error}");
 }
+
+async fn run_with(args: Vec<String>, password: &str, new_password: &str) -> Output {
+    let (password, new_password) = (password.to_owned(), new_password.to_owned());
+    tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ironldap"))
+            .args(args)
+            .env("IRONLDAP_PASSWORD", password)
+            .env("IRONLDAP_NEW_PASSWORD", new_password)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passwd() {
+    let port = start().await;
+    let url = format!("ldap://127.0.0.1:{port}/CN=Admin,{BASE}");
+    let ntlm = |extra: &[&str]| {
+        let mut command = args(&["passwd", &url, "-u", "EXAMPLE\\admin", "--auth", "ntlm"]);
+        command.extend(args(extra));
+        command
+    };
+    // Without the sealing layer the server refuses.
+    let output = run_with(ntlm(&["--plain"]), PASSWORD, "N3w-pass!").await;
+    assert!(!output.status.success());
+    let output = run_with(ntlm(&[]), PASSWORD, "N3w-pass!").await;
+    assert_eq!(stdout(&output), format!("changed the password of CN=Admin,{BASE}\n"));
+    // The old password no longer binds; the new one resets it back.
+    assert!(!run_with(ntlm(&[]), PASSWORD, "x").await.status.success());
+    let output = run_with(ntlm(&["--reset"]), "N3w-pass!", PASSWORD).await;
+    assert_eq!(stdout(&output), format!("reset the password of CN=Admin,{BASE}\n"));
+    let whoami = args(&[
+        "whoami",
+        &format!("ldap://127.0.0.1:{port}/"),
+        "-u",
+        "EXAMPLE\\admin",
+        "--auth",
+        "ntlm",
+    ]);
+    assert!(run(whoami).await.status.success());
+}

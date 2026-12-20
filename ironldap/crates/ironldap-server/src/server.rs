@@ -480,7 +480,7 @@ impl Connection<'_> {
         if !changes.iter().any(is_password) {
             return Ok(changes);
         }
-        if !self.tls && self.layer.is_none() {
+        if !self.tls && !(self.layer.is_some() && self.sealed == Some(true)) {
             return Err(LdapResult::new(
                 ResultCode::UNWILLING_TO_PERFORM,
                 "0000001F: SvcErr: DSID-031A126C, problem 5003 (WILL_NOT_PERFORM): unicodePwd needs an encrypted \

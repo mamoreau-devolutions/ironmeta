@@ -293,9 +293,9 @@ impl Directory {
                 }
             }
         }
-        if let Some((attr, value)) = dn::rdns(&entry.dn).first().and_then(|rdn| dn::split_rdn(rdn))
-            && !entry.values(attr).iter().any(|v| values_equal(v, value.as_bytes()))
-        {
+        // The modify must not remove the RDN's value (an entry built in code may never have had it).
+        let had_rdn = self.entries.get(&key).is_some_and(|before| missing_rdn(before).is_none());
+        if had_rdn && let Some(attr) = missing_rdn(&entry) {
             return Err(error(ResultCode::NOT_ALLOWED_ON_RDN, format!("{attr} holds the RDN")));
         }
         self.entries.insert(key, entry);
@@ -388,4 +388,12 @@ impl Directory {
         };
         Ok(found.values.iter().any(|v| values_equal(v, value)))
     }
+}
+
+/// The attribute of the entry's RDN when the entry lacks the RDN's value; `None` when it holds it.
+fn missing_rdn(entry: &Entry) -> Option<String> {
+    let rdns = dn::rdns(&entry.dn);
+    let (attr, value) = dn::split_rdn(rdns.first()?)?;
+    let held = entry.values(attr).iter().any(|v| values_equal(v, value.as_bytes()));
+    (!held).then(|| attr.to_owned())
 }
