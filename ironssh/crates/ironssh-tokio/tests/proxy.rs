@@ -221,3 +221,32 @@ async fn through_the_proxy_to_a_real_server() {
     sftp.remove(&path).await.expect("remove");
     assert!(log.lock().expect("log").requests.iter().any(|r| r.contains("sftp")));
 }
+
+#[tokio::test]
+async fn interactive_shell_through_the_proxy() {
+    let (client, log) = common::connect_through_proxy(alice("proxy-pass"), None, None).await;
+    let client = client.expect("login");
+    let mut channel = client.open_session().await.expect("session");
+    channel.env("GREETING", "salut").await.expect("env");
+    channel.request_pty("vt100", 100, 30).await.expect("pty");
+    channel.shell().await.expect("shell");
+    channel.window_change(120, 40).await.expect("window-change");
+    channel.write(b"env GREETING\npty\nexit 2\n").await.expect("write");
+    let output = channel.collect().await.expect("collect");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "$ salut\n$ vt100 120x40\n$ ");
+    assert_eq!(output.exit_status, Some(2));
+
+    let mut channel = client.open_session().await.expect("session");
+    channel.shell().await.expect("shell");
+    channel.signal("INT").await.expect("signal");
+    let output = channel.collect().await.expect("collect");
+    assert_eq!(output.exit_status, Some(130));
+    let log = log.lock().expect("log");
+    for request in ["Env", "Pty", "Shell", "WindowChange", "Signal"] {
+        assert!(
+            log.requests.iter().any(|r| r.starts_with(request)),
+            "{request}: {:?}",
+            log.requests
+        );
+    }
+}
