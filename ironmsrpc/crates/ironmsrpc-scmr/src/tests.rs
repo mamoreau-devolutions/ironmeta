@@ -129,3 +129,16 @@ fn status_ex_and_names() {
         assert_eq!(name, "Remote Procedure Call (RPC)");
     }
 }
+
+#[test]
+fn config2() {
+    use crate::{parse_delayed_auto_start, parse_description};
+
+    let mut buffer = 8u32.to_le_bytes().to_vec();
+    buffer.extend([0; 4]);
+    buffer.extend("Remote calls".encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    assert_eq!(parse_description(&buffer).unwrap().as_deref(), Some("Remote calls"));
+    assert_eq!(parse_description(&[0; 4]).unwrap(), None);
+    assert!(parse_description(&[0x40, 0, 0, 0]).is_err());
+    assert!(parse_delayed_auto_start(&[1, 0, 0, 0]).unwrap());
+}

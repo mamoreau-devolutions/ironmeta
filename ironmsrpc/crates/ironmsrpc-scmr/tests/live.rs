@@ -55,6 +55,16 @@ async fn exercise<T: Transport>(scm: &ScmClient<T>) {
     let process = scm.query_status_process(&service).await.expect("RQueryServiceStatusEx");
     assert_eq!(process.status.current_state, current_state::RUNNING);
     assert_ne!(process.process_id, 0);
+    let description = scm
+        .description(&service)
+        .await
+        .expect("RQueryServiceConfig2W description");
+    assert!(description.is_some_and(|d| d.len() > 20));
+    assert!(
+        !scm.delayed_auto_start(&service)
+            .await
+            .expect("RQueryServiceConfig2W delayed")
+    );
     // Many services need RPC: some of them run.
     let dependents = scm
         .dependent_services(&service, service_state::ACTIVE)

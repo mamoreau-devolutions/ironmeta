@@ -28,6 +28,21 @@ pub const OPNUM_ENUM_DEPENDENT_SERVICES_W: u16 = 13;
 pub const OPNUM_GET_SERVICE_DISPLAY_NAME_W: u16 = 20;
 pub const OPNUM_GET_SERVICE_KEY_NAME_W: u16 = 21;
 pub const OPNUM_QUERY_SERVICE_STATUS_EX: u16 = 40;
+pub const OPNUM_QUERY_SERVICE_CONFIG2_W: u16 = 39;
+
+/// `dwInfoLevel` values of `RQueryServiceConfig2W` ([MS-SCMR] 3.1.4.33).
+pub mod config2_level {
+    pub const DESCRIPTION: u32 = 1;
+    pub const FAILURE_ACTIONS: u32 = 2;
+    pub const DELAYED_AUTO_START_INFO: u32 = 3;
+    pub const FAILURE_ACTIONS_FLAG: u32 = 4;
+    pub const SERVICE_SID_INFO: u32 = 5;
+    pub const REQUIRED_PRIVILEGES_INFO: u32 = 6;
+    pub const PRESHUTDOWN_INFO: u32 = 7;
+}
+
+/// The largest buffer `RQueryServiceConfig2W` takes.
+pub const MAX_CONFIG2_BUFFER: u32 = 8 * 1024;
 
 /// Access rights ([MS-SCMR] 2.2.1).
 pub mod access {
@@ -441,4 +456,49 @@ pub fn get_service_name_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult
     let name: WideString = d.read_value()?;
     let _chars: u32 = d.read_value()?;
     Ok((name.0, d.read_value()?))
+}
+
+/// `RQueryServiceConfig2W` request: the [`config2_level`] information of `service`, in a buffer of
+/// `buffer_size` bytes.
+pub fn query_service_config2_stub(
+    syntax: NdrSyntax,
+    service: &ContextHandle,
+    level: u32,
+    buffer_size: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(service)?;
+    e.write_value(&level)?;
+    e.write_value(&buffer_size.min(MAX_CONFIG2_BUFFER))?;
+    Ok(e.into_inner())
+}
+
+/// `RQueryServiceConfig2W` response: the buffer, the bytes it needs and the Win32 error.
+pub fn query_service_config2_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Vec<u8>, u32, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?, d.read_value()?))
+}
+
+/// The description in an `RQueryServiceConfig2W` buffer at level [`config2_level::DESCRIPTION`]: a
+/// `SERVICE_DESCRIPTION_WOW64` offset, then the string. `None` when the service has none.
+pub fn parse_description(buffer: &[u8]) -> DecodeResult<Option<String>> {
+    let offset = u32_at(buffer, 0, "SERVICE_DESCRIPTION_WOW64")? as usize;
+    if offset == 0 {
+        return Ok(None);
+    }
+    let bytes = buffer
+        .get(offset..)
+        .ok_or_else(|| DecodeError::not_enough_bytes("SERVICE_DESCRIPTIONW", buffer.len(), offset))?;
+    let (units, _) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = units
+        .iter()
+        .map(|&u| u16::from_le_bytes(u))
+        .take_while(|&u| u != 0)
+        .collect();
+    Ok(Some(String::from_utf16_lossy(&units)))
+}
+
+/// The flag in an `RQueryServiceConfig2W` buffer at level [`config2_level::DELAYED_AUTO_START_INFO`].
+pub fn parse_delayed_auto_start(buffer: &[u8]) -> DecodeResult<bool> {
+    Ok(u32_at(buffer, 0, "SERVICE_DELAYED_AUTO_START_INFO")? != 0)
 }

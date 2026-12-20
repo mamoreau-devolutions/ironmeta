@@ -4,14 +4,16 @@ use ironmsrpc_ndr::ContextHandle;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    EnumServiceStatus, EnumServicesStatusResponse, MAX_CONFIG_BUFFER, MAX_ENUM_BUFFER, OPNUM_CLOSE_SERVICE_HANDLE,
-    OPNUM_ENUM_DEPENDENT_SERVICES_W, OPNUM_ENUM_SERVICES_STATUS_W, OPNUM_GET_SERVICE_DISPLAY_NAME_W,
-    OPNUM_GET_SERVICE_KEY_NAME_W, OPNUM_OPEN_SC_MANAGER_W, OPNUM_OPEN_SERVICE_W, OPNUM_QUERY_SERVICE_CONFIG_W,
-    OPNUM_QUERY_SERVICE_STATUS, OPNUM_QUERY_SERVICE_STATUS_EX, SVCCTL, ServiceConfig, ServiceStatus,
-    ServiceStatusProcess, enum_dependent_services_response, enum_dependent_services_stub, enum_services_status_stub,
-    error, get_service_name_response, get_service_name_stub, handle_response, handle_stub, open_sc_manager_stub,
-    open_service_stub, query_service_config_response, query_service_config_stub, query_service_status_ex_response,
-    query_service_status_ex_stub, query_service_status_response,
+    EnumServiceStatus, EnumServicesStatusResponse, MAX_CONFIG_BUFFER, MAX_CONFIG2_BUFFER, MAX_ENUM_BUFFER,
+    OPNUM_CLOSE_SERVICE_HANDLE, OPNUM_ENUM_DEPENDENT_SERVICES_W, OPNUM_ENUM_SERVICES_STATUS_W,
+    OPNUM_GET_SERVICE_DISPLAY_NAME_W, OPNUM_GET_SERVICE_KEY_NAME_W, OPNUM_OPEN_SC_MANAGER_W, OPNUM_OPEN_SERVICE_W,
+    OPNUM_QUERY_SERVICE_CONFIG_W, OPNUM_QUERY_SERVICE_CONFIG2_W, OPNUM_QUERY_SERVICE_STATUS,
+    OPNUM_QUERY_SERVICE_STATUS_EX, SVCCTL, ServiceConfig, ServiceStatus, ServiceStatusProcess, config2_level,
+    enum_dependent_services_response, enum_dependent_services_stub, enum_services_status_stub, error,
+    get_service_name_response, get_service_name_stub, handle_response, handle_stub, open_sc_manager_stub,
+    open_service_stub, parse_delayed_auto_start, parse_description, query_service_config_response,
+    query_service_config_stub, query_service_config2_response, query_service_config2_stub,
+    query_service_status_ex_response, query_service_status_ex_stub, query_service_status_response,
 };
 
 /// A service control manager client on a connection bound to [`SVCCTL`].
@@ -152,6 +154,40 @@ impl<T: Transport> ScmClient<T> {
         let (status, error) = query_service_status_ex_response(syntax, &stub)?;
         check("RQueryServiceStatusEx", error)?;
         status.ok_or_else(|| Error::Protocol(String::from("RQueryServiceStatusEx returned nothing")))
+    }
+
+    /// `RQueryServiceConfig2W`: the raw buffer of a [`config2_level`], grown to the size the server asks for.
+    pub async fn query_config2(&self, service: &ContextHandle, level: u32) -> Result<Vec<u8>> {
+        let mut size = 512;
+        loop {
+            let (syntax, stub) = self
+                .call(OPNUM_QUERY_SERVICE_CONFIG2_W, |s| {
+                    query_service_config2_stub(s, service, level, size)
+                })
+                .await?;
+            let (buffer, needed, status) = query_service_config2_response(syntax, &stub)?;
+            match status {
+                error::INSUFFICIENT_BUFFER if needed > size && needed <= MAX_CONFIG2_BUFFER => size = needed,
+                status => {
+                    check("RQueryServiceConfig2W", status)?;
+                    return Ok(buffer);
+                }
+            }
+        }
+    }
+
+    /// The description of `service` (opened with `SERVICE_QUERY_CONFIG`), if it has one.
+    pub async fn description(&self, service: &ContextHandle) -> Result<Option<String>> {
+        let buffer = self.query_config2(service, config2_level::DESCRIPTION).await?;
+        Ok(parse_description(&buffer)?)
+    }
+
+    /// Whether `service`, when automatic, starts delayed.
+    pub async fn delayed_auto_start(&self, service: &ContextHandle) -> Result<bool> {
+        let buffer = self
+            .query_config2(service, config2_level::DELAYED_AUTO_START_INFO)
+            .await?;
+        Ok(parse_delayed_auto_start(&buffer)?)
     }
 
     /// `REnumDependentServicesW`: the services that depend on `service` (opened with
