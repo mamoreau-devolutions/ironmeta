@@ -1,8 +1,8 @@
 # Architecture
 
 ironssh follows the layering of [IronRDP]: protocol code knows nothing about sockets or async runtimes, and
-the runtime-specific code is a thin driver. `ironssh-core` and `ironssh-pdu` are implemented; the layers above
-are planned.
+the runtime-specific code is a thin driver. `ironssh-core` and `ironssh-pdu` are implemented, `ironssh-crypto`
+in part; the layers above are planned.
 
 ```text
 ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► ironssh-crypto ──► ironssh-pdu ──► ironssh-core
@@ -41,6 +41,22 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   bytes rather than re-encoding the decoded structures.
 - Text fields are `String` and must be UTF-8; binary fields (keys, signatures, data) are `Vec<u8>`. Decoding
   copies into owned values.
+
+## ironssh-crypto
+
+- A key exchange method is a value the connector drives with messages: `Curve25519::client_finish` takes the
+  `Transcript` (`V_C`, `V_S`, `I_C`, `I_S` as raw bytes) and the server's reply, and returns the host key
+  and a `KexOutput` (`K`, `H`, the hash function). Checking the host key against known hosts is left to the
+  caller. The server side (`server_reply`) exists for tests and a later test server.
+- `SharedSecret` stores `K` already in its wire encoding, because the exchange hash and the key derivation
+  both take it that way, and because the methods differ: an `mpint` for curve25519 and ECDH, a `string` for
+  the ML-KEM hybrids. Secrets and derived keys are `Zeroizing` and their `Debug` output is redacted.
+- Host key and signature blobs are parsed here with `ironssh-core` and handed to picky as keys
+  (`PublicKey::from_ed_encoded_components`, `from_rsa_components`). picky's own SSH key parser (its `ssh`
+  feature) would add bcrypt-pbkdf and the private key formats for what is a two-field parse.
+- The signature algorithm must be the negotiated one: an `rsa-sha2-512` blob is refused when `rsa-sha2-256`
+  was negotiated, and SHA-1 `ssh-rsa` signatures are refused outright.
+- Randomness comes from `getrandom`; `Curve25519::from_secret_bytes` makes tests deterministic.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253

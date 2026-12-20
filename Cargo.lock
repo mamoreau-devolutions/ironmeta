@@ -1327,6 +1327,16 @@ version = "0.1.0"
 [[package]]
 name = "ironssh-crypto"
 version = "0.1.0"
+dependencies = [
+ "crypto-bigint",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "ironssh-core",
+ "ironssh-pdu",
+ "picky",
+ "x25519-dalek",
+ "zeroize",
+]
 
 [[package]]
 name = "ironssh-pdu"

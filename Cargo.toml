@@ -49,6 +49,7 @@ ironmsrpc-pdu = { path = "ironmsrpc/crates/ironmsrpc-pdu", version = "0.1.0" }
 
 # == ironssh == #
 ironssh-core = { path = "ironssh/crates/ironssh-core", version = "0.1.0" }
+ironssh-pdu = { path = "ironssh/crates/ironssh-pdu", version = "0.1.0" }
 
 # == ironldap == #
 ironldap-core = { path = "ironldap/crates/ironldap-core", version = "0.1.0" }

@@ -1,0 +1,439 @@
+//! Key exchange: the shared secret `K`, the exchange hash `H` ([RFC 4253] section 8) and the
+//! `curve25519-sha256` method ([RFC 8731]).
+//!
+//! [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253#section-8
+//! [RFC 8731]: https://www.rfc-editor.org/rfc/rfc8731
+
+use core::fmt;
+
+use ironssh_core::WriteBuf;
+use ironssh_pdu::{KexEcdhInit, KexEcdhReply};
+use picky::hash::HashAlgorithm;
+use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
+
+use crate::{CryptoError, CryptoResult, HostKey};
+
+/// `curve25519-sha256` ([RFC 8731]).
+///
+/// [RFC 8731]: https://www.rfc-editor.org/rfc/rfc8731
+pub const CURVE25519_SHA256: &str = "curve25519-sha256";
+/// `curve25519-sha256@libssh.org`, the name used before RFC 8731; identical to [`CURVE25519_SHA256`].
+pub const CURVE25519_SHA256_LIBSSH: &str = "curve25519-sha256@libssh.org";
+
+/// The hash function of a key exchange method, used for the exchange hash and the key derivation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KexHash {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl KexHash {
+    pub fn digest(self, data: &[u8]) -> Vec<u8> {
+        self.picky().digest(data)
+    }
+
+    /// Size of the digest in bytes.
+    pub fn output_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+
+    fn picky(self) -> HashAlgorithm {
+        match self {
+            Self::Sha256 => HashAlgorithm::SHA2_256,
+            Self::Sha384 => HashAlgorithm::SHA2_384,
+            Self::Sha512 => HashAlgorithm::SHA2_512,
+        }
+    }
+}
+
+/// A key exchange method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum KexMethod {
+    /// `curve25519-sha256` or `curve25519-sha256@libssh.org`.
+    Curve25519Sha256,
+}
+
+impl KexMethod {
+    /// The method of a negotiated algorithm name, when implemented.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            CURVE25519_SHA256 | CURVE25519_SHA256_LIBSSH => Some(Self::Curve25519Sha256),
+            _ => None,
+        }
+    }
+
+    pub fn hash(self) -> KexHash {
+        match self {
+            Self::Curve25519Sha256 => KexHash::Sha256,
+        }
+    }
+
+    /// The names of the implemented methods, in order of preference.
+    pub const NAMES: &[&str] = &[CURVE25519_SHA256, CURVE25519_SHA256_LIBSSH];
+}
+
+/// The shared secret `K`, kept in its wire encoding (an `mpint` for the classic methods), which is what the
+/// exchange hash and the key derivation take. Zeroed on drop; `Debug` does not print it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SharedSecret {
+    encoded: Zeroizing<Vec<u8>>,
+}
+
+impl SharedSecret {
+    /// `K` as an `mpint` built from unsigned big-endian bytes.
+    ///
+    /// The encoding is done here rather than with [`Mpint`](ironssh_core::Mpint) so that no copy of the
+    /// secret escapes zeroization.
+    pub fn from_unsigned_be(bytes: &[u8]) -> Self {
+        let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+        let magnitude = &bytes[start..];
+        let sign_byte = magnitude.first().is_some_and(|&b| b & 0x80 != 0);
+        let len = magnitude.len() + usize::from(sign_byte);
+        let mut encoded = Zeroizing::new(Vec::with_capacity(4 + len));
+        // The secret is at most a few hundred bytes: the length always fits.
+        encoded.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes());
+        if sign_byte {
+            encoded.push(0);
+        }
+        encoded.extend_from_slice(magnitude);
+        Self { encoded }
+    }
+
+    /// The wire encoding of `K`, length included.
+    pub fn encoded(&self) -> &[u8] {
+        &self.encoded
+    }
+}
+
+impl fmt::Debug for SharedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SharedSecret(<redacted>)")
+    }
+}
+
+/// The parts of the exchange hash that every key exchange method shares.
+#[derive(Debug, Clone, Copy)]
+pub struct Transcript<'a> {
+    /// `V_C`: the client's identification line, without CR LF.
+    pub client_identification: &'a [u8],
+    /// `V_S`: the server's identification line, without CR LF.
+    pub server_identification: &'a [u8],
+    /// `I_C`: the payload of the client's `SSH_MSG_KEXINIT`, exactly as sent.
+    pub client_kexinit: &'a [u8],
+    /// `I_S`: the payload of the server's `SSH_MSG_KEXINIT`, exactly as sent.
+    pub server_kexinit: &'a [u8],
+}
+
+impl Transcript<'_> {
+    /// The exchange hash of the ECDH-shaped methods ([RFC 5656] section 4, [RFC 8731] section 3):
+    /// `HASH(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K)`.
+    ///
+    /// [RFC 5656]: https://www.rfc-editor.org/rfc/rfc5656#section-4
+    /// [RFC 8731]: https://www.rfc-editor.org/rfc/rfc8731#section-3
+    pub fn ecdh_exchange_hash(
+        &self,
+        hash: KexHash,
+        host_key: &[u8],
+        client_public_key: &[u8],
+        server_public_key: &[u8],
+        shared_secret: &SharedSecret,
+    ) -> CryptoResult<Vec<u8>> {
+        let mut buf = WriteBuf::new();
+        buf.write_string(self.client_identification)?;
+        buf.write_string(self.server_identification)?;
+        buf.write_string(self.client_kexinit)?;
+        buf.write_string(self.server_kexinit)?;
+        buf.write_string(host_key)?;
+        buf.write_string(client_public_key)?;
+        buf.write_string(server_public_key)?;
+        buf.write_slice(shared_secret.encoded());
+        let data = Zeroizing::new(buf.into_inner());
+        Ok(hash.digest(&data))
+    }
+}
+
+/// The outcome of a key exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KexOutput {
+    pub shared_secret: SharedSecret,
+    /// The exchange hash `H`. The first one of a connection is also the session identifier.
+    pub exchange_hash: Vec<u8>,
+    pub hash: KexHash,
+}
+
+/// An ephemeral X25519 key pair for `curve25519-sha256`, usable by either side.
+pub struct Curve25519 {
+    secret: StaticSecret,
+    public: PublicKey,
+}
+
+impl Curve25519 {
+    /// Size of a public key and of the shared secret.
+    pub const KEY_LEN: usize = 32;
+
+    /// Generates a key pair from the operating system random number generator.
+    pub fn generate() -> CryptoResult<Self> {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        getrandom::fill(bytes.as_mut_slice()).map_err(|e| CryptoError::Random { reason: e.to_string() })?;
+        Ok(Self::from_secret_bytes(*bytes))
+    }
+
+    /// A key pair from a fixed secret scalar, for tests.
+    pub fn from_secret_bytes(secret: [u8; 32]) -> Self {
+        let secret = StaticSecret::from(secret);
+        let public = PublicKey::from(&secret);
+        Self { secret, public }
+    }
+
+    /// The public key: `Q_C` for a client, `Q_S` for a server.
+    pub fn public_key(&self) -> &[u8; 32] {
+        self.public.as_bytes()
+    }
+
+    /// The client's `SSH_MSG_KEX_ECDH_INIT`.
+    pub fn init_message(&self) -> KexEcdhInit {
+        KexEcdhInit {
+            client_public_key: self.public_key().to_vec(),
+        }
+    }
+
+    /// Computes `K` from the peer's public key, rejecting a malformed key and the all-zero result.
+    pub fn shared_secret(&self, peer_public_key: &[u8]) -> CryptoResult<SharedSecret> {
+        let peer: [u8; 32] = peer_public_key.try_into().map_err(|_| CryptoError::InvalidPublicKey {
+            reason: format!("expected 32 bytes, got {}", peer_public_key.len()),
+        })?;
+        let shared = self.secret.diffie_hellman(&PublicKey::from(peer));
+        if !shared.was_contributory() {
+            return Err(CryptoError::NonContributory);
+        }
+        // RFC 8731 section 3.1: the X25519 output is read as a big-endian unsigned integer.
+        Ok(SharedSecret::from_unsigned_be(shared.as_bytes()))
+    }
+
+    /// Client side: checks the server's `SSH_MSG_KEX_ECDH_REPLY` and computes `K` and `H`.
+    ///
+    /// `host_key_algorithm` is the negotiated host key algorithm (such as `ssh-ed25519` or `rsa-sha2-256`):
+    /// the signature must use it. Returns the server's host key, which the caller must still check against
+    /// its known hosts.
+    pub fn client_finish(
+        &self,
+        transcript: &Transcript<'_>,
+        reply: &KexEcdhReply,
+        host_key_algorithm: &str,
+    ) -> CryptoResult<(HostKey, KexOutput)> {
+        let hash = KexMethod::Curve25519Sha256.hash();
+        let host_key = HostKey::parse(&reply.host_key)?;
+        let shared_secret = self.shared_secret(&reply.server_public_key)?;
+        let exchange_hash = transcript.ecdh_exchange_hash(
+            hash,
+            &reply.host_key,
+            self.public_key(),
+            &reply.server_public_key,
+            &shared_secret,
+        )?;
+        host_key.verify(host_key_algorithm, &exchange_hash, &reply.signature)?;
+        Ok((
+            host_key,
+            KexOutput {
+                shared_secret,
+                exchange_hash,
+                hash,
+            },
+        ))
+    }
+
+    /// Server side: computes `K` and `H` from the client's `SSH_MSG_KEX_ECDH_INIT` and builds the reply.
+    ///
+    /// `host_key` is the server's public host key blob (`K_S`); `sign` signs the exchange hash and returns the
+    /// signature blob.
+    pub fn server_reply(
+        &self,
+        transcript: &Transcript<'_>,
+        init: &KexEcdhInit,
+        host_key: &[u8],
+        sign: impl FnOnce(&[u8]) -> CryptoResult<Vec<u8>>,
+    ) -> CryptoResult<(KexEcdhReply, KexOutput)> {
+        let hash = KexMethod::Curve25519Sha256.hash();
+        let shared_secret = self.shared_secret(&init.client_public_key)?;
+        let exchange_hash = transcript.ecdh_exchange_hash(
+            hash,
+            host_key,
+            &init.client_public_key,
+            self.public_key(),
+            &shared_secret,
+        )?;
+        let signature = sign(&exchange_hash)?;
+        Ok((
+            KexEcdhReply {
+                host_key: host_key.to_vec(),
+                server_public_key: self.public_key().to_vec(),
+                signature,
+            },
+            KexOutput {
+                shared_secret,
+                exchange_hash,
+                hash,
+            },
+        ))
+    }
+}
+
+impl fmt::Debug for Curve25519 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Curve25519")
+            .field("public", self.public.as_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::hex;
+
+    // RFC 7748 section 6.1.
+    const ALICE_SECRET: &str = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
+    const ALICE_PUBLIC: &str = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+    const BOB_SECRET: &str = "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb";
+    const BOB_PUBLIC: &str = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
+    const SHARED: &str = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
+
+    fn pair(secret: &str) -> Curve25519 {
+        Curve25519::from_secret_bytes(hex(secret).try_into().unwrap())
+    }
+
+    #[test]
+    fn rfc7748_vectors() {
+        let alice = pair(ALICE_SECRET);
+        let bob = pair(BOB_SECRET);
+        assert_eq!(alice.public_key().as_slice(), hex(ALICE_PUBLIC));
+        assert_eq!(bob.public_key().as_slice(), hex(BOB_PUBLIC));
+        let k1 = alice.shared_secret(bob.public_key()).unwrap();
+        let k2 = bob.shared_secret(alice.public_key()).unwrap();
+        assert_eq!(k1, k2);
+        // The shared secret starts with 0x4a (high bit clear): an mpint of 32 bytes, no sign byte.
+        let mut expected = vec![0, 0, 0, 32];
+        expected.extend(hex(SHARED));
+        assert_eq!(k1.encoded(), expected);
+        assert_eq!(format!("{k1:?}"), "SharedSecret(<redacted>)");
+    }
+
+    #[test]
+    fn mpint_encoding_of_k() {
+        // A leading byte with the high bit set gets a 0x00 sign byte; leading zeros are dropped.
+        let high = SharedSecret::from_unsigned_be(&[0x80, 1]);
+        assert_eq!(high.encoded(), [0, 0, 0, 3, 0, 0x80, 1]);
+        let leading_zero = SharedSecret::from_unsigned_be(&[0, 0, 0x12]);
+        assert_eq!(leading_zero.encoded(), [0, 0, 0, 1, 0x12]);
+    }
+
+    #[test]
+    fn rejects_bad_public_keys() {
+        let alice = pair(ALICE_SECRET);
+        assert!(matches!(
+            alice.shared_secret(&[0; 31]),
+            Err(CryptoError::InvalidPublicKey { .. })
+        ));
+        // The all-zero point (and the other low-order points) give the all-zero secret.
+        assert_eq!(alice.shared_secret(&[0; 32]), Err(CryptoError::NonContributory));
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        assert_eq!(alice.shared_secret(&one), Err(CryptoError::NonContributory));
+    }
+
+    #[test]
+    fn generate() {
+        let a = Curve25519::generate().unwrap();
+        let b = Curve25519::generate().unwrap();
+        assert_ne!(a.public_key(), b.public_key());
+        assert_eq!(
+            a.shared_secret(b.public_key()).unwrap(),
+            b.shared_secret(a.public_key()).unwrap()
+        );
+        assert_eq!(a.init_message().client_public_key, a.public_key());
+    }
+
+    /// Expected value computed independently with Python's `hashlib`.
+    #[test]
+    fn exchange_hash_vector() {
+        let transcript = Transcript {
+            client_identification: b"SSH-2.0-client",
+            server_identification: b"SSH-2.0-server",
+            client_kexinit: &[20, 1, 2, 3],
+            server_kexinit: &[20, 4, 5, 6],
+        };
+        let k = SharedSecret::from_unsigned_be(&hex(SHARED));
+        let h = transcript
+            .ecdh_exchange_hash(KexHash::Sha256, &[0xaa; 3], &hex(ALICE_PUBLIC), &hex(BOB_PUBLIC), &k)
+            .unwrap();
+        assert_eq!(h, hex(EXCHANGE_HASH));
+    }
+
+    const EXCHANGE_HASH: &str = "4daf0dbaf49da31cfd11aae8e8daa755d2186247395884f5752145b76dfd762c";
+
+    #[test]
+    fn client_and_server_agree() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        use crate::host_key::{SSH_ED25519, encode_ed25519_public_key, encode_signature};
+
+        let signing_key = SigningKey::from_bytes(&[7; 32]);
+        let host_key = encode_ed25519_public_key(signing_key.verifying_key().as_bytes());
+        let transcript = Transcript {
+            client_identification: b"SSH-2.0-IronSSH_test",
+            server_identification: b"SSH-2.0-IronSSH_server",
+            client_kexinit: b"\x14client",
+            server_kexinit: b"\x14server",
+        };
+
+        let client = Curve25519::generate().unwrap();
+        let server = Curve25519::generate().unwrap();
+        let (reply, server_output) = server
+            .server_reply(&transcript, &client.init_message(), &host_key, |h| {
+                encode_signature(SSH_ED25519, &signing_key.sign(h).to_bytes())
+            })
+            .unwrap();
+        let (server_key, client_output) = client.client_finish(&transcript, &reply, SSH_ED25519).unwrap();
+        assert_eq!(client_output, server_output);
+        assert_eq!(server_key.blob(), host_key);
+        assert_eq!(client_output.exchange_hash.len(), 32);
+
+        // Any change to the transcript breaks the signature.
+        let tampered = Transcript {
+            server_kexinit: b"\x14tampered",
+            ..transcript
+        };
+        assert_eq!(
+            client.client_finish(&tampered, &reply, SSH_ED25519).unwrap_err(),
+            CryptoError::BadSignature
+        );
+        let mut bad_reply = reply;
+        bad_reply.server_public_key = vec![0; 32];
+        assert_eq!(
+            client.client_finish(&transcript, &bad_reply, SSH_ED25519).unwrap_err(),
+            CryptoError::NonContributory
+        );
+    }
+
+    #[test]
+    fn method_names() {
+        assert_eq!(
+            KexMethod::from_name("curve25519-sha256"),
+            Some(KexMethod::Curve25519Sha256)
+        );
+        assert_eq!(
+            KexMethod::from_name("curve25519-sha256@libssh.org"),
+            Some(KexMethod::Curve25519Sha256)
+        );
+        assert_eq!(KexMethod::from_name("diffie-hellman-group1-sha1"), None);
+        assert_eq!(KexHash::Sha256.output_len(), KexHash::Sha256.digest(b"").len());
+        assert_eq!(KexHash::Sha512.output_len(), KexHash::Sha512.digest(b"").len());
+    }
+}

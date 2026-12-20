@@ -17,6 +17,19 @@ publish = false
 doctest = false
 
 [dependencies]
+ironssh-core = { workspace = true } # public
+ironssh-pdu = { workspace = true } # public
+# Hashes, keys and signatures come from picky. picky exposes no X25519 key agreement, so it comes from the
+# x25519-dalek version picky itself builds on (no duplicates in the tree), as does crypto-bigint for the
+# RSA components picky takes.
+picky = { version = "7.0.0-rc.31", default-features = false }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+crypto-bigint = { version = "0.7", default-features = false }
+getrandom = "0.3"
+zeroize = "1"
+
+[dev-dependencies]
+ed25519-dalek = "3"
 
 [lints]
 workspace = true

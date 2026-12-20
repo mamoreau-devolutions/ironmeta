@@ -1,0 +1,329 @@
+//! Server host keys and the signature of the exchange hash: `ssh-ed25519` ([RFC 8709]) and `rsa-sha2-256` /
+//! `rsa-sha2-512` ([RFC 8332]).
+//!
+//! The key blobs are parsed here; the keys and the signature checks come from picky.
+//!
+//! [RFC 8709]: https://www.rfc-editor.org/rfc/rfc8709
+//! [RFC 8332]: https://www.rfc-editor.org/rfc/rfc8332
+
+use crypto_bigint::BoxedUint;
+use ironssh_core::{ReadCursor, WriteBuf};
+use picky::hash::HashAlgorithm;
+use picky::key::PublicKey;
+use picky::signature::{SignatureAlgorithm, SignatureError};
+
+use crate::{CryptoError, CryptoResult, KexHash};
+
+/// Ed25519 keys and signatures.
+pub const SSH_ED25519: &str = "ssh-ed25519";
+/// The RSA key type; also the SHA-1 signature algorithm, which is not accepted.
+pub const SSH_RSA: &str = "ssh-rsa";
+pub const RSA_SHA2_256: &str = "rsa-sha2-256";
+pub const RSA_SHA2_512: &str = "rsa-sha2-512";
+
+/// The host key algorithms this crate verifies, in order of preference (for `KEXINIT`).
+pub const HOST_KEY_ALGORITHMS: &[&str] = &[SSH_ED25519, RSA_SHA2_512, RSA_SHA2_256];
+
+/// Smallest RSA modulus accepted, as OpenSSH does.
+pub const MIN_RSA_BITS: usize = 1024;
+
+const ED25519_KEY_LEN: usize = 32;
+const ED25519_SIGNATURE_LEN: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Key {
+    Ed25519(PublicKey),
+    Rsa { public_key: PublicKey, modulus_bits: usize },
+}
+
+/// A server host key (`K_S`), parsed from its blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostKey {
+    blob: Vec<u8>,
+    key: Key,
+}
+
+impl HostKey {
+    /// Parses a public key blob (`string key type` followed by the key fields).
+    pub fn parse(blob: &[u8]) -> CryptoResult<Self> {
+        let mut src = ReadCursor::new(blob);
+        let key_type = src.read_utf8()?;
+        let key = match key_type {
+            SSH_ED25519 => {
+                let key = src.read_string()?;
+                if key.len() != ED25519_KEY_LEN {
+                    return Err(CryptoError::invalid_host_key(format!(
+                        "Ed25519 key of {} bytes",
+                        key.len()
+                    )));
+                }
+                Key::Ed25519(PublicKey::from_ed_encoded_components(&picky::oids::ed25519(), key))
+            }
+            SSH_RSA => {
+                let e = src.read_mpint()?;
+                let n = src.read_mpint()?;
+                let (Some(e), Some(n)) = (e.unsigned_be(), n.unsigned_be()) else {
+                    return Err(CryptoError::invalid_host_key("negative RSA component"));
+                };
+                let modulus_bits = n.first().map_or(0, |&b| {
+                    (n.len() - 1) * 8 + usize::try_from(u8::BITS - b.leading_zeros()).unwrap_or(8)
+                });
+                if modulus_bits < MIN_RSA_BITS {
+                    return Err(CryptoError::invalid_host_key(format!(
+                        "{modulus_bits}-bit RSA modulus, at least {MIN_RSA_BITS} required"
+                    )));
+                }
+                let public_key = PublicKey::from_rsa_components(
+                    &BoxedUint::from_be_slice_vartime(n),
+                    &BoxedUint::from_be_slice_vartime(e),
+                );
+                Key::Rsa {
+                    public_key,
+                    modulus_bits,
+                }
+            }
+            other => return Err(CryptoError::unsupported(format!("host key type `{other}`"))),
+        };
+        if !src.is_empty() {
+            return Err(CryptoError::invalid_host_key("trailing bytes after the key"));
+        }
+        Ok(Self {
+            blob: blob.to_vec(),
+            key,
+        })
+    }
+
+    /// The key type, such as `ssh-ed25519` or `ssh-rsa`.
+    pub fn key_type(&self) -> &'static str {
+        match self.key {
+            Key::Ed25519(_) => SSH_ED25519,
+            Key::Rsa { .. } => SSH_RSA,
+        }
+    }
+
+    /// The key blob, as received.
+    pub fn blob(&self) -> &[u8] {
+        &self.blob
+    }
+
+    /// SHA-256 of the blob: the fingerprint OpenSSH shows (in base64) and known hosts checks can compare.
+    pub fn fingerprint_sha256(&self) -> Vec<u8> {
+        KexHash::Sha256.digest(&self.blob)
+    }
+
+    /// The RSA modulus size in bits, for an RSA key.
+    pub fn rsa_bits(&self) -> Option<usize> {
+        match self.key {
+            Key::Rsa { modulus_bits, .. } => Some(modulus_bits),
+            Key::Ed25519(_) => None,
+        }
+    }
+
+    /// Checks a signature blob (`string algorithm`, `string signature`) over `data`.
+    ///
+    /// `algorithm` is the negotiated host key algorithm: the blob must use it, and it must suit the key.
+    pub fn verify(&self, algorithm: &str, data: &[u8], signature_blob: &[u8]) -> CryptoResult<()> {
+        let mut src = ReadCursor::new(signature_blob);
+        let blob_algorithm = src.read_utf8()?;
+        let signature = src.read_string()?;
+        if !src.is_empty() {
+            return Err(CryptoError::invalid_signature("trailing bytes after the signature"));
+        }
+        if blob_algorithm != algorithm {
+            return Err(CryptoError::invalid_signature(format!(
+                "signed with `{blob_algorithm}`, but `{algorithm}` was negotiated"
+            )));
+        }
+        let (scheme, public_key) = match (&self.key, algorithm) {
+            (Key::Ed25519(public_key), SSH_ED25519) => {
+                if signature.len() != ED25519_SIGNATURE_LEN {
+                    return Err(CryptoError::invalid_signature(format!(
+                        "Ed25519 signature of {} bytes",
+                        signature.len()
+                    )));
+                }
+                (SignatureAlgorithm::Ed25519, public_key)
+            }
+            (Key::Rsa { public_key, .. }, RSA_SHA2_256) => {
+                (SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA2_256), public_key)
+            }
+            (Key::Rsa { public_key, .. }, RSA_SHA2_512) => {
+                (SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA2_512), public_key)
+            }
+            _ => {
+                return Err(CryptoError::unsupported(format!(
+                    "signature algorithm `{algorithm}` with a `{}` key",
+                    self.key_type()
+                )));
+            }
+        };
+        scheme.verify(public_key, data, signature).map_err(|e| match e {
+            SignatureError::BadSignature => CryptoError::BadSignature,
+            other => CryptoError::invalid_signature(other.to_string()),
+        })
+    }
+}
+
+/// Encodes an Ed25519 public key blob.
+pub fn encode_ed25519_public_key(public_key: &[u8; 32]) -> Vec<u8> {
+    let mut dst = WriteBuf::with_capacity(4 + SSH_ED25519.len() + 4 + 32);
+    // Both strings are short: the writes cannot fail.
+    let _ = dst.write_utf8(SSH_ED25519);
+    let _ = dst.write_string(public_key);
+    dst.into_inner()
+}
+
+/// Encodes a signature blob: `string algorithm`, `string signature`.
+pub fn encode_signature(algorithm: &str, signature: &[u8]) -> CryptoResult<Vec<u8>> {
+    let mut dst = WriteBuf::with_capacity(8 + algorithm.len() + signature.len());
+    dst.write_utf8(algorithm)?;
+    dst.write_string(signature)?;
+    Ok(dst.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    use super::*;
+    use crate::test_util::hex;
+
+    // RFC 8032 section 7.1, test 1.
+    const SECRET: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+    const PUBLIC: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const SIGNATURE_EMPTY: &str = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+
+    fn signing_key() -> SigningKey {
+        SigningKey::from_bytes(&hex(SECRET).try_into().unwrap())
+    }
+
+    fn host_key() -> HostKey {
+        HostKey::parse(&encode_ed25519_public_key(&hex(PUBLIC).try_into().unwrap())).unwrap()
+    }
+
+    #[test]
+    fn ed25519_known_signature() {
+        assert_eq!(signing_key().verifying_key().as_bytes().as_slice(), hex(PUBLIC));
+        let key = host_key();
+        assert_eq!(key.key_type(), SSH_ED25519);
+        let blob = encode_signature(SSH_ED25519, &hex(SIGNATURE_EMPTY)).unwrap();
+        key.verify(SSH_ED25519, b"", &blob).unwrap();
+        assert_eq!(key.verify(SSH_ED25519, b"x", &blob), Err(CryptoError::BadSignature));
+    }
+
+    #[test]
+    fn ed25519_sign_and_verify() {
+        let key = host_key();
+        let data = b"exchange hash";
+        let blob = encode_signature(SSH_ED25519, &signing_key().sign(data).to_bytes()).unwrap();
+        key.verify(SSH_ED25519, data, &blob).unwrap();
+
+        // Wrong negotiated algorithm, wrong blob algorithm, truncated signature.
+        assert!(matches!(
+            key.verify(RSA_SHA2_256, data, &blob),
+            Err(CryptoError::InvalidSignature { .. })
+        ));
+        let mismatched = encode_signature(RSA_SHA2_256, &signing_key().sign(data).to_bytes()).unwrap();
+        assert!(matches!(
+            key.verify(RSA_SHA2_256, data, &mismatched),
+            Err(CryptoError::Unsupported { .. })
+        ));
+        let short = encode_signature(SSH_ED25519, &[0; 63]).unwrap();
+        assert!(matches!(
+            key.verify(SSH_ED25519, data, &short),
+            Err(CryptoError::InvalidSignature { .. })
+        ));
+    }
+
+    #[test]
+    fn parse_errors() {
+        let mut blob = encode_ed25519_public_key(&[1; 32]);
+        blob.push(0);
+        assert!(HostKey::parse(&blob).is_err());
+        assert!(HostKey::parse(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x01\x00").is_err());
+        assert!(matches!(
+            HostKey::parse(b"\x00\x00\x00\x07ssh-dss"),
+            Err(CryptoError::Unsupported { .. })
+        ));
+    }
+
+    fn rsa_blob(e: &[u8], n: &[u8]) -> Vec<u8> {
+        let mut dst = WriteBuf::new();
+        dst.write_utf8(SSH_RSA).unwrap();
+        dst.write_mpint(&ironssh_core::Mpint::from_unsigned_be(e)).unwrap();
+        dst.write_mpint(&ironssh_core::Mpint::from_unsigned_be(n)).unwrap();
+        dst.into_inner()
+    }
+
+    #[test]
+    fn rsa_parsing() {
+        let mut n = vec![0xc5; 256];
+        n[255] |= 1;
+        let key = HostKey::parse(&rsa_blob(&[1, 0, 1], &n)).unwrap();
+        assert_eq!(key.key_type(), SSH_RSA);
+        assert_eq!(key.rsa_bits(), Some(2048));
+        assert!(matches!(
+            HostKey::parse(&rsa_blob(&[1, 0, 1], &[0xc5; 64])),
+            Err(CryptoError::InvalidHostKey { .. })
+        ));
+        // SHA-1 signatures are refused.
+        let blob = encode_signature(SSH_RSA, &[0; 256]).unwrap();
+        assert!(matches!(
+            key.verify(SSH_RSA, b"", &blob),
+            Err(CryptoError::Unsupported { .. })
+        ));
+    }
+
+    /// A 2048-bit RSA key and signatures of `RSA_MESSAGE`, generated with OpenSSL.
+    const RSA_N: &str = concat!(
+        "ebfc2a47118cd68997d3d1114bae327737cd0c14983a0aa49ecb24bacc569a332dc1e13704a1e3ffa0729e19f91f9170",
+        "072f3ff38b838ce403b9eb1c9ef84dc9ea9fe949fce1cd8734d9a1e3ec7288e79b3b41a62db1f2ebcf3a2414cebb6af7",
+        "3a2ff6bfdca20c14361542205d69d65d5bdf995dd64df3eac2b2e82faffe79a178d1cd1802bd4e5447df5d37cef9f8f9",
+        "7adb78f6636cd0d02917919d659e2263eefc48329338c05a91cf749d168e1eb735e5c5cffb31189902e67c78a564e3eb",
+        "93dbe422f6de3b3bf6207ac8f192a0d80ad6bce9f5d5f1cffe47569f4c4bcf86bd65af4d4fc143a72b00db40e343f76c",
+        "a44421e87ea725cdcfab728a0cfda32d",
+    );
+    const RSA_MESSAGE: &[u8] = b"ironssh exchange hash";
+    const RSA_SHA256_SIGNATURE: &str = concat!(
+        "03c7de86629e7d767fb226d09555b6920c65ff87904963922885d9aaffdb708f48b08f620516023e90e6794b881c2ff0",
+        "66fa918fc33a41ba7f5d685b30b1f464c166d64296aee2947f72fdae1dd71ed6dbf91e13f01f8bc7857fbaf85ea11015",
+        "c572327bffb8b76fb52723df3a7dfcdc20a3d77f1ab5b5e642d39b406ae0ff23cec924816c75dd9f4c21279ff0efa6b0",
+        "65840ab2bdf08303157809151f098565553600ed644672c9fdfc21e42d5e5161993933ac260ca3ec2630111f9f3572a5",
+        "31932b521e4b7ce1fc656420a763be2b8e6cab1f46514b12bd496957f6039886a397357cfb5c4790940cfe55555f3b98",
+        "09421ac8a5627010de1cbd8346252174",
+    );
+    const RSA_SHA512_SIGNATURE: &str = concat!(
+        "159c058e66057f056c0b06761b099232fb197f8e66f7feaabced6500c44185dabdf26694c0434fc6e0f1f1960cd55fa9",
+        "18bada9b854fcfb3619168513ead8cf185fce18fe35384cd8968768d3e701cb0d82fd63f1cf24f652dbdf9dfb3070a23",
+        "16cf7580dd275ac24749a67c1048749c8104fad7bfbf3020a65b76a8cce0bff0b40a6d313d5c29a62b6f5b7328137975",
+        "c116f3959f4a0eaa97ef6bc53549bb682eadaabb62306f4d5b52acd332f3a350c0470cbd9ba16d0ac0b42af48dc43219",
+        "5a455f6e925bbf3ff5dbd3afb4e1facfde43f55c7570fe9e0042f583d1d2cb3d3e3720103d7ff0d9b20e115b5d2b0f0a",
+        "64a8a600424ff40e13c2cd6148885001",
+    );
+
+    #[test]
+    fn rsa_known_signatures() {
+        let key = HostKey::parse(&rsa_blob(&[1, 0, 1], &hex(RSA_N))).unwrap();
+        assert_eq!(key.rsa_bits(), Some(2048));
+        for (algorithm, signature) in [
+            (RSA_SHA2_256, RSA_SHA256_SIGNATURE),
+            (RSA_SHA2_512, RSA_SHA512_SIGNATURE),
+        ] {
+            let blob = encode_signature(algorithm, &hex(signature)).unwrap();
+            key.verify(algorithm, RSA_MESSAGE, &blob).unwrap();
+            assert_eq!(key.verify(algorithm, b"other", &blob), Err(CryptoError::BadSignature));
+        }
+        // A SHA-256 signature presented as SHA-512 does not verify.
+        let blob = encode_signature(RSA_SHA2_512, &hex(RSA_SHA256_SIGNATURE)).unwrap();
+        assert_eq!(
+            key.verify(RSA_SHA2_512, RSA_MESSAGE, &blob),
+            Err(CryptoError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn fingerprint() {
+        let key = host_key();
+        assert_eq!(key.fingerprint_sha256(), KexHash::Sha256.digest(key.blob()));
+    }
+}

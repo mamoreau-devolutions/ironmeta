@@ -5,8 +5,9 @@ A Rust implementation of the SSH-2 protocol ([RFC 4251] to [RFC 4254]), followin
 top.
 
 **Status: in progress.** `ironssh-core` (SSH data types) and `ironssh-pdu` (binary packet framing and the
-messages of the transport, authentication and connection layers) are implemented; the crypto, connector and
-Tokio crates are still empty.
+messages of the transport, authentication and connection layers) are implemented. `ironssh-crypto` has the
+`curve25519-sha256` key exchange, the key derivation and the `ssh-ed25519` / `rsa-sha2-*` host key
+signatures; the packet ciphers, the connector and the Tokio crates are still to come.
 
 ## Planned scope
 
@@ -32,11 +33,15 @@ Tokio crates are still empty.
 
 ## Live tests
 
-`ironssh-pdu` has a live test of the version exchange and the server's `KEXINIT` (no credentials needed). It
-is skipped unless `IRONSSH_TEST_SERVER` is set to `host` or `host:port`:
+The live tests need no credentials and are skipped unless `IRONSSH_TEST_SERVER` is set to `host` or
+`host:port`:
+
+- `ironssh-pdu`: the version exchange and the server's `KEXINIT`.
+- `ironssh-crypto`: a whole `curve25519-sha256` key exchange, checking the server's signature of the exchange
+  hash once per host key algorithm it offers (`ssh-ed25519`, `rsa-sha2-512`, `rsa-sha2-256`).
 
 ```sh
-IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu --test live
+IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto --test live
 ```
 
 ## License
