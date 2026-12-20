@@ -12,6 +12,13 @@ pub enum Error {
     Wmi(ironwmi_connector::Error),
     /// A property of an object to send could not be set.
     Property(ironwmi_wmio::PropertyError),
+    /// A socket failed (WinRM).
+    Io(std::io::Error),
+    /// An unexpected HTTP exchange (WinRM).
+    Http(String),
+    /// A WS-Management message was malformed, or the server answered with a fault (WinRM).
+    #[cfg(feature = "winrm")]
+    WsMan(ironwmi_wsman::Error),
 }
 
 impl Error {
@@ -19,7 +26,7 @@ impl Error {
     pub fn status(&self) -> Option<ironwmi_pdu::WbemStatus> {
         match self {
             Self::Wmi(e) => e.status(),
-            Self::Rpc(_) | Self::Property(_) => None,
+            _ => None,
         }
     }
 }
@@ -30,6 +37,10 @@ impl fmt::Display for Error {
             Self::Rpc(e) => write!(f, "DCOM: {e}"),
             Self::Wmi(e) => write!(f, "WMI: {e}"),
             Self::Property(e) => write!(f, "{e}"),
+            Self::Io(e) => write!(f, "I/O: {e}"),
+            Self::Http(e) => write!(f, "HTTP: {e}"),
+            #[cfg(feature = "winrm")]
+            Self::WsMan(e) => write!(f, "{e}"),
         }
     }
 }
@@ -40,6 +51,10 @@ impl std::error::Error for Error {
             Self::Rpc(e) => Some(e),
             Self::Wmi(e) => Some(e),
             Self::Property(e) => Some(e),
+            Self::Io(e) => Some(e),
+            Self::Http(_) => None,
+            #[cfg(feature = "winrm")]
+            Self::WsMan(e) => Some(e),
         }
     }
 }

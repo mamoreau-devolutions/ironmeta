@@ -41,6 +41,18 @@ Semisynchronous calls (`get_object_semisync`, `exec_method_semisync`, `put_insta
 `WmiClient::set_context` sets the `IWbemContext` sent with every call whose request has none, for example
 `__ProviderArchitecture` 32 to reach the 32-bit view of the registry through `StdRegProv`.
 
+With the `winrm` feature, `WinRmClient` talks WS-Management on port 5985 (NTLM, message encryption):
+
+```rust,ignore
+let mut client = WinRmClient::connect("server", Credentials::new(user, password), "root\\cimv2").await?;
+for os in client.query("SELECT * FROM Win32_OperatingSystem").await? {
+    println!("{:?}", os.text("Caption"));
+}
+```
+
+Its live test runs with `--features winrm` when `IRONWMI_WINRM_SERVER`, `IRONWMI_TEST_USER` and
+`IRONWMI_TEST_PASSWORD` are set.
+
 The `wql` example runs a query and prints each instance with its properties:
 
 ```sh

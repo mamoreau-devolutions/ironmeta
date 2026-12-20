@@ -1,17 +1,20 @@
 # Architecture
 
 ironwmi follows the layering of [IronRDP]: protocol code knows nothing about sockets or async runtimes, and
-the runtime-specific code is a thin driver. All crates are implemented for WQL queries over DCOM; the
-WS-Management transport is planned.
+the runtime-specific code is a thin driver. Both transports are implemented: DCOM (full) and
+WS-Management over HTTP (queries, `Get`, method calls; behind the `winrm` feature of `ironwmi-tokio`).
 
 ```text
 ironwmi (meta) ──► ironwmi-tokio ──► ironwmi-connector ──► ironwmi-pdu ──► ironwmi-wmio ──► ironwmi-core
                          │                   │                   │
                          │                   └───────────────────┴──► ironmsrpc-dcom ──► ironmsrpc-ndr
                          ├──► ironmsrpc-tokio (DCOM)
-                         └──► ironposh-winrm (WS-Management)
+                         └──► ironwmi-wsman (WS-Management, feature `winrm`) ──► ironwmi-wmio
 ```
 
+- `ironwmi-wsman`: sans-I/O WS-Management messages ([MS-WSMV]): SOAP envelopes, WS-Transfer, WS-Enumeration
+  with the WQL dialect, method calls, faults, CIM instance XML mapped to `CimValue`, and the
+  `multipart/encrypted` framing of WinRM message encryption. XML through `quick-xml`.
 - `ironwmi-core`: `ReadCursor` / `WriteBuf`, the encode and decode traits and their errors.
 - `ironwmi-wmio`: the [MS-WMIO] encoding: class and instance parts, heaps, qualifier sets, CIM values.
   It has no dependency on DCOM, so it was built first.
@@ -38,8 +41,8 @@ ironwmi (meta) ──► ironwmi-tokio ──► ironwmi-connector ──► iro
   `NTLMLogin`, the enumerator after its last page, and `IWbemServices` in `close`. Enumerations query
 `IWbemFetchSmartEnum` on the enumerator and page through `IWbemWCOSmartEnum` when the server offers it,
 falling back to `IEnumWbemClassObject::Next`. Semisynchronous calls return a `PendingCall` wrapping the
-`IWbemCallResult`. The WS-Management
-  transport through ironposh is planned.
+`IWbemCallResult`. `WinRmClient` (feature `winrm`) is the WS-Management
+  transport (see WinRM below).
 
 ## ironwmi-wmio
 
@@ -75,6 +78,20 @@ PropertyLookupTable order of their class. Known vectors are the examples of [MS-
 
 DCOM itself ([MS-DCOM]: activation, OXID resolution, `IRemUnknown`, pinging) lives in ironmsrpc as
 `ironmsrpc-dcom`, so that other DCOM interfaces can use it too.
+
+## WinRM
+
+`WinRmClient` (feature `winrm` of `ironwmi-tokio`) keeps one HTTP/1.1 connection to port 5985. It
+authenticates with NTLM in `Authorization: Negotiate` headers (two empty POSTs, through the `SspiProvider` of
+`ironmsrpc-connector`), then sends every envelope sealed with that context in a `multipart/encrypted` body
+(`application/HTTP-SPNEGO-session-encrypted`), as WinRM requires when unencrypted traffic is not allowed.
+Queries use `Enumerate` with `w:OptimizeEnumeration` and then `Pull` until `EndOfSequence`. Values arrive as
+text; `Value::to_cim` types them from a `CimType`, and date-times are converted to the DMTF form that DCOM
+returns.
+
+Not done yet: Kerberos (the SSPI provider requests DCE style, which suits RPC but not HTTP), HTTPS on 5986,
+`Put` / `Create` / `Delete` in the client (the messages exist in `ironwmi-wsman`), and typing values from the
+class schema.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [MS-WMIO]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmio/

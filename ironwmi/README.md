@@ -31,8 +31,8 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 - Objects: classes and instances in the [MS-WMIO] encoding, CIM types, qualifiers, embedded objects
 - Operations: connect to a namespace, WQL queries, get and enumerate objects, put and delete instances,
   execute methods, semisynchronous calls and enumerator paging
-- Transports: DCOM ([MS-DCOM] over MS-RPC, with `ironmsrpc-dcom` of [ironmsrpc]) and WS-Management ([MS-WSMV], with the WinRM
-  support of [ironposh])
+- Transports: DCOM ([MS-DCOM] over MS-RPC, with `ironmsrpc-dcom` of [ironmsrpc]) and WS-Management ([MS-WSMV], `ironwmi-wsman`, over HTTP
+  with WinRM message encryption)
 - Authentication: NTLM, Kerberos and Negotiate through [sspi-rs], packet privacy
 - A test server for self-tests, and integration tests against Windows
 
@@ -44,7 +44,8 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 | `ironwmi-wmio` | [MS-WMIO] classes and instances (implemented) |
 | `ironwmi-pdu` | [MS-WMI] identifiers, `WBEMSTATUS`, NDR stubs of the login, query and object calls (implemented) |
 | `ironwmi-connector` | sans-I/O login, queries, enumerator paging, object and method calls (implemented) |
-| `ironwmi-tokio` | Tokio client over DCOM (implemented); WinRM planned |
+| `ironwmi-wsman` | sans-I/O [MS-WSMV] messages: envelopes, enumeration, faults, CIM instance XML (implemented) |
+| `ironwmi-tokio` | Tokio client over DCOM (implemented) and over WinRM (feature `winrm`: queries, `Get`, methods) |
 | `ironwmi` | meta crate: re-exports `ironwmi-tokio` |
 
 ## License
@@ -59,4 +60,3 @@ option.
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [sspi-rs]: https://github.com/Devolutions/sspi-rs
 [ironmsrpc]: ../ironmsrpc
-[ironposh]: ../ironposh

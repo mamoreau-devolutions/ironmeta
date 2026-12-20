@@ -1521,6 +1521,7 @@ dependencies = [
  "ironwmi-connector",
  "ironwmi-pdu",
  "ironwmi-wmio",
+ "ironwmi-wsman",
  "tokio",
  "tracing",
  "tracing-subscriber",
