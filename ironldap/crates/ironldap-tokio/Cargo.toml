@@ -10,13 +10,25 @@ repository.workspace = true
 authors.workspace = true
 keywords = ["ldap", "active-directory", "directory", "protocol"]
 categories = ["network-programming", "authentication"]
-# Not published until there is an implementation.
-publish = false
 
 [lib]
 doctest = false
 
 [dependencies]
+ironldap-pdu = { workspace = true } # public
+ironldap-connector = { workspace = true } # public
+tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "time", "macros"] }
+# aws-lc-rs is the crypto provider; ring is never used.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] } # public
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+# Same version as sspi, which already brings it in: the signature algorithm of the server certificate, for the
+# channel binding hash.
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "time", "macros"] }
 
 [lints]
 workspace = true

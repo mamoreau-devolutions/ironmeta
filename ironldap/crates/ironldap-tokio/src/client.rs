@@ -1,0 +1,482 @@
+//! The client handle: connection, operations and searches.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use ironldap_connector::RootDse;
+use ironldap_pdu::controls::PagedResults;
+use ironldap_pdu::{
+    AddRequest, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, LdapMessage, LdapResult,
+    MAX_INT, ModifyDnRequest, ModifyRequest, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, find_control,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+use crate::config::{ClientConfig, TlsMode};
+use crate::connection::{Command, Setup, into_parts, run};
+use crate::{Error, Result, tls};
+
+/// The final result of an operation and its response controls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    pub result: LdapResult,
+    pub controls: Vec<Control>,
+}
+
+struct Inner {
+    commands: mpsc::UnboundedSender<Command>,
+    next_id: AtomicU32,
+    operation_timeout: Option<Duration>,
+    tls: bool,
+    sasl_layer: bool,
+}
+
+/// A connected (and bound) LDAP client. Clones share the connection; requests from all of them run
+/// concurrently, each response going to its request.
+#[derive(Clone)]
+pub struct Client {
+    inner: Arc<Inner>,
+}
+
+impl core::fmt::Debug for Client {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Client")
+            .field("tls", &self.inner.tls)
+            .field("sasl_layer", &self.inner.sasl_layer)
+            .field("closed", &self.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Client {
+    /// Connects, runs StartTLS or the LDAPS handshake as configured, and binds.
+    pub async fn connect(config: &ClientConfig) -> Result<Self> {
+        tokio::time::timeout(config.connect_timeout, Self::connect_inner(config))
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+
+    async fn connect_inner(config: &ClientConfig) -> Result<Self> {
+        let tcp = TcpStream::connect((config.host.as_str(), config.port())).await?;
+        tcp.set_nodelay(true)?;
+        match config.tls {
+            TlsMode::None => Self::setup(Setup::new(tcp), config, None).await,
+            TlsMode::StartTls => {
+                let mut setup = Setup::new(tcp);
+                setup.start_tls().await?;
+                let next_id = setup.next_id;
+                let stream = tls::connect(setup.stream, &config.host, &config.tls_options).await?;
+                let hash = tls::peer_certificate(&stream).map(|der| tls::certificate_hash(&der));
+                let mut setup = Setup::new(stream);
+                setup.next_id = next_id;
+                Self::setup(setup, config, hash).await
+            }
+            TlsMode::Ldaps => {
+                let stream = tls::connect(tcp, &config.host, &config.tls_options).await?;
+                let hash = tls::peer_certificate(&stream).map(|der| tls::certificate_hash(&der));
+                Self::setup(Setup::new(stream), config, hash).await
+            }
+        }
+    }
+
+    /// Binds on a transport the caller opened (and protected, when `config.tls` is not [`TlsMode::None`]).
+    /// `config.host` names the server for the SPN; `config.port` is not used.
+    pub async fn connect_with_stream<S>(stream: S, config: &ClientConfig) -> Result<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        tokio::time::timeout(config.connect_timeout, Self::setup(Setup::new(stream), config, None))
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+
+    async fn setup<S>(mut setup: Setup<S>, config: &ClientConfig, certificate_hash: Option<Vec<u8>>) -> Result<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        setup.bind(config, certificate_hash).await?;
+        let Setup {
+            stream,
+            framer,
+            next_id,
+        } = setup;
+        let sasl_layer = framer.layer.is_some();
+        let (commands, receiver) = mpsc::unbounded_channel();
+        tokio::spawn(run(stream, framer, receiver));
+        Ok(Self {
+            inner: Arc::new(Inner {
+                commands,
+                next_id: AtomicU32::new(next_id),
+                operation_timeout: config.operation_timeout,
+                tls: config.tls.is_tls(),
+                sasl_layer,
+            }),
+        })
+    }
+
+    /// `true` when the connection is protected by TLS.
+    pub fn is_tls(&self) -> bool {
+        self.inner.tls
+    }
+
+    /// `true` when a SASL security layer signs and encrypts the messages.
+    pub fn has_sasl_layer(&self) -> bool {
+        self.inner.sasl_layer
+    }
+
+    /// `true` once the connection is closed.
+    pub fn is_closed(&self) -> bool {
+        self.inner.commands.is_closed()
+    }
+
+    fn next_id(&self) -> Result<u32> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        if id == 0 || id > MAX_INT {
+            return Err(Error::Closed(String::from("message ids are exhausted")));
+        }
+        Ok(id)
+    }
+
+    fn command(&self, command: Command) -> Result<()> {
+        self.inner
+            .commands
+            .send(command)
+            .map_err(|_| Error::Closed(String::from("the connection is closed")))
+    }
+
+    /// Sends a request; returns its message id and the receiver of its responses.
+    fn submit(&self, op: ProtocolOp, controls: Vec<Control>) -> Result<Pending> {
+        let id = self.next_id()?;
+        let (route, receiver) = mpsc::unbounded_channel();
+        self.command(Command::Send {
+            message: LdapMessage::new(id, op).with_controls(controls),
+            route: Some(route),
+        })?;
+        Ok(Pending {
+            id,
+            receiver,
+            timeout: self.inner.operation_timeout,
+        })
+    }
+
+    /// Sends a request that has a single response and waits for it.
+    pub async fn request(&self, op: ProtocolOp, controls: Vec<Control>) -> Result<LdapMessage> {
+        self.submit(op, controls)?.recv().await
+    }
+
+    async fn result_of(&self, operation: &'static str, op: ProtocolOp, controls: Vec<Control>) -> Result<Response> {
+        let (op, controls) = into_parts(self.request(op, controls).await?);
+        let result = op
+            .result()
+            .cloned()
+            .ok_or_else(|| Error::Protocol(format!("{operation} answered with {}", op.name())))?;
+        if !result.is_success() {
+            return Err(Error::Operation {
+                operation,
+                result,
+                controls,
+            });
+        }
+        Ok(Response { result, controls })
+    }
+
+    pub async fn add(&self, request: AddRequest, controls: Vec<Control>) -> Result<Response> {
+        self.result_of("add", ProtocolOp::AddRequest(request), controls).await
+    }
+
+    pub async fn modify(&self, request: ModifyRequest, controls: Vec<Control>) -> Result<Response> {
+        self.result_of("modify", ProtocolOp::ModifyRequest(request), controls)
+            .await
+    }
+
+    pub async fn delete(&self, entry: impl Into<String>, controls: Vec<Control>) -> Result<Response> {
+        let request = DelRequest { entry: entry.into() };
+        self.result_of("delete", ProtocolOp::DelRequest(request), controls)
+            .await
+    }
+
+    pub async fn modify_dn(&self, request: ModifyDnRequest, controls: Vec<Control>) -> Result<Response> {
+        self.result_of("modify DN", ProtocolOp::ModifyDnRequest(request), controls)
+            .await
+    }
+
+    /// Compares an attribute value: `true` for `compareTrue`, `false` for `compareFalse`.
+    pub async fn compare(&self, request: CompareRequest, controls: Vec<Control>) -> Result<bool> {
+        let (op, controls) = into_parts(self.request(ProtocolOp::CompareRequest(request), controls).await?);
+        match op {
+            ProtocolOp::CompareResponse(result) if result.result_code == ResultCode::COMPARE_TRUE => Ok(true),
+            ProtocolOp::CompareResponse(result) if result.result_code == ResultCode::COMPARE_FALSE => Ok(false),
+            ProtocolOp::CompareResponse(result) => Err(Error::Operation {
+                operation: "compare",
+                result,
+                controls,
+            }),
+            other => Err(Error::Protocol(format!("compare answered with {}", other.name()))),
+        }
+    }
+
+    /// Runs an extended operation; fails unless the result is success.
+    pub async fn extended(
+        &self,
+        request: ExtendedRequest,
+        controls: Vec<Control>,
+    ) -> Result<(ExtendedResponse, Vec<Control>)> {
+        let (op, controls) = into_parts(self.request(ProtocolOp::ExtendedRequest(request), controls).await?);
+        let ProtocolOp::ExtendedResponse(response) = op else {
+            return Err(Error::Protocol(format!(
+                "extended operation answered with {}",
+                op.name()
+            )));
+        };
+        if !response.result.is_success() {
+            return Err(Error::Operation {
+                operation: "extended operation",
+                result: response.result,
+                controls,
+            });
+        }
+        Ok((response, controls))
+    }
+
+    /// The authorization identity of the connection ("Who am I?", [RFC 4532]), such as `u:DOMAIN\user`.
+    ///
+    /// [RFC 4532]: https://www.rfc-editor.org/rfc/rfc4532
+    pub async fn who_am_i(&self) -> Result<String> {
+        let (response, _) = self.extended(ExtendedRequest::who_am_i(), Vec::new()).await?;
+        Ok(response.who_am_i()?)
+    }
+
+    /// Reads the rootDSE.
+    pub async fn root_dse(&self) -> Result<RootDse> {
+        let (entries, _) = self.search(RootDse::request(), Vec::new()).await?.collect().await?;
+        entries
+            .first()
+            .map(RootDse::from_entry)
+            .ok_or_else(|| Error::Protocol(String::from("no rootDSE entry")))
+    }
+
+    /// Starts a search; its results arrive through the returned [`Search`].
+    pub async fn search(&self, request: SearchRequest, controls: Vec<Control>) -> Result<Search> {
+        let pending = self.submit(ProtocolOp::SearchRequest(request), controls)?;
+        Ok(Search {
+            client: self.clone(),
+            pending: Some(pending),
+            done: None,
+        })
+    }
+
+    /// A paged search ([RFC 2696]): pages of `page_size` entries, the next one requested as the previous one
+    /// ends. `controls` go with every page.
+    ///
+    /// [RFC 2696]: https://www.rfc-editor.org/rfc/rfc2696
+    pub fn search_paged(&self, request: SearchRequest, page_size: u32, controls: Vec<Control>) -> PagedSearch {
+        PagedSearch {
+            client: self.clone(),
+            request,
+            page_size,
+            controls,
+            current: None,
+            cookie: Vec::new(),
+            pages: 0,
+            finished: false,
+        }
+    }
+
+    /// Abandons a request in progress ([RFC 4511] 4.11). The server sends nothing more for it.
+    ///
+    /// [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
+    pub fn abandon(&self, message_id: u32) -> Result<()> {
+        let id = self.next_id()?;
+        self.command(Command::Abandon {
+            id: message_id,
+            message_id: id,
+        })
+    }
+
+    /// Sends an unbind request and closes the connection, for every clone of this client.
+    pub fn unbind(&self) -> Result<()> {
+        let id = self.next_id()?;
+        self.command(Command::Unbind { message_id: id })
+    }
+}
+
+/// The responses to one request.
+struct Pending {
+    id: u32,
+    receiver: mpsc::UnboundedReceiver<Result<LdapMessage>>,
+    timeout: Option<Duration>,
+}
+
+impl Pending {
+    async fn recv(&mut self) -> Result<LdapMessage> {
+        let next = self.receiver.recv();
+        let message = match self.timeout {
+            Some(timeout) => tokio::time::timeout(timeout, next).await.map_err(|_| Error::Timeout)?,
+            None => next.await,
+        };
+        message.unwrap_or_else(|| Err(Error::Closed(String::from("the connection is closed"))))
+    }
+}
+
+/// One result of a search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchItem {
+    Entry(SearchResultEntry),
+    /// A continuation reference: URIs where the rest of the search can go on.
+    Reference(Vec<String>),
+}
+
+/// A search in progress. Dropping it before the end abandons the search.
+#[derive(Debug)]
+pub struct Search {
+    client: Client,
+    pending: Option<Pending>,
+    done: Option<Response>,
+}
+
+impl core::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Pending").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+
+impl Search {
+    /// The message id of the search request.
+    pub fn message_id(&self) -> Option<u32> {
+        self.pending.as_ref().map(|p| p.id)
+    }
+
+    /// The next entry or reference; `None` once the search is done. Fails when the search ends with a result
+    /// other than success.
+    pub async fn next(&mut self) -> Result<Option<SearchItem>> {
+        let Some(pending) = &mut self.pending else {
+            return Ok(None);
+        };
+        let message = match pending.recv().await {
+            Ok(message) => message,
+            Err(e) => {
+                self.pending = None;
+                return Err(e);
+            }
+        };
+        let (op, controls) = into_parts(message);
+        match op {
+            ProtocolOp::SearchResultEntry(entry) => Ok(Some(SearchItem::Entry(entry))),
+            ProtocolOp::SearchResultReference(reference) => Ok(Some(SearchItem::Reference(reference.uris))),
+            ProtocolOp::IntermediateResponse(_) => Box::pin(self.next()).await,
+            ProtocolOp::SearchResultDone(result) => {
+                self.pending = None;
+                if !result.is_success() {
+                    return Err(Error::Operation {
+                        operation: "search",
+                        result,
+                        controls,
+                    });
+                }
+                self.done = Some(Response { result, controls });
+                Ok(None)
+            }
+            other => {
+                self.pending = None;
+                Err(Error::Protocol(format!("search answered with {}", other.name())))
+            }
+        }
+    }
+
+    /// The final result and controls, once [`Search::next`] returned `None`.
+    pub fn done(&self) -> Option<&Response> {
+        self.done.as_ref()
+    }
+
+    /// Reads the rest of the search: its entries (references are dropped) and its final result.
+    pub async fn collect(mut self) -> Result<(Vec<SearchResultEntry>, Response)> {
+        let mut entries = Vec::new();
+        while let Some(item) = self.next().await? {
+            if let SearchItem::Entry(entry) = item {
+                entries.push(entry);
+            }
+        }
+        let done = self
+            .done
+            .take()
+            .ok_or_else(|| Error::Protocol(String::from("search without a result")))?;
+        Ok((entries, done))
+    }
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        if let Some(pending) = &self.pending {
+            let _ = self.client.abandon(pending.id);
+        }
+    }
+}
+
+/// A paged search: [`PagedSearch::next`] goes through the entries of every page.
+#[derive(Debug)]
+pub struct PagedSearch {
+    client: Client,
+    request: SearchRequest,
+    page_size: u32,
+    controls: Vec<Control>,
+    current: Option<Search>,
+    cookie: Vec<u8>,
+    pages: usize,
+    finished: bool,
+}
+
+impl PagedSearch {
+    /// The next entry or reference of any page; `None` after the last page.
+    pub async fn next(&mut self) -> Result<Option<SearchItem>> {
+        loop {
+            if self.finished {
+                return Ok(None);
+            }
+            let search = match &mut self.current {
+                Some(search) => search,
+                None => {
+                    let paged = PagedResults {
+                        size: self.page_size,
+                        cookie: core::mem::take(&mut self.cookie),
+                    };
+                    let mut controls = self.controls.clone();
+                    controls.push(Control::from_value(&paged, true)?);
+                    let search = self.client.search(self.request.clone(), controls).await?;
+                    self.current.insert(search)
+                }
+            };
+            if let Some(item) = search.next().await? {
+                return Ok(Some(item));
+            }
+            let done = search.done().cloned();
+            self.current = None;
+            self.pages += 1;
+            let response: Option<PagedResults> = match &done {
+                Some(done) => find_control(&done.controls)?,
+                None => None,
+            };
+            match response {
+                Some(response) if response.has_more() => self.cookie = response.cookie,
+                _ => self.finished = true,
+            }
+        }
+    }
+
+    /// The number of pages received so far.
+    pub fn pages(&self) -> usize {
+        self.pages
+    }
+
+    /// Reads every remaining page and returns the entries.
+    pub async fn collect(mut self) -> Result<Vec<SearchResultEntry>> {
+        let mut entries = Vec::new();
+        while let Some(item) = self.next().await? {
+            if let SearchItem::Entry(entry) = item {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
+    }
+}

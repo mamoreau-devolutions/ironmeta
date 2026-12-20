@@ -1,0 +1,122 @@
+//! TLS with rustls and the aws-lc-rs provider.
+
+use std::io;
+use std::sync::Arc;
+
+use picky::hash::HashAlgorithm;
+use picky::signature::SignatureAlgorithm;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use tokio::net::TcpStream;
+
+use crate::config::TlsOptions;
+
+pub(crate) type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
+
+pub(crate) async fn connect(tcp: TcpStream, host: &str, options: &TlsOptions) -> io::Result<TlsStream> {
+    let config = client_config(options)?;
+    let name = options.server_name.as_deref().unwrap_or(host).to_owned();
+    let server_name = ServerName::try_from(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(server_name, tcp)
+        .await
+}
+
+pub(crate) fn peer_certificate(stream: &TlsStream) -> Option<Vec<u8>> {
+    let (_, connection) = stream.get_ref();
+    connection.peer_certificates()?.first().map(|c| c.as_ref().to_vec())
+}
+
+fn client_config(options: &TlsOptions) -> io::Result<ClientConfig> {
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?;
+    if options.trust_server_certificate {
+        return Ok(builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerifier(provider)))
+            .with_no_client_auth());
+    }
+    let mut roots = RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for error in &native.errors {
+        tracing::debug!(%error, "failed to load a native root certificate");
+    }
+    roots.add_parsable_certificates(native.certs);
+    if let Some(ca) = &options.ca_certificate {
+        for cert in parse_certificates(ca)? {
+            roots
+                .add(cert)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        }
+    }
+    Ok(builder.with_root_certificates(roots).with_no_client_auth())
+}
+
+fn parse_certificates(data: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> {
+    if data.starts_with(b"-----BEGIN") {
+        CertificateDer::pem_slice_iter(data)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    } else {
+        Ok(vec![CertificateDer::from(data.to_vec())])
+    }
+}
+
+/// Accepts any certificate ([`TlsOptions::trust_server_certificate`]).
+#[derive(Debug)]
+struct NoVerifier(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for NoVerifier {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Hashes a certificate for `tls-server-end-point` ([RFC 5929] 4.1): with the hash of its signature algorithm,
+/// and SHA-256 when that is MD5 or SHA-1 or cannot be determined.
+///
+/// [RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929
+pub fn certificate_hash(der: &[u8]) -> Vec<u8> {
+    let signature = picky::x509::Cert::from_der(der)
+        .ok()
+        .and_then(|cert| SignatureAlgorithm::from_algorithm_identifier(cert.signature_algorithm()).ok());
+    let hash = match signature.map(|signature| signature.hash_algorithm()) {
+        None | Some(HashAlgorithm::MD5 | HashAlgorithm::SHA1) => HashAlgorithm::SHA2_256,
+        Some(hash) => hash,
+    };
+    hash.digest(der)
+}

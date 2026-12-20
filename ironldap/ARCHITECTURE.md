@@ -1,8 +1,8 @@
 # Architecture
 
 ironldap follows the layering of [IronRDP]: protocol code knows nothing about sockets or async runtimes, and
-the runtime-specific code is a thin driver. `ironldap-core`, `ironldap-pdu` and `ironldap-connector` are
-implemented; the Tokio driver and the meta crate are planned.
+the runtime-specific code is a thin driver. `ironldap-core`, `ironldap-pdu`, `ironldap-connector` and
+`ironldap-tokio` are implemented; the meta crate is planned.
 
 ```text
 ironldap (meta) ──► ironldap-tokio ──► ironldap-connector ──► ironldap-pdu ──► ironldap-core
@@ -16,8 +16,8 @@ ironldap (meta) ──► ironldap-tokio ──► ironldap-connector ──► 
   Directory), extended operations.
 - `ironldap-connector`: the bind state machine (anonymous, simple, SASL `GSS-SPNEGO` through sspi-rs), the
   SASL security layer once bound, StartTLS, and the rootDSE.
-- `ironldap-tokio` (planned): transports (TCP, TLS, StartTLS upgrade), message ID multiplexing, search result
-  streaming.
+- `ironldap-tokio`: transports (TCP, TLS, StartTLS upgrade), message ID multiplexing, search result
+  streaming and paged searches.
 
 ## BER in `ironldap-core`
 
@@ -116,6 +116,25 @@ security trailer, then the encrypted data: the NTLM signature or the Kerberos wr
 Windows sends them). `wrap` builds a buffer, `buffer_len` frames incoming bytes (rejecting buffers over 10 MB,
 AD's default `MaxReceiveBuffer`), `unwrap` verifies and decrypts one. Only sealing is offered: sspi-rs's
 Kerberos `EncryptMessage` always encrypts, and sealing satisfies the policy that requires LDAP signing.
+
+## The Tokio client in `ironldap-tokio`
+
+`Client::connect` runs the setup one request at a time: TCP, then the LDAPS handshake or StartTLS and the
+handshake, then the bind. A SASL bind without an explicit SPN first reads the rootDSE for `dnsHostName`
+(Kerberos needs the DNS name, not the address the client connected to). On TLS connections the bind carries the
+`tls-server-end-point` channel binding: the certificate is hashed with the hash of its signature algorithm
+(picky parses it), SHA-256 for MD5 and SHA-1. Bind steps that may talk to the KDC run on the blocking pool.
+
+Once bound, one task owns the transport and the SASL layer, which signs and encrypts in both directions with
+one SSPI context, so it cannot be split between a reader and a writer. The task waits on the command channel
+and on the socket: a command (send, abandon, unbind) is encoded, wrapped and written; bytes read are unwrapped
+and decoded, and each message goes to the channel registered for its message id, which is dropped with the
+final message (anything but an entry, a reference or an intermediate response). Message ids come from an
+atomic counter in the handle; the command channel keeps them in order. An unsolicited notification, a decode
+error or the end of the stream closes the connection and fails every request in progress. A dropped `Search`
+sends an abandon request, and the task forgets its channel.
+
+Rebinding an open connection is not supported: the bind happens once, before the task starts.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511#section-5.1

@@ -1,0 +1,122 @@
+//! Connection settings.
+
+use std::time::Duration;
+
+use ironldap_connector::{Credentials, SecurityLayer};
+
+/// How the connection is protected by TLS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TlsMode {
+    /// Plain LDAP (port 389). SASL binds protect the messages with a security layer.
+    #[default]
+    None,
+    /// Plain LDAP upgraded with the StartTLS extended operation before the bind.
+    StartTls,
+    /// LDAPS: TLS from the first byte (port 636, or 3269 for the global catalog).
+    Ldaps,
+}
+
+impl TlsMode {
+    /// The usual port of this mode.
+    pub const fn default_port(self) -> u16 {
+        match self {
+            Self::None | Self::StartTls => 389,
+            Self::Ldaps => 636,
+        }
+    }
+
+    pub const fn is_tls(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// TLS settings.
+#[derive(Debug, Clone, Default)]
+pub struct TlsOptions {
+    /// Name to validate the server certificate against; the server host name by default.
+    pub server_name: Option<String>,
+    /// Skip certificate validation. Insecure: for development and test labs only.
+    pub trust_server_certificate: bool,
+    /// Extra trusted certificate (PEM or DER), such as a private CA.
+    pub ca_certificate: Option<Vec<u8>>,
+}
+
+/// How the client authenticates.
+#[derive(Debug, Clone, Default)]
+pub enum Auth {
+    /// No bind: the connection stays anonymous.
+    #[default]
+    None,
+    /// An explicit anonymous bind.
+    Anonymous,
+    /// A simple bind: a DN (or, with Active Directory, `DOMAIN\user` or a UPN) and a password. Refused on a
+    /// connection without TLS unless [`ClientConfig::allow_cleartext_password`] is set.
+    Simple { name: String, password: String },
+    /// A SASL `GSS-SPNEGO` bind (NTLM, Kerberos or Negotiate).
+    Sasl(Credentials),
+}
+
+/// Settings of an LDAP client connection.
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    /// Server host name or address.
+    pub host: String,
+    /// Server port; the default of the TLS mode when `None`.
+    pub port: Option<u16>,
+    pub tls: TlsMode,
+    pub tls_options: TlsOptions,
+    pub auth: Auth,
+    /// SASL security layer on a connection without TLS (SASL binds on TLS connections never use one).
+    pub security_layer: SecurityLayer,
+    /// Send the `tls-server-end-point` channel binding with SASL binds on TLS connections.
+    pub channel_binding: bool,
+    /// Allow a simple bind on a connection without TLS, which sends the password in clear.
+    pub allow_cleartext_password: bool,
+    /// Time allowed to open the connection, run the TLS handshake and bind.
+    pub connect_timeout: Duration,
+    /// Time allowed for each response; `None` waits forever.
+    pub operation_timeout: Option<Duration>,
+}
+
+impl ClientConfig {
+    /// A configuration for `host`, without TLS and without a bind.
+    pub fn new(host: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            port: None,
+            tls: TlsMode::None,
+            tls_options: TlsOptions::default(),
+            auth: Auth::None,
+            security_layer: SecurityLayer::Seal,
+            channel_binding: true,
+            allow_cleartext_password: false,
+            connect_timeout: Duration::from_secs(30),
+            operation_timeout: Some(Duration::from_secs(120)),
+        }
+    }
+
+    pub fn with_tls(mut self, tls: TlsMode) -> Self {
+        self.tls = tls;
+        self
+    }
+
+    pub fn with_port(mut self, port: u16) -> Self {
+        self.port = Some(port);
+        self
+    }
+
+    pub fn with_auth(mut self, auth: Auth) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// Accepts any server certificate. Insecure: for development and test labs only.
+    pub fn trust_server_certificate(mut self) -> Self {
+        self.tls_options.trust_server_certificate = true;
+        self
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port.unwrap_or_else(|| self.tls.default_port())
+    }
+}

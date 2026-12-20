@@ -1,6 +1,26 @@
 # ironldap-tokio
 
-The Tokio driver: TCP and TLS transports (LDAP on 389 with StartTLS, LDAPS on 636), message ID
-multiplexing and paged searches on top of `ironldap-connector`.
+The Tokio LDAP client on top of `ironldap-connector`:
 
-Not implemented yet.
+- Transports: LDAP over TCP, StartTLS, LDAPS; TLS with rustls and the aws-lc-rs provider, the system's trusted
+  roots plus an optional private CA (or no verification, for test labs)
+- Binds: anonymous, simple (refused without TLS unless allowed), SASL `GSS-SPNEGO` with NTLM, Kerberos or
+  Negotiate. Without TLS the bind negotiates a sealing SASL security layer; with TLS it sends the
+  `tls-server-end-point` channel binding, hashed as RFC 5929 says. The SPN defaults to `ldap/<dnsHostName>`
+  from the rootDSE.
+- `Client`: a cloneable handle on one connection. Each request gets the next message id; an I/O task writes the
+  requests and routes the responses are routed to their request, so requests from several tasks run concurrently.
+- Searches stream their entries (`Search::next`), are abandoned when dropped, and `search_paged` runs a paged
+  search (RFC 2696) page after page.
+- Add, modify, delete, modify DN, compare, extended operations, "Who am I?", rootDSE, abandon, unbind.
+- A Notice of Disconnection, or any loss of the connection, fails the requests in progress with
+  `Error::Closed`.
+
+```rust,ignore
+use ironldap_tokio::{Auth, Client, ClientConfig, connector::Credentials};
+
+let config = ClientConfig::new("dc.example.com")
+    .with_auth(Auth::Sasl(Credentials::new("EXAMPLE\\alice", "password")));
+let client = Client::connect(&config).await?;
+println!("{}", client.who_am_i().await?);
+```

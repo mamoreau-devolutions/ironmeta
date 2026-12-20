@@ -1,0 +1,385 @@
+//! Message framing, the connection setup (StartTLS, bind) and the I/O task that multiplexes requests.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use ironldap_connector::{
+    Bind, BindStep, KdcClient, RootDse, SaslLayer, SaslOptions, SecurityLayer, check_start_tls_response,
+    start_tls_request, tls_server_end_point,
+};
+use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
+use ironldap_pdu::{AbandonRequest, Control, LdapMessage, ProtocolOp, decode_exact, encode_vec, message_len};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::sync::mpsc;
+
+use crate::config::{Auth, ClientConfig};
+use crate::{Error, Result};
+
+/// The largest LDAP message accepted: 64 MiB.
+pub(crate) const MAX_MESSAGE_LEN: usize = 64 * 1024 * 1024;
+
+/// Turns messages into bytes and back, through the SASL security layer once there is one.
+#[derive(Debug, Default)]
+pub(crate) struct Framer {
+    pub(crate) layer: Option<SaslLayer>,
+    /// Received bytes the SASL layer has not unwrapped yet.
+    raw: Vec<u8>,
+    /// LDAP bytes not decoded yet.
+    plain: Vec<u8>,
+}
+
+impl Framer {
+    pub(crate) fn encode(&mut self, message: &LdapMessage) -> Result<Vec<u8>> {
+        let bytes = encode_vec(message)?;
+        Ok(match &mut self.layer {
+            Some(layer) => layer.wrap(&bytes)?,
+            None => bytes,
+        })
+    }
+
+    /// The buffer the next bytes from the transport go to.
+    pub(crate) fn incoming(&mut self) -> &mut Vec<u8> {
+        if self.layer.is_some() {
+            &mut self.raw
+        } else {
+            &mut self.plain
+        }
+    }
+
+    /// Decodes the next complete message, if the buffers hold one.
+    pub(crate) fn next_message(&mut self) -> Result<Option<LdapMessage>> {
+        loop {
+            match message_len(&self.plain) {
+                Ok(len) if len > MAX_MESSAGE_LEN => {
+                    return Err(Error::Protocol(format!("message of {len} bytes")));
+                }
+                Ok(len) if self.plain.len() >= len => {
+                    let message = decode_exact(&self.plain[..len])?;
+                    self.plain.drain(..len);
+                    return Ok(Some(message));
+                }
+                Ok(_) => {}
+                Err(e) if e.is_incomplete() => {}
+                Err(e) => return Err(e.into()),
+            }
+            // More LDAP bytes are needed: unwrap the next SASL buffer, if there is a complete one.
+            let Some(layer) = &mut self.layer else {
+                return Ok(None);
+            };
+            match layer.buffer_len(&self.raw) {
+                Ok(len) if self.raw.len() >= len => {
+                    let plain = layer.unwrap(&self.raw[..len])?;
+                    self.raw.drain(..len);
+                    self.plain.extend_from_slice(&plain);
+                }
+                Ok(_) => return Ok(None),
+                Err(e) if e.is_incomplete() => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+/// A connection during its setup: requests and responses one at a time.
+pub(crate) struct Setup<S> {
+    pub(crate) stream: S,
+    pub(crate) framer: Framer,
+    pub(crate) next_id: u32,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
+    pub(crate) fn new(stream: S) -> Self {
+        Self {
+            stream,
+            framer: Framer::default(),
+            next_id: 1,
+        }
+    }
+
+    /// Sends a request and reads messages until the final response to it.
+    async fn exchange(&mut self, op: ProtocolOp) -> Result<Vec<LdapMessage>> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let bytes = self.framer.encode(&LdapMessage::new(id, op))?;
+        self.stream.write_all(&bytes).await?;
+        self.stream.flush().await?;
+        let mut messages = Vec::new();
+        loop {
+            let message = self.read_message().await?;
+            if message.is_unsolicited() {
+                return Err(Error::Closed(disconnection_reason(&message)));
+            }
+            if message.message_id != id {
+                return Err(Error::Protocol(format!(
+                    "response to message {} while waiting for {id}",
+                    message.message_id
+                )));
+            }
+            let last = is_final(&message.protocol_op);
+            messages.push(message);
+            if last {
+                return Ok(messages);
+            }
+        }
+    }
+
+    async fn read_message(&mut self) -> Result<LdapMessage> {
+        loop {
+            if let Some(message) = self.framer.next_message()? {
+                return Ok(message);
+            }
+            if self.stream.read_buf(self.framer.incoming()).await? == 0 {
+                return Err(Error::Closed(String::from("the server closed the connection")));
+            }
+        }
+    }
+
+    pub(crate) async fn start_tls(&mut self) -> Result<()> {
+        let messages = self.exchange(ProtocolOp::ExtendedRequest(start_tls_request())).await?;
+        match messages.into_iter().last().map(|m| m.protocol_op) {
+            Some(ProtocolOp::ExtendedResponse(response)) => Ok(check_start_tls_response(&response)?),
+            _ => Err(Error::Protocol(String::from(
+                "StartTLS answered with another operation",
+            ))),
+        }
+    }
+
+    pub(crate) async fn root_dse(&mut self) -> Result<RootDse> {
+        let messages = self.exchange(ProtocolOp::SearchRequest(RootDse::request())).await?;
+        let mut root = None;
+        for message in messages {
+            match message.protocol_op {
+                ProtocolOp::SearchResultEntry(entry) => root = Some(RootDse::from_entry(&entry)),
+                ProtocolOp::SearchResultDone(result) if !result.is_success() => {
+                    return Err(Error::Operation {
+                        operation: "rootDSE search",
+                        result,
+                        controls: message.controls,
+                    });
+                }
+                _ => {}
+            }
+        }
+        root.ok_or_else(|| Error::Protocol(String::from("no rootDSE entry")))
+    }
+
+    /// Binds as `config.auth` says. `certificate_hash` is the channel binding hash of a TLS connection.
+    pub(crate) async fn bind(&mut self, config: &ClientConfig, certificate_hash: Option<Vec<u8>>) -> Result<()> {
+        let tls = config.tls.is_tls();
+        let bind = match &config.auth {
+            Auth::None => return Ok(()),
+            Auth::Anonymous => Bind::anonymous(),
+            Auth::Simple { name, password } => {
+                if !tls && !config.allow_cleartext_password {
+                    return Err(Error::Config(String::from(
+                        "a simple bind without TLS sends the password in clear (allow_cleartext_password)",
+                    )));
+                }
+                Bind::simple(name.clone(), password.as_bytes())?
+            }
+            Auth::Sasl(credentials) => {
+                let mut credentials = credentials.clone();
+                if credentials.spn.is_none() {
+                    // Kerberos needs the server's DNS name, which the rootDSE gives.
+                    let root = self.root_dse().await?;
+                    let host = root.dns_host_name.unwrap_or_else(|| config.host.clone());
+                    credentials.spn = Some(format!("ldap/{host}"));
+                }
+                let options = SaslOptions {
+                    security_layer: if tls {
+                        SecurityLayer::None
+                    } else {
+                        config.security_layer
+                    },
+                    channel_bindings: certificate_hash
+                        .filter(|_| config.channel_binding)
+                        .map(|hash| tls_server_end_point(&hash)),
+                    ..SaslOptions::default()
+                };
+                Bind::sasl(&credentials, &config.host, &options, Arc::new(KdcClient))?
+            }
+        };
+        self.run_bind(bind).await
+    }
+
+    async fn run_bind(&mut self, mut bind: Bind) -> Result<()> {
+        // Steps that may talk to the KDC block: they run on the blocking pool.
+        let (returned, request) = blocking(bind, Bind::start).await?;
+        bind = returned;
+        let mut request = request?;
+        loop {
+            let messages = self.exchange(ProtocolOp::BindRequest(request)).await?;
+            let Some(ProtocolOp::BindResponse(response)) = messages.into_iter().last().map(|m| m.protocol_op) else {
+                return Err(Error::Protocol(String::from("bind answered with another operation")));
+            };
+            let (returned, step) = blocking(bind, |b: &mut Bind| b.handle_response(response)).await?;
+            bind = returned;
+            match step? {
+                BindStep::Send(next) => request = next,
+                BindStep::Done(bound) => {
+                    self.framer.layer = bound.security_layer;
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// Runs `f` on `bind`, on the blocking pool when it may block.
+async fn blocking<T: Send + 'static>(
+    mut bind: Bind,
+    f: impl FnOnce(&mut Bind) -> T + Send + 'static,
+) -> Result<(Bind, T)> {
+    if !bind.may_block() {
+        let out = f(&mut bind);
+        return Ok((bind, out));
+    }
+    tokio::task::spawn_blocking(move || {
+        let out = f(&mut bind);
+        (bind, out)
+    })
+    .await
+    .map_err(|e| Error::Protocol(format!("bind task failed: {e}")))
+}
+
+/// `true` for the last message of an operation's response.
+pub(crate) fn is_final(op: &ProtocolOp) -> bool {
+    !matches!(
+        op,
+        ProtocolOp::SearchResultEntry(_) | ProtocolOp::SearchResultReference(_) | ProtocolOp::IntermediateResponse(_)
+    )
+}
+
+fn disconnection_reason(message: &LdapMessage) -> String {
+    match &message.protocol_op {
+        ProtocolOp::ExtendedResponse(response) if response.is_notice_of_disconnection() => {
+            let message = response.result.diagnostic_message.trim_end_matches('\0');
+            format!("Notice of Disconnection: {} {message}", response.result.result_code)
+        }
+        ProtocolOp::ExtendedResponse(response) => format!(
+            "unsolicited notification {}",
+            response.response_name.as_deref().unwrap_or(NOTICE_OF_DISCONNECTION_OID)
+        ),
+        other => format!("unsolicited {}", other.name()),
+    }
+}
+
+/// Where the responses to a request go.
+pub(crate) type Route = mpsc::UnboundedSender<Result<LdapMessage>>;
+
+pub(crate) enum Command {
+    /// Sends a request; its responses go to `route`, if any.
+    Send { message: LdapMessage, route: Option<Route> },
+    /// Abandons request `id`: forgets its route and sends an abandon request with `message_id`.
+    Abandon { id: u32, message_id: u32 },
+    /// Sends an unbind request and closes the connection.
+    Unbind { message_id: u32 },
+}
+
+/// The I/O task: writes requests as they come and routes responses to their requests.
+pub(crate) async fn run<S>(mut stream: S, mut framer: Framer, mut commands: mpsc::UnboundedReceiver<Command>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut routes: HashMap<u32, Route> = HashMap::new();
+    let reason = loop {
+        enum Event {
+            Command(Option<Command>),
+            Read(std::io::Result<usize>),
+        }
+        let event = tokio::select! {
+            command = commands.recv() => Event::Command(command),
+            read = stream.read_buf(framer.incoming()) => Event::Read(read),
+        };
+        match event {
+            Event::Command(None) => {
+                // Every client handle is gone.
+                let _ = send(&mut stream, &mut framer, LdapMessage::new(0, ProtocolOp::UnbindRequest)).await;
+                break String::from("the client was dropped");
+            }
+            Event::Command(Some(Command::Send { message, route })) => {
+                let id = message.message_id;
+                if let Some(route) = route {
+                    routes.insert(id, route);
+                }
+                if let Err(e) = send(&mut stream, &mut framer, message).await {
+                    let reason = e.to_string();
+                    if let Some(route) = routes.remove(&id) {
+                        let _ = route.send(Err(e));
+                    }
+                    break reason;
+                }
+            }
+            Event::Command(Some(Command::Abandon { id, message_id })) => {
+                routes.remove(&id);
+                let abandon = ProtocolOp::AbandonRequest(AbandonRequest { message_id: id });
+                if let Err(e) = send(&mut stream, &mut framer, LdapMessage::new(message_id, abandon)).await {
+                    break e.to_string();
+                }
+            }
+            Event::Command(Some(Command::Unbind { message_id })) => {
+                let _ = send(
+                    &mut stream,
+                    &mut framer,
+                    LdapMessage::new(message_id, ProtocolOp::UnbindRequest),
+                )
+                .await;
+                let _ = stream.shutdown().await;
+                break String::from("unbound");
+            }
+            Event::Read(Ok(0)) => break String::from("the server closed the connection"),
+            Event::Read(Err(e)) => break format!("read failed: {e}"),
+            Event::Read(Ok(_)) => {
+                if let Some(reason) = dispatch(&mut framer, &mut routes) {
+                    break reason;
+                }
+            }
+        }
+    };
+    tracing::debug!(%reason, pending = routes.len(), "LDAP connection closed");
+    for (_, route) in routes.drain() {
+        let _ = route.send(Err(Error::Closed(reason.clone())));
+    }
+}
+
+async fn send<S: AsyncWrite + Unpin>(stream: &mut S, framer: &mut Framer, message: LdapMessage) -> Result<()> {
+    let bytes = framer.encode(&message)?;
+    stream.write_all(&bytes).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+/// Routes the complete messages in the buffers; returns why the connection must close, if it must.
+fn dispatch(framer: &mut Framer, routes: &mut HashMap<u32, Route>) -> Option<String> {
+    loop {
+        let message = match framer.next_message() {
+            Ok(Some(message)) => message,
+            Ok(None) => return None,
+            Err(e) => return Some(e.to_string()),
+        };
+        if message.is_unsolicited() {
+            // The only unsolicited notification of RFC 4511 is the Notice of Disconnection; the server closes
+            // the connection after it.
+            return Some(disconnection_reason(&message));
+        }
+        let id = message.message_id;
+        let last = is_final(&message.protocol_op);
+        let route = if last {
+            routes.remove(&id)
+        } else {
+            routes.get(&id).cloned()
+        };
+        match route {
+            Some(route) => {
+                // The receiver may be gone (an abandoned search); that is fine.
+                let _ = route.send(Ok(message));
+            }
+            None => tracing::debug!(id, "response to an unknown or abandoned request"),
+        }
+    }
+}
+
+/// Splits the response controls off a message.
+pub(crate) fn into_parts(message: LdapMessage) -> (ProtocolOp, Vec<Control>) {
+    (message.protocol_op, message.controls)
+}

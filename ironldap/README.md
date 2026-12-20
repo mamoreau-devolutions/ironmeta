@@ -4,8 +4,9 @@ A Rust implementation of LDAPv3 ([RFC 4511]) and its Active Directory extensions
 architecture of [IronRDP]: message encoding and the connection sequence are sans-I/O, and the I/O layer is a
 thin driver on top.
 
-**Status: in progress.** Message encoding (`ironldap-core`, `ironldap-pdu`) and the connection sequence
-(`ironldap-connector`) are implemented; the Tokio client is not written yet.
+**Status: in progress.** Message encoding (`ironldap-core`, `ironldap-pdu`), the connection sequence
+(`ironldap-connector`) and the Tokio client (`ironldap-tokio`) are implemented; the meta crate is not written
+yet.
 
 ## Implemented
 
@@ -21,20 +22,26 @@ thin driver on top.
 - Binds: anonymous, simple, and SASL `GSS-SPNEGO` with NTLM, Kerberos or Negotiate through [sspi-rs], with a
   sealing SASL security layer or, on TLS, the `tls-server-end-point` channel binding
 - StartTLS, and the rootDSE (SASL mechanisms, capabilities, DNS host name, Kerberos realm)
+- A Tokio client: LDAP, StartTLS and LDAPS, concurrent requests on one connection, streamed and paged
+  searches, every operation
 
 ## Testing
 
 ```sh
-cargo test -p ironldap-core -p ironldap-pdu -p ironldap-connector
+cargo test -p ironldap-core -p ironldap-pdu -p ironldap-connector -p ironldap-tokio
 ```
 
 The tests encode and decode known wire vectors (RFC 4511 and RFC 4515 examples, Active Directory encodings),
-round-trip every operation and control, and run the bind state machine against scripted responses.
+round-trip every operation and control, run the bind state machine against scripted responses, and run the
+Tokio client against a scripted in-memory server (multiplexing, paged searches, abandon, Notice of
+Disconnection).
 
 Live tests run the connector against an Active Directory domain controller over a blocking socket: the
 rootDSE, NTLM and Kerberos binds with a sealing layer (and a paged search through it), a wrong password,
 StartTLS with a simple bind, LDAPS binds with channel binding, and the wire forms of the `GET_STATS` and
-`SET_OWNER` controls (the latter adds and deletes a contact in `CN=Users`). They are skipped unless
+`SET_OWNER` controls (the latter adds and deletes a contact in `CN=Users`). The Tokio client's live tests
+(`-p ironldap-tokio --test live`) bind with NTLM, Kerberos, StartTLS and LDAPS and run a paged search of the
+domain's users. They are skipped unless
 `IRONLDAP_TEST_SERVER` is set (`host` or `host:port`); the binds also need `IRONLDAP_TEST_USER`
 (`DOMAIN\user`) and `IRONLDAP_TEST_PASSWORD`. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`)
 and Kerberos the KDC on port 88 of that host. The tests accept any server certificate.
@@ -47,7 +54,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 ## Planned scope
 
 - Authentication: SASL `GSSAPI` and `EXTERNAL`, Sicily NTLM, the system security library (current user)
-- Transport: the Tokio client (LDAP with StartTLS, LDAPS), Kerberos through a KDC proxy
+- Rebinding an open connection, referral chasing, the meta crate
 - Active Directory: rootDSE, ranged attributes
 - A test server for self-tests, and integration tests against a Samba AD domain controller
 
@@ -58,7 +65,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 | `ironldap-core` | byte cursors, BER primitives, errors |
 | `ironldap-pdu` | LDAPv3 messages, filters and controls |
 | `ironldap-connector` | sans-I/O bind, SASL security layer, StartTLS and rootDSE |
-| `ironldap-tokio` | Tokio client (not implemented) |
+| `ironldap-tokio` | Tokio client: transports, multiplexing, searches |
 | `ironldap` | meta crate (not implemented) |
 
 ## License

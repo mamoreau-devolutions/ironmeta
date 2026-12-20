@@ -1,1 +1,13 @@
 #![doc = include_str!("../README.md")]
+
+mod client;
+mod config;
+mod connection;
+mod error;
+mod tls;
+
+pub use client::{Client, PagedSearch, Response, Search, SearchItem};
+pub use config::{Auth, ClientConfig, TlsMode, TlsOptions};
+pub use error::{Error, Result};
+pub use tls::certificate_hash;
+pub use {ironldap_connector as connector, ironldap_pdu as pdu};

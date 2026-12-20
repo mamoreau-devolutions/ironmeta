@@ -1,0 +1,209 @@
+//! The client against a scripted server over an in-memory stream: binding, concurrent requests, paged
+//! searches, abandon and the Notice of Disconnection.
+
+#![expect(clippy::unwrap_used, reason = "test code")]
+
+use ironldap_pdu::controls::PagedResults;
+use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
+use ironldap_pdu::{
+    BindResponse, Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage, LdapResult, PartialAttribute,
+    ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope, decode_exact, encode_vec, find_control,
+    message_len,
+};
+use ironldap_tokio::{Auth, Client, ClientConfig, Error, SearchItem};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+
+/// The server side of the in-memory connection.
+struct Server {
+    stream: DuplexStream,
+    buf: Vec<u8>,
+}
+
+impl Server {
+    async fn recv(&mut self) -> LdapMessage {
+        loop {
+            if let Ok(len) = message_len(&self.buf)
+                && self.buf.len() >= len
+            {
+                let message = decode_exact(&self.buf[..len]).unwrap();
+                self.buf.drain(..len);
+                return message;
+            }
+            let n = self.stream.read_buf(&mut self.buf).await.unwrap();
+            assert!(n > 0, "client closed the connection");
+        }
+    }
+
+    async fn send(&mut self, id: u32, op: ProtocolOp, controls: Vec<Control>) {
+        let bytes = encode_vec(&LdapMessage::new(id, op).with_controls(controls)).unwrap();
+        self.stream.write_all(&bytes).await.unwrap();
+    }
+
+    /// Accepts the anonymous bind.
+    async fn accept_bind(&mut self) {
+        let message = self.recv().await;
+        assert!(matches!(message.protocol_op, ProtocolOp::BindRequest(_)));
+        let response = BindResponse {
+            result: LdapResult::success(),
+            server_sasl_creds: None,
+        };
+        self.send(message.message_id, ProtocolOp::BindResponse(response), Vec::new())
+            .await;
+    }
+}
+
+fn entry(name: &str) -> ProtocolOp {
+    ProtocolOp::SearchResultEntry(SearchResultEntry {
+        object_name: format!("CN={name},DC=example,DC=com"),
+        attributes: vec![PartialAttribute::new("cn", [name])],
+    })
+}
+
+fn done() -> ProtocolOp {
+    ProtocolOp::SearchResultDone(LdapResult::success())
+}
+
+fn search_request() -> SearchRequest {
+    SearchRequest::new("DC=example,DC=com", SearchScope::WholeSubtree, Filter::present("cn"))
+}
+
+async fn connect() -> (Client, Server) {
+    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+    let mut server = Server {
+        stream: server_side,
+        buf: Vec::new(),
+    };
+    let config = ClientConfig::new("dc.example.com").with_auth(Auth::Anonymous);
+    let (client, ()) = tokio::join!(
+        async { Client::connect_with_stream(client_side, &config).await.unwrap() },
+        server.accept_bind()
+    );
+    (client, server)
+}
+
+#[tokio::test]
+async fn concurrent_searches_are_multiplexed() {
+    let (client, mut server) = connect().await;
+    assert!(!client.has_sasl_layer());
+
+    let mut first = client.search(search_request(), Vec::new()).await.unwrap();
+    let second = client.search(search_request(), Vec::new()).await.unwrap();
+    let a = server.recv().await.message_id;
+    let b = server.recv().await.message_id;
+    assert_eq!(Some(a), first.message_id());
+    assert_eq!(Some(b), second.message_id());
+
+    // Interleaved answers, the second search finishing first.
+    server.send(b, entry("b1"), Vec::new()).await;
+    server.send(a, entry("a1"), Vec::new()).await;
+    server.send(b, done(), Vec::new()).await;
+    server.send(a, entry("a2"), Vec::new()).await;
+    server.send(a, done(), Vec::new()).await;
+
+    let (entries, result) = second.collect().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(result.result.is_success());
+    let mut names = Vec::new();
+    while let Some(item) = first.next().await.unwrap() {
+        let SearchItem::Entry(entry) = item else {
+            panic!("expected an entry");
+        };
+        names.push(entry.object_name);
+    }
+    assert_eq!(names.len(), 2);
+    assert!(first.done().is_some());
+}
+
+#[tokio::test]
+async fn paged_search_follows_the_cookie() {
+    let (client, mut server) = connect().await;
+    let server_task = tokio::spawn(async move {
+        for page in 0..3u8 {
+            let message = server.recv().await;
+            let request: PagedResults = find_control(&message.controls).unwrap().unwrap();
+            assert_eq!(request.size, 2);
+            assert_eq!(request.cookie, if page == 0 { Vec::new() } else { vec![page] });
+            let id = message.message_id;
+            server.send(id, entry(&format!("p{page}a")), Vec::new()).await;
+            server.send(id, entry(&format!("p{page}b")), Vec::new()).await;
+            let cookie = if page == 2 { Vec::new() } else { vec![page + 1] };
+            let response = PagedResults { size: 0, cookie };
+            server
+                .send(id, done(), vec![Control::from_value(&response, false).unwrap()])
+                .await;
+        }
+        server
+    });
+    let mut paged = client.search_paged(search_request(), 2, Vec::new());
+    let mut entries = 0;
+    while let Some(item) = paged.next().await.unwrap() {
+        assert!(matches!(item, SearchItem::Entry(_)));
+        entries += 1;
+    }
+    assert_eq!(entries, 6);
+    assert_eq!(paged.pages(), 3);
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_operations_and_abandon() {
+    let (client, mut server) = connect().await;
+
+    let search = client.search(search_request(), Vec::new()).await.unwrap();
+    let id = server.recv().await.message_id;
+    drop(search);
+    let abandon = server.recv().await;
+    assert_eq!(
+        abandon.protocol_op,
+        ProtocolOp::AbandonRequest(ironldap_pdu::AbandonRequest { message_id: id })
+    );
+    // A late entry of the abandoned search is dropped.
+    server.send(id, entry("late"), Vec::new()).await;
+
+    let request = tokio::spawn({
+        let client = client.clone();
+        async move { client.delete("CN=x,DC=example,DC=com", Vec::new()).await }
+    });
+    let message = server.recv().await;
+    let result = LdapResult::new(ResultCode::NO_SUCH_OBJECT, "gone");
+    server
+        .send(message.message_id, ProtocolOp::DelResponse(result), Vec::new())
+        .await;
+    let error = request.await.unwrap().unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::NO_SUCH_OBJECT));
+    assert!(error.to_string().contains("noSuchObject"), "{error}");
+}
+
+#[tokio::test]
+async fn notice_of_disconnection_fails_pending_requests() {
+    let (client, mut server) = connect().await;
+    let request = tokio::spawn({
+        let client = client.clone();
+        async move { client.extended(ExtendedRequest::who_am_i(), Vec::new()).await }
+    });
+    server.recv().await;
+    let notice = ExtendedResponse {
+        result: LdapResult::new(ResultCode::UNAVAILABLE, "shutting down"),
+        response_name: Some(NOTICE_OF_DISCONNECTION_OID.into()),
+        response_value: None,
+    };
+    server.send(0, ProtocolOp::ExtendedResponse(notice), Vec::new()).await;
+    let error = request.await.unwrap().unwrap_err();
+    let Error::Closed(reason) = &error else {
+        panic!("expected a closed connection, got {error}");
+    };
+    assert!(reason.contains("Notice of Disconnection"), "{reason}");
+    let error = client.who_am_i().await.unwrap_err();
+    assert!(matches!(error, Error::Closed(_)), "{error}");
+}
+
+#[tokio::test]
+async fn cleartext_simple_bind_is_refused() {
+    let (client_side, _server_side) = tokio::io::duplex(1024);
+    let config = ClientConfig::new("dc.example.com").with_auth(Auth::Simple {
+        name: "cn=admin".into(),
+        password: "secret".into(),
+    });
+    let error = Client::connect_with_stream(client_side, &config).await.unwrap_err();
+    assert!(matches!(error, Error::Config(_)), "{error}");
+}

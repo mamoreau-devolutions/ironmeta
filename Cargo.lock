@@ -1073,6 +1073,16 @@ dependencies = [
 [[package]]
 name = "ironldap-tokio"
 version = "0.1.0"
+dependencies = [
+ "ironldap-connector",
+ "ironldap-pdu",
+ "picky",
+ "rustls",
+ "rustls-native-certs",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
 
 [[package]]
 name = "ironmsrpc"
