@@ -1522,7 +1522,9 @@ dependencies = [
  "ironwmi-pdu",
  "ironwmi-wmio",
  "ironwmi-wsman",
+ "rustls",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]

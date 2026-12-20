@@ -3,8 +3,8 @@
 
 use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
 use ironwmi_wsman::encryption;
-use ironwmi_wsman::{EnumerationPage, Instance, Request, Settings, Value, request, response};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use ironwmi_wsman::{EnumerationPage, Instance, Reference, Request, Settings, Value, request, response};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use crate::error::{Error, Result};
@@ -12,11 +12,20 @@ use crate::http_auth::HttpSecurity;
 
 /// The default WinRM HTTP port.
 pub const HTTP_PORT: u16 = 5985;
+/// The default WinRM HTTPS port.
+pub const HTTPS_PORT: u16 = 5986;
+
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+type Stream = Box<dyn Io>;
 
 /// A WinRM client for one server and one WMI namespace, over one authenticated HTTP connection.
 pub struct WinRmClient {
-    stream: TcpStream,
+    stream: Stream,
     security: HttpSecurity,
+    /// WinRM message encryption (HTTP); off over TLS.
+    encrypt: bool,
     settings: Settings,
     host: String,
     namespace: String,
@@ -37,20 +46,51 @@ fn http_error(message: impl Into<String>) -> Error {
 }
 
 impl WinRmClient {
-    /// Connects to `host` (`server` or `server:port`) and authenticates with the package of `credentials`:
-    /// NTLM, Kerberos (SPN `HTTP/server`, so give the server's FQDN) or Negotiate. `namespace` is the WMI
-    /// namespace of the queries, such as `root\\cimv2`.
+    /// Connects to `host` (`server` or `server:port`) over HTTP and authenticates with the package of
+    /// `credentials`: NTLM, Kerberos (SPN `HTTP/server`, so give the server's FQDN) or Negotiate. Messages are
+    /// protected with WinRM message encryption. `namespace` is the WMI namespace of the queries, such as
+    /// `root\\cimv2`.
     pub async fn connect(host: &str, credentials: Credentials, namespace: &str) -> Result<Self> {
-        let (server, port) = match host.rsplit_once(':') {
-            Some((server, port)) if port.parse::<u16>().is_ok() => (server, port.parse().unwrap_or(HTTP_PORT)),
-            _ => (host, HTTP_PORT),
-        };
+        let (server, port) = split_host(host, HTTP_PORT);
         let stream = TcpStream::connect((server, port)).await.map_err(Error::Io)?;
+        Self::start(Box::new(stream), "http", server, port, credentials, namespace, true).await
+    }
+
+    /// Connects to `host` (`server` or `server:port`, port 5986 by default) over HTTPS with the TLS settings
+    /// `tls`, then authenticates as [`WinRmClient::connect`] does; TLS protects the messages.
+    #[cfg(feature = "winrm-tls")]
+    pub async fn connect_https(
+        host: &str,
+        credentials: Credentials,
+        namespace: &str,
+        tls: std::sync::Arc<rustls::ClientConfig>,
+    ) -> Result<Self> {
+        let (server, port) = split_host(host, HTTPS_PORT);
+        let tcp = TcpStream::connect((server, port)).await.map_err(Error::Io)?;
+        let name = rustls::pki_types::ServerName::try_from(server.to_owned())
+            .map_err(|e| http_error(format!("invalid server name: {e}")))?;
+        let stream = tokio_rustls::TlsConnector::from(tls)
+            .connect(name, tcp)
+            .await
+            .map_err(Error::Io)?;
+        Self::start(Box::new(stream), "https", server, port, credentials, namespace, false).await
+    }
+
+    async fn start(
+        stream: Stream,
+        scheme: &str,
+        server: &str,
+        port: u16,
+        credentials: Credentials,
+        namespace: &str,
+        encrypt: bool,
+    ) -> Result<Self> {
         let security = HttpSecurity::new(&credentials, format!("HTTP/{server}"))?;
         let mut client = Self {
             stream,
             security,
-            settings: Settings::new(format!("http://{server}:{port}/wsman")),
+            encrypt,
+            settings: Settings::new(format!("{scheme}://{server}:{port}/wsman")),
             host: format!("{server}:{port}"),
             namespace: namespace.to_owned(),
             batch_size: 100,
@@ -118,6 +158,15 @@ impl WinRmClient {
     pub async fn send(&mut self, request: &Request) -> Result<String> {
         let message_id = format!("uuid:{}", ironmsrpc_tokio::dcom::new_cid());
         let mut plain = request.envelope(&self.settings, &message_id).into_bytes();
+        if !self.encrypt {
+            let reply = self
+                .exchange(None, Some("application/soap+xml;charset=UTF-8"), &plain)
+                .await?;
+            if reply.status == 401 {
+                return Err(http_error("unauthorized (401)"));
+            }
+            return String::from_utf8(reply.body).map_err(|_| http_error("response envelope is not UTF-8"));
+        }
         let plain_length = plain.len();
         let signature = self.security.seal(&mut plain)?;
         let protocol = self.security.protocol;
@@ -170,6 +219,33 @@ impl WinRmClient {
         response::method_output(&self.send(&request).await?).map_err(Error::WsMan)
     }
 
+    /// Creates an instance of `class` with `properties` (WS-Transfer `Create`) and returns its reference.
+    pub async fn create(&mut self, class: &str, properties: &[(&str, Value)]) -> Result<Reference> {
+        let uri = ironwmi_wsman::wmi_resource_uri(&self.namespace, class);
+        let request = request::create(&uri, ironwmi_wsman::instance_xml(class, &uri, properties));
+        response::created(&self.send(&request).await?).map_err(Error::WsMan)
+    }
+
+    /// Replaces the properties `properties` of the instance of `class` with `selectors` (WS-Transfer `Put`)
+    /// and returns the updated instance.
+    pub async fn put(
+        &mut self,
+        class: &str,
+        selectors: &[(&str, &str)],
+        properties: &[(&str, Value)],
+    ) -> Result<Instance> {
+        let uri = ironwmi_wsman::wmi_resource_uri(&self.namespace, class);
+        let request = request::put(&uri, selectors, ironwmi_wsman::instance_xml(class, &uri, properties));
+        response::instance(&self.send(&request).await?).map_err(Error::WsMan)
+    }
+
+    /// Deletes the instance of `class` with `selectors` (WS-Transfer `Delete`).
+    pub async fn delete(&mut self, class: &str, selectors: &[(&str, &str)]) -> Result<()> {
+        let uri = ironwmi_wsman::wmi_resource_uri(&self.namespace, class);
+        response::body(&self.send(&request::delete(&uri, selectors)).await?).map_err(Error::WsMan)?;
+        Ok(())
+    }
+
     /// Closes the connection.
     pub async fn close(mut self) -> Result<()> {
         self.stream.shutdown().await.map_err(Error::Io)
@@ -200,6 +276,13 @@ impl WinRmClient {
     }
 }
 
+fn split_host(host: &str, default_port: u16) -> (&str, u16) {
+    match host.rsplit_once(':') {
+        Some((server, port)) => port.parse().map_or((host, default_port), |port| (server, port)),
+        None => (host, default_port),
+    }
+}
+
 /// An HTTP response.
 #[derive(Debug)]
 struct Reply {
@@ -220,7 +303,7 @@ impl Reply {
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
-async fn read_reply(stream: &mut TcpStream) -> Result<Reply> {
+async fn read_reply(stream: &mut Stream) -> Result<Reply> {
     let mut buffer = Vec::with_capacity(8192);
     let head_end = loop {
         if let Some(i) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -275,7 +358,7 @@ async fn read_reply(stream: &mut TcpStream) -> Result<Reply> {
     Ok(Reply { status, headers, body })
 }
 
-async fn read_chunked(stream: &mut TcpStream, mut buffer: Vec<u8>) -> Result<Vec<u8>> {
+async fn read_chunked(stream: &mut Stream, mut buffer: Vec<u8>) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     loop {
         let line_end = loop {
@@ -302,7 +385,7 @@ async fn read_chunked(stream: &mut TcpStream, mut buffer: Vec<u8>) -> Result<Vec
     }
 }
 
-async fn fill(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> Result<()> {
+async fn fill(stream: &mut Stream, buffer: &mut Vec<u8>) -> Result<()> {
     let mut chunk = [0; 8192];
     let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
     if n == 0 {

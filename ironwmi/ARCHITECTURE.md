@@ -91,9 +91,12 @@ Queries use `Enumerate` with `w:OptimizeEnumeration` and then `Pull` until `EndO
 text; `Value::to_cim` types them from a `CimType`, and date-times are converted to the DMTF form that DCOM
 returns.
 
-Not done yet: HTTPS on 5986,
-`Put` / `Create` / `Delete` in the client (the messages exist in `ironwmi-wsman`), and typing values from the
-class schema.
+`connect_https` (feature `winrm-tls`, rustls with aws-lc-rs) uses port 5986 with a caller-supplied
+`rustls::ClientConfig`; TLS then protects the messages and they are sent as plain SOAP after authentication.
+The client also does WS-Transfer `Create`, `Put` and `Delete`.
+
+Not done yet: channel binding tokens over HTTPS (needed when the server's CBT hardening is strict), CredSSP,
+embedded objects in input parameters, and typing values from the class schema.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [MS-WMIO]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmio/

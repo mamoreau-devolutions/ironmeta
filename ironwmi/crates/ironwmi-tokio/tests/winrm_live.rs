@@ -94,3 +94,115 @@ async fn kerberos_over_winrm() {
         client.close().await.expect("close");
     }
 }
+
+/// WS-Transfer `Create`, `Get`, `Put` and `Delete` of a `Win32_Environment` variable.
+#[tokio::test(flavor = "multi_thread")]
+async fn environment_create_put_delete_over_winrm() {
+    let Some(mut client) = connect().await else { return };
+    let name = format!("IronWmiWinRm{}", std::process::id());
+    let selectors = [("Name", name.as_str()), ("UserName", "<SYSTEM>")];
+    let reference = client
+        .create(
+            "Win32_Environment",
+            &[
+                ("Name", Value::Text(name.clone())),
+                ("UserName", Value::Text("<SYSTEM>".into())),
+                ("VariableValue", Value::Text("one".into())),
+            ],
+        )
+        .await
+        .expect("Create");
+    assert_eq!(reference.class_name(), "Win32_Environment");
+
+    let variable = client.get("Win32_Environment", &selectors).await.expect("Get");
+    assert_eq!(variable.text("VariableValue"), Some("one"));
+
+    let updated = client
+        .put(
+            "Win32_Environment",
+            &selectors,
+            &[
+                ("Name", Value::Text(name.clone())),
+                ("UserName", Value::Text("<SYSTEM>".into())),
+                ("VariableValue", Value::Text("two".into())),
+            ],
+        )
+        .await;
+    client.delete("Win32_Environment", &selectors).await.expect("Delete");
+    assert_eq!(updated.expect("Put").text("VariableValue"), Some("two"));
+    assert!(client.get("Win32_Environment", &selectors).await.is_err());
+    client.close().await.expect("close");
+}
+
+/// HTTPS on port 5986 when `IRONWMI_WINRM_HTTPS_SERVER` is set. The lab's listener has a self-signed
+/// certificate, so this test checks the handshake signatures but not the certificate chain.
+#[cfg(feature = "winrm-tls")]
+#[tokio::test(flavor = "multi_thread")]
+async fn operating_system_over_https() {
+    use std::sync::Arc;
+
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+
+    #[derive(Debug)]
+    struct AnyCertificate(Arc<CryptoProvider>);
+
+    impl ServerCertVerifier for AnyCertificate {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    let (Ok(server), Ok(user), Ok(password)) = (
+        std::env::var("IRONWMI_WINRM_HTTPS_SERVER"),
+        std::env::var("IRONWMI_TEST_USER"),
+        std::env::var("IRONWMI_TEST_PASSWORD"),
+    ) else {
+        return;
+    };
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .expect("protocols")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+        .with_no_client_auth();
+    let mut client =
+        WinRmClient::connect_https(&server, Credentials::new(user, password), "root\\cimv2", Arc::new(tls))
+            .await
+            .expect("connect over HTTPS");
+    let os = client
+        .query("SELECT * FROM Win32_OperatingSystem")
+        .await
+        .expect("query");
+    assert!(os[0].text("Caption").expect("Caption").contains("Windows"));
+    client.close().await.expect("close");
+}

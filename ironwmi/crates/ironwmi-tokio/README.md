@@ -43,7 +43,8 @@ Semisynchronous calls (`get_object_semisync`, `exec_method_semisync`, `put_insta
 
 With the `winrm` feature, `WinRmClient` talks WS-Management on port 5985 with message encryption,
 authenticated with NTLM, Kerberos or Negotiate (the package of the `Credentials`; Kerberos needs the server's
-FQDN):
+FQDN). `connect_https` (feature `winrm-tls`) uses port 5986 with a `rustls::ClientConfig` you supply. Besides
+`query`, the client does `get`, `put`, `create`, `delete` and `invoke`:
 
 ```rust,ignore
 let mut client = WinRmClient::connect("server", Credentials::new(user, password), "root\\cimv2").await?;
@@ -53,7 +54,8 @@ for os in client.query("SELECT * FROM Win32_OperatingSystem").await? {
 ```
 
 Its live test runs with `--features winrm` when `IRONWMI_WINRM_SERVER`, `IRONWMI_TEST_USER` and
-`IRONWMI_TEST_PASSWORD` are set; the Kerberos test also needs `IRONWMI_TEST_KDC` (`tcp://kdc:88`) and an FQDN.
+`IRONWMI_TEST_PASSWORD` are set; the Kerberos test also needs `IRONWMI_TEST_KDC` (`tcp://kdc:88`) and an FQDN, and the HTTPS test
+(`--features winrm-tls`) `IRONWMI_WINRM_HTTPS_SERVER`.
 
 The `wql` example runs a query and prints each instance with its properties:
 
