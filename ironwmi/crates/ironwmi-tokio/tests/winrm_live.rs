@@ -512,3 +512,30 @@ async fn queries_with_references_over_winrm() {
     );
     client.close().await.expect("close");
 }
+
+/// A small envelope size makes smaller pages, not fewer results; WinRM refuses sizes below 8192.
+#[tokio::test(flavor = "multi_thread")]
+async fn envelope_size_and_operation_timeout() {
+    let Some(mut client) = connect().await else { return };
+    let all = client
+        .query("SELECT Name FROM Win32_Process")
+        .await
+        .expect("query")
+        .len();
+    client.set_max_envelope_size(8192);
+    client.set_operation_timeout(std::time::Duration::from_secs(20));
+    let small = client
+        .query("SELECT Name FROM Win32_Process")
+        .await
+        .expect("small envelopes")
+        .len();
+    // Processes come and go between the two queries.
+    assert!(small.abs_diff(all) < 10, "{small} vs {all}");
+    client.set_max_envelope_size(2000);
+    let refused = client.query("SELECT Name FROM Win32_Process").await;
+    assert!(
+        matches!(&refused, Err(ironwmi_tokio::Error::WsMan(ironwmi_tokio::wsman::Error::Fault(f))) if f.subcode.as_deref() == Some("w:EncodingLimit")),
+        "{refused:?}"
+    );
+    client.close().await.expect("close");
+}

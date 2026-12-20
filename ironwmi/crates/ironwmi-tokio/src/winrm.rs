@@ -324,6 +324,21 @@ impl WinRmClient {
         self.timeout = timeout;
     }
 
+    /// Sets `w:OperationTimeout`, how long the server may work on a request before it answers with a
+    /// `w:TimedOut` fault (60 s by default, at most the server's `MaxTimeoutms`); whole seconds, at least one.
+    /// The request timeout becomes this plus 30 s.
+    pub fn set_operation_timeout(&mut self, timeout: Duration) {
+        self.settings.operation_timeout = u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX).max(1);
+        self.timeout = Duration::from_secs(u64::from(self.settings.operation_timeout)) + TIMEOUT_MARGIN;
+    }
+
+    /// Sets `w:MaxEnvelopeSize`, the largest response envelope the server may send, in octets (512 000 by
+    /// default). WinRM puts fewer instances in an enumeration page to fit, answers `w:EncodingLimit` when one
+    /// instance does not fit, and refuses sizes below 8192.
+    pub fn set_max_envelope_size(&mut self, octets: u32) {
+        self.settings.max_envelope_size = octets;
+    }
+
     /// Opens a new connection and authenticates on it, keeping the settings of the client. [`WinRmClient::send`]
     /// does it when the connection was lost.
     pub async fn reconnect(&mut self) -> Result<()> {
