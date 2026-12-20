@@ -4,7 +4,9 @@ A Rust implementation of MS-RPC: connection-oriented DCE/RPC ([C706]) with the M
 ([MS-RPCE]), following the architecture of [IronRDP]: PDU encoding, NDR marshaling and the association
 sequence are sans-I/O, and the I/O layer is a thin driver on top.
 
-**Status: skeleton.** The crates exist, but nothing is implemented yet.
+**Status: in progress.** The encoding layers are implemented: byte cursors (`ironmsrpc-core`), NDR20 and NDR64
+marshaling (`ironmsrpc-ndr`) and the connection-oriented PDUs (`ironmsrpc-pdu`). The association state machine,
+DCOM and the transports are not implemented yet.
 
 ## Planned scope
 
@@ -16,16 +18,33 @@ sequence are sans-I/O, and the I/O layer is a thin driver on top.
   `ncacn_http` ([MS-RPCH])
 - A test server for self-tests, and integration tests against Samba
 
+## Testing
+
+```sh
+cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu
+```
+
+The tests check round trips and known byte layouts: the examples of [MS-RPCE] section 4 (`RPC_UNICODE_STRING`,
+the NDR64 trailing gap), an srvsvc `NetrShareEnum` call in NDR20 and NDR64, and endpoint mapper bind and
+bind_ack PDUs, authenticated PDUs and bind time feature negotiation.
+
+## Known limitations
+
+- Little-endian data representation only (which every Windows and Samba peer uses).
+- NDR: no multidimensional conformant arrays, pipes or `[range]` checks; full pointers are encoded without
+  aliasing.
+- No connectionless (`ncadg_*`) PDUs.
+
 ## Crates
 
 | Crate | Purpose |
 | --- | --- |
-| `ironmsrpc-core` | byte cursors, encode and decode traits, errors |
+| `ironmsrpc-core` | byte cursors, encode and decode traits, UUIDs, errors |
 | `ironmsrpc-ndr` | NDR20 and NDR64 marshaling |
 | `ironmsrpc-pdu` | connection-oriented DCE/RPC PDUs |
-| `ironmsrpc-connector` | sans-I/O bind, authentication and packet protection |
-| `ironmsrpc-dcom` | [MS-DCOM]: object references, activation, OXID resolution |
-| `ironmsrpc-tokio` | Tokio transports |
+| `ironmsrpc-connector` | sans-I/O bind, authentication and packet protection (not implemented yet) |
+| `ironmsrpc-dcom` | [MS-DCOM]: object references, activation, OXID resolution (not implemented yet) |
+| `ironmsrpc-tokio` | Tokio transports (not implemented yet) |
 | `ironmsrpc` | meta crate |
 
 ## License

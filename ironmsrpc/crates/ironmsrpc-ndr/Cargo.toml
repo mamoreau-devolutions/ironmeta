@@ -10,13 +10,12 @@ repository.workspace = true
 authors.workspace = true
 keywords = ["msrpc", "dcerpc", "rpc", "ndr", "protocol"]
 categories = ["network-programming"]
-# Not published until there is an implementation.
-publish = false
 
 [lib]
 doctest = false
 
 [dependencies]
+ironmsrpc-core = { workspace = true } # public
 
 [lints]
 workspace = true

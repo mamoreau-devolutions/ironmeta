@@ -1,7 +1,8 @@
 # Architecture
 
 ironmsrpc follows the layering of [IronRDP]: protocol code knows nothing about sockets or async runtimes, and
-the runtime-specific code is a thin driver. Nothing is implemented yet; this is the planned layering.
+the runtime-specific code is a thin driver. `ironmsrpc-core`, `ironmsrpc-ndr` and `ironmsrpc-pdu` are
+implemented; the layers above them are planned.
 
 ```text
 ironmsrpc (meta) ──► ironmsrpc-tokio ──► ironmsrpc-dcom ──► ironmsrpc-connector ──► ironmsrpc-pdu ──► ironmsrpc-ndr ──► ironmsrpc-core
@@ -9,10 +10,12 @@ ironmsrpc (meta) ──► ironmsrpc-tokio ──► ironmsrpc-dcom ──► ir
                             └──► ironsmb (named pipes)               └──► sspi-rs
 ```
 
-- `ironmsrpc-core`: `ReadCursor` / `WriteBuf`, the encode and decode traits and their errors.
+- `ironmsrpc-core`: `ReadCursor` / `WriteBuf` (with the alignment helpers NDR needs), the `Encode` / `Decode`
+  traits, `Uuid` and the errors.
 - `ironmsrpc-ndr`: NDR20 and NDR64 transfer syntaxes. Interface crates (for example the SAMR, LSA or
-  service control manager interfaces) build their stubs on it.
-- `ironmsrpc-pdu`: the connection-oriented PDUs, presentation contexts and `sec_trailer`.
+  service control manager interfaces) build their stubs on it. See [NDR marshaling](#ndr-marshaling).
+- `ironmsrpc-pdu`: the connection-oriented PDUs, presentation contexts, bind time feature negotiation and
+  `sec_trailer`. See [PDUs](#pdus).
 - `ironmsrpc-connector`: a sans-I/O state machine for the association: bind (with multiple presentation
   contexts and bind time feature negotiation), the SSPI exchange, signing and sealing of request and response
   bodies, fragmentation and reassembly, call ID tracking.
@@ -22,6 +25,43 @@ ironmsrpc (meta) ──► ironmsrpc-tokio ──► ironmsrpc-dcom ──► ir
   counting) and pinging. DCOM interface crates (the WMI interfaces of ironwmi, for example) use it.
 - `ironmsrpc-tokio`: transports and the endpoint mapper, and the DCOM client: connections to the object
   exporters that activation returns, and the background pings that keep remote objects alive.
+
+## NDR marshaling
+
+One set of Rust types describes the IDL types, and an `NdrSyntax` value picks NDR20 or NDR64 at run time, so
+an interface crate writes each stub once and the connector uses whichever transfer syntax the bind accepted.
+The differences between the two (counts and pointers of 4 or 8 bytes, 16- or 32-bit enums, the trailing padding
+of NDR64 structures and the alignment of NDR64 union arms) live in `NdrEncoder` / `NdrDecoder` and the macros.
+
+Every type is marshaled in three parts, as in MIDL and Samba's PIDL:
+
+1. **Conformance**: the maximum count of a conformant array, which NDR moves to the front of the outermost
+   structure that ends with it. A structure writes the conformance of its members before itself.
+2. **Inline**: primitives, the referent IDs of pointers, array elements.
+3. **Deferred**: the referents of embedded pointers, after the whole construct, in pointer order, depth first.
+
+A top-level parameter is all three in a row (`write_value` / `read_value`), which also puts the referent of a
+top-level pointer right after its referent ID. Structures and unions get the three methods from `ndr_struct!`
+and `ndr_union!`, declarative macros rather than a derive so that the crate has no proc-macro dependency.
+
+Decoding cannot know a referent before the deferred phase, so pointer types decode a `Default` placeholder
+inline and fill it afterwards; full pointers keep their referent ID between the two phases and share referents
+through a table in the decoder. Counts read from the wire are bounded by the remaining input before anything
+is allocated.
+
+## PDUs
+
+A `Pdu` is the common header fields that vary (`pfc_flags`, `call_id`), a `PduBody` per packet type, and an
+optional `AuthVerifier` (the `sec_trailer` and the token). Encoding computes `frag_length` and `auth_length`;
+decoding finds the `sec_trailer` at `frag_length - auth_length - 8` as [MS-RPCE] 2.2.2.11 requires, then
+parses the body before it. The PDU layer stays a codec:
+
+- The stub data of request, response and fault PDUs includes the authentication padding, because sealing
+  encrypts the stub and the padding together; the connector computes the padding (`AuthVerifier::pad_length_for`)
+  and signs or seals the encoded bytes in place, using the exported header offsets.
+- Fragmentation and reassembly, `alloc_hint` bookkeeping and call IDs are the connector's.
+- Bind time feature negotiation is a presentation context like the others; `ContextElement` and
+  `ContextResult` have constructors and accessors for its bitmasks.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/

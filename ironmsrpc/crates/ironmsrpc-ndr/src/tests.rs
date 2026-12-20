@@ -1,0 +1,538 @@
+use ironmsrpc_core::Uuid;
+
+use crate::{
+    AnsiString, ConformantVaryingArray, ContextHandle, Full, NdrDecoder, NdrEncoder, NdrEnum, NdrSyntax, Ref,
+    RpcUnicodeString, VaryingArray, WideString, decode, encode, ndr_struct, ndr_union,
+};
+
+const BOTH: [NdrSyntax; 2] = [NdrSyntax::Ndr20, NdrSyntax::Ndr64];
+
+fn round_trip<T>(syntax: NdrSyntax, value: &T) -> Vec<u8>
+where
+    T: crate::NdrEncode + crate::NdrDecode + PartialEq + core::fmt::Debug,
+{
+    let bytes = encode(syntax, value).expect("encode");
+    let decoded: T = decode(syntax, &bytes).expect("decode");
+    assert_eq!(&decoded, value, "{syntax:?}");
+    bytes
+}
+
+ndr_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct StructWithPad {
+        l: i32,
+        s: i16,
+    }
+}
+
+#[test]
+fn ndr64_trailing_gap() {
+    // [MS-RPCE] 4.8: the structure is padded to 8 bytes in NDR64, a multiple of its alignment (4).
+    let value = StructWithPad { l: -1, s: 2 };
+    assert_eq!(round_trip(NdrSyntax::Ndr20, &value), [0xFF, 0xFF, 0xFF, 0xFF, 2, 0]);
+    assert_eq!(
+        round_trip(NdrSyntax::Ndr64, &value),
+        [0xFF, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0]
+    );
+}
+
+#[test]
+fn rpc_unicode_string() {
+    // [MS-RPCE] 4.7.
+    let value = RpcUnicodeString::from("abc");
+    assert_eq!(
+        round_trip(NdrSyntax::Ndr20, &value),
+        [
+            6, 0, 6, 0, // Length, MaximumLength
+            0, 0, 2, 0, // referent ID
+            3, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, // maximum count, offset, actual count
+            b'a', 0, b'b', 0, b'c', 0,
+        ]
+    );
+    assert_eq!(
+        round_trip(NdrSyntax::Ndr64, &value),
+        [
+            6, 0, 6, 0, 0, 0, 0, 0, // Length, MaximumLength, padding to the pointer
+            0, 0, 2, 0, 0, 0, 0, 0, // referent ID
+            3, 0, 0, 0, 0, 0, 0, 0, // maximum count
+            0, 0, 0, 0, 0, 0, 0, 0, // offset
+            3, 0, 0, 0, 0, 0, 0, 0, // actual count
+            b'a', 0, b'b', 0, b'c', 0,
+        ]
+    );
+    for syntax in BOTH {
+        round_trip(syntax, &RpcUnicodeString(None));
+        round_trip(syntax, &RpcUnicodeString::from(""));
+    }
+}
+
+#[test]
+fn rpc_unicode_string_ignores_extra_capacity() {
+    // MaximumLength 8 (4 characters), Length 2 (1 character).
+    let bytes = [2, 0, 8, 0, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, b'x', 0];
+    let value: RpcUnicodeString = decode(NdrSyntax::Ndr20, &bytes).unwrap();
+    assert_eq!(value, RpcUnicodeString::from("x"));
+}
+
+// The srvsvc NetrShareEnum call ([MS-SRVS] 3.1.4.8) at level 1: unique pointers, a union, a conformant array of
+// structures whose members point to strings.
+ndr_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct ShareInfo1 {
+        netname: Option<WideString>,
+        share_type: u32,
+        remark: Option<WideString>,
+    }
+}
+
+ndr_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct ShareInfo1Container {
+        entries_read: u32,
+        buffer: Option<Vec<ShareInfo1>>,
+    }
+}
+
+ndr_union! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ShareEnumUnion: u32 {
+        1 => Level1(Option<ShareInfo1Container>),
+        2 => Level2(Option<u32>),
+    }
+}
+
+impl Default for ShareEnumUnion {
+    fn default() -> Self {
+        Self::Level1(None)
+    }
+}
+
+ndr_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct ShareEnumStruct {
+        level: u32,
+        share_info: ShareEnumUnion,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct NetrShareEnumRequest {
+    server_name: Option<WideString>,
+    info: ShareEnumStruct,
+    prefered_maximum_length: u32,
+    resume_handle: Option<u32>,
+}
+
+impl NetrShareEnumRequest {
+    fn encode(&self, syntax: NdrSyntax) -> Vec<u8> {
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&self.server_name).unwrap();
+        e.write_value(&self.info).unwrap();
+        e.write_value(&self.prefered_maximum_length).unwrap();
+        e.write_value(&self.resume_handle).unwrap();
+        e.into_inner()
+    }
+
+    fn decode(syntax: NdrSyntax, bytes: &[u8]) -> Self {
+        let mut d = NdrDecoder::new(syntax, bytes);
+        let value = Self {
+            server_name: d.read_value().unwrap(),
+            info: d.read_value().unwrap(),
+            prefered_maximum_length: d.read_value().unwrap(),
+            resume_handle: d.read_value().unwrap(),
+        };
+        assert!(d.remaining().is_empty());
+        value
+    }
+}
+
+#[test]
+fn share_enum_request() {
+    let request = NetrShareEnumRequest {
+        server_name: Some(WideString::from("\\\\srv")),
+        info: ShareEnumStruct {
+            level: 1,
+            share_info: ShareEnumUnion::Level1(Some(ShareInfo1Container::default())),
+        },
+        prefered_maximum_length: u32::MAX,
+        resume_handle: Some(0),
+    };
+    let bytes = request.encode(NdrSyntax::Ndr20);
+    #[rustfmt::skip]
+    let expected = [
+        0x00, 0x00, 0x02, 0x00, // ServerName referent ID
+        6, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, // maximum count, offset, actual count
+        b'\\', 0, b'\\', 0, b's', 0, b'r', 0, b'v', 0, 0, 0,
+        1, 0, 0, 0, // Level
+        1, 0, 0, 0, // union discriminant
+        0x04, 0x00, 0x02, 0x00, // Level1 container referent ID
+        0, 0, 0, 0, // EntriesRead
+        0, 0, 0, 0, // Buffer: null
+        0xFF, 0xFF, 0xFF, 0xFF, // PreferedMaximumLength
+        0x08, 0x00, 0x02, 0x00, // ResumeHandle referent ID
+        0, 0, 0, 0, // *ResumeHandle
+    ];
+    assert_eq!(bytes, expected);
+    assert_eq!(NetrShareEnumRequest::decode(NdrSyntax::Ndr20, &bytes), request);
+
+    let bytes = request.encode(NdrSyntax::Ndr64);
+    #[rustfmt::skip]
+    let expected = [
+        0x00, 0x00, 0x02, 0x00, 0, 0, 0, 0, // ServerName referent ID
+        6, 0, 0, 0, 0, 0, 0, 0, // maximum count
+        0, 0, 0, 0, 0, 0, 0, 0, // offset
+        6, 0, 0, 0, 0, 0, 0, 0, // actual count
+        b'\\', 0, b'\\', 0, b's', 0, b'r', 0, b'v', 0, 0, 0,
+        0, 0, 0, 0, // padding to the structure alignment (8, from the union's pointer arms)
+        1, 0, 0, 0, // Level
+        0, 0, 0, 0, // padding to the union alignment
+        1, 0, 0, 0, // union discriminant
+        0, 0, 0, 0, // padding to the arm alignment
+        0x04, 0x00, 0x02, 0x00, 0, 0, 0, 0, // Level1 container referent ID
+        0, 0, 0, 0, // EntriesRead
+        0, 0, 0, 0, // padding to the pointer
+        0, 0, 0, 0, 0, 0, 0, 0, // Buffer: null
+        0xFF, 0xFF, 0xFF, 0xFF, // PreferedMaximumLength
+        0, 0, 0, 0, // padding to the pointer
+        0x08, 0x00, 0x02, 0x00, 0, 0, 0, 0, // ResumeHandle referent ID
+        0, 0, 0, 0, // *ResumeHandle
+    ];
+    assert_eq!(bytes, expected);
+    assert_eq!(NetrShareEnumRequest::decode(NdrSyntax::Ndr64, &bytes), request);
+}
+
+#[test]
+fn share_enum_response_order() {
+    let info = ShareEnumStruct {
+        level: 1,
+        share_info: ShareEnumUnion::Level1(Some(ShareInfo1Container {
+            entries_read: 2,
+            buffer: Some(vec![
+                ShareInfo1 {
+                    netname: Some(WideString::from("C$")),
+                    share_type: 0x8000_0000,
+                    remark: Some(WideString::from("")),
+                },
+                ShareInfo1 {
+                    netname: Some(WideString::from("IPC$")),
+                    share_type: 0x8000_0003,
+                    remark: None,
+                },
+            ]),
+        })),
+    };
+    let bytes = round_trip(NdrSyntax::Ndr20, &info);
+    #[rustfmt::skip]
+    let expected = [
+        1, 0, 0, 0, 1, 0, 0, 0, // Level, discriminant
+        0x00, 0x00, 0x02, 0x00, // container referent ID
+        2, 0, 0, 0, // EntriesRead
+        0x04, 0x00, 0x02, 0x00, // Buffer referent ID
+        2, 0, 0, 0, // conformance of the array
+        0x08, 0x00, 0x02, 0x00, 0, 0, 0, 0x80, 0x0C, 0x00, 0x02, 0x00, // [0]: netname, type, remark
+        0x10, 0x00, 0x02, 0x00, 3, 0, 0, 0x80, 0, 0, 0, 0, // [1]: netname, type, null remark
+        3, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, b'C', 0, b'$', 0, 0, 0, // [0].netname
+        0, 0, // alignment
+        1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, // [0].remark
+        0, 0, // alignment
+        5, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, b'I', 0, b'P', 0, b'C', 0, b'$', 0, 0, 0, // [1].netname
+    ];
+    assert_eq!(bytes, expected);
+    round_trip(NdrSyntax::Ndr64, &info);
+    round_trip(
+        NdrSyntax::Ndr20,
+        &ShareEnumStruct {
+            level: 2,
+            share_info: ShareEnumUnion::Level2(Some(7)),
+        },
+    );
+}
+
+ndr_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct Inner {
+        q: Option<u16>,
+    }
+}
+
+ndr_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct Outer {
+        a: Option<Inner>,
+        b: Option<u32>,
+        c: Ref<u8>,
+    }
+}
+
+#[test]
+fn deferred_referents_are_depth_first() {
+    let value = Outer {
+        a: Some(Inner { q: Some(7) }),
+        b: Some(9),
+        c: Ref(1),
+    };
+    #[rustfmt::skip]
+    let expected = [
+        0x00, 0x00, 0x02, 0x00, 0x04, 0x00, 0x02, 0x00, 0x08, 0x00, 0x02, 0x00, // a, b, c
+        0x0C, 0x00, 0x02, 0x00, // *a: q
+        7, 0, // *q, before *b
+        0, 0, 9, 0, 0, 0, // *b
+        1, // *c
+    ];
+    assert_eq!(round_trip(NdrSyntax::Ndr20, &value), expected);
+    round_trip(NdrSyntax::Ndr64, &value);
+
+    // An embedded reference pointer is never null.
+    let bytes = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert!(decode::<Outer>(NdrSyntax::Ndr20, &bytes).is_err());
+}
+
+ndr_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct Counted {
+        count: u32,
+        data: Vec<u16>,
+    }
+}
+
+ndr_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct Nested {
+        tag: u8,
+        counted: Counted,
+    }
+}
+
+#[test]
+fn conformance_is_hoisted() {
+    let value = Counted {
+        count: 3,
+        data: vec![1, 2, 3],
+    };
+    assert_eq!(
+        round_trip(NdrSyntax::Ndr20, &value),
+        [3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 2, 0, 3, 0]
+    );
+    assert_eq!(
+        round_trip(NdrSyntax::Ndr64, &value),
+        [3, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 2, 0, 3, 0]
+    );
+
+    // The maximum count of a nested conformant structure goes in front of the outermost one.
+    let nested = Nested { tag: 5, counted: value };
+    assert_eq!(
+        round_trip(NdrSyntax::Ndr20, &nested),
+        [3, 0, 0, 0, 5, 0, 0, 0, 3, 0, 0, 0, 1, 0, 2, 0, 3, 0]
+    );
+    round_trip(NdrSyntax::Ndr64, &nested);
+    round_trip(NdrSyntax::Ndr20, &Some(nested));
+}
+
+ndr_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct Named {
+        id: u16,
+        name: WideString,
+    }
+}
+
+#[test]
+fn conformant_varying_string_in_structure() {
+    let value = Named {
+        id: 1,
+        name: WideString::from("ab"),
+    };
+    assert_eq!(
+        round_trip(NdrSyntax::Ndr20, &value),
+        [3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, b'a', 0, b'b', 0, 0, 0]
+    );
+    let bytes = round_trip(NdrSyntax::Ndr64, &value);
+    assert_eq!(bytes.len(), 8 + 8 + 8 + 8 + 6);
+}
+
+ndr_union! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Value: NdrEnum {
+        1 => Short(u16),
+        2 => Hyper(u64),
+        3 => Empty(()),
+    }
+}
+
+#[test]
+fn union_alignment() {
+    let short = Value::Short(0x0102);
+    assert_eq!(round_trip(NdrSyntax::Ndr20, &short), [1, 0, 2, 1]);
+    assert_eq!(round_trip(NdrSyntax::Ndr64, &short), [1, 0, 0, 0, 0, 0, 0, 0, 2, 1]);
+    assert_eq!(
+        round_trip(NdrSyntax::Ndr20, &Value::Hyper(1)),
+        [2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(round_trip(NdrSyntax::Ndr20, &Value::Empty(())), [3, 0]);
+    assert_eq!(Value::Hyper(1).discriminant(), 2);
+
+    let err = decode::<Value>(NdrSyntax::Ndr20, &[9, 0]).unwrap_err();
+    assert!(err.to_string().contains("unknown arm 9"), "{err}");
+}
+
+ndr_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct Aliases {
+        first: Full<u32>,
+        second: Full<u32>,
+        third: Full<u32>,
+    }
+}
+
+#[test]
+fn full_pointers_alias() {
+    // Both pointers have the same referent ID; the referent is transmitted once.
+    let bytes = [0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 42, 0, 0, 0];
+    let value: Aliases = decode(NdrSyntax::Ndr20, &bytes).unwrap();
+    assert_eq!(value.first.get(), Some(&42));
+    assert_eq!(value.second.get(), Some(&42));
+    assert_eq!(value.third.get(), None);
+
+    // Encoding does not detect aliasing.
+    let encoded = encode(NdrSyntax::Ndr20, &value).unwrap();
+    assert_eq!(encoded, [0, 0, 2, 0, 4, 0, 2, 0, 0, 0, 0, 0, 42, 0, 0, 0, 42, 0, 0, 0]);
+    round_trip(NdrSyntax::Ndr64, &value);
+    assert_eq!(Full::new(Some(1)).into_inner(), Some(1));
+    assert_eq!(Full::<u8>::null(), Full::from(None));
+}
+
+ndr_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct Node {
+        value: u32,
+        next: Option<Box<Node>>,
+    }
+}
+
+#[test]
+fn linked_list() {
+    let list = Node {
+        value: 1,
+        next: Some(Box::new(Node {
+            value: 2,
+            next: Some(Box::new(Node { value: 3, next: None })),
+        })),
+    };
+    assert_eq!(
+        round_trip(NdrSyntax::Ndr20, &list),
+        [1, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 4, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 0]
+    );
+    round_trip(NdrSyntax::Ndr64, &list);
+}
+
+#[test]
+fn primitives_and_arrays() {
+    for syntax in BOTH {
+        round_trip(syntax, &0x0102_0304_0506_0708_u64);
+        round_trip(syntax, &-2_i64);
+        round_trip(syntax, &1.5_f64);
+        round_trip(syntax, &-1.5_f32);
+        round_trip(syntax, &true);
+        round_trip(syntax, &[1_u16, 2, 3]);
+        round_trip(syntax, &vec![Some(1_u32), None, Some(3)]);
+        round_trip(syntax, &Vec::<u32>::new());
+        round_trip(syntax, &AnsiString::from("hello"));
+        round_trip(syntax, &Some(WideString::from("wïde")));
+        round_trip(
+            syntax,
+            &ConformantVaryingArray {
+                max_count: 10,
+                offset: 2,
+                items: vec![1_u8, 2, 3],
+            },
+        );
+        round_trip(syntax, &VaryingArray::<u16, 4>::new(vec![1, 2]));
+        round_trip(syntax, &Box::new(7_u16));
+        round_trip(syntax, &NdrEnum(3));
+    }
+    assert_eq!(encode(NdrSyntax::Ndr20, &NdrEnum(3)).unwrap(), [3, 0]);
+    assert_eq!(encode(NdrSyntax::Ndr64, &NdrEnum(3)).unwrap(), [3, 0, 0, 0]);
+    assert_eq!(encode(NdrSyntax::Ndr20, &vec![1_u8, 2]).unwrap(), [2, 0, 0, 0, 1, 2]);
+    assert_eq!(
+        encode(NdrSyntax::Ndr20, &VaryingArray::<u8, 4>::new(vec![9])).unwrap(),
+        [0, 0, 0, 0, 1, 0, 0, 0, 9]
+    );
+    assert!(encode(NdrSyntax::Ndr20, &VaryingArray::<u8, 1>::new(vec![1, 2])).is_err());
+    assert!(
+        encode(
+            NdrSyntax::Ndr20,
+            &ConformantVaryingArray {
+                max_count: 1,
+                offset: 1,
+                items: vec![1_u8],
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn context_handle() {
+    let handle = ContextHandle {
+        attributes: 0,
+        uuid: Uuid::new(0x0102_0304, 0x0506, 0x0708, [9, 10, 11, 12, 13, 14, 15, 16]),
+    };
+    let bytes = round_trip(NdrSyntax::Ndr20, &handle);
+    assert_eq!(bytes.len(), 20);
+    assert_eq!(&bytes[4..8], &[4, 3, 2, 1]);
+    assert_eq!(round_trip(NdrSyntax::Ndr64, &handle).len(), 20);
+    assert!(!handle.is_null());
+    assert!(ContextHandle::default().is_null());
+}
+
+#[test]
+fn hostile_input() {
+    // Truncated input asks for more data.
+    let bytes = encode(NdrSyntax::Ndr20, &WideString::from("abcdef")).unwrap();
+    for len in 0..bytes.len() {
+        let err = decode::<WideString>(NdrSyntax::Ndr20, &bytes[..len]).unwrap_err();
+        assert!(err.is_incomplete(), "{len}: {err}");
+    }
+
+    // A huge count fails before allocating.
+    let bytes = [0xFF, 0xFF, 0xFF, 0xFF, 1, 0, 0, 0];
+    assert!(
+        decode::<Vec<u64>>(NdrSyntax::Ndr20, &bytes)
+            .unwrap_err()
+            .is_incomplete()
+    );
+    let bytes = [0xFF; 24];
+    assert!(decode::<Vec<u8>>(NdrSyntax::Ndr64, &bytes).is_err());
+
+    // The actual count must fit in the maximum count.
+    let bytes = [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, b'a', 0, 0, 0];
+    assert!(
+        !decode::<WideString>(NdrSyntax::Ndr20, &bytes)
+            .unwrap_err()
+            .is_incomplete()
+    );
+
+    // Enumerations are 16-bit values.
+    assert!(decode::<NdrEnum>(NdrSyntax::Ndr64, &[0, 0, 1, 0]).is_err());
+
+    // Trailing data.
+    assert!(decode::<u16>(NdrSyntax::Ndr20, &[1, 0, 0, 0]).is_ok());
+    assert!(decode::<u16>(NdrSyntax::Ndr20, &[1, 0, 1]).is_err());
+}
+
+#[test]
+fn transfer_syntax_ids() {
+    assert_eq!(
+        NdrSyntax::NDR20_UUID.to_string(),
+        "8a885d04-1ceb-11c9-9fe8-08002b104860"
+    );
+    assert_eq!(
+        NdrSyntax::NDR64_UUID.to_string(),
+        "71710533-beba-4937-8319-b5dbef9ccc36"
+    );
+    for syntax in BOTH {
+        let (uuid, version) = syntax.id();
+        assert_eq!(NdrSyntax::from_id(uuid, version), Some(syntax));
+    }
+    assert_eq!(NdrSyntax::from_id(NdrSyntax::NDR64_UUID, 2), None);
+}
