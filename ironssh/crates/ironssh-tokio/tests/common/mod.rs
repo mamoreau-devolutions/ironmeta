@@ -1,6 +1,7 @@
 //! The in-process test server (`ServerConnector`) served over an in-memory pipe, with a few commands:
 //! `echo X` prints X, `cat` echoes its input until EOF, `flood N` sends N bytes, `exit N` exits with N;
-//! anything else exits with 127. `connect_with_subsystems` also serves `subsystem` requests.
+//! anything else exits with 127. `direct-tcpip` to `echo:7` echoes like `cat`;
+//! other targets are refused. `connect_with_subsystems` also serves `subsystem` requests.
 
 #![allow(dead_code, reason = "each test file uses part of it")]
 
@@ -19,6 +20,7 @@ pub(crate) fn ed25519() -> UserKey {
 pub(crate) fn server_config(authorized_keys: &[&UserKey]) -> ServerConfig {
     let mut config = ServerConfig::new(ed25519());
     config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    config.direct_tcpip_targets.push(("echo".to_owned(), 7));
     for key in authorized_keys {
         config
             .authorized_keys
@@ -168,6 +170,11 @@ fn handle(
                 "exit" => finish(server, channel, argument.parse().unwrap_or(1)),
                 _ => finish(server, channel, 127),
             }
+        }
+        // `direct-tcpip` to `echo:7` echoes like `cat`.
+        ServerEvent::DirectTcpip { channel, .. } => {
+            cats.insert(channel);
+            Ok(())
         }
         ServerEvent::Data { channel, data } if cats.contains(&channel) => server.send_data(channel, &data),
         ServerEvent::Eof(channel) if cats.remove(&channel) => finish(server, channel, 0),

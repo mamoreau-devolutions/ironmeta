@@ -5,8 +5,9 @@ mod common;
 
 use std::time::Duration;
 
+use ironssh_tokio::TokioError;
 use ironssh_tokio::{AuthMethodKind, Config, Credentials, HostKeyPolicy};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 fn password_config() -> Config {
     let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
@@ -136,4 +137,39 @@ where
         outputs.push(handle.await.expect("task"));
     }
     outputs
+}
+
+#[tokio::test]
+async fn local_port_forwarding() {
+    let client = common::connect(common::server_config(&[]), password_config())
+        .await
+        .expect("connect");
+    let originator = "127.0.0.1:50000".parse().expect("address");
+    let refused = client.open_direct_tcpip("elsewhere", 7, originator).await;
+    assert!(
+        matches!(refused, Err(TokioError::ChannelOpenFailed { reason: 2, .. })),
+        "an unknown target fails with CONNECT_FAILED"
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let forwarding = client.forward_local(listener, "echo", 7);
+    let mut sockets = Vec::new();
+    for i in 0..4u8 {
+        let mut socket = tokio::net::TcpStream::connect(address).await.expect("connect");
+        let data = vec![i; 200_000];
+        socket.write_all(&data).await.expect("write");
+        sockets.push((socket, data));
+    }
+    for (mut socket, data) in sockets {
+        let mut echoed = vec![0; data.len()];
+        socket.read_exact(&mut echoed).await.expect("read");
+        assert!(echoed == data);
+        // Our EOF goes through the channel; the echo ends and closes, so the socket sees EOF.
+        socket.shutdown().await.expect("shutdown");
+        let mut rest = Vec::new();
+        socket.read_to_end(&mut rest).await.expect("eof");
+        assert!(rest.is_empty());
+    }
+    forwarding.abort();
 }

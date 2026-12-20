@@ -1,7 +1,7 @@
 //! A sans-I/O SSH server, for testing clients in-process: `curve25519-sha256` with an Ed25519 host key (strict
 //! key exchange included), rekeying either way, `password` and `publickey` authentication against fixed
-//! credentials, and session channels whose `exec` and `subsystem` requests the
-//! application answers.
+//! credentials, session channels whose `exec` and `subsystem` requests the application answers, and
+//! `direct-tcpip` channels to the targets it allows.
 //!
 //! It is a test double, not a server to expose: one connection, no shells, forwarding or SFTP of its own
 //! (an application may run SFTP over an exec'd channel's data), no limits beyond what the tests need.
@@ -38,6 +38,9 @@ pub struct ServerConfig {
     pub passwords: Vec<(String, String)>,
     /// Accepted user names and public key blobs (plain keys).
     pub authorized_keys: Vec<(String, Vec<u8>)>,
+    /// `host:port` targets `direct-tcpip` channels may open (others fail with `CONNECT_FAILED`); the
+    /// application serves accepted ones from [`ServerEvent::DirectTcpip`].
+    pub direct_tcpip_targets: Vec<(String, u32)>,
     /// Ciphers and MACs offered (the key exchange and host key algorithms are fixed).
     pub algorithms: Algorithms,
 }
@@ -49,6 +52,7 @@ impl ServerConfig {
             host_key,
             passwords: Vec::new(),
             authorized_keys: Vec::new(),
+            direct_tcpip_targets: Vec::new(),
             algorithms: Algorithms::default(),
         }
     }
@@ -74,6 +78,12 @@ pub enum ServerEvent {
     Subsystem {
         channel: ChannelId,
         name: String,
+    },
+    /// A `direct-tcpip` channel to one of [`ServerConfig::direct_tcpip_targets`] (already accepted).
+    DirectTcpip {
+        channel: ChannelId,
+        host: String,
+        port: u32,
     },
     Data {
         channel: ChannelId,
@@ -367,11 +377,30 @@ impl ServerConnector {
                 Ok(())
             }
             Message::ChannelOpen(open) => {
-                if open.channel_type != ChannelType::Session {
+                let refusal = match &open.channel_type {
+                    ChannelType::Session => None,
+                    ChannelType::DirectTcpip {
+                        host_to_connect,
+                        port_to_connect,
+                        ..
+                    } => {
+                        let allowed = self
+                            .config
+                            .direct_tcpip_targets
+                            .iter()
+                            .any(|(host, port)| host == host_to_connect && port == port_to_connect);
+                        (!allowed).then_some((ChannelOpenFailureReason::CONNECT_FAILED, "target refused"))
+                    }
+                    _ => Some((
+                        ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
+                        "only session and direct-tcpip channels",
+                    )),
+                };
+                if let Some((reason_code, description)) = refusal {
                     return self.send(&Message::ChannelOpenFailure(ChannelOpenFailure {
                         recipient_channel: open.sender_channel,
-                        reason_code: ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
-                        description: "only session channels".to_owned(),
+                        reason_code,
+                        description: description.to_owned(),
                         language_tag: String::new(),
                     }));
                 }
@@ -392,6 +421,18 @@ impl ServerConnector {
                         close_sent: false,
                     },
                 );
+                if let ChannelType::DirectTcpip {
+                    host_to_connect,
+                    port_to_connect,
+                    ..
+                } = open.channel_type
+                {
+                    self.events.push_back(ServerEvent::DirectTcpip {
+                        channel: ChannelId(id),
+                        host: host_to_connect,
+                        port: port_to_connect,
+                    });
+                }
                 self.send(&Message::ChannelOpenConfirmation(ChannelOpenConfirmation {
                     recipient_channel: open.sender_channel,
                     sender_channel: id,
