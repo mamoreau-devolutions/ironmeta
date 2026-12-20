@@ -52,6 +52,8 @@ pub struct KerberosSettings {
     /// An extra trusted CA certificate (DER, or PEM with one or more certificates) for an `https://` KDC
     /// proxy, besides the system's roots. Used by the network client, not the context.
     pub kdc_proxy_ca_certificate: Option<Vec<u8>>,
+    /// Trust only `kdc_proxy_ca_certificate` for an `https://` KDC proxy, not the system's trusted roots.
+    pub kdc_proxy_exclude_system_roots: bool,
 }
 
 impl core::fmt::Debug for KerberosSettings {
@@ -66,6 +68,7 @@ impl core::fmt::Debug for KerberosSettings {
                 "kdc_proxy_ca_certificate",
                 &self.kdc_proxy_ca_certificate.as_ref().map(Vec::len),
             )
+            .field("kdc_proxy_exclude_system_roots", &self.kdc_proxy_exclude_system_roots)
             .finish()
     }
 }
@@ -291,6 +294,7 @@ mod tests {
             kdc_url: Some("tcp://127.0.0.1:1".to_owned()),
             client_computer_name: "client".to_owned(),
             kdc_proxy_ca_certificate: None,
+            kdc_proxy_exclude_system_roots: false,
         })
         .unwrap();
         assert!(context.get_mic(b"data").is_err());

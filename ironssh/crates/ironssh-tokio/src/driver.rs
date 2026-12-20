@@ -424,7 +424,10 @@ async fn gssapi_step(
     };
     let mic_data = connector.gssapi_mic_data()?;
     // KDC proxy requests (`https://` KDC URLs) are made on this runtime while the step blocks its thread.
-    let network = KdcNetworkClient::new(settings.and_then(|s| s.kdc_proxy_ca_certificate.clone()));
+    let network = KdcNetworkClient::new(
+        settings.and_then(|s| s.kdc_proxy_ca_certificate.clone()),
+        settings.is_some_and(|s| s.kdc_proxy_exclude_system_roots),
+    );
     let joined = tokio::task::spawn_blocking(move || {
         let mut current = current;
         let result = current.step_with(server_token.as_deref(), &network).and_then(|token| {

@@ -30,14 +30,17 @@ pub(crate) struct KdcNetworkClient {
     runtime: Handle,
     /// An extra trusted CA (DER or PEM) for `https://` proxies.
     ca_certificate: Option<Vec<u8>>,
+    /// Trust only `ca_certificate`, not the system's roots.
+    exclude_system_roots: bool,
 }
 
 impl KdcNetworkClient {
     /// Must be created on the runtime that will make the requests.
-    pub(crate) fn new(ca_certificate: Option<Vec<u8>>) -> Self {
+    pub(crate) fn new(ca_certificate: Option<Vec<u8>>, exclude_system_roots: bool) -> Self {
         Self {
             runtime: Handle::current(),
             ca_certificate,
+            exclude_system_roots,
         }
     }
 }
@@ -69,6 +72,7 @@ impl NetworkClient for KdcNetworkClient {
             body: request.data.clone(),
             tls: request.protocol == NetworkProtocol::Https,
             ca_certificate: self.ca_certificate.clone(),
+            exclude_system_roots: self.exclude_system_roots,
         };
         let (tx, rx) = mpsc::channel();
         self.runtime.spawn(async move {
@@ -94,6 +98,8 @@ pub(crate) struct Post {
     /// Whether to use TLS (`https://`).
     pub(crate) tls: bool,
     pub(crate) ca_certificate: Option<Vec<u8>>,
+    /// Trust only `ca_certificate`, not the system's roots.
+    pub(crate) exclude_system_roots: bool,
 }
 
 impl Post {
@@ -115,7 +121,7 @@ impl Post {
         .into_bytes();
         request.extend_from_slice(&self.body);
         if self.tls {
-            let config = client_config(self.ca_certificate.as_deref())?;
+            let config = client_config(self.ca_certificate.as_deref(), self.exclude_system_roots)?;
             let server_name =
                 ServerName::try_from(self.host.clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
@@ -129,12 +135,15 @@ impl Post {
     }
 }
 
-/// TLS 1.2 or 1.3 with aws-lc-rs, trusting the system's roots and `ca_certificate`.
-fn client_config(ca_certificate: Option<&[u8]>) -> io::Result<rustls::ClientConfig> {
+/// TLS 1.2 or 1.3 with aws-lc-rs, trusting `ca_certificate` and, unless `exclude_system_roots`, the system's
+/// roots.
+fn client_config(ca_certificate: Option<&[u8]>, exclude_system_roots: bool) -> io::Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     // Unreadable system roots are skipped; the extra CA may be all that is needed.
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if !exclude_system_roots {
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    }
     if let Some(ca) = ca_certificate {
         for certificate in parse_certificates(ca)? {
             roots
@@ -328,6 +337,7 @@ mod tests {
             body: b"hello".to_vec(),
             tls: false,
             ca_certificate: None,
+            exclude_system_roots: false,
         }
     }
 
