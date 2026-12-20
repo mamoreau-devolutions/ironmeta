@@ -390,6 +390,30 @@ pub fn message_len(bytes: &[u8]) -> DecodeResult<usize> {
     ironldap_core::ber::frame_len(bytes)
 }
 
+/// Encodes the response of a Sicily bind step ([MS-ADTS] 5.1.1.1.3), whose `serverCreds` take the place of
+/// the `matchedDN` and may not be UTF-8: `LdapResult` cannot carry them, and [`BindResponse`] decodes them into
+/// `server_sasl_creds`.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+pub fn encode_sicily_response(
+    message_id: u32,
+    result_code: crate::ResultCode,
+    diagnostic_message: &str,
+    server_creds: &[u8],
+) -> EncodeResult<Vec<u8>> {
+    let mut dst = WriteBuf::new();
+    dst.write_constructed(Tag::SEQUENCE, |dst| {
+        write_max_int(dst, LdapMessage::CTX, "messageID", message_id)?;
+        dst.write_constructed(BindResponse::TAG, |dst| {
+            result_code.write(dst);
+            dst.write_octet_string(Tag::OCTET_STRING, server_creds);
+            dst.write_octet_string(Tag::OCTET_STRING, diagnostic_message.as_bytes());
+            Ok(())
+        })
+    })?;
+    Ok(dst.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use ironldap_core::{decode_exact, encode_vec};
@@ -415,6 +439,19 @@ mod tests {
     fn roundtrip(message: &LdapMessage) {
         let bytes = encode_vec(message).unwrap();
         assert_eq!(&decode_exact::<LdapMessage>(&bytes).unwrap(), message);
+    }
+
+    #[test]
+    fn sicily_response() {
+        let challenge = b"NTLMSSP\0\x02\0\0\0\xff\xfe".to_vec();
+        let bytes = encode_sicily_response(3, ResultCode::SUCCESS, "", &challenge).unwrap();
+        let message: LdapMessage = decode_exact(&bytes).unwrap();
+        let ProtocolOp::BindResponse(response) = message.protocol_op else {
+            panic!("not a bind response");
+        };
+        assert_eq!(message.message_id, 3);
+        assert!(response.result.is_success());
+        assert_eq!(response.sicily_server_creds(), challenge);
     }
 
     #[test]
