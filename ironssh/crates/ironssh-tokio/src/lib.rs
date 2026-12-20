@@ -11,9 +11,11 @@ pub use ironssh_connector::{
     AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostKeyPolicy, KerberosSettings,
     NegotiatedAlgorithms, UserKey,
 };
-use ironssh_pdu::ChannelRequestKind;
+use std::net::SocketAddr;
+
+use ironssh_pdu::{ChannelRequestKind, ChannelType};
 pub use stream::ChannelStream;
-use tokio::net::{TcpStream, ToSocketAddrs};
+use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::driver::Command;
@@ -113,7 +115,53 @@ impl Client {
 
     /// Opens a session channel.
     pub async fn open_session(&self) -> TokioResult<Channel> {
-        let (id, events) = self.call(|reply| Command::OpenSession { reply }).await?;
+        self.open_channel(ChannelType::Session).await
+    }
+
+    /// Opens a `direct-tcpip` channel: the server connects to `host:port` and the channel carries that
+    /// connection (local port forwarding). `originator` is the forwarded client's address, for the server's
+    /// logs. Use [`Channel::into_stream`] for an `AsyncRead + AsyncWrite` over it.
+    pub async fn open_direct_tcpip(&self, host: &str, port: u16, originator: SocketAddr) -> TokioResult<Channel> {
+        self.open_channel(ChannelType::DirectTcpip {
+            host_to_connect: host.to_owned(),
+            port_to_connect: u32::from(port),
+            originator_address: originator.ip().to_string(),
+            originator_port: u32::from(originator.port()),
+        })
+        .await
+    }
+
+    /// Forwards the connections `listener` accepts to `host:port` through the server, until the connection
+    /// to the server ends or the returned task is aborted. Each accepted connection gets its own
+    /// `direct-tcpip` channel; one the server refuses is closed.
+    pub fn forward_local(
+        &self,
+        listener: TcpListener,
+        host: &str,
+        port: u16,
+    ) -> tokio::task::JoinHandle<TokioResult<()>> {
+        let client = self.clone();
+        let host = host.to_owned();
+        tokio::spawn(async move {
+            loop {
+                let (socket, peer) = listener.accept().await?;
+                let channel = match client.open_direct_tcpip(&host, port, peer).await {
+                    Ok(channel) => channel,
+                    Err(TokioError::ChannelOpenFailed { .. }) => continue,
+                    Err(e) => return Err(e),
+                };
+                tokio::spawn(async move {
+                    let mut socket = socket;
+                    let mut stream = channel.into_stream();
+                    // Either side's EOF is passed on; the copy ends when both directions are done.
+                    let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                });
+            }
+        })
+    }
+
+    async fn open_channel(&self, channel_type: ChannelType) -> TokioResult<Channel> {
+        let (id, events) = self.call(|reply| Command::Open { channel_type, reply }).await?;
         Ok(Channel {
             id,
             commands: self.commands.clone(),

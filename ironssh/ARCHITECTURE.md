@@ -108,6 +108,10 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
 - During authentication the driver answers `Event::GssapiStep` itself: it builds a `KerberosContext` from
   `Config::kerberos` and runs each step on `spawn_blocking`, since the steps talk to the KDC. A context error
   abandons the method, and is reported instead of the bare authentication failure if nothing else succeeds.
+- Local port forwarding: `Client::open_direct_tcpip` opens a `direct-tcpip` channel, and `forward_local`
+  accepts on a `TcpListener` and joins each connection to its own channel with `copy_bidirectional` over a
+  `ChannelStream`, so EOF passes both ways and the window follows what the socket takes. A channel the server
+  refuses only drops that connection. (Windows OpenSSH confirms a channel to a closed port, then closes it.)
 - `Channel::request` with `want_reply` waits for the answer and keeps the events that arrive meanwhile for
   `next_event`. Dropping a `Channel` closes it; the connection ends when the last handle is dropped.
 - Errors that end the connection reach the authentication caller directly and later callers as

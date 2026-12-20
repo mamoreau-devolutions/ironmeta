@@ -11,11 +11,12 @@ use ironssh_crypto::{
 use ironssh_pdu::kex::{EXT_INFO_S, KEX_STRICT_S};
 use ironssh_pdu::userauth::KRB5_MECHANISM_OID;
 use ironssh_pdu::{
-    AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelOpenConfirmation, ChannelRequest, ChannelRequestKind,
-    ChannelSuccess, ChannelType, ChannelWindowAdjust, ExtInfo, Extension, Identification, KexEcdhInit, KexInit,
-    Message, NameList, Prompt, ServiceAccept, UserauthFailure, UserauthGssapiMic, UserauthGssapiResponse,
-    UserauthGssapiToken, UserauthInfoRequest, UserauthInfoResponse, VersionLine, WriteBuf, decode_packet,
-    encode_packet, encode_vec, gssapi_mic_data, read_version_line,
+    AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelOpen, ChannelOpenConfirmation, ChannelOpenFailure,
+    ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind, ChannelSuccess, ChannelType, ChannelWindowAdjust,
+    ExtInfo, Extension, Identification, KexEcdhInit, KexInit, Message, NameList, Prompt, ServiceAccept,
+    UserauthFailure, UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken, UserauthInfoRequest,
+    UserauthInfoResponse, VersionLine, WriteBuf, decode_packet, encode_packet, encode_vec, gssapi_mic_data,
+    read_version_line,
 };
 
 const USER: &str = "alice";
@@ -62,6 +63,8 @@ struct MockServer {
     /// Public key blobs `publickey` accepts, and the algorithms of the signatures checked.
     authorized_keys: Vec<Vec<u8>>,
     checked_signatures: Vec<String>,
+    /// The `direct-tcpip` targets the client asked for; port 1 is refused.
+    forwards: Vec<(String, u32)>,
 }
 
 impl MockServer {
@@ -92,6 +95,7 @@ impl MockServer {
             window_adjusts: 0,
             authorized_keys: Vec::new(),
             checked_signatures: Vec::new(),
+            forwards: Vec::new(),
         };
         let line = encode_vec(&server.identification).expect("mock server");
         server.output.extend_from_slice(&line);
@@ -352,6 +356,34 @@ impl MockServer {
                 } else {
                     assert!(response.responses.is_empty());
                     self.send(&Message::UserauthSuccess);
+                }
+            }
+            Message::ChannelOpen(ChannelOpen {
+                sender_channel,
+                channel_type:
+                    ChannelType::DirectTcpip {
+                        host_to_connect,
+                        port_to_connect,
+                        ..
+                    },
+                ..
+            }) => {
+                self.forwards.push((host_to_connect, port_to_connect));
+                if port_to_connect == 1 {
+                    self.send(&Message::ChannelOpenFailure(ChannelOpenFailure {
+                        recipient_channel: sender_channel,
+                        reason_code: ChannelOpenFailureReason::CONNECT_FAILED,
+                        description: "Connection refused".to_owned(),
+                        language_tag: String::new(),
+                    }));
+                } else {
+                    self.send(&Message::ChannelOpenConfirmation(ChannelOpenConfirmation {
+                        recipient_channel: sender_channel,
+                        sender_channel: SERVER_CHANNEL,
+                        initial_window_size: SERVER_WINDOW,
+                        maximum_packet_size: SERVER_MAX_PACKET,
+                        data: Vec::new(),
+                    }));
                 }
             }
             Message::ChannelOpen(open) => {
@@ -694,4 +726,33 @@ fn wrong_mic_fails_over_to_password() {
     client.gssapi_step(b"client-2".to_vec(), Some(b"bad".to_vec())).unwrap();
     let events = pump(&mut client, &mut server).unwrap();
     assert_eq!(events, [Event::Authenticated]);
+}
+
+#[test]
+fn direct_tcpip_channels() {
+    let mut server = MockServer::new();
+    let mut client = ClientConnector::new(config(vec![AuthMethodKind::Password], PASSWORD)).unwrap();
+    pump(&mut client, &mut server).unwrap();
+    let forwarded = client
+        .open_direct_tcpip("db.internal", 5432, "127.0.0.1", 50000)
+        .unwrap();
+    let refused = client.open_direct_tcpip("db.internal", 1, "127.0.0.1", 50001).unwrap();
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(
+        server.forwards,
+        [("db.internal".to_owned(), 5432), ("db.internal".to_owned(), 1)]
+    );
+    assert_eq!(
+        events,
+        [
+            Event::ChannelOpened(forwarded),
+            Event::ChannelOpenFailed {
+                channel: refused,
+                reason: ChannelOpenFailureReason::CONNECT_FAILED,
+                description: "Connection refused".to_owned(),
+            },
+        ]
+    );
+    // The channel number of the refused open is free again.
+    assert_eq!(client.open_session().unwrap(), refused);
 }

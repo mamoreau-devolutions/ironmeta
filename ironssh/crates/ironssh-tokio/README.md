@@ -14,8 +14,10 @@ connector; `Client` and `Channel` are handles that talk to it.
   standard input, shutdown sends EOF.
 - Flow control both ways: the server may send at most the 2 MiB channel window beyond what the application
   has read, and writes wait while more than 256 KiB is queued for lack of the server's window.
+- Local port forwarding: `Client::forward_local(listener, host, port)` forwards each accepted connection
+  through its own `direct-tcpip` channel; `Client::open_direct_tcpip` opens one channel directly.
 - `Client::rekey` and `Client::disconnect`. The connection closes when the last handle goes away.
 
 The `exec` example runs one command, with the server and credentials taken from environment variables.
 
-Planned: port forwarding.
+Planned: remote port forwarding.

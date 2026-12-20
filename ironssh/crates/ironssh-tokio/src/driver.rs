@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use ironssh_connector::{ChannelId, ClientConnector, Config, ConnectorError, Event, KerberosContext, KerberosSettings};
-use ironssh_pdu::ChannelRequestKind;
+use ironssh_pdu::{ChannelRequestKind, ChannelType};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
@@ -13,7 +13,8 @@ type Reply<T> = oneshot::Sender<TokioResult<T>>;
 type OpenReply = Reply<(ChannelId, mpsc::UnboundedReceiver<ChannelEvent>)>;
 
 pub(crate) enum Command {
-    OpenSession {
+    Open {
+        channel_type: ChannelType,
         reply: OpenReply,
     },
     Request {
@@ -191,7 +192,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     /// Runs one command. Returns `false` when the connection must end.
     fn command(&mut self, command: Command) -> bool {
         match command {
-            Command::OpenSession { reply } => match self.connector.open_session() {
+            Command::Open { channel_type, reply } => match self.connector.open_channel(channel_type) {
                 Ok(id) => {
                     let (sender, receiver) = mpsc::unbounded_channel();
                     self.opening.insert(id, (reply, PendingChannel { sender, receiver }));

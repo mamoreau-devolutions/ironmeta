@@ -10,9 +10,10 @@ messages of the transport, authentication and connection layers) are implemented
 signatures and the packet ciphers (ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC-SHA2 EtM).
 `ironssh-connector` runs a client connection up to session channels: key exchange (strict, with rekeying),
 `publickey` (Ed25519, RSA, ECDSA keys from OpenSSH files), `password`, `keyboard-interactive` and Kerberos
-`gssapi-with-mic` (through sspi-rs) authentication, `exec` and flow-controlled channel data.
+`gssapi-with-mic` (through sspi-rs) authentication, `exec`, flow-controlled channel data and `direct-tcpip`
+channels.
 `ironssh-tokio` is the async client on top: `Client::connect`, `exec` with standard output, standard error
-and exit status, and any number of concurrent channels on one connection.
+and exit status, any number of concurrent channels on one connection, and local port forwarding.
 
 ## Planned scope
 
@@ -54,7 +55,8 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   password. With `IRONSSH_TEST_KERBEROS_HOST` (the server's DNS name, for the `host/` service principal) and
   `IRONSSH_TEST_KERBEROS_REALM`, a `gssapi-with-mic` login as the account of `RDP_USERNAME` at that realm,
   with the KDC at `IRONSSH_TEST_KDC` (`tcp://host:88`, by default port 88 of the realm's name). The server
-  needs `GSSAPIAuthentication yes` (off by default in OpenSSH, Windows included).
+  needs `GSSAPIAuthentication yes` (off by default in OpenSSH, Windows included). Local port forwarding
+  to the server's own SSH port, twice through one listener, and a `direct-tcpip` channel to a closed port.
 
 ```sh
 IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto -p ironssh-connector -p ironssh-tokio --test live

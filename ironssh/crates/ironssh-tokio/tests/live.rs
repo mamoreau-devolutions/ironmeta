@@ -229,3 +229,55 @@ async fn kerberos_gssapi_with_mic() {
             .contains(&account.to_lowercase())
     );
 }
+
+/// Local port forwarding: a listener on this machine forwarded to the server's own SSH port, so the server's
+/// version line comes back through the tunnel, plus a `direct-tcpip` channel to a port nothing listens on.
+#[tokio::test]
+async fn local_port_forwarding() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let client = Client::connect(&server, config).await.expect("connect");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let local = listener.local_addr().expect("local address");
+    let forwarder = client.forward_local(listener, "127.0.0.1", 22);
+    // Two connections in a row through the same listener.
+    for _ in 0..2 {
+        let mut socket = tokio::net::TcpStream::connect(local)
+            .await
+            .expect("connect to the forwarder");
+        let mut banner = Vec::new();
+        while !banner.ends_with(b"\n") {
+            let mut byte = [0u8; 1];
+            assert_eq!(socket.read(&mut byte).await.expect("read"), 1, "tunnel closed early");
+            banner.push(byte[0]);
+        }
+        assert!(banner.starts_with(b"SSH-2.0-"));
+        // Our own version line goes the other way; the far side then waits for a KEXINIT.
+        socket
+            .write_all(b"SSH-2.0-ironssh_forward_test\r\n")
+            .await
+            .expect("write");
+        socket.shutdown().await.expect("shutdown");
+        let mut rest = Vec::new();
+        socket.read_to_end(&mut rest).await.expect("read to end");
+    }
+    let refused = client
+        .open_direct_tcpip("127.0.0.1", 1, "127.0.0.1:1".parse().expect("address"))
+        .await;
+    // OpenSSH refuses the open; Windows OpenSSH confirms it, then closes the channel without data.
+    match refused {
+        Err(TokioError::ChannelOpenFailed { .. }) => {}
+        Ok(channel) => {
+            let mut rest = Vec::new();
+            channel.into_stream().read_to_end(&mut rest).await.expect("read to end");
+            assert!(rest.is_empty());
+        }
+        Err(e) => panic!("{e}"),
+    }
+    forwarder.abort();
+    // The connection still works after the forwarded channels closed.
+    assert_eq!(client.exec("whoami").await.expect("exec").exit_status, Some(0));
+}

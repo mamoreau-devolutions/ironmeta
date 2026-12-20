@@ -1069,6 +1069,32 @@ impl ClientConnector {
 
     /// Opens a `session` channel. [`Event::ChannelOpened`] or [`Event::ChannelOpenFailed`] follows.
     pub fn open_session(&mut self) -> ConnectorResult<ChannelId> {
+        self.open_channel(ChannelType::Session)
+    }
+
+    /// Opens a `direct-tcpip` channel ([RFC 4254] section 7.2, local port forwarding): the server connects to
+    /// `host:port`, and the channel carries that connection's bytes. `originator` is the address and port of
+    /// the client connection being forwarded. [`Event::ChannelOpened`] or [`Event::ChannelOpenFailed`]
+    /// follows.
+    ///
+    /// [RFC 4254]: https://www.rfc-editor.org/rfc/rfc4254#section-7.2
+    pub fn open_direct_tcpip(
+        &mut self,
+        host: &str,
+        port: u16,
+        originator_address: &str,
+        originator_port: u16,
+    ) -> ConnectorResult<ChannelId> {
+        self.open_channel(ChannelType::DirectTcpip {
+            host_to_connect: host.to_owned(),
+            port_to_connect: u32::from(port),
+            originator_address: originator_address.to_owned(),
+            originator_port: u32::from(originator_port),
+        })
+    }
+
+    /// Opens a channel of any type. [`Event::ChannelOpened`] or [`Event::ChannelOpenFailed`] follows.
+    pub fn open_channel(&mut self, channel_type: ChannelType) -> ConnectorResult<ChannelId> {
         if !self.is_authenticated() {
             return Err(ConnectorError::InvalidState {
                 reason: "not authenticated",
@@ -1100,7 +1126,7 @@ impl ClientConnector {
             sender_channel: id,
             initial_window_size: LOCAL_WINDOW,
             maximum_packet_size: LOCAL_MAX_PACKET,
-            channel_type: ChannelType::Session,
+            channel_type,
         }))?;
         Ok(ChannelId(id))
     }
