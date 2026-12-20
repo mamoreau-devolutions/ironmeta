@@ -1218,3 +1218,77 @@ async fn permissive_modify() {
     assert_eq!(entries[0].attribute("cn").unwrap().values, [b"Admin".to_vec()]);
     client.unbind().unwrap();
 }
+
+/// Change notifications (`LDAP_SERVER_NOTIFICATION_OID`), as a domain controller sends them: a search with the
+/// control stays open and sends the entries in its scope that change (with the attributes asked for), and
+/// nothing for changes elsewhere; a filter other than `(objectClass=*)` is refused.
+#[tokio::test]
+async fn change_notifications() {
+    use std::time::Duration;
+
+    use ironldap_pdu::ad::Notification;
+    use ironldap_pdu::{AddRequest, Control};
+    use ironldap_tokio::SearchItem;
+
+    async fn next(search: &mut ironldap_tokio::Search) -> Option<ironldap_pdu::SearchResultEntry> {
+        match tokio::time::timeout(Duration::from_secs(5), search.next()).await {
+            Ok(Ok(Some(SearchItem::Entry(entry)))) => Some(entry),
+            _ => None,
+        }
+    }
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let watcher = connect(port, admin()).await.unwrap();
+    let users = format!("CN=Users,{BASE}");
+    let notification = || vec![Control::from_value(&Notification, true).unwrap()];
+    let watch = |filter: &str| {
+        SearchRequest::new(&users, SearchScope::SingleLevel, Filter::parse(filter).unwrap())
+            .with_attributes(["description"])
+    };
+    let error = watcher
+        .search(watch("(cn=*)"), notification())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::UNWILLING_TO_PERFORM));
+
+    let mut search = watcher.search(watch("(objectClass=*)"), notification()).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), search.next())
+            .await
+            .is_err()
+    );
+    let describe = |dn: String| ModifyRequest {
+        object: dn,
+        changes: vec![Change::new(
+            ModifyOperation::Replace,
+            PartialAttribute::new("description", ["changed"]),
+        )],
+    };
+    // Out of scope, then in scope: only the second comes.
+    client
+        .modify(describe(format!("CN=Group,{BASE}")), Vec::new())
+        .await
+        .unwrap();
+    client
+        .modify(describe(format!("CN=User1,{users}")), Vec::new())
+        .await
+        .unwrap();
+    let changed = next(&mut search).await.unwrap();
+    assert_eq!(changed.object_name, format!("CN=User1,{users}"));
+    assert_eq!(changed.attribute("description").unwrap().values, [b"changed".to_vec()]);
+    let add = AddRequest {
+        entry: format!("CN=New,{users}"),
+        attributes: vec![PartialAttribute::new("objectClass", ["user"])],
+    };
+    client.add(add, Vec::new()).await.unwrap();
+    let added = next(&mut search).await.unwrap();
+    assert_eq!(added.object_name, format!("CN=New,{users}"));
+    assert!(added.attribute("description").is_none());
+    drop(search);
+    client.unbind().unwrap();
+    watcher.unbind().unwrap();
+}

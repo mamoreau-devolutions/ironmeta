@@ -412,6 +412,14 @@ impl Directory {
         Ok(())
     }
 
+    /// The entries changed after `usn` (added, modified or renamed), with their keys.
+    pub(crate) fn changed_since(&self, usn: u64) -> impl Iterator<Item = (&str, &Entry)> {
+        self.changes
+            .iter()
+            .filter(move |(_, attributes)| attributes.values().any(|changed| *changed > usn))
+            .filter_map(|(key, _)| Some((key.as_str(), self.entries.get(key)?)))
+    }
+
     /// The deleted objects that have not been restored.
     pub(crate) fn deleted(&self) -> impl Iterator<Item = &Entry> {
         self.tombstones.iter().filter_map(|t| t.deleted.as_ref())

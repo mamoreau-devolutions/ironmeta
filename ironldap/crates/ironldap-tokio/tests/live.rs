@@ -1,8 +1,8 @@
 //! Live tests of the client against an Active Directory domain controller: NTLM with a sealing layer and a paged
 //! search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with a simple bind, and LDAPS with
 //! the channel binding, referrals, and, on objects the tests create and delete, password resets and changes,
-//! DirSync, attribute scoped queries, extended DNs, permissive modifies, tree deletes and the restore of deleted
-//! objects.
+//! DirSync, change notifications, attribute scoped queries, extended DNs, permissive modifies, tree deletes and
+//! the restore of deleted objects.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -1204,4 +1204,103 @@ async fn permissive_modify() {
     );
     let entry = entry.unwrap();
     assert_eq!(entry[0].attribute("otherTelephone").unwrap().values, [b"111".to_vec()]);
+}
+
+/// Change notifications (`LDAP_SERVER_NOTIFICATION_OID`) on a domain controller, under an organizational unit
+/// the test creates and deletes: a one-level search with the control sends nothing at first, then the entry of
+/// a user added under the unit and again when the user changes, with the attributes asked for; a filter other
+/// than `(objectClass=*)` is refused with `unwillingToPerform`. Every check runs after the unit is deleted.
+#[tokio::test]
+async fn change_notifications() {
+    use std::time::Duration;
+
+    use ironldap_pdu::ad::{Notification, TreeDelete};
+    use ironldap_pdu::{
+        AddRequest, Change, Control, ModifyOperation, ModifyRequest, PartialAttribute, ResultCode, SearchResultEntry,
+    };
+
+    /// The next entry of a notification search, within 10 seconds.
+    async fn next(search: &mut ironldap_tokio::Search) -> Option<SearchResultEntry> {
+        match tokio::time::timeout(Duration::from_secs(10), search.next()).await {
+            Ok(Ok(Some(SearchItem::Entry(entry)))) => Some(entry),
+            _ => None,
+        }
+    }
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let watcher = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("ildnotif{}", stamp % 1_000_000_000);
+    let unit = format!("OU={name},{base}");
+    let user = format!("CN={name},{unit}");
+    let add = AddRequest {
+        entry: unit.clone(),
+        attributes: vec![PartialAttribute::new("objectClass", ["organizationalUnit"])],
+    };
+    client.add(add, Vec::new()).await.unwrap();
+    let notification = || vec![Control::from_value(&Notification, true).unwrap()];
+    let watch = |filter: &str| {
+        SearchRequest::new(&unit, SearchScope::SingleLevel, filter.parse::<Filter>().unwrap())
+            .with_attributes(["description"])
+    };
+    let outcome = async {
+        // A filter other than (objectClass=*).
+        let refused = match watcher.search(watch("(cn=*)"), notification()).await {
+            Ok(search) => search.collect().await.err().and_then(|e| e.result_code()),
+            Err(error) => error.result_code(),
+        };
+        let mut search = watcher.search(watch("(objectClass=*)"), notification()).await?;
+        let quiet = tokio::time::timeout(Duration::from_millis(500), search.next())
+            .await
+            .is_err();
+        let add = AddRequest {
+            entry: user.clone(),
+            attributes: vec![
+                PartialAttribute::new("objectClass", ["user"]),
+                PartialAttribute::new("sAMAccountName", [name.as_str()]),
+            ],
+        };
+        client.add(add, Vec::new()).await?;
+        let added = next(&mut search).await;
+        let modify = ModifyRequest {
+            object: user.clone(),
+            changes: vec![Change::new(
+                ModifyOperation::Replace,
+                PartialAttribute::new("description", ["notified"]),
+            )],
+        };
+        client.modify(modify, Vec::new()).await?;
+        // The user may change more than once while it is created; the description comes with the last one.
+        let mut changed: Option<SearchResultEntry> = None;
+        while changed.as_ref().is_none_or(|e| e.attribute("description").is_none()) {
+            match next(&mut search).await {
+                Some(entry) => changed = Some(entry),
+                None => break,
+            }
+        }
+        drop(search);
+        ironldap_tokio::Result::Ok((refused, quiet, added, changed))
+    }
+    .await;
+    let tree = vec![Control::from_value(&TreeDelete, true).unwrap()];
+    client.delete(&unit, tree).await.unwrap();
+    client.unbind().unwrap();
+    watcher.unbind().unwrap();
+
+    let (refused, quiet, added, changed) = outcome.unwrap();
+    assert_eq!(refused, Some(ResultCode::UNWILLING_TO_PERFORM));
+    assert!(quiet, "a notification before any change");
+    let added = added.expect("a notification of the new user");
+    assert!(added.object_name.eq_ignore_ascii_case(&user));
+    let changed = changed.expect("a notification of the change");
+    assert!(changed.object_name.eq_ignore_ascii_case(&user));
+    assert_eq!(changed.attribute("description").unwrap().values, [b"notified".to_vec()]);
 }

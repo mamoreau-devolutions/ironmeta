@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ironldap_pdu::ad::{
     Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExtendedDn, ExtendedDnFormat,
-    LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_PERMISSIVE_MODIFY_OID,
-    LDAP_SERVER_RANGE_OPTION_OID, LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID,
-    LDAP_SERVER_TREE_DELETE_OID, UNICODE_PWD, decode_unicode_pwd, extended_dn,
+    LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_NOTIFICATION_OID,
+    LDAP_SERVER_PERMISSIVE_MODIFY_OID, LDAP_SERVER_RANGE_OPTION_OID, LDAP_SERVER_SHOW_DELETED_OID,
+    LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_TREE_DELETE_OID, UNICODE_PWD, decode_unicode_pwd, extended_dn,
 };
 use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
@@ -15,13 +15,14 @@ use ironldap_pdu::controls::{
 };
 use ironldap_pdu::extended::{NOTICE_OF_DISCONNECTION_OID, START_TLS_OID, WHO_AM_I_OID};
 use ironldap_pdu::{
-    Authentication, BindRequest, BindResponse, Change, Control, ExtendedRequest, ExtendedResponse, LdapMessage,
+    Authentication, BindRequest, BindResponse, Change, Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage,
     LdapResult, ModifyOperation, PartialAttribute, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry,
     SearchResultReference, SearchScope, ValueRange, decode_exact, encode_sicily_response, encode_vec, find_control,
     message_len,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -129,6 +130,8 @@ pub struct Server {
     directory: Arc<RwLock<Directory>>,
     config: Arc<ServerConfig>,
     tls: Option<TlsAcceptor>,
+    /// Signals every change of the directory, to the connections that watch for changes.
+    changes: broadcast::Sender<()>,
 }
 
 impl core::fmt::Debug for Server {
@@ -146,6 +149,7 @@ impl Server {
             directory: Arc::new(RwLock::new(directory)),
             config: Arc::new(config),
             tls: None,
+            changes: broadcast::channel(16).0,
         }
     }
 
@@ -245,7 +249,9 @@ impl Server {
             sealed: None,
             next_layer: None,
             raw_reply: None,
+            watches: Vec::new(),
         };
+        let mut changes = self.changes.subscribe();
         // Bytes as received, and LDAP messages once a security layer has unwrapped them.
         let mut raw = Vec::new();
         let mut plain = Vec::new();
@@ -254,8 +260,19 @@ impl Server {
             let len = match message_len(&plain) {
                 Ok(len) if plain.len() >= len => len,
                 _ => {
-                    if stream.read_buf(&mut raw).await? == 0 {
-                        return Ok(());
+                    // While change notifications are in progress, a change of the directory wakes the
+                    // connection too (reading is cancel safe: nothing is lost when the change comes first).
+                    tokio::select! {
+                        read = stream.read_buf(&mut raw) => {
+                            if read? == 0 {
+                                return Ok(());
+                            }
+                        }
+                        _ = changes.recv(), if !connection.watches.is_empty() => {
+                            for message in connection.notifications() {
+                                connection.send(&mut stream, &message).await?;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -334,6 +351,18 @@ struct Connection<'a> {
     next_layer: Option<Option<Acceptor>>,
     /// An encoded response that [`LdapMessage`] cannot express (a Sicily challenge).
     raw_reply: Option<Vec<u8>>,
+    /// The change notification searches in progress (`LDAP_SERVER_NOTIFICATION_OID`).
+    watches: Vec<Watch>,
+}
+
+/// A change notification search: the entries in its scope that change after `seen` go to the client.
+struct Watch {
+    id: u32,
+    request: SearchRequest,
+    /// The normalized base.
+    base: String,
+    /// The highest USN already reported.
+    seen: u64,
 }
 
 fn reply(id: u32, op: ProtocolOp) -> Vec<LdapMessage> {
@@ -494,7 +523,11 @@ impl Connection<'_> {
             }
             ProtocolOp::ExtendedRequest(request) => reply(id, ProtocolOp::ExtendedResponse(self.extended(&request))),
             // Requests are answered in order, so there is nothing left to abandon.
-            ProtocolOp::AbandonRequest(_) | ProtocolOp::UnbindRequest => Vec::new(),
+            ProtocolOp::AbandonRequest(request) => {
+                self.watches.retain(|watch| watch.id != request.message_id);
+                Vec::new()
+            }
+            ProtocolOp::UnbindRequest => Vec::new(),
             ProtocolOp::BindResponse(_)
             | ProtocolOp::SearchResultEntry(_)
             | ProtocolOp::SearchResultDone(_)
@@ -579,7 +612,71 @@ impl Connection<'_> {
         if self.bound.is_none() {
             return insufficient_access();
         }
-        outcome(self.server.with_directory(f))
+        let result = outcome(self.server.with_directory(f));
+        if result.result_code == ResultCode::SUCCESS {
+            let _ = self.server.changes.send(());
+        }
+        result
+    }
+
+    /// Registers a change notification search ([MS-ADTS] 3.1.1.3.4.1.9): nothing is sent until an entry in its
+    /// scope changes. As on a domain controller, the filter must be `(objectClass=*)`.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    fn watch(&mut self, id: u32, request: &SearchRequest) -> Vec<LdapMessage> {
+        let done = |result| vec![LdapMessage::new(id, ProtocolOp::SearchResultDone(result))];
+        if !matches!(&request.filter, Filter::Present(attribute) if attribute.eq_ignore_ascii_case("objectClass")) {
+            return done(LdapResult::new(
+                ResultCode::UNWILLING_TO_PERFORM,
+                "change notifications need the filter (objectClass=*)",
+            ));
+        }
+        let Some(base) = dn::normalize(&request.base_object) else {
+            return done(LdapResult::new(ResultCode::INVALID_DN_SYNTAX, "invalid DN"));
+        };
+        let seen = match self.server.read(|d| match d.entry_by_key(&base) {
+            Some(_) => Ok(d.highest_usn()),
+            None => Err(d.no_such_object(&base, &request.base_object)),
+        }) {
+            Ok(seen) => seen,
+            Err(result) => return done(result),
+        };
+        self.watches.push(Watch {
+            id,
+            request: request.clone(),
+            base,
+            seen,
+        });
+        Vec::new()
+    }
+
+    /// The entries that changed in the scope of the change notification searches since they last looked.
+    fn notifications(&mut self) -> Vec<LdapMessage> {
+        let mut messages = Vec::new();
+        let mut watches = core::mem::take(&mut self.watches);
+        for watch in &mut watches {
+            let (changed, highest) = self.server.read(|d| {
+                let depth = dn::rdns(&watch.base).len();
+                let changed: Vec<SearchResultEntry> = d
+                    .changed_since(watch.seen)
+                    .filter(|(key, _)| dn::is_under(key, &watch.base))
+                    .filter(|(key, _)| {
+                        let below = dn::rdns(key).len() - depth;
+                        match watch.request.scope {
+                            SearchScope::BaseObject => below == 0,
+                            SearchScope::SingleLevel => below == 1,
+                            _ => true,
+                        }
+                    })
+                    .map(|(_, entry)| self.project(entry, &watch.request))
+                    .collect();
+                (changed, d.highest_usn())
+            });
+            watch.seen = highest;
+            messages.extend(changed.into_iter().map(|entry| entry_message(watch.id, entry)));
+        }
+        self.watches = watches;
+        messages
     }
 
     /// Answers a bind; `None` when the response is in [`Connection::raw_reply`].
@@ -846,12 +943,15 @@ impl Connection<'_> {
         }
     }
 
-    fn search(&self, id: u32, request: &SearchRequest, controls: &[Control]) -> Vec<LdapMessage> {
+    fn search(&mut self, id: u32, request: &SearchRequest, controls: &[Control]) -> Vec<LdapMessage> {
         let done = |result: LdapResult, controls: Vec<Control>| {
             LdapMessage::new(id, ProtocolOp::SearchResultDone(result)).with_controls(controls)
         };
         if !self.may_read() {
             return vec![done(insufficient_access(), Vec::new())];
+        }
+        if controls.iter().any(|c| c.control_type == LDAP_SERVER_NOTIFICATION_OID) {
+            return self.watch(id, request);
         }
         match find_control::<DirSyncRequest>(controls) {
             Ok(Some(dirsync)) => return self.dirsync(id, request, &dirsync.0),
@@ -1646,6 +1746,7 @@ fn is_supported(oid: &str) -> bool {
         LDAP_SERVER_SHOW_DELETED_OID,
         LDAP_SERVER_SHOW_RECYCLED_OID,
         LDAP_SERVER_PERMISSIVE_MODIFY_OID,
+        LDAP_SERVER_NOTIFICATION_OID,
         MANAGE_DSA_IT_OID,
     ]
     .contains(&oid)
@@ -1807,6 +1908,7 @@ fn root_dse(directory: &Directory) -> Entry {
                 LDAP_SERVER_SHOW_DELETED_OID,
                 LDAP_SERVER_SHOW_RECYCLED_OID,
                 LDAP_SERVER_PERMISSIVE_MODIFY_OID,
+                LDAP_SERVER_NOTIFICATION_OID,
                 MANAGE_DSA_IT_OID,
             ],
         ),

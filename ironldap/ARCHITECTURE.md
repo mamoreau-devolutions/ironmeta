@@ -216,7 +216,9 @@ each attribute last changed, and the values added to and removed from `member`. 
 with two views: what DirSync reports (the object classes and `isDeleted`), and the deleted object that
 `LDAP_SERVER_SHOW_DELETED` shows and a restore brings back (the attributes, under
 `CN=<name>\0ADEL:<guid>,CN=Deleted Objects,<naming context>`). DirSync works from these records rather than
-from snapshots, so its cookie is just the USN.
+from snapshots, so its cookie is just the USN. A change notification search registers on its connection;
+every successful write signals a broadcast channel, and a connection with registrations wakes on it next to
+reading its socket, then sends the entries of each registration's scope changed since its last USN.
 
 Before an operation runs, its target DN is checked against referral objects (RFC 3296): one at or above it
 answers `referral`, unless ManageDsaIT is there. A search then selects its entries (the subtree, or the
