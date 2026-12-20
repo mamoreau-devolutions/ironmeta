@@ -22,6 +22,14 @@ pub enum CryptoError {
     InvalidHostKey {
         reason: String,
     },
+    /// A user private key could not be parsed or decrypted.
+    InvalidUserKey {
+        reason: String,
+    },
+    /// Signing failed.
+    Sign {
+        reason: String,
+    },
     /// The signature blob is malformed or does not match the host key algorithm.
     InvalidSignature {
         reason: String,
@@ -61,6 +69,8 @@ impl fmt::Display for CryptoError {
             Self::InvalidPublicKey { reason } => write!(f, "invalid ephemeral public key: {reason}"),
             Self::NonContributory => f.write_str("the key agreement gave the all-zero shared secret"),
             Self::InvalidHostKey { reason } => write!(f, "invalid host key: {reason}"),
+            Self::InvalidUserKey { reason } => write!(f, "invalid user key: {reason}"),
+            Self::Sign { reason } => write!(f, "signing failed: {reason}"),
             Self::InvalidSignature { reason } => write!(f, "invalid signature: {reason}"),
             Self::BadSignature => f.write_str("the signature does not verify"),
             Self::Seal => f.write_str("cannot encrypt the packet"),

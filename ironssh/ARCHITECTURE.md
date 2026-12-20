@@ -52,8 +52,12 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   both take it that way, and because the methods differ: an `mpint` for curve25519 and ECDH, a `string` for
   the ML-KEM hybrids. Secrets and derived keys are `Zeroizing` and their `Debug` output is redacted.
 - Host key and signature blobs are parsed here with `ironssh-core` and handed to picky as keys
-  (`PublicKey::from_ed_encoded_components`, `from_rsa_components`). picky's own SSH key parser (its `ssh`
-  feature) would add bcrypt-pbkdf and the private key formats for what is a two-field parse.
+  (`PublicKey::from_ed_encoded_components`, `from_rsa_components`), a two-field parse that does not need
+  picky's SSH key parser.
+- User keys (`UserKey`) do use picky's `ssh` feature: it reads OpenSSH private key files, encrypted ones
+  included (bcrypt-pbkdf), and signs. ECDSA signatures come from picky in DER and are rewritten as the two
+  `mpint`s of RFC 5656. RSA keys sign with `rsa-sha2-512` when the server lists it in `server-sig-algs`,
+  else `rsa-sha2-256`; never SHA-1.
 - The signature algorithm must be the negotiated one: an `rsa-sha2-512` blob is refused when `rsa-sha2-256`
   was negotiated, and SHA-1 `ssh-rsa` signatures are refused outright.
 - Randomness comes from `getrandom`; `Curve25519::from_secret_bytes` makes tests deterministic.
@@ -72,7 +76,8 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
 - Strict key exchange (`kex-strict-*-v00@openssh.com`): when both sides announce it, sequence numbers reset at
   each `NEWKEYS`, and any message other than the key exchange's own during the first one is an error.
 - Authentication starts with `none` to learn the server's methods, then tries the configured methods in
-  order among those it accepts. `keyboard-interactive` answers hidden prompts with the password and echoed
+  order among those it accepts (by default `publickey`, `password`, `keyboard-interactive`). `publickey`
+  sends each key signed right away, without first asking whether the server would take it. `keyboard-interactive` answers hidden prompts with the password and echoed
   ones with the user name; a password change request moves on to the next method.
 - Channels: the client grants 2 MiB of window and tops it up when half is used (as data arrives, or as the
   application reports it consumed with `consume` when `auto_window_adjust` is off); outgoing data is split to

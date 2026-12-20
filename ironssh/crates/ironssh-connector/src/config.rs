@@ -2,6 +2,7 @@
 
 use core::fmt;
 
+use ironssh_crypto::UserKey;
 use ironssh_crypto::cipher::{CIPHERS, MACS};
 use ironssh_crypto::host_key::HOST_KEY_ALGORITHMS;
 use ironssh_crypto::kex::KexMethod;
@@ -17,12 +18,34 @@ pub enum HostKeyPolicy {
     Sha256Fingerprints(Vec<Vec<u8>>),
 }
 
-/// What the client authenticates with. `Debug` does not print the password.
+/// What the client authenticates with. `Debug` does not print the password or the keys.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
     pub username: String,
     /// Used for the `password` method and for the hidden prompts of `keyboard-interactive`.
     pub password: Option<String>,
+    /// Keys for the `publickey` method, tried in order.
+    pub private_keys: Vec<UserKey>,
+}
+
+impl Credentials {
+    /// A user name and password.
+    pub fn password(username: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            username: username.into(),
+            password: Some(password.into()),
+            private_keys: Vec::new(),
+        }
+    }
+
+    /// A user name and one private key.
+    pub fn private_key(username: impl Into<String>, key: UserKey) -> Self {
+        Self {
+            username: username.into(),
+            password: None,
+            private_keys: vec![key],
+        }
+    }
 }
 
 impl fmt::Debug for Credentials {
@@ -30,6 +53,7 @@ impl fmt::Debug for Credentials {
         f.debug_struct("Credentials")
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("private_keys", &self.private_keys)
             .finish()
     }
 }
@@ -69,6 +93,10 @@ impl Algorithms {
 /// A user authentication method the client can try.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthMethodKind {
+    /// `publickey` ([RFC 4252] section 7), with each of [`Credentials::private_keys`] in turn.
+    ///
+    /// [RFC 4252]: https://www.rfc-editor.org/rfc/rfc4252#section-7
+    PublicKey,
     /// `password` ([RFC 4252] section 8).
     ///
     /// [RFC 4252]: https://www.rfc-editor.org/rfc/rfc4252#section-8
@@ -82,6 +110,7 @@ pub enum AuthMethodKind {
 impl AuthMethodKind {
     pub fn name(self) -> &'static str {
         match self {
+            Self::PublicKey => ironssh_pdu::userauth::METHOD_PUBLICKEY,
             Self::Password => ironssh_pdu::userauth::METHOD_PASSWORD,
             Self::KeyboardInteractive => ironssh_pdu::userauth::METHOD_KEYBOARD_INTERACTIVE,
         }
@@ -113,7 +142,11 @@ impl Config {
             credentials,
             host_key_policy,
             algorithms: Algorithms::default(),
-            auth_methods: vec![AuthMethodKind::Password, AuthMethodKind::KeyboardInteractive],
+            auth_methods: vec![
+                AuthMethodKind::PublicKey,
+                AuthMethodKind::Password,
+                AuthMethodKind::KeyboardInteractive,
+            ],
             auto_window_adjust: true,
         }
     }

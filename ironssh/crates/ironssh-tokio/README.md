@@ -4,7 +4,7 @@ The Tokio client of IronSSH, on top of `ironssh-connector`. A background task ow
 connector; `Client` and `Channel` are handles that talk to it.
 
 - `Client::connect` (or `connect_stream` over any `AsyncRead + AsyncWrite`) runs the key exchange and
-  authenticates (`password`, `keyboard-interactive`).
+  authenticates (`publickey`, `password`, `keyboard-interactive`).
 - `Client::exec` runs a command and collects standard output, standard error and the exit status.
 - `Client::open_session` gives a `Channel`: channel requests (`exec`, or any `ChannelRequestKind` such as a
   pseudo-terminal, shell or subsystem), `write` with flow control, `eof`, `close`, and the events in order
@@ -15,4 +15,6 @@ connector; `Client` and `Channel` are handles that talk to it.
   has read, and writes wait while more than 256 KiB is queued for lack of the server's window.
 - `Client::rekey` and `Client::disconnect`. The connection closes when the last handle goes away.
 
-Planned: public key and Kerberos authentication, port forwarding.
+The `exec` example runs one command, with the server and credentials taken from environment variables.
+
+Planned: Kerberos authentication, port forwarding.

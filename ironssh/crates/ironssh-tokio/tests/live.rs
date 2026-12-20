@@ -17,6 +17,7 @@ fn setup() -> Option<(String, Config)> {
         Credentials {
             username: var("RDP_USERNAME")?,
             password: Some(var("RDP_PASSWORD")?),
+            private_keys: Vec::new(),
         },
         HostKeyPolicy::AcceptAny,
     );
@@ -160,4 +161,33 @@ async fn stream_write_and_read_concurrently() {
     reader.read_to_end(&mut output).await.expect("read");
     writer.await.expect("writer");
     assert_eq!(String::from_utf8_lossy(&output).matches("ironssh").count(), LINES);
+}
+
+/// `publickey` with each key of `IRONSSH_TEST_KEYS` (OpenSSH private key files, unencrypted, separated like
+/// `PATH`), with no password. Skipped when unset; the keys must be authorized for `RDP_USERNAME`.
+#[tokio::test]
+async fn publickey_with_each_key() {
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let Some(paths) = std::env::var_os("IRONSSH_TEST_KEYS") else {
+        return;
+    };
+    let mut tested = 0;
+    for path in std::env::split_paths(&paths) {
+        let pem = std::fs::read_to_string(&path).expect("key file");
+        let key = ironssh_tokio::UserKey::from_openssh(&pem, None).expect("OpenSSH private key");
+        let key_type = key.key_type();
+        let mut config = config.clone();
+        config.credentials.password = None;
+        config.credentials.private_keys = vec![key];
+        config.auth_methods = vec![ironssh_tokio::AuthMethodKind::PublicKey];
+        let client = Client::connect(&server, config)
+            .await
+            .unwrap_or_else(|e| panic!("{key_type}: {e}"));
+        let output = client.exec("echo key-ok").await.expect("exec");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("key-ok"), "{key_type}");
+        tested += 1;
+    }
+    assert!(tested > 0);
 }

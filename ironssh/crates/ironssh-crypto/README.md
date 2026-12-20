@@ -14,7 +14,11 @@ SSH key exchange, host keys and key derivation. Implemented so far:
 - Host keys and the signature of the exchange hash: `ssh-ed25519` ([RFC 8709]) and `rsa-sha2-256` /
   `rsa-sha2-512` ([RFC 8332]); SHA-1 `ssh-rsa` signatures and RSA moduli under 1024 bits are refused.
 
-Planned: `mlkem768x25519-sha256`, ECDH on the NIST curves, ECDSA host keys, user key signatures, the
+- User keys (`UserKey`): OpenSSH private key files (encrypted or not) through picky, signing for `publickey`
+  authentication with `ssh-ed25519`, `rsa-sha2-256` / `rsa-sha2-512`, `ecdsa-sha2-nistp256` and
+  `ecdsa-sha2-nistp384`.
+
+Planned: `mlkem768x25519-sha256`, ECDH on the NIST curves, ECDSA host keys, the
 non-EtM MACs.
 
 Hashes, keys and signature checks come from [picky]. picky exposes no X25519 key agreement, cipher or MAC,

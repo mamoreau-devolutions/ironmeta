@@ -7,11 +7,12 @@ The sans-I/O SSH client sequence. Implemented so far:
   `ironssh-crypto`.
 - Strict key exchange (`kex-strict-c-v00@openssh.com`), `ext-info-c` and the server's `server-sig-algs`
   ([RFC 8308]), rekeying started by either side.
-- User authentication ([RFC 4252]): `password` and `keyboard-interactive` ([RFC 4256]), with banners.
+- User authentication ([RFC 4252]): `publickey` with each configured key in turn, `password` and
+  `keyboard-interactive` ([RFC 4256]), with banners.
 - Session channels ([RFC 4254]): `exec` and other channel requests, data and extended data with window
   flow control, EOF, close, exit status and exit signal.
 
-Planned: public key and `gssapi-with-mic` authentication (Kerberos through [sspi-rs]), shells and
+Planned: `gssapi-with-mic` authentication (Kerberos through [sspi-rs]), shells and
 pseudo-terminals through the generic channel request, port forwarding, automatic rekeying by data volume.
 
 ```rust,ignore

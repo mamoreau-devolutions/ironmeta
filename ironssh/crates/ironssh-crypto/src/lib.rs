@@ -5,12 +5,14 @@ mod error;
 pub mod host_key;
 pub mod kdf;
 pub mod kex;
+pub mod user_key;
 
 pub use cipher::{CipherAlgorithm, DirectionAlgorithms, MacAlgorithm, PacketOpener, PacketSealer};
 pub use error::{CryptoError, CryptoResult};
 pub use host_key::HostKey;
 pub use kdf::{DirectionKeys, KeySizes, SessionKeys, derive_key};
 pub use kex::{Curve25519, KexHash, KexMethod, KexOutput, SharedSecret, Transcript};
+pub use user_key::UserKey;
 
 #[cfg(test)]
 mod test_util {

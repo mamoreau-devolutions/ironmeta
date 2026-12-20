@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 
 pub use error::{TokioError, TokioResult};
 pub use ironssh_connector::{
-    AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostKeyPolicy, NegotiatedAlgorithms,
+    AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostKeyPolicy, NegotiatedAlgorithms, UserKey,
 };
 use ironssh_pdu::ChannelRequestKind;
 pub use stream::ChannelStream;

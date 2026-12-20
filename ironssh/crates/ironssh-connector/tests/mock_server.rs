@@ -55,6 +55,9 @@ struct MockServer {
     client_window: u32,
     flood_remaining: usize,
     window_adjusts: usize,
+    /// Public key blobs `publickey` accepts, and the algorithms of the signatures checked.
+    authorized_keys: Vec<Vec<u8>>,
+    checked_signatures: Vec<String>,
 }
 
 impl MockServer {
@@ -82,6 +85,8 @@ impl MockServer {
             client_window: 0,
             flood_remaining: 0,
             window_adjusts: 0,
+            authorized_keys: Vec::new(),
+            checked_signatures: Vec::new(),
         };
         let line = encode_vec(&server.identification).expect("mock server");
         server.output.extend_from_slice(&line);
@@ -245,11 +250,35 @@ impl MockServer {
                             .expect("mock server"),
                         );
                     }
+                    AuthMethod::PublicKey {
+                        ref algorithm,
+                        ref public_key,
+                        signature: Some(ref signature),
+                    } => {
+                        let signed = request.signed_data(self.session_id.as_deref().expect("mock server"));
+                        HostKey::parse(public_key)
+                            .expect("mock server")
+                            .verify(algorithm, &signed.expect("mock server"), signature)
+                            .expect("a valid publickey signature");
+                        self.checked_signatures.push(algorithm.clone());
+                        if self.authorized_keys.contains(public_key) {
+                            self.send(&Message::UserauthSuccess);
+                        } else {
+                            self.send(&Message::UserauthFailure(UserauthFailure {
+                                authentications_that_can_continue: NameList::from(["publickey", "password"]),
+                                partial_success: false,
+                            }));
+                        }
+                    }
                     AuthMethod::Password(password) if password.password == PASSWORD => {
                         self.send(&Message::UserauthSuccess);
                     }
                     _ => self.send(&Message::UserauthFailure(UserauthFailure {
-                        authentications_that_can_continue: NameList::from(["password", "keyboard-interactive"]),
+                        authentications_that_can_continue: NameList::from([
+                            "publickey",
+                            "password",
+                            "keyboard-interactive",
+                        ]),
                         partial_success: false,
                     })),
                 }
@@ -395,6 +424,7 @@ fn config(methods: Vec<AuthMethodKind>, password: &str) -> Config {
         Credentials {
             username: USER.to_owned(),
             password: Some(password.to_owned()),
+            private_keys: Vec::new(),
         },
         HostKeyPolicy::Sha256Fingerprints(vec![
             HostKey::parse(&MockServer::new().host_key_blob())
@@ -471,7 +501,11 @@ fn wrong_password_fails_over_every_method() {
     assert_eq!(
         pump(&mut client, &mut server),
         Err(ConnectorError::AuthenticationFailed {
-            methods_that_can_continue: vec!["password".to_owned(), "keyboard-interactive".to_owned()],
+            methods_that_can_continue: vec![
+                "publickey".to_owned(),
+                "password".to_owned(),
+                "keyboard-interactive".to_owned()
+            ],
         })
     );
 }
@@ -535,4 +569,23 @@ fn window_follows_consumption() {
     }
     assert_eq!(total, 3 * WINDOW);
     assert!(server.window_adjusts >= 2);
+}
+
+#[test]
+fn publickey_tries_each_key() {
+    use ironssh_connector::UserKey;
+    use picky::ssh::SshPrivateKey;
+
+    let rsa = UserKey::from_picky(SshPrivateKey::generate_rsa(2048, None, None).unwrap()).unwrap();
+    let ed25519 = UserKey::from_picky(SshPrivateKey::generate_ed25519(None, None).unwrap()).unwrap();
+    let mut server = MockServer::new();
+    server.authorized_keys.push(ed25519.public_key_blob().to_vec());
+    let mut config = config(vec![AuthMethodKind::PublicKey], PASSWORD);
+    config.credentials.password = None;
+    config.credentials.private_keys = vec![rsa, ed25519];
+    let mut client = ClientConnector::new(config).unwrap();
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(events, [Event::KeyExchangeDone, Event::Authenticated]);
+    // The server sent no `server-sig-algs` with RSA, so the RSA key signs with rsa-sha2-256.
+    assert_eq!(server.checked_signatures, ["rsa-sha2-256", "ssh-ed25519"]);
 }

@@ -156,6 +156,8 @@ pub struct ClientConnector {
     deferred: Vec<Vec<u8>>,
     auth: AuthState,
     tried_methods: Vec<AuthMethodKind>,
+    /// The next private key `publickey` tries.
+    next_key: usize,
     channels: BTreeMap<u32, Channel>,
     events: VecDeque<Event>,
 }
@@ -198,6 +200,7 @@ impl ClientConnector {
             deferred: Vec::new(),
             auth: AuthState::NotStarted,
             tried_methods: Vec::new(),
+            next_key: 0,
             channels: BTreeMap::new(),
             events: VecDeque::new(),
         };
@@ -679,17 +682,25 @@ impl ClientConnector {
         let AuthState::Pending { method, .. } = self.auth else {
             return Err(ConnectorError::protocol("unexpected SSH_MSG_USERAUTH_FAILURE"));
         };
-        if let Some(method) = method {
-            self.tried_methods.push(method);
+        match method {
+            // Each key is a separate attempt: move on to the next one.
+            Some(AuthMethodKind::PublicKey) => self.next_key += 1,
+            Some(method) => self.tried_methods.push(method),
+            None => {}
         }
         self.try_next_method(can_continue)
     }
 
     fn try_next_method(&mut self, can_continue: &NameList) -> ConnectorResult<()> {
-        let next = self.config.auth_methods.iter().copied().find(|method| {
-            !self.tried_methods.contains(method)
-                && can_continue.contains(method.name())
-                && self.config.credentials.password.is_some()
+        let credentials = &self.config.credentials;
+        let next = self.config.auth_methods.iter().copied().find(|&method| {
+            can_continue.contains(method.name())
+                && match method {
+                    AuthMethodKind::PublicKey => self.next_key < credentials.private_keys.len(),
+                    AuthMethodKind::Password | AuthMethodKind::KeyboardInteractive => {
+                        !self.tried_methods.contains(&method) && credentials.password.is_some()
+                    }
+                }
         });
         let Some(next) = next else {
             return Err(ConnectorError::AuthenticationFailed {
@@ -700,18 +711,43 @@ impl ClientConnector {
             method: Some(next),
             info_requests: 0,
         };
-        let password = self.config.credentials.password.clone().unwrap_or_default();
-        let method = match next {
-            AuthMethodKind::Password => AuthMethod::Password(PasswordAuth {
+        let password = credentials.password.clone().unwrap_or_default();
+        let request = match next {
+            AuthMethodKind::Password => self.auth_request(AuthMethod::Password(PasswordAuth {
                 password,
                 new_password: None,
-            }),
-            AuthMethodKind::KeyboardInteractive => AuthMethod::KeyboardInteractive {
+            })),
+            AuthMethodKind::KeyboardInteractive => self.auth_request(AuthMethod::KeyboardInteractive {
                 language_tag: String::new(),
                 submethods: String::new(),
+            }),
+            AuthMethodKind::PublicKey => self.publickey_request()?,
+        };
+        self.send(&request)
+    }
+
+    /// A signed `publickey` request with the current key ([RFC 4252] section 7). The key is offered with its
+    /// signature right away, without asking first whether the server would accept it.
+    ///
+    /// [RFC 4252]: https://www.rfc-editor.org/rfc/rfc4252#section-7
+    fn publickey_request(&self) -> ConnectorResult<Message> {
+        let key = &self.config.credentials.private_keys[self.next_key];
+        let algorithm = key.signature_algorithm(self.server_sig_algs.as_ref());
+        let mut request = UserauthRequest {
+            user_name: self.config.credentials.username.clone(),
+            service_name: ironssh_pdu::transport::SERVICE_CONNECTION.to_owned(),
+            method: AuthMethod::PublicKey {
+                algorithm: algorithm.to_owned(),
+                public_key: key.public_key_blob().to_vec(),
+                signature: None,
             },
         };
-        self.send(&self.auth_request(method))
+        let session_id = self.session_id.as_deref().unwrap_or_default();
+        let signature = key.sign(algorithm, &request.signed_data(session_id)?)?;
+        if let AuthMethod::PublicKey { signature: slot, .. } = &mut request.method {
+            *slot = Some(signature);
+        }
+        Ok(Message::UserauthRequest(request))
     }
 
     fn handle_auth_success(&mut self) -> ConnectorResult<()> {

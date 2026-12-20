@@ -47,7 +47,10 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
 - `ironssh-connector`: `password` login, `whoami` and a second command after a rekey, a login falling back
   from `keyboard-interactive` to `password`, and a command over each cipher.
 - `ironssh-tokio`: `exec` with standard output, standard error and exit status, four concurrent channels and
-  a rekey, 40 KB streamed to a command's standard input, and a wrong password (one failed login per run).
+  a rekey, 40 KB streamed to a command's standard input, 8 MiB read through a `ChannelStream` after a
+  stall, and a wrong password (one failed login per run). With `IRONSSH_TEST_KEYS` (OpenSSH private key
+  files authorized for the user, separated like `PATH`), a `publickey` login with each key and no
+  password.
 
 ```sh
 IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto -p ironssh-connector -p ironssh-tokio --test live

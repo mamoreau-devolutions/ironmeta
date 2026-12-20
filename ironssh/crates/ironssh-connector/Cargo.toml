@@ -23,6 +23,7 @@ getrandom = "0.3"
 
 [dev-dependencies]
 ed25519-dalek = "3"
+picky = { version = "7.0.0-rc.31", default-features = false, features = ["ssh"] }
 
 [lints]
 workspace = true
