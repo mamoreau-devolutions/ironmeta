@@ -1559,6 +1559,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "aes-gcm",
+ "base64",
  "chacha20",
  "crypto-bigint",
  "ctr",
