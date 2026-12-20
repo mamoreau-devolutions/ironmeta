@@ -2,3 +2,7 @@
 	path = ironposh
 	url = https://github.com/Devolutions/ironposh.git
 	branch = ironmeta
+[submodule "sspi-rs"]
+	path = sspi-rs
+	url = https://github.com/Devolutions/sspi-rs.git
+	branch = ironmeta

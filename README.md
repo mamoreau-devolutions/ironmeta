@@ -11,6 +11,7 @@ is updated once for all of them, and the same patterns apply everywhere.
 | [ironldap](ironldap) | LDAPv3 ([RFC 4511]) with the Active Directory extensions ([MS-ADTS]) (skeleton) |
 | [ironmsrpc](ironmsrpc) | MS-RPC: DCE/RPC ([C706]) with the Microsoft extensions ([MS-RPCE]) (skeleton) |
 | [ironposh](ironposh) | PowerShell remoting ([MS-PSRP] over WinRM) (git submodule, see below) |
+| [sspi-rs](sspi-rs) | Windows authentication: NTLM, Kerberos, Negotiate, smart cards, LAPS (git submodule, see below) |
 
 ## Layout
 
@@ -24,6 +25,7 @@ clippy.toml            clippy settings
   ci.yml               format, clippy, tests and the no-ring check of the whole workspace
   <project>.yml        project-specific jobs (feature combinations, fuzzing, integration tests)
 ironposh/              git submodule (Devolutions/ironposh, branch ironmeta)
+sspi-rs/               git submodule (Devolutions/sspi-rs, branch ironmeta)
 <project>/
   README.md            what the project does, how to test it, known limitations
   ARCHITECTURE.md      crate layering and design notes
@@ -32,21 +34,22 @@ ironposh/              git submodule (Devolutions/ironposh, branch ironmeta)
   testsuite/           scripts and containers of the integration tests
 ```
 
-## ironposh (submodule)
+## Submodules
 
-[ironposh] remains its own repository, with its own workspace, lockfile, lints and CI. It is a git submodule
-that follows its `ironmeta` branch, so changes made from here go to that branch, never straight to `master`:
+[ironposh] and [sspi-rs] remain their own repositories, with their own workspaces, lockfiles, lints and CI.
+They are git submodules that follow an `ironmeta` branch of each repository, so changes made from here go to
+that branch, never straight to `master`:
 
 ```sh
 git clone --recurse-submodules https://github.com/mamoreau-devolutions/ironmeta.git
 git submodule update --init                # in an existing clone
-git submodule update --remote ironposh     # move to the latest commit of its ironmeta branch, then commit
+git submodule update --remote sspi-rs      # move to the latest commit of its ironmeta branch, then commit
 ```
 
-It is excluded from the root workspace, and ironmeta's CI does not check it out. Its own `rustfmt.toml`,
-`clippy.toml` and `rust-toolchain.toml` keep it on its own settings: rustfmt, clippy and rustup look for theirs
-in parent directories, and would otherwise pick up ironmeta's. A project added as a submodule needs the same
-three files.
+They are excluded from the root workspace, and ironmeta's CI does not check them out. Their own
+`rustfmt.toml`, `clippy.toml` and `rust-toolchain.toml` keep them on their own settings: rustfmt, clippy and
+rustup look for theirs in parent directories, and would otherwise pick up ironmeta's. A repository added as a
+submodule needs the same three files.
 
 ## Conventions
 
