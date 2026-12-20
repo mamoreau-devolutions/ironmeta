@@ -93,9 +93,9 @@ returns either the next request (`BindStep::Send`) or the end (`BindStep::Done(B
 becomes `ConnectorError::Refused` with the server's `LdapResult`. A simple bind with an empty password is refused
 locally: servers treat it as an unauthenticated bind (RFC 4513 5.1.2), which would hide a missing password.
 
-SASL binds use `GSS-SPNEGO` by default, the mechanism Windows clients use with Active Directory: the SPNEGO tokens of the
-sspi-rs `Negotiate` provider, restricted to NTLM, Kerberos or both, travel in `SaslCredentials` until the server
-answers `success` instead of `saslBindInProgress`. The final token of that answer completes the context. The
+SASL binds use `GSS-SPNEGO` by default, the mechanism Windows clients use with Active Directory: the SPNEGO tokens
+of the sspi-rs `Negotiate` provider, restricted to NTLM, Kerberos or both, travel in `SaslCredentials` until the
+server answers `success` instead of `saslBindInProgress`. The final token of that answer completes the context. The
 SSPI code is a copy of `ironsmb-connector`'s portable path (the system SSPI backend is not ported yet), as is
 `KdcClient`, the blocking KDC transport; `Bind::may_block` tells the driver a step can talk to the KDC.
 
@@ -180,14 +180,15 @@ sends an abandon request, and the task forgets its channel.
 
 ### Rebind
 
-`Client::rebind` binds again on the open connection, one rebind at a time. Its requests go through the I/O task
-like any other, marked as bind requests. When a response to one arrives, the task routes it and stops reading:
-if it ends the bind, the bytes after it may already use the new security layer, and only the client's bind
-state machine knows that (a Sicily negotiation is answered with success and goes on). The client handles the
-response and sends `EndBind`: without a layer for an intermediate step, with the new layer at the end; the task moves the bytes it has not unwrapped or decoded to the
-new layer's buffer and reads again. A drop guard sends `EndBind` too when the rebind fails or its future is
-dropped. When the server refused the bind the layer is removed, as Active Directory does (the next message is in
-clear and anonymous); when the client gave up before the server's final response, the layer stays.
+`Client::rebind` binds again on the open connection, one rebind at a time. Its requests go through the I/O task like
+any other, marked as bind requests. When a response to one arrives, the task routes it and stops reading: if it ends
+the bind, the bytes after it may already use the new security layer, and only the client's bind state machine knows
+that (a Sicily negotiation is answered with success and goes on). The client handles the response and sends
+`EndBind`: without a layer for an intermediate step, with the new layer at the end; the task moves the bytes it has
+not unwrapped or decoded to the new layer's buffer and reads again. A drop guard sends `EndBind` too when the rebind
+fails or its future is dropped. When the server refused the bind the layer is removed, as Active Directory does (the
+next message is in clear and anonymous); when the client gave up before the server's final response, the layer
+stays.
 
 ### Referrals
 

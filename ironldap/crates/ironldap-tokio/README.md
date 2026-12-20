@@ -4,13 +4,13 @@ The Tokio LDAP client on top of `ironldap-connector`:
 
 - Transports: LDAP over TCP, StartTLS, LDAPS; TLS with rustls and the aws-lc-rs provider, the system's trusted
   roots plus an optional private CA (or no verification, for test labs)
-- Binds: anonymous, simple (refused without TLS unless allowed), SASL `GSS-SPNEGO` with NTLM, Kerberos or
-  Negotiate, or `GSSAPI` (Kerberos); Sicily NTLM (`Auth::Sicily`); SASL `EXTERNAL` with a TLS client
-  certificate (`Auth::External`, `TlsOptions::client_certificate`). Without TLS the bind negotiates a sealing SASL security layer; with TLS it sends the
-  `tls-server-end-point` channel binding, hashed as RFC 5929 says. The SPN defaults to `ldap/<dnsHostName>`
-  from the rootDSE.
+- Binds: anonymous, simple (refused without TLS unless allowed), SASL `GSS-SPNEGO` with NTLM, Kerberos or Negotiate,
+  or `GSSAPI` (Kerberos); Sicily NTLM (`Auth::Sicily`); SASL `EXTERNAL` with a TLS client certificate
+  (`Auth::External`, `TlsOptions::client_certificate`). Without TLS the bind negotiates a sealing SASL security
+  layer; with TLS it sends the `tls-server-end-point` channel binding, hashed as RFC 5929 says. The SPN defaults to
+  `ldap/<dnsHostName>` from the rootDSE.
 - `Client`: a cloneable handle on one connection. Each request gets the next message id; an I/O task writes the
-  requests and routes the responses are routed to their request, so requests from several tasks run concurrently.
+  requests and routes the responses to their request, so requests from several tasks run concurrently.
 - Searches stream their entries (`Search::next`), are abandoned when dropped, and `search_paged` runs a paged
   search (RFC 2696) page after page.
 - Add, modify, delete, modify DN, compare, extended operations, "Who am I?", TTL refresh of dynamic objects
