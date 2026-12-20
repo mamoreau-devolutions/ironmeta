@@ -1,8 +1,8 @@
 //! Live tests of the client against an Active Directory domain controller: NTLM with a sealing layer and a
 //! paged search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with
-//! a simple bind, LDAPS with the channel binding, referrals, the global catalog (port 3268), and, on objects the
-//! tests create and delete, password resets and changes, DirSync, change notifications, attribute scoped
-//! queries, extended DNs, permissive modifies, tree deletes and the restore of deleted objects.
+//! a simple bind, LDAPS with the channel binding, referrals, search scoping, the global catalog (port 3268), and,
+//! on objects the tests create and delete, password resets and changes, DirSync, change notifications, attribute
+//! scoped queries, extended DNs, permissive modifies, tree deletes and the restore of deleted objects.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -1332,4 +1332,78 @@ async fn global_catalog() {
     );
     assert!(from_directory[0].attribute("badPwdCount").is_some());
     assert!(from_catalog[0].attribute("badPwdCount").is_none());
+}
+
+/// Search scoping on a domain controller: a subtree search of the domain returns continuation references to
+/// the other naming contexts, which `LDAP_SERVER_DOMAIN_SCOPE_OID` and the domain scope flag of
+/// `LDAP_SERVER_SEARCH_OPTIONS_OID` suppress; a subtree search from the empty base fails with `noSuchObject`
+/// on port 389, unless the phantom root flag asks for every naming context, where it finds the test user.
+#[tokio::test]
+async fn search_scoping() {
+    use ironldap_pdu::ad::{DomainScope, SearchOptions, SearchOptionsFlags};
+    use ironldap_pdu::{Control, ResultCode};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let account = lab
+        .user
+        .rsplit_once('\\')
+        .map_or(lab.user.as_str(), |(_, u)| u)
+        .to_owned();
+    let client = Client::connect(&ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab)))
+        .await
+        .unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let user = |base: &str| {
+        SearchRequest::new(
+            base,
+            SearchScope::WholeSubtree,
+            format!("(sAMAccountName={account})").parse::<Filter>().unwrap(),
+        )
+        .with_attributes(["1.1"])
+    };
+    let options = |flags| vec![Control::from_value(&SearchOptions { flags }, true).unwrap()];
+    let references = |controls: Vec<Control>| {
+        let search = client.search(user(&base), controls);
+        async move {
+            let mut search = search.await?;
+            let mut count = 0;
+            while let Some(item) = search.next().await? {
+                count += usize::from(matches!(item, SearchItem::Reference(_)));
+            }
+            ironldap_tokio::Result::Ok(count)
+        }
+    };
+    let plain = references(Vec::new()).await.unwrap();
+    let domain_scope = references(vec![Control::from_value(&DomainScope, true).unwrap()])
+        .await
+        .unwrap();
+    let flag = references(options(SearchOptionsFlags::DOMAIN_SCOPE)).await.unwrap();
+    let refused = client
+        .search(user(""), Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    let (phantom, _) = client
+        .search(user(""), options(SearchOptionsFlags::PHANTOM_ROOT))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    client.unbind().unwrap();
+
+    assert!(plain > 0, "no continuation references without the controls");
+    assert_eq!((domain_scope, flag), (0, 0));
+    assert_eq!(refused.result_code(), Some(ResultCode::NO_SUCH_OBJECT));
+    assert_eq!(phantom.len(), 1);
+    assert!(
+        phantom[0]
+            .object_name
+            .to_ascii_lowercase()
+            .ends_with(&base.to_ascii_lowercase())
+    );
 }

@@ -33,6 +33,9 @@ access control beyond "bind to write" and no persistence.
   the directory does not hold makes the result `affectsMultipleDSAs`.
   The extended DN control turns the entry's DN, and the values of DN-valued attributes such as `member`, into
   `<GUID=…>;<SID=…>;dn` from the named entries' `objectGUID` and `objectSid`, in hexadecimal or as strings.
+  `LDAP_SERVER_DOMAIN_SCOPE_OID` and the domain scope flag of `LDAP_SERVER_SEARCH_OPTIONS_OID` drop continuation
+  references; a subtree search from the empty base fails with `noSuchObject`, as on a domain controller's port
+  389, unless the phantom root flag asks for every naming context.
   A search with the change notification control stays open and sends the entries of its scope that change
   (the filter must be `(objectClass=*)`, as on a domain controller) until the client abandons it.
   With the permissive modify control, adding a value an attribute has and deleting one it lacks succeed.

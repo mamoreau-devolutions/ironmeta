@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ironldap_pdu::ad::{
     Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExtendedDn, ExtendedDnFormat,
-    LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_NOTIFICATION_OID,
-    LDAP_SERVER_PERMISSIVE_MODIFY_OID, LDAP_SERVER_RANGE_OPTION_OID, LDAP_SERVER_SHOW_DELETED_OID,
-    LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_TREE_DELETE_OID, UNICODE_PWD, decode_unicode_pwd, extended_dn,
+    LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_DOMAIN_SCOPE_OID, LDAP_SERVER_EXTENDED_DN_OID,
+    LDAP_SERVER_NOTIFICATION_OID, LDAP_SERVER_PERMISSIVE_MODIFY_OID, LDAP_SERVER_RANGE_OPTION_OID,
+    LDAP_SERVER_SEARCH_OPTIONS_OID, LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID,
+    LDAP_SERVER_TREE_DELETE_OID, SearchOptions, SearchOptionsFlags, UNICODE_PWD, decode_unicode_pwd, extended_dn,
 };
 use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
@@ -1059,10 +1060,13 @@ impl Connection<'_> {
             references,
             asq,
         } = match self.server.read(|d| {
+            let (domain_scope, phantom_root) = search_options(controls)?;
             let scoping = Scoping {
                 manage,
                 show_deleted,
                 asq: asq_attribute,
+                domain_scope,
+                phantom_root,
             };
             let mut selection = self.select(d, request, sort.as_ref(), vlv.as_ref(), &scoping)?;
             if let Some(format) = extended {
@@ -1371,7 +1375,11 @@ impl Connection<'_> {
         } else {
             Vec::new()
         };
-        if !base.is_empty() && directory.entry_by_key(&base).is_none() && deleted.is_empty() {
+        // As on a domain controller's port 389, the empty base holds nothing below it unless the phantom root
+        // flag asks for every naming context.
+        if (base.is_empty() && !scoping.phantom_root)
+            || (!base.is_empty() && directory.entry_by_key(&base).is_none() && deleted.is_empty())
+        {
             return Err(directory.no_such_object(&base, &request.base_object));
         }
         let depth = dn::rdns(&base).len();
@@ -1468,7 +1476,7 @@ impl Connection<'_> {
         Ok(Selection {
             entries,
             view,
-            references,
+            references: if scoping.domain_scope { Vec::new() } else { references },
             asq: asq_result,
         })
     }
@@ -1601,6 +1609,24 @@ struct Scoping<'a> {
     show_deleted: bool,
     /// The source attribute of an attribute scoped query.
     asq: Option<&'a str>,
+    /// `LDAP_SERVER_DOMAIN_SCOPE_OID`, or the domain scope flag of `LDAP_SERVER_SEARCH_OPTIONS_OID`: no
+    /// continuation references.
+    domain_scope: bool,
+    /// The phantom root flag of `LDAP_SERVER_SEARCH_OPTIONS_OID`: a search from the empty base covers every
+    /// naming context.
+    phantom_root: bool,
+}
+
+/// The domain scope and phantom root a search's controls ask for: `LDAP_SERVER_DOMAIN_SCOPE_OID` and the flags
+/// of `LDAP_SERVER_SEARCH_OPTIONS_OID`.
+fn search_options(controls: &[Control]) -> Result<(bool, bool), LdapResult> {
+    let options = find_control::<SearchOptions>(controls)
+        .map_err(|e| LdapResult::new(ResultCode::PROTOCOL_ERROR, format!("search options control: {e}")))?
+        .map(|options| options.flags)
+        .unwrap_or_default();
+    let domain_scope = options.contains(SearchOptionsFlags::DOMAIN_SCOPE)
+        || controls.iter().any(|c| c.control_type == LDAP_SERVER_DOMAIN_SCOPE_OID);
+    Ok((domain_scope, options.contains(SearchOptionsFlags::PHANTOM_ROOT)))
 }
 
 /// Whether the controls ask to see deleted objects.
@@ -1773,6 +1799,8 @@ fn is_supported(oid: &str) -> bool {
         LDAP_SERVER_SHOW_RECYCLED_OID,
         LDAP_SERVER_PERMISSIVE_MODIFY_OID,
         LDAP_SERVER_NOTIFICATION_OID,
+        LDAP_SERVER_DOMAIN_SCOPE_OID,
+        LDAP_SERVER_SEARCH_OPTIONS_OID,
         MANAGE_DSA_IT_OID,
     ]
     .contains(&oid)
@@ -1935,6 +1963,8 @@ fn root_dse(directory: &Directory) -> Entry {
                 LDAP_SERVER_SHOW_RECYCLED_OID,
                 LDAP_SERVER_PERMISSIVE_MODIFY_OID,
                 LDAP_SERVER_NOTIFICATION_OID,
+                LDAP_SERVER_DOMAIN_SCOPE_OID,
+                LDAP_SERVER_SEARCH_OPTIONS_OID,
                 MANAGE_DSA_IT_OID,
             ],
         ),

@@ -193,3 +193,45 @@ async fn follower_across_servers() {
     assert!(followed.done.is_none());
     client.unbind().unwrap();
 }
+
+/// Search scoping as on a domain controller: `LDAP_SERVER_DOMAIN_SCOPE_OID`, or the domain scope flag of
+/// `LDAP_SERVER_SEARCH_OPTIONS_OID`, drops the continuation references; a subtree search from the empty base
+/// is refused with `noSuchObject` unless the phantom root flag asks for every naming context.
+#[tokio::test]
+async fn search_scoping() {
+    use ironldap_pdu::ResultCode;
+    use ironldap_pdu::ad::{DomainScope, SearchOptions, SearchOptionsFlags};
+
+    let port = start(local()).await;
+    let client = Client::connect(&config(port)).await.unwrap();
+    let options = |flags| vec![Control::from_value(&SearchOptions { flags }, true).unwrap()];
+
+    let (all, references) = search(&client, BASE, SearchScope::WholeSubtree, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(references.len(), 1);
+    let domain_scope = vec![Control::from_value(&DomainScope, true).unwrap()];
+    for controls in [domain_scope, options(SearchOptionsFlags::DOMAIN_SCOPE)] {
+        let (entries, references) = search(&client, BASE, SearchScope::WholeSubtree, controls)
+            .await
+            .unwrap();
+        assert_eq!(entries, all);
+        assert!(references.is_empty());
+    }
+
+    let refused = search(&client, "", SearchScope::WholeSubtree, Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.result_code(), Some(ResultCode::NO_SUCH_OBJECT));
+    let (phantom, references) = search(
+        &client,
+        "",
+        SearchScope::WholeSubtree,
+        options(SearchOptionsFlags::PHANTOM_ROOT),
+    )
+    .await
+    .unwrap();
+    assert_eq!(phantom, all);
+    assert_eq!(references.len(), 1);
+    client.unbind().unwrap();
+}
