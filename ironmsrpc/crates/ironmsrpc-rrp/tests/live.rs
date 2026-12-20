@@ -1,9 +1,10 @@
-//! Live, read-only tests against a Windows server over the `winreg` named pipe. They do nothing unless
+//! Live tests against a Windows server over the `winreg` named pipe; they write only to a volatile key,
+//! `HKLM\SOFTWARE\ironmsrpc-test-<pid>`, which they delete. They do nothing unless
 //! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ironmsrpc_rrp::{PIPE, RegValue, RegistryClient, WINREG, access};
+use ironmsrpc_rrp::{PIPE, RegValue, RegistryClient, WINREG, access, disposition, error, key_options};
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{Error, RpcClient, smb};
 
@@ -12,7 +13,7 @@ fn env(name: &str) -> Option<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn read_the_registry() {
+async fn read_and_write_the_registry() {
     let (Some(server), Some(user), Some(password)) = (
         env("IRONMSRPC_TEST_SERVER"),
         env("IRONMSRPC_TEST_USER"),
@@ -92,6 +93,78 @@ async fn read_the_registry() {
     assert_eq!(keys.len(), info.sub_keys as usize);
     assert!(keys.iter().any(|k| k.name == "Microsoft"), "{keys:?}");
     reg.close_key(&software).await.expect("close");
+
+    // Write: a volatile key with one value of each type, read back, then deleted.
+    let software = reg
+        .open_key(&hklm, "SOFTWARE", access::KEY_CREATE_SUB_KEY)
+        .await
+        .expect("SOFTWARE for writing");
+    let name = format!("ironmsrpc-test-{}", std::process::id());
+    let (key, created) = reg
+        .create_key(
+            &software,
+            &name,
+            key_options::VOLATILE,
+            access::KEY_READ | access::KEY_SET_VALUE,
+        )
+        .await
+        .expect("BaseRegCreateKey");
+    let written = [
+        ("", RegValue::String(String::from("default"))),
+        ("Text", RegValue::String(String::from("héllo"))),
+        ("Path", RegValue::ExpandString(String::from(r"%SystemRoot%\Temp"))),
+        (
+            "List",
+            RegValue::MultiString(vec![String::from("a"), String::from("bc")]),
+        ),
+        ("Number", RegValue::Dword(0xDEAD_BEEF)),
+        ("Big", RegValue::Qword(1 << 40)),
+        ("Bytes", RegValue::Binary(vec![0, 1, 2, 255])),
+    ];
+    let mut results = Vec::new();
+    for (value, data) in &written {
+        results.push(reg.set_value(&key, value, data).await);
+    }
+    let read = reg.values(&key).await;
+    let deleted_value = reg.delete_value(&key, "Text").await;
+    let after = reg.query_value(&key, "Text").await;
+    reg.close_key(&key).await.expect("close the test key");
+    let deleted_key = reg.delete_key(&software, &name).await;
+    let gone = reg.open_key(&software, &name, access::KEY_READ).await;
+    reg.close_key(&software).await.expect("close");
+    deleted_key.expect("BaseRegDeleteKey");
+
+    assert_eq!(created, disposition::CREATED_NEW_KEY);
+    for result in results {
+        result.expect("BaseRegSetValue");
+    }
+    let mut read = read.expect("BaseRegEnumValue");
+    read.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut expected: Vec<(String, RegValue)> = written.iter().map(|(n, v)| (String::from(*n), v.clone())).collect();
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(read, expected);
+    deleted_value.expect("BaseRegDeleteValue");
+    assert!(
+        matches!(
+            after,
+            Err(Error::Status {
+                status: error::FILE_NOT_FOUND,
+                ..
+            })
+        ),
+        "{after:?}"
+    );
+    assert!(
+        matches!(
+            gone,
+            Err(Error::Status {
+                status: error::FILE_NOT_FOUND,
+                ..
+            })
+        ),
+        "{gone:?}"
+    );
+
     reg.close_key(&hklm).await.expect("close");
     reg.into_rpc().close().await.unwrap();
 }

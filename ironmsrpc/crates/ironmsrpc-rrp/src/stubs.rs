@@ -1,4 +1,4 @@
-//! The stubs of read-only winreg methods ([MS-RRP] 3.1.5).
+//! The stubs of the winreg methods this crate implements ([MS-RRP] 3.1.5).
 
 use ironmsrpc_core::{DecodeResult, EncodeResult, Uuid};
 use ironmsrpc_ndr::{ConformantVaryingArray, ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, ndr_struct};
@@ -28,10 +28,31 @@ pub const OPNUM_BASE_REG_ENUM_VALUE: u16 = 10;
 pub const OPNUM_BASE_REG_OPEN_KEY: u16 = 15;
 pub const OPNUM_BASE_REG_QUERY_INFO_KEY: u16 = 16;
 pub const OPNUM_BASE_REG_QUERY_VALUE: u16 = 17;
+pub const OPNUM_BASE_REG_CREATE_KEY: u16 = 6;
+pub const OPNUM_BASE_REG_DELETE_KEY: u16 = 7;
+pub const OPNUM_BASE_REG_DELETE_VALUE: u16 = 8;
+pub const OPNUM_BASE_REG_SET_VALUE: u16 = 22;
+
+/// `dwOptions` of `BaseRegCreateKey`.
+pub mod key_options {
+    /// The key and its values are kept on disk.
+    pub const NON_VOLATILE: u32 = 0x0000_0000;
+    /// The key lives in memory until the server restarts; its subkeys must be volatile too.
+    pub const VOLATILE: u32 = 0x0000_0001;
+}
+
+/// `lpdwDisposition` values of `BaseRegCreateKey`.
+pub mod disposition {
+    pub const CREATED_NEW_KEY: u32 = 1;
+    pub const OPENED_EXISTING_KEY: u32 = 2;
+}
 
 /// `REGSAM` access rights.
 pub mod access {
     pub const KEY_QUERY_VALUE: u32 = 0x0000_0001;
+    pub const KEY_SET_VALUE: u32 = 0x0000_0002;
+    pub const KEY_CREATE_SUB_KEY: u32 = 0x0000_0004;
+    pub const DELETE: u32 = 0x0001_0000;
     pub const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0000_0008;
     /// Query values, enumerate subkeys, notify and read the security descriptor.
     pub const KEY_READ: u32 = 0x0002_0019;
@@ -150,6 +171,30 @@ fn utf16(data: &[u8]) -> String {
 }
 
 impl RegValue {
+    /// The type and data of the value, as `BaseRegSetValue` takes them.
+    pub fn encode(&self) -> (u32, Vec<u8>) {
+        fn utf16z<'a>(strings: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
+            strings
+                .into_iter()
+                .flat_map(|s| s.encode_utf16().chain([0]))
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        }
+        match self {
+            Self::String(s) => (value_type::SZ, utf16z([s.as_str()])),
+            Self::ExpandString(s) => (value_type::EXPAND_SZ, utf16z([s.as_str()])),
+            Self::MultiString(strings) => {
+                let mut data = utf16z(strings.iter().map(String::as_str));
+                data.extend([0, 0]);
+                (value_type::MULTI_SZ, data)
+            }
+            Self::Dword(v) => (value_type::DWORD, v.to_le_bytes().to_vec()),
+            Self::Qword(v) => (value_type::QWORD, v.to_le_bytes().to_vec()),
+            Self::Binary(data) => (value_type::BINARY, data.clone()),
+            Self::Other { value_type, data } => (*value_type, data.clone()),
+        }
+    }
+
     /// Decodes `data` of type `value_type`; malformed numbers fall back to [`RegValue::Other`].
     pub fn decode(value_type: u32, data: Vec<u8>) -> Self {
         match value_type {
@@ -369,4 +414,58 @@ pub fn query_value_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Val
     let mut d = NdrDecoder::new(syntax, stub);
     let data = read_value_data(&mut d)?;
     Ok((data, d.read_value()?))
+}
+
+/// `BaseRegCreateKey` request, without a class or security attributes.
+pub fn create_key_stub(
+    syntax: NdrSyntax,
+    key: &ContextHandle,
+    sub_key: &str,
+    options: u32,
+    desired_access: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(key)?;
+    e.write_value(&RrpString::new(sub_key))?;
+    e.write_value(&RrpString::default())?;
+    e.write_value(&options)?;
+    e.write_value(&desired_access)?;
+    // No security attributes; ask for the disposition.
+    e.write_value(&None::<u32>)?;
+    e.write_value(&Some(0u32))?;
+    Ok(e.into_inner())
+}
+
+/// `BaseRegCreateKey` response: the key, the [`disposition`] and the Win32 error.
+pub fn create_key_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(ContextHandle, Option<u32>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?, d.read_value()?))
+}
+
+/// A request naming a subkey or a value under a key (`BaseRegDeleteKey`, `BaseRegDeleteValue`).
+pub fn key_and_name_stub(syntax: NdrSyntax, key: &ContextHandle, name: &str) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(key)?;
+    e.write_value(&RrpString::new(name))?;
+    Ok(e.into_inner())
+}
+
+/// `BaseRegSetValue` request.
+pub fn set_value_stub(syntax: NdrSyntax, key: &ContextHandle, name: &str, value: &RegValue) -> EncodeResult<Vec<u8>> {
+    let (value_type, data) = value.encode();
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(key)?;
+    e.write_value(&RrpString::new(name))?;
+    e.write_value(&value_type)?;
+    let size = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    // lpData is a [size_is(cbData)] reference pointer: the conformant array alone.
+    e.write_value(&data)?;
+    e.write_value(&size)?;
+    Ok(e.into_inner())
+}
+
+/// The response of a method that returns only a Win32 error (`BaseRegDeleteKey`, `BaseRegSetValue`, ...).
+pub fn error_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    d.read_value()
 }

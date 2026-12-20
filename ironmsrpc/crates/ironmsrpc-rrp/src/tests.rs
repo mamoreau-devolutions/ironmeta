@@ -76,3 +76,35 @@ fn values() {
         RegValue::Other { .. }
     ));
 }
+
+#[test]
+fn value_round_trip() {
+    for value in [
+        RegValue::String(String::from("héllo")),
+        RegValue::ExpandString(String::from("%TEMP%")),
+        RegValue::MultiString(vec![String::from("a"), String::from("bc")]),
+        RegValue::Dword(7),
+        RegValue::Qword(1 << 40),
+        RegValue::Binary(vec![1, 2, 3]),
+    ] {
+        let (value_type, data) = value.encode();
+        assert_eq!(RegValue::decode(value_type, data), value);
+    }
+    // A REG_MULTI_SZ ends with an empty string.
+    let (_, data) = RegValue::MultiString(vec![String::from("a")]).encode();
+    assert_eq!(data, [b'a', 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn set_value_request() {
+    let key = ContextHandle::default();
+    let stub = crate::set_value_stub(NdrSyntax::Ndr20, &key, "N", &RegValue::Dword(0x0102_0304)).unwrap();
+    // Handle, the name (lengths count the terminator), REG_DWORD, the conformant data, then cbData.
+    assert_eq!(
+        &stub[20..],
+        &[
+            4, 0, 4, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, b'N', 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 3, 2,
+            1, 4, 0, 0, 0
+        ]
+    );
+}

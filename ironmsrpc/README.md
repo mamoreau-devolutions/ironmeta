@@ -12,11 +12,11 @@ an endpoint mapper client) and DCOM (`ironmsrpc-dcom`: object references, activa
 `IRemoteSCMActivator`, and `IActivation` for servers older than COM 5.6, OXID resolution, `IRemUnknown`), and
 the Tokio driver (`ironmsrpc-tokio`: TCP with the endpoint mapper, SMB named pipes through ironsmb, RPC over
 HTTP v2 through an RPC proxy or straight to the server's `ncacn_http` endpoint, and a DCOM client with
-background pinging). The interface crates, read-only except for service management, are `svcctl`
-(`ironmsrpc-scmr`), `samr` (`ironmsrpc-samr`), `lsarpc` (`ironmsrpc-lsa`), `srvsvc` (`ironmsrpc-srvs`), `wkssvc`
-(`ironmsrpc-wkst`), `winreg` (`ironmsrpc-rrp`), Netlogon (`ironmsrpc-nrpc`), `eventlog` (`ironmsrpc-even`), the
-task scheduler (`ironmsrpc-tsch`), `drsuapi` without replication (`ironmsrpc-drsr`), `dssetup`
-(`ironmsrpc-dssp`), terminal session enumeration (`ironmsrpc-tsts`) and printers (`ironmsrpc-rprn`).
+background pinging). The interface crates, read-only except for service management and the registry, are
+`svcctl` (`ironmsrpc-scmr`), `samr` (`ironmsrpc-samr`), `lsarpc` (`ironmsrpc-lsa`), `srvsvc` (`ironmsrpc-srvs`),
+`wkssvc` (`ironmsrpc-wkst`), `winreg` (`ironmsrpc-rrp`), Netlogon (`ironmsrpc-nrpc`), `eventlog`
+(`ironmsrpc-even`), the task scheduler (`ironmsrpc-tsch`), `drsuapi` without replication (`ironmsrpc-drsr`),
+`dssetup` (`ironmsrpc-dssp`), terminal session enumeration (`ironmsrpc-tsts`) and printers (`ironmsrpc-rprn`).
 
 ## Planned scope
 
@@ -62,12 +62,12 @@ names to SIDs and back and read who holds a privilege over the `lsarpc` named pi
 pipe and tree connection over the `srvsvc` named pipe. The other interface crates test the same way over their
 named pipe, or over TCP for `ironmsrpc-drsr`: `ironmsrpc-wkst` reads the workstation information, the logged-on
 users, the transports and the domain joined, `ironmsrpc-rrp` walks and reads registry keys (retrying while
-RemoteRegistry starts on demand), `ironmsrpc-nrpc` locates a domain controller and lists the site and domain
-trusts, `ironmsrpc-even` reads the System event log backwards and by seeking, `ironmsrpc-tsch` lists task
-folders and tasks and reads a task's XML, `ironmsrpc-drsr` cracks names both ways and lists the domain
-controllers (on a domain controller only), `ironmsrpc-dssp` reads the machine role, `ironmsrpc-tsts` lists the
-terminal sessions and their users, and `ironmsrpc-rprn` lists the printers and opens each. They pass without
-doing anything unless configured:
+RemoteRegistry starts on demand) and writes, reads back and deletes a volatile key, `ironmsrpc-nrpc` locates a
+domain controller and lists the site and domain trusts, `ironmsrpc-even` reads the System event log backwards
+and by seeking, `ironmsrpc-tsch` lists task folders and tasks and reads a task's XML, `ironmsrpc-drsr` cracks
+names both ways and lists the domain controllers (on a domain controller only), `ironmsrpc-dssp` reads the
+machine role, `ironmsrpc-tsts` lists the terminal sessions and their users, and `ironmsrpc-rprn` lists the
+printers and opens each. They pass without doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -109,7 +109,7 @@ doing anything unless configured:
 | `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`, read-only: domain information, name and SID translation, account rights |
 | `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`, read-only: shares, server information, time of day, sessions, connections, open files |
 | `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users, transports, join status |
-| `ironmsrpc-rrp` | [MS-RRP] `winreg`, read-only: open keys, query key information and values, enumerate subkeys and values |
+| `ironmsrpc-rrp` | [MS-RRP] `winreg`: open keys, query key information and values, enumerate subkeys and values, create and delete keys, set and delete values |
 | `ironmsrpc-nrpc` | [MS-NRPC] Netlogon without a secure channel: locate a DC, the site, the domain trusts |
 | `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records |
 | `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`, read-only: folders, tasks, task XML, last run |

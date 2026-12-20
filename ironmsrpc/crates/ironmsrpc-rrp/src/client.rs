@@ -1,15 +1,17 @@
-//! The read-only winreg calls on an `ironmsrpc-tokio` connection.
+//! The winreg calls on an `ironmsrpc-tokio` connection.
 
 use ironmsrpc_core::EncodeResult;
 use ironmsrpc_ndr::{ContextHandle, NdrSyntax};
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    KeyInfo, OPNUM_BASE_REG_CLOSE_KEY, OPNUM_BASE_REG_ENUM_KEY, OPNUM_BASE_REG_ENUM_VALUE, OPNUM_BASE_REG_OPEN_KEY,
-    OPNUM_BASE_REG_QUERY_INFO_KEY, OPNUM_BASE_REG_QUERY_VALUE, OPNUM_OPEN_LOCAL_MACHINE, OPNUM_OPEN_USERS, RegValue,
-    SubKey, ValueData, WINREG, enum_key_response, enum_key_stub, enum_value_response, enum_value_stub, error,
-    key_response, key_stub, open_key_stub, open_root_stub, query_info_key_response, query_info_key_stub,
-    query_value_response, query_value_stub,
+    KeyInfo, OPNUM_BASE_REG_CLOSE_KEY, OPNUM_BASE_REG_CREATE_KEY, OPNUM_BASE_REG_DELETE_KEY,
+    OPNUM_BASE_REG_DELETE_VALUE, OPNUM_BASE_REG_ENUM_KEY, OPNUM_BASE_REG_ENUM_VALUE, OPNUM_BASE_REG_OPEN_KEY,
+    OPNUM_BASE_REG_QUERY_INFO_KEY, OPNUM_BASE_REG_QUERY_VALUE, OPNUM_BASE_REG_SET_VALUE, OPNUM_OPEN_LOCAL_MACHINE,
+    OPNUM_OPEN_USERS, RegValue, SubKey, ValueData, WINREG, create_key_response, create_key_stub, enum_key_response,
+    enum_key_stub, enum_value_response, enum_value_stub, error, error_response, key_and_name_stub, key_response,
+    key_stub, open_key_stub, open_root_stub, query_info_key_response, query_info_key_stub, query_value_response,
+    query_value_stub, set_value_stub,
 };
 
 /// The first room for value data; calls grow it to what the server asks for.
@@ -172,5 +174,49 @@ impl<T: Transport> RegistryClient<T> {
     /// `BaseRegQueryValue`, decoded.
     pub async fn query_value(&self, key: &ContextHandle, name: &str) -> Result<RegValue> {
         Ok(self.query_value_data(key, name).await?.value())
+    }
+
+    /// `BaseRegCreateKey`: opens `path` under `key`, creating the missing keys with `options` (a
+    /// [`key_options`](crate::key_options)); the key and the [`disposition`](crate::disposition). `key` needs
+    /// [`KEY_CREATE_SUB_KEY`](crate::access::KEY_CREATE_SUB_KEY).
+    pub async fn create_key(
+        &self,
+        key: &ContextHandle,
+        path: &str,
+        options: u32,
+        desired_access: u32,
+    ) -> Result<(ContextHandle, u32)> {
+        let (syntax, stub) = self
+            .call(OPNUM_BASE_REG_CREATE_KEY, |s| {
+                create_key_stub(s, key, path, options, desired_access)
+            })
+            .await?;
+        let (key, disposition, status) = create_key_response(syntax, &stub)?;
+        check("BaseRegCreateKey", status)?;
+        Ok((key, disposition.unwrap_or_default()))
+    }
+
+    /// `BaseRegDeleteKey`: deletes the subkey `name` of `key`, which must have no subkeys of its own.
+    pub async fn delete_key(&self, key: &ContextHandle, name: &str) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_BASE_REG_DELETE_KEY, |s| key_and_name_stub(s, key, name))
+            .await?;
+        check("BaseRegDeleteKey", error_response(syntax, &stub)?)
+    }
+
+    /// `BaseRegSetValue` (with [`KEY_SET_VALUE`](crate::access::KEY_SET_VALUE)); `""` is the default value.
+    pub async fn set_value(&self, key: &ContextHandle, name: &str, value: &RegValue) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_BASE_REG_SET_VALUE, |s| set_value_stub(s, key, name, value))
+            .await?;
+        check("BaseRegSetValue", error_response(syntax, &stub)?)
+    }
+
+    /// `BaseRegDeleteValue` (with [`KEY_SET_VALUE`](crate::access::KEY_SET_VALUE)).
+    pub async fn delete_value(&self, key: &ContextHandle, name: &str) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_BASE_REG_DELETE_VALUE, |s| key_and_name_stub(s, key, name))
+            .await?;
+        check("BaseRegDeleteValue", error_response(syntax, &stub)?)
     }
 }
