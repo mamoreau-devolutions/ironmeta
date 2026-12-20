@@ -132,3 +132,14 @@ layer runs those steps on a blocking thread.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/
+
+## Interface crates
+
+`ironmsrpc-scmr`, `ironmsrpc-samr` and `ironmsrpc-lsa` follow one pattern. A `stubs` module holds the
+interface's `SyntaxId`, pipe name, opnums and constants, the `ndr_struct!`/`ndr_union!` types of the IDL, and
+for each method a request function `fn(NdrSyntax, ...) -> EncodeResult<Vec<u8>>` that writes each `[in]`
+parameter with `NdrEncoder::write_value`, and a response function that reads each `[out]` parameter and the
+return value with `NdrDecoder::read_value`. Top-level `[ref]` pointers are written as their referent, `[unique]`
+ones as `Option`. A client type behind the `tokio` feature wraps an `RpcClient`, picks the syntax of the bound
+context, turns non-zero statuses into `Error::Status` and follows enumeration contexts. Types shared by
+interfaces, such as `ContextHandle` and `RpcSid`, live in `ironmsrpc-ndr`.

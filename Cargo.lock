@@ -1151,6 +1151,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironmsrpc-lsa"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-tokio",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ironmsrpc-ndr"
 version = "0.1.0"
 dependencies = [
@@ -1466,6 +1478,13 @@ dependencies = [
 
 [[package]]
 name = "ironssh-pdu"
+version = "0.1.0"
+dependencies = [
+ "ironssh-core",
+]
+
+[[package]]
+name = "ironssh-sftp"
 version = "0.1.0"
 dependencies = [
  "ironssh-core",

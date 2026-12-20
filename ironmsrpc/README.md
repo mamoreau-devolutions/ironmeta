@@ -12,8 +12,8 @@ an endpoint mapper client) and DCOM (`ironmsrpc-dcom`: object references, activa
 `IRemoteSCMActivator`, and `IActivation` for servers older than COM 5.6, OXID resolution, `IRemUnknown`), and
 the Tokio driver (`ironmsrpc-tokio`: TCP with the endpoint mapper, SMB named pipes through ironsmb, RPC over
 HTTP v2 through an RPC proxy or straight to the server's `ncacn_http` endpoint, and a DCOM client with
-background pinging). The first interface crates are read-only `svcctl` (`ironmsrpc-scmr`) and `samr`
-(`ironmsrpc-samr`).
+background pinging). The first interface crates are read-only `svcctl` (`ironmsrpc-scmr`), `samr`
+(`ironmsrpc-samr`) and `lsarpc` (`ironmsrpc-lsa`).
 
 ## Planned scope
 
@@ -28,7 +28,7 @@ background pinging). The first interface crates are read-only `svcctl` (`ironmsr
 ## Testing
 
 ```sh
-cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr
+cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa
 ```
 
 The tests check round trips and known byte layouts: the examples of [MS-RPCE] section 4 (`RPC_UNICODE_STRING`,
@@ -50,8 +50,9 @@ past the flow control window), and the DCOM client: activation (also through `IA
 `QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. Those of `ironmsrpc-scmr` enumerate the
 services and query `RpcSs` over the `svcctl` named pipe, and over TCP when `IRONMSRPC_TEST_SCMR_TCP=1` (Windows
 Firewall blocks svcctl's dynamic port unless the "Remote Service Management (RPC)" rule is enabled). Those of
-`ironmsrpc-samr` list the domains and the users of the account domain over the `samr` named pipe. They pass
-without doing anything unless configured:
+`ironmsrpc-samr` list the domains and the users of the account domain over the `samr` named pipe, and those of
+`ironmsrpc-lsa` query the domain policy and translate names to SIDs and back over the `lsarpc` named pipe. They
+pass without doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -90,6 +91,7 @@ without doing anything unless configured:
 | `ironmsrpc-tokio` | Tokio driver: TCP, named pipe and HTTP transports, endpoint mapper, DCOM client with pinging |
 | `ironmsrpc-scmr` | [MS-SCMR] `svcctl`, read-only: open, close, query status and configuration, enumerate services |
 | `ironmsrpc-samr` | [MS-SAMR] `samr`, read-only: connect, enumerate and look up domains, open a domain, enumerate users |
+| `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`, read-only: open a policy, query domain information, translate names and SIDs |
 | `ironmsrpc` | meta crate |
 
 ## License
@@ -106,3 +108,5 @@ option.
 [ironsmb]: ../ironsmb
 [MS-SCMR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-scmr/
 [MS-SAMR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-samr/
+[MS-LSAT]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-lsat/
+[MS-LSAD]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-lsad/

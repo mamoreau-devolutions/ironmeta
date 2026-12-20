@@ -1,0 +1,84 @@
+//! Live, read-only tests against a Windows server over the `lsarpc` named pipe. They do nothing unless
+//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use ironmsrpc_lsa::{
+    LSARPC, LsaClient, PIPE, PolicyInformation, RpcSid, access, information_class, lookup_level, sid_type,
+};
+use ironmsrpc_tokio::connector::{BindConfig, Binder};
+use ironmsrpc_tokio::{RpcClient, smb};
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_and_lookups() {
+    let (Some(server), Some(user), Some(password)) = (
+        env("IRONMSRPC_TEST_SERVER"),
+        env("IRONMSRPC_TEST_USER"),
+        env("IRONMSRPC_TEST_PASSWORD"),
+    ) else {
+        return;
+    };
+    let account = user.rsplit('\\').next().unwrap().to_owned();
+    let client = smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
+        .await
+        .expect("SMB connect");
+    let session = client
+        .authenticate(&smb::Credentials::new(user, password))
+        .await
+        .expect("SMB session");
+    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    let binder = Binder::new(BindConfig::new(vec![LSARPC])).unwrap();
+    let lsa = LsaClient::new(RpcClient::connect_pipe(&ipc, PIPE, binder).await.expect("bind lsarpc"));
+
+    let (name, _domain) = lsa.get_user_name().await.expect("LsarGetUserName");
+    assert!(name.eq_ignore_ascii_case(&account), "{name}");
+
+    let policy = lsa
+        .open_policy(access::POLICY_VIEW_LOCAL_INFORMATION | access::POLICY_LOOKUP_NAMES)
+        .await
+        .expect("LsarOpenPolicy2");
+    let PolicyInformation::AccountDomain(account_domain) = lsa
+        .query_information(&policy, information_class::ACCOUNT_DOMAIN)
+        .await
+        .expect("account domain")
+    else {
+        panic!("not the account domain");
+    };
+    let domain_sid = account_domain.sid.expect("the account domain's SID");
+    assert!(domain_sid.to_string().starts_with("S-1-5-21-"));
+    let primary = lsa
+        .query_information(&policy, information_class::PRIMARY_DOMAIN)
+        .await
+        .expect("primary domain");
+    assert!(matches!(primary, PolicyInformation::PrimaryDomain(_)));
+
+    // The caller, a well-known group and an unknown name.
+    let names = [account.as_str(), "Everyone", "no-such-account-ironmsrpc"];
+    let translations = lsa
+        .lookup_names(&policy, &names, lookup_level::WKSTA)
+        .await
+        .expect("LsarLookupNames");
+    assert_eq!(translations.len(), 3);
+    assert_eq!(translations[0].sid_type, sid_type::USER, "{translations:?}");
+    assert_eq!(translations[1].sid.as_ref().unwrap().to_string(), "S-1-1-0");
+    assert!(!translations[2].is_mapped());
+
+    // Back again, with the domain's administrator.
+    let caller = translations[0].sid.clone().unwrap();
+    let sids = [caller, domain_sid.with_rid(500), RpcSid::new(5, vec![32, 544])];
+    let names = lsa
+        .lookup_sids(&policy, &sids, lookup_level::WKSTA)
+        .await
+        .expect("LsarLookupSids");
+    assert!(names[0].name.eq_ignore_ascii_case(&account), "{names:?}");
+    assert_eq!(names[1].sid_type, sid_type::USER);
+    assert_eq!(names[2].sid_type, sid_type::ALIAS);
+    assert_eq!(names[2].name, "Administrators");
+
+    lsa.close(&policy).await.expect("LsarClose");
+    lsa.into_rpc().close().await.unwrap();
+}

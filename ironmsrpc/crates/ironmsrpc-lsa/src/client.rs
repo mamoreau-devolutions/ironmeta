@@ -1,0 +1,115 @@
+//! The read-only lsarpc calls on an `ironmsrpc-tokio` connection.
+
+use ironmsrpc_core::EncodeResult;
+use ironmsrpc_ndr::{ContextHandle, NdrSyntax, RpcSid};
+use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
+
+use crate::stubs::{
+    LSARPC, OPNUM_CLOSE, OPNUM_GET_USER_NAME, OPNUM_LOOKUP_NAMES, OPNUM_LOOKUP_SIDS, OPNUM_OPEN_POLICY2,
+    OPNUM_QUERY_INFORMATION_POLICY, PolicyInformation, Translation, get_user_name_response, get_user_name_stub,
+    handle_response, handle_stub, lookup_names_response, lookup_names_stub, lookup_sids_response, lookup_sids_stub,
+    open_policy2_stub, query_information_policy_response, query_information_policy_stub, status,
+};
+
+/// An LSA client on a connection bound to [`LSARPC`].
+#[derive(Debug)]
+pub struct LsaClient<T: Transport> {
+    rpc: RpcClient<T>,
+}
+
+fn check(operation: &'static str, status: u32) -> Result<()> {
+    if status == status::SUCCESS {
+        Ok(())
+    } else {
+        Err(Error::Status { operation, status })
+    }
+}
+
+/// Lookups succeed when only some of the entries are translated.
+fn check_lookup(operation: &'static str, status: u32) -> Result<()> {
+    match status {
+        status::SOME_NOT_MAPPED | status::NONE_MAPPED => Ok(()),
+        status => check(operation, status),
+    }
+}
+
+impl<T: Transport> LsaClient<T> {
+    pub fn new(rpc: RpcClient<T>) -> Self {
+        Self { rpc }
+    }
+
+    pub fn rpc(&self) -> &RpcClient<T> {
+        &self.rpc
+    }
+
+    pub fn into_rpc(self) -> RpcClient<T> {
+        self.rpc
+    }
+
+    async fn call(
+        &self,
+        opnum: u16,
+        stub: impl FnOnce(NdrSyntax) -> EncodeResult<Vec<u8>>,
+    ) -> Result<(NdrSyntax, Vec<u8>)> {
+        let syntax = self.rpc.context(&LSARPC)?.syntax;
+        let stub = stub(syntax)?;
+        Ok((syntax, self.rpc.call(&LSARPC, opnum, None, &stub).await?))
+    }
+
+    /// `LsarOpenPolicy2`.
+    pub async fn open_policy(&self, desired_access: u32) -> Result<ContextHandle> {
+        let (syntax, stub) = self
+            .call(OPNUM_OPEN_POLICY2, |s| open_policy2_stub(s, desired_access))
+            .await?;
+        let (handle, status) = handle_response(syntax, &stub)?;
+        check("LsarOpenPolicy2", status)?;
+        Ok(handle)
+    }
+
+    /// `LsarClose`.
+    pub async fn close(&self, handle: &ContextHandle) -> Result<()> {
+        let (syntax, stub) = self.call(OPNUM_CLOSE, |s| handle_stub(s, handle)).await?;
+        let (_, status) = handle_response(syntax, &stub)?;
+        check("LsarClose", status)
+    }
+
+    /// `LsarQueryInformationPolicy` for one of the [`information_class`](crate::information_class) values.
+    pub async fn query_information(&self, policy: &ContextHandle, information_class: u16) -> Result<PolicyInformation> {
+        let (syntax, stub) = self
+            .call(OPNUM_QUERY_INFORMATION_POLICY, |s| {
+                query_information_policy_stub(s, policy, information_class)
+            })
+            .await?;
+        let (information, status) = query_information_policy_response(syntax, &stub)?;
+        check("LsarQueryInformationPolicy", status)?;
+        information.ok_or_else(|| Error::Protocol(String::from("LsarQueryInformationPolicy returned nothing")))
+    }
+
+    /// `LsarLookupNames`: a translation for each name (`name` or `DOMAIN\name`), in order.
+    pub async fn lookup_names(&self, policy: &ContextHandle, names: &[&str], level: u16) -> Result<Vec<Translation>> {
+        let (syntax, stub) = self
+            .call(OPNUM_LOOKUP_NAMES, |s| lookup_names_stub(s, policy, names, level))
+            .await?;
+        let (translations, status) = lookup_names_response(syntax, &stub, names)?;
+        check_lookup("LsarLookupNames", status)?;
+        Ok(translations)
+    }
+
+    /// `LsarLookupSids`: a translation for each SID, in order.
+    pub async fn lookup_sids(&self, policy: &ContextHandle, sids: &[RpcSid], level: u16) -> Result<Vec<Translation>> {
+        let (syntax, stub) = self
+            .call(OPNUM_LOOKUP_SIDS, |s| lookup_sids_stub(s, policy, sids, level))
+            .await?;
+        let (translations, status) = lookup_sids_response(syntax, &stub, sids)?;
+        check_lookup("LsarLookupSids", status)?;
+        Ok(translations)
+    }
+
+    /// `LsarGetUserName`: the caller's user name and domain name, as the server sees them.
+    pub async fn get_user_name(&self) -> Result<(String, Option<String>)> {
+        let (syntax, stub) = self.call(OPNUM_GET_USER_NAME, get_user_name_stub).await?;
+        let (user, domain, status) = get_user_name_response(syntax, &stub)?;
+        check("LsarGetUserName", status)?;
+        Ok((user, domain))
+    }
+}

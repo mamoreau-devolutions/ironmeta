@@ -1,12 +1,12 @@
 //! The read-only samr calls on an `ironmsrpc-tokio` connection.
 
 use ironmsrpc_core::EncodeResult;
-use ironmsrpc_ndr::{ContextHandle, NdrSyntax};
+use ironmsrpc_ndr::{ContextHandle, NdrSyntax, RpcSid};
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
     Entry, EnumerationResponse, OPNUM_CLOSE_HANDLE, OPNUM_CONNECT, OPNUM_ENUMERATE_DOMAINS_IN_SAM_SERVER,
-    OPNUM_ENUMERATE_USERS_IN_DOMAIN, OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER, OPNUM_OPEN_DOMAIN, RpcSid, SAMR, connect_stub,
+    OPNUM_ENUMERATE_USERS_IN_DOMAIN, OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER, OPNUM_OPEN_DOMAIN, SAMR, connect_stub,
     enumerate_domains_stub, enumerate_users_stub, handle_response, handle_stub, lookup_domain_response,
     lookup_domain_stub, open_domain_stub, status,
 };

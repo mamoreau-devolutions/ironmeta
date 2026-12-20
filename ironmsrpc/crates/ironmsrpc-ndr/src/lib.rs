@@ -17,7 +17,7 @@ pub use ironmsrpc_core::{DecodeError, DecodeResult, EncodeError, EncodeResult};
 pub use pointer::{Full, Ref};
 pub use primitive::{NdrDiscriminant, NdrEnum};
 pub use string::{AnsiString, RpcUnicodeString, WideString};
-pub use types::ContextHandle;
+pub use types::{ContextHandle, RpcSid};
 
 /// The transfer syntaxes this crate implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
