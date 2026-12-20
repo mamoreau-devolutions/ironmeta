@@ -3,7 +3,8 @@
 //! a simple bind, LDAPS with the channel binding, fast binds, referrals, search scoping, security descriptor
 //! flags, the global catalog (port 3268), and, on objects the tests create and delete, password resets and
 //! changes, DirSync, change notifications, attribute scoped queries, extended DNs, expected entry counts,
-//! password policy hints, dynamic objects, permissive modifies, tree deletes and the restore of deleted objects.
+//! password policy hints, dynamic objects, permissive modifies, tree deletes and the restore of deleted objects;
+//! and the LDAP proxy in front of the domain controller (filtering, StartTLS, sealed binds passed through).
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -1860,5 +1861,163 @@ async fn lazy_commit_and_correlation_id() {
     assert_eq!(
         entries[0].attribute("description").unwrap().values,
         [b"correlated".to_vec()]
+    );
+}
+
+/// Starts an LDAP proxy on a local port in front of `upstream`; returns its port and the names of the operations
+/// its filter sees. The filter denies deletes.
+async fn start_proxy(config: ironldap_tokio::proxy::ProxyConfig) -> (u16, Arc<std::sync::Mutex<Vec<&'static str>>>) {
+    use ironldap_connector::{Direction, Verdict};
+    use ironldap_pdu::{LdapMessage, LdapResult, ProtocolOp, ResultCode};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let shared = Arc::clone(&seen);
+    let config = Arc::new(config);
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let seen = Arc::clone(&shared);
+            let config = Arc::clone(&config);
+            let filter = move |_: Direction, message: &LdapMessage| {
+                seen.lock().unwrap().push(message.protocol_op.name());
+                match message.protocol_op {
+                    ProtocolOp::DelRequest(_) => Verdict::Deny(LdapResult::new(
+                        ResultCode::INSUFFICIENT_ACCESS_RIGHTS,
+                        "the proxy does not allow deletes",
+                    )),
+                    _ => Verdict::Forward,
+                }
+            };
+            tokio::spawn(async move { ironldap_tokio::proxy::relay(stream, &config, filter).await });
+        }
+    });
+    (port, seen)
+}
+
+/// The LDAP proxy in front of the domain controller: a simple bind to the proxy, which reaches the domain
+/// controller over LDAPS, with a delete the filter denies; StartTLS forwarded to the domain controller, the proxy
+/// presenting a certificate of its own; and NTLM and Kerberos binds whose sealing layer the proxy passes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy() {
+    use ironldap_pdu::ResultCode;
+    use ironldap_tokio::proxy::ProxyConfig;
+    use picky::hash::HashAlgorithm;
+    use picky::key::{EcCurve, PrivateKey};
+    use picky::signature::SignatureAlgorithm;
+    use picky::x509::certificate::CertificateBuilder;
+    use picky::x509::date::UtcDate;
+    use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let to_proxy = |port: u16, tls: TlsMode, auth: Auth| {
+        let mut config = ClientConfig::new("127.0.0.1")
+            .with_port(port)
+            .with_tls(tls)
+            .with_auth(auth);
+        config.allow_cleartext_password = true;
+        config.tls_options.server_name = Some(String::from("localhost"));
+        config
+    };
+    let simple = Auth::Simple {
+        name: lab.user.clone(),
+        password: lab.password.clone(),
+    };
+
+    // Simple bind and a denied delete, the proxy reaching the domain controller over LDAPS.
+    let upstream = ClientConfig::new(&lab.host)
+        .with_port(ldaps_port())
+        .with_tls(TlsMode::Ldaps)
+        .trust_server_certificate();
+    let (port, seen) = start_proxy(ProxyConfig::new(upstream)).await;
+    let client = Client::connect(&to_proxy(port, TlsMode::None, simple.clone()))
+        .await
+        .unwrap();
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let error = client
+        .delete(format!("CN=ironldap-proxy-test,{base}"), Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.result_code(),
+        Some(ResultCode::INSUFFICIENT_ACCESS_RIGHTS),
+        "{error}"
+    );
+    client.unbind().unwrap();
+    let names = seen.lock().unwrap().clone();
+    assert!(
+        names.contains(&"BindRequest") && names.contains(&"DelRequest"),
+        "{names:?}"
+    );
+
+    // StartTLS from the client, forwarded: TLS with the domain controller, then with the client.
+    let validity = || (UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2090, 1, 1).unwrap());
+    let ecdsa = SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256);
+    let ca_key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+    let (from, to) = validity();
+    let ca = CertificateBuilder::new()
+        .validity(from, to)
+        .self_signed(DirectoryName::new_common_name("IronLDAP proxy test CA"), &ca_key)
+        .signature_hash_type(ecdsa)
+        .ca(true)
+        .build()
+        .unwrap();
+    let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+    let (from, to) = validity();
+    let leaf = CertificateBuilder::new()
+        .validity(from, to)
+        .subject(
+            DirectoryName::new_common_name("localhost"),
+            key.to_public_key().unwrap(),
+        )
+        .issuer_cert(&ca, &ca_key)
+        .subject_alt_name(GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap()))
+        .signature_hash_type(ecdsa)
+        .build()
+        .unwrap();
+    let tls = ironldap_tokio::server_tls_config(&[leaf.to_der().unwrap()], &key.to_pkcs8().unwrap()).unwrap();
+    let plain = ClientConfig::new(&lab.host)
+        .with_port(lab.port)
+        .trust_server_certificate();
+    let (port, seen) = start_proxy(ProxyConfig::new(plain.clone()).with_tls(tls)).await;
+    let mut config = to_proxy(port, TlsMode::StartTls, simple);
+    config.tls_options.ca_certificate = Some(ca.to_der().unwrap());
+    let client = Client::connect(&config).await.unwrap();
+    assert!(client.is_tls());
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    client.unbind().unwrap();
+    let names = seen.lock().unwrap().clone();
+    assert!(
+        names.contains(&"BindRequest") && names.contains(&"ExtendedRequest"),
+        "{names:?}"
+    );
+
+    // Sealed binds: the proxy sees the bind, then passes the sealed traffic through.
+    let anonymous = Client::connect(&ClientConfig::new(&lab.host).with_port(lab.port))
+        .await
+        .unwrap();
+    let realm = anonymous.root_dse().await.unwrap().kerberos_realm().unwrap();
+    anonymous.unbind().unwrap();
+    let account = lab.user.rsplit_once('\\').map_or(lab.user.as_str(), |(_, u)| u);
+    let kerberos = Credentials::new(format!("{account}@{realm}"), &lab.password)
+        .with_package(SspiPackage::Kerberos)
+        .with_kdc_url(format!("tcp://{}:88", lab.host));
+    let (port, seen) = start_proxy(ProxyConfig::new(plain)).await;
+    for auth in [ntlm(&lab), Auth::Sasl(kerberos)] {
+        // Kerberos needs the domain controller's name for the SPN: the client reads it from the rootDSE, through
+        // the proxy.
+        let client = Client::connect(&to_proxy(port, TlsMode::None, auth)).await.unwrap();
+        assert!(client.has_sasl_layer());
+        assert_identity(&client.who_am_i().await.unwrap(), &lab);
+        client.unbind().unwrap();
+    }
+    let names = seen.lock().unwrap().clone();
+    assert!(
+        !names.contains(&"ExtendedRequest"),
+        "the filter saw a sealed request: {names:?}"
     );
 }

@@ -10,13 +10,15 @@ use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::config::{ClientCertificate, TlsOptions};
 
-pub(crate) type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
-
-pub(crate) async fn connect(tcp: TcpStream, host: &str, options: &TlsOptions) -> io::Result<TlsStream> {
+pub(crate) async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+    tcp: S,
+    host: &str,
+    options: &TlsOptions,
+) -> io::Result<tokio_rustls::client::TlsStream<S>> {
     let config = client_config(options)?;
     let name = options.server_name.as_deref().unwrap_or(host).to_owned();
     let server_name = ServerName::try_from(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -25,9 +27,31 @@ pub(crate) async fn connect(tcp: TcpStream, host: &str, options: &TlsOptions) ->
         .await
 }
 
-pub(crate) fn peer_certificate(stream: &TlsStream) -> Option<Vec<u8>> {
+pub(crate) fn peer_certificate<S>(stream: &tokio_rustls::client::TlsStream<S>) -> Option<Vec<u8>> {
     let (_, connection) = stream.get_ref();
     connection.peer_certificates()?.first().map(|c| c.as_ref().to_vec())
+}
+
+/// A rustls server configuration for a proxy's own TLS (LDAPS and StartTLS from its clients): `certificates` is
+/// the chain, the proxy's certificate first (each item PEM, or one DER certificate), and `private_key` its key
+/// (PEM, or PKCS#8 DER).
+pub fn server_tls_config(certificates: &[Vec<u8>], private_key: &[u8]) -> io::Result<Arc<rustls::ServerConfig>> {
+    let mut chain = Vec::new();
+    for certificate in certificates {
+        chain.extend(parse_certificates(certificate)?);
+    }
+    let key = if private_key.starts_with(b"-----BEGIN") {
+        PrivateKeyDer::from_pem_slice(private_key).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+    } else {
+        PrivateKeyDer::Pkcs8(private_key.to_vec().into())
+    };
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Arc::new(config))
 }
 
 fn client_config(options: &TlsOptions) -> io::Result<ClientConfig> {

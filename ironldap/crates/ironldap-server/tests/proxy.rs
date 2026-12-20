@@ -1,0 +1,293 @@
+//! The Tokio LDAP proxy between the client and the test server: a filter that sees, denies, rewrites and drops
+//! messages; StartTLS forwarded to a plain server or answered by the proxy in front of an LDAPS server, and
+//! LDAPS to the proxy; and an NTLM bind whose sealing layer hides the messages from the filter.
+
+#![expect(clippy::unwrap_used, reason = "test code")]
+
+use std::sync::{Arc, Mutex};
+
+use ironldap_connector::{Credentials, Direction, SspiPackage, Verdict};
+use ironldap_pdu::{Filter, LdapMessage, LdapResult, ProtocolOp, ResultCode, SearchRequest, SearchScope};
+use ironldap_server::{Directory, Server, ServerConfig};
+use ironldap_tokio::proxy::{self, ProxyConfig};
+use ironldap_tokio::{Auth, Client, ClientConfig, TlsMode, server_tls_config};
+use picky::hash::HashAlgorithm;
+use picky::key::{EcCurve, PrivateKey};
+use picky::signature::SignatureAlgorithm;
+use picky::x509::certificate::CertificateBuilder;
+use picky::x509::date::UtcDate;
+use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
+use tokio::net::TcpListener;
+
+const BASE: &str = "DC=example,DC=com";
+const ADMIN: &str = "CN=Admin,DC=example,DC=com";
+const PASSWORD: &str = "P@ssw0rd";
+
+/// A test CA (DER), and a certificate chain for `localhost` with its PKCS#8 key.
+fn certificates() -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
+    let validity = || (UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2090, 1, 1).unwrap());
+    let ecdsa = SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256);
+    let ca_key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+    let (from, to) = validity();
+    let ca = CertificateBuilder::new()
+        .validity(from, to)
+        .self_signed(DirectoryName::new_common_name("IronLDAP proxy test CA"), &ca_key)
+        .signature_hash_type(ecdsa)
+        .ca(true)
+        .build()
+        .unwrap();
+    let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+    let (from, to) = validity();
+    let leaf = CertificateBuilder::new()
+        .validity(from, to)
+        .subject(
+            DirectoryName::new_common_name("localhost"),
+            key.to_public_key().unwrap(),
+        )
+        .issuer_cert(&ca, &ca_key)
+        .subject_alt_name(GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap()))
+        .signature_hash_type(ecdsa)
+        .build()
+        .unwrap();
+    let ca = ca.to_der().unwrap();
+    (ca.clone(), vec![leaf.to_der().unwrap(), ca], key.to_pkcs8().unwrap())
+}
+
+/// Starts the test server, with TLS when `tls` is given; returns its plain and LDAPS ports.
+async fn start_server(tls: Option<(Vec<Vec<u8>>, Vec<u8>)>) -> (u16, u16) {
+    let directory = Directory::new()
+        .with_naming_context(BASE, [("objectClass", vec!["domain"])])
+        .with_entry(
+            ADMIN,
+            [
+                ("objectClass", vec![b"user".to_vec()]),
+                ("sAMAccountName", vec![b"admin".to_vec()]),
+                ("userPassword", vec![PASSWORD.as_bytes().to_vec()]),
+                ("telephoneNumber", vec![b"555-0100".to_vec()]),
+            ],
+        )
+        .with_entry(
+            "CN=Public,DC=example,DC=com",
+            [("objectClass", vec!["contact"]), ("telephoneNumber", vec!["555-0101"])],
+        )
+        .with_entry("CN=Secret,DC=example,DC=com", [("objectClass", vec!["contact"])]);
+    let mut server = Server::new(directory, ServerConfig::default());
+    if let Some((chain, key)) = tls {
+        server = server.with_tls(chain, key, None).unwrap();
+    }
+    let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ldaps = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ports = (plain.local_addr().unwrap().port(), ldaps.local_addr().unwrap().port());
+    let other = server.clone();
+    tokio::spawn(async move { server.listen(plain).await });
+    tokio::spawn(async move { other.listen_ldaps(ldaps).await });
+    ports
+}
+
+/// The names of the operations the filter saw, in order.
+type Seen = Arc<Mutex<Vec<&'static str>>>;
+
+/// Denies deletes, drops the `Secret` entry, and removes `telephoneNumber` from entries.
+fn filter(seen: Seen) -> impl FnMut(Direction, &LdapMessage) -> Verdict + Send + 'static {
+    move |_, message| {
+        seen.lock().unwrap().push(message.protocol_op.name());
+        match &message.protocol_op {
+            ProtocolOp::DelRequest(_) => Verdict::Deny(LdapResult::new(
+                ResultCode::INSUFFICIENT_ACCESS_RIGHTS,
+                "the proxy does not allow deletes",
+            )),
+            ProtocolOp::SearchResultEntry(entry) if entry.object_name.starts_with("CN=Secret") => Verdict::Drop,
+            ProtocolOp::SearchResultEntry(entry) => {
+                let mut entry = entry.clone();
+                entry
+                    .attributes
+                    .retain(|attribute| !attribute.attr_type.eq_ignore_ascii_case("telephoneNumber"));
+                let mut rewritten = message.clone();
+                rewritten.protocol_op = ProtocolOp::SearchResultEntry(entry);
+                Verdict::Rewrite(rewritten)
+            }
+            _ => Verdict::Forward,
+        }
+    }
+}
+
+/// Starts the proxy; returns its port and what its filter sees.
+async fn start_proxy(config: ProxyConfig, ldaps: bool) -> (u16, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Seen::default();
+    let config = Arc::new(config);
+    let shared = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let config = Arc::clone(&config);
+            let filter = filter(Arc::clone(&shared));
+            tokio::spawn(async move {
+                let _ = if ldaps {
+                    proxy::relay_ldaps(stream, &config, filter).await
+                } else {
+                    proxy::relay(stream, &config, filter).await
+                };
+            });
+        }
+    });
+    (port, seen)
+}
+
+fn simple() -> Auth {
+    Auth::Simple {
+        name: ADMIN.to_owned(),
+        password: PASSWORD.to_owned(),
+    }
+}
+
+fn client_config(port: u16, tls: TlsMode, ca: Option<&[u8]>, auth: Auth) -> ClientConfig {
+    let mut config = ClientConfig::new("127.0.0.1")
+        .with_port(port)
+        .with_tls(tls)
+        .with_auth(auth);
+    config.allow_cleartext_password = true;
+    config.tls_options.server_name = Some(String::from("localhost"));
+    config.tls_options.ca_certificate = ca.map(<[u8]>::to_vec);
+    config
+}
+
+/// The entries of a subtree search, and the names of their attributes.
+async fn entries(client: &Client) -> Vec<(String, Vec<String>)> {
+    let request = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::present("objectClass"));
+    let (entries, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    entries
+        .into_iter()
+        .map(|entry| {
+            let names = entry.attributes.into_iter().map(|a| a.attr_type).collect();
+            (entry.object_name, names)
+        })
+        .collect()
+}
+
+async fn check_filtered(client: &Client, seen: &Seen) {
+    assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+    let entries = entries(client).await;
+    assert!(entries.iter().any(|(dn, _)| dn.starts_with("CN=Public")), "{entries:?}");
+    assert!(
+        !entries.iter().any(|(dn, _)| dn.starts_with("CN=Secret")),
+        "{entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|(_, names)| !names.iter().any(|n| n.eq_ignore_ascii_case("telephoneNumber"))),
+        "{entries:?}"
+    );
+    let error = client
+        .delete("CN=Public,DC=example,DC=com", Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.result_code(),
+        Some(ResultCode::INSUFFICIENT_ACCESS_RIGHTS),
+        "{error}"
+    );
+    let seen = seen.lock().unwrap().clone();
+    for name in [
+        "BindRequest",
+        "BindResponse",
+        "ExtendedRequest",
+        "SearchResultEntry",
+        "DelRequest",
+    ] {
+        assert!(seen.contains(&name), "{name} not in {seen:?}");
+    }
+}
+
+#[tokio::test]
+async fn filters_messages() {
+    let (server, _) = start_server(None).await;
+    let upstream = ClientConfig::new("127.0.0.1").with_port(server);
+    let (port, seen) = start_proxy(ProxyConfig::new(upstream), false).await;
+    let client = Client::connect(&client_config(port, TlsMode::None, None, simple()))
+        .await
+        .unwrap();
+    check_filtered(&client, &seen).await;
+    // The delete never reached the server.
+    let direct = Client::connect(&client_config(server, TlsMode::None, None, simple()))
+        .await
+        .unwrap();
+    assert!(entries(&direct).await.iter().any(|(dn, _)| dn.starts_with("CN=Public")));
+    client.unbind().unwrap();
+
+    // Without the proxy's own TLS, StartTLS is unavailable.
+    let error = Client::connect(&client_config(port, TlsMode::StartTls, None, simple()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::UNAVAILABLE), "{error}");
+}
+
+#[tokio::test]
+async fn tls_at_the_proxy() {
+    // The server and the proxy each have a certificate for localhost from the same test CA.
+    let (ca, chain, key) = certificates();
+    let (server, server_ldaps) = start_server(Some((chain.clone(), key.clone()))).await;
+    let proxy_tls = server_tls_config(&chain, &key).unwrap();
+
+    let upstream = |port, tls| {
+        let mut config = ClientConfig::new("127.0.0.1").with_port(port).with_tls(tls);
+        config.tls_options.server_name = Some(String::from("localhost"));
+        config.tls_options.ca_certificate = Some(ca.clone());
+        config
+    };
+    let plain_upstream = upstream(server, TlsMode::None);
+    let ldaps_upstream = upstream(server_ldaps, TlsMode::Ldaps);
+    let tls_upstream = upstream(server, TlsMode::StartTls);
+
+    // StartTLS forwarded to the plain server; answered by the proxy in front of TLS upstreams; LDAPS.
+    for (upstream, ldaps, tls) in [
+        (plain_upstream, false, TlsMode::StartTls),
+        (ldaps_upstream, false, TlsMode::StartTls),
+        (tls_upstream.clone(), false, TlsMode::StartTls),
+        (tls_upstream, true, TlsMode::Ldaps),
+    ] {
+        let config = ProxyConfig::new(upstream).with_tls(Arc::clone(&proxy_tls));
+        let (port, seen) = start_proxy(config, ldaps).await;
+        let client = Client::connect(&client_config(port, tls, Some(&ca), simple()))
+            .await
+            .unwrap();
+        assert!(client.is_tls());
+        check_filtered(&client, &seen).await;
+        client.unbind().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sasl_layer_hides_the_messages() {
+    let (server, _) = start_server(None).await;
+    let upstream = ClientConfig::new("127.0.0.1").with_port(server);
+    let ntlm = || Auth::Sasl(Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm));
+
+    let (port, seen) = start_proxy(ProxyConfig::new(upstream.clone()), false).await;
+    let client = Client::connect(&client_config(port, TlsMode::None, None, ntlm()))
+        .await
+        .unwrap();
+    assert!(client.has_sasl_layer());
+    assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+    // The filter saw the rootDSE search and the bind, then nothing: the who am I request was sealed.
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.last(), Some(&"BindResponse"), "{seen:?}");
+    assert!(!seen.contains(&"ExtendedRequest"), "{seen:?}");
+    client.unbind().unwrap();
+
+    let mut config = ProxyConfig::new(upstream);
+    config.allow_sasl_layer = false;
+    let (port, _) = start_proxy(config, false).await;
+    let client = Client::connect(&client_config(port, TlsMode::None, None, ntlm()))
+        .await
+        .unwrap();
+    assert!(client.who_am_i().await.is_err());
+}

@@ -205,6 +205,27 @@ original's) and a connection opened from the template configuration, cached by a
 with a critical extension is refused, as RFC 4516 requires. Failures of the first search other than a referral
 are errors; failures of followed URLs are collected with the entries.
 
+### Proxy
+
+The proxy is split like the client: `ironldap-connector`'s `Relay` decides, `ironldap-tokio`'s `proxy` moves
+bytes. The relay frames the messages of each direction (with `message_len`, as the client does) and calls the
+filter on each; a forwarded message goes out as the bytes that came in, so a message the relay cannot re-encode
+identically (a Sicily response, an unknown control) still passes unchanged. A denied request is answered with
+the response of its type (`response_to`), so the client sees an ordinary error. The relay remembers the
+requests in flight by message id: the kind of each bind, and StartTLS.
+
+What the filter can see is a matter of keys. TLS ends at the proxy: the driver accepts the client's TLS with
+the proxy's certificate and opens its own to the server. When the client sends StartTLS, the relay either
+forwards it (plain upstream: after the server's success, the driver runs the handshake with the server, then
+with the client) or answers it itself (TLS upstream: the client side only); in between, the client may send
+nothing, as RFC 4511 says. A SASL security layer is different: its keys come out of the bind between the
+client and the server, which the proxy relays without being a party to it. After a SASL bind other than
+`EXTERNAL`, or the last Sicily step, succeeds, the relay looks at the first byte that follows: `0x30` starts
+an `LDAPMessage` (no layer: the bind ran on TLS, or negotiated none), anything else is the length of a SASL
+buffer, and from then on the relay passes bytes through, or fails when the options forbid it. Seeing that
+traffic takes terminating the bind at the proxy, which authenticates the client itself and binds to the server
+with credentials of its own (credential injection).
+
 ## The test server in `ironldap-server`
 
 The directory is a `BTreeMap` from normalized DN (RDNs lower-cased, spaces dropped) to the entry, shared by

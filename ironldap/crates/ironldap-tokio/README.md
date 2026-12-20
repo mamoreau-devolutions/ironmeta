@@ -31,6 +31,12 @@ The Tokio LDAP client on top of `ironldap-connector`:
   gives the URLs of a `referral` result. `ReferralFollower` is the opt-in: it runs a search and the searches
   its references and referrals point to, with a hop limit, on connections opened from a template
   configuration (an `ldap` URL never drops a TLS template's protection), and an optional address map.
+- `proxy`: an LDAP proxy for one client connection at a time (`proxy::relay`, `proxy::relay_ldaps`). It
+  connects to the server (`ProxyConfig::upstream`: plain, StartTLS or LDAPS) and runs the connector's `Relay`
+  between the two, so a `MessageFilter` sees each message and forwards, rewrites, denies or drops it. TLS ends
+  at the proxy, which offers LDAPS and StartTLS with its own certificate (`server_tls_config`); a SASL
+  security layer runs end to end, so after such a bind the proxy passes the traffic through unseen, or closes
+  it (`ProxyConfig::allow_sasl_layer`).
 
 ```rust,ignore
 use ironldap_tokio::{Auth, Client, ClientConfig, connector::Credentials};

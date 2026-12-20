@@ -27,7 +27,10 @@ thin driver on top.
 - A Tokio client: LDAP, StartTLS and LDAPS, concurrent requests on one connection, streamed and paged
   searches, every operation, ranged retrieval of large attributes (`member;range=…`), Active Directory
   password changes and resets (`unicodePwd`), DirSync, fast binds and TTL refreshes, rebinding an open
-  connection, and an opt-in follower of referrals and continuation references (LDAP URLs, [RFC 4516])
+  connection, and an opt-in follower of referrals and continuation references (LDAP URLs, [RFC 4516]);
+  Kerberos through a KDC proxy (MS-KKDCP)
+- Building blocks for an LDAP proxy: a sans-I/O relay that hands each message of both directions to a filter
+  (forward, rewrite, deny, drop), with StartTLS, and a Tokio driver that terminates TLS at the proxy
 
 ## Testing
 
@@ -52,14 +55,15 @@ Live tests run against an Active Directory domain controller:
   (`GSS-SPNEGO` and `GSSAPI`) and Sicily NTLM binds with a sealing layer (and a paged search through it), a
   wrong password, StartTLS with a simple bind, LDAPS binds with channel binding, and the wire forms of the
   `GET_STATS` and `SET_OWNER` controls.
-- The Tokio client's (`-p ironldap-tokio --test live`): binds with NTLM, Kerberos, Sicily, StartTLS, LDAPS
-  and a client certificate (`EXTERNAL`, when `IRONLDAP_TEST_CLIENT_CERT` and `IRONLDAP_TEST_CLIENT_KEY` are
-  set), through the Windows SSPI library (and as the current Windows user when `IRONLDAP_TEST_CURRENT_USER`
-  is set), rebinds and fast binds; a paged search of the domain's users, ranged values, referrals, search
-  scoping and the global catalog; and, on objects the tests create and delete, password changes, resets
-  and policy hints, DirSync, change notifications, attribute scoped queries, extended DNs, expected entry
-  counts, dynamic objects, permissive modifies, tree deletes and the restore of deleted objects. These pin
-  down what the domain controller answers, and `ironldap-server` copies those answers, with tests of its own.
+- The Tokio client's (`-p ironldap-tokio --test live`): binds with NTLM, Kerberos, Sicily, StartTLS, LDAPS and a
+  client certificate (`EXTERNAL`, when `IRONLDAP_TEST_CLIENT_CERT` and `IRONLDAP_TEST_CLIENT_KEY` are set), through
+  the Windows SSPI library (and as the current Windows user when `IRONLDAP_TEST_CURRENT_USER` is set), rebinds and
+  fast binds; a paged search of the domain's users, ranged values, referrals, search scoping and the global catalog;
+  and, on objects the tests create and delete, password changes, resets and policy hints, DirSync, change
+  notifications, attribute scoped queries, extended DNs, expected entry counts, dynamic objects, permissive
+  modifies, tree deletes and the restore of deleted objects; and the LDAP proxy in front of the domain controller.
+  These pin down what the domain controller answers, and `ironldap-server` copies those answers, with tests of its
+  own.
 - The test server's (`-p ironldap-server --test kerberos --test kdc_proxy`): Kerberos binds to the test server
   with tickets from the domain controller, and Kerberos binds to the domain controller through the test
   server's KDC proxy (MS-KKDCP), over HTTP and over HTTPS with a test CA.
