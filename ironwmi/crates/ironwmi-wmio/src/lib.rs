@@ -5,6 +5,7 @@ mod class;
 mod heap;
 mod instance;
 mod object;
+mod path;
 mod qualifier;
 pub mod string;
 
@@ -20,4 +21,5 @@ pub use object::{
     ClassType, Decoration, Encoding, EncodingUnit, InstanceNoClass, InstanceType, MAX_DEPTH, ObjectBlock, ObjectFlags,
     PropertyError, SIGNATURE,
 };
+pub use path::ObjectPath;
 pub use qualifier::{Qualifier, QualifierFlavor, find_qualifier};

@@ -1,0 +1,184 @@
+//! WMI object paths ([MS-WMI] 2.2.25, the `__RELPATH` form): `Class`, `Class=@` (a singleton) or
+//! `Class.Key1="value",Key2=2`.
+
+use core::fmt;
+
+use crate::cim::CimValue;
+use crate::object::InstanceType;
+use crate::qualifier::find_qualifier;
+
+/// A relative object path, built key by key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectPath {
+    pub class: String,
+    pub keys: Vec<(String, CimValue)>,
+    /// `Class=@`: the instance of a singleton class.
+    pub singleton: bool,
+}
+
+impl ObjectPath {
+    /// The path of a class, or of an instance once keys are added.
+    pub fn new(class: impl Into<String>) -> Self {
+        Self {
+            class: class.into(),
+            keys: Vec::new(),
+            singleton: false,
+        }
+    }
+
+    /// The path of the instance of a singleton class.
+    pub fn singleton(class: impl Into<String>) -> Self {
+        Self {
+            singleton: true,
+            ..Self::new(class)
+        }
+    }
+
+    #[must_use]
+    pub fn key(mut self, name: impl Into<String>, value: CimValue) -> Self {
+        self.keys.push((name.into(), value));
+        self
+    }
+
+    /// The path as text; `None` if a key value cannot be written in a path (an object, an array or a NULL).
+    pub fn to_path(&self) -> Option<String> {
+        let mut path = self.class.clone();
+        if self.singleton {
+            path.push_str("=@");
+            return Some(path);
+        }
+        for (i, (name, value)) in self.keys.iter().enumerate() {
+            path.push(if i == 0 { '.' } else { ',' });
+            path.push_str(name);
+            path.push('=');
+            path.push_str(&key_value(value)?);
+        }
+        Some(path)
+    }
+}
+
+impl fmt::Display for ObjectPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_path().ok_or(fmt::Error)?)
+    }
+}
+
+/// A key value as written in a path: strings, date-times and references quoted with `\` and `"` escaped.
+fn key_value(value: &CimValue) -> Option<String> {
+    Some(match value {
+        CimValue::String(s) | CimValue::DateTime(s) | CimValue::Reference(s) => quote(s),
+        CimValue::Char16(c) => quote(&char::from_u32(u32::from(*c))?.to_string()),
+        CimValue::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
+        CimValue::Real32(v) => v.to_string(),
+        CimValue::Real64(v) => v.to_string(),
+        CimValue::Object(_) | CimValue::Array(_) => return None,
+        integer => integer
+            .as_i64()
+            .map_or_else(|| integer.as_u64().map(|n| n.to_string()), |n| Some(n.to_string()))?,
+    })
+}
+
+fn quote(s: &str) -> String {
+    let mut quoted = String::with_capacity(s.len() + 2);
+    quoted.push('"');
+    for c in s.chars() {
+        if matches!(c, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted
+}
+
+impl InstanceType {
+    /// The relative path of the instance (its `__RELPATH`), from the properties with a `key` qualifier, in
+    /// property order; `Class=@` for a keyless instance of a `singleton` class. `None` without keys or with
+    /// a NULL key.
+    pub fn relative_path(&self) -> Option<String> {
+        let is_key =
+            |qualifiers| find_qualifier(qualifiers, "key").is_some_and(|q| q.value != CimValue::Boolean(false));
+        let mut path = ObjectPath::new(self.class_name());
+        for property in self.class.properties.iter().filter(|p| is_key(&p.qualifiers)) {
+            path = path.key(property.name.clone(), self.get(&property.name)?.clone());
+        }
+        if path.keys.is_empty() {
+            find_qualifier(&self.class.qualifiers, "singleton")?;
+            path.singleton = true;
+        }
+        path.to_path()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CimBaseType, ClassPart, InstancePart, InstanceProperty, Property, Qualifier, QualifierFlavor};
+
+    #[test]
+    fn paths() {
+        assert_eq!(ObjectPath::new("Win32_Process").to_path().unwrap(), "Win32_Process");
+        assert_eq!(
+            ObjectPath::new("Win32_Process")
+                .key("Handle", CimValue::String("4".into()))
+                .to_string(),
+            "Win32_Process.Handle=\"4\""
+        );
+        assert_eq!(
+            ObjectPath::new("C")
+                .key("A", CimValue::String("x\"y\\z".into()))
+                .key("B", CimValue::Uint32(7))
+                .key("D", CimValue::Boolean(true))
+                .key("E", CimValue::Sint8(-1))
+                .to_path()
+                .unwrap(),
+            r#"C.A="x\"y\\z",B=7,D=TRUE,E=-1"#
+        );
+        assert_eq!(
+            ObjectPath::singleton("Win32_WMISetting").to_string(),
+            "Win32_WMISetting=@"
+        );
+        assert!(
+            ObjectPath::new("C")
+                .key("A", CimValue::Array(vec![]))
+                .to_path()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn relative_path_of_instance() {
+        let mut name = Property::new("Name", CimBaseType::String.into(), 0, 0);
+        name.qualifiers.push(Qualifier::flag("key", QualifierFlavor::empty()));
+        let mut user = Property::new("UserName", CimBaseType::String.into(), 1, 0);
+        user.qualifiers.push(Qualifier::flag("key", QualifierFlavor::empty()));
+        let value = Property::new("VariableValue", CimBaseType::String.into(), 2, 0);
+        let class = ClassPart {
+            name: Some("Win32_Environment".into()),
+            properties: vec![name, user, value],
+            ..ClassPart::default()
+        };
+        let mut instance = InstanceType::of_class(class);
+        assert_eq!(instance.relative_path(), None);
+        instance.set("Name", CimValue::String("PATH".into())).unwrap();
+        instance.set("UserName", CimValue::String("<SYSTEM>".into())).unwrap();
+        assert_eq!(
+            instance.relative_path().unwrap(),
+            r#"Win32_Environment.Name="PATH",UserName="<SYSTEM>""#
+        );
+
+        let singleton = InstanceType {
+            class: ClassPart {
+                name: Some("S".into()),
+                qualifiers: vec![Qualifier::flag("singleton", QualifierFlavor::empty())],
+                ..ClassPart::default()
+            },
+            instance: InstancePart {
+                class_name: "S".into(),
+                values: Vec::<InstanceProperty>::new(),
+                ..InstancePart::default()
+            },
+        };
+        assert_eq!(singleton.relative_path().unwrap(), "S=@");
+    }
+}

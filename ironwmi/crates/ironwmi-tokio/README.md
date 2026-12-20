@@ -38,7 +38,8 @@ Semisynchronous calls (`get_object_semisync`, `exec_method_semisync`, `put_insta
 Live tests (`tests/live.rs`: a query, paging, `Win32_Process.Create` and `Terminate`, `PutInstance` and
 `DeleteInstance` of a system environment variable, `CreateInstanceEnum`, the smart enumerator, a context
 selecting the 32-bit registry provider, semisynchronous calls, `PutClass` / `DeleteClass` in a
-throwaway namespace, `OpenNamespace` with `CreateClassEnum`, and a process creation event) run when `IRONWMI_TEST_SERVER`, `IRONWMI_TEST_USER` and `IRONWMI_TEST_PASSWORD`
+throwaway namespace, `OpenNamespace` with `CreateClassEnum`, a process creation event, and relative paths
+with concurrent calls on one client) run when `IRONWMI_TEST_SERVER`, `IRONWMI_TEST_USER` and `IRONWMI_TEST_PASSWORD`
 are set.
 
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/

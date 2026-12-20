@@ -14,6 +14,8 @@ in the object arrays of [MS-WMI], with qualifiers, properties, methods and CIM v
   qualifiers); `InstanceType::get` resolves class defaults. `ClassType::spawn_instance` and
   `Method::input_parameters` create instances to fill with `InstanceType::set`, which checks and converts
   the type of the value (`CimValue::conform`).
+- `ObjectPath` builds relative object paths (`Class.Key="value"`, `Class=@`) with WMI escaping, and
+  `InstanceType::relative_path` derives the `__RELPATH` of an instance from its `key` properties.
 - `CimType` / `CimValue`: every CIM base type and arrays of them, date-times, references and embedded
   objects; `Qualifier` with `QualifierFlavor`.
 

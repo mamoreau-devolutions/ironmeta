@@ -475,3 +475,33 @@ async fn process_creation_event() {
     assert!(seen, "no creation event for process {pid}");
     client.close().await.expect("close");
 }
+
+/// The relative path of a queried instance leads back to it, and calls on one client run concurrently.
+#[tokio::test(flavor = "multi_thread")]
+async fn relative_paths_and_concurrent_calls() {
+    let Some(client) = connect().await else { return };
+    let services = client
+        .query_instances("SELECT * FROM Win32_Service WHERE Name = 'Winmgmt'")
+        .await
+        .expect("query");
+    let path = services[0].relative_path().expect("relative path");
+    assert_eq!(path, "Win32_Service.Name=\"Winmgmt\"");
+    let service = client.get_instance(&path).await.expect("GetObject by relative path");
+    assert_eq!(service.relative_path().as_deref(), Some(path.as_str()));
+
+    let os = client
+        .query_instances("SELECT * FROM Win32_OperatingSystem")
+        .await
+        .expect("os");
+    assert_eq!(os[0].relative_path().as_deref(), Some("Win32_OperatingSystem=@"));
+
+    let (a, b, c) = tokio::join!(
+        client.get_instance("Win32_OperatingSystem=@"),
+        client.query_instances("SELECT Name FROM Win32_Service"),
+        client.get_class("Win32_Process"),
+    );
+    assert!(a.expect("GetObject").get("Caption").is_some());
+    assert!(b.expect("query").len() > 10);
+    assert!(c.expect("class").method("Create").is_some());
+    client.close().await.expect("close");
+}
