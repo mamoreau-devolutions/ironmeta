@@ -29,7 +29,7 @@ background pinging). The first interface crates are read-only `svcctl` (`ironmsr
 ## Testing
 
 ```sh
-cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc
+cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even
 ```
 
 The tests check round trips and known byte layouts: the examples of [MS-RPCE] section 4 (`RPC_UNICODE_STRING`,
@@ -99,6 +99,7 @@ doing anything unless configured:
 | `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users |
 | `ironmsrpc-rrp` | [MS-RRP] `winreg`, read-only: open keys, query key information and values, enumerate subkeys and values |
 | `ironmsrpc-nrpc` | [MS-NRPC] Netlogon without a secure channel: locate a DC, the site, the domain trusts |
+| `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records |
 | `ironmsrpc` | meta crate |
 
 ## License
@@ -121,3 +122,4 @@ option.
 [MS-WKST]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wkst/
 [MS-RRP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rrp/
 [MS-NRPC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nrpc/
+[MS-EVEN]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-even/

@@ -1,0 +1,354 @@
+//! The stubs of the read-only eventlog methods ([MS-EVEN] 3.1.4).
+
+use ironmsrpc_core::{DecodeError, DecodeResult, EncodeResult, Uuid};
+use ironmsrpc_ndr::{
+    ConformantVaryingArray, ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, RpcSid, RpcUnicodeString, ndr_struct,
+};
+use ironmsrpc_pdu::SyntaxId;
+
+/// `eventlog` v0.0.
+pub const EVENTLOG: SyntaxId = SyntaxId::new(
+    Uuid::new(
+        0x8227_3FDC,
+        0xE32A,
+        0x18C3,
+        [0x3F, 0x78, 0x82, 0x79, 0x29, 0xDC, 0x23, 0xEA],
+    ),
+    0,
+    0,
+);
+/// The well-known named pipe.
+pub const PIPE: &str = "eventlog";
+
+pub const OPNUM_CLOSE_EL: u16 = 2;
+pub const OPNUM_NUMBER_OF_RECORDS: u16 = 4;
+pub const OPNUM_OLDEST_RECORD: u16 = 5;
+pub const OPNUM_OPEN_ELW: u16 = 7;
+pub const OPNUM_READ_ELW: u16 = 10;
+
+/// `ReadFlags` of `ElfrReadELW`: one of the first two, with one of the last two.
+pub mod read_flags {
+    pub const SEQUENTIAL: u32 = 0x0001;
+    pub const SEEK: u32 = 0x0002;
+    pub const FORWARDS: u32 = 0x0004;
+    pub const BACKWARDS: u32 = 0x0008;
+}
+
+/// `EventType` values.
+pub mod event_type {
+    pub const SUCCESS: u16 = 0x0000;
+    pub const ERROR: u16 = 0x0001;
+    pub const WARNING: u16 = 0x0002;
+    pub const INFORMATION: u16 = 0x0004;
+    pub const AUDIT_SUCCESS: u16 = 0x0008;
+    pub const AUDIT_FAILURE: u16 = 0x0010;
+}
+
+/// NTSTATUS values the methods return.
+pub mod status {
+    pub const SUCCESS: u32 = 0;
+    pub const END_OF_FILE: u32 = 0xC000_0011;
+    pub const BUFFER_TOO_SMALL: u32 = 0xC000_0023;
+    pub const ACCESS_DENIED: u32 = 0xC000_0022;
+}
+
+/// The most bytes one read asks for.
+pub const MAX_READ: u32 = 0x7_FFFF;
+
+ndr_struct! {
+    /// An `RPC_UNICODE_STRING` with room for a terminator: Windows answers `STATUS_INVALID_PARAMETER` to a log
+    /// name whose `MaximumLength` equals its `Length`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct LogName {
+        length: u16,
+        maximum_length: u16,
+        buffer: Option<ConformantVaryingArray<u16>>,
+    }
+}
+
+impl LogName {
+    fn new(name: &str) -> Self {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let length = u16::try_from(units.len() * 2).unwrap_or(u16::MAX - 1);
+        Self {
+            length,
+            maximum_length: length + 2,
+            buffer: Some(ConformantVaryingArray {
+                max_count: units.len() + 1,
+                offset: 0,
+                items: units,
+            }),
+        }
+    }
+}
+
+/// `ElfrOpenELW` request for the log `name` (`Application`, `System`, `Security`, ...).
+pub fn open_elw_stub(syntax: NdrSyntax, name: &str) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<u16>)?;
+    e.write_value(&LogName::new(name))?;
+    e.write_value(&RpcUnicodeString(None))?;
+    e.write_value(&1u32)?;
+    e.write_value(&1u32)?;
+    Ok(e.into_inner())
+}
+
+/// A request whose only parameter is the log handle (`ElfrCloseEL`, `ElfrNumberOfRecords`,
+/// `ElfrOldestRecord`).
+pub fn handle_stub(syntax: NdrSyntax, handle: &ContextHandle) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(handle)?;
+    Ok(e.into_inner())
+}
+
+/// The response of `ElfrOpenELW` and `ElfrCloseEL`: a handle and the NTSTATUS.
+pub fn handle_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(ContextHandle, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// The response of `ElfrNumberOfRecords` and `ElfrOldestRecord`: a number and the NTSTATUS.
+pub fn number_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(u32, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// `ElfrReadELW` request.
+pub fn read_elw_stub(
+    syntax: NdrSyntax,
+    handle: &ContextHandle,
+    flags: u32,
+    record_offset: u32,
+    bytes_to_read: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(handle)?;
+    e.write_value(&flags)?;
+    e.write_value(&record_offset)?;
+    e.write_value(&bytes_to_read.min(MAX_READ))?;
+    Ok(e.into_inner())
+}
+
+/// `ElfrReadELW` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadResponse {
+    pub records: Vec<EventLogRecord>,
+    /// With `STATUS_BUFFER_TOO_SMALL`, the size of the next record.
+    pub min_bytes_needed: u32,
+    pub status: u32,
+}
+
+impl ReadResponse {
+    pub fn from_stub(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<Self> {
+        let mut d = NdrDecoder::new(syntax, stub);
+        let buffer: Vec<u8> = d.read_value()?;
+        let read: u32 = d.read_value()?;
+        let min_bytes_needed = d.read_value()?;
+        let status = d.read_value()?;
+        let records = if status == status::SUCCESS {
+            parse_records(buffer.get(..read as usize).unwrap_or(&buffer))?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            records,
+            min_bytes_needed,
+            status,
+        })
+    }
+}
+
+/// An `EVENTLOGRECORD` ([MS-EVEN] 2.2.3).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EventLogRecord {
+    pub record_number: u32,
+    /// Seconds since 1970-01-01 UTC.
+    pub time_generated: u32,
+    pub time_written: u32,
+    /// The full event ID: the event code is its low 16 bits.
+    pub event_id: u32,
+    /// An [`event_type`].
+    pub event_type: u16,
+    pub event_category: u16,
+    pub source_name: String,
+    pub computer_name: String,
+    pub user_sid: Option<RpcSid>,
+    /// The insertion strings of the message.
+    pub strings: Vec<String>,
+    pub data: Vec<u8>,
+}
+
+impl EventLogRecord {
+    /// The event code, as Event Viewer shows it.
+    pub fn event_code(&self) -> u16 {
+        (self.event_id & 0xFFFF) as u16
+    }
+}
+
+const SIGNATURE: u32 = 0x654C_664C;
+const HEADER: usize = 56;
+const CTX: &str = "EVENTLOGRECORD";
+
+fn u16_at(b: &[u8], at: usize) -> DecodeResult<u16> {
+    b.get(at..at + 2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .ok_or_else(|| DecodeError::not_enough_bytes(CTX, b.len(), at + 2))
+}
+
+fn u32_at(b: &[u8], at: usize) -> DecodeResult<u32> {
+    b.get(at..at + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or_else(|| DecodeError::not_enough_bytes(CTX, b.len(), at + 4))
+}
+
+fn slice(b: &[u8], offset: u32, len: u32) -> DecodeResult<&[u8]> {
+    let (start, len) = (offset as usize, len as usize);
+    b.get(start..start + len)
+        .ok_or_else(|| DecodeError::not_enough_bytes(CTX, b.len(), start + len))
+}
+
+/// Reads null-terminated UTF-16 strings from `b`: `count` of them, or all when `None`, and where they end.
+fn strings(b: &[u8], count: Option<usize>) -> (Vec<String>, usize) {
+    let mut out = Vec::new();
+    let mut units = Vec::new();
+    let mut at = 0;
+    while count.is_none_or(|n| out.len() < n) {
+        let Some(pair) = b.get(at..at + 2) else { break };
+        at += 2;
+        match u16::from_le_bytes([pair[0], pair[1]]) {
+            0 => out.push(String::from_utf16_lossy(&core::mem::take(&mut units))),
+            u => units.push(u),
+        }
+    }
+    (out, at)
+}
+
+/// Parses a binary SID (revision, count, 6-byte authority, sub-authorities).
+fn parse_sid(b: &[u8]) -> Option<RpcSid> {
+    let (&revision, &count) = (b.first()?, b.get(1)?);
+    let authority: [u8; 6] = b.get(2..8)?.try_into().ok()?;
+    let sub_authority = (0..usize::from(count))
+        .map(|i| u32_at(b, 8 + 4 * i).ok())
+        .collect::<Option<Vec<u32>>>()?;
+    Some(RpcSid {
+        revision,
+        sub_authority_count: count,
+        identifier_authority: authority,
+        sub_authority,
+    })
+}
+
+/// Parses one record at the start of `b`.
+pub fn parse_record(b: &[u8]) -> DecodeResult<EventLogRecord> {
+    if u32_at(b, 4)? != SIGNATURE {
+        return Err(DecodeError::invalid_field(
+            CTX,
+            "Reserved",
+            String::from("not the eLfL signature"),
+        ));
+    }
+    let length = u32_at(b, 0)? as usize;
+    let b = b
+        .get(..length)
+        .ok_or_else(|| DecodeError::not_enough_bytes(CTX, b.len(), length))?;
+    let names = b.get(HEADER..).unwrap_or_default();
+    let (names, _) = strings(names, Some(2));
+    let num_strings = u16_at(b, 26)?;
+    let string_offset = u32_at(b, 36)? as usize;
+    let (insertions, _) = strings(
+        b.get(string_offset..).unwrap_or_default(),
+        Some(usize::from(num_strings)),
+    );
+    let sid_length = u32_at(b, 40)?;
+    let user_sid = if sid_length == 0 {
+        None
+    } else {
+        parse_sid(slice(b, u32_at(b, 44)?, sid_length)?)
+    };
+    let data = slice(b, u32_at(b, 52)?, u32_at(b, 48)?)?.to_vec();
+    let mut names = names.into_iter();
+    Ok(EventLogRecord {
+        record_number: u32_at(b, 8)?,
+        time_generated: u32_at(b, 12)?,
+        time_written: u32_at(b, 16)?,
+        event_id: u32_at(b, 20)?,
+        event_type: u16_at(b, 24)?,
+        event_category: u16_at(b, 28)?,
+        source_name: names.next().unwrap_or_default(),
+        computer_name: names.next().unwrap_or_default(),
+        user_sid,
+        strings: insertions,
+        data,
+    })
+}
+
+/// Parses the records of an `ElfrReadELW` buffer.
+pub fn parse_records(mut b: &[u8]) -> DecodeResult<Vec<EventLogRecord>> {
+    let mut records = Vec::new();
+    while b.len() >= HEADER {
+        let length = u32_at(b, 0)? as usize;
+        if length < HEADER {
+            return Err(DecodeError::invalid_field(CTX, "Length", format!("{length}")));
+        }
+        records.push(parse_record(b)?);
+        b = b.get(length..).unwrap_or_default();
+    }
+    Ok(records)
+}
+
+/// Builds a record's bytes, for tests and servers.
+pub fn encode_record(record: &EventLogRecord) -> Vec<u8> {
+    let utf16z = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
+    let mut tail = utf16z(&record.source_name);
+    tail.extend(utf16z(&record.computer_name));
+    while !(HEADER + tail.len()).is_multiple_of(4) {
+        tail.push(0);
+    }
+    let sid: Vec<u8> = record.user_sid.as_ref().map_or_else(Vec::new, |s| {
+        let mut b = vec![s.revision, s.sub_authority_count];
+        b.extend(s.identifier_authority);
+        b.extend(s.sub_authority.iter().flat_map(|a| a.to_le_bytes()));
+        b
+    });
+    let sid_offset = HEADER + tail.len();
+    tail.extend(&sid);
+    let string_offset = HEADER + tail.len();
+    for s in &record.strings {
+        tail.extend(utf16z(s));
+    }
+    let data_offset = HEADER + tail.len();
+    tail.extend(&record.data);
+    while !(HEADER + tail.len()).is_multiple_of(4) {
+        tail.push(0);
+    }
+    let length = HEADER + tail.len() + 4;
+    let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+    let mut b = Vec::with_capacity(length);
+    for v in [
+        n(length),
+        SIGNATURE,
+        record.record_number,
+        record.time_generated,
+        record.time_written,
+        record.event_id,
+    ] {
+        b.extend(v.to_le_bytes());
+    }
+    let strings = u16::try_from(record.strings.len()).unwrap_or(u16::MAX);
+    for v in [record.event_type, strings, record.event_category, 0] {
+        b.extend(v.to_le_bytes());
+    }
+    for v in [
+        0,
+        n(string_offset),
+        n(sid.len()),
+        n(sid_offset),
+        n(record.data.len()),
+        n(data_offset),
+    ] {
+        b.extend(v.to_le_bytes());
+    }
+    b.extend(tail);
+    b.extend(n(length).to_le_bytes());
+    b
+}

@@ -135,7 +135,7 @@ layer runs those steps on a blocking thread.
 
 ## Interface crates
 
-The interface crates (`ironmsrpc-scmr`, `-samr`, `-lsa`, `-srvs`, `-wkst`, `-rrp`, `-nrpc`) follow one pattern. A `stubs` module holds the
+The interface crates (`ironmsrpc-scmr`, `-samr`, `-lsa`, `-srvs`, `-wkst`, `-rrp`, `-nrpc`, `-even`) follow one pattern. A `stubs` module holds the
 interface's `SyntaxId`, pipe name, opnums and constants, the `ndr_struct!`/`ndr_union!` types of the IDL, and
 for each method a request function `fn(NdrSyntax, ...) -> EncodeResult<Vec<u8>>` that writes each `[in]`
 parameter with `NdrEncoder::write_value`, and a response function that reads each `[out]` parameter and the
@@ -143,3 +143,8 @@ return value with `NdrDecoder::read_value`. Top-level `[ref]` pointers are writt
 ones as `Option`. A client type behind the `tokio` feature wraps an `RpcClient`, picks the syntax of the bound
 context, turns non-zero statuses into `Error::Status` and follows enumeration contexts. Types shared by
 interfaces, such as `ContextHandle` and `RpcSid`, live in `ironmsrpc-ndr`.
+
+Windows quirks the interface crates handle: `winreg` takes `RRP_UNICODE_STRING`s whose length counts the
+terminator, and its pipe is unavailable until RemoteRegistry starts on demand; `eventlog` refuses calls on an
+unauthenticated binding (fault 5), even over an authenticated pipe, and answers `STATUS_INVALID_PARAMETER` to a
+log name without room for a terminator (`MaximumLength` must exceed `Length`).
