@@ -27,6 +27,9 @@ ironmsrpc-tokio = { workspace = true, optional = true } # public
 
 [dev-dependencies]
 ironmsrpc-tokio = { workspace = true, features = ["smb"] }
+# tests/server.rs: wkssvc on the in-process test server.
+ironmsrpc-server = { workspace = true, features = ["tokio"] }
+ironmsrpc-connector = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 tracing-subscriber = { workspace = true }
 
