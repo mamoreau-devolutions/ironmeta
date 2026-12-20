@@ -7,4 +7,4 @@ mod matching;
 mod server;
 
 pub use directory::{Directory, Entry};
-pub use server::{ACCOUNT_ATTRIBUTE, PASSWORD_ATTRIBUTE, Server, ServerConfig};
+pub use server::{ACCOUNT_ATTRIBUTE, CERTIFICATE_ATTRIBUTE, PASSWORD_ATTRIBUTE, Server, ServerConfig};

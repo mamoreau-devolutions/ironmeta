@@ -25,8 +25,12 @@ use crate::{dn, matching};
 pub const PASSWORD_ATTRIBUTE: &str = "userPassword";
 /// The attribute that holds a user's account name, for NTLM binds.
 pub const ACCOUNT_ATTRIBUTE: &str = "sAMAccountName";
+/// The attribute that holds a user's TLS client certificates (DER), for `EXTERNAL` binds.
+pub const CERTIFICATE_ATTRIBUTE: &str = "userCertificate";
 /// The SASL mechanism of NTLM through SPNEGO.
 const GSS_SPNEGO: &str = "GSS-SPNEGO";
+/// The SASL mechanism of the TLS client certificate.
+const EXTERNAL: &str = "EXTERNAL";
 
 /// How the server behaves.
 #[derive(Debug, Clone)]
@@ -89,15 +93,33 @@ impl Server {
     }
 
     /// Enables TLS, for [`Server::listen_ldaps`] and StartTLS: `certificates` is the DER chain, the server's
-    /// certificate first, and `private_key` its PKCS#8 DER key.
-    pub fn with_tls(mut self, certificates: Vec<Vec<u8>>, private_key: Vec<u8>) -> io::Result<Self> {
+    /// certificate first, and `private_key` its PKCS#8 DER key. With `client_ca` (DER), the server asks for a
+    /// client certificate issued by that CA, for SASL `EXTERNAL` binds; clients without one are still served.
+    pub fn with_tls(
+        mut self,
+        certificates: Vec<Vec<u8>>,
+        private_key: Vec<u8>,
+        client_ca: Option<Vec<u8>>,
+    ) -> io::Result<Self> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let certificates = certificates.into_iter().map(CertificateDer::from).collect();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(private_key));
-        let config = rustls::ServerConfig::builder_with_provider(provider)
+        let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
-            .and_then(|builder| builder.with_no_client_auth().with_single_cert(certificates, key))
             .map_err(invalid_data)?;
+        let builder = match client_ca {
+            Some(ca) => {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(CertificateDer::from(ca)).map_err(invalid_data)?;
+                let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                    .allow_unauthenticated()
+                    .build()
+                    .map_err(invalid_data)?;
+                builder.with_client_cert_verifier(verifier)
+            }
+            None => builder.with_no_client_auth(),
+        };
+        let config = builder.with_single_cert(certificates, key).map_err(invalid_data)?;
         self.tls = Some(TlsAcceptor::from(Arc::new(config)));
         Ok(self)
     }
@@ -114,7 +136,10 @@ impl Server {
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
                 let result = match acceptor.accept(stream).await {
-                    Ok(stream) => server.serve_tls(Box::new(stream), true).await,
+                    Ok(stream) => {
+                        let certificate = client_certificate(&stream);
+                        server.serve_tls(Box::new(stream), Some(certificate)).await
+                    }
                     Err(error) => Err(error),
                 };
                 if let Err(error) = result {
@@ -147,12 +172,14 @@ impl Server {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.serve_tls(Box::new(stream), false).await
+        self.serve_tls(Box::new(stream), None).await
     }
 
-    async fn serve_tls(&self, mut stream: Box<dyn Stream>, tls: bool) -> io::Result<()> {
+    /// Serves a connection; `tls` is `Some` on a TLS connection, with the client's certificate, if any.
+    async fn serve_tls(&self, mut stream: Box<dyn Stream>, tls: Option<Option<Vec<u8>>>) -> io::Result<()> {
         let mut connection = Connection {
-            tls,
+            tls: tls.is_some(),
+            client_certificate: tls.flatten(),
             start_tls: false,
             server: self,
             bound: None,
@@ -203,7 +230,9 @@ impl Server {
                 if !raw.is_empty() || !plain.is_empty() {
                     return Err(invalid_data("data after the StartTLS request"));
                 }
-                stream = Box::new(acceptor.accept(stream).await?);
+                let tls = acceptor.accept(stream).await?;
+                connection.client_certificate = client_certificate(&tls);
+                stream = Box::new(tls);
                 connection.tls = true;
             }
             // A bind changes the security layer after its response.
@@ -229,6 +258,8 @@ struct Connection<'a> {
     tls: bool,
     /// Whether to start TLS once the responses are sent.
     start_tls: bool,
+    /// The certificate the client authenticated with in the TLS handshake (DER).
+    client_certificate: Option<Vec<u8>>,
     /// The DN of the bound user; `None` when anonymous.
     bound: Option<String>,
     /// The security context of a `GSS-SPNEGO` bind in progress.
@@ -391,6 +422,16 @@ impl Connection<'_> {
         {
             return self.spnego_bind(sasl.credentials.as_deref().unwrap_or_default());
         }
+        if let Authentication::Sasl(sasl) = &request.authentication
+            && sasl.mechanism.eq_ignore_ascii_case(EXTERNAL)
+            && request.version == 3
+        {
+            self.negotiation = None;
+            return BindResponse {
+                result: self.external_bind(sasl.credentials.as_deref().unwrap_or_default()),
+                server_sasl_creds: None,
+            };
+        }
         self.negotiation = None;
         BindResponse {
             result: self.simple_bind(request),
@@ -444,6 +485,39 @@ impl Connection<'_> {
         }
     }
 
+    /// SASL `EXTERNAL` ([RFC 4422] appendix A): the identity of the TLS client certificate, which an entry
+    /// holds in `userCertificate`. An authorization identity must name that entry (`dn:<DN>`).
+    ///
+    /// [RFC 4422]: https://www.rfc-editor.org/rfc/rfc4422
+    fn external_bind(&mut self, authorization_id: &[u8]) -> LdapResult {
+        let Some(certificate) = self.client_certificate.as_deref() else {
+            return LdapResult::new(ResultCode::INAPPROPRIATE_AUTHENTICATION, "no TLS client certificate");
+        };
+        let user = self.server.read(|d| {
+            d.subtree("")
+                .map(|(_, entry)| entry)
+                .find(|entry| entry.values(CERTIFICATE_ATTRIBUTE).iter().any(|v| v == certificate))
+                .map(|entry| entry.dn.clone())
+        });
+        let Some(user) = user else {
+            return LdapResult::new(
+                ResultCode::INVALID_CREDENTIALS,
+                "the client certificate maps to no entry",
+            );
+        };
+        if !authorization_id.is_empty() {
+            let requested = core::str::from_utf8(authorization_id)
+                .ok()
+                .and_then(|id| id.strip_prefix("dn:"))
+                .and_then(dn::normalize);
+            if requested != dn::normalize(&user) {
+                return LdapResult::new(ResultCode::INSUFFICIENT_ACCESS_RIGHTS, "cannot assume this identity");
+            }
+        }
+        self.bound = Some(user);
+        LdapResult::success()
+    }
+
     fn simple_bind(&mut self, request: &BindRequest) -> LdapResult {
         if request.version != 3 {
             return LdapResult::new(ResultCode::PROTOCOL_ERROR, "only LDAP version 3 is supported");
@@ -451,7 +525,7 @@ impl Connection<'_> {
         let Authentication::Simple(password) = &request.authentication else {
             return LdapResult::new(
                 ResultCode::AUTH_METHOD_NOT_SUPPORTED,
-                "only simple and GSS-SPNEGO binds are supported",
+                "only simple, GSS-SPNEGO and EXTERNAL binds are supported",
             );
         };
         match (request.name.is_empty(), password.is_empty()) {
@@ -717,6 +791,15 @@ fn cut(attribute: &PartialAttribute, range: ValueRange, max: u32, types_only: bo
     })
 }
 
+/// The certificate the client sent in the TLS handshake, if any.
+fn client_certificate<S>(stream: &tokio_rustls::server::TlsStream<S>) -> Option<Vec<u8>> {
+    let (_, connection) = stream.get_ref();
+    connection
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .map(|certificate| certificate.to_vec())
+}
+
 fn entry_message(id: u32, entry: SearchResultEntry) -> LdapMessage {
     LdapMessage::new(id, ProtocolOp::SearchResultEntry(entry))
 }
@@ -777,7 +860,7 @@ fn root_dse(directory: &Directory) -> Entry {
         PartialAttribute::new("supportedLDAPVersion", ["3"]),
         PartialAttribute::new("supportedControl", [PAGED_RESULTS_OID, LDAP_SERVER_RANGE_OPTION_OID]),
         PartialAttribute::new("supportedExtension", [WHO_AM_I_OID, START_TLS_OID]),
-        PartialAttribute::new("supportedSASLMechanisms", [GSS_SPNEGO]),
+        PartialAttribute::new("supportedSASLMechanisms", [GSS_SPNEGO, EXTERNAL]),
         PartialAttribute::new("vendorName", ["IronLDAP test server"]),
     ];
     let contexts = directory.naming_contexts();

@@ -8,7 +8,9 @@ access control beyond "bind to write", no persistence and no Kerberos.
   connection; `Server::with_directory` looks at it or changes it from the test.
 - Simple binds against the `userPassword` attribute of an entry, anonymous binds, and SASL `GSS-SPNEGO` with
   NTLM (through [sspi-rs]) for the entries with a `sAMAccountName` and a `userPassword`, with the sealing SASL
-  security layer when the client wraps its messages. Other mechanisms and Sicily get `authMethodNotSupported`.
+  security layer when the client wraps its messages. SASL `EXTERNAL` on TLS, for the entry whose
+  `userCertificate` holds the client's certificate (with an optional `dn:` authorization identity naming that
+  entry). Other mechanisms and Sicily get `authMethodNotSupported`.
   Anonymous clients may search (`ServerConfig::anonymous_search`); writes need a bind.
 - Search with the base, one-level and subtree scopes, every filter (substrings, ordering on integers or
   strings, and Active Directory's `LDAP_MATCHING_RULE_BIT_AND` / `BIT_OR` extensible matches), attribute
@@ -20,8 +22,9 @@ access control beyond "bind to write", no persistence and no Kerberos.
 - Add, Delete (leaves only), Modify (add, delete, replace, increment; atomic), Modify DN (rename and move a
   subtree), Compare, the "Who am I?" extended operation, Abandon and Unbind.
 - Names and values compare without regard to ASCII case, as most Active Directory syntaxes do.
-- TLS (`Server::with_tls`, rustls on aws-lc-rs): LDAPS (`Server::listen_ldaps`) and StartTLS. NTLM binds on TLS
-  accept the client's channel binding without checking it.
+- TLS (`Server::with_tls`, rustls on aws-lc-rs): LDAPS (`Server::listen_ldaps`) and StartTLS, with optional
+  client certificates from a given CA. NTLM binds on TLS accept the client's channel binding without checking
+  it.
 - Unknown critical controls get `unavailableCriticalExtension`; a message that does not decode gets a Notice of
   Disconnection.
 
