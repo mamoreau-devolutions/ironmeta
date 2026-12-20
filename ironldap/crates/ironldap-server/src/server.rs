@@ -4,8 +4,8 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ironldap_pdu::ad::{
-    DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_RANGE_OPTION_OID,
-    UNICODE_PWD, decode_unicode_pwd,
+    DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_DIRSYNC_OID,
+    LDAP_SERVER_RANGE_OPTION_OID, UNICODE_PWD, decode_unicode_pwd,
 };
 use ironldap_pdu::controls::{
     PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID, VlvRequest,
@@ -24,11 +24,13 @@ use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::auth::{Acceptor, AuthStep, NtlmUser, authenticate_user};
-use crate::directory::{Directory, Entry};
+use crate::directory::{Directory, Entry, LINKED_ATTRIBUTES};
 use crate::{dn, matching};
 
 /// The attribute that holds a user's password, for simple and NTLM binds; never returned by searches.
 pub const PASSWORD_ATTRIBUTE: &str = "userPassword";
+/// The attribute a DirSync result always carries, when the entry has it.
+const GUID_ATTRIBUTE: &str = "objectGUID";
 /// The attribute that holds a user's account name, for NTLM binds.
 pub const ACCOUNT_ATTRIBUTE: &str = "sAMAccountName";
 /// The attribute that holds a user's TLS client certificates (DER), for `EXTERNAL` binds.
@@ -997,6 +999,7 @@ impl Connection<'_> {
                 }
             },
         };
+        let incremental = value.flags.contains(DirSyncFlags::INCREMENTAL_VALUES);
         let wanted = |name: &str| {
             !name.eq_ignore_ascii_case(PASSWORD_ATTRIBUTE)
                 && (request.attributes.is_empty()
@@ -1025,17 +1028,37 @@ impl Connection<'_> {
                 if changed.is_empty() || !matching::matches(&request.filter, entry) {
                     continue;
                 }
-                let attributes: Vec<PartialAttribute> = changed
-                    .into_iter()
-                    .filter(|name| wanted(name))
-                    .map(|name| match entry.attribute(name) {
+                let mut attributes = Vec::new();
+                for name in changed.into_iter().filter(|name| wanted(name)) {
+                    let linked = LINKED_ATTRIBUTES.iter().any(|l| l.eq_ignore_ascii_case(name));
+                    if incremental && linked {
+                        // The changed values only: added ones as `;range=1-1`, removed ones as `;range=0-0`.
+                        let changes = directory.value_changes(key, name, since);
+                        let attribute = entry.attribute(name).map_or(name, |a| a.attr_type.as_str());
+                        if !changes.added.is_empty() {
+                            attributes.push(PartialAttribute::new(format!("{attribute};range=1-1"), changes.added));
+                        }
+                        if !changes.removed.is_empty() {
+                            attributes.push(PartialAttribute::new(format!("{attribute};range=0-0"), changes.removed));
+                        }
+                        continue;
+                    }
+                    attributes.push(match entry.attribute(name) {
                         Some(attribute) => attribute.clone(),
                         None => PartialAttribute::new(name, Vec::<Vec<u8>>::new()),
-                    })
-                    .collect();
-                // As on a domain controller, an entry comes back only when an attribute asked for changed.
+                    });
+                }
+                // As on a domain controller, an entry comes back only when an attribute asked for changed, with
+                // its objectGUID (when it has one) first.
                 if attributes.is_empty() {
                     continue;
+                }
+                if !attributes
+                    .iter()
+                    .any(|a| a.attr_type.eq_ignore_ascii_case(GUID_ATTRIBUTE))
+                    && let Some(guid) = entry.attribute(GUID_ATTRIBUTE)
+                {
+                    attributes.insert(0, guid.clone());
                 }
                 entries.push(SearchResultEntry {
                     object_name: entry.dn.clone(),

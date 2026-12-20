@@ -602,3 +602,132 @@ async fn dirsync() {
         .expect("a tombstone of the deleted user");
     assert_eq!(tombstone.attribute("isDeleted").unwrap().values, [b"TRUE".to_vec()]);
 }
+
+/// DirSync with `LDAP_DIRSYNC_INCREMENTAL_VALUES` on a domain controller: adding and removing a member of a
+/// group the test creates (and deletes) comes back as the changed `member` value only, the added one as
+/// `member;range=1-1` and the removed one as `member;range=0-0`, next to the `objectGUID` a domain controller
+/// always adds. Every check runs after the group is deleted.
+#[tokio::test]
+async fn dirsync_incremental_values() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::{DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let account = lab
+        .user
+        .rsplit_once('\\')
+        .map_or(lab.user.as_str(), |(_, u)| u)
+        .to_owned();
+    let request = SearchRequest::new(
+        &base,
+        SearchScope::WholeSubtree,
+        format!("(sAMAccountName={account})").parse::<Filter>().unwrap(),
+    )
+    .with_attributes(["1.1"]);
+    let (users, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let member = users[0].object_name.clone();
+
+    let sync = |cookie: Vec<u8>| {
+        let (client, base) = (client.clone(), base.clone());
+        async move {
+            let mut cookie = cookie;
+            let mut all = Vec::new();
+            loop {
+                let control = DirSyncRequest(DirSyncRequestValue {
+                    flags: DirSyncFlags::INCREMENTAL_VALUES,
+                    max_bytes: 0,
+                    cookie,
+                });
+                let request = SearchRequest::new(
+                    &base,
+                    SearchScope::WholeSubtree,
+                    "(objectClass=group)".parse::<Filter>().unwrap(),
+                )
+                .with_attributes(["member"]);
+                let (entries, done) = client
+                    .search(request, vec![Control::from_value(&control, true)?])
+                    .await?
+                    .collect()
+                    .await?;
+                all.extend(entries);
+                let response: DirSyncResponse = ironldap_pdu::find_control(&done.controls)?
+                    .ok_or_else(|| ironldap_tokio::Error::Protocol(String::from("no DirSync response")))?;
+                cookie = response.cookie;
+                if !response.more_results {
+                    return ironldap_tokio::Result::Ok((all, cookie));
+                }
+            }
+        }
+    };
+    let (_, start) = sync(Vec::new()).await.unwrap();
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("ildgrp{}", stamp % 1_000_000_000);
+    let dn = format!("CN={name},CN=Users,{base}");
+    let add = ironldap_pdu::AddRequest {
+        entry: dn.clone(),
+        attributes: vec![
+            ironldap_pdu::PartialAttribute::new("objectClass", ["group"]),
+            ironldap_pdu::PartialAttribute::new("sAMAccountName", [name.as_str()]),
+        ],
+    };
+    client.add(add, Vec::new()).await.unwrap();
+    let change = |operation| ironldap_pdu::ModifyRequest {
+        object: dn.clone(),
+        changes: vec![ironldap_pdu::Change::new(
+            operation,
+            ironldap_pdu::PartialAttribute::new("member", [member.as_str()]),
+        )],
+    };
+    let outcome = async {
+        let (_, cookie) = sync(start).await?;
+        client
+            .modify(change(ironldap_pdu::ModifyOperation::Add), Vec::new())
+            .await?;
+        let (added, cookie) = sync(cookie).await?;
+        client
+            .modify(change(ironldap_pdu::ModifyOperation::Delete), Vec::new())
+            .await?;
+        let (removed, _) = sync(cookie).await?;
+        ironldap_tokio::Result::Ok((added, removed))
+    }
+    .await;
+    client.delete(&dn, Vec::new()).await.unwrap();
+    client.unbind().unwrap();
+    let (added, removed) = outcome.unwrap();
+
+    // The group's attributes besides objectGUID, which a domain controller always adds.
+    let group = |entries: &[ironldap_pdu::SearchResultEntry]| -> Vec<(String, Vec<Vec<u8>>)> {
+        let entry = entries
+            .iter()
+            .find(|e| e.object_name.eq_ignore_ascii_case(&dn))
+            .unwrap();
+        assert!(entry.attribute("objectGUID").is_some());
+        entry
+            .attributes
+            .iter()
+            .filter(|a| !a.attr_type.eq_ignore_ascii_case("objectGUID"))
+            .map(|a| (a.attr_type.to_ascii_lowercase(), a.values.clone()))
+            .collect()
+    };
+    let member = member.into_bytes();
+    assert_eq!(
+        group(&added),
+        [(String::from("member;range=1-1"), vec![member.clone()])]
+    );
+    assert_eq!(group(&removed), [(String::from("member;range=0-0"), vec![member])]);
+}

@@ -22,7 +22,9 @@ access control beyond "bind to write" and no persistence.
   virtual list views over a sorted search (an offset of 0 or past the end is the last entry, as on Active
   Directory), and DirSync ([MS-ADTS] 3.1.1.3.4.1.3): the directory counts changes in update sequence numbers
   (`highestCommittedUSN` in the rootDSE), and a DirSync search returns the entries whose asked-for attributes
-  changed since its cookie, with those attributes only, and tombstones of deleted entries.
+  changed since its cookie, with those attributes only (and `objectGUID`), and tombstones of deleted entries.
+  With `LDAP_DIRSYNC_INCREMENTAL_VALUES`, `member` comes back as its changed values only: added ones as
+  `member;range=1-1`, removed ones as `member;range=0-0`, as a domain controller returns them.
   Modify of `unicodePwd` changes or resets an entry's `userPassword` as a domain controller does (only with TLS
   or the sealing layer). A rootDSE lists the naming contexts,
   controls and extensions.

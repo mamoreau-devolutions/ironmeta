@@ -777,3 +777,94 @@ async fn dirsync() {
     }
     client.unbind().unwrap();
 }
+
+/// DirSync with `LDAP_DIRSYNC_INCREMENTAL_VALUES`: the changed `member` values only, added ones as
+/// `member;range=1-1` and removed ones as `member;range=0-0`, as a domain controller returns them; without the
+/// flag, every value.
+#[tokio::test]
+async fn dirsync_incremental_values() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::{DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let group = format!("CN=Group,{BASE}");
+    let user = |i: u32| format!("CN=User{i},CN=Users,{BASE}");
+    let sync = |cookie: Vec<u8>, flags: DirSyncFlags| {
+        let client = client.clone();
+        async move {
+            let control = DirSyncRequest(DirSyncRequestValue {
+                flags,
+                max_bytes: 0,
+                cookie,
+            });
+            let request = SearchRequest::new(
+                BASE,
+                SearchScope::WholeSubtree,
+                Filter::parse("(objectClass=group)").unwrap(),
+            )
+            .with_attributes(["member"]);
+            let (entries, done) = client
+                .search(request, vec![Control::from_value(&control, true).unwrap()])
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let response: DirSyncResponse = ironldap_pdu::find_control(&done.controls).unwrap().unwrap();
+            let attributes: Vec<(String, Vec<String>)> = entries
+                .iter()
+                .flat_map(|e| &e.attributes)
+                .map(|a| (a.attr_type.clone(), a.str_values().map(str::to_owned).collect()))
+                .collect();
+            (attributes, response.cookie)
+        }
+    };
+    let iv = DirSyncFlags::INCREMENTAL_VALUES;
+
+    let (first, cookie) = sync(Vec::new(), iv).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, "member;range=1-1");
+    assert_eq!(first[0].1.len(), 7);
+
+    let modify = ModifyRequest {
+        object: group.clone(),
+        changes: vec![
+            Change::new(ModifyOperation::Add, PartialAttribute::new("member", [ADMIN])),
+            Change::new(ModifyOperation::Delete, PartialAttribute::new("member", [user(1)])),
+        ],
+    };
+    client.modify(modify, Vec::new()).await.unwrap();
+    let (changed, _) = sync(cookie.clone(), iv).await;
+    assert_eq!(
+        changed,
+        [
+            (String::from("member;range=1-1"), vec![ADMIN.to_owned()]),
+            (String::from("member;range=0-0"), vec![user(1)]),
+        ]
+    );
+    // Without the flag, the whole attribute.
+    let (whole, _) = sync(cookie.clone(), DirSyncFlags::empty()).await;
+    assert_eq!(whole.len(), 1);
+    assert_eq!((whole[0].0.as_str(), whole[0].1.len()), ("member", 7));
+
+    // A value added then removed again counts as removed; a replace removes what it drops.
+    let modify = ModifyRequest {
+        object: group,
+        changes: vec![Change::new(
+            ModifyOperation::Replace,
+            PartialAttribute::new("member", [user(0)]),
+        )],
+    };
+    client.modify(modify, Vec::new()).await.unwrap();
+    let (replaced, _) = sync(cookie, iv).await;
+    assert_eq!(replaced.len(), 1, "{replaced:?}");
+    assert_eq!(replaced[0].0, "member;range=0-0");
+    let mut removed = replaced[0].1.clone();
+    removed.sort();
+    let mut expected: Vec<String> = [1, 2, 3, 4, 5, 6].into_iter().map(user).collect();
+    expected.push(ADMIN.to_owned());
+    expected.sort();
+    assert_eq!(removed, expected);
+    client.unbind().unwrap();
+}

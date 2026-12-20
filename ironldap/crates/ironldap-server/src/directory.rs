@@ -84,6 +84,28 @@ pub struct Directory {
     changes: BTreeMap<String, BTreeMap<String, u64>>,
     /// The deleted entries, in the order of their deletion.
     tombstones: Vec<Tombstone>,
+    /// For each entry (by key), the values added to and removed from its linked attributes, in order.
+    link_changes: BTreeMap<String, Vec<LinkChange>>,
+}
+
+/// The attributes whose values DirSync can return one by one (`LDAP_DIRSYNC_INCREMENTAL_VALUES`): forward
+/// links. This server knows `member`.
+pub(crate) const LINKED_ATTRIBUTES: [&str; 1] = ["member"];
+
+/// A value added to (`present`) or removed from a linked attribute, with the USN of the change.
+#[derive(Debug, Clone)]
+struct LinkChange {
+    attribute: String,
+    value: Vec<u8>,
+    present: bool,
+    usn: u64,
+}
+
+/// The values of one linked attribute that changed: those added, then those removed.
+#[derive(Debug, Default)]
+pub(crate) struct ValueChanges {
+    pub(crate) added: Vec<Vec<u8>>,
+    pub(crate) removed: Vec<Vec<u8>>,
 }
 
 /// What remains of a deleted entry, for DirSync: its DN, its object classes, and the USN of its deletion.
@@ -156,8 +178,60 @@ impl Directory {
     /// Records the creation of an entry: every attribute changes.
     fn touch_all(&mut self, key: &str, entry: &Entry) {
         self.changes.remove(key);
+        self.link_changes.remove(key);
         let names: Vec<String> = entry.attributes.iter().map(|a| a.attr_type.clone()).collect();
         self.touch(key, names.iter().map(String::as_str));
+        let empty = Entry {
+            dn: String::new(),
+            attributes: Vec::new(),
+        };
+        self.touch_links(key, &empty, entry);
+    }
+
+    /// Records, with the current USN, the values of linked attributes that `after` has and `before` had not,
+    /// and the other way around.
+    fn touch_links(&mut self, key: &str, before: &Entry, after: &Entry) {
+        let usn = self.usn;
+        for attribute in LINKED_ATTRIBUTES {
+            let (old, new) = (before.values(attribute), after.values(attribute));
+            let added = new.iter().filter(|v| !old.iter().any(|o| values_equal(o, v)));
+            let removed = old.iter().filter(|v| !new.iter().any(|n| values_equal(n, v)));
+            let changes: Vec<LinkChange> = added
+                .map(|v| (v, true))
+                .chain(removed.map(|v| (v, false)))
+                .map(|(value, present)| LinkChange {
+                    attribute: attribute.to_owned(),
+                    value: value.clone(),
+                    present,
+                    usn,
+                })
+                .collect();
+            if !changes.is_empty() {
+                self.link_changes.entry(key.to_owned()).or_default().extend(changes);
+            }
+        }
+    }
+
+    /// The values of `attribute` (linked) of the entry at `key` added or removed after `usn`: for each value,
+    /// its last change counts.
+    pub(crate) fn value_changes(&self, key: &str, attribute: &str, usn: u64) -> ValueChanges {
+        let mut last: Vec<&LinkChange> = Vec::new();
+        for change in self.link_changes.get(key).into_iter().flatten() {
+            if change.usn <= usn || !change.attribute.eq_ignore_ascii_case(attribute) {
+                continue;
+            }
+            last.retain(|c| !values_equal(&c.value, &change.value));
+            last.push(change);
+        }
+        let mut changes = ValueChanges::default();
+        for change in last {
+            if change.present {
+                changes.added.push(change.value.clone());
+            } else {
+                changes.removed.push(change.value.clone());
+            }
+        }
+        changes
     }
 
     /// The highest USN: every change so far.
@@ -287,6 +361,7 @@ impl Directory {
         }
         if let Some(entry) = self.entries.remove(&key) {
             self.changes.remove(&key);
+            self.link_changes.remove(&key);
             self.usn += 1;
             // A tombstone keeps the DN and the object classes ([MS-ADTS] 3.1.1.5.5.1.1 keeps more).
             let mut kept = vec![PartialAttribute::new("isDeleted", ["TRUE"])];
@@ -372,6 +447,9 @@ impl Directory {
             return Err(error(ResultCode::NOT_ALLOWED_ON_RDN, format!("{attr} holds the RDN")));
         }
         self.touch(&key, changes.iter().map(|c| c.modification.attr_type.as_str()));
+        if let Some(before) = self.entries.get(&key).cloned() {
+            self.touch_links(&key, &before, &entry);
+        }
         self.entries.insert(key, entry);
         Ok(())
     }
@@ -446,12 +524,18 @@ impl Directory {
                 if let Some(changes) = self.changes.remove(&child_key) {
                     self.changes.insert(new_child_key.clone(), changes);
                 }
+                if let Some(changes) = self.link_changes.remove(&child_key) {
+                    self.link_changes.insert(new_child_key.clone(), changes);
+                }
                 self.entries.insert(new_child_key, child);
             }
         }
         self.entries.remove(&key);
         if let Some(changes) = self.changes.remove(&key) {
             self.changes.insert(new_key.clone(), changes);
+        }
+        if let Some(changes) = self.link_changes.remove(&key) {
+            self.link_changes.insert(new_key.clone(), changes);
         }
         // A rename changes the naming attribute (this server keeps no `name`); DirSync shows the entry under its
         // new DN.
