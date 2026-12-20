@@ -5,8 +5,10 @@ use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    LoggedOnUser, OPNUM_WKSTA_GET_INFO, OPNUM_WKSTA_USER_ENUM, WKSSVC, WkstaInfo100, WkstaUserEnumResponse, error,
-    wksta_get_info_response, wksta_get_info_stub, wksta_user_enum_stub,
+    LoggedOnUser, OPNUM_GET_JOIN_INFORMATION, OPNUM_WKSTA_GET_INFO, OPNUM_WKSTA_TRANSPORT_ENUM, OPNUM_WKSTA_USER_ENUM,
+    WKSSVC, WkstaInfo100, WkstaTransportInfo0, WkstaUserEnumResponse, error, get_join_information_response,
+    get_join_information_stub, wksta_get_info_response, wksta_get_info_stub, wksta_transport_enum_response,
+    wksta_transport_enum_stub, wksta_user_enum_stub,
 };
 
 /// How much a user enumeration asks for at once.
@@ -73,6 +75,46 @@ impl<T: Transport> WkstClient<T> {
                 status => {
                     return Err(Error::Status {
                         operation: "NetrWkstaUserEnum",
+                        status,
+                    });
+                }
+            }
+        }
+    }
+
+    /// `NetrGetJoinInformation`: the name of the domain (NetBIOS) or workgroup the machine is joined to, and
+    /// the [`join_status`](crate::join_status).
+    pub async fn join_information(&self) -> Result<(Option<String>, u16)> {
+        let (syntax, stub) = self.call(OPNUM_GET_JOIN_INFORMATION, get_join_information_stub).await?;
+        let (name, status, error) = get_join_information_response(syntax, &stub)?;
+        if error != error::SUCCESS {
+            return Err(Error::Status {
+                operation: "NetrGetJoinInformation",
+                status: error,
+            });
+        }
+        Ok((name, status))
+    }
+
+    /// `NetrWkstaTransportEnum` at level 0: the transports the SMB client is bound to.
+    pub async fn transports(&self) -> Result<Vec<WkstaTransportInfo0>> {
+        let mut transports = Vec::new();
+        let mut resume = Some(0);
+        loop {
+            let (syntax, stub) = self
+                .call(OPNUM_WKSTA_TRANSPORT_ENUM, |s| {
+                    wksta_transport_enum_stub(s, PREFERRED_LENGTH, resume)
+                })
+                .await?;
+            let (page, next, status) = wksta_transport_enum_response(syntax, &stub)?;
+            let progressed = !page.is_empty();
+            transports.extend(page);
+            match status {
+                error::SUCCESS => return Ok(transports),
+                error::MORE_DATA if progressed => resume = next,
+                status => {
+                    return Err(Error::Status {
+                        operation: "NetrWkstaTransportEnum",
                         status,
                     });
                 }

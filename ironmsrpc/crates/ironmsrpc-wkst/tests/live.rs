@@ -5,7 +5,7 @@
 
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{Error, RpcClient, smb};
-use ironmsrpc_wkst::{PIPE, WKSSVC, WkstClient};
+use ironmsrpc_wkst::{PIPE, WKSSVC, WkstClient, join_status};
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
@@ -48,5 +48,9 @@ async fn info_and_users() {
         Err(Error::Status { status: 5, .. }) => {}
         Err(e) => panic!("NetrWkstaUserEnum: {e}"),
     }
+    let (joined, status) = wkst.join_information().await.expect("NetrGetJoinInformation");
+    assert_eq!(status, join_status::DOMAIN_NAME);
+    assert!(joined.is_some_and(|j| j.eq_ignore_ascii_case(&domain)));
+    let _transports = wkst.transports().await.expect("NetrWkstaTransportEnum");
     wkst.into_rpc().close().await.unwrap();
 }

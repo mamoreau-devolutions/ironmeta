@@ -1,7 +1,8 @@
 # ironmsrpc-wkst
 
 Read-only calls of the Workstation Service Remote Protocol ([MS-WKST], interface `wkssvc` v1.0) on top of
-IronMSRPC: `NetrWkstaGetInfo` (level 100) and `NetrWkstaUserEnum` (level 1, the logged-on users).
+IronMSRPC: `NetrWkstaGetInfo` (level 100) `NetrWkstaUserEnum` (level 1, the logged-on users),
+`NetrWkstaTransportEnum` (level 0) and `NetrGetJoinInformation` (the domain or workgroup joined).
 
 The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
 default), `WkstClient` makes the calls on an `ironmsrpc-tokio` connection, usually the `\PIPE\wkssvc` named

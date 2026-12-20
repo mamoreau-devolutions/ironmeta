@@ -59,13 +59,13 @@ over the `samr` named pipe, and those of `ironmsrpc-lsa` query the domain policy
 back and read who holds a privilege over the `lsarpc` named pipe, and those of `ironmsrpc-srvs` list the shares,
 read the server's information and clock, and find their own SMB session and tree connection over the `srvsvc`
 named pipe. The other interface crates test the same way over their named pipe, or over TCP for
-`ironmsrpc-drsr`: `ironmsrpc-wkst` reads the workstation information and the logged-on users, `ironmsrpc-rrp`
-walks and reads registry keys (retrying while RemoteRegistry starts on demand), `ironmsrpc-nrpc` locates a
-domain controller and lists the site and domain trusts, `ironmsrpc-even` reads the System event log backwards
-and by seeking, `ironmsrpc-tsch` lists task folders and tasks and reads a task's XML, `ironmsrpc-drsr` cracks
-names both ways and lists the domain controllers (on a domain controller only), `ironmsrpc-dssp` reads the
-machine role, and `ironmsrpc-tsts` lists the terminal sessions and their users. They pass without doing anything
-unless configured:
+`ironmsrpc-drsr`: `ironmsrpc-wkst` reads the workstation information, the logged-on users, the transports and
+the domain joined, `ironmsrpc-rrp` walks and reads registry keys (retrying while RemoteRegistry starts on
+demand), `ironmsrpc-nrpc` locates a domain controller and lists the site and domain trusts, `ironmsrpc-even`
+reads the System event log backwards and by seeking, `ironmsrpc-tsch` lists task folders and tasks and reads a
+task's XML, `ironmsrpc-drsr` cracks names both ways and lists the domain controllers (on a domain controller
+only), `ironmsrpc-dssp` reads the machine role, and `ironmsrpc-tsts` lists the terminal sessions and their
+users. They pass without doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -106,7 +106,7 @@ unless configured:
 | `ironmsrpc-samr` | [MS-SAMR] `samr`, read-only: domains, users, groups and aliases, lookups, memberships both ways |
 | `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`, read-only: domain information, name and SID translation, account rights |
 | `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`, read-only: shares, server information, time of day, sessions, connections |
-| `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users |
+| `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users, transports, join status |
 | `ironmsrpc-rrp` | [MS-RRP] `winreg`, read-only: open keys, query key information and values, enumerate subkeys and values |
 | `ironmsrpc-nrpc` | [MS-NRPC] Netlogon without a secure channel: locate a DC, the site, the domain trusts |
 | `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records |

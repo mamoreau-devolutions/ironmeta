@@ -58,3 +58,44 @@ fn responses() {
         assert_eq!(response.users[0].logon_server, "DC1");
     }
 }
+
+#[test]
+fn join_and_transports() {
+    use ironmsrpc_ndr::{NdrEncoder, NdrEnum, NdrSyntax, WideString};
+
+    use crate::{
+        WkstaTransportEnumStruct, WkstaTransportEnumUnion, WkstaTransportInfo0, WkstaTransportInfo0Container,
+        get_join_information_response, join_status, wksta_transport_enum_response,
+    };
+
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&Some(WideString::from("CONTOSO"))).unwrap();
+        e.write_value(&NdrEnum(join_status::DOMAIN_NAME)).unwrap();
+        e.write_value(&0u32).unwrap();
+        let (name, status, error) = get_join_information_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!(
+            (name.as_deref(), status, error),
+            (Some("CONTOSO"), join_status::DOMAIN_NAME, 0)
+        );
+
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&WkstaTransportEnumStruct {
+            level: 0,
+            info: WkstaTransportEnumUnion::Level0(Some(WkstaTransportInfo0Container {
+                entries_read: 1,
+                buffer: Some(vec![WkstaTransportInfo0 {
+                    transport_name: Some(WideString::from("\\Device\\NetBT_Tcpip_{0}")),
+                    transport_address: Some(WideString::from("00155D000001")),
+                    ..WkstaTransportInfo0::default()
+                }]),
+            })),
+        })
+        .unwrap();
+        e.write_value(&1u32).unwrap();
+        e.write_value(&None::<u32>).unwrap();
+        e.write_value(&0u32).unwrap();
+        let (transports, resume, error) = wksta_transport_enum_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!((transports.len(), resume, error), (1, None, 0));
+    }
+}

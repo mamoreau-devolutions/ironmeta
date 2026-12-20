@@ -1,7 +1,7 @@
 //! The stubs of read-only wkssvc methods ([MS-WKST] 3.2.4).
 
 use ironmsrpc_core::{DecodeResult, EncodeResult, Uuid};
-use ironmsrpc_ndr::{NdrDecoder, NdrEncoder, NdrSyntax, WideString, ndr_struct, ndr_union};
+use ironmsrpc_ndr::{NdrDecoder, NdrEncoder, NdrEnum, NdrSyntax, WideString, ndr_struct, ndr_union};
 use ironmsrpc_pdu::SyntaxId;
 
 /// `wkssvc` v1.0.
@@ -20,6 +20,18 @@ pub const PIPE: &str = "wkssvc";
 
 pub const OPNUM_WKSTA_GET_INFO: u16 = 0;
 pub const OPNUM_WKSTA_USER_ENUM: u16 = 2;
+pub const OPNUM_WKSTA_TRANSPORT_ENUM: u16 = 5;
+pub const OPNUM_GET_JOIN_INFORMATION: u16 = 20;
+
+/// `NETSETUP_JOIN_STATUS`.
+pub mod join_status {
+    pub const UNKNOWN: u16 = 0;
+    pub const UNJOINED: u16 = 1;
+    /// Joined to the workgroup named.
+    pub const WORKGROUP_NAME: u16 = 2;
+    /// Joined to the domain named (its NetBIOS name).
+    pub const DOMAIN_NAME: u16 = 3;
+}
 
 /// Win32 errors the methods return.
 pub mod error {
@@ -179,4 +191,97 @@ impl WkstaUserEnumResponse {
             error,
         })
     }
+}
+
+/// `NetrGetJoinInformation` request.
+pub fn get_join_information_stub(syntax: NdrSyntax) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&None::<WideString>)?;
+    Ok(e.into_inner())
+}
+
+/// `NetrGetJoinInformation` response: the domain or workgroup name, the [`join_status`] and the Win32 error.
+pub fn get_join_information_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Option<String>, u16, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let name: Option<WideString> = d.read_value()?;
+    let status: NdrEnum = d.read_value()?;
+    Ok((name.map(|n| n.0), status.0, d.read_value()?))
+}
+
+ndr_struct! {
+    /// `WKSTA_TRANSPORT_INFO_0`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct WkstaTransportInfo0 {
+        pub quality_of_service: u32,
+        pub number_of_vcs: u32,
+        /// `\Device\NetBT_Tcpip_{...}`, ...
+        pub transport_name: Option<WideString>,
+        /// The adapter's MAC address in hexadecimal.
+        pub transport_address: Option<WideString>,
+        pub wan_ish: u32,
+    }
+}
+
+ndr_struct! {
+    /// `WKSTA_TRANSPORT_INFO_0_CONTAINER`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct WkstaTransportInfo0Container {
+        pub entries_read: u32,
+        pub buffer: Option<Vec<WkstaTransportInfo0>>,
+    }
+}
+
+ndr_union! {
+    /// `WKSTA_TRANSPORT_ENUM_UNION`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum WkstaTransportEnumUnion: u32 {
+        0 => Level0(Option<WkstaTransportInfo0Container>),
+    }
+}
+
+impl Default for WkstaTransportEnumUnion {
+    fn default() -> Self {
+        Self::Level0(None)
+    }
+}
+
+ndr_struct! {
+    /// `WKSTA_TRANSPORT_ENUM_STRUCT`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct WkstaTransportEnumStruct {
+        pub level: u32,
+        pub info: WkstaTransportEnumUnion,
+    }
+}
+
+/// `NetrWkstaTransportEnum` request at level 0.
+pub fn wksta_transport_enum_stub(
+    syntax: NdrSyntax,
+    max_length: u32,
+    resume_handle: Option<u32>,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&WkstaTransportEnumStruct {
+        level: 0,
+        info: WkstaTransportEnumUnion::Level0(Some(WkstaTransportInfo0Container::default())),
+    })?;
+    e.write_value(&max_length)?;
+    e.write_value(&resume_handle)?;
+    Ok(e.into_inner())
+}
+
+/// `NetrWkstaTransportEnum` response: the transports, the resume handle and the Win32 error.
+pub fn wksta_transport_enum_response(
+    syntax: NdrSyntax,
+    stub: &[u8],
+) -> DecodeResult<(Vec<WkstaTransportInfo0>, Option<u32>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let info: WkstaTransportEnumStruct = d.read_value()?;
+    let _total: u32 = d.read_value()?;
+    let resume = d.read_value()?;
+    let error = d.read_value()?;
+    let WkstaTransportEnumUnion::Level0(container) = info.info;
+    Ok((container.and_then(|c| c.buffer).unwrap_or_default(), resume, error))
 }
