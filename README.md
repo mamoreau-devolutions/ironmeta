@@ -13,6 +13,7 @@ is updated once for all of them, and the same patterns apply everywhere.
 | [ironposh](ironposh) | PowerShell remoting ([MS-PSRP] over WinRM) (git submodule, see below) |
 | [sspi-rs](sspi-rs) | Windows authentication: NTLM, Kerberos, Negotiate, smart cards, LAPS (git submodule, see below) |
 | [ironrdp](ironrdp) | [IronRDP], the Remote Desktop Protocol: client, server, codecs, web client (git submodule, see below) |
+| [picky-rs](picky-rs) | ASN.1 (DER), X.509, PKCS, keys, signatures and hashes, Kerberos messages (git submodule, see below) |
 
 ## Layout
 
@@ -28,6 +29,7 @@ clippy.toml            clippy settings
 ironposh/              git submodule (Devolutions/ironposh, branch ironmeta)
 sspi-rs/               git submodule (Devolutions/sspi-rs, branch ironmeta)
 ironrdp/               git submodule (Devolutions/IronRDP, branch ironmeta)
+picky-rs/              git submodule (Devolutions/picky-rs, branch ironmeta)
 <project>/
   README.md            what the project does, how to test it, known limitations
   ARCHITECTURE.md      crate layering and design notes
@@ -38,9 +40,9 @@ ironrdp/               git submodule (Devolutions/IronRDP, branch ironmeta)
 
 ## Submodules
 
-[ironposh], [sspi-rs] and [IronRDP] remain their own repositories, with their own workspaces, lockfiles, lints and CI.
-They are git submodules that follow an `ironmeta` branch of each repository, so changes made from here go to
-that branch, never straight to `master`:
+[ironposh], [sspi-rs], [IronRDP] and [picky] remain their own repositories, with their own workspaces,
+lockfiles, lints and CI. They are git submodules that follow an `ironmeta` branch of each repository, so
+changes made from here go to that branch, never straight to `master`:
 
 ```sh
 git clone --recurse-submodules https://github.com/mamoreau-devolutions/ironmeta.git
@@ -59,8 +61,12 @@ submodule needs the same three files.
   `<project>-connector`), and I/O is a thin driver on top (`<project>-tokio`), re-exported by a meta crate
   named after the project.
 - **Cryptography**: no `ring` anywhere in the dependency graph (CI checks it). TLS is [rustls] 0.23.48 or
-  newer with the `aws-lc-rs` provider, which prefers post-quantum key exchange, or `native-tls`. Prefer
-  [picky] for X.509 and keys, and [sspi-rs] for NTLM, Kerberos and Negotiate.
+  newer with the `aws-lc-rs` provider, which prefers post-quantum key exchange, or `native-tls`.
+- **ASN.1, X.509 and crypto** come from [picky] for every project: `picky-asn1` and `picky-asn1-der` for
+  ASN.1 and DER, `picky` for certificates, keys, signatures and hashes, `picky-krb` for Kerberos messages.
+  Use RustCrypto crates only for what picky does not expose (MACs, AEAD ciphers), at the versions picky
+  already builds on, so the dependency tree has one copy of each. Do not add another ASN.1 or X.509 crate.
+- **Authentication** (NTLM, Kerberos, Negotiate, credentials, KDC proxies) goes through [sspi-rs].
 - **Dependencies**: `[workspace.dependencies]` holds internal crates and shared dev-dependencies only, each
   project in its own section. Public dependencies are declared in each crate, so they can move independently.
 - **Lints** are the workspace's (`[lints] workspace = true` in every crate), with warnings denied in CI.
