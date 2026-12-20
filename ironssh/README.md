@@ -13,7 +13,8 @@ signatures and the packet ciphers (ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC
 `gssapi-with-mic` (through sspi-rs) authentication, `exec`, flow-controlled channel data, `direct-tcpip`
 channels, and `tcpip-forward` with the `forwarded-tcpip` channels the server opens.
 `ironssh-tokio` is the async client on top: `Client::connect`, `exec` with standard output, standard error
-and exit status, any number of concurrent channels on one connection, local and remote port forwarding, and shells on pseudo-terminals.
+and exit status, any number of concurrent channels on one connection, local and remote port forwarding, shells on pseudo-terminals, and an SFTP client (`ironssh-sftp` holds the
+protocol).
 
 ## Planned scope
 
@@ -34,7 +35,8 @@ and exit status, any number of concurrent channels on one connection, local and 
 | `ironssh-pdu` | version exchange, binary packet framing, transport, authentication and connection messages |
 | `ironssh-crypto` | key exchange, host keys, ciphers, MACs |
 | `ironssh-connector` | sans-I/O key exchange, authentication and channels |
-| `ironssh-tokio` | Tokio client |
+| `ironssh-sftp` | SFTP version 3 messages and framing |
+| `ironssh-tokio` | Tokio client, SFTP client |
 | `ironssh` | meta crate |
 
 ## Live tests
@@ -60,7 +62,9 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   Remote port forwarding from a loopback port the server chooses to a service on the test machine, which
   PowerShell on the server connects to (so this one assumes a Windows server). Automatic rekeying with a
   128 KiB limit over 4 MiB of output and 256 KiB echoed through `findstr`. An interactive shell on a
-  pseudo-terminal, with a `window-change` and `exit`.
+  pseudo-terminal, with a `window-change` and `exit`. SFTP in a scratch directory of the user's home: a
+  file over 1 MiB written and read back twice at once, attributes, listing, ranged reads, rename, a missing
+  file, and cleanup.
 
 ```sh
 IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto -p ironssh-connector -p ironssh-tokio --test live

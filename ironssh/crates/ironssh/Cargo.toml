@@ -25,6 +25,7 @@ ironssh-core = { workspace = true } # public
 ironssh-pdu = { workspace = true } # public
 ironssh-crypto = { workspace = true } # public
 ironssh-connector = { workspace = true } # public
+ironssh-sftp = { workspace = true } # public
 ironssh-tokio = { workspace = true, optional = true } # public
 
 [lints]

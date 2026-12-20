@@ -1,0 +1,497 @@
+//! An SFTP (version 3) client over the `sftp` subsystem of a session channel.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use ironssh_sftp::{
+    DEFAULT_READ_LEN, FileAttributes, Hello, NameEntry, OpenFlags, PacketReader, Request, Response, StatusCode,
+    packet_type,
+};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{Channel, ChannelStream, TokioError, TokioResult};
+
+/// Requests kept in flight by [`SftpClient::read_file`] and [`SftpClient::write_file`].
+const PIPELINE: usize = 16;
+/// The size of each write of [`SftpClient::write_file`] and [`SftpFile::write_all`].
+const WRITE_CHUNK: usize = 32 * 1024;
+
+type ReplySender = oneshot::Sender<TokioResult<Response>>;
+type ReplyReceiver = oneshot::Receiver<TokioResult<Response>>;
+type PendingMap = Arc<Mutex<Option<HashMap<u32, ReplySender>>>>;
+
+fn protocol_error(reason: impl Into<String>) -> TokioError {
+    TokioError::Closed {
+        reason: Some(format!("SFTP: {}", reason.into())),
+    }
+}
+
+fn status_error(code: StatusCode, message: String) -> TokioError {
+    TokioError::Sftp { code, message }
+}
+
+/// An SFTP session. Clones share it, and requests from any of them run concurrently; the session ends when
+/// the last clone and file are dropped.
+#[derive(Debug, Clone)]
+pub struct SftpClient {
+    requests: mpsc::UnboundedSender<(Request, ReplySender)>,
+    version: u32,
+    extensions: Arc<Vec<(String, String)>>,
+}
+
+impl SftpClient {
+    /// Starts SFTP on a session channel: asks for the `sftp` subsystem and exchanges versions.
+    pub async fn start(mut channel: Channel) -> TokioResult<Self> {
+        channel.subsystem("sftp").await?;
+        Self::start_on(channel.into_stream()).await
+    }
+
+    /// Runs SFTP on a stream whose server side already speaks it (such as a channel running `sftp-server`).
+    pub async fn start_on(mut stream: ChannelStream) -> TokioResult<Self> {
+        stream
+            .write_all(&encode(Hello::init().encode_packet(packet_type::INIT))?)
+            .await?;
+        let mut reader = PacketReader::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let hello = loop {
+            if let Some(packet) = reader.next_packet().map_err(|e| protocol_error(e.to_string()))? {
+                break Hello::decode_packet(&packet, packet_type::VERSION)
+                    .map_err(|e| protocol_error(e.to_string()))?;
+            }
+            let n = stream.read(&mut buf).await?;
+            if n == 0 {
+                return Err(protocol_error("the server closed the subsystem before its version"));
+            }
+            reader.push(&buf[..n]);
+        };
+        if hello.version < 3 {
+            return Err(protocol_error(format!("unsupported version {}", hello.version)));
+        }
+
+        let pending: PendingMap = Arc::new(Mutex::new(Some(HashMap::new())));
+        let (requests, receiver) = mpsc::unbounded_channel();
+        let (read_half, write_half) = tokio::io::split(stream);
+        tokio::spawn(write_loop(write_half, receiver, Arc::clone(&pending)));
+        tokio::spawn(read_loop(read_half, reader, buf, pending));
+        Ok(Self {
+            requests,
+            version: hello.version,
+            extensions: Arc::new(hello.extensions),
+        })
+    }
+
+    /// The version the server announced (3 or more; the client speaks 3).
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// The extensions the server announced, such as `posix-rename@openssh.com`.
+    pub fn extensions(&self) -> &[(String, String)] {
+        &self.extensions
+    }
+
+    /// Queues a request; the reply comes on the receiver.
+    fn send(&self, request: Request) -> ReplyReceiver {
+        let (reply, receiver) = oneshot::channel();
+        // A closed session drops the sender, which the receiver reports as closed.
+        let _ = self.requests.send((request, reply));
+        receiver
+    }
+
+    async fn call(&self, request: Request) -> TokioResult<Response> {
+        wait(self.send(request)).await
+    }
+
+    async fn call_status(&self, request: Request) -> TokioResult<()> {
+        expect_ok(self.call(request).await?)
+    }
+
+    async fn call_attrs(&self, request: Request) -> TokioResult<FileAttributes> {
+        match self.call(request).await? {
+            Response::Attrs(attrs) => Ok(attrs),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn call_handle(&self, request: Request) -> TokioResult<Vec<u8>> {
+        match self.call(request).await? {
+            Response::Handle(handle) => Ok(handle),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn call_single_name(&self, request: Request) -> TokioResult<String> {
+        match self.call(request).await? {
+            Response::Name(mut names) if names.len() == 1 => Ok(names.remove(0).filename),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The canonical absolute form of `path` (`.` gives the working directory).
+    pub async fn realpath(&self, path: &str) -> TokioResult<String> {
+        self.call_single_name(Request::Realpath { path: path.to_owned() }).await
+    }
+
+    /// The attributes of `path`, following symbolic links.
+    pub async fn stat(&self, path: &str) -> TokioResult<FileAttributes> {
+        self.call_attrs(Request::Stat { path: path.to_owned() }).await
+    }
+
+    /// The attributes of `path` itself, even if it is a symbolic link.
+    pub async fn lstat(&self, path: &str) -> TokioResult<FileAttributes> {
+        self.call_attrs(Request::Lstat { path: path.to_owned() }).await
+    }
+
+    /// Changes the attributes of `path` (only the fields that are set).
+    pub async fn setstat(&self, path: &str, attrs: FileAttributes) -> TokioResult<()> {
+        self.call_status(Request::Setstat {
+            path: path.to_owned(),
+            attrs,
+        })
+        .await
+    }
+
+    /// The entries of a directory, without `.` and `..`.
+    pub async fn read_dir(&self, path: &str) -> TokioResult<Vec<NameEntry>> {
+        let handle = self.call_handle(Request::Opendir { path: path.to_owned() }).await?;
+        let mut entries = Vec::new();
+        let result = loop {
+            match self.call(Request::Readdir { handle: handle.clone() }).await {
+                Ok(Response::Name(names)) => entries.extend(
+                    names
+                        .into_iter()
+                        .filter(|entry| entry.filename != "." && entry.filename != ".."),
+                ),
+                Ok(Response::Status {
+                    code: StatusCode::EOF, ..
+                }) => break Ok(()),
+                Ok(other) => break Err(unexpected(other)),
+                Err(e) => break Err(e),
+            }
+        };
+        let closed = self.call_status(Request::Close { handle }).await;
+        result.and(closed)?;
+        Ok(entries)
+    }
+
+    pub async fn mkdir(&self, path: &str) -> TokioResult<()> {
+        self.call_status(Request::Mkdir {
+            path: path.to_owned(),
+            attrs: FileAttributes::default(),
+        })
+        .await
+    }
+
+    pub async fn rmdir(&self, path: &str) -> TokioResult<()> {
+        self.call_status(Request::Rmdir { path: path.to_owned() }).await
+    }
+
+    /// Removes a file.
+    pub async fn remove(&self, path: &str) -> TokioResult<()> {
+        self.call_status(Request::Remove { path: path.to_owned() }).await
+    }
+
+    /// Renames `from` to `to`; version 3 servers refuse if `to` exists.
+    pub async fn rename(&self, from: &str, to: &str) -> TokioResult<()> {
+        self.call_status(Request::Rename {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        })
+        .await
+    }
+
+    /// The target of a symbolic link.
+    pub async fn readlink(&self, path: &str) -> TokioResult<String> {
+        self.call_single_name(Request::Readlink { path: path.to_owned() }).await
+    }
+
+    /// Creates the symbolic link `link` pointing to `target`.
+    pub async fn symlink(&self, link: &str, target: &str) -> TokioResult<()> {
+        self.call_status(Request::Symlink {
+            link: link.to_owned(),
+            target: target.to_owned(),
+        })
+        .await
+    }
+
+    /// Opens a file.
+    pub async fn open(&self, path: &str, flags: OpenFlags) -> TokioResult<SftpFile> {
+        let handle = self
+            .call_handle(Request::Open {
+                path: path.to_owned(),
+                flags,
+                attrs: FileAttributes::default(),
+            })
+            .await?;
+        Ok(SftpFile {
+            client: self.clone(),
+            handle,
+            closed: false,
+        })
+    }
+
+    /// Reads a whole file, with several reads in flight.
+    pub async fn read_file(&self, path: &str) -> TokioResult<Vec<u8>> {
+        let file = self.open(path, OpenFlags::READ).await?;
+        let result = file.read_to_end().await;
+        let closed = file.close().await;
+        let data = result?;
+        closed?;
+        Ok(data)
+    }
+
+    /// Creates or truncates a file and writes `data` to it, with several writes in flight.
+    pub async fn write_file(&self, path: &str, data: &[u8]) -> TokioResult<()> {
+        let file = self
+            .open(path, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE)
+            .await?;
+        let result = file.write_all(0, data).await;
+        let closed = file.close().await;
+        result?;
+        closed
+    }
+}
+
+/// An open file of an [`SftpClient`]. Dropping it closes it without waiting for the answer.
+#[derive(Debug)]
+pub struct SftpFile {
+    client: SftpClient,
+    handle: Vec<u8>,
+    closed: bool,
+}
+
+impl SftpFile {
+    /// Reads up to `len` bytes at `offset`; `None` at the end of the file. Servers may return less than asked.
+    pub async fn read(&self, offset: u64, len: u32) -> TokioResult<Option<Vec<u8>>> {
+        data_or_eof(
+            self.client
+                .call(Request::Read {
+                    handle: self.handle.clone(),
+                    offset,
+                    len,
+                })
+                .await?,
+        )
+    }
+
+    /// Reads from the start to the end of the file, keeping several reads in flight. A short read is
+    /// completed with a read of the rest before the reads queued after it are used.
+    pub async fn read_to_end(&self) -> TokioResult<Vec<u8>> {
+        let mut data = Vec::new();
+        let mut next = 0u64;
+        let mut in_flight = VecDeque::new();
+        let read = |offset: u64, len: u32| {
+            let receiver = self.client.send(Request::Read {
+                handle: self.handle.clone(),
+                offset,
+                len,
+            });
+            (offset, len, receiver)
+        };
+        for _ in 0..PIPELINE {
+            in_flight.push_back(read(next, DEFAULT_READ_LEN));
+            next += u64::from(DEFAULT_READ_LEN);
+        }
+        while let Some((offset, len, receiver)) = in_flight.pop_front() {
+            let Some(chunk) = data_or_eof(wait(receiver).await?)? else {
+                // The end of the file: the reads queued after this one are past it.
+                break;
+            };
+            let got = u32::try_from(chunk.len()).map_err(|_| protocol_error("a read returned too much"))?;
+            if got > len {
+                return Err(protocol_error("a read returned more than asked"));
+            }
+            data.extend_from_slice(&chunk);
+            if got < len {
+                in_flight.push_front(read(offset + u64::from(got), len - got));
+            } else {
+                in_flight.push_back(read(next, DEFAULT_READ_LEN));
+                next += u64::from(DEFAULT_READ_LEN);
+            }
+        }
+        // Wait for the reads still in flight, so their replies do not outlive the handle.
+        for (_, _, receiver) in in_flight {
+            let _ = receiver.await;
+        }
+        Ok(data)
+    }
+
+    /// Writes `data` at `offset`, in one request (keep it under 32 KiB for every server).
+    pub async fn write(&self, offset: u64, data: &[u8]) -> TokioResult<()> {
+        self.client
+            .call_status(Request::Write {
+                handle: self.handle.clone(),
+                offset,
+                data: data.to_vec(),
+            })
+            .await
+    }
+
+    /// Writes all of `data` from `offset`, in 32 KiB pieces with several in flight.
+    pub async fn write_all(&self, offset: u64, data: &[u8]) -> TokioResult<()> {
+        let mut in_flight = VecDeque::new();
+        let mut result = Ok(());
+        for (i, chunk) in data.chunks(WRITE_CHUNK).enumerate() {
+            let position = offset + u64::try_from(i * WRITE_CHUNK).map_err(|_| protocol_error("offset overflow"))?;
+            in_flight.push_back(self.client.send(Request::Write {
+                handle: self.handle.clone(),
+                offset: position,
+                data: chunk.to_vec(),
+            }));
+            if in_flight.len() >= PIPELINE
+                && let Some(receiver) = in_flight.pop_front()
+            {
+                result = result.and(wait(receiver).await.and_then(expect_ok));
+            }
+        }
+        for receiver in in_flight {
+            result = result.and(wait(receiver).await.and_then(expect_ok));
+        }
+        result
+    }
+
+    /// The file's attributes.
+    pub async fn stat(&self) -> TokioResult<FileAttributes> {
+        self.client
+            .call_attrs(Request::Fstat {
+                handle: self.handle.clone(),
+            })
+            .await
+    }
+
+    /// Closes the file and waits for the server's answer.
+    pub async fn close(mut self) -> TokioResult<()> {
+        self.closed = true;
+        self.client
+            .call_status(Request::Close {
+                handle: core::mem::take(&mut self.handle),
+            })
+            .await
+    }
+}
+
+impl Drop for SftpFile {
+    fn drop(&mut self) {
+        if !self.closed {
+            drop(self.client.send(Request::Close {
+                handle: core::mem::take(&mut self.handle),
+            }));
+        }
+    }
+}
+
+fn encode(packet: ironssh_sftp::EncodeResult<Vec<u8>>) -> TokioResult<Vec<u8>> {
+    packet.map_err(|e| protocol_error(e.to_string()))
+}
+
+async fn wait(receiver: ReplyReceiver) -> TokioResult<Response> {
+    receiver.await.map_err(|_| TokioError::closed())?
+}
+
+fn expect_ok(response: Response) -> TokioResult<()> {
+    match response {
+        Response::Status {
+            code: StatusCode::OK, ..
+        } => Ok(()),
+        other => Err(unexpected(other)),
+    }
+}
+
+fn data_or_eof(response: Response) -> TokioResult<Option<Vec<u8>>> {
+    match response {
+        Response::Data(data) => Ok(Some(data)),
+        Response::Status {
+            code: StatusCode::EOF, ..
+        } => Ok(None),
+        other => Err(unexpected(other)),
+    }
+}
+
+/// A status is the server's error; anything else is a protocol error.
+fn unexpected(response: Response) -> TokioError {
+    match response {
+        Response::Status { code, message, .. } => status_error(code, message),
+        other => protocol_error(format!("unexpected response {other:?}")),
+    }
+}
+
+/// Sends the requests, registering each reply before its request leaves.
+async fn write_loop(
+    mut writer: tokio::io::WriteHalf<ChannelStream>,
+    mut requests: mpsc::UnboundedReceiver<(Request, ReplySender)>,
+    pending: PendingMap,
+) {
+    let mut next_id = 0u32;
+    while let Some((request, reply)) = requests.recv().await {
+        let id = next_id;
+        next_id = next_id.wrapping_add(1);
+        let packet = match encode(request.encode_packet(id)) {
+            Ok(packet) => packet,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                continue;
+            }
+        };
+        {
+            let mut guard = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(map) = guard.as_mut() else {
+                // The read side ended: the session is over.
+                let _ = reply.send(Err(TokioError::closed()));
+                continue;
+            };
+            map.insert(id, reply);
+        }
+        if writer.write_all(&packet).await.is_err() {
+            break;
+        }
+    }
+    // Every handle is gone (or the stream failed): send EOF, which ends the server's subsystem.
+    let _ = writer.shutdown().await;
+}
+
+/// Reads the replies and hands each to its request; when the stream ends, fails whatever is still waiting.
+async fn read_loop(
+    mut reader_half: tokio::io::ReadHalf<ChannelStream>,
+    mut reader: PacketReader,
+    mut buf: Vec<u8>,
+    pending: PendingMap,
+) {
+    let reason = 'outer: loop {
+        loop {
+            match reader.next_packet() {
+                Ok(Some(packet)) => match Response::decode_packet(&packet) {
+                    Ok((id, response)) => {
+                        let reply = pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_mut()
+                            .and_then(|map| map.remove(&id));
+                        match reply {
+                            Some(reply) => {
+                                let _ = reply.send(Ok(response));
+                            }
+                            None => break 'outer format!("a reply to unknown request {id}"),
+                        }
+                    }
+                    Err(e) => break 'outer e.to_string(),
+                },
+                Ok(None) => break,
+                Err(e) => break 'outer e.to_string(),
+            }
+        }
+        match reader_half.read(&mut buf).await {
+            Ok(0) => break "the server ended the subsystem".to_owned(),
+            Ok(n) => reader.push(&buf[..n]),
+            Err(e) => break e.to_string(),
+        }
+    };
+    let waiting = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or_default();
+    for (_, reply) in waiting {
+        let _ = reply.send(Err(protocol_error(reason.clone())));
+    }
+}

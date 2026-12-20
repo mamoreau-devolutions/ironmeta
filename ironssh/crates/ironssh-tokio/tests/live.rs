@@ -411,3 +411,56 @@ async fn shell_on_a_pty() {
         .expect("the shell exits")
         .expect("read");
 }
+
+/// SFTP in a scratch directory of the user's home: a file over a megabyte written and read back (twice at
+/// once), its attributes, the directory listing, ranged reads, a rename, a missing file, then cleanup.
+#[tokio::test]
+async fn sftp_round_trip() {
+    use ironssh_tokio::{OpenFlags, StatusCode};
+
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let client = Client::connect(&server, config).await.expect("connect");
+    let sftp = client.sftp().await.expect("sftp");
+    assert!(sftp.version() >= 3);
+    let home = sftp.realpath(".").await.expect("realpath");
+    assert!(!home.is_empty());
+    let dir = format!("ironssh-sftp-test-{}", std::process::id());
+    sftp.mkdir(&dir).await.expect("mkdir");
+
+    let data: Vec<u8> = (0..1024 * 1024 + 123).map(|i: u32| (i % 251) as u8).collect();
+    let file = format!("{dir}/data.bin");
+    sftp.write_file(&file, &data).await.expect("write_file");
+    let other = sftp.clone();
+    let (a, b) = tokio::join!(sftp.read_file(&file), other.read_file(&file));
+    assert!(a.expect("read_file") == data);
+    assert!(b.expect("read_file") == data);
+    let attrs = sftp.stat(&file).await.expect("stat");
+    assert_eq!(attrs.size, Some(data.len() as u64));
+    assert!(attrs.is_file());
+    assert!(sftp.stat(&dir).await.expect("stat").is_dir());
+
+    let listing = sftp.read_dir(&dir).await.expect("read_dir");
+    assert_eq!(listing.len(), 1);
+    assert_eq!(listing[0].filename, "data.bin");
+
+    let handle = sftp.open(&file, OpenFlags::READ).await.expect("open");
+    assert_eq!(
+        handle.read(1000, 10).await.expect("read").expect("data"),
+        data[1000..1010]
+    );
+    assert_eq!(handle.read(data.len() as u64, 10).await.expect("read"), None);
+    assert_eq!(handle.stat().await.expect("fstat").size, Some(data.len() as u64));
+    handle.close().await.expect("close");
+
+    let renamed = format!("{dir}/renamed.bin");
+    sftp.rename(&file, &renamed).await.expect("rename");
+    match sftp.stat(&file).await {
+        Err(TokioError::Sftp { code, .. }) => assert_eq!(code, StatusCode::NO_SUCH_FILE),
+        other => panic!("{other:?}"),
+    }
+    sftp.remove(&renamed).await.expect("remove");
+    sftp.rmdir(&dir).await.expect("rmdir");
+    assert!(sftp.stat(&dir).await.is_err());
+}

@@ -1434,6 +1434,7 @@ dependencies = [
  "ironssh-core",
  "ironssh-crypto",
  "ironssh-pdu",
+ "ironssh-sftp",
  "ironssh-tokio",
 ]
 
@@ -1484,11 +1485,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironssh-sftp"
+version = "0.1.0"
+dependencies = [
+ "ironssh-core",
+]
+
+[[package]]
 name = "ironssh-tokio"
 version = "0.1.0"
 dependencies = [
  "ironssh-connector",
  "ironssh-pdu",
+ "ironssh-sftp",
  "tokio",
 ]
 
@@ -1529,6 +1538,7 @@ dependencies = [
 name = "ironwmi-tokio"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "ironmsrpc-tokio",
  "ironwmi-connector",
  "ironwmi-pdu",

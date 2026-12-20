@@ -1,0 +1,17 @@
+# ironssh-sftp
+
+The SSH File Transfer Protocol, version 3 ([draft-ietf-secsh-filexfer-02]), the version OpenSSH (Windows
+included) speaks, without I/O:
+
+- `Init` / `Version` with extensions, `Request` (open, read, write, stat, directories, rename, links, ...)
+  and `Response` (status, handle, data, name, attributes), each framed with its length and request id.
+- `FileAttributes` with the optional fields of version 3, `OpenFlags`, `StatusCode`.
+- `PacketReader` cuts a byte stream into packets, with a size limit.
+
+The I/O lives in `ironssh-tokio` (`SftpClient`), which runs it over the `sftp` subsystem of a session
+channel.
+
+OpenSSH sends the two paths of `SSH_FXP_SYMLINK` in the reverse of the draft's order (target first);
+`Request::Symlink` follows OpenSSH, which is what servers expect in practice.
+
+[draft-ietf-secsh-filexfer-02]: https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02

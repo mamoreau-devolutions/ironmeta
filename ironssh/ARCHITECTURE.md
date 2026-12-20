@@ -125,6 +125,12 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   channels; dropping it sends `cancel-tcpip-forward`); the driver routes each forwarded channel to the
   listener of its port and closes it if that listener is gone. `forward_remote_to` joins each one to a new
   TCP connection to a local target.
+- SFTP (`SftpClient`, on the `sftp` subsystem): after the version exchange, a writer task assigns request
+  ids and registers each reply sender before the request leaves, and a reader task hands each response to
+  its sender, so any number of requests from any clone run at once. Separate tasks keep reading while a
+  write waits for window. `read_file` / `write_file` keep 16 requests of 32 KiB in flight; a short read is
+  completed with a read of the rest before the next queued one is used. A status other than OK is
+  `TokioError::Sftp`.
 - `Channel::request` with `want_reply` waits for the answer and keeps the events that arrive meanwhile for
   `next_event`. Dropping a `Channel` closes it; the connection ends when the last handle is dropped.
 - Errors that end the connection reach the authentication caller directly and later callers as

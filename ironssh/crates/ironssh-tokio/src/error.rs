@@ -20,6 +20,11 @@ pub enum TokioError {
         reason: u32,
         description: String,
     },
+    /// The SFTP server answered with an error status (no such file, permission denied, ...).
+    Sftp {
+        code: ironssh_sftp::StatusCode,
+        message: String,
+    },
 }
 
 impl TokioError {
@@ -39,6 +44,8 @@ impl fmt::Display for TokioError {
             Self::ChannelOpenFailed { reason, description } => {
                 write!(f, "the server refused to open the channel ({reason}): {description}")
             }
+            Self::Sftp { code, message } if message.is_empty() => write!(f, "SFTP: {code}"),
+            Self::Sftp { code, message } => write!(f, "SFTP: {code}: {message}"),
         }
     }
 }

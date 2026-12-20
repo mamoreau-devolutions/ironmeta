@@ -19,6 +19,7 @@ doctest = false
 [dependencies]
 ironssh-connector = { workspace = true } # public
 ironssh-pdu = { workspace = true } # public
+ironssh-sftp = { workspace = true } # public
 tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros"] }
 
 [dev-dependencies]

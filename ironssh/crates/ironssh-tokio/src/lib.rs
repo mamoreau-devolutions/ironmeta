@@ -2,6 +2,7 @@
 
 mod driver;
 mod error;
+mod sftp;
 mod stream;
 
 use std::collections::VecDeque;
@@ -14,6 +15,8 @@ pub use ironssh_connector::{
 use std::net::SocketAddr;
 
 use ironssh_pdu::{ChannelRequestKind, ChannelType, PtyRequest, TerminalModes};
+pub use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, StatusCode};
+pub use sftp::{SftpClient, SftpFile};
 pub use stream::ChannelStream;
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{mpsc, oneshot};
@@ -215,6 +218,11 @@ impl Client {
             buffered: VecDeque::new(),
             closed: false,
         })
+    }
+
+    /// Starts an SFTP session on a new channel.
+    pub async fn sftp(&self) -> TokioResult<SftpClient> {
+        SftpClient::start(self.open_session().await?).await
     }
 
     /// Runs `command` on a new session channel and collects its output.

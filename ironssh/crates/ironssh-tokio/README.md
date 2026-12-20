@@ -23,4 +23,7 @@ connector; `Client` and `Channel` are handles that talk to it.
 
 The `exec` example runs one command, with the server and credentials taken from environment variables.
 
-Planned: SFTP.
+- SFTP: `Client::sftp` (or `SftpClient::start` on a channel) gives a cloneable `SftpClient`: `stat`,
+  `lstat`, `setstat`, `realpath`, `read_dir`, `mkdir`, `rmdir`, `remove`, `rename`, `readlink`, `symlink`,
+  `read_file` / `write_file` with pipelined requests, and `open` for an `SftpFile` (ranged `read` / `write`,
+  `stat`, `close`).
