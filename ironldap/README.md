@@ -30,13 +30,15 @@ thin driver on top.
 ## Testing
 
 ```sh
-cargo test -p ironldap-core -p ironldap-pdu -p ironldap-connector -p ironldap-tokio
+cargo test -p ironldap-core -p ironldap-pdu -p ironldap-connector -p ironldap-tokio -p ironldap-server
 ```
 
 The tests encode and decode known wire vectors (RFC 4511 and RFC 4515 examples, Active Directory encodings),
 round-trip every operation and control, run the bind state machine against scripted responses, and run the
 Tokio client against a scripted in-memory server (multiplexing, paged searches, abandon, Notice of
-Disconnection).
+Disconnection). `ironldap-server`'s tests run the client end to end against the test server, over TCP: simple
+binds and rebinds, searches with every scope and Active Directory's bitwise filters, the size limit, paged
+searches, ranged retrieval, and every write operation.
 
 Live tests run the connector against an Active Directory domain controller over a blocking socket: the
 rootDSE, NTLM and Kerberos (`GSS-SPNEGO` and `GSSAPI`) and Sicily NTLM binds with a sealing layer (and a paged search through it), a wrong password,
@@ -58,7 +60,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 ## Planned scope
 
 - Authentication: the system security library on other platforms (GSSAPI on Linux and macOS)
-- A test server for self-tests, and integration tests against a Samba AD domain controller
+- Integration tests against a Samba AD domain controller; SASL binds in the test server
 
 ## Crates
 
@@ -69,6 +71,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 | `ironldap-connector` | sans-I/O bind, SASL security layer, StartTLS and rootDSE |
 | `ironldap-tokio` | Tokio client: transports, multiplexing, searches |
 | `ironldap` | meta crate: re-exports the crates above |
+| `ironldap-server` | in-memory LDAP server for end-to-end tests of clients |
 
 ## License
 

@@ -1,0 +1,548 @@
+//! The server: accepts connections and answers each one's requests in order.
+
+use std::io;
+use std::sync::{Arc, PoisonError, RwLock};
+
+use ironldap_pdu::ad::LDAP_SERVER_RANGE_OPTION_OID;
+use ironldap_pdu::controls::{PAGED_RESULTS_OID, PagedResults};
+use ironldap_pdu::extended::{NOTICE_OF_DISCONNECTION_OID, WHO_AM_I_OID};
+use ironldap_pdu::{
+    Authentication, BindRequest, BindResponse, Control, ExtendedRequest, ExtendedResponse, LdapMessage, LdapResult,
+    PartialAttribute, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope, ValueRange, decode_exact,
+    encode_vec, find_control, message_len,
+};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::TcpListener;
+
+use crate::directory::{Directory, Entry};
+use crate::{dn, matching};
+
+/// The attribute that holds a user's password for simple binds; never returned by searches.
+pub const PASSWORD_ATTRIBUTE: &str = "userPassword";
+
+/// How the server behaves.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// The most values of one attribute a search returns before it switches to ranged retrieval ([MS-ADTS]
+    /// 3.1.1.3.1.3.3); `MaxValRange`, 1500 in Active Directory.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub max_value_range: u32,
+    /// The most entries a search returns (`MaxPageSize` for paged searches).
+    pub size_limit: u32,
+    /// Whether an anonymous client may search; writes always need a simple bind.
+    pub anonymous_search: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            max_value_range: 1500,
+            size_limit: 1000,
+            anonymous_search: true,
+        }
+    }
+}
+
+/// An in-memory LDAP server.
+#[derive(Debug, Clone)]
+pub struct Server {
+    directory: Arc<RwLock<Directory>>,
+    config: Arc<ServerConfig>,
+}
+
+impl Server {
+    pub fn new(directory: Directory, config: ServerConfig) -> Self {
+        Self {
+            directory: Arc::new(RwLock::new(directory)),
+            config: Arc::new(config),
+        }
+    }
+
+    /// Runs `f` on the directory, to look at it or change it from outside LDAP.
+    pub fn with_directory<T>(&self, f: impl FnOnce(&mut Directory) -> T) -> T {
+        f(&mut self.directory.write().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Accepts connections until the listener fails, each served by its own task.
+    pub async fn listen(&self, listener: TcpListener) -> io::Result<()> {
+        loop {
+            let (stream, peer) = listener.accept().await?;
+            let server = self.clone();
+            tokio::spawn(async move {
+                if let Err(error) = server.serve(stream).await {
+                    tracing::debug!(%peer, %error, "connection ended");
+                }
+            });
+        }
+    }
+
+    /// Serves one connection until the client unbinds or closes it.
+    pub async fn serve<S>(&self, mut stream: S) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut connection = Connection {
+            server: self,
+            bound: None,
+        };
+        let mut buf = Vec::new();
+        loop {
+            let len = match message_len(&buf) {
+                Ok(len) if buf.len() >= len => len,
+                _ => {
+                    if stream.read_buf(&mut buf).await? == 0 {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
+            let message: LdapMessage = match decode_exact(&buf[..len]) {
+                Ok(message) => message,
+                Err(error) => {
+                    let notice = ExtendedResponse {
+                        result: LdapResult::new(ResultCode::PROTOCOL_ERROR, error.to_string()),
+                        response_name: Some(NOTICE_OF_DISCONNECTION_OID.to_owned()),
+                        response_value: None,
+                    };
+                    write(&mut stream, LdapMessage::new(0, ProtocolOp::ExtendedResponse(notice))).await?;
+                    return Ok(());
+                }
+            };
+            buf.drain(..len);
+            if matches!(message.protocol_op, ProtocolOp::UnbindRequest) {
+                return Ok(());
+            }
+            for response in connection.handle(message) {
+                write(&mut stream, response).await?;
+            }
+        }
+    }
+
+    fn read<T>(&self, f: impl FnOnce(&Directory) -> T) -> T {
+        f(&self.directory.read().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+async fn write<S: AsyncWrite + Unpin>(stream: &mut S, message: LdapMessage) -> io::Result<()> {
+    let bytes = encode_vec(&message).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    stream.write_all(&bytes).await?;
+    stream.flush().await
+}
+
+struct Connection<'a> {
+    server: &'a Server,
+    /// The DN of the bound user; `None` when anonymous.
+    bound: Option<String>,
+}
+
+fn reply(id: u32, op: ProtocolOp) -> Vec<LdapMessage> {
+    vec![LdapMessage::new(id, op)]
+}
+
+fn outcome(result: Result<(), LdapResult>) -> LdapResult {
+    result.err().unwrap_or_else(LdapResult::success)
+}
+
+impl Connection<'_> {
+    fn handle(&mut self, message: LdapMessage) -> Vec<LdapMessage> {
+        let id = message.message_id;
+        let controls = message.controls;
+        if let Some(control) = controls
+            .iter()
+            .find(|c| c.criticality && !is_supported(&c.control_type))
+        {
+            let result = LdapResult::new(
+                ResultCode::UNAVAILABLE_CRITICAL_EXTENSION,
+                format!("unsupported critical control {}", control.control_type),
+            );
+            return match response_op(&message.protocol_op, result) {
+                Some(op) => reply(id, op),
+                None => Vec::new(),
+            };
+        }
+        match message.protocol_op {
+            ProtocolOp::BindRequest(request) => reply(id, ProtocolOp::BindResponse(self.bind(&request))),
+            ProtocolOp::SearchRequest(request) => self.search(id, &request, &controls),
+            ProtocolOp::AddRequest(request) => {
+                let result = self.write(|d| d.add(&request.entry, request.attributes));
+                reply(id, ProtocolOp::AddResponse(result))
+            }
+            ProtocolOp::DelRequest(request) => {
+                let result = self.write(|d| d.delete(&request.entry));
+                reply(id, ProtocolOp::DelResponse(result))
+            }
+            ProtocolOp::ModifyRequest(request) => {
+                let result = self.write(|d| d.modify(&request.object, &request.changes));
+                reply(id, ProtocolOp::ModifyResponse(result))
+            }
+            ProtocolOp::ModifyDnRequest(request) => {
+                let result = self.write(|d| {
+                    d.modify_dn(
+                        &request.entry,
+                        &request.new_rdn,
+                        request.delete_old_rdn,
+                        request.new_superior.as_deref(),
+                    )
+                });
+                reply(id, ProtocolOp::ModifyDnResponse(result))
+            }
+            ProtocolOp::CompareRequest(request) => {
+                let result = if self.may_read() {
+                    match self.server.read(|d| {
+                        d.compare(
+                            &request.entry,
+                            &request.ava.attribute_desc,
+                            &request.ava.assertion_value,
+                        )
+                    }) {
+                        Ok(true) => LdapResult::new(ResultCode::COMPARE_TRUE, ""),
+                        Ok(false) => LdapResult::new(ResultCode::COMPARE_FALSE, ""),
+                        Err(result) => result,
+                    }
+                } else {
+                    insufficient_access()
+                };
+                reply(id, ProtocolOp::CompareResponse(result))
+            }
+            ProtocolOp::ExtendedRequest(request) => reply(id, ProtocolOp::ExtendedResponse(self.extended(&request))),
+            // Requests are answered in order, so there is nothing left to abandon.
+            ProtocolOp::AbandonRequest(_) | ProtocolOp::UnbindRequest => Vec::new(),
+            ProtocolOp::BindResponse(_)
+            | ProtocolOp::SearchResultEntry(_)
+            | ProtocolOp::SearchResultDone(_)
+            | ProtocolOp::SearchResultReference(_)
+            | ProtocolOp::ModifyResponse(_)
+            | ProtocolOp::AddResponse(_)
+            | ProtocolOp::DelResponse(_)
+            | ProtocolOp::ModifyDnResponse(_)
+            | ProtocolOp::CompareResponse(_)
+            | ProtocolOp::ExtendedResponse(_)
+            | ProtocolOp::IntermediateResponse(_) => Vec::new(),
+        }
+    }
+
+    fn may_read(&self) -> bool {
+        self.bound.is_some() || self.server.config.anonymous_search
+    }
+
+    fn write(&self, f: impl FnOnce(&mut Directory) -> Result<(), LdapResult>) -> LdapResult {
+        if self.bound.is_none() {
+            return insufficient_access();
+        }
+        outcome(self.server.with_directory(f))
+    }
+
+    fn bind(&mut self, request: &BindRequest) -> BindResponse {
+        let result = self.simple_bind(request);
+        BindResponse {
+            result,
+            server_sasl_creds: None,
+        }
+    }
+
+    fn simple_bind(&mut self, request: &BindRequest) -> LdapResult {
+        // A bind, failed or not, first makes the connection anonymous.
+        self.bound = None;
+        if request.version != 3 {
+            return LdapResult::new(ResultCode::PROTOCOL_ERROR, "only LDAP version 3 is supported");
+        }
+        let Authentication::Simple(password) = &request.authentication else {
+            return LdapResult::new(ResultCode::AUTH_METHOD_NOT_SUPPORTED, "only simple binds are supported");
+        };
+        match (request.name.is_empty(), password.is_empty()) {
+            (true, true) => return LdapResult::success(),
+            (false, true) => {
+                return LdapResult::new(
+                    ResultCode::UNWILLING_TO_PERFORM,
+                    "unauthenticated binds are not allowed",
+                );
+            }
+            _ => {}
+        }
+        let user = self.server.read(|d| {
+            d.get(&request.name)
+                .filter(|entry| entry.values(PASSWORD_ATTRIBUTE).iter().any(|v| v == password))
+                .map(|entry| entry.dn.clone())
+        });
+        match user {
+            Some(dn) => {
+                self.bound = Some(dn);
+                LdapResult::success()
+            }
+            None => LdapResult::new(ResultCode::INVALID_CREDENTIALS, "invalid credentials"),
+        }
+    }
+
+    fn extended(&self, request: &ExtendedRequest) -> ExtendedResponse {
+        if request.request_name == WHO_AM_I_OID {
+            let identity = self.bound.as_ref().map(|dn| format!("dn:{dn}")).unwrap_or_default();
+            return ExtendedResponse {
+                result: LdapResult::success(),
+                response_name: None,
+                response_value: Some(identity.into_bytes()),
+            };
+        }
+        ExtendedResponse {
+            result: LdapResult::new(
+                ResultCode::PROTOCOL_ERROR,
+                format!("unsupported extended operation {}", request.request_name),
+            ),
+            response_name: None,
+            response_value: None,
+        }
+    }
+
+    fn search(&self, id: u32, request: &SearchRequest, controls: &[Control]) -> Vec<LdapMessage> {
+        let done = |result: LdapResult, controls: Vec<Control>| {
+            LdapMessage::new(id, ProtocolOp::SearchResultDone(result)).with_controls(controls)
+        };
+        if !self.may_read() {
+            return vec![done(insufficient_access(), Vec::new())];
+        }
+        let paged = match find_control::<PagedResults>(controls) {
+            Ok(paged) => paged,
+            Err(error) => {
+                return vec![done(
+                    LdapResult::new(ResultCode::PROTOCOL_ERROR, error.to_string()),
+                    Vec::new(),
+                )];
+            }
+        };
+        let config = &self.server.config;
+        let entries = match self.server.read(|d| self.select(d, request)) {
+            Ok(entries) => entries,
+            Err(result) => return vec![done(result, Vec::new())],
+        };
+
+        let mut messages = Vec::new();
+        let Some(paged) = paged else {
+            let limit = match request.size_limit {
+                0 => config.size_limit,
+                limit => limit.min(config.size_limit),
+            };
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            let exceeded = entries.len() > limit;
+            messages.extend(entries.into_iter().take(limit).map(|e| entry_message(id, e)));
+            let result = if exceeded {
+                LdapResult::new(ResultCode::SIZE_LIMIT_EXCEEDED, "size limit exceeded")
+            } else {
+                LdapResult::success()
+            };
+            messages.push(done(result, Vec::new()));
+            return messages;
+        };
+
+        // The cookie is the offset of the next page; the result set is computed again for each page.
+        let offset = match paged.cookie.as_slice() {
+            [] => 0,
+            cookie => match <[u8; 4]>::try_from(cookie) {
+                Ok(bytes) => usize::try_from(u32::from_be_bytes(bytes)).unwrap_or(usize::MAX),
+                Err(_) => {
+                    let result = LdapResult::new(ResultCode::UNWILLING_TO_PERFORM, "invalid paged results cookie");
+                    return vec![done(result, Vec::new())];
+                }
+            },
+        };
+        let total = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+        let page = paged.size.clamp(1, config.size_limit.max(1));
+        let page = usize::try_from(page).unwrap_or(usize::MAX);
+        let end = if paged.size == 0 {
+            // A size of 0 ends the paged search.
+            entries.len()
+        } else {
+            offset.saturating_add(page).min(entries.len())
+        };
+        if paged.size > 0 {
+            messages.extend(
+                entries
+                    .into_iter()
+                    .skip(offset)
+                    .take(end.saturating_sub(offset))
+                    .map(|e| entry_message(id, e)),
+            );
+        }
+        let cookie = if end < usize::try_from(total).unwrap_or(usize::MAX) {
+            u32::try_from(end).unwrap_or(u32::MAX).to_be_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        let response = PagedResults { size: total, cookie };
+        match Control::from_value(&response, false) {
+            Ok(control) => messages.push(done(LdapResult::success(), vec![control])),
+            Err(error) => messages.push(done(
+                LdapResult::new(ResultCode::OPERATIONS_ERROR, error.to_string()),
+                Vec::new(),
+            )),
+        }
+        messages
+    }
+
+    /// The entries a search returns, with the attributes it asks for.
+    fn select(&self, directory: &Directory, request: &SearchRequest) -> Result<Vec<SearchResultEntry>, LdapResult> {
+        let Some(base) = dn::normalize(&request.base_object) else {
+            return Err(LdapResult::new(
+                ResultCode::INVALID_DN_SYNTAX,
+                format!("invalid DN: {}", request.base_object),
+            ));
+        };
+        if base.is_empty() && request.scope == SearchScope::BaseObject {
+            let root = root_dse(directory);
+            return Ok(matching::matches(&request.filter, &root)
+                .then(|| self.project(&root, request))
+                .into_iter()
+                .collect());
+        }
+        if !base.is_empty() && directory.entry_by_key(&base).is_none() {
+            return Err(directory.no_such_object(&base, &request.base_object));
+        }
+        let depth = dn::rdns(&base).len();
+        Ok(directory
+            .subtree(&base)
+            .filter(|(key, _)| {
+                let below = dn::rdns(key).len() - depth;
+                match request.scope {
+                    SearchScope::BaseObject => below == 0,
+                    SearchScope::SingleLevel => below == 1,
+                    _ => true,
+                }
+            })
+            .filter(|(_, entry)| matching::matches(&request.filter, entry))
+            .map(|(_, entry)| self.project(entry, request))
+            .collect())
+    }
+
+    /// The attributes of `entry` that the search asks for, cut to ranges of values.
+    fn project(&self, entry: &Entry, request: &SearchRequest) -> SearchResultEntry {
+        let max = self.server.config.max_value_range.max(1);
+        let all = request.attributes.is_empty() || request.attributes.iter().any(|a| a == "*" || a == "+");
+        let mut attributes = Vec::new();
+        for attribute in &entry.attributes {
+            if attribute.attr_type.eq_ignore_ascii_case(PASSWORD_ATTRIBUTE) {
+                continue;
+            }
+            let asked = request.attributes.iter().find_map(|asked| {
+                if asked.eq_ignore_ascii_case(&attribute.attr_type) {
+                    return Some(ValueRange::from(0));
+                }
+                let (name, range) = ValueRange::parse_description(asked)?;
+                name.eq_ignore_ascii_case(&attribute.attr_type).then_some(range)
+            });
+            let range = match asked {
+                Some(range) => range,
+                None if all => ValueRange::from(0),
+                None => continue,
+            };
+            if let Some(attribute) = cut(attribute, range, max, request.types_only) {
+                attributes.push(attribute);
+            }
+        }
+        SearchResultEntry {
+            object_name: entry.dn.clone(),
+            attributes,
+        }
+    }
+}
+
+/// The values of `attribute` in `range`, at most `max`; `None` when the range starts past the last value.
+fn cut(attribute: &PartialAttribute, range: ValueRange, max: u32, types_only: bool) -> Option<PartialAttribute> {
+    let count = u32::try_from(attribute.values.len()).unwrap_or(u32::MAX);
+    let ranged = range != ValueRange::from(0) || count > max;
+    if !ranged {
+        let values = if types_only {
+            Vec::new()
+        } else {
+            attribute.values.clone()
+        };
+        return Some(PartialAttribute {
+            attr_type: attribute.attr_type.clone(),
+            values,
+        });
+    }
+    if range.low >= count {
+        return None;
+    }
+    let high = range
+        .high
+        .unwrap_or(u32::MAX)
+        .min(count - 1)
+        .min(range.low.saturating_add(max - 1));
+    let returned = if high == count - 1 {
+        ValueRange::from(range.low)
+    } else {
+        ValueRange {
+            low: range.low,
+            high: Some(high),
+        }
+    };
+    let (low, high) = (
+        usize::try_from(range.low).unwrap_or(usize::MAX),
+        usize::try_from(high).unwrap_or(usize::MAX),
+    );
+    let values = if types_only {
+        Vec::new()
+    } else {
+        attribute.values.get(low..=high).unwrap_or_default().to_vec()
+    };
+    Some(PartialAttribute {
+        attr_type: returned.describe(&attribute.attr_type),
+        values,
+    })
+}
+
+fn entry_message(id: u32, entry: SearchResultEntry) -> LdapMessage {
+    LdapMessage::new(id, ProtocolOp::SearchResultEntry(entry))
+}
+
+fn insufficient_access() -> LdapResult {
+    LdapResult::new(ResultCode::INSUFFICIENT_ACCESS_RIGHTS, "bind first")
+}
+
+fn is_supported(oid: &str) -> bool {
+    oid == PAGED_RESULTS_OID || oid == LDAP_SERVER_RANGE_OPTION_OID
+}
+
+/// The response that carries `result` for a request, or `None` for a request without one.
+fn response_op(request: &ProtocolOp, result: LdapResult) -> Option<ProtocolOp> {
+    Some(match request {
+        ProtocolOp::BindRequest(_) => ProtocolOp::BindResponse(BindResponse {
+            result,
+            server_sasl_creds: None,
+        }),
+        ProtocolOp::SearchRequest(_) => ProtocolOp::SearchResultDone(result),
+        ProtocolOp::ModifyRequest(_) => ProtocolOp::ModifyResponse(result),
+        ProtocolOp::AddRequest(_) => ProtocolOp::AddResponse(result),
+        ProtocolOp::DelRequest(_) => ProtocolOp::DelResponse(result),
+        ProtocolOp::ModifyDnRequest(_) => ProtocolOp::ModifyDnResponse(result),
+        ProtocolOp::CompareRequest(_) => ProtocolOp::CompareResponse(result),
+        ProtocolOp::ExtendedRequest(_) => ProtocolOp::ExtendedResponse(ExtendedResponse {
+            result,
+            response_name: None,
+            response_value: None,
+        }),
+        _ => return None,
+    })
+}
+
+/// The rootDSE, built from the directory.
+fn root_dse(directory: &Directory) -> Entry {
+    let mut attributes = vec![
+        PartialAttribute::new("objectClass", ["top"]),
+        PartialAttribute::new("supportedLDAPVersion", ["3"]),
+        PartialAttribute::new("supportedControl", [PAGED_RESULTS_OID, LDAP_SERVER_RANGE_OPTION_OID]),
+        PartialAttribute::new("supportedExtension", [WHO_AM_I_OID]),
+        PartialAttribute::new("vendorName", ["IronLDAP test server"]),
+    ];
+    let contexts = directory.naming_contexts();
+    if !contexts.is_empty() {
+        attributes.push(PartialAttribute::new(
+            "namingContexts",
+            contexts.iter().map(String::as_str),
+        ));
+        attributes.push(PartialAttribute::new("defaultNamingContext", [contexts[0].as_str()]));
+    }
+    Entry {
+        dn: String::new(),
+        attributes,
+    }
+}

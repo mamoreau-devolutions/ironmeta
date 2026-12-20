@@ -1,0 +1,371 @@
+//! The `ironldap` client against the server, over TCP: binds, searches, paging, ranged retrieval and every
+//! write operation.
+
+#![expect(clippy::unwrap_used, reason = "test code")]
+
+use ironldap_pdu::{
+    AttributeValueAssertion, Change, CompareRequest, Filter, ModifyDnRequest, ModifyOperation, ModifyRequest,
+    PartialAttribute, ResultCode, SearchRequest, SearchScope,
+};
+use ironldap_server::{Directory, Server, ServerConfig};
+use ironldap_tokio::{Auth, Client, ClientConfig};
+
+const BASE: &str = "DC=example,DC=com";
+const ADMIN: &str = "CN=Admin,CN=Users,DC=example,DC=com";
+const PASSWORD: &str = "P@ssw0rd";
+
+fn directory() -> Directory {
+    let members: Vec<String> = (0..7).map(|i| format!("CN=User{i},CN=Users,{BASE}")).collect();
+    let mut directory = Directory::new()
+        .with_naming_context(BASE, [("objectClass", vec!["domain"])])
+        .with_entry(format!("CN=Users,{BASE}"), [("objectClass", vec!["container"])])
+        .with_entry(
+            ADMIN,
+            [
+                ("objectClass", vec!["user"]),
+                ("cn", vec!["Admin"]),
+                ("userPassword", vec![PASSWORD]),
+                ("userAccountControl", vec!["512"]),
+            ],
+        )
+        .with_entry(
+            format!("CN=Group,{BASE}"),
+            [
+                ("objectClass", vec!["group"]),
+                ("member", members.iter().map(String::as_str).collect()),
+            ],
+        );
+    for (i, member) in members.iter().enumerate() {
+        let disabled = if i % 2 == 0 { "514" } else { "512" };
+        directory = directory.with_entry(
+            member.as_str(),
+            [
+                ("objectClass", vec!["user".to_owned()]),
+                ("cn", vec![format!("User{i}")]),
+                ("userAccountControl", vec![disabled.to_owned()]),
+            ],
+        );
+    }
+    directory
+}
+
+async fn start(config: ServerConfig) -> (Server, u16) {
+    let server = Server::new(directory(), config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let listening = server.clone();
+    tokio::spawn(async move { listening.listen(listener).await });
+    (server, port)
+}
+
+async fn connect(port: u16, auth: Auth) -> ironldap_tokio::Result<Client> {
+    let mut config = ClientConfig::new("127.0.0.1").with_port(port).with_auth(auth);
+    config.allow_cleartext_password = true;
+    Client::connect(&config).await
+}
+
+fn admin() -> Auth {
+    Auth::Simple {
+        name: ADMIN.to_owned(),
+        password: PASSWORD.to_owned(),
+    }
+}
+
+fn names(entries: &[ironldap_pdu::SearchResultEntry]) -> Vec<String> {
+    let mut names: Vec<String> = entries.iter().map(|e| e.object_name.clone()).collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn binds() {
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+    client.unbind().unwrap();
+
+    let client = connect(port, Auth::Anonymous).await.unwrap();
+    assert_eq!(client.who_am_i().await.unwrap(), "");
+    let wrong = Auth::Simple {
+        name: ADMIN.to_owned(),
+        password: String::from("wrong"),
+    };
+    let error = client.rebind(wrong).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
+    client.rebind(admin()).await.unwrap();
+    assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+    client.unbind().unwrap();
+}
+
+#[tokio::test]
+async fn searches() {
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, Auth::Anonymous).await.unwrap();
+
+    let root = client.root_dse().await.unwrap();
+    assert_eq!(root.default_naming_context.as_deref(), Some(BASE));
+
+    let users = format!("CN=Users,{BASE}");
+    let search = |scope, filter: &str| {
+        SearchRequest::new(users.as_str(), scope, Filter::parse(filter).unwrap()).with_attributes(["cn"])
+    };
+    let (entries, _) = client
+        .search(search(SearchScope::SingleLevel, "(objectClass=user)"), Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 8);
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.attributes.len() == 1 && e.attributes[0].attr_type == "cn")
+    );
+    // No password comes back.
+    let (entries, _) = client
+        .search(search(SearchScope::BaseObject, "(cn=*)"), Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert!(entries.is_empty(), "the container has no cn");
+    let request = SearchRequest::new(ADMIN, SearchScope::BaseObject, Filter::default());
+    let (entries, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert!(entries[0].attribute("userPassword").is_none());
+
+    // Disabled accounts, through Active Directory's bitwise matching rule.
+    let (entries, _) = client
+        .search(
+            search(
+                SearchScope::WholeSubtree,
+                "(&(objectClass=user)(userAccountControl:1.2.840.113556.1.4.803:=2)(cn=user*))",
+            ),
+            Vec::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(names(&entries).len(), 4);
+
+    let missing = SearchRequest::new(format!("CN=Nobody,{users}"), SearchScope::BaseObject, Filter::default());
+    let error = client
+        .search(missing, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::NO_SUCH_OBJECT), "{error}");
+    client.unbind().unwrap();
+}
+
+#[tokio::test]
+async fn paging_and_limits() {
+    let config = ServerConfig {
+        size_limit: 5,
+        ..ServerConfig::default()
+    };
+    let (_server, port) = start(config).await;
+    let client = connect(port, Auth::Anonymous).await.unwrap();
+    let request = SearchRequest::new(
+        BASE,
+        SearchScope::WholeSubtree,
+        Filter::parse("(objectClass=user)").unwrap(),
+    );
+
+    let error = client
+        .search(request.clone(), Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::SIZE_LIMIT_EXCEEDED), "{error}");
+
+    let mut paged = client.search_paged(request, 3, Vec::new());
+    let mut count = 0;
+    while let Some(_item) = paged.next().await.unwrap() {
+        count += 1;
+    }
+    assert_eq!(count, 8);
+    assert_eq!(paged.pages(), 3);
+    client.unbind().unwrap();
+}
+
+#[tokio::test]
+async fn ranged_values() {
+    let config = ServerConfig {
+        max_value_range: 3,
+        ..ServerConfig::default()
+    };
+    let (_server, port) = start(config).await;
+    let client = connect(port, Auth::Anonymous).await.unwrap();
+    let group = format!("CN=Group,{BASE}");
+
+    // A plain read gets the first range only.
+    let request =
+        SearchRequest::new(group.as_str(), SearchScope::BaseObject, Filter::default()).with_attributes(["member"]);
+    let (entries, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(entries[0].attributes[0].attr_type, "member;range=0-2");
+
+    for page in [None, Some(2), Some(100)] {
+        let values = client.read_all_values(&group, "member", page).await.unwrap();
+        assert_eq!(values.len(), 7, "{page:?}");
+    }
+    client.unbind().unwrap();
+}
+
+#[tokio::test]
+async fn writes() {
+    let (server, port) = start(ServerConfig::default()).await;
+    let anonymous = connect(port, Auth::Anonymous).await.unwrap();
+    let error = anonymous
+        .delete(format!("CN=User0,CN=Users,{BASE}"), Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.result_code(),
+        Some(ResultCode::INSUFFICIENT_ACCESS_RIGHTS),
+        "{error}"
+    );
+    anonymous.unbind().unwrap();
+
+    let client = connect(port, admin()).await.unwrap();
+    let ou = format!("OU=Staff,{BASE}");
+    let add = |dn: &str, attributes: Vec<PartialAttribute>| ironldap_pdu::AddRequest {
+        entry: dn.to_owned(),
+        attributes,
+    };
+    client
+        .add(
+            add(&ou, vec![PartialAttribute::new("objectClass", ["organizationalUnit"])]),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let bob = format!("CN=Bob,{ou}");
+    client
+        .add(
+            add(
+                &bob,
+                vec![
+                    PartialAttribute::new("objectClass", ["user"]),
+                    PartialAttribute::new("logonCount", ["1"]),
+                ],
+            ),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let error = client
+        .add(
+            add(
+                &format!("CN=X,OU=Nowhere,{BASE}"),
+                vec![PartialAttribute::new("objectClass", ["user"])],
+            ),
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::NO_SUCH_OBJECT), "{error}");
+
+    let modify = ModifyRequest {
+        object: bob.clone(),
+        changes: vec![
+            Change::new(ModifyOperation::Add, PartialAttribute::new("mail", ["bob@example.com"])),
+            Change::new(ModifyOperation::Increment, PartialAttribute::new("logonCount", ["2"])),
+        ],
+    };
+    client.modify(modify, Vec::new()).await.unwrap();
+    let compare = |dn: &str, attribute: &str, value: &str| CompareRequest {
+        entry: dn.to_owned(),
+        ava: AttributeValueAssertion::new(attribute, value),
+    };
+    assert!(
+        client
+            .compare(compare(&bob, "logonCount", "3"), Vec::new())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !client
+            .compare(compare(&bob, "mail", "x@example.com"), Vec::new())
+            .await
+            .unwrap()
+    );
+
+    // A failed change leaves the entry as it was.
+    let modify = ModifyRequest {
+        object: bob.clone(),
+        changes: vec![
+            Change::new(
+                ModifyOperation::Replace,
+                PartialAttribute::new("mail", ["new@example.com"]),
+            ),
+            Change::new(
+                ModifyOperation::Delete,
+                PartialAttribute::new("title", Vec::<&str>::new()),
+            ),
+        ],
+    };
+    let error = client.modify(modify, Vec::new()).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::NO_SUCH_ATTRIBUTE), "{error}");
+    assert!(
+        client
+            .compare(compare(&bob, "mail", "bob@example.com"), Vec::new())
+            .await
+            .unwrap()
+    );
+
+    let error = client.delete(ou.clone(), Vec::new()).await.unwrap_err();
+    assert_eq!(
+        error.result_code(),
+        Some(ResultCode::NOT_ALLOWED_ON_NON_LEAF),
+        "{error}"
+    );
+
+    // Renaming the OU moves Bob with it.
+    let rename = ModifyDnRequest {
+        entry: ou.clone(),
+        new_rdn: String::from("OU=People"),
+        delete_old_rdn: true,
+        new_superior: None,
+    };
+    client.modify_dn(rename, Vec::new()).await.unwrap();
+    let moved = format!("CN=Bob,OU=People,{BASE}");
+    assert!(server.with_directory(|d| d.get(&moved).is_some() && d.get(&bob).is_none()));
+    let people = server
+        .with_directory(|d| d.get(&format!("OU=People,{BASE}")).cloned())
+        .unwrap();
+    assert_eq!(people.values("ou"), [b"People".to_vec()]);
+
+    let move_bob = ModifyDnRequest {
+        entry: moved.clone(),
+        new_rdn: String::from("CN=Robert"),
+        delete_old_rdn: false,
+        new_superior: Some(format!("CN=Users,{BASE}")),
+    };
+    client.modify_dn(move_bob, Vec::new()).await.unwrap();
+    let robert = format!("CN=Robert,CN=Users,{BASE}");
+    assert!(client.compare(compare(&robert, "cn", "Bob"), Vec::new()).await.unwrap());
+    client.delete(robert, Vec::new()).await.unwrap();
+    client.delete(format!("OU=People,{BASE}"), Vec::new()).await.unwrap();
+    assert_eq!(server.with_directory(|d| d.len()), 11);
+    client.unbind().unwrap();
+}

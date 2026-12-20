@@ -1,0 +1,391 @@
+//! The in-memory directory: entries keyed by normalized DN, and the operations that change them.
+
+use std::collections::BTreeMap;
+
+use ironldap_pdu::{Change, LdapResult, ModifyOperation, PartialAttribute, ResultCode};
+
+use crate::dn;
+
+/// An entry: its DN as it was added, and its attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub dn: String,
+    pub attributes: Vec<PartialAttribute>,
+}
+
+impl Entry {
+    /// The values of `attribute` (no regard to case); empty when the entry has none.
+    pub fn values(&self, attribute: &str) -> &[Vec<u8>] {
+        self.attribute(attribute).map_or(&[], |a| a.values.as_slice())
+    }
+
+    pub(crate) fn attribute(&self, attribute: &str) -> Option<&PartialAttribute> {
+        self.attributes
+            .iter()
+            .find(|a| a.attr_type.eq_ignore_ascii_case(attribute))
+    }
+
+    fn attribute_mut(&mut self, attribute: &str) -> Option<&mut PartialAttribute> {
+        self.attributes
+            .iter_mut()
+            .find(|a| a.attr_type.eq_ignore_ascii_case(attribute))
+    }
+
+    fn remove_attribute(&mut self, attribute: &str) -> bool {
+        let before = self.attributes.len();
+        self.attributes.retain(|a| !a.attr_type.eq_ignore_ascii_case(attribute));
+        self.attributes.len() != before
+    }
+
+    /// Adds `value` to `attribute`; `false` when the attribute already has it.
+    fn add_value(&mut self, attribute: &str, value: &[u8]) -> bool {
+        match self.attribute_mut(attribute) {
+            Some(existing) if existing.values.iter().any(|v| values_equal(v, value)) => false,
+            Some(existing) => {
+                existing.values.push(value.to_vec());
+                true
+            }
+            None => {
+                self.attributes.push(PartialAttribute::new(attribute, [value]));
+                true
+            }
+        }
+    }
+
+    /// Removes `value` from `attribute`, and the attribute when it has no value left; `false` when it was not
+    /// there.
+    fn remove_value(&mut self, attribute: &str, value: &[u8]) -> bool {
+        let Some(existing) = self.attribute_mut(attribute) else {
+            return false;
+        };
+        let before = existing.values.len();
+        existing.values.retain(|v| !values_equal(v, value));
+        let removed = existing.values.len() != before;
+        if existing.values.is_empty() {
+            self.remove_attribute(attribute);
+        }
+        removed
+    }
+}
+
+/// Values compare without regard to ASCII case, as most Active Directory string syntaxes do.
+pub(crate) fn values_equal(a: &[u8], b: &[u8]) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// The entries of the server, keyed by normalized DN.
+#[derive(Debug, Clone, Default)]
+pub struct Directory {
+    entries: BTreeMap<String, Entry>,
+    naming_contexts: Vec<String>,
+}
+
+fn error(code: ResultCode, message: impl Into<String>) -> LdapResult {
+    LdapResult::new(code, message)
+}
+
+fn key_of(dn: &str) -> Result<String, LdapResult> {
+    dn::normalize(dn).ok_or_else(|| error(ResultCode::INVALID_DN_SYNTAX, format!("invalid DN: {dn}")))
+}
+
+impl Directory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a naming context: an entry with no parent, such as `DC=example,DC=com`.
+    pub fn with_naming_context<S: Into<String>, V: Into<Vec<u8>>>(
+        mut self,
+        dn: impl Into<String>,
+        attributes: impl IntoIterator<Item = (S, Vec<V>)>,
+    ) -> Self {
+        let dn = dn.into();
+        self.naming_contexts.push(dn.clone());
+        self.insert(dn, attributes);
+        self
+    }
+
+    /// Adds an entry, whose parent need not exist; replaces an entry with the same DN.
+    pub fn with_entry<S: Into<String>, V: Into<Vec<u8>>>(
+        mut self,
+        dn: impl Into<String>,
+        attributes: impl IntoIterator<Item = (S, Vec<V>)>,
+    ) -> Self {
+        self.insert(dn.into(), attributes);
+        self
+    }
+
+    fn insert<S: Into<String>, V: Into<Vec<u8>>>(
+        &mut self,
+        dn: String,
+        attributes: impl IntoIterator<Item = (S, Vec<V>)>,
+    ) {
+        let attributes = attributes
+            .into_iter()
+            .map(|(name, values)| PartialAttribute::new(name, values))
+            .collect();
+        let key = dn::normalize(&dn).unwrap_or_else(|| dn.to_ascii_lowercase());
+        self.entries.insert(key, Entry { dn, attributes });
+    }
+
+    /// The naming contexts, as the rootDSE lists them.
+    pub fn naming_contexts(&self) -> &[String] {
+        &self.naming_contexts
+    }
+
+    /// The entry `dn`, if it exists.
+    pub fn get(&self, dn: &str) -> Option<&Entry> {
+        self.entries.get(&dn::normalize(dn)?)
+    }
+
+    /// The number of entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn entry_by_key(&self, key: &str) -> Option<&Entry> {
+        self.entries.get(key)
+    }
+
+    /// The entries at or below the normalized DN `base`, with their keys, in key order.
+    pub(crate) fn subtree<'a>(&'a self, base: &'a str) -> impl Iterator<Item = (&'a str, &'a Entry)> + 'a {
+        self.entries
+            .iter()
+            .filter(move |(key, _)| dn::is_under(key, base))
+            .map(|(key, entry)| (key.as_str(), entry))
+    }
+
+    /// The deepest existing entry above `key`, for the `matchedDN` of a `noSuchObject` result.
+    pub(crate) fn matched_dn(&self, key: &str) -> String {
+        let mut current = dn::parent(key);
+        while let Some(parent) = current {
+            if let Some(entry) = self.entries.get(parent) {
+                return entry.dn.clone();
+            }
+            current = dn::parent(parent);
+        }
+        String::new()
+    }
+
+    pub(crate) fn no_such_object(&self, key: &str, dn: &str) -> LdapResult {
+        let mut result = error(ResultCode::NO_SUCH_OBJECT, format!("no such object: {dn}"));
+        result.matched_dn = self.matched_dn(key);
+        result
+    }
+
+    /// The Add operation: the parent must exist, unless the entry is below no other entry.
+    pub fn add(&mut self, dn: &str, attributes: Vec<PartialAttribute>) -> Result<(), LdapResult> {
+        let key = key_of(dn)?;
+        if key.is_empty() {
+            return Err(error(ResultCode::UNWILLING_TO_PERFORM, "cannot add the rootDSE"));
+        }
+        if self.entries.contains_key(&key) {
+            return Err(error(ResultCode::ENTRY_ALREADY_EXISTS, format!("{dn} already exists")));
+        }
+        if let Some(parent) = dn::parent(&key)
+            && !self.entries.contains_key(parent)
+        {
+            return Err(self.no_such_object(parent, dn));
+        }
+        let mut entry = Entry {
+            dn: dn.to_owned(),
+            attributes: Vec::new(),
+        };
+        for attribute in attributes {
+            if attribute.values.is_empty() {
+                return Err(error(
+                    ResultCode::CONSTRAINT_VIOLATION,
+                    format!("{} has no value", attribute.attr_type),
+                ));
+            }
+            for value in &attribute.values {
+                if !entry.add_value(&attribute.attr_type, value) {
+                    return Err(error(
+                        ResultCode::ATTRIBUTE_OR_VALUE_EXISTS,
+                        format!("duplicate value of {}", attribute.attr_type),
+                    ));
+                }
+            }
+        }
+        // The naming attribute holds the RDN's value.
+        if let Some((attr, value)) = dn::rdns(dn).first().and_then(|rdn| dn::split_rdn(rdn)) {
+            entry.add_value(attr, value.as_bytes());
+        }
+        self.entries.insert(key, entry);
+        Ok(())
+    }
+
+    /// The Delete operation: only a leaf can be deleted.
+    pub fn delete(&mut self, dn: &str) -> Result<(), LdapResult> {
+        let key = key_of(dn)?;
+        if !self.entries.contains_key(&key) {
+            return Err(self.no_such_object(&key, dn));
+        }
+        if self.subtree(&key).any(|(k, _)| k != key) {
+            return Err(error(ResultCode::NOT_ALLOWED_ON_NON_LEAF, format!("{dn} has children")));
+        }
+        self.entries.remove(&key);
+        Ok(())
+    }
+
+    /// The Modify operation: every change applies, or none.
+    pub fn modify(&mut self, dn: &str, changes: &[Change]) -> Result<(), LdapResult> {
+        let key = key_of(dn)?;
+        let Some(entry) = self.entries.get(&key) else {
+            return Err(self.no_such_object(&key, dn));
+        };
+        let mut entry = entry.clone();
+        for change in changes {
+            let attribute = &change.modification;
+            let name = attribute.attr_type.as_str();
+            match change.operation {
+                ModifyOperation::Add => {
+                    for value in &attribute.values {
+                        if !entry.add_value(name, value) {
+                            return Err(error(
+                                ResultCode::ATTRIBUTE_OR_VALUE_EXISTS,
+                                format!("{name} already has this value"),
+                            ));
+                        }
+                    }
+                }
+                ModifyOperation::Delete if attribute.values.is_empty() => {
+                    if !entry.remove_attribute(name) {
+                        return Err(error(ResultCode::NO_SUCH_ATTRIBUTE, format!("no attribute {name}")));
+                    }
+                }
+                ModifyOperation::Delete => {
+                    for value in &attribute.values {
+                        if !entry.remove_value(name, value) {
+                            return Err(error(
+                                ResultCode::NO_SUCH_ATTRIBUTE,
+                                format!("{name} has no such value"),
+                            ));
+                        }
+                    }
+                }
+                ModifyOperation::Replace => {
+                    entry.remove_attribute(name);
+                    for value in &attribute.values {
+                        entry.add_value(name, value);
+                    }
+                }
+                ModifyOperation::Increment => {
+                    let parse = |v: &[u8]| core::str::from_utf8(v).ok().and_then(|s| s.trim().parse::<i64>().ok());
+                    let by = match attribute.values.as_slice() {
+                        [by] => parse(by),
+                        _ => None,
+                    }
+                    .ok_or_else(|| error(ResultCode::INVALID_ATTRIBUTE_SYNTAX, "increment needs one integer"))?;
+                    let Some(existing) = entry.attribute_mut(name) else {
+                        return Err(error(ResultCode::NO_SUCH_ATTRIBUTE, format!("no attribute {name}")));
+                    };
+                    for value in &mut existing.values {
+                        let current = parse(value).ok_or_else(|| {
+                            error(ResultCode::CONSTRAINT_VIOLATION, format!("{name} is not an integer"))
+                        })?;
+                        *value = current.saturating_add(by).to_string().into_bytes();
+                    }
+                }
+            }
+        }
+        if let Some((attr, value)) = dn::rdns(&entry.dn).first().and_then(|rdn| dn::split_rdn(rdn))
+            && !entry.values(attr).iter().any(|v| values_equal(v, value.as_bytes()))
+        {
+            return Err(error(ResultCode::NOT_ALLOWED_ON_RDN, format!("{attr} holds the RDN")));
+        }
+        self.entries.insert(key, entry);
+        Ok(())
+    }
+
+    /// The Modify DN operation: renames the entry and moves it, with its subtree, under `new_superior`.
+    pub fn modify_dn(
+        &mut self,
+        dn: &str,
+        new_rdn: &str,
+        delete_old_rdn: bool,
+        new_superior: Option<&str>,
+    ) -> Result<(), LdapResult> {
+        let key = key_of(dn)?;
+        let Some(entry) = self.entries.get(&key) else {
+            return Err(self.no_such_object(&key, dn));
+        };
+        let Some((new_attr, new_value)) = dn::split_rdn(new_rdn) else {
+            return Err(error(ResultCode::INVALID_DN_SYNTAX, format!("invalid RDN: {new_rdn}")));
+        };
+        let old_rdns = dn::rdns(&entry.dn);
+        let superior = match new_superior {
+            Some(superior) => {
+                let superior_key = key_of(superior)?;
+                if !superior_key.is_empty() && !self.entries.contains_key(&superior_key) {
+                    return Err(self.no_such_object(&superior_key, superior));
+                }
+                if dn::is_under(&superior_key, &key) {
+                    return Err(error(
+                        ResultCode::UNWILLING_TO_PERFORM,
+                        "cannot move an entry below itself",
+                    ));
+                }
+                superior.to_owned()
+            }
+            None => old_rdns.get(1..).map(|rest| rest.join(",")).unwrap_or_default(),
+        };
+        let new_dn = if superior.is_empty() {
+            new_rdn.to_owned()
+        } else {
+            format!("{new_rdn},{superior}")
+        };
+        let new_key = key_of(&new_dn)?;
+        if new_key != key && self.entries.contains_key(&new_key) {
+            return Err(error(
+                ResultCode::ENTRY_ALREADY_EXISTS,
+                format!("{new_dn} already exists"),
+            ));
+        }
+
+        let mut entry = entry.clone();
+        if delete_old_rdn && let Some((old_attr, old_value)) = old_rdns.first().and_then(|rdn| dn::split_rdn(rdn)) {
+            let (old_attr, old_value) = (old_attr.to_owned(), old_value.to_owned());
+            entry.remove_value(&old_attr, old_value.as_bytes());
+        }
+        entry.add_value(new_attr, new_value.as_bytes());
+
+        let moved: Vec<String> = self
+            .subtree(&key)
+            .map(|(k, _)| k.to_owned())
+            .filter(|k| *k != key)
+            .collect();
+        for child_key in moved {
+            if let Some(mut child) = self.entries.remove(&child_key) {
+                let depth = dn::rdns(&child_key).len() - dn::rdns(&key).len();
+                let child_rdns = dn::rdns(&child.dn)[..depth].join(",");
+                child.dn = format!("{child_rdns},{new_dn}");
+                let child_key = key_of(&child.dn)?;
+                self.entries.insert(child_key, child);
+            }
+        }
+        self.entries.remove(&key);
+        entry.dn = new_dn;
+        self.entries.insert(new_key, entry);
+        Ok(())
+    }
+
+    /// The Compare operation.
+    pub fn compare(&self, dn: &str, attribute: &str, value: &[u8]) -> Result<bool, LdapResult> {
+        let key = key_of(dn)?;
+        let Some(entry) = self.entries.get(&key) else {
+            return Err(self.no_such_object(&key, dn));
+        };
+        let Some(found) = entry.attribute(attribute) else {
+            return Err(error(
+                ResultCode::NO_SUCH_ATTRIBUTE,
+                format!("no attribute {attribute}"),
+            ));
+        };
+        Ok(found.values.iter().any(|v| values_equal(v, value)))
+    }
+}

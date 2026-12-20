@@ -2,7 +2,8 @@
 
 ironldap follows the layering of [IronRDP]: protocol code knows nothing about sockets or async runtimes, and
 the runtime-specific code is a thin driver. `ironldap-core`, `ironldap-pdu`, `ironldap-connector` and
-`ironldap-tokio` are implemented, with the `ironldap` meta crate that re-exports them.
+`ironldap-tokio` are implemented, with the `ironldap` meta crate that re-exports them, and `ironldap-server`, a
+test server that depends only on `ironldap-pdu` and Tokio.
 
 ```text
 ironldap (meta) ──► ironldap-tokio ──► ironldap-connector ──► ironldap-pdu ──► ironldap-core
@@ -18,6 +19,7 @@ ironldap (meta) ──► ironldap-tokio ──► ironldap-connector ──► 
   SASL security layer once bound, StartTLS, and the rootDSE.
 - `ironldap-tokio`: transports (TCP, TLS, StartTLS upgrade), message ID multiplexing, search result
   streaming and paged searches.
+- `ironldap-server`: an in-memory server to test clients end to end.
 
 ## BER in `ironldap-core`
 
@@ -197,6 +199,17 @@ becomes the search to send there (`LdapUrl::continue_search`: the URL's DN, scop
 original's) and a connection opened from the template configuration, cached by address and TLS mode. A URL
 with a critical extension is refused, as RFC 4516 requires. Failures of the first search other than a referral
 are errors; failures of followed URLs are collected with the entries.
+
+## The test server in `ironldap-server`
+
+The directory is a `BTreeMap` from normalized DN (RDNs lower-cased, spaces dropped) to the entry, shared by
+the connections behind a lock that no task holds across an `await`. Each connection answers its requests in
+order, so Abandon has nothing to cancel. A search computes its whole result set, then sends it, cut by the size
+limit or by a page: the paged results cookie is the offset of the next page, and each page computes the set
+again (enough for a test server, not for changing data). Values are cut to ranges after the selection, so a
+plain request for a large attribute comes back as its first range, as from Active Directory. Modify applies
+its changes to a copy of the entry and stores it only when every change succeeded. Modify DN rewrites the DNs
+of the whole subtree.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511#section-5.1

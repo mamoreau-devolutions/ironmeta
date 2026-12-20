@@ -1,0 +1,163 @@
+//! Filter evaluation over an entry, with two-valued logic: an undefined comparison is false.
+
+use core::cmp::Ordering;
+
+use ironldap_pdu::{Filter, Substring};
+
+use crate::directory::{Entry, values_equal};
+
+/// `LDAP_MATCHING_RULE_BIT_AND` ([MS-ADTS] 3.1.1.3.4.4): every bit of the assertion is set.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+const LDAP_MATCHING_RULE_BIT_AND_OID: &str = "1.2.840.113556.1.4.803";
+/// `LDAP_MATCHING_RULE_BIT_OR`: at least one bit of the assertion is set.
+const LDAP_MATCHING_RULE_BIT_OR_OID: &str = "1.2.840.113556.1.4.804";
+
+pub(crate) fn matches(filter: &Filter, entry: &Entry) -> bool {
+    match filter {
+        Filter::And(filters) => filters.iter().all(|f| matches(f, entry)),
+        Filter::Or(filters) => filters.iter().any(|f| matches(f, entry)),
+        Filter::Not(filter) => !matches(filter, entry),
+        Filter::EqualityMatch(ava) | Filter::ApproxMatch(ava) => entry
+            .values(&ava.attribute_desc)
+            .iter()
+            .any(|v| values_equal(v, &ava.assertion_value)),
+        Filter::GreaterOrEqual(ava) => entry
+            .values(&ava.attribute_desc)
+            .iter()
+            .any(|v| compare(v, &ava.assertion_value) != Ordering::Less),
+        Filter::LessOrEqual(ava) => entry
+            .values(&ava.attribute_desc)
+            .iter()
+            .any(|v| compare(v, &ava.assertion_value) != Ordering::Greater),
+        Filter::Present(attribute) => {
+            attribute.eq_ignore_ascii_case("objectClass") || !entry.values(attribute).is_empty()
+        }
+        Filter::Substrings(substrings) => entry
+            .values(&substrings.attr_type)
+            .iter()
+            .any(|v| substrings_match(v, &substrings.substrings)),
+        Filter::ExtensibleMatch(assertion) => {
+            let Some(attribute) = assertion.attr_type.as_deref() else {
+                return false;
+            };
+            let values = entry.values(attribute);
+            match assertion.matching_rule.as_deref() {
+                None => values.iter().any(|v| values_equal(v, &assertion.match_value)),
+                Some(rule) if rule == LDAP_MATCHING_RULE_BIT_AND_OID || rule == LDAP_MATCHING_RULE_BIT_OR_OID => {
+                    let Some(mask) = integer(&assertion.match_value) else {
+                        return false;
+                    };
+                    values.iter().filter_map(|v| integer(v)).any(|value| {
+                        if rule == LDAP_MATCHING_RULE_BIT_AND_OID {
+                            value & mask == mask
+                        } else {
+                            value & mask != 0
+                        }
+                    })
+                }
+                Some(_) => false,
+            }
+        }
+    }
+}
+
+fn integer(value: &[u8]) -> Option<i64> {
+    core::str::from_utf8(value).ok()?.trim().parse().ok()
+}
+
+/// Integers compare as numbers; other values byte by byte, without regard to ASCII case.
+fn compare(value: &[u8], assertion: &[u8]) -> Ordering {
+    match (integer(value), integer(assertion)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        _ => value.to_ascii_lowercase().cmp(&assertion.to_ascii_lowercase()),
+    }
+}
+
+fn substrings_match(value: &[u8], substrings: &[Substring]) -> bool {
+    let value = value.to_ascii_lowercase();
+    let mut rest = value.as_slice();
+    for substring in substrings {
+        match substring {
+            Substring::Initial(initial) => {
+                let initial = initial.to_ascii_lowercase();
+                let Some(after) = rest.strip_prefix(initial.as_slice()) else {
+                    return false;
+                };
+                rest = after;
+            }
+            Substring::Any(any) => {
+                let any = any.to_ascii_lowercase();
+                let Some(at) = find(rest, &any) else {
+                    return false;
+                };
+                rest = &rest[at + any.len()..];
+            }
+            Substring::Final(last) => {
+                let last = last.to_ascii_lowercase();
+                if !rest.ends_with(&last) {
+                    return false;
+                }
+                rest = &[];
+            }
+        }
+    }
+    true
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use ironldap_pdu::PartialAttribute;
+
+    use super::*;
+
+    fn entry() -> Entry {
+        Entry {
+            dn: String::from("CN=Alice,DC=example"),
+            attributes: vec![
+                PartialAttribute::new("cn", ["Alice"]),
+                PartialAttribute::new("mail", ["alice@example.com"]),
+                PartialAttribute::new("userAccountControl", ["514"]),
+                PartialAttribute::new("logonCount", ["12"]),
+            ],
+        }
+    }
+
+    #[test]
+    fn filters() {
+        let entry = entry();
+        let yes = [
+            "(cn=alice)",
+            "(mail=*@EXAMPLE.com)",
+            "(mail=al*ce*.com)",
+            "(&(cn=*)(!(cn=bob)))",
+            "(|(cn=bob)(logonCount>=9))",
+            "(logonCount<=12)",
+            "(userAccountControl:1.2.840.113556.1.4.803:=2)",
+            "(userAccountControl:1.2.840.113556.1.4.804:=3)",
+            "(objectClass=*)",
+        ];
+        let no = [
+            "(cn=bob)",
+            "(mail=bob*)",
+            "(mail=*.org)",
+            "(logonCount>=100)",
+            "(userAccountControl:1.2.840.113556.1.4.803:=3)",
+            "(title=*)",
+            "(cn:1.2.3:=alice)",
+        ];
+        for filter in yes {
+            assert!(matches(&Filter::parse(filter).unwrap(), &entry), "{filter}");
+        }
+        for filter in no {
+            assert!(!matches(&Filter::parse(filter).unwrap(), &entry), "{filter}");
+        }
+    }
+}
