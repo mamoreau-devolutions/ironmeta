@@ -2,7 +2,8 @@
 //! `echo X` prints X, `cat` echoes its input until EOF, `flood N` sends N bytes, `exit N` exits with N;
 //! anything else exits with 127. `direct-tcpip` to `echo:7` echoes like `cat`;
 //! other targets are refused. Each `tcpip-forward` gets one connection back that says where it went.
-//! `ssh-add -l` lists the forwarded agent's keys by comment. `connect_with_subsystems` also serves `subsystem` requests.
+//! `ssh-add -l` lists the forwarded agent's keys by comment. `shell` runs a line-based test shell (`echo`,
+//! `env NAME`, `pty`, `exit N`) that a signal ends with status 130. `connect_with_subsystems` also serves `subsystem` requests.
 
 #![allow(dead_code, reason = "each test file uses part of it")]
 
@@ -321,8 +322,48 @@ async fn serve_with(mut stream: DuplexStream, config: ServerConfig, subsystems: 
 struct Harness {
     /// Channels that echo their input (`cat`, `direct-tcpip` to `echo:7`).
     cats: HashSet<ChannelId>,
+    /// Interactive shells: their environment, terminal, and the input line being read.
+    shells: HashMap<ChannelId, Shell>,
+    /// What sessions set before their shell starts.
+    session_setup: HashMap<ChannelId, Shell>,
     /// Agent channels opened for `ssh-add -l`: the exec channel to answer and the agent's reply so far.
     agents: HashMap<ChannelId, (ChannelId, Vec<u8>)>,
+}
+
+/// A test shell's state.
+#[derive(Default, Clone)]
+struct Shell {
+    env: HashMap<String, String>,
+    /// `TERM`, columns and rows.
+    pty: Option<(String, u32, u32)>,
+    line: Vec<u8>,
+}
+
+/// Runs one line of the test shell: `echo X`, `env NAME`, `pty`, `exit N`; prints a `$ ` prompt after each.
+fn shell_line(
+    server: &mut ServerConnector,
+    channel: ChannelId,
+    shell: &Shell,
+    line: &str,
+) -> Result<bool, ironssh_connector::ConnectorError> {
+    let (name, argument) = line.split_once(' ').unwrap_or((line, ""));
+    let output = match name {
+        "echo" => format!("{argument}\n"),
+        "env" => format!("{}\n", shell.env.get(argument).map_or("", String::as_str)),
+        "pty" => match &shell.pty {
+            Some((term, columns, rows)) => format!("{term} {columns}x{rows}\n"),
+            None => "no pty\n".to_owned(),
+        },
+        "exit" => {
+            server.exit_status(channel, argument.parse().unwrap_or(0))?;
+            server.close(channel)?;
+            return Ok(false);
+        }
+        "" => String::new(),
+        other => format!("{other}: not found\n"),
+    };
+    server.send_data(channel, format!("{output}$ ").as_bytes())?;
+    Ok(true)
 }
 
 /// SSH_AGENTC_REQUEST_IDENTITIES, framed.
@@ -396,6 +437,58 @@ fn handle(
                 "exit" => finish(server, channel, argument.parse().unwrap_or(1)),
                 _ => finish(server, channel, 127),
             }
+        }
+        ServerEvent::SessionRequest { channel, request } => {
+            let shell = state.shells.get_mut(&channel);
+            let setup = match shell {
+                Some(shell) => shell,
+                None => state.session_setup.entry(channel).or_default(),
+            };
+            match request {
+                ChannelRequestKind::Env { name, value } => {
+                    setup.env.insert(name, value);
+                }
+                ChannelRequestKind::Pty(pty) => setup.pty = Some((pty.term, pty.width_chars, pty.height_rows)),
+                ChannelRequestKind::WindowChange {
+                    width_chars,
+                    height_rows,
+                    ..
+                } => {
+                    if let Some(pty) = &mut setup.pty {
+                        pty.1 = width_chars;
+                        pty.2 = height_rows;
+                    }
+                }
+                // A signal ends the shell as if killed by it (128 + 2 for INT).
+                ChannelRequestKind::Signal { signal_name } if state.shells.remove(&channel).is_some() => {
+                    server.send_data(channel, format!("signal {signal_name}\n").as_bytes())?;
+                    server.exit_status(channel, 130)?;
+                    server.close(channel)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        ServerEvent::Shell(channel) => {
+            let shell = state.session_setup.remove(&channel).unwrap_or_default();
+            server.send_data(channel, b"$ ")?;
+            state.shells.insert(channel, shell);
+            Ok(())
+        }
+        ServerEvent::Data { channel, data } if state.shells.contains_key(&channel) => {
+            let Some(mut shell) = state.shells.remove(&channel) else {
+                return Ok(());
+            };
+            shell.line.extend(data);
+            while let Some(end) = shell.line.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = shell.line.drain(..=end).collect();
+                let line = String::from_utf8_lossy(&line).trim_end().to_owned();
+                if !shell_line(server, channel, &shell, &line)? {
+                    return Ok(());
+                }
+            }
+            state.shells.insert(channel, shell);
+            Ok(())
         }
         // Each `tcpip-forward` gets one connection back, from 198.51.100.7:5555, that says where it went.
         ServerEvent::TcpipForward { address, port } => {

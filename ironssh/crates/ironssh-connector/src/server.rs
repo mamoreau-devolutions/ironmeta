@@ -113,6 +113,13 @@ pub enum ServerEvent {
         channel: ChannelId,
         command: String,
     },
+    /// `shell` on a session channel (already accepted), answered like [`ServerEvent::Exec`].
+    Shell(ChannelId),
+    /// `pty-req`, `env`, `window-change` or `signal` on a session channel (already accepted).
+    SessionRequest {
+        channel: ChannelId,
+        request: ChannelRequestKind,
+    },
     /// `subsystem` on a session channel (already accepted), answered like [`ServerEvent::Exec`].
     Subsystem {
         channel: ChannelId,
@@ -758,7 +765,20 @@ impl ServerConnector {
                             .push_back(ServerEvent::AgentForwardingRequested(ChannelId(id)));
                         true
                     }
-                    ChannelRequestKind::Pty(_) | ChannelRequestKind::WindowChange { .. } => true,
+                    ChannelRequestKind::Shell => {
+                        self.events.push_back(ServerEvent::Shell(ChannelId(id)));
+                        true
+                    }
+                    request @ (ChannelRequestKind::Pty(_)
+                    | ChannelRequestKind::WindowChange { .. }
+                    | ChannelRequestKind::Env { .. }
+                    | ChannelRequestKind::Signal { .. }) => {
+                        self.events.push_back(ServerEvent::SessionRequest {
+                            channel: ChannelId(id),
+                            request,
+                        });
+                        true
+                    }
                     _ => false,
                 };
                 if request.want_reply {

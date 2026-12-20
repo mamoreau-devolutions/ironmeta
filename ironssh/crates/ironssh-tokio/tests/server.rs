@@ -205,3 +205,34 @@ async fn remote_port_forwarding() {
     drop(listener);
     assert_eq!(client.exec("echo still").await.expect("exec").stdout, b"still\n");
 }
+
+#[tokio::test]
+async fn interactive_shell_with_pty_env_and_signal() {
+    let client = common::connect(common::server_config(&[]), password_config())
+        .await
+        .expect("connect");
+    let mut channel = client.open_session().await.expect("session");
+    channel.env("GREETING", "bonjour").await.expect("env");
+    channel.request_pty("xterm-256color", 80, 24).await.expect("pty");
+    channel.shell().await.expect("shell");
+    channel.window_change(132, 43).await.expect("window-change");
+    channel
+        .write(b"echo hi\nenv GREETING\npty\nnope\nexit 4\n")
+        .await
+        .expect("write");
+    let output = channel.collect().await.expect("collect");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "$ hi\n$ bonjour\n$ xterm-256color 132x43\n$ nope: not found\n$ "
+    );
+    assert_eq!(output.exit_status, Some(4));
+
+    let mut channel = client.open_session().await.expect("session");
+    channel.shell().await.expect("shell");
+    channel.signal("INT").await.expect("signal");
+    let output = channel.collect().await.expect("collect");
+    assert_eq!(
+        (output.stdout, output.exit_status),
+        (b"$ signal INT\n".to_vec(), Some(130))
+    );
+}
