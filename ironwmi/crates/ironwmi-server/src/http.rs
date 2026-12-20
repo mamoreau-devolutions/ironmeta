@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use ironwmi_wsman::encryption::{self, Protocol};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use crate::ServerConfig;
@@ -25,7 +25,10 @@ impl HttpRequest {
     }
 }
 
-async fn read_request(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> std::io::Result<Option<HttpRequest>> {
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for S {}
+
+async fn read_request(stream: &mut impl Stream, buffer: &mut Vec<u8>) -> std::io::Result<Option<HttpRequest>> {
     let end = loop {
         if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
             break end;
@@ -63,7 +66,7 @@ async fn read_request(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> std::io::
 }
 
 async fn write_response(
-    stream: &mut TcpStream,
+    stream: &mut impl Stream,
     status: &str,
     headers: &[(&str, String)],
     body: &[u8],
@@ -81,16 +84,39 @@ async fn write_response(
     stream.write_all(&message).await
 }
 
-pub(crate) async fn serve(mut stream: TcpStream, config: Arc<ServerConfig>, repository: Arc<Mutex<Repository>>) {
-    if let Err(error) = connection(&mut stream, &config, repository).await {
+/// The TLS settings of an HTTPS server, and the `SEC_CHANNEL_BINDINGS` of its certificate.
+pub(crate) struct Tls {
+    pub(crate) acceptor: tokio_rustls::TlsAcceptor,
+    pub(crate) bindings: Vec<u8>,
+}
+
+pub(crate) async fn serve(
+    stream: TcpStream,
+    config: Arc<ServerConfig>,
+    repository: Arc<Mutex<Repository>>,
+    tls: Option<Arc<Tls>>,
+) {
+    let result = match tls {
+        None => {
+            let mut stream = stream;
+            connection(&mut stream, &config, repository, None).await
+        }
+        Some(tls) => match tls.acceptor.accept(stream).await {
+            Ok(mut stream) => connection(&mut stream, &config, repository, Some(&tls.bindings)).await,
+            Err(error) => Err(error),
+        },
+    };
+    if let Err(error) = result {
         tracing::debug!(%error, "WinRM connection ended");
     }
 }
 
+/// `bindings`: over HTTPS, the channel bindings of the certificate; messages are then not encrypted.
 async fn connection(
-    stream: &mut TcpStream,
+    stream: &mut impl Stream,
     config: &ServerConfig,
     repository: Arc<Mutex<Repository>>,
+    bindings: Option<&[u8]>,
 ) -> std::io::Result<()> {
     let mut buffer = Vec::new();
     let mut acceptor: Option<Acceptor> = None;
@@ -110,7 +136,7 @@ async fn connection(
                 write_response(stream, "500 Internal Server Error", &[], &[]).await?;
                 continue;
             };
-            match context.step(&token) {
+            match context.step(&token, bindings) {
                 Ok(AuthStep::Continue(token)) => {
                     let header = format!("Negotiate {}", crate::base64::encode(&token));
                     write_response(stream, "401 Unauthorized", &[("WWW-Authenticate", header)], &[]).await?;
@@ -139,6 +165,22 @@ async fn connection(
             write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
             continue;
         };
+        if bindings.is_some()
+            && request
+                .header("content-type")
+                .is_some_and(|t| t.starts_with("application/soap+xml"))
+        {
+            // HTTPS: TLS protects the messages.
+            let response = responder.respond(&String::from_utf8_lossy(&request.body));
+            let status = if response.contains("<s:Fault>") {
+                "500 Internal Server Error"
+            } else {
+                "200 OK"
+            };
+            let content_type = ("Content-Type", "application/soap+xml;charset=UTF-8".to_owned());
+            write_response(stream, status, &[content_type], response.as_bytes()).await?;
+            continue;
+        }
         if !request
             .header("content-type")
             .is_some_and(|t| t.starts_with("multipart/encrypted"))

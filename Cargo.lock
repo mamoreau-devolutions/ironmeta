@@ -1594,8 +1594,11 @@ name = "ironwmi-server"
 version = "0.1.0"
 dependencies = [
  "ironwmi-wsman",
+ "rustls",
+ "sha2",
  "sspi",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
@@ -1610,6 +1613,7 @@ dependencies = [
  "ironwmi-server",
  "ironwmi-wmio",
  "ironwmi-wsman",
+ "picky",
  "rustls",
  "sha2",
  "tokio",

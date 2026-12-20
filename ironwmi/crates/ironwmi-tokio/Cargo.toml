@@ -39,6 +39,8 @@ aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sy
 
 [dev-dependencies]
 ironwmi-server = { workspace = true }
+# A test certificate for the HTTPS test server; same version as sspi uses.
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 tracing-subscriber = { workspace = true }
 
@@ -48,6 +50,10 @@ workspace = true
 [[test]]
 name = "winrm_server"
 required-features = ["winrm"]
+
+[[test]]
+name = "winrm_server_tls"
+required-features = ["winrm-tls"]
 
 [[example]]
 name = "winrm_wql"

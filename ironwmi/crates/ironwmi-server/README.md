@@ -6,6 +6,8 @@ machine. It is not a WMI implementation: it serves the instances, methods and ev
 
 - HTTP with NTLM (`Negotiate` scheme, through sspi-rs) and WinRM message encryption
   (`HTTP-SPNEGO-session-encrypted`); unencrypted messages are refused.
+- HTTPS (`WinRmServer::start_tls`, rustls with aws-lc-rs): NTLM bound to the certificate (the server checks the
+  client's `tls-server-end-point` channel binding hash), messages in clear inside TLS.
 - WS-Transfer `Get`, `Put`, `Create` and `Delete`, selected by matching selectors against properties
   (`Repository::set_keys` gives the selectors of the reference `Create` returns).
 - WS-Enumeration `Enumerate` (plain, or with a WQL filter: `SELECT * | props FROM Class [WHERE p = 'v' [AND

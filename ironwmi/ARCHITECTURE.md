@@ -134,4 +134,5 @@ WS-Eventing); the tokio part does HTTP, the `Negotiate` exchange and message enc
 clients send raw NTLM under the `Negotiate` scheme, so the acceptor is raw NTLM when the first token is an NTLM
 message and SPNEGO otherwise. sspi-rs checks the NTLMv2 response with the user name and domain of its
 credentials handle, so before the AUTHENTICATE message the server puts there those of the message (with the
-password of the matching account).
+password of the matching account). Over HTTPS the acceptor gets the `tls-server-end-point` bindings of the
+server certificate, so the NTLM check of the client's channel binding hash is tested too.

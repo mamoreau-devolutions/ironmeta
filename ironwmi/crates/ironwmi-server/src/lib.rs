@@ -68,6 +68,43 @@ impl WinRmServer {
 
     /// Listens on `address`.
     pub async fn bind(address: SocketAddr, config: ServerConfig, repository: Repository) -> std::io::Result<Self> {
+        Self::listen(address, config, repository, None).await
+    }
+
+    /// Listens over HTTPS on `127.0.0.1` on a free port, with the certificate chain `chain` (DER, the server
+    /// certificate first) and its PKCS #8 private key `key`. Authentication is bound to the certificate (NTLM
+    /// channel bindings, `tls-server-end-point`); messages are not encrypted, TLS protects them.
+    pub async fn start_tls(
+        config: ServerConfig,
+        repository: Repository,
+        chain: Vec<Vec<u8>>,
+        key: Vec<u8>,
+    ) -> std::io::Result<Self> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let bindings = channel_bindings(chain.first().ok_or_else(|| std::io::Error::other("empty chain"))?);
+        let chain = chain.into_iter().map(CertificateDer::from).collect();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key));
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(std::io::Error::other)?
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .map_err(std::io::Error::other)?;
+        let tls = http::Tls {
+            acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
+            bindings,
+        };
+        let address = "127.0.0.1:0".parse().map_err(std::io::Error::other)?;
+        Self::listen(address, config, repository, Some(Arc::new(tls))).await
+    }
+
+    async fn listen(
+        address: SocketAddr,
+        config: ServerConfig,
+        repository: Repository,
+        tls: Option<Arc<http::Tls>>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
         let repository = Arc::new(Mutex::new(repository));
@@ -75,7 +112,8 @@ impl WinRmServer {
         let shared = Arc::clone(&repository);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(http::serve(stream, Arc::clone(&config), Arc::clone(&shared)));
+                let tls = tls.as_ref().map(Arc::clone);
+                tokio::spawn(http::serve(stream, Arc::clone(&config), Arc::clone(&shared), tls));
             }
         });
         Ok(Self {
@@ -100,4 +138,39 @@ impl Drop for WinRmServer {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// The `SEC_CHANNEL_BINDINGS` of `tls-server-end-point` ([RFC 5929] 4) for the certificate `der`: the hash of
+/// its signature algorithm, SHA-256 for MD5, SHA-1 and SHA-256.
+///
+/// [RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929
+fn channel_bindings(der: &[u8]) -> Vec<u8> {
+    use sha2::Digest as _;
+
+    // DER encodings of the signature algorithm OIDs with SHA-384 and SHA-512 (RSA, ECDSA).
+    const SHA384: [&[u8]; 2] = [
+        &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C],
+        &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03],
+    ];
+    const SHA512: [&[u8]; 2] = [
+        &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D],
+        &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04],
+    ];
+    let has = |oids: [&[u8]; 2]| oids.iter().any(|oid| der.windows(oid.len()).any(|w| w == *oid));
+    let hash = if has(SHA512) {
+        sha2::Sha512::digest(der).to_vec()
+    } else if has(SHA384) {
+        sha2::Sha384::digest(der).to_vec()
+    } else {
+        sha2::Sha256::digest(der).to_vec()
+    };
+    let mut data = b"tls-server-end-point:".to_vec();
+    data.extend_from_slice(&hash);
+    let mut bindings = Vec::with_capacity(32 + data.len());
+    // Initiator and acceptor address types, lengths and offsets: all zero; then the application data.
+    bindings.extend_from_slice(&[0; 24]);
+    bindings.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
+    bindings.extend_from_slice(&32u32.to_le_bytes());
+    bindings.extend_from_slice(&data);
+    bindings
 }

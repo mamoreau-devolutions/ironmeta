@@ -47,12 +47,21 @@ fn identities(domain: &str, users: &[User]) -> sspi::Result<Vec<AuthIdentity>> {
     Ok(identities)
 }
 
-fn accept<C>(context: &mut C, handle: &mut C::CredentialsHandle, token: &[u8]) -> sspi::Result<AuthStep>
+fn accept<C>(
+    context: &mut C,
+    handle: &mut C::CredentialsHandle,
+    token: &[u8],
+    bindings: Option<&[u8]>,
+) -> sspi::Result<AuthStep>
 where
     C: Sspi + SspiImpl,
     C::AuthenticationData: Send,
 {
-    let mut input = [SecurityBuffer::new(token.to_vec(), BufferType::Token)];
+    let mut input = vec![SecurityBuffer::new(token.to_vec(), BufferType::Token)];
+    // Over TLS: NTLM checks the channel binding hash of the client against these.
+    if let Some(bindings) = bindings {
+        input.push(SecurityBuffer::new(bindings.to_vec(), BufferType::ChannelBindings));
+    }
     let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
     let status = {
         let builder = context
@@ -196,20 +205,20 @@ impl Acceptor {
         }))
     }
 
-    pub(crate) fn step(&mut self, token: &[u8]) -> sspi::Result<AuthStep> {
+    pub(crate) fn step(&mut self, token: &[u8], bindings: Option<&[u8]>) -> sspi::Result<AuthStep> {
         let identity = self.wire_identity(token)?;
         match &mut self.context {
             Context::Ntlm(context, handle) => {
                 if let Some(identity) = identity {
                     *handle = Some(identity.into());
                 }
-                accept(&mut **context, handle, token)
+                accept(&mut **context, handle, token, bindings)
             }
             Context::Negotiate(context, handle) => {
                 if let Some(identity) = identity {
                     *handle = Some(CredentialsBuffers::AuthIdentity(identity.into()));
                 }
-                accept(&mut **context, handle, token)
+                accept(&mut **context, handle, token, bindings)
             }
         }
     }
