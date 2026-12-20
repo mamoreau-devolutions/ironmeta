@@ -56,6 +56,15 @@ pub fn controls(data: &[u8]) {
     let Some((&selector, rest)) = data.split_first() else {
         return;
     };
+    // The same bytes as a security descriptor that a search under SD flags filters: it must not panic, and a
+    // filtered descriptor filters to itself.
+    let flags = ironldap_pdu::ad::SecurityInformation::from_bits_truncate(u32::from(selector));
+    if let Some(filtered) = ironldap_pdu::ad::filter_security_descriptor(rest, flags) {
+        assert_eq!(
+            ironldap_pdu::ad::filter_security_descriptor(&filtered, flags).as_ref(),
+            Some(&filtered)
+        );
+    }
     let value = (selector & 0x80 == 0).then_some(rest);
     let decoders: [fn(Option<&[u8]>); 30] = [
         control::<PagedResults>,

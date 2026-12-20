@@ -1155,6 +1155,59 @@ pub fn extended_dn(format: ExtendedDnFormat, guid: Option<&[u8]>, sid: Option<&[
     text
 }
 
+/// The parts of a self-relative `SECURITY_DESCRIPTOR` ([MS-DTYP] 2.4.6) that `flags` names, as a domain
+/// controller returns `nTSecurityDescriptor` under [`SdFlags`]: the offsets of the other parts are 0, and the
+/// `SE_DACL_PRESENT` and `SE_SACL_PRESENT` control bits of a dropped ACL are cleared. Empty flags mean all
+/// four parts. `None` when the descriptor is malformed.
+///
+/// [MS-DTYP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/
+pub fn filter_security_descriptor(descriptor: &[u8], flags: SecurityInformation) -> Option<Vec<u8>> {
+    const SE_DACL_PRESENT: u16 = 0x0004;
+    const SE_SACL_PRESENT: u16 = 0x0010;
+    const HEADER: usize = 20;
+    let flags = if flags.is_empty() {
+        SecurityInformation::all()
+    } else {
+        flags
+    };
+    let header = descriptor.get(..HEADER)?;
+    let offset = |at: usize| -> Option<usize> {
+        let bytes: [u8; 4] = header.get(at..at + 4)?.try_into().ok()?;
+        usize::try_from(u32::from_le_bytes(bytes)).ok()
+    };
+    // A SID's length from its SubAuthorityCount; an ACL's from its AclSize.
+    let sid_length = |at: usize| Some(8 + 4 * usize::from(*descriptor.get(at + 1)?));
+    let acl_length = |at: usize| {
+        let bytes: [u8; 2] = descriptor.get(at + 2..at + 4)?.try_into().ok()?;
+        Some(usize::from(u16::from_le_bytes(bytes)))
+    };
+    let mut control = u16::from_le_bytes([header[2], header[3]]);
+    let mut out = header.to_vec();
+    // OffsetOwner, OffsetGroup, OffsetSacl and OffsetDacl, in their header order.
+    let parts = [
+        (4, SecurityInformation::OWNER, true, 0),
+        (8, SecurityInformation::GROUP, true, 0),
+        (12, SecurityInformation::SACL, false, SE_SACL_PRESENT),
+        (16, SecurityInformation::DACL, false, SE_DACL_PRESENT),
+    ];
+    for (at, flag, is_sid, present) in parts {
+        let start = offset(at)?;
+        let kept = if start == 0 || !flags.contains(flag) {
+            control &= !present;
+            0
+        } else {
+            let length = if is_sid { sid_length(start)? } else { acl_length(start)? };
+            let part = descriptor.get(start..start.checked_add(length)?)?;
+            let new_start = out.len();
+            out.extend_from_slice(part);
+            u32::try_from(new_start).ok()?
+        };
+        out[at..at + 4].copy_from_slice(&kept.to_le_bytes());
+    }
+    out[2..4].copy_from_slice(&control.to_le_bytes());
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use ironldap_core::{decode_exact, encode_vec};
@@ -1167,6 +1220,45 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(text.get(i..i + 2).unwrap(), 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn security_descriptor_parts() {
+        // Self-relative, DACL and SACL present; owner S-1-5-32-544, group S-1-5-18, an empty SACL and an empty
+        // DACL (8-byte ACL headers).
+        let owner = unhex("01020000000000052000000020020000");
+        let group = unhex("010100000000000512000000");
+        let acl = unhex("0200080000000000");
+        let mut descriptor = unhex("01001480");
+        let (o, g, sacl, dacl) = (20u32, 36u32, 48u32, 56u32);
+        for offset in [o, g, sacl, dacl] {
+            descriptor.extend_from_slice(&offset.to_le_bytes());
+        }
+        descriptor.extend([owner.as_slice(), &group, &acl, &acl].concat());
+
+        assert_eq!(
+            filter_security_descriptor(&descriptor, SecurityInformation::empty()).unwrap(),
+            descriptor
+        );
+        let only_owner = filter_security_descriptor(&descriptor, SecurityInformation::OWNER).unwrap();
+        let mut expected = unhex("01000080");
+        expected.extend(20u32.to_le_bytes());
+        expected.extend([0; 12]);
+        expected.extend(&owner);
+        assert_eq!(only_owner, expected);
+        let only_dacl = filter_security_descriptor(&descriptor, SecurityInformation::DACL).unwrap();
+        let mut expected = unhex("01000480");
+        expected.extend([0; 12]);
+        expected.extend(20u32.to_le_bytes());
+        expected.extend(&acl);
+        assert_eq!(only_dacl, expected);
+        assert!(
+            filter_security_descriptor(
+                &descriptor[..30],
+                SecurityInformation::OWNER | SecurityInformation::GROUP
+            )
+            .is_none()
+        );
     }
 
     /// The example of [MS-ADTS] 3.1.1.3.4.1.5.

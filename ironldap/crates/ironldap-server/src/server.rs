@@ -8,9 +8,10 @@ use ironldap_pdu::ad::{
     ExtendedDn, ExtendedDnFormat, LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_DOMAIN_SCOPE_OID,
     LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_NOTIFICATION_OID,
     LDAP_SERVER_PERMISSIVE_MODIFY_OID, LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID, LDAP_SERVER_POLICY_HINTS_OID,
-    LDAP_SERVER_RANGE_OPTION_OID, LDAP_SERVER_SEARCH_OPTIONS_OID, LDAP_SERVER_SHOW_DELETED_OID,
-    LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_TREE_DELETE_OID, PolicyHints, PolicyHintsDeprecated, SearchOptions,
-    SearchOptionsFlags, UNICODE_PWD, decode_unicode_pwd, extended_dn,
+    LDAP_SERVER_RANGE_OPTION_OID, LDAP_SERVER_SD_FLAGS_OID, LDAP_SERVER_SEARCH_OPTIONS_OID,
+    LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_TREE_DELETE_OID, PolicyHints,
+    PolicyHintsDeprecated, SdFlags, SearchOptions, SearchOptionsFlags, UNICODE_PWD, decode_unicode_pwd, extended_dn,
+    filter_security_descriptor,
 };
 use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
@@ -1177,6 +1178,15 @@ impl Connection<'_> {
         let manage = controls.iter().any(|c| c.control_type == MANAGE_DSA_IT_OID);
         let show_deleted = shows_deleted(controls);
         let asq_attribute = asq.as_ref().map(|asq| asq.source_attribute.as_str());
+        let sd_flags = match find_control::<SdFlags>(controls) {
+            Ok(flags) => flags.map(|f| f.flags),
+            Err(error) => {
+                return vec![done(
+                    LdapResult::new(ResultCode::PROTOCOL_ERROR, error.to_string()),
+                    Vec::new(),
+                )];
+            }
+        };
         let extended = match find_control::<ExtendedDn>(controls) {
             Ok(extended) => extended.map(|e| e.format.unwrap_or(ExtendedDnFormat::Hex)),
             Err(error) => {
@@ -1204,6 +1214,21 @@ impl Connection<'_> {
             if let Some(format) = extended {
                 for entry in &mut selection.entries {
                     extend_dns(d, format, entry);
+                }
+            }
+            // LDAP_SERVER_SD_FLAGS_OID: the parts of nTSecurityDescriptor it names, as a domain controller
+            // returns them.
+            if let Some(flags) = sd_flags {
+                for value in selection
+                    .entries
+                    .iter_mut()
+                    .flat_map(|entry| entry.attributes.iter_mut())
+                    .filter(|a| a.attr_type.eq_ignore_ascii_case("nTSecurityDescriptor"))
+                    .flat_map(|a| a.values.iter_mut())
+                {
+                    if let Some(filtered) = filter_security_descriptor(value, flags) {
+                        *value = filtered;
+                    }
                 }
             }
             Ok(selection)
@@ -1960,6 +1985,7 @@ fn is_supported(oid: &str) -> bool {
         LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID,
         LDAP_SERVER_POLICY_HINTS_OID,
         LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID,
+        LDAP_SERVER_SD_FLAGS_OID,
         MANAGE_DSA_IT_OID,
     ]
     .contains(&oid)
@@ -2127,6 +2153,7 @@ fn root_dse(directory: &Directory) -> Entry {
                 LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID,
                 LDAP_SERVER_POLICY_HINTS_OID,
                 LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID,
+                LDAP_SERVER_SD_FLAGS_OID,
                 MANAGE_DSA_IT_OID,
             ],
         ),

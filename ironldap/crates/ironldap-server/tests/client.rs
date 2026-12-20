@@ -1571,3 +1571,66 @@ async fn dynamic_objects_expire() {
     assert!(exists(format!("CN=Users,{BASE}")).await);
     client.unbind().unwrap();
 }
+
+/// `LDAP_SERVER_SD_FLAGS_OID`, as on a domain controller: `nTSecurityDescriptor` comes back with only the parts
+/// the flags name (the offsets of the others 0), and whole without the control.
+#[tokio::test]
+async fn security_descriptor_flags() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::{SdFlags, SecurityInformation};
+
+    // Self-relative, with an owner, a group, an empty SACL and an empty DACL.
+    let mut descriptor = vec![1, 0, 0x14, 0x80];
+    for offset in [20u32, 36, 48, 56] {
+        descriptor.extend(offset.to_le_bytes());
+    }
+    descriptor.extend([1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0]);
+    descriptor.extend([1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]);
+    descriptor.extend([2, 0, 8, 0, 0, 0, 0, 0, 2, 0, 8, 0, 0, 0, 0, 0]);
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let modify = ModifyRequest {
+        object: format!("CN=Users,{BASE}"),
+        changes: vec![Change::new(
+            ModifyOperation::Replace,
+            PartialAttribute::new("nTSecurityDescriptor", [descriptor.clone()]),
+        )],
+    };
+    client.modify(modify, Vec::new()).await.unwrap();
+    let read = |flags: Option<SecurityInformation>| {
+        let request = SearchRequest::new(format!("CN=Users,{BASE}"), SearchScope::BaseObject, Filter::default())
+            .with_attributes(["nTSecurityDescriptor"]);
+        let controls = flags
+            .map(|flags| Control::from_value(&SdFlags { flags }, true).unwrap())
+            .into_iter()
+            .collect();
+        let search = client.search(request, controls);
+        async move {
+            let (entries, _) = search.await.unwrap().collect().await.unwrap();
+            entries[0]
+                .attribute("nTSecurityDescriptor")
+                .unwrap()
+                .first_value()
+                .unwrap()
+                .to_vec()
+        }
+    };
+    let offsets = |sd: &[u8]| -> Vec<u32> {
+        sd[4..20]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect()
+    };
+    assert_eq!(read(None).await, descriptor);
+    let owner = read(Some(SecurityInformation::OWNER)).await;
+    assert_eq!(offsets(&owner), [20, 0, 0, 0]);
+    assert_eq!(owner.len(), 36);
+    let usual = read(Some(
+        SecurityInformation::OWNER | SecurityInformation::GROUP | SecurityInformation::DACL,
+    ))
+    .await;
+    assert_eq!(offsets(&usual), [20, 36, 0, 48]);
+    client.unbind().unwrap();
+}

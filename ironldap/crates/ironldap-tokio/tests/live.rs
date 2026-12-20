@@ -1,9 +1,9 @@
 //! Live tests of the client against an Active Directory domain controller: NTLM with a sealing layer and a
 //! paged search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with
-//! a simple bind, LDAPS with the channel binding, fast binds, referrals, search scoping, the global catalog (port
-//! 3268), and, on objects the tests create and delete, password resets and changes, DirSync, change
-//! notifications, attribute scoped queries, extended DNs, expected entry counts, password policy hints, dynamic
-//! objects, permissive modifies, tree deletes and the restore of deleted objects.
+//! a simple bind, LDAPS with the channel binding, fast binds, referrals, search scoping, security descriptor
+//! flags, the global catalog (port 3268), and, on objects the tests create and delete, password resets and
+//! changes, DirSync, change notifications, attribute scoped queries, extended DNs, expected entry counts,
+//! password policy hints, dynamic objects, permissive modifies, tree deletes and the restore of deleted objects.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -1749,4 +1749,58 @@ async fn dynamic_objects() {
     assert_eq!(granted, 2000);
     assert!(refreshed.is_some_and(|t| (1990..=2000).contains(&t)), "{refreshed:?}");
     assert_eq!(raised, 900);
+}
+
+/// `LDAP_SERVER_SD_FLAGS_OID` on a domain controller: a search for `nTSecurityDescriptor` returns the parts of
+/// the self-relative descriptor that the flags name, and the offsets of the others are 0; an administrator
+/// without the control gets all four parts, SACL included.
+#[tokio::test]
+async fn security_descriptor_flags() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::{SdFlags, SecurityInformation};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let client = Client::connect(&ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab)))
+        .await
+        .unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    // The descriptor's OffsetOwner, OffsetGroup, OffsetSacl and OffsetDacl, as 0 or 1.
+    let parts = |flags: Option<SecurityInformation>| {
+        let request = SearchRequest::new(&base, SearchScope::BaseObject, Filter::default())
+            .with_attributes(["nTSecurityDescriptor"]);
+        let controls = flags
+            .map(|flags| Control::from_value(&SdFlags { flags }, true).unwrap())
+            .into_iter()
+            .collect();
+        let search = client.search(request, controls);
+        async move {
+            let (entries, _) = search.await.unwrap().collect().await.unwrap();
+            let sd = entries[0]
+                .attribute("nTSecurityDescriptor")
+                .unwrap()
+                .first_value()
+                .unwrap()
+                .to_vec();
+            let (words, _) = sd[4..20].as_chunks::<4>();
+            words
+                .iter()
+                .map(|w| u8::from(u32::from_le_bytes(*w) != 0))
+                .collect::<Vec<u8>>()
+        }
+    };
+    let all = parts(None).await;
+    let owner = parts(Some(SecurityInformation::OWNER)).await;
+    let dacl = parts(Some(SecurityInformation::DACL)).await;
+    let usual = parts(Some(
+        SecurityInformation::OWNER | SecurityInformation::GROUP | SecurityInformation::DACL,
+    ))
+    .await;
+    client.unbind().unwrap();
+
+    assert_eq!(all, [1, 1, 1, 1]);
+    assert_eq!(owner, [1, 0, 0, 0]);
+    assert_eq!(dacl, [0, 0, 0, 1]);
+    assert_eq!(usual, [1, 1, 0, 1]);
 }
