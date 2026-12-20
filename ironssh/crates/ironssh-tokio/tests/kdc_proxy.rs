@@ -1,9 +1,13 @@
 //! `gssapi-with-mic` through a KDC proxy (MS-KKDCP): an in-test forwarder takes the client's HTTP(S) POSTs of
 //! `KDC-PROXY-MESSAGE`s, relays the Kerberos messages to the real KDC over TCP, and answers with the replies.
 //!
+//! A real KDC proxy (the Windows KDC Proxy Server service, for one) is tried too when
+//! `IRONSSH_TEST_KDC_PROXY` gives its URL (`https://host/KdcProxy`); `IRONSSH_TEST_KDC_PROXY_CA` is then the
+//! path of a CA certificate (DER or PEM) its certificate chains to, if the system does not trust it.
+//!
 //! Live: needs `IRONSSH_TEST_SERVER`, `RDP_USERNAME`, `RDP_PASSWORD`, `IRONSSH_TEST_KERBEROS_HOST`,
-//! `IRONSSH_TEST_KERBEROS_REALM` and `IRONSSH_TEST_KDC` (`tcp://kdc:88`, the KDC the forwarder reaches);
-//! skipped otherwise.
+//! `IRONSSH_TEST_KERBEROS_REALM`, and `IRONSSH_TEST_KDC` (`tcp://kdc:88`, the KDC the forwarder reaches) for
+//! the in-test forwarder or `IRONSSH_TEST_KDC_PROXY` for the real proxy; skipped otherwise.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,7 +21,7 @@ struct Lab {
     server: String,
     config: Config,
     account: String,
-    kdc: String,
+    kdc: Option<String>,
 }
 
 fn lab() -> Option<Lab> {
@@ -33,8 +37,7 @@ fn lab() -> Option<Lab> {
         .rsplit_once('\\')
         .map_or_else(|| username.clone(), |(_, user)| user.to_owned());
     let realm = var("IRONSSH_TEST_KERBEROS_REALM")?;
-    let kdc = var("IRONSSH_TEST_KDC")?;
-    let kdc = kdc.strip_prefix("tcp://").unwrap_or(&kdc).to_owned();
+    let kdc = var("IRONSSH_TEST_KDC").map(|kdc| kdc.strip_prefix("tcp://").unwrap_or(&kdc).to_owned());
     let mut config = Config::new(
         Credentials {
             username,
@@ -158,10 +161,10 @@ async fn login(lab: &Lab, kdc_url: String, ca: Option<Vec<u8>>) -> Result<String
 
 #[tokio::test(flavor = "multi_thread")]
 async fn gssapi_through_an_http_kdc_proxy() {
-    let Some(lab) = lab() else {
+    let Some((lab, kdc)) = lab().and_then(|lab| lab.kdc.clone().map(|kdc| (lab, kdc))) else {
         return;
     };
-    let (url, count) = forwarder(lab.kdc.clone(), None).await;
+    let (url, count) = forwarder(kdc, None).await;
     let whoami = login(&lab, url, None).await.expect("login through the KDC proxy");
     assert!(whoami.contains(&lab.account.to_lowercase()), "{whoami}");
     // An AS exchange (with pre-authentication) and a TGS exchange at least.
@@ -170,11 +173,11 @@ async fn gssapi_through_an_http_kdc_proxy() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn gssapi_through_an_https_kdc_proxy() {
-    let Some(lab) = lab() else {
+    let Some((lab, kdc)) = lab().and_then(|lab| lab.kdc.clone().map(|kdc| (lab, kdc))) else {
         return;
     };
     let (acceptor, ca) = tokio_rustls_server::test_acceptor();
-    let (url, count) = forwarder(lab.kdc.clone(), Some(acceptor)).await;
+    let (url, count) = forwarder(kdc, Some(acceptor)).await;
     let whoami = login(&lab, url.clone(), Some(ca))
         .await
         .expect("login through the HTTPS KDC proxy");
@@ -189,6 +192,34 @@ async fn gssapi_through_an_https_kdc_proxy() {
         "{error}"
     );
     assert_eq!(count.load(Ordering::SeqCst), before);
+}
+
+/// Through a real KDC proxy: trusted with the configured CA, and refused without it when the system does
+/// not trust that CA itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn gssapi_through_a_real_kdc_proxy() {
+    let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+    let (Some(lab), Some(url)) = (lab(), var("IRONSSH_TEST_KDC_PROXY")) else {
+        return;
+    };
+    let ca = var("IRONSSH_TEST_KDC_PROXY_CA").map(|path| std::fs::read(&path).expect("IRONSSH_TEST_KDC_PROXY_CA"));
+    let whoami = login(&lab, url.clone(), ca.clone())
+        .await
+        .unwrap_or_else(|e| panic!("login through the KDC proxy: {e}"));
+    assert!(whoami.contains(&lab.account.to_lowercase()), "{whoami}");
+    // Without the CA the proxy must be refused, unless this machine's own trust store holds that CA too
+    // (a domain-joined machine, say): then the check cannot be made here, and the in-test HTTPS forwarder
+    // above covers it.
+    if ca.is_some() {
+        match login(&lab, url, None).await {
+            #[expect(clippy::print_stderr, reason = "says which check a live run could not make")]
+            Ok(_) => eprintln!("the system already trusts the KDC proxy's CA: refusal without it not checked"),
+            Err(error) => assert!(
+                error.contains("KDC proxy") || error.contains("authentication"),
+                "{error}"
+            ),
+        }
+    }
 }
 
 /// A TLS server with a certificate for 127.0.0.1 from a test CA.

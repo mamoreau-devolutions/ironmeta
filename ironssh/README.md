@@ -72,7 +72,10 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   with the KDC at `IRONSSH_TEST_KDC` (`tcp://host:88`, by default port 88 of the realm's name). The server
   needs `GSSAPIAuthentication yes` (off by default in OpenSSH, Windows included). With the same variables,
   `ironssh-tokio`'s `kdc_proxy` test logs in through an in-test MS-KKDCP forwarder to that KDC, over HTTP and
-  over HTTPS (trusted through a test CA, refused without it). Local port forwarding
+  over HTTPS (trusted through a test CA, refused without it). With `IRONSSH_TEST_KDC_PROXY` (`https://host/KdcProxy`,
+  a real KDC proxy such as the Windows KDC Proxy Server service; `IRONSSH_TEST_KDC` is then not needed) it
+  also logs in through that proxy, trusting the CA certificate at `IRONSSH_TEST_KDC_PROXY_CA` (a DER or PEM
+  file), and checks it is refused without that CA unless the system already trusts it. Local port forwarding
   to the server's own SSH port, twice through one listener, and a `direct-tcpip` channel to a closed port.
   A second connection through the first to the server's own SSH port (a jump host).
   Keepalives on an idle connection, and a connection closed after its keepalives go unanswered (through a
