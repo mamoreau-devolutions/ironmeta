@@ -10,13 +10,28 @@ repository.workspace = true
 authors.workspace = true
 keywords = ["msrpc", "dcerpc", "rpc", "ndr", "protocol"]
 categories = ["network-programming"]
-# Not published until there is an implementation.
-publish = false
 
 [lib]
 doctest = false
 
+[features]
+default = ["smb"]
+# `ncacn_np`: RPC over SMB named pipes, through ironsmb-tokio.
+smb = ["dep:ironsmb-tokio"]
+
 [dependencies]
+ironmsrpc-core = { workspace = true }
+ironmsrpc-ndr = { workspace = true } # public
+ironmsrpc-pdu = { workspace = true } # public
+ironmsrpc-connector = { workspace = true } # public
+ironmsrpc-dcom = { workspace = true } # public
+ironsmb-tokio = { workspace = true, optional = true } # public
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "sync", "macros"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "rt-multi-thread", "macros"] }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

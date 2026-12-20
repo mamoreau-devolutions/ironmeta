@@ -88,3 +88,52 @@ impl ResolveOxid2Response {
 pub fn simple_ping_stub(syntax: NdrSyntax, set_id: u64) -> EncodeResult<Vec<u8>> {
     ironmsrpc_ndr::encode(syntax, &set_id)
 }
+
+/// `ComplexPing`: creates or changes a ping set. A zero `set_id` creates one; the response carries its ID.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComplexPingRequest {
+    pub set_id: u64,
+    /// Incremented for each `ComplexPing` on the set.
+    pub sequence_num: u16,
+    pub add_to_set: Vec<u64>,
+    pub del_from_set: Vec<u64>,
+}
+
+impl ComplexPingRequest {
+    pub fn to_stub(&self, syntax: NdrSyntax) -> EncodeResult<Vec<u8>> {
+        let count = |oids: &[u64]| u16::try_from(oids.len()).unwrap_or(u16::MAX);
+        let array = |oids: &[u64]| (!oids.is_empty()).then(|| oids.to_vec());
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&self.set_id)?;
+        e.write_value(&self.sequence_num)?;
+        e.write_value(&count(&self.add_to_set))?;
+        e.write_value(&count(&self.del_from_set))?;
+        e.write_value(&array(&self.add_to_set))?;
+        e.write_value(&array(&self.del_from_set))?;
+        Ok(e.into_inner())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComplexPingResponse {
+    pub set_id: u64,
+    /// The client may ping `2^factor` times less often.
+    pub ping_backoff_factor: u16,
+    pub status: u32,
+}
+
+impl ComplexPingResponse {
+    pub fn from_stub(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<Self> {
+        let mut d = NdrDecoder::new(syntax, stub);
+        Ok(Self {
+            set_id: d.read_value()?,
+            ping_backoff_factor: d.read_value()?,
+            status: d.read_value()?,
+        })
+    }
+}
+
+/// The `error_status_t` of `SimplePing`, `ServerAlive` and other calls that return only a status.
+pub fn status_from_stub(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
+    NdrDecoder::new(syntax, stub).read_value()
+}

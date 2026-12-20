@@ -1,0 +1,117 @@
+//! Live tests against a Windows server. They do nothing unless `IRONMSRPC_TEST_SERVER` is set (a domain
+//! controller), and the authenticated ones also need `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and
+//! `IRONMSRPC_TEST_PASSWORD`, of an administrator for DCOM.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::time::Duration;
+
+use ironmsrpc_connector::{BindConfig, Binder, Credentials};
+use ironmsrpc_core::Uuid;
+use ironmsrpc_dcom::IID_IUNKNOWN;
+use ironmsrpc_pdu::SyntaxId;
+use ironmsrpc_tokio::dcom::DcomClient;
+use ironmsrpc_tokio::{Error, RpcClient, epm};
+
+const DRSUAPI: SyntaxId = SyntaxId::new(
+    Uuid::new(
+        0xE3514235,
+        0x4B06,
+        0x11D1,
+        [0xAB, 0x04, 0x00, 0xC0, 0x4F, 0xC2, 0xDC, 0xD2],
+    ),
+    4,
+    0,
+);
+const CLSID_WBEM_LEVEL1_LOGIN: Uuid = Uuid::new(
+    0x8BC3_F05E,
+    0xD86B,
+    0x11D0,
+    [0xA0, 0x75, 0x00, 0xC0, 0x4F, 0xB6, 0x88, 0x20],
+);
+const IID_IWBEM_LEVEL1_LOGIN: Uuid = Uuid::new(
+    0xF309_AD18,
+    0xD86A,
+    0x11D0,
+    [0xA0, 0x75, 0x00, 0xC0, 0x4F, 0xB6, 0x88, 0x20],
+);
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
+fn server() -> Option<String> {
+    let server = env("IRONMSRPC_TEST_SERVER")?;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    Some(server)
+}
+
+fn user() -> Option<(String, String)> {
+    Some((env("IRONMSRPC_TEST_USER")?, env("IRONMSRPC_TEST_PASSWORD")?))
+}
+
+#[tokio::test]
+async fn endpoint_mapper_over_tcp() {
+    let Some(server) = server() else { return };
+    let port = epm::map_tcp(&server, DRSUAPI).await.expect("ept_map");
+    assert!(port > 1024);
+    let unknown = SyntaxId::new(Uuid::new(1, 2, 3, [4; 8]), 1, 0);
+    assert!(matches!(
+        epm::map_tcp(&server, unknown).await,
+        Err(Error::EndpointNotFound)
+    ));
+}
+
+#[tokio::test]
+async fn endpoint_mapper_over_named_pipe() {
+    let Some(server) = server() else { return };
+    let Some((user, password)) = user() else { return };
+    use ironmsrpc_tokio::smb;
+
+    let client = smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
+        .await
+        .expect("SMB connect");
+    let session = client
+        .authenticate(&smb::Credentials::new(user, password))
+        .await
+        .expect("SMB session");
+    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    let binder = Binder::new(BindConfig::new(vec![epm::EPM])).unwrap();
+    let mut rpc = RpcClient::connect_pipe(&ipc, "epmapper", binder)
+        .await
+        .expect("bind on the pipe");
+    let port = epm::map_tcp_with(&mut rpc, DRSUAPI).await.expect("ept_map");
+    assert!(port > 1024);
+    rpc.into_transport().close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dcom_activation_and_pinging() {
+    let Some(server) = server() else { return };
+    let Some((user, password)) = user() else { return };
+    let dcom = DcomClient::new(&server, Credentials::new(user, password)).with_ping_period(Duration::from_millis(500));
+
+    let login = dcom
+        .activate(CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN)
+        .await
+        .expect("activation");
+    assert_ne!(login.oid(), 0);
+    let unknown = login.query_interface(IID_IUNKNOWN).await.expect("QueryInterface");
+    assert_eq!(unknown.oid(), login.oid());
+    assert_eq!(unknown.oxid(), login.oxid());
+
+    // A ComplexPing creates the set, then SimplePings keep it.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while dcom.pings() < 3 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("three pings");
+
+    unknown.release().await.expect("release IUnknown");
+    login.release().await.expect("release IWbemLevel1Login");
+}

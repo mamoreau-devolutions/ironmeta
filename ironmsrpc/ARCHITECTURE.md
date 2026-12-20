@@ -99,7 +99,22 @@ holds `InstantiationInfoData`, `ActivationContextInfoData`, `LocationInfoData` a
 the response is read by CLSID (`ScmReplyInfoData`, `PropsOutInfo`).
 
 Kerberos may block in `Binder::start` and `step` (sspi-rs calls the KDC through the `NetworkClient`); the Tokio
-layer is expected to run those steps on a blocking thread.
+layer runs those steps on a blocking thread.
+
+## Tokio driver
+
+- `Transport` carries whole PDUs: `StreamTransport` (TCP, any byte stream) reads the header and then
+  `frag_length` bytes; `PipeTransport` (feature `smb`) writes each PDU to an ironsmb named pipe and splits what
+  it reads on `frag_length`.
+- `RpcClient<T>` runs the `Binder` on a transport (authenticated steps on `spawn_blocking`), then makes calls
+  one at a time: it sends the request fragments and feeds the answers to the `Association` until the response
+  or a fault. `epm::map_tcp` resolves a dynamic port with an unauthenticated `ept_map`.
+- `dcom::DcomClient` activates on the object resolver, connects to the exporter that the activation names and
+  binds `IRemUnknown2` with the object's interface (NDR20). `ComObject` makes ORPC calls on its IPID,
+  `query_interface` adds an interface (with an alter_context when it needs a context) and `release` calls
+  `RemRelease`. A `Pinger` task per client, started with the first object, owns a connection to the object
+  resolver: on each period it sends a `ComplexPing` when OIDs were added or removed since the last one (which
+  also creates the set), a `SimplePing` otherwise; after a failure it reconnects and builds a new set.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/

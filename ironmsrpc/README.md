@@ -9,7 +9,9 @@ sequence are sans-I/O, and the I/O layer is a thin driver on top.
 (`ironmsrpc-connector`: bind and alter context, NDR64 preference, bind time feature negotiation, NTLM, Kerberos
 and SPNEGO through sspi-rs, packet integrity and privacy with header signing, fragmentation and reassembly, and
 an endpoint mapper client) and DCOM (`ironmsrpc-dcom`: object references, activation through
-`IRemoteSCMActivator`, OXID resolution, `IRemUnknown`). The Tokio transports are not implemented yet.
+`IRemoteSCMActivator`, OXID resolution, `IRemUnknown`), and the Tokio driver (`ironmsrpc-tokio`: TCP with the
+endpoint mapper, SMB named pipes through ironsmb, and a DCOM client with background pinging). `ncacn_http` is
+not implemented yet.
 
 ## Planned scope
 
@@ -24,7 +26,7 @@ an endpoint mapper client) and DCOM (`ironmsrpc-dcom`: object references, activa
 ## Testing
 
 ```sh
-cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom
+cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio
 ```
 
 The tests check round trips and known byte layouts: the examples of [MS-RPCE] section 4 (`RPC_UNICODE_STRING`,
@@ -40,7 +42,8 @@ The live tests of `ironmsrpc-connector` (`tests/live.rs`) run an endpoint mapper
 domain controller, without authentication and with NTLM, Kerberos and SPNEGO at each authentication level. Those
 of `ironmsrpc-dcom` call `ServerAlive2`, activate the WMI service (`WbemLevel1Login`), resolve its OXID, and call
 `RemQueryInterface` and `RemRelease` on its exporter, with NTLM (any Windows host where the user is an
-administrator). They pass without doing anything unless configured:
+administrator). Those of `ironmsrpc-tokio` map an endpoint over TCP and over the `epmapper` named pipe, and run
+the DCOM client: activation, `QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. They pass without doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -58,8 +61,10 @@ administrator). They pass without doing anything unless configured:
   work at `PKT_PRIVACY` (the default) and `CONNECT`.
 - One security context per association (no security context multiplexing), and alter_context PDUs that add
   interfaces carry no authentication; client side only.
-- DCOM: client side only, no pinging state machine (the stubs of `SimplePing` are there, `ComplexPing` is not),
-  no `IActivation` (pre-5.6 servers).
+- DCOM: client side only, no `IActivation` (pre-5.6 servers). The DCOM client connects to the host it was given,
+  on the port of the exporter's TCP binding (the bindings name the server by its own names), keeps one exporter
+  connection per activated object, and makes its calls one at a time on it.
+- No `ncacn_http` ([MS-RPCH]) transport yet.
 
 ## Crates
 
@@ -70,7 +75,7 @@ administrator). They pass without doing anything unless configured:
 | `ironmsrpc-pdu` | connection-oriented DCE/RPC PDUs |
 | `ironmsrpc-connector` | sans-I/O bind, authentication, packet protection, fragmentation; endpoint mapper |
 | `ironmsrpc-dcom` | [MS-DCOM]: object references, activation, OXID resolution, `IRemUnknown` |
-| `ironmsrpc-tokio` | Tokio transports (not implemented yet) |
+| `ironmsrpc-tokio` | Tokio driver: TCP and named pipe transports, endpoint mapper, DCOM client with pinging |
 | `ironmsrpc` | meta crate |
 
 ## License

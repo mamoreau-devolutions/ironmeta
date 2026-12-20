@@ -1,0 +1,550 @@
+//! A DCOM client: activation, ORPC calls on the object exporters, reference counting and pinging.
+//!
+//! [`DcomClient::activate`] creates an object through `IRemoteSCMActivator` on the object resolver (TCP 135),
+//! then connects to the object exporter that the activation names, binding `IRemUnknown2` and the
+//! requested interface. While objects are alive, a background task keeps them from being collected with
+//! `ComplexPing` and `SimplePing` on the object resolver ([MS-DCOM] 3.2.6.2).
+
+use core::fmt;
+use std::collections::BTreeSet;
+use std::hash::{BuildHasher as _, Hasher as _, RandomState};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use ironmsrpc_connector::{BindConfig, Binder, Credentials};
+use ironmsrpc_core::Uuid;
+use ironmsrpc_dcom::activation::{
+    ActivationRequest, ActivationResponse, ActivationResult, OPNUM_REMOTE_CREATE_INSTANCE,
+};
+use ironmsrpc_dcom::exporter::{
+    ComplexPingRequest, ComplexPingResponse, OPNUM_COMPLEX_PING, OPNUM_SIMPLE_PING, simple_ping_stub, status_from_stub,
+};
+use ironmsrpc_dcom::remunknown::{
+    OPNUM_REM_QUERY_INTERFACE, OPNUM_REM_RELEASE, RemQueryInterfaceResponse, RemReleaseResponse,
+    rem_query_interface_stub, rem_release_stub,
+};
+use ironmsrpc_dcom::{
+    IOBJECT_EXPORTER, IREM_UNKNOWN2, IREMOTE_SCM_ACTIVATOR, OBJECT_RESOLVER_PORT, OrpcThis, RemInterfaceRef, StdObjRef,
+    hresult,
+};
+use ironmsrpc_pdu::{AuthLevel, SyntaxId};
+use tokio::sync::{Mutex, mpsc};
+
+use crate::client::{RpcClient, sspi_binder};
+use crate::transport::TcpTransport;
+use crate::{Error, Result};
+
+/// How often the pinger pings by default: objects are collected after three missed periods of 120 s.
+pub const PING_PERIOD: Duration = Duration::from_secs(120);
+
+/// A fresh causality ID for an `ORPCTHIS`.
+pub fn new_cid() -> Uuid {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let state = RandomState::new();
+    let mut bytes = [0; 16];
+    for (i, chunk) in bytes.chunks_mut(8).enumerate() {
+        let mut hasher = state.build_hasher();
+        hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        hasher.write_usize(i);
+        chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+    }
+    // Version 4, RFC 4122 variant.
+    bytes[7] = (bytes[7] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    Uuid::from_le_bytes(bytes)
+}
+
+/// The `ORPCTHIS` of a new call.
+pub fn orpc_this() -> OrpcThis {
+    OrpcThis::new(new_cid())
+}
+
+struct Settings {
+    host: String,
+    credentials: Credentials,
+    spn: String,
+    auth_level: AuthLevel,
+}
+
+impl Settings {
+    /// An NDR20 binder for `interfaces`: DCOM interfaces reject NDR64.
+    fn binder(&self, interfaces: Vec<SyntaxId>) -> Result<Binder> {
+        let config = BindConfig::new(interfaces)
+            .with_ndr64(false)
+            .with_auth_level(self.auth_level);
+        sspi_binder(config, &self.credentials, &self.spn)
+    }
+}
+
+/// A DCOM client for one server. Cheap to clone.
+#[derive(Clone)]
+pub struct DcomClient {
+    settings: Arc<Settings>,
+    pinger: Arc<Pinger>,
+}
+
+impl fmt::Debug for DcomClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DcomClient")
+            .field("host", &self.settings.host)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DcomClient {
+    /// A client of `host`, authenticating as `credentials` to `host/<host>` at `PKT_PRIVACY`.
+    pub fn new(host: impl Into<String>, credentials: Credentials) -> Self {
+        let host = host.into();
+        Self::with_settings(Settings {
+            spn: format!("host/{host}"),
+            host,
+            credentials,
+            auth_level: AuthLevel::PKT_PRIVACY,
+        })
+    }
+
+    fn with_settings(settings: Settings) -> Self {
+        let settings = Arc::new(settings);
+        Self {
+            pinger: Arc::new(Pinger::new(Arc::clone(&settings), PING_PERIOD)),
+            settings,
+        }
+    }
+
+    fn rebuild(self, f: impl FnOnce(&mut Settings)) -> Self {
+        let mut settings = Settings {
+            host: self.settings.host.clone(),
+            credentials: self.settings.credentials.clone(),
+            spn: self.settings.spn.clone(),
+            auth_level: self.settings.auth_level,
+        };
+        f(&mut settings);
+        let period = self.pinger.period;
+        let mut client = Self::with_settings(settings);
+        client.pinger = Arc::new(Pinger::new(Arc::clone(&client.settings), period));
+        client
+    }
+
+    /// The service principal name for Kerberos (by default `host/<host>`). Call before activating.
+    #[must_use]
+    pub fn with_spn(self, spn: impl Into<String>) -> Self {
+        let spn = spn.into();
+        self.rebuild(|s| s.spn = spn)
+    }
+
+    /// The authentication level of every connection (by default `PKT_PRIVACY`). Call before activating.
+    #[must_use]
+    pub fn with_auth_level(self, level: AuthLevel) -> Self {
+        self.rebuild(|s| s.auth_level = level)
+    }
+
+    /// How often to ping the objects (by default [`PING_PERIOD`]). Call before activating.
+    #[must_use]
+    pub fn with_ping_period(self, period: Duration) -> Self {
+        let mut client = self.rebuild(|_| {});
+        client.pinger = Arc::new(Pinger::new(Arc::clone(&client.settings), period));
+        client
+    }
+
+    pub fn host(&self) -> &str {
+        &self.settings.host
+    }
+
+    /// The number of pings that succeeded so far.
+    pub fn pings(&self) -> u64 {
+        self.pinger.successes.load(Ordering::Relaxed)
+    }
+
+    /// Activates `clsid` (`RemoteCreateInstance`) and returns its `iid` interface.
+    pub async fn activate(&self, clsid: Uuid, iid: Uuid) -> Result<ComObject> {
+        let result = self.create_instance(clsid, vec![iid]).await?;
+        let objref = result.interface(&iid).ok_or_else(|| Error::Status {
+            operation: "RemoteCreateInstance",
+            status: result
+                .interfaces
+                .iter()
+                .find(|i| i.iid == iid)
+                .map_or(hresult::E_NOINTERFACE, |i| i.hresult),
+        })?;
+        let std = *objref
+            .std()
+            .ok_or_else(|| Error::protocol("the activation returned a non-standard OBJREF"))?;
+        let port = result
+            .oxid_bindings
+            .tcp_binding()
+            .and_then(|binding| binding.tcp_port())
+            .ok_or_else(|| Error::protocol("the object exporter has no TCP binding"))?;
+
+        // The bindings name the server by its own names: connect to the address the caller gave instead.
+        let binder = self.settings.binder(vec![IREM_UNKNOWN2, SyntaxId::new(iid, 0, 0)])?;
+        let client = RpcClient::connect_tcp(&self.settings.host, port, binder).await?;
+        if client.context(&SyntaxId::new(iid, 0, 0)).is_err() {
+            tracing::debug!(%iid, "the object exporter rejected the interface");
+        }
+        let exporter = Arc::new(Exporter {
+            client: Mutex::new(client),
+            oxid: result.oxid,
+            ipid_rem_unknown: result.ipid_rem_unknown,
+        });
+        self.pinger.add(std.oid);
+        Ok(ComObject {
+            dcom: self.clone(),
+            exporter,
+            iid,
+            std,
+            released: false,
+        })
+    }
+
+    /// `RemoteCreateInstance` on the object resolver: the raw activation result.
+    pub async fn create_instance(&self, clsid: Uuid, iids: Vec<Uuid>) -> Result<ActivationResult> {
+        let binder = self.settings.binder(vec![IREMOTE_SCM_ACTIVATOR])?;
+        let mut resolver = RpcClient::connect_tcp(&self.settings.host, OBJECT_RESOLVER_PORT, binder).await?;
+        let stub = ActivationRequest::new(clsid, iids).to_stub(&orpc_this(), OPNUM_REMOTE_CREATE_INSTANCE)?;
+        let stub = resolver
+            .call(&IREMOTE_SCM_ACTIVATOR, OPNUM_REMOTE_CREATE_INSTANCE, None, &stub)
+            .await?;
+        ActivationResponse::from_stub(&stub)?
+            .result()
+            .map_err(|status| Error::Status {
+                operation: "RemoteCreateInstance",
+                status,
+            })?
+            .map_err(Error::from)
+    }
+}
+
+/// A connection to an object exporter (one OXID).
+struct Exporter {
+    client: Mutex<RpcClient<TcpTransport>>,
+    oxid: u64,
+    ipid_rem_unknown: Uuid,
+}
+
+/// An interface pointer on a remote object. Release it with [`ComObject::release`]; dropping it leaves the
+/// references to the server's garbage collection.
+pub struct ComObject {
+    dcom: DcomClient,
+    exporter: Arc<Exporter>,
+    iid: Uuid,
+    std: StdObjRef,
+    released: bool,
+}
+
+impl fmt::Debug for ComObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ComObject")
+            .field("iid", &self.iid)
+            .field("ipid", &self.std.ipid)
+            .field("oxid", &self.exporter.oxid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ComObject {
+    pub fn iid(&self) -> Uuid {
+        self.iid
+    }
+
+    pub fn ipid(&self) -> Uuid {
+        self.std.ipid
+    }
+
+    pub fn oxid(&self) -> u64 {
+        self.exporter.oxid
+    }
+
+    pub fn oid(&self) -> u64 {
+        self.std.oid
+    }
+
+    pub fn std_objref(&self) -> &StdObjRef {
+        &self.std
+    }
+
+    /// Calls `opnum` of the interface with a stub built by [`ironmsrpc_dcom::orpc_request`]; returns the
+    /// response stub, to read with [`ironmsrpc_dcom::OrpcResponse::decode`].
+    pub async fn call(&self, opnum: u16, stub: &[u8]) -> Result<Vec<u8>> {
+        let interface = SyntaxId::new(self.iid, 0, 0);
+        let mut client = self.exporter.client.lock().await;
+        client.call(&interface, opnum, Some(self.std.ipid), stub).await
+    }
+
+    /// `QueryInterface` through `RemQueryInterface`: another interface of the same object.
+    pub async fn query_interface(&self, iid: Uuid) -> Result<ComObject> {
+        let stub = rem_query_interface_stub(&orpc_this(), self.std.ipid, 1, &[iid])?;
+        let stub = {
+            let mut client = self.exporter.client.lock().await;
+            let stub = client
+                .call(
+                    &IREM_UNKNOWN2,
+                    OPNUM_REM_QUERY_INTERFACE,
+                    Some(self.exporter.ipid_rem_unknown),
+                    &stub,
+                )
+                .await?;
+            let interface = SyntaxId::new(iid, 0, 0);
+            if client.context(&interface).is_err() {
+                // IUnknown and the like need no context of their own: only their IPID matters.
+                if let Err(error) = client.alter_context(interface, false).await {
+                    tracing::debug!(%iid, %error, "no presentation context for the interface");
+                }
+            }
+            stub
+        };
+        let response = RemQueryInterfaceResponse::from_stub(&stub)?;
+        let result = response.results.first().copied().ok_or(Error::Status {
+            operation: "RemQueryInterface",
+            status: response.hresult,
+        })?;
+        if hresult::failed(response.hresult) || hresult::failed(result.hresult) {
+            return Err(Error::Status {
+                operation: "RemQueryInterface",
+                status: if hresult::failed(result.hresult) {
+                    result.hresult
+                } else {
+                    response.hresult
+                },
+            });
+        }
+        self.dcom.pinger.add(result.std.oid);
+        Ok(ComObject {
+            dcom: self.dcom.clone(),
+            exporter: Arc::clone(&self.exporter),
+            iid,
+            std: result.std,
+            released: false,
+        })
+    }
+
+    /// Releases the references (`RemRelease`) and stops pinging the object.
+    pub async fn release(mut self) -> Result<()> {
+        self.released = true;
+        self.dcom.pinger.remove(self.std.oid);
+        let refs = [RemInterfaceRef {
+            ipid: self.std.ipid,
+            public_refs: self.std.public_refs,
+            private_refs: 0,
+        }];
+        let stub = rem_release_stub(&orpc_this(), &refs)?;
+        let stub = self
+            .exporter
+            .client
+            .lock()
+            .await
+            .call(
+                &IREM_UNKNOWN2,
+                OPNUM_REM_RELEASE,
+                Some(self.exporter.ipid_rem_unknown),
+                &stub,
+            )
+            .await?;
+        let response = RemReleaseResponse::from_stub(&stub)?;
+        if hresult::failed(response.hresult) {
+            return Err(Error::Status {
+                operation: "RemRelease",
+                status: response.hresult,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ComObject {
+    fn drop(&mut self) {
+        if !self.released {
+            self.dcom.pinger.remove(self.std.oid);
+        }
+    }
+}
+
+enum PingCommand {
+    Add(u64),
+    Remove(u64),
+}
+
+/// The ping set of a client: a task that pings the OIDs of its live objects on the object resolver.
+struct Pinger {
+    settings: Arc<Settings>,
+    period: Duration,
+    successes: Arc<AtomicU64>,
+    /// Started on the first object, so that a client built outside a runtime works.
+    sender: StdMutex<Option<mpsc::UnboundedSender<PingCommand>>>,
+    task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Pinger {
+    fn new(settings: Arc<Settings>, period: Duration) -> Self {
+        Self {
+            settings,
+            period,
+            successes: Arc::new(AtomicU64::new(0)),
+            sender: StdMutex::new(None),
+            task: StdMutex::new(None),
+        }
+    }
+
+    fn send(&self, command: PingCommand) {
+        let mut sender = self.sender.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sender.is_none() {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let state = PingState {
+                settings: Arc::clone(&self.settings),
+                successes: Arc::clone(&self.successes),
+                client: None,
+                set_id: 0,
+                sequence: 0,
+                oids: BTreeSet::new(),
+                added: Vec::new(),
+                removed: Vec::new(),
+            };
+            let task = tokio::spawn(state.run(rx, self.period));
+            *self.task.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
+            *sender = Some(tx);
+        }
+        if let Some(sender) = sender.as_ref() {
+            // The task ends only when the pinger is dropped.
+            let _ = sender.send(command);
+        }
+    }
+
+    fn add(&self, oid: u64) {
+        self.send(PingCommand::Add(oid));
+    }
+
+    fn remove(&self, oid: u64) {
+        // Never start a task to remove.
+        let started = self.sender.lock().map(|s| s.is_some()).unwrap_or(true);
+        if started {
+            self.send(PingCommand::Remove(oid));
+        }
+    }
+}
+
+impl Drop for Pinger {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.get_mut().ok().and_then(Option::take) {
+            task.abort();
+        }
+    }
+}
+
+struct PingState {
+    settings: Arc<Settings>,
+    successes: Arc<AtomicU64>,
+    client: Option<RpcClient<TcpTransport>>,
+    set_id: u64,
+    sequence: u16,
+    /// The OIDs in the set, and the changes not sent yet.
+    oids: BTreeSet<u64>,
+    added: Vec<u64>,
+    removed: Vec<u64>,
+}
+
+impl PingState {
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<PingCommand>, period: Duration) {
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick is immediate: objects are pinged on the first period, not at once.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(PingCommand::Add(oid)) => {
+                        // An OID is in the set once, however many interfaces share it.
+                        if self.oids.insert(oid) {
+                            self.removed.retain(|&o| o != oid);
+                            self.added.push(oid);
+                        }
+                    }
+                    Some(PingCommand::Remove(oid)) => {
+                        if self.oids.remove(&oid) {
+                            self.added.retain(|&o| o != oid);
+                            self.removed.push(oid);
+                        }
+                    }
+                    None => return,
+                },
+                _ = interval.tick() => {
+                    match self.ping().await {
+                        Ok(true) => {
+                            self.successes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "DCOM ping failed");
+                            // Reconnect next time, and send the whole set again in a new ping set.
+                            self.client = None;
+                            self.set_id = 0;
+                            self.added = self.oids.iter().copied().collect();
+                            self.removed.clear();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pings the set; returns `false` when there is nothing to ping.
+    async fn ping(&mut self) -> Result<bool> {
+        if self.oids.is_empty() && self.removed.is_empty() {
+            return Ok(false);
+        }
+        let client = match &mut self.client {
+            Some(client) => client,
+            None => {
+                let binder = self.settings.binder(vec![IOBJECT_EXPORTER])?;
+                let client = RpcClient::connect_tcp(&self.settings.host, OBJECT_RESOLVER_PORT, binder).await?;
+                self.client.insert(client)
+            }
+        };
+        let syntax = client.context(&IOBJECT_EXPORTER)?.syntax;
+        if self.set_id == 0 || !self.added.is_empty() || !self.removed.is_empty() {
+            self.sequence = self.sequence.wrapping_add(1);
+            let request = ComplexPingRequest {
+                set_id: self.set_id,
+                sequence_num: self.sequence,
+                add_to_set: self.added.clone(),
+                del_from_set: self.removed.clone(),
+            };
+            let stub = client
+                .call(&IOBJECT_EXPORTER, OPNUM_COMPLEX_PING, None, &request.to_stub(syntax)?)
+                .await?;
+            let response = ComplexPingResponse::from_stub(syntax, &stub)?;
+            if response.status != 0 {
+                return Err(Error::Status {
+                    operation: "ComplexPing",
+                    status: response.status,
+                });
+            }
+            tracing::debug!(
+                set_id = response.set_id,
+                added = self.added.len(),
+                removed = self.removed.len(),
+                "ComplexPing"
+            );
+            self.set_id = response.set_id;
+            self.added.clear();
+            self.removed.clear();
+        } else {
+            let stub = client
+                .call(
+                    &IOBJECT_EXPORTER,
+                    OPNUM_SIMPLE_PING,
+                    None,
+                    &simple_ping_stub(syntax, self.set_id)?,
+                )
+                .await?;
+            let status = status_from_stub(syntax, &stub)?;
+            if status != 0 {
+                return Err(Error::Status {
+                    operation: "SimplePing",
+                    status,
+                });
+            }
+            tracing::debug!(set_id = self.set_id, "SimplePing");
+        }
+        Ok(true)
+    }
+}

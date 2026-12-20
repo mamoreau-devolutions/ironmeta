@@ -1124,6 +1124,17 @@ dependencies = [
 [[package]]
 name = "ironmsrpc-tokio"
 version = "0.1.0"
+dependencies = [
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-dcom",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironsmb-tokio",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "ironsmb"

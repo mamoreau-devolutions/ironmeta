@@ -417,3 +417,31 @@ fn rem_unknown_calls() {
     let response = RemReleaseResponse::from_stub(&e.into_inner()).unwrap();
     assert!(hresult::failed(response.hresult));
 }
+
+#[test]
+fn complex_ping() {
+    use crate::exporter::{ComplexPingRequest, ComplexPingResponse};
+
+    let request = ComplexPingRequest {
+        set_id: 0,
+        sequence_num: 1,
+        add_to_set: vec![0x0102_0304_0506_0708],
+        del_from_set: Vec::new(),
+    };
+    let stub = request.to_stub(NdrSyntax::Ndr20).unwrap();
+    // SETID, sequence, counts, then each top-level pointer followed by its referent.
+    assert_eq!(&stub[..8], &[0; 8]);
+    assert_eq!(&stub[8..14], &[1, 0, 1, 0, 0, 0]);
+    assert_eq!(&stub[16..20], &0x0002_0000u32.to_le_bytes());
+    assert_eq!(&stub[20..24], &1u32.to_le_bytes());
+    assert_eq!(&stub[24..32], &0x0102_0304_0506_0708u64.to_le_bytes());
+    assert_eq!(&stub[32..], &[0; 4]);
+
+    let mut e = NdrEncoder::new(NdrSyntax::Ndr20);
+    e.write_value(&42u64).unwrap();
+    e.write_value(&0u16).unwrap();
+    e.write_value(&0u32).unwrap();
+    let response = ComplexPingResponse::from_stub(NdrSyntax::Ndr20, &e.into_inner()).unwrap();
+    assert_eq!(response.set_id, 42);
+    assert_eq!(response.status, 0);
+}
