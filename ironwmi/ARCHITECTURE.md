@@ -107,9 +107,16 @@ properties in the namespace of the class's resource URI), and method calls carry
 parameter" (21) for any embedded instance. This was found by comparing with the CIM cmdlets' requests in the
 WinRM analytic log; MS-WSMV does not document the option.
 
-Not done yet: CredSSP.
+`connect_credssp` (feature `winrm-credssp`) runs CredSSP ([MS-CSSP]): a TLS 1.2 session driven through
+memory buffers (rustls) whose records travel base64 in `CredSSP` authorization headers, the CredSSP exchange
+of sspi-rs inside it (SPNEGO, `pubKeyAuth` with the server certificate's public key, then the delegated
+credentials), and then message encryption with that TLS session (`HTTP-CredSSP-session-encrypted`, parts of at
+most 16 KiB, `multipart/x-multi-encrypted` when there are several). The certificate is not checked against a CA:
+the `pubKeyAuth` binding authenticates it, as for RDP. Its key is 1024-bit RSA, which only PKCS #1 v1.5
+verifies, so the client offers PKCS #1 and ECDSA signature schemes only.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [MS-WMIO]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmio/
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
 [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/
+[MS-CSSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/

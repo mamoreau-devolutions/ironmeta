@@ -304,3 +304,31 @@ async fn embedded_instance_parameter_over_winrm() {
     assert_eq!(process[0].get("Priority"), Some(&CimValue::Uint32(6)));
     client.close().await.expect("close");
 }
+
+/// CredSSP (TLS tunneled in the HTTP headers, credential delegation, TLS-sealed messages) when
+/// `IRONWMI_WINRM_CREDSSP` is set: the server must allow CredSSP (`WSMan:\localhost\Service\Auth\CredSSP`).
+#[cfg(feature = "winrm-credssp")]
+#[tokio::test(flavor = "multi_thread")]
+async fn credssp_over_winrm() {
+    let (Ok(server), Ok(user), Ok(password), Ok(_)) = (
+        std::env::var("IRONWMI_WINRM_SERVER"),
+        std::env::var("IRONWMI_TEST_USER"),
+        std::env::var("IRONWMI_TEST_PASSWORD"),
+        std::env::var("IRONWMI_WINRM_CREDSSP"),
+    ) else {
+        return;
+    };
+    let mut client = WinRmClient::connect_credssp(&server, Credentials::new(user, password), "root\\cimv2")
+        .await
+        .expect("connect with CredSSP");
+    let os = client
+        .query("SELECT * FROM Win32_OperatingSystem")
+        .await
+        .expect("query");
+    assert!(os[0].text("Caption").expect("Caption").contains("Windows"));
+    // A response larger than one 16 KiB TLS part.
+    client.set_batch_size(500);
+    let services = client.query("SELECT * FROM Win32_Service").await.expect("large query");
+    assert!(services.len() > 50);
+    client.close().await.expect("close");
+}

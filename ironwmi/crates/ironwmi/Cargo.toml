@@ -21,6 +21,8 @@ doctest = false
 winrm = ["ironwmi-tokio/winrm"]
 # WinRM over HTTPS (rustls with aws-lc-rs).
 winrm-tls = ["ironwmi-tokio/winrm-tls"]
+# CredSSP authentication for WinRM.
+winrm-credssp = ["ironwmi-tokio/winrm-credssp"]
 
 [dependencies]
 ironwmi-tokio = { workspace = true } # public

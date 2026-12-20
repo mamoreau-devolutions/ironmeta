@@ -29,6 +29,9 @@ type Stream = Box<dyn Io>;
 pub struct WinRmClient {
     stream: Stream,
     security: HttpSecurity,
+    /// The TLS session of CredSSP, which then seals the messages.
+    #[cfg(feature = "winrm-credssp")]
+    credssp: Option<Box<crate::credssp::CredSspSession>>,
     /// WinRM message encryption (HTTP); off over TLS.
     encrypt: bool,
     settings: Settings,
@@ -120,6 +123,8 @@ impl WinRmClient {
         let mut client = Self {
             stream,
             security,
+            #[cfg(feature = "winrm-credssp")]
+            credssp: None,
             encrypt,
             settings: Settings::new(format!("{scheme}://{server}:{port}/wsman")),
             host: format!("{server}:{port}"),
@@ -129,6 +134,84 @@ impl WinRmClient {
         };
         client.authenticate().await?;
         Ok(client)
+    }
+
+    /// Connects to `host` (`server` or `server:port`) over HTTP and authenticates with CredSSP, which
+    /// delegates the credentials to the server (so that the WMI providers can reach other machines with
+    /// them). CredSSP must be enabled on the server (`WSMan:\\localhost\\Service\\Auth\\CredSSP`). Messages
+    /// are sealed with the TLS session of CredSSP.
+    #[cfg(feature = "winrm-credssp")]
+    pub async fn connect_credssp(host: &str, credentials: Credentials, namespace: &str) -> Result<Self> {
+        let (server, port) = split_host(host, HTTP_PORT);
+        let stream = TcpStream::connect((server, port)).await.map_err(Error::Io)?;
+        let mut client = Self {
+            stream: Box::new(stream),
+            security: HttpSecurity::new(&credentials, format!("HTTP/{server}"))?,
+            credssp: Some(Box::new(crate::credssp::CredSspSession::new(server)?)),
+            encrypt: true,
+            settings: Settings::new(format!("http://{server}:{port}/wsman")),
+            host: format!("{server}:{port}"),
+            namespace: namespace.to_owned(),
+            batch_size: 100,
+            classes: HashMap::new(),
+        };
+        client.authenticate_credssp(&credentials, server).await?;
+        Ok(client)
+    }
+
+    /// The TLS handshake, then the CredSSP exchange, in `CredSSP` authorization headers.
+    #[cfg(feature = "winrm-credssp")]
+    async fn authenticate_credssp(&mut self, credentials: &Credentials, server: &str) -> Result<()> {
+        use crate::credssp::CredSspExchange;
+
+        let token_of = |reply: &Reply| {
+            reply.header("www-authenticate").and_then(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .find_map(|v| v.strip_prefix("CredSSP "))
+                    .and_then(base64_decode)
+            })
+        };
+        for _ in 0..8 {
+            let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
+            if !session.is_handshaking() {
+                break;
+            }
+            let records = session.outgoing()?;
+            let reply = self
+                .exchange(Some(&format!("CredSSP {}", base64_encode(&records))), None, &[])
+                .await?;
+            let token = token_of(&reply)
+                .ok_or_else(|| http_error(format!("CredSSP TLS handshake: HTTP {} without token", reply.status)))?;
+            let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
+            session.incoming(&token)?;
+        }
+        let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
+        if session.is_handshaking() {
+            return Err(http_error("CredSSP TLS handshake did not complete"));
+        }
+        let mut exchange = CredSspExchange::new(credentials, server, session.server_public_key()?)?;
+        let mut server_request: Option<Vec<u8>> = None;
+        for _ in 0..8 {
+            let (request, last) = exchange.step(server_request.as_deref())?;
+            let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
+            let mut records = session.outgoing()?;
+            records.extend(session.wrap(&request)?);
+            let reply = self
+                .exchange(Some(&format!("CredSSP {}", base64_encode(&records))), None, &[])
+                .await?;
+            if last {
+                if reply.status == 401 {
+                    return Err(http_error("CredSSP authentication failed (401)"));
+                }
+                return Ok(());
+            }
+            let token =
+                token_of(&reply).ok_or_else(|| http_error(format!("CredSSP: HTTP {} without token", reply.status)))?;
+            let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
+            server_request = Some(session.incoming(&token)?);
+        }
+        Err(http_error("CredSSP authentication did not complete"))
     }
 
     /// Connects with NTLM, whatever the package of `credentials`.
@@ -199,6 +282,10 @@ impl WinRmClient {
             }
             return String::from_utf8(reply.body).map_err(|_| http_error("response envelope is not UTF-8"));
         }
+        #[cfg(feature = "winrm-credssp")]
+        if self.credssp.is_some() {
+            return self.send_credssp(&plain).await;
+        }
         let plain_length = plain.len();
         let signature = self.security.seal(&mut plain)?;
         let protocol = self.security.protocol;
@@ -206,7 +293,7 @@ impl WinRmClient {
         let reply = self.exchange(None, Some(&protocol.content_type()), &body).await?;
         if !reply
             .header("content-type")
-            .is_some_and(|t| t.starts_with("multipart/encrypted"))
+            .is_some_and(|t| t.starts_with("multipart/"))
         {
             return Err(http_error(format!("unencrypted HTTP {} response", reply.status)));
         }
@@ -216,6 +303,52 @@ impl WinRmClient {
         self.security.unseal(&mut signature, &mut sealed)?;
         sealed.truncate(encrypted.plain_length);
         String::from_utf8(sealed).map_err(|_| http_error("response envelope is not UTF-8"))
+    }
+
+    /// Sends an envelope sealed with the CredSSP TLS session, in parts of at most 16 KiB.
+    #[cfg(feature = "winrm-credssp")]
+    async fn send_credssp(&mut self, plain: &[u8]) -> Result<String> {
+        use crate::credssp::TRAILER_LEN;
+        use ironwmi_wsman::encryption::Protocol;
+
+        const PART: usize = 16 * 1024;
+        let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
+        let closing = b"--Encrypted Boundary--\r\n";
+        let chunks: Vec<&[u8]> = plain.chunks(PART).collect();
+        let mut body = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let wrapped = session.wrap(chunk)?;
+            let (signature, sealed) = wrapped.split_at(TRAILER_LEN.min(wrapped.len()));
+            let mut part = encryption::encode(Protocol::CredSsp, chunk.len(), signature, sealed);
+            if i + 1 < chunks.len() {
+                part.truncate(part.len() - closing.len());
+            }
+            body.extend_from_slice(&part);
+        }
+        let content_type = if chunks.len() > 1 {
+            Protocol::CredSsp
+                .content_type()
+                .replace("multipart/encrypted", "multipart/x-multi-encrypted")
+        } else {
+            Protocol::CredSsp.content_type()
+        };
+        let reply = self.exchange(None, Some(&content_type), &body).await?;
+        if !reply
+            .header("content-type")
+            .is_some_and(|t| t.starts_with("multipart/"))
+        {
+            return Err(http_error(format!("unencrypted HTTP {} response", reply.status)));
+        }
+        let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
+        let mut envelope = Vec::new();
+        for part in encryption::decode_all(&reply.body).map_err(Error::WsMan)? {
+            let mut records = part.signature.to_vec();
+            records.extend_from_slice(part.sealed);
+            let mut plain = session.incoming(&records)?;
+            plain.truncate(part.plain_length);
+            envelope.extend_from_slice(&plain);
+        }
+        String::from_utf8(envelope).map_err(|_| http_error("response envelope is not UTF-8"))
     }
 
     /// Runs a WQL query and returns all its instances (`Enumerate`, then `Pull` until the end).

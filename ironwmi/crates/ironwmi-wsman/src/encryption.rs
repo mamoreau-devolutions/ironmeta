@@ -67,11 +67,31 @@ fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|i| i + from)
 }
 
-/// Splits the body of an encrypted response.
+/// Splits the body of an encrypted response with one part.
 pub fn decode(body: &[u8]) -> Result<Encrypted<'_>> {
+    decode_at(body, 0).map(|(part, _)| part)
+}
+
+/// Splits every part of an encrypted response (`multipart/x-multi-encrypted` when the message was sealed in
+/// several pieces, as CredSSP does past 16 KiB).
+pub fn decode_all(body: &[u8]) -> Result<Vec<Encrypted<'_>>> {
+    let mut parts = Vec::new();
+    let mut at = 0;
+    while find(body, b"Length=", at).is_some() {
+        let (part, next) = decode_at(body, at)?;
+        parts.push(part);
+        at = next;
+    }
+    if parts.is_empty() {
+        return Err(Error::Protocol("encrypted body: no part".into()));
+    }
+    Ok(parts)
+}
+
+fn decode_at(body: &[u8], from: usize) -> Result<(Encrypted<'_>, usize)> {
     let bad = |what: &str| Error::Protocol(format!("encrypted body: {what}"));
     let length_tag = b"Length=";
-    let at = find(body, length_tag, 0).ok_or_else(|| bad("no OriginalContent length"))? + length_tag.len();
+    let at = find(body, length_tag, from).ok_or_else(|| bad("no OriginalContent length"))? + length_tag.len();
     let end = body[at..]
         .iter()
         .position(|b| !b.is_ascii_digit())
@@ -83,20 +103,25 @@ pub fn decode(body: &[u8]) -> Result<Encrypted<'_>> {
         .ok_or_else(|| bad("bad length"))?;
     let octet = b"application/octet-stream\r\n";
     let start = find(body, octet, end).ok_or_else(|| bad("no octet-stream part"))? + octet.len();
-    let closing = format!("--{BOUNDARY}");
-    let stop = find(body, closing.as_bytes(), start).ok_or_else(|| bad("no closing boundary"))?;
-    let part = &body[start..stop];
-    let (len, rest) = part.split_first_chunk::<4>().ok_or_else(|| bad("short part"))?;
+    let (len, rest) = body[start..]
+        .split_first_chunk::<4>()
+        .ok_or_else(|| bad("short part"))?;
     let len = usize::try_from(u32::from_le_bytes(*len)).map_err(|_| bad("bad signature length"))?;
+    let data_start = start + 4;
     if rest.len() < len {
         return Err(bad("signature longer than the part"));
     }
-    let (signature, sealed) = rest.split_at(len);
-    Ok(Encrypted {
-        signature,
-        sealed,
-        plain_length,
-    })
+    let closing = format!("--{BOUNDARY}");
+    let stop = find(body, closing.as_bytes(), data_start + len).ok_or_else(|| bad("no closing boundary"))?;
+    let (signature, sealed) = body[data_start..stop].split_at(len);
+    Ok((
+        Encrypted {
+            signature,
+            sealed,
+            plain_length,
+        },
+        stop,
+    ))
 }
 
 #[cfg(test)]
