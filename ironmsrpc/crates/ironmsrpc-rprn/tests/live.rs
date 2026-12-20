@@ -1,0 +1,77 @@
+//! Live, read-only tests against a Windows server. They do nothing unless `IRONMSRPC_TEST_SERVER`,
+//! `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set, and skip a server whose
+//! spooler does not listen. They use TCP: Windows only opens `\PIPE\spoolss` to remote clients when the
+//! "Allow Print Spooler to accept client connections" policy is on.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use ironmsrpc_rprn::{PrintClient, SPOOLSS, access, enum_flags};
+use ironmsrpc_tokio::connector::{BindConfig, Credentials};
+use ironmsrpc_tokio::{Error, epm, sspi_binder};
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn printers_over_tcp() {
+    let Some(server) = env("IRONMSRPC_TEST_SERVER") else {
+        return;
+    };
+    let (Some(user), Some(password)) = (env("IRONMSRPC_TEST_USER"), env("IRONMSRPC_TEST_PASSWORD")) else {
+        return;
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    // Windows wants packet privacy on winspool: an authenticated binding.
+    let binder = sspi_binder(
+        BindConfig::new(vec![SPOOLSS]),
+        &Credentials::new(user, password),
+        &format!("host/{server}"),
+    )
+    .unwrap();
+    let rpc = match epm::connect_tcp_mapped(&server, SPOOLSS, binder).await {
+        Ok(rpc) => rpc,
+        Err(Error::EndpointNotFound) => return,
+        Err(e) => panic!("bind winspool: {e}"),
+    };
+    let print = PrintClient::new(rpc);
+
+    let printers = print
+        .enum_printers(enum_flags::LOCAL, None)
+        .await
+        .expect("RpcEnumPrinters level 1");
+    let detailed = print
+        .enum_printers_detailed(enum_flags::LOCAL, None)
+        .await
+        .expect("RpcEnumPrinters level 2");
+    assert_eq!(printers.len(), detailed.len());
+    for (brief, printer) in printers.iter().zip(&detailed) {
+        let name = printer.printer_name.as_deref().expect("printer name");
+        assert_eq!(brief.name.as_deref(), Some(name));
+        assert!(
+            printer.driver_name.is_some() && printer.port_name.is_some(),
+            "{printer:?}"
+        );
+
+        let handle = print
+            .open_printer(Some(name), access::PRINTER_ACCESS_USE)
+            .await
+            .expect("RpcOpenPrinter");
+        let again = print.get_printer(&handle).await;
+        print.close(&handle).await.expect("RpcClosePrinter");
+        let again = again.expect("RpcGetPrinter");
+        assert_eq!(again.printer_name.as_deref(), Some(name));
+        assert_eq!(again.driver_name, printer.driver_name);
+    }
+
+    // The print server itself.
+    let server_handle = print
+        .open_printer(None, access::SERVER_ACCESS_ENUMERATE)
+        .await
+        .expect("RpcOpenPrinter server");
+    print.close(&server_handle).await.expect("RpcClosePrinter server");
+    print.into_rpc().close().await.unwrap();
+}

@@ -1,0 +1,123 @@
+//! The spoolss calls on an `ironmsrpc-tokio` connection.
+
+use ironmsrpc_ndr::ContextHandle;
+use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
+
+use crate::stubs::{
+    OPNUM_CLOSE_PRINTER, OPNUM_ENUM_PRINTERS, OPNUM_GET_PRINTER, OPNUM_OPEN_PRINTER, PrinterInfo1, PrinterInfo2,
+    SPOOLSS, close_printer_stub, enum_printers_response, enum_printers_stub, error, get_printer_response,
+    get_printer_stub, handle_response, open_printer_stub, parse_printer_info_1, parse_printer_info_2,
+};
+
+/// A print system client on a connection bound to [`SPOOLSS`].
+#[derive(Debug)]
+pub struct PrintClient<T: Transport> {
+    rpc: RpcClient<T>,
+}
+
+fn check(operation: &'static str, status: u32) -> Result<()> {
+    if status == error::SUCCESS {
+        Ok(())
+    } else {
+        Err(Error::Status { operation, status })
+    }
+}
+
+impl<T: Transport> PrintClient<T> {
+    pub fn new(rpc: RpcClient<T>) -> Self {
+        Self { rpc }
+    }
+
+    pub fn rpc(&self) -> &RpcClient<T> {
+        &self.rpc
+    }
+
+    pub fn into_rpc(self) -> RpcClient<T> {
+        self.rpc
+    }
+
+    async fn call(
+        &self,
+        opnum: u16,
+        stub: impl FnOnce(ironmsrpc_ndr::NdrSyntax) -> ironmsrpc_core::EncodeResult<Vec<u8>>,
+    ) -> Result<(ironmsrpc_ndr::NdrSyntax, Vec<u8>)> {
+        let syntax = self.rpc.context(&SPOOLSS)?.syntax;
+        let stub = stub(syntax)?;
+        Ok((syntax, self.rpc.call(&SPOOLSS, opnum, None, &stub).await?))
+    }
+
+    /// `RpcEnumPrinters`: asks the size, then fetches; the buffer and the number of structures.
+    pub async fn enum_printers_raw(&self, flags: u32, name: Option<&str>, level: u32) -> Result<(Vec<u8>, u32)> {
+        let mut size = 0;
+        loop {
+            let (syntax, stub) = self
+                .call(OPNUM_ENUM_PRINTERS, |s| enum_printers_stub(s, flags, name, level, size))
+                .await?;
+            let (buffer, needed, count, status) = enum_printers_response(syntax, &stub)?;
+            match status {
+                error::INSUFFICIENT_BUFFER if needed > size => size = needed,
+                _ => {
+                    check("RpcEnumPrinters", status)?;
+                    return Ok((buffer, count));
+                }
+            }
+        }
+    }
+
+    /// `RpcEnumPrinters` at level 1: names, descriptions and comments.
+    pub async fn enum_printers(&self, flags: u32, name: Option<&str>) -> Result<Vec<PrinterInfo1>> {
+        let (buffer, count) = self.enum_printers_raw(flags, name, 1).await?;
+        Ok(parse_printer_info_1(&buffer, count)?)
+    }
+
+    /// `RpcEnumPrinters` at level 2: drivers, ports, shares, status and queued jobs.
+    pub async fn enum_printers_detailed(&self, flags: u32, name: Option<&str>) -> Result<Vec<PrinterInfo2>> {
+        let (buffer, count) = self.enum_printers_raw(flags, name, 2).await?;
+        Ok(parse_printer_info_2(&buffer, count)?)
+    }
+
+    /// `RpcOpenPrinter`: a printer (`\\server\printer`) or, with `\\server` or `None`, the print server.
+    pub async fn open_printer(&self, printer_name: Option<&str>, access: u32) -> Result<ContextHandle> {
+        let (syntax, stub) = self
+            .call(OPNUM_OPEN_PRINTER, |s| open_printer_stub(s, printer_name, access))
+            .await?;
+        let (handle, status) = handle_response(syntax, &stub)?;
+        check("RpcOpenPrinter", status)?;
+        Ok(handle)
+    }
+
+    /// `RpcGetPrinter`: asks the size, then fetches the buffer of a level.
+    pub async fn get_printer_raw(&self, handle: &ContextHandle, level: u32) -> Result<Vec<u8>> {
+        let mut size = 0;
+        loop {
+            let (syntax, stub) = self
+                .call(OPNUM_GET_PRINTER, |s| get_printer_stub(s, handle, level, size))
+                .await?;
+            let (buffer, needed, status) = get_printer_response(syntax, &stub)?;
+            match status {
+                error::INSUFFICIENT_BUFFER if needed > size => size = needed,
+                _ => {
+                    check("RpcGetPrinter", status)?;
+                    return Ok(buffer);
+                }
+            }
+        }
+    }
+
+    /// `RpcGetPrinter` at level 2.
+    pub async fn get_printer(&self, handle: &ContextHandle) -> Result<PrinterInfo2> {
+        let buffer = self.get_printer_raw(handle, 2).await?;
+        parse_printer_info_2(&buffer, 1)?
+            .pop()
+            .ok_or_else(|| Error::Protocol(String::from("RpcGetPrinter returned nothing")))
+    }
+
+    /// `RpcClosePrinter`.
+    pub async fn close(&self, handle: &ContextHandle) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_CLOSE_PRINTER, |s| close_printer_stub(s, handle))
+            .await?;
+        let (_, status) = handle_response(syntax, &stub)?;
+        check("RpcClosePrinter", status)
+    }
+}
