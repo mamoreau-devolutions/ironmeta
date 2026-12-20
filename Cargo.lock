@@ -1484,13 +1484,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ironssh-sftp"
-version = "0.1.0"
-dependencies = [
- "ironssh-core",
-]
-
-[[package]]
 name = "ironssh-tokio"
 version = "0.1.0"
 dependencies = [
