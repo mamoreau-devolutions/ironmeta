@@ -1,7 +1,8 @@
 # ironldap-cli
 
 `ironldap`, a small LDAP command-line client on top of the `ironldap` crates: the rootDSE, "Who am I?",
-searches printed as LDIF (paged on request), and every value of a large attribute through ranged retrieval.
+searches printed as LDIF (paged on request), every value of a large attribute through ranged retrieval, and the
+change records of an LDIF file (RFC 2849: add, delete, modify, modrdn) applied in order.
 The server, base, attributes, scope and filter come from an LDAP URL (RFC 4516).
 
 ```sh
@@ -10,6 +11,7 @@ ironldap whoami ldaps://dc.example.com -u 'EXAMPLE\alice'            # password 
 ironldap search 'ldap://dc.example.com/DC=example,DC=com?cn,mail?sub?(objectClass=user)' -u alice@EXAMPLE.COM --page 500
 ironldap values 'ldap://dc.example.com/CN=Domain Users,CN=Users,DC=example,DC=com' member --auth sicily -u 'EXAMPLE\alice'
 ironldap whoami ldap://dc.example.com --auth negotiate                # as the current Windows user
+ironldap modify ldaps://dc.example.com changes.ldif -u 'EXAMPLE\alice'
 ```
 
 Binds: anonymous, simple, `GSS-SPNEGO` (Negotiate, NTLM or Kerberos), `GSSAPI`, Sicily NTLM and `EXTERNAL`

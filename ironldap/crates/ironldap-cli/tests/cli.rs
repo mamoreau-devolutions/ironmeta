@@ -2,7 +2,8 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
-use std::process::{Command, Output};
+use std::io::Write as _;
+use std::process::{Command, Output, Stdio};
 
 use ironldap_server::{Directory, Server, ServerConfig};
 
@@ -115,4 +116,51 @@ async fn commands() {
     assert!(!output.status.success());
     let output = run(args(&["frobnicate"])).await;
     assert_eq!(output.status.code(), Some(2));
+}
+
+async fn run_with_input(args: Vec<String>, input: String) -> Output {
+    tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ironldap"))
+            .args(args)
+            .env("IRONLDAP_PASSWORD", PASSWORD)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modify() {
+    let port = start().await;
+    let url = format!("ldap://127.0.0.1:{port}/");
+    let ldif = format!(
+        "version: 1\n\n\
+         dn: OU=Staff,{BASE}\nobjectClass: organizationalUnit\n\n\
+         dn: CN=Bob,OU=Staff,{BASE}\nobjectClass: user\ndescription:: aGk=\n\n\
+         dn: CN=Bob,OU=Staff,{BASE}\nchangetype: modify\nadd: mail\nmail: bob@example.com\n-\n\n\
+         dn: CN=Bob,OU=Staff,{BASE}\nchangetype: modrdn\nnewrdn: CN=Robert\ndeleteoldrdn: 1\n\n\
+         dn: CN=Robert,OU=Staff,{BASE}\nchangetype: delete\n\n\
+         dn: CN=Nobody,{BASE}\nchangetype: delete\n"
+    );
+    let bind = ["-u", "EXAMPLE\\admin", "--auth", "ntlm"];
+    let mut command = args(&["modify", &url, "-"]);
+    command.extend(args(&bind));
+    let output = run_with_input(command, ldif).await;
+    assert!(!output.status.success(), "the last record fails");
+    let out = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        out,
+        format!(
+            "added OU=Staff,{BASE}\nadded CN=Bob,OU=Staff,{BASE}\nmodified CN=Bob,OU=Staff,{BASE}\n\
+             renamed CN=Bob,OU=Staff,{BASE}\ndeleted CN=Robert,OU=Staff,{BASE}\n"
+        )
+    );
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("CN=Nobody"), "{error}");
 }

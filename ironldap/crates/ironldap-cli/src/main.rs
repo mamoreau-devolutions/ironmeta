@@ -2,6 +2,8 @@
 
 #![expect(clippy::print_stdout, clippy::print_stderr, reason = "command-line tool")]
 
+mod ldif;
+
 use std::process::ExitCode;
 
 use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
@@ -10,7 +12,7 @@ use ironldap::tokio::{ClientCertificate, SearchItem};
 use ironldap::{Auth, Client, ClientConfig, TlsMode};
 
 const USAGE: &str = "\
-Usage: ironldap <command> <ldap-url> [attribute] [options]
+Usage: ironldap <command> <ldap-url> [attribute | file] [options]
 
 The URL names the server and, for search, the base, attributes, scope and filter (RFC 4516):
   ldaps://dc.example.com/DC=example,DC=com?cn,mail?sub?(objectClass=user)
@@ -20,6 +22,8 @@ Commands:
   whoami               bind and print the identity the server sees
   search               search, printing LDIF (scope base when the URL has none)
   values <attribute>   print every value of an attribute of the URL's entry, in ranges if needed
+  modify <file>        apply the change records of an LDIF file (add, delete, modify, modrdn), in order,
+                       stopping at the first failure; `-` reads standard input
 
 Options:
   -u, --user <user>        user name: a DN for simple binds, DOMAIN\\user or user@REALM otherwise
@@ -268,6 +272,26 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                 print_value(attribute, value);
             }
             eprintln!("{} values", values.len());
+        }
+        "modify" => {
+            let path = args.attribute.as_deref().ok_or("modify needs an LDIF file")?;
+            let text = if path == "-" {
+                std::io::read_to_string(std::io::stdin()).map_err(|e| format!("standard input: {e}"))?
+            } else {
+                std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?
+            };
+            let records = ldif::parse(&text)?;
+            for record in records {
+                let dn = record.dn().to_owned();
+                let done = match record {
+                    ldif::Record::Add(request) => client.add(request, Vec::new()).await.map(|_| "added"),
+                    ldif::Record::Delete(dn) => client.delete(dn, Vec::new()).await.map(|_| "deleted"),
+                    ldif::Record::Modify(request) => client.modify(request, Vec::new()).await.map(|_| "modified"),
+                    ldif::Record::ModifyDn(request) => client.modify_dn(request, Vec::new()).await.map(|_| "renamed"),
+                };
+                let done = done.map_err(|e| format!("{dn}: {e}"))?;
+                println!("{done} {dn}");
+            }
         }
         other => return Err(format!("unknown command {other}")),
     }
