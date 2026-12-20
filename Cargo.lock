@@ -1442,13 +1442,16 @@ dependencies = [
 name = "ironssh-connector"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "ed25519-dalek",
  "getrandom 0.3.4",
+ "hmac",
  "ironssh-crypto",
  "ironssh-pdu",
  "picky",
  "picky-krb",
  "secrecy",
+ "sha1",
  "sspi",
 ]
 

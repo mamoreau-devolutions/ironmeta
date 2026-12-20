@@ -99,8 +99,9 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   the server's maximum packet size and queued while its window is exhausted, and EOF goes out after the
   queue drains. Requests from the server with `want_reply` (keep-alives) are refused; `exit-status` and
   `exit-signal` become events. Channels and global requests the server opens are refused.
-- The host key check is a policy in the configuration (`AcceptAny` for tests, or SHA-256 fingerprints);
-  known-hosts files belong to a higher layer.
+- The host key check is a policy in the configuration (`AcceptAny` for tests, SHA-256 fingerprints, or
+  `KnownHosts`). The connector parses `known_hosts` text it is given and never reads files: loading the
+  file, and asking the user about an unknown or changed key, belong to a higher layer.
 
 ## ironssh-tokio
 

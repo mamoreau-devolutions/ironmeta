@@ -20,6 +20,10 @@ doctest = false
 ironssh-pdu = { workspace = true } # public
 ironssh-crypto = { workspace = true } # public
 getrandom = "0.3"
+# known_hosts: base64 lines and HMAC-SHA1 hashed host names, with the versions already in the tree.
+base64 = "0.23"
+hmac = "0.13"
+sha1 = "0.11"
 # Kerberos for gssapi-with-mic: sspi-rs for the context, picky-krb (which sspi-rs builds on) for the MIC.
 sspi = { version = "0.24", default-features = false } # public
 picky-krb = "0.13"

@@ -4,7 +4,7 @@ use core::fmt;
 
 use ironssh_crypto::UserKey;
 
-use crate::KerberosSettings;
+use crate::{KerberosSettings, KnownHosts};
 use ironssh_crypto::cipher::{CIPHERS, MACS};
 use ironssh_crypto::host_key::HOST_KEY_ALGORITHMS;
 use ironssh_crypto::kex::KexMethod;
@@ -18,6 +18,15 @@ pub enum HostKeyPolicy {
     AcceptAny,
     /// Accept only keys whose blob has one of these SHA-256 fingerprints.
     Sha256Fingerprints(Vec<Vec<u8>>),
+    /// Accept the keys a `known_hosts` file lists for `host` on `port` (see [`host_name`]). The key types
+    /// listed for the host are preferred during negotiation, as OpenSSH does.
+    ///
+    /// [`host_name`]: crate::host_name
+    KnownHosts {
+        known_hosts: KnownHosts,
+        host: String,
+        port: u16,
+    },
 }
 
 /// What the client authenticates with. `Debug` does not print the password or the keys.

@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-use ironssh_connector::{AuthMethodKind, ClientConnector, Config, Credentials, Event, HostKeyPolicy};
+use ironssh_connector::{AuthMethodKind, ClientConnector, Config, Credentials, Event, HostKeyPolicy, KnownHosts};
 use ironssh_crypto::cipher::CIPHERS;
 
 struct Setup {
@@ -247,4 +247,46 @@ fn each_kex_and_host_key_algorithm() {
     }
     assert!(host_keys.contains(&"ssh-ed25519"), "{host_keys:?}");
     assert!(host_keys.iter().any(|a| a.starts_with("ecdsa-")), "{host_keys:?}");
+}
+
+/// A `known_hosts` policy: the key learned on a first connection is accepted, and a file listing another key
+/// for the host is refused. The ECDSA key is listed alone, so it must be the one negotiated.
+#[test]
+fn known_hosts_policy() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let (host, port) = setup.server.rsplit_once(':').expect("host:port");
+    let port: u16 = port.parse().expect("port");
+    let name = ironssh_connector::host_name(host, port);
+    let mut learn = config(&setup, vec![AuthMethodKind::Password]);
+    learn.algorithms.host_key = vec!["ecdsa-sha2-nistp256".to_owned()];
+    let mut driver = Driver::connect(&setup, learn);
+    driver.authenticate();
+    let key = driver.connector.host_key().expect("host key").clone();
+    drop(driver);
+
+    let policy = |text: &str| HostKeyPolicy::KnownHosts {
+        known_hosts: KnownHosts::parse(text).0,
+        host: host.to_owned(),
+        port,
+    };
+    let mut trusted = config(&setup, vec![AuthMethodKind::Password]);
+    trusted.host_key_policy = policy(&KnownHosts::line(&name, &key));
+    let mut driver = Driver::connect(&setup, trusted);
+    driver.authenticate();
+    assert_eq!(
+        driver.connector.negotiated().expect("negotiated").host_key,
+        "ecdsa-sha2-nistp256"
+    );
+    drop(driver);
+
+    let other =
+        ironssh_crypto::HostKey::parse(&ironssh_crypto::host_key::encode_ed25519_public_key(&[7; 32])).expect("key");
+    let mut changed = config(&setup, vec![AuthMethodKind::Password]);
+    changed.host_key_policy = policy(&KnownHosts::line(&name, &other));
+    let error = Driver::connect(&setup, changed)
+        .try_authenticate()
+        .expect_err("a changed key must be refused");
+    assert!(error.contains("host key"), "{error}");
 }

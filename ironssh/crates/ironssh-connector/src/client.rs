@@ -420,6 +420,27 @@ impl ClientConnector {
         self.rekey_if_due()
     }
 
+    /// The configured host key algorithms; with a `known_hosts` policy, those whose key type is listed for the
+    /// host come first, so the server presents a key the client can check (as OpenSSH does).
+    fn host_key_algorithms(&self) -> Vec<String> {
+        let mut algorithms = self.config.algorithms.host_key.clone();
+        if let HostKeyPolicy::KnownHosts {
+            known_hosts,
+            host,
+            port,
+        } = &self.config.host_key_policy
+        {
+            let types = known_hosts.key_types(&crate::host_name(host, *port));
+            // A stable sort keeps the configured order within each group.
+            algorithms.sort_by_key(|algorithm| {
+                !types
+                    .iter()
+                    .any(|t| t == crate::known_hosts::key_type_of_algorithm(algorithm))
+            });
+        }
+        algorithms
+    }
+
     fn client_kexinit(&self) -> ConnectorResult<KexInit> {
         let mut cookie = [0u8; 16];
         getrandom::fill(&mut cookie)
@@ -435,7 +456,7 @@ impl ClientConnector {
         Ok(KexInit {
             cookie,
             kex_algorithms: kex,
-            server_host_key_algorithms: list(&algorithms.host_key),
+            server_host_key_algorithms: self.host_key_algorithms().iter().map(String::as_str).collect(),
             encryption_algorithms_client_to_server: list(&algorithms.ciphers),
             encryption_algorithms_server_to_client: list(&algorithms.ciphers),
             mac_algorithms_client_to_server: list(&algorithms.macs),
@@ -718,6 +739,16 @@ impl ClientConnector {
         }
         match &self.config.host_key_policy {
             HostKeyPolicy::AcceptAny => Ok(()),
+            HostKeyPolicy::KnownHosts {
+                known_hosts,
+                host,
+                port,
+            } => match known_hosts.check(&crate::host_name(host, *port), host_key) {
+                crate::KnownHostStatus::Trusted => Ok(()),
+                _ => Err(ConnectorError::HostKeyRejected {
+                    fingerprint_sha256: host_key.fingerprint_sha256(),
+                }),
+            },
             HostKeyPolicy::Sha256Fingerprints(allowed) => {
                 let fingerprint = host_key.fingerprint_sha256();
                 if allowed.contains(&fingerprint) {
