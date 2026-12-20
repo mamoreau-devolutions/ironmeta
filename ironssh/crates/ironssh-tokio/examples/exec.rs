@@ -16,7 +16,9 @@
 use std::io::Write as _;
 use std::process::ExitCode;
 
-use ironssh_tokio::{Agent, Client, Config, Credentials, HostConfig, HostKeyPolicy, SshConfig, UserKey};
+use ironssh_tokio::{
+    Agent, Client, Config, Credentials, HostConfig, HostKeyPolicy, UserKey, expand_home, load_ssh_config,
+};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -34,8 +36,8 @@ async fn run() -> Result<ExitCode, String> {
     let server = var("IRONSSH_SERVER").ok_or("IRONSSH_SERVER is not set")?;
     let host_config = match var("IRONSSH_CONFIG") {
         Some(path) => {
-            let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
-            let (ssh_config, warnings) = SshConfig::parse(&text);
+            // `Include` lines are followed; warnings from included files name them.
+            let (ssh_config, warnings) = load_ssh_config(expand_home(&path)).map_err(|e| format!("{path}: {e}"))?;
             for warning in warnings {
                 let _ = writeln!(std::io::stderr(), "{path}:{}: {}", warning.line, warning.message);
             }
@@ -94,13 +96,4 @@ async fn run() -> Result<ExitCode, String> {
     Ok(ExitCode::from(
         output.exit_status.map_or(1, |s| u8::try_from(s).unwrap_or(1)),
     ))
-}
-
-/// Replaces a leading `~` with the home directory (`HOME`, or `USERPROFILE` on Windows).
-fn expand_home(path: &str) -> String {
-    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
-    match (path.strip_prefix('~'), home) {
-        (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => format!("{home}{rest}"),
-        _ => path.to_owned(),
-    }
 }

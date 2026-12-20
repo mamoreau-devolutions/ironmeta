@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod agent;
+mod config_file;
 mod driver;
 mod error;
 mod sftp;
@@ -11,6 +12,7 @@ use std::collections::VecDeque;
 #[cfg(windows)]
 pub use agent::WINDOWS_AGENT_PIPE;
 pub use agent::{Agent, AgentIdentity};
+pub use config_file::{expand_home, load_ssh_config};
 pub use error::{TokioError, TokioResult};
 pub use ironssh_connector::{
     AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostConfig, HostKeyPolicy, KerberosSettings,

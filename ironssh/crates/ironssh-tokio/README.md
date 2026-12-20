@@ -55,6 +55,14 @@ server's `subsystem` support to the in-memory SFTP server. `tests/agent.rs` also
 lab's Windows OpenSSH refuses agent forwarding, so this is where its success path runs). The
 live tests cover the same ground against a real server.
 
+## OpenSSH configuration files
+
+`load_ssh_config(path)` reads a client configuration file and parses it with the connector's
+`SshConfig::parse_with_includes`, loading `Include` files from disk: `~` expanded (`expand_home`), relative
+paths taken from `~/.ssh`, `*` and `?` in the file name matched in sorted order, unreadable files skipped.
+It blocks; `SshConfig::resolve` and `HostConfig::apply` then give the `Config` for a host. The `exec`
+example uses it for `IRONSSH_CONFIG`.
+
 ## Keepalives
 
 With `Config::keepalive_interval` set, the driver sends a `keepalive@openssh.com` request whenever nothing
