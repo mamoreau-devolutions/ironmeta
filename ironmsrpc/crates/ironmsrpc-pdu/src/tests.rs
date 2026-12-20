@@ -427,3 +427,61 @@ fn syntax_versions() {
     assert_eq!(SyntaxId::from(ironmsrpc_ndr::NdrSyntax::Ndr20), NDR20);
     assert_eq!(NDR64.version, 1);
 }
+
+fn hex(s: &str) -> Vec<u8> {
+    s.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn windows_endpoint_mapper_bind() {
+    // Captured from a Windows Server endpoint mapper: a bind offering NDR, NDR64 and bind time feature negotiation,
+    // and its bind_ack, which rejects NDR, accepts NDR64 and acknowledges both features.
+    let features = BindTimeFeatures::SECURITY_CONTEXT_MULTIPLEXING | BindTimeFeatures::KEEP_CONNECTION_ON_ORPHAN;
+    let bind = Pdu::new(
+        2,
+        PduBody::Bind(Bind {
+            contexts: vec![
+                ContextElement::new(0, EPM, vec![NDR20]),
+                ContextElement::new(1, EPM, vec![NDR64]),
+                ContextElement::bind_time_feature_negotiation(2, EPM, features),
+            ],
+            ..Bind::default()
+        }),
+    );
+    let bind_bytes = hex(concat!(
+        "05000b0310000000a000000002000000d016d01600000000030000000000010008",
+        "83afe11f5dc91191a408002b14a0fa03000000045d888aeb1cc9119fe808002b10",
+        "486002000000010001000883afe11f5dc91191a408002b14a0fa03000000330571",
+        "71babe37498319b5dbef9ccc3601000000020001000883afe11f5dc91191a40800",
+        "2b14a0fa030000002c1cb76c12984045030000000000000001000000",
+    ));
+    assert_eq!(round_trip(&bind), bind_bytes);
+
+    let ack_bytes = hex(concat!(
+        "05000c03100000006c00000002000000d016d016d01a0000040031333500000003",
+        "000000020002000000000000000000000000000000000000000000000000003305",
+        "7171babe37498319b5dbef9ccc3601000000030003000000000000000000000000",
+        "000000000000000000",
+    ));
+    let ack: Pdu = decode_exact(&ack_bytes).unwrap();
+    let PduBody::BindAck(body) = &ack.body else {
+        panic!("not a bind_ack")
+    };
+    assert_eq!(body.assoc_group_id, 0x1AD0);
+    assert_eq!(body.secondary_address, "135");
+    assert_eq!(
+        body.results,
+        [
+            ContextResult::rejected(ProviderReason::PROPOSED_TRANSFER_SYNTAXES_NOT_SUPPORTED),
+            ContextResult::accepted(NDR64),
+            ContextResult::negotiate_ack(features),
+        ]
+    );
+    assert_eq!(body.bind_time_features(), Some(features));
+    assert_eq!(encode_vec(&ack).unwrap(), ack_bytes);
+}
