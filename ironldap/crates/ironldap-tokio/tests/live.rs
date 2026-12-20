@@ -228,3 +228,61 @@ async fn referrals() {
     let urls = error.referrals().expect("a referral");
     assert!(urls[0].contains("ironldap-referral.invalid"), "{urls:?}");
 }
+
+/// Binds again on open connections: NTLM, then Kerberos, then a wrong password, on a sealed connection; a simple
+/// bind, then NTLM, on StartTLS.
+#[tokio::test]
+async fn rebind() {
+    let Some(lab) = lab() else {
+        return;
+    };
+    let client = Client::connect(&ClientConfig::new(&lab.host).with_port(lab.port))
+        .await
+        .unwrap();
+    assert!(!client.has_sasl_layer());
+    assert_eq!(client.who_am_i().await.unwrap(), "");
+    let realm = client.root_dse().await.unwrap().kerberos_realm().unwrap();
+
+    client.rebind(ntlm(&lab)).await.unwrap();
+    assert!(client.has_sasl_layer());
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+
+    let account = lab.user.rsplit_once('\\').map_or(lab.user.as_str(), |(_, u)| u);
+    let kerberos = Credentials::new(format!("{account}@{realm}"), &lab.password)
+        .with_package(SspiPackage::Kerberos)
+        .with_kdc_url(format!("tcp://{}:88", lab.host));
+    client.rebind(Auth::Sasl(kerberos)).await.unwrap();
+    assert!(client.has_sasl_layer());
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+
+    let wrong = Credentials::new(&lab.user, "not the password").with_package(SspiPackage::Ntlm);
+    let error = client.rebind(Auth::Sasl(wrong)).await.unwrap_err();
+    assert_eq!(
+        error.result_code(),
+        Some(ironldap_pdu::ResultCode::INVALID_CREDENTIALS),
+        "{error}"
+    );
+    // The connection survives the failed bind, anonymous and without security layer.
+    assert!(!client.has_sasl_layer());
+    assert_eq!(client.who_am_i().await.unwrap(), "");
+    client.rebind(ntlm(&lab)).await.unwrap();
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    client.unbind().unwrap();
+
+    let config = ClientConfig::new(&lab.host)
+        .with_port(lab.port)
+        .with_tls(TlsMode::StartTls)
+        .trust_server_certificate()
+        .with_auth(Auth::Simple {
+            name: lab.user.clone(),
+            password: lab.password.clone(),
+        });
+    let client = Client::connect(&config).await.unwrap();
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    client.rebind(Auth::Anonymous).await.unwrap();
+    assert_eq!(client.who_am_i().await.unwrap(), "");
+    client.rebind(ntlm(&lab)).await.unwrap();
+    assert!(!client.has_sasl_layer());
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    client.unbind().unwrap();
+}

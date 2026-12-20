@@ -1,5 +1,5 @@
 //! The client against a scripted server over an in-memory stream: binding, concurrent requests, paged
-//! searches, abandon and the Notice of Disconnection.
+//! searches, abandon, the Notice of Disconnection, rebinds and referrals.
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
@@ -68,12 +68,15 @@ fn search_request() -> SearchRequest {
 }
 
 async fn connect() -> (Client, Server) {
+    connect_with(ClientConfig::new("dc.example.com").with_auth(Auth::Anonymous)).await
+}
+
+async fn connect_with(config: ClientConfig) -> (Client, Server) {
     let (client_side, server_side) = tokio::io::duplex(64 * 1024);
     let mut server = Server {
         stream: server_side,
         buf: Vec::new(),
     };
-    let config = ClientConfig::new("dc.example.com").with_auth(Auth::Anonymous);
     let (client, ()) = tokio::join!(
         async { Client::connect_with_stream(client_side, &config).await.unwrap() },
         server.accept_bind()
@@ -206,4 +209,86 @@ async fn cleartext_simple_bind_is_refused() {
     });
     let error = Client::connect_with_stream(client_side, &config).await.unwrap_err();
     assert!(matches!(error, Error::Config(_)), "{error}");
+}
+
+/// A rebind pauses reading after the bind response and resumes once the client has handled it: a response
+/// in the same read still reaches its request. A refused rebind is an error and the connection goes on.
+#[tokio::test]
+async fn rebind_pauses_and_resumes() {
+    let mut config = ClientConfig::new("dc.example.com").with_auth(Auth::Anonymous);
+    config.allow_cleartext_password = true;
+    let (client, mut server) = connect_with(config).await;
+    let search = client.search(search_request(), Vec::new()).await.unwrap();
+    let search_id = server.recv().await.message_id;
+
+    let server_task = tokio::spawn(async move {
+        let bind = server.recv().await;
+        let ProtocolOp::BindRequest(request) = &bind.protocol_op else {
+            panic!("expected a bind request");
+        };
+        assert_eq!(request.name, "cn=admin,dc=example,dc=com");
+        // The bind response and the end of the search in one write.
+        let mut bytes = encode_vec(&LdapMessage::new(
+            bind.message_id,
+            ProtocolOp::BindResponse(BindResponse {
+                result: LdapResult::success(),
+                server_sasl_creds: None,
+            }),
+        ))
+        .unwrap();
+        bytes.extend(encode_vec(&LdapMessage::new(search_id, done())).unwrap());
+        server.stream.write_all(&bytes).await.unwrap();
+
+        let bind = server.recv().await;
+        let refused = BindResponse {
+            result: LdapResult::new(ResultCode::INVALID_CREDENTIALS, "no"),
+            server_sasl_creds: None,
+        };
+        server
+            .send(bind.message_id, ProtocolOp::BindResponse(refused), Vec::new())
+            .await;
+        let compare = server.recv().await;
+        server
+            .send(
+                compare.message_id,
+                ProtocolOp::CompareResponse(LdapResult::new(ResultCode::COMPARE_TRUE, "")),
+                Vec::new(),
+            )
+            .await;
+    });
+
+    let admin = Auth::Simple {
+        name: String::from("cn=admin,dc=example,dc=com"),
+        password: String::from("secret"),
+    };
+    client.rebind(admin.clone()).await.unwrap();
+    let (entries, result) = search.collect().await.unwrap();
+    assert!(entries.is_empty() && result.result.is_success());
+
+    let error = client.rebind(admin).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS));
+    let compare = ironldap_pdu::CompareRequest {
+        entry: String::from("CN=x,DC=example,DC=com"),
+        ava: ironldap_pdu::AttributeValueAssertion::new("cn", "x"),
+    };
+    assert!(client.compare(compare, Vec::new()).await.unwrap());
+    server_task.await.unwrap();
+
+    assert!(matches!(client.rebind(Auth::None).await, Err(Error::Config(_))));
+}
+
+/// A referral result surfaces its URLs.
+#[tokio::test]
+async fn referral_result() {
+    let (client, mut server) = connect().await;
+    let search = client.search(search_request(), Vec::new()).await.unwrap();
+    let id = server.recv().await.message_id;
+    let mut result = LdapResult::new(ResultCode::REFERRAL, "");
+    result.referral = Some(vec![String::from("ldap://other.example.com/DC=example,DC=com")]);
+    server.send(id, ProtocolOp::SearchResultDone(result), Vec::new()).await;
+    let error = search.collect().await.unwrap_err();
+    assert_eq!(
+        error.referrals(),
+        Some(&[String::from("ldap://other.example.com/DC=example,DC=com")][..])
+    );
 }

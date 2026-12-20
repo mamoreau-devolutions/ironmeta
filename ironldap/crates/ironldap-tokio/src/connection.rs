@@ -8,7 +8,9 @@ use ironldap_connector::{
     start_tls_request, tls_server_end_point,
 };
 use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
-use ironldap_pdu::{AbandonRequest, Control, LdapMessage, ProtocolOp, decode_exact, encode_vec, message_len};
+use ironldap_pdu::{
+    AbandonRequest, Control, LdapMessage, ProtocolOp, ResultCode, decode_exact, encode_vec, message_len,
+};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
@@ -44,6 +46,18 @@ impl Framer {
         } else {
             &mut self.plain
         }
+    }
+
+    /// Replaces the security layer after a bind. Bytes received but not unwrapped or decoded yet came after the
+    /// bind response: they belong to the new layer.
+    pub(crate) fn replace_layer(&mut self, layer: Option<SaslLayer>) {
+        let leftover = if self.layer.is_some() {
+            core::mem::take(&mut self.raw)
+        } else {
+            core::mem::take(&mut self.plain)
+        };
+        self.layer = layer;
+        self.incoming().extend_from_slice(&leftover);
     }
 
     /// Decodes the next complete message, if the buffers hold one.
@@ -165,42 +179,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
 
     /// Binds as `config.auth` says. `certificate_hash` is the channel binding hash of a TLS connection.
     pub(crate) async fn bind(&mut self, config: &ClientConfig, certificate_hash: Option<Vec<u8>>) -> Result<()> {
-        let tls = config.tls.is_tls();
-        let bind = match &config.auth {
-            Auth::None => return Ok(()),
-            Auth::Anonymous => Bind::anonymous(),
-            Auth::Simple { name, password } => {
-                if !tls && !config.allow_cleartext_password {
-                    return Err(Error::Config(String::from(
-                        "a simple bind without TLS sends the password in clear (allow_cleartext_password)",
-                    )));
-                }
-                Bind::simple(name.clone(), password.as_bytes())?
-            }
-            Auth::Sasl(credentials) => {
-                let mut credentials = credentials.clone();
-                if credentials.spn.is_none() {
-                    // Kerberos needs the server's DNS name, which the rootDSE gives.
-                    let root = self.root_dse().await?;
-                    let host = root.dns_host_name.unwrap_or_else(|| config.host.clone());
-                    credentials.spn = Some(format!("ldap/{host}"));
-                }
-                let options = SaslOptions {
-                    mechanism: config.sasl_mechanism,
-                    security_layer: if tls {
-                        SecurityLayer::None
-                    } else {
-                        config.security_layer
-                    },
-                    channel_bindings: certificate_hash
-                        .filter(|_| config.channel_binding)
-                        .map(|hash| tls_server_end_point(&hash)),
-                    ..SaslOptions::default()
-                };
-                Bind::sasl(&credentials, &config.host, &options, Arc::new(KdcClient))?
-            }
+        let dns_host_name = if needs_dns_host_name(&config.auth) {
+            self.root_dse().await?.dns_host_name
+        } else {
+            None
         };
-        self.run_bind(bind).await
+        match new_bind(config, certificate_hash, dns_host_name)? {
+            Some(bind) => self.run_bind(bind).await,
+            None => Ok(()),
+        }
     }
 
     async fn run_bind(&mut self, mut bind: Bind) -> Result<()> {
@@ -226,8 +213,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
     }
 }
 
+/// `true` when the bind needs the server's DNS name: a SASL bind without an explicit SPN (Kerberos needs the
+/// DNS name, which the rootDSE gives).
+pub(crate) fn needs_dns_host_name(auth: &Auth) -> bool {
+    matches!(auth, Auth::Sasl(credentials) if credentials.spn.is_none())
+}
+
+/// The bind `config.auth` asks for, `None` for no bind.
+pub(crate) fn new_bind(
+    config: &ClientConfig,
+    certificate_hash: Option<Vec<u8>>,
+    dns_host_name: Option<String>,
+) -> Result<Option<Bind>> {
+    let tls = config.tls.is_tls();
+    let bind = match &config.auth {
+        Auth::None => return Ok(None),
+        Auth::Anonymous => Bind::anonymous(),
+        Auth::Simple { name, password } => {
+            if !tls && !config.allow_cleartext_password {
+                return Err(Error::Config(String::from(
+                    "a simple bind without TLS sends the password in clear (allow_cleartext_password)",
+                )));
+            }
+            Bind::simple(name.clone(), password.as_bytes())?
+        }
+        Auth::Sasl(credentials) => {
+            let mut credentials = credentials.clone();
+            if credentials.spn.is_none() {
+                let host = dns_host_name.unwrap_or_else(|| config.host.clone());
+                credentials.spn = Some(format!("ldap/{host}"));
+            }
+            let options = SaslOptions {
+                mechanism: config.sasl_mechanism,
+                security_layer: if tls {
+                    SecurityLayer::None
+                } else {
+                    config.security_layer
+                },
+                channel_bindings: certificate_hash
+                    .filter(|_| config.channel_binding)
+                    .map(|hash| tls_server_end_point(&hash)),
+                ..SaslOptions::default()
+            };
+            Bind::sasl(&credentials, &config.host, &options, Arc::new(KdcClient))?
+        }
+    };
+    Ok(Some(bind))
+}
+
 /// Runs `f` on `bind`, on the blocking pool when it may block.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     mut bind: Bind,
     f: impl FnOnce(&mut Bind) -> T + Send + 'static,
 ) -> Result<(Bind, T)> {
@@ -269,8 +304,15 @@ fn disconnection_reason(message: &LdapMessage) -> String {
 pub(crate) type Route = mpsc::UnboundedSender<Result<LdapMessage>>;
 
 pub(crate) enum Command {
-    /// Sends a request; its responses go to `route`, if any.
-    Send { message: LdapMessage, route: Option<Route> },
+    /// Sends a request; its responses go to `route`, if any. With `bind`, the task stops reading once the bind
+    /// ends, until [`Command::EndBind`].
+    Send {
+        message: LdapMessage,
+        route: Option<Route>,
+        bind: bool,
+    },
+    /// The bind is over: replaces the security layer with `Some(layer)`, keeps it with `None`, and reads again.
+    EndBind { layer: Option<Option<SaslLayer>> },
     /// Abandons request `id`: forgets its route and sends an abandon request with `message_id`.
     Abandon { id: u32, message_id: u32 },
     /// Sends an unbind request and closes the connection.
@@ -283,6 +325,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut routes: HashMap<u32, Route> = HashMap::new();
+    // The message id of a bind in progress, and whether reading waits for the client to settle its result.
+    let mut bind: Option<u32> = None;
+    let mut paused = false;
     let reason = loop {
         enum Event {
             Command(Option<Command>),
@@ -290,7 +335,7 @@ where
         }
         let event = tokio::select! {
             command = commands.recv() => Event::Command(command),
-            read = stream.read_buf(framer.incoming()) => Event::Read(read),
+            read = stream.read_buf(framer.incoming()), if !paused => Event::Read(read),
         };
         match event {
             Event::Command(None) => {
@@ -298,8 +343,27 @@ where
                 let _ = send(&mut stream, &mut framer, LdapMessage::new(0, ProtocolOp::UnbindRequest)).await;
                 break String::from("the client was dropped");
             }
-            Event::Command(Some(Command::Send { message, route })) => {
+            Event::Command(Some(Command::EndBind { layer })) => {
+                if let Some(layer) = layer {
+                    framer.replace_layer(layer);
+                }
+                bind = None;
+                paused = false;
+                match dispatch(&mut framer, &mut routes, &mut bind) {
+                    Dispatch::Close(reason) => break reason,
+                    Dispatch::Pause => paused = true,
+                    Dispatch::Continue => {}
+                }
+            }
+            Event::Command(Some(Command::Send {
+                message,
+                route,
+                bind: is_bind,
+            })) => {
                 let id = message.message_id;
+                if is_bind {
+                    bind = Some(id);
+                }
                 if let Some(route) = route {
                     routes.insert(id, route);
                 }
@@ -330,11 +394,11 @@ where
             }
             Event::Read(Ok(0)) => break String::from("the server closed the connection"),
             Event::Read(Err(e)) => break format!("read failed: {e}"),
-            Event::Read(Ok(_)) => {
-                if let Some(reason) = dispatch(&mut framer, &mut routes) {
-                    break reason;
-                }
-            }
+            Event::Read(Ok(_)) => match dispatch(&mut framer, &mut routes, &mut bind) {
+                Dispatch::Close(reason) => break reason,
+                Dispatch::Pause => paused = true,
+                Dispatch::Continue => {}
+            },
         }
     };
     tracing::debug!(%reason, pending = routes.len(), "LDAP connection closed");
@@ -350,21 +414,35 @@ async fn send<S: AsyncWrite + Unpin>(stream: &mut S, framer: &mut Framer, messag
     Ok(())
 }
 
-/// Routes the complete messages in the buffers; returns why the connection must close, if it must.
-fn dispatch(framer: &mut Framer, routes: &mut HashMap<u32, Route>) -> Option<String> {
+/// What the I/O task does after routing messages.
+enum Dispatch {
+    Continue,
+    /// A bind ended: stop reading until the client settles the security layer.
+    Pause,
+    /// Close the connection, for this reason.
+    Close(String),
+}
+
+/// Routes the complete messages in the buffers.
+fn dispatch(framer: &mut Framer, routes: &mut HashMap<u32, Route>, bind: &mut Option<u32>) -> Dispatch {
     loop {
         let message = match framer.next_message() {
             Ok(Some(message)) => message,
-            Ok(None) => return None,
-            Err(e) => return Some(e.to_string()),
+            Ok(None) => return Dispatch::Continue,
+            Err(e) => return Dispatch::Close(e.to_string()),
         };
         if message.is_unsolicited() {
             // The only unsolicited notification of RFC 4511 is the Notice of Disconnection; the server closes
             // the connection after it.
-            return Some(disconnection_reason(&message));
+            return Dispatch::Close(disconnection_reason(&message));
         }
         let id = message.message_id;
         let last = is_final(&message.protocol_op);
+        // The messages after the final response of a bind may use a new security layer: decode nothing more
+        // until the client has handled the response.
+        let bind_ended = *bind == Some(id)
+            && matches!(&message.protocol_op, ProtocolOp::BindResponse(response)
+                if response.result.result_code != ResultCode::SASL_BIND_IN_PROGRESS);
         let route = if last {
             routes.remove(&id)
         } else {
@@ -376,6 +454,10 @@ fn dispatch(framer: &mut Framer, routes: &mut HashMap<u32, Route>) -> Option<Str
                 let _ = route.send(Ok(message));
             }
             None => tracing::debug!(id, "response to an unknown or abandoned request"),
+        }
+        if bind_ended {
+            *bind = None;
+            return Dispatch::Pause;
         }
     }
 }

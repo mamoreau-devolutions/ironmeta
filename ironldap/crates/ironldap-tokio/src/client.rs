@@ -1,21 +1,22 @@
 //! The client handle: connection, operations and searches.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use ironldap_connector::RootDse;
+use ironldap_connector::{Bind, BindStep, RootDse};
 use ironldap_pdu::controls::PagedResults;
 use ironldap_pdu::{
-    AddRequest, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, LdapMessage, LdapResult,
-    MAX_INT, ModifyDnRequest, ModifyRequest, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, find_control,
+    AddRequest, BindResponse, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, LdapMessage,
+    LdapResult, MAX_INT, ModifyDnRequest, ModifyRequest, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry,
+    find_control,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use crate::config::{ClientConfig, TlsMode};
-use crate::connection::{Command, Setup, into_parts, run};
+use crate::config::{Auth, ClientConfig, TlsMode};
+use crate::connection::{Command, Setup, blocking, into_parts, needs_dns_host_name, new_bind, run};
 use crate::{Error, Result, tls};
 
 /// The final result of an operation and its response controls.
@@ -30,7 +31,14 @@ struct Inner {
     next_id: AtomicU32,
     operation_timeout: Option<Duration>,
     tls: bool,
-    sasl_layer: bool,
+    sasl_layer: AtomicBool,
+    /// What a rebind needs; the lock also keeps rebinds one at a time.
+    rebind: tokio::sync::Mutex<RebindContext>,
+}
+
+struct RebindContext {
+    config: ClientConfig,
+    certificate_hash: Option<Vec<u8>>,
 }
 
 /// A connected (and bound) LDAP client. Clones share the connection; requests from all of them run
@@ -44,7 +52,7 @@ impl core::fmt::Debug for Client {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Client")
             .field("tls", &self.inner.tls)
-            .field("sasl_layer", &self.inner.sasl_layer)
+            .field("sasl_layer", &self.has_sasl_layer())
             .field("closed", &self.is_closed())
             .finish_non_exhaustive()
     }
@@ -96,7 +104,7 @@ impl Client {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        setup.bind(config, certificate_hash).await?;
+        setup.bind(config, certificate_hash.clone()).await?;
         let Setup {
             stream,
             framer,
@@ -111,7 +119,11 @@ impl Client {
                 next_id: AtomicU32::new(next_id),
                 operation_timeout: config.operation_timeout,
                 tls: config.tls.is_tls(),
-                sasl_layer,
+                sasl_layer: AtomicBool::new(sasl_layer),
+                rebind: tokio::sync::Mutex::new(RebindContext {
+                    config: config.clone(),
+                    certificate_hash,
+                }),
             }),
         })
     }
@@ -123,7 +135,75 @@ impl Client {
 
     /// `true` when a SASL security layer signs and encrypts the messages.
     pub fn has_sasl_layer(&self) -> bool {
-        self.inner.sasl_layer
+        self.inner.sasl_layer.load(Ordering::Relaxed)
+    }
+
+    /// Binds again on this connection, as `auth` says, with the TLS and SASL settings of the connection's
+    /// configuration; a SASL bind replaces the security layer. The other operations should wait for the end of
+    /// the rebind ([RFC 4511] 4.2.1): those sent meanwhile run with either identity. When the server refuses the
+    /// bind, the connection is anonymous and, as Active Directory does, without security layer.
+    ///
+    /// Active Directory accepts a new SASL bind on a connection with a security layer only when its rootDSE
+    /// lists `LDAP_CAP_ACTIVE_DIRECTORY_LDAP_INTEG_OID`.
+    ///
+    /// [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
+    pub async fn rebind(&self, auth: Auth) -> Result<()> {
+        let context = self.inner.rebind.lock().await;
+        let mut config = context.config.clone();
+        config.auth = auth;
+        let dns_host_name = if needs_dns_host_name(&config.auth) {
+            self.root_dse().await?.dns_host_name
+        } else {
+            None
+        };
+        let bind = new_bind(&config, context.certificate_hash.clone(), dns_host_name)?
+            .ok_or_else(|| Error::Config(String::from("a rebind needs authentication (not Auth::None)")))?;
+
+        // Until the end, a failure (or the future being dropped) lets the I/O task read again with its layer.
+        let mut guard = EndBindGuard {
+            client: self,
+            armed: true,
+            server_ended: false,
+        };
+        let (mut bind, request) = blocking(bind, Bind::start).await?;
+        let mut request = request?;
+        loop {
+            let response = self.bind_step(request).await?;
+            guard.server_ended = response.result.result_code != ResultCode::SASL_BIND_IN_PROGRESS;
+            let (returned, step) = blocking(bind, |b: &mut Bind| b.handle_response(response)).await?;
+            bind = returned;
+            match step? {
+                BindStep::Send(next) => request = next,
+                BindStep::Done(bound) => {
+                    let sasl_layer = bound.security_layer.is_some();
+                    guard.armed = false;
+                    self.command(Command::EndBind {
+                        layer: Some(bound.security_layer),
+                    })?;
+                    self.inner.sasl_layer.store(sasl_layer, Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    async fn bind_step(&self, request: ironldap_pdu::BindRequest) -> Result<BindResponse> {
+        let id = self.next_id()?;
+        let (route, receiver) = mpsc::unbounded_channel();
+        self.command(Command::Send {
+            message: LdapMessage::new(id, ProtocolOp::BindRequest(request)),
+            route: Some(route),
+            bind: true,
+        })?;
+        let mut pending = Pending {
+            id,
+            receiver,
+            timeout: self.inner.operation_timeout,
+        };
+        match pending.recv().await?.protocol_op {
+            ProtocolOp::BindResponse(response) => Ok(response),
+            other => Err(Error::Protocol(format!("bind answered with {}", other.name()))),
+        }
     }
 
     /// `true` once the connection is closed.
@@ -153,6 +233,7 @@ impl Client {
         self.command(Command::Send {
             message: LdapMessage::new(id, op).with_controls(controls),
             route: Some(route),
+            bind: false,
         })?;
         Ok(Pending {
             id,
@@ -299,6 +380,29 @@ impl Client {
     pub fn unbind(&self) -> Result<()> {
         let id = self.next_id()?;
         self.command(Command::Unbind { message_id: id })
+    }
+}
+
+/// Lets the I/O task read again after a failed rebind, unless disarmed. A bind the server ended (refused)
+/// leaves the connection without security layer; one the client gave up keeps it.
+struct EndBindGuard<'a> {
+    client: &'a Client,
+    armed: bool,
+    server_ended: bool,
+}
+
+impl Drop for EndBindGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let layer = if self.server_ended {
+            self.client.inner.sasl_layer.store(false, Ordering::Relaxed);
+            Some(None)
+        } else {
+            None
+        };
+        let _ = self.client.command(Command::EndBind { layer });
     }
 }
 
