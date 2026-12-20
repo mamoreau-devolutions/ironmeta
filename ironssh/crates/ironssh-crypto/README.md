@@ -14,7 +14,9 @@ SSH key exchange, host keys and key derivation. Implemented so far:
 - The key derivation of [RFC 4253] section 7.2 (`derive_key`, `SessionKeys`).
 - Packet protection (`PacketSealer`, `PacketOpener`): `chacha20-poly1305@openssh.com`,
   `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com`, and `aes256-ctr` / `aes128-ctr` with
-  `hmac-sha2-256-etm@openssh.com` or `hmac-sha2-512-etm@openssh.com`.
+  `hmac-sha2-256-etm@openssh.com` or `hmac-sha2-512-etm@openssh.com` (encrypt-then-MAC), or `hmac-sha2-256`
+  / `hmac-sha2-512` ([RFC 6668], encrypt-and-MAC: the length is encrypted too, so
+  `PacketOpener::packet_length` decrypts it and rewinds the key stream).
 - Host keys and the signature of the exchange hash: `ssh-ed25519` ([RFC 8709]), `rsa-sha2-256` /
   `rsa-sha2-512` ([RFC 8332]) and `ecdsa-sha2-nistp256` / `-nistp384` / `-nistp521` ([RFC 5656], the
   `mpint r, s` signature converted to DER for picky); SHA-1 `ssh-rsa` signatures and RSA moduli under 1024 bits are refused.
@@ -23,7 +25,7 @@ SSH key exchange, host keys and key derivation. Implemented so far:
   authentication with `ssh-ed25519`, `rsa-sha2-256` / `rsa-sha2-512`, `ecdsa-sha2-nistp256` and
   `ecdsa-sha2-nistp384`.
 
-Planned: `mlkem768x25519-sha256`, the non-EtM MACs.
+Planned: `mlkem768x25519-sha256`.
 
 Hashes, keys and signature checks come from [picky]. picky exposes no X25519 key agreement, cipher or MAC,
 so those come from the RustCrypto crates at the versions already in the tree (`x25519-dalek`, `aes-gcm`,
@@ -35,3 +37,4 @@ so those come from the RustCrypto crates at the versions already in the tree (`x
 [RFC 8731]: https://www.rfc-editor.org/rfc/rfc8731
 [picky]: https://github.com/Devolutions/picky-rs
 [RFC 5656]: https://www.rfc-editor.org/rfc/rfc5656
+[RFC 6668]: https://www.rfc-editor.org/rfc/rfc6668

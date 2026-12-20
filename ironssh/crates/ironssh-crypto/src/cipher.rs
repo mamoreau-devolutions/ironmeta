@@ -6,7 +6,9 @@
 //! - `chacha20-poly1305@openssh.com` (OpenSSH `PROTOCOL.chacha20poly1305`): the 64-byte key splits into a
 //!   main key and a key that encrypts the length alone; the nonce is the sequence number.
 //! - `aes128-ctr`, `aes256-ctr` ([RFC 4344]) with `hmac-sha2-256-etm@openssh.com` or
-//!   `hmac-sha2-512-etm@openssh.com`: encrypt-then-MAC, the length in the clear and covered by the MAC.
+//!   `hmac-sha2-512-etm@openssh.com`: encrypt-then-MAC, the length in the clear and covered by the MAC;
+//!   or with `hmac-sha2-256` / `hmac-sha2-512` ([RFC 6668]): the whole packet, length included, is
+//!   encrypted, and the MAC covers the plaintext.
 //!
 //! A [`PacketSealer`] encrypts the plaintext packets that [`ironssh_pdu::encode_packet`] writes and appends
 //! the tag; a [`PacketOpener`] reads the length of an incoming packet, then authenticates and decrypts it in
@@ -14,6 +16,7 @@
 //!
 //! [RFC 5647]: https://www.rfc-editor.org/rfc/rfc5647
 //! [RFC 4344]: https://www.rfc-editor.org/rfc/rfc4344
+//! [RFC 6668]: https://www.rfc-editor.org/rfc/rfc6668
 
 use core::fmt;
 
@@ -37,11 +40,13 @@ pub const AES128_CTR: &str = "aes128-ctr";
 pub const AES256_CTR: &str = "aes256-ctr";
 pub const HMAC_SHA2_256_ETM: &str = "hmac-sha2-256-etm@openssh.com";
 pub const HMAC_SHA2_512_ETM: &str = "hmac-sha2-512-etm@openssh.com";
+pub const HMAC_SHA2_256: &str = "hmac-sha2-256";
+pub const HMAC_SHA2_512: &str = "hmac-sha2-512";
 
 /// The ciphers this crate implements, in order of preference (for `KEXINIT`).
 pub const CIPHERS: &[&str] = &[CHACHA20_POLY1305, AES256_GCM, AES128_GCM, AES256_CTR, AES128_CTR];
 /// The MACs this crate implements, in order of preference; only used with the CTR ciphers.
-pub const MACS: &[&str] = &[HMAC_SHA2_256_ETM, HMAC_SHA2_512_ETM];
+pub const MACS: &[&str] = &[HMAC_SHA2_256_ETM, HMAC_SHA2_512_ETM, HMAC_SHA2_256, HMAC_SHA2_512];
 
 const TAG_LEN: usize = 16;
 const LENGTH_LEN: usize = 4;
@@ -107,11 +112,13 @@ impl CipherAlgorithm {
     }
 }
 
-/// A MAC for the non-AEAD ciphers (encrypt-then-MAC only).
+/// A MAC for the non-AEAD ciphers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MacAlgorithm {
     HmacSha256Etm,
     HmacSha512Etm,
+    HmacSha256,
+    HmacSha512,
 }
 
 impl MacAlgorithm {
@@ -119,6 +126,8 @@ impl MacAlgorithm {
         match name {
             HMAC_SHA2_256_ETM => Some(Self::HmacSha256Etm),
             HMAC_SHA2_512_ETM => Some(Self::HmacSha512Etm),
+            HMAC_SHA2_256 => Some(Self::HmacSha256),
+            HMAC_SHA2_512 => Some(Self::HmacSha512),
             _ => None,
         }
     }
@@ -127,14 +136,21 @@ impl MacAlgorithm {
         match self {
             Self::HmacSha256Etm => HMAC_SHA2_256_ETM,
             Self::HmacSha512Etm => HMAC_SHA2_512_ETM,
+            Self::HmacSha256 => HMAC_SHA2_256,
+            Self::HmacSha512 => HMAC_SHA2_512,
         }
+    }
+
+    /// Encrypt-then-MAC: the length stays in the clear and the MAC covers the ciphertext.
+    pub fn is_etm(self) -> bool {
+        matches!(self, Self::HmacSha256Etm | Self::HmacSha512Etm)
     }
 
     /// Key length and tag length.
     fn len(self) -> usize {
         match self {
-            Self::HmacSha256Etm => 32,
-            Self::HmacSha512Etm => 64,
+            Self::HmacSha256Etm | Self::HmacSha256 => 32,
+            Self::HmacSha512Etm | Self::HmacSha512 => 64,
         }
     }
 }
@@ -171,7 +187,8 @@ impl DirectionAlgorithms {
         Framing {
             block_size: self.cipher.block_size(),
             mac_len,
-            length_aligned: false,
+            // Only the encrypt-and-MAC MACs encrypt the length with the rest of the packet.
+            length_aligned: !self.cipher.is_aead() && self.mac.is_some_and(|mac| !mac.is_etm()),
         }
     }
 }
@@ -206,16 +223,20 @@ struct Etm {
 }
 
 impl Etm {
+    fn is_etm(&self) -> bool {
+        self.algorithm.is_etm()
+    }
+
     fn compute(&self, seq: u32, data: &[u8]) -> Vec<u8> {
         // HMAC takes keys of any length: `new_from_slice` cannot fail.
         match self.algorithm {
-            MacAlgorithm::HmacSha256Etm => {
+            MacAlgorithm::HmacSha256Etm | MacAlgorithm::HmacSha256 => {
                 let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.key).unwrap_or_else(|_| unreachable!());
                 mac.update(&seq.to_be_bytes());
                 mac.update(data);
                 mac.finalize().into_bytes().to_vec()
             }
-            MacAlgorithm::HmacSha512Etm => {
+            MacAlgorithm::HmacSha512Etm | MacAlgorithm::HmacSha512 => {
                 let mut mac = <Hmac<Sha512> as KeyInit>::new_from_slice(&self.key).unwrap_or_else(|_| unreachable!());
                 mac.update(&seq.to_be_bytes());
                 mac.update(data);
@@ -283,6 +304,13 @@ impl State {
             },
         })
     }
+}
+
+/// Applies the key stream to `data` without advancing it.
+fn peek_keystream<C: StreamCipher + StreamCipherSeek>(cipher: &mut C, data: &mut [u8]) {
+    let position: u64 = cipher.current_pos();
+    cipher.apply_keystream(data);
+    cipher.seek(position);
 }
 
 /// Increments the invocation counter (the last 8 bytes) of a GCM nonce.
@@ -383,13 +411,25 @@ impl PacketSealer {
                 packet.extend_from_slice(&tag);
             }
             State::Ctr128 { cipher, mac } => {
-                cipher.apply_keystream(&mut packet[LENGTH_LEN..]);
-                let tag = mac.compute(seq, packet);
+                let tag = if mac.is_etm() {
+                    cipher.apply_keystream(&mut packet[LENGTH_LEN..]);
+                    mac.compute(seq, packet)
+                } else {
+                    let tag = mac.compute(seq, packet);
+                    cipher.apply_keystream(packet);
+                    tag
+                };
                 packet.extend_from_slice(&tag);
             }
             State::Ctr256 { cipher, mac } => {
-                cipher.apply_keystream(&mut packet[LENGTH_LEN..]);
-                let tag = mac.compute(seq, packet);
+                let tag = if mac.is_etm() {
+                    cipher.apply_keystream(&mut packet[LENGTH_LEN..]);
+                    mac.compute(seq, packet)
+                } else {
+                    let tag = mac.compute(seq, packet);
+                    cipher.apply_keystream(packet);
+                    tag
+                };
                 packet.extend_from_slice(&tag);
             }
         }
@@ -433,10 +473,16 @@ impl PacketOpener {
     }
 
     /// The `packet_length` of the packet whose first 4 bytes are `first`, decrypting it if needed.
-    pub fn packet_length(&self, seq: u32, first: [u8; 4]) -> u32 {
+    ///
+    /// With an encrypt-and-MAC MAC the length is the start of the packet's key stream: it is decrypted here
+    /// and the key stream rewound, so that [`open`](Self::open) decrypts the whole packet.
+    pub fn packet_length(&mut self, seq: u32, first: [u8; 4]) -> u32 {
         let mut length = first;
-        if let State::ChaCha { length_key, .. } = &self.state {
-            chacha(length_key, seq).apply_keystream(&mut length);
+        match &mut self.state {
+            State::ChaCha { length_key, .. } => chacha(length_key, seq).apply_keystream(&mut length),
+            State::Ctr128 { cipher, mac } if !mac.is_etm() => peek_keystream(cipher.as_mut(), &mut length),
+            State::Ctr256 { cipher, mac } if !mac.is_etm() => peek_keystream(cipher.as_mut(), &mut length),
+            _ => {}
         }
         u32::from_be_bytes(length)
     }
@@ -470,16 +516,30 @@ impl PacketOpener {
                 main.apply_keystream(&mut wire[LENGTH_LEN..body_end]);
             }
             State::Ctr128 { cipher, mac } => {
-                if !constant_time_eq(&mac.compute(seq, &wire[..body_end]), &wire[body_end..]) {
-                    return Err(CryptoError::Open);
+                if mac.is_etm() {
+                    if !constant_time_eq(&mac.compute(seq, &wire[..body_end]), &wire[body_end..]) {
+                        return Err(CryptoError::Open);
+                    }
+                    cipher.apply_keystream(&mut wire[LENGTH_LEN..body_end]);
+                } else {
+                    cipher.apply_keystream(&mut wire[..body_end]);
+                    if !constant_time_eq(&mac.compute(seq, &wire[..body_end]), &wire[body_end..]) {
+                        return Err(CryptoError::Open);
+                    }
                 }
-                cipher.apply_keystream(&mut wire[LENGTH_LEN..body_end]);
             }
             State::Ctr256 { cipher, mac } => {
-                if !constant_time_eq(&mac.compute(seq, &wire[..body_end]), &wire[body_end..]) {
-                    return Err(CryptoError::Open);
+                if mac.is_etm() {
+                    if !constant_time_eq(&mac.compute(seq, &wire[..body_end]), &wire[body_end..]) {
+                        return Err(CryptoError::Open);
+                    }
+                    cipher.apply_keystream(&mut wire[LENGTH_LEN..body_end]);
+                } else {
+                    cipher.apply_keystream(&mut wire[..body_end]);
+                    if !constant_time_eq(&mac.compute(seq, &wire[..body_end]), &wire[body_end..]) {
+                        return Err(CryptoError::Open);
+                    }
                 }
-                cipher.apply_keystream(&mut wire[LENGTH_LEN..body_end]);
             }
         }
         Ok(())

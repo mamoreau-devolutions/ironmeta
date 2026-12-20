@@ -290,3 +290,23 @@ fn known_hosts_policy() {
         .expect_err("a changed key must be refused");
     assert!(error.contains("host key"), "{error}");
 }
+
+/// A command over `aes256-ctr` with each MAC, encrypt-then-MAC and encrypt-and-MAC.
+#[test]
+fn each_mac() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    for &mac in ironssh_crypto::cipher::MACS {
+        let mut config = config(&setup, vec![AuthMethodKind::Password]);
+        config.algorithms.ciphers = vec!["aes256-ctr".to_owned()];
+        config.algorithms.macs = vec![mac.to_owned()];
+        let mut driver = Driver::connect(&setup, config);
+        driver.authenticate();
+        let negotiated = driver.connector.negotiated().expect("negotiated");
+        assert_eq!(negotiated.server_to_client.mac.map(|m| m.name()), Some(mac));
+        let (stdout, status) = driver.exec("echo ok");
+        assert_eq!(status, Some(0), "{mac}");
+        assert!(String::from_utf8_lossy(&stdout).contains("ok"), "{mac}");
+    }
+}
