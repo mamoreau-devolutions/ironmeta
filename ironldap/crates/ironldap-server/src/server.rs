@@ -16,7 +16,10 @@ use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
     VlvRequest, VlvResponse, VlvTarget,
 };
-use ironldap_pdu::extended::{LDAP_SERVER_FAST_BIND_OID, NOTICE_OF_DISCONNECTION_OID, START_TLS_OID, WHO_AM_I_OID};
+use ironldap_pdu::extended::{
+    LDAP_SERVER_FAST_BIND_OID, LDAP_TTL_REFRESH_OID, NOTICE_OF_DISCONNECTION_OID, START_TLS_OID, TtlRefreshResponse,
+    WHO_AM_I_OID, decode_ttl_refresh_request,
+};
 use ironldap_pdu::{
     Authentication, BindRequest, BindResponse, Change, Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage,
     LdapResult, ModifyOperation, PartialAttribute, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry,
@@ -31,7 +34,7 @@ use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::auth::{Acceptor, AuthStep, NtlmUser, authenticate_user};
-use crate::directory::{Directory, Entry, LINKED_ATTRIBUTES};
+use crate::directory::{Directory, Entry, LINKED_ATTRIBUTES, TIME_TO_DIE_ATTRIBUTE, entry_ttl};
 use crate::{dn, matching};
 
 /// The attribute that holds a user's password, for simple and NTLM binds; never returned by searches.
@@ -1031,6 +1034,26 @@ impl Connection<'_> {
                 response_value: None,
             };
         }
+        if request.request_name == LDAP_TTL_REFRESH_OID {
+            let response = |result: LdapResult, ttl: Option<u32>| ExtendedResponse {
+                result,
+                response_name: Some(LDAP_TTL_REFRESH_OID.to_owned()),
+                response_value: ttl.map(|response_ttl| TtlRefreshResponse { response_ttl }.encode_value()),
+            };
+            let (dn, ttl) = match decode_ttl_refresh_request(request) {
+                Ok(request) => request,
+                Err(error) => return response(LdapResult::new(ResultCode::PROTOCOL_ERROR, error.to_string()), None),
+            };
+            if self.bound.is_none() {
+                return response(insufficient_access(), None);
+            }
+            let mut granted = None;
+            let result = self.write(|d| {
+                granted = Some(d.refresh_ttl(&dn, ttl)?);
+                Ok(())
+            });
+            return response(result, granted);
+        }
         if request.request_name == WHO_AM_I_OID {
             let identity = self.bound.as_ref().map(|dn| format!("dn:{dn}")).unwrap_or_default();
             return ExtendedResponse {
@@ -1603,7 +1626,9 @@ impl Connection<'_> {
         let all = request.attributes.is_empty() || request.attributes.iter().any(|a| a == "*" || a == "+");
         let mut attributes = Vec::new();
         for attribute in &entry.attributes {
-            if attribute.attr_type.eq_ignore_ascii_case(PASSWORD_ATTRIBUTE) {
+            if attribute.attr_type.eq_ignore_ascii_case(PASSWORD_ATTRIBUTE)
+                || attribute.attr_type.eq_ignore_ascii_case(TIME_TO_DIE_ATTRIBUTE)
+            {
                 continue;
             }
             let asked = request.attributes.iter().find_map(|asked| {
@@ -1621,6 +1646,17 @@ impl Connection<'_> {
             if let Some(attribute) = cut(attribute, range, max, request.types_only) {
                 attributes.push(attribute);
             }
+        }
+        // entryTTL is constructed: only when asked for by name.
+        if request.attributes.iter().any(|a| a.eq_ignore_ascii_case("entryTTL"))
+            && let Some(ttl) = entry_ttl(entry)
+        {
+            let values: Vec<Vec<u8>> = if request.types_only {
+                Vec::new()
+            } else {
+                vec![ttl.to_string().into_bytes()]
+            };
+            attributes.push(PartialAttribute::new("entryTTL", values));
         }
         SearchResultEntry {
             object_name: entry.dn.clone(),
@@ -2093,7 +2129,12 @@ fn root_dse(directory: &Directory) -> Entry {
         PartialAttribute::new("highestCommittedUSN", [directory.highest_usn().to_string()]),
         PartialAttribute::new(
             "supportedExtension",
-            [WHO_AM_I_OID, START_TLS_OID, LDAP_SERVER_FAST_BIND_OID],
+            [
+                WHO_AM_I_OID,
+                START_TLS_OID,
+                LDAP_SERVER_FAST_BIND_OID,
+                LDAP_TTL_REFRESH_OID,
+            ],
         ),
         PartialAttribute::new("supportedSASLMechanisms", [GSS_SPNEGO, EXTERNAL]),
         PartialAttribute::new("vendorName", ["IronLDAP test server"]),

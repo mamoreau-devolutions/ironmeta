@@ -256,6 +256,17 @@ pub struct TtlRefreshResponse {
 }
 
 impl TtlRefreshResponse {
+    /// The response value, for a server.
+    pub fn encode_value(&self) -> Vec<u8> {
+        let mut buf = WriteBuf::new();
+        // A closure that cannot fail.
+        let _ = buf.write_constructed(Tag::SEQUENCE, |dst| {
+            dst.write_integer(Tag::context(1, false), i64::from(self.response_ttl));
+            Ok(())
+        });
+        buf.into_inner()
+    }
+
     pub fn decode(response: &ExtendedResponse) -> DecodeResult<Self> {
         sequence_response(response.response_value.as_deref(), "TtlRefreshResponse", |c| {
             Ok(Self {
@@ -336,6 +347,18 @@ pub fn decode_batch_request(request: &ExtendedRequest) -> DecodeResult<Vec<LdapM
             messages.push(ironldap_core::decode_exact(&bytes).map_err(DecodeError::into_truncated)?);
         }
         Ok(messages)
+    })
+}
+
+/// Decodes the request value of a TTL refresh ([RFC 2589]): the dynamic object's name and the time to live it
+/// asks for, in seconds.
+///
+/// [RFC 2589]: https://www.rfc-editor.org/rfc/rfc2589
+pub fn decode_ttl_refresh_request(request: &ExtendedRequest) -> DecodeResult<(String, u32)> {
+    sequence_response(request.request_value.as_deref(), "TtlRefreshRequest", |c| {
+        let name = read_string(c, Tag::context(0, false))?;
+        let ttl = c.read_integer_as::<u32>(Tag::context(1, false))?;
+        Ok((name, ttl))
     })
 }
 

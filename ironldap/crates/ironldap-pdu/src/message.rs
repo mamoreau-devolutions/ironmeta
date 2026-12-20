@@ -422,7 +422,7 @@ mod tests {
     use crate::controls::PagedResults;
     use crate::extended::{
         BatchResponse, NOTICE_OF_DISCONNECTION_OID, PasswordModify, PasswordModifyResponse, TtlRefreshResponse,
-        decode_batch_request, decode_cancel_request,
+        decode_batch_request, decode_cancel_request, decode_ttl_refresh_request,
     };
     use crate::filter::AttributeValueAssertion;
     use crate::ops::{
@@ -798,6 +798,17 @@ mod tests {
             &refresh.request_value.as_deref().unwrap()[..4],
             &[0x30, 0x1E, 0x80, 0x18]
         );
+        assert_eq!(
+            decode_ttl_refresh_request(&refresh).unwrap(),
+            (String::from("CN=dyn,DC=example,DC=com"), 900)
+        );
+        let granted = TtlRefreshResponse { response_ttl: 2000 };
+        let response = ExtendedResponse {
+            result: LdapResult::success(),
+            response_name: None,
+            response_value: Some(granted.encode_value()),
+        };
+        assert_eq!(TtlRefreshResponse::decode(&response).unwrap(), granted);
         let response = ExtendedResponse {
             result: LdapResult::success(),
             response_name: None,

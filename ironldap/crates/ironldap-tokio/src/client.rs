@@ -9,6 +9,7 @@ use ironldap_pdu::ad::{
     DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID,
 };
 use ironldap_pdu::controls::PagedResults;
+use ironldap_pdu::extended::TtlRefreshResponse;
 use ironldap_pdu::{
     AddRequest, BindResponse, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, Filter,
     LdapMessage, LdapResult, MAX_INT, ModifyDnRequest, ModifyRequest, ProtocolOp, ResultCode, SearchRequest,
@@ -396,6 +397,16 @@ impl Client {
     /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
     pub async fn fast_bind(&self) -> Result<()> {
         self.extended(ExtendedRequest::fast_bind(), Vec::new()).await.map(drop)
+    }
+
+    /// Refreshes the time to live of the dynamic object `dn` ([RFC 2589]) to `ttl` seconds; returns the time to
+    /// live the server granted, which Active Directory raises to its `DynamicObjectMinTTL`.
+    ///
+    /// [RFC 2589]: https://www.rfc-editor.org/rfc/rfc2589
+    pub async fn ttl_refresh(&self, dn: &str, ttl: u32) -> Result<u32> {
+        let (response, _) = self.extended(ExtendedRequest::ttl_refresh(dn, ttl), Vec::new()).await?;
+        let response = TtlRefreshResponse::decode(&response).map_err(Error::Decode)?;
+        Ok(response.response_ttl)
     }
 
     pub async fn who_am_i(&self) -> Result<String> {

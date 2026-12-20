@@ -13,7 +13,8 @@ The Tokio LDAP client on top of `ironldap-connector`:
   requests and routes the responses are routed to their request, so requests from several tasks run concurrently.
 - Searches stream their entries (`Search::next`), are abandoned when dropped, and `search_paged` runs a paged
   search (RFC 2696) page after page.
-- Add, modify, delete, modify DN, compare, extended operations, "Who am I?", rootDSE, abandon, unbind.
+- Add, modify, delete, modify DN, compare, extended operations, "Who am I?", TTL refresh of dynamic objects
+  (`Client::ttl_refresh`), rootDSE, abandon, unbind.
 - A Notice of Disconnection, or any loss of the connection, fails the requests in progress with
   `Error::Closed`.
 - `Client::read_all_values` reads every value of a large attribute, such as a group's `member`, range after

@@ -107,6 +107,23 @@ pub struct Directory {
     password_history: BTreeMap<String, Vec<Vec<u8>>>,
 }
 
+/// Where a dynamic object ([RFC 2589]) keeps when it expires, in seconds since the Unix epoch (Active Directory
+/// keeps a time there). Searches do not show it; they construct `entryTTL` from it.
+///
+/// [RFC 2589]: https://www.rfc-editor.org/rfc/rfc2589
+pub(crate) const TIME_TO_DIE_ATTRIBUTE: &str = "msDS-Entry-Time-To-Die";
+
+/// The shortest time to live of a dynamic object, and the one a new object gets when it asks for none: Active
+/// Directory's `DynamicObjectMinTTL` and `DynamicObjectDefaultTTL` defaults.
+const MIN_TTL: u32 = 900;
+const DEFAULT_TTL: u32 = 86_400;
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// The attributes whose values DirSync can return one by one (`LDAP_DIRSYNC_INCREMENTAL_VALUES`): forward
 /// links. This server knows `member`.
 pub(crate) const LINKED_ATTRIBUTES: [&str; 1] = ["member"];
@@ -136,6 +153,23 @@ pub(crate) struct Tombstone {
     /// The deleted object: `CN=<name>\0ADEL:<guid>,CN=Deleted Objects,<naming context>`, with the entry's
     /// attributes (but its password), `isDeleted: TRUE` and `lastKnownParent`. `None` once restored.
     pub(crate) deleted: Option<Entry>,
+}
+
+/// Whether the entry is a dynamic object ([RFC 2589]).
+///
+/// [RFC 2589]: https://www.rfc-editor.org/rfc/rfc2589
+fn is_dynamic(entry: &Entry) -> bool {
+    entry
+        .values("objectClass")
+        .iter()
+        .any(|class| class.eq_ignore_ascii_case(b"dynamicObject"))
+}
+
+/// The time to live left to a dynamic object, in seconds, for its constructed `entryTTL`.
+pub(crate) fn entry_ttl(entry: &Entry) -> Option<u64> {
+    let dies = entry.values(TIME_TO_DIE_ATTRIBUTE).first()?.clone();
+    let dies = String::from_utf8(dies).ok()?.parse::<u64>().ok()?;
+    Some(dies.saturating_sub(now()))
 }
 
 fn error(code: ResultCode, message: impl Into<String>) -> LdapResult {
@@ -419,9 +453,53 @@ impl Directory {
         if let Some((attr, value)) = dn::rdns(dn).first().and_then(|rdn| dn::split_rdn(rdn)) {
             entry.add_value(attr, value.as_bytes());
         }
+        // A dynamic object keeps when it expires in place of its entryTTL, which searches construct.
+        let ttl = entry
+            .values("entryTTL")
+            .first()
+            .map(|v| String::from_utf8_lossy(v).parse::<u32>());
+        if is_dynamic(&entry) {
+            let ttl = match ttl {
+                None => DEFAULT_TTL,
+                Some(Ok(ttl)) => ttl.max(MIN_TTL),
+                Some(Err(_)) => return Err(error(ResultCode::INVALID_ATTRIBUTE_SYNTAX, "entryTTL is not a number")),
+            };
+            entry
+                .attributes
+                .retain(|a| !a.attr_type.eq_ignore_ascii_case("entryTTL"));
+            entry.add_value(TIME_TO_DIE_ATTRIBUTE, (now() + u64::from(ttl)).to_string().as_bytes());
+        } else if ttl.is_some() {
+            return Err(error(
+                ResultCode::OBJECT_CLASS_VIOLATION,
+                "entryTTL needs the dynamicObject class",
+            ));
+        }
         self.touch_all(&key, &entry);
         self.entries.insert(key, entry);
         Ok(())
+    }
+
+    /// A TTL refresh ([RFC 2589]): the dynamic object at `dn` expires `ttl` seconds from now, at least
+    /// [`MIN_TTL`]; returns the time to live granted. An object that is not dynamic is an object class violation.
+    ///
+    /// [RFC 2589]: https://www.rfc-editor.org/rfc/rfc2589
+    pub(crate) fn refresh_ttl(&mut self, dn: &str, ttl: u32) -> Result<u32, LdapResult> {
+        let key = key_of(dn)?;
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return Err(self.no_such_object(&key, dn));
+        };
+        if !is_dynamic(entry) {
+            return Err(error(
+                ResultCode::OBJECT_CLASS_VIOLATION,
+                format!("{dn} is not a dynamic object"),
+            ));
+        }
+        let ttl = ttl.max(MIN_TTL);
+        entry
+            .attributes
+            .retain(|a| !a.attr_type.eq_ignore_ascii_case(TIME_TO_DIE_ATTRIBUTE));
+        entry.add_value(TIME_TO_DIE_ATTRIBUTE, (now() + u64::from(ttl)).to_string().as_bytes());
+        Ok(ttl)
     }
 
     /// The Delete operation: only a leaf can be deleted.

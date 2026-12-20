@@ -1487,3 +1487,49 @@ async fn fast_bind() {
     );
     bound.unbind().unwrap();
 }
+
+/// Dynamic objects ([RFC 2589]), as on a domain controller: added with `dynamicObject` and an `entryTTL`, the
+/// object reads back with the time to live left (asked for by name); a TTL refresh grants what it asks, at
+/// least 900 seconds; a refresh of an object that is not dynamic fails with `objectClassViolation`.
+///
+/// [RFC 2589]: https://www.rfc-editor.org/rfc/rfc2589
+#[tokio::test]
+async fn dynamic_objects() {
+    use ironldap_pdu::AddRequest;
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let dn = format!("CN=Dynamic,{BASE}");
+    let add = AddRequest {
+        entry: dn.clone(),
+        attributes: vec![
+            PartialAttribute::new("objectClass", ["contact", "dynamicObject"]),
+            PartialAttribute::new("entryTTL", ["1000"]),
+        ],
+    };
+    client.add(add, Vec::new()).await.unwrap();
+    let read = |attributes: &'static [&'static str]| {
+        let request = SearchRequest::new(&dn, SearchScope::BaseObject, Filter::default())
+            .with_attributes(attributes.iter().copied());
+        let search = client.search(request, Vec::new());
+        async move {
+            let (entries, _) = search.await.unwrap().collect().await.unwrap();
+            entries.into_iter().next().unwrap()
+        }
+    };
+    let ttl = |entry: &ironldap_pdu::SearchResultEntry| -> u32 {
+        let value = entry.attribute("entryTTL").unwrap().first_value().unwrap();
+        std::str::from_utf8(value).unwrap().parse().unwrap()
+    };
+    assert!((990..=1000).contains(&ttl(&read(&["entryTTL"]).await)));
+    // Constructed: not among all the attributes, and the expiry stays hidden.
+    let all = read(&[]).await;
+    assert!(all.attribute("entryTTL").is_none() && all.attribute("msDS-Entry-Time-To-Die").is_none());
+
+    assert_eq!(client.ttl_refresh(&dn, 2000).await.unwrap(), 2000);
+    assert!((1990..=2000).contains(&ttl(&read(&["entryTTL"]).await)));
+    assert_eq!(client.ttl_refresh(&dn, 10).await.unwrap(), 900);
+    let refused = client.ttl_refresh(&format!("CN=Users,{BASE}"), 1000).await.unwrap_err();
+    assert_eq!(refused.result_code(), Some(ResultCode::OBJECT_CLASS_VIOLATION));
+    client.unbind().unwrap();
+}

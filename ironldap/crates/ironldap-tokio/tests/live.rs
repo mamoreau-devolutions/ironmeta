@@ -2,8 +2,8 @@
 //! paged search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with
 //! a simple bind, LDAPS with the channel binding, fast binds, referrals, search scoping, the global catalog (port
 //! 3268), and, on objects the tests create and delete, password resets and changes, DirSync, change
-//! notifications, attribute scoped queries, extended DNs, expected entry counts, password policy hints,
-//! permissive modifies, tree deletes and the restore of deleted objects.
+//! notifications, attribute scoped queries, extended DNs, expected entry counts, password policy hints, dynamic
+//! objects, permissive modifies, tree deletes and the restore of deleted objects.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -1681,4 +1681,72 @@ async fn fast_bind() {
     assert_eq!(again, None);
     assert!(sasl.is_some(), "a SASL bind in fast bind mode");
     assert_eq!(late, Some(Some(ResultCode::UNWILLING_TO_PERFORM)));
+}
+
+/// Dynamic objects ([RFC 2589]) on a domain controller, on a contact the test creates and deletes: added with
+/// `dynamicObject` and an `entryTTL`, it reads back with its time to live counting down; a TTL refresh grants
+/// what it asks, and one below the domain's `DynamicObjectMinTTL` (900 seconds by default) is raised to it. A
+/// refresh of an object that is not dynamic fails with `objectClassViolation`.
+///
+/// [RFC 2589]: https://www.rfc-editor.org/rfc/rfc2589
+#[tokio::test]
+async fn dynamic_objects() {
+    use ironldap_pdu::{AddRequest, PartialAttribute};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let client = Client::connect(&ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab)))
+        .await
+        .unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dn = format!("CN=ilddyn{},CN=Users,{base}", stamp % 1_000_000_000);
+    let add = AddRequest {
+        entry: dn.clone(),
+        attributes: vec![
+            PartialAttribute::new("objectClass", ["contact", "dynamicObject"]),
+            PartialAttribute::new("entryTTL", ["1000"]),
+        ],
+    };
+    client.add(add, Vec::new()).await.unwrap();
+    let ttl = || {
+        let request = SearchRequest::new(&dn, SearchScope::BaseObject, Filter::default()).with_attributes(["entryTTL"]);
+        let search = client.search(request, Vec::new());
+        async move {
+            let (entries, _) = search.await?.collect().await?;
+            let value = entries
+                .first()
+                .and_then(|e| e.attribute("entryTTL"))
+                .and_then(|a| a.first_value());
+            ironldap_tokio::Result::Ok(value.and_then(|v| std::str::from_utf8(v).ok()?.parse::<u32>().ok()))
+        }
+    };
+    let outcome = async {
+        let created = ttl().await?;
+        let granted = client.ttl_refresh(&dn, 2000).await?;
+        let refreshed = ttl().await?;
+        let raised = client.ttl_refresh(&dn, 10).await?;
+        let users = format!("CN=Users,{base}");
+        let not_dynamic = client
+            .ttl_refresh(&users, 1000)
+            .await
+            .err()
+            .and_then(|e| e.result_code());
+        ironldap_tokio::Result::Ok((created, granted, refreshed, raised, not_dynamic))
+    }
+    .await;
+    client.delete(&dn, Vec::new()).await.unwrap();
+    client.unbind().unwrap();
+
+    let (created, granted, refreshed, raised, not_dynamic) = outcome.unwrap();
+    assert_eq!(not_dynamic, Some(ironldap_pdu::ResultCode::OBJECT_CLASS_VIOLATION));
+    let created = created.expect("entryTTL");
+    assert!((990..=1000).contains(&created), "{created}");
+    assert_eq!(granted, 2000);
+    assert!(refreshed.is_some_and(|t| (1990..=2000).contains(&t)), "{refreshed:?}");
+    assert_eq!(raised, 900);
 }
