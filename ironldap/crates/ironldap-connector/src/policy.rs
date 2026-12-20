@@ -1,0 +1,407 @@
+//! A ready-made [`MessageFilter`] for a proxy: rules on operations, DN subtrees, attributes and controls.
+//!
+//! A [`Policy`] answers each request it refuses with `insufficientAccessRights` (or `unavailableCriticalExtension`
+//! for a critical control it refuses), removes what it hides from the responses, and forwards the rest
+//! unchanged. Wrap it in a closure to log or to add rules of your own: [`Policy::check`] gives its verdict.
+
+use ironldap_pdu::extended::{START_TLS_OID, WHO_AM_I_OID};
+use ironldap_pdu::{Control, Filter, LdapMessage, LdapResult, ProtocolOp, ResultCode, SearchScope};
+
+use crate::relay::{Direction, MessageFilter, Verdict};
+
+/// An operation a [`Policy`] may refuse.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Operation {
+    Bind,
+    Search,
+    Modify,
+    Add,
+    Delete,
+    ModifyDn,
+    Compare,
+    /// An extended operation, by OID.
+    Extended(String),
+}
+
+/// Rules a proxy applies to the messages it relays. The default allows everything.
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    /// Refuse adds, modifies, deletes, renames and every extended operation but StartTLS and "Who am I?".
+    pub read_only: bool,
+    /// Operations refused.
+    pub denied_operations: Vec<Operation>,
+    /// When not empty, the DNs requests may name: these entries and their subtrees. A search must have its base
+    /// there (or read the rootDSE); entries elsewhere are removed from the results. A DN the proxy cannot place
+    /// (`<GUID=…>`, `<SID=…>`) is refused.
+    pub subtrees: Vec<String>,
+    /// Attributes hidden from the client: removed from entries, and refused in filters, compares and writes.
+    pub hidden_attributes: Vec<String>,
+    /// Controls refused, by OID: a request with one of them critical is refused, a non-critical one is removed.
+    pub denied_controls: Vec<String>,
+}
+
+impl MessageFilter for Policy {
+    fn filter(&mut self, direction: Direction, message: &LdapMessage) -> Verdict {
+        self.check(direction, message)
+    }
+}
+
+fn refused(reason: &str) -> Verdict {
+    Verdict::Deny(LdapResult::new(ResultCode::INSUFFICIENT_ACCESS_RIGHTS, reason))
+}
+
+impl Policy {
+    /// The verdict of the rules on a message.
+    pub fn check(&self, direction: Direction, message: &LdapMessage) -> Verdict {
+        match direction {
+            Direction::ClientToServer => self.request(message),
+            Direction::ServerToClient => self.response(message),
+        }
+    }
+
+    fn request(&self, message: &LdapMessage) -> Verdict {
+        let op = &message.protocol_op;
+        let operation = match op {
+            ProtocolOp::BindRequest(_) => Some(Operation::Bind),
+            ProtocolOp::SearchRequest(_) => Some(Operation::Search),
+            ProtocolOp::ModifyRequest(_) => Some(Operation::Modify),
+            ProtocolOp::AddRequest(_) => Some(Operation::Add),
+            ProtocolOp::DelRequest(_) => Some(Operation::Delete),
+            ProtocolOp::ModifyDnRequest(_) => Some(Operation::ModifyDn),
+            ProtocolOp::CompareRequest(_) => Some(Operation::Compare),
+            ProtocolOp::ExtendedRequest(request) => Some(Operation::Extended(request.request_name.clone())),
+            _ => None,
+        };
+        let Some(operation) = operation else {
+            // Abandon and unbind requests.
+            return Verdict::Forward;
+        };
+        if self.denied_operations.contains(&operation) {
+            return refused("the proxy does not allow this operation");
+        }
+        if self.read_only {
+            let write = match &operation {
+                Operation::Modify | Operation::Add | Operation::Delete | Operation::ModifyDn => true,
+                Operation::Extended(oid) => oid != START_TLS_OID && oid != WHO_AM_I_OID,
+                _ => false,
+            };
+            if write {
+                return refused("the proxy is read-only");
+            }
+        }
+
+        // The DNs the request names, and the attributes it reads or writes.
+        let mut dns: Vec<&str> = Vec::new();
+        let mut attributes: Vec<&str> = Vec::new();
+        match op {
+            ProtocolOp::SearchRequest(search) => {
+                let root_dse = search.base_object.is_empty() && search.scope == SearchScope::BaseObject;
+                if !root_dse {
+                    dns.push(&search.base_object);
+                }
+                filter_attributes(&search.filter, &mut attributes);
+            }
+            ProtocolOp::ModifyRequest(modify) => {
+                dns.push(&modify.object);
+                attributes.extend(modify.changes.iter().map(|c| c.modification.attr_type.as_str()));
+            }
+            ProtocolOp::AddRequest(add) => {
+                dns.push(&add.entry);
+                attributes.extend(add.attributes.iter().map(|a| a.attr_type.as_str()));
+            }
+            ProtocolOp::DelRequest(delete) => dns.push(&delete.entry),
+            ProtocolOp::ModifyDnRequest(rename) => {
+                dns.push(&rename.entry);
+                if let Some(superior) = &rename.new_superior {
+                    dns.push(superior);
+                }
+            }
+            ProtocolOp::CompareRequest(compare) => {
+                dns.push(&compare.entry);
+                attributes.push(&compare.ava.attribute_desc);
+            }
+            _ => {}
+        }
+        if !self.subtrees.is_empty() && !dns.iter().all(|dn| self.in_subtrees(dn)) {
+            return refused("the proxy does not allow this part of the directory");
+        }
+        if attributes.iter().any(|attribute| self.is_hidden(attribute)) {
+            return refused("the proxy hides an attribute this request names");
+        }
+
+        let denied = |control: &&Control| self.denied_controls.iter().any(|oid| oid == &control.control_type);
+        if message.controls.iter().filter(denied).any(|c| c.criticality) {
+            return Verdict::Deny(LdapResult::new(
+                ResultCode::UNAVAILABLE_CRITICAL_EXTENSION,
+                "the proxy does not allow a control of this request",
+            ));
+        }
+        if message.controls.iter().any(|c| denied(&c)) {
+            let mut rewritten = message.clone();
+            rewritten.controls.retain(|c| !denied(&c));
+            return Verdict::Rewrite(rewritten);
+        }
+        Verdict::Forward
+    }
+
+    fn response(&self, message: &LdapMessage) -> Verdict {
+        let ProtocolOp::SearchResultEntry(entry) = &message.protocol_op else {
+            return Verdict::Forward;
+        };
+        if !self.subtrees.is_empty() && !entry.object_name.is_empty() && !self.in_subtrees(&entry.object_name) {
+            return Verdict::Drop;
+        }
+        if !entry.attributes.iter().any(|a| self.is_hidden(&a.attr_type)) {
+            return Verdict::Forward;
+        }
+        let mut rewritten = message.clone();
+        if let ProtocolOp::SearchResultEntry(entry) = &mut rewritten.protocol_op {
+            entry.attributes.retain(|a| !self.is_hidden(&a.attr_type));
+        }
+        Verdict::Rewrite(rewritten)
+    }
+
+    /// `true` when `attribute` (with or without options such as `;range=0-1499`) is hidden.
+    pub fn is_hidden(&self, attribute: &str) -> bool {
+        let name = attribute.split(';').next().unwrap_or_default();
+        self.hidden_attributes
+            .iter()
+            .any(|hidden| hidden.eq_ignore_ascii_case(name))
+    }
+
+    /// `true` when `dn` is one of [`Policy::subtrees`] or below one.
+    pub fn in_subtrees(&self, dn: &str) -> bool {
+        // An extended DN (`<GUID=…>;<SID=…>;dn`) as entries carry it: its last part is the DN.
+        let dn = match dn.rsplit_once(">;") {
+            Some((_, dn)) => dn,
+            None => dn,
+        };
+        if dn.starts_with('<') {
+            return false;
+        }
+        let dn = normalize(dn);
+        self.subtrees.iter().any(|subtree| {
+            let subtree = normalize(subtree);
+            dn == subtree || dn.ends_with(&format!(",{subtree}"))
+        })
+    }
+}
+
+/// A DN in lowercase, without the spaces around its separators, for comparisons.
+fn normalize(dn: &str) -> String {
+    dn.split(',')
+        .map(|rdn| {
+            rdn.split('=')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("=")
+                .to_lowercase()
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The attributes a filter tests.
+fn filter_attributes<'a>(filter: &'a Filter, out: &mut Vec<&'a str>) {
+    match filter {
+        Filter::And(filters) | Filter::Or(filters) => {
+            for filter in filters {
+                filter_attributes(filter, out);
+            }
+        }
+        Filter::Not(filter) => filter_attributes(filter, out),
+        Filter::EqualityMatch(ava)
+        | Filter::GreaterOrEqual(ava)
+        | Filter::LessOrEqual(ava)
+        | Filter::ApproxMatch(ava) => out.push(&ava.attribute_desc),
+        Filter::Substrings(substrings) => out.push(&substrings.attr_type),
+        Filter::Present(attribute) => out.push(attribute),
+        Filter::ExtensibleMatch(assertion) => {
+            if let Some(attribute) = &assertion.attr_type {
+                out.push(attribute);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironldap_pdu::AttributeValueAssertion;
+    use ironldap_pdu::{
+        Change, CompareRequest, DelRequest, ExtendedRequest, ModifyOperation, ModifyRequest, PartialAttribute,
+        SearchRequest, SearchResultEntry,
+    };
+
+    use super::*;
+
+    fn request(op: ProtocolOp) -> LdapMessage {
+        LdapMessage::new(1, op)
+    }
+
+    fn search(base: &str, filter: Filter) -> LdapMessage {
+        request(ProtocolOp::SearchRequest(SearchRequest::new(
+            base,
+            SearchScope::WholeSubtree,
+            filter,
+        )))
+    }
+
+    fn code(verdict: &Verdict) -> Option<ResultCode> {
+        match verdict {
+            Verdict::Deny(result) => Some(result.result_code),
+            _ => None,
+        }
+    }
+
+    const DENIED: Option<ResultCode> = Some(ResultCode::INSUFFICIENT_ACCESS_RIGHTS);
+
+    #[test]
+    fn operations_and_read_only() {
+        let policy = Policy {
+            read_only: true,
+            denied_operations: vec![Operation::Compare],
+            ..Policy::default()
+        };
+        let check = |op| code(&policy.check(Direction::ClientToServer, &request(op)));
+        assert_eq!(
+            check(ProtocolOp::DelRequest(DelRequest {
+                entry: String::from("CN=x")
+            })),
+            DENIED
+        );
+        let compare = CompareRequest {
+            entry: String::from("CN=x"),
+            ava: AttributeValueAssertion::new("cn", "x"),
+        };
+        assert_eq!(check(ProtocolOp::CompareRequest(compare)), DENIED);
+        assert_eq!(
+            check(ProtocolOp::ExtendedRequest(ExtendedRequest::new(
+                "1.3.6.1.4.1.4203.1.11.1",
+                None
+            ))),
+            DENIED
+        );
+        assert_eq!(check(ProtocolOp::ExtendedRequest(ExtendedRequest::who_am_i())), None);
+        assert_eq!(check(ProtocolOp::ExtendedRequest(ExtendedRequest::start_tls())), None);
+        let read = search("DC=example,DC=com", Filter::default());
+        assert_eq!(policy.check(Direction::ClientToServer, &read), Verdict::Forward);
+    }
+
+    #[test]
+    fn subtrees() {
+        let policy = Policy {
+            subtrees: vec![String::from("OU=Sales, DC=Example,DC=com")],
+            ..Policy::default()
+        };
+        let check = |message: &LdapMessage| code(&policy.check(Direction::ClientToServer, message));
+        assert_eq!(check(&search("ou=sales,dc=example,dc=com", Filter::default())), None);
+        assert_eq!(
+            check(&search("CN=Bob,OU=Sales,DC=example,DC=com", Filter::default())),
+            None
+        );
+        assert_eq!(check(&search("DC=example,DC=com", Filter::default())), DENIED);
+        assert_eq!(
+            check(&search("OU=NotSales,DC=example,DC=com", Filter::default())),
+            DENIED
+        );
+        assert_eq!(check(&search("<GUID=00>", Filter::default())), DENIED);
+        // The rootDSE stays readable.
+        let root = request(ProtocolOp::SearchRequest(SearchRequest::new(
+            "",
+            SearchScope::BaseObject,
+            Filter::default(),
+        )));
+        assert_eq!(check(&root), None);
+
+        let entry = |dn: &str| {
+            LdapMessage::new(
+                1,
+                ProtocolOp::SearchResultEntry(SearchResultEntry {
+                    object_name: dn.to_owned(),
+                    attributes: Vec::new(),
+                }),
+            )
+        };
+        assert_eq!(
+            policy.check(Direction::ServerToClient, &entry("CN=Alice,OU=Sales,DC=example,DC=com")),
+            Verdict::Forward
+        );
+        assert_eq!(
+            policy.check(
+                Direction::ServerToClient,
+                &entry("<GUID=1>;CN=Alice,OU=Sales,DC=example,DC=com")
+            ),
+            Verdict::Forward
+        );
+        assert_eq!(
+            policy.check(Direction::ServerToClient, &entry("CN=Admin,DC=example,DC=com")),
+            Verdict::Drop
+        );
+    }
+
+    #[test]
+    fn hidden_attributes() {
+        let policy = Policy {
+            hidden_attributes: vec![String::from("telephoneNumber")],
+            ..Policy::default()
+        };
+        let check = |message: &LdapMessage| code(&policy.check(Direction::ClientToServer, message));
+        let probe = Filter::And(vec![Filter::default(), Filter::eq("TelephoneNumber", "555*")]);
+        assert_eq!(check(&search("DC=example,DC=com", probe)), DENIED);
+        let modify = ModifyRequest {
+            object: String::from("CN=x"),
+            changes: vec![Change::new(
+                ModifyOperation::Replace,
+                PartialAttribute::new("telephoneNumber;binary", ["1"]),
+            )],
+        };
+        assert_eq!(check(&request(ProtocolOp::ModifyRequest(modify))), DENIED);
+
+        let entry = LdapMessage::new(
+            1,
+            ProtocolOp::SearchResultEntry(SearchResultEntry {
+                object_name: String::from("CN=x"),
+                attributes: vec![
+                    PartialAttribute::new("cn", ["x"]),
+                    PartialAttribute::new("telephonenumber", ["555"]),
+                ],
+            }),
+        );
+        let Verdict::Rewrite(rewritten) = policy.check(Direction::ServerToClient, &entry) else {
+            panic!()
+        };
+        let ProtocolOp::SearchResultEntry(entry) = rewritten.protocol_op else {
+            panic!()
+        };
+        assert_eq!(entry.attributes, [PartialAttribute::new("cn", ["x"])]);
+    }
+
+    #[test]
+    fn controls() {
+        let policy = Policy {
+            denied_controls: vec![String::from("1.2.840.113556.1.4.417")],
+            ..Policy::default()
+        };
+        let control = |critical| Control {
+            control_type: String::from("1.2.840.113556.1.4.417"),
+            criticality: critical,
+            control_value: None,
+        };
+        let other = Control {
+            control_type: String::from("1.2.840.113556.1.4.319"),
+            criticality: false,
+            control_value: None,
+        };
+        let critical = search("DC=example,DC=com", Filter::default()).with_controls([control(true)]);
+        assert_eq!(
+            code(&policy.check(Direction::ClientToServer, &critical)),
+            Some(ResultCode::UNAVAILABLE_CRITICAL_EXTENSION)
+        );
+        let optional = search("DC=example,DC=com", Filter::default()).with_controls([control(false), other.clone()]);
+        let Verdict::Rewrite(rewritten) = policy.check(Direction::ClientToServer, &optional) else {
+            panic!()
+        };
+        assert_eq!(rewritten.controls, [other]);
+    }
+}

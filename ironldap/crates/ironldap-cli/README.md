@@ -16,8 +16,8 @@
 - `passwd`: Active Directory password changes and resets (`--reset`, with the history enforced by
   `--policy-hints`).
 - `refresh`: the time to live of a dynamic object (RFC 2589).
-- `proxy`: an LDAP proxy in front of the URL's server (`--listen`), optionally read-only (`--read-only`
-  refuses adds, modifies, deletes and renames) or with credential injection (`--inject`: clients bind with
+- `proxy`: an LDAP proxy in front of the URL's server (`--listen`), with rules (`--read-only`, `--subtree`,
+  `--hide`, `--deny-control`), optionally with credential injection (`--inject`: clients bind with
   `$IRONLDAP_PROXY_TOKEN`, the proxy binds as `-u`); `-v` logs each message. With `--proxy-cert` and
   `--proxy-key`, clients may run StartTLS to the proxy.
 - `check`: whether a user's password is right, through Active Directory's fast concurrent bind, which logs

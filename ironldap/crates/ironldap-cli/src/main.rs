@@ -88,7 +88,13 @@ Options:
                            (Active Directory)
       --plain              no SASL security layer on a connection without TLS
       --listen <address>   proxy: the address to listen on (127.0.0.1:3890 by default)
-      --read-only          proxy: answer adds, modifies, deletes and renames with insufficientAccessRights
+      --read-only          proxy: refuse adds, modifies, deletes, renames and extended operations (but StartTLS
+                           and who am I)
+      --subtree <dn>       proxy: allow only this entry and its subtree (repeatable); entries elsewhere are
+                           removed from search results
+      --hide <attribute>   proxy: hide this attribute (repeatable): removed from entries, refused in filters,
+                           compares and writes
+      --deny-control <oid> proxy: refuse this control when critical, remove it otherwise (repeatable)
       --inject             proxy: credential injection; clients bind to the proxy with a simple bind whose
                            password is $IRONLDAP_PROXY_TOKEN, and the proxy binds to the server as -u
       --proxy-cert <file>  proxy: its certificate (PEM, or one DER certificate), for StartTLS from clients
@@ -110,7 +116,7 @@ struct Args {
     /// The user name, for `check`.
     user: Option<String>,
     listen: Option<String>,
-    read_only: bool,
+    policy: ironldap::connector::Policy,
     inject: bool,
     proxy_cert: Option<Vec<u8>>,
     proxy_key: Option<Vec<u8>>,
@@ -146,7 +152,7 @@ fn parse_args() -> Result<Args, String> {
     let mut kdc = None;
     let mut kdc_ca = None;
     let mut listen = None;
-    let mut read_only = false;
+    let mut policy = ironldap::connector::Policy::default();
     let mut inject = false;
     let mut proxy_cert = None;
     let mut proxy_key = None;
@@ -185,7 +191,10 @@ fn parse_args() -> Result<Args, String> {
             "--kdc" => kdc = Some(value(&arg)?),
             "--kdc-ca" => kdc_ca = Some(read_file(&value(&arg)?)?),
             "--listen" => listen = Some(value(&arg)?),
-            "--read-only" => read_only = true,
+            "--read-only" => policy.read_only = true,
+            "--subtree" => policy.subtrees.push(value(&arg)?),
+            "--hide" => policy.hidden_attributes.push(value(&arg)?),
+            "--deny-control" => policy.denied_controls.push(value(&arg)?),
             "--inject" => inject = true,
             "--proxy-cert" => proxy_cert = Some(read_file(&value(&arg)?)?),
             "--proxy-key" => proxy_key = Some(read_file(&value(&arg)?)?),
@@ -309,7 +318,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         user,
         listen,
-        read_only,
+        policy,
         inject,
         proxy_cert,
         proxy_key,
@@ -420,7 +429,7 @@ async fn proxy(args: &Args) -> Result<(), String> {
     use std::sync::Arc;
 
     use ironldap::connector::{Direction, Verdict};
-    use ironldap::pdu::{Authentication, BindRequest, LdapMessage, LdapResult, ProtocolOp, ResultCode};
+    use ironldap::pdu::{Authentication, BindRequest, LdapMessage, LdapResult, ResultCode};
     use ironldap::tokio::proxy::{self, ProxyConfig};
 
     let mut config = ProxyConfig::new(args.config.clone());
@@ -450,34 +459,34 @@ async fn proxy(args: &Args) -> Result<(), String> {
     let _ = std::io::stdout().flush();
 
     let config = Arc::new(config);
-    let (read_only, verbose) = (args.read_only, args.verbose);
+    let (policy, verbose) = (args.policy.clone(), args.verbose);
     loop {
         let (stream, peer) = listener.accept().await.map_err(|e| e.to_string())?;
         let config = Arc::clone(&config);
         let token = token.clone();
+        let policy = policy.clone();
         let filter = move |direction: Direction, message: &LdapMessage| {
+            let verdict = policy.check(direction, message);
             if verbose {
                 let arrow = if direction == Direction::ClientToServer {
                     "->"
                 } else {
                     "<-"
                 };
-                eprintln!("{peer} {arrow} {} {}", message.message_id, message.protocol_op.name());
+                let fate = match &verdict {
+                    Verdict::Forward => String::new(),
+                    Verdict::Rewrite(_) => String::from(" (rewritten)"),
+                    Verdict::Deny(result) => format!(" (denied: {})", result.result_code),
+                    Verdict::Drop => String::from(" (dropped)"),
+                    Verdict::Disconnect => String::from(" (disconnected)"),
+                };
+                eprintln!(
+                    "{peer} {arrow} {} {}{fate}",
+                    message.message_id,
+                    message.protocol_op.name()
+                );
             }
-            match &message.protocol_op {
-                ProtocolOp::AddRequest(_)
-                | ProtocolOp::ModifyRequest(_)
-                | ProtocolOp::DelRequest(_)
-                | ProtocolOp::ModifyDnRequest(_)
-                    if read_only =>
-                {
-                    Verdict::Deny(LdapResult::new(
-                        ResultCode::INSUFFICIENT_ACCESS_RIGHTS,
-                        "the proxy is read-only",
-                    ))
-                }
-                _ => Verdict::Forward,
-            }
+            verdict
         };
         tokio::spawn(async move {
             let result = match token {

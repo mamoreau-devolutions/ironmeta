@@ -616,6 +616,29 @@ async fn proxy() {
     child.kill().unwrap();
     let _ = child.wait();
 
+    // A subtree and a hidden attribute.
+    let group = format!("CN=Group,{BASE}");
+    let (mut child, proxy) = start_proxy(port, &["--subtree", &group, "--hide", "member"]);
+    let search = |base: &str| {
+        run(args(&[
+            "search",
+            &format!("ldap://127.0.0.1:{proxy}/{base}?cn,member?base?(objectClass=*)"),
+            "-u",
+            "EXAMPLE\\admin",
+            "--auth",
+            "ntlm",
+            "--plain",
+        ]))
+    };
+    let allowed = stdout(&search(&group).await);
+    assert!(allowed.contains(&format!("dn: {group}")), "{allowed}");
+    assert!(!allowed.contains("member:"), "{allowed}");
+    let refused = search(BASE).await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("part of the directory"));
+    child.kill().unwrap();
+    let _ = child.wait();
+
     // Credential injection: the client binds with the token, the proxy as the admin with NTLM.
     let (mut child, proxy) = start_proxy(port, &["--inject", "-u", "EXAMPLE\\admin", "--auth", "ntlm"]);
     let url = format!("ldap://127.0.0.1:{proxy}/");

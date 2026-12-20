@@ -13,6 +13,9 @@ The sans-I/O LDAP connection sequence:
   `MessageFilter` (forward unchanged, rewrite, deny with a result, drop, disconnect), handles StartTLS
   (forwarded to the server or answered locally) and notices when a SASL security layer hides the messages,
   which it then passes through unseen or refuses (`RelayOptions`)
+- `Policy`: a ready-made filter for the relay: read-only, refused operations, allowed DN subtrees (entries
+  elsewhere are removed from results), hidden attributes (removed from entries, refused in filters, compares
+  and writes) and refused controls
 
 The driver (such as `ironldap-tokio`) assigns message ids, writes and reads the messages, and runs the TLS
 handshake. This crate performs no I/O, except `KdcClient`, the blocking KDC transport handed to sspi-rs.
