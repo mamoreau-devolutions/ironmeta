@@ -25,6 +25,10 @@ access control beyond "bind to write" and no persistence.
   changed since its cookie, with those attributes only (and `objectGUID`), and tombstones of deleted entries.
   With `LDAP_DIRSYNC_INCREMENTAL_VALUES`, `member` comes back as its changed values only: added ones as
   `member;range=1-1`, removed ones as `member;range=0-0`, as a domain controller returns them.
+  Referral objects ([RFC 3296]): an entry of class `referral` with `ref` URLs. A search that meets one in its
+  scope returns a continuation reference (with the scope `base` or `sub`) and does not look below it; an
+  operation on the object or below it gets a `referral` result whose URLs carry the DN asked for. The
+  ManageDsaIT control makes referral objects plain entries.
   Modify of `unicodePwd` changes or resets an entry's `userPassword` as a domain controller does (only with TLS
   or the sealing layer). A rootDSE lists the naming contexts,
   controls and extensions.
@@ -52,3 +56,4 @@ tokio::spawn(async move { server.listen(listener).await });
 [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
 [sspi-rs]: https://github.com/Devolutions/sspi-rs
 [RFC 2891]: https://www.rfc-editor.org/rfc/rfc2891
+[RFC 3296]: https://www.rfc-editor.org/rfc/rfc3296

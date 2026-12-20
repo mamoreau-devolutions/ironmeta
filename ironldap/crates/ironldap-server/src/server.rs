@@ -8,14 +8,15 @@ use ironldap_pdu::ad::{
     LDAP_SERVER_RANGE_OPTION_OID, UNICODE_PWD, decode_unicode_pwd,
 };
 use ironldap_pdu::controls::{
-    PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID, VlvRequest,
-    VlvResponse, VlvTarget,
+    MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
+    VlvRequest, VlvResponse, VlvTarget,
 };
 use ironldap_pdu::extended::{NOTICE_OF_DISCONNECTION_OID, START_TLS_OID, WHO_AM_I_OID};
 use ironldap_pdu::{
     Authentication, BindRequest, BindResponse, Change, Control, ExtendedRequest, ExtendedResponse, LdapMessage,
     LdapResult, ModifyOperation, PartialAttribute, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry,
-    SearchScope, ValueRange, decode_exact, encode_sicily_response, encode_vec, find_control, message_len,
+    SearchResultReference, SearchScope, ValueRange, decode_exact, encode_sicily_response, encode_vec, find_control,
+    message_len,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -402,6 +403,18 @@ impl Connection<'_> {
                 ResultCode::UNAVAILABLE_CRITICAL_EXTENSION,
                 format!("unsupported critical control {}", control.control_type),
             );
+            return match response_op(&message.protocol_op, result) {
+                Some(op) => reply(id, op),
+                None => Vec::new(),
+            };
+        }
+        // RFC 3296: an operation on a referral object or below one goes to the server its URLs name, unless the
+        // client manages referral objects as entries (ManageDsaIT).
+        let manage = controls.iter().any(|c| c.control_type == MANAGE_DSA_IT_OID);
+        if !manage
+            && let Some(target) = target_dn(&message.protocol_op)
+            && let Some(result) = self.server.read(|d| referral(d, target))
+        {
             return match response_op(&message.protocol_op, result) {
                 Some(op) => reply(id, op),
                 None => Vec::new(),
@@ -877,9 +890,10 @@ impl Connection<'_> {
             }
         }
         let config = &self.server.config;
-        let (entries, view) = match self
+        let manage = controls.iter().any(|c| c.control_type == MANAGE_DSA_IT_OID);
+        let (entries, view, references) = match self
             .server
-            .read(|d| self.select(d, request, sort.as_ref(), vlv.as_ref()))
+            .read(|d| self.select(d, request, sort.as_ref(), vlv.as_ref(), manage))
         {
             Ok(selected) => selected,
             Err(result) => return vec![done(result, Vec::new())],
@@ -921,6 +935,7 @@ impl Connection<'_> {
             let limit = usize::try_from(limit).unwrap_or(usize::MAX);
             let exceeded = entries.len() > limit;
             messages.extend(entries.into_iter().take(limit).map(|e| entry_message(id, e)));
+            messages.extend(references.into_iter().map(|uris| reference_message(id, uris)));
             let result = if exceeded {
                 LdapResult::new(ResultCode::SIZE_LIMIT_EXCEEDED, "size limit exceeded")
             } else {
@@ -959,10 +974,14 @@ impl Connection<'_> {
                     .map(|e| entry_message(id, e)),
             );
         }
-        let cookie = if end < usize::try_from(total).unwrap_or(usize::MAX) {
-            u32::try_from(end).unwrap_or(u32::MAX).to_be_bytes().to_vec()
-        } else {
+        let last_page = end >= usize::try_from(total).unwrap_or(usize::MAX);
+        if last_page {
+            messages.extend(references.into_iter().map(|uris| reference_message(id, uris)));
+        }
+        let cookie = if last_page {
             Vec::new()
+        } else {
+            u32::try_from(end).unwrap_or(u32::MAX).to_be_bytes().to_vec()
         };
         let response = PagedResults { size: total, cookie };
         match Control::from_value(&response, false) {
@@ -982,7 +1001,8 @@ impl Connection<'_> {
     /// cookie (a USN), with only their changed attributes among those asked for (an attribute that went away
     /// comes back without values), then the entries deleted since, as tombstones with `isDeleted: TRUE`. As on a
     /// domain controller, an entry comes back only if an attribute asked for changed: a search for
-    /// `description` misses a deletion, a search for every attribute does not. The new cookie is the highest USN. The base must be a naming context; the scope is always the subtree.
+    /// `description` misses a deletion, a search for every attribute does not. The new cookie is the highest USN.
+    /// The base must be a naming context; the scope is always the subtree.
     ///
     /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
     fn dirsync(&self, id: u32, request: &SearchRequest, value: &DirSyncRequestValue) -> Vec<LdapMessage> {
@@ -1109,7 +1129,8 @@ impl Connection<'_> {
         request: &SearchRequest,
         sort: Option<&SortRequest>,
         vlv: Option<&VlvRequest>,
-    ) -> Result<(Vec<SearchResultEntry>, Option<VlvResponse>), LdapResult> {
+        manage: bool,
+    ) -> Result<Selection, LdapResult> {
         let Some(base) = dn::normalize(&request.base_object) else {
             return Err(LdapResult::new(
                 ResultCode::INVALID_DN_SYNTAX,
@@ -1122,25 +1143,44 @@ impl Connection<'_> {
                 .then(|| self.project(&root, request))
                 .into_iter()
                 .collect();
-            return Ok((entries, None));
+            return Ok((entries, None, Vec::new()));
         }
         if !base.is_empty() && directory.entry_by_key(&base).is_none() {
             return Err(directory.no_such_object(&base, &request.base_object));
         }
         let depth = dn::rdns(&base).len();
-        let mut entries: Vec<&Entry> = directory
-            .subtree(&base)
-            .filter(|(key, _)| {
-                let below = dn::rdns(key).len() - depth;
-                match request.scope {
-                    SearchScope::BaseObject => below == 0,
-                    SearchScope::SingleLevel => below == 1,
-                    _ => true,
+        // RFC 3296: a referral object in scope is a continuation reference, whatever the filter, and what lies
+        // below it is held by another server; ManageDsaIT makes referral objects plain entries.
+        let reference_scope = match request.scope {
+            SearchScope::BaseObject => None,
+            SearchScope::SingleLevel => Some("base"),
+            _ => Some("sub"),
+        };
+        let mut entries: Vec<&Entry> = Vec::new();
+        let mut references = Vec::new();
+        for (key, entry) in directory.subtree(&base) {
+            let below = dn::rdns(key).len() - depth;
+            let in_scope = match request.scope {
+                SearchScope::BaseObject => below == 0,
+                SearchScope::SingleLevel => below == 1,
+                _ => true,
+            };
+            if !in_scope {
+                continue;
+            }
+            if !manage && let Some((at, urls)) = directory.referral_above(key) {
+                let nested = dn::parent(key)
+                    .and_then(|parent| directory.referral_above(parent))
+                    .is_some();
+                if at == key && !nested {
+                    references.push(urls.iter().map(|url| retarget(url, "", reference_scope)).collect());
                 }
-            })
-            .filter(|(_, entry)| matching::matches(&request.filter, entry))
-            .map(|(_, entry)| entry)
-            .collect();
+                continue;
+            }
+            if matching::matches(&request.filter, entry) {
+                entries.push(entry);
+            }
+        }
         if let Some(sort) = sort {
             // A stable sort: entries that compare equal keep the directory's order.
             entries.sort_by(|a, b| {
@@ -1163,7 +1203,7 @@ impl Connection<'_> {
             _ => None,
         };
         let entries = entries.into_iter().map(|entry| self.project(entry, request)).collect();
-        Ok((entries, view))
+        Ok((entries, view, references))
     }
 
     /// The attributes of `entry` that the search asks for, cut to ranges of values.
@@ -1257,6 +1297,85 @@ fn entry_message(id: u32, entry: SearchResultEntry) -> LdapMessage {
     LdapMessage::new(id, ProtocolOp::SearchResultEntry(entry))
 }
 
+fn reference_message(id: u32, uris: Vec<String>) -> LdapMessage {
+    LdapMessage::new(id, ProtocolOp::SearchResultReference(SearchResultReference { uris }))
+}
+
+/// What a search selects: the entries, the virtual list view's response if any, and continuation references.
+type Selection = (Vec<SearchResultEntry>, Option<VlvResponse>, Vec<Vec<String>>);
+
+/// The DN an operation acts on, which a referral object may hold elsewhere.
+fn target_dn(op: &ProtocolOp) -> Option<&str> {
+    match op {
+        ProtocolOp::SearchRequest(r) => Some(&r.base_object),
+        ProtocolOp::AddRequest(r) => Some(&r.entry),
+        ProtocolOp::DelRequest(r) => Some(&r.entry),
+        ProtocolOp::ModifyRequest(r) => Some(&r.object),
+        ProtocolOp::ModifyDnRequest(r) => Some(&r.entry),
+        ProtocolOp::CompareRequest(r) => Some(&r.entry),
+        _ => None,
+    }
+}
+
+/// The `referral` result of an operation on `dn` when a referral object holds it ([RFC 3296] 5.6.1): the
+/// object's URLs, each with the RDNs of `dn` below the object put before the URL's DN.
+///
+/// [RFC 3296]: https://www.rfc-editor.org/rfc/rfc3296
+fn referral(directory: &Directory, dn: &str) -> Option<LdapResult> {
+    let key = dn::normalize(dn)?;
+    let (at, urls) = directory.referral_above(&key)?;
+    let below = dn::rdns(&key).len().saturating_sub(dn::rdns(at).len());
+    let rdns = dn::rdns(dn);
+    let prefix = rdns.get(..below).unwrap_or_default().join(",");
+    let mut result = LdapResult::new(ResultCode::REFERRAL, "the entry is held by another server");
+    result.referral = Some(urls.iter().map(|url| retarget(url, &prefix, None)).collect());
+    Some(result)
+}
+
+/// An LDAP URL ([RFC 4516]) with `prefix` (RDNs) put before its DN, when it has one, and its scope set to
+/// `scope`, when given.
+///
+/// [RFC 4516]: https://www.rfc-editor.org/rfc/rfc4516
+fn retarget(url: &str, prefix: &str, scope: Option<&str>) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut parts: Vec<String> = path.split('?').map(str::to_owned).collect();
+    if let Some(dn) = parts.first_mut()
+        && !dn.is_empty()
+        && !prefix.is_empty()
+    {
+        *dn = format!("{},{dn}", percent_encode(prefix));
+    }
+    if let Some(scope) = scope {
+        if parts.len() < 3 {
+            parts.resize(3, String::new());
+        }
+        if let Some(part) = parts.get_mut(2) {
+            *part = scope.to_owned();
+        }
+    }
+    let path = parts.join("?");
+    let path = path.trim_end_matches('?');
+    format!("{scheme}://{authority}/{path}")
+}
+
+/// Percent-encodes what an LDAP URL's DN may not hold as is ([RFC 4516] 2.1).
+///
+/// [RFC 4516]: https://www.rfc-editor.org/rfc/rfc4516
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~,=+;".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn failed_bind(message: &str) -> BindResponse {
     BindResponse {
         result: LdapResult::new(ResultCode::INVALID_CREDENTIALS, message),
@@ -1275,6 +1394,7 @@ fn is_supported(oid: &str) -> bool {
         VLV_REQUEST_OID,
         LDAP_SERVER_RANGE_OPTION_OID,
         LDAP_SERVER_DIRSYNC_OID,
+        MANAGE_DSA_IT_OID,
     ]
     .contains(&oid)
 }
@@ -1429,6 +1549,7 @@ fn root_dse(directory: &Directory) -> Entry {
                 VLV_REQUEST_OID,
                 LDAP_SERVER_RANGE_OPTION_OID,
                 LDAP_SERVER_DIRSYNC_OID,
+                MANAGE_DSA_IT_OID,
             ],
         ),
         PartialAttribute::new("highestCommittedUSN", [directory.highest_usn().to_string()]),

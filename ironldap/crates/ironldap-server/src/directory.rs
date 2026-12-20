@@ -14,6 +14,23 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// The URLs of a referral object ([RFC 3296]): an entry of class `referral` with `ref` values; `None` for
+    /// other entries.
+    ///
+    /// [RFC 3296]: https://www.rfc-editor.org/rfc/rfc3296
+    pub(crate) fn referral_urls(&self) -> Option<Vec<String>> {
+        let is_referral = self
+            .values("objectClass")
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(b"referral"));
+        let urls: Vec<String> = self
+            .values("ref")
+            .iter()
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .collect();
+        (is_referral && !urls.is_empty()).then_some(urls)
+    }
+
     /// The values of `attribute` (no regard to case); empty when the entry has none.
     pub fn values(&self, attribute: &str) -> &[Vec<u8>] {
         self.attribute(attribute).map_or(&[], |a| a.values.as_slice())
@@ -259,6 +276,20 @@ impl Directory {
     }
 
     /// The naming contexts, as the rootDSE lists them.
+    /// The nearest referral object at the normalized DN `key` or above it: its key and its URLs.
+    pub(crate) fn referral_above(&self, key: &str) -> Option<(&str, Vec<String>)> {
+        let mut current = Some(key);
+        while let Some(at) = current {
+            if let Some((key, entry)) = self.entries.get_key_value(at)
+                && let Some(urls) = entry.referral_urls()
+            {
+                return Some((key.as_str(), urls));
+            }
+            current = dn::parent(at);
+        }
+        None
+    }
+
     pub fn naming_contexts(&self) -> &[String] {
         &self.naming_contexts
     }

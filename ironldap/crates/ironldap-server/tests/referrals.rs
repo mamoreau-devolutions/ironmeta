@@ -1,0 +1,195 @@
+//! Referral objects ([RFC 3296]) in the test server, and the client's referral follower across two servers:
+//! a search that meets a referral object gets a continuation reference, an operation below one gets a
+//! `referral` result, and ManageDsaIT makes the object a plain entry.
+//!
+//! [RFC 3296]: https://www.rfc-editor.org/rfc/rfc3296
+
+#![expect(clippy::unwrap_used, reason = "test code")]
+
+use std::sync::Arc;
+
+use ironldap_pdu::controls::ManageDsaIt;
+use ironldap_pdu::{
+    Change, Control, Filter, ModifyOperation, ModifyRequest, PartialAttribute, SearchRequest, SearchScope,
+};
+use ironldap_server::{Directory, Server, ServerConfig};
+use ironldap_tokio::{Auth, Client, ClientConfig, ReferralFollower, SearchItem};
+
+const BASE: &str = "DC=example,DC=com";
+const REMOTE: &str = "OU=Remote,DC=example,DC=com";
+const ADMIN: &str = "CN=Admin,CN=Users,DC=example,DC=com";
+const PASSWORD: &str = "P@ssw0rd";
+/// Where the referral object points: a name the follower maps to the second server.
+const REMOTE_URL: &str = "ldap://remote.example.com:389/OU=Remote,DC=example,DC=com";
+
+fn admin_entry(directory: Directory) -> Directory {
+    directory.with_entry(
+        ADMIN,
+        [
+            ("objectClass", vec!["user"]),
+            ("cn", vec!["Admin"]),
+            ("userPassword", vec![PASSWORD]),
+        ],
+    )
+}
+
+/// The first server: the naming context, a local user, and a referral object for `OU=Remote` with a stale
+/// entry below it that searches must not see.
+fn local() -> Directory {
+    let directory = Directory::new()
+        .with_naming_context(BASE, [("objectClass", vec!["domain"])])
+        .with_entry(format!("CN=Users,{BASE}"), [("objectClass", vec!["container"])])
+        .with_entry(format!("CN=Near,CN=Users,{BASE}"), [("objectClass", vec!["user"])])
+        .with_entry(
+            REMOTE,
+            [
+                ("objectClass", vec!["referral", "extensibleObject"]),
+                ("ref", vec![REMOTE_URL]),
+            ],
+        )
+        .with_entry(format!("CN=Stale,{REMOTE}"), [("objectClass", vec!["user"])]);
+    admin_entry(directory)
+}
+
+/// The second server, which holds `OU=Remote`.
+fn remote() -> Directory {
+    let directory = Directory::new()
+        .with_naming_context(REMOTE, [("objectClass", vec!["organizationalUnit"])])
+        .with_entry(format!("CN=Far,{REMOTE}"), [("objectClass", vec!["user"])]);
+    admin_entry(directory)
+}
+
+async fn start(directory: Directory) -> u16 {
+    let server = Server::new(directory, ServerConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { server.listen(listener).await });
+    port
+}
+
+fn config(port: u16) -> ClientConfig {
+    let mut config = ClientConfig::new("127.0.0.1").with_port(port).with_auth(Auth::Simple {
+        name: ADMIN.to_owned(),
+        password: PASSWORD.to_owned(),
+    });
+    config.allow_cleartext_password = true;
+    config
+}
+
+/// The entries' DNs, sorted, and the references of a search.
+async fn search(
+    client: &Client,
+    base: &str,
+    scope: SearchScope,
+    controls: Vec<Control>,
+) -> ironldap_tokio::Result<(Vec<String>, Vec<Vec<String>>)> {
+    let request = SearchRequest::new(base, scope, Filter::parse("(objectClass=*)").unwrap()).with_attributes(["1.1"]);
+    let mut search = client.search(request, controls).await?;
+    let (mut entries, mut references) = (Vec::new(), Vec::new());
+    while let Some(item) = search.next().await? {
+        match item {
+            SearchItem::Entry(entry) => entries.push(entry.object_name),
+            SearchItem::Reference(urls) => references.push(urls),
+        }
+    }
+    entries.sort();
+    Ok((entries, references))
+}
+
+#[tokio::test]
+async fn referral_objects() {
+    let port = start(local()).await;
+    let client = Client::connect(&config(port)).await.unwrap();
+
+    // The referral object is a reference, with the search's scope; what lies below it is not searched.
+    let (entries, references) = search(&client, BASE, SearchScope::WholeSubtree, Vec::new())
+        .await
+        .unwrap();
+    let mut expected = vec![
+        BASE.to_owned(),
+        format!("CN=Users,{BASE}"),
+        ADMIN.to_owned(),
+        format!("CN=Near,CN=Users,{BASE}"),
+    ];
+    expected.sort();
+    assert_eq!(entries, expected);
+    assert_eq!(references, [vec![format!("{REMOTE_URL}??sub")]]);
+    let (_, references) = search(&client, BASE, SearchScope::SingleLevel, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(references, [vec![format!("{REMOTE_URL}??base")]]);
+
+    // A search from below the object, and an update there, are referred with the URL's DN made longer.
+    let far = format!("CN=Far,{REMOTE}");
+    let expected = [String::from(
+        "ldap://remote.example.com:389/CN=Far,OU=Remote,DC=example,DC=com",
+    )];
+    let error = search(&client, &far, SearchScope::BaseObject, Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.referrals().unwrap(), expected);
+    let modify = ModifyRequest {
+        object: far,
+        changes: vec![Change::new(
+            ModifyOperation::Replace,
+            PartialAttribute::new("description", ["here"]),
+        )],
+    };
+    let error = client.modify(modify, Vec::new()).await.unwrap_err();
+    assert_eq!(error.referrals().unwrap(), expected);
+
+    // With ManageDsaIT, the referral object and what lies below it are plain entries.
+    let manage = || vec![Control::from_value(&ManageDsaIt, true).unwrap()];
+    let (entries, references) = search(&client, REMOTE, SearchScope::WholeSubtree, manage())
+        .await
+        .unwrap();
+    assert_eq!(entries, [format!("CN=Stale,{REMOTE}"), REMOTE.to_owned()]);
+    assert!(references.is_empty());
+    client.unbind().unwrap();
+}
+
+#[tokio::test]
+async fn follower_across_servers() {
+    let local_port = start(local()).await;
+    let remote_port = start(remote()).await;
+    let client = Client::connect(&config(local_port)).await.unwrap();
+    let follower = ReferralFollower::new(config(local_port)).with_address_map(Arc::new(move |host: &str, port| {
+        if host == "remote.example.com" {
+            (String::from("127.0.0.1"), remote_port)
+        } else {
+            (host.to_owned(), port)
+        }
+    }));
+
+    // A subtree search: the local users, then the remote one through the reference.
+    let request = SearchRequest::new(
+        BASE,
+        SearchScope::WholeSubtree,
+        Filter::parse("(objectClass=user)").unwrap(),
+    )
+    .with_attributes(["1.1"]);
+    let followed = follower.search(&client, request, Vec::new()).await.unwrap();
+    let mut names: Vec<String> = followed.entries.iter().map(|e| e.object_name.clone()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            ADMIN.to_owned(),
+            format!("CN=Far,{REMOTE}"),
+            format!("CN=Near,CN=Users,{BASE}")
+        ]
+    );
+    assert_eq!(followed.followed, [format!("{REMOTE_URL}??sub")]);
+    assert!(followed.failed.is_empty());
+
+    // A search whose base is below the referral object: referred, then answered by the remote server.
+    let request = SearchRequest::new(
+        format!("CN=Far,{REMOTE}"),
+        SearchScope::BaseObject,
+        Filter::parse("(objectClass=*)").unwrap(),
+    );
+    let followed = follower.search(&client, request, Vec::new()).await.unwrap();
+    assert_eq!(followed.entries.len(), 1);
+    assert!(followed.done.is_none());
+    client.unbind().unwrap();
+}
