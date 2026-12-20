@@ -1,0 +1,245 @@
+//! Runs the fuzzing oracles on the stable toolchain: generated seeds, then mutations of them. Set
+//! `IRONLDAP_FUZZ_ITERATIONS` to run longer and `IRONLDAP_FUZZ_SEED` to explore other mutations.
+
+#![expect(clippy::unwrap_used, reason = "tests")]
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use ironldap_pdu::controls::{PagedResults, SortKey, SortRequest};
+use ironldap_pdu::{
+    AddRequest, AttributeValueAssertion, BindRequest, BindResponse, Change, CompareRequest, Control, ExtendedRequest,
+    Filter, LdapMessage, LdapResult, ModifyDnRequest, ModifyOperation, ModifyRequest, PartialAttribute, ProtocolOp,
+    ResultCode, SearchRequest, SearchResultEntry, SearchScope, encode_vec,
+};
+
+const DEFAULT_ITERATIONS: usize = 3_000;
+
+/// A small deterministic generator (xorshift64*), so failures reproduce.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        usize::try_from(self.next() % u64::try_from(n.max(1)).unwrap()).unwrap()
+    }
+
+    fn byte(&mut self) -> u8 {
+        self.next().to_le_bytes()[0]
+    }
+}
+
+/// Bytes that commonly break BER lengths and tags.
+const INTERESTING: [u8; 8] = [0x00, 0x01, 0x7f, 0x80, 0x81, 0x84, 0xff, 0x30];
+
+fn mutate(rng: &mut Rng, seeds: &[Vec<u8>], data: &mut Vec<u8>) {
+    for _ in 0..=rng.below(4) {
+        match rng.below(7) {
+            0 if !data.is_empty() => {
+                let i = rng.below(data.len());
+                data[i] ^= 1 << rng.below(8);
+            }
+            1 if !data.is_empty() => {
+                let i = rng.below(data.len());
+                data[i] = rng.byte();
+            }
+            2 if !data.is_empty() => {
+                let i = rng.below(data.len());
+                data[i] = INTERESTING[rng.below(INTERESTING.len())];
+            }
+            3 if !data.is_empty() => {
+                let start = rng.below(data.len());
+                let len = rng.below(data.len() - start + 1);
+                data.drain(start..start + len);
+            }
+            4 => {
+                let i = rng.below(data.len() + 1);
+                data.insert(i, rng.byte());
+            }
+            5 => {
+                // Splice a piece of another seed.
+                let other = &seeds[rng.below(seeds.len())];
+                if !other.is_empty() {
+                    let start = rng.below(other.len());
+                    let len = rng.below(other.len() - start + 1);
+                    let at = rng.below(data.len() + 1);
+                    data.splice(at..at, other[start..start + len].iter().copied());
+                }
+            }
+            _ => data.truncate(rng.below(data.len() + 1)),
+        }
+    }
+}
+
+fn run(name: &str, seeds: &[Vec<u8>], iterations: usize, oracle: fn(&[u8])) {
+    let seed = std::env::var("IRONLDAP_FUZZ_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0x1d4f_00d5_eed5_u64);
+    let mut rng = Rng(seed);
+    for input in seeds {
+        oracle(input);
+    }
+    for _ in 0..iterations {
+        let mut data = seeds[rng.below(seeds.len())].clone();
+        mutate(&mut rng, seeds, &mut data);
+        if catch_unwind(AssertUnwindSafe(|| oracle(&data))).is_err() {
+            panic!("{name} failed on {data:02x?}");
+        }
+    }
+}
+
+fn iterations() -> usize {
+    std::env::var("IRONLDAP_FUZZ_ITERATIONS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_ITERATIONS)
+}
+
+fn messages() -> Vec<LdapMessage> {
+    let filter = Filter::parse("(&(objectClass=user)(|(cn=a*b*c)(!(mail=*)))(uac:1.2.840.113556.1.4.803:=2))").unwrap();
+    let search = SearchRequest::new("DC=example,DC=com", SearchScope::WholeSubtree, filter)
+        .with_attributes(["cn", "member;range=0-*"]);
+    let paged = Control::from_value(&PagedResults::first_page(10), true).unwrap();
+    let sort = Control::from_value(
+        &SortRequest {
+            keys: vec![SortKey::new("cn")],
+        },
+        false,
+    )
+    .unwrap();
+    vec![
+        LdapMessage::new(
+            1,
+            ProtocolOp::BindRequest(BindRequest::simple("CN=Admin,DC=example,DC=com", "secret")),
+        ),
+        LdapMessage::new(
+            2,
+            ProtocolOp::BindRequest(BindRequest::sasl("GSS-SPNEGO", Some(b"NTLMSSP\0\x01".to_vec()))),
+        ),
+        LdapMessage::new(
+            3,
+            ProtocolOp::BindResponse(BindResponse {
+                result: LdapResult::new(ResultCode::SASL_BIND_IN_PROGRESS, ""),
+                server_sasl_creds: Some(vec![0xa1, 0x05, 0x30, 0x03, 0x0a, 0x01, 0x01]),
+            }),
+        ),
+        LdapMessage::new(4, ProtocolOp::SearchRequest(search)).with_controls([paged, sort]),
+        LdapMessage::new(
+            4,
+            ProtocolOp::SearchResultEntry(SearchResultEntry {
+                object_name: String::from("CN=Admin,DC=example,DC=com"),
+                attributes: vec![PartialAttribute::new("member;range=0-1", ["CN=a", "CN=b"])],
+            }),
+        ),
+        LdapMessage::new(4, ProtocolOp::SearchResultDone(LdapResult::success())),
+        LdapMessage::new(
+            5,
+            ProtocolOp::AddRequest(AddRequest {
+                entry: String::from("CN=Bob,DC=example,DC=com"),
+                attributes: vec![PartialAttribute::new("objectClass", ["user"])],
+            }),
+        ),
+        LdapMessage::new(
+            6,
+            ProtocolOp::ModifyRequest(ModifyRequest {
+                object: String::from("CN=Admin,DC=example,DC=com"),
+                changes: vec![
+                    Change::new(ModifyOperation::Add, PartialAttribute::new("mail", ["a@example.com"])),
+                    Change::new(ModifyOperation::Increment, PartialAttribute::new("logonCount", ["1"])),
+                ],
+            }),
+        ),
+        LdapMessage::new(
+            7,
+            ProtocolOp::ModifyDnRequest(ModifyDnRequest {
+                entry: String::from("CN=Bob,DC=example,DC=com"),
+                new_rdn: String::from("CN=Robert"),
+                delete_old_rdn: true,
+                new_superior: Some(String::from("DC=example,DC=com")),
+            }),
+        ),
+        LdapMessage::new(
+            8,
+            ProtocolOp::CompareRequest(CompareRequest {
+                entry: String::from("CN=Admin,DC=example,DC=com"),
+                ava: AttributeValueAssertion::new("cn", "Admin"),
+            }),
+        ),
+        LdapMessage::new(9, ProtocolOp::ExtendedRequest(ExtendedRequest::who_am_i())),
+        LdapMessage::new(
+            10,
+            ProtocolOp::DelRequest(ironldap_pdu::DelRequest {
+                entry: String::from("CN=Robert,DC=example,DC=com"),
+            }),
+        ),
+        LdapMessage::new(11, ProtocolOp::UnbindRequest),
+    ]
+}
+
+fn message_seeds() -> Vec<Vec<u8>> {
+    messages().iter().map(|m| encode_vec(m).unwrap()).collect()
+}
+
+#[test]
+fn message() {
+    run("message", &message_seeds(), iterations(), ironldap_fuzzing::message);
+}
+
+#[test]
+fn controls() {
+    let paged = PagedResults::first_page(10);
+    let mut seeds = Vec::new();
+    for (selector, value) in [
+        (0u8, ironldap_pdu::ControlValue::encode_value(&paged).unwrap()),
+        (
+            1,
+            ironldap_pdu::ControlValue::encode_value(&SortRequest {
+                keys: vec![SortKey::new("cn")],
+            })
+            .unwrap(),
+        ),
+    ] {
+        let mut seed = vec![selector];
+        seed.extend(value.unwrap_or_default());
+        seeds.push(seed);
+    }
+    for selector in 2..30u8 {
+        seeds.push(vec![selector, 0x30, 0x03, 0x02, 0x01, 0x05]);
+        seeds.push(vec![selector | 0x80]);
+    }
+    run("controls", &seeds, iterations(), ironldap_fuzzing::controls);
+}
+
+#[test]
+fn text() {
+    let seeds: Vec<Vec<u8>> = [
+        "(&(objectClass=user)(|(cn=a*b*c)(!(mail=*))))",
+        "(uac:1.2.840.113556.1.4.803:=2)",
+        "(cn:dn:2.5.13.5:=John \\28x\\29)",
+        "(memberOf>=CN=a)",
+        "ldaps://dc.example.com:636/DC=example,DC=com?cn,mail?sub?(cn=*)?!x-ext=1",
+        "ldap:///??base",
+        "member;range=0-1499",
+        "member;binary;range=10-*",
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    run("text", &seeds, iterations(), ironldap_fuzzing::text);
+}
+
+#[test]
+fn server() {
+    // Conversations: whole messages back to back.
+    let messages = message_seeds();
+    let mut seeds = messages.clone();
+    seeds.push(messages.concat());
+    // Fewer iterations: each runs a server.
+    run("server", &seeds, iterations() / 10, ironldap_fuzzing::server);
+}

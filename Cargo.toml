@@ -11,7 +11,7 @@ members = [
     "ironssh/crates/*",
 ]
 # ironposh, sspi-rs, ironrdp and picky-rs are git submodules with their own workspaces and CI (see the README).
-exclude = ["ironsql/fuzz", "ironposh", "sspi-rs", "ironrdp", "picky-rs"]
+exclude = ["ironsql/fuzz", "ironldap/fuzz", "ironposh", "sspi-rs", "ironrdp", "picky-rs"]
 resolver = "3"
 
 [workspace.package]
@@ -74,6 +74,7 @@ ironwmi-connector = { path = "ironwmi/crates/ironwmi-connector", version = "0.1.
 ironwmi-tokio = { path = "ironwmi/crates/ironwmi-tokio", version = "0.1.0" }
 ironwmi-wsman = { path = "ironwmi/crates/ironwmi-wsman", version = "0.1.0" }
 ironwmi-server = { path = "ironwmi/crates/ironwmi-server", version = "0.1.0" }
+ironwmi = { path = "ironwmi/crates/ironwmi", version = "0.1.0" }
 
 # == ironldap, ironmsrpc, ironwmi, ironssh == #
 # Skeletons: their crates are added here once one of them depends on another.

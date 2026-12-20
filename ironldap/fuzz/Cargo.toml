@@ -1,0 +1,49 @@
+[package]
+name = "ironldap-fuzz"
+version = "0.0.0"
+description = "cargo-fuzz targets for ironldap"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of the main workspace: built with the nightly toolchain by cargo-fuzz.
+[workspace]
+members = ["."]
+
+[dependencies]
+ironldap-fuzzing = { path = "../crates/ironldap-fuzzing" }
+libfuzzer-sys = "0.4"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "message"
+path = "fuzz_targets/message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "controls"
+path = "fuzz_targets/controls.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text"
+path = "fuzz_targets/text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server"
+path = "fuzz_targets/server.rs"
+test = false
+doc = false
+bench = false

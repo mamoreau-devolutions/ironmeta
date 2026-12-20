@@ -30,7 +30,8 @@ thin driver on top.
 ## Testing
 
 ```sh
-cargo test -p ironldap-core -p ironldap-pdu -p ironldap-connector -p ironldap-tokio -p ironldap-server
+cargo test -p ironldap-core -p ironldap-pdu -p ironldap-connector -p ironldap-tokio -p ironldap-server \
+  -p ironldap-cli -p ironldap-fuzzing
 ```
 
 The tests encode and decode known wire vectors (RFC 4511 and RFC 4515 examples, Active Directory encodings),
@@ -72,6 +73,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 | `ironldap-tokio` | Tokio client: transports, multiplexing, searches |
 | `ironldap` | meta crate: re-exports the crates above |
 | `ironldap-server` | in-memory LDAP server for end-to-end tests of clients |
+| `ironldap-fuzzing` | fuzzing oracles: decoders, controls, filters and URLs, the test server (cargo-fuzz targets in `fuzz/`) |
 | `ironldap-cli` | `ironldap` command-line client: rootDSE, who am I, LDIF searches and changes, ranged values |
 
 ## License

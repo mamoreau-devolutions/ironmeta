@@ -1108,6 +1108,15 @@ name = "ironldap-core"
 version = "0.1.0"
 
 [[package]]
+name = "ironldap-fuzzing"
+version = "0.0.0"
+dependencies = [
+ "ironldap-pdu",
+ "ironldap-server",
+ "tokio",
+]
+
+[[package]]
 name = "ironldap-pdu"
 version = "0.1.0"
 dependencies = [
@@ -1201,6 +1210,18 @@ dependencies = [
  "bitflags 2.13.2",
  "ironmsrpc-core",
  "ironmsrpc-ndr",
+]
+
+[[package]]
+name = "ironmsrpc-rrp"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-tokio",
+ "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1561,6 +1582,17 @@ name = "ironwmi"
 version = "0.1.0"
 dependencies = [
  "ironwmi-tokio",
+]
+
+[[package]]
+name = "ironwmi-cli"
+version = "0.1.0"
+dependencies = [
+ "ironwmi",
+ "ironwmi-server",
+ "rustls",
+ "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]

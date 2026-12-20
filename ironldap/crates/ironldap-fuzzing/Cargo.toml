@@ -1,0 +1,21 @@
+[package]
+name = "ironldap-fuzzing"
+version = "0.0.0"
+readme = "README.md"
+description = "Fuzzing oracles for ironldap, shared by the cargo-fuzz targets and the stable smoke test"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ironldap-pdu.workspace = true
+ironldap-server.workspace = true
+tokio = { workspace = true, features = ["rt", "io-util", "macros", "time"] }
+
+[lints]
+workspace = true
