@@ -10,6 +10,7 @@ connector; `Client` and `Channel` are handles that talk to it.
 - `Client::open_session` gives a `Channel`: channel requests (`exec`, or any `ChannelRequestKind` such as a
   pseudo-terminal, shell or subsystem), `write` with flow control, `eof`, `close`, and the events in order
   from `next_event`. Any number of channels share one connection, and `Client` clones freely.
+- Session helpers on `Channel`: `request_pty`, `shell`, `subsystem`, `env`, `window_change` and `signal`.
 - `Channel::into_stream` gives a `ChannelStream`: `AsyncRead` over standard output, `AsyncWrite` to
   standard input, shutdown sends EOF.
 - Flow control both ways: the server may send at most the 2 MiB channel window beyond what the application
@@ -22,4 +23,4 @@ connector; `Client` and `Channel` are handles that talk to it.
 
 The `exec` example runs one command, with the server and credentials taken from environment variables.
 
-Planned: shells with pseudo-terminals as a convenience API, SFTP.
+Planned: SFTP.

@@ -13,7 +13,7 @@ pub use ironssh_connector::{
 };
 use std::net::SocketAddr;
 
-use ironssh_pdu::{ChannelRequestKind, ChannelType};
+use ironssh_pdu::{ChannelRequestKind, ChannelType, PtyRequest, TerminalModes};
 pub use stream::ChannelStream;
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{mpsc, oneshot};
@@ -329,15 +329,82 @@ impl Channel {
 
     /// Starts `command` (`exec`); fails if the server refuses it.
     pub async fn exec(&mut self, command: &str) -> TokioResult<()> {
-        let accepted = self
-            .request(
-                ChannelRequestKind::Exec {
-                    command: command.to_owned(),
-                },
-                true,
-            )
-            .await?;
-        if accepted {
+        self.require(ChannelRequestKind::Exec {
+            command: command.to_owned(),
+        })
+        .await
+    }
+
+    /// Asks for a pseudo-terminal (`pty-req`) of `width` columns and `height` rows, with the `TERM` value
+    /// `term` (such as `xterm-256color`) and no terminal modes. Call before [`shell`](Self::shell) or
+    /// [`exec`](Self::exec).
+    pub async fn request_pty(&mut self, term: &str, width: u32, height: u32) -> TokioResult<()> {
+        self.require(ChannelRequestKind::Pty(PtyRequest {
+            term: term.to_owned(),
+            width_chars: width,
+            height_rows: height,
+            width_pixels: 0,
+            height_pixels: 0,
+            modes: TerminalModes::default(),
+        }))
+        .await
+    }
+
+    /// Starts the user's default shell.
+    pub async fn shell(&mut self) -> TokioResult<()> {
+        self.require(ChannelRequestKind::Shell).await
+    }
+
+    /// Starts a subsystem, such as `sftp`.
+    pub async fn subsystem(&mut self, name: &str) -> TokioResult<()> {
+        self.require(ChannelRequestKind::Subsystem { name: name.to_owned() })
+            .await
+    }
+
+    /// Sets an environment variable for the command or shell to come; servers accept only those their
+    /// configuration lists (`AcceptEnv`), so a refusal is `Ok(false)`.
+    pub async fn env(&mut self, name: &str, value: &str) -> TokioResult<bool> {
+        self.request(
+            ChannelRequestKind::Env {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            },
+            true,
+        )
+        .await
+    }
+
+    /// Tells the server the terminal's new size (`window-change`, no reply).
+    pub async fn window_change(&mut self, width: u32, height: u32) -> TokioResult<()> {
+        self.request(
+            ChannelRequestKind::WindowChange {
+                width_chars: width,
+                height_rows: height,
+                width_pixels: 0,
+                height_pixels: 0,
+            },
+            false,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Sends a signal (such as `INT` or `TERM`, without the `SIG` prefix) to the remote process. Many
+    /// servers, Windows OpenSSH among them, ignore it.
+    pub async fn signal(&mut self, name: &str) -> TokioResult<()> {
+        self.request(
+            ChannelRequestKind::Signal {
+                signal_name: name.to_owned(),
+            },
+            false,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Sends a request with `want_reply` and fails with [`TokioError::RequestRefused`] if the server refuses.
+    async fn require(&mut self, request: ChannelRequestKind) -> TokioResult<()> {
+        if self.request(request, true).await? {
             Ok(())
         } else {
             Err(TokioError::RequestRefused)

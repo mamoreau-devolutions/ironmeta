@@ -13,7 +13,7 @@ signatures and the packet ciphers (ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC
 `gssapi-with-mic` (through sspi-rs) authentication, `exec`, flow-controlled channel data, `direct-tcpip`
 channels, and `tcpip-forward` with the `forwarded-tcpip` channels the server opens.
 `ironssh-tokio` is the async client on top: `Client::connect`, `exec` with standard output, standard error
-and exit status, any number of concurrent channels on one connection, and local and remote port forwarding.
+and exit status, any number of concurrent channels on one connection, local and remote port forwarding, and shells on pseudo-terminals.
 
 ## Planned scope
 
@@ -59,7 +59,8 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   to the server's own SSH port, twice through one listener, and a `direct-tcpip` channel to a closed port.
   Remote port forwarding from a loopback port the server chooses to a service on the test machine, which
   PowerShell on the server connects to (so this one assumes a Windows server). Automatic rekeying with a
-  128 KiB limit over 4 MiB of output and 256 KiB echoed through `findstr`.
+  128 KiB limit over 4 MiB of output and 256 KiB echoed through `findstr`. An interactive shell on a
+  pseudo-terminal, with a `window-change` and `exit`.
 
 ```sh
 IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto -p ironssh-connector -p ironssh-tokio --test live

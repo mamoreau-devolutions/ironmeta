@@ -368,3 +368,46 @@ async fn rekeys_by_data_volume() {
     let echoed = String::from_utf8_lossy(&output);
     assert_eq!(echoed.lines().filter(|line| line.trim() == "ironssh").count(), LINES);
 }
+
+/// An interactive shell on a pseudo-terminal: a command typed into it runs and its output comes back, a
+/// `window-change` is accepted, and `exit` ends the session.
+#[tokio::test]
+async fn shell_on_a_pty() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let client = Client::connect(&server, config).await.expect("connect");
+    let mut channel = client.open_session().await.expect("open");
+    channel.request_pty("xterm-256color", 120, 40).await.expect("pty-req");
+    channel.env("IRONSSH_TEST", "1").await.expect("env");
+    channel.shell().await.expect("shell");
+    channel.window_change(100, 30).await.expect("window-change");
+    let mut stream = channel.into_stream();
+    stream
+        .write_all(b"echo ironssh-$((6*7))-marker\r\n")
+        .await
+        .expect("write");
+    // Bash expands the arithmetic, cmd.exe and PowerShell print it as typed; either way the marker returns.
+    let mut output = Vec::new();
+    let mut buf = [0u8; 4096];
+    let found = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let n = stream.read(&mut buf).await.expect("read");
+            assert_ne!(n, 0, "the shell ended early");
+            output.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&output).matches("-marker").count() >= 2 {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(found.is_ok(), "{}", String::from_utf8_lossy(&output));
+    stream.write_all(b"exit\r\n").await.expect("write");
+    let mut rest = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(20), stream.read_to_end(&mut rest))
+        .await
+        .expect("the shell exits")
+        .expect("read");
+}

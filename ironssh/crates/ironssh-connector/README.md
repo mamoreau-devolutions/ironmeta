@@ -19,7 +19,7 @@ The sans-I/O SSH client sequence. Implemented so far:
 
 - Automatic rekeying after `Config::rekey_after_bytes` (1 GiB by default).
 
-Planned: shells and pseudo-terminals through the generic channel request.
+Shells, pseudo-terminals and subsystems go through `channel_request` (helpers in ironssh-tokio).
 
 ```rust,ignore
 let mut connector = ClientConnector::new(config)?;
