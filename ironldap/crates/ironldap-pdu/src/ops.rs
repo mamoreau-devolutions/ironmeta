@@ -216,6 +216,12 @@ impl BindRequest {
 }
 
 /// `BindResponse [APPLICATION 1]`.
+///
+/// A Sicily response ([MS-ADTS] 5.1.1.1.3) carries its `serverCreds` (binary, such as the NTLM CHALLENGE) where
+/// `matchedDN` is. Decoding keeps a `matchedDN` that is not UTF-8 in `server_sasl_creds`, which Sicily
+/// responses do not use; [`BindResponse::sicily_server_creds`] returns them in either case.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BindResponse {
     pub result: LdapResult,
@@ -236,10 +242,26 @@ impl BindResponse {
     }
 
     pub(crate) fn decode_contents(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        let (result, binary) = LdapResult::decode_components_with(src, |src| {
+            let bytes = src.read_octet_string(Tag::OCTET_STRING)?;
+            Ok(match core::str::from_utf8(bytes) {
+                Ok(dn) => (dn.to_owned(), None),
+                Err(_) => (String::new(), Some(bytes.to_vec())),
+            })
+        })?;
+        let server_sasl_creds = src.read_optional(Self::SASL_CREDS)?.map(|v| v.remaining().to_vec());
         Ok(Self {
-            result: LdapResult::decode_components(src)?,
-            server_sasl_creds: src.read_optional(Self::SASL_CREDS)?.map(|v| v.remaining().to_vec()),
+            result,
+            server_sasl_creds: server_sasl_creds.or(binary),
         })
+    }
+
+    /// The `serverCreds` of a Sicily response: the `matchedDN` element's bytes.
+    pub fn sicily_server_creds(&self) -> &[u8] {
+        match &self.server_sasl_creds {
+            Some(creds) => creds,
+            None => self.result.matched_dn.as_bytes(),
+        }
     }
 }
 

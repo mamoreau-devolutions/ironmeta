@@ -118,6 +118,16 @@ client answers with a wrapped choice: confidentiality for `SecurityLayer::Seal`,
 always encrypts, and Active Directory refuses an encrypted wrap from a context that did not negotiate
 confidentiality (`SEC_E_INVALID_TOKEN`), which matters on TLS connections, where the layer is none.
 
+### Sicily
+
+`Bind::sicily` is Active Directory's legacy NTLM bind ([MS-ADTS] 5.1.1.1.3), with the sspi-rs `Ntlm` provider
+directly (no SPNEGO). The first request carries the NTLM NEGOTIATE message as `sicilyNegotiate`, with the name
+`NTLM`; the DC answers with success and the CHALLENGE in the `matchedDN` position of the response, binary, which
+`BindResponse` decodes into `server_sasl_creds` when it is not UTF-8 (`BindResponse::sicily_server_creds`). The
+second request carries the AUTHENTICATE message as `sicilyResponse`, with an empty name. The security layer is
+the same as for SASL: Active Directory accepts a sealed Sicily bind on a connection that requires signing, and
+the channel binding on LDAPS.
+
 ### SASL security layer
 
 `Bound::security_layer` is a `SaslLayer` when the bind negotiated one. From then on every message, in both

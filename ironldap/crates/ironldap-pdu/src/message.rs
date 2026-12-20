@@ -418,6 +418,38 @@ mod tests {
     }
 
     #[test]
+    fn sicily_challenge_in_matched_dn() {
+        // SicilyBindResponse: success, serverCreds (a binary NTLM CHALLENGE) where matchedDN is, errorMessage.
+        let challenge = b"NTLMSSP\0\x02\0\0\0\xff\xfe";
+        let mut contents = vec![0x0a, 0x01, 0x00, 0x04, u8::try_from(challenge.len()).unwrap()];
+        contents.extend_from_slice(challenge);
+        contents.extend_from_slice(&[0x04, 0x00]);
+        let mut op = vec![0x61, u8::try_from(contents.len()).unwrap()];
+        op.extend_from_slice(&contents);
+        let mut bytes = vec![0x30, u8::try_from(op.len() + 3).unwrap(), 0x02, 0x01, 0x02];
+        bytes.extend_from_slice(&op);
+
+        let message: LdapMessage = decode_exact(&bytes).unwrap();
+        let ProtocolOp::BindResponse(response) = message.protocol_op else {
+            panic!("expected a bind response");
+        };
+        assert!(response.result.is_success());
+        assert_eq!(response.sicily_server_creds(), challenge);
+
+        // A UTF-8 matchedDN stays where it is; the Sicily creds are its bytes.
+        let response = BindResponse {
+            result: LdapResult {
+                matched_dn: String::from("NTLM"),
+                ..LdapResult::success()
+            },
+            server_sasl_creds: None,
+        };
+        let bytes = encode_vec(&LdapMessage::new(1, ProtocolOp::BindResponse(response.clone()))).unwrap();
+        let decoded: LdapMessage = decode_exact(&bytes).unwrap();
+        assert_eq!(decoded.protocol_op, ProtocolOp::BindResponse(response));
+    }
+
+    #[test]
     fn anonymous_bind() {
         check(
             &LdapMessage::new(1, ProtocolOp::BindRequest(BindRequest::anonymous())),

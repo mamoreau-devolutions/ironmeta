@@ -5,7 +5,7 @@ The Tokio LDAP client on top of `ironldap-connector`:
 - Transports: LDAP over TCP, StartTLS, LDAPS; TLS with rustls and the aws-lc-rs provider, the system's trusted
   roots plus an optional private CA (or no verification, for test labs)
 - Binds: anonymous, simple (refused without TLS unless allowed), SASL `GSS-SPNEGO` with NTLM, Kerberos or
-  Negotiate, or `GSSAPI` (Kerberos). Without TLS the bind negotiates a sealing SASL security layer; with TLS it sends the
+  Negotiate, or `GSSAPI` (Kerberos); Sicily NTLM (`Auth::Sicily`). Without TLS the bind negotiates a sealing SASL security layer; with TLS it sends the
   `tls-server-end-point` channel binding, hashed as RFC 5929 says. The SPN defaults to `ldap/<dnsHostName>`
   from the rootDSE.
 - `Client`: a cloneable handle on one connection. Each request gets the next message id; an I/O task writes the

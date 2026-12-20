@@ -237,7 +237,7 @@ pub(crate) fn new_bind(
             }
             Bind::simple(name.clone(), password.as_bytes())?
         }
-        Auth::Sasl(credentials) => {
+        Auth::Sasl(credentials) | Auth::Sicily(credentials) => {
             let mut credentials = credentials.clone();
             if credentials.spn.is_none() {
                 let host = dns_host_name.unwrap_or_else(|| config.host.clone());
@@ -255,7 +255,11 @@ pub(crate) fn new_bind(
                     .map(|hash| tls_server_end_point(&hash)),
                 ..SaslOptions::default()
             };
-            Bind::sasl(&credentials, &config.host, &options, Arc::new(KdcClient))?
+            if matches!(config.auth, Auth::Sicily(_)) {
+                Bind::sicily(&credentials, &config.host, &options, Arc::new(KdcClient))?
+            } else {
+                Bind::sasl(&credentials, &config.host, &options, Arc::new(KdcClient))?
+            }
         }
     };
     Ok(Some(bind))

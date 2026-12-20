@@ -286,3 +286,19 @@ async fn rebind() {
     assert_identity(&client.who_am_i().await.unwrap(), &lab);
     client.unbind().unwrap();
 }
+
+/// Sicily NTLM, sealed on LDAP.
+#[tokio::test]
+async fn sicily_sealed() {
+    let Some(lab) = lab() else {
+        return;
+    };
+    let credentials = Credentials::new(&lab.user, &lab.password).with_package(SspiPackage::Ntlm);
+    let config = ClientConfig::new(&lab.host)
+        .with_port(lab.port)
+        .with_auth(Auth::Sicily(credentials));
+    let client = Client::connect(&config).await.unwrap();
+    assert!(client.has_sasl_layer());
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    client.unbind().unwrap();
+}

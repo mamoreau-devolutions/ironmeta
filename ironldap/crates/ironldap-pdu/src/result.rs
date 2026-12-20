@@ -201,19 +201,32 @@ impl LdapResult {
 
     /// Reads the components of the `LDAPResult` from the contents of the enclosing element.
     pub(crate) fn decode_components(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        Self::decode_components_with(src, |src| Ok((read_string(src, Tag::OCTET_STRING)?, ())))
+            .map(|(result, ())| result)
+    }
+
+    /// Like [`Self::decode_components`], but `matched_dn` reads the `matchedDN` element: into the result
+    /// (first) and anything else (second).
+    pub(crate) fn decode_components_with<T>(
+        src: &mut ReadCursor<'_>,
+        matched_dn: impl FnOnce(&mut ReadCursor<'_>) -> DecodeResult<(String, T)>,
+    ) -> DecodeResult<(Self, T)> {
         let result_code = ResultCode::read(src)?;
-        let matched_dn = read_string(src, Tag::OCTET_STRING)?;
+        let (matched_dn, extra) = matched_dn(src)?;
         let diagnostic_message = read_string(src, Tag::OCTET_STRING)?;
         let referral = match src.read_optional(Self::REFERRAL)? {
             Some(mut uris) => Some(read_strings(&mut uris)?),
             None => None,
         };
-        Ok(Self {
-            result_code,
-            matched_dn,
-            diagnostic_message,
-            referral,
-        })
+        Ok((
+            Self {
+                result_code,
+                matched_dn,
+                diagnostic_message,
+                referral,
+            },
+            extra,
+        ))
     }
 }
 

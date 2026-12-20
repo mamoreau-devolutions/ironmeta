@@ -663,3 +663,33 @@ fn kerberos_gssapi() {
     assert_identity(&connection.who_am_i(), &user);
     connection.unbind();
 }
+
+/// Sicily NTLM (MS-ADTS 5.1.1.1.3): sealed on LDAP, with channel binding on LDAPS, and a wrong password.
+#[test]
+fn sicily_ntlm() {
+    let (Some(server), Some(user)) = (server(), user()) else {
+        return;
+    };
+    let sicily = |connection: &mut Connection, credentials: &Credentials, options: &SaslOptions| {
+        connection.bind(Bind::sicily(credentials, &server.host, options, Arc::new(KdcClient))?)
+    };
+
+    let mut connection = Connection::connect(&server.host, server.port);
+    sicily(&mut connection, &ntlm(&user), &SaslOptions::default()).expect("sealed bind");
+    assert!(connection.layer.is_some());
+    assert_identity(&connection.who_am_i(), &user);
+    assert_identity(&connection.who_am_i(), &user);
+    connection.unbind();
+
+    let mut connection = Connection::connect_ldaps(&server.host, ldaps_port());
+    let tls = SaslOptions::tls(Some(&connection.certificate_hash()));
+    sicily(&mut connection, &ntlm(&user), &tls).expect("LDAPS bind");
+    assert!(connection.layer.is_none());
+    assert_identity(&connection.who_am_i(), &user);
+    connection.unbind();
+
+    let mut connection = Connection::connect(&server.host, server.port);
+    let wrong = Credentials::new(&user.name, "not the password").with_package(SspiPackage::Ntlm);
+    let error = sicily(&mut connection, &wrong, &SaslOptions::default()).unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
+}

@@ -55,6 +55,11 @@ pub enum Auth {
     /// A SASL bind: `GSS-SPNEGO` (NTLM, Kerberos or Negotiate) or `GSSAPI` (Kerberos), as
     /// [`ClientConfig::sasl_mechanism`] says.
     Sasl(Credentials),
+    /// A Sicily NTLM bind ([MS-ADTS] 5.1.1.1.3): Active Directory's legacy NTLM bind, without SASL or SPNEGO,
+    /// with the same security layer and channel binding as SASL. The credentials' package must allow NTLM.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    Sicily(Credentials),
 }
 
 /// Settings of an LDAP client connection.

@@ -1,15 +1,15 @@
-//! The bind exchange ([RFC 4511] 4.2): anonymous, simple and SASL `GSS-SPNEGO` and `GSSAPI` binds.
+//! The bind exchange ([RFC 4511] 4.2): anonymous, simple, SASL `GSS-SPNEGO` and `GSSAPI`, and Sicily NTLM binds.
 //!
 //! [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
 
 use std::sync::Arc;
 
-use ironldap_pdu::{BindRequest, BindResponse, LdapResult, ResultCode};
+use ironldap_pdu::{Authentication, BindRequest, BindResponse, LdapResult, ResultCode};
 use sspi::network_client::NetworkClient;
 
 use crate::config::{Credentials, SaslMechanism, SaslOptions, SecurityLayer};
 use crate::sasl::{DEFAULT_MAX_BUFFER, SaslLayer};
-use crate::sspi_auth::SspiSession;
+use crate::sspi_auth::{Mechanism, SspiSession};
 use crate::{ConnectorError, ConnectorResult};
 
 /// The SASL mechanism of SSPI binds ([MS-ADTS] 3.1.1.3.4.5.2).
@@ -64,9 +64,20 @@ enum GssapiPhase {
     LayerChosen,
 }
 
+/// The Sicily package name of NTLM ([MS-ADTS] 5.1.1.1.3).
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+pub const SICILY_NTLM: &str = "NTLM";
+
 #[derive(Debug)]
 enum Method {
     Request(Option<BindRequest>),
+    /// Sicily NTLM: the NEGOTIATE request, then (`responded`) the AUTHENTICATE one.
+    Sicily {
+        sspi: Box<SspiSession>,
+        security_layer: SecurityLayer,
+        responded: bool,
+    },
     Sasl {
         sspi: Box<SspiSession>,
         security_layer: SecurityLayer,
@@ -120,7 +131,10 @@ impl Bind {
             target,
             &options.client_name,
             options.security_layer == SecurityLayer::Seal,
-            options.mechanism == SaslMechanism::Gssapi,
+            match options.mechanism {
+                SaslMechanism::GssSpnego => Mechanism::Spnego,
+                SaslMechanism::Gssapi => Mechanism::Kerberos,
+            },
             options.channel_bindings.as_deref(),
             network,
         )?;
@@ -130,6 +144,37 @@ impl Bind {
                 security_layer: options.security_layer,
                 mechanism: options.mechanism,
                 phase: GssapiPhase::Context,
+            },
+            state: State::Initial,
+        })
+    }
+
+    /// A Sicily NTLM bind ([MS-ADTS] 5.1.1.1.3), Active Directory's legacy NTLM bind without SASL or SPNEGO.
+    /// `options.security_layer` and `options.channel_bindings` apply as for SASL; the mechanism is ignored.
+    /// `server_name` gives the target name, `ldap/<server_name>`, unless the credentials set an SPN.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub fn sicily(
+        credentials: &Credentials,
+        server_name: &str,
+        options: &SaslOptions,
+        network: Arc<dyn NetworkClient + Send + Sync>,
+    ) -> ConnectorResult<Self> {
+        let target = credentials.spn.clone().unwrap_or_else(|| format!("ldap/{server_name}"));
+        let sspi = SspiSession::new(
+            credentials,
+            target,
+            &options.client_name,
+            options.security_layer == SecurityLayer::Seal,
+            Mechanism::Ntlm,
+            options.channel_bindings.as_deref(),
+            network,
+        )?;
+        Ok(Self {
+            method: Method::Sicily {
+                sspi: Box::new(sspi),
+                security_layer: options.security_layer,
+                responded: false,
             },
             state: State::Initial,
         })
@@ -158,6 +203,11 @@ impl Bind {
                 let token = sspi.step(None)?;
                 BindRequest::sasl(mechanism.name(), Some(token))
             }
+            Method::Sicily { sspi, .. } => BindRequest {
+                version: 3,
+                name: String::from(SICILY_NTLM),
+                authentication: Authentication::SicilyNegotiate(sspi.step(None)?),
+            },
         };
         self.state = State::AwaitingResponse;
         Ok(request)
@@ -175,6 +225,41 @@ impl Bind {
             server_sasl_creds,
         } = response;
         let code = result.result_code;
+
+        if let Method::Sicily { sspi, responded, .. } = &mut self.method {
+            if code != ResultCode::SUCCESS {
+                self.state = State::Done;
+                return Err(refused(result));
+            }
+            if !*responded {
+                // The CHALLENGE sits where matchedDN is.
+                let challenge = BindResponse {
+                    result,
+                    server_sasl_creds,
+                };
+                let token = sspi
+                    .step(Some(challenge.sicily_server_creds()))
+                    .inspect_err(|_| self.state = State::Done)?;
+                *responded = true;
+                return Ok(BindStep::Send(BindRequest {
+                    version: 3,
+                    name: String::new(),
+                    authentication: Authentication::SicilyResponse(token),
+                }));
+            }
+            self.state = State::Done;
+            let Method::Sicily {
+                sspi, security_layer, ..
+            } = core::mem::replace(&mut self.method, Method::Request(None))
+            else {
+                return Err(ConnectorError::InvalidState("not a Sicily bind"));
+            };
+            let security_layer = match security_layer {
+                SecurityLayer::None => None,
+                SecurityLayer::Seal => Some(SaslLayer::new(sspi)),
+            };
+            return Ok(BindStep::Done(Bound { result, security_layer }));
+        }
 
         let Method::Sasl {
             sspi,
