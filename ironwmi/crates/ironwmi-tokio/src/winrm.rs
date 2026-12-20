@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use ironwmi_wmio::CimValue;
+use ironwmi_wsman::response::Identity;
 use ironwmi_wsman::schema::{self, ClassSchema, TypedInstance};
 
 use crate::error::{Error, Result};
@@ -387,22 +388,34 @@ impl WinRmClient {
     /// one failed or the server announced `Connection: close`, and once after it when the server closed the
     /// connection before answering (an idle connection that HTTP.sys dropped: the request was not processed).
     pub async fn send(&mut self, request: &Request) -> Result<String> {
+        let message_id = format!("uuid:{}", ironmsrpc_tokio::dcom::new_cid());
+        self.send_envelope(request.envelope(&self.settings, &message_id).into_bytes())
+            .await
+    }
+
+    /// What the server is (`Identify`, DSP0226 11), asked on the authenticated connection: WinRM then gives
+    /// its OS version and the enabled security profiles. [`identify`] asks without credentials.
+    pub async fn identify(&mut self) -> Result<Identity> {
+        let document = self.send_envelope(request::identify_envelope().into_bytes()).await?;
+        Identity::decode(&document).map_err(Error::WsMan)
+    }
+
+    /// Sends an envelope, opening a new connection first or once after as [`WinRmClient::send`] says.
+    async fn send_envelope(&mut self, plain: Vec<u8>) -> Result<String> {
         if self.broken {
             self.reconnect().await?;
         }
-        match self.send_once(request).await {
+        match self.send_once(plain.clone()).await {
             Err(error) if self.closed_before_reply => {
                 tracing::debug!(%error, "WinRM: connection closed before the response, retrying");
                 self.reconnect().await?;
-                self.send_once(request).await
+                self.send_once(plain).await
             }
             result => result,
         }
     }
 
-    async fn send_once(&mut self, request: &Request) -> Result<String> {
-        let message_id = format!("uuid:{}", ironmsrpc_tokio::dcom::new_cid());
-        let mut plain = request.envelope(&self.settings, &message_id).into_bytes();
+    async fn send_once(&mut self, mut plain: Vec<u8>) -> Result<String> {
         if !self.encrypt {
             let reply = self
                 .exchange(None, Some("application/soap+xml;charset=UTF-8"), &plain)
@@ -731,6 +744,58 @@ impl WinRmClient {
         }
         result
     }
+}
+
+/// Asks `host` (`server` or `server:port`) over HTTP what it is (`Identify`, DSP0226 11), without
+/// authenticating: a way to tell whether WinRM listens there, and its WS-Management stack version. WinRM gives
+/// no OS version and no security profiles to such a request.
+pub async fn identify(host: &str) -> Result<Identity> {
+    let (server, port) = split_host(host, HTTP_PORT);
+    let tcp = tcp_connect(server, port).await?;
+    identify_on(Box::new(tcp), server, port).await
+}
+
+/// [`identify`] over HTTPS (port 5986 by default) with the TLS settings `tls`.
+#[cfg(feature = "winrm-tls")]
+pub async fn identify_https(host: &str, tls: std::sync::Arc<rustls::ClientConfig>) -> Result<Identity> {
+    let (server, port) = split_host(host, HTTPS_PORT);
+    let tcp = tcp_connect(server, port).await?;
+    let name = rustls::pki_types::ServerName::try_from(server.to_owned())
+        .map_err(|e| http_error(format!("invalid server name: {e}")))?;
+    let stream = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio_rustls::TlsConnector::from(tls).connect(name, tcp),
+    )
+    .await
+    .map_err(|_| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "TLS handshake timed out",
+        ))
+    })?
+    .map_err(Error::Io)?;
+    identify_on(Box::new(stream), server, port).await
+}
+
+async fn identify_on(mut stream: Stream, server: &str, port: u16) -> Result<Identity> {
+    let body = request::identify_envelope();
+    let message = format!(
+        "POST /wsman HTTP/1.1\r\nHost: {server}:{port}\r\nUser-Agent: ironwmi\r\nWSMANIDENTIFY: unauthenticated\r\nContent-Type: application/soap+xml;charset=UTF-8\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let timeout = Duration::from_secs(60);
+    let reply = tokio::time::timeout(timeout, async {
+        stream.write_all(message.as_bytes()).await.map_err(Error::Io)?;
+        read_reply(&mut stream, &mut false).await
+    })
+    .await
+    .map_err(|_| Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "no response in time")))??;
+    let _ = stream.shutdown().await;
+    if reply.status == 401 {
+        return Err(http_error("the server refuses unauthenticated Identify requests (401)"));
+    }
+    let document = String::from_utf8(reply.body).map_err(|_| http_error("response envelope is not UTF-8"))?;
+    Identity::decode(&document).map_err(Error::WsMan)
 }
 
 impl Connector {

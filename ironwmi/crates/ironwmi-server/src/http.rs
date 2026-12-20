@@ -152,6 +152,16 @@ async fn connection(
             None => read_request(stream, &mut buffer).await?,
         };
         let Some(request) = request else { break };
+        if !authenticated
+            && request
+                .header("wsmanidentify")
+                .is_some_and(|v| v.eq_ignore_ascii_case("unauthenticated"))
+            && let Some(response) = crate::responder::identify_response(&String::from_utf8_lossy(&request.body), false)
+        {
+            let content_type = ("Content-Type", "application/soap+xml;charset=UTF-8".to_owned());
+            write_response(stream, "200 OK", &[content_type], response.as_bytes()).await?;
+            continue;
+        }
         if let Some(token) = request
             .header("authorization")
             .and_then(|v| v.strip_prefix("Negotiate "))

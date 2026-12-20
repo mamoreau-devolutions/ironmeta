@@ -17,6 +17,8 @@ machine. It is not a WMI implementation: it serves the instances, methods and ev
 - Association queries (DSP0227 8.2 filter): instances with reference properties are associations; the
   server answers associators (filtered by association class, role, result class and result role) and
   references (by result class and role) of the object in the filter.
+- `Identify`: unauthenticated with the `WSMANIDENTIFY: unauthenticated` header (no security profiles), and on
+  authenticated connections (with them), as WinRM.
 - Lost connections, for client tests: `ServerConfig::idle_timeout` closes idle connections (as HTTP.sys),
   `requests_per_connection` answers with `Connection: close` and closes after that many requests.
 - Methods (`{resource URI}/{method}` actions) through `Repository::on_method` handlers.

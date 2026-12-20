@@ -10,6 +10,7 @@ ironwmi get server.example.com 'Win32_Service.Name="WinRM"' -u 'EXAMPLE\alice' -
 ironwmi call server.example.com Win32_Process Create "CommandLine=notepad.exe" -u 'EXAMPLE\alice'
 ironwmi watch server.example.com "SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'" -u 'EXAMPLE\alice' --count 5
 ironwmi query server.example.com "SELECT * FROM Win32_Share" -u 'EXAMPLE\alice' -t https --ca ca.pem
+ironwmi identify server.example.com
 ironwmi associators server.example.com 'Win32_Service.Name="Winmgmt"' --assoc-class Win32_DependentService --role Dependent -u 'EXAMPLE\alice' -t winrm
 ```
 

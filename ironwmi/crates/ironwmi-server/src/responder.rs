@@ -132,6 +132,9 @@ impl Responder {
 
     /// The response envelope to the request envelope `request`: a result or a SOAP fault.
     pub fn respond(&mut self, request: &str) -> String {
+        if let Some(response) = identify_response(request, true) {
+            return response;
+        }
         let (header, body) = match parse_request(request) {
             Ok(parsed) => parsed,
             Err(f) => return self.envelope("http://schemas.dmtf.org/wbem/wsman/1/wsman/fault", "", &fault_xml(&f)),
@@ -581,6 +584,36 @@ fn max_elements(element: &Element) -> usize {
         .and_then(|m| m.text.trim().parse().ok())
         .unwrap_or(1)
         .max(1)
+}
+
+/// The answer to an `Identify` request (DSP0226 11), or `None` when `request` is something else. As WinRM,
+/// the server gives its security profiles (and an OS version) only to an authenticated request.
+pub(crate) fn identify_response(request: &str, authenticated: bool) -> Option<String> {
+    let envelope = parse(request).ok()?;
+    let body = envelope.children.iter().find(|c| c.name == "Body")?;
+    body.child("Identify")?;
+    let (version, profiles) = if authenticated {
+        let profiles: String = ["http", "https"]
+            .iter()
+            .map(|scheme| {
+                format!(
+                    "<wsmid:SecurityProfileName>http://schemas.dmtf.org/wbem/wsman/1/wsman/secprofile/{scheme}/spnego-kerberos</wsmid:SecurityProfileName>"
+                )
+            })
+            .collect();
+        (
+            "OS: 10.0.0 SP: 0.0 Stack: 3.0",
+            format!("<wsmid:SecurityProfiles>{profiles}</wsmid:SecurityProfiles>"),
+        )
+    } else {
+        ("OS: 0.0.0 SP: 0.0 Stack: 3.0", String::new())
+    };
+    Some(format!(
+        r#"<s:Envelope xmlns:s="{}" xmlns:wsmid="{}"><s:Header/><s:Body><wsmid:IdentifyResponse><wsmid:ProtocolVersion>{}</wsmid:ProtocolVersion><wsmid:ProductVendor>ironwmi</wsmid:ProductVendor><wsmid:ProductVersion>{version}</wsmid:ProductVersion>{profiles}</wsmid:IdentifyResponse></s:Body></s:Envelope>"#,
+        ns::SOAP,
+        ns::IDENTITY,
+        ns::WSMAN
+    ))
 }
 
 fn parse_request(request: &str) -> Result<(Header, Element), Fault> {

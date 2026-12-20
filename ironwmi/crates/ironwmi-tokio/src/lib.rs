@@ -18,5 +18,7 @@ mod http_auth;
 pub mod winrm;
 #[cfg(feature = "winrm")]
 pub use ironwmi_wsman as wsman;
+#[cfg(feature = "winrm-tls")]
+pub use winrm::identify_https;
 #[cfg(feature = "winrm")]
-pub use winrm::{WinRmClient, WinRmSubscription};
+pub use winrm::{WinRmClient, WinRmSubscription, identify};

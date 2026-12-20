@@ -14,6 +14,19 @@ pub mod ns {
     pub const EVENTING: &str = "http://schemas.xmlsoap.org/ws/2004/08/eventing";
     pub const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
     pub const ANONYMOUS: &str = "http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous";
+    /// WS-Management identity (`wsmid`, DSP0226 11).
+    pub const IDENTITY: &str = "http://schemas.dmtf.org/wbem/wsman/identity/1/wsmanidentity.xsd";
+}
+
+/// The `Identify` request (DSP0226 11): an envelope with an empty header and no addressing. WinRM answers it
+/// without authentication when the HTTP request carries `WSMANIDENTIFY: unauthenticated` ([MS-WSMV]
+/// 3.1.4.1.23).
+pub fn identify_envelope() -> String {
+    format!(
+        r#"<s:Envelope xmlns:s="{}" xmlns:wsmid="{}"><s:Header/><s:Body><wsmid:Identify/></s:Body></s:Envelope>"#,
+        ns::SOAP,
+        ns::IDENTITY
+    )
 }
 
 pub mod action {

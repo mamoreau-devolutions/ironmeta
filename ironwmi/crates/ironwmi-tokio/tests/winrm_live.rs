@@ -456,3 +456,29 @@ async fn associations_over_winrm() {
     }
     client.close().await.expect("close");
 }
+
+/// `Identify`: without credentials (only the stack version), then on the authenticated connection (the OS
+/// version and the security profiles).
+#[tokio::test(flavor = "multi_thread")]
+async fn identify_over_winrm() {
+    let Ok(server) = std::env::var("IRONWMI_WINRM_SERVER") else {
+        return;
+    };
+    let Some(mut client) = connect().await else { return };
+    let anonymous = ironwmi_tokio::identify(&server)
+        .await
+        .expect("unauthenticated Identify");
+    assert_eq!(anonymous.product_vendor, "Microsoft Corporation");
+    assert!(anonymous.product_version.starts_with("OS: 0.0.0"), "{anonymous:?}");
+    assert!(anonymous.security_profiles.is_empty());
+    let identity = client.identify().await.expect("Identify");
+    assert!(!identity.product_version.starts_with("OS: 0.0.0"), "{identity:?}");
+    assert!(
+        identity
+            .security_profiles
+            .iter()
+            .any(|p| p.ends_with("/http/spnego-kerberos")),
+        "{identity:?}"
+    );
+    client.close().await.expect("close");
+}

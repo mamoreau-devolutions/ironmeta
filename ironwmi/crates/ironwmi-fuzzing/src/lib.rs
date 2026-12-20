@@ -161,6 +161,7 @@ pub fn wsman_response(data: &[u8]) {
         drop(ironwmi_wsman::request::unsubscribe(&subscription.manager));
     }
     drop(response::created(document));
+    drop(response::Identity::decode(document));
     let _ = schema::wql_class(document);
     if let Ok(value) = CimValue::String(document.to_owned()).conform(ironwmi_wmio::CimType {
         base: ironwmi_wmio::CimBaseType::DateTime,

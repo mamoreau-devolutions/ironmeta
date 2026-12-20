@@ -151,6 +151,29 @@ async fn query_get_call_watch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn identify() {
+    let server = server().await;
+    let (ok, out) = ironwmi(&server, &["identify"]).await;
+    assert!(ok);
+    assert!(
+        out.contains("ProductVendor = ironwmi\n") && out.contains("SecurityProfile = "),
+        "{out}"
+    );
+    // Without credentials: unauthenticated, no security profiles.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ironwmi"))
+        .args(["identify", &server.address().to_string()])
+        .env_remove("IRONWMI_PASSWORD")
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        out.contains("ProductVersion = OS: 0.0.0") && !out.contains("SecurityProfile"),
+        "{out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn wrong_password_fails() {
     let server = server().await;
     let host = server.address().to_string();

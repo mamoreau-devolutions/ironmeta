@@ -511,3 +511,30 @@ async fn reconnects() {
         .expect("query after a timeout");
     assert_eq!(processes.len(), 1);
 }
+
+/// `Identify` without credentials (no security profiles), then on the authenticated connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn identify() {
+    let server = server().await;
+    let anonymous = ironwmi_tokio::identify(&server.address().to_string())
+        .await
+        .expect("unauthenticated Identify");
+    assert_eq!(anonymous.product_vendor, "ironwmi");
+    assert!(anonymous.security_profiles.is_empty());
+    let mut client = connect(&server).await;
+    let identity = client.identify().await.expect("Identify");
+    assert_eq!(identity.security_profiles.len(), 2);
+    assert_eq!(
+        identity.protocol_versions,
+        ["http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd"]
+    );
+    // The connection still serves requests.
+    assert_eq!(
+        client
+            .query("SELECT * FROM Win32_OperatingSystem")
+            .await
+            .expect("query")
+            .len(),
+        1
+    );
+}

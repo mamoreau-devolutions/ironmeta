@@ -21,6 +21,8 @@ Commands:
   watch <wql>                       print the events of a WQL event query as they arrive
   associators <path>                print the instances associated with the instance at a path
   references <path>                 print the association instances that refer to the instance at a path
+  identify                          ask a WinRM server what it is (WS-Management Identify); without -u,
+                                    unauthenticated, which tells only the stack version
 
 Options:
   -u, --user <user>          DOMAIN\\user, user@REALM or user
@@ -60,6 +62,8 @@ struct Args {
     ca: Option<Vec<u8>>,
     insecure: bool,
     count: Option<usize>,
+    /// identify without credentials.
+    anonymous: bool,
     association: AssociationFilter,
     verbose: bool,
 }
@@ -121,8 +125,21 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut positional = positional.into_iter();
     let command = positional.next().ok_or("no command")?;
     let host = positional.next().ok_or("no host")?;
-    let user = user.ok_or("--user is required")?;
-    let password = password.ok_or("--password or $IRONWMI_PASSWORD is required")?;
+    // identify needs no credentials: without --user it asks unauthenticated.
+    let anonymous = command == "identify" && user.is_none();
+    if command == "identify" && transport == Transport::Dcom {
+        transport = Transport::WinRm;
+    }
+    let user = if anonymous {
+        String::new()
+    } else {
+        user.ok_or("--user is required")?
+    };
+    let password = if anonymous {
+        String::new()
+    } else {
+        password.ok_or("--password or $IRONWMI_PASSWORD is required")?
+    };
     let mut credentials = Credentials::new(user, password).with_package(package);
     if let Some(kdc) = kdc {
         credentials = credentials.with_kdc_url(kdc);
@@ -137,6 +154,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         ca,
         insecure,
         count,
+        anonymous,
         association,
         verbose,
     })
@@ -258,6 +276,17 @@ fn print_instance(instance: &InstanceType) {
     );
     for (name, value) in instance.properties() {
         println!("  {name} = {}", show_cim(value));
+    }
+}
+
+fn print_identity(identity: &ironwmi::wsman::response::Identity) {
+    println!("ProductVendor = {}", identity.product_vendor);
+    println!("ProductVersion = {}", identity.product_version);
+    for version in &identity.protocol_versions {
+        println!("ProtocolVersion = {version}");
+    }
+    for profile in &identity.security_profiles {
+        println!("SecurityProfile = {profile}");
     }
 }
 
@@ -428,9 +457,19 @@ fn argument<'a>(args: &'a Args, index: usize, what: &str) -> Result<&'a str, Str
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if !matches!(
         args.command.as_str(),
-        "query" | "get" | "call" | "watch" | "associators" | "references"
+        "query" | "get" | "call" | "watch" | "associators" | "references" | "identify"
     ) {
         return Err(format!("unknown command {}", args.command).into());
+    }
+    if args.anonymous {
+        let identity = match args.transport {
+            Transport::Https => {
+                ironwmi::identify_https(&args.host, tls_config(args.ca.as_deref(), args.insecure)?).await?
+            }
+            _ => ironwmi::identify(&args.host).await?,
+        };
+        print_identity(&identity);
+        return Ok(());
     }
     let mut client = connect(&args).await?;
     match (args.command.as_str(), &mut client) {
@@ -533,6 +572,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        ("identify", Client::WinRm(client)) => print_identity(&client.identify().await?),
+        ("identify", Client::Dcom(_)) => unreachable!("identify uses WinRM"),
         _ => unreachable!("checked above"),
     }
     match client {

@@ -120,6 +120,10 @@ authenticate a new connection: before a request when the last one failed, timed 
 safe whatever it does). Requests wait at most the operation timeout plus 30 s (`set_timeout`), TCP
 connections and TLS handshakes 30 s.
 
+`identify` (no credentials, `WSMANIDENTIFY: unauthenticated`) and `WinRmClient::identify` send the DSP0226
+`Identify` request; WinRM answers the first with its stack version only, and the second with its OS
+version and the enabled security profiles ([MS-WSMV] 3.1.4.1.23).
+
 Event queries use WS-Eventing with pull delivery (`subscribe`, `next_events`, `unsubscribe`): WinRM returns
 the subscription manager's `Identifier` in WS-Addressing reference properties, without a resource URI, so
 `Unsubscribe` goes to the subscription's own resource URI with that identifier as a header.

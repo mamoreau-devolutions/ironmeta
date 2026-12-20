@@ -21,6 +21,52 @@ pub fn body(document: &str) -> Result<Element> {
     Ok(body)
 }
 
+/// An `IdentifyResponse` (DSP0226 11): what the WS-Management service is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    /// The supported protocol versions, such as `http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd`.
+    pub protocol_versions: Vec<String>,
+    /// `Microsoft Corporation` for WinRM.
+    pub product_vendor: String,
+    /// For WinRM `OS: 10.0.20348 SP: 0.0 Stack: 3.0` (`OS: 0.0.0 SP: 0.0 Stack: 3.0` unauthenticated).
+    pub product_version: String,
+    /// The enabled security profiles, such as `.../secprofile/http/spnego-kerberos`; WinRM gives them only
+    /// to an authenticated request.
+    pub security_profiles: Vec<String>,
+}
+
+impl Identity {
+    pub fn decode(document: &str) -> Result<Self> {
+        let body = body(document)?;
+        let response = body
+            .child("IdentifyResponse")
+            .ok_or_else(|| Error::Protocol("no wsmid:IdentifyResponse".into()))?;
+        let text = |name: &str| {
+            response
+                .child(name)
+                .map(|e| e.text.trim().to_owned())
+                .unwrap_or_default()
+        };
+        Ok(Self {
+            protocol_versions: response
+                .children_named("ProtocolVersion")
+                .map(|e| e.text.trim().to_owned())
+                .collect(),
+            product_vendor: text("ProductVendor"),
+            product_version: text("ProductVersion"),
+            security_profiles: response
+                .child("SecurityProfiles")
+                .map(|profiles| {
+                    profiles
+                        .children_named("SecurityProfileName")
+                        .map(|e| e.text.trim().to_owned())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+}
+
 fn deep_text(element: &Element) -> String {
     let mut text = element.text.clone();
     for child in &element.children {
@@ -189,6 +235,22 @@ pub fn events(document: &str, context: &str) -> Result<EnumerationPage> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn identify() {
+        let identity = Identity::decode(
+            r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsmid="http://schemas.dmtf.org/wbem/wsman/identity/1/wsmanidentity.xsd"><s:Header/><s:Body><wsmid:IdentifyResponse><wsmid:ProtocolVersion>http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd</wsmid:ProtocolVersion><wsmid:ProductVendor>Microsoft Corporation</wsmid:ProductVendor><wsmid:ProductVersion>OS: 0.0.0 SP: 0.0 Stack: 3.0</wsmid:ProductVersion><wsmid:SecurityProfiles><wsmid:SecurityProfileName>http://schemas.dmtf.org/wbem/wsman/1/wsman/secprofile/http/spnego-kerberos</wsmid:SecurityProfileName></wsmid:SecurityProfiles></wsmid:IdentifyResponse></s:Body></s:Envelope>"#,
+        )
+        .unwrap();
+        assert_eq!(identity.product_vendor, "Microsoft Corporation");
+        assert_eq!(identity.product_version, "OS: 0.0.0 SP: 0.0 Stack: 3.0");
+        assert_eq!(
+            identity.protocol_versions,
+            ["http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd"]
+        );
+        assert_eq!(identity.security_profiles.len(), 1);
+        assert!(Identity::decode(&crate::request::identify_envelope()).is_err());
+    }
+
     use super::*;
 
     const ENVELOPE: &str = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="a" xmlns:w="w" xmlns:n="n"><s:Header/><s:Body>"#;

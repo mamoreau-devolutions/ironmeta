@@ -190,6 +190,7 @@ fn requests() -> Vec<Vec<u8>> {
     ]
     .iter()
     .map(|r| r.envelope(&settings, "uuid:1").into_bytes())
+    .chain([request::identify_envelope().into_bytes()])
     .collect()
 }
 
