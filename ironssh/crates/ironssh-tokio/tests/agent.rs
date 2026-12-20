@@ -274,3 +274,40 @@ async fn agent_login_against_the_test_server() {
         .expect("publickey through the agent");
     assert_eq!(client.exec("echo agent").await.expect("exec").stdout, b"agent\n");
 }
+
+/// Agent forwarding end to end against the in-process test server (Windows OpenSSH, in the lab, refuses
+/// it): the server opens an agent channel back, and the forwarded mock agent lists its keys.
+#[tokio::test]
+async fn agent_forwarding_against_the_test_server() {
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let stream = common::spawn_server(common::server_config(&[]));
+    let client = Client::connect_stream(stream, config).await.expect("connect");
+
+    // Without forward_agent, the agent channel goes nowhere.
+    let mut session = client.open_session().await.expect("session");
+    session.request_agent_forwarding().await.expect("auth-agent-req");
+    session.exec("ssh-add -l").await.expect("exec");
+    let output = session.collect().await.expect("output");
+    assert_eq!(
+        (output.stdout, output.exit_status),
+        (b"agent unavailable\n".to_vec(), Some(2))
+    );
+
+    let keys = vec![(ed25519(), Behaviour::Sign), (rsa(), Behaviour::Sign)];
+    let forwarding = client.forward_agent(move || {
+        let keys = keys.clone();
+        async move { Ok(mock_agent(keys)) }
+    });
+    let mut session = client.open_session().await.expect("session");
+    session.request_agent_forwarding().await.expect("auth-agent-req");
+    session.exec("ssh-add -l").await.expect("exec");
+    let output = session.collect().await.expect("output");
+    assert_eq!(output.stdout, b"mock ssh-ed25519\nmock ssh-rsa\n");
+    assert_eq!(output.exit_status, Some(0));
+
+    // A session that did not ask gets no agent.
+    let output = client.exec("ssh-add -l").await.expect("exec");
+    assert_eq!(output.exit_status, Some(2));
+    forwarding.abort();
+}

@@ -1,7 +1,8 @@
 //! The in-process test server (`ServerConnector`) served over an in-memory pipe, with a few commands:
 //! `echo X` prints X, `cat` echoes its input until EOF, `flood N` sends N bytes, `exit N` exits with N;
 //! anything else exits with 127. `direct-tcpip` to `echo:7` echoes like `cat`;
-//! other targets are refused. Each `tcpip-forward` gets one connection back that says where it went. `connect_with_subsystems` also serves `subsystem` requests.
+//! other targets are refused. Each `tcpip-forward` gets one connection back that says where it went.
+//! `ssh-add -l` lists the forwarded agent's keys by comment. `connect_with_subsystems` also serves `subsystem` requests.
 
 #![allow(dead_code, reason = "each test file uses part of it")]
 
@@ -22,6 +23,7 @@ pub(crate) fn server_config(authorized_keys: &[&UserKey]) -> ServerConfig {
     config.passwords.push(("user".to_owned(), "secret".to_owned()));
     config.direct_tcpip_targets.push(("echo".to_owned(), 7));
     config.allow_tcpip_forward = true;
+    config.allow_agent_forwarding = true;
     for key in authorized_keys {
         config
             .authorized_keys
@@ -69,7 +71,7 @@ async fn serve_with(mut stream: DuplexStream, config: ServerConfig, subsystems: 
     let Ok(mut server) = ServerConnector::new(config) else {
         return;
     };
-    let mut cats = HashSet::new();
+    let mut state = Harness::default();
     let mut bridges: HashMap<ChannelId, WriteHalf<DuplexStream>> = HashMap::new();
     let (from_subsystems, mut subsystem_output) = mpsc::unbounded_channel::<FromSubsystem>();
     let mut buf = vec![0u8; 64 * 1024];
@@ -110,7 +112,7 @@ async fn serve_with(mut stream: DuplexStream, config: ServerConfig, subsystems: 
                     }
                     Ok(())
                 }
-                event => handle(&mut server, &mut cats, event),
+                event => handle(&mut server, &mut state, event),
             };
             if result.is_err() {
                 return;
@@ -142,9 +144,48 @@ async fn serve_with(mut stream: DuplexStream, config: ServerConfig, subsystems: 
     }
 }
 
+/// What the harness keeps between events.
+#[derive(Default)]
+struct Harness {
+    /// Channels that echo their input (`cat`, `direct-tcpip` to `echo:7`).
+    cats: HashSet<ChannelId>,
+    /// Agent channels opened for `ssh-add -l`: the exec channel to answer and the agent's reply so far.
+    agents: HashMap<ChannelId, (ChannelId, Vec<u8>)>,
+}
+
+/// SSH_AGENTC_REQUEST_IDENTITIES, framed.
+const REQUEST_IDENTITIES: [u8; 5] = [0, 0, 0, 1, 11];
+
+/// The comments of an SSH_AGENT_IDENTITIES_ANSWER, once `reply` holds all of it.
+fn identity_comments(reply: &[u8]) -> Option<Vec<String>> {
+    fn take<'a>(src: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (head, tail) = src.split_at_checked(n)?;
+        *src = tail;
+        Some(head)
+    }
+    fn u32_of(src: &mut &[u8]) -> Option<u32> {
+        Some(u32::from_be_bytes(take(src, 4)?.try_into().ok()?))
+    }
+    let mut src = reply;
+    let len = usize::try_from(u32_of(&mut src)?).ok()?;
+    let mut body = take(&mut src, len)?;
+    if take(&mut body, 1)? != [12] {
+        return Some(vec!["unexpected agent reply".to_owned()]);
+    }
+    let count = u32_of(&mut body)?;
+    let mut comments = Vec::new();
+    for _ in 0..count {
+        let blob_len = usize::try_from(u32_of(&mut body)?).ok()?;
+        take(&mut body, blob_len)?;
+        let comment_len = usize::try_from(u32_of(&mut body)?).ok()?;
+        comments.push(String::from_utf8_lossy(take(&mut body, comment_len)?).into_owned());
+    }
+    Some(comments)
+}
+
 fn handle(
     server: &mut ServerConnector,
-    cats: &mut HashSet<ChannelId>,
+    state: &mut Harness,
     event: ServerEvent,
 ) -> Result<(), ironssh_connector::ConnectorError> {
     let finish = |server: &mut ServerConnector, channel, status| {
@@ -165,9 +206,21 @@ fn handle(
                     finish(server, channel, 0)
                 }
                 "cat" => {
-                    cats.insert(channel);
+                    state.cats.insert(channel);
                     Ok(())
                 }
+                // Lists the forwarded agent's keys by comment, as `ssh-add -l` would (more tersely).
+                "ssh-add" => match server.open_agent(channel) {
+                    Ok(agent) => {
+                        server.send_data(agent, &REQUEST_IDENTITIES)?;
+                        state.agents.insert(agent, (channel, Vec::new()));
+                        Ok(())
+                    }
+                    Err(_) => {
+                        server.send_data(channel, b"no agent\n")?;
+                        finish(server, channel, 2)
+                    }
+                },
                 "exit" => finish(server, channel, argument.parse().unwrap_or(1)),
                 _ => finish(server, channel, 127),
             }
@@ -180,11 +233,35 @@ fn handle(
         }
         // `direct-tcpip` to `echo:7` echoes like `cat`.
         ServerEvent::DirectTcpip { channel, .. } => {
-            cats.insert(channel);
+            state.cats.insert(channel);
             Ok(())
         }
-        ServerEvent::Data { channel, data } if cats.contains(&channel) => server.send_data(channel, &data),
-        ServerEvent::Eof(channel) if cats.remove(&channel) => finish(server, channel, 0),
+        ServerEvent::Data { channel, data } if state.cats.contains(&channel) => server.send_data(channel, &data),
+        ServerEvent::Eof(channel) if state.cats.remove(&channel) => finish(server, channel, 0),
+        ServerEvent::Data { channel, data } if state.agents.contains_key(&channel) => {
+            let Some((session, reply)) = state.agents.get_mut(&channel) else {
+                return Ok(());
+            };
+            reply.extend(data);
+            let session = *session;
+            if let Some(comments) = identity_comments(reply) {
+                state.agents.remove(&channel);
+                server.close(channel)?;
+                let mut listing = comments.join("\n");
+                listing.push('\n');
+                server.send_data(session, listing.as_bytes())?;
+                finish(server, session, 0)?;
+            }
+            Ok(())
+        }
+        // An agent channel refused, or accepted and closed before the agent answered.
+        ServerEvent::ChannelRefused(channel) | ServerEvent::Closed(channel) => match state.agents.remove(&channel) {
+            Some((session, _)) => {
+                server.send_data(session, b"agent unavailable\n")?;
+                finish(server, session, 2)
+            }
+            None => Ok(()),
+        },
         _ => Ok(()),
     }
 }

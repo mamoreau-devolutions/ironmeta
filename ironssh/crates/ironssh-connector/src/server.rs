@@ -2,12 +2,12 @@
 //! key exchange included), rekeying either way, `password` and `publickey` authentication against fixed
 //! credentials, session channels whose `exec` and `subsystem` requests the application answers, and
 //! `direct-tcpip` channels to the targets it allows, and `tcpip-forward` with channels the application opens
-//! back (`open_forwarded`).
+//! back (`open_forwarded`), and agent forwarding with agent channels it opens back (`open_agent`).
 //!
 //! It is a test double, not a server to expose: one connection, no shells, forwarding or SFTP of its own
 //! (an application may run SFTP over an exec'd channel's data), no limits beyond what the tests need.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ironssh_crypto::{Curve25519, HostKey, PacketOpener, PacketSealer, SessionKeys, Transcript, UserKey};
 use ironssh_pdu::kex::{KEX_STRICT_C, KEX_STRICT_S};
@@ -21,7 +21,7 @@ use ironssh_pdu::{
 
 use crate::negotiate::{NegotiatedAlgorithms, negotiate};
 use crate::packet::PacketLayer;
-use crate::{Algorithms, ChannelId, ConnectorError, ConnectorResult};
+use crate::{AUTH_AGENT_CHANNEL, AUTH_AGENT_REQUEST, Algorithms, ChannelId, ConnectorError, ConnectorResult};
 
 const KEX_METHOD: &str = "curve25519-sha256";
 const HOST_KEY_ALGORITHM: &str = "ssh-ed25519";
@@ -45,6 +45,9 @@ pub struct ServerConfig {
     /// Whether `tcpip-forward` is accepted (port 0 binds a made-up port from 40000 up). The application opens
     /// the forwarded channels with [`ServerConnector::open_forwarded`].
     pub allow_tcpip_forward: bool,
+    /// Whether `auth-agent-req@openssh.com` is accepted; the application then opens agent channels with
+    /// [`ServerConnector::open_agent`].
+    pub allow_agent_forwarding: bool,
     /// Ciphers and MACs offered (the key exchange and host key algorithms are fixed).
     pub algorithms: Algorithms,
 }
@@ -58,6 +61,7 @@ impl ServerConfig {
             authorized_keys: Vec::new(),
             direct_tcpip_targets: Vec::new(),
             allow_tcpip_forward: false,
+            allow_agent_forwarding: false,
             algorithms: Algorithms::default(),
         }
     }
@@ -93,7 +97,9 @@ pub enum ServerEvent {
         address: String,
         port: u32,
     },
-    /// A channel from [`ServerConnector::open_forwarded`] was confirmed by the client.
+    /// A session asked for agent forwarding (accepted).
+    AgentForwardingRequested(ChannelId),
+    /// A channel from [`ServerConnector::open_forwarded`] or [`ServerConnector::open_agent`] was confirmed by the client.
     ChannelConfirmed(ChannelId),
     /// ... or refused.
     ChannelRefused(ChannelId),
@@ -163,6 +169,8 @@ pub struct ServerConnector {
     channels: BTreeMap<u32, Channel>,
     /// Bound `tcpip-forward` addresses and ports.
     forwards: Vec<(String, u32)>,
+    /// Sessions that asked for agent forwarding.
+    agent_sessions: BTreeSet<u32>,
     next_forward_port: u32,
     events: VecDeque<ServerEvent>,
 }
@@ -191,6 +199,7 @@ impl ServerConnector {
             authenticated: false,
             channels: BTreeMap::new(),
             forwards: Vec::new(),
+            agent_sessions: BTreeSet::new(),
             next_forward_port: 40000,
             events: VecDeque::new(),
         };
@@ -301,6 +310,30 @@ impl ServerConnector {
                 reason: "no tcpip-forward for that address and port",
             });
         }
+        self.open_channel(ChannelType::ForwardedTcpip {
+            connected_address: address.to_owned(),
+            connected_port: port,
+            originator_address: originator_address.to_owned(),
+            originator_port,
+        })
+    }
+
+    /// Opens an `auth-agent@openssh.com` channel for a session that asked for agent forwarding
+    /// ([`ServerEvent::AgentForwardingRequested`]), as an SSH agent client on the server would. The client
+    /// answers with [`ServerEvent::ChannelConfirmed`] or [`ServerEvent::ChannelRefused`].
+    pub fn open_agent(&mut self, session: ChannelId) -> ConnectorResult<ChannelId> {
+        if !self.agent_sessions.contains(&session.0) {
+            return Err(ConnectorError::InvalidState {
+                reason: "the session did not ask for agent forwarding",
+            });
+        }
+        self.open_channel(ChannelType::Other {
+            name: AUTH_AGENT_CHANNEL.to_owned(),
+            data: Vec::new(),
+        })
+    }
+
+    fn open_channel(&mut self, channel_type: ChannelType) -> ConnectorResult<ChannelId> {
         let id = self.free_channel_id()?;
         self.channels.insert(
             id,
@@ -321,12 +354,7 @@ impl ServerConnector {
             sender_channel: id,
             initial_window_size: LOCAL_WINDOW,
             maximum_packet_size: LOCAL_MAX_PACKET,
-            channel_type: ChannelType::ForwardedTcpip {
-                connected_address: address.to_owned(),
-                connected_port: port,
-                originator_address: originator_address.to_owned(),
-                originator_port,
-            },
+            channel_type,
         }))?;
         Ok(ChannelId(id))
     }
@@ -605,6 +633,14 @@ impl ServerConnector {
                         });
                         true
                     }
+                    ChannelRequestKind::Other { name, .. }
+                        if name == AUTH_AGENT_REQUEST && self.config.allow_agent_forwarding =>
+                    {
+                        self.agent_sessions.insert(id);
+                        self.events
+                            .push_back(ServerEvent::AgentForwardingRequested(ChannelId(id)));
+                        true
+                    }
                     ChannelRequestKind::Pty(_) | ChannelRequestKind::WindowChange { .. } => true,
                     _ => false,
                 };
@@ -657,6 +693,7 @@ impl ServerConnector {
                 let id = close.recipient_channel;
                 self.close_now(id)?;
                 self.channels.remove(&id);
+                self.agent_sessions.remove(&id);
                 self.events.push_back(ServerEvent::Closed(ChannelId(id)));
                 Ok(())
             }

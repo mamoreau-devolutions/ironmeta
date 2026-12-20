@@ -51,7 +51,8 @@ The `exec` example runs one command, with the server and credentials taken from 
 concurrent channels, keepalives, and local port forwarding from a real TCP listener to an echo target
 (an unknown target refused with `CONNECT_FAILED`), and remote port forwarding (`forward_remote` with a
 server-chosen port, `forward_remote_to` a local TCP server). `sftp_mock`'s `over_an_ssh_channel` runs `Client::sftp` through the test
-server's `subsystem` support to the in-memory SFTP server. `tests/agent.rs` also logs in through a mock agent against it. The
+server's `subsystem` support to the in-memory SFTP server. `tests/agent.rs` also logs in through a mock agent against it, and forwards the mock agent to it (the
+lab's Windows OpenSSH refuses agent forwarding, so this is where its success path runs). The
 live tests cover the same ground against a real server.
 
 ## Keepalives

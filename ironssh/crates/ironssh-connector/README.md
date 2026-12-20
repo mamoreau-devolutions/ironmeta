@@ -19,7 +19,7 @@ The sans-I/O SSH client sequence. Implemented so far:
 - `ServerConnector`: a sans-I/O SSH server for tests (`curve25519-sha256`, Ed25519 host key, strict key
   exchange, rekeying either way, `password` and `publickey` against fixed credentials, session channels whose
   `exec` and `subsystem` requests the application answers, `direct-tcpip` channels to allowed targets, `tcpip-forward` with `forwarded-tcpip` channels the application
-  opens back (`open_forwarded`) with data, EOF and exit status, window flow control both ways). The
+  opens back (`open_forwarded`), agent forwarding with agent channels opened back (`open_agent`) with data, EOF and exit status, window flow control both ways). The
   `server_pair` test runs `ClientConnector` against it in memory. A test double, not a server to expose.
 - Agent forwarding: after an `auth-agent-req@openssh.com` session request (`AUTH_AGENT_REQUEST`), the
   `auth-agent@openssh.com` channels the server opens are accepted and reported as
