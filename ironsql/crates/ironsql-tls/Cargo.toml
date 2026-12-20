@@ -1,0 +1,43 @@
+[package]
+name = "ironsql-tls"
+version = "0.1.0"
+readme = "README.md"
+description = "TLS for MS-TDS: PRELOGIN-wrapped handshake (TDS 7.x) and strict encryption (TDS 8.0)"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["tds", "sql-server", "mssql", "database", "protocol"]
+categories = ["database", "network-programming"]
+
+[lib]
+doctest = false
+
+[features]
+default = ["rustls"]
+rustls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs"]
+native-tls = ["dep:tokio-native-tls", "dep:native-tls"]
+# Server side of the handshake (rustls), used by ironsql-server.
+server = ["rustls"]
+
+[dependencies]
+ironsql-pdu = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] } # public
+# 0.23.48 deprecates the ring provider and always prefers the post-quantum X25519MLKEM768 key exchange.
+# aws-lc-rs is the crypto provider; ring is never used. `prefer-post-quantum` is a no-op since 0.23.48, but
+# kept so tools that check for it are satisfied.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum", "tls12", "logging"], optional = true } # public
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"], optional = true } # public
+rustls-native-certs = { version = "0.8", optional = true }
+tokio-native-tls = { version = "0.3", optional = true } # public
+native-tls = { version = "0.2", features = ["alpn"], optional = true }
+# Same version as sspi, which already brings it in.
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
+
+[lints]
+workspace = true

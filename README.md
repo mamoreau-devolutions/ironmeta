@@ -1,0 +1,74 @@
+# ironmeta
+
+Rust implementations of Microsoft protocols, in one repository. Each project is a directory that would
+otherwise be its own repository; they share a single Cargo workspace, so a dependency, a lint or the toolchain
+is updated once for all of them, and the same patterns apply everywhere.
+
+| Project | Protocol |
+| --- | --- |
+| [ironsql](ironsql) | [MS-TDS], SQL Server's Tabular Data Stream: client, connection pooling, test server |
+
+## Layout
+
+```text
+Cargo.toml             workspace: members, shared metadata, internal crates, lints, profiles
+Cargo.lock             one lockfile for every project
+rust-toolchain.toml    one toolchain
+rustfmt.toml           formatting
+clippy.toml            clippy settings
+.github/workflows/
+  ci.yml               format, clippy, tests and the no-ring check of the whole workspace
+  <project>.yml        project-specific jobs (feature combinations, fuzzing, integration tests)
+<project>/
+  README.md            what the project does, how to test it, known limitations
+  ARCHITECTURE.md      crate layering and design notes
+  crates/<crate>/      the project's crates, named `<project>-*`
+  fuzz/                cargo-fuzz targets (outside the workspace: nightly toolchain)
+  testsuite/           scripts and containers of the integration tests
+```
+
+## Conventions
+
+- **Layering** follows [IronRDP]: protocol encoding and connection sequences are sans-I/O (`<project>-pdu`,
+  `<project>-connector`), and I/O is a thin driver on top (`<project>-tokio`), re-exported by a meta crate
+  named after the project.
+- **Cryptography**: no `ring` anywhere in the dependency graph (CI checks it). TLS is [rustls] 0.23.48 or
+  newer with the `aws-lc-rs` provider, which prefers post-quantum key exchange, or `native-tls`. Prefer
+  [picky] for X.509 and keys, and [sspi-rs] for NTLM, Kerberos and Negotiate.
+- **Dependencies**: `[workspace.dependencies]` holds internal crates and shared dev-dependencies only, each
+  project in its own section. Public dependencies are declared in each crate, so they can move independently.
+- **Lints** are the workspace's (`[lints] workspace = true` in every crate), with warnings denied in CI.
+- **Metadata**: `edition`, `license`, `repository` and `authors` come from the workspace. Versions,
+  `rust-version`, `keywords` and `categories` are set by each crate.
+- **Testing**: unit tests and self-tests (against an in-process server where there is one) run with
+  `cargo test --workspace`; integration tests against real servers are skipped unless their environment
+  variables are set.
+
+## Adding a project
+
+1. Create `<project>/crates/<project>-*` with the layering above, and a README and ARCHITECTURE.
+2. Add `"<project>/crates/*"` to `members` (and `"<project>/fuzz"` to `exclude`) in the root `Cargo.toml`, and
+   its internal crates to `[workspace.dependencies]` under a `# == <project> == #` section.
+3. Add `.github/workflows/<project>.yml` for its own jobs, triggered by changes under `<project>/` and to the
+   shared workspace files (see `ironsql.yml`).
+4. Add it to the table above.
+
+## Commands
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo test -p ironsql-testsuite   # one crate
+```
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your
+option.
+
+[MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/
+[IronRDP]: https://github.com/Devolutions/IronRDP
+[rustls]: https://github.com/rustls/rustls
+[picky]: https://github.com/Devolutions/picky-rs
+[sspi-rs]: https://github.com/Devolutions/sspi-rs

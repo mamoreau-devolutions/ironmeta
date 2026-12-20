@@ -1,0 +1,113 @@
+# ironsql: feature combinations, fuzzing and SQL Server integration tests. Runs when ironsql or the shared
+# workspace files change.
+name: ironsql
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "ironsql/**"
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/ironsql.yml
+  pull_request:
+    paths:
+      - "ironsql/**"
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/ironsql.yml
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  native-tls:
+    name: Clippy (native-tls) [${{ matrix.os }}]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Clippy (native-tls)
+        run: cargo clippy -p ironsql-tls -p ironsql-tokio --no-default-features --features native-tls --all-targets --locked -- -D warnings
+
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchains
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup toolchain install nightly --profile minimal
+
+      - name: Mutation smoke test (stable)
+        env:
+          IRONSQL_FUZZ_ITERATIONS: "1000000"
+        run: cargo test --release -p ironsql-fuzzing --locked
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz (coverage-guided, nightly)
+        working-directory: ironsql/fuzz
+        run: |
+          for target in $(cargo +nightly fuzz list); do
+            echo "::group::$target"
+            cargo +nightly fuzz run "$target" -- -max_total_time=60
+            echo "::endgroup::"
+          done
+
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: ironsql/fuzz/artifacts
+
+  integration:
+    name: Integration [SQL Server ${{ matrix.version }}]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: "2022"
+            image: mcr.microsoft.com/mssql/server:2022-latest
+            strict: ""
+          - version: "2025"
+            image: mcr.microsoft.com/mssql/server:2025-latest
+            strict: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Start SQL Server
+        working-directory: ironsql
+        env:
+          MSSQL_IMAGE: ${{ matrix.image }}
+        run: |
+          ./testsuite/gen-cert.sh
+          docker compose -f testsuite/docker-compose.yml up -d --wait
+
+      - name: Integration tests
+        env:
+          IRONSQL_TEST_SERVER: localhost,14330
+          IRONSQL_TEST_STRICT: ${{ matrix.strict }}
+        run: cargo test -p ironsql-testsuite --locked -- --nocapture
+
+      - name: Server log
+        if: failure()
+        working-directory: ironsql
+        run: docker compose -f testsuite/docker-compose.yml logs

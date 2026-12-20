@@ -1,0 +1,43 @@
+[package]
+name = "ironsql-tokio"
+version = "0.1.0"
+readme = "README.md"
+description = "Asynchronous SQL Server (MS-TDS) client on top of Tokio"
+edition.workspace = true
+rust-version = "1.93"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["tds", "sql-server", "mssql", "database", "protocol"]
+categories = ["database", "network-programming"]
+
+[lib]
+doctest = false
+
+[features]
+default = ["rustls"]
+rustls = ["ironsql-tls/rustls"]
+native-tls = ["ironsql-tls/native-tls"]
+
+[dependencies]
+ironsql-core = { workspace = true }
+ironsql-pdu = { workspace = true } # public
+ironsql-connector = { workspace = true } # public
+ironsql-tls = { workspace = true }
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "fs", "sync"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "macros"] }
+# HTTPS KDC proxy tests: a TLS server and its certificate.
+ironsql-tls = { workspace = true, features = ["server"] }
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+
+[lints]
+workspace = true
