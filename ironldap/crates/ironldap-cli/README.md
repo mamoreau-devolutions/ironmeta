@@ -16,6 +16,8 @@
 - `passwd`: Active Directory password changes and resets (`--reset`, with the history enforced by
   `--policy-hints`).
 - `refresh`: the time to live of a dynamic object (RFC 2589).
+- `check`: whether a user's password is right, through Active Directory's fast concurrent bind, which logs
+  nothing in.
 
 The server, base, attributes, scope and filter come from an LDAP URL (RFC 4516).
 
@@ -28,6 +30,7 @@ ironldap whoami ldap://dc.example.com --auth negotiate                # as the c
 ironldap modify ldaps://dc.example.com changes.ldif -u 'EXAMPLE\alice'
 IRONLDAP_NEW_PASSWORD=… ironldap passwd 'ldap://dc.example.com/CN=Alice,CN=Users,DC=example,DC=com' -u 'EXAMPLE\alice'
 ironldap refresh 'ldap://dc.example.com/CN=Session,CN=Users,DC=example,DC=com' 3600 -u 'EXAMPLE\alice'
+IRONLDAP_PASSWORD=… ironldap check ldaps://dc.example.com -u 'EXAMPLE\bob'
 ```
 
 Binds: anonymous, simple, `GSS-SPNEGO` (Negotiate, NTLM or Kerberos), `GSSAPI`, Sicily NTLM and `EXTERNAL`

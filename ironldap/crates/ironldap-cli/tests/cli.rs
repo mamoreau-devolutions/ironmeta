@@ -538,3 +538,22 @@ async fn sd_flags() {
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("unknown part \"bogus\""));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check() {
+    let port = start().await;
+    let check = |password: &'static str| {
+        let command = args(&[
+            "check",
+            &format!("ldap://127.0.0.1:{port}/"),
+            "-u",
+            &format!("CN=Admin,{BASE}"),
+        ]);
+        run_with(command, password, "")
+    };
+    let valid = check(PASSWORD).await;
+    assert_eq!(stdout(&valid), "valid\n");
+    let invalid = check("wrong").await;
+    assert!(!invalid.status.success());
+    assert_eq!(String::from_utf8_lossy(&invalid.stdout), "invalid\n");
+}

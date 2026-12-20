@@ -35,6 +35,8 @@ Commands:
   passwd               set the Active Directory password of the URL's entry to $IRONLDAP_NEW_PASSWORD: a
                        change from the bind password (your own), or with --reset a reset (needs the right);
                        the connection must be encrypted (TLS, or the default sealing layer)
+  check                check the password of --user with a simple bind in Active Directory's fast bind mode,
+                       which logs nothing in; prints valid or invalid (and fails)
   refresh <seconds>    refresh the time to live of the URL's dynamic object (RFC 2589) and print the
                        time to live the server granted
 
@@ -94,6 +96,8 @@ struct Args {
     dirsync: Option<String>,
     /// The bind password: the old password for `passwd`.
     password: String,
+    /// The user name, for `check`.
+    user: Option<String>,
     reset: bool,
     policy_hints: bool,
     verbose: bool,
@@ -273,6 +277,7 @@ fn parse_args() -> Result<Args, String> {
         other => return Err(format!("unknown authentication method {other}")),
     };
     Ok(Args {
+        user,
         command,
         url,
         attribute,
@@ -328,8 +333,45 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: Args) -> Result<(), String> {
+    if args.command == "check" {
+        return check(&args).await;
+    }
     let client = Client::connect(&args.config).await.map_err(|e| e.to_string())?;
     let result = command(&client, &args).await;
+    let _ = client.unbind();
+    result
+}
+
+/// `check`: whether the user's password is right, through Active Directory's fast concurrent bind, which checks
+/// the credentials without logging the connection in.
+async fn check(args: &Args) -> Result<(), String> {
+    let name = args.user.clone().ok_or("check needs --user")?;
+    let mut config = args.config.clone();
+    config.auth = Auth::None;
+    if config.tls == TlsMode::None {
+        config.allow_cleartext_password = true;
+        eprintln!("warning: a simple bind without TLS sends the password in clear");
+    }
+    let client = Client::connect(&config).await.map_err(|e| e.to_string())?;
+    let result = async {
+        client.fast_bind().await.map_err(|e| format!("fast bind: {e}"))?;
+        let auth = Auth::Simple {
+            name,
+            password: args.password.clone(),
+        };
+        match client.rebind(auth).await {
+            Ok(()) => {
+                println!("valid");
+                Ok(())
+            }
+            Err(error) if error.result_code() == Some(ResultCode::INVALID_CREDENTIALS) => {
+                println!("invalid");
+                Err(String::from("invalid credentials"))
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+    .await;
     let _ = client.unbind();
     result
 }
