@@ -86,6 +86,48 @@ pub fn put_instance_request(
     })
 }
 
+/// The stub of `IWbemServices::OpenNamespace`: the namespace `namespace`, relative to the current one (such
+/// as `subnamespace`). Synchronous unless `flags` has [`RETURN_IMMEDIATELY`](crate::flags::RETURN_IMMEDIATELY).
+pub fn open_namespace_request(
+    orpc_this: &OrpcThis,
+    namespace: &str,
+    flags: i32,
+    context: Option<&WbemContext>,
+) -> EncodeResult<Vec<u8>> {
+    orpc_request(orpc_this, |e| {
+        Bstr::from(namespace).write(e)?;
+        e.write_i32(flags);
+        write_context(e, context)?;
+        object_out(e)?;
+        call_result_out(e, flags)
+    })
+}
+
+/// The response of `IWbemServices::OpenNamespace`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceResponse {
+    /// The `IWbemServices` of the namespace; `None` on failure or for a semisynchronous call.
+    pub services: Option<ObjRef>,
+    /// The `IWbemCallResult` of a semisynchronous call.
+    pub call_result: Option<ObjRef>,
+    pub status: WbemStatus,
+}
+
+impl NamespaceResponse {
+    pub fn decode(stub: &[u8]) -> DecodeResult<Self> {
+        let mut response = OrpcResponse::decode(stub)?;
+        let d = &mut response.decoder;
+        let services: Option<Option<MInterfacePointer>> = d.read_value()?;
+        let call_result: Option<Option<MInterfacePointer>> = d.read_value()?;
+        let status = WbemStatus(d.read_u32()?);
+        Ok(Self {
+            services: services.flatten().map(|p| p.objref()).transpose()?,
+            call_result: call_result.flatten().map(|p| p.objref()).transpose()?,
+            status,
+        })
+    }
+}
+
 /// The stub of `IWbemCallResult::GetResultObject`, `GetResultString`, `GetResultServices` or
 /// `GetCallStatus` (all take only a timeout in milliseconds, [`WBEM_INFINITE`](crate::WBEM_INFINITE) to wait
 /// for the end of the operation).

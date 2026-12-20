@@ -7,6 +7,8 @@ and opnums, `BSTR`, the `WBEMSTATUS` codes, and the calls of a WQL query:
 - `IWbemServices::ExecQuery` → `IEnumWbemClassObject`;
 - `IEnumWbemClassObject::Next` → objects, decoded from their custom-marshaled `IWbemClassObject` references
   with `ironwmi-wmio`;
+- `IWbemServices::OpenNamespace` → `IWbemServices` (`NamespaceResponse`), and `ExecNotificationQuery`, laid out
+  as `ExecQuery`;
 - `IWbemServices::PutClass` and `DeleteClass` (laid out as `PutInstance` and `DeleteInstance`);
 - `IWbemServices::GetObject` and `ExecMethod` → an object (`ObjectResponse`); `PutInstance` and
   `DeleteInstance` → a status (`StatusResponse`); `CreateInstanceEnum` and `CreateClassEnum` →

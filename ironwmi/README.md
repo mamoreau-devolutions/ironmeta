@@ -9,7 +9,8 @@ classes and instances) is tested against the examples of [MS-WMIO]. Over DCOM, t
 `WbemLevel1Login`, logs in to a namespace with `NTLMLogin`, runs `IWbemServices::ExecQuery` and pages the
 results through the network-optimized enumerator (`IWbemWCOSmartEnum`, falling back to
 `IEnumWbemClassObject::Next`), decoding each object. It gets classes and instances
-(`GetObject`), creates and deletes classes (`PutClass`, `DeleteClass`), calls methods (`ExecMethod`, such as `Win32_Process.Create`), creates, updates and deletes
+(`GetObject`), enumerates classes (`CreateClassEnum`), opens child namespaces (`OpenNamespace`), receives
+events (`ExecNotificationQuery`), creates and deletes classes (`PutClass`, `DeleteClass`), calls methods (`ExecMethod`, such as `Win32_Process.Create`), creates, updates and deletes
 instances (`PutInstance`, `DeleteInstance`) and enumerates instances (`CreateInstanceEnum`), with an optional
 `IWbemContext` on every call, synchronously or semisynchronously (`IWbemCallResult`). Asynchronous calls
 (`IWbemObjectSink`), the WS-Management transport and a test server are not

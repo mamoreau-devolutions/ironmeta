@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ironwmi_tokio::wmio::CimValue;
+use ironwmi_tokio::wmio::{CimValue, ClassType};
 use ironwmi_tokio::{Credentials, WmiClient};
 
 fn env(name: &str) -> Option<String> {
@@ -391,4 +391,87 @@ async fn class_put_and_delete() {
         .await
         .expect("delete namespace");
     root.close().await.expect("close root");
+}
+
+/// `OpenNamespace` from `root` to `cimv2`, then `CreateClassEnum` there.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_namespace_and_class_enum() {
+    let Some((server, credentials)) = target() else { return };
+    let root = WmiClient::connect(&server, credentials, "root")
+        .await
+        .expect("connect root");
+    let cimv2 = root.open_namespace("cimv2").await.expect("OpenNamespace");
+    assert_eq!(cimv2.namespace(), "root\\cimv2");
+    assert_eq!(
+        cimv2
+            .query_instances("SELECT * FROM Win32_OperatingSystem")
+            .await
+            .expect("query")
+            .len(),
+        1
+    );
+    let classes = cimv2.classes("CIM_LogicalDisk").await.expect("CreateClassEnum");
+    assert!(
+        classes.iter().any(|c| c.name() == Some("Win32_LogicalDisk")),
+        "{:?}",
+        classes.iter().map(ClassType::name).collect::<Vec<_>>()
+    );
+    cimv2.close().await.expect("close");
+    root.close().await.expect("close root");
+}
+
+/// `ExecNotificationQuery`: the creation event of a process started through `Win32_Process.Create`, with
+/// the new process as an embedded `TargetInstance`.
+#[tokio::test(flavor = "multi_thread")]
+async fn process_creation_event() {
+    let Some(client) = connect().await else { return };
+    let mut events = client
+        .exec_notification_query(&ironwmi_tokio::connector::NotificationQuery::new(
+            "SELECT * FROM __InstanceCreationEvent WITHIN 1 \
+             WHERE TargetInstance ISA 'Win32_Process' AND TargetInstance.Name = 'cmd.exe'",
+        ))
+        .await
+        .expect("ExecNotificationQuery");
+
+    let class = client.get_class("Win32_Process").await.expect("class");
+    let mut input = class
+        .method("Create")
+        .and_then(|m| m.input_parameters())
+        .expect("input");
+    input
+        .set(
+            "CommandLine",
+            CimValue::String("cmd.exe /c ping -n 60 127.0.0.1 > nul".into()),
+        )
+        .expect("CommandLine");
+    let output = client
+        .exec_method("Win32_Process", "Create", Some(input))
+        .await
+        .expect("Create")
+        .expect("output");
+    let pid = output.get("ProcessId").and_then(CimValue::as_u64).expect("ProcessId");
+
+    let mut seen = false;
+    for _ in 0..20 {
+        for event in events.next_events(10, 1000).await.expect("events") {
+            let event = event.object.as_instance().expect("event instance").clone();
+            assert_eq!(event.class_name(), "__InstanceCreationEvent");
+            let Some(CimValue::Object(target)) = event.get("TargetInstance") else {
+                panic!("no TargetInstance")
+            };
+            let target = target.as_instance().expect("target instance");
+            if target.get("ProcessId").and_then(CimValue::as_u64) == Some(pid) {
+                seen = true;
+            }
+        }
+        if seen {
+            break;
+        }
+    }
+    events.close().await.expect("close subscription");
+    let _ = client
+        .exec_method(&format!("Win32_Process.Handle=\"{pid}\""), "Terminate", None)
+        .await;
+    assert!(seen, "no creation event for process {pid}");
+    client.close().await.expect("close");
 }

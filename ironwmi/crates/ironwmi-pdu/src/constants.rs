@@ -75,6 +75,10 @@ pub const IID_IWBEM_WCO_SMART_ENUM: Uuid = Uuid::new(
 
 /// `IWbemLevel1Login::NTLMLogin` ([MS-WMI] 3.1.4.1.4).
 pub const OPNUM_NTLM_LOGIN: u16 = 6;
+/// `IWbemServices::OpenNamespace` ([MS-WMI] 3.1.4.3.1).
+pub const OPNUM_OPEN_NAMESPACE: u16 = 3;
+/// `IWbemServices::ExecNotificationQuery` ([MS-WMI] 3.1.4.3.20).
+pub const OPNUM_EXEC_NOTIFICATION_QUERY: u16 = 22;
 /// `IWbemServices::GetObject` ([MS-WMI] 3.1.4.3.4).
 pub const OPNUM_GET_OBJECT: u16 = 6;
 /// `IWbemServices::PutClass` ([MS-WMI] 3.1.4.3.6).

@@ -10,6 +10,7 @@ use ironwmi_pdu::{
 use ironwmi_wmio::{Encoding, EncodingUnit, InstanceType};
 
 use crate::error::{Error, Result, check};
+use ironwmi_pdu::OPNUM_EXEC_NOTIFICATION_QUERY;
 use ironwmi_pdu::WbemContext;
 
 /// A WQL query, run semisynchronously with a forward-only enumerator.
@@ -51,6 +52,52 @@ impl Query {
         response
             .interface
             .ok_or_else(|| Error::Protocol("ExecQuery succeeded without IEnumWbemClassObject".into()))
+    }
+}
+
+/// A WQL event query (`IWbemServices::ExecNotificationQuery`), such as
+/// `SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'`. The server
+/// accepts it only semisynchronously with a forward-only enumerator; read the events with
+/// `IEnumWbemClassObject::Next` and a timeout ([`QueryEnumeration::with_timeout`]): a page that times out
+/// holds the events received so far, and the enumeration never ends by itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotificationQuery {
+    pub text: String,
+    /// `RETURN_IMMEDIATELY | FORWARD_ONLY`, which the server requires.
+    pub flags: i32,
+    /// The `IWbemContext` sent with the call.
+    pub context: Option<WbemContext>,
+}
+
+impl NotificationQuery {
+    pub const OPNUM: u16 = OPNUM_EXEC_NOTIFICATION_QUERY;
+
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            flags: flags::RETURN_IMMEDIATELY | flags::FORWARD_ONLY,
+            context: None,
+        }
+    }
+
+    /// The stub of the request, laid out as that of `ExecQuery`.
+    pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
+        Ok(exec_query_request(
+            orpc_this,
+            "WQL",
+            &self.text,
+            self.flags,
+            self.context.as_ref(),
+        )?)
+    }
+
+    /// The `IEnumWbemClassObject` reference of the response; the caller owns its references.
+    pub fn response(stub: &[u8]) -> Result<ObjRef> {
+        let response = InterfaceResponse::decode(stub)?;
+        check("IWbemServices::ExecNotificationQuery", response.status)?;
+        response
+            .interface
+            .ok_or_else(|| Error::Protocol("ExecNotificationQuery succeeded without IEnumWbemClassObject".into()))
     }
 }
 

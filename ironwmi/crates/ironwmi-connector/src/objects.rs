@@ -7,6 +7,8 @@ use ironwmi_pdu::{
     OPNUM_PUT_INSTANCE, ObjectResponse, StatusResponse, create_instance_enum_request, delete_instance_request,
     exec_method_request, flags, get_object_request, put_instance_request,
 };
+use ironwmi_pdu::{NamespaceResponse, OPNUM_OPEN_NAMESPACE, open_namespace_request};
+use ironwmi_pdu::{OPNUM_CREATE_CLASS_ENUM, create_class_enum_request};
 use ironwmi_pdu::{OPNUM_DELETE_CLASS, OPNUM_PUT_CLASS, delete_class_request, put_class_request};
 use ironwmi_wmio::{ClassType, EncodingUnit, InstanceType, ObjectBlock};
 
@@ -334,5 +336,87 @@ impl DeleteClass {
 
     pub fn response(stub: &[u8]) -> Result<()> {
         check("IWbemServices::DeleteClass", StatusResponse::decode(stub)?.status)
+    }
+}
+
+/// `IWbemServices::OpenNamespace`: a namespace relative to the current one, as a new `IWbemServices`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenNamespace {
+    /// Relative path of the namespace, such as `subnamespace` or `a\b`.
+    pub namespace: String,
+    pub flags: i32,
+    /// The `IWbemContext` sent with the call.
+    pub context: Option<WbemContext>,
+}
+
+impl OpenNamespace {
+    pub const OPNUM: u16 = OPNUM_OPEN_NAMESPACE;
+
+    pub fn new(namespace: impl Into<String>) -> Self {
+        Self {
+            namespace: namespace.into(),
+            flags: 0,
+            context: None,
+        }
+    }
+
+    pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
+        Ok(open_namespace_request(
+            orpc_this,
+            &self.namespace,
+            self.flags,
+            self.context.as_ref(),
+        )?)
+    }
+
+    /// The `IWbemServices` reference of the namespace; the caller owns its references.
+    pub fn response(stub: &[u8]) -> Result<ObjRef> {
+        let response = NamespaceResponse::decode(stub)?;
+        check("IWbemServices::OpenNamespace", response.status)?;
+        response
+            .services
+            .ok_or_else(|| Error::Protocol("OpenNamespace succeeded without IWbemServices".into()))
+    }
+}
+
+/// `IWbemServices::CreateClassEnum`: the subclasses of a class (all classes for an empty name; only the
+/// immediate subclasses with [`flags::SHALLOW`]), read with a [`QueryEnumeration`](crate::QueryEnumeration).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassEnum {
+    /// The superclass; empty for all classes.
+    pub class: String,
+    /// `RETURN_IMMEDIATELY | FORWARD_ONLY` by default.
+    pub flags: i32,
+    /// The `IWbemContext` sent with the call.
+    pub context: Option<WbemContext>,
+}
+
+impl ClassEnum {
+    pub const OPNUM: u16 = OPNUM_CREATE_CLASS_ENUM;
+
+    pub fn new(class: impl Into<String>) -> Self {
+        Self {
+            class: class.into(),
+            flags: flags::RETURN_IMMEDIATELY | flags::FORWARD_ONLY,
+            context: None,
+        }
+    }
+
+    pub fn request(&self, orpc_this: &OrpcThis) -> Result<Vec<u8>> {
+        Ok(create_class_enum_request(
+            orpc_this,
+            &self.class,
+            self.flags,
+            self.context.as_ref(),
+        )?)
+    }
+
+    /// The `IEnumWbemClassObject` reference of the response; the caller owns its references.
+    pub fn response(stub: &[u8]) -> Result<ObjRef> {
+        let response = InterfaceResponse::decode(stub)?;
+        check("IWbemServices::CreateClassEnum", response.status)?;
+        response
+            .interface
+            .ok_or_else(|| Error::Protocol("CreateClassEnum succeeded without IEnumWbemClassObject".into()))
     }
 }

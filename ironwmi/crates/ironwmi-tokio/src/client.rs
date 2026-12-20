@@ -7,7 +7,7 @@ use ironwmi_connector::{
     CallResult, DeleteInstance, ExecMethod, GetObject, InstanceEnum, Login, Page, Poll, PutInstance, Query,
     QueryEnumeration, SmartEnumeration,
 };
-use ironwmi_connector::{DeleteClass, PutClass};
+use ironwmi_connector::{ClassEnum, DeleteClass, NotificationQuery, OpenNamespace, PutClass};
 use ironwmi_pdu::{
     CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_FETCH_SMART_ENUM, IID_IWBEM_LEVEL1_LOGIN, WbemContext, WbemStatus,
 };
@@ -103,6 +103,73 @@ impl WmiClient {
             .call(InstanceEnum::OPNUM, &request.request(&orpc_this())?)
             .await?;
         self.enumerate(&InstanceEnum::response(&response)?, batch_size).await
+    }
+
+    /// Enumerates the subclasses of a class (`CreateClassEnum`); read the results with
+    /// [`QueryResults::next_page`].
+    pub async fn class_enum(&self, request: &ClassEnum, batch_size: u32) -> Result<QueryResults> {
+        let request = ClassEnum {
+            context: self.context_or_default(&request.context),
+            ..request.clone()
+        };
+        let response = self
+            .services
+            .call(ClassEnum::OPNUM, &request.request(&orpc_this())?)
+            .await?;
+        self.enumerate(&ClassEnum::response(&response)?, batch_size).await
+    }
+
+    /// The classes derived from `superclass` (all classes of the namespace when empty).
+    pub async fn classes(&self, superclass: &str) -> Result<Vec<ClassType>> {
+        let mut results = self.class_enum(&ClassEnum::new(superclass), 64).await?;
+        let mut classes = Vec::new();
+        while let Some(page) = results.next_page().await? {
+            classes.extend(page.objects.into_iter().filter_map(|unit| match unit.object.encoding {
+                Encoding::Class(class) => Some(class),
+                Encoding::Instance(_) => None,
+            }));
+        }
+        Ok(classes)
+    }
+
+    /// Opens a namespace relative to this one (`OpenNamespace`), such as `subnamespace`, as a new client on
+    /// the same DCOM connection.
+    pub async fn open_namespace(&self, namespace: &str) -> Result<Self> {
+        let request = OpenNamespace {
+            context: self.context.clone(),
+            ..OpenNamespace::new(namespace)
+        };
+        let response = self
+            .services
+            .call(OpenNamespace::OPNUM, &request.request(&orpc_this())?)
+            .await?;
+        let services = self.services.unmarshal(&OpenNamespace::response(&response)?).await?;
+        Ok(Self {
+            dcom: self.dcom.clone(),
+            services,
+            namespace: format!("{}\\{namespace}", self.namespace),
+            smart_enum: self.smart_enum,
+            context: self.context.clone(),
+        })
+    }
+
+    /// Subscribes to events (`ExecNotificationQuery`); read them with [`EventSubscription::next_events`].
+    pub async fn exec_notification_query(&self, query: &NotificationQuery) -> Result<EventSubscription> {
+        let query = NotificationQuery {
+            context: self.context_or_default(&query.context),
+            ..query.clone()
+        };
+        let response = self
+            .services
+            .call(NotificationQuery::OPNUM, &query.request(&orpc_this())?)
+            .await?;
+        let enumerator = self
+            .services
+            .unmarshal(&NotificationQuery::response(&response)?)
+            .await?;
+        Ok(EventSubscription {
+            enumerator: Some(enumerator),
+        })
     }
 
     /// All the instances of `class` and of its subclasses.
@@ -450,5 +517,36 @@ impl PendingCall {
     /// Releases the `IWbemCallResult`.
     pub async fn release(self) -> Result<()> {
         Ok(self.call_result.release().await?)
+    }
+}
+
+/// An event subscription: the `IEnumWbemClassObject` of an `ExecNotificationQuery`. The subscription lasts
+/// until [`EventSubscription::close`].
+#[derive(Debug)]
+pub struct EventSubscription {
+    enumerator: Option<ComObject>,
+}
+
+impl EventSubscription {
+    /// Waits at most `timeout` milliseconds for up to `max` events; returns the events received, possibly
+    /// none.
+    pub async fn next_events(&mut self, max: u32, timeout: i32) -> Result<Vec<EncodingUnit>> {
+        let Some(enumerator) = &self.enumerator else {
+            return Ok(Vec::new());
+        };
+        let mut paging = QueryEnumeration::new(max).with_timeout(timeout);
+        let Some(request) = paging.request(&orpc_this())? else {
+            return Ok(Vec::new());
+        };
+        let response = enumerator.call(QueryEnumeration::OPNUM, &request).await?;
+        Ok(paging.response(&response)?.objects)
+    }
+
+    /// Ends the subscription.
+    pub async fn close(&mut self) -> Result<()> {
+        if let Some(enumerator) = self.enumerator.take() {
+            enumerator.release().await?;
+        }
+        Ok(())
     }
 }

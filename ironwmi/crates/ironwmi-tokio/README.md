@@ -15,7 +15,9 @@ client.close().await?;
 network-optimized enumerator (`IWbemWCOSmartEnum`) when the server offers it (`QueryResults::is_smart`;
 `WmiClient::set_smart_enum(false)` turns it off), else through `IEnumWbemClassObject::Next`. Objects:
 `get_object`, `get_class`, `get_instance`, `instances`, `put_instance`, `delete_instance`, `put_class`,
-`delete_class`, and `exec_method`:
+`delete_class`, `classes` / `class_enum`, `open_namespace` (a client for a child namespace on the same
+connection), `exec_notification_query` (an `EventSubscription` whose `next_events` waits for events), and
+`exec_method`:
 
 ```rust,ignore
 let class = client.get_class("Win32_Process").await?;
@@ -35,8 +37,8 @@ Semisynchronous calls (`get_object_semisync`, `exec_method_semisync`, `put_insta
 
 Live tests (`tests/live.rs`: a query, paging, `Win32_Process.Create` and `Terminate`, `PutInstance` and
 `DeleteInstance` of a system environment variable, `CreateInstanceEnum`, the smart enumerator, a context
-selecting the 32-bit registry provider, semisynchronous calls, and `PutClass` / `DeleteClass` in a
-throwaway namespace) run when `IRONWMI_TEST_SERVER`, `IRONWMI_TEST_USER` and `IRONWMI_TEST_PASSWORD`
+selecting the 32-bit registry provider, semisynchronous calls, `PutClass` / `DeleteClass` in a
+throwaway namespace, `OpenNamespace` with `CreateClassEnum`, and a process creation event) run when `IRONWMI_TEST_SERVER`, `IRONWMI_TEST_USER` and `IRONWMI_TEST_PASSWORD`
 are set.
 
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/

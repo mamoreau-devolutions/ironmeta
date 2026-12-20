@@ -16,6 +16,7 @@ pub use calls::{
 pub use constants::*;
 pub use context::{ContextValue, WbemContext};
 pub use ironmsrpc_core::Uuid;
+pub use services::{NamespaceResponse, open_namespace_request};
 pub use services::{
     ObjectResponse, StatusResponse, call_result_request, class_object_interface, create_class_enum_request,
     create_instance_enum_request, decode_call_status, decode_result_object, decode_result_string, delete_class_request,
