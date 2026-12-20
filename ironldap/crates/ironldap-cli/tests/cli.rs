@@ -337,3 +337,22 @@ async fn start_with(directory: Directory) -> u16 {
     tokio::spawn(async move { server.listen(listener).await });
     port
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attribute_scoped_query() {
+    let port = start().await;
+    let url = format!("ldap://127.0.0.1:{port}/CN=Group,{BASE}?1.1?base?(objectClass=*)");
+    let output = run(args(&[
+        "search",
+        &url,
+        "--asq",
+        "member",
+        "-u",
+        "EXAMPLE\\admin",
+        "--auth",
+        "ntlm",
+    ]))
+    .await;
+    let expected: String = (0..5).map(|i| format!("dn: CN=User{i},{BASE}\n\n")).collect();
+    assert_eq!(stdout(&output), expected);
+}

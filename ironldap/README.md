@@ -75,7 +75,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 | `ironldap` | meta crate: re-exports the crates above |
 | `ironldap-server` | in-memory LDAP server for end-to-end tests of clients |
 | `ironldap-fuzzing` | fuzzing oracles: decoders, controls, filters and URLs, the test server (cargo-fuzz targets in `fuzz/`) |
-| `ironldap-cli` | `ironldap` command-line client: rootDSE, who am I, LDIF searches (paged, sorted, virtual list views, DirSync, referrals followed) and changes, ranged values, passwords |
+| `ironldap-cli` | `ironldap` command-line client: rootDSE, who am I, LDIF searches (paged, sorted, virtual list views, DirSync, attribute scoped queries, referrals followed) and changes, ranged values, passwords |
 
 ## License
 

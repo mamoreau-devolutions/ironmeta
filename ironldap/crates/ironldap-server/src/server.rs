@@ -4,8 +4,8 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ironldap_pdu::ad::{
-    DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_DIRSYNC_OID,
-    LDAP_SERVER_RANGE_OPTION_OID, UNICODE_PWD, decode_unicode_pwd,
+    Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_ASQ_OID,
+    LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_RANGE_OPTION_OID, UNICODE_PWD, decode_unicode_pwd,
 };
 use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
@@ -868,6 +868,35 @@ impl Connection<'_> {
                 )];
             }
         };
+        let asq = match find_control::<Asq>(controls) {
+            Ok(asq) => asq,
+            Err(error) => {
+                return vec![done(
+                    LdapResult::new(ResultCode::PROTOCOL_ERROR, error.to_string()),
+                    Vec::new(),
+                )];
+            }
+        };
+        // As on a domain controller, an attribute scoped query that cannot run fails the search, critical or
+        // not, with the reason in its response control.
+        if let Some(asq) = &asq {
+            let refusal = if request.scope == SearchScope::BaseObject {
+                self.server
+                    .read(|d| asq_refusal(d, &request.base_object, &asq.source_attribute))
+            } else {
+                Some(ResultCode::UNWILLING_TO_PERFORM)
+            };
+            if let Some(code) = refusal {
+                let controls = Control::from_value(&AsqResponse { result: code }, false)
+                    .into_iter()
+                    .collect();
+                let message = format!("attribute scoped query: {code}");
+                return vec![done(
+                    LdapResult::new(ResultCode::UNAVAILABLE_CRITICAL_EXTENSION, message),
+                    controls,
+                )];
+            }
+        }
         // A virtual list view needs a sort, and is a way of paging of its own.
         if let Some(vlv) = &vlv {
             let refusal = match (&sort, &paged) {
@@ -891,9 +920,15 @@ impl Connection<'_> {
         }
         let config = &self.server.config;
         let manage = controls.iter().any(|c| c.control_type == MANAGE_DSA_IT_OID);
-        let (entries, view, references) = match self
+        let asq_attribute = asq.as_ref().map(|asq| asq.source_attribute.as_str());
+        let Selection {
+            entries,
+            view,
+            references,
+            asq,
+        } = match self
             .server
-            .read(|d| self.select(d, request, sort.as_ref(), vlv.as_ref(), manage))
+            .read(|d| self.select(d, request, sort.as_ref(), vlv.as_ref(), manage, asq_attribute))
         {
             Ok(selected) => selected,
             Err(result) => return vec![done(result, Vec::new())],
@@ -906,8 +941,10 @@ impl Connection<'_> {
             };
             Control::from_value(&response, false)
         });
-        let sorted: Vec<Control> = match sorted.transpose() {
-            Ok(control) => control.into_iter().collect(),
+        // The response controls every answer carries: the sort's and the attribute scoped query's.
+        let asq = asq.map(|result| Control::from_value(&AsqResponse { result }, false));
+        let sorted: Vec<Control> = match sorted.transpose().and_then(|sort| Ok((sort, asq.transpose()?))) {
+            Ok((sort, asq)) => sort.into_iter().chain(asq).collect(),
             Err(error) => {
                 return vec![done(
                     LdapResult::new(ResultCode::OPERATIONS_ERROR, error.to_string()),
@@ -1130,6 +1167,7 @@ impl Connection<'_> {
         sort: Option<&SortRequest>,
         vlv: Option<&VlvRequest>,
         manage: bool,
+        asq: Option<&str>,
     ) -> Result<Selection, LdapResult> {
         let Some(base) = dn::normalize(&request.base_object) else {
             return Err(LdapResult::new(
@@ -1143,7 +1181,12 @@ impl Connection<'_> {
                 .then(|| self.project(&root, request))
                 .into_iter()
                 .collect();
-            return Ok((entries, None, Vec::new()));
+            return Ok(Selection {
+                entries,
+                view: None,
+                references: Vec::new(),
+                asq: None,
+            });
         }
         if !base.is_empty() && directory.entry_by_key(&base).is_none() {
             return Err(directory.no_such_object(&base, &request.base_object));
@@ -1158,7 +1201,30 @@ impl Connection<'_> {
         };
         let mut entries: Vec<&Entry> = Vec::new();
         let mut references = Vec::new();
-        for (key, entry) in directory.subtree(&base) {
+        // An attribute scoped query searches the entries that the base's attribute names instead of the
+        // subtree; one it names that the directory does not hold makes the result partial.
+        let mut asq_result = None;
+        if let Some(attribute) = asq {
+            let mut result = ResultCode::SUCCESS;
+            let named = directory
+                .entry_by_key(&base)
+                .map_or(&[][..], |entry| entry.values(attribute));
+            for value in named {
+                let entry = dn::normalize(&String::from_utf8_lossy(value)).and_then(|key| directory.entry_by_key(&key));
+                match entry {
+                    Some(entry) if matching::matches(&request.filter, entry) => entries.push(entry),
+                    Some(_) => {}
+                    None => result = ResultCode::AFFECTS_MULTIPLE_DSAS,
+                }
+            }
+            asq_result = Some(result);
+        }
+        let subtree = if asq.is_some() {
+            None
+        } else {
+            Some(directory.subtree(&base))
+        };
+        for (key, entry) in subtree.into_iter().flatten() {
             let below = dn::rdns(key).len() - depth;
             let in_scope = match request.scope {
                 SearchScope::BaseObject => below == 0,
@@ -1203,7 +1269,12 @@ impl Connection<'_> {
             _ => None,
         };
         let entries = entries.into_iter().map(|entry| self.project(entry, request)).collect();
-        Ok((entries, view, references))
+        Ok(Selection {
+            entries,
+            view,
+            references,
+            asq: asq_result,
+        })
     }
 
     /// The attributes of `entry` that the search asks for, cut to ranges of values.
@@ -1301,8 +1372,48 @@ fn reference_message(id: u32, uris: Vec<String>) -> LdapMessage {
     LdapMessage::new(id, ProtocolOp::SearchResultReference(SearchResultReference { uris }))
 }
 
-/// What a search selects: the entries, the virtual list view's response if any, and continuation references.
-type Selection = (Vec<SearchResultEntry>, Option<VlvResponse>, Vec<Vec<String>>);
+/// What a search selects.
+struct Selection {
+    entries: Vec<SearchResultEntry>,
+    /// The virtual list view's response, for a virtual list view.
+    view: Option<VlvResponse>,
+    /// Continuation references (RFC 3296).
+    references: Vec<Vec<String>>,
+    /// The result of an attribute scoped query, for one.
+    asq: Option<ResultCode>,
+}
+
+/// The attributes whose values are DNs, which an attribute scoped query may follow when an entry has no value.
+const DN_ATTRIBUTES: [&str; 8] = [
+    "member",
+    "memberOf",
+    "manager",
+    "directReports",
+    "managedBy",
+    "owner",
+    "seeAlso",
+    "distinguishedName",
+];
+
+/// Why an attribute scoped query on `attribute` of the entry at `base` cannot run: `invalidAttributeSyntax`
+/// when the attribute is not DN-valued (this server has no schema: it is DN-valued when every value of the
+/// entry is a DN, or, without values, when it is one of [`DN_ATTRIBUTES`]). `None` when it can run, or when the
+/// base does not exist, which the search reports.
+fn asq_refusal(directory: &Directory, base: &str, attribute: &str) -> Option<ResultCode> {
+    let entry = directory.entry_by_key(&dn::normalize(base)?)?;
+    let values = entry.values(attribute);
+    let dn_valued = if values.is_empty() {
+        DN_ATTRIBUTES.iter().any(|a| a.eq_ignore_ascii_case(attribute))
+    } else {
+        values.iter().all(|value| {
+            core::str::from_utf8(value)
+                .ok()
+                .and_then(dn::normalize)
+                .is_some_and(|key| !key.is_empty())
+        })
+    };
+    (!dn_valued).then_some(ResultCode::INVALID_ATTRIBUTE_SYNTAX)
+}
 
 /// The DN an operation acts on, which a referral object may hold elsewhere.
 fn target_dn(op: &ProtocolOp) -> Option<&str> {
@@ -1394,6 +1505,7 @@ fn is_supported(oid: &str) -> bool {
         VLV_REQUEST_OID,
         LDAP_SERVER_RANGE_OPTION_OID,
         LDAP_SERVER_DIRSYNC_OID,
+        LDAP_SERVER_ASQ_OID,
         MANAGE_DSA_IT_OID,
     ]
     .contains(&oid)
@@ -1549,6 +1661,7 @@ fn root_dse(directory: &Directory) -> Entry {
                 VLV_REQUEST_OID,
                 LDAP_SERVER_RANGE_OPTION_OID,
                 LDAP_SERVER_DIRSYNC_OID,
+                LDAP_SERVER_ASQ_OID,
                 MANAGE_DSA_IT_OID,
             ],
         ),

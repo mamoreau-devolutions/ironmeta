@@ -7,10 +7,10 @@ mod ldif;
 use std::process::ExitCode;
 
 use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
-use ironldap::pdu::ad::{DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse};
+use ironldap::pdu::ad::{Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse};
 use ironldap::pdu::controls::{SortKey, SortRequest, VlvRequest, VlvResponse, VlvTarget};
 use ironldap::pdu::{
-    Control, Filter, LdapUrl, PartialAttribute, SearchRequest, SearchResultEntry, SearchScope, find_control,
+    Control, Filter, LdapUrl, PartialAttribute, ResultCode, SearchRequest, SearchResultEntry, SearchScope, find_control,
 };
 use ironldap::tokio::{ClientCertificate, ReferralFollower, SearchItem};
 use ironldap::{Auth, Client, ClientConfig, TlsMode};
@@ -55,6 +55,8 @@ Options:
                            a virtual list view of the sorted results (needs --sort): <b> entries before the
                            target and <a> after it; the target is a 1-based position, or `=value` for the
                            first entry whose first sort key is at least the value
+      --asq <attribute>    an attribute scoped query (Active Directory): search the entries that a DN-valued
+                           attribute of the URL's DN names, such as the members of a group (scope base)
       --follow             follow referrals and continuation references, with the same credentials, and print
                            the entries of every server (not with --page, --vlv or --dirsync)
       --reset              passwd: reset the password instead of changing it
@@ -76,6 +78,7 @@ struct Args {
     reset: bool,
     verbose: bool,
     follow: bool,
+    asq: Option<String>,
 }
 
 fn read_file(path: &str) -> Result<Vec<u8>, String> {
@@ -102,6 +105,7 @@ fn parse_args() -> Result<Args, String> {
     let mut plain = false;
     let mut verbose = false;
     let mut follow = false;
+    let mut asq = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -135,6 +139,7 @@ fn parse_args() -> Result<Args, String> {
             "--reset" => reset = true,
             "--plain" => plain = true,
             "--follow" => follow = true,
+            "--asq" => asq = Some(value(&arg)?),
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => return Err(String::new()),
             _ if arg.starts_with('-') && arg.len() > 1 => return Err(format!("unknown option {arg}")),
@@ -222,6 +227,7 @@ fn parse_args() -> Result<Args, String> {
         reset,
         verbose,
         follow,
+        asq,
     })
 }
 
@@ -310,6 +316,12 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                 }
                 controls.push(Control::from_value(vlv, true).map_err(|e| format!("--vlv: {e}"))?);
             }
+            if let Some(attribute) = &args.asq {
+                let asq = Asq {
+                    source_attribute: attribute.clone(),
+                };
+                controls.push(Control::from_value(&asq, true).map_err(|e| format!("--asq: {e}"))?);
+            }
             if args.follow {
                 if args.page.is_some() || args.vlv.is_some() || args.dirsync.is_some() {
                     return Err(String::from("--follow does not go with --page, --vlv or --dirsync"));
@@ -374,9 +386,17 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                     while let Some(item) = search.next().await.map_err(error)? {
                         handle_item(item, &mut count, &mut references);
                     }
-                    let view = search.done().map(|done| find_control::<VlvResponse>(&done.controls));
+                    let done = search.done();
+                    let view = done.map(|done| find_control::<VlvResponse>(&done.controls));
                     if let Some(Ok(Some(view))) = view {
                         println!("# view: entry {} of {}", view.target_position, view.content_count);
+                    }
+                    // An attribute scoped query that could not see every entry says so in its response.
+                    let asq = done.map(|done| find_control::<AsqResponse>(&done.controls));
+                    if let Some(Ok(Some(asq))) = asq
+                        && asq.result != ResultCode::SUCCESS
+                    {
+                        println!("# asq: {}", asq.result);
                     }
                 }
             }

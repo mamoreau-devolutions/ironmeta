@@ -868,3 +868,103 @@ async fn dirsync_incremental_values() {
     assert_eq!(removed, expected);
     client.unbind().unwrap();
 }
+
+/// An attribute scoped query (`LDAP_SERVER_ASQ_OID`), as a domain controller answers it: the entries the
+/// group's `member` names, filtered and sorted like any search; a member the directory does not hold makes the
+/// result `affectsMultipleDSAs`; another scope or an attribute that is not DN-valued fails the search with
+/// `unavailableCriticalExtension`, the reason in the response control.
+#[tokio::test]
+async fn attribute_scoped_query() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::{Asq, AsqResponse};
+    use ironldap_pdu::controls::{SortKey, SortRequest};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let group = format!("CN=Group,{BASE}");
+    let user = |i: u32| format!("CN=User{i},CN=Users,{BASE}");
+    let asq = |attribute: &str| {
+        Control::from_value(
+            &Asq {
+                source_attribute: attribute.to_owned(),
+            },
+            true,
+        )
+        .unwrap()
+    };
+    let query = |scope: SearchScope, filter: &str, controls: Vec<Control>| {
+        let request = SearchRequest::new(&group, scope, Filter::parse(filter).unwrap()).with_attributes(["1.1"]);
+        let client = client.clone();
+        async move {
+            match client.search(request, controls).await.unwrap().collect().await {
+                Ok((entries, done)) => {
+                    let response: Option<AsqResponse> = ironldap_pdu::find_control(&done.controls).unwrap();
+                    Ok((
+                        entries.into_iter().map(|e| e.object_name).collect::<Vec<_>>(),
+                        response.map(|r| r.result),
+                    ))
+                }
+                Err(ironldap_tokio::Error::Operation { result, controls, .. }) => {
+                    let response: Option<AsqResponse> = ironldap_pdu::find_control(&controls).unwrap();
+                    Err((result.result_code, response.map(|r| r.result)))
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    };
+    let ok = Some(ResultCode::SUCCESS);
+
+    // The members, in the order of the attribute; then filtered (the enabled ones), and sorted.
+    let (members, result) = query(SearchScope::BaseObject, "(objectClass=*)", vec![asq("member")])
+        .await
+        .unwrap();
+    assert_eq!(members, (0..7).map(user).collect::<Vec<_>>());
+    assert_eq!(result, ok);
+    let sort = Control::from_value(
+        &SortRequest {
+            keys: vec![SortKey {
+                reverse_order: true,
+                ..SortKey::new("cn")
+            }],
+        },
+        false,
+    )
+    .unwrap();
+    let enabled = query(
+        SearchScope::BaseObject,
+        "(userAccountControl=512)",
+        vec![asq("member"), sort],
+    )
+    .await;
+    assert_eq!(enabled, Ok(([5, 3, 1].map(user).to_vec(), ok)));
+
+    // A member that is not in the directory: the others, and a partial result.
+    let modify = ModifyRequest {
+        object: group.clone(),
+        changes: vec![Change::new(
+            ModifyOperation::Add,
+            PartialAttribute::new("member", [format!("CN=Ghost,{BASE}")]),
+        )],
+    };
+    client.modify(modify, Vec::new()).await.unwrap();
+    let (members, result) = query(SearchScope::BaseObject, "(objectClass=*)", vec![asq("member")])
+        .await
+        .unwrap();
+    assert_eq!(members.len(), 7);
+    assert_eq!(result, Some(ResultCode::AFFECTS_MULTIPLE_DSAS));
+
+    // Refusals, whether the control is critical or not.
+    let refused = |code| Err((ResultCode::UNAVAILABLE_CRITICAL_EXTENSION, Some(code)));
+    let one_level = query(SearchScope::SingleLevel, "(objectClass=*)", vec![asq("member")]).await;
+    assert_eq!(one_level, refused(ResultCode::UNWILLING_TO_PERFORM));
+    let not_dn = query(SearchScope::BaseObject, "(objectClass=*)", vec![asq("objectClass")]).await;
+    assert_eq!(not_dn, refused(ResultCode::INVALID_ATTRIBUTE_SYNTAX));
+    let mut optional = asq("objectClass");
+    optional.criticality = false;
+    let not_dn = query(SearchScope::BaseObject, "(objectClass=*)", vec![optional]).await;
+    assert_eq!(not_dn, refused(ResultCode::INVALID_ATTRIBUTE_SYNTAX));
+    // A DN-valued attribute the entry does not have: no entries.
+    let managers = query(SearchScope::BaseObject, "(objectClass=*)", vec![asq("managedBy")]).await;
+    assert_eq!(managers, Ok((Vec::new(), ok)));
+    client.unbind().unwrap();
+}

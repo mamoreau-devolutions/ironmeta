@@ -731,3 +731,118 @@ async fn dirsync_incremental_values() {
     );
     assert_eq!(group(&removed), [(String::from("member;range=0-0"), vec![member])]);
 }
+
+/// An attribute scoped query (`LDAP_SERVER_ASQ_OID`) on a domain controller, on a group the test creates (and
+/// deletes) with the test user as its member: a base search of the group with `member` returns the member's
+/// entry, filtered by the search's filter. A critical ASQ with another scope, or on an attribute that is not
+/// DN-valued, fails the whole search with `unavailableCriticalExtension` and no ASQ response control. Every
+/// check runs after the group is deleted.
+#[tokio::test]
+async fn attribute_scoped_query() {
+    use ironldap_pdu::ad::{Asq, AsqResponse};
+    use ironldap_pdu::{Control, ResultCode};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let account = lab
+        .user
+        .rsplit_once('\\')
+        .map_or(lab.user.as_str(), |(_, u)| u)
+        .to_owned();
+    let request = SearchRequest::new(
+        &base,
+        SearchScope::WholeSubtree,
+        format!("(sAMAccountName={account})").parse::<Filter>().unwrap(),
+    )
+    .with_attributes(["1.1"]);
+    let (users, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let member = users[0].object_name.clone();
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("ildasq{}", stamp % 1_000_000_000);
+    let dn = format!("CN={name},CN=Users,{base}");
+    let add = ironldap_pdu::AddRequest {
+        entry: dn.clone(),
+        attributes: vec![
+            ironldap_pdu::PartialAttribute::new("objectClass", ["group"]),
+            ironldap_pdu::PartialAttribute::new("sAMAccountName", [name.as_str()]),
+            ironldap_pdu::PartialAttribute::new("description", ["ironldap ASQ test"]),
+            ironldap_pdu::PartialAttribute::new("member", [member.as_str()]),
+        ],
+    };
+    client.add(add, Vec::new()).await.unwrap();
+    // A query: its entries' DNs and the ASQ response, or the result code and the controls of its failure.
+    type Outcome = Result<(Vec<String>, Option<AsqResponse>), (ResultCode, Option<AsqResponse>)>;
+    let query = |scope: SearchScope, filter: &str, attribute: &str, critical: bool| {
+        let request = SearchRequest::new(&dn, scope, filter.parse::<Filter>().unwrap()).with_attributes(["1.1"]);
+        let control = Control::from_value(
+            &Asq {
+                source_attribute: attribute.to_owned(),
+            },
+            critical,
+        )
+        .unwrap();
+        let client = client.clone();
+        async move {
+            let outcome: Outcome = match client.search(request, vec![control]).await {
+                Ok(search) => match search.collect().await {
+                    Ok((entries, done)) => Ok((
+                        entries.into_iter().map(|e| e.object_name).collect(),
+                        ironldap_pdu::find_control(&done.controls).unwrap(),
+                    )),
+                    Err(ironldap_tokio::Error::Operation { result, controls, .. }) => {
+                        Err((result.result_code, ironldap_pdu::find_control(&controls).unwrap()))
+                    }
+                    Err(error) => panic!("{error}"),
+                },
+                Err(error) => panic!("{error}"),
+            };
+            outcome
+        }
+    };
+    let members = query(SearchScope::BaseObject, "(objectClass=*)", "member", true).await;
+    let filtered = query(SearchScope::BaseObject, "(cn=ironldap-nobody)", "member", true).await;
+    let one_level = query(SearchScope::SingleLevel, "(objectClass=*)", "member", true).await;
+    let not_dn = query(SearchScope::BaseObject, "(objectClass=*)", "description", true).await;
+    let not_dn_optional = query(SearchScope::BaseObject, "(objectClass=*)", "description", false).await;
+    let one_level_optional = query(SearchScope::SingleLevel, "(objectClass=*)", "member", false).await;
+    client.delete(&dn, Vec::new()).await.unwrap();
+    client.unbind().unwrap();
+
+    let success = Some(AsqResponse {
+        result: ResultCode::SUCCESS,
+    });
+    assert_eq!(members, Ok((vec![member], success)));
+    assert_eq!(filtered, Ok((Vec::new(), success)));
+    let refused = |code| {
+        Err((
+            ResultCode::UNAVAILABLE_CRITICAL_EXTENSION,
+            Some(AsqResponse { result: code }),
+        ))
+    };
+    assert_eq!(one_level, refused(ResultCode::UNWILLING_TO_PERFORM));
+    assert_eq!(not_dn, refused(ResultCode::INVALID_ATTRIBUTE_SYNTAX));
+    assert_eq!(
+        not_dn_optional,
+        refused(ResultCode::INVALID_ATTRIBUTE_SYNTAX),
+        "not DN-valued, not critical"
+    );
+    assert_eq!(
+        one_level_optional,
+        refused(ResultCode::UNWILLING_TO_PERFORM),
+        "one level, not critical"
+    );
+}
