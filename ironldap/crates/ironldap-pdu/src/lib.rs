@@ -1,1 +1,29 @@
 #![doc = include_str!("../README.md")]
+
+pub mod ad;
+mod common;
+pub mod controls;
+pub mod extended;
+mod filter;
+mod message;
+mod ops;
+mod result;
+
+pub use common::MAX_INT;
+pub use controls::{Control, ControlValue, find_control};
+pub use extended::{ExtendedRequest, ExtendedResponse, IntermediateResponse};
+pub use filter::{
+    AttributeValueAssertion, Filter, FilterParseError, MAX_FILTER_DEPTH, MatchingRuleAssertion, Substring,
+    SubstringFilter,
+};
+pub use ironldap_core::{
+    Decode, DecodeError, DecodeErrorKind, DecodeResult, Encode, EncodeError, EncodeResult, ReadCursor, WriteBuf,
+    decode_exact, encode_vec,
+};
+pub use message::{LdapMessage, ProtocolOp, message_len};
+pub use ops::{
+    AbandonRequest, AddRequest, Attribute, Authentication, BindRequest, BindResponse, Change, CompareRequest,
+    DelRequest, DerefAliases, ModifyDnRequest, ModifyOperation, ModifyRequest, PartialAttribute, SaslCredentials,
+    SearchRequest, SearchResultEntry, SearchResultReference, SearchScope,
+};
+pub use result::{LdapResult, ResultCode};

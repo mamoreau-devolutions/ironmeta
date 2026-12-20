@@ -10,8 +10,6 @@ repository.workspace = true
 authors.workspace = true
 keywords = ["ldap", "active-directory", "directory", "protocol"]
 categories = ["network-programming", "authentication"]
-# Not published until there is an implementation.
-publish = false
 
 [lib]
 doctest = false

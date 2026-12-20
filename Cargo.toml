@@ -50,6 +50,9 @@ ironmsrpc-pdu = { path = "ironmsrpc/crates/ironmsrpc-pdu", version = "0.1.0" }
 # == ironssh == #
 ironssh-core = { path = "ironssh/crates/ironssh-core", version = "0.1.0" }
 
+# == ironldap == #
+ironldap-core = { path = "ironldap/crates/ironldap-core", version = "0.1.0" }
+
 # == ironldap, ironmsrpc, ironwmi, ironssh == #
 # Skeletons: their crates are added here once one of them depends on another.
 

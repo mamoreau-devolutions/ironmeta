@@ -1,11 +1,26 @@
 # ironldap-pdu
 
-LDAPv3 messages ([RFC 4511]): requests, responses, search filters, controls and extended operations,
-including the Active Directory controls of [MS-ADTS].
+LDAPv3 messages ([RFC 4511]) and the Active Directory controls of [MS-ADTS], encoded and decoded with the
+BER primitives of `ironldap-core`.
+
+- `LdapMessage` and `ProtocolOp`: every operation of RFC 4511 (bind, unbind, search and its results,
+  modify, add, delete, modify DN, compare, abandon, extended and intermediate responses), with
+  `LdapResult` and `ResultCode`. Bind requests also carry the Sicily choices Active Directory uses for NTLM.
+- `message_len`: the size of the next message from its header, for stream readers.
+- `Filter`: search filters, on the wire and in their string form ([RFC 4515]) with `Filter::parse` and
+  `Display`.
+- `controls`: `Control`, the `ControlValue` trait that types the value of a control, and paged results
+  ([RFC 2696]), server-side sorting ([RFC 2891]), virtual list views, ManageDsaIT, proxied authorization
+  and assertion.
+- `ad`: the `LDAP_SERVER_*` controls of [MS-ADTS] 3.1.1.3.4.1 (SD flags, show deleted and recycled,
+  DirSync, extended DN, search options, tree delete, ASQ, quota, policy hints, search hints, …).
+- `extended`: StartTLS, "Who am I?", fast bind, TTL refresh, batched requests, password modify, cancel,
+  and the Notice of Disconnection.
 
 This crate performs no I/O.
 
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
+[RFC 4515]: https://www.rfc-editor.org/rfc/rfc4515
+[RFC 2696]: https://www.rfc-editor.org/rfc/rfc2696
+[RFC 2891]: https://www.rfc-editor.org/rfc/rfc2891
 [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
-
-Not implemented yet.
