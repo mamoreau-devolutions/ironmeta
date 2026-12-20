@@ -1,14 +1,21 @@
 # ironldap-cli
 
-`ironldap`, a small LDAP command-line client on top of the `ironldap` crates: the rootDSE, "Who am I?",
-searches printed as LDIF (paged, sorted on the server, as a virtual list view, or as a DirSync of what changed
-since a saved cookie, on request, with referrals and continuation references followed to other servers with
-`--follow`, or of the entries a DN-valued attribute names with `--asq`; with extended DNs through `--extended-dn`, deleted objects included with `--show-deleted`, or kept open
-to print changes as they happen with `--notify`; `--domain-scope` and `--phantom-root` set Active Directory's search
-options), every value of a large attribute through ranged retrieval, the
-change records of an LDIF file (RFC 2849: add, delete, modify, modrdn) applied in order (deletes of whole subtrees with
-`--tree-delete`, modifies that tolerate existing or missing values with `--permissive`), and Active Directory
-password changes and resets.
+`ironldap`, a small LDAP command-line client on top of the `ironldap` crates:
+
+- `rootdse` and `whoami` (the identity the server sees).
+- `search`, printed as LDIF: paged (`--page`), sorted on the server, as a virtual list view, or as a DirSync
+  of what changed since a saved cookie (`--dirsync`); kept open to print changes as they happen (`--notify`);
+  over the entries a DN-valued attribute names (`--asq`); with extended DNs (`--extended-dn`), deleted
+  objects (`--show-deleted`), Active Directory's search options (`--domain-scope`, `--phantom-root`), and
+  referrals and continuation references followed to other servers (`--follow`).
+- `values`: every value of a large attribute, through ranged retrieval.
+- `modify`: the change records of an LDIF file (RFC 2849: add, delete, modify, modrdn), applied in order;
+  deletes of whole subtrees with `--tree-delete`, modifies that tolerate existing or missing values with
+  `--permissive`.
+- `passwd`: Active Directory password changes and resets (`--reset`, with the history enforced by
+  `--policy-hints`).
+- `refresh`: the time to live of a dynamic object (RFC 2589).
+
 The server, base, attributes, scope and filter come from an LDAP URL (RFC 4516).
 
 ```sh
@@ -19,6 +26,7 @@ ironldap values 'ldap://dc.example.com/CN=Domain Users,CN=Users,DC=example,DC=co
 ironldap whoami ldap://dc.example.com --auth negotiate                # as the current Windows user
 ironldap modify ldaps://dc.example.com changes.ldif -u 'EXAMPLE\alice'
 IRONLDAP_NEW_PASSWORD=… ironldap passwd 'ldap://dc.example.com/CN=Alice,CN=Users,DC=example,DC=com' -u 'EXAMPLE\alice'
+ironldap refresh 'ldap://dc.example.com/CN=Session,CN=Users,DC=example,DC=com' 3600 -u 'EXAMPLE\alice'
 ```
 
 Binds: anonymous, simple, `GSS-SPNEGO` (Negotiate, NTLM or Kerberos), `GSSAPI`, Sicily NTLM and `EXTERNAL`

@@ -8,12 +8,13 @@ use std::process::ExitCode;
 
 use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
 use ironldap::pdu::ad::{
-    Asq, AsqResponse, DirSyncFlags, ExtendedDn, ExtendedDnFormat, Notification, PermissiveModify, SearchOptions,
-    SearchOptionsFlags, ShowDeleted, TreeDelete,
+    Asq, AsqResponse, DirSyncFlags, ExtendedDn, ExtendedDnFormat, Notification, PermissiveModify, PolicyHints,
+    SearchOptions, SearchOptionsFlags, ShowDeleted, TreeDelete,
 };
 use ironldap::pdu::controls::{SortKey, SortRequest, VlvRequest, VlvResponse, VlvTarget};
 use ironldap::pdu::{
-    Control, Filter, LdapUrl, PartialAttribute, ResultCode, SearchRequest, SearchResultEntry, SearchScope, find_control,
+    Control, Filter, LdapUrl, ModifyRequest, PartialAttribute, ResultCode, SearchRequest, SearchResultEntry,
+    SearchScope, find_control,
 };
 use ironldap::tokio::{ClientCertificate, ReferralFollower, SearchItem};
 use ironldap::{Auth, Client, ClientConfig, TlsMode};
@@ -34,6 +35,8 @@ Commands:
   passwd               set the Active Directory password of the URL's entry to $IRONLDAP_NEW_PASSWORD: a
                        change from the bind password (your own), or with --reset a reset (needs the right);
                        the connection must be encrypted (TLS, or the default sealing layer)
+  refresh <seconds>    refresh the time to live of the URL's dynamic object (RFC 2589) and print the
+                       time to live the server granted
 
 Options:
   -u, --user <user>        user name: a DN for simple binds, DOMAIN\\user or user@REALM otherwise
@@ -70,6 +73,7 @@ Options:
       --follow             follow referrals and continuation references, with the same credentials, and print
                            the entries of every server (not with --page, --vlv or --dirsync)
       --reset              passwd: reset the password instead of changing it
+      --policy-hints       passwd --reset: enforce the password history and age (Active Directory)
       --tree-delete        modify: a delete removes the entry's whole subtree (Active Directory)
       --permissive         modify: adding a value an attribute has, or deleting one it lacks, is no error
                            (Active Directory)
@@ -89,6 +93,7 @@ struct Args {
     /// The bind password: the old password for `passwd`.
     password: String,
     reset: bool,
+    policy_hints: bool,
     verbose: bool,
     follow: bool,
     asq: Option<String>,
@@ -120,6 +125,7 @@ fn parse_args() -> Result<Args, String> {
     let mut page = None;
     let mut sort = Vec::new();
     let mut reset = false;
+    let mut policy_hints = false;
     let mut vlv = None;
     let mut dirsync = None;
     let mut plain = false;
@@ -164,6 +170,7 @@ fn parse_args() -> Result<Args, String> {
             "--vlv" => vlv = Some(parse_vlv(&value(&arg)?)?),
             "--dirsync" => dirsync = Some(value(&arg)?),
             "--reset" => reset = true,
+            "--policy-hints" => policy_hints = true,
             "--plain" => plain = true,
             "--follow" => follow = true,
             "--asq" => asq = Some(value(&arg)?),
@@ -259,6 +266,7 @@ fn parse_args() -> Result<Args, String> {
         dirsync,
         password,
         reset,
+        policy_hints,
         verbose,
         follow,
         asq,
@@ -473,6 +481,19 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
             }
             eprintln!("{} values", values.len());
         }
+        "refresh" => {
+            let ttl = args
+                .attribute
+                .as_deref()
+                .and_then(|ttl| ttl.parse::<u32>().ok())
+                .ok_or("refresh needs a time to live in seconds")?;
+            let dn = args.url.dn.as_str();
+            if dn.is_empty() {
+                return Err(String::from("refresh needs the DN of the dynamic object in the URL"));
+            }
+            let granted = client.ttl_refresh(dn, ttl).await.map_err(error)?;
+            println!("{granted}");
+        }
         "passwd" => {
             let new_password = std::env::var("IRONLDAP_NEW_PASSWORD")
                 .map_err(|_| "passwd takes the new password from $IRONLDAP_NEW_PASSWORD")?;
@@ -481,7 +502,15 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                 return Err(String::from("passwd needs the DN of the account in the URL"));
             }
             if args.reset {
-                client.reset_password(dn, &new_password).await.map_err(error)?;
+                let request = ModifyRequest::reset_password(dn, &new_password);
+                let mut controls = Vec::new();
+                if args.policy_hints {
+                    let hints = PolicyHints {
+                        flags: PolicyHints::ENFORCE,
+                    };
+                    controls.push(Control::from_value(&hints, true).map_err(|e| format!("--policy-hints: {e}"))?);
+                }
+                client.modify(request, controls).await.map_err(error)?;
                 println!("reset the password of {dn}");
             } else {
                 client

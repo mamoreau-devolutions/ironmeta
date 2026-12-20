@@ -484,3 +484,40 @@ async fn phantom_root() {
     let found = stdout(&search(&["--phantom-root", "--domain-scope"]).await);
     assert!(found.contains(&format!("dn: CN=User1,{BASE}\n")), "{found}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_and_policy_hints() {
+    let port = start().await;
+    let server = format!("ldap://127.0.0.1:{port}/");
+    let user = ["-u", "EXAMPLE\\admin", "--auth", "ntlm"];
+    let dynamic = format!("CN=Dynamic,{BASE}");
+    let add =
+        format!("dn: {dynamic}\nchangetype: add\nobjectClass: contact\nobjectClass: dynamicObject\nentryTTL: 1000\n");
+    let mut modify = args(&["modify", &server, "-"]);
+    modify.extend(args(&user));
+    assert!(run_with_input(modify, add).await.status.success());
+
+    let refresh = |ttl: &str| {
+        let mut command = args(&["refresh", &format!("ldap://127.0.0.1:{port}/{dynamic}"), ttl]);
+        command.extend(args(&user));
+        run(command)
+    };
+    assert_eq!(stdout(&refresh("5000").await), "5000\n");
+    assert_eq!(stdout(&refresh("1").await), "900\n");
+    let mut static_entry = args(&["refresh", &format!("ldap://127.0.0.1:{port}/CN=Group,{BASE}"), "1000"]);
+    static_entry.extend(args(&user));
+    let refused = run(static_entry).await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("objectClassViolation"));
+
+    // The test server keeps no password history: the hints are taken, and the reset goes through.
+    let mut passwd = args(&[
+        "passwd",
+        &format!("ldap://127.0.0.1:{port}/CN=Admin,{BASE}"),
+        "--reset",
+        "--policy-hints",
+    ]);
+    passwd.extend(args(&user));
+    let output = run_with(passwd, PASSWORD, PASSWORD).await;
+    assert_eq!(stdout(&output), format!("reset the password of CN=Admin,{BASE}\n"));
+}
