@@ -9,8 +9,9 @@ Part of the Security Account Manager Remote Protocol ([MS-SAMR], interface `samr
 `SamrOpenGroup`, `SamrQueryInformationGroup`, `SamrGetMembersInGroup`, `SamrOpenAlias`,
 `SamrQueryInformationAlias`, `SamrGetMembersInAlias`, `SamrGetAliasMembership`, and to manage accounts
 `SamrCreateUser2InDomain` (a new account is disabled, without a password), `SamrSetInformationUser2` (full name,
-description, account control), `SamrDeleteUser`, `SamrCreateAliasInDomain`, `SamrAddMemberToAlias`,
-`SamrRemoveMemberFromAlias` and `SamrDeleteAlias`, with `RPC_SID` and the well-known RIDs.
+description, account control), `SamrDeleteUser`, `SamrCreateAliasInDomain`, `SamrSetInformationAlias` (name,
+description), `SamrAddMemberToAlias`, `SamrRemoveMemberFromAlias` and `SamrDeleteAlias`, with `RPC_SID` and the
+well-known RIDs.
 
 The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
 default), `SamClient` makes the calls on an `ironmsrpc-tokio` connection, usually the `\PIPE\samr` named pipe.

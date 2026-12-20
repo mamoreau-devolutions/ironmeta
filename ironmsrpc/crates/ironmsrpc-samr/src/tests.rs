@@ -253,3 +253,16 @@ fn set_user_information() {
     let stub = set_information_user2_stub(NdrSyntax::Ndr20, &user, &UserInfoUpdate::AdminComment("x".into())).unwrap();
     assert_eq!(&stub[20..24], &[13, 0, 13, 0]);
 }
+
+#[test]
+fn set_alias_information() {
+    use crate::{AliasInfoUpdate, set_information_alias_stub};
+
+    let alias = ContextHandle::default();
+    let stub =
+        set_information_alias_stub(NdrSyntax::Ndr20, &alias, &AliasInfoUpdate::AdminComment("x".into())).unwrap();
+    // The class, then the union's discriminant: AliasAdminCommentInformation (3).
+    assert_eq!(&stub[20..24], &[3, 0, 3, 0]);
+    let stub = set_information_alias_stub(NdrSyntax::Ndr20, &alias, &AliasInfoUpdate::Name("x".into())).unwrap();
+    assert_eq!(&stub[20..24], &[2, 0, 2, 0]);
+}

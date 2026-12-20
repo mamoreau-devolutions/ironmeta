@@ -6,8 +6,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ironmsrpc_samr::{
-    DomainInfoBuffer, PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, RpcUnicodeString, SAMR, SamClient, UserInfoUpdate,
-    access, account, domain_information_class, rid, sid_type, status, user_account_control,
+    AliasInfoUpdate, DomainInfoBuffer, PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, RpcUnicodeString, SAMR, SamClient,
+    UserInfoUpdate, access, account, domain_information_class, rid, sid_type, status, user_account_control,
 };
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{Error, PipeTransport, RpcClient, smb};
@@ -292,10 +292,28 @@ async fn create_and_delete_a_user() {
         .create_alias(
             &domain,
             &format!("{name}a"),
-            access::ALIAS_ADD_MEMBER | access::ALIAS_REMOVE_MEMBER | access::ALIAS_LIST_MEMBERS | access::DELETE,
+            access::ALIAS_ADD_MEMBER
+                | access::ALIAS_REMOVE_MEMBER
+                | access::ALIAS_LIST_MEMBERS
+                | access::ALIAS_READ_INFORMATION
+                | access::ALIAS_WRITE_ACCOUNT
+                | access::DELETE,
         )
         .await
         .expect("SamrCreateAliasInDomain");
+    let renamed = sam
+        .set_alias_information(
+            &alias,
+            &AliasInfoUpdate::Name(RpcUnicodeString::from(format!("{name}b").as_str())),
+        )
+        .await;
+    let described = sam
+        .set_alias_information(
+            &alias,
+            &AliasInfoUpdate::AdminComment(RpcUnicodeString::from("ironmsrpc alias")),
+        )
+        .await;
+    let alias_information = sam.alias_information(&alias).await;
     let added = sam.add_alias_member(&alias, &user_sid).await;
     let members = sam.alias_members(&alias).await;
     let membership = sam.alias_membership(&domain, std::slice::from_ref(&user_sid)).await;
@@ -305,6 +323,11 @@ async fn create_and_delete_a_user() {
     // Delete before checking, so that a failed check leaves nothing behind.
     sam.delete_alias(&alias).await.expect("SamrDeleteAlias");
     sam.delete_user(&user).await.expect("SamrDeleteUser");
+    renamed.expect("SamrSetInformationAlias name");
+    described.expect("SamrSetInformationAlias comment");
+    let alias_information = alias_information.expect("SamrQueryInformationAlias");
+    assert_eq!(alias_information.name.0, Some(format!("{name}b")));
+    assert_eq!(alias_information.admin_comment.0.as_deref(), Some("ironmsrpc alias"));
     added.expect("SamrAddMemberToAlias");
     assert_eq!(members.expect("SamrGetMembersInAlias"), std::slice::from_ref(&user_sid));
     assert_eq!(membership.expect("SamrGetAliasMembership"), [alias_rid]);

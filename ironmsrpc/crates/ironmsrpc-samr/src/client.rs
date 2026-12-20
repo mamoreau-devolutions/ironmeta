@@ -5,24 +5,24 @@ use ironmsrpc_ndr::{ContextHandle, NdrSyntax, RpcSid};
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    AliasGeneralInformation, AliasInfoBuffer, DomainInfoBuffer, Entry, EnumerationResponse, GroupGeneralInformation,
-    GroupInfoBuffer, GroupMembership, LookedUp, OPNUM_ADD_MEMBER_TO_ALIAS, OPNUM_CLOSE_HANDLE, OPNUM_CONNECT,
-    OPNUM_CREATE_ALIAS_IN_DOMAIN, OPNUM_CREATE_USER2_IN_DOMAIN, OPNUM_DELETE_ALIAS, OPNUM_DELETE_USER,
+    AliasGeneralInformation, AliasInfoBuffer, AliasInfoUpdate, DomainInfoBuffer, Entry, EnumerationResponse,
+    GroupGeneralInformation, GroupInfoBuffer, GroupMembership, LookedUp, OPNUM_ADD_MEMBER_TO_ALIAS, OPNUM_CLOSE_HANDLE,
+    OPNUM_CONNECT, OPNUM_CREATE_ALIAS_IN_DOMAIN, OPNUM_CREATE_USER2_IN_DOMAIN, OPNUM_DELETE_ALIAS, OPNUM_DELETE_USER,
     OPNUM_ENUMERATE_ALIASES_IN_DOMAIN, OPNUM_ENUMERATE_DOMAINS_IN_SAM_SERVER, OPNUM_ENUMERATE_GROUPS_IN_DOMAIN,
     OPNUM_ENUMERATE_USERS_IN_DOMAIN, OPNUM_GET_ALIAS_MEMBERSHIP, OPNUM_GET_GROUPS_FOR_USER, OPNUM_GET_MEMBERS_IN_ALIAS,
     OPNUM_GET_MEMBERS_IN_GROUP, OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER, OPNUM_LOOKUP_IDS_IN_DOMAIN,
     OPNUM_LOOKUP_NAMES_IN_DOMAIN, OPNUM_OPEN_ALIAS, OPNUM_OPEN_DOMAIN, OPNUM_OPEN_GROUP, OPNUM_OPEN_USER,
     OPNUM_QUERY_INFORMATION_ALIAS, OPNUM_QUERY_INFORMATION_DOMAIN2, OPNUM_QUERY_INFORMATION_GROUP,
-    OPNUM_QUERY_INFORMATION_USER2, OPNUM_REMOVE_MEMBER_FROM_ALIAS, OPNUM_SET_INFORMATION_USER2, SAMR,
-    UserAllInformation, UserInfoUpdate, alias_member_stub, connect_stub, create_alias_response, create_alias_stub,
-    create_user2_response, create_user2_stub, enumerate_domains_stub, enumerate_stub, enumerate_users_stub,
-    get_alias_membership_response, get_alias_membership_stub, get_groups_for_user_response,
-    get_members_in_alias_response, get_members_in_group_response, handle_response, handle_stub, lookup_domain_response,
-    lookup_domain_stub, lookup_ids_response, lookup_ids_stub, lookup_names_response, lookup_names_stub,
-    open_account_stub, open_domain_stub, open_user_stub, query_general_information_stub,
-    query_information_alias_response, query_information_domain2_response, query_information_domain2_stub,
-    query_information_group_response, query_information_user2_response, query_information_user2_stub,
-    set_information_user2_stub, status, status_response,
+    OPNUM_QUERY_INFORMATION_USER2, OPNUM_REMOVE_MEMBER_FROM_ALIAS, OPNUM_SET_INFORMATION_ALIAS,
+    OPNUM_SET_INFORMATION_USER2, SAMR, UserAllInformation, UserInfoUpdate, alias_member_stub, connect_stub,
+    create_alias_response, create_alias_stub, create_user2_response, create_user2_stub, enumerate_domains_stub,
+    enumerate_stub, enumerate_users_stub, get_alias_membership_response, get_alias_membership_stub,
+    get_groups_for_user_response, get_members_in_alias_response, get_members_in_group_response, handle_response,
+    handle_stub, lookup_domain_response, lookup_domain_stub, lookup_ids_response, lookup_ids_stub,
+    lookup_names_response, lookup_names_stub, open_account_stub, open_domain_stub, open_user_stub,
+    query_general_information_stub, query_information_alias_response, query_information_domain2_response,
+    query_information_domain2_stub, query_information_group_response, query_information_user2_response,
+    query_information_user2_stub, set_information_alias_stub, set_information_user2_stub, status, status_response,
 };
 
 /// How much an enumeration call asks for at once.
@@ -418,5 +418,16 @@ impl<T: Transport> SamClient<T> {
             })
             .await?;
         check("SamrSetInformationUser2", status_response(syntax, &stub)?)
+    }
+
+    /// `SamrSetInformationAlias`: renames an alias or changes its description, with
+    /// [`ALIAS_WRITE_ACCOUNT`](crate::access::ALIAS_WRITE_ACCOUNT) access.
+    pub async fn set_alias_information(&self, alias: &ContextHandle, update: &AliasInfoUpdate) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_SET_INFORMATION_ALIAS, |s| {
+                set_information_alias_stub(s, alias, update)
+            })
+            .await?;
+        check("SamrSetInformationAlias", status_response(syntax, &stub)?)
     }
 }

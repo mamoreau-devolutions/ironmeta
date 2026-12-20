@@ -49,6 +49,7 @@ pub const OPNUM_DELETE_ALIAS: u16 = 30;
 pub const OPNUM_ADD_MEMBER_TO_ALIAS: u16 = 31;
 pub const OPNUM_REMOVE_MEMBER_FROM_ALIAS: u16 = 32;
 pub const OPNUM_SET_INFORMATION_USER2: u16 = 58;
+pub const OPNUM_SET_INFORMATION_ALIAS: u16 = 29;
 
 /// Access rights ([MS-SAMR] 2.2.1).
 pub mod access {
@@ -68,6 +69,7 @@ pub mod access {
     pub const GROUP_LIST_MEMBERS: u32 = 0x0010;
     pub const GROUP_READ_INFORMATION: u32 = 0x0001;
     pub const ALIAS_READ_INFORMATION: u32 = 0x0008;
+    pub const ALIAS_WRITE_ACCOUNT: u32 = 0x0010;
     pub const ALIAS_LIST_MEMBERS: u32 = 0x0004;
     pub const DOMAIN_CREATE_USER: u32 = 0x0010;
     pub const DOMAIN_CREATE_ALIAS: u32 = 0x0040;
@@ -927,6 +929,40 @@ pub fn set_information_user2_stub(
     };
     let mut e = NdrEncoder::new(syntax);
     e.write_value(user)?;
+    e.write_value(&NdrEnum(class))?;
+    e.write_value(update)?;
+    Ok(e.into_inner())
+}
+
+ndr_union! {
+    /// The arms of `SAMPR_ALIAS_INFO_BUFFER` this crate writes with `SamrSetInformationAlias`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum AliasInfoUpdate: NdrEnum {
+        /// `AliasNameInformation`: renames the alias.
+        2 => Name(RpcUnicodeString),
+        /// `AliasAdminCommentInformation`: the description.
+        3 => AdminComment(RpcUnicodeString),
+    }
+}
+
+impl Default for AliasInfoUpdate {
+    fn default() -> Self {
+        Self::AdminComment(RpcUnicodeString::default())
+    }
+}
+
+/// `SamrSetInformationAlias` request.
+pub fn set_information_alias_stub(
+    syntax: NdrSyntax,
+    alias: &ContextHandle,
+    update: &AliasInfoUpdate,
+) -> EncodeResult<Vec<u8>> {
+    let class = match update {
+        AliasInfoUpdate::Name(_) => 2,
+        AliasInfoUpdate::AdminComment(_) => 3,
+    };
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(alias)?;
     e.write_value(&NdrEnum(class))?;
     e.write_value(update)?;
     Ok(e.into_inner())
