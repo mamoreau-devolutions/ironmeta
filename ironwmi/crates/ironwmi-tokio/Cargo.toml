@@ -1,0 +1,22 @@
+[package]
+name = "ironwmi-tokio"
+version = "0.1.0"
+readme = "README.md"
+description = "Tokio driver for IronWMI: WMI over DCOM and over WinRM"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["wmi", "cim", "dcom", "windows", "protocol"]
+categories = ["network-programming"]
+# Not published until there is an implementation.
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "ironssh-crypto"
+version = "0.1.0"
+readme = "README.md"
+description = "SSH key exchange, host keys, ciphers and MACs"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["ssh", "sftp", "remote", "network", "protocol"]
+categories = ["network-programming", "cryptography"]
+# Not published until there is an implementation.
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true

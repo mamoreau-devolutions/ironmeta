@@ -1,0 +1,22 @@
+[package]
+name = "ironwmi-wmio"
+version = "0.1.0"
+readme = "README.md"
+description = "MS-WMIO encoding of WMI classes and instances"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["wmi", "cim", "dcom", "windows", "protocol"]
+categories = ["network-programming"]
+# Not published until there is an implementation.
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "ironwmi-connector"
+version = "0.1.0"
+readme = "README.md"
+description = "Sans-I/O WMI client sequence: login, queries, methods and enumerations"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["wmi", "cim", "dcom", "windows", "protocol"]
+categories = ["network-programming"]
+# Not published until there is an implementation.
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true

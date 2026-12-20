@@ -7,6 +7,8 @@ members = [
     "ironsmb/crates/*",
     "ironldap/crates/*",
     "ironmsrpc/crates/*",
+    "ironwmi/crates/*",
+    "ironssh/crates/*",
 ]
 # ironposh, sspi-rs, ironrdp and picky-rs are git submodules with their own workspaces and CI (see the README).
 exclude = ["ironsql/fuzz", "ironposh", "sspi-rs", "ironrdp", "picky-rs"]
@@ -40,7 +42,7 @@ ironsmb-tokio = { path = "ironsmb/crates/ironsmb-tokio", version = "0.1.0", defa
 ironsmb-server = { path = "ironsmb/crates/ironsmb-server", version = "0.1.0" }
 ironsmb = { path = "ironsmb/crates/ironsmb", version = "0.1.0", default-features = false }
 
-# == ironldap, ironmsrpc == #
+# == ironldap, ironmsrpc, ironwmi, ironssh == #
 # Skeletons: their crates are added here once one of them depends on another.
 
 # == Shared dev-dependencies == #

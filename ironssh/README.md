@@ -1,0 +1,41 @@
+# ironssh
+
+A Rust implementation of the SSH-2 protocol ([RFC 4251] to [RFC 4254]), following the architecture of
+[IronRDP]: message encoding and the connection sequence are sans-I/O, and the I/O layer is a thin driver on
+top.
+
+**Status: skeleton.** The crates exist, but nothing is implemented yet.
+
+## Planned scope
+
+- Transport: version exchange, binary packet protocol, key exchange and rekeying, strict key exchange
+- Algorithms: post-quantum `mlkem768x25519-sha256` key exchange first, then `curve25519-sha256` and ECDH;
+  Ed25519, ECDSA and RSA (SHA-2) keys; `chacha20-poly1305`, AES-GCM and AES-CTR ciphers. Keys and signatures
+  with [picky], no `ring`
+- Authentication: password, public key (including OpenSSH certificates), keyboard-interactive, and
+  Kerberos (`gssapi-with-mic`, [RFC 4462]) through [sspi-rs]
+- Connection: sessions (exec, shell, subsystems), pseudo-terminals, local and remote port forwarding
+- Later: SFTP, and a test server for self-tests; integration tests against OpenSSH
+
+## Crates
+
+| Crate | Purpose |
+| --- | --- |
+| `ironssh-core` | byte cursors, SSH data types, errors |
+| `ironssh-pdu` | transport, authentication and connection messages |
+| `ironssh-crypto` | key exchange, host keys, ciphers, MACs |
+| `ironssh-connector` | sans-I/O key exchange, authentication and channels |
+| `ironssh-tokio` | Tokio client |
+| `ironssh` | meta crate |
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](../LICENSE-APACHE) or [MIT license](../LICENSE-MIT) at your
+option.
+
+[RFC 4251]: https://www.rfc-editor.org/rfc/rfc4251
+[RFC 4254]: https://www.rfc-editor.org/rfc/rfc4254
+[RFC 4462]: https://www.rfc-editor.org/rfc/rfc4462
+[IronRDP]: https://github.com/Devolutions/IronRDP
+[picky]: https://github.com/Devolutions/picky-rs
+[sspi-rs]: https://github.com/Devolutions/sspi-rs

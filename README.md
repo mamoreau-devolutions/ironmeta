@@ -10,6 +10,8 @@ is updated once for all of them, and the same patterns apply everywhere.
 | [ironsmb](ironsmb) | [MS-SMB2], SMB 2.0.2 to 3.1.1: client, signing and encryption, DFS, test server |
 | [ironldap](ironldap) | LDAPv3 ([RFC 4511]) with the Active Directory extensions ([MS-ADTS]) (skeleton) |
 | [ironmsrpc](ironmsrpc) | MS-RPC: DCE/RPC ([C706]) with the Microsoft extensions ([MS-RPCE]) (skeleton) |
+| [ironwmi](ironwmi) | WMI remoting: [MS-WMI] over DCOM and CIM over WinRM (skeleton) |
+| [ironssh](ironssh) | SSH-2 ([RFC 4251] to RFC 4254) (skeleton) |
 | [ironposh](ironposh) | PowerShell remoting ([MS-PSRP] over WinRM) (git submodule, see below) |
 | [sspi-rs](sspi-rs) | Windows authentication: NTLM, Kerberos, Negotiate, smart cards, LAPS (git submodule, see below) |
 | [ironrdp](ironrdp) | [IronRDP], the Remote Desktop Protocol: client, server, codecs, web client (git submodule, see below) |
@@ -106,6 +108,8 @@ option.
 [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
 [C706]: https://pubs.opengroup.org/onlinepubs/9629399/
 [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
+[MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
+[RFC 4251]: https://www.rfc-editor.org/rfc/rfc4251
 [MS-PSRP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-psrp/
 [ironposh]: https://github.com/Devolutions/ironposh
 [IronRDP]: https://github.com/Devolutions/IronRDP
