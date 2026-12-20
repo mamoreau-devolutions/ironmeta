@@ -1,6 +1,6 @@
 //! Live tests of the client against an Active Directory domain controller: NTLM with a sealing layer and a paged
 //! search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with a simple bind, and LDAPS with
-//! the channel binding, referrals, and, on objects the tests create and delete, password resets and changes,
+//! the channel binding, referrals, the global catalog (port 3268), and, on objects the tests create and delete, password resets and changes,
 //! DirSync, change notifications, attribute scoped queries, extended DNs, permissive modifies, tree deletes and
 //! the restore of deleted objects.
 //!
@@ -1303,4 +1303,81 @@ async fn change_notifications() {
     let changed = changed.expect("a notification of the change");
     assert!(changed.object_name.eq_ignore_ascii_case(&user));
     assert_eq!(changed.attribute("description").unwrap().values, [b"notified".to_vec()]);
+}
+
+/// The global catalog of the domain controller (port 3268): its rootDSE says it is ready, a subtree search
+/// from the empty base finds the test user (port 389 refuses that base with `noSuchObject`), and the entry
+/// carries only the partial attribute set: `badPwdCount`, which is not replicated, is there on port 389 only.
+#[tokio::test]
+async fn global_catalog() {
+    use ironldap_pdu::ResultCode;
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let account = lab
+        .user
+        .rsplit_once('\\')
+        .map_or(lab.user.as_str(), |(_, u)| u)
+        .to_owned();
+    let request = |base: &str| {
+        SearchRequest::new(
+            base,
+            SearchScope::WholeSubtree,
+            format!("(sAMAccountName={account})").parse::<Filter>().unwrap(),
+        )
+        .with_attributes(["sAMAccountName", "badPwdCount"])
+    };
+    let directory = Client::connect(&ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab)))
+        .await
+        .unwrap();
+    let catalog = Client::connect(&ClientConfig::new(&lab.host).with_port(3268).with_auth(ntlm(&lab)))
+        .await
+        .unwrap();
+    let base = directory.root_dse().await.unwrap().default_naming_context.unwrap();
+    let ready = catalog
+        .search(SearchRequest::root_dse(["isGlobalCatalogReady"]), Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap()
+        .0;
+    let refused = directory
+        .search(request(""), Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    let (from_directory, _) = directory
+        .search(request(&base), Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let (from_catalog, _) = catalog
+        .search(request(""), Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    directory.unbind().unwrap();
+    catalog.unbind().unwrap();
+
+    assert_eq!(
+        ready[0].attribute("isGlobalCatalogReady").unwrap().values,
+        [b"TRUE".to_vec()]
+    );
+    assert_eq!(refused.result_code(), Some(ResultCode::NO_SUCH_OBJECT));
+    assert_eq!(from_catalog.len(), 1);
+    assert!(
+        from_catalog[0]
+            .object_name
+            .eq_ignore_ascii_case(&from_directory[0].object_name)
+    );
+    assert!(from_directory[0].attribute("badPwdCount").is_some());
+    assert!(from_catalog[0].attribute("badPwdCount").is_none());
 }
