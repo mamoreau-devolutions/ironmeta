@@ -1,6 +1,6 @@
 //! Live tests of the client against an Active Directory domain controller: NTLM with a sealing layer and a paged
 //! search of the domain's users (with concurrent requests), Kerberos (GSS-SPNEGO and GSSAPI), StartTLS with a simple bind, and LDAPS with
-//! the channel binding, and referrals.
+//! the channel binding, referrals, and password resets and changes of a user the test creates and deletes.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -413,4 +413,82 @@ async fn ranged_values() {
             .is_empty()
     );
     client.unbind().unwrap();
+}
+
+/// Creates a disabled user, resets its password and enables it as the test user, then binds as the new user
+/// and changes its own password, over sealed NTLM connections; deletes the user whatever happens. Needs a test
+/// user that may create users in `CN=Users`.
+#[tokio::test]
+async fn passwords() {
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let admin = Client::connect(&config).await.unwrap();
+    let base = admin.root_dse().await.unwrap().default_naming_context.unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let account = format!("ildap{}", stamp % 1_000_000_000);
+    let dn = format!("CN={account},CN=Users,{base}");
+    // Long, with every character class, so that the domain's complexity policy takes them.
+    let first = format!("Ir0n-{stamp:x}-a!");
+    let second = format!("Ir0n-{stamp:x}-b?");
+    let domain = lab.user.split_once('\\').map_or("", |(domain, _)| domain).to_owned();
+
+    let add = ironldap_pdu::AddRequest {
+        entry: dn.clone(),
+        attributes: vec![
+            ironldap_pdu::PartialAttribute::new("objectClass", ["user"]),
+            ironldap_pdu::PartialAttribute::new("sAMAccountName", [account.as_str()]),
+            // A normal account, disabled until it has a password.
+            ironldap_pdu::PartialAttribute::new("userAccountControl", ["514"]),
+        ],
+    };
+    admin.add(add, Vec::new()).await.unwrap();
+    let outcome = async {
+        admin.reset_password(&dn, &first).await?;
+        let enable = ironldap_pdu::ModifyRequest {
+            object: dn.clone(),
+            changes: vec![ironldap_pdu::Change::new(
+                ironldap_pdu::ModifyOperation::Replace,
+                ironldap_pdu::PartialAttribute::new("userAccountControl", ["512"]),
+            )],
+        };
+        admin.modify(enable, Vec::new()).await?;
+
+        let as_user = |password: &str| {
+            let credentials =
+                Credentials::new(format!("{domain}\\{account}"), password).with_package(SspiPackage::Ntlm);
+            ClientConfig::new(&lab.host)
+                .with_port(lab.port)
+                .with_auth(Auth::Sasl(credentials))
+        };
+        let user = Client::connect(&as_user(&first)).await?;
+        let identity = user.who_am_i().await?;
+        assert!(
+            identity.to_ascii_lowercase().ends_with(&account),
+            "the new user is not bound"
+        );
+        // A wrong old password is a constraint violation.
+        match user.change_password(&dn, "not-the-password", &second).await {
+            Err(ironldap_tokio::Error::Operation { result, .. }) => {
+                assert_eq!(result.result_code, ironldap_pdu::ResultCode::CONSTRAINT_VIOLATION);
+            }
+            other => panic!("a wrong old password: {other:?}"),
+        }
+        user.change_password(&dn, &first, &second).await?;
+        user.unbind()?;
+        assert!(
+            Client::connect(&as_user(&first)).await.is_err(),
+            "the old password still works"
+        );
+        Client::connect(&as_user(&second)).await?.unbind()?;
+        ironldap_tokio::Result::Ok(())
+    }
+    .await;
+    admin.delete(&dn, Vec::new()).await.unwrap();
+    admin.unbind().unwrap();
+    outcome.unwrap();
 }

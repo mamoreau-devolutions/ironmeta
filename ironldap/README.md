@@ -24,7 +24,8 @@ thin driver on top.
 - StartTLS, and the rootDSE (SASL mechanisms, capabilities, DNS host name, Kerberos realm, and Active Directory's
   functional levels, highest committed USN, synchronization and global catalog state)
 - A Tokio client: LDAP, StartTLS and LDAPS, concurrent requests on one connection, streamed and paged
-  searches, every operation, ranged retrieval of large attributes (`member;range=…`), rebinding an open connection, and an opt-in follower of referrals and continuation references (LDAP URLs,
+  searches, every operation, ranged retrieval of large attributes (`member;range=…`), Active Directory password changes and resets
+  (`unicodePwd`), rebinding an open connection, and an opt-in follower of referrals and continuation references (LDAP URLs,
   [RFC 4516])
 
 ## Testing
@@ -39,7 +40,7 @@ round-trip every operation and control, run the bind state machine against scrip
 Tokio client against a scripted in-memory server (multiplexing, paged searches, abandon, Notice of
 Disconnection). `ironldap-server`'s tests run the client end to end against the test server, over TCP: simple
 binds and rebinds, NTLM `GSS-SPNEGO` and Sicily binds and rebinds with the sealing layer, LDAPS and StartTLS with a test CA, `EXTERNAL` with a client certificate, searches with every scope and Active Directory's bitwise filters, the size limit, paged
-searches, ranged retrieval, and every write operation.
+searches, ranged retrieval, password changes and resets through `unicodePwd`, and every write operation.
 
 Live tests run the connector against an Active Directory domain controller over a blocking socket: the
 rootDSE, NTLM and Kerberos (`GSS-SPNEGO` and `GSSAPI`) and Sicily NTLM binds with a sealing layer (and a paged search through it), a wrong password,

@@ -1030,6 +1030,64 @@ impl ControlValue for CrossDomainMoveTarget {
     }
 }
 
+/// The attribute that holds a password in Active Directory, written as the quoted password in UTF-16LE
+/// ([MS-ADTS] 3.1.1.3.1.5.1). Domain controllers accept the write only over an encrypted connection (TLS, or a
+/// SASL layer with confidentiality).
+pub const UNICODE_PWD: &str = "unicodePwd";
+
+/// Encodes a password as a `unicodePwd` value: the password between double quotes, in UTF-16LE.
+pub fn encode_unicode_pwd(password: &str) -> Vec<u8> {
+    core::iter::once('"')
+        .chain(password.chars())
+        .chain(core::iter::once('"'))
+        .collect::<String>()
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+/// Decodes a `unicodePwd` value; `None` unless it is quoted UTF-16LE.
+pub fn decode_unicode_pwd(value: &[u8]) -> Option<String> {
+    let (units, rest) = value.as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let text = String::from_utf16(&units.iter().map(|unit| u16::from_le_bytes(*unit)).collect::<Vec<_>>()).ok()?;
+    text.strip_prefix('"')?.strip_suffix('"').map(str::to_owned)
+}
+
+impl crate::ModifyRequest {
+    /// A password change ([MS-ADTS] 3.1.1.3.1.5.1): deletes the old `unicodePwd` value and adds the new one. Any
+    /// user may change their own password this way, knowing the old one.
+    pub fn change_password(object: impl Into<String>, old_password: &str, new_password: &str) -> Self {
+        Self {
+            object: object.into(),
+            changes: vec![
+                crate::Change::new(
+                    crate::ModifyOperation::Delete,
+                    crate::PartialAttribute::new(UNICODE_PWD, [encode_unicode_pwd(old_password)]),
+                ),
+                crate::Change::new(
+                    crate::ModifyOperation::Add,
+                    crate::PartialAttribute::new(UNICODE_PWD, [encode_unicode_pwd(new_password)]),
+                ),
+            ],
+        }
+    }
+
+    /// A password reset ([MS-ADTS] 3.1.1.3.1.5.1): replaces `unicodePwd`, which needs the "Reset Password"
+    /// right on the object.
+    pub fn reset_password(object: impl Into<String>, new_password: &str) -> Self {
+        Self {
+            object: object.into(),
+            changes: vec![crate::Change::new(
+                crate::ModifyOperation::Replace,
+                crate::PartialAttribute::new(UNICODE_PWD, [encode_unicode_pwd(new_password)]),
+            )],
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ironldap_core::{decode_exact, encode_vec};
@@ -1217,5 +1275,22 @@ mod tests {
         );
         assert!(SetCorrelationId::decode_value(Some(&[0; 15])).is_err());
         assert!(ExtendedDn::decode_value(Some(&[0x30, 0x03, 0x02, 0x01, 0x02])).is_err());
+    }
+
+    #[test]
+    fn unicode_pwd() {
+        // The example of MS-ADTS 3.1.1.3.1.5.1.
+        let value = encode_unicode_pwd("new");
+        assert_eq!(value, [0x22, 0, 0x6e, 0, 0x65, 0, 0x77, 0, 0x22, 0]);
+        assert_eq!(decode_unicode_pwd(&value).as_deref(), Some("new"));
+        assert_eq!(
+            decode_unicode_pwd(&encode_unicode_pwd("pässwörd😀")).as_deref(),
+            Some("pässwörd😀")
+        );
+        assert_eq!(decode_unicode_pwd(b"n\0e\0w\0"), None);
+        assert_eq!(decode_unicode_pwd(&value[1..]), None);
+        let change = crate::ModifyRequest::change_password("CN=a", "old", "new");
+        assert_eq!(change.changes[0].operation, crate::ModifyOperation::Delete);
+        assert_eq!(change.changes[1].modification.values, [value]);
     }
 }

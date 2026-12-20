@@ -288,6 +288,20 @@ impl Client {
             .await
     }
 
+    /// Changes a password in Active Directory, knowing the old one ([`ModifyRequest::change_password`]). The
+    /// connection must be encrypted: TLS, or a SASL layer that seals.
+    pub async fn change_password(&self, dn: impl Into<String>, old_password: &str, new_password: &str) -> Result<()> {
+        let request = ModifyRequest::change_password(dn, old_password, new_password);
+        self.modify(request, Vec::new()).await.map(drop)
+    }
+
+    /// Resets a password in Active Directory ([`ModifyRequest::reset_password`]), which needs the "Reset
+    /// Password" right on the account. The connection must be encrypted.
+    pub async fn reset_password(&self, dn: impl Into<String>, new_password: &str) -> Result<()> {
+        let request = ModifyRequest::reset_password(dn, new_password);
+        self.modify(request, Vec::new()).await.map(drop)
+    }
+
     pub async fn delete(&self, entry: impl Into<String>, controls: Vec<Control>) -> Result<Response> {
         let request = DelRequest { entry: entry.into() };
         self.result_of("delete", ProtocolOp::DelRequest(request), controls)

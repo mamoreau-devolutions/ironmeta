@@ -437,3 +437,35 @@ async fn writes() {
     assert_eq!(server.with_directory(|d| d.len()), 11);
     client.unbind().unwrap();
 }
+
+/// `unicodePwd` as Active Directory takes it: refused in clear text, then changed and reset through a sealed
+/// NTLM layer, and the new passwords work.
+#[tokio::test]
+async fn passwords() {
+    let (_server, port) = start(ServerConfig::default()).await;
+    let code = |result: ironldap_tokio::Result<()>| match result {
+        Err(ironldap_tokio::Error::Operation { result, .. }) => result.result_code,
+        other => panic!("{other:?}"),
+    };
+    let plain = connect(port, admin()).await.unwrap();
+    assert_eq!(
+        code(plain.reset_password(ADMIN, "N3w-p@ss").await),
+        ResultCode::UNWILLING_TO_PERFORM
+    );
+    plain.unbind().unwrap();
+
+    let ntlm =
+        |password: &str| Auth::Sasl(Credentials::new("EXAMPLE\\Admin", password).with_package(SspiPackage::Ntlm));
+    let client = connect(port, ntlm(PASSWORD)).await.unwrap();
+    assert_eq!(
+        code(client.change_password(ADMIN, "wrong", "N3w-p@ss").await),
+        ResultCode::CONSTRAINT_VIOLATION
+    );
+    client.change_password(ADMIN, PASSWORD, "N3w-p@ss").await.unwrap();
+    client.unbind().unwrap();
+    assert!(connect(port, ntlm(PASSWORD)).await.is_err());
+    let client = connect(port, ntlm("N3w-p@ss")).await.unwrap();
+    client.reset_password(ADMIN, PASSWORD).await.unwrap();
+    client.unbind().unwrap();
+    connect(port, admin()).await.unwrap().unbind().unwrap();
+}

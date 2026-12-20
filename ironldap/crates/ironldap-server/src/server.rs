@@ -3,13 +3,13 @@
 use std::io;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use ironldap_pdu::ad::LDAP_SERVER_RANGE_OPTION_OID;
+use ironldap_pdu::ad::{LDAP_SERVER_RANGE_OPTION_OID, UNICODE_PWD, decode_unicode_pwd};
 use ironldap_pdu::controls::{PAGED_RESULTS_OID, PagedResults};
 use ironldap_pdu::extended::{NOTICE_OF_DISCONNECTION_OID, START_TLS_OID, WHO_AM_I_OID};
 use ironldap_pdu::{
-    Authentication, BindRequest, BindResponse, Control, ExtendedRequest, ExtendedResponse, LdapMessage, LdapResult,
-    PartialAttribute, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope, ValueRange, decode_exact,
-    encode_sicily_response, encode_vec, find_control, message_len,
+    Authentication, BindRequest, BindResponse, Change, Control, ExtendedRequest, ExtendedResponse, LdapMessage,
+    LdapResult, ModifyOperation, PartialAttribute, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry,
+    SearchScope, ValueRange, decode_exact, encode_sicily_response, encode_vec, find_control, message_len,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -368,7 +368,10 @@ impl Connection<'_> {
                 reply(id, ProtocolOp::DelResponse(result))
             }
             ProtocolOp::ModifyRequest(request) => {
-                let result = self.write(|d| d.modify(&request.object, &request.changes));
+                let result = match self.password_changes(&request.object, request.changes) {
+                    Ok(changes) => self.write(|d| d.modify(&request.object, &changes)),
+                    Err(result) => result,
+                };
                 reply(id, ProtocolOp::ModifyResponse(result))
             }
             ProtocolOp::ModifyDnRequest(request) => {
@@ -419,6 +422,68 @@ impl Connection<'_> {
 
     fn may_read(&self) -> bool {
         self.bound.is_some() || self.server.config.anonymous_search
+    }
+
+    /// Turns the `unicodePwd` changes of a modify into changes of [`PASSWORD_ATTRIBUTE`], as Active Directory
+    /// does ([MS-ADTS] 3.1.1.3.1.5.1): a delete of the old password followed by an add of the new one changes it
+    /// (the old one must match), a replace resets it. Either needs an encrypted connection.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    fn password_changes(&self, dn: &str, changes: Vec<Change>) -> Result<Vec<Change>, LdapResult> {
+        let is_password = |change: &Change| change.modification.attr_type.eq_ignore_ascii_case(UNICODE_PWD);
+        if !changes.iter().any(is_password) {
+            return Ok(changes);
+        }
+        if !self.tls && self.layer.is_none() {
+            return Err(LdapResult::new(
+                ResultCode::UNWILLING_TO_PERFORM,
+                "0000001F: SvcErr: DSID-031A126C, problem 5003 (WILL_NOT_PERFORM): unicodePwd needs an encrypted \
+                 connection",
+            ));
+        }
+        let value = |change: &Change| -> Result<String, LdapResult> {
+            match change.modification.values.as_slice() {
+                [value] => decode_unicode_pwd(value)
+                    .ok_or_else(|| LdapResult::new(ResultCode::CONSTRAINT_VIOLATION, "the password is not in quotes")),
+                _ => Err(LdapResult::new(
+                    ResultCode::CONSTRAINT_VIOLATION,
+                    "one password value is needed",
+                )),
+            }
+        };
+        let new_password = match changes.as_slice() {
+            [delete, add]
+                if is_password(delete)
+                    && is_password(add)
+                    && delete.operation == ModifyOperation::Delete
+                    && add.operation == ModifyOperation::Add =>
+            {
+                let old_password = value(delete)?;
+                let current = self.server.read(|d| {
+                    d.get(dn)
+                        .and_then(|entry| entry.values(PASSWORD_ATTRIBUTE).first().cloned())
+                });
+                if current.as_deref() != Some(old_password.as_bytes()) {
+                    // ERROR_INVALID_PASSWORD, as a domain controller answers.
+                    return Err(LdapResult::new(
+                        ResultCode::CONSTRAINT_VIOLATION,
+                        "00000056: AtrErr: DSID-03190F80, #1: the old password does not match",
+                    ));
+                }
+                value(add)?
+            }
+            [replace] if replace.operation == ModifyOperation::Replace => value(replace)?,
+            _ => {
+                return Err(LdapResult::new(
+                    ResultCode::UNWILLING_TO_PERFORM,
+                    "unicodePwd is changed by a delete and an add, or reset by a replace",
+                ));
+            }
+        };
+        Ok(vec![Change::new(
+            ModifyOperation::Replace,
+            PartialAttribute::new(PASSWORD_ATTRIBUTE, [new_password]),
+        )])
     }
 
     fn write(&self, f: impl FnOnce(&mut Directory) -> Result<(), LdapResult>) -> LdapResult {
