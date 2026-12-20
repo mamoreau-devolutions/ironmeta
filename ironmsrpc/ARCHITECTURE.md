@@ -135,7 +135,7 @@ layer runs those steps on a blocking thread.
 
 ## Interface crates
 
-The interface crates (`ironmsrpc-scmr`, `-samr`, `-lsa`, `-srvs`, `-wkst`, `-rrp`, `-nrpc`, `-even`, `-tsch`, `-drsr`) follow one pattern. A `stubs` module holds the
+The interface crates (`ironmsrpc-scmr`, `-samr`, `-lsa`, `-srvs`, `-wkst`, `-rrp`, `-nrpc`, `-even`, `-tsch`, `-drsr`, `-dssp`) follow one pattern. A `stubs` module holds the
 interface's `SyntaxId`, pipe name, opnums and constants, the `ndr_struct!`/`ndr_union!` types of the IDL, and
 for each method a request function `fn(NdrSyntax, ...) -> EncodeResult<Vec<u8>>` that writes each `[in]`
 parameter with `NdrEncoder::write_value`, and a response function that reads each `[out]` parameter and the
