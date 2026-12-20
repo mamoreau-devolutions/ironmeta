@@ -247,9 +247,21 @@ impl WbemContext {
             let value = if vt & VT_ARRAY != 0 {
                 let len = src.read_u32().map_err(wmio)? as usize;
                 let _size = src.read_u32().map_err(wmio)?;
-                let items = (0..len)
-                    .map(|_| ContextValue::read_scalar(vt & !VT_ARRAY, &mut src, true))
-                    .collect::<DecodeResult<_>>()?;
+                // Every element takes octets (a string at least its length), so the count is bounded by what
+                // is left; an array of VT_NULL, which would take none, is refused.
+                let element = vt & !VT_ARRAY;
+                let size = ContextValue::element_size(element) as usize;
+                if size == 0 || len.checked_mul(size).is_none_or(|total| total > src.remaining().len()) {
+                    return Err(DecodeError::invalid_field(
+                        CTX,
+                        "ArrayLength",
+                        format!("{len} elements of type {element:#06x} do not fit in the buffer"),
+                    ));
+                }
+                let mut items = Vec::with_capacity(len);
+                for _ in 0..len {
+                    items.push(ContextValue::read_scalar(element, &mut src, true)?);
+                }
                 ContextValue::Array(items)
             } else {
                 ContextValue::read_scalar(vt, &mut src, false)?
@@ -306,5 +318,21 @@ mod tests {
                 .encode()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn array_counts_are_bounded() {
+        let mut bytes = WbemContext::new(Uuid::new(0, 0, 0, [0; 8]))
+            .with("Numbers", ContextValue::Array(vec![ContextValue::Ui4(1)]))
+            .encode()
+            .unwrap();
+        // NumGuids, GUID, count, name (7 characters), flags, VT: then the array length.
+        let len_at = 4 + 16 + 4 + 4 + 14 + 4 + 2;
+        bytes[len_at..len_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(WbemContext::decode(&bytes).is_err());
+        // An array of VT_NULL takes no octets per element: refused.
+        let vt_at = len_at - 2;
+        bytes[vt_at..vt_at + 2].copy_from_slice(&(VT_ARRAY | VT_NULL).to_le_bytes());
+        assert!(WbemContext::decode(&bytes).is_err());
     }
 }

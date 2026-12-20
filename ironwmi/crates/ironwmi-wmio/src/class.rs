@@ -98,6 +98,49 @@ impl ValueLayout {
     }
 }
 
+/// Checks that every property has its own NdTable entry and its own slot of the value table: a class whose
+/// properties share either is ambiguous (a value written for one would change another), so it is refused.
+fn check_slots(
+    context: &'static str,
+    properties: &[Property],
+    offsets: &[u32],
+    value_table_len: usize,
+) -> DecodeResult<()> {
+    let mut orders: Vec<u16> = properties.iter().map(|p| p.declaration_order).collect();
+    orders.sort_unstable();
+    if orders.windows(2).any(|w| w[0] == w[1]) {
+        return Err(DecodeError::invalid_field(
+            context,
+            "DeclarationOrder",
+            "two properties share one",
+        ));
+    }
+    let mut slots: Vec<(usize, usize)> = properties
+        .iter()
+        .zip(offsets)
+        .map(|(p, &offset)| {
+            let start = offset as usize;
+            (start, start.saturating_add(p.cim_type.inline_size()))
+        })
+        .collect();
+    slots.sort_unstable();
+    if slots.iter().any(|&(_, end)| end > value_table_len) {
+        return Err(DecodeError::invalid_field(
+            context,
+            "ValueTableOffset",
+            "a value is outside the value table",
+        ));
+    }
+    if slots.windows(2).any(|w| w[1].0 < w[0].1) {
+        return Err(DecodeError::invalid_field(
+            context,
+            "ValueTableOffset",
+            "two values overlap",
+        ));
+    }
+    Ok(())
+}
+
 /// Returns `properties[i].declaration_order`, checked against the NdTable size.
 pub(crate) fn nd_index(context: &'static str, property: &Property, count: usize) -> EncodeResult<usize> {
     let index = usize::from(property.declaration_order);
@@ -305,6 +348,7 @@ impl ClassPart {
             });
         }
 
+        check_slots(ctx, &properties, &offsets, value_table.len())?;
         let mut class = Self {
             name,
             derivation,
