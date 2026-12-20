@@ -1,14 +1,17 @@
 //! Session enumeration on an `ironmsrpc-tokio` connection.
 
 use ironmsrpc_core::EncodeResult;
+use ironmsrpc_ndr::ContextHandle;
 use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_pdu::SyntaxId;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    LsmSessionInformation, OPNUM_CLOSE_ENUM, OPNUM_GET_ENUM_RESULT, OPNUM_GET_SESSION_INFORMATION, OPNUM_OPEN_ENUM,
+    LsmSessionInformation, OPNUM_CLOSE_ENUM, OPNUM_CLOSE_SESSION, OPNUM_GET_ENUM_RESULT, OPNUM_GET_SESSION_INFORMATION,
+    OPNUM_GET_SESSION_TYPE, OPNUM_GET_STATE, OPNUM_IS_SESSION_DESKTOP_LOCKED, OPNUM_OPEN_ENUM, OPNUM_OPEN_SESSION,
     Session, TERMSRV_ENUMERATION, TERMSRV_SESSION, get_enum_result_response, get_enum_result_stub,
-    get_session_information_response, get_session_information_stub, handle_response, handle_stub, open_enum_stub,
+    get_session_information_response, get_session_information_stub, handle_response, handle_stub, hresult_response,
+    number_response, open_enum_stub, session_handle_response, session_handle_stub, session_id_stub,
 };
 
 /// A session with its user, from `RpcGetSessionInformation`.
@@ -88,6 +91,60 @@ impl<T: Transport> TerminalServicesClient<T> {
         let (information, status) = get_session_information_response(syntax, &stub)?;
         check("RpcGetSessionInformation", status)?;
         Ok(information)
+    }
+
+    /// `RpcOpenSession`: a handle to the session, for [`state`](Self::state) and
+    /// [`is_desktop_locked`](Self::is_desktop_locked); close it with [`close_session`](Self::close_session).
+    pub async fn open_session(&self, session_id: i32) -> Result<ContextHandle> {
+        let (syntax, stub) = self
+            .call(&TERMSRV_SESSION, OPNUM_OPEN_SESSION, |s| session_id_stub(s, session_id))
+            .await?;
+        let (handle, status) = session_handle_response(syntax, &stub)?;
+        check("RpcOpenSession", status)?;
+        Ok(handle)
+    }
+
+    /// `RpcCloseSession`.
+    pub async fn close_session(&self, session: &ContextHandle) -> Result<()> {
+        let (syntax, stub) = self
+            .call(&TERMSRV_SESSION, OPNUM_CLOSE_SESSION, |s| {
+                session_handle_stub(s, session)
+            })
+            .await?;
+        let (_, status) = session_handle_response(syntax, &stub)?;
+        check("RpcCloseSession", status)
+    }
+
+    /// `RpcGetState`: the session's [`state`](crate::state).
+    pub async fn state(&self, session: &ContextHandle) -> Result<i32> {
+        let (syntax, stub) = self
+            .call(&TERMSRV_SESSION, OPNUM_GET_STATE, |s| session_handle_stub(s, session))
+            .await?;
+        let (state, status) = number_response(syntax, &stub)?;
+        check("RpcGetState", status)?;
+        Ok(state.cast_signed())
+    }
+
+    /// `RpcIsSessionDesktopLocked`: S_OK when locked, a negative HRESULT otherwise (including errors).
+    pub async fn is_desktop_locked(&self, session: &ContextHandle) -> Result<bool> {
+        let (syntax, stub) = self
+            .call(&TERMSRV_SESSION, OPNUM_IS_SESSION_DESKTOP_LOCKED, |s| {
+                session_handle_stub(s, session)
+            })
+            .await?;
+        Ok(hresult_response(syntax, &stub)? == 0)
+    }
+
+    /// `RpcGetSessionType`: the [`session_type`](crate::session_type) of a session.
+    pub async fn session_type(&self, session_id: i32) -> Result<u32> {
+        let (syntax, stub) = self
+            .call(&TERMSRV_SESSION, OPNUM_GET_SESSION_TYPE, |s| {
+                session_id_stub(s, session_id)
+            })
+            .await?;
+        let (session_type, status) = number_response(syntax, &stub)?;
+        check("RpcGetSessionType", status)?;
+        Ok(session_type)
     }
 
     /// The sessions with a user (not the listeners and services session), with their information.

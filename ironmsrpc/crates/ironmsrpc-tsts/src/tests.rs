@@ -58,3 +58,11 @@ fn session_information() {
         );
     }
 }
+
+#[test]
+fn session_requests() {
+    let stub = crate::session_id_stub(NdrSyntax::Ndr20, -1).unwrap();
+    assert_eq!(stub, [0xFF; 4]);
+    let (state, status) = crate::number_response(NdrSyntax::Ndr20, &[4, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    assert_eq!((state.cast_signed(), status), (state::DISCONNECTED, 0));
+}

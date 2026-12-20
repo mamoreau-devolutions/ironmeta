@@ -73,9 +73,9 @@ the System event log backwards and by seeking and writes an event to the Applica
 `ironmsrpc-tsch` lists task folders and tasks, reads a task's XML, creates and deletes a folder, and registers,
 disables, enables, runs and deletes a task that runs `cmd /c exit 3` as Local System, `ironmsrpc-drsr` cracks
 names both ways and lists the domain controllers (on a domain controller only), `ironmsrpc-dssp` reads the
-machine role, `ironmsrpc-tsts` lists the terminal sessions and their users, and `ironmsrpc-rprn` lists the
-printers, opens each and starts, finds and aborts a document on those that accept one. They pass without doing
-anything unless configured:
+machine role, `ironmsrpc-tsts` lists the terminal sessions and their users and opens each to read its state, and
+`ironmsrpc-rprn` lists the printers, opens each and starts, finds and aborts a document on those that accept
+one. They pass without doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -123,7 +123,7 @@ anything unless configured:
 | `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`: folders, tasks, task XML, last run, state; register, enable, run and delete tasks, create folders |
 | `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without replication: DsBind, name cracking, domain controller information |
 | `ironmsrpc-dssp` | [MS-DSSP] `dssetup`: the domain role of a machine and its domain's names and GUID |
-| `ironmsrpc-tsts` | [MS-TSTS] LSM session enumeration: the sessions of a server, their states and users |
+| `ironmsrpc-tsts` | [MS-TSTS] LSM session enumeration: the sessions of a server, their states, types and users, desktop lock |
 | `ironmsrpc-rprn` | [MS-RPRN] `winspool`: enumerate printers, drivers and ports, open a printer, read its configuration, list, start and abort jobs |
 | `ironmsrpc` | meta crate |
 

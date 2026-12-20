@@ -1,9 +1,10 @@
 # ironmsrpc-tsts
 
 Session enumeration from the Terminal Services Terminal Server Runtime Interface Protocol ([MS-TSTS]) on top of
-IronMSRPC, as `qwinsta` does: `RpcOpenEnum`, `RpcGetEnumResult` (level 1: session ID, state and WinStation
-name) and `RpcCloseEnum` of `TermSrvEnumeration`, and `RpcGetSessionInformation` of `TermSrvSession` (the user,
-domain and client of a session, and its connect, disconnect and logon times).
+IronMSRPC, as `qwinsta` does: `RpcOpenEnum`, `RpcGetEnumResult` (level 1: session ID, state and WinStation name)
+and `RpcCloseEnum` of `TermSrvEnumeration`, and `RpcGetSessionInformation` of `TermSrvSession` (the user, domain
+and client of a session, and its connect, disconnect and logon times), `RpcGetSessionType`, and on a session
+handle `RpcOpenSession`, `RpcGetState`, `RpcIsSessionDesktopLocked` and `RpcCloseSession`.
 
 The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
 default), `TerminalServicesClient` makes the calls on an `ironmsrpc-tokio` connection bound to both interfaces,

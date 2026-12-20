@@ -5,7 +5,7 @@
 
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
 use ironmsrpc_tokio::{RpcClient, smb, sspi_binder};
-use ironmsrpc_tsts::{PIPE, TERMSRV_ENUMERATION, TERMSRV_SESSION, TerminalServicesClient, state};
+use ironmsrpc_tsts::{PIPE, TERMSRV_ENUMERATION, TERMSRV_SESSION, TerminalServicesClient, session_type, state};
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
@@ -52,6 +52,18 @@ async fn sessions() {
     assert!(
         services.user_name.as_ref().is_none_or(|u| u.0.is_empty()),
         "{services:?}"
+    );
+    // Each session's state through its handle matches the enumeration, and session 0 is the services session.
+    for session in &sessions {
+        let handle = ts.open_session(session.session_id).await.expect("RpcOpenSession");
+        let state = ts.state(&handle).await;
+        let _locked = ts.is_desktop_locked(&handle).await.expect("RpcIsSessionDesktopLocked");
+        ts.close_session(&handle).await.expect("RpcCloseSession");
+        assert_eq!(state.expect("RpcGetState"), session.state, "{session:?}");
+    }
+    assert_eq!(
+        ts.session_type(0).await.expect("RpcGetSessionType"),
+        session_type::SERVICES
     );
     for details in ts.user_sessions().await.expect("user sessions") {
         assert!(details.information.logon_time > 0, "{details:?}");

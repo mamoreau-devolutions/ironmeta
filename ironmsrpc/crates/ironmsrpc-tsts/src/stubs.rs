@@ -35,6 +35,22 @@ pub const OPNUM_CLOSE_ENUM: u16 = 1;
 pub const OPNUM_GET_ENUM_RESULT: u16 = 5;
 /// `TermSrvSession` opnum.
 pub const OPNUM_GET_SESSION_INFORMATION: u16 = 12;
+pub const OPNUM_OPEN_SESSION: u16 = 0;
+pub const OPNUM_CLOSE_SESSION: u16 = 1;
+pub const OPNUM_GET_STATE: u16 = 7;
+pub const OPNUM_IS_SESSION_DESKTOP_LOCKED: u16 = 8;
+pub const OPNUM_GET_SESSION_TYPE: u16 = 16;
+
+/// `SESSIONTYPE` values.
+pub mod session_type {
+    pub const UNKNOWN: u32 = 0;
+    pub const SERVICES: u32 = 1;
+    pub const LISTENER: u32 = 2;
+    pub const REGULAR_DESKTOP: u32 = 3;
+    pub const ALTERNATE_SHELL: u32 = 4;
+    pub const REMOTE_APP: u32 = 5;
+    pub const MEDIA_CENTER_EXT: u32 = 6;
+}
 
 /// `WINSTATIONSTATECLASS`.
 pub mod state {
@@ -232,4 +248,37 @@ pub fn get_session_information_stub(syntax: NdrSyntax, session_id: i32) -> Encod
 pub fn get_session_information_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(LsmSessionInformation, u32)> {
     let mut d = NdrDecoder::new(syntax, stub);
     Ok((d.read_value()?, d.read_value()?))
+}
+
+/// `RpcOpenSession` and `RpcGetSessionType` request: the session ID alone.
+pub fn session_id_stub(syntax: NdrSyntax, session_id: i32) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&session_id)?;
+    Ok(e.into_inner())
+}
+
+/// A request whose only parameter is a session handle (`RpcCloseSession`, `RpcGetState`,
+/// `RpcIsSessionDesktopLocked`).
+pub fn session_handle_stub(syntax: NdrSyntax, session: &ContextHandle) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(session)?;
+    Ok(e.into_inner())
+}
+
+/// The response of `RpcOpenSession` and `RpcCloseSession`: the handle and the HRESULT.
+pub fn session_handle_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(ContextHandle, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// A response with a 32-bit value, then the HRESULT (`RpcGetState`, `RpcGetSessionType`).
+pub fn number_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(u32, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// The response of a method that returns only an HRESULT (`RpcIsSessionDesktopLocked`).
+pub fn hresult_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    d.read_value()
 }
