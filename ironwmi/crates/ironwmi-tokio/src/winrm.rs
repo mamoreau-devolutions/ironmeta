@@ -1,15 +1,14 @@
 //! WMI over WinRM: WS-Management messages ([`ironwmi_wsman`]) over HTTP on port 5985, authenticated with NTLM
 //! (`Authorization: Negotiate`) and protected with WinRM message encryption ([MS-WSMV] 2.2.9.1).
 
-use std::sync::Arc;
-
-use ironmsrpc_tokio::connector::{AuthPackage, Credentials, KdcClient, ProtectedPdu, SecurityProvider, SspiProvider};
-use ironwmi_wsman::encryption::{self, Protocol};
+use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
+use ironwmi_wsman::encryption;
 use ironwmi_wsman::{EnumerationPage, Instance, Request, Settings, Value, request, response};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use crate::error::{Error, Result};
+use crate::http_auth::HttpSecurity;
 
 /// The default WinRM HTTP port.
 pub const HTTP_PORT: u16 = 5985;
@@ -17,7 +16,7 @@ pub const HTTP_PORT: u16 = 5985;
 /// A WinRM client for one server and one WMI namespace, over one authenticated HTTP connection.
 pub struct WinRmClient {
     stream: TcpStream,
-    provider: SspiProvider,
+    security: HttpSecurity,
     settings: Settings,
     host: String,
     namespace: String,
@@ -38,23 +37,19 @@ fn http_error(message: impl Into<String>) -> Error {
 }
 
 impl WinRmClient {
-    /// Connects to `host` (`server` or `server:port`) and authenticates with NTLM. `namespace` is the WMI
-    /// namespace of the queries, such as `root\cimv2`.
+    /// Connects to `host` (`server` or `server:port`) and authenticates with the package of `credentials`:
+    /// NTLM, Kerberos (SPN `HTTP/server`, so give the server's FQDN) or Negotiate. `namespace` is the WMI
+    /// namespace of the queries, such as `root\\cimv2`.
     pub async fn connect(host: &str, credentials: Credentials, namespace: &str) -> Result<Self> {
         let (server, port) = match host.rsplit_once(':') {
             Some((server, port)) if port.parse::<u16>().is_ok() => (server, port.parse().unwrap_or(HTTP_PORT)),
             _ => (host, HTTP_PORT),
         };
         let stream = TcpStream::connect((server, port)).await.map_err(Error::Io)?;
-        let credentials = Credentials {
-            package: AuthPackage::Ntlm,
-            ..credentials
-        };
-        let provider = SspiProvider::new(&credentials, format!("HTTP/{server}"), Arc::new(KdcClient))
-            .map_err(|e| Error::Rpc(e.into()))?;
+        let security = HttpSecurity::new(&credentials, format!("HTTP/{server}"))?;
         let mut client = Self {
             stream,
-            provider,
+            security,
             settings: Settings::new(format!("http://{server}:{port}/wsman")),
             host: format!("{server}:{port}"),
             namespace: namespace.to_owned(),
@@ -62,6 +57,15 @@ impl WinRmClient {
         };
         client.authenticate().await?;
         Ok(client)
+    }
+
+    /// Connects with NTLM, whatever the package of `credentials`.
+    pub async fn connect_ntlm(host: &str, credentials: Credentials, namespace: &str) -> Result<Self> {
+        let credentials = Credentials {
+            package: AuthPackage::Ntlm,
+            ..credentials
+        };
+        Self::connect(host, credentials, namespace).await
     }
 
     /// Sets the maximum number of instances per enumeration response (100 by default).
@@ -74,28 +78,40 @@ impl WinRmClient {
         &self.namespace
     }
 
+    /// The token exchange in `Authorization` / `WWW-Authenticate` headers, on empty POSTs.
     async fn authenticate(&mut self) -> Result<()> {
-        let negotiate = self.provider.step(None).map_err(|e| Error::Rpc(e.into()))?;
-        let header = format!("Negotiate {}", base64_encode(&negotiate.token));
-        let reply = self.exchange(Some(&header), None, &[]).await?;
-        if reply.status != 401 {
-            return Err(http_error(format!(
-                "expected 401 to the NTLM negotiate, got {}",
-                reply.status
-            )));
+        let scheme = self.security.scheme;
+        let prefix = format!("{scheme} ");
+        let mut server_token: Option<Vec<u8>> = None;
+        for _ in 0..8 {
+            let token = self.security.step(server_token.as_deref())?;
+            if token.is_empty() && self.security.is_complete() {
+                return Ok(());
+            }
+            let header = format!("{scheme} {}", base64_encode(&token));
+            let reply = self.exchange(Some(&header), None, &[]).await?;
+            let reply_token = reply.header("www-authenticate").and_then(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .find_map(|v| v.strip_prefix(prefix.as_str()))
+                    .and_then(base64_decode)
+            });
+            if reply.status == 401 {
+                if self.security.is_complete() || reply_token.is_none() {
+                    return Err(http_error("authentication failed (401)"));
+                }
+                server_token = reply_token;
+                continue;
+            }
+            // Mutual authentication: the last token comes with the success.
+            if let Some(token) = reply_token
+                && !self.security.is_complete()
+            {
+                self.security.step(Some(&token))?;
+            }
+            return Ok(());
         }
-        let challenge = reply
-            .header("www-authenticate")
-            .and_then(|v| v.split(',').map(str::trim).find_map(|v| v.strip_prefix("Negotiate ")))
-            .and_then(base64_decode)
-            .ok_or_else(|| http_error("no Negotiate challenge"))?;
-        let authenticate = self.provider.step(Some(&challenge)).map_err(|e| Error::Rpc(e.into()))?;
-        let header = format!("Negotiate {}", base64_encode(&authenticate.token));
-        let reply = self.exchange(Some(&header), None, &[]).await?;
-        if reply.status == 401 {
-            return Err(http_error("authentication failed (401)"));
-        }
-        Ok(())
+        Err(http_error("authentication did not complete"))
     }
 
     /// Sends one request envelope, encrypted, and returns the decrypted response envelope.
@@ -103,21 +119,10 @@ impl WinRmClient {
         let message_id = format!("uuid:{}", ironmsrpc_tokio::dcom::new_cid());
         let mut plain = request.envelope(&self.settings, &message_id).into_bytes();
         let plain_length = plain.len();
-        let mut signature = vec![0; self.provider.token_size().map_err(|e| Error::Rpc(e.into()))?];
-        self.provider
-            .protect(ProtectedPdu {
-                header: &mut [],
-                body: &mut plain,
-                trailer: &mut [],
-                token: &mut signature,
-                sign_header: false,
-                seal: true,
-            })
-            .map_err(|e| Error::Rpc(e.into()))?;
-        let body = encryption::encode(Protocol::Spnego, plain_length, &signature, &plain);
-        let reply = self
-            .exchange(None, Some(&Protocol::Spnego.content_type()), &body)
-            .await?;
+        let signature = self.security.seal(&mut plain)?;
+        let protocol = self.security.protocol;
+        let body = encryption::encode(protocol, plain_length, &signature, &plain);
+        let reply = self.exchange(None, Some(&protocol.content_type()), &body).await?;
         if !reply
             .header("content-type")
             .is_some_and(|t| t.starts_with("multipart/encrypted"))
@@ -127,16 +132,7 @@ impl WinRmClient {
         let encrypted = encryption::decode(&reply.body).map_err(Error::WsMan)?;
         let mut signature = encrypted.signature.to_vec();
         let mut sealed = encrypted.sealed.to_vec();
-        self.provider
-            .unprotect(ProtectedPdu {
-                header: &mut [],
-                body: &mut sealed,
-                trailer: &mut [],
-                token: &mut signature,
-                sign_header: false,
-                seal: true,
-            })
-            .map_err(|e| Error::Rpc(e.into()))?;
+        self.security.unseal(&mut signature, &mut sealed)?;
         sealed.truncate(encrypted.plain_length);
         String::from_utf8(sealed).map_err(|_| http_error("response envelope is not UTF-8"))
     }

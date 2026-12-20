@@ -41,7 +41,9 @@ Semisynchronous calls (`get_object_semisync`, `exec_method_semisync`, `put_insta
 `WmiClient::set_context` sets the `IWbemContext` sent with every call whose request has none, for example
 `__ProviderArchitecture` 32 to reach the 32-bit view of the registry through `StdRegProv`.
 
-With the `winrm` feature, `WinRmClient` talks WS-Management on port 5985 (NTLM, message encryption):
+With the `winrm` feature, `WinRmClient` talks WS-Management on port 5985 with message encryption,
+authenticated with NTLM, Kerberos or Negotiate (the package of the `Credentials`; Kerberos needs the server's
+FQDN):
 
 ```rust,ignore
 let mut client = WinRmClient::connect("server", Credentials::new(user, password), "root\\cimv2").await?;
@@ -51,7 +53,7 @@ for os in client.query("SELECT * FROM Win32_OperatingSystem").await? {
 ```
 
 Its live test runs with `--features winrm` when `IRONWMI_WINRM_SERVER`, `IRONWMI_TEST_USER` and
-`IRONWMI_TEST_PASSWORD` are set.
+`IRONWMI_TEST_PASSWORD` are set; the Kerberos test also needs `IRONWMI_TEST_KDC` (`tcp://kdc:88`) and an FQDN.
 
 The `wql` example runs a query and prints each instance with its properties:
 

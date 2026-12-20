@@ -5,7 +5,7 @@
 
 use ironwmi_tokio::wmio::{CimBaseType, CimValue};
 use ironwmi_tokio::wsman::Value;
-use ironwmi_tokio::{Credentials, WinRmClient};
+use ironwmi_tokio::{AuthPackage, Credentials, WinRmClient};
 
 async fn connect() -> Option<WinRmClient> {
     let server = std::env::var("IRONWMI_WINRM_SERVER").ok()?;
@@ -66,4 +66,31 @@ async fn operating_system_over_winrm() {
         "{fault:?}"
     );
     client.close().await.expect("close");
+}
+
+/// Kerberos, and SPNEGO with Kerberos, when `IRONWMI_TEST_KDC` (`tcp://kdc.example.com:88`) is set;
+/// `IRONWMI_WINRM_SERVER` must then be the server's FQDN (SPN `HTTP/fqdn`).
+#[tokio::test(flavor = "multi_thread")]
+async fn kerberos_over_winrm() {
+    let (Ok(server), Ok(user), Ok(password), Ok(kdc)) = (
+        std::env::var("IRONWMI_WINRM_SERVER"),
+        std::env::var("IRONWMI_TEST_USER"),
+        std::env::var("IRONWMI_TEST_PASSWORD"),
+        std::env::var("IRONWMI_TEST_KDC"),
+    ) else {
+        return;
+    };
+    for package in [AuthPackage::Kerberos, AuthPackage::Negotiate] {
+        let mut credentials = Credentials::new(user.clone(), password.clone()).with_package(package);
+        credentials.kdc_url = Some(kdc.clone());
+        let mut client = WinRmClient::connect(&server, credentials, "root\\cimv2")
+            .await
+            .unwrap_or_else(|e| panic!("connect with {package:?}: {e}"));
+        let os = client
+            .query("SELECT Caption FROM Win32_OperatingSystem")
+            .await
+            .unwrap_or_else(|e| panic!("query with {package:?}: {e}"));
+        assert!(os[0].text("Caption").expect("Caption").contains("Windows"));
+        client.close().await.expect("close");
+    }
 }

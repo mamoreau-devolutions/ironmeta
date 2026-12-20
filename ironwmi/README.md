@@ -45,7 +45,7 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 | `ironwmi-pdu` | [MS-WMI] identifiers, `WBEMSTATUS`, NDR stubs of the login, query and object calls (implemented) |
 | `ironwmi-connector` | sans-I/O login, queries, enumerator paging, object and method calls (implemented) |
 | `ironwmi-wsman` | sans-I/O [MS-WSMV] messages: envelopes, enumeration, faults, CIM instance XML (implemented) |
-| `ironwmi-tokio` | Tokio client over DCOM (implemented) and over WinRM (feature `winrm`: queries, `Get`, methods) |
+| `ironwmi-tokio` | Tokio client over DCOM (implemented) and over WinRM (feature `winrm`: NTLM, Kerberos or Negotiate; queries, `Get`, methods) |
 | `ironwmi` | meta crate: re-exports `ironwmi-tokio` |
 
 ## License

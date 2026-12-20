@@ -82,14 +82,16 @@ DCOM itself ([MS-DCOM]: activation, OXID resolution, `IRemUnknown`, pinging) liv
 ## WinRM
 
 `WinRmClient` (feature `winrm` of `ironwmi-tokio`) keeps one HTTP/1.1 connection to port 5985. It
-authenticates with NTLM in `Authorization: Negotiate` headers (two empty POSTs, through the `SspiProvider` of
-`ironmsrpc-connector`), then sends every envelope sealed with that context in a `multipart/encrypted` body
-(`application/HTTP-SPNEGO-session-encrypted`), as WinRM requires when unencrypted traffic is not allowed.
+authenticates on empty POSTs with the package of the credentials: NTLM (raw tokens under the `Negotiate`
+scheme), Kerberos (`Kerberos` scheme, SPN `HTTP/fqdn`) or SPNEGO (`Negotiate`), through its own sspi-rs
+context (`http_auth`: no DCE style, unlike RPC), and completes mutual authentication with the token of the
+final response. It then sends every envelope sealed with that context in a `multipart/encrypted` body
+(`application/HTTP-SPNEGO-session-encrypted`, or `HTTP-Kerberos-session-encrypted` for raw Kerberos), as WinRM requires when unencrypted traffic is not allowed.
 Queries use `Enumerate` with `w:OptimizeEnumeration` and then `Pull` until `EndOfSequence`. Values arrive as
 text; `Value::to_cim` types them from a `CimType`, and date-times are converted to the DMTF form that DCOM
 returns.
 
-Not done yet: Kerberos (the SSPI provider requests DCE style, which suits RPC but not HTTP), HTTPS on 5986,
+Not done yet: HTTPS on 5986,
 `Put` / `Create` / `Delete` in the client (the messages exist in `ironwmi-wsman`), and typing values from the
 class schema.
 
