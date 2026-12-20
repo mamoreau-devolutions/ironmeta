@@ -36,7 +36,8 @@ let proxy = WinRmProxy::bind(address, ServerConfig::with_user("alice", "proxy pa
 ```
 
 The client side authenticates with NTLM against the accounts of the `ServerConfig` (ironwmi-server's
-acceptor); Kerberos for clients, and HTTPS on the client side, are not there yet. The upstream side is a
+acceptor), over HTTP with message encryption or over HTTPS (`bind_tls`, NTLM bound to the proxy's
+certificate); Kerberos for clients is not there yet. The upstream side is a
 full `WinRmClient`: HTTP with NTLM, Kerberos or Negotiate (a KDC proxy included), HTTPS (feature `tls`) or
 CredSSP (feature `credssp`).
 

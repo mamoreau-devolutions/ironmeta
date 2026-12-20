@@ -136,6 +136,32 @@ impl WinRmServer {
         chain: Vec<Vec<u8>>,
         key: Vec<u8>,
     ) -> std::io::Result<Self> {
+        let repository = Arc::new(Mutex::new(repository));
+        let service = Arc::new(RepositoryService(Arc::clone(&repository)));
+        let address = "127.0.0.1:0".parse().map_err(std::io::Error::other)?;
+        Self::listen_tls(address, config, repository, service, chain, key).await
+    }
+
+    /// Listens on `address` over HTTPS (as [`WinRmServer::start_tls`]) with `service` answering the requests.
+    pub async fn bind_service_tls(
+        address: SocketAddr,
+        config: ServerConfig,
+        service: Arc<dyn Service>,
+        chain: Vec<Vec<u8>>,
+        key: Vec<u8>,
+    ) -> std::io::Result<Self> {
+        let repository = Arc::new(Mutex::new(Repository::default()));
+        Self::listen_tls(address, config, repository, service, chain, key).await
+    }
+
+    async fn listen_tls(
+        address: SocketAddr,
+        config: ServerConfig,
+        repository: Arc<Mutex<Repository>>,
+        service: Arc<dyn Service>,
+        chain: Vec<Vec<u8>>,
+        key: Vec<u8>,
+    ) -> std::io::Result<Self> {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
         let bindings = channel_bindings(chain.first().ok_or_else(|| std::io::Error::other("empty chain"))?);
@@ -151,9 +177,6 @@ impl WinRmServer {
             acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
             bindings,
         };
-        let address = "127.0.0.1:0".parse().map_err(std::io::Error::other)?;
-        let repository = Arc::new(Mutex::new(repository));
-        let service = Arc::new(RepositoryService(Arc::clone(&repository)));
         Self::listen(address, config, repository, service, Some(Arc::new(tls))).await
     }
 

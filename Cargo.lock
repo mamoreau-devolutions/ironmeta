@@ -1776,6 +1776,8 @@ dependencies = [
  "ironwmi-server",
  "ironwmi-tokio",
  "ironwmi-wsman",
+ "picky",
+ "rustls",
  "tokio",
  "tracing",
 ]

@@ -107,6 +107,26 @@ impl WinRmProxy {
         })
     }
 
+    /// Listens on `address` over HTTPS, with the certificate chain `chain` (DER, the proxy's first) and its
+    /// PKCS #8 key `key`; clients bind their authentication to the certificate (channel bindings), and TLS
+    /// protects the messages.
+    pub async fn bind_tls(
+        address: SocketAddr,
+        config: ServerConfig,
+        upstream: impl Upstream,
+        policy: impl Policy,
+        chain: Vec<Vec<u8>>,
+        key: Vec<u8>,
+    ) -> io::Result<Self> {
+        let service = Arc::new(ProxyService {
+            upstream: Arc::new(upstream),
+            policy: Arc::new(policy),
+        });
+        Ok(Self {
+            server: WinRmServer::bind_service_tls(address, config, service, chain, key).await?,
+        })
+    }
+
     /// The listening address.
     pub fn address(&self) -> SocketAddr {
         self.server.address()

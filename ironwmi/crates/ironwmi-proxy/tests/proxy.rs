@@ -238,3 +238,68 @@ async fn relays_to_windows() {
     assert!(denied.is_err());
     client.close().await.expect("close");
 }
+
+/// HTTPS on the client side: the client binds NTLM to the proxy's certificate; the proxy forwards over HTTP.
+#[tokio::test(flavor = "multi_thread")]
+async fn https_front() {
+    use picky::hash::HashAlgorithm;
+    use picky::key::{EcCurve, PrivateKey};
+    use picky::signature::SignatureAlgorithm;
+    use picky::x509::certificate::CertificateBuilder;
+    use picky::x509::date::UtcDate;
+    use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
+
+    let ecdsa = SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256);
+    let ca_key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+    let ca = CertificateBuilder::new()
+        .validity(UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2090, 1, 1).unwrap())
+        .self_signed(DirectoryName::new_common_name("IronWMI proxy test CA"), &ca_key)
+        .signature_hash_type(ecdsa)
+        .ca(true)
+        .build()
+        .unwrap();
+    let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+    let leaf = CertificateBuilder::new()
+        .validity(UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2090, 1, 1).unwrap())
+        .subject(
+            DirectoryName::new_common_name("localhost"),
+            key.to_public_key().unwrap(),
+        )
+        .subject_alt_name(GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap()))
+        .issuer_cert(&ca, &ca_key)
+        .signature_hash_type(ecdsa)
+        .build()
+        .unwrap();
+
+    let server = server().await;
+    let proxy = WinRmProxy::bind_tls(
+        "127.0.0.1:0".parse().unwrap(),
+        ServerConfig::with_user("alice", "proxy secret"),
+        upstream(&server),
+        AllowAll,
+        vec![leaf.to_der().unwrap()],
+        key.to_pkcs8().unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(ca.to_der().unwrap()))
+        .unwrap();
+    let tls = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let mut client = WinRmConnector::https(
+        &format!("localhost:{}", proxy.address().port()),
+        Credentials::new("alice".to_owned(), "proxy secret".to_owned()),
+        tls,
+    )
+    .connect(NAMESPACE)
+    .await
+    .expect("connect to the HTTPS proxy");
+    assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 2);
+}

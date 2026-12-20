@@ -25,6 +25,10 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+ironwmi-tokio = { workspace = true, features = ["winrm-tls"] }
+# A test certificate for the HTTPS proxy; same version as sspi uses.
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] }
 
 [features]
 # HTTPS upstreams.
