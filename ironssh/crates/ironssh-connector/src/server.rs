@@ -1,7 +1,8 @@
 //! A sans-I/O SSH server, for testing clients in-process: `curve25519-sha256` with an Ed25519 host key (strict
 //! key exchange included), rekeying either way, `password` and `publickey` authentication against fixed
 //! credentials, session channels whose `exec` and `subsystem` requests the application answers, and
-//! `direct-tcpip` channels to the targets it allows.
+//! `direct-tcpip` channels to the targets it allows, and `tcpip-forward` with channels the application opens
+//! back (`open_forwarded`).
 //!
 //! It is a test double, not a server to expose: one connection, no shells, forwarding or SFTP of its own
 //! (an application may run SFTP over an exec'd channel's data), no limits beyond what the tests need.
@@ -12,10 +13,10 @@ use ironssh_crypto::{Curve25519, HostKey, PacketOpener, PacketSealer, SessionKey
 use ironssh_pdu::kex::{KEX_STRICT_C, KEX_STRICT_S};
 use ironssh_pdu::transport::{SERVICE_CONNECTION, SERVICE_USERAUTH};
 use ironssh_pdu::{
-    AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelFailure, ChannelOpenConfirmation, ChannelOpenFailure,
-    ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind, ChannelSuccess, ChannelType, ChannelWindowAdjust,
-    DecodeErrorKind, Identification, KexEcdhInit, KexInit, Message, NameList, ServiceAccept, UserauthFailure,
-    VersionLine, encode_vec, read_version_line,
+    AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelFailure, ChannelOpen, ChannelOpenConfirmation,
+    ChannelOpenFailure, ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind, ChannelSuccess, ChannelType,
+    ChannelWindowAdjust, DecodeErrorKind, GlobalRequestKind, Identification, KexEcdhInit, KexInit, Message, NameList,
+    RequestSuccess, ServiceAccept, UserauthFailure, VersionLine, encode_vec, read_version_line,
 };
 
 use crate::negotiate::{NegotiatedAlgorithms, negotiate};
@@ -41,6 +42,9 @@ pub struct ServerConfig {
     /// `host:port` targets `direct-tcpip` channels may open (others fail with `CONNECT_FAILED`); the
     /// application serves accepted ones from [`ServerEvent::DirectTcpip`].
     pub direct_tcpip_targets: Vec<(String, u32)>,
+    /// Whether `tcpip-forward` is accepted (port 0 binds a made-up port from 40000 up). The application opens
+    /// the forwarded channels with [`ServerConnector::open_forwarded`].
+    pub allow_tcpip_forward: bool,
     /// Ciphers and MACs offered (the key exchange and host key algorithms are fixed).
     pub algorithms: Algorithms,
 }
@@ -53,6 +57,7 @@ impl ServerConfig {
             passwords: Vec::new(),
             authorized_keys: Vec::new(),
             direct_tcpip_targets: Vec::new(),
+            allow_tcpip_forward: false,
             algorithms: Algorithms::default(),
         }
     }
@@ -79,6 +84,19 @@ pub enum ServerEvent {
         channel: ChannelId,
         name: String,
     },
+    /// A `tcpip-forward` the server accepted (with the bound port), or its cancellation.
+    TcpipForward {
+        address: String,
+        port: u32,
+    },
+    CancelTcpipForward {
+        address: String,
+        port: u32,
+    },
+    /// A channel from [`ServerConnector::open_forwarded`] was confirmed by the client.
+    ChannelConfirmed(ChannelId),
+    /// ... or refused.
+    ChannelRefused(ChannelId),
     /// A `direct-tcpip` channel to one of [`ServerConfig::direct_tcpip_targets`] (already accepted).
     DirectTcpip {
         channel: ChannelId,
@@ -113,6 +131,8 @@ enum Kex {
 }
 
 struct Channel {
+    /// Whether the client confirmed the channel (always, for channels it opened).
+    confirmed: bool,
     remote_id: u32,
     remote_window: u32,
     remote_max_packet: u32,
@@ -141,6 +161,9 @@ pub struct ServerConnector {
     deferred: Vec<Vec<u8>>,
     authenticated: bool,
     channels: BTreeMap<u32, Channel>,
+    /// Bound `tcpip-forward` addresses and ports.
+    forwards: Vec<(String, u32)>,
+    next_forward_port: u32,
     events: VecDeque<ServerEvent>,
 }
 
@@ -167,6 +190,8 @@ impl ServerConnector {
             deferred: Vec::new(),
             authenticated: false,
             channels: BTreeMap::new(),
+            forwards: Vec::new(),
+            next_forward_port: 40000,
             events: VecDeque::new(),
         };
         server.start_kex()?;
@@ -260,6 +285,56 @@ impl ServerConnector {
         self.send(&Message::ChannelClose(ChannelClose {
             recipient_channel: remote_id,
         }))
+    }
+
+    /// Opens a `forwarded-tcpip` channel for a connection to a bound `tcpip-forward` port; data may be queued
+    /// at once. The client answers with [`ServerEvent::ChannelConfirmed`] or [`ServerEvent::ChannelRefused`].
+    pub fn open_forwarded(
+        &mut self,
+        address: &str,
+        port: u32,
+        originator_address: &str,
+        originator_port: u32,
+    ) -> ConnectorResult<ChannelId> {
+        if !self.forwards.iter().any(|(a, p)| a == address && *p == port) {
+            return Err(ConnectorError::InvalidState {
+                reason: "no tcpip-forward for that address and port",
+            });
+        }
+        let id = self.free_channel_id()?;
+        self.channels.insert(
+            id,
+            Channel {
+                confirmed: false,
+                remote_id: 0,
+                remote_window: 0,
+                remote_max_packet: 1,
+                consumed: 0,
+                pending: VecDeque::new(),
+                eof_requested: false,
+                eof_sent: false,
+                close_requested: false,
+                close_sent: false,
+            },
+        );
+        self.send(&Message::ChannelOpen(ChannelOpen {
+            sender_channel: id,
+            initial_window_size: LOCAL_WINDOW,
+            maximum_packet_size: LOCAL_MAX_PACKET,
+            channel_type: ChannelType::ForwardedTcpip {
+                connected_address: address.to_owned(),
+                connected_port: port,
+                originator_address: originator_address.to_owned(),
+                originator_port,
+            },
+        }))?;
+        Ok(ChannelId(id))
+    }
+
+    fn free_channel_id(&self) -> ConnectorResult<u32> {
+        (0..=u32::MAX)
+            .find(|id| !self.channels.contains_key(id))
+            .ok_or_else(|| ConnectorError::protocol("no channel number left"))
     }
 
     fn channel_mut(&mut self, id: u32) -> ConnectorResult<&mut Channel> {
@@ -371,9 +446,81 @@ impl ServerConnector {
             Message::UserauthRequest(request) => self.handle_userauth(request),
             _ if !self.authenticated => Err(ConnectorError::protocol("a message before authentication")),
             Message::GlobalRequest(request) => {
+                let (reply, event) = match request.request {
+                    GlobalRequestKind::TcpipForward {
+                        address_to_bind,
+                        port_to_bind,
+                    } if self.config.allow_tcpip_forward => {
+                        let port = if port_to_bind == 0 {
+                            self.next_forward_port += 1;
+                            self.next_forward_port
+                        } else {
+                            port_to_bind
+                        };
+                        self.forwards.push((address_to_bind.clone(), port));
+                        // The bound port is returned only when the client asked for port 0.
+                        let data = if port_to_bind == 0 {
+                            port.to_be_bytes().to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        (
+                            Message::RequestSuccess(RequestSuccess { data }),
+                            Some(ServerEvent::TcpipForward {
+                                address: address_to_bind,
+                                port,
+                            }),
+                        )
+                    }
+                    GlobalRequestKind::CancelTcpipForward {
+                        address_to_bind,
+                        port_to_bind,
+                    } => {
+                        let before = self.forwards.len();
+                        self.forwards
+                            .retain(|(address, port)| *address != address_to_bind || *port != port_to_bind);
+                        if self.forwards.len() < before {
+                            (
+                                Message::RequestSuccess(RequestSuccess { data: Vec::new() }),
+                                Some(ServerEvent::CancelTcpipForward {
+                                    address: address_to_bind,
+                                    port: port_to_bind,
+                                }),
+                            )
+                        } else {
+                            (Message::RequestFailure, None)
+                        }
+                    }
+                    _ => (Message::RequestFailure, None),
+                };
+                self.events.extend(event);
                 if request.want_reply {
-                    self.send(&Message::RequestFailure)?;
+                    self.send(&reply)?;
                 }
+                Ok(())
+            }
+            Message::ChannelOpenConfirmation(confirmation) => {
+                let id = confirmation.recipient_channel;
+                let channel = self.channel_mut(id)?;
+                if channel.confirmed {
+                    return Err(ConnectorError::protocol(format!("channel {id} confirmed twice")));
+                }
+                channel.confirmed = true;
+                channel.remote_id = confirmation.sender_channel;
+                channel.remote_window = confirmation.initial_window_size;
+                channel.remote_max_packet = confirmation.maximum_packet_size.max(1);
+                self.events.push_back(ServerEvent::ChannelConfirmed(ChannelId(id)));
+                self.flush_channel(id)
+            }
+            Message::ChannelOpenFailure(failure) => {
+                let id = failure.recipient_channel;
+                if self.channel_mut(id)?.confirmed {
+                    return Err(ConnectorError::protocol(format!(
+                        "channel {id} refused after confirmation"
+                    )));
+                }
+                self.channels.remove(&id);
+                self.events.push_back(ServerEvent::ChannelRefused(ChannelId(id)));
                 Ok(())
             }
             Message::ChannelOpen(open) => {
@@ -404,12 +551,11 @@ impl ServerConnector {
                         language_tag: String::new(),
                     }));
                 }
-                let id = (0..=u32::MAX)
-                    .find(|id| !self.channels.contains_key(id))
-                    .ok_or_else(|| ConnectorError::protocol("no channel number left"))?;
+                let id = self.free_channel_id()?;
                 self.channels.insert(
                     id,
                     Channel {
+                        confirmed: true,
                         remote_id: open.sender_channel,
                         remote_window: open.initial_window_size,
                         remote_max_packet: open.maximum_packet_size.max(1),
@@ -669,7 +815,7 @@ impl ServerConnector {
             let Some(channel) = self.channels.get_mut(&id) else {
                 return Ok(());
             };
-            if channel.close_sent {
+            if channel.close_sent || !channel.confirmed {
                 return Ok(());
             }
             let len = channel

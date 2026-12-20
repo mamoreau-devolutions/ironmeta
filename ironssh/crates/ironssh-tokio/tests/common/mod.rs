@@ -1,7 +1,7 @@
 //! The in-process test server (`ServerConnector`) served over an in-memory pipe, with a few commands:
 //! `echo X` prints X, `cat` echoes its input until EOF, `flood N` sends N bytes, `exit N` exits with N;
 //! anything else exits with 127. `direct-tcpip` to `echo:7` echoes like `cat`;
-//! other targets are refused. `connect_with_subsystems` also serves `subsystem` requests.
+//! other targets are refused. Each `tcpip-forward` gets one connection back that says where it went. `connect_with_subsystems` also serves `subsystem` requests.
 
 #![allow(dead_code, reason = "each test file uses part of it")]
 
@@ -21,6 +21,7 @@ pub(crate) fn server_config(authorized_keys: &[&UserKey]) -> ServerConfig {
     let mut config = ServerConfig::new(ed25519());
     config.passwords.push(("user".to_owned(), "secret".to_owned()));
     config.direct_tcpip_targets.push(("echo".to_owned(), 7));
+    config.allow_tcpip_forward = true;
     for key in authorized_keys {
         config
             .authorized_keys
@@ -170,6 +171,12 @@ fn handle(
                 "exit" => finish(server, channel, argument.parse().unwrap_or(1)),
                 _ => finish(server, channel, 127),
             }
+        }
+        // Each `tcpip-forward` gets one connection back, from 198.51.100.7:5555, that says where it went.
+        ServerEvent::TcpipForward { address, port } => {
+            let channel = server.open_forwarded(&address, port, "198.51.100.7", 5555)?;
+            server.send_data(channel, format!("forwarded to {address}:{port}\n").as_bytes())?;
+            server.close(channel)
         }
         // `direct-tcpip` to `echo:7` echoes like `cat`.
         ServerEvent::DirectTcpip { channel, .. } => {

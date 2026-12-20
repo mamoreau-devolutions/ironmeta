@@ -49,7 +49,8 @@ The `exec` example runs one command, with the server and credentials taken from 
 `tokio::io::duplex` (harness in `tests/common`): exec output and exit codes, a refused password,
 `publickey`, 8 MiB down through a `ChannelStream` and 3 MiB echoed back with a rekey every MiB, 16
 concurrent channels, keepalives, and local port forwarding from a real TCP listener to an echo target
-(an unknown target refused with `CONNECT_FAILED`). `sftp_mock`'s `over_an_ssh_channel` runs `Client::sftp` through the test
+(an unknown target refused with `CONNECT_FAILED`), and remote port forwarding (`forward_remote` with a
+server-chosen port, `forward_remote_to` a local TCP server). `sftp_mock`'s `over_an_ssh_channel` runs `Client::sftp` through the test
 server's `subsystem` support to the in-memory SFTP server. `tests/agent.rs` also logs in through a mock agent against it. The
 live tests cover the same ground against a real server.
 

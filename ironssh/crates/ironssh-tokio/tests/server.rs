@@ -173,3 +173,35 @@ async fn local_port_forwarding() {
     }
     forwarding.abort();
 }
+
+#[tokio::test]
+async fn remote_port_forwarding() {
+    let client = common::connect(common::server_config(&[]), password_config())
+        .await
+        .expect("connect");
+    // Port 0: the server picks the port and returns it.
+    let mut listener = client.forward_remote("127.0.0.1", 0).await.expect("tcpip-forward");
+    let port = listener.port();
+    assert!(port > 40000, "bound port {port}");
+    let (channel, originator) = listener.accept().await.expect("forwarded channel");
+    assert_eq!(originator, ("198.51.100.7".to_owned(), 5555));
+    let mut received = Vec::new();
+    channel.into_stream().read_to_end(&mut received).await.expect("read");
+    assert_eq!(received, format!("forwarded to 127.0.0.1:{port}\n").into_bytes());
+
+    // A fixed port, joined to a local TCP server by forward_remote_to.
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let target_address = target.local_addr().expect("address");
+    let (bound, forwarding) = client
+        .forward_remote_to("127.0.0.1", 2222, target_address.to_string())
+        .await
+        .expect("forward_remote_to");
+    assert_eq!(bound, 2222);
+    let (mut socket, _) = target.accept().await.expect("connection from the forward");
+    let mut received = Vec::new();
+    socket.read_to_end(&mut received).await.expect("read");
+    assert_eq!(received, b"forwarded to 127.0.0.1:2222\n");
+    forwarding.abort();
+    drop(listener);
+    assert_eq!(client.exec("echo still").await.expect("exec").stdout, b"still\n");
+}

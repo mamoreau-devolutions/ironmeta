@@ -113,7 +113,8 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   signing the exchange hash), so a client bug and a server bug in shared code would cancel out only there;
   the live tests guard against that. Messages written during a key exchange wait in a queue, channel data
   waits for the client's window, and `close` sends EOF and CLOSE only once queued data is out. Exec,
-  subsystem and `direct-tcpip` channels are reported as events; the application (the tests' harness)
+  subsystem and `direct-tcpip` channels and `tcpip-forward` requests are reported as events, and channels it
+  opens (`open_forwarded`) hold their data until the client confirms them; the application (the tests' harness)
   produces their output, so the server has no processes, sockets or files of its own.
 
 ## ironssh-tokio
