@@ -1533,3 +1533,41 @@ async fn dynamic_objects() {
     assert_eq!(refused.result_code(), Some(ResultCode::OBJECT_CLASS_VIOLATION));
     client.unbind().unwrap();
 }
+
+/// A dynamic object goes when its time to live runs out, with what lies below it; a static entry stays. With
+/// a shortest time to live of 1 second, so that the test can wait for it.
+#[tokio::test]
+async fn dynamic_objects_expire() {
+    use ironldap_pdu::AddRequest;
+
+    let server = Server::new(directory().with_dynamic_object_min_ttl(1), ServerConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let listening = server.clone();
+    tokio::spawn(async move { listening.listen(listener).await });
+    let client = connect(port, admin()).await.unwrap();
+    let dynamic = format!("CN=Dynamic,{BASE}");
+    let add = |dn: String, classes: &'static [&'static str], ttl: Option<&'static str>| {
+        let mut attributes = vec![PartialAttribute::new("objectClass", classes.iter().copied())];
+        attributes.extend(ttl.map(|ttl| PartialAttribute::new("entryTTL", [ttl])));
+        client.add(AddRequest { entry: dn, attributes }, Vec::new())
+    };
+    add(dynamic.clone(), &["container", "dynamicObject"], Some("1"))
+        .await
+        .unwrap();
+    add(format!("CN=Child,{dynamic}"), &["contact"], None).await.unwrap();
+    let exists = |dn: String| {
+        let search = client.search(
+            SearchRequest::new(dn, SearchScope::BaseObject, Filter::default()),
+            Vec::new(),
+        );
+        async move { search.await.unwrap().collect().await.is_ok() }
+    };
+    assert!(exists(dynamic.clone()).await);
+
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    assert!(!exists(dynamic.clone()).await);
+    assert!(!exists(format!("CN=Child,{dynamic}")).await);
+    assert!(exists(format!("CN=Users,{BASE}")).await);
+    client.unbind().unwrap();
+}

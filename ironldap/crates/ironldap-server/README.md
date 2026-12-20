@@ -38,7 +38,9 @@ access control beyond "bind to write" and no persistence.
   389, unless the phantom root flag asks for every naming context.
   Dynamic objects (RFC 2589): an entry with the `dynamicObject` class keeps its expiry in place of its
   `entryTTL`, which a search constructs when asked for by name, and the TTL refresh extended operation sets it
-  (at least 900 seconds, as Active Directory's `DynamicObjectMinTTL`). Expired objects are not removed.
+  (at least 900 seconds, as Active Directory's `DynamicObjectMinTTL`, or what
+  `Directory::with_dynamic_object_min_ttl` sets). An expired object goes, with what lies below it, before the
+  next operation.
   Fast concurrent bind mode (`LDAP_SERVER_FAST_BIND_OID`): simple binds check credentials and leave the
   connection anonymous, other binds are refused, and a bound connection cannot enter it.
   With `ServerConfig::password_history`, a user's password change to the current or a recent password fails

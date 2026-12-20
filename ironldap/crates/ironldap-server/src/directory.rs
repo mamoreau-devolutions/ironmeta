@@ -105,6 +105,8 @@ pub struct Directory {
     link_changes: BTreeMap<String, Vec<LinkChange>>,
     /// For each entry (by key), its previous passwords, the latest last.
     password_history: BTreeMap<String, Vec<Vec<u8>>>,
+    /// The shortest time to live of a dynamic object, in seconds; `None` for [`MIN_TTL`].
+    min_ttl: Option<u32>,
 }
 
 /// Where a dynamic object ([RFC 2589]) keeps when it expires, in seconds since the Unix epoch (Active Directory
@@ -183,6 +185,41 @@ fn key_of(dn: &str) -> Result<String, LdapResult> {
 impl Directory {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the shortest time to live of a dynamic object (Active Directory's `DynamicObjectMinTTL`, 900 seconds
+    /// by default), so that tests can see objects expire.
+    #[must_use]
+    pub fn with_dynamic_object_min_ttl(mut self, seconds: u32) -> Self {
+        self.min_ttl = Some(seconds.max(1));
+        self
+    }
+
+    fn min_ttl(&self) -> u32 {
+        self.min_ttl.unwrap_or(MIN_TTL)
+    }
+
+    /// Whether a dynamic object has expired.
+    pub(crate) fn has_expired(&self) -> bool {
+        self.entries.values().any(|entry| entry_ttl(entry) == Some(0))
+    }
+
+    /// Deletes the dynamic objects that have expired, and what lies below them.
+    pub(crate) fn remove_expired(&mut self) {
+        let expired: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry_ttl(entry) == Some(0))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            let mut doomed: Vec<String> = self.subtree(&key).map(|(k, _)| k.to_owned()).collect();
+            // Deepest first.
+            doomed.sort_by_key(|k| core::cmp::Reverse(dn::rdns(k).len()));
+            for key in doomed {
+                self.remove(&key);
+            }
+        }
     }
 
     /// Adds a naming context: an entry with no parent, such as `DC=example,DC=com`.
@@ -461,7 +498,7 @@ impl Directory {
         if is_dynamic(&entry) {
             let ttl = match ttl {
                 None => DEFAULT_TTL,
-                Some(Ok(ttl)) => ttl.max(MIN_TTL),
+                Some(Ok(ttl)) => ttl.max(self.min_ttl()),
                 Some(Err(_)) => return Err(error(ResultCode::INVALID_ATTRIBUTE_SYNTAX, "entryTTL is not a number")),
             };
             entry
@@ -480,11 +517,12 @@ impl Directory {
     }
 
     /// A TTL refresh ([RFC 2589]): the dynamic object at `dn` expires `ttl` seconds from now, at least
-    /// [`MIN_TTL`]; returns the time to live granted. An object that is not dynamic is an object class violation.
+    /// the shortest time to live; returns the time to live granted. An object that is not dynamic is an object class violation.
     ///
     /// [RFC 2589]: https://www.rfc-editor.org/rfc/rfc2589
     pub(crate) fn refresh_ttl(&mut self, dn: &str, ttl: u32) -> Result<u32, LdapResult> {
         let key = key_of(dn)?;
+        let min_ttl = self.min_ttl();
         let Some(entry) = self.entries.get_mut(&key) else {
             return Err(self.no_such_object(&key, dn));
         };
@@ -494,7 +532,7 @@ impl Directory {
                 format!("{dn} is not a dynamic object"),
             ));
         }
-        let ttl = ttl.max(MIN_TTL);
+        let ttl = ttl.max(min_ttl);
         entry
             .attributes
             .retain(|a| !a.attr_type.eq_ignore_ascii_case(TIME_TO_DIE_ATTRIBUTE));

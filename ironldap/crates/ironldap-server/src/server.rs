@@ -439,6 +439,10 @@ impl Connection<'_> {
     }
 
     fn handle(&mut self, message: LdapMessage) -> Vec<LdapMessage> {
+        // Expired dynamic objects go before each operation.
+        if self.server.read(Directory::has_expired) {
+            self.server.with_directory(Directory::remove_expired);
+        }
         let id = message.message_id;
         let controls = message.controls;
         if let Some(control) = controls
