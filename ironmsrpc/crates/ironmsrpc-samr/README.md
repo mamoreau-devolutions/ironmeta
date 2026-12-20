@@ -2,7 +2,9 @@
 
 A read-only part of the Security Account Manager Remote Protocol ([MS-SAMR], interface `samr` v1.0) on top of
 IronMSRPC: `SamrConnect`, `SamrCloseHandle`, `SamrEnumerateDomainsInSamServer`,
-`SamrLookupDomainInSamServer`, `SamrOpenDomain` and `SamrEnumerateUsersInDomain`, with `RPC_SID`.
+`SamrLookupDomainInSamServer`, `SamrOpenDomain`, `SamrEnumerateUsersInDomain`, `SamrEnumerateGroupsInDomain`,
+`SamrEnumerateAliasesInDomain`, `SamrLookupNamesInDomain`, `SamrLookupIdsInDomain`, `SamrOpenUser` and
+`SamrGetGroupsForUser`, with `RPC_SID`.
 
 The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
 default), `SamClient` makes the calls on an `ironmsrpc-tokio` connection, usually the `\PIPE\samr` named pipe.

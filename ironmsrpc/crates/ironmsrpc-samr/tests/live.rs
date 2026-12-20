@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ironmsrpc_samr::{PIPE, RID_ADMINISTRATOR, SAMR, SamClient, access, account};
+use ironmsrpc_samr::{PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, SAMR, SamClient, access, account, sid_type};
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{RpcClient, smb};
 
@@ -62,6 +62,44 @@ async fn domains_and_users() {
         "no RID 500 among {} users",
         users.len()
     );
+    let groups = sam
+        .enumerate_groups(&domain)
+        .await
+        .expect("SamrEnumerateGroupsInDomain");
+    assert!(
+        groups.iter().any(|g| g.rid == RID_DOMAIN_USERS || g.name == "None"),
+        "{groups:?}"
+    );
+    let _aliases = sam
+        .enumerate_aliases(&domain)
+        .await
+        .expect("SamrEnumerateAliasesInDomain");
+
+    // The administrator, by name and back by RID, and its groups.
+    let administrator = &users.iter().find(|u| u.rid == RID_ADMINISTRATOR).unwrap().name;
+    let found = sam
+        .lookup_names(&domain, &[administrator.as_str(), "no-such-account-ironmsrpc"])
+        .await
+        .expect("SamrLookupNamesInDomain");
+    assert_eq!(
+        (found[0].rid, found[0].sid_type),
+        (RID_ADMINISTRATOR, sid_type::USER),
+        "{found:?}"
+    );
+    assert_eq!(found[1].sid_type, sid_type::UNKNOWN);
+    let found = sam
+        .lookup_ids(&domain, &[RID_ADMINISTRATOR, 0x7FFF_FFF0])
+        .await
+        .expect("SamrLookupIdsInDomain");
+    assert_eq!(&found[0].name, administrator);
+    assert_eq!(found[1].sid_type, sid_type::UNKNOWN);
+    let user = sam
+        .open_user(&domain, RID_ADMINISTRATOR, access::USER_LIST_GROUPS)
+        .await
+        .expect("SamrOpenUser");
+    let memberships = sam.groups_for_user(&user).await.expect("SamrGetGroupsForUser");
+    assert!(!memberships.is_empty());
+    sam.close(&user).await.expect("close the user");
     sam.close(&domain).await.expect("close the domain");
     sam.close(&server).await.expect("close the server");
     sam.into_rpc().close().await.unwrap();

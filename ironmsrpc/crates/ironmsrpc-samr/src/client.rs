@@ -5,10 +5,13 @@ use ironmsrpc_ndr::{ContextHandle, NdrSyntax, RpcSid};
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    Entry, EnumerationResponse, OPNUM_CLOSE_HANDLE, OPNUM_CONNECT, OPNUM_ENUMERATE_DOMAINS_IN_SAM_SERVER,
-    OPNUM_ENUMERATE_USERS_IN_DOMAIN, OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER, OPNUM_OPEN_DOMAIN, SAMR, connect_stub,
-    enumerate_domains_stub, enumerate_users_stub, handle_response, handle_stub, lookup_domain_response,
-    lookup_domain_stub, open_domain_stub, status,
+    Entry, EnumerationResponse, GroupMembership, LookedUp, OPNUM_CLOSE_HANDLE, OPNUM_CONNECT,
+    OPNUM_ENUMERATE_ALIASES_IN_DOMAIN, OPNUM_ENUMERATE_DOMAINS_IN_SAM_SERVER, OPNUM_ENUMERATE_GROUPS_IN_DOMAIN,
+    OPNUM_ENUMERATE_USERS_IN_DOMAIN, OPNUM_GET_GROUPS_FOR_USER, OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER,
+    OPNUM_LOOKUP_IDS_IN_DOMAIN, OPNUM_LOOKUP_NAMES_IN_DOMAIN, OPNUM_OPEN_DOMAIN, OPNUM_OPEN_USER, SAMR, connect_stub,
+    enumerate_domains_stub, enumerate_stub, enumerate_users_stub, get_groups_for_user_response, handle_response,
+    handle_stub, lookup_domain_response, lookup_domain_stub, lookup_ids_response, lookup_ids_stub,
+    lookup_names_response, lookup_names_stub, open_domain_stub, open_user_stub, status,
 };
 
 /// How much an enumeration call asks for at once.
@@ -18,6 +21,14 @@ const PREFERRED_LENGTH: u32 = 0x1_0000;
 #[derive(Debug)]
 pub struct SamClient<T: Transport> {
     rpc: RpcClient<T>,
+}
+
+/// Lookups succeed when only some of the entries are found; the missing ones say so in their type.
+fn check_lookup(operation: &'static str, status: u32) -> Result<()> {
+    match status {
+        status::SOME_NOT_MAPPED | status::NONE_MAPPED => Ok(()),
+        status => check(operation, status),
+    }
 }
 
 fn check(operation: &'static str, status: u32) -> Result<()> {
@@ -134,5 +145,66 @@ impl<T: Transport> SamClient<T> {
             enumerate_users_stub(s, domain, c, user_account_control, PREFERRED_LENGTH)
         })
         .await
+    }
+
+    /// `SamrEnumerateGroupsInDomain`: RIDs and names of the domain's (global) groups.
+    pub async fn enumerate_groups(&self, domain: &ContextHandle) -> Result<Vec<Entry>> {
+        self.enumerate(
+            "SamrEnumerateGroupsInDomain",
+            OPNUM_ENUMERATE_GROUPS_IN_DOMAIN,
+            |s, c| enumerate_stub(s, domain, c, PREFERRED_LENGTH),
+        )
+        .await
+    }
+
+    /// `SamrEnumerateAliasesInDomain`: RIDs and names of the domain's aliases (local groups).
+    pub async fn enumerate_aliases(&self, domain: &ContextHandle) -> Result<Vec<Entry>> {
+        self.enumerate(
+            "SamrEnumerateAliasesInDomain",
+            OPNUM_ENUMERATE_ALIASES_IN_DOMAIN,
+            |s, c| enumerate_stub(s, domain, c, PREFERRED_LENGTH),
+        )
+        .await
+    }
+
+    /// `SamrLookupNamesInDomain`: a RID and type for each name (at most 1000), in order; names that are not
+    /// found have [`sid_type::UNKNOWN`](crate::sid_type::UNKNOWN).
+    pub async fn lookup_names(&self, domain: &ContextHandle, names: &[&str]) -> Result<Vec<LookedUp>> {
+        let (syntax, stub) = self
+            .call(OPNUM_LOOKUP_NAMES_IN_DOMAIN, |s| lookup_names_stub(s, domain, names))
+            .await?;
+        let (found, status) = lookup_names_response(syntax, &stub, names)?;
+        check_lookup("SamrLookupNamesInDomain", status)?;
+        Ok(found)
+    }
+
+    /// `SamrLookupIdsInDomain`: a name and type for each RID (at most 1000), in order.
+    pub async fn lookup_ids(&self, domain: &ContextHandle, rids: &[u32]) -> Result<Vec<LookedUp>> {
+        let (syntax, stub) = self
+            .call(OPNUM_LOOKUP_IDS_IN_DOMAIN, |s| lookup_ids_stub(s, domain, rids))
+            .await?;
+        let (found, status) = lookup_ids_response(syntax, &stub, rids)?;
+        check_lookup("SamrLookupIdsInDomain", status)?;
+        Ok(found)
+    }
+
+    /// `SamrOpenUser`.
+    pub async fn open_user(&self, domain: &ContextHandle, rid: u32, desired_access: u32) -> Result<ContextHandle> {
+        let (syntax, stub) = self
+            .call(OPNUM_OPEN_USER, |s| open_user_stub(s, domain, desired_access, rid))
+            .await?;
+        let (handle, status) = handle_response(syntax, &stub)?;
+        check("SamrOpenUser", status)?;
+        Ok(handle)
+    }
+
+    /// `SamrGetGroupsForUser`: the user's global group memberships (with [`USER_LIST_GROUPS`] access).
+    ///
+    /// [`USER_LIST_GROUPS`]: crate::access::USER_LIST_GROUPS
+    pub async fn groups_for_user(&self, user: &ContextHandle) -> Result<Vec<GroupMembership>> {
+        let (syntax, stub) = self.call(OPNUM_GET_GROUPS_FOR_USER, |s| handle_stub(s, user)).await?;
+        let (groups, status) = get_groups_for_user_response(syntax, &stub)?;
+        check("SamrGetGroupsForUser", status)?;
+        Ok(groups)
     }
 }

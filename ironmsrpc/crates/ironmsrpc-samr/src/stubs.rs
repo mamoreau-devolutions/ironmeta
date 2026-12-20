@@ -2,7 +2,8 @@
 
 use ironmsrpc_core::{DecodeResult, EncodeResult, Uuid};
 use ironmsrpc_ndr::{
-    ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, RpcSid, RpcUnicodeString, WideString, ndr_struct,
+    ConformantVaryingArray, ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, RpcSid, RpcUnicodeString, WideString,
+    ndr_struct,
 };
 use ironmsrpc_pdu::SyntaxId;
 
@@ -25,7 +26,13 @@ pub const OPNUM_CLOSE_HANDLE: u16 = 1;
 pub const OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER: u16 = 5;
 pub const OPNUM_ENUMERATE_DOMAINS_IN_SAM_SERVER: u16 = 6;
 pub const OPNUM_OPEN_DOMAIN: u16 = 7;
+pub const OPNUM_ENUMERATE_GROUPS_IN_DOMAIN: u16 = 11;
 pub const OPNUM_ENUMERATE_USERS_IN_DOMAIN: u16 = 13;
+pub const OPNUM_ENUMERATE_ALIASES_IN_DOMAIN: u16 = 15;
+pub const OPNUM_LOOKUP_NAMES_IN_DOMAIN: u16 = 17;
+pub const OPNUM_LOOKUP_IDS_IN_DOMAIN: u16 = 18;
+pub const OPNUM_OPEN_USER: u16 = 34;
+pub const OPNUM_GET_GROUPS_FOR_USER: u16 = 39;
 
 /// Access rights ([MS-SAMR] 2.2.1).
 pub mod access {
@@ -35,6 +42,8 @@ pub mod access {
     pub const DOMAIN_READ_OTHER_PARAMETERS: u32 = 0x0004;
     pub const DOMAIN_LIST_ACCOUNTS: u32 = 0x0100;
     pub const DOMAIN_LOOKUP: u32 = 0x0200;
+    pub const USER_READ_GENERAL: u32 = 0x0001;
+    pub const USER_LIST_GROUPS: u32 = 0x0100;
 }
 
 /// `UserAccountControl` filters of `SamrEnumerateUsersInDomain` ([MS-SAMR] 2.2.1.12).
@@ -53,6 +62,10 @@ pub mod status {
     pub const MORE_ENTRIES: u32 = 0x0000_0105;
     pub const ACCESS_DENIED: u32 = 0xC000_0022;
     pub const NO_SUCH_DOMAIN: u32 = 0xC000_00DF;
+    /// Some names or RIDs were not found.
+    pub const SOME_NOT_MAPPED: u32 = 0x0000_0107;
+    /// None of the names or RIDs were found.
+    pub const NONE_MAPPED: u32 = 0xC000_0073;
 }
 
 /// `RID_ADMINISTRATOR`: the built-in administrator.
@@ -194,4 +207,175 @@ pub fn open_domain_stub(
     e.write_value(&desired_access)?;
     e.write_value(domain)?;
     Ok(e.into_inner())
+}
+
+/// `RID_DOMAIN_USERS`: every user's primary group.
+pub const RID_DOMAIN_USERS: u32 = 513;
+
+/// `SID_NAME_USE` values of the lookups.
+pub mod sid_type {
+    pub const USER: u32 = 1;
+    pub const GROUP: u32 = 2;
+    pub const DOMAIN: u32 = 3;
+    pub const ALIAS: u32 = 4;
+    pub const WELL_KNOWN_GROUP: u32 = 5;
+    pub const UNKNOWN: u32 = 8;
+}
+
+/// The most names or RIDs one lookup takes.
+pub const MAX_LOOKUP: usize = 1000;
+
+ndr_struct! {
+    /// `SAMPR_ULONG_ARRAY`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct UlongArray {
+        pub count: u32,
+        pub element: Option<Vec<u32>>,
+    }
+}
+
+ndr_struct! {
+    /// `SAMPR_RETURNED_USTRING_ARRAY`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct ReturnedUstringArray {
+        pub count: u32,
+        pub element: Option<Vec<RpcUnicodeString>>,
+    }
+}
+
+ndr_struct! {
+    /// `GROUP_MEMBERSHIP`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct GroupMembership {
+        pub relative_id: u32,
+        pub attributes: u32,
+    }
+}
+
+ndr_struct! {
+    /// `SAMPR_GET_GROUPS_BUFFER`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct GetGroupsBuffer {
+        pub membership_count: u32,
+        pub groups: Option<Vec<GroupMembership>>,
+    }
+}
+
+/// An account found by a lookup: its RID or name, and a [`sid_type`] ([`sid_type::UNKNOWN`] if not found).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LookedUp {
+    pub rid: u32,
+    pub name: String,
+    pub sid_type: u32,
+}
+
+/// The request of an enumeration of a domain's groups or aliases: the same parameters as
+/// [`enumerate_domains_stub`].
+pub fn enumerate_stub(
+    syntax: NdrSyntax,
+    handle: &ContextHandle,
+    context: u32,
+    max_length: u32,
+) -> EncodeResult<Vec<u8>> {
+    enumerate_domains_stub(syntax, handle, context, max_length)
+}
+
+fn lookup_count(n: usize) -> u32 {
+    u32::try_from(n.min(MAX_LOOKUP)).unwrap_or(0)
+}
+
+/// `SamrLookupNamesInDomain` request (at most [`MAX_LOOKUP`] names).
+pub fn lookup_names_stub(syntax: NdrSyntax, domain: &ContextHandle, names: &[&str]) -> EncodeResult<Vec<u8>> {
+    let names: Vec<RpcUnicodeString> = names
+        .iter()
+        .take(MAX_LOOKUP)
+        .map(|&n| RpcUnicodeString::from(n))
+        .collect();
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(domain)?;
+    e.write_value(&lookup_count(names.len()))?;
+    e.write_value(&ConformantVaryingArray {
+        max_count: MAX_LOOKUP,
+        offset: 0,
+        items: names,
+    })?;
+    Ok(e.into_inner())
+}
+
+/// `SamrLookupNamesInDomain` response: a RID and type for each name, in order, and the NTSTATUS.
+pub fn lookup_names_response(syntax: NdrSyntax, stub: &[u8], names: &[&str]) -> DecodeResult<(Vec<LookedUp>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let rids: UlongArray = d.read_value()?;
+    let uses: UlongArray = d.read_value()?;
+    let status = d.read_value()?;
+    let found = rids
+        .element
+        .unwrap_or_default()
+        .into_iter()
+        .zip(uses.element.unwrap_or_default())
+        .zip(names)
+        .map(|((rid, sid_type), &name)| LookedUp {
+            rid,
+            name: name.to_owned(),
+            sid_type,
+        })
+        .collect();
+    Ok((found, status))
+}
+
+/// `SamrLookupIdsInDomain` request (at most [`MAX_LOOKUP`] RIDs).
+pub fn lookup_ids_stub(syntax: NdrSyntax, domain: &ContextHandle, rids: &[u32]) -> EncodeResult<Vec<u8>> {
+    let rids: Vec<u32> = rids.iter().take(MAX_LOOKUP).copied().collect();
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(domain)?;
+    e.write_value(&lookup_count(rids.len()))?;
+    e.write_value(&ConformantVaryingArray {
+        max_count: MAX_LOOKUP,
+        offset: 0,
+        items: rids,
+    })?;
+    Ok(e.into_inner())
+}
+
+/// `SamrLookupIdsInDomain` response: a name and type for each RID, in order, and the NTSTATUS.
+pub fn lookup_ids_response(syntax: NdrSyntax, stub: &[u8], rids: &[u32]) -> DecodeResult<(Vec<LookedUp>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let names: ReturnedUstringArray = d.read_value()?;
+    let uses: UlongArray = d.read_value()?;
+    let status = d.read_value()?;
+    let found = names
+        .element
+        .unwrap_or_default()
+        .into_iter()
+        .zip(uses.element.unwrap_or_default())
+        .zip(rids)
+        .map(|((name, sid_type), &rid)| LookedUp {
+            rid,
+            name: name.0.unwrap_or_default(),
+            sid_type,
+        })
+        .collect();
+    Ok((found, status))
+}
+
+/// `SamrOpenUser` request.
+pub fn open_user_stub(
+    syntax: NdrSyntax,
+    domain: &ContextHandle,
+    desired_access: u32,
+    rid: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(domain)?;
+    e.write_value(&desired_access)?;
+    e.write_value(&rid)?;
+    Ok(e.into_inner())
+}
+
+/// `SamrGetGroupsForUser` response: the user's (global) group memberships and the NTSTATUS.
+pub fn get_groups_for_user_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Vec<GroupMembership>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let buffer: Option<GetGroupsBuffer> = d.read_value()?;
+    let status = d.read_value()?;
+    Ok((buffer.and_then(|b| b.groups).unwrap_or_default(), status))
 }

@@ -4,8 +4,9 @@ use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{ContextHandle, NdrEncoder, NdrSyntax, RpcUnicodeString};
 
 use crate::{
-    EnumerationBuffer, EnumerationResponse, RidEnumeration, RpcSid, connect_stub, lookup_domain_response,
-    open_domain_stub, status,
+    EnumerationBuffer, EnumerationResponse, GetGroupsBuffer, GroupMembership, ReturnedUstringArray, RidEnumeration,
+    RpcSid, UlongArray, connect_stub, get_groups_for_user_response, lookup_domain_response, lookup_ids_response,
+    lookup_names_stub, open_domain_stub, sid_type, status,
 };
 
 const HANDLE: ContextHandle = ContextHandle {
@@ -67,5 +68,44 @@ fn enumeration() {
         assert_eq!(response.status, status::MORE_ENTRIES);
         assert_eq!(response.entries[0].rid, 500);
         assert_eq!(response.entries[1].name, "Guest");
+    }
+}
+
+#[test]
+fn lookups_and_groups() {
+    // Count, then the conformant varying array: maximum count 1000, offset 0, actual count 2, the strings.
+    let stub = lookup_names_stub(NdrSyntax::Ndr20, &HANDLE, &["a", "b"]).unwrap();
+    assert_eq!(&stub[20..36], &[2, 0, 0, 0, 0xE8, 3, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
+
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&ReturnedUstringArray {
+            count: 2,
+            element: Some(vec![RpcUnicodeString::from("Administrator"), RpcUnicodeString(None)]),
+        })
+        .unwrap();
+        e.write_value(&UlongArray {
+            count: 2,
+            element: Some(vec![sid_type::USER, sid_type::UNKNOWN]),
+        })
+        .unwrap();
+        e.write_value(&status::SOME_NOT_MAPPED).unwrap();
+        let (found, st) = lookup_ids_response(syntax, &e.into_inner(), &[500, 12345]).unwrap();
+        assert_eq!(st, status::SOME_NOT_MAPPED);
+        assert_eq!((found[0].rid, found[0].name.as_str()), (500, "Administrator"));
+        assert_eq!(found[1].sid_type, sid_type::UNKNOWN);
+
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&Some(GetGroupsBuffer {
+            membership_count: 1,
+            groups: Some(vec![GroupMembership {
+                relative_id: 513,
+                attributes: 7,
+            }]),
+        }))
+        .unwrap();
+        e.write_value(&0u32).unwrap();
+        let (groups, _) = get_groups_for_user_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!(groups[0].relative_id, 513);
     }
 }

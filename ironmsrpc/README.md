@@ -50,10 +50,11 @@ past the flow control window), and the DCOM client: activation (also through `IA
 `QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. Those of `ironmsrpc-scmr` enumerate the
 services and query `RpcSs` over the `svcctl` named pipe, and over TCP when `IRONMSRPC_TEST_SCMR_TCP=1` (Windows
 Firewall blocks svcctl's dynamic port unless the "Remote Service Management (RPC)" rule is enabled). Those of
-`ironmsrpc-samr` list the domains and the users of the account domain over the `samr` named pipe, and those of
-`ironmsrpc-lsa` query the domain policy and translate names to SIDs and back over the `lsarpc` named pipe, and
-those of `ironmsrpc-srvs` list the shares and read the server's information and clock over the `srvsvc` named
-pipe. They pass without doing anything unless configured:
+`ironmsrpc-samr` list the domains and the users, groups and aliases of the account domain, look names and RIDs
+up, and read the administrator's groups over the `samr` named pipe, and those of `ironmsrpc-lsa` query the
+domain policy and translate names to SIDs and back over the `lsarpc` named pipe, and those of `ironmsrpc-srvs`
+list the shares and read the server's information and clock over the `srvsvc` named pipe. They pass without
+doing anything unless configured:
 
 | Variable | Value |
 | --- | --- |
@@ -91,7 +92,7 @@ pipe. They pass without doing anything unless configured:
 | `ironmsrpc-dcom` | [MS-DCOM]: object references, activation, OXID resolution, `IRemUnknown` |
 | `ironmsrpc-tokio` | Tokio driver: TCP, named pipe and HTTP transports, endpoint mapper, DCOM client with pinging |
 | `ironmsrpc-scmr` | [MS-SCMR] `svcctl`, read-only: open, close, query status and configuration, enumerate services |
-| `ironmsrpc-samr` | [MS-SAMR] `samr`, read-only: connect, enumerate and look up domains, open a domain, enumerate users |
+| `ironmsrpc-samr` | [MS-SAMR] `samr`, read-only: domains, users, groups and aliases, name and RID lookups, a user's groups |
 | `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`, read-only: open a policy, query domain information, translate names and SIDs |
 | `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`, read-only: enumerate shares and query one, server information, time of day |
 | `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users |
