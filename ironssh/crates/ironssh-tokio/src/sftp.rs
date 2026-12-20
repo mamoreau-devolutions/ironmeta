@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use ironssh_sftp::extensions::{ExtendedRequest, Limits, StatVfs};
 use ironssh_sftp::{
     DEFAULT_READ_LEN, FileAttributes, Hello, NameEntry, OpenFlags, PacketReader, Request, Response, StatusCode,
     packet_type,
@@ -93,6 +94,120 @@ impl SftpClient {
     /// The extensions the server announced, such as `posix-rename@openssh.com`.
     pub fn extensions(&self) -> &[(String, String)] {
         &self.extensions
+    }
+
+    /// Whether the server announced the extension `name` (such as `posix-rename@openssh.com`).
+    pub fn has_extension(&self, name: &str) -> bool {
+        self.extensions.iter().any(|(announced, _)| announced == name)
+    }
+
+    /// Sends an extended request the server announced; a missing extension fails with
+    /// [`StatusCode::OP_UNSUPPORTED`] without a round trip.
+    async fn call_extended(&self, request: &ExtendedRequest) -> TokioResult<Response> {
+        if !self.has_extension(request.name()) {
+            return Err(status_error(
+                StatusCode::OP_UNSUPPORTED,
+                format!("the server does not announce {}", request.name()),
+            ));
+        }
+        let request = request.to_request().map_err(|e| protocol_error(e.to_string()))?;
+        self.call(request).await
+    }
+
+    async fn call_extended_reply(&self, request: &ExtendedRequest) -> TokioResult<Vec<u8>> {
+        match self.call_extended(request).await? {
+            Response::ExtendedReply(data) => Ok(data),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn call_extended_name(&self, request: &ExtendedRequest) -> TokioResult<String> {
+        match self.call_extended(request).await? {
+            Response::Name(mut names) if names.len() == 1 => Ok(names.remove(0).filename),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Renames `from` to `to`, replacing `to` if it exists (`posix-rename@openssh.com`).
+    pub async fn posix_rename(&self, from: &str, to: &str) -> TokioResult<()> {
+        expect_ok(
+            self.call_extended(&ExtendedRequest::PosixRename {
+                from: from.to_owned(),
+                to: to.to_owned(),
+            })
+            .await?,
+        )
+    }
+
+    /// Creates the hard link `new` to `existing` (`hardlink@openssh.com`).
+    pub async fn hardlink(&self, existing: &str, new: &str) -> TokioResult<()> {
+        expect_ok(
+            self.call_extended(&ExtendedRequest::Hardlink {
+                existing: existing.to_owned(),
+                new: new.to_owned(),
+            })
+            .await?,
+        )
+    }
+
+    /// Sets attributes without following a final symbolic link (`lsetstat@openssh.com`).
+    pub async fn lsetstat(&self, path: &str, attrs: FileAttributes) -> TokioResult<()> {
+        expect_ok(
+            self.call_extended(&ExtendedRequest::Lsetstat {
+                path: path.to_owned(),
+                attrs,
+            })
+            .await?,
+        )
+    }
+
+    /// Statistics of the file system holding `path` (`statvfs@openssh.com`).
+    pub async fn statvfs(&self, path: &str) -> TokioResult<StatVfs> {
+        let data = self
+            .call_extended_reply(&ExtendedRequest::Statvfs { path: path.to_owned() })
+            .await?;
+        StatVfs::decode(&data).map_err(|e| protocol_error(e.to_string()))
+    }
+
+    /// The server's packet, read, write and handle limits (`limits@openssh.com`).
+    pub async fn limits(&self) -> TokioResult<Limits> {
+        let data = self.call_extended_reply(&ExtendedRequest::Limits).await?;
+        Limits::decode(&data).map_err(|e| protocol_error(e.to_string()))
+    }
+
+    /// The canonical form of `path`, with `~` and `~user` expanded (`expand-path@openssh.com`).
+    pub async fn expand_path(&self, path: &str) -> TokioResult<String> {
+        self.call_extended_name(&ExtendedRequest::ExpandPath { path: path.to_owned() })
+            .await
+    }
+
+    /// The home directory of the account `user` (`home-directory`).
+    pub async fn home_directory(&self, user: &str) -> TokioResult<String> {
+        self.call_extended_name(&ExtendedRequest::HomeDirectory { user: user.to_owned() })
+            .await
+    }
+
+    /// Copies `length` bytes (0: to the end) of `from` at `from_offset` to `to` at `to_offset`, on the server
+    /// (`copy-data`): the data does not cross the network. The files may be the same if the ranges do not
+    /// overlap.
+    pub async fn copy_data(
+        &self,
+        from: &SftpFile,
+        from_offset: u64,
+        length: u64,
+        to: &SftpFile,
+        to_offset: u64,
+    ) -> TokioResult<()> {
+        expect_ok(
+            self.call_extended(&ExtendedRequest::CopyData {
+                from: from.handle.clone(),
+                from_offset,
+                length,
+                to: to.handle.clone(),
+                to_offset,
+            })
+            .await?,
+        )
     }
 
     /// Queues a request; the reply comes on the receiver.
@@ -353,6 +468,28 @@ impl SftpFile {
             result = result.and(wait(receiver).await.and_then(expect_ok));
         }
         result
+    }
+
+    /// Flushes the file to storage on the server (`fsync@openssh.com`).
+    pub async fn fsync(&self) -> TokioResult<()> {
+        expect_ok(
+            self.client
+                .call_extended(&ExtendedRequest::Fsync {
+                    handle: self.handle.clone(),
+                })
+                .await?,
+        )
+    }
+
+    /// Statistics of the file system holding the file (`fstatvfs@openssh.com`).
+    pub async fn statvfs(&self) -> TokioResult<StatVfs> {
+        let data = self
+            .client
+            .call_extended_reply(&ExtendedRequest::Fstatvfs {
+                handle: self.handle.clone(),
+            })
+            .await?;
+        StatVfs::decode(&data).map_err(|e| protocol_error(e.to_string()))
     }
 
     /// The file's attributes.

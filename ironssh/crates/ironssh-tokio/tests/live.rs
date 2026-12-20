@@ -612,3 +612,88 @@ async fn connect_via_a_jump_host() {
         .expect("the jump connection outlives the inner one");
     assert!(String::from_utf8_lossy(&output.stdout).contains("still-here"));
 }
+
+/// OpenSSH's SFTP extensions, each one the server announces: posix-rename over an existing file, hardlink,
+/// fsync, copy-data, statvfs, limits, expand-path and home-directory.
+#[tokio::test]
+async fn sftp_extensions() {
+    use ironssh_tokio::OpenFlags;
+
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let client = connect(&server, config).await.expect("connect");
+    let sftp = client.sftp().await.expect("sftp");
+    let dir = format!("ironssh-sftp-ext-{}", std::process::id());
+    sftp.mkdir(&dir).await.expect("mkdir");
+    let (a, b) = (format!("{dir}/a.txt"), format!("{dir}/b.txt"));
+    sftp.write_file(&a, b"first").await.expect("write a");
+    sftp.write_file(&b, b"second").await.expect("write b");
+    let mut checked = Vec::new();
+
+    if sftp.has_extension("posix-rename@openssh.com") {
+        // A plain version 3 rename refuses an existing target; posix-rename replaces it.
+        assert!(sftp.rename(&a, &b).await.is_err());
+        sftp.posix_rename(&a, &b).await.expect("posix-rename");
+        assert_eq!(sftp.read_file(&b).await.expect("read b"), b"first");
+        sftp.write_file(&a, b"first").await.expect("write a again");
+        checked.push("posix-rename");
+    }
+    if sftp.has_extension("hardlink@openssh.com") {
+        let link = format!("{dir}/link.txt");
+        sftp.hardlink(&a, &link).await.expect("hardlink");
+        assert_eq!(sftp.read_file(&link).await.expect("read link"), b"first");
+        sftp.remove(&link).await.expect("remove link");
+        checked.push("hardlink");
+    }
+    if sftp.has_extension("copy-data") && sftp.has_extension("fsync@openssh.com") {
+        let copy = format!("{dir}/copy.txt");
+        let from = sftp.open(&a, OpenFlags::READ).await.expect("open a");
+        let to = sftp
+            .open(&copy, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE)
+            .await
+            .expect("open copy");
+        to.write(0, b">>").await.expect("write prefix");
+        sftp.copy_data(&from, 1, 0, &to, 2).await.expect("copy-data");
+        to.fsync().await.expect("fsync");
+        from.close().await.expect("close a");
+        to.close().await.expect("close copy");
+        assert_eq!(sftp.read_file(&copy).await.expect("read copy"), b">>irst");
+        sftp.remove(&copy).await.expect("remove copy");
+        checked.push("copy-data, fsync");
+    }
+    if sftp.has_extension("statvfs@openssh.com") {
+        let stat = sftp.statvfs(&dir).await.expect("statvfs");
+        assert!(
+            stat.total_bytes() > 0 && stat.available_bytes() <= stat.total_bytes(),
+            "{stat:?}"
+        );
+        checked.push("statvfs");
+    }
+    if sftp.has_extension("limits@openssh.com") {
+        let limits = sftp.limits().await.expect("limits");
+        assert!(limits.max_read_length >= 32 * 1024, "{limits:?}");
+        checked.push("limits");
+    }
+    let home = sftp.realpath(".").await.expect("realpath");
+    if sftp.has_extension("expand-path@openssh.com") {
+        // Windows paths may come back in another case.
+        let expanded = sftp.expand_path("~").await.expect("expand-path");
+        assert!(expanded.eq_ignore_ascii_case(&home), "{expanded} {home}");
+        checked.push("expand-path");
+    }
+    if sftp.has_extension("home-directory") {
+        // The account name, without the domain of `DOMAIN\user`.
+        let username = std::env::var("RDP_USERNAME").expect("user");
+        let user = username.rsplit('\\').next().unwrap_or(&username);
+        let home_directory = sftp.home_directory(user).await.expect("home-directory");
+        // Windows OpenSSH answers with a native path (`C:\Users\...`), realpath with `/C:/Users/...`.
+        let normalize = |path: &str| path.trim_start_matches('/').replace('\\', "/").to_ascii_lowercase();
+        assert_eq!(normalize(&home_directory), normalize(&home));
+        checked.push("home-directory");
+    }
+    sftp.remove(&a).await.expect("remove a");
+    sftp.remove(&b).await.expect("remove b");
+    sftp.rmdir(&dir).await.expect("rmdir");
+    assert!(!checked.is_empty(), "the server announces none of the extensions");
+}

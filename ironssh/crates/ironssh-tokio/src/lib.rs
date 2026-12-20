@@ -19,6 +19,7 @@ pub use ironssh_connector::{
 use std::net::SocketAddr;
 
 use ironssh_pdu::{ChannelRequestKind, ChannelType, PtyRequest, TerminalModes};
+pub use ironssh_sftp::extensions::{Limits, StatVfs};
 pub use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, StatusCode};
 pub use sftp::{SftpClient, SftpFile};
 pub use stream::ChannelStream;

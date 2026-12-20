@@ -3,6 +3,8 @@
 pub use ironssh_core::{DecodeError, DecodeResult, EncodeError, EncodeResult};
 use ironssh_core::{ReadCursor, WriteBuf};
 
+pub mod extensions;
+
 /// The protocol version this crate speaks.
 pub const SFTP_VERSION: u32 = 3;
 

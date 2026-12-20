@@ -79,7 +79,8 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   128 KiB limit over 4 MiB of output and 256 KiB echoed through `findstr`. An interactive shell on a
   pseudo-terminal, with a `window-change` and `exit`. SFTP in a scratch directory of the user's home: a
   file over 1 MiB written and read back twice at once, attributes, listing, ranged reads, rename, a missing
-  file, and cleanup.
+  file, and cleanup; then each OpenSSH extension the server announces (posix-rename over an existing file,
+  hardlink, copy-data and fsync, statvfs, limits, expand-path, home-directory).
 
 ```sh
 IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto -p ironssh-connector -p ironssh-tokio --test live

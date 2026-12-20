@@ -259,6 +259,18 @@ impl Server {
                 }]),
                 _ => status(StatusCode::NO_SUCH_FILE),
             },
+            Request::Extended { name, data } if name == "posix-rename@openssh.com" => {
+                let mut src = ironssh_pdu::ReadCursor::new(&data);
+                let from = src.read_utf8().expect("mock server").to_owned();
+                let to = src.read_utf8().expect("mock server").to_owned();
+                match self.nodes.remove(&from) {
+                    Some(node) => {
+                        self.nodes.insert(to, node);
+                        status(StatusCode::OK)
+                    }
+                    None => status(StatusCode::NO_SUCH_FILE),
+                }
+            }
             Request::Fsetstat { .. } | Request::Extended { .. } => status(StatusCode::OP_UNSUPPORTED),
         }
     }
@@ -489,4 +501,30 @@ async fn server_ending_fails_pending_requests() {
     assert!(matches!(result, Err(TokioError::Closed { .. })), "{result:?}");
     // Later requests fail too.
     assert!(client.stat("/y").await.is_err());
+}
+
+#[tokio::test]
+async fn announced_extensions_only() {
+    let (client, server) = start(Server::new()).await;
+    client.write_file("/a", b"a").await.unwrap();
+    client.write_file("/b", b"b").await.unwrap();
+    assert!(client.rename("/a", "/b").await.is_err());
+    client.posix_rename("/a", "/b").await.unwrap();
+    assert_eq!(client.read_file("/b").await.unwrap(), b"a");
+    // Not announced: refused without asking the server.
+    assert!(!client.has_extension("hardlink@openssh.com"));
+    let error = client.hardlink("/b", "/c").await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            TokioError::Sftp {
+                code: StatusCode::OP_UNSUPPORTED,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    drop(client);
+    let nodes = server.await.unwrap();
+    assert!(nodes.contains_key("/b") && !nodes.contains_key("/a") && !nodes.contains_key("/c"));
 }

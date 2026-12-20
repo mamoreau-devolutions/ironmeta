@@ -7,6 +7,9 @@ included) speaks, without I/O:
   and `Response` (status, handle, data, name, attributes), each framed with its length and request id.
 - `FileAttributes` with the optional fields of version 3, `OpenFlags`, `StatusCode`.
 - `PacketReader` cuts a byte stream into packets, with a size limit.
+- `extensions`: OpenSSH's extended requests as typed fields (`ExtendedRequest`: `posix-rename`, `statvfs`,
+  `fstatvfs`, `hardlink`, `fsync`, `lsetstat`, `limits`, `expand-path`, `copy-data`, `home-directory`) and
+  the `StatVfs` and `Limits` replies.
 
 The I/O lives in `ironssh-tokio` (`SftpClient`), which runs it over the `sftp` subsystem of a session
 channel.
