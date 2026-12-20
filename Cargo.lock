@@ -1350,6 +1350,10 @@ version = "0.1.0"
 [[package]]
 name = "ironwmi-wmio"
 version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironwmi-core",
+]
 
 [[package]]
 name = "itoa"

@@ -1,1 +1,23 @@
 #![doc = include_str!("../README.md")]
+
+mod cim;
+mod class;
+mod heap;
+mod instance;
+mod object;
+mod qualifier;
+pub mod string;
+
+pub use cim::{CimBaseType, CimType, CimValue};
+pub use class::{ClassAndMethods, ClassPart, Method, MethodFlags, NdFlags, Property, nd_table_len};
+pub use heap::{HIGH_BIT, NULL_REF};
+pub use instance::{INST_PROP_QUAL_SET_NONE, INST_PROP_QUAL_SET_PRESENT, InstancePart, InstanceProperty};
+pub use ironwmi_core::{
+    Decode, DecodeError, DecodeErrorKind, DecodeResult, Encode, EncodeError, EncodeResult, ReadCursor, WriteBuf,
+    decode_exact, encode_vec,
+};
+pub use object::{
+    ClassType, Decoration, Encoding, EncodingUnit, InstanceNoClass, InstanceType, MAX_DEPTH, ObjectBlock, ObjectFlags,
+    SIGNATURE,
+};
+pub use qualifier::{Qualifier, QualifierFlavor, find_qualifier};

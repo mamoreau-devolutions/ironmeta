@@ -1,0 +1,315 @@
+//! Round trips of objects built in code, and malformed inputs.
+
+use ironwmi_wmio::*;
+
+fn string() -> CimType {
+    CimBaseType::String.into()
+}
+
+/// `class Widget : Thing` with properties of every kind and one method.
+fn widget_class() -> ClassPart {
+    let mut class = ClassPart {
+        name: Some("Widget".into()),
+        derivation: vec!["Thing".into()],
+        qualifiers: vec![
+            Qualifier::flag("dynamic", QualifierFlavor::PROPAGATE_TO_INSTANCE),
+            Qualifier::new(
+                "provider",
+                QualifierFlavor::empty(),
+                string(),
+                CimValue::String("cimwin32".into()),
+            ),
+        ],
+        properties: vec![],
+    };
+    let mut order = 0u16;
+    let mut add = |name: &str, cim_type: CimType, default: Option<CimValue>| {
+        let mut property = Property::new(name, cim_type, order, 1);
+        property
+            .qualifiers
+            .push(Qualifier::cimtype(format!("{:#x}", cim_type.to_u32())));
+        if let Some(default) = default {
+            property.nd = NdFlags::empty();
+            property.default = Some(default);
+        }
+        order += 1;
+        class.properties.push(property);
+    };
+    add("Name", string(), None);
+    add("Flag", CimBaseType::Boolean.into(), Some(CimValue::Boolean(false)));
+    add("Small", CimBaseType::Sint8.into(), Some(CimValue::Sint8(-1)));
+    add("Byte", CimBaseType::Uint8.into(), None);
+    add("Short", CimBaseType::Sint16.into(), None);
+    add("Word", CimBaseType::Uint16.into(), None);
+    add("Long", CimBaseType::Uint64.into(), Some(CimValue::Uint64(1 << 40)));
+    add("Signed", CimBaseType::Sint64.into(), None);
+    add("Ratio", CimBaseType::Real32.into(), None);
+    add("Precise", CimBaseType::Real64.into(), Some(CimValue::Real64(0.125)));
+    add(
+        "Letter",
+        CimBaseType::Char16.into(),
+        Some(CimValue::Char16(u16::from(b'W'))),
+    );
+    add("Created", CimBaseType::DateTime.into(), None);
+    add("Owner", CimBaseType::Reference.into(), None);
+    add("Ünïcode€", string(), Some(CimValue::String("välue €".into())));
+    add("Tags", CimType::array_of(CimBaseType::String), None);
+    add("Counts", CimType::array_of(CimBaseType::Sint32), None);
+    add("Embedded", CimBaseType::Object.into(), None);
+    add("Children", CimType::array_of(CimBaseType::Object), None);
+    class.sort_properties();
+    class
+}
+
+fn parameters(properties: Vec<Property>) -> ObjectBlock {
+    ObjectBlock::class(ClassType {
+        parent: ClassAndMethods::default(),
+        current: ClassAndMethods {
+            class: ClassPart {
+                name: Some("__PARAMETERS".into()),
+                derivation: vec![],
+                qualifiers: vec![Qualifier::flag("abstract", QualifierFlavor::empty())],
+                properties,
+            },
+            methods: vec![],
+        },
+    })
+}
+
+fn widget_class_object() -> ObjectBlock {
+    let mut input = Property::new("Force", CimBaseType::Boolean.into(), 0, 0);
+    input.qualifiers.push(Qualifier::flag("in", QualifierFlavor::empty()));
+    let output = Property::new("ReturnValue", CimBaseType::Uint32.into(), 0, 0);
+    let parent = ClassPart {
+        name: Some("Thing".into()),
+        ..ClassPart::default()
+    };
+    ObjectBlock {
+        flags: ObjectFlags::CLASS | ObjectFlags::DECORATED,
+        decoration: Some(Decoration {
+            server: "SERVER".into(),
+            namespace: "ROOT\\cimv2".into(),
+        }),
+        encoding: Encoding::Class(ClassType {
+            parent: ClassAndMethods {
+                class: parent,
+                methods: vec![],
+            },
+            current: ClassAndMethods {
+                class: widget_class(),
+                methods: vec![
+                    Method {
+                        name: "Reset".into(),
+                        flags: MethodFlags::empty(),
+                        origin: 1,
+                        qualifiers: vec![Qualifier::flag(
+                            "Implemented",
+                            QualifierFlavor::PROPAGATE_TO_DERIVED_CLASS,
+                        )],
+                        input: Some(parameters(vec![input])),
+                        output: Some(parameters(vec![output])),
+                    },
+                    Method {
+                        name: "Ping".into(),
+                        flags: MethodFlags::PROPAGATED,
+                        origin: 0,
+                        qualifiers: vec![],
+                        input: None,
+                        output: None,
+                    },
+                ],
+            },
+        }),
+    }
+}
+
+fn roundtrip_unit(object: ObjectBlock) -> Vec<u8> {
+    let unit = EncodingUnit { object };
+    let bytes = encode_vec(&unit).expect("encode");
+    assert_eq!(decode_exact::<EncodingUnit>(&bytes).expect("decode"), unit);
+    bytes
+}
+
+#[test]
+fn class_roundtrip() {
+    let bytes = roundtrip_unit(widget_class_object());
+    assert_eq!(bytes[..4], SIGNATURE.to_le_bytes());
+    assert_eq!(
+        u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize,
+        bytes.len() - 8
+    );
+}
+
+fn widget_instance() -> InstanceType {
+    let class = widget_class();
+    let embedded = ObjectBlock::instance(InstanceType {
+        class: ClassPart {
+            name: Some("Part".into()),
+            properties: vec![Property::new("Size", CimBaseType::Uint32.into(), 0, 0)],
+            ..ClassPart::default()
+        },
+        instance: InstancePart {
+            class_name: "Part".into(),
+            values: vec![InstanceProperty::value(CimValue::Uint32(7))],
+            ..InstancePart::default()
+        },
+    });
+    let value_of = |name: &str| -> InstanceProperty {
+        match name {
+            "Name" => InstanceProperty::value(CimValue::String("w1".into())),
+            "Flag" => InstanceProperty::value(CimValue::Boolean(true)),
+            "Small" => InstanceProperty::default_value(),
+            "Byte" => InstanceProperty::value(CimValue::Uint8(0xAB)),
+            "Short" => InstanceProperty::value(CimValue::Sint16(-2)),
+            "Word" => InstanceProperty::null(),
+            "Long" => InstanceProperty::value(CimValue::Uint64(u64::MAX)),
+            "Signed" => InstanceProperty::value(CimValue::Sint64(-3)),
+            "Ratio" => InstanceProperty::value(CimValue::Real32(0.5)),
+            "Precise" => InstanceProperty::default_value(),
+            "Letter" => InstanceProperty::value(CimValue::Char16(0x263A)),
+            "Created" => InstanceProperty::value(CimValue::DateTime("20261220101500.000000+060".into())),
+            "Owner" => InstanceProperty::value(CimValue::Reference("Thing.Name=\"owner\"".into())),
+            "Ünïcode€" => InstanceProperty::value(CimValue::String("ѧ".into())),
+            "Tags" => InstanceProperty::value(CimValue::Array(vec![
+                CimValue::String("key".into()),
+                CimValue::String("".into()),
+                CimValue::String("tag".into()),
+            ])),
+            "Counts" => InstanceProperty::value(CimValue::Array(vec![CimValue::Sint32(-1), CimValue::Sint32(9)])),
+            "Embedded" => InstanceProperty::value(CimValue::Object(Box::new(embedded.clone()))),
+            "Children" => InstanceProperty::value(CimValue::Array(vec![
+                CimValue::Object(Box::new(embedded.clone())),
+                CimValue::Object(Box::new(widget_class_object())),
+            ])),
+            other => panic!("unexpected property {other}"),
+        }
+    };
+    let values = class.properties.iter().map(|p| value_of(&p.name)).collect();
+    InstanceType {
+        class,
+        instance: InstancePart {
+            flags: 0,
+            class_name: "Widget".into(),
+            values,
+            qualifiers: vec![Qualifier::flag("Volatile", QualifierFlavor::empty())],
+            property_qualifiers: None,
+        },
+    }
+}
+
+#[test]
+fn instance_roundtrip() {
+    let instance = widget_instance();
+    assert_eq!(instance.get("small"), Some(&CimValue::Sint8(-1)));
+    assert_eq!(instance.get("Word"), None);
+    roundtrip_unit(ObjectBlock::instance(instance));
+}
+
+#[test]
+fn instance_property_qualifiers_roundtrip() {
+    let mut instance = widget_instance();
+    let mut sets = vec![vec![]; instance.class.properties.len()];
+    sets[1] = vec![Qualifier::flag("test", QualifierFlavor::empty())];
+    instance.instance.property_qualifiers = Some(sets);
+    roundtrip_unit(ObjectBlock::instance(instance));
+}
+
+#[test]
+fn instance_without_class() {
+    let instance = widget_instance();
+    let no_class = InstanceNoClass {
+        flags: ObjectFlags::INSTANCE | ObjectFlags::DECORATED,
+        decoration: Some(Decoration::default()),
+        instance: instance.instance.clone(),
+    };
+    let mut buf = WriteBuf::new();
+    no_class.encode(&instance.class, &mut buf).unwrap();
+    let mut cursor = ReadCursor::new(buf.as_slice());
+    assert_eq!(InstanceNoClass::decode(&mut cursor, &instance.class).unwrap(), no_class);
+    assert!(cursor.is_empty());
+
+    // It is the tail of the full encoding.
+    let full = encode_vec(&ObjectBlock {
+        flags: ObjectFlags::INSTANCE,
+        decoration: Some(Decoration::default()),
+        encoding: Encoding::Instance(instance),
+    })
+    .unwrap();
+    let instance_part = buf.len() - 1 - 4;
+    assert_eq!(full[full.len() - instance_part..], buf.as_slice()[1 + 4..]);
+}
+
+#[test]
+fn invalid_instances_are_rejected() {
+    let mut instance = widget_instance();
+    instance.instance.values.pop();
+    assert!(encode_vec(&ObjectBlock::instance(instance)).is_err());
+
+    let mut instance = widget_instance();
+    let byte = instance.class.position("Byte").unwrap();
+    instance.instance.values[byte] = InstanceProperty::default();
+    assert!(encode_vec(&ObjectBlock::instance(instance)).is_err());
+
+    let mut instance = widget_instance();
+    instance.instance.property_qualifiers = Some(vec![vec![]]);
+    assert!(encode_vec(&ObjectBlock::instance(instance)).is_err());
+}
+
+#[test]
+fn nesting_is_limited() {
+    let leaf = || InstanceType {
+        class: ClassPart {
+            name: Some("Node".into()),
+            properties: vec![Property::new("Child", CimBaseType::Object.into(), 0, 0)],
+            ..ClassPart::default()
+        },
+        instance: InstancePart {
+            class_name: "Node".into(),
+            values: vec![InstanceProperty::null()],
+            ..InstancePart::default()
+        },
+    };
+    let mut object = ObjectBlock::instance(leaf());
+    for depth in 1..=MAX_DEPTH + 1 {
+        let mut parent = leaf();
+        parent.instance.values[0] = InstanceProperty::value(CimValue::Object(Box::new(object)));
+        object = ObjectBlock::instance(parent);
+        let bytes = encode_vec(&object).unwrap();
+        let decoded = decode_exact::<ObjectBlock>(&bytes);
+        if depth <= MAX_DEPTH {
+            assert_eq!(decoded.unwrap(), object);
+        } else {
+            assert!(decoded.is_err());
+        }
+    }
+}
+
+#[test]
+fn malformed_objects_are_rejected() {
+    let bytes = encode_vec(&EncodingUnit {
+        object: widget_class_object(),
+    })
+    .unwrap();
+
+    let mut bad_signature = bytes.clone();
+    bad_signature[0] = 0;
+    assert!(decode_exact::<EncodingUnit>(&bad_signature).is_err());
+
+    for flags in [0x00, 0x03, 0x04] {
+        let mut bad_flags = bytes.clone();
+        bad_flags[8] = flags;
+        assert!(decode_exact::<EncodingUnit>(&bad_flags).is_err());
+    }
+
+    // Every truncation fails without panicking.
+    for len in 0..bytes.len() {
+        assert!(decode_exact::<EncodingUnit>(&bytes[..len]).is_err());
+    }
+
+    // Corrupting any octet never panics.
+    for i in 8..bytes.len() {
+        let mut corrupted = bytes.clone();
+        corrupted[i] ^= 0xA5;
+        let _ = decode_exact::<EncodingUnit>(&corrupted);
+    }
+}

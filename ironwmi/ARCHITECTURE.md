@@ -1,7 +1,8 @@
 # Architecture
 
 ironwmi follows the layering of [IronRDP]: protocol code knows nothing about sockets or async runtimes, and
-the runtime-specific code is a thin driver. Nothing is implemented yet; this is the planned layering.
+the runtime-specific code is a thin driver. `ironwmi-core` and `ironwmi-wmio` are implemented; the crates
+above them are planned.
 
 ```text
 ironwmi (meta) ──► ironwmi-tokio ──► ironwmi-connector ──► ironwmi-pdu ──► ironwmi-wmio ──► ironwmi-core
@@ -13,11 +14,39 @@ ironwmi (meta) ──► ironwmi-tokio ──► ironwmi-connector ──► iro
 
 - `ironwmi-core`: `ReadCursor` / `WriteBuf`, the encode and decode traits and their errors.
 - `ironwmi-wmio`: the [MS-WMIO] encoding: class and instance parts, heaps, qualifier sets, CIM values.
+  It has no dependency on DCOM, so it was built first.
 - `ironwmi-pdu`: the [MS-WMI] interface methods, with their NDR stubs on `ironmsrpc-ndr` and the ORPC
   headers and object references of `ironmsrpc-dcom`.
 - `ironwmi-connector`: a sans-I/O state machine: activation of `WbemLevel1Login` (through the activation
   sequence of `ironmsrpc-dcom`), `NTLMLogin`, calls on `IWbemServices`, enumerator paging, call results.
 - `ironwmi-tokio`: the DCOM transport through ironmsrpc and the WS-Management transport through ironposh.
+
+## ironwmi-wmio
+
+The encoding is a resolved object model, not a mirror of the wire layout:
+
+- `object`: `EncodingUnit`, `ObjectBlock` (flags, decoration, `Encoding::Class` / `Encoding::Instance`),
+  `InstanceNoClass`. Embedded objects (object values, method signatures) recurse through
+  `ObjectBlock::decode_embedded`, with a depth limit (`MAX_DEPTH`).
+- `class`: `ClassPart` (header, derivation list, qualifier set, PropertyLookupTable, NdTable, ValueTable,
+  class heap), `Property`, `NdFlags`, and the methods part (`Method`, method heap).
+- `instance`: `InstancePart` (NdTable, values, instance qualifier set, per-property qualifier sets, instance
+  heap), decoded against the class part that precedes it.
+- `qualifier`: `Qualifier`, `QualifierFlavor` and qualifier sets.
+- `cim`: `CimType` / `CimValue`, and the EncodedValue codec shared by ValueTables, qualifiers and arrays.
+- `heap`: `HeapReader` resolves `HeapRef`s, dictionary references and NULL references; `HeapBuilder` packs
+  items in the order Windows uses (class name, class qualifiers, each property's name, PropertyInfo and
+  qualifier items, then default values; instance class name, values, qualifiers; per method: name,
+  signatures, qualifier set). Items that contain references (PropertyInfo, heap qualifier sets, arrays) are
+  reserved, then patched once the items they reference are pushed.
+- `string`: Encoded-String (compressed or UTF-16) and the string dictionary.
+
+On decoding, ValueTable entries are read at the offsets of the PropertyInfo blocks; on encoding, values are
+packed in declaration order, which is also the index of the NdTable. Instance values follow the
+PropertyLookupTable order of their class. Known vectors are the examples of [MS-WMIO] 3, 3.1 and 3.2
+(`tests/vectors`).
+
+## DCOM
 
 DCOM itself ([MS-DCOM]: activation, OXID resolution, `IRemUnknown`, pinging) lives in ironmsrpc as
 `ironmsrpc-dcom`, so that other DCOM interfaces can use it too.

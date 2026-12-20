@@ -4,7 +4,10 @@ A Rust implementation of WMI remoting: the [MS-WMI] DCOM interfaces with the [MS
 CIM over WinRM, following the architecture of [IronRDP]: encoding and the client sequence are sans-I/O, and
 the I/O layer is a thin driver on top.
 
-**Status: skeleton.** The crates exist, but nothing is implemented yet.
+**Status: encoding implemented, transport not started.** `ironwmi-core` and `ironwmi-wmio` (the [MS-WMIO]
+object encoding of classes and instances) are implemented and tested against the examples of [MS-WMIO].
+`ironwmi-pdu`, `ironwmi-connector` and `ironwmi-tokio` are skeletons: they wait on the NDR and DCOM layers
+of [ironmsrpc].
 
 ## Planned scope
 
@@ -20,8 +23,8 @@ the I/O layer is a thin driver on top.
 
 | Crate | Purpose |
 | --- | --- |
-| `ironwmi-core` | byte cursors, encode and decode traits, errors |
-| `ironwmi-wmio` | [MS-WMIO] classes and instances |
+| `ironwmi-core` | byte cursors, encode and decode traits, errors (implemented) |
+| `ironwmi-wmio` | [MS-WMIO] classes and instances (implemented) |
 | `ironwmi-pdu` | [MS-WMI] interface requests and responses |
 | `ironwmi-connector` | sans-I/O login, queries, methods and enumerations |
 | `ironwmi-tokio` | Tokio client over DCOM and WinRM |
