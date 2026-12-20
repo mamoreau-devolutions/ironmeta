@@ -40,6 +40,7 @@ protocol).
 | `ironssh-sftp` | SFTP version 3 messages and framing |
 | `ironssh-tokio` | Tokio client, SFTP client |
 | `ironssh` | meta crate |
+| `ironssh-fuzzing` | fuzzing oracles (messages, packets, keys, `known_hosts`, `ssh_config`, SFTP, the client sequence), run by the cargo-fuzz targets of [`fuzz/`](fuzz) and by a stable smoke test |
 
 ## Live tests
 

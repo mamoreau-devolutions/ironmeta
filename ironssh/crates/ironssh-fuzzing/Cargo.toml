@@ -1,0 +1,23 @@
+[package]
+name = "ironssh-fuzzing"
+version = "0.1.0"
+readme = "README.md"
+description = "Fuzzing oracles for ironssh: messages, packets, keys, configuration files, SFTP and the client sequence"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ironssh-connector.workspace = true
+ironssh-crypto.workspace = true
+ironssh-pdu.workspace = true
+ironssh-sftp.workspace = true
+
+[lints]
+workspace = true

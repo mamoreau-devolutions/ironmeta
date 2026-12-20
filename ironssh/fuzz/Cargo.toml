@@ -1,0 +1,77 @@
+[package]
+name = "ironssh-fuzz"
+version = "0.0.0"
+description = "cargo-fuzz targets for ironssh"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of the main workspace: built with the nightly toolchain by cargo-fuzz.
+[workspace]
+members = ["."]
+
+[dependencies]
+ironssh-fuzzing = { path = "../crates/ironssh-fuzzing" }
+libfuzzer-sys = "0.4"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "message"
+path = "fuzz_targets/message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "packet"
+path = "fuzz_targets/packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host_key"
+path = "fuzz_targets/host_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "user_key"
+path = "fuzz_targets/user_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "known_hosts"
+path = "fuzz_targets/known_hosts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_config"
+path = "fuzz_targets/ssh_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sftp"
+path = "fuzz_targets/sftp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client"
+path = "fuzz_targets/client.rs"
+test = false
+doc = false
+bench = false

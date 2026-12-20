@@ -1628,6 +1628,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironssh-fuzzing"
+version = "0.1.0"
+dependencies = [
+ "ironssh-connector",
+ "ironssh-crypto",
+ "ironssh-pdu",
+ "ironssh-sftp",
+]
+
+[[package]]
 name = "ironssh-pdu"
 version = "0.1.0"
 dependencies = [

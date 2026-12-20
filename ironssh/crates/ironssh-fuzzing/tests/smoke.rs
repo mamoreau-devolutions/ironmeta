@@ -1,0 +1,97 @@
+//! Runs every oracle on fixed seeds and on pseudo-random inputs, on the stable toolchain, so CI exercises
+//! them without cargo-fuzz.
+
+use ironssh_fuzzing::ORACLES;
+
+/// A deterministic xorshift generator: the same inputs on every run.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn bytes(&mut self, len: usize) -> Vec<u8> {
+        (0..len).map(|_| self.next().to_le_bytes()[0]).collect()
+    }
+}
+
+/// Valid-looking inputs, so the oracles reach past the first checks.
+fn seeds() -> Vec<Vec<u8>> {
+    let kexinit = {
+        let mut payload = vec![20u8];
+        payload.extend_from_slice(&[7; 16]);
+        for list in [
+            "curve25519-sha256",
+            "ssh-ed25519",
+            "aes128-ctr",
+            "aes128-ctr",
+            "hmac-sha2-256",
+            "hmac-sha2-256",
+            "none",
+            "none",
+            "",
+            "",
+        ] {
+            payload.extend_from_slice(&u32::try_from(list.len()).expect("seed").to_be_bytes());
+            payload.extend_from_slice(list.as_bytes());
+        }
+        payload.extend_from_slice(&[0, 0, 0, 0, 0]);
+        payload
+    };
+    let packet = {
+        // packet_length, padding_length, payload, padding: 4 + 1 + len + pad aligned to 8.
+        let padding = 8 - (5 + kexinit.len()) % 8 + 8;
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&u32::try_from(1 + kexinit.len() + padding).expect("seed").to_be_bytes());
+        packet.push(u8::try_from(padding).expect("seed"));
+        packet.extend_from_slice(&kexinit);
+        packet.extend_from_slice(&vec![0; padding]);
+        packet
+    };
+    vec![
+        Vec::new(),
+        kexinit,
+        packet.clone(),
+        [&[4u8, 4, 4, 4][..], &packet].concat(),
+        b"|1|c2FsdA==|aGFzaA== ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n@cert-authority *.example ssh-ed25519 AAAA\n"
+            .to_vec(),
+        b"Host web-*\n  HostName %h.example\n  Ciphers -aes*\nHost *\n  Port 22\n  RekeyLimit 1G\n".to_vec(),
+        // SFTP: an `SSH_FXP_OPEN` request and an `SSH_FXP_STATUS` response.
+        vec![3, 0, 0, 0, 1, 0, 0, 0, 1, b'a', 0, 0, 0, 1, 0, 0, 0, 0],
+        vec![101, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----\n".to_vec(),
+    ]
+}
+
+#[test]
+fn oracles_hold_on_seeds_and_random_inputs() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let seeds = seeds();
+    for (name, oracle) in ORACLES {
+        for seed in &seeds {
+            oracle(seed);
+            // Each seed, mutated: a few bytes flipped and a random tail.
+            for _ in 0..20 {
+                let mut input = seed.clone();
+                for _ in 0..3 {
+                    if !input.is_empty() {
+                        let at = usize::try_from(rng.next()).unwrap() % input.len();
+                        input[at] ^= rng.next().to_le_bytes()[1];
+                    }
+                }
+                let tail = usize::try_from(rng.next() % 64).unwrap();
+                input.extend(rng.bytes(tail));
+                oracle(&input);
+            }
+        }
+        for _ in 0..200 {
+            let len = usize::try_from(rng.next() % 512).unwrap();
+            oracle(&rng.bytes(len));
+        }
+        let _ = name;
+    }
+}

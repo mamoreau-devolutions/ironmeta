@@ -1,0 +1,206 @@
+#![doc = include_str!("../README.md")]
+#![expect(clippy::panic, reason = "fuzzing oracles report broken invariants by panicking")]
+
+use ironssh_connector::{ClientConnector, Config, Credentials, HostKeyPolicy, KnownHosts, SshConfig, UserKey};
+use ironssh_crypto::HostKey;
+use ironssh_pdu::{Framing, Message, decode_packet, encode_vec};
+use ironssh_sftp::extensions::{Limits, StatVfs};
+use ironssh_sftp::{PacketReader, Request, Response};
+
+/// Decodes an SSH message; a decoded message must encode, and decode again to the same message.
+pub fn message(data: &[u8]) {
+    let Ok(message) = Message::decode_payload(data) else {
+        return;
+    };
+    let _ = message.number();
+    let bytes = encode_vec(&message).unwrap_or_else(|e| panic!("a decoded message does not encode: {e}\n{message:?}"));
+    let again = Message::decode_payload(&bytes)
+        .unwrap_or_else(|e| panic!("a re-encoded message does not decode: {e}\n{message:?}"));
+    assert_eq!(again, message, "the message changed in a round trip");
+}
+
+/// Cuts a packet under each framing: the parts must lie within the input.
+pub fn packet(data: &[u8]) {
+    let framings = [
+        Framing::INITIAL,
+        Framing {
+            block_size: 16,
+            mac_len: 32,
+            length_aligned: true,
+        },
+        Framing {
+            block_size: 16,
+            mac_len: 16,
+            length_aligned: false,
+        },
+        Framing {
+            block_size: 8,
+            mac_len: 16,
+            length_aligned: false,
+        },
+    ];
+    for framing in &framings {
+        if let Ok((packet, consumed)) = decode_packet(data, framing) {
+            assert!(consumed <= data.len(), "consumed past the input");
+            assert!(packet.payload.len() + packet.padding.len() + packet.mac.len() < consumed);
+            assert_eq!(packet.mac.len(), framing.mac_len);
+        }
+    }
+}
+
+/// Parses a host key (or certificate) blob, and checks a signature with it: the second half of the input is
+/// the signature blob.
+pub fn host_key(data: &[u8]) {
+    let (blob, signature) = data.split_at(data.len() / 2);
+    if let Ok(key) = HostKey::parse(blob) {
+        let _ = key.fingerprint_sha256();
+        let _ = key
+            .certificate()
+            .map(|certificate| (certificate.principals().len(), certificate.is_valid_at(0)));
+        for algorithm in [key.key_type(), "rsa-sha2-256", "ssh-ed25519-cert-v01@openssh.com"] {
+            let _ = key.verify(algorithm, b"exchange hash", signature);
+        }
+    }
+    let _ = HostKey::parse(data);
+}
+
+/// Parses an OpenSSH private key file and, on success, the rest of the text as its certificate line.
+pub fn user_key(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let (key_text, certificate) = text.split_once("\n\n").unwrap_or((&text, ""));
+    if let Ok(key) = UserKey::from_openssh(key_text, None) {
+        let _ = key.with_certificate(certificate);
+    }
+}
+
+/// Parses a `known_hosts` file and looks a few hosts up with keys taken from its own lines.
+pub fn known_hosts(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let (known, _) = KnownHosts::parse(&text);
+    let keys: Vec<HostKey> = text
+        .lines()
+        .filter_map(|line| line.split_whitespace().find(|field| field.starts_with("AAAA")))
+        .filter_map(ironssh_fuzzing_base64)
+        .filter_map(|blob| HostKey::parse(&blob).ok())
+        .take(4)
+        .collect();
+    for name in ["server.example", "[server.example]:2222", "10.0.0.1"] {
+        let _ = known.key_types(name);
+        let _ = known.has_cert_authority(name);
+        for key in &keys {
+            let _ = known.check_at(name, key, 1_700_000_000);
+        }
+    }
+}
+
+/// Parses an `ssh_config` file, resolves a few hosts and applies them to a configuration.
+pub fn ssh_config(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let (config, _) = SshConfig::parse(&text);
+    for host in ["server.example", "web-1", "", "*"] {
+        let resolved = config.resolve(host);
+        let mut client_config = Config::new(Credentials::password("user", "password"), HostKeyPolicy::AcceptAny);
+        let _ = resolved.apply(&mut client_config);
+    }
+}
+
+/// Decodes SFTP requests and responses (round trip for each), extension replies, and feeds the packet reader
+/// in pieces of sizes taken from the input.
+pub fn sftp(data: &[u8]) {
+    if let Ok((id, request)) = Request::decode_packet(data) {
+        let bytes = request
+            .encode_packet(id)
+            .unwrap_or_else(|e| panic!("a decoded request does not encode: {e}\n{request:?}"));
+        let (again_id, again) = Request::decode_packet(&bytes[4..])
+            .unwrap_or_else(|e| panic!("a re-encoded request does not decode: {e}\n{request:?}"));
+        assert_eq!((again_id, again), (id, request), "the request changed in a round trip");
+    }
+    if let Ok((id, response)) = Response::decode_packet(data) {
+        let bytes = response
+            .encode_packet(id)
+            .unwrap_or_else(|e| panic!("a decoded response does not encode: {e}\n{response:?}"));
+        let (again_id, again) = Response::decode_packet(&bytes[4..])
+            .unwrap_or_else(|e| panic!("a re-encoded response does not decode: {e}\n{response:?}"));
+        assert_eq!(
+            (again_id, again),
+            (id, response),
+            "the response changed in a round trip"
+        );
+    }
+    let _ = StatVfs::decode(data);
+    let _ = Limits::decode(data);
+    let mut reader = PacketReader::new();
+    let mut rest = data;
+    while let Some((&size, tail)) = rest.split_first() {
+        let (piece, tail) = tail.split_at(usize::from(size).min(tail.len()));
+        reader.push(piece);
+        rest = tail;
+        while let Ok(Some(_)) = reader.next_packet() {}
+    }
+}
+
+/// Feeds a client connector what a hostile server sends: an identification line, then the input in pieces
+/// whose sizes come from the input's first bytes. Errors are expected; panics and hangs are not.
+pub fn client(data: &[u8]) {
+    let config = Config::new(Credentials::password("user", "password"), HostKeyPolicy::AcceptAny);
+    let Ok(mut client) = ClientConnector::new(config) else {
+        panic!("the default configuration is refused");
+    };
+    let _ = client.take_output();
+    if client.receive(b"SSH-2.0-fuzz\r\n").is_err() {
+        return;
+    }
+    let (sizes, mut rest) = data.split_at(data.len().min(4));
+    for &size in sizes.iter().cycle() {
+        if rest.is_empty() {
+            break;
+        }
+        let (piece, tail) = rest.split_at((usize::from(size) + 1).min(rest.len()));
+        rest = tail;
+        if client.receive(piece).is_err() {
+            break;
+        }
+        let _ = client.take_output();
+        while client.poll_event().is_some() {}
+    }
+}
+
+/// A small standard base64 decoder for the known_hosts oracle (no dependency for it).
+fn ironssh_fuzzing_base64(text: &str) -> Option<Vec<u8>> {
+    let mut bits = 0u32;
+    let mut count = 0;
+    let mut out = Vec::new();
+    for c in text.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push(u8::try_from((bits >> count) & 0xff).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// An oracle: takes arbitrary bytes, panics on a broken invariant.
+pub type Oracle = fn(&[u8]);
+
+/// Every oracle, for the smoke test.
+pub const ORACLES: &[(&str, Oracle)] = &[
+    ("message", message),
+    ("packet", packet),
+    ("host_key", host_key),
+    ("user_key", user_key),
+    ("known_hosts", known_hosts),
+    ("ssh_config", ssh_config),
+    ("sftp", sftp),
+    ("client", client),
+];
