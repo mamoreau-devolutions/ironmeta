@@ -1,0 +1,70 @@
+[package]
+name = "ironwmi-fuzz"
+version = "0.0.0"
+description = "cargo-fuzz targets for ironwmi"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of the main workspace: built with the nightly toolchain by cargo-fuzz.
+[workspace]
+members = ["."]
+
+[dependencies]
+ironwmi-fuzzing = { path = "../crates/ironwmi-fuzzing" }
+libfuzzer-sys = "0.4"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "encoding_unit"
+path = "fuzz_targets/encoding_unit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "object_array"
+path = "fuzz_targets/object_array.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dcom_response"
+path = "fuzz_targets/dcom_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "context"
+path = "fuzz_targets/context.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wsman_response"
+path = "fuzz_targets/wsman_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encrypted"
+path = "fuzz_targets/encrypted.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server_request"
+path = "fuzz_targets/server_request.rs"
+test = false
+doc = false
+bench = false

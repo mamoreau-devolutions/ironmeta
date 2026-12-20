@@ -1673,6 +1673,17 @@ name = "ironwmi-core"
 version = "0.1.0"
 
 [[package]]
+name = "ironwmi-fuzzing"
+version = "0.1.0"
+dependencies = [
+ "ironwmi-connector",
+ "ironwmi-pdu",
+ "ironwmi-server",
+ "ironwmi-wmio",
+ "ironwmi-wsman",
+]
+
+[[package]]
 name = "ironwmi-pdu"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,24 @@
+[package]
+name = "ironwmi-fuzzing"
+version = "0.1.0"
+readme = "README.md"
+description = "Fuzzing oracles for ironwmi: MS-WMIO objects, DCOM responses, WS-Management responses and the test server"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ironwmi-connector.workspace = true
+ironwmi-pdu.workspace = true
+ironwmi-server.workspace = true
+ironwmi-wmio.workspace = true
+ironwmi-wsman.workspace = true
+
+[lints]
+workspace = true
