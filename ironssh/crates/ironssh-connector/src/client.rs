@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use ironssh_crypto::{Curve25519, HostKey, KexMethod, PacketOpener, PacketSealer, SessionKeys, Transcript};
+use ironssh_crypto::{EcdhExchange, HostKey, PacketOpener, PacketSealer, SessionKeys, Transcript};
 use ironssh_pdu::kex::KEX_STRICT_C;
 use ironssh_pdu::transport::SERVICE_USERAUTH;
 use ironssh_pdu::userauth::KRB5_MECHANISM_OID;
@@ -121,7 +121,7 @@ enum KexState {
         ours: Vec<u8>,
         theirs: Vec<u8>,
         negotiated: NegotiatedAlgorithms,
-        exchange: Curve25519,
+        exchange: EcdhExchange,
         skip_next: bool,
     },
     AwaitNewKeys {
@@ -608,14 +608,8 @@ impl ClientConnector {
                 if !self.initial_kex_done {
                     self.strict_kex = negotiated.strict_kex && client.kex_algorithms.contains(KEX_STRICT_C);
                 }
-                let exchange = match negotiated.kex {
-                    KexMethod::Curve25519Sha256 => Curve25519::generate()?,
-                    _ => {
-                        return Err(ConnectorError::NoCommonAlgorithm {
-                            category: "key exchange",
-                        });
-                    }
-                };
+                // Every implemented method has the ECDH message shape.
+                let exchange = EcdhExchange::generate(negotiated.kex)?;
                 self.packets
                     .send(&encode_vec(&exchange.init_message())?, &mut self.output)?;
                 let skip_next = wrong_guess(&server, &negotiated);

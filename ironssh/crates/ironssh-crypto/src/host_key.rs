@@ -1,5 +1,7 @@
-//! Server host keys and the signature of the exchange hash: `ssh-ed25519` ([RFC 8709]) and `rsa-sha2-256` /
-//! `rsa-sha2-512` ([RFC 8332]).
+//! Server host keys and the signature of the exchange hash: `ssh-ed25519` ([RFC 8709]), `rsa-sha2-256` /
+//! `rsa-sha2-512` ([RFC 8332]) and `ecdsa-sha2-nistp256` / `-nistp384` / `-nistp521` ([RFC 5656]).
+//!
+//! [RFC 5656]: https://www.rfc-editor.org/rfc/rfc5656#section-3
 //!
 //! The key blobs are parsed here; the keys and the signature checks come from picky.
 //!
@@ -20,9 +22,47 @@ pub const SSH_ED25519: &str = "ssh-ed25519";
 pub const SSH_RSA: &str = "ssh-rsa";
 pub const RSA_SHA2_256: &str = "rsa-sha2-256";
 pub const RSA_SHA2_512: &str = "rsa-sha2-512";
+/// ECDSA keys and signatures; the key type is also the signature algorithm.
+pub const ECDSA_SHA2_NISTP256: &str = "ecdsa-sha2-nistp256";
+pub const ECDSA_SHA2_NISTP384: &str = "ecdsa-sha2-nistp384";
+pub const ECDSA_SHA2_NISTP521: &str = "ecdsa-sha2-nistp521";
 
 /// The host key algorithms this crate verifies, in order of preference (for `KEXINIT`).
-pub const HOST_KEY_ALGORITHMS: &[&str] = &[SSH_ED25519, RSA_SHA2_512, RSA_SHA2_256];
+pub const HOST_KEY_ALGORITHMS: &[&str] = &[
+    SSH_ED25519,
+    ECDSA_SHA2_NISTP256,
+    ECDSA_SHA2_NISTP384,
+    ECDSA_SHA2_NISTP521,
+    RSA_SHA2_512,
+    RSA_SHA2_256,
+];
+
+/// The curve identifier, curve OID and hash of an ECDSA key type.
+fn ecdsa_parameters(
+    key_type: &str,
+) -> Option<(&'static str, &'static str, picky::oid::ObjectIdentifier, HashAlgorithm)> {
+    match key_type {
+        ECDSA_SHA2_NISTP256 => Some((
+            ECDSA_SHA2_NISTP256,
+            "nistp256",
+            picky::oids::secp256r1(),
+            HashAlgorithm::SHA2_256,
+        )),
+        ECDSA_SHA2_NISTP384 => Some((
+            ECDSA_SHA2_NISTP384,
+            "nistp384",
+            picky::oids::secp384r1(),
+            HashAlgorithm::SHA2_384,
+        )),
+        ECDSA_SHA2_NISTP521 => Some((
+            ECDSA_SHA2_NISTP521,
+            "nistp521",
+            picky::oids::secp521r1(),
+            HashAlgorithm::SHA2_512,
+        )),
+        _ => None,
+    }
+}
 
 /// Smallest RSA modulus accepted, as OpenSSH does.
 pub const MIN_RSA_BITS: usize = 1024;
@@ -33,7 +73,15 @@ const ED25519_SIGNATURE_LEN: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Key {
     Ed25519(PublicKey),
-    Rsa { public_key: PublicKey, modulus_bits: usize },
+    Rsa {
+        public_key: PublicKey,
+        modulus_bits: usize,
+    },
+    Ecdsa {
+        public_key: PublicKey,
+        key_type: &'static str,
+        hash: HashAlgorithm,
+    },
 }
 
 /// A server host key (`K_S`), parsed from its blob.
@@ -82,7 +130,27 @@ impl HostKey {
                     modulus_bits,
                 }
             }
-            other => return Err(CryptoError::unsupported(format!("host key type `{other}`"))),
+            other => {
+                let Some((key_type, curve_name, curve_oid, hash)) = ecdsa_parameters(other) else {
+                    return Err(CryptoError::unsupported(format!("host key type `{other}`")));
+                };
+                let identifier = src.read_utf8()?;
+                if identifier != curve_name {
+                    return Err(CryptoError::invalid_host_key(format!(
+                        "curve `{identifier}` in a `{key_type}` key"
+                    )));
+                }
+                let point = src.read_string()?;
+                // An uncompressed SEC1 point (RFC 5656 section 3.1).
+                if point.first() != Some(&0x04) {
+                    return Err(CryptoError::invalid_host_key("ECDSA point is not uncompressed"));
+                }
+                Key::Ecdsa {
+                    public_key: PublicKey::from_ec_encoded_components(&curve_oid, point),
+                    key_type,
+                    hash,
+                }
+            }
         };
         if !src.is_empty() {
             return Err(CryptoError::invalid_host_key("trailing bytes after the key"));
@@ -98,6 +166,7 @@ impl HostKey {
         match self.key {
             Key::Ed25519(_) => SSH_ED25519,
             Key::Rsa { .. } => SSH_RSA,
+            Key::Ecdsa { key_type, .. } => key_type,
         }
     }
 
@@ -115,7 +184,7 @@ impl HostKey {
     pub fn rsa_bits(&self) -> Option<usize> {
         match self.key {
             Key::Rsa { modulus_bits, .. } => Some(modulus_bits),
-            Key::Ed25519(_) => None,
+            Key::Ed25519(_) | Key::Ecdsa { .. } => None,
         }
     }
 
@@ -133,6 +202,25 @@ impl HostKey {
             return Err(CryptoError::invalid_signature(format!(
                 "signed with `{blob_algorithm}`, but `{algorithm}` was negotiated"
             )));
+        }
+        if let Key::Ecdsa {
+            public_key,
+            key_type,
+            hash,
+        } = &self.key
+        {
+            if algorithm != *key_type {
+                return Err(CryptoError::unsupported(format!(
+                    "signature algorithm `{algorithm}` with a `{key_type}` key"
+                )));
+            }
+            let der = ecdsa_ssh_to_der(signature)?;
+            return SignatureAlgorithm::Ecdsa(*hash)
+                .verify(public_key, data, &der)
+                .map_err(|e| match e {
+                    SignatureError::BadSignature => CryptoError::BadSignature,
+                    other => CryptoError::invalid_signature(other.to_string()),
+                });
         }
         let (scheme, public_key) = match (&self.key, algorithm) {
             (Key::Ed25519(public_key), SSH_ED25519) => {
@@ -161,6 +249,49 @@ impl HostKey {
             SignatureError::BadSignature => CryptoError::BadSignature,
             other => CryptoError::invalid_signature(other.to_string()),
         })
+    }
+}
+
+/// Converts an SSH ECDSA signature (`mpint r`, `mpint s`) to the DER `SEQUENCE { INTEGER r, INTEGER s }`
+/// picky takes.
+fn ecdsa_ssh_to_der(signature: &[u8]) -> CryptoResult<Vec<u8>> {
+    let mut src = ReadCursor::new(signature);
+    let r = src.read_mpint()?;
+    let s = src.read_mpint()?;
+    if !src.is_empty() {
+        return Err(CryptoError::invalid_signature(
+            "trailing bytes after the ECDSA signature",
+        ));
+    }
+    let (Some(r), Some(s)) = (r.unsigned_be(), s.unsigned_be()) else {
+        return Err(CryptoError::invalid_signature("negative ECDSA signature component"));
+    };
+    let mut body = Vec::new();
+    for value in [r, s] {
+        let start = value.iter().position(|&b| b != 0).unwrap_or(value.len());
+        let value = &value[start..];
+        let pad = value.first().is_none_or(|&b| b & 0x80 != 0);
+        body.push(0x02);
+        der_length(&mut body, value.len() + usize::from(pad));
+        if pad {
+            body.push(0);
+        }
+        body.extend_from_slice(value);
+    }
+    let mut der = vec![0x30];
+    der_length(&mut der, body.len());
+    der.extend_from_slice(&body);
+    Ok(der)
+}
+
+fn der_length(dst: &mut Vec<u8>, len: usize) {
+    // Signature components are at most 66 bytes: two length bytes at most.
+    if len < 0x80 {
+        dst.push(len as u8);
+    } else if len < 0x100 {
+        dst.extend_from_slice(&[0x81, len as u8]);
+    } else {
+        dst.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
     }
 }
 

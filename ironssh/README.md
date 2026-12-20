@@ -6,8 +6,8 @@ top.
 
 **Status: in progress.** `ironssh-core` (SSH data types) and `ironssh-pdu` (binary packet framing and the
 messages of the transport, authentication and connection layers) are implemented. `ironssh-crypto` has the
-`curve25519-sha256` key exchange, the key derivation, the `ssh-ed25519` / `rsa-sha2-*` host key
-signatures and the packet ciphers (ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC-SHA2 EtM).
+`curve25519-sha256` and `ecdh-sha2-nistp*` key exchanges, the key derivation, the `ssh-ed25519` /
+`ecdsa-sha2-nistp*` / `rsa-sha2-*` host key signatures and the packet ciphers (ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC-SHA2 EtM).
 `ironssh-connector` runs a client connection up to session channels: key exchange (strict, with rekeying),
 `publickey` (Ed25519, RSA, ECDSA keys from OpenSSH files), `password`, `keyboard-interactive` and Kerberos
 `gssapi-with-mic` (through sspi-rs) authentication, `exec`, flow-controlled channel data, `direct-tcpip`
@@ -49,7 +49,8 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   hash once per host key algorithm it offers (`ssh-ed25519`, `rsa-sha2-512`, `rsa-sha2-256`), then an
   encrypted service request once per cipher and MAC it offers.
 - `ironssh-connector`: `password` login, `whoami` and a second command after a rekey, a login falling back
-  from `keyboard-interactive` to `password`, and a command over each cipher.
+  from `keyboard-interactive` to `password`, a command over each cipher, and a login with each key exchange
+  method and each host key algorithm the server offers (expecting `ecdh-sha2-nistp256` and an ECDSA key).
 - `ironssh-tokio`: `exec` with standard output, standard error and exit status, four concurrent channels and
   a rekey, 40 KB streamed to a command's standard input, 8 MiB read through a `ChannelStream` after a
   stall, and a wrong password (one failed login per run). With `IRONSSH_TEST_KEYS` (OpenSSH private key

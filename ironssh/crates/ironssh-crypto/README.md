@@ -5,21 +5,25 @@ SSH key exchange, host keys and key derivation. Implemented so far:
 - `curve25519-sha256` (and `curve25519-sha256@libssh.org`), [RFC 8731]: `Curve25519` holds the ephemeral
   X25519 key pair, rejects malformed and low-order peer keys, and drives either side
   (`client_finish` checks the server's `SSH_MSG_KEX_ECDH_REPLY`, `server_reply` builds one).
+- `ecdh-sha2-nistp256`, `-nistp384` and `-nistp521` ([RFC 5656] section 4), client side: `NistEcdh` holds
+  the ephemeral key (RustCrypto `p256` / `p384` / `p521`, the versions picky builds on, with their `ecdh`
+  feature) and rejects peer points off the curve. `EcdhExchange` picks either family from the negotiated
+  method.
 - The exchange hash of the ECDH-shaped methods (`Transcript::ecdh_exchange_hash`) and the shared secret `K`
   in its wire encoding (`SharedSecret`, zeroed on drop).
 - The key derivation of [RFC 4253] section 7.2 (`derive_key`, `SessionKeys`).
 - Packet protection (`PacketSealer`, `PacketOpener`): `chacha20-poly1305@openssh.com`,
   `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com`, and `aes256-ctr` / `aes128-ctr` with
   `hmac-sha2-256-etm@openssh.com` or `hmac-sha2-512-etm@openssh.com`.
-- Host keys and the signature of the exchange hash: `ssh-ed25519` ([RFC 8709]) and `rsa-sha2-256` /
-  `rsa-sha2-512` ([RFC 8332]); SHA-1 `ssh-rsa` signatures and RSA moduli under 1024 bits are refused.
+- Host keys and the signature of the exchange hash: `ssh-ed25519` ([RFC 8709]), `rsa-sha2-256` /
+  `rsa-sha2-512` ([RFC 8332]) and `ecdsa-sha2-nistp256` / `-nistp384` / `-nistp521` ([RFC 5656], the
+  `mpint r, s` signature converted to DER for picky); SHA-1 `ssh-rsa` signatures and RSA moduli under 1024 bits are refused.
 
 - User keys (`UserKey`): OpenSSH private key files (encrypted or not) through picky, signing for `publickey`
   authentication with `ssh-ed25519`, `rsa-sha2-256` / `rsa-sha2-512`, `ecdsa-sha2-nistp256` and
   `ecdsa-sha2-nistp384`.
 
-Planned: `mlkem768x25519-sha256`, ECDH on the NIST curves, ECDSA host keys, the
-non-EtM MACs.
+Planned: `mlkem768x25519-sha256`, the non-EtM MACs.
 
 Hashes, keys and signature checks come from [picky]. picky exposes no X25519 key agreement, cipher or MAC,
 so those come from the RustCrypto crates at the versions already in the tree (`x25519-dalek`, `aes-gcm`,
@@ -30,3 +34,4 @@ so those come from the RustCrypto crates at the versions already in the tree (`x
 [RFC 8709]: https://www.rfc-editor.org/rfc/rfc8709
 [RFC 8731]: https://www.rfc-editor.org/rfc/rfc8731
 [picky]: https://github.com/Devolutions/picky-rs
+[RFC 5656]: https://www.rfc-editor.org/rfc/rfc5656

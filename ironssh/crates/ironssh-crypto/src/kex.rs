@@ -1,5 +1,8 @@
-//! Key exchange: the shared secret `K`, the exchange hash `H` ([RFC 4253] section 8) and the
-//! `curve25519-sha256` method ([RFC 8731]).
+//! Key exchange: the shared secret `K`, the exchange hash `H` ([RFC 4253] section 8), the
+//! `curve25519-sha256` method ([RFC 8731]) and the `ecdh-sha2-nistp256` / `-nistp384` / `-nistp521` methods
+//! ([RFC 5656] section 4).
+//!
+//! [RFC 5656]: https://www.rfc-editor.org/rfc/rfc5656#section-4
 //!
 //! [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253#section-8
 //! [RFC 8731]: https://www.rfc-editor.org/rfc/rfc8731
@@ -20,6 +23,9 @@ use crate::{CryptoError, CryptoResult, HostKey};
 pub const CURVE25519_SHA256: &str = "curve25519-sha256";
 /// `curve25519-sha256@libssh.org`, the name used before RFC 8731; identical to [`CURVE25519_SHA256`].
 pub const CURVE25519_SHA256_LIBSSH: &str = "curve25519-sha256@libssh.org";
+pub const ECDH_SHA2_NISTP256: &str = "ecdh-sha2-nistp256";
+pub const ECDH_SHA2_NISTP384: &str = "ecdh-sha2-nistp384";
+pub const ECDH_SHA2_NISTP521: &str = "ecdh-sha2-nistp521";
 
 /// The hash function of a key exchange method, used for the exchange hash and the key derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,6 +64,9 @@ impl KexHash {
 pub enum KexMethod {
     /// `curve25519-sha256` or `curve25519-sha256@libssh.org`.
     Curve25519Sha256,
+    EcdhSha2NistP256,
+    EcdhSha2NistP384,
+    EcdhSha2NistP521,
 }
 
 impl KexMethod {
@@ -65,18 +74,29 @@ impl KexMethod {
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             CURVE25519_SHA256 | CURVE25519_SHA256_LIBSSH => Some(Self::Curve25519Sha256),
+            ECDH_SHA2_NISTP256 => Some(Self::EcdhSha2NistP256),
+            ECDH_SHA2_NISTP384 => Some(Self::EcdhSha2NistP384),
+            ECDH_SHA2_NISTP521 => Some(Self::EcdhSha2NistP521),
             _ => None,
         }
     }
 
     pub fn hash(self) -> KexHash {
         match self {
-            Self::Curve25519Sha256 => KexHash::Sha256,
+            Self::Curve25519Sha256 | Self::EcdhSha2NistP256 => KexHash::Sha256,
+            Self::EcdhSha2NistP384 => KexHash::Sha384,
+            Self::EcdhSha2NistP521 => KexHash::Sha512,
         }
     }
 
     /// The names of the implemented methods, in order of preference.
-    pub const NAMES: &[&str] = &[CURVE25519_SHA256, CURVE25519_SHA256_LIBSSH];
+    pub const NAMES: &[&str] = &[
+        CURVE25519_SHA256,
+        CURVE25519_SHA256_LIBSSH,
+        ECDH_SHA2_NISTP256,
+        ECDH_SHA2_NISTP384,
+        ECDH_SHA2_NISTP521,
+    ];
 }
 
 /// The shared secret `K`, kept in its wire encoding (an `mpint` for the classic methods), which is what the
@@ -228,25 +248,15 @@ impl Curve25519 {
         reply: &KexEcdhReply,
         host_key_algorithm: &str,
     ) -> CryptoResult<(HostKey, KexOutput)> {
-        let hash = KexMethod::Curve25519Sha256.hash();
-        let host_key = HostKey::parse(&reply.host_key)?;
         let shared_secret = self.shared_secret(&reply.server_public_key)?;
-        let exchange_hash = transcript.ecdh_exchange_hash(
-            hash,
-            &reply.host_key,
+        ecdh_client_finish(
+            KexMethod::Curve25519Sha256.hash(),
+            transcript,
+            reply,
+            host_key_algorithm,
             self.public_key(),
-            &reply.server_public_key,
-            &shared_secret,
-        )?;
-        host_key.verify(host_key_algorithm, &exchange_hash, &reply.signature)?;
-        Ok((
-            host_key,
-            KexOutput {
-                shared_secret,
-                exchange_hash,
-                hash,
-            },
-        ))
+            shared_secret,
+        )
     }
 
     /// Server side: computes `K` and `H` from the client's `SSH_MSG_KEX_ECDH_INIT` and builds the reply.
@@ -282,6 +292,183 @@ impl Curve25519 {
                 hash,
             },
         ))
+    }
+}
+
+/// The client side of an ECDH-shaped exchange once `K` is known: computes `H` and checks the server's
+/// signature of it.
+fn ecdh_client_finish(
+    hash: KexHash,
+    transcript: &Transcript<'_>,
+    reply: &KexEcdhReply,
+    host_key_algorithm: &str,
+    client_public_key: &[u8],
+    shared_secret: SharedSecret,
+) -> CryptoResult<(HostKey, KexOutput)> {
+    let host_key = HostKey::parse(&reply.host_key)?;
+    let exchange_hash = transcript.ecdh_exchange_hash(
+        hash,
+        &reply.host_key,
+        client_public_key,
+        &reply.server_public_key,
+        &shared_secret,
+    )?;
+    host_key.verify(host_key_algorithm, &exchange_hash, &reply.signature)?;
+    Ok((
+        host_key,
+        KexOutput {
+            shared_secret,
+            exchange_hash,
+            hash,
+        },
+    ))
+}
+
+macro_rules! nist_secret {
+    ($curve:ident, $bytes:expr) => {{
+        // Rejection sampling: a random string of the field size is a valid scalar almost always.
+        loop {
+            let mut bytes = Zeroizing::new(vec![0u8; $bytes]);
+            getrandom::fill(bytes.as_mut_slice()).map_err(|e| CryptoError::Random { reason: e.to_string() })?;
+            if let Ok(secret) = $curve::SecretKey::from_slice(&bytes) {
+                break secret;
+            }
+        }
+    }};
+}
+
+enum NistSecret {
+    P256(p256::SecretKey),
+    P384(p384::SecretKey),
+    P521(p521::SecretKey),
+}
+
+/// An ephemeral NIST P-256, P-384 or P-521 key pair for the `ecdh-sha2-nistp*` methods (client side).
+pub struct NistEcdh {
+    method: KexMethod,
+    secret: NistSecret,
+    /// The uncompressed SEC1 public point (`Q_C`).
+    public: Vec<u8>,
+}
+
+impl NistEcdh {
+    /// Generates a key pair for `method`, which must be one of the `ecdh-sha2-nistp*` methods.
+    pub fn generate(method: KexMethod) -> CryptoResult<Self> {
+        let (secret, public) = match method {
+            KexMethod::EcdhSha2NistP256 => {
+                let secret = nist_secret!(p256, 32);
+                let public = secret.public_key().to_sec1_bytes().to_vec();
+                (NistSecret::P256(secret), public)
+            }
+            KexMethod::EcdhSha2NistP384 => {
+                let secret = nist_secret!(p384, 48);
+                let public = secret.public_key().to_sec1_bytes().to_vec();
+                (NistSecret::P384(secret), public)
+            }
+            KexMethod::EcdhSha2NistP521 => {
+                let secret = nist_secret!(p521, 66);
+                let public = secret.public_key().to_sec1_bytes().to_vec();
+                (NistSecret::P521(secret), public)
+            }
+            other => return Err(CryptoError::unsupported(format!("{other:?} is not a NIST ECDH method"))),
+        };
+        Ok(Self { method, secret, public })
+    }
+
+    /// `Q_C`, an uncompressed SEC1 point.
+    pub fn public_key(&self) -> &[u8] {
+        &self.public
+    }
+
+    pub fn init_message(&self) -> KexEcdhInit {
+        KexEcdhInit {
+            client_public_key: self.public.clone(),
+        }
+    }
+
+    /// Computes `K` (the x coordinate of the shared point) from the peer's SEC1 point, which must be on the
+    /// curve.
+    pub fn shared_secret(&self, peer_public_key: &[u8]) -> CryptoResult<SharedSecret> {
+        let invalid = |e: &dyn fmt::Display| CryptoError::InvalidPublicKey { reason: e.to_string() };
+        let x = match &self.secret {
+            NistSecret::P256(secret) => {
+                let peer = p256::PublicKey::from_sec1_bytes(peer_public_key).map_err(|e| invalid(&e))?;
+                let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
+                Zeroizing::new(shared.raw_secret_bytes().to_vec())
+            }
+            NistSecret::P384(secret) => {
+                let peer = p384::PublicKey::from_sec1_bytes(peer_public_key).map_err(|e| invalid(&e))?;
+                let shared = p384::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
+                Zeroizing::new(shared.raw_secret_bytes().to_vec())
+            }
+            NistSecret::P521(secret) => {
+                let peer = p521::PublicKey::from_sec1_bytes(peer_public_key).map_err(|e| invalid(&e))?;
+                let shared = p521::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
+                Zeroizing::new(shared.raw_secret_bytes().to_vec())
+            }
+        };
+        Ok(SharedSecret::from_unsigned_be(&x))
+    }
+
+    /// Client side: checks the server's `SSH_MSG_KEX_ECDH_REPLY` and computes `K` and `H`.
+    pub fn client_finish(
+        &self,
+        transcript: &Transcript<'_>,
+        reply: &KexEcdhReply,
+        host_key_algorithm: &str,
+    ) -> CryptoResult<(HostKey, KexOutput)> {
+        let shared_secret = self.shared_secret(&reply.server_public_key)?;
+        ecdh_client_finish(
+            self.method.hash(),
+            transcript,
+            reply,
+            host_key_algorithm,
+            &self.public,
+            shared_secret,
+        )
+    }
+}
+
+impl fmt::Debug for NistEcdh {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NistEcdh")
+            .field("method", &self.method)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The client's ephemeral key for any implemented method, all of which have the ECDH message shape.
+#[derive(Debug)]
+pub enum EcdhExchange {
+    Curve25519(Curve25519),
+    Nist(NistEcdh),
+}
+
+impl EcdhExchange {
+    pub fn generate(method: KexMethod) -> CryptoResult<Self> {
+        match method {
+            KexMethod::Curve25519Sha256 => Ok(Self::Curve25519(Curve25519::generate()?)),
+            other => Ok(Self::Nist(NistEcdh::generate(other)?)),
+        }
+    }
+
+    pub fn init_message(&self) -> KexEcdhInit {
+        match self {
+            Self::Curve25519(exchange) => exchange.init_message(),
+            Self::Nist(exchange) => exchange.init_message(),
+        }
+    }
+
+    pub fn client_finish(
+        &self,
+        transcript: &Transcript<'_>,
+        reply: &KexEcdhReply,
+        host_key_algorithm: &str,
+    ) -> CryptoResult<(HostKey, KexOutput)> {
+        match self {
+            Self::Curve25519(exchange) => exchange.client_finish(transcript, reply, host_key_algorithm),
+            Self::Nist(exchange) => exchange.client_finish(transcript, reply, host_key_algorithm),
+        }
     }
 }
 
@@ -435,5 +622,33 @@ mod tests {
         assert_eq!(KexMethod::from_name("diffie-hellman-group1-sha1"), None);
         assert_eq!(KexHash::Sha256.output_len(), KexHash::Sha256.digest(b"").len());
         assert_eq!(KexHash::Sha512.output_len(), KexHash::Sha512.digest(b"").len());
+    }
+
+    #[test]
+    fn nist_ecdh_agrees_and_rejects_bad_points() {
+        for method in [
+            KexMethod::EcdhSha2NistP256,
+            KexMethod::EcdhSha2NistP384,
+            KexMethod::EcdhSha2NistP521,
+        ] {
+            let a = NistEcdh::generate(method).unwrap();
+            let b = NistEcdh::generate(method).unwrap();
+            assert_eq!(a.public_key()[0], 0x04);
+            assert_eq!(
+                a.shared_secret(b.public_key()).unwrap(),
+                b.shared_secret(a.public_key()).unwrap()
+            );
+            let mut off_curve = b.public_key().to_vec();
+            let last = off_curve.len() - 1;
+            off_curve[last] ^= 1;
+            assert!(a.shared_secret(&off_curve).is_err());
+            assert!(a.shared_secret(&[0x04, 1, 2]).is_err());
+            assert!(!format!("{a:?}").contains("secret"));
+        }
+        assert!(NistEcdh::generate(KexMethod::Curve25519Sha256).is_err());
+        assert_eq!(
+            KexMethod::from_name(ECDH_SHA2_NISTP384).unwrap().hash(),
+            KexHash::Sha384
+        );
     }
 }

@@ -87,6 +87,28 @@ impl Driver {
         }
     }
 
+    /// Like [`authenticate`](Self::authenticate), but a failure (such as no common algorithm) is returned.
+    fn try_authenticate(&mut self) -> Result<(), String> {
+        loop {
+            if self.connector.has_output() {
+                self.stream
+                    .write_all(&self.connector.take_output())
+                    .map_err(|e| e.to_string())?;
+            }
+            while let Some(event) = self.connector.poll_event() {
+                if event == Event::Authenticated {
+                    return Ok(());
+                }
+            }
+            let mut buf = [0u8; 16 * 1024];
+            let n = self.stream.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("the server closed the connection".to_owned());
+            }
+            self.connector.receive(&buf[..n]).map_err(|e| e.to_string())?;
+        }
+    }
+
     /// Runs `command` and returns its standard output and exit status.
     fn exec(&mut self, command: &str) -> (Vec<u8>, Option<u32>) {
         let channel = self.connector.open_session().expect("open session");
@@ -187,4 +209,42 @@ fn each_cipher() {
         assert_eq!(status, Some(0), "{cipher}");
         assert!(String::from_utf8_lossy(&stdout).contains("ok"), "{cipher}");
     }
+}
+
+/// Each key exchange method, then each host key algorithm, that both sides implement (the NIST ECDH methods
+/// and ECDSA host keys included, when the server offers them).
+#[test]
+fn each_kex_and_host_key_algorithm() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let mut tried = Vec::new();
+    for &kex in ironssh_crypto::KexMethod::NAMES {
+        let mut config = config(&setup, vec![AuthMethodKind::Password]);
+        config.algorithms.kex = vec![kex.to_owned()];
+        let mut driver = Driver::connect(&setup, config);
+        if driver.try_authenticate().is_err() {
+            // The server does not offer this method.
+            continue;
+        }
+        assert_eq!(driver.connector.negotiated().expect("negotiated").kex_name, kex);
+        let (_, status) = driver.exec("echo ok");
+        assert_eq!(status, Some(0), "{kex}");
+        tried.push(kex);
+    }
+    assert!(tried.contains(&"curve25519-sha256"), "{tried:?}");
+    assert!(tried.contains(&"ecdh-sha2-nistp256"), "{tried:?}");
+    let mut host_keys = Vec::new();
+    for &algorithm in ironssh_crypto::host_key::HOST_KEY_ALGORITHMS {
+        let mut config = config(&setup, vec![AuthMethodKind::Password]);
+        config.algorithms.host_key = vec![algorithm.to_owned()];
+        let mut driver = Driver::connect(&setup, config);
+        if driver.try_authenticate().is_err() {
+            continue;
+        }
+        assert_eq!(driver.connector.negotiated().expect("negotiated").host_key, algorithm);
+        host_keys.push(algorithm);
+    }
+    assert!(host_keys.contains(&"ssh-ed25519"), "{host_keys:?}");
+    assert!(host_keys.iter().any(|a| a.starts_with("ecdsa-")), "{host_keys:?}");
 }

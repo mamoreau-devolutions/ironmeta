@@ -197,10 +197,12 @@ mod tests {
 
     #[test]
     fn sign_and_verify_through_host_key_code() {
-        // `HostKey` verifies Ed25519 and RSA signatures with the same blob formats.
+        // `HostKey` verifies Ed25519, RSA and ECDSA signatures with the same blob formats.
         for (kind, algorithms) in [
             ("ed25519", &[SSH_ED25519][..]),
             ("rsa", &[RSA_SHA2_256, RSA_SHA2_512][..]),
+            ("p256", &[ECDSA_SHA2_NISTP256][..]),
+            ("p384", &[ECDSA_SHA2_NISTP384][..]),
         ] {
             let key = generated(kind);
             let host_key = crate::HostKey::parse(key.public_key_blob()).unwrap();
