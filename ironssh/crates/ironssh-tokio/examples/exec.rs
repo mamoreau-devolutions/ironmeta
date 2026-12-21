@@ -46,6 +46,7 @@ async fn run() -> Result<ExitCode, String> {
             let context = MatchContext {
                 user: user.as_deref(),
                 local_user: local_user.as_deref(),
+                tag: None,
             };
             Some(ssh_config.resolve_with(&server, &context))
         }

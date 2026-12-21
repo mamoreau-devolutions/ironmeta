@@ -19,8 +19,9 @@ The sans-I/O SSH client sequence. Implemented so far:
   OpenSSH does, 16 levels deep at most); `Match` takes `all`, `host` (against
   the `HostName` set so far, as OpenSSH's does), `originalhost`, `user` and `localuser` (case-sensitive,
   against the users of a `MatchContext` given to `resolve_with`: the remote user is the caller's, else `User`
-  so far, else the local one), each negatable with `!`; a `Match` with another criterion (`exec`, `canonical`,
-  ...) is reported and its section skipped.
+  so far, else the local one), `tagged` (against `Tag` so far, else the caller's tag), and `canonical` /
+  `final` (which bring about a second pass, matching `Host` against the host name, and hold only in it), each
+  negatable with `!`; a `Match exec` is reported and its section skipped.
 - `ServerConnector`: a sans-I/O SSH server for tests (`curve25519-sha256`, Ed25519 host key, strict key
   exchange, rekeying either way, `password`, `publickey` and `keyboard-interactive` (configured prompts) against fixed credentials, the
   methods offered chosen by `ServerConfig::auth_methods`, session channels whose
