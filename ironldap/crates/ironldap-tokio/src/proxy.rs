@@ -93,6 +93,10 @@ pub struct ProxyConfig {
     /// [`ProxyConfig::with_tls_certificate`] sets it with [`ProxyConfig::tls`]. Without it, bindings are not
     /// checked.
     pub tls_certificate: Option<Vec<u8>>,
+    /// In [`terminate`] and [`terminate_streams`], the client's stream is already protected by TLS that the
+    /// caller ended, such as a gateway's WebSocket over HTTPS: the client's binds are checked as on LDAPS (set
+    /// [`ProxyConfig::tls_certificate`] to the certificate the client sees), and StartTLS is refused.
+    pub client_transport_is_tls: bool,
 }
 
 /// The proxy credentials a client may bind with in [`terminate`], besides simple binds: `GSS-SPNEGO` (NTLM for
@@ -137,6 +141,7 @@ impl ProxyConfig {
             max_requests_in_flight: 20,
             client_channel_binding: ChannelBindingCheck::WhenSupported,
             tls_certificate: None,
+            client_transport_is_tls: false,
         }
     }
 
@@ -435,7 +440,7 @@ async fn terminate_with<A: Authenticator, F: MessageFilter>(
     filter: F,
 ) -> Result<()> {
     let mut terminated = Terminated::new(client, config, authenticator, filter, upstream);
-    terminated.client_tls = client_tls;
+    terminated.client_tls = client_tls || config.client_transport_is_tls;
     let result = terminated.run().await;
     if let Some(upstream) = terminated.upstream.client() {
         let _ = upstream.unbind();
@@ -1042,6 +1047,8 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     _ if self.layer.is_some() => {
                         LdapResult::new(ResultCode::OPERATIONS_ERROR, "a SASL security layer is in effect")
                     }
+                    // RFC 4511 4.14.1: TLS is already established.
+                    _ if self.client_tls => LdapResult::new(ResultCode::OPERATIONS_ERROR, "TLS is already in effect"),
                     (None, _) => LdapResult::new(ResultCode::UNAVAILABLE, "StartTLS is not available"),
                     (Some(_), false) => LdapResult::new(ResultCode::OPERATIONS_ERROR, "requests are in progress"),
                     (Some(_), true) => LdapResult::success(),

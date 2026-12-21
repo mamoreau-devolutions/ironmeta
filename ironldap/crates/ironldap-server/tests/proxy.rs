@@ -1051,3 +1051,91 @@ async fn credential_injection_checks_channel_binding() {
         }
     }
 }
+
+/// A client whose TLS the caller ends itself (as a gateway's WebSocket over HTTPS) and hands to the proxy as a
+/// plain stream, marked `client_transport_is_tls`: its binds are checked against the certificate it saw, and
+/// StartTLS, like on LDAPS or after a first StartTLS, is refused.
+#[tokio::test]
+async fn credential_injection_behind_the_callers_tls() {
+    use ironldap_connector::acceptor::ChannelBindingCheck;
+    use ironldap_pdu::ExtendedRequest;
+
+    let (ca, chain, key) = certificates();
+    let (server, _) = start_server(None).await;
+    let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+    upstream.allow_cleartext_password = true;
+    let mut config = ProxyConfig::new(upstream);
+    config.client_transport_is_tls = true;
+    config.tls_certificate = Some(chain[0].clone());
+    config.client_channel_binding = ChannelBindingCheck::Always;
+    config.client_sasl = Some(proxy::ClientSasl::new(
+        "GATEWAY",
+        "GATEWAY",
+        vec![NtlmUser::new("operator", "proxy-secret")],
+    ));
+    let config = Arc::new(config);
+    // The caller's TLS endpoint, then the proxy on the decrypted stream.
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_tls_config(&chain, &key).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (config, acceptor) = (Arc::clone(&config), acceptor.clone());
+            tokio::spawn(async move {
+                let tls = acceptor.accept(stream).await.unwrap();
+                let (end, proxied) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let (mut tls, mut end) = (tls, end);
+                    let _ = tokio::io::copy_bidirectional(&mut tls, &mut end).await;
+                });
+                let everyone = |_: &ironldap_pdu::BindRequest| Ok(());
+                let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+                let outbound = tokio::net::TcpStream::connect(("127.0.0.1", server)).await.unwrap();
+                proxy::terminate_streams(proxied, outbound, &config, everyone, forward).await
+            });
+        }
+    });
+
+    // StartTLS inside the caller's TLS: operationsError.
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(rustls::pki_types::CertificateDer::from(ca.clone())).unwrap();
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
+            .connect(name, tcp)
+            .await
+            .unwrap();
+        let request = LdapMessage::new(1, ProtocolOp::ExtendedRequest(ExtendedRequest::start_tls()));
+        stream
+            .write_all(&ironldap_pdu::encode_vec(&request).unwrap())
+            .await
+            .unwrap();
+        let mut answer = vec![0u8; 256];
+        let len = stream.read(&mut answer).await.unwrap();
+        let message: LdapMessage = ironldap_pdu::decode_exact(&answer[..len]).unwrap();
+        let ProtocolOp::ExtendedResponse(response) = message.protocol_op else {
+            panic!("{message:?}");
+        };
+        assert_eq!(response.result.result_code, ResultCode::OPERATIONS_ERROR);
+    }
+
+    let credentials = Credentials::new("GATEWAY\\operator", "proxy-secret").with_package(SspiPackage::Ntlm);
+    for auth in [Auth::Sasl(credentials.clone()), Auth::Sicily(credentials)] {
+        let mut bound = client_config(port, TlsMode::Ldaps, Some(&ca), auth.clone());
+        let client = Client::connect(&bound).await.unwrap();
+        assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+        client.unbind().unwrap();
+        // Bindings are required here.
+        bound.channel_binding = false;
+        let error = Client::connect(&bound).await.unwrap_err();
+        assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
+    }
+}
