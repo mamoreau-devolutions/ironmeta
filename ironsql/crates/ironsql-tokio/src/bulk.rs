@@ -26,7 +26,9 @@ pub struct BulkOptions {
     /// Destination columns, in the order row values are given. By default, every insertable column in table
     /// order: identity, computed and `rowversion` columns are left out.
     pub columns: Option<Vec<String>>,
-    /// Send the values of identity columns instead of letting the server generate them.
+    /// Send the values of identity columns instead of letting the server generate them. This only puts the identity
+    /// columns in the `INSERT BULK` column list, which is how SQL Server keeps the values sent: `INSERT BULK` has
+    /// no `KEEP_IDENTITY` hint (SQL Server 2022 refuses it, and `KEEPIDENTITY`, with error 102).
     pub keep_identity: bool,
     /// Keep NULLs instead of applying column defaults (`KEEP_NULLS`).
     pub keep_nulls: bool,
