@@ -50,6 +50,9 @@ pub struct Client {
     config: Arc<ClientConfig>,
     /// The server's address, when the client connected over TCP.
     peer: Option<SocketAddr>,
+    /// The server's address and how to reach it again, when the client connected over QUIC.
+    #[cfg(all(feature = "quic", not(target_family = "wasm")))]
+    quic: Option<(SocketAddr, Arc<crate::quic::QuicOptions>)>,
     /// Reaches the KDC (or a KDC proxy) for Kerberos.
     network: Arc<dyn NetworkClient + Send + Sync>,
 }
@@ -104,7 +107,9 @@ impl Client {
             .next()
             .ok_or_else(|| Error::InvalidInput(String::from("the address resolves to nothing")))?;
         let stream = crate::quic::connect(addr, server_name, options).await?;
-        let client = Self::connect_stream_with(stream, server_name, config, options.accept_transport_security).await?;
+        let mut client =
+            Self::connect_stream_with(stream, server_name, config, options.accept_transport_security).await?;
+        client.quic = Some((addr, Arc::new(options.clone())));
         if client.info.dialect != Dialect::SMB_3_1_1 {
             return Err(Error::InvalidInput(format!(
                 "SMB over QUIC needs SMB 3.1.1, not {:?}",
@@ -127,9 +132,27 @@ impl Client {
         self
     }
 
+    /// `true` when [`Client::reconnect`] knows where to connect: a client made with [`Client::connect`],
+    /// `Client::connect_quic` (feature `quic`) or given [`Client::with_reconnect_address`].
+    pub fn can_reconnect(&self) -> bool {
+        #[cfg(all(feature = "quic", not(target_family = "wasm")))]
+        if self.quic.is_some() {
+            return true;
+        }
+        self.peer.is_some()
+    }
+
     /// Connects again to the same server with the same configuration (and so the same `ClientGuid`), to reclaim
-    /// durable handles after this connection was lost.
+    /// durable handles after this connection was lost; over QUIC with the same options when the client connected
+    /// over QUIC.
     pub async fn reconnect(&self) -> Result<Client> {
+        #[cfg(all(feature = "quic", not(target_family = "wasm")))]
+        if let Some((addr, options)) = &self.quic {
+            let mut client =
+                Client::connect_quic(*addr, &self.info.server_name, (*self.config).clone(), options).await?;
+            client.network = Arc::clone(&self.network);
+            return Ok(client);
+        }
         let peer = self.peer.ok_or_else(|| {
             Error::InvalidInput(String::from("a client made over a stream cannot reconnect on its own"))
         })?;
@@ -186,6 +209,8 @@ impl Client {
             limits,
             config: kept,
             peer: None,
+            #[cfg(all(feature = "quic", not(target_family = "wasm")))]
+            quic: None,
             network: default_network(),
         })
     }

@@ -225,6 +225,13 @@ impl Default for SessionTable {
 }
 
 impl SessionTable {
+    /// Closes every connection.
+    pub(crate) fn close_connections(&self) {
+        for closer in self.closers().values() {
+            closer.notify_one();
+        }
+    }
+
     pub(crate) fn set_network_interfaces(&self, interfaces: Vec<NetworkInterfaceInfo>) {
         *self.interfaces.lock().unwrap_or_else(PoisonError::into_inner) = Some(interfaces);
     }
@@ -446,7 +453,7 @@ where
                 }
             }
             () = closer.notified() => {
-                debug!("closing connection: its session was replaced");
+                debug!("closing connection: its session was replaced, or the server closes it");
                 return Ok(());
             }
             () = &mut released, if !connection.pending_locks.is_empty() => {}

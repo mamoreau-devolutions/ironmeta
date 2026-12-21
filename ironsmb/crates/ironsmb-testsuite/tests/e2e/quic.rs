@@ -205,3 +205,56 @@ async fn client_certificates() {
     tree.write_file("authenticated.bin", &data).await.expect("write");
     assert!(tree.read_file("authenticated.bin").await.expect("read") == data);
 }
+
+/// A client connected over QUIC connects again over QUIC, with the same options: by itself to reclaim a durable
+/// handle whose connection was lost ([MS-SMB2] 3.2.4.4), or when asked.
+#[tokio::test]
+async fn reconnects_over_quic() {
+    use ironsmb_tokio::OpenOptions;
+    use ironsmb_tokio::pdu::oplock::LeaseState;
+
+    let (server, certificate, _dir) = server_with(|mut config| {
+        config.disable_encryption_over_secure_transport = true;
+        config
+    })
+    .await;
+    let addr = server.quic_addr().expect("QUIC address");
+    let options = trusting(&certificate).with_accept_transport_security(true);
+    let client = Client::connect_quic(addr, "localhost", ClientConfig::default(), &options)
+        .await
+        .expect("connect over QUIC");
+    assert!(client.can_reconnect());
+    let again = client.reconnect().await.expect("reconnect");
+    assert_eq!(again.connection_info().dialect, Dialect::SMB_3_1_1);
+    assert!(again.connection_info().accept_transport_security, "the same options");
+
+    let tree = client
+        .authenticate(&credentials())
+        .await
+        .expect("authenticate")
+        .tree_connect(SHARE)
+        .await
+        .expect("tree connect");
+    let options = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .lease(LeaseState::RWH)
+        .durable(true);
+    let file = tree.open("durable.bin", &options).await.expect("open");
+    file.write_all_at(0, b"before").await.expect("write");
+    let old_id = file.file_id();
+
+    server.close_connections();
+    file.write_all_at(6, b" and after").await.expect("write after the loss");
+    assert_eq!(file.read_to_end().await.expect("read"), b"before and after");
+    assert_ne!(file.file_id(), old_id, "reclaimed on a new connection");
+    assert!(
+        file.tree()
+            .session()
+            .client()
+            .connection_info()
+            .accept_transport_security
+    );
+    file.close().await.expect("close");
+}

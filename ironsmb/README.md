@@ -175,8 +175,8 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 
 ## Known limitations
 
-- SMB Direct (RDMA) is not implemented. Over QUIC, the client does not reconnect on its own, and client
-  certificates were tested against the test server only; the test server allows named pipes over QUIC.
+- SMB Direct (RDMA) is not implemented. Over QUIC, client certificates were tested against the test server only;
+  the test server allows named pipes over QUIC.
 - Persistent handles live in the test server's memory: they survive lost connections, not a restart.
 - A parent lease key travels in a lease request only: an open without a lease of its own breaks the
   directory leases of its client like any other change.
@@ -184,9 +184,9 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 - Multichannel: RDMA is not supported, and interface changes are seen when the interfaces are asked for again
   (`refresh_channels`, `watch_interfaces`), not as they happen. The test server checks the ChannelSequence of
   each open without counting the outstanding requests of the older sequence ([MS-SMB2] 3.3.5.2.10).
-- Durable handles are reclaimed on their own only by a client made with `Client::connect` (or given an
-  address with `Client::with_reconnect_address`), when a request on one of them finds its connection lost;
-  trees without a durable open are not reconnected.
+- Durable handles are reclaimed on their own only by a client made with `Client::connect` or
+  `Client::connect_quic` (or given an address with `Client::with_reconnect_address`), when a request on one of
+  them finds its connection lost; trees without a durable open are not reconnected.
 - The client caches no data or handles: it holds oplocks and leases for the application to use, and
   acknowledges breaks at once.
 - DFS: referrals are cached for their time to live and a failed target makes way for the next one, but

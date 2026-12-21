@@ -101,7 +101,7 @@ impl Handle {
             && binding.durable.is_some()
             && !self.0.closed.load(Ordering::SeqCst)
             && binding.tree.session().client().connection().is_closed()
-            && binding.tree.session().client().peer().is_some()
+            && binding.tree.session().client().can_reconnect()
     }
 
     async fn read_at(&self, offset: u64, len: u32) -> Result<Vec<u8>> {

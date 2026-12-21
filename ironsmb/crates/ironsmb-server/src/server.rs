@@ -288,6 +288,12 @@ impl ServerHandle {
         self.sessions.set_network_interfaces(interfaces);
     }
 
+    /// Closes every open connection (TCP and QUIC), as a network failure would: sessions, and durable and
+    /// persistent handles, stay for the clients to reclaim. For tests of reconnection.
+    pub fn close_connections(&self) {
+        self.sessions.close_connections();
+    }
+
     /// Stops accepting connections and closes the open ones.
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown.take() {
