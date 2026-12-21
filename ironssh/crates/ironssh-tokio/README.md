@@ -73,8 +73,10 @@ subsystem, each SFTP request goes to `ProxyFilter::sftp_request` (a refused one 
 `SSH_FX_PERMISSION_DENIED` by the proxy and never reaches the server) and each response to `sftp_response`;
 a client SFTP stream that does not parse closes the channel. `sftp_mock`'s `through_the_proxy` checks it. Data
 is credited to each side only as the other side takes it, so a slow reader holds the writer back. Agent forwarding is relayed: the server's
-`auth-agent@openssh.com` channels go back to the client through the session that asked. Not relayed yet:
-`gssapi-with-mic` or agent keys upstream. The client may log in to the proxy with a password, a public key or
+`auth-agent@openssh.com` channels go back to the client through the session that asked. The upstream login may use
+passwords, private keys, an SSH agent's keys (`Upstream::agent`) or Kerberos (`Config::kerberos`, KDC
+proxies included); when it fails, the client's attempt is refused as an ordinary authentication failure
+and `ProxyFilter::upstream_login_failed` hears why. The client may log in to the proxy with a password, a public key or
 `keyboard-interactive` (the answers to the proxy's `ServerConfig::keyboard_interactive` prompts). `tests/proxy.rs`: client -> proxy -> test
 server (injection, publickey to the proxy, refusals, 6 MiB down and 3 MiB echoed, local and remote
 forwarding) and, live, to the lab's OpenSSH (exec and SFTP).

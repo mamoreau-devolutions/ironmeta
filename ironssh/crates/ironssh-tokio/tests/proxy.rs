@@ -69,17 +69,24 @@ async fn the_proxy_judges_the_client_login() {
     assert_eq!(client.exec("echo key").await.expect("exec").stdout, b"key\n");
     assert_eq!(log.lock().expect("log").logins, [("alice".to_owned(), "publickey")]);
 
-    // An upstream that refuses the injected credentials fails the client's login.
+    // An upstream that refuses the injected credentials refuses the client's login, as a plain authentication
+    // failure, and the filter hears why.
     let upstream = || {
         let mut config = common::injected_config();
         config.credentials.password = Some("not-the-secret".to_owned());
-        Some(Upstream {
-            stream: Box::new(common::spawn_server(common::server_config(&[]))),
+        Some(Upstream::new(
+            Box::new(common::spawn_server(common::server_config(&[]))),
             config,
-        })
+        ))
     };
-    let (client, _) = common::connect_through_proxy_to(alice("proxy-pass"), Box::new(upstream), None).await;
-    assert!(client.is_err());
+    let (client, log) = common::connect_through_proxy_to(alice("proxy-pass"), Box::new(upstream), None).await;
+    let Err(error) = client else {
+        panic!("the upstream login failed");
+    };
+    assert!(error.to_string().contains("authentication"), "{error}");
+    let failures = log.lock().expect("log").upstream_failures.clone();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("authentication"), "{failures:?}");
 }
 
 #[tokio::test]
@@ -191,10 +198,7 @@ async fn through_the_proxy_to_a_real_server() {
             Credentials::password(account.clone(), password.clone()),
             HostKeyPolicy::AcceptAny,
         );
-        Some(Upstream {
-            stream: Box::new(stream),
-            config,
-        })
+        Some(Upstream::new(Box::new(stream), config))
     };
     let (client, log) = common::connect_through_proxy_to(alice("proxy-pass"), Box::new(upstream), None).await;
     let client = client.expect("login through the proxy to the real server");
@@ -296,10 +300,10 @@ async fn a_stalled_server_holds_the_client_back() {
         // This server never reopens a client's window: past its first 1 MiB, nothing more may come.
         let mut server = common::server_config(&[]);
         server.auto_window_adjust = false;
-        Some(Upstream {
-            stream: Box::new(common::spawn_server_with(server, None)),
-            config: common::injected_config(),
-        })
+        Some(Upstream::new(
+            Box::new(common::spawn_server_with(server, None)),
+            common::injected_config(),
+        ))
     };
     let (client, _) = common::connect_through_proxy_to(alice("proxy-pass"), Box::new(upstream), None).await;
     let client = client.expect("login");
@@ -333,4 +337,75 @@ async fn keyboard_interactive_to_the_proxy() {
         log.lock().expect("log").logins,
         [("alice".to_owned(), "keyboard-interactive")]
     );
+}
+
+/// Live, Kerberos upstream: the proxy logs in to the lab's OpenSSH with `gssapi-with-mic` (through
+/// `IRONSSH_TEST_KDC_PROXY` when set, trusting only `IRONSSH_TEST_KDC_PROXY_CA`; otherwise the KDC at
+/// `IRONSSH_TEST_KDC`), while the client only knows the proxy's own password. Needs the variables of
+/// `through_the_proxy_to_a_real_server` plus `IRONSSH_TEST_KERBEROS_HOST` and `IRONSSH_TEST_KERBEROS_REALM`.
+#[tokio::test(flavor = "multi_thread")]
+async fn kerberos_upstream_through_the_proxy() {
+    let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+    let (Some(server), Some(username), Some(password), Some(host), Some(realm)) = (
+        var("IRONSSH_TEST_SERVER"),
+        var("RDP_USERNAME"),
+        var("RDP_PASSWORD"),
+        var("IRONSSH_TEST_KERBEROS_HOST"),
+        var("IRONSSH_TEST_KERBEROS_REALM"),
+    ) else {
+        return;
+    };
+    let (kdc_url, ca) = match var("IRONSSH_TEST_KDC_PROXY") {
+        Some(url) => (
+            url,
+            var("IRONSSH_TEST_KDC_PROXY_CA").map(|path| std::fs::read(path).expect("CA file")),
+        ),
+        None => (
+            var("IRONSSH_TEST_KDC").unwrap_or_else(|| format!("tcp://{realm}:88")),
+            None,
+        ),
+    };
+    let server = if server.contains(':') {
+        server
+    } else {
+        format!("{server}:22")
+    };
+    let account = username
+        .rsplit_once('\\')
+        .map_or(username.as_str(), |(_, user)| user)
+        .to_owned();
+    let mut upstream_config = Config::new(
+        Credentials {
+            username: username.clone(),
+            password: None,
+            private_keys: Vec::new(),
+            external_keys: Vec::new(),
+        },
+        HostKeyPolicy::AcceptAny,
+    );
+    upstream_config.auth_methods = vec![AuthMethodKind::GssapiWithMic];
+    upstream_config.kerberos = Some(ironssh_tokio::KerberosSettings {
+        principal: format!("{account}@{}", realm.to_uppercase()),
+        password,
+        service_host: host,
+        kdc_url: Some(kdc_url),
+        client_computer_name: "ironssh-proxy-test".to_owned(),
+        kdc_proxy_exclude_system_roots: ca.is_some(),
+        kdc_proxy_ca_certificate: ca,
+    });
+    let upstream = move || {
+        let tcp = std::net::TcpStream::connect(&server).ok()?;
+        tcp.set_nonblocking(true).ok()?;
+        let stream = tokio::net::TcpStream::from_std(tcp).ok()?;
+        Some(Upstream::new(Box::new(stream), upstream_config.clone()))
+    };
+    let (client, log) = common::connect_through_proxy_to(alice("proxy-pass"), Box::new(upstream), None).await;
+    let client = client.expect("login through the proxy with Kerberos upstream");
+    let output = client.exec("whoami").await.expect("exec");
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .to_lowercase()
+            .contains(&account.to_lowercase())
+    );
+    assert_eq!(log.lock().expect("log").logins, [("alice".to_owned(), "password")]);
 }

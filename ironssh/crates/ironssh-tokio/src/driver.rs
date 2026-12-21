@@ -401,7 +401,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
 
 /// Answers a `gssapi-with-mic` step: runs the Kerberos context (which talks to the KDC) on a blocking thread,
 /// then gives its token, and its MIC once complete, to the connector. A failing context abandons the method.
-async fn gssapi_step(
+pub(crate) async fn gssapi_step(
     connector: &mut ClientConnector,
     context: &mut Option<KerberosContext>,
     settings: Option<&KerberosSettings>,

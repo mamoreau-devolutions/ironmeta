@@ -344,3 +344,33 @@ async fn agent_forwarding_through_the_proxy() {
         log.opened
     );
 }
+
+/// The proxy logs in upstream with a key held by an SSH agent (credential injection from an agent: the
+/// proxy never sees the private key), while the client logs in to the proxy with a password.
+#[tokio::test]
+async fn the_proxy_logs_in_upstream_with_an_agent_key() {
+    let key = ed25519();
+    let authorized = key.clone();
+    let upstream = move || {
+        let mut config = Config::new(
+            Credentials {
+                username: "user".to_owned(),
+                password: None,
+                private_keys: Vec::new(),
+                external_keys: Vec::new(),
+            },
+            HostKeyPolicy::AcceptAny,
+        );
+        config.auth_methods = vec![AuthMethodKind::PublicKey];
+        let stream = common::spawn_server(common::server_config(&[&authorized]));
+        let mut upstream = ironssh_tokio::proxy::Upstream::new(Box::new(stream), config);
+        upstream.agent = Some(mock_agent(vec![(authorized.clone(), Behaviour::Sign)]));
+        Some(upstream)
+    };
+    let mut config = Config::new(Credentials::password("alice", "proxy-pass"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let (client, _) = common::connect_through_proxy_to(config, Box::new(upstream), None).await;
+    let client = client.expect("login through the proxy with an agent key upstream");
+    assert_eq!(client.exec("echo agent-up").await.expect("exec").stdout, b"agent-up\n");
+    drop(key);
+}

@@ -84,6 +84,8 @@ pub(crate) struct ProxyLog {
     pub(crate) sftp: Vec<String>,
     pub(crate) sftp_refused: Vec<String>,
     pub(crate) sftp_responses: usize,
+    /// Why upstream logins failed.
+    pub(crate) upstream_failures: Vec<String>,
     /// Exits the server reported (`Status(0)`, ...).
     pub(crate) exits: Vec<String>,
     /// An asciicast recording of each session channel, when it closed.
@@ -197,6 +199,10 @@ impl ProxyFilter for TestFilter {
         self.log().sftp_responses += 1;
     }
 
+    fn upstream_login_failed(&mut self, reason: &str) {
+        self.log().upstream_failures.push(reason.to_owned());
+    }
+
     fn channel_exit(&mut self, _channel: ChannelId, exit: &ChannelExit) {
         self.log().exits.push(format!("{exit:?}"));
     }
@@ -233,10 +239,10 @@ pub(crate) async fn connect_through_proxy(
     let subsystems = std::sync::Arc::new(std::sync::Mutex::new(subsystems));
     let upstream = move || {
         let handler = subsystems.lock().expect("handler").take();
-        Some(Upstream {
-            stream: Box::new(spawn_server_with(server_config(&[]), handler)),
-            config: injected_config(),
-        })
+        Some(Upstream::new(
+            Box::new(spawn_server_with(server_config(&[]), handler)),
+            injected_config(),
+        ))
     };
     connect_through_proxy_to(client, Box::new(upstream), alice_key).await
 }

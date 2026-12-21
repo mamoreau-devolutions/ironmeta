@@ -18,28 +18,29 @@
 //!   terminal sessions;
 //! - SFTP: on a channel where the `sftp` subsystem was let through, each request goes to
 //!   [`ProxyFilter::sftp_request`] (a refused one gets `SSH_FX_PERMISSION_DENIED` from the proxy) and each
-//!   response to [`ProxyFilter::sftp_response`]; a client stream that does not parse closes the channel.
-//!
+//!   response to [`ProxyFilter::sftp_response`]; a client stream that does not parse closes the channel;
 //! - agent forwarding: `auth-agent-req@openssh.com` goes to the server like any request, and the agent
 //!   channels the server opens back go to the client (through the session that last asked), each a
 //!   [`ProxyFilter::channel_open`] of type `auth-agent@openssh.com`.
 //!
-//! Not relayed (yet): `gssapi-with-mic` and agent keys upstream (give the upstream [`Config`] passwords or private keys). Towards the proxy the client may
-//! use a password, a public key, or `keyboard-interactive` with the prompts of
-//! [`ServerConfig::keyboard_interactive`]. Data is credited to each side only as the other side takes it, so a slow reader holds the
-//! writer back rather than filling the proxy's memory.
+//! The upstream login uses what [`Upstream`] gives: passwords, private keys, an agent's keys, or Kerberos
+//! with [`Config::kerberos`] (KDC proxies included). If it fails, the client's attempt is refused as a plain
+//! authentication failure (the client may try again) and [`ProxyFilter::upstream_login_failed`] hears why.
+//! Towards the proxy the client may use a password, a public key, or `keyboard-interactive` with the
+//! prompts of [`ServerConfig::keyboard_interactive`]. Data is credited to each side only as the other side
+//! takes it, so a slow reader holds the writer back rather than filling the proxy's memory.
 
 use std::collections::{BTreeMap, VecDeque};
 
 use ironssh_connector::{
-    AuthAttempt, ChannelId, ClientConnector, Config, ConnectorError, Event, ServerConfig, ServerConnector, ServerEvent,
-    bound_port,
+    AuthAttempt, ChannelId, ClientConnector, Config, ConnectorError, Event, KerberosContext, ServerConfig,
+    ServerConnector, ServerEvent, bound_port,
 };
 use ironssh_pdu::{ChannelOpenFailureReason, ChannelRequestKind, ChannelType, GlobalRequestKind};
 use ironssh_sftp::{PacketReader, Request, Response, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-use crate::{TokioError, TokioResult};
+use crate::{Agent, KerberosSettings, TokioError, TokioResult};
 
 mod asciicast;
 
@@ -59,9 +60,23 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> ProxyStream for T {}
 pub struct Upstream {
     /// The connection to the real server (a `TcpStream`, or anything else).
     pub stream: Box<dyn ProxyStream>,
-    /// The upstream login: its credentials need not be the client's (credential injection). Its
+    /// The upstream login: its credentials need not be the client's (credential injection): passwords,
+    /// private keys, or Kerberos (`gssapi-with-mic` with [`Config::kerberos`], KDC proxies included). Its
     /// `auto_window_adjust` is turned off by the relay.
     pub config: Config,
+    /// An SSH agent whose keys log in upstream too (as [`Client::connect_with_agent`](crate::Client)).
+    pub agent: Option<Agent>,
+}
+
+impl Upstream {
+    /// An upstream login without an agent.
+    pub fn new(stream: Box<dyn ProxyStream>, config: Config) -> Self {
+        Self {
+            stream,
+            config,
+            agent: None,
+        }
+    }
 }
 
 impl core::fmt::Debug for Upstream {
@@ -106,6 +121,12 @@ pub trait ProxyFilter: Send {
     /// and gives the upstream connection, which the relay logs in to before telling the client; `None`
     /// refuses it (the client may try again).
     fn authenticate(&mut self, user: &str, attempt: &AuthAttempt) -> impl Future<Output = Option<Upstream>> + Send;
+
+    /// The upstream login for an accepted client failed (`reason` says why): the client's attempt is refused
+    /// and it may try again.
+    fn upstream_login_failed(&mut self, reason: &str) {
+        let _ = reason;
+    }
 
     /// A channel either side opens: from the client (session, `direct-tcpip`, ...) or from the server
     /// (`forwarded-tcpip`). `false` refuses it.
@@ -204,6 +225,13 @@ struct Upside {
     connector: ClientConnector,
     reader: tokio::io::ReadHalf<Box<dyn ProxyStream>>,
     writer: tokio::io::WriteHalf<Box<dyn ProxyStream>>,
+    agent: Option<Agent>,
+    kerberos: Option<KerberosSettings>,
+    kerberos_context: Option<KerberosContext>,
+    /// Why `gssapi-with-mic` failed upstream, if it did.
+    gssapi_error: Option<String>,
+    /// Whether the upstream login succeeded.
+    authenticated: bool,
 }
 
 struct Relay<F> {
@@ -250,7 +278,8 @@ where
         if let Some(up) = &mut relay.up {
             let output = up.connector.take_output();
             if !output.is_empty() {
-                up.writer.write_all(&output).await?;
+                let written = up.writer.write_all(&output).await.map_err(TokioError::from);
+                relay.upstream_failure(written)?;
             }
         }
         let up_reader = relay.up.as_mut().map(|up| &mut up.reader);
@@ -263,13 +292,21 @@ where
                 relay.server.receive(down_buf.get(..n).unwrap_or_default())?;
             }
             read = read_optional(up_reader, &mut up_buf) => {
-                let n = read?;
-                if n == 0 {
+                let received = match read {
+                    Ok(0) => Err(TokioError::Closed {
+                        reason: Some("the server closed the connection".to_owned()),
+                    }),
+                    Ok(n) => match &mut relay.up {
+                        Some(up) => up.connector.receive(up_buf.get(..n).unwrap_or_default()).map_err(TokioError::from),
+                        None => Ok(()),
+                    },
+                    Err(e) => Err(e.into()),
+                };
+                // After the upstream login, the server going away ends the session.
+                if matches!(received, Err(TokioError::Closed { .. })) && relay.up.as_ref().is_some_and(|up| up.authenticated) {
                     return Ok(());
                 }
-                if let Some(up) = &mut relay.up {
-                    up.connector.receive(up_buf.get(..n).unwrap_or_default())?;
-                }
+                relay.upstream_failure(received)?;
             }
         }
     }
@@ -302,13 +339,43 @@ impl<F: ProxyFilter> Relay<F> {
             }
             while let Some(event) = self.up.as_mut().and_then(|up| up.connector.poll_event()) {
                 idle = false;
-                self.upstream_event(event)?;
+                let handled = self.upstream_event(event).await;
+                self.upstream_failure(handled)?;
             }
             self.credit_upstream()?;
             if idle {
                 return Ok(());
             }
         }
+    }
+
+    /// Until the upstream login succeeds, an upstream error refuses the client's login attempt (the client
+    /// may try again) instead of ending the connection, and the filter hears why.
+    fn upstream_failure(&mut self, result: TokioResult<()>) -> TokioResult<()> {
+        let Err(error) = result else {
+            return Ok(());
+        };
+        match self.up.take() {
+            Some(up) if !up.authenticated => {
+                let reason = match up.gssapi_error {
+                    Some(gssapi) => format!("{error} (GSS-API: {gssapi})"),
+                    None => error.to_string(),
+                };
+                self.filter.upstream_login_failed(&reason);
+                self.server.reject_auth()?;
+                Ok(())
+            }
+            up => {
+                self.up = up;
+                Err(error)
+            }
+        }
+    }
+
+    fn upside(&mut self) -> TokioResult<&mut Upside> {
+        self.up.as_mut().ok_or_else(|| TokioError::Closed {
+            reason: Some("no upstream connection".to_owned()),
+        })
     }
 
     fn up(&mut self) -> TokioResult<&mut ClientConnector> {
@@ -333,7 +400,16 @@ impl<F: ProxyFilter> Relay<F> {
             ServerEvent::AuthRequest { user, attempt } => match self.filter.authenticate(&user, &attempt).await {
                 Some(upstream) => {
                     let mut config = upstream.config;
+                    let mut agent = upstream.agent;
                     config.auto_window_adjust = false;
+                    if let Some(agent) = &mut agent {
+                        for identity in agent.identities().await? {
+                            if !config.credentials.external_keys.contains(&identity.public_key) {
+                                config.credentials.external_keys.push(identity.public_key);
+                            }
+                        }
+                    }
+                    let kerberos = config.kerberos.clone();
                     let connector = ClientConnector::new(config)?;
                     let (reader, writer) = tokio::io::split(upstream.stream);
                     // The client's login is answered once the upstream login is done.
@@ -341,6 +417,11 @@ impl<F: ProxyFilter> Relay<F> {
                         connector,
                         reader,
                         writer,
+                        agent,
+                        kerberos,
+                        kerberos_context: None,
+                        gssapi_error: None,
+                        authenticated: false,
                     });
                 }
                 None => self.server.reject_auth()?,
@@ -442,9 +523,12 @@ impl<F: ProxyFilter> Relay<F> {
         Ok(())
     }
 
-    fn upstream_event(&mut self, event: Event) -> TokioResult<()> {
+    async fn upstream_event(&mut self, event: Event) -> TokioResult<()> {
         match event {
-            Event::Authenticated => self.server.accept_auth()?,
+            Event::Authenticated => {
+                self.upside()?.authenticated = true;
+                self.server.accept_auth()?;
+            }
             Event::ChannelOpened(up) => {
                 if let Some((down, channel_type)) = self.opening.remove(&up.0) {
                     self.server.accept_channel(down)?;
@@ -605,8 +689,32 @@ impl<F: ProxyFilter> Relay<F> {
                 }
                 self.server.global_reply(success.then_some(data))?;
             }
-            Event::SignRequest { .. } => self.up()?.sign_failed()?,
-            Event::GssapiStep { .. } => self.up()?.gssapi_failed()?,
+            Event::SignRequest {
+                public_key,
+                algorithm,
+                data,
+            } => {
+                let up = self.upside()?;
+                let signature = match up.agent.as_mut() {
+                    Some(agent) => agent.sign(&public_key, &data, &algorithm).await.ok(),
+                    None => None,
+                };
+                match signature {
+                    Some(signature) => up.connector.sign_response(signature)?,
+                    None => up.connector.sign_failed()?,
+                }
+            }
+            Event::GssapiStep { server_token } => {
+                let up = self.upside()?;
+                crate::driver::gssapi_step(
+                    &mut up.connector,
+                    &mut up.kerberos_context,
+                    up.kerberos.as_ref(),
+                    server_token,
+                    &mut up.gssapi_error,
+                )
+                .await?;
+            }
             _ => {}
         }
         Ok(())
