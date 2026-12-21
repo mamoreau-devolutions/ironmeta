@@ -475,30 +475,12 @@ pub fn tls_channel_bindings(der: &[u8]) -> Vec<u8> {
     channel_bindings(der)
 }
 
-/// The `SEC_CHANNEL_BINDINGS` of `tls-server-end-point` ([RFC 5929] 4) for the certificate `der`: the hash of
-/// its signature algorithm, SHA-256 for MD5, SHA-1 and SHA-256.
+/// The `SEC_CHANNEL_BINDINGS` of `tls-server-end-point` ([RFC 5929] 4) for the certificate `der`, with the hash
+/// [`ironwmi_winrm::certificate_hash`] picks from its signature algorithm.
 ///
 /// [RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929
 fn channel_bindings(der: &[u8]) -> Vec<u8> {
-    use sha2::Digest as _;
-
-    // DER encodings of the signature algorithm OIDs with SHA-384 and SHA-512 (RSA, ECDSA).
-    const SHA384: [&[u8]; 2] = [
-        &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C],
-        &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03],
-    ];
-    const SHA512: [&[u8]; 2] = [
-        &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D],
-        &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04],
-    ];
-    let has = |oids: [&[u8]; 2]| oids.iter().any(|oid| der.windows(oid.len()).any(|w| w == *oid));
-    let hash = if has(SHA512) {
-        sha2::Sha512::digest(der).to_vec()
-    } else if has(SHA384) {
-        sha2::Sha384::digest(der).to_vec()
-    } else {
-        sha2::Sha256::digest(der).to_vec()
-    };
+    let hash = ironwmi_winrm::certificate_hash(der);
     let mut data = b"tls-server-end-point:".to_vec();
     data.extend_from_slice(&hash);
     let mut bindings = Vec::with_capacity(32 + data.len());

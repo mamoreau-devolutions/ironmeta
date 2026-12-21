@@ -2282,6 +2282,8 @@ dependencies = [
  "ironwmi-tokio",
  "ironwmi-wmio",
  "ironwmi-wsman",
+ "picky",
+ "picky-asn1-x509",
  "sha1",
  "sha2",
  "tokio",

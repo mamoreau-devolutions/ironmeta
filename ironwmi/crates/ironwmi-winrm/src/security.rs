@@ -278,26 +278,117 @@ fn requirements() -> ClientRequestFlags {
         | ClientRequestFlags::REPLAY_DETECT
 }
 
-/// The hash of a certificate for `tls-server-end-point`: that of its signature algorithm, or SHA-256 for MD5,
-/// SHA-1, SHA-256 and algorithms that carry the hash in parameters (RSASSA-PSS).
-fn certificate_hash(der: &[u8]) -> Vec<u8> {
+/// The hash of the certificate `der` for `tls-server-end-point` ([RFC 5929] 4.1): with the hash function of
+/// its signature algorithm (for RSASSA-PSS, the one of its parameters), SHA-256 when that is MD5 or SHA-1. An
+/// algorithm without a SHA-2 hash (Ed25519, SHA-3) or a certificate that does not parse gets SHA-256, which is
+/// what Windows binds to for them.
+///
+/// [RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929#section-4.1
+pub fn certificate_hash(der: &[u8]) -> Vec<u8> {
+    use picky_asn1_x509::AlgorithmIdentifierParameters;
     use sha2::Digest as _;
 
-    // DER encodings of the signature algorithm OIDs with SHA-384 and SHA-512.
-    const SHA384: [&[u8]; 2] = [
-        &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C],
-        &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03],
-    ];
-    const SHA512: [&[u8]; 2] = [
-        &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D],
-        &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04],
-    ];
-    let has = |oids: [&[u8]; 2]| oids.iter().any(|oid| der.windows(oid.len()).any(|w| w == *oid));
-    if has(SHA512) {
-        sha2::Sha512::digest(der).to_vec()
-    } else if has(SHA384) {
-        sha2::Sha384::digest(der).to_vec()
-    } else {
-        sha2::Sha256::digest(der).to_vec()
+    enum Hash {
+        Sha224,
+        Sha256,
+        Sha384,
+        Sha512,
+    }
+    let hash = picky::x509::Cert::from_der(der)
+        .ok()
+        .map_or(Hash::Sha256, |certificate| {
+            let algorithm = certificate.signature_algorithm();
+            if let AlgorithmIdentifierParameters::RsassaPss(parameters) = algorithm.parameters() {
+                return match parameters.hash_algorithm {
+                    picky_asn1_x509::HashAlgorithm::SHA224 => Hash::Sha224,
+                    picky_asn1_x509::HashAlgorithm::SHA384 => Hash::Sha384,
+                    picky_asn1_x509::HashAlgorithm::SHA512 => Hash::Sha512,
+                    _ => Hash::Sha256,
+                };
+            }
+            let oid: String = algorithm.oid().into();
+            match oid.as_str() {
+                // sha224WithRSAEncryption, ecdsa-with-SHA224.
+                "1.2.840.113549.1.1.14" | "1.2.840.10045.4.3.1" => Hash::Sha224,
+                // sha384WithRSAEncryption, ecdsa-with-SHA384.
+                "1.2.840.113549.1.1.12" | "1.2.840.10045.4.3.3" => Hash::Sha384,
+                // sha512WithRSAEncryption, ecdsa-with-SHA512.
+                "1.2.840.113549.1.1.13" | "1.2.840.10045.4.3.4" => Hash::Sha512,
+                _ => Hash::Sha256,
+            }
+        });
+    match hash {
+        Hash::Sha224 => sha2::Sha224::digest(der).to_vec(),
+        Hash::Sha256 => sha2::Sha256::digest(der).to_vec(),
+        Hash::Sha384 => sha2::Sha384::digest(der).to_vec(),
+        Hash::Sha512 => sha2::Sha512::digest(der).to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod certificate_hash_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use picky::hash::HashAlgorithm;
+    use picky::key::{EcCurve, PrivateKey};
+    use picky::signature::SignatureAlgorithm;
+    use picky::x509::certificate::CertificateBuilder;
+    use picky::x509::date::UtcDate;
+    use picky::x509::name::DirectoryName;
+    use sha2::Digest as _;
+
+    use super::certificate_hash;
+
+    fn certificate(key: &PrivateKey, algorithm: SignatureAlgorithm) -> Vec<u8> {
+        CertificateBuilder::new()
+            .validity(UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2090, 1, 1).unwrap())
+            .self_signed(DirectoryName::new_common_name("server"), key)
+            .signature_hash_type(algorithm)
+            .build()
+            .unwrap()
+            .to_der()
+            .unwrap()
+    }
+
+    // RFC 5929 4.1: the hash function of the signature algorithm.
+    #[test]
+    fn the_hash_follows_the_signature_algorithm() {
+        let rsa = PrivateKey::generate_rsa(2048).unwrap();
+        for (hash, expected) in [
+            (HashAlgorithm::SHA2_256, 32),
+            (HashAlgorithm::SHA2_384, 48),
+            (HashAlgorithm::SHA2_512, 64),
+        ] {
+            let der = certificate(&rsa, SignatureAlgorithm::RsaPkcs1v15(hash));
+            assert_eq!(certificate_hash(&der).len(), expected, "{hash:?}");
+        }
+        let ec = PrivateKey::generate_ec(EcCurve::NistP384).unwrap();
+        let der = certificate(&ec, SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_384));
+        assert_eq!(certificate_hash(&der), sha2::Sha384::digest(&der).to_vec());
+    }
+
+    // The OID of a SHA-384 algorithm elsewhere in the certificate (here in a name) does not count.
+    #[test]
+    fn only_the_signature_algorithm_counts() {
+        let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+        let name = DirectoryName::new_common_name("\u{6}\u{8}*\u{86}H\u{ce}=\u{4}\u{3}\u{3}");
+        let der = CertificateBuilder::new()
+            .validity(UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2090, 1, 1).unwrap())
+            .self_signed(name, &key)
+            .signature_hash_type(SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256))
+            .build()
+            .unwrap()
+            .to_der()
+            .unwrap();
+        assert_eq!(certificate_hash(&der), sha2::Sha256::digest(&der).to_vec());
+    }
+
+    // No SHA-2 hash in the algorithm, or no certificate: SHA-256.
+    #[test]
+    fn other_algorithms_get_sha256() {
+        let key = PrivateKey::generate_ed(picky::key::EdAlgorithm::Ed25519, false).unwrap();
+        let der = certificate(&key, SignatureAlgorithm::Ed25519);
+        assert_eq!(certificate_hash(&der), sha2::Sha256::digest(&der).to_vec());
+        assert_eq!(certificate_hash(b"not a certificate").len(), 32);
     }
 }

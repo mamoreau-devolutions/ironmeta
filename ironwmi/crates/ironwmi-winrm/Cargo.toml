@@ -22,8 +22,11 @@ ironwmi-wmio = { workspace = true } # public
 # Credentials and sspi-rs (re-exported), without any runtime.
 ironmsrpc-connector = { workspace = true } # public
 futures-util = { version = "0.3", default-features = false, features = ["std", "io"] } # public
-# tls-server-end-point channel bindings; pure Rust, so it builds for wasm32.
+# tls-server-end-point channel bindings: the certificate's signature algorithm (picky and its X.509 types, the
+# versions sspi uses) and the hash; pure Rust, so they build for wasm32.
 sha2 = "0.11"
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+picky-asn1-x509 = "0.16"
 # WebSocket handshake (Sec-WebSocket-Accept).
 sha1 = "0.11"
 tracing = { version = "0.1", default-features = false, features = ["std"] }

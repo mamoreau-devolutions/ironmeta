@@ -10,4 +10,4 @@ pub use client::{HTTP_PORT, HTTPS_PORT, Subscription, Target, WinRmClient, ident
 pub use error::{Error, Result};
 pub use ironmsrpc_connector::{AuthPackage, Credentials, sspi};
 pub use ironwmi_wsman as wsman;
-pub use security::{Blocking, HttpSecurity, KdcSender, NoKdc};
+pub use security::{Blocking, HttpSecurity, KdcSender, NoKdc, certificate_hash};
