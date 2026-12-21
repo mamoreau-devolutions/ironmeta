@@ -8,10 +8,12 @@
 //! below packet privacy. A sealed WMI call is denied by default ([`WmiFilter::allow_sealed`] changes that),
 //! since a filter that cannot read a call cannot vouch for it.
 //!
-//! The filter reads the calls of `IWbemLevel1Login`, `IWbemServices`, `IWbemRefreshingServices` and
-//! `IWbemBackupRestore(Ex)` ([`INSPECTED_INTERFACES`]). Calls on other interfaces (activation, `IRemUnknown`,
-//! `IEnumWbemClassObject::Next`, `IWbemRemoteRefresher::RemoteRefresh`, `IWbemObjectSink`, ...) name no new
-//! target and go through.
+//! The filter reads the calls of `IWbemLevel1Login`, `IWbemServices`, `IWbemRefreshingServices`,
+//! `IWbemBackupRestore(Ex)` and `IWbemObjectSink` ([`INSPECTED_INTERFACES`]): a class policy sees the classes
+//! of the objects an `Indicate` delivers, events a client raises through the sink of `QueryObjectSink` or the
+//! results of an asynchronous call, so a sealed `Indicate` is denied as well unless sealed calls are allowed.
+//! Calls on other interfaces (activation, `IRemUnknown`, `IEnumWbemClassObject::Next`,
+//! `IWbemRemoteRefresher::RemoteRefresh`, ...) name no new target and go through.
 //!
 //! On a signed association, a denied call also ends its connection: the client gets the fault, then the relay
 //! closes the connection, since the dropped request leaves the client's and the server's sequence numbers
@@ -248,6 +250,37 @@ mod tests {
         assert_eq!(
             shared.on_request(&services(ironwmi_pdu::OPNUM_EXEC_METHOD), Some(&method)),
             Verdict::Deny(ACCESS_DENIED)
+        );
+
+        // Indicate: the classes of the objects delivered (events raised through QueryObjectSink's sink, or
+        // the results of an asynchronous call).
+        let event = |class: &str| {
+            use ironwmi_tokio::wmio::{ClassPart, EncodingUnit, InstanceType, ObjectBlock};
+            EncodingUnit::new(ObjectBlock::instance(InstanceType::of_class(ClassPart {
+                name: Some(class.into()),
+                ..ClassPart::default()
+            })))
+        };
+        let indicate = |class| {
+            ironwmi_pdu::Indicate {
+                objects: vec![event(class)],
+            }
+            .request(&this())
+            .unwrap()
+        };
+        let sink = request(ironwmi_pdu::IID_IWBEM_OBJECT_SINK, ironwmi_pdu::OPNUM_INDICATE, clear);
+        assert!(shared.wants_stub(&sink));
+        assert_eq!(
+            shared.on_request(&sink, Some(&indicate("Win32_Process"))),
+            Verdict::Deny(ACCESS_DENIED)
+        );
+        assert_eq!(shared.on_request(&sink, Some(&indicate("Test_Event"))), Verdict::Allow);
+        let sink_query = request(IID_IWBEM_SERVICES, ironwmi_pdu::OPNUM_QUERY_OBJECT_SINK, clear);
+        let query_sink = ironwmi_pdu::query_object_sink_request(&this()).unwrap();
+        assert_eq!(
+            shared.on_request(&sink_query, Some(&query_sink)),
+            Verdict::Deny(ACCESS_DENIED),
+            "QueryObjectSink is not read-only"
         );
 
         // Garbage is denied; other interfaces go through unread.

@@ -7,7 +7,9 @@
 //! of a query, the object path of a get, delete or method call, the class of an enumeration or of the object
 //! put, and what a refresher adds (`IWbemRefreshingServices`): an object path, the class of a template, the
 //! class of an enumeration. `IWbemBackupRestore(Ex)` calls are read too: a backup writes a file on the server,
-//! a restore replaces the repository, a pause stops it, so none is read-only.
+//! a restore replaces the repository, a pause stops it, so none is read-only. `IWbemObjectSink::Indicate` gives
+//! the classes of the objects delivered: the events a client raises through the sink of `QueryObjectSink`, or
+//! the results a server delivers to a client's sink.
 
 use ironmsrpc_core::{DecodeResult, Uuid};
 use ironmsrpc_dcom::{MInterfacePointer, OrpcThis};
@@ -15,8 +17,9 @@ use ironmsrpc_ndr::{NdrDecoder, NdrSyntax, WideString};
 
 use crate::bstr::Bstr;
 use crate::constants::{
-    IID_IWBEM_BACKUP_RESTORE, IID_IWBEM_BACKUP_RESTORE_EX, IID_IWBEM_LEVEL1_LOGIN, IID_IWBEM_REFRESHING_SERVICES,
-    IID_IWBEM_SERVICES, OPNUM_BACKUP, OPNUM_PAUSE, OPNUM_RESTORE, OPNUM_RESUME,
+    IID_IWBEM_BACKUP_RESTORE, IID_IWBEM_BACKUP_RESTORE_EX, IID_IWBEM_LEVEL1_LOGIN, IID_IWBEM_OBJECT_SINK,
+    IID_IWBEM_REFRESHING_SERVICES, IID_IWBEM_SERVICES, OPNUM_BACKUP, OPNUM_INDICATE, OPNUM_PAUSE, OPNUM_RESTORE,
+    OPNUM_RESUME,
 };
 use crate::refresher::{RECONNECT_TYPE_ENUM, ReconnectInfo, RefresherId};
 
@@ -100,6 +103,12 @@ pub enum WmiCall {
     PauseServer {
         pause: bool,
     },
+    /// `IWbemObjectSink::Indicate`: the classes of the objects delivered, each once. It counts as read-only:
+    /// what makes a client able to raise events, `QueryObjectSink`, does not, and an asynchronous call's
+    /// results come to a client's sink this way.
+    Indicate {
+        classes: Vec<String>,
+    },
     /// Any other call (`IEnumWbemClassObject::Next`, `IWbemCallResult`, `CancelAsyncCall`,
     /// `IWbemRemoteRefresher::RemoteRefresh`, ...), which does not name a new target.
     Other {
@@ -117,12 +126,13 @@ pub struct RefreshTarget {
 }
 
 /// The interfaces whose calls name targets: those [`WmiCall::decode`] reads.
-pub const INSPECTED_INTERFACES: [Uuid; 5] = [
+pub const INSPECTED_INTERFACES: [Uuid; 6] = [
     IID_IWBEM_LEVEL1_LOGIN,
     IID_IWBEM_SERVICES,
     IID_IWBEM_REFRESHING_SERVICES,
     IID_IWBEM_BACKUP_RESTORE,
     IID_IWBEM_BACKUP_RESTORE_EX,
+    IID_IWBEM_OBJECT_SINK,
 ];
 
 impl WmiCall {
@@ -150,6 +160,22 @@ impl WmiCall {
                 },
                 _ => other,
             });
+        }
+        if interface == IID_IWBEM_OBJECT_SINK {
+            if opnum != OPNUM_INDICATE {
+                return Ok(other);
+            }
+            let _: OrpcThis = d.read_value()?;
+            let indicate = crate::sink::Indicate::decode(&mut d)?;
+            let mut classes: Vec<String> = Vec::new();
+            for unit in &indicate.objects {
+                if let Some(name) = unit_class(unit)
+                    && !classes.iter().any(|c| c.eq_ignore_ascii_case(&name))
+                {
+                    classes.push(name);
+                }
+            }
+            return Ok(Self::Indicate { classes });
         }
         if interface == IID_IWBEM_LEVEL1_LOGIN {
             if opnum != crate::OPNUM_NTLM_LOGIN {
@@ -217,6 +243,7 @@ impl WmiCall {
                 vec![class.clone()]
             }
             Self::CreateClassEnum { superclass } => class(superclass).into_iter().collect(),
+            Self::Indicate { classes } => classes.clone(),
             Self::ExecQuery { query, .. } => ironwmi_wmio::query_classes(query),
             Self::ReconnectRefresher { targets } => {
                 let mut classes: Vec<String> = Vec::new();
@@ -296,6 +323,7 @@ impl WmiCall {
             | Self::AddTemplateToRefresher { .. }
             | Self::AddEnumToRefresher { .. }
             | Self::ReconnectRefresher { .. }
+            | Self::Indicate { .. }
             | Self::Other { .. } => true,
             Self::ExecQuery { notification, .. } => !notification,
             Self::PutClass { .. }
@@ -316,6 +344,11 @@ impl WmiCall {
 fn object_class(d: &mut NdrDecoder<'_>) -> Option<String> {
     let pointer: Option<MInterfacePointer> = d.read_value().ok()?;
     let unit = crate::calls::class_object_from_interface(&pointer?).ok()?;
+    unit_class(&unit)
+}
+
+/// The class name of an instance, the name of a class.
+fn unit_class(unit: &ironwmi_wmio::EncodingUnit) -> Option<String> {
     let object = &unit.object;
     if let Some(instance) = object.as_instance() {
         return Some(instance.class_name().to_owned());

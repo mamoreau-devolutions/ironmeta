@@ -71,8 +71,10 @@ plain and TLS streams, TLS run by either side, a lost stream, and a dialer that 
 
 With the `dcom` feature, `dcom::WmiFilter` is an `ironmsrpc_proxy::Filter` for DCOM relays: it reads each WMI
 call (`ironwmi_pdu::inspect::WmiCall`: login namespace, WQL, object path and method, class) and asks a
-`WmiPolicy` (a closure, or `ReadOnly`). It reads the calls of `IWbemLevel1Login`, `IWbemServices` and
-`IWbemRefreshingServices` (whose targets a class policy must see too). It sees parameters only when stubs are
+`WmiPolicy` (a closure, or `ReadOnly`). It reads the calls of `IWbemLevel1Login`, `IWbemServices`,
+`IWbemRefreshingServices` (whose targets a class policy must see too), `IWbemBackupRestore(Ex)` (none
+read-only) and `IWbemObjectSink::Indicate` (the classes of the objects delivered: events raised through the
+sink of `QueryObjectSink`, which is not read-only, or the results of an asynchronous call). It sees parameters only when stubs are
 in the clear: in ironmsrpc-proxy's terminate-and-reoriginate mode, or below packet privacy. Sealed WMI calls
 are denied unless `allow_sealed()` is set.
 

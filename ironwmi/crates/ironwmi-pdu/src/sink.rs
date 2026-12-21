@@ -433,6 +433,11 @@ mod tests {
         let stub = indicate.request(&orpc_this()).unwrap();
         assert_eq!(Indicate::decode(&mut params(&stub)).unwrap(), indicate);
 
+        // A filter sees the classes of the objects, each once.
+        let call = crate::inspect::WmiCall::decode(crate::IID_IWBEM_OBJECT_SINK, crate::OPNUM_INDICATE, &stub).unwrap();
+        assert_eq!(call.classes(), ["Win32_Process"]);
+        assert!(call.is_read_only());
+
         for status in [
             SetStatus::complete(WbemStatus(0)),
             SetStatus {
