@@ -237,3 +237,52 @@ async fn search_scoping() {
     assert_eq!(references.len(), 1);
     client.unbind().unwrap();
 }
+
+/// Alternatives of a reference: one that failed for an earlier reference does not hide the others, and the entries
+/// of one that fails halfway do not come twice.
+#[tokio::test]
+async fn referral_alternatives() {
+    use ironldap_pdu::ResultCode;
+
+    let good = start(remote()).await;
+    // Sends one entry, then fails.
+    let halfway = Server::new(
+        remote(),
+        ServerConfig {
+            size_limit: 1,
+            ..ServerConfig::default()
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { halfway.listen(listener).await });
+
+    let mut directory = admin_entry(Directory::new().with_naming_context(BASE, [("objectClass", vec!["domain"])]));
+    for name in ["one", "two"] {
+        let urls = ["bad", name].map(|host| format!("ldap://{host}.example.com/OU=Remote,DC=example,DC=com"));
+        directory = directory.with_entry(
+            format!("OU={name},{BASE}"),
+            [("objectClass", vec![String::from("referral")]), ("ref", urls.to_vec())],
+        );
+    }
+    let local = start(directory).await;
+    let client = common::connect(&config(local)).await.unwrap();
+    let follower = ReferralFollower::new(config(local)).with_address_map(Arc::new(move |host, _| {
+        let port = if host.starts_with("bad") { bad } else { good };
+        (String::from("127.0.0.1"), port)
+    }));
+    let request = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::present("objectClass"));
+    let found = follower.search(&client, request, Vec::new()).await.unwrap();
+    assert!(found.failed.is_empty(), "{:?}", found.failed);
+    assert_eq!(found.done.unwrap().result.result_code, ResultCode::SUCCESS);
+    let mut far: Vec<&str> = found
+        .entries
+        .iter()
+        .map(|e| e.object_name.as_str())
+        .filter(|dn| dn.ends_with(REMOTE))
+        .collect();
+    far.sort_unstable();
+    let expected = format!("CN=Far,{REMOTE}");
+    // Both references, once each.
+    assert_eq!(far, [expected.as_str(), expected.as_str(), REMOTE, REMOTE]);
+}

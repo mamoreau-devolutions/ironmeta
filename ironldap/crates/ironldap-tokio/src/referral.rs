@@ -43,7 +43,8 @@ impl core::fmt::Debug for ReferralFollower {
 /// The result of a search with its references followed.
 #[derive(Debug)]
 pub struct FollowedSearch {
-    /// Entries from every server, in the order they arrived.
+    /// Entries from every server, in the order they arrived. When an alternative fails halfway and the next one
+    /// succeeds, only those of the latter.
     pub entries: Vec<SearchResultEntry>,
     /// The final result of the first search, unless it was a referral.
     pub done: Option<Response>,
@@ -154,6 +155,7 @@ impl ReferralFollower {
         }
 
         let mut visited = HashSet::new();
+        let mut unreachable = HashSet::new();
         while let Some((urls, depth)) = queue.pop_front() {
             if depth > self.hop_limit {
                 let error = Error::Config(format!("more than {} referral hops", self.hop_limit));
@@ -161,12 +163,19 @@ impl ReferralFollower {
                 continue;
             }
             let mut last_error = None;
+            let mut entries = Vec::new();
             for uri in &urls {
                 if !visited.insert(uri.clone()) {
+                    if unreachable.contains(uri) {
+                        // It failed for another reference: that leaves the alternatives.
+                        last_error.get_or_insert_with(|| Error::Config(format!("{uri} failed before")));
+                        continue;
+                    }
                     last_error = None;
                     break;
                 }
-                match self.follow(uri, &request, &controls, &mut out.entries).await {
+                entries.clear();
+                match self.follow(uri, &request, &controls, &mut entries).await {
                     Ok(references) => {
                         out.followed.push(uri.clone());
                         queue.extend(references.into_iter().map(|urls| (urls, depth + 1)));
@@ -181,11 +190,13 @@ impl ReferralFollower {
                         }
                         None => {
                             tracing::debug!(%uri, %error, "referral not followed");
+                            unreachable.insert(uri.clone());
                             last_error = Some(error);
                         }
                     },
                 }
             }
+            out.entries.append(&mut entries);
             if let Some(error) = last_error {
                 out.failed.push((urls, error));
             }

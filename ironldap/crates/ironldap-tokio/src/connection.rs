@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ironldap_connector::sspi::network_client::NetworkClient;
 use ironldap_connector::{
@@ -10,7 +11,7 @@ use ironldap_connector::{
 };
 use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
 use ironldap_pdu::{
-    AbandonRequest, Control, ExtendedRequest, LdapMessage, ProtocolOp, ResultCode, decode_exact, encode_vec,
+    AbandonRequest, Control, ExtendedRequest, LdapMessage, MAX_INT, ProtocolOp, ResultCode, decode_exact, encode_vec,
     message_len,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -368,11 +369,74 @@ pub(crate) enum Command {
     Unbind { message_id: u32 },
 }
 
-/// The I/O task: writes requests as they come and routes responses to their requests.
-pub(crate) async fn run<S>(mut stream: S, mut framer: Framer, mut commands: mpsc::UnboundedReceiver<Command>)
+/// The time the last requests and the unbind request get to leave when the connection closes.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The encoded requests on their way out.
+#[derive(Default)]
+struct Outgoing {
+    bytes: Vec<u8>,
+    written: usize,
+    unflushed: bool,
+}
+
+impl Outgoing {
+    fn push(&mut self, framer: &mut Framer, message: &LdapMessage) -> Result<()> {
+        let bytes = framer.encode(message)?;
+        self.bytes.extend_from_slice(&bytes);
+        self.unflushed = true;
+        Ok(())
+    }
+
+    /// Writes some of the bytes, or flushes once all are written; cancel safe.
+    async fn advance<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        let left = self.bytes.get(self.written..).unwrap_or_default();
+        if left.is_empty() {
+            writer.flush().await?;
+            self.unflushed = false;
+            return Ok(());
+        }
+        let n = writer.write(left).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        self.written += n;
+        if self.written == self.bytes.len() {
+            self.bytes.clear();
+            self.written = 0;
+        }
+        Ok(())
+    }
+
+    /// Sends the rest and an unbind request.
+    async fn finish<W: AsyncWrite + Unpin>(&mut self, framer: &mut Framer, writer: &mut W, message_id: u32) {
+        if self
+            .push(framer, &LdapMessage::new(message_id, ProtocolOp::UnbindRequest))
+            .is_err()
+        {
+            return;
+        }
+        let sent = tokio::time::timeout(CLOSE_TIMEOUT, async {
+            while self.unflushed {
+                self.advance(writer).await?;
+            }
+            writer.shutdown().await
+        });
+        if !matches!(sent.await, Ok(Ok(()))) {
+            tracing::debug!("the unbind request was not sent");
+        }
+    }
+}
+
+/// The I/O task: writes requests as they come and routes responses to their requests. It reads while it writes: a
+/// server that answers one request at a time reads the next only once its responses are taken.
+pub(crate) async fn run<S>(stream: S, mut framer: Framer, mut commands: mpsc::UnboundedReceiver<Command>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut outgoing = Outgoing::default();
+    let mut last_id = 0;
     let mut routes: HashMap<u32, Route> = HashMap::new();
     // The message id of a bind in progress, and whether reading waits for the client to settle its result.
     let mut bind: Option<u32> = None;
@@ -381,15 +445,18 @@ where
         enum Event {
             Command(Option<Command>),
             Read(std::io::Result<usize>),
+            Written(std::io::Result<()>),
         }
         let event = tokio::select! {
             command = commands.recv() => Event::Command(command),
-            read = stream.read_buf(framer.incoming()), if !paused => Event::Read(read),
+            read = reader.read_buf(framer.incoming()), if !paused => Event::Read(read),
+            written = outgoing.advance(&mut writer), if outgoing.unflushed => Event::Written(written),
         };
         match event {
             Event::Command(None) => {
-                // Every client handle is gone.
-                let _ = send(&mut stream, &mut framer, LdapMessage::new(0, ProtocolOp::UnbindRequest)).await;
+                // Every client handle is gone. A request's message ID is not zero (RFC 4511 4.1.1.1).
+                let message_id = if last_id >= MAX_INT { 1 } else { last_id + 1 };
+                outgoing.finish(&mut framer, &mut writer, message_id).await;
                 break String::from("the client was dropped");
             }
             Event::Command(Some(Command::EndBind { layer })) => {
@@ -410,13 +477,14 @@ where
                 bind: is_bind,
             })) => {
                 let id = message.message_id;
+                last_id = last_id.max(id);
                 if is_bind {
                     bind = Some(id);
                 }
                 if let Some(route) = route {
                     routes.insert(id, route);
                 }
-                if let Err(e) = send(&mut stream, &mut framer, message).await {
+                if let Err(e) = outgoing.push(&mut framer, &message) {
                     let reason = e.to_string();
                     if let Some(route) = routes.remove(&id) {
                         let _ = route.send(Err(e));
@@ -429,23 +497,20 @@ where
                 if routes.remove(&id).is_none() {
                     continue;
                 }
+                last_id = last_id.max(message_id);
                 let abandon = ProtocolOp::AbandonRequest(AbandonRequest { message_id: id });
-                if let Err(e) = send(&mut stream, &mut framer, LdapMessage::new(message_id, abandon)).await {
+                if let Err(e) = outgoing.push(&mut framer, &LdapMessage::new(message_id, abandon)) {
                     break e.to_string();
                 }
             }
             Event::Command(Some(Command::Unbind { message_id })) => {
-                let _ = send(
-                    &mut stream,
-                    &mut framer,
-                    LdapMessage::new(message_id, ProtocolOp::UnbindRequest),
-                )
-                .await;
-                let _ = stream.shutdown().await;
+                outgoing.finish(&mut framer, &mut writer, message_id).await;
                 break String::from("unbound");
             }
             Event::Read(Ok(0)) => break String::from("the server closed the connection"),
             Event::Read(Err(e)) => break format!("read failed: {e}"),
+            Event::Written(Err(e)) => break format!("write failed: {e}"),
+            Event::Written(Ok(())) => {}
             Event::Read(Ok(_)) => match dispatch(&mut framer, &mut routes, &mut bind) {
                 Dispatch::Close(reason) => break reason,
                 Dispatch::Pause => paused = true,
@@ -457,13 +522,6 @@ where
     for (_, route) in routes.drain() {
         let _ = route.send(Err(Error::Closed(reason.clone())));
     }
-}
-
-async fn send<S: AsyncWrite + Unpin>(stream: &mut S, framer: &mut Framer, message: LdapMessage) -> Result<()> {
-    let bytes = framer.encode(&message)?;
-    stream.write_all(&bytes).await?;
-    stream.flush().await?;
-    Ok(())
 }
 
 /// What the I/O task does after routing messages.

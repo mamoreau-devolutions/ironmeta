@@ -106,6 +106,13 @@ fn parse_record(lines: &[String]) -> Result<Option<Record>, String> {
         return Err(format!("a record starts with dn:, not {name}:"));
     }
     let dn = text(value, "the DN")?;
+    if let Some(line) = lines.clone().find(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("control"))
+    }) {
+        // Not an attribute: taken as one, the record would become an addition.
+        return Err(format!("controls are not supported: `{line}`"));
+    }
     let mut changetype = String::from("add");
     if let Some(line) = lines.peek()
         && let Ok((name, value)) = split(line)
@@ -119,6 +126,9 @@ fn parse_record(lines: &[String]) -> Result<Option<Record>, String> {
             let mut attributes: Vec<PartialAttribute> = Vec::new();
             for line in lines {
                 let (name, value) = split(line)?;
+                if name.eq_ignore_ascii_case("changetype") {
+                    return Err(String::from("changetype must follow dn"));
+                }
                 match attributes.iter_mut().find(|a| a.attr_type.eq_ignore_ascii_case(name)) {
                     Some(attribute) => attribute.values.push(value),
                     None => attributes.push(PartialAttribute::new(name, [value])),
@@ -167,7 +177,13 @@ fn parse_record(lines: &[String]) -> Result<Option<Record>, String> {
                 let (name, value) = split(line)?;
                 match name.to_ascii_lowercase().as_str() {
                     "newrdn" => new_rdn = Some(text(value, "newrdn")?),
-                    "deleteoldrdn" => delete_old_rdn = Some(value == b"1"),
+                    "deleteoldrdn" => {
+                        delete_old_rdn = match value.trim_ascii() {
+                            b"0" => Some(false),
+                            b"1" => Some(true),
+                            _ => return Err(String::from("deleteoldrdn is 0 or 1")),
+                        };
+                    }
                     "newsuperior" => new_superior = Some(text(value, "newsuperior")?),
                     other => return Err(format!("unexpected {other} in a modrdn")),
                 }
@@ -188,14 +204,22 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let mut bits = 0u32;
     let mut count = 0;
-    for c in text.bytes().filter(|c| !c.is_ascii_whitespace()) {
+    let mut digits: Vec<u8> = text.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    if !digits.len().is_multiple_of(4) {
+        return None;
+    }
+    for _ in 0..2 {
+        if digits.last() == Some(&b'=') {
+            digits.pop();
+        }
+    }
+    for c in digits {
         let value = match c {
             b'A'..=b'Z' => c - b'A',
             b'a'..=b'z' => c - b'a' + 26,
             b'0'..=b'9' => c - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            b'=' => break,
             _ => return None,
         };
         bits = (bits << 6) | u32::from(value);
@@ -251,7 +275,23 @@ mod tests {
         assert!(modify.changes[1].modification.values.is_empty());
         assert!(matches!(&records[2], Record::ModifyDn(m) if m.delete_old_rdn && m.new_rdn == "CN=Robert"));
         assert_eq!(records[3], Record::Delete(String::from("CN=Robert,DC=example,DC=com")));
+        assert!(parse("dn: x\nchangetype: modrdn\nnewrdn: CN=y\ndeleteoldrdn: yes\n").is_err());
+        // Neither may turn the deletion into an addition.
+        assert!(parse("dn: x\ncontrol: 1.2.840.113556.1.4.805 true\nchangetype: delete\n").is_err());
+        assert!(parse("dn: x\ncn: x\nchangetype: delete\n").is_err());
+        assert!(parse("dn: x\ncontrol: 1.2.840.113556.1.4.805 true\ncn: x\n").is_err());
         assert!(parse("cn: x\n").is_err());
         assert!(parse("dn: x\nchangetype: frob\n").is_err());
+    }
+
+    #[test]
+    fn base64() {
+        assert_eq!(base64_decode("aGk=").unwrap(), b"hi");
+        assert_eq!(base64_decode("aA==").unwrap(), b"h");
+        assert_eq!(base64_decode("").unwrap(), b"");
+        // Cut short, or with something after the padding: not a shorter value.
+        for text in ["aGk", "a", "aGk=aGk=", "aA==x", "a===", "===="] {
+            assert_eq!(base64_decode(text), None, "{text}");
+        }
     }
 }

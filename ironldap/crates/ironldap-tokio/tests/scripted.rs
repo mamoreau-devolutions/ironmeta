@@ -322,3 +322,38 @@ async fn ranged_values() {
     assert_eq!(values, [b"CN=a".to_vec(), b"CN=b".to_vec()]);
     server_task.await.unwrap();
 }
+
+/// The client reads while it writes: a server that sends a response before it reads the next request does not
+/// block a client whose requests fill the transport too.
+#[tokio::test]
+async fn reads_while_it_writes() {
+    let (client, mut server) = connect().await;
+    let large = "x".repeat(1024 * 1024);
+    let request = || SearchRequest::new(large.clone(), SearchScope::BaseObject, Filter::present("cn"));
+    let first = client.search(request(), Vec::new()).await.unwrap();
+    let second = client.search(request(), Vec::new()).await.unwrap();
+    let serve = async {
+        for _ in 0..2 {
+            let id = server.recv().await.message_id;
+            server.send(id, entry(&large), Vec::new()).await;
+            server.send(id, done(), Vec::new()).await;
+        }
+    };
+    let exchange = async { tokio::join!(serve, first.collect(), second.collect()) };
+    let ((), first, second) = tokio::time::timeout(std::time::Duration::from_secs(20), exchange)
+        .await
+        .expect("both sides wait for the other to read");
+    assert_eq!(first.unwrap().0.len(), 1);
+    assert_eq!(second.unwrap().0.len(), 1);
+}
+
+/// The unbind request of a dropped client has a message ID, as any request (0 is for the server's unsolicited
+/// notifications).
+#[tokio::test]
+async fn unbind_on_drop_has_a_message_id() {
+    let (client, mut server) = connect().await;
+    drop(client);
+    let unbind = server.recv().await;
+    assert!(matches!(unbind.protocol_op, ProtocolOp::UnbindRequest));
+    assert_ne!(unbind.message_id, 0);
+}

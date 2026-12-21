@@ -487,8 +487,8 @@ impl Directory {
             }
         }
         // The naming attribute holds the RDN's value.
-        if let Some((attr, value)) = dn::rdns(dn).first().and_then(|rdn| dn::split_rdn(rdn)) {
-            entry.add_value(attr, value.as_bytes());
+        if let Some((attr, value)) = dn::rdns(dn).first().and_then(|rdn| rdn_value(rdn)) {
+            entry.add_value(&attr, value.as_bytes());
         }
         // A dynamic object keeps when it expires in place of its entryTTL, which searches construct.
         let ttl = entry
@@ -625,7 +625,7 @@ impl Directory {
     }
 
     /// Restores the deleted object at `deleted_dn` as `dn` ([MS-ADTS] 3.1.1.5.3.7): its parent must exist and
-    /// `dn` must be free. The other `changes` then apply to the restored entry.
+    /// `dn` must be free. The other `changes` then apply to the restored entry; when they fail, it stays deleted.
     ///
     /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
     pub fn undelete(&mut self, deleted_dn: &str, dn: &str, changes: &[Change]) -> Result<(), LdapResult> {
@@ -657,15 +657,17 @@ impl Directory {
             })
             .cloned()
             .collect();
-        self.add(dn, attributes)?;
-        if let Some(tombstone) = self.tombstones.get_mut(index) {
+        // One modify operation: all of it, or nothing.
+        let mut restored = self.clone();
+        restored.add(dn, attributes)?;
+        if let Some(tombstone) = restored.tombstones.get_mut(index) {
             tombstone.deleted = None;
         }
-        if changes.is_empty() {
-            Ok(())
-        } else {
-            self.modify(dn, changes)
+        if !changes.is_empty() {
+            restored.modify(dn, changes)?;
         }
+        *self = restored;
+        Ok(())
     }
 
     /// The DN of the deleted object of the entry at `key`, whose objectGUID is `guid`: under the `CN=Deleted
@@ -688,6 +690,7 @@ impl Directory {
         if let Some(entry) = self.entries.remove(key) {
             self.changes.remove(key);
             self.link_changes.remove(key);
+            self.password_history.remove(key);
             self.usn += 1;
             // A tombstone keeps the DN and the object classes ([MS-ADTS] 3.1.1.5.5.1.1 keeps more).
             let mut kept = vec![PartialAttribute::new("isDeleted", ["TRUE"])];
@@ -824,7 +827,8 @@ impl Directory {
         let Some(entry) = self.entries.get(&key) else {
             return Err(self.no_such_object(&key, dn));
         };
-        let Some((new_attr, new_value)) = dn::split_rdn(new_rdn) else {
+        // One RDN: a comma would put the entry under another parent, which may not exist.
+        let Some((new_attr, new_value)) = rdn_value(new_rdn).filter(|_| dn::rdns(new_rdn).len() == 1) else {
             return Err(error(ResultCode::INVALID_DN_SYNTAX, format!("invalid RDN: {new_rdn}")));
         };
         let old_rdns = dn::rdns(&entry.dn);
@@ -858,15 +862,11 @@ impl Directory {
         }
 
         let mut entry = entry.clone();
-        let old_rdn_attr = old_rdns
-            .first()
-            .and_then(|rdn| dn::split_rdn(rdn))
-            .map(|(a, _)| a.to_owned());
-        if delete_old_rdn && let Some((old_attr, old_value)) = old_rdns.first().and_then(|rdn| dn::split_rdn(rdn)) {
-            let (old_attr, old_value) = (old_attr.to_owned(), old_value.to_owned());
-            entry.remove_value(&old_attr, old_value.as_bytes());
+        let old_rdn = old_rdns.first().and_then(|rdn| rdn_value(rdn));
+        if delete_old_rdn && let Some((old_attr, old_value)) = &old_rdn {
+            entry.remove_value(old_attr, old_value.as_bytes());
         }
-        entry.add_value(new_attr, new_value.as_bytes());
+        entry.add_value(&new_attr, new_value.as_bytes());
 
         let moved: Vec<String> = self
             .subtree(&key)
@@ -885,6 +885,9 @@ impl Directory {
                 if let Some(changes) = self.link_changes.remove(&child_key) {
                     self.link_changes.insert(new_child_key.clone(), changes);
                 }
+                if let Some(history) = self.password_history.remove(&child_key) {
+                    self.password_history.insert(new_child_key.clone(), history);
+                }
                 self.entries.insert(new_child_key, child);
             }
         }
@@ -895,10 +898,13 @@ impl Directory {
         if let Some(changes) = self.link_changes.remove(&key) {
             self.link_changes.insert(new_key.clone(), changes);
         }
+        if let Some(history) = self.password_history.remove(&key) {
+            self.password_history.insert(new_key.clone(), history);
+        }
         // A rename changes the naming attribute (this server keeps no `name`); DirSync shows the entry under its
         // new DN.
-        let mut renamed = vec![new_attr.to_owned()];
-        renamed.extend(old_rdn_attr);
+        let mut renamed = vec![new_attr];
+        renamed.extend(old_rdn.map(|(attr, _)| attr));
         self.touch(&new_key, renamed.iter().map(String::as_str));
         entry.dn = new_dn;
         self.entries.insert(new_key, entry);
@@ -921,12 +927,18 @@ impl Directory {
     }
 }
 
+/// The attribute of an RDN and its value, escapes decoded.
+fn rdn_value(rdn: &str) -> Option<(String, String)> {
+    let (attr, value) = dn::split_rdn(rdn)?;
+    Some((attr.to_owned(), dn::unescape(value)?))
+}
+
 /// The attribute of the entry's RDN when the entry lacks the RDN's value; `None` when it holds it.
 fn missing_rdn(entry: &Entry) -> Option<String> {
     let rdns = dn::rdns(&entry.dn);
-    let (attr, value) = dn::split_rdn(rdns.first()?)?;
-    let held = entry.values(attr).iter().any(|v| values_equal(v, value.as_bytes()));
-    (!held).then(|| attr.to_owned())
+    let (attr, value) = rdn_value(rdns.first()?)?;
+    let held = entry.values(&attr).iter().any(|v| values_equal(v, value.as_bytes()));
+    (!held).then_some(attr)
 }
 
 /// The owner SID of a self-relative security descriptor ([MS-DTYP] 2.4.6): `OffsetOwner`, then the SID's
@@ -941,4 +953,69 @@ fn descriptor_owner(descriptor: &[u8]) -> Option<&[u8]> {
     }
     let count = usize::from(*descriptor.get(start + 1)?);
     descriptor.get(start..start + 8 + 4 * count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn directory() -> Directory {
+        Directory::new()
+            .with_naming_context("DC=x", [("objectClass", vec!["domain"])])
+            .with_entry("CN=Bob,DC=x", [("cn", vec!["Bob"]), (PASSWORD_ATTRIBUTE, vec!["old"])])
+    }
+
+    fn change(operation: ModifyOperation, attribute: &str, value: &str) -> Change {
+        Change::new(operation, PartialAttribute::new(attribute, [value]))
+    }
+
+    /// The naming attribute holds the RDN's value without its escapes, and any escaping finds the entry.
+    #[test]
+    fn escaped_names() {
+        let mut directory = directory();
+        let class = vec![PartialAttribute::new("objectClass", ["user"])];
+        directory.add("CN=Smith\\, John,DC=x", class).unwrap();
+        let found = directory.get("cn=smith\\2c john,DC=x").unwrap();
+        assert_eq!(found.values("cn"), [b"Smith, John".to_vec()]);
+        directory
+            .modify_dn("CN=Smith\\, John,DC=x", "CN=Doe\\, John", true, None)
+            .unwrap();
+        let found = directory.get("CN=Doe\\, John,DC=x").unwrap();
+        assert_eq!(found.values("cn"), [b"Doe, John".to_vec()]);
+    }
+
+    /// A new RDN is one RDN.
+    #[test]
+    fn new_rdn_with_a_comma() {
+        let error = directory().modify_dn("CN=Bob,DC=x", "CN=Bob,OU=Nowhere", true, None);
+        assert_eq!(error.unwrap_err().result_code, ResultCode::INVALID_DN_SYNTAX);
+    }
+
+    /// The password history follows a rename and ends with the entry.
+    #[test]
+    fn password_history_follows_the_entry() {
+        let mut directory = directory();
+        directory.remember_password("CN=Bob,DC=x");
+        let new = change(ModifyOperation::Replace, PASSWORD_ATTRIBUTE, "new");
+        directory.modify("CN=Bob,DC=x", &[new]).unwrap();
+        directory.modify_dn("CN=Bob,DC=x", "CN=Rob", true, None).unwrap();
+        assert!(directory.in_password_history("CN=Rob,DC=x", b"old", 2));
+        directory.delete("CN=Rob,DC=x").unwrap();
+        let class = vec![PartialAttribute::new("objectClass", ["user"])];
+        directory.add("CN=Rob,DC=x", class).unwrap();
+        assert!(!directory.in_password_history("CN=Rob,DC=x", b"old", 2));
+    }
+
+    /// A restore whose other changes fail restores nothing.
+    #[test]
+    fn undelete_is_atomic() {
+        let mut directory = directory();
+        directory.delete("CN=Bob,DC=x").unwrap();
+        let deleted = directory.deleted().next().unwrap().dn.clone();
+        let bad = change(ModifyOperation::Delete, "description", "none");
+        assert!(directory.undelete(&deleted, "CN=Bob,DC=x", &[bad]).is_err());
+        assert!(directory.get("CN=Bob,DC=x").is_none());
+        directory.undelete(&deleted, "CN=Bob,DC=x", &[]).unwrap();
+        assert!(directory.get("CN=Bob,DC=x").is_some());
+    }
 }

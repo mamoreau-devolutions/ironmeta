@@ -178,10 +178,10 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Vec<u8
                 .trim()
                 .parse::<usize>()
                 .map_err(invalid)?;
-            let total = end + 4 + length;
-            if total > MAX_REQUEST {
-                return Err(invalid("request too large"));
-            }
+            let total = length
+                .checked_add(end + 4)
+                .filter(|total| *total <= MAX_REQUEST)
+                .ok_or_else(|| invalid("request too large"))?;
             while data.len() < total {
                 let n = stream.read(&mut buf).await?;
                 if n == 0 {
@@ -199,5 +199,18 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Vec<u8
             return Err(invalid("connection closed in the headers"));
         }
         data.extend_from_slice(&buf[..n]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `Content-Length` near the largest integer is refused, without overflow.
+    #[tokio::test]
+    async fn huge_content_length() {
+        let request = format!("POST /KdcProxy HTTP/1.1\r\nContent-Length: {}\r\n\r\n", usize::MAX);
+        let error = read_request(&mut request.as_bytes()).await.unwrap_err();
+        assert_eq!(error.to_string(), "request too large");
     }
 }
