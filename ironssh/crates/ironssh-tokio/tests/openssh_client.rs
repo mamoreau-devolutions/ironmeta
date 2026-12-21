@@ -49,15 +49,7 @@ async fn listen(config: ServerConfig, fs: SharedFs) -> u16 {
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
-            let fs = Arc::clone(&fs);
-            let handler: common::SubsystemHandler = Box::new(move |name, stream| {
-                if name != "sftp" {
-                    return false;
-                }
-                tokio::spawn(serve_sftp(stream, Arc::clone(&fs)));
-                true
-            });
-            let mut ours = common::spawn_server_with(config.clone(), Some(handler));
+            let mut ours = common::spawn_server_with(config.clone(), Some(sftp_handler(&fs)));
             tokio::spawn(async move {
                 let _ = tokio::io::copy_bidirectional(&mut socket, &mut ours).await;
             });
@@ -66,13 +58,57 @@ async fn listen(config: ServerConfig, fs: SharedFs) -> u16 {
     port
 }
 
-/// A test server on a local port, a user key it accepts, and the OpenSSH tools.
+/// The SFTP subsystem on `fs`, for a test server.
+fn sftp_handler(fs: &SharedFs) -> common::SubsystemHandler {
+    let fs = Arc::clone(fs);
+    Box::new(move |name, stream| {
+        if name != "sftp" {
+            return false;
+        }
+        tokio::spawn(serve_sftp(stream, Arc::clone(&fs)));
+        true
+    })
+}
+
+/// The test proxy ([`common::TestFilter`]: `alice` with `alice_key` logs in, the proxy logs in upstream as
+/// `user`) on a local port, in front of a test server with the SFTP subsystem on `fs`.
+async fn listen_proxy(alice_key: Vec<u8>, fs: SharedFs) -> (u16, Arc<Mutex<common::ProxyLog>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = Arc::new(Mutex::new(common::ProxyLog::default()));
+    let proxy_log = Arc::clone(&log);
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let fs = Arc::clone(&fs);
+            let filter = common::TestFilter {
+                log: Arc::clone(&proxy_log),
+                alice_key: Some(alice_key.clone()),
+                upstream: Box::new(move || {
+                    let server = common::spawn_server_with(common::server_config(&[]), Some(sftp_handler(&fs)));
+                    Some(ironssh_tokio::proxy::Upstream::new(
+                        Box::new(server),
+                        common::injected_config(),
+                    ))
+                }),
+                recorders: std::collections::HashMap::new(),
+            };
+            tokio::spawn(ironssh_tokio::proxy::relay(socket, common::proxy_config(), filter));
+        }
+    });
+    (port, log)
+}
+
+/// A test server (or the test proxy in front of one) on a local port, a user key it accepts, and the
+/// OpenSSH tools.
 struct OpenSsh {
     ssh: PathBuf,
     dir: PathBuf,
     key_path: PathBuf,
     port: u16,
     fs: SharedFs,
+    /// `user@127.0.0.1`, or `alice@127.0.0.1` through the proxy.
+    destination: String,
+    proxy_log: Option<Arc<Mutex<common::ProxyLog>>>,
 }
 
 impl Drop for OpenSsh {
@@ -84,13 +120,27 @@ impl Drop for OpenSsh {
 impl OpenSsh {
     /// `None` when `IRONSSH_TEST_OPENSSH` is not set.
     async fn start(configure: impl FnOnce(&mut ServerConfig)) -> Option<Self> {
+        Self::start_with(configure, false).await
+    }
+
+    /// Through the test proxy.
+    async fn through_proxy() -> Option<Self> {
+        Self::start_with(|_| {}, true).await
+    }
+
+    async fn start_with(configure: impl FnOnce(&mut ServerConfig), proxy: bool) -> Option<Self> {
         let ssh = PathBuf::from(std::env::var_os("IRONSSH_TEST_OPENSSH")?);
         let key = picky::ssh::SshPrivateKey::generate_ed25519(None, Some("openssh-test-key".to_owned())).unwrap();
         let user_key = UserKey::from_picky(key.clone()).unwrap();
-        let mut config = common::server_config(&[&user_key]);
-        configure(&mut config);
         let fs = SharedFs::default();
-        let port = listen(config, Arc::clone(&fs)).await;
+        let (port, destination, proxy_log) = if proxy {
+            let (port, log) = listen_proxy(user_key.public_key_blob().to_vec(), Arc::clone(&fs)).await;
+            (port, "alice@127.0.0.1", Some(log))
+        } else {
+            let mut config = common::server_config(&[&user_key]);
+            configure(&mut config);
+            (listen(config, Arc::clone(&fs)).await, "user@127.0.0.1", None)
+        };
 
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -106,6 +156,8 @@ impl OpenSsh {
             key_path,
             port,
             fs,
+            destination: destination.to_owned(),
+            proxy_log,
         })
     }
 
@@ -174,7 +226,7 @@ impl OpenSsh {
             .arg("-p")
             .arg(self.port.to_string())
             .args(args)
-            .arg("user@127.0.0.1");
+            .arg(&self.destination);
         if !command.is_empty() {
             ssh.arg(command);
         }
@@ -204,7 +256,7 @@ impl OpenSsh {
             .arg(self.port.to_string())
             .arg("-b")
             .arg(&batch_path)
-            .arg("user@127.0.0.1")
+            .arg(&self.destination)
             .current_dir(&self.dir);
         let output = Self::run(sftp, Vec::new()).await;
         assert!(
@@ -531,4 +583,101 @@ async fn remote_forwarding_with_openssh() {
         received.starts_with("forwarded to ") && received.trim_end().ends_with(":7000"),
         "{received:?}"
     );
+}
+
+/// OpenSSH's client through the proxy: the login (alice's key, injected upstream credentials), commands
+/// and a refused one, a recorded pty session, the SFTP filter refusing removals under `/protected`, and
+/// the forwarding policy (`direct-tcpip` to `blocked` and `tcpip-forward` on 7777 refused).
+#[tokio::test]
+async fn through_the_proxy_with_openssh() {
+    let Some(openssh) = OpenSsh::through_proxy().await else {
+        return;
+    };
+    let log = Arc::clone(openssh.proxy_log.as_ref().unwrap());
+    assert_eq!(openssh.ssh(&[], "echo proxied").await, "proxied\n");
+    // The proxy's own side compresses with OpenSSH's client (and negotiates ML-KEM by default).
+    let output = openssh
+        .ssh(
+            &["Compression=yes", "KexAlgorithms=mlkem768x25519-sha256"],
+            "flood 300000",
+        )
+        .await;
+    assert_eq!(output.len(), 300_000);
+    let refused = openssh.ssh_with(&[], &[], "forbidden", b"").await;
+    assert!(!refused.status.success());
+
+    let output = openssh.ssh_with(&[], &["-tt"], "", b"echo recorded\nexit 4\n").await;
+    assert_eq!(output.status.code(), Some(4));
+
+    std::fs::write(openssh.file("x.txt"), b"keep me").unwrap();
+    let output = openssh
+        .sftp(
+            "mkdir /protected\n\
+             put x.txt /protected/x.txt\n\
+             -rm /protected/x.txt\n\
+             put x.txt /free.txt\n\
+             rm /free.txt\n\
+             ls /protected\n",
+        )
+        .await;
+    assert!(output.contains("x.txt"), "{output}");
+
+    let input = pattern(50_000);
+    let output = openssh.ssh_with(&[], &["-W", "echo:7"], "", &input).await;
+    assert!(
+        output.stdout == input,
+        "echoed {} of {} bytes",
+        output.stdout.len(),
+        input.len()
+    );
+    let output = openssh.ssh_with(&[], &["-W", "blocked:7"], "", b"").await;
+    assert!(!output.status.success());
+    let output = openssh
+        .ssh_with(
+            &["ExitOnForwardFailure=yes"],
+            &["-N", "-R", "7777:127.0.0.1:9"],
+            "",
+            b"",
+        )
+        .await;
+    assert!(!output.status.success());
+
+    let log = log.lock().unwrap();
+    assert!(
+        log.logins
+            .iter()
+            .all(|(user, method)| user == "alice" && *method == "publickey"),
+        "{:?}",
+        log.logins
+    );
+    assert!(
+        log.refused.iter().any(|entry| entry.contains("forbidden")),
+        "{:?}",
+        log.refused
+    );
+    assert!(
+        log.refused.iter().any(|entry| entry.contains("blocked")),
+        "{:?}",
+        log.refused
+    );
+    assert!(
+        log.refused.iter().any(|entry| entry.contains("7777")),
+        "{:?}",
+        log.refused
+    );
+    assert_eq!(log.sftp_refused, ["Remove /protected/x.txt"]);
+    assert!(
+        log.sftp.iter().any(|entry| entry == "Remove /free.txt"),
+        "{:?}",
+        log.sftp
+    );
+    assert!(
+        log.recordings.iter().any(|recording| recording.contains("recorded")),
+        "{:?}",
+        log.recordings
+    );
+    drop(log);
+    let fs = openssh.fs.lock().unwrap();
+    let nodes = fs.as_ref().unwrap().nodes();
+    assert!(nodes.contains_key("/protected/x.txt") && !nodes.contains_key("/free.txt"));
 }
