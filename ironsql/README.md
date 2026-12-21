@@ -168,6 +168,12 @@ server responses on the stable toolchain, and [`fuzz/`](fuzz) has coverage-guide
   Azure Key Vault reached directly (hand their RSA keys to `RsaKeyStoreProvider`, or implement
   `KeyStoreProvider`). Encrypted output parameters are decrypted when the call went through `encrypt_parameters`
   (which `query` does), since only `sp_describe_parameter_encryption` names their key.
+- Extended Protection (SQL Server set to Allowed or Required): SQL Server's channel binding is `tls-unique` (the
+  TLS 1.2 Finished message), which rustls does not expose; ironsql's `Channel Binding=true` sends
+  `tls-server-end-point`, which SQL Server refuses, so over TDS 7.x Windows logins fail with Required (leave
+  `Channel Binding` off). Over TDS 8.0 (`Encrypt=Strict`, TLS 1.3) SQL Server 2022 checks the service binding
+  (SPN) instead: Kerberos and system-library NTLM pass, and so does Kerberos through a gateway that runs the TLS
+  (`ironsql-async` with `transport_is_tls`); sspi-rs NTLM sends no SPN (`MsvAvTargetName`) and is refused.
 - SQL Server 2022 RTM (16.0.1000) rejects RPC requests (parameterized queries, stored procedures) over TDS 8.0
   strict encryption with error 4002; Microsoft's ODBC Driver 18 fails the same way there. Batches work, and
   SQL Server 2025 accepts both.

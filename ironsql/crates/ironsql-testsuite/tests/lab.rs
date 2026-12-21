@@ -9,7 +9,9 @@
 //!
 //! - `IRONSQL_LAB_REALM`: the Kerberos realm (defaults to the server's DNS domain, upper-cased);
 //! - `IRONSQL_LAB_KDC_PROXY`: a KDC proxy URL (MS-KKDCP), such as `https://dc.example.com/KdcProxy`;
-//! - `IRONSQL_LAB_KDC_PROXY_CA`: path to the KDC proxy's root CA (PEM or DER).
+//! - `IRONSQL_LAB_KDC_PROXY_CA`: path to the KDC proxy's root CA (PEM or DER);
+//! - `IRONSQL_LAB_EXTENDED_PROTECTION=required`: the server's Extended Protection is set to Required (only then
+//!   does `extended_protection_required` run).
 
 #![expect(clippy::unwrap_used, reason = "tests")]
 #![expect(clippy::print_stderr, reason = "skip notices")]
@@ -544,4 +546,59 @@ async fn pinned_server_certificate() {
     other[0] ^= 1;
     wrong.server_certificate_sha256 = Some(other);
     assert!(Client::connect(wrong).await.is_err());
+}
+
+/// Extended Protection set to Required on the server (`IRONSQL_LAB_EXTENDED_PROTECTION=required`), as SQL Server
+/// 2022 applies it:
+///
+/// - over TDS 8.0 (TLS 1.3, which has no `tls-unique`) it checks the service binding: Kerberos passes, and so does
+///   NTLM from the system library, which names the SPN (`MsvAvTargetName`); sspi-rs NTLM does not name it and is
+///   refused;
+/// - over TDS 7.x (TLS 1.2 inside PRELOGIN) it needs a `tls-unique` channel binding, which rustls does not expose:
+///   every Windows login is refused.
+#[tokio::test]
+async fn extended_protection_required() {
+    let Some(lab) = Lab::get("extended_protection_required") else {
+        return;
+    };
+    if env("IRONSQL_LAB_EXTENDED_PROTECTION").as_deref() != Some("required") {
+        eprintln!("skipping extended_protection_required: IRONSQL_LAB_EXTENDED_PROTECTION is not `required`");
+        return;
+    }
+    let mut cases = vec![
+        (SspiPackage::Kerberos, SspiBackend::Portable, true),
+        (SspiPackage::Ntlm, SspiBackend::Portable, false),
+    ];
+    if cfg!(windows) {
+        cases.push((SspiPackage::Ntlm, SspiBackend::System, true));
+        cases.push((SspiPackage::Negotiate, SspiBackend::System, true));
+    }
+    let mut failures = Vec::new();
+    for (package, backend, strict_passes) in cases {
+        for strict in [true, false] {
+            let mut credentials = lab.sspi(package);
+            credentials.backend = backend;
+            let mut config = lab.config(credentials);
+            if strict {
+                config.encryption = ironsql_tokio::EncryptionMode::Strict;
+            }
+            let expected = strict && strict_passes;
+            let case = format!("{package:?} {backend:?} strict={strict}");
+            match Client::connect(config).await {
+                Ok(mut client) => {
+                    eprintln!("{case}: {}", auth_scheme(&mut client).await);
+                    if !expected {
+                        failures.push(format!("{case}: accepted"));
+                    }
+                }
+                Err(error) => {
+                    eprintln!("{case}: refused ({error})");
+                    if expected || error.code() != Some(18452) {
+                        failures.push(format!("{case}: {error}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
