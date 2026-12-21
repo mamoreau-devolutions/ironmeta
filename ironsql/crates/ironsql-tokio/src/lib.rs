@@ -4,6 +4,7 @@ pub mod browser;
 mod bulk;
 mod client;
 mod dns;
+mod entra;
 mod error;
 mod kdc_proxy;
 mod mars;
@@ -18,7 +19,9 @@ mod transport;
 
 pub use bulk::{BulkInsert, BulkOptions, SortOrder, quote_name};
 pub use client::Client;
+pub use entra::{EntraAuthenticator, EntraTokenProvider};
 pub use error::{Error, Result};
+pub use ironsql_connector::entra::{AccessToken, AuthenticationParameters, EntraCredentials, EntraMethod};
 pub use ironsql_connector::{
     ApplicationIntent, Config, ConnectionResult, Credentials, EncryptionMode, Features, NegotiatedEncryption,
     SspiBackend, SspiCredentials, SspiPackage,

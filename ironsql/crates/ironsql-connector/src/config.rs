@@ -5,6 +5,8 @@ use core::str::FromStr;
 use core::time::Duration;
 
 use ironsql_pdu::login7::AdalWorkflow;
+
+use crate::entra::{EntraCredentials, EntraMethod};
 use ironsql_pdu::token::RoutingInfo;
 
 use crate::column_encryption::ColumnEncryption;
@@ -162,6 +164,9 @@ pub enum Credentials {
     /// Microsoft Entra ID authentication where the token is acquired by the application once the server sent
     /// the STS URL and SPN (FEDAUTHINFO).
     FederatedAuthentication { workflow: AdalWorkflow },
+    /// `Authentication=ActiveDirectory...`, as Microsoft.Data.SqlClient: the FEDAUTH workflow byte of the method,
+    /// then a token acquired for the server's FEDAUTHINFO (see [`crate::entra`]).
+    Entra(EntraCredentials),
 }
 
 impl Default for Credentials {
@@ -187,6 +192,7 @@ impl fmt::Debug for Credentials {
                 .debug_struct("FederatedAuthentication")
                 .field("workflow", workflow)
                 .finish(),
+            Self::Entra(entra) => f.debug_tuple("Entra").field(entra).finish(),
         }
     }
 }
@@ -194,7 +200,19 @@ impl fmt::Debug for Credentials {
 impl Credentials {
     /// `true` when the login uses the federated authentication feature extension.
     pub fn is_federated(&self) -> bool {
-        matches!(self, Self::AccessToken(_) | Self::FederatedAuthentication { .. })
+        matches!(
+            self,
+            Self::AccessToken(_) | Self::FederatedAuthentication { .. } | Self::Entra(_)
+        )
+    }
+
+    /// The FEDAUTH workflow byte for credentials whose token is acquired once the server sent FEDAUTHINFO.
+    pub fn fed_auth_workflow(&self) -> Option<AdalWorkflow> {
+        match self {
+            Self::FederatedAuthentication { workflow } => Some(*workflow),
+            Self::Entra(entra) => Some(entra.method.workflow()),
+            _ => None,
+        }
     }
 }
 
@@ -453,21 +471,29 @@ impl Config {
             }
         }
 
+        let entra = authentication.as_deref().and_then(EntraMethod::from_keyword);
         let package = match authentication.as_deref().map(str::to_ascii_lowercase).as_deref() {
-            None | Some("sqlpassword") => None,
+            _ if entra.is_some() => None,
+            None | Some("sqlpassword" | "sql password") => None,
             Some("ntlm") => Some(SspiPackage::Ntlm),
             Some("kerberos") => Some(SspiPackage::Kerberos),
-            Some("negotiate" | "activedirectoryintegrated" | "windows") => Some(SspiPackage::Negotiate),
-            Some("activedirectorypassword") => {
-                return Err(ConnectorError::config(
-                    "ActiveDirectoryPassword: acquire a token and use `Access Token` instead",
-                ));
-            }
+            Some("negotiate" | "windows") => Some(SspiPackage::Negotiate),
             Some(other) => return Err(ConnectorError::config(format!("unsupported Authentication `{other}`"))),
         };
 
         config.credentials = if let Some(token) = access_token {
+            if entra.is_some() {
+                return Err(ConnectorError::config(
+                    "`Access Token` cannot be combined with an ActiveDirectory Authentication method",
+                ));
+            }
             Credentials::AccessToken(token)
+        } else if let Some(method) = entra {
+            Credentials::Entra(EntraCredentials {
+                method,
+                user_id: username,
+                password,
+            })
         } else if integrated || package.is_some() {
             Credentials::Sspi(SspiCredentials {
                 package: package.unwrap_or_default(),

@@ -2271,3 +2271,126 @@ async fn one_packet_per_tls_record() {
         "a whole packet is answered, the others end the connection"
     );
 }
+
+/// `Authentication=ActiveDirectory...` as SqlClient: the FEDAUTH workflow byte of the method, the provider gets
+/// the server's authority and resource with the connection string's `User ID` and `Password`, and a token is
+/// reused until it nears expiry.
+#[tokio::test]
+async fn entra_authentication_methods() {
+    use std::time::SystemTime;
+
+    use ironsql_server::pdu::login7::{FeatureExt, feature_id};
+    use ironsql_tokio::{AccessToken, AuthenticationParameters, EntraAuthenticator, EntraTokenProvider};
+
+    struct Provider {
+        seen: Arc<Mutex<Vec<AuthenticationParameters>>>,
+        lifetime: Duration,
+    }
+    impl EntraTokenProvider for Provider {
+        fn acquire<'a>(
+            &'a self,
+            parameters: &'a AuthenticationParameters,
+        ) -> core::pin::Pin<Box<dyn Future<Output = ironsql_tokio::Result<AccessToken>> + Send + 'a>> {
+            Box::pin(async move {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(parameters.clone());
+                Ok(AccessToken {
+                    token: format!("eyJ.{}", seen.len()),
+                    expires_on: SystemTime::now() + self.lifetime,
+                })
+            })
+        }
+    }
+
+    let logins = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&logins);
+    let server = start(numbers().login(move |request| {
+        let workflow = request.login.features.iter().find_map(|feature| match feature {
+            // Options (library 0x02, MSAL, shifted left once), then the workflow byte.
+            FeatureExt::Unknown { id, data } if *id == feature_id::FED_AUTH && data.first() == Some(&0x04) => {
+                data.get(1).copied()
+            }
+            _ => None,
+        });
+        match &request.credentials {
+            LoginCredentials::AccessToken(token) => {
+                log.lock().unwrap().push((workflow, token.clone()));
+                LoginDecision::Accept
+            }
+            _ => LoginDecision::Reject(message_with(18456, 14, "token required")),
+        }
+    }))
+    .await;
+    let connection_string = |authentication: &str| {
+        format!(
+            "Server={};Authentication={authentication};User ID=app-id;Password=app-secret;Encrypt=true;\
+             TrustServerCertificate=true",
+            server.server()
+        )
+    };
+
+    for (authentication, workflow) in [
+        ("ActiveDirectoryServicePrincipal", 0x01),
+        ("Active Directory Password", 0x01),
+        ("ActiveDirectoryIntegrated", 0x02),
+        ("ActiveDirectoryManagedIdentity", 0x03),
+        ("ActiveDirectoryMSI", 0x03),
+        ("ActiveDirectoryDefault", 0x03),
+        ("ActiveDirectoryWorkloadIdentity", 0x03),
+        ("ActiveDirectoryDeviceCodeFlow", 0x03),
+        ("ActiveDirectoryInteractive", 0x03),
+    ] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let authenticator = EntraAuthenticator::new(Provider {
+            seen: Arc::clone(&seen),
+            lifetime: Duration::from_secs(3600),
+        });
+        let config = Config::from_connection_string(&connection_string(authentication)).unwrap();
+        for _ in 0..2 {
+            let mut client = Client::connect_with_entra(config.clone(), &authenticator)
+                .await
+                .unwrap();
+            assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
+        }
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{authentication}: the token is reused");
+        let parameters = &seen[0];
+        assert_eq!(
+            parameters.authority, "https://login.example.com/tenant",
+            "{authentication}"
+        );
+        assert_eq!(
+            parameters.scope(),
+            "https://database.example.com/.default",
+            "{authentication}"
+        );
+        assert_eq!(parameters.user_id.as_deref(), Some("app-id"), "{authentication}");
+        assert_eq!(parameters.password.as_deref(), Some("app-secret"), "{authentication}");
+        let logins = core::mem::take(&mut *logins.lock().unwrap());
+        assert_eq!(
+            logins,
+            [
+                (Some(workflow), String::from("eyJ.1")),
+                (Some(workflow), String::from("eyJ.1"))
+            ],
+            "{authentication}"
+        );
+    }
+
+    // A token within the refresh margin of its expiry is acquired again.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let authenticator = EntraAuthenticator::new(Provider {
+        seen: Arc::clone(&seen),
+        lifetime: Duration::from_secs(300),
+    });
+    let config = Config::from_connection_string(&connection_string("ActiveDirectoryDefault")).unwrap();
+    for _ in 0..2 {
+        Client::connect_with_entra(config.clone(), &authenticator)
+            .await
+            .unwrap();
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert!(
+        Config::from_connection_string("Server=x;Authentication=ActiveDirectoryPassword;Access Token=eyJ").is_err()
+    );
+}

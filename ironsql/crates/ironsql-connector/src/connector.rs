@@ -495,11 +495,13 @@ impl ClientConnector {
                     nonce: self.server_prelogin.as_ref().and_then(|p| p.nonce),
                 }));
             }
-            Credentials::FederatedAuthentication { workflow } => {
-                login.features.push(FeatureExt::FedAuth(FedAuth::Adal {
-                    echo,
-                    workflow: *workflow as u8,
-                }));
+            Credentials::FederatedAuthentication { .. } | Credentials::Entra(_) => {
+                if let Some(workflow) = self.config.credentials.fed_auth_workflow() {
+                    login.features.push(FeatureExt::FedAuth(FedAuth::Adal {
+                        echo,
+                        workflow: workflow as u8,
+                    }));
+                }
             }
         }
 
@@ -600,7 +602,7 @@ impl ClientConnector {
         }
 
         if let Some(info) = fed_auth_info {
-            if !matches!(self.config.credentials, Credentials::FederatedAuthentication { .. }) {
+            if self.config.credentials.fed_auth_workflow().is_none() {
                 return Err(ConnectorError::protocol("unexpected FEDAUTHINFO"));
             }
             return Ok((State::WaitFedAuthToken, Step::FedAuthTokenRequired(info)));

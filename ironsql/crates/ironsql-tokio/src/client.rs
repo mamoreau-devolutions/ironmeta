@@ -137,6 +137,22 @@ impl Client {
 
     /// [`Client::connect_over`] with a Microsoft Entra ID token provider (see
     /// [`Client::connect_with_token_provider`]).
+    /// Connects with `Authentication=ActiveDirectory...` credentials, acquiring the token the server asks for
+    /// through `authenticator` (which caches it). Other credentials connect as [`Client::connect`] does.
+    pub async fn connect_with_entra(config: Config, authenticator: &crate::EntraAuthenticator) -> Result<Self> {
+        let Credentials::Entra(credentials) = &config.credentials else {
+            return Self::connect(config).await;
+        };
+        let (credentials, request_config) = (credentials.clone(), config.clone());
+        Self::connect_with_token_provider(config, move |info: FedAuthInfo| {
+            let parameters =
+                ironsql_connector::entra::AuthenticationParameters::new(&credentials, &info, &request_config);
+            let authenticator = authenticator.clone();
+            async move { authenticator.token(&parameters).await }
+        })
+        .await
+    }
+
     pub async fn connect_over_with_token_provider<S, F, Fut>(
         stream: S,
         mut config: Config,
@@ -208,7 +224,7 @@ impl Client {
             && self.config.connect_retry_count > 0
             && self.transaction.load(Ordering::Relaxed) == 0
             // The token callback is not kept.
-            && !matches!(self.config.credentials, Credentials::FederatedAuthentication { .. })
+            && self.config.credentials.fed_auth_workflow().is_none()
             && self.recovery.as_ref().is_some_and(SessionRecovery::is_recoverable)
     }
 

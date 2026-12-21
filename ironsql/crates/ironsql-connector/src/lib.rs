@@ -5,6 +5,7 @@ pub mod certificate;
 pub mod column_encryption;
 pub mod config;
 pub mod connector;
+pub mod entra;
 mod error;
 pub mod mars;
 pub mod network;
