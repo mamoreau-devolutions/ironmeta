@@ -1,0 +1,588 @@
+//! A multiplexed SMB2 connection over any `futures` byte stream, with no runtime: the caller runs the
+//! [`Driver`] future (with `tokio::spawn`, `wasm_bindgen_futures::spawn_local`, or by joining it), and requests
+//! from any number of tasks share the stream. Responses are matched by message id ([MS-SMB2] 3.2.4.1, 3.2.5.1).
+
+use core::future::Future;
+use core::pin::{Pin, pin};
+use core::task::{Context, Poll};
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+
+use futures_channel::{mpsc, oneshot};
+use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use futures_util::{FutureExt as _, StreamExt as _};
+use ironsmb_connector::codec::{SessionCrypto, message_header, open_frame, seal_request, verify_response};
+use ironsmb_pdu::{
+    Command, Header, HeaderFlags, MAX_TRANSPORT_FRAME, Message, NtStatus, RequestBody, ResponseBody,
+    UNSOLICITED_MESSAGE_ID, transport_frame_len,
+};
+
+use crate::{Error, Result};
+
+/// Size of one credit's worth of payload ([MS-SMB2] 3.1.5.2).
+const CREDIT_UNIT: usize = 65536;
+/// Credits asked for on top of what each request consumes.
+const EXTRA_CREDITS: u32 = 8;
+/// Credit balance the client asks for.
+const TARGET_CREDITS: u32 = 256;
+
+/// A decoded response.
+#[derive(Debug)]
+pub(crate) struct Response {
+    pub(crate) header: Header,
+    pub(crate) body: ResponseBody,
+    /// The message bytes, from the SMB2 header.
+    pub(crate) raw: Vec<u8>,
+    pub(crate) encrypted: bool,
+}
+
+impl Response {
+    /// Fails with the status of an error response.
+    pub(crate) fn check(self, command: Command) -> Result<Self> {
+        if matches!(self.body, ResponseBody::Error(_)) {
+            return Err(Error::Status {
+                command,
+                status: self.header.status,
+            });
+        }
+        Ok(self)
+    }
+}
+
+/// How to send one request.
+pub(crate) struct Request<'a> {
+    pub(crate) body: &'a RequestBody,
+    pub(crate) session_id: u64,
+    pub(crate) tree_id: u32,
+    pub(crate) encrypt: bool,
+    /// Largest of the request payload and the expected response payload, for the credit charge.
+    pub(crate) payload_size: usize,
+    /// Extra header flags (`SMB2_FLAGS_DFS_OPERATIONS`).
+    pub(crate) flags: HeaderFlags,
+    /// Keys to use instead of the session's registered ones (a session being set up or bound).
+    pub(crate) crypto: Option<&'a SessionCrypto>,
+}
+
+impl<'a> Request<'a> {
+    pub(crate) fn new(body: &'a RequestBody) -> Self {
+        Self {
+            body,
+            session_id: 0,
+            tree_id: 0,
+            encrypt: false,
+            payload_size: 0,
+            flags: HeaderFlags::empty(),
+            crypto: None,
+        }
+    }
+}
+
+struct Pending {
+    tx: Option<oneshot::Sender<Result<Response>>>,
+    /// `AsyncId` from an interim response, which a CANCEL must use.
+    async_id: Option<u64>,
+}
+
+enum Outgoing {
+    Frame(Vec<u8>),
+    Close,
+}
+
+struct State {
+    next_message_id: u64,
+    credits: u32,
+    large_mtu: bool,
+    pending: HashMap<u64, Pending>,
+    sessions: HashMap<u64, Arc<SessionCrypto>>,
+    closed: Option<String>,
+    /// Requests waiting for credits.
+    credit_waiters: Vec<oneshot::Sender<()>>,
+    outgoing: mpsc::UnboundedSender<Outgoing>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn close(&self, reason: String) {
+        tracing::debug!(%reason, "connection closed");
+        let (pending, waiters) = {
+            let mut state = self.lock();
+            if state.closed.is_none() {
+                state.closed = Some(reason.clone());
+            }
+            state.outgoing.close_channel();
+            (
+                core::mem::take(&mut state.pending),
+                core::mem::take(&mut state.credit_waiters),
+            )
+        };
+        for (_, p) in pending {
+            if let Some(tx) = p.tx {
+                let _ = tx.send(Err(Error::Closed(reason.clone())));
+            }
+        }
+        drop(waiters);
+    }
+
+    /// Handles one frame from the server. An error closes the connection.
+    fn dispatch(&self, frame: Vec<u8>) -> core::result::Result<(), String> {
+        let opened = open_frame(frame, |session_id| {
+            self.lock().sessions.get(&session_id).and_then(|s| s.decryption.clone())
+        })
+        .map_err(|e| e.to_string())?;
+        let messages = opened.messages().map_err(|e| e.to_string())?;
+        for message in messages {
+            self.dispatch_message(message, opened.encrypted);
+        }
+        Ok(())
+    }
+
+    fn dispatch_message(&self, message: &[u8], encrypted: bool) {
+        let header = match message_header(message) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!(error = %e, "undecodable response header");
+                return;
+            }
+        };
+        if header.message_id == UNSOLICITED_MESSAGE_ID {
+            // This client asks for no oplocks or leases; servers may still send notifications.
+            tracing::debug!(command = header.command, "ignoring unsolicited server message");
+            return;
+        }
+        let interim = header.status == NtStatus::PENDING && header.is_async();
+        let (pending, session, waiters) = {
+            let mut state = self.lock();
+            state.credits = state.credits.saturating_add(u32::from(header.credits));
+            let pending = if interim {
+                if let Some(pending) = state.pending.get_mut(&header.message_id) {
+                    pending.async_id = Some(header.async_id);
+                }
+                None
+            } else {
+                state.pending.remove(&header.message_id)
+            };
+            let session = state.sessions.get(&header.session_id).cloned();
+            (pending, session, core::mem::take(&mut state.credit_waiters))
+        };
+        for waiter in waiters {
+            let _ = waiter.send(());
+        }
+        if interim {
+            tracing::trace!(message_id = header.message_id, "interim response");
+            return;
+        }
+        let Some(Pending { tx: Some(tx), .. }) = pending else {
+            tracing::trace!(message_id = header.message_id, "response nobody waits for");
+            return;
+        };
+        let result = verify_response(message, &header, session.as_deref(), encrypted)
+            .map_err(Error::from)
+            .and_then(|()| {
+                Message::decode_response(message)
+                    .map(|m| Response {
+                        header: m.header,
+                        body: m.body,
+                        raw: message.to_vec(),
+                        encrypted,
+                    })
+                    .map_err(Error::from)
+            });
+        let _ = tx.send(result);
+    }
+}
+
+/// A handle to a connection; clones share it. The connection ends when its [`Driver`] ends, or when every
+/// handle is dropped.
+#[derive(Clone)]
+pub struct Connection {
+    shared: Arc<Shared>,
+}
+
+impl core::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Connection").finish_non_exhaustive()
+    }
+}
+
+/// The future that moves the bytes of a [`Connection`]: run it to completion next to the requests (spawn it on
+/// any executor). It ends with the connection: an error when the stream fails, `Ok` when the server or
+/// [`Connection::close`] ends it, or when every handle was dropped.
+#[must_use = "the connection does nothing unless its driver runs"]
+pub struct Driver {
+    future: Pin<Box<dyn Future<Output = io::Result<()>> + Send>>,
+}
+
+impl core::fmt::Debug for Driver {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Driver").finish_non_exhaustive()
+    }
+}
+
+impl Future for Driver {
+    type Output = io::Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.future.as_mut().poll(cx)
+    }
+}
+
+/// A driver for streams that are not `Send` (a browser WebSocket).
+#[must_use = "the connection does nothing unless its driver runs"]
+pub struct LocalDriver {
+    future: Pin<Box<dyn Future<Output = io::Result<()>>>>,
+}
+
+impl core::fmt::Debug for LocalDriver {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LocalDriver").finish_non_exhaustive()
+    }
+}
+
+impl Future for LocalDriver {
+    type Output = io::Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.future.as_mut().poll(cx)
+    }
+}
+
+/// Reads one Direct TCP frame ([MS-SMB2] 2.1) and returns its payload; `Ok(None)` at a clean end of stream.
+pub async fn read_frame<R: AsyncRead + Unpin + ?Sized>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+    let mut header = [0u8; 4];
+    let mut filled = 0;
+    while filled < header.len() {
+        let n = reader.read(&mut header[filled..]).await?;
+        if n == 0 {
+            return if filled == 0 {
+                Ok(None)
+            } else {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            };
+        }
+        filled += n;
+    }
+    let len = transport_frame_len(header).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await?;
+    Ok(Some(payload))
+}
+
+/// Writes one Direct TCP frame.
+pub async fn write_frame<W: AsyncWrite + Unpin + ?Sized>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_TRANSPORT_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SMB frame larger than 16 MiB",
+        ));
+    }
+    // One write per frame: over a WebSocket, one message.
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&u32::try_from(payload.len()).unwrap_or(0).to_be_bytes());
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame).await?;
+    writer.flush().await
+}
+
+impl Connection {
+    /// A connection over `stream` (Direct TCP framing: TCP to port 445, or a gateway's byte pipe), and the
+    /// future to run for it.
+    pub fn new<S>(stream: S) -> (Self, Driver)
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let (connection, future) = Self::make(stream);
+        (
+            connection,
+            Driver {
+                future: Box::pin(future),
+            },
+        )
+    }
+
+    /// [`Connection::new`] for a stream that is not `Send`, such as a browser WebSocket.
+    pub fn new_local<S>(stream: S) -> (Self, LocalDriver)
+    where
+        S: AsyncRead + AsyncWrite + 'static,
+    {
+        let (connection, future) = Self::make(stream);
+        (
+            connection,
+            LocalDriver {
+                future: Box::pin(future),
+            },
+        )
+    }
+
+    fn make<S>(stream: S) -> (Self, impl Future<Output = io::Result<()>>)
+    where
+        S: AsyncRead + AsyncWrite + 'static,
+    {
+        let (tx, mut rx) = mpsc::unbounded();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                next_message_id: 0,
+                credits: 1,
+                large_mtu: false,
+                pending: HashMap::new(),
+                sessions: HashMap::new(),
+                closed: None,
+                credit_waiters: Vec::new(),
+                outgoing: tx,
+            }),
+        });
+        let weak: Weak<Shared> = Arc::downgrade(&shared);
+        let driver = async move {
+            let (mut reader, mut writer) = stream.split();
+            let read = async {
+                loop {
+                    let frame = match read_frame(&mut reader).await {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => return Ok(String::from("the server closed the connection")),
+                        Err(e) => return Err(e),
+                    };
+                    let Some(shared) = weak.upgrade() else {
+                        return Ok(String::from("connection dropped"));
+                    };
+                    if let Err(reason) = shared.dispatch(frame) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+                    }
+                }
+            };
+            let write = async {
+                while let Some(outgoing) = rx.next().await {
+                    match outgoing {
+                        Outgoing::Frame(frame) => write_frame(&mut writer, &frame).await?,
+                        Outgoing::Close => break,
+                    }
+                }
+                let _ = writer.close().await;
+                Ok::<_, io::Error>(String::from("connection closed by the client"))
+            };
+            let result = futures_util::future::select(pin!(read), pin!(write))
+                .await
+                .factor_first()
+                .0;
+            let reason = match &result {
+                Ok(reason) => reason.clone(),
+                Err(e) => format!("transport failed: {e}"),
+            };
+            if let Some(shared) = weak.upgrade() {
+                shared.close(reason);
+            }
+            result.map(drop)
+        };
+        (Self { shared }, driver)
+    }
+
+    pub(crate) fn set_large_mtu(&self, enabled: bool) {
+        self.shared.lock().large_mtu = enabled;
+    }
+
+    /// `true` once the connection is closed.
+    pub fn is_closed(&self) -> bool {
+        self.shared.lock().closed.is_some()
+    }
+
+    /// Ends the connection: the driver writes what is queued, closes the stream and completes.
+    pub fn close(&self) {
+        let _ = self.shared.lock().outgoing.unbounded_send(Outgoing::Close);
+    }
+
+    pub(crate) fn register_session(&self, session_id: u64, crypto: Arc<SessionCrypto>) {
+        self.shared.lock().sessions.insert(session_id, crypto);
+    }
+
+    pub(crate) fn unregister_session(&self, session_id: u64) {
+        self.shared.lock().sessions.remove(&session_id);
+    }
+
+    fn closed_error(&self) -> Error {
+        Error::Closed(
+            self.shared
+                .lock()
+                .closed
+                .clone()
+                .unwrap_or_else(|| String::from("connection dropped")),
+        )
+    }
+
+    /// Sends a request and waits for its final response (interim `STATUS_PENDING` responses are skipped).
+    pub(crate) async fn send(&self, request: Request<'_>) -> Result<Response> {
+        self.send_inspect(request, |_| {}).await
+    }
+
+    /// Like [`Connection::send`]; `sent` sees the message exactly as written (before encryption), for the
+    /// preauthentication integrity hash.
+    pub(crate) async fn send_inspect(&self, request: Request<'_>, sent: impl FnOnce(&[u8])) -> Result<Response> {
+        let encrypt = request.encrypt;
+        let session_id = request.session_id;
+        let (message_id, rx) = self.write_request(request, sent, true).await?;
+        let mut guard = CancelOnDrop {
+            connection: self,
+            message_id,
+            session_id,
+            encrypt,
+            armed: true,
+        };
+        let result = rx.expect("a waited-for request has a receiver").await;
+        guard.armed = false;
+        let response = result.map_err(|_| self.closed_error())??;
+        if encrypt && !response.encrypted {
+            return Err(Error::protocol("the response to an encrypted request is not encrypted"));
+        }
+        Ok(response)
+    }
+
+    /// Sends a request whose response nobody waits for (the CLOSE of a dropped handle).
+    pub(crate) fn send_detached(&self, request: Request<'_>) {
+        let future = self.write_request(request, |_| {}, false);
+        // With credits available this completes at once; otherwise the request is dropped.
+        match future.now_or_never() {
+            Some(Ok(_)) => {}
+            Some(Err(error)) => tracing::debug!(%error, "detached request failed"),
+            None => tracing::debug!("no credits for a detached request"),
+        }
+    }
+
+    async fn write_request(
+        &self,
+        request: Request<'_>,
+        sent: impl FnOnce(&[u8]),
+        wait: bool,
+    ) -> Result<(u64, Option<oneshot::Receiver<Result<Response>>>)> {
+        loop {
+            let waiter = {
+                let mut state = self.shared.lock();
+                if let Some(reason) = &state.closed {
+                    return Err(Error::Closed(reason.clone()));
+                }
+                let charge = if state.large_mtu {
+                    u16::try_from(request.payload_size.saturating_sub(1) / CREDIT_UNIT + 1).unwrap_or(u16::MAX)
+                } else {
+                    1
+                };
+                if state.credits >= u32::from(charge) {
+                    return Self::encode_locked(&mut state, request, charge, sent, wait);
+                }
+                if state.pending.is_empty() {
+                    // No response is coming to grant more credits.
+                    return Err(Error::protocol(format!(
+                        "the server granted {} credits, a {charge}-credit request cannot be sent",
+                        state.credits
+                    )));
+                }
+                let (tx, rx) = oneshot::channel();
+                state.credit_waiters.push(tx);
+                rx
+            };
+            // Woken by the next response (or the end of the connection).
+            let _ = waiter.await;
+        }
+    }
+
+    /// Assigns the message id, seals and queues the request, all under the state lock so that requests leave
+    /// in message id order.
+    fn encode_locked(
+        state: &mut State,
+        request: Request<'_>,
+        charge: u16,
+        sent: impl FnOnce(&[u8]),
+        wait: bool,
+    ) -> Result<(u64, Option<oneshot::Receiver<Result<Response>>>)> {
+        let message_id = state.next_message_id;
+        let wanted = u32::from(charge) + TARGET_CREDITS.saturating_sub(state.credits).max(EXTRA_CREDITS);
+        let mut header = Header::new(request.body.command());
+        header.message_id = message_id;
+        header.credit_charge = if state.large_mtu { charge } else { 0 };
+        header.credits = u16::try_from(wanted).unwrap_or(u16::MAX);
+        header.session_id = request.session_id;
+        header.tree_id = request.tree_id;
+        header.flags |= request.flags;
+        let registered = state.sessions.get(&request.session_id).cloned();
+        let crypto = request.crypto.or(registered.as_deref());
+        let sealed = seal_request(header, request.body, crypto, request.encrypt)?;
+        sent(&sealed.message);
+        tracing::trace!(
+            command = ?request.body.command(),
+            message_id,
+            len = sealed.message.len(),
+            encrypted = request.encrypt,
+            "send"
+        );
+        let frame = sealed.into_frame();
+        if frame.len() > MAX_TRANSPORT_FRAME {
+            return Err(Error::InvalidInput(String::from("SMB frame larger than 16 MiB")));
+        }
+        state
+            .outgoing
+            .unbounded_send(Outgoing::Frame(frame))
+            .map_err(|_| Error::Closed(String::from("the connection's driver is not running")))?;
+        state.credits -= u32::from(charge);
+        state.next_message_id += u64::from(charge);
+        let (tx, rx) = if wait {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        state.pending.insert(message_id, Pending { tx, async_id: None });
+        Ok((message_id, rx))
+    }
+
+    /// Queues SMB2 CANCEL for an outstanding request ([MS-SMB2] 3.2.4.24): with the `AsyncId` of its interim
+    /// response when there was one, else with its `MessageId`. CANCEL consumes no credit and gets no response.
+    fn cancel(&self, message_id: u64, session_id: u64, encrypt: bool) {
+        let mut state = self.shared.lock();
+        if state.closed.is_some() {
+            return;
+        }
+        let Some(pending) = state.pending.get_mut(&message_id) else {
+            // Already answered.
+            return;
+        };
+        // Its response, if it comes, is no longer awaited.
+        pending.tx = None;
+        let async_id = pending.async_id;
+        let mut header = Header::new(Command::Cancel);
+        header.session_id = session_id;
+        header.message_id = message_id;
+        if let Some(async_id) = async_id {
+            header.flags |= HeaderFlags::ASYNC_COMMAND;
+            header.async_id = async_id;
+        }
+        let session = state.sessions.get(&session_id).cloned();
+        let encrypt = encrypt && session.as_ref().is_some_and(|s| s.encryption.is_some());
+        match seal_request(header, &RequestBody::Cancel, session.as_deref(), encrypt) {
+            Ok(sealed) => {
+                tracing::debug!(message_id, ?async_id, "cancel");
+                let _ = state.outgoing.unbounded_send(Outgoing::Frame(sealed.into_frame()));
+            }
+            Err(error) => tracing::debug!(%error, "cancel failed"),
+        }
+    }
+}
+
+/// Cancels a request whose response is no longer awaited.
+struct CancelOnDrop<'a> {
+    connection: &'a Connection,
+    message_id: u64,
+    session_id: u64,
+    encrypt: bool,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.connection.cancel(self.message_id, self.session_id, self.encrypt);
+        }
+    }
+}

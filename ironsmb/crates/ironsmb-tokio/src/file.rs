@@ -2,13 +2,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
 
+pub use ironsmb_connector::{DirectoryChanges, Metadata};
 use ironsmb_core::ReadCursor;
 pub use ironsmb_pdu::fscc::DirectoryEntry;
-use ironsmb_pdu::fscc::{
-    FileAttributes, FileInformationClass, FileNetworkOpenInformation, FileNotifyInformation, FileTime, InfoType,
-};
+use ironsmb_pdu::fscc::{FileInformationClass, FileNetworkOpenInformation, FileNotifyInformation, InfoType};
 use ironsmb_pdu::{
     ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, Command, CompletionFilter, CreateResponse,
     FileId, FlushRequest, IoctlFlags, IoctlRequest, LockElement, LockFlags, LockRequest, NtStatus, QueryDirectoryFlags,
@@ -27,86 +25,6 @@ const PIPELINE_DEPTH: usize = 4;
 const DIRECTORY_BUFFER: u32 = 65536;
 /// Output buffer of CHANGE_NOTIFY requests.
 const NOTIFY_BUFFER: u32 = 65536;
-
-/// Changes reported by one CHANGE_NOTIFY ([`File::change_notify`]).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct DirectoryChanges {
-    pub changes: Vec<FileNotifyInformation>,
-    /// More changes happened than the server could report (`STATUS_NOTIFY_ENUM_DIR`): list the directory
-    /// again to find out what changed.
-    pub overflow: bool,
-}
-
-/// Attributes, times and size of a file or directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Metadata {
-    pub creation_time: FileTime,
-    pub last_access_time: FileTime,
-    pub last_write_time: FileTime,
-    pub change_time: FileTime,
-    pub allocation_size: u64,
-    pub end_of_file: u64,
-    pub attributes: FileAttributes,
-}
-
-impl Metadata {
-    pub fn is_dir(&self) -> bool {
-        self.attributes.contains(FileAttributes::DIRECTORY)
-    }
-
-    pub fn is_file(&self) -> bool {
-        !self.is_dir()
-    }
-
-    /// Size in bytes.
-    pub fn len(&self) -> u64 {
-        self.end_of_file
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.end_of_file == 0
-    }
-
-    pub fn modified(&self) -> Option<SystemTime> {
-        self.last_write_time.to_system_time()
-    }
-
-    pub fn created(&self) -> Option<SystemTime> {
-        self.creation_time.to_system_time()
-    }
-
-    pub fn accessed(&self) -> Option<SystemTime> {
-        self.last_access_time.to_system_time()
-    }
-}
-
-impl From<&CreateResponse> for Metadata {
-    fn from(r: &CreateResponse) -> Self {
-        Self {
-            creation_time: r.creation_time,
-            last_access_time: r.last_access_time,
-            last_write_time: r.last_write_time,
-            change_time: r.change_time,
-            allocation_size: r.allocation_size,
-            end_of_file: r.end_of_file,
-            attributes: r.file_attributes,
-        }
-    }
-}
-
-impl From<FileNetworkOpenInformation> for Metadata {
-    fn from(i: FileNetworkOpenInformation) -> Self {
-        Self {
-            creation_time: i.creation_time,
-            last_access_time: i.last_access_time,
-            last_write_time: i.last_write_time,
-            change_time: i.change_time,
-            allocation_size: i.allocation_size,
-            end_of_file: i.end_of_file,
-            attributes: i.file_attributes,
-        }
-    }
-}
 
 /// A handle that can be copied into concurrent tasks.
 #[derive(Debug, Clone)]

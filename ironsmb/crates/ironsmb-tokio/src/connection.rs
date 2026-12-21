@@ -6,13 +6,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use ironsmb_connector::codec::{open_frame, seal_request, verify_response};
 use ironsmb_core::ReadCursor;
-use ironsmb_crypto::{EncryptionKey, Signer, transform_session_id};
 use ironsmb_pdu::fscc::OplockLevel;
 use ironsmb_pdu::oplock::{LeaseBreakAck, OplockBreak, OplockBreakRequest, OplockBreakResponse};
 use ironsmb_pdu::{
-    Command, FileId, FrameKind, Header, HeaderFlags, Message, NtStatus, RequestBody, ResponseBody,
-    UNSOLICITED_MESSAGE_ID, split_compound,
+    Command, FileId, Header, HeaderFlags, Message, NtStatus, RequestBody, ResponseBody, UNSOLICITED_MESSAGE_ID,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 use tokio::sync::{Notify, broadcast, oneshot};
@@ -35,13 +34,7 @@ const MAX_EARLY_BREAKS: usize = 32;
 const EARLY_BREAK_LIFETIME: Duration = Duration::from_secs(2);
 
 /// Keys of a session, shared with the reader task.
-#[derive(Debug)]
-pub(crate) struct SessionCrypto {
-    pub(crate) signer: Option<Signer>,
-    pub(crate) encryption: Option<EncryptionKey>,
-    pub(crate) decryption: Option<EncryptionKey>,
-    pub(crate) signing_required: bool,
-}
+pub(crate) use ironsmb_connector::codec::SessionCrypto;
 
 /// A decoded response.
 #[derive(Debug)]
@@ -556,27 +549,11 @@ impl Connection {
             header.flags |= HeaderFlags::ASYNC_COMMAND;
             header.async_id = async_id;
         }
-        let encryption = if encrypt {
-            session.as_ref().and_then(|s| s.encryption.clone())
-        } else {
-            None
-        };
-        let signer = match (&encryption, &session) {
-            (None, Some(s)) => s.signer.clone(),
-            _ => None,
-        };
-        if signer.is_some() {
-            header.flags |= HeaderFlags::SIGNED;
-        }
-        let mut message = RequestBody::Cancel.encode_request(&header)?;
-        if let Some(signer) = signer {
-            signer.sign(&mut message)?;
-        }
+        // A CANCEL is encrypted when the request was and the key is still known, signed otherwise.
+        let encrypt = encrypt && session.as_ref().is_some_and(|s| s.encryption.is_some());
         tracing::debug!(message_id, ?async_id, "cancel");
-        Ok(Some(match encryption {
-            Some(key) => key.encrypt(session_id, &message)?,
-            None => message,
-        }))
+        let sealed = seal_request(header, &RequestBody::Cancel, session.as_deref(), encrypt)?;
+        Ok(Some(sealed.into_frame()))
     }
 
     async fn encode_and_write(
@@ -601,40 +578,11 @@ impl Connection {
         header.tree_id = request.tree_id;
         header.flags |= request.flags;
 
-        let session = request.session;
-        let encryption = if request.encrypt {
-            Some(
-                session
-                    .and_then(|s| s.encryption.as_ref())
-                    .ok_or_else(|| Error::protocol("encryption required but the session has no key"))?,
-            )
-        } else {
-            None
-        };
-        let signer = match (encryption, session) {
-            (None, Some(s)) => s.signer.as_ref(),
-            _ => None,
-        };
-        if signer.is_some() {
-            header.flags |= HeaderFlags::SIGNED;
-        }
-
-        let mut message = request.body.encode_request(&header)?;
-        if let Some(signer) = signer {
-            signer.sign(&mut message)?;
-        }
-        sent(&message);
-        tracing::trace!(
-            ?command,
-            message_id,
-            len = message.len(),
-            encrypted = encryption.is_some(),
-            "send"
-        );
-        let frame = match encryption {
-            Some(key) => key.encrypt(request.session_id, &message)?,
-            None => message,
-        };
+        let encrypted = request.encrypt;
+        let sealed = seal_request(header, &request.body, request.session, request.encrypt)?;
+        sent(&sealed.message);
+        tracing::trace!(?command, message_id, len = sealed.message.len(), encrypted, "send");
+        let frame = sealed.into_frame();
         write_frame(writer, &frame).await.map_err(|e| {
             self.inner.close(format!("write failed: {e}"));
             Error::Io(e)
@@ -694,25 +642,15 @@ impl Inner {
     /// Handles one frame from the server; returns the break notifications it holds. An error closes the
     /// connection.
     fn dispatch(&self, frame: Vec<u8>) -> core::result::Result<Vec<OplockBreakResponse>, String> {
-        let (plain, encrypted) = match FrameKind::detect(&frame).map_err(|e| e.to_string())? {
-            FrameKind::Smb2 => (frame, false),
-            FrameKind::Transform => {
-                let session_id = transform_session_id(&frame).unwrap_or(0);
-                let key = self
-                    .lock_state()
-                    .sessions
-                    .get(&session_id)
-                    .and_then(|s| s.decryption.clone())
-                    .ok_or_else(|| format!("encrypted message for unknown session {session_id:#x}"))?;
-                let plain = key
-                    .decrypt(&frame)
-                    .map_err(|e| format!("cannot decrypt a message: {e}"))?;
-                (plain, true)
-            }
-            FrameKind::Compressed => return Err(String::from("compressed messages are not supported")),
-            FrameKind::Smb1 => return Err(String::from("the server answered with SMB1, which is not supported")),
-        };
-        let messages = split_compound(&plain).map_err(|e| e.to_string())?;
+        let opened = open_frame(frame, |session_id| {
+            self.lock_state()
+                .sessions
+                .get(&session_id)
+                .and_then(|s| s.decryption.clone())
+        })
+        .map_err(|e| e.to_string())?;
+        let encrypted = opened.encrypted;
+        let messages = opened.messages().map_err(|e| e.to_string())?;
         let mut breaks = Vec::new();
         for message in messages {
             self.dispatch_message(message, encrypted, &mut breaks);
@@ -742,31 +680,12 @@ impl Inner {
         }
 
         let session = self.lock_state().sessions.get(&header.session_id).cloned();
-        let signature_error = session.as_ref().and_then(|s| {
-            if encrypted {
-                return None;
-            }
-            if header.flags.contains(HeaderFlags::SIGNED) {
-                let signer = s.signer.as_ref()?;
-                if signer.verify(message) {
-                    None
-                } else {
-                    Some(String::from("invalid response signature"))
-                }
-            } else if s.signing_required
-                && !matches!(
-                    header.status,
-                    NtStatus::PENDING | NtStatus::USER_SESSION_DELETED | NtStatus::NETWORK_SESSION_EXPIRED
-                )
-                // Intermediate responses of a reauthentication are not signed.
-                && !(header.command == Command::SessionSetup as u16
-                    && header.status == NtStatus::MORE_PROCESSING_REQUIRED)
-            {
-                Some(String::from("unsigned response on a session that requires signing"))
-            } else {
-                None
-            }
-        });
+        let signature_error = verify_response(message, &header, session.as_deref(), encrypted)
+            .err()
+            .map(|e| match e {
+                ironsmb_connector::ConnectorError::Protocol(reason) => reason,
+                other => other.to_string(),
+            });
 
         let interim = header.status == NtStatus::PENDING && header.is_async();
         let pending = {

@@ -1,7 +1,9 @@
-//! The `\PIPE\srvsvc` named pipe on `IPC$`: DCE/RPC with the one call clients use to list shares,
-//! `NetrShareEnum` ([MS-SRVS] 3.1.4.8), at information level 1.
+//! Named pipes on `IPC$`. The server serves `\PIPE\srvsvc` itself (DCE/RPC with the one call clients use to
+//! list shares, `NetrShareEnum` ([MS-SRVS] 3.1.4.8), at information level 1), and any pipe given to
+//! [`ServerConfig::with_pipe`](crate::ServerConfig::with_pipe).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use ironsmb_pdu::rpc::{
     MAX_FRAGMENT, NCA_S_OP_RNG_ERROR, NCA_S_PROTO_ERROR, NDR, NetShareEnumRequest, NetShareEnumResponse,
@@ -16,14 +18,75 @@ const ABSTRACT_SYNTAX_NOT_SUPPORTED: u16 = 1;
 /// Bind rejection reason: proposed transfer syntaxes not supported.
 const TRANSFER_SYNTAXES_NOT_SUPPORTED: u16 = 2;
 
-/// Pipe names the server serves.
-pub(crate) fn is_known(name: &str) -> bool {
+/// A named pipe served by the test server (message mode): what clients write reaches [`PipeHandler::write`],
+/// and reads return the messages of [`PipeHandler::next_message`], in parts when a read is too small.
+pub trait PipeHandler: Send {
+    /// Takes what the client wrote (one WRITE, or the input of `FSCTL_PIPE_TRANSCEIVE`).
+    fn write(&mut self, data: &[u8]);
+    /// The next message for the client, if one is ready.
+    fn next_message(&mut self) -> Option<Vec<u8>>;
+}
+
+/// Makes the handler of each open of a pipe.
+pub type PipeFactory = Arc<dyn Fn() -> Box<dyn PipeHandler> + Send + Sync>;
+
+/// A pipe that answers each write with the same bytes, as one message.
+#[derive(Debug, Default)]
+pub struct EchoPipe {
+    messages: VecDeque<Vec<u8>>,
+}
+
+impl PipeHandler for EchoPipe {
+    fn write(&mut self, data: &[u8]) {
+        self.messages.push_back(data.to_vec());
+    }
+
+    fn next_message(&mut self) -> Option<Vec<u8>> {
+        self.messages.pop_front()
+    }
+}
+
+/// `name` without a leading `\PIPE\`.
+pub(crate) fn bare_name(name: &str) -> &str {
     let name = name.trim_start_matches('\\');
-    let name = name
-        .get(..5)
+    name.get(..5)
         .filter(|p| p.eq_ignore_ascii_case("PIPE\\"))
-        .map_or(name, |_| name.get(5..).unwrap_or_default());
-    name.eq_ignore_ascii_case("srvsvc")
+        .map_or(name, |_| name.get(5..).unwrap_or_default())
+}
+
+/// Pipe names the server serves itself.
+pub(crate) fn is_known(name: &str) -> bool {
+    bare_name(name).eq_ignore_ascii_case("srvsvc")
+}
+
+/// An open pipe: its handler and the rest of a message read in parts.
+pub(crate) struct OpenPipe {
+    handler: Box<dyn PipeHandler>,
+    current: Option<Vec<u8>>,
+}
+
+impl OpenPipe {
+    pub(crate) fn new(handler: Box<dyn PipeHandler>) -> Self {
+        Self { handler, current: None }
+    }
+
+    pub(crate) fn write(&mut self, data: &[u8]) {
+        self.handler.write(data);
+    }
+
+    /// Reads up to `max` bytes of the next message; `true` when the message has more (`STATUS_BUFFER_OVERFLOW`).
+    pub(crate) fn read(&mut self, max: usize) -> Option<(Vec<u8>, bool)> {
+        let mut message = match self.current.take() {
+            Some(message) => message,
+            None => self.handler.next_message()?,
+        };
+        if message.len() > max {
+            let rest = message.split_off(max);
+            self.current = Some(rest);
+            return Some((message, true));
+        }
+        Some((message, false))
+    }
 }
 
 /// State of an open srvsvc pipe. Every PDU the server writes is one pipe message.
@@ -35,6 +98,16 @@ pub(crate) struct SrvsvcPipe {
     max_xmit: u16,
     /// Stub of a fragmented request being received.
     request: Vec<u8>,
+}
+
+impl PipeHandler for SrvsvcPipe {
+    fn write(&mut self, data: &[u8]) {
+        self.take(data);
+    }
+
+    fn next_message(&mut self) -> Option<Vec<u8>> {
+        self.output.pop_front()
+    }
 }
 
 impl SrvsvcPipe {
@@ -50,7 +123,7 @@ impl SrvsvcPipe {
     }
 
     /// Takes PDUs written by the client; answers each complete one.
-    pub(crate) fn write(&mut self, data: &[u8]) {
+    fn take(&mut self, data: &[u8]) {
         self.input.extend_from_slice(data);
         while let Some(len) = Pdu::frame_len(&self.input)
             && self.input.len() >= len
@@ -73,17 +146,6 @@ impl SrvsvcPipe {
                 }
             }
         }
-    }
-
-    /// Reads up to `max` bytes of the next message; `true` when the message has more (`STATUS_BUFFER_OVERFLOW`).
-    pub(crate) fn read(&mut self, max: usize) -> Option<(Vec<u8>, bool)> {
-        let message = self.output.front_mut()?;
-        if message.len() > max {
-            let rest = message.split_off(max);
-            let head = std::mem::replace(message, rest);
-            return Some((head, true));
-        }
-        self.output.pop_front().map(|m| (m, false))
     }
 
     fn handle(&mut self, pdu: Pdu) -> Vec<Pdu> {
@@ -208,8 +270,8 @@ mod tests {
 
     #[test]
     fn long_messages_are_read_in_parts() {
-        let mut pipe = SrvsvcPipe::new(Vec::new());
-        pipe.output.push_back(vec![1; 10]);
+        let mut pipe = OpenPipe::new(Box::new(EchoPipe::default()));
+        pipe.write(&[1; 10]);
         assert_eq!(pipe.read(4), Some((vec![1; 4], true)));
         assert_eq!(pipe.read(4), Some((vec![1; 4], true)));
         assert_eq!(pipe.read(4), Some((vec![1; 2], false)));

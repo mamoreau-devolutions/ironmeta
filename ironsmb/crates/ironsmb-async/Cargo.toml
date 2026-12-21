@@ -1,0 +1,34 @@
+[package]
+name = "ironsmb-async"
+version = "0.1.0"
+readme = "README.md"
+description = "Runtime-agnostic async SMB2/SMB3 client over futures I/O: any runtime, and the browser"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["smb", "smb2", "smb3", "async", "wasm"]
+categories = ["network-programming", "filesystem", "wasm"]
+
+[lib]
+doctest = false
+
+[dependencies]
+ironsmb-core = { workspace = true }
+ironsmb-pdu = { workspace = true } # public
+ironsmb-crypto = { workspace = true } # public
+ironsmb-connector = { workspace = true } # public
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] } # public
+futures-channel = { version = "0.3", default-features = false, features = ["std"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+ironsmb-server = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+sha1 = "0.11"
+base64 = "0.23"
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

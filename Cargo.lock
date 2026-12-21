@@ -1552,6 +1552,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironsmb-async"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "futures-channel",
+ "futures-util",
+ "ironsmb-connector",
+ "ironsmb-core",
+ "ironsmb-crypto",
+ "ironsmb-pdu",
+ "ironsmb-server",
+ "sha1",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ironsmb-cli"
 version = "0.1.0"
 dependencies = [

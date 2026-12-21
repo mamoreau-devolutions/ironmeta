@@ -1,0 +1,252 @@
+//! The futures client against the in-process test server: over TCP and over a WebSocket through a
+//! `/jet/fwd/tcp` stand-in, with every dialect, signing and encryption, files and named pipes.
+
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+mod common;
+
+use common::{Fixture, SHARE, WsClient, credentials, pattern, start_gateway};
+use futures_util::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use ironsmb_async::pdu::{Dialect, NtStatus};
+use ironsmb_async::{Client, ClientConfig, EncryptionMode, NoNetwork, OpenOptions, Tree};
+
+async fn exercise_files(tree: &Tree, seed: u8) {
+    // Several requests in flight, larger than one READ or WRITE of a small-MTU dialect.
+    let data = pattern(300_000, seed);
+    tree.create_directory_all("dir/sub").await.unwrap();
+    tree.write_file("dir/sub/file.bin", &data).await.unwrap();
+    assert_eq!(tree.read_file("dir/sub/file.bin").await.unwrap(), data);
+    assert_eq!(tree.metadata("dir/sub/file.bin").await.unwrap().end_of_file, 300_000);
+
+    tree.rename("dir/sub/file.bin", "dir/moved.bin", false).await.unwrap();
+    assert!(!tree.exists("dir/sub/file.bin").await.unwrap());
+    let names: Vec<String> = tree
+        .list_directory("dir")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.file_name)
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names.contains(&String::from("moved.bin")) && names.contains(&String::from("sub")));
+
+    // An open handle: write in the middle, truncate, read back.
+    let file = tree
+        .open("dir/moved.bin", &OpenOptions::new().read(true).write(true))
+        .await
+        .unwrap();
+    assert_eq!(file.write_at(10, b"hello").await.unwrap(), 5);
+    file.set_len(20).await.unwrap();
+    let mut expected = data[..20].to_vec();
+    expected[10..15].copy_from_slice(b"hello");
+    assert_eq!(file.read_to_end().await.unwrap(), expected);
+    file.flush().await.unwrap();
+    file.close().await.unwrap();
+
+    tree.remove_file("dir/moved.bin").await.unwrap();
+    tree.remove_directory("dir/sub").await.unwrap();
+    tree.remove_directory("dir").await.unwrap();
+    let error = tree.metadata("dir").await.unwrap_err();
+    assert!(error.is_not_found(), "{error}");
+}
+
+#[tokio::test]
+async fn every_dialect_over_tcp() {
+    let fixture = Fixture::start().await;
+    for (i, dialect) in Dialect::ALL.into_iter().enumerate() {
+        let config = ClientConfig::default().with_dialect_range(dialect, dialect);
+        let tree = fixture.tree(config).await;
+        assert_eq!(tree.session().client().dialect(), dialect);
+        exercise_files(&tree, u8::try_from(i).unwrap()).await;
+        tree.session().client().echo().await.unwrap();
+        let session = tree.session().clone();
+        tree.disconnect().await.unwrap();
+        session.logoff().await.unwrap();
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn encrypted_and_signed_sessions() {
+    let fixture = Fixture::with_config(ServerConfigExt::signing).await;
+    for dialect in [Dialect::SMB_3_0, Dialect::SMB_3_0_2, Dialect::SMB_3_1_1] {
+        let config = ClientConfig {
+            encryption: EncryptionMode::Required,
+            ..ClientConfig::default().with_dialect_range(dialect, dialect)
+        };
+        let tree = fixture.tree(config).await;
+        assert!(tree.is_encrypted());
+        exercise_files(&tree, 7).await;
+    }
+    // Signed, not encrypted.
+    let config = ClientConfig {
+        require_signing: true,
+        ..ClientConfig::default()
+    };
+    let tree = fixture.tree(config).await;
+    assert!(!tree.is_encrypted());
+    assert!(tree.session().info().signing_required);
+    exercise_files(&tree, 9).await;
+    fixture.shutdown().await;
+}
+
+/// Helpers on the server configuration.
+trait ServerConfigExt {
+    fn signing(self) -> Self;
+}
+
+impl ServerConfigExt for ironsmb_server::ServerConfig {
+    fn signing(mut self) -> Self {
+        self.require_signing = true;
+        self
+    }
+}
+
+#[tokio::test]
+async fn wrong_password_fails() {
+    let fixture = Fixture::start().await;
+    let client = fixture.client(ClientConfig::default()).await;
+    let mut bad = credentials();
+    bad.password = String::from("not it");
+    let error = client.authenticate(&bad, &NoNetwork).await.unwrap_err();
+    assert_eq!(error.status(), Some(NtStatus::LOGON_FAILURE), "{error}");
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn named_pipes() {
+    let fixture = Fixture::start().await;
+    for encryption in [EncryptionMode::Auto, EncryptionMode::Required] {
+        let config = ClientConfig {
+            encryption,
+            ..ClientConfig::default()
+        };
+        let ipc = fixture.session(config).await.tree_connect("IPC$").await.unwrap();
+
+        // Transact: one message in, the same message out, also when larger than the transact size.
+        let pipe = ipc.open_pipe("echo").await.unwrap();
+        assert_eq!(pipe.transact(b"ping").await.unwrap(), b"ping");
+        let big = pattern(200_000, 3);
+        assert_eq!(pipe.transact(&big).await.unwrap(), big);
+
+        // Write and read, message by message.
+        pipe.write_all(b"one").await.unwrap();
+        pipe.write_all(b"two").await.unwrap();
+        assert_eq!(pipe.read_message().await.unwrap(), b"one");
+        assert_eq!(pipe.read(2).await.unwrap(), b"tw");
+        assert_eq!(pipe.read(10).await.unwrap(), b"o");
+        pipe.close().await.unwrap();
+
+        // As a byte stream.
+        let mut stream = ipc.open_pipe("\\PIPE\\echo").await.unwrap();
+        stream.write_all(b"stream bytes").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut back = [0u8; 12];
+        stream.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"stream bytes");
+        stream.close().await.unwrap();
+
+        // srvsvc answers a bind (the shape of a DCE/RPC bind_ack).
+        let srvsvc = ipc.open_pipe("srvsvc").await.unwrap();
+        let reply = srvsvc.transact(&srvsvc_bind()).await.unwrap();
+        assert_eq!(&reply[..3], &[5, 0, 12], "bind_ack");
+        srvsvc.close().await.unwrap();
+
+        let error = ipc.open_pipe("nothere").await.unwrap_err();
+        assert!(error.is_not_found(), "{error}");
+    }
+    fixture.shutdown().await;
+}
+
+/// A DCE/RPC bind to srvsvc 3.0 with NDR.
+fn srvsvc_bind() -> Vec<u8> {
+    let srvsvc: [u8; 16] = [
+        0xC8, 0x4F, 0x32, 0x4B, 0x70, 0x16, 0xD3, 0x01, 0x12, 0x78, 0x5A, 0x47, 0xBF, 0x6E, 0xE1, 0x88,
+    ];
+    let ndr: [u8; 16] = [
+        0x04, 0x5D, 0x88, 0x8A, 0xEB, 0x1C, 0xC9, 0x11, 0x9F, 0xE8, 0x08, 0x00, 0x2B, 0x10, 0x48, 0x60,
+    ];
+    let mut pdu = vec![5, 0, 11, 3, 0x10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+    pdu.extend_from_slice(&4280u16.to_le_bytes());
+    pdu.extend_from_slice(&4280u16.to_le_bytes());
+    pdu.extend_from_slice(&0u32.to_le_bytes());
+    pdu.extend_from_slice(&[1, 0, 0, 0]);
+    pdu.extend_from_slice(&[0, 0, 1, 0]);
+    pdu.extend_from_slice(&srvsvc);
+    pdu.extend_from_slice(&[3, 0, 0, 0]);
+    pdu.extend_from_slice(&ndr);
+    pdu.extend_from_slice(&[2, 0, 0, 0]);
+    let len = u16::try_from(pdu.len()).unwrap();
+    pdu[8..10].copy_from_slice(&len.to_le_bytes());
+    pdu
+}
+
+#[tokio::test]
+async fn through_a_websocket_gateway() {
+    let fixture = Fixture::start().await;
+    // Messages from the gateway are cut at odd sizes: their boundaries carry no meaning.
+    let (gateway, stats) = start_gateway(fixture.addr(), 1000).await;
+    let ws = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000001?token=t")
+        .await
+        .unwrap();
+    let config = ClientConfig {
+        encryption: EncryptionMode::Required,
+        ..ClientConfig::default()
+    };
+    let (client, driver) = Client::connect(ws, "localhost", config).await.unwrap();
+    let driver = tokio::spawn(driver);
+    let session = client.authenticate(&credentials(), &NoNetwork).await.unwrap();
+    let tree = session.tree_connect(SHARE).await.unwrap();
+    exercise_files(&tree, 11).await;
+    let ipc = session.tree_connect("IPC$").await.unwrap();
+    let pipe = ipc.open_pipe("echo").await.unwrap();
+    assert_eq!(pipe.transact(b"over the gateway").await.unwrap(), b"over the gateway");
+    assert_eq!(stats.sessions.load(core::sync::atomic::Ordering::SeqCst), 1);
+
+    client.connection().close();
+    driver.await.unwrap().unwrap();
+    assert!(client.echo().await.is_err());
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropped_handles_are_closed_and_requests_cancelled() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.write_file("locked.bin", &[0; 100]).await.unwrap();
+    let a = tree
+        .open("locked.bin", &OpenOptions::new().read(true).write(true))
+        .await
+        .unwrap();
+    let b = tree
+        .open("locked.bin", &OpenOptions::new().read(true).write(true))
+        .await
+        .unwrap();
+    a.lock(0, 10, true).await.unwrap();
+    // b waits for the lock; dropping the wait cancels it on the server.
+    let wait = b.lock(0, 10, true);
+    let timed_out = tokio::time::timeout(core::time::Duration::from_millis(200), wait).await;
+    assert!(timed_out.is_err());
+    a.unlock(0, 10).await.unwrap();
+    // b can lock now: its cancelled request did not take the range.
+    b.lock(0, 10, true).await.unwrap();
+    b.unlock(0, 10).await.unwrap();
+    drop(a);
+    drop(b);
+    // The drops sent CLOSEs: the file can be deleted (delete-on-close needs no other open to keep it).
+    tree.remove_file("locked.bin").await.unwrap();
+    assert!(!tree.exists("locked.bin").await.unwrap());
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn connection_end_fails_requests() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    fixture.shutdown().await;
+    let error = tree.list_directory("").await.unwrap_err();
+    assert!(
+        matches!(error, ironsmb_async::Error::Closed(_) | ironsmb_async::Error::Io(_)),
+        "{error}"
+    );
+}

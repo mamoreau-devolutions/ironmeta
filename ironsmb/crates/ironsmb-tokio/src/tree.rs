@@ -3,13 +3,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ironsmb_connector::normalize_share_path;
+pub use ironsmb_connector::OpenOptions;
+use ironsmb_connector::{new_lease_key, normalize_share_path};
 use ironsmb_pdu::durable::{
     DurableReconnectV2, DurableRequestV2, DurableResponseV2, durable_reconnect_v1, durable_request_v1,
 };
 use ironsmb_pdu::fscc::{
-    AccessMask, CreateDisposition, CreateOptions, FileAttributes, FileFsFullSizeInformation, FileRenameInformation,
-    FsInformationClass, ImpersonationLevel, InfoType, OplockLevel, ShareAccess,
+    AccessMask, FileFsFullSizeInformation, FileRenameInformation, FsInformationClass, ImpersonationLevel, InfoType,
+    OplockLevel,
 };
 use ironsmb_pdu::oplock::{LeaseContext, LeaseKey, LeaseState};
 use ironsmb_pdu::{
@@ -19,149 +20,8 @@ use ironsmb_pdu::{
 
 use crate::client::Session;
 use crate::file::{DirectoryChanges, DirectoryEntry, File, Metadata};
-use crate::oplock::{Caching, OpenRecord, new_lease_key};
+use crate::oplock::{Caching, OpenRecord};
 use crate::{Error, Result};
-
-/// How to open a file or directory, in the style of [`std::fs::OpenOptions`].
-#[derive(Debug, Clone)]
-pub struct OpenOptions {
-    pub access: AccessMask,
-    pub share: ShareAccess,
-    pub disposition: CreateDisposition,
-    pub options: CreateOptions,
-    pub attributes: FileAttributes,
-    /// Oplock to ask for ([`OpenOptions::oplock`]).
-    pub oplock: OplockLevel,
-    /// Lease to ask for ([`OpenOptions::lease`]), which takes precedence over `oplock` when the server supports
-    /// leases.
-    pub lease: Option<(LeaseKey, LeaseState)>,
-    /// Asks for a durable handle ([`OpenOptions::durable`]).
-    pub durable: bool,
-}
-
-impl Default for OpenOptions {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl OpenOptions {
-    /// Opens an existing file for nothing but attributes; add access with the builder methods.
-    pub fn new() -> Self {
-        Self {
-            access: AccessMask::FILE_READ_ATTRIBUTES | AccessMask::SYNCHRONIZE,
-            share: ShareAccess::READ | ShareAccess::WRITE | ShareAccess::DELETE,
-            disposition: CreateDisposition::OPEN,
-            options: CreateOptions::empty(),
-            attributes: FileAttributes::empty(),
-            oplock: OplockLevel::NONE,
-            lease: None,
-            durable: false,
-        }
-    }
-
-    /// Asks for a durable handle: one the server keeps for a while when the connection breaks, so that
-    /// [`Tree::reconnect`] can reopen it on a new connection ([MS-SMB2] 3.2.4.3.5). Servers only make durable
-    /// the opens that hold a batch oplock or a lease with handle caching: ask for one too.
-    /// [`File::durable_handle`] tells whether the server granted it.
-    pub fn durable(mut self, durable: bool) -> Self {
-        self.durable = durable;
-        self
-    }
-
-    /// Asks for an oplock: `BATCH`, `EXCLUSIVE` or `II`. The server may grant less; see [`File::caching`].
-    pub fn oplock(mut self, level: OplockLevel) -> Self {
-        self.oplock = level;
-        self
-    }
-
-    /// Asks for a lease with a new random key, which every open made with these options shares. Leases need
-    /// SMB 2.1 or later and a server that supports them; otherwise the `oplock` is asked for instead.
-    pub fn lease(self, state: LeaseState) -> Self {
-        self.lease_with_key(new_lease_key(), state)
-    }
-
-    /// Asks for a lease with the given key: opens of a file with the same key share one lease.
-    pub fn lease_with_key(mut self, key: LeaseKey, state: LeaseState) -> Self {
-        self.lease = Some((key, state));
-        self
-    }
-
-    /// Read access (data, attributes and extended attributes).
-    pub fn read(mut self, read: bool) -> Self {
-        let rights = AccessMask::FILE_READ_DATA | AccessMask::FILE_READ_EA | AccessMask::READ_CONTROL;
-        self.access.set(rights, read);
-        self
-    }
-
-    /// Write access (data, append, attributes and extended attributes).
-    pub fn write(mut self, write: bool) -> Self {
-        let rights = AccessMask::FILE_WRITE_DATA
-            | AccessMask::FILE_APPEND_DATA
-            | AccessMask::FILE_WRITE_ATTRIBUTES
-            | AccessMask::FILE_WRITE_EA;
-        self.access.set(rights, write);
-        self
-    }
-
-    /// Delete access (needed to rename or delete).
-    pub fn delete(mut self, delete: bool) -> Self {
-        self.access.set(AccessMask::DELETE, delete);
-        self
-    }
-
-    /// Creates the file when it does not exist.
-    pub fn create(mut self, create: bool) -> Self {
-        if create {
-            self.disposition = match self.disposition {
-                CreateDisposition::OVERWRITE | CreateDisposition::OVERWRITE_IF => CreateDisposition::OVERWRITE_IF,
-                CreateDisposition::CREATE => CreateDisposition::CREATE,
-                _ => CreateDisposition::OPEN_IF,
-            };
-        }
-        self
-    }
-
-    /// Fails when the file exists.
-    pub fn create_new(mut self, create_new: bool) -> Self {
-        if create_new {
-            self.disposition = CreateDisposition::CREATE;
-        }
-        self
-    }
-
-    /// Truncates the file when it exists.
-    pub fn truncate(mut self, truncate: bool) -> Self {
-        if truncate {
-            self.disposition = match self.disposition {
-                CreateDisposition::OPEN_IF | CreateDisposition::OVERWRITE_IF => CreateDisposition::OVERWRITE_IF,
-                _ => CreateDisposition::OVERWRITE,
-            };
-        }
-        self
-    }
-
-    /// Opens (or creates) a directory instead of a file.
-    pub fn directory(mut self, directory: bool) -> Self {
-        self.options.set(CreateOptions::DIRECTORY_FILE, directory);
-        self.options.set(CreateOptions::NON_DIRECTORY_FILE, !directory);
-        self
-    }
-
-    /// Deletes the file or directory when the last handle closes.
-    pub fn delete_on_close(mut self, delete: bool) -> Self {
-        self.options.set(CreateOptions::DELETE_ON_CLOSE, delete);
-        if delete {
-            self.access |= AccessMask::DELETE;
-        }
-        self
-    }
-
-    pub fn share(mut self, share: ShareAccess) -> Self {
-        self.share = share;
-        self
-    }
-}
 
 #[derive(Debug)]
 struct TreeInner {

@@ -39,6 +39,7 @@ ironsmb-pdu = { path = "ironsmb/crates/ironsmb-pdu", version = "0.1.0" }
 ironsmb-crypto = { path = "ironsmb/crates/ironsmb-crypto", version = "0.1.0" }
 ironsmb-connector = { path = "ironsmb/crates/ironsmb-connector", version = "0.1.0", default-features = false }
 ironsmb-tokio = { path = "ironsmb/crates/ironsmb-tokio", version = "0.1.0", default-features = false }
+ironsmb-async = { path = "ironsmb/crates/ironsmb-async", version = "0.1.0" }
 ironsmb-server = { path = "ironsmb/crates/ironsmb-server", version = "0.1.0" }
 ironsmb = { path = "ironsmb/crates/ironsmb", version = "0.1.0", default-features = false }
 

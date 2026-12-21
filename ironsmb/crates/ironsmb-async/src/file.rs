@@ -1,0 +1,415 @@
+//! Open files and directories.
+
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use futures_util::future::try_join_all;
+use ironsmb_connector::{DirectoryChanges, Metadata};
+use ironsmb_core::ReadCursor;
+use ironsmb_pdu::fscc::{
+    DirectoryEntry, FileInformationClass, FileNetworkOpenInformation, FileNotifyInformation, InfoType,
+};
+use ironsmb_pdu::{
+    ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, Command, CompletionFilter, CreateResponse,
+    FileId, FlushRequest, IoctlFlags, IoctlRequest, LockElement, LockFlags, LockRequest, NtStatus, QueryDirectoryFlags,
+    QueryDirectoryRequest, QueryInfoRequest, ReadRequest, RequestBody, ResponseBody, SetInfoRequest, WriteFlags,
+    WriteRequest,
+};
+
+use crate::tree::Tree;
+use crate::{Error, Result};
+
+/// Concurrent requests used by [`File::read_to_end`] and [`File::write_all_at`].
+const PIPELINE_DEPTH: usize = 4;
+/// Output buffer of QUERY_DIRECTORY requests.
+const DIRECTORY_BUFFER: u32 = 65536;
+/// Output buffer of CHANGE_NOTIFY requests.
+const NOTIFY_BUFFER: u32 = 65536;
+
+/// An open file, directory or named pipe.
+///
+/// Close it with [`File::close`]; a file dropped while open is closed without waiting for the answer.
+#[derive(Debug)]
+pub struct File {
+    tree: Tree,
+    file_id: FileId,
+    metadata: Metadata,
+    closed: AtomicBool,
+}
+
+/// A READ result: the data, and whether a message-mode pipe has more of the same message
+/// (`STATUS_BUFFER_OVERFLOW`).
+#[derive(Debug)]
+pub(crate) struct ReadResult {
+    pub(crate) data: Vec<u8>,
+    pub(crate) more: bool,
+}
+
+impl File {
+    pub(crate) fn new(tree: Tree, response: &CreateResponse) -> Self {
+        Self {
+            tree,
+            file_id: response.file_id,
+            metadata: Metadata::from(response),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn file_id(&self) -> FileId {
+        self.file_id
+    }
+
+    pub fn tree(&self) -> &Tree {
+        &self.tree
+    }
+
+    /// Metadata returned when the file was opened.
+    pub fn open_metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    pub(crate) async fn read_raw(&self, offset: u64, len: u32) -> Result<ReadResult> {
+        let len = len.clamp(1, self.tree.session().client().limits().max_read);
+        let request = RequestBody::Read(ReadRequest {
+            length: len,
+            offset,
+            file_id: self.file_id,
+            ..ReadRequest::default()
+        });
+        let response = self.tree.send(&request, len as usize).await?;
+        match response.body {
+            ResponseBody::Read(body) => Ok(ReadResult {
+                data: body.data,
+                more: response.header.status == NtStatus::BUFFER_OVERFLOW,
+            }),
+            ResponseBody::Error(_)
+                if matches!(response.header.status, NtStatus::END_OF_FILE | NtStatus::PIPE_BROKEN) =>
+            {
+                Ok(ReadResult {
+                    data: Vec::new(),
+                    more: false,
+                })
+            }
+            _ => Err(Error::Status {
+                command: Command::Read,
+                status: response.header.status,
+            }),
+        }
+    }
+
+    /// Reads up to `len` bytes at `offset` in one request (at most the negotiated read size). Returns an empty
+    /// vector at the end of the file.
+    pub async fn read_at(&self, offset: u64, len: u32) -> Result<Vec<u8>> {
+        Ok(self.read_raw(offset, len).await?.data)
+    }
+
+    /// Reads the file from `offset` to its end, with several requests in flight.
+    pub async fn read_to_end_from(&self, mut offset: u64) -> Result<Vec<u8>> {
+        let chunk = u64::from(self.tree.session().client().limits().max_read);
+        let size = self.metadata().await?.end_of_file;
+        let mut out = Vec::with_capacity(usize::try_from(size.saturating_sub(offset)).unwrap_or(0));
+        while offset < size {
+            let starts: Vec<u64> = (0..PIPELINE_DEPTH as u64)
+                .map(|i| offset + i * chunk)
+                .take_while(|start| *start < size)
+                .collect();
+            let reads = starts.iter().map(|&start| {
+                let len = u32::try_from((size - start).min(chunk)).unwrap_or(u32::MAX);
+                self.read_at(start, len)
+            });
+            let results = try_join_all(reads).await?;
+            for (start, data) in starts.into_iter().zip(results) {
+                if start != offset {
+                    break;
+                }
+                let short = (data.len() as u64) < chunk.min(size - start);
+                offset += data.len() as u64;
+                out.extend_from_slice(&data);
+                if short {
+                    return Ok(out);
+                }
+            }
+        }
+        // The file may have grown since the size was queried.
+        loop {
+            let data = self.read_at(offset, u32::try_from(chunk).unwrap_or(u32::MAX)).await?;
+            if data.is_empty() {
+                return Ok(out);
+            }
+            offset += data.len() as u64;
+            out.extend_from_slice(&data);
+        }
+    }
+
+    /// Reads the whole file.
+    pub async fn read_to_end(&self) -> Result<Vec<u8>> {
+        self.read_to_end_from(0).await
+    }
+
+    /// Writes up to the negotiated write size at `offset` in one request; returns the bytes written.
+    pub async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        let max = self.tree.session().client().limits().max_write as usize;
+        let data = data.get(..data.len().min(max)).unwrap_or(data);
+        let request = RequestBody::Write(WriteRequest {
+            offset,
+            file_id: self.file_id,
+            remaining_bytes: 0,
+            flags: WriteFlags::empty(),
+            data: data.to_vec(),
+        });
+        let response = self.tree.send(&request, data.len()).await?.check(Command::Write)?;
+        match response.body {
+            ResponseBody::Write(body) => Ok(body.count as usize),
+            _ => Err(Error::protocol("unexpected WRITE response")),
+        }
+    }
+
+    /// Writes all of `data` at `offset`, with several requests in flight.
+    pub async fn write_all_at(&self, offset: u64, data: &[u8]) -> Result<()> {
+        let chunk = self.tree.session().client().limits().max_write as usize;
+        let pieces: Vec<(usize, &[u8])> = data.chunks(chunk).enumerate().map(|(i, c)| (i * chunk, c)).collect();
+        for window in pieces.chunks(PIPELINE_DEPTH) {
+            let writes = window.iter().map(|&(start, piece)| async move {
+                let mut done = 0;
+                while done < piece.len() {
+                    let rest = piece.get(done..).unwrap_or_default();
+                    let n = self.write_at(offset + (start + done) as u64, rest).await?;
+                    if n == 0 {
+                        return Err(Error::protocol("the server wrote zero bytes"));
+                    }
+                    done += n;
+                }
+                Ok(())
+            });
+            try_join_all(writes).await?;
+        }
+        Ok(())
+    }
+
+    /// Flushes cached data to stable storage on the server.
+    pub async fn flush(&self) -> Result<()> {
+        let request = RequestBody::Flush(FlushRequest { file_id: self.file_id });
+        self.tree.send(&request, 0).await?.check(Command::Flush)?;
+        Ok(())
+    }
+
+    /// Sends one LOCK request ([MS-SMB2] 3.2.4.19).
+    pub async fn lock_ranges(&self, locks: &[LockElement]) -> Result<()> {
+        let request = RequestBody::Lock(LockRequest {
+            lock_sequence: 0,
+            file_id: self.file_id,
+            locks: locks.to_vec(),
+        });
+        self.tree.send(&request, 0).await?.check(Command::Lock)?;
+        Ok(())
+    }
+
+    /// Locks a byte range, waiting for conflicting locks to go; dropping the future cancels the wait.
+    pub async fn lock(&self, offset: u64, length: u64, exclusive: bool) -> Result<()> {
+        let flags = if exclusive {
+            LockFlags::EXCLUSIVE_LOCK
+        } else {
+            LockFlags::SHARED_LOCK
+        };
+        self.lock_ranges(&[LockElement { offset, length, flags }]).await
+    }
+
+    /// Releases a range locked by this handle.
+    pub async fn unlock(&self, offset: u64, length: u64) -> Result<()> {
+        self.lock_ranges(&[LockElement {
+            offset,
+            length,
+            flags: LockFlags::UNLOCK,
+        }])
+        .await
+    }
+
+    /// Sends a QUERY_INFO request and returns the output buffer.
+    pub async fn query_info(&self, info_type: InfoType, class: u8, output_buffer_length: u32) -> Result<Vec<u8>> {
+        let request = RequestBody::QueryInfo(QueryInfoRequest {
+            info_type,
+            file_info_class: class,
+            output_buffer_length,
+            input: Vec::new(),
+            additional_information: 0,
+            flags: 0,
+            file_id: self.file_id,
+        });
+        let response = self.tree.send(&request, output_buffer_length as usize).await?;
+        match response.body {
+            ResponseBody::QueryInfo(body) => Ok(body.buffer),
+            _ => Err(Error::Status {
+                command: Command::QueryInfo,
+                status: response.header.status,
+            }),
+        }
+    }
+
+    /// Sends a SET_INFO request.
+    pub async fn set_info(&self, info_type: InfoType, class: u8, buffer: Vec<u8>) -> Result<()> {
+        let size = buffer.len();
+        let request = RequestBody::SetInfo(SetInfoRequest {
+            info_type,
+            file_info_class: class,
+            additional_information: 0,
+            file_id: self.file_id,
+            buffer,
+        });
+        self.tree.send(&request, size).await?.check(Command::SetInfo)?;
+        Ok(())
+    }
+
+    /// Current attributes, times and size.
+    pub async fn metadata(&self) -> Result<Metadata> {
+        let buffer = self
+            .query_info(InfoType::FILE, FileInformationClass::NETWORK_OPEN.0, 56)
+            .await?;
+        Ok(FileNetworkOpenInformation::decode(&mut ReadCursor::new(&buffer))?.into())
+    }
+
+    /// Truncates or extends the file.
+    pub async fn set_len(&self, len: u64) -> Result<()> {
+        self.set_info(
+            InfoType::FILE,
+            FileInformationClass::END_OF_FILE.0,
+            len.to_le_bytes().to_vec(),
+        )
+        .await
+    }
+
+    /// Marks the file for deletion when the last handle closes (needs delete access).
+    pub async fn set_delete_on_close(&self, delete: bool) -> Result<()> {
+        self.set_info(
+            InfoType::FILE,
+            FileInformationClass::DISPOSITION.0,
+            vec![u8::from(delete)],
+        )
+        .await
+    }
+
+    /// Sends an FSCTL and returns its output.
+    pub async fn fsctl(&self, ctl_code: u32, input: Vec<u8>, max_output: u32) -> Result<Vec<u8>> {
+        Ok(self.ioctl(ctl_code, input, max_output).await?.data)
+    }
+
+    pub(crate) async fn ioctl(&self, ctl_code: u32, input: Vec<u8>, max_output: u32) -> Result<ReadResult> {
+        let size = input.len().max(max_output as usize);
+        let request = RequestBody::Ioctl(IoctlRequest {
+            ctl_code,
+            file_id: self.file_id,
+            input,
+            max_input_response: 0,
+            max_output_response: max_output,
+            flags: IoctlFlags::IS_FSCTL,
+        });
+        let response = self.tree.send(&request, size).await?;
+        match response.body {
+            ResponseBody::Ioctl(body) => Ok(ReadResult {
+                data: body.output,
+                more: response.header.status == NtStatus::BUFFER_OVERFLOW,
+            }),
+            _ => Err(Error::Status {
+                command: Command::Ioctl,
+                status: response.header.status,
+            }),
+        }
+    }
+
+    /// Waits for changes in this directory that match `filter` ([MS-SMB2] 3.2.4.21). Dropping the future cancels
+    /// the request.
+    pub async fn change_notify(&self, filter: CompletionFilter, watch_tree: bool) -> Result<DirectoryChanges> {
+        let output = NOTIFY_BUFFER.min(self.tree.session().client().limits().max_transact);
+        let request = RequestBody::ChangeNotify(ChangeNotifyRequest {
+            flags: if watch_tree {
+                ChangeNotifyFlags::WATCH_TREE
+            } else {
+                ChangeNotifyFlags::empty()
+            },
+            output_buffer_length: output,
+            file_id: self.file_id,
+            completion_filter: filter,
+        });
+        let response = self.tree.send(&request, output as usize).await?;
+        match (response.header.status, response.body) {
+            (NtStatus::NOTIFY_ENUM_DIR, _) => Ok(DirectoryChanges {
+                changes: Vec::new(),
+                overflow: true,
+            }),
+            (NtStatus::SUCCESS, ResponseBody::ChangeNotify(body)) => Ok(DirectoryChanges {
+                changes: FileNotifyInformation::decode_list(&body.buffer)?,
+                overflow: false,
+            }),
+            (status, _) => Err(Error::Status {
+                command: Command::ChangeNotify,
+                status,
+            }),
+        }
+    }
+
+    /// Lists the entries of an open directory that match `pattern` (such as `*`), `.` and `..` included.
+    pub async fn list(&self, pattern: &str) -> Result<Vec<DirectoryEntry>> {
+        let class = FileInformationClass::ID_BOTH_DIRECTORY;
+        let output = DIRECTORY_BUFFER.min(self.tree.session().client().limits().max_transact);
+        let mut entries = Vec::new();
+        let mut flags = QueryDirectoryFlags::RESTART_SCANS;
+        loop {
+            let request = RequestBody::QueryDirectory(QueryDirectoryRequest {
+                file_information_class: class,
+                flags,
+                file_index: 0,
+                file_id: self.file_id,
+                output_buffer_length: output,
+                pattern: pattern.to_owned(),
+            });
+            let response = self.tree.send(&request, output as usize).await?;
+            match response.body {
+                ResponseBody::QueryDirectory(body) => {
+                    if body.buffer.is_empty() {
+                        return Ok(entries);
+                    }
+                    entries.extend(DirectoryEntry::decode_list(class, &body.buffer)?);
+                }
+                ResponseBody::Error(_)
+                    if matches!(response.header.status, NtStatus::NO_MORE_FILES | NtStatus::NO_SUCH_FILE) =>
+                {
+                    return Ok(entries);
+                }
+                _ => {
+                    return Err(Error::Status {
+                        command: Command::QueryDirectory,
+                        status: response.header.status,
+                    });
+                }
+            }
+            flags = QueryDirectoryFlags::empty();
+        }
+    }
+
+    fn close_request(&self) -> RequestBody {
+        RequestBody::Close(CloseRequest {
+            flags: CloseFlags::empty(),
+            file_id: self.file_id,
+        })
+    }
+
+    /// Closes the handle.
+    pub async fn close(self) -> Result<()> {
+        self.close_shared().await
+    }
+
+    /// Closes the handle, unless it was closed already.
+    pub(crate) async fn close_shared(&self) -> Result<()> {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.tree.send(&self.close_request(), 0).await?.check(Command::Close)?;
+        Ok(())
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.tree.send_detached(&self.close_request());
+        }
+    }
+}

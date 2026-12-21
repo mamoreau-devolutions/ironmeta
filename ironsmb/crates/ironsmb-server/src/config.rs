@@ -1,5 +1,6 @@
 //! Server configuration.
 
+use crate::pipe::PipeFactory;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -144,7 +145,7 @@ impl Share {
 }
 
 /// Server configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerConfig {
     /// Dialects the server accepts; it selects the highest one the client also offers.
     pub dialects: Vec<Dialect>,
@@ -182,6 +183,23 @@ pub struct ServerConfig {
     pub multichannel: bool,
     pub users: Vec<User>,
     pub shares: Vec<Share>,
+    /// Named pipes of `IPC$` served besides `srvsvc` ([`ServerConfig::with_pipe`]).
+    pub pipes: Vec<(String, PipeFactory)>,
+}
+
+impl core::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("dialects", &self.dialects)
+            .field("computer_name", &self.computer_name)
+            .field("require_signing", &self.require_signing)
+            .field("encrypt_sessions", &self.encrypt_sessions)
+            .field("ciphers", &self.ciphers)
+            .field("users", &self.users)
+            .field("shares", &self.shares)
+            .field("pipes", &self.pipes.iter().map(|(name, _)| name).collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ServerConfig {
@@ -211,6 +229,7 @@ impl Default for ServerConfig {
             multichannel: true,
             users: Vec::new(),
             shares: Vec::new(),
+            pipes: Vec::new(),
         }
     }
 }
@@ -233,6 +252,20 @@ impl ServerConfig {
     pub fn with_dialect_range(mut self, min: Dialect, max: Dialect) -> Self {
         self.dialects = Dialect::ALL.into_iter().filter(|d| *d >= min && *d <= max).collect();
         self
+    }
+
+    /// Serves the named pipe `name` (without `\PIPE\`) on `IPC$`: each open gets a handler from `factory`.
+    #[must_use]
+    pub fn with_pipe(mut self, name: impl Into<String>, factory: PipeFactory) -> Self {
+        self.pipes.push((name.into(), factory));
+        self
+    }
+
+    pub(crate) fn find_pipe(&self, name: &str) -> Option<PipeFactory> {
+        self.pipes
+            .iter()
+            .find(|(pipe, _)| pipe.eq_ignore_ascii_case(name))
+            .map(|(_, factory)| PipeFactory::clone(factory))
     }
 
     pub(crate) fn find_share(&self, name: &str) -> Option<&Share> {

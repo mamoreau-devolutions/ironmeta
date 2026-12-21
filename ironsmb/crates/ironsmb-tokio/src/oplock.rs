@@ -91,15 +91,3 @@ impl OpenRecord {
         }
     }
 }
-
-/// A new random lease key.
-pub(crate) fn new_lease_key() -> LeaseKey {
-    let mut key = [0u8; 16];
-    // Without a random generator, keys only need to differ between the client's files.
-    if getrandom::fill(&mut key).is_err() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        key[..8].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-    }
-    key
-}

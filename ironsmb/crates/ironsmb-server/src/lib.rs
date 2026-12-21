@@ -15,4 +15,5 @@ mod server;
 pub use config::{DfsLink, ServerConfig, Share, User};
 pub use ironsmb_crypto::{Cipher, SigningAlgorithm};
 pub use ironsmb_pdu::Dialect;
+pub use pipe::{EchoPipe, PipeFactory, PipeHandler};
 pub use server::{Server, ServerHandle};

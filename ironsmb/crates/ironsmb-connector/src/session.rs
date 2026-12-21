@@ -11,6 +11,7 @@ use sspi::network_client::NetworkClient;
 
 use crate::config::{Credentials, EncryptionMode};
 use crate::negotiate::ConnectionInfo;
+use crate::network::{AsyncNetworkClient, now};
 use crate::sspi_auth::SspiSession;
 use crate::{ConnectorError, ConnectorResult};
 
@@ -169,11 +170,32 @@ impl SessionSetup {
 
     /// Produces the first request. May block (see [`SessionSetup::may_block`]).
     pub fn start(&mut self) -> ConnectorResult<SessionSetupRequest> {
+        now(self.start_with(None)).unwrap_or(Err(ConnectorError::InvalidState("blocking step did not complete")))
+    }
+
+    /// [`SessionSetup::start`], with the network requests of Kerberos sent through `network` asynchronously
+    /// (a KDC proxy through `fetch` in a browser, say): it never blocks.
+    pub async fn start_async(&mut self, network: &dyn AsyncNetworkClient) -> ConnectorResult<SessionSetupRequest> {
+        self.start_with(Some(network)).await
+    }
+
+    async fn start_with(&mut self, network: Option<&dyn AsyncNetworkClient>) -> ConnectorResult<SessionSetupRequest> {
         if self.state != State::Initial {
             return Err(ConnectorError::InvalidState("session setup already started"));
         }
-        let output = self.sspi.step(None)?;
+        let output = self.sspi_step(None, network).await?;
         Ok(self.request(output.token))
+    }
+
+    async fn sspi_step(
+        &mut self,
+        token: Option<&[u8]>,
+        network: Option<&dyn AsyncNetworkClient>,
+    ) -> ConnectorResult<crate::sspi_auth::SspiOutput> {
+        match network {
+            Some(network) => self.sspi.step_async(token, network).await,
+            None => self.sspi.step(token),
+        }
     }
 
     /// Records a request exactly as it was written.
@@ -186,6 +208,25 @@ impl SessionSetup {
 
     /// Processes a response (`message` starts at its SMB2 header). May block (see [`SessionSetup::may_block`]).
     pub fn response_received(&mut self, message: &[u8]) -> ConnectorResult<SessionStep> {
+        now(self.response_with(message, None))
+            .unwrap_or(Err(ConnectorError::InvalidState("blocking step did not complete")))
+    }
+
+    /// [`SessionSetup::response_received`], with the network requests of Kerberos sent through `network`
+    /// asynchronously: it never blocks.
+    pub async fn response_received_async(
+        &mut self,
+        message: &[u8],
+        network: &dyn AsyncNetworkClient,
+    ) -> ConnectorResult<SessionStep> {
+        self.response_with(message, Some(network)).await
+    }
+
+    async fn response_with(
+        &mut self,
+        message: &[u8],
+        network: Option<&dyn AsyncNetworkClient>,
+    ) -> ConnectorResult<SessionStep> {
         if self.state != State::AwaitingResponse {
             return Err(ConnectorError::InvalidState("no SESSION_SETUP request outstanding"));
         }
@@ -222,7 +263,7 @@ impl SessionSetup {
             if self.info.dialect == Dialect::SMB_3_1_1 {
                 self.preauth.update(message);
             }
-            let output = self.sspi.step(Some(&body.security_buffer))?;
+            let output = self.sspi_step(Some(&body.security_buffer), network).await?;
             if output.token.is_empty() {
                 return Err(ConnectorError::protocol(
                     "the server expects more authentication data but SSPI produced none",
@@ -239,7 +280,7 @@ impl SessionSetup {
 
         // The final token (SPNEGO accept-completed with mechListMIC, Kerberos AP-REP) completes the context.
         if !self.sspi.is_complete() && !body.security_buffer.is_empty() {
-            self.sspi.step(Some(&body.security_buffer))?;
+            self.sspi_step(Some(&body.security_buffer), network).await?;
         }
         self.state = State::Done;
         if self.reauthentication {

@@ -31,7 +31,7 @@ use crate::handlers::{close_lost_durable, finish_open};
 use crate::locks::{LockTable, Owner, Range};
 use crate::notify::{Change, ChangeHub, Watch};
 use crate::oplocks::{Notice, OplockTable};
-use crate::pipe::SrvsvcPipe;
+use crate::pipe::OpenPipe;
 
 /// Credits the server lets a client hold.
 const MAX_CREDITS: u32 = 512;
@@ -255,7 +255,7 @@ pub(crate) struct Open {
     pub(crate) delete_on_close: bool,
     pub(crate) search: Option<Search>,
     /// Named pipe state, for opens on `IPC$`.
-    pub(crate) pipe: Option<SrvsvcPipe>,
+    pub(crate) pipe: Option<OpenPipe>,
     /// Change notification state of a directory, from its first CHANGE_NOTIFY.
     pub(crate) watch: Option<Watch>,
 }

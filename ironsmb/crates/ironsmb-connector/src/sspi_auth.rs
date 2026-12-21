@@ -9,6 +9,7 @@ use std::net::{TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
+use sspi::generator::GeneratorState;
 use sspi::negotiate::ProtocolConfig;
 use sspi::network_client::NetworkClient;
 use sspi::ntlm::NtlmConfig;
@@ -18,6 +19,7 @@ use sspi::{
 };
 
 use crate::config::{Credentials, SspiBackend, SspiPackage};
+use crate::network::{AsyncNetworkClient, Blocking, now};
 use crate::{ConnectorError, ConnectorResult};
 
 const KDC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -177,8 +179,31 @@ impl SspiSession {
     ///
     /// This may block while talking to the KDC.
     pub fn step(&mut self, server_token: Option<&[u8]>) -> ConnectorResult<SspiOutput> {
+        now(self.step_with(server_token, None))
+            .unwrap_or_else(|| Err(ConnectorError::protocol("a blocking network request did not complete")))
+    }
+
+    /// [`SspiSession::step`], with the network requests (Kerberos) sent through `network`, asynchronously.
+    pub async fn step_async(
+        &mut self,
+        server_token: Option<&[u8]>,
+        network: &dyn AsyncNetworkClient,
+    ) -> ConnectorResult<SspiOutput> {
+        self.step_with(server_token, Some(network)).await
+    }
+
+    async fn step_with(
+        &mut self,
+        server_token: Option<&[u8]>,
+        network: Option<&dyn AsyncNetworkClient>,
+    ) -> ConnectorResult<SspiOutput> {
         let (status, token) = match &mut self.provider {
-            Provider::Portable(ctx) => isc(ctx, &self.target, server_token, self.network.as_ref())?,
+            Provider::Portable(ctx) => {
+                let blocking_client = Arc::clone(&self.network);
+                let blocking = Blocking(blocking_client.as_ref());
+                let network = network.unwrap_or(&blocking);
+                isc(ctx, &self.target, server_token, network).await?
+            }
             #[cfg(windows)]
             Provider::System(ctx) => {
                 let (token, complete) = ctx.step(server_token)?;
@@ -221,11 +246,11 @@ impl SspiSession {
     }
 }
 
-fn isc(
+async fn isc(
     ctx: &mut PortableContext,
     target: &str,
     server_token: Option<&[u8]>,
-    network: &(dyn NetworkClient + Send + Sync),
+    network: &dyn AsyncNetworkClient,
 ) -> ConnectorResult<(SecurityStatus, Vec<u8>)> {
     // Kerberos needs an input buffer list even on the first round (it looks for channel bindings in it).
     let mut input = Vec::with_capacity(1);
@@ -248,11 +273,17 @@ fn isc(
             .with_input(&mut input)
             .with_output(&mut output);
 
-        let result = ctx
-            .provider
-            .initialize_security_context_impl(&mut builder)?
-            .resolve_with_client(network)?;
-        result.status
+        let mut generator = ctx.provider.initialize_security_context_impl(&mut builder)?;
+        let mut state = generator.start();
+        loop {
+            match state {
+                GeneratorState::Suspended(request) => {
+                    let reply = network.send(&request).await;
+                    state = generator.resume(reply);
+                }
+                GeneratorState::Completed(result) => break result?.status,
+            }
+        }
     };
 
     let [out] = output;

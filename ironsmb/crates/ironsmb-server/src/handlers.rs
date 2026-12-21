@@ -49,7 +49,7 @@ use crate::fs::{self as sfs, Attributes, CLUSTER_SIZE, status_from_io};
 use crate::locks::{LockTable, Owner, Range};
 use crate::notify::{ChangeHub, Watch};
 use crate::oplocks::{OpenInfo, OplockTable, Requested, Requester};
-use crate::pipe::{self, SrvsvcPipe};
+use crate::pipe::{self, OpenPipe, SrvsvcPipe};
 
 /// Capacity reported for every share, in allocation units.
 const TOTAL_UNITS: u64 = 1 << 28;
@@ -1090,9 +1090,10 @@ impl Connection {
         }
     }
 
-    /// Opens a named pipe of `IPC$` (only `srvsvc`).
+    /// Opens a named pipe of `IPC$`: `srvsvc`, or one of the configured pipes.
     fn create_pipe(&mut self, session_id: u64, tree_id: u32, request: &CreateRequest) -> HandlerResult {
-        if !pipe::is_known(&request.name) {
+        let configured = self.config.find_pipe(pipe::bare_name(&request.name));
+        if configured.is_none() && !pipe::is_known(&request.name) {
             return Err(NtStatus::OBJECT_NAME_NOT_FOUND.into());
         }
         let mut shares: Vec<ShareInfo1> = self
@@ -1130,7 +1131,10 @@ impl Connection {
                 access: normalize_access(request.desired_access),
                 delete_on_close: false,
                 search: None,
-                pipe: Some(SrvsvcPipe::new(shares)),
+                pipe: Some(OpenPipe::new(match configured {
+                    Some(factory) => factory(),
+                    None => Box::new(SrvsvcPipe::new(shares)),
+                })),
                 watch: None,
             },
         );
