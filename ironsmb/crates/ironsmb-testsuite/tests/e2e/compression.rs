@@ -288,7 +288,8 @@ async fn no_compression_unless_both_sides_want_it() {
     assert!(!tree_of(&client).await.compresses_data());
 }
 
-/// Against a real server (see `remote.rs`): Windows Server 2022 and later negotiate compression (2025 adds LZ4).
+/// Against a real server (see `remote.rs`): Windows Server 2022 and later negotiate compression (2025 adds LZ4);
+/// the algorithms a server does not negotiate are skipped.
 /// Each LZ algorithm compresses our WRITE requests, which the server must decompress, and the server compresses
 /// the READ responses we ask for, which we must decompress.
 #[tokio::test]
@@ -306,12 +307,13 @@ async fn remote_compression() {
             ..crate::common::patient(ClientConfig::default())
         };
         let (client, wire) = sniffing_client_to(target.address.as_str(), &target.host, config).await;
-        let negotiated = client
-            .connection_info()
-            .compression
-            .clone()
-            .expect("the server negotiates compression");
-        assert_eq!(negotiated.algorithms.first(), Some(&algorithm), "{negotiated:?}");
+        // Servers without it are fine: Samba has no SMB2 compression, Windows Server 2022 no LZ4.
+        let Some(negotiated) = client.connection_info().compression.clone() else {
+            continue;
+        };
+        if negotiated.algorithms.first() != Some(&algorithm) {
+            continue;
+        }
         let tree = client
             .authenticate(&crate::common::credentials_for(&target.user, &target.password))
             .await
