@@ -86,10 +86,13 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   fastest first, up to four on an RSS-capable one). `Session::refresh_channels` asks for the interfaces again,
   drops the channels on addresses the server no longer reports and adds channels on new ones, and
   `Session::watch_interfaces` does it periodically (Windows asks every `INTERFACE_QUERY_PERIOD`, 600 s; the test
-  server changes its list with `ServerHandle::set_network_interfaces`). Each request goes on the channel with the fewest requests
-  in flight for its link speed. When a channel is lost, the session counts it in its `ChannelSequence`, and
-  the requests lost with it go again on another channel with `SMB2_FLAGS_REPLAY_OPERATION` (a CREATE only
-  with a `CreateGuid`, never a LOCK); a request answered `STATUS_FILE_NOT_AVAILABLE` is replayed too
+  server changes its list with `ServerHandle::set_network_interfaces`). Each request goes on the channel with the
+  fewest requests in flight for its link speed. When a channel is lost, the session counts it in its
+  `ChannelSequence`, and the requests lost with it go again on another channel with
+  `SMB2_FLAGS_REPLAY_OPERATION` (a CREATE only with a `CreateGuid`, never a LOCK); a request answered
+  `STATUS_FILE_NOT_AVAILABLE` is replayed too. The test server counts the outstanding requests of each open by
+  ChannelSequence ([MS-SMB2] 3.3.5.2.10) and refuses a replayed WRITE, SET_INFO or IOCTL while requests of an
+  older sequence are still pending
 - **Test server**: a small SMB2/SMB3 server backed by local directories, with pluggable named pipes, used for end-to-end tests of every
   dialect, signing algorithm and cipher, and of session expiry, locks, DFS namespaces, share enumeration,
   change notifications, oplocks, leases, durable handles and multichannel
@@ -182,8 +185,7 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
   directory leases of its client like any other change.
 - Compression: nothing but READ and WRITE data is compressed (as Windows does).
 - Multichannel: RDMA is not supported, and interface changes are seen when the interfaces are asked for again
-  (`refresh_channels`, `watch_interfaces`), not as they happen. The test server checks the ChannelSequence of
-  each open without counting the outstanding requests of the older sequence ([MS-SMB2] 3.3.5.2.10).
+  (`refresh_channels`, `watch_interfaces`), not as they happen.
 - Durable handles are reclaimed on their own only by a client made with `Client::connect` or
   `Client::connect_quic` (or given an address with `Client::with_reconnect_address`), when a request on one of
   them finds its connection lost; trees without a durable open are not reconnected.

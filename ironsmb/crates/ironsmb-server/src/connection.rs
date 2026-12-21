@@ -307,6 +307,19 @@ pub(crate) struct Open {
     pub(crate) replay_guid: Option<[u8; 16]>,
     /// `Open.ChannelSequence` ([MS-SMB2] 3.3.5.2.10).
     pub(crate) channel_sequence: u16,
+    /// `Open.OutstandingRequestCount`: requests with `channel_sequence` not answered yet.
+    pub(crate) outstanding: u32,
+    /// `Open.OutstandingPreRequestCount`: requests with an older ChannelSequence not answered yet.
+    pub(crate) outstanding_pre: u32,
+}
+
+/// A request counted in the outstanding requests of an open ([MS-SMB2] 3.3.5.2.10), until its final response
+/// (3.3.4.1).
+#[derive(Clone, Copy)]
+pub(crate) struct Counted {
+    session_id: u64,
+    volatile: u64,
+    sequence: u16,
 }
 
 /// State of a directory enumeration.
@@ -345,6 +358,8 @@ pub(crate) struct Connection {
     pub(crate) shared_sessions: Arc<SessionTable>,
     /// Session bindings in progress, by `SessionId`.
     pub(crate) bindings: HashMap<u64, Binding>,
+    /// Requests gone async that count in the outstanding requests of an open, by `AsyncId`.
+    counted: HashMap<u64, Counted>,
     /// Local address of the connection, reported as the server's network interface.
     pub(crate) local_addr: Option<SocketAddr>,
     credits: u32,
@@ -530,6 +545,7 @@ impl Connection {
             durable,
             shared_sessions: sessions,
             bindings: HashMap::new(),
+            counted: HashMap::new(),
             local_addr: None,
             pending_creates: Vec::new(),
             pending_locks: Vec::new(),
@@ -821,11 +837,14 @@ impl Connection {
 
     /// The final response of an asynchronous request ([MS-SMB2] 3.3.4.2).
     fn complete_async(
-        &self,
+        &mut self,
         pending: &AsyncRequest,
         status: NtStatus,
         body: ResponseBody,
     ) -> Result<Option<Vec<u8>>, Disconnect> {
+        if let Some(counted) = self.counted.remove(&pending.async_id) {
+            self.uncount(counted);
+        }
         let Some(session) = self.channel_session(pending.session_id) else {
             return Ok(None);
         };
@@ -1273,9 +1292,36 @@ impl Connection {
         };
         let sid = header.session_id;
         let tid = header.tree_id;
-        if let Some(id) = request_file_id(&body) {
-            self.verify_channel_sequence(sid, file_id(id), header, &body)?;
+        let counted = match request_file_id(&body) {
+            Some(id) => self.verify_channel_sequence(sid, file_id(id), header, &body)?,
+            None => None,
+        };
+        let result = self.dispatch_request(raw, header, body, encrypted, sid, tid, file_id);
+        if let Some(counted) = counted {
+            match &result {
+                Ok(Reply {
+                    async_id: Some(async_id),
+                    ..
+                }) => {
+                    self.counted.insert(*async_id, counted);
+                }
+                _ => self.uncount(counted),
+            }
         }
+        result
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "the parts of a checked request")]
+    fn dispatch_request(
+        &mut self,
+        raw: &[u8],
+        header: &Header,
+        body: RequestBody,
+        encrypted: bool,
+        sid: u64,
+        tid: u32,
+        file_id: impl Fn(FileId) -> FileId,
+    ) -> HandlerResult {
         match body {
             RequestBody::Negotiate(request) => self.negotiate(&request),
             RequestBody::SessionSetup(request) => self.session_setup(raw, header, &request),
@@ -1365,6 +1411,10 @@ impl Connection {
     /// reclaim them ([MS-SMB2] 3.3.7.1).
     fn disconnect(&mut self) {
         let connection = self.id;
+        // The requests still outstanding on this connection end with it.
+        for (_, counted) in core::mem::take(&mut self.counted) {
+            self.uncount(counted);
+        }
         // A session with other channels goes on: one of them takes over what this connection held.
         let mut ended = Vec::new();
         for (session_id, session) in &mut self.sessions {
@@ -1449,40 +1499,71 @@ fn request_file_id(body: &RequestBody) -> Option<FileId> {
 }
 
 impl Connection {
-    /// Verifies the ChannelSequence of a request on an open ([MS-SMB2] 3.3.5.2.10), without the outstanding
-    /// request counts: a newer sequence (a channel was lost) becomes the open's; an older one fails the requests
-    /// that change the file, which a replay on another channel already did or will do.
+    /// Verifies the ChannelSequence of a request on an open ([MS-SMB2] 3.3.5.2.10): a newer sequence (a channel
+    /// was lost) becomes the open's, and the requests of the older one still outstanding are counted apart. A
+    /// request that changes the file (WRITE, SET_INFO, IOCTL) fails with `STATUS_FILE_NOT_AVAILABLE` when its
+    /// sequence is older than the open's, or when it is a replay while requests of an older sequence are still
+    /// outstanding: the original may still be running. Returns what to uncount at the final response.
     fn verify_channel_sequence(
         &mut self,
         session_id: u64,
         id: FileId,
         header: &Header,
         body: &RequestBody,
-    ) -> Result<(), Fail> {
+    ) -> Result<Option<Counted>, Fail> {
         if !self.negotiated()?.dialect.is_smb3() {
-            return Ok(());
+            return Ok(None);
         }
         let sequence = (header.status.0 & 0xFFFF) as u16;
+        let replay = header.flags.contains(HeaderFlags::REPLAY_OPERATION);
+        let modifies = matches!(
+            body,
+            RequestBody::Write(_) | RequestBody::SetInfo(_) | RequestBody::Ioctl(_)
+        );
         let Some(open) = self
             .channel_session_mut(session_id)
             .and_then(|session| session.opens.get_mut(&id.volatile))
         else {
-            return Ok(());
+            return Ok(None);
         };
-        if sequence == open.channel_sequence {
-            return Ok(());
-        }
-        if sequence.wrapping_sub(open.channel_sequence) <= 0x7FFF {
+        let counted = Counted {
+            session_id,
+            volatile: id.volatile,
+            sequence,
+        };
+        let stale = || {
+            debug!(sequence, replay, "stale ChannelSequence");
+            Fail::Status(NtStatus::FILE_NOT_AVAILABLE)
+        };
+        let newer = sequence != open.channel_sequence && sequence.wrapping_sub(open.channel_sequence) <= 0x7FFF;
+        if newer {
+            open.outstanding_pre += open.outstanding;
             open.channel_sequence = sequence;
-            return Ok(());
+            open.outstanding = 0;
+        } else if sequence != open.channel_sequence {
+            // Older: not counted, as it gets no say in the open's sequence.
+            return if modifies { Err(stale()) } else { Ok(None) };
         }
-        if matches!(
-            body,
-            RequestBody::Write(_) | RequestBody::SetInfo(_) | RequestBody::Ioctl(_)
-        ) {
-            debug!(sequence, current = open.channel_sequence, "stale ChannelSequence");
-            return Err(NtStatus::FILE_NOT_AVAILABLE.into());
+        if replay && open.outstanding_pre > 0 && modifies {
+            return Err(stale());
         }
-        Ok(())
+        open.outstanding += 1;
+        Ok(Some(counted))
+    }
+
+    /// The final response to a counted request was sent ([MS-SMB2] 3.3.4.1).
+    fn uncount(&mut self, counted: Counted) {
+        let Some(open) = self
+            .sessions
+            .get_mut(&counted.session_id)
+            .and_then(|session| session.opens.get_mut(&counted.volatile))
+        else {
+            return;
+        };
+        if counted.sequence == open.channel_sequence {
+            open.outstanding = open.outstanding.saturating_sub(1);
+        } else {
+            open.outstanding_pre = open.outstanding_pre.saturating_sub(1);
+        }
     }
 }

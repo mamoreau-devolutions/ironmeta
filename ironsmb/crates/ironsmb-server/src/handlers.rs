@@ -994,6 +994,8 @@ impl Connection {
                 watch: None,
                 replay_guid,
                 channel_sequence: 0,
+                outstanding: 0,
+                outstanding_pre: 0,
             },
         );
 
@@ -1351,6 +1353,8 @@ impl Connection {
                 watch: None,
                 replay_guid: None,
                 channel_sequence: 0,
+                outstanding: 0,
+                outstanding_pre: 0,
             },
         );
         let mut reply = Reply::ok(ResponseBody::Create(CreateResponse {

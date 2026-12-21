@@ -363,3 +363,74 @@ async fn channels_follow_the_server_interfaces() {
     assert_eq!(session.channel_count(), 3, "no refresh once the watch is dropped");
     assert!(tree.read_file("refreshed.bin").await.expect("read") == data);
 }
+
+/// The server counts the requests still outstanding with an older ChannelSequence ([MS-SMB2] 3.3.5.2.10): while
+/// one is pending, a replayed WRITE on the same open fails with `STATUS_FILE_NOT_AVAILABLE` (the original may
+/// still run); once it completes, the replay goes through.
+#[tokio::test]
+async fn replays_wait_for_the_requests_of_the_older_sequence() {
+    use ironsmb_tokio::pdu::{CompletionFilter, HeaderFlags, RequestBody, WriteRequest};
+
+    let fixture = Fixture::start().await;
+    let (primary, relay) = fixture.severable_client(ClientConfig::default()).await;
+    let session = primary.authenticate(&credentials()).await.expect("authenticate");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    let rw = OpenOptions::new().read(true).write(true).create(true);
+    tree.open("contended.bin", &rw)
+        .await
+        .expect("create")
+        .close()
+        .await
+        .expect("close");
+    let other = fixture.tree(ClientConfig::default()).await;
+    let holder = other.open("contended.bin", &rw).await.expect("open by another client");
+    holder.lock(0, 4, true).await.expect("lock");
+
+    // A change notification keeps the first channel busy, so that what follows goes on the second one.
+    let watcher = tree.watch("", CompletionFilter::FILE_NAME, false).await.expect("watch");
+    let busy = tokio::spawn(async move { watcher.next().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    session.add_channel(fixture.addr()).await.expect("add a channel");
+    let file = std::sync::Arc::new(tree.open("contended.bin", &rw).await.expect("open"));
+    let waiting = tokio::spawn({
+        let file = std::sync::Arc::clone(&file);
+        async move { file.lock(0, 4, true).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "the lock waits");
+
+    // The first channel is lost: the session's ChannelSequence moves on, the pending LOCK keeps the old one.
+    relay.sever();
+    wait_for_channels(&session, 1).await;
+    let deadline = Instant::now() + crate::common::PATIENCE;
+    while session.channel_sequence() == 0 {
+        assert!(Instant::now() < deadline, "the loss was not counted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The notification went again on the second channel, where it waits: drop it.
+    busy.abort();
+    assert_eq!(session.channel_sequence(), 1);
+
+    let write = |flags| {
+        let body = RequestBody::Write(WriteRequest {
+            offset: 100,
+            file_id: file.file_id(),
+            data: b"replayed".to_vec(),
+            ..WriteRequest::default()
+        });
+        session.request_raw(body, tree.tree_id(), false, flags)
+    };
+    let replayed = write(HeaderFlags::REPLAY_OPERATION).await.expect("replay");
+    assert_eq!(replayed.header.status, NtStatus::FILE_NOT_AVAILABLE);
+    let written = write(HeaderFlags::empty()).await.expect("write");
+    assert_eq!(written.header.status, NtStatus::SUCCESS, "not a replay");
+
+    holder.unlock(0, 4).await.expect("unlock");
+    tokio::time::timeout(crate::common::PATIENCE, waiting)
+        .await
+        .expect("the lock is granted in time")
+        .expect("task")
+        .expect("lock granted");
+    let replayed = write(HeaderFlags::REPLAY_OPERATION).await.expect("replay");
+    assert_eq!(replayed.header.status, NtStatus::SUCCESS, "nothing older outstanding");
+}
