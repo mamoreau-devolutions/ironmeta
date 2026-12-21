@@ -531,3 +531,66 @@ async fn pool_resets_sessions() {
     assert_eq!(scalar_i64(&mut client, gone).await, 1);
     assert_ne!(client.database(), Some("tempdb"));
 }
+
+/// Session recovery against SQL Server: a session another connection kills is seen closed without waiting, and
+/// recovered on a new connection with its database, language and SET options.
+#[tokio::test]
+async fn recovers_a_killed_session() {
+    use ironsql_async::EncryptionMode;
+
+    let Some(lab) = Lab::get() else {
+        return;
+    };
+    let mut config = lab.config(SspiPackage::Ntlm);
+    config.encryption = EncryptionMode::On;
+    let tls = rustls();
+    let options = ConnectOptions {
+        tls: Some(&tls),
+        ..ConnectOptions::default()
+    };
+    let open = || async { TcpStream::connect((lab.host.as_str(), 1433)).await.unwrap().compat() };
+
+    let mut client = Client::connect(open().await, config.clone(), options).await.unwrap();
+    client
+        .simple_query("USE tempdb; SET LANGUAGE Deutsch; SET ANSI_NULLS OFF")
+        .await
+        .unwrap();
+    let spid = scalar_i64(&mut client, "SELECT CAST(@@SPID AS bigint)").await;
+    let connection =
+        "SELECT CONVERT(nvarchar(36), connection_id) FROM sys.dm_exec_connections WHERE session_id = @@SPID";
+    let first = scalar(&mut client, connection).await;
+    assert!(client.is_recoverable());
+
+    let mut killer = Client::connect(open().await, config, options).await.unwrap();
+    killer.simple_query(&format!("KILL {spid}")).await.unwrap();
+    let mut alive = true;
+    for _ in 0..50 {
+        alive = client.check_alive();
+        if !alive {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(!alive, "the killed session is seen closed");
+    assert!(client.is_recoverable());
+    client.recover(open().await, options).await.unwrap();
+
+    // SQL Server may give the new session the freed SPID: the connection tells them apart.
+    assert_ne!(scalar(&mut client, connection).await, first);
+    assert_eq!(client.reconnections(), 1);
+    assert_eq!(client.database(), Some("tempdb"));
+    let row = client
+        .simple_query("SELECT DB_NAME(), @@LANGUAGE, CAST(SESSIONPROPERTY('ANSI_NULLS') AS int)")
+        .await
+        .unwrap()
+        .into_row()
+        .unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "tempdb");
+    assert_eq!(row.get::<String>(1).unwrap(), "Deutsch");
+    assert_eq!(row.get::<i32>(2).unwrap(), 0);
+}
+
+async fn scalar(client: &mut Client, sql: &str) -> String {
+    let row = client.simple_query(sql).await.unwrap().into_row().unwrap();
+    row.get::<String>(0).unwrap()
+}

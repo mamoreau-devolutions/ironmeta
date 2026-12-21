@@ -370,7 +370,7 @@ impl Pool {
 
     /// Makes an idle connection ready for a new user; `false` when it must be closed instead.
     async fn revive(&self, client: &mut Client, created: Option<Duration>, since: Option<Duration>) -> bool {
-        if self.inner.expired(created, since) || !client.check_idle_alive() {
+        if self.inner.expired(created, since) || !client.check_alive() {
             return false;
         }
         if client.has_pending_response() && client.settle().await.is_err() {

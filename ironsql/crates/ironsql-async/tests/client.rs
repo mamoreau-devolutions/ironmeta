@@ -1023,3 +1023,111 @@ async fn pool() {
     assert_eq!(scalar(&mut fresh, "fresh").await, "fresh");
     assert_eq!(counts(pool.status()), status(1, 0, 0));
 }
+
+/// Answers `USE <db>`, `SET X <n>` (session state 7), `UNSAFE` (unrecoverable state) and `STATE` (database,
+/// state 7, whether the session was recovered).
+#[derive(Clone)]
+struct Stateful;
+
+impl Handler for Stateful {
+    async fn query(&self, session: &mut Session, query: Query) -> Vec<Reply> {
+        use ironsql_server::pdu::token::EnvChange;
+
+        let sql = query.sql.as_str();
+        if let Some(database) = sql.strip_prefix("USE ") {
+            let old = session.database().to_owned();
+            return vec![
+                Reply::EnvChange(EnvChange::Database {
+                    old,
+                    new: database.to_owned(),
+                }),
+                Reply::Done,
+            ];
+        }
+        if let Some(n) = sql.strip_prefix("SET X ").and_then(|n| n.parse::<u8>().ok()) {
+            session.set_session_state(7, vec![n]);
+            return vec![Reply::Done];
+        }
+        match sql {
+            "UNSAFE" => {
+                session.set_recoverable(false);
+                vec![Reply::Done]
+            }
+            "STATE" => vec![Reply::rows(
+                &["db", "x", "recovered"],
+                vec![vec![
+                    SqlValue::from(session.database()),
+                    SqlValue::Int(session.session_state(7).map_or(-1, |v| i32::from(v[0]))),
+                    SqlValue::Bit(session.recovered().is_some()),
+                ]],
+            )],
+            "SELECT @P1" => vec![Reply::scalar("", query.param("P1").cloned().unwrap_or(SqlValue::Null))],
+            _ => vec![Reply::Done],
+        }
+    }
+}
+
+/// Session recovery: a connection the server closed while idle is seen without waiting, and replaced on a new
+/// stream with its database and session state; one that failed in use, or holds unrecoverable state, is not.
+#[tokio::test]
+async fn recovers_the_session() {
+    async fn state(client: &mut Client) -> (String, i32, bool) {
+        let row = client.simple_query("STATE").await.unwrap().into_row().unwrap();
+        (
+            row.get("db").unwrap(),
+            row.get("x").unwrap(),
+            row.get("recovered").unwrap(),
+        )
+    }
+    async fn outage(server: &ServerHandle) {
+        server.drop_connections();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    let server = Server::bind("127.0.0.1:0", ServerConfig::default(), Stateful)
+        .await
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let open = || async { TcpStream::connect(server.local_addr()).await.unwrap().compat() };
+    let mut client = connect(&server, config_for(&server), None).await.unwrap();
+    client.simple_query("USE inventory").await.unwrap();
+    client.simple_query("SET X 5").await.unwrap();
+    assert_eq!(state(&mut client).await, (String::from("inventory"), 5, false));
+    assert!(client.check_alive());
+    assert!(client.is_recoverable());
+
+    outage(&server).await;
+    assert!(!client.check_alive());
+    assert!(client.is_recoverable());
+    client.recover(open().await, ConnectOptions::default()).await.unwrap();
+    assert_eq!(client.reconnections(), 1);
+    assert_eq!(client.database(), Some("inventory"));
+    assert_eq!(state(&mut client).await, (String::from("inventory"), 5, true));
+
+    // Prepared statements are prepared again on the new connection.
+    let row = client.query("SELECT @P1", &[&1i32]).await.unwrap().into_row().unwrap();
+    assert_eq!(row.get::<i32>(0).unwrap(), 1);
+
+    // A reset not sent yet when the connection dies: the recovered session is the initial one.
+    client.reset_connection();
+    outage(&server).await;
+    assert!(!client.check_alive());
+    client.recover(open().await, ConnectOptions::default()).await.unwrap();
+    assert_eq!(state(&mut client).await, (String::from("master"), -1, true));
+
+    // A connection that failed in use is not recovered.
+    outage(&server).await;
+    assert!(client.simple_query("STATE").await.is_err());
+    assert!(client.is_broken());
+    assert!(!client.is_recoverable());
+    assert!(matches!(
+        client.recover(open().await, ConnectOptions::default()).await,
+        Err(Error::Usage(_))
+    ));
+
+    // Nor is a session the server marked unrecoverable.
+    let mut client = connect(&server, config_for(&server), None).await.unwrap();
+    client.simple_query("UNSAFE").await.unwrap();
+    assert!(!client.is_recoverable());
+}

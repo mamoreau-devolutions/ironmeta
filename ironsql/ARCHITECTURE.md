@@ -189,6 +189,10 @@ parameters carry no key in their crypto metadata, and `decrypt_return_value` tak
   up passes the slot on. Expiry reads an optional caller clock (`Fn() -> Duration`). `PacketIo` marks the
   connection broken on I/O or framing errors and on a write abandoned half-way; an idle connection is checked
   with one `poll_read` on a no-op waker (pending means alive; not done for MARS sessions).
+- Session recovery without a runtime: the async client keeps the `SessionRecovery` state like the Tokio client,
+  but does not reconnect by itself, since it cannot open a stream or wait between attempts. `check_alive` tells
+  a connection closed while idle (recoverable) from one that failed in use (not: the end of its last response may
+  be missing), and `recover` runs the recovery login on a stream the caller opened.
 
 ## ironsql-web
 

@@ -42,8 +42,14 @@ timeouts. It builds for `wasm32-unknown-unknown`.
   caller's timeout; it is cancel safe), and idle and lifetime expiry need a clock ([`Pool::with_clock`]:
   `instant_clock()` where `Instant` exists, `performance.now()` in a page). Not `Send`, like the connections.
 
-Not here (see `ironsql-tokio`): reconnection and session recovery, TLS channel binding, timeouts (wrap calls in
-the caller's, and cancel the stream when one fires).
+- **Session recovery** ([MS-TDS] 2.2.6.4): `Client::check_alive` sees, without waiting, that the server closed
+  an idle connection (a restart, a failover, a killed session). `Client::recover` then logs in on a stream the
+  caller opened and restores the session: database, language, collation, SET options. It applies when
+  `Client::is_recoverable` (no open transaction, the server marked the state recoverable, the connection was idle,
+  not MARS). Retries and their delay are the caller's: nothing is sent again by the client.
+
+Not here (see `ironsql-tokio`): automatic reconnection inside a request, TLS channel binding, timeouts (wrap calls
+in the caller's, and cancel the stream when one fires).
 
 [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/
 [MC-SMP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-smp/

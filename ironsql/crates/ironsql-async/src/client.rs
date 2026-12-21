@@ -11,7 +11,7 @@ use ironsql_connector::column_encryption::{
 };
 use ironsql_connector::config::DEFAULT_PORT;
 use ironsql_connector::network::AsyncNetworkClient;
-use ironsql_connector::{ClientConnector, Config, ConnectionResult, EncryptionMode, Step};
+use ironsql_connector::{ClientConnector, Config, ConnectionResult, EncryptionMode, SessionRecovery, Step};
 use ironsql_core::{ReadCursor, encode_vec};
 use ironsql_pdu::headers::{AllHeaders, QueryNotification};
 use ironsql_pdu::packet::{PacketStatus, PacketType};
@@ -26,7 +26,7 @@ use ironsql_pdu::types::SqlValue;
 use crate::framed::PreloginFramed;
 use crate::mars::Mux;
 use crate::tls::{TlsConnector, TlsOptions};
-use crate::transport::{PacketIo, Stream, Transport};
+use crate::transport::{BoxStream, PacketIo, Stream, Transport};
 use crate::{Error, Result};
 
 /// How to connect, beyond the [`Config`].
@@ -126,6 +126,11 @@ pub struct Client {
     pending_prepare: Option<(u64, String)>,
     /// The next request resets the session state (`RESETCONNECTION`).
     reset_pending: bool,
+    /// Session state to restore on a new connection, when the server supports session recovery.
+    recovery: Option<SessionRecovery>,
+    /// The server closed the connection while it was idle (seen by [`Client::check_alive`]): nothing was lost.
+    closed_idle: bool,
+    reconnections: u32,
 }
 
 /// The response being read: received bytes not decoded yet.
@@ -155,6 +160,56 @@ impl Client {
     /// `config.host` and `config.port` name the server for TLS and SPNs. Routing is not followed: it is
     /// [`Error::Routed`] (see [`Client::connect_following`]).
     pub async fn connect<S: Stream + 'static>(stream: S, config: Config, options: ConnectOptions<'_>) -> Result<Self> {
+        let (mut io, info) = handshake(Box::new(stream), &config, options, None).await?;
+        let decoder = decoder_for(&info);
+        // With MARS, SMP starts once the login completes ([MC-SMP] 2.1).
+        let mux = if info.mars {
+            let mux = Mux::start(core::mem::replace(&mut io.transport, Transport::Closed));
+            io.transport = Transport::Mars(mux.open()?);
+            Some(mux)
+        } else {
+            None
+        };
+        Ok(Self {
+            io,
+            database: info.database.clone(),
+            recovery: mux.is_none().then(|| SessionRecovery::from_login(&info)).flatten(),
+            info,
+            config,
+            decoder,
+            transaction: Rc::new(Cell::new(0)),
+            mux,
+            notification: None,
+            parameter_encryption: None,
+            reader: Reader::default(),
+            requests: 0,
+            writing: None,
+            prepared: HashMap::new(),
+            next_prepare: None,
+            pending_prepare: None,
+            reset_pending: false,
+            closed_idle: false,
+            reconnections: 0,
+        })
+    }
+}
+
+/// The token decoder for what the login negotiated.
+fn decoder_for(info: &ConnectionResult) -> TokenDecoder {
+    let mut decoder = TokenDecoder::new(info.tds_version());
+    decoder.set_data_classification_version(info.data_classification_version());
+    decoder.set_column_encryption(info.column_encryption_version() > 0);
+    decoder
+}
+
+/// PRELOGIN, TLS and LOGIN7 over `stream`, with the SESSIONRECOVERY data of a recovery login when given.
+async fn handshake(
+    stream: BoxStream,
+    config: &Config,
+    options: ConnectOptions<'_>,
+    recovery: Option<&[u8]>,
+) -> Result<(PacketIo, ConnectionResult)> {
+    {
         let port = config.port.unwrap_or(DEFAULT_PORT);
         let tls_options = TlsOptions {
             server_name: config.tls_server_name().to_owned(),
@@ -165,7 +220,10 @@ impl Client {
             prelogin_wrapped: false,
         };
         let mut connector = ClientConnector::new(config.clone(), config.host.clone(), port);
-        let mut io = PacketIo::new(Box::new(stream));
+        if let Some(data) = recovery {
+            connector = connector.with_session_recovery(data.to_vec());
+        }
+        let mut io = PacketIo::new(stream);
         let mut input: Option<Vec<u8>> = None;
         let mut server_certificate = None;
         let info = loop {
@@ -230,37 +288,11 @@ impl Client {
             return Err(Error::Routed(routing));
         }
         io.packet_size = usize::try_from(info.packet_size).unwrap_or(io.packet_size);
-        let mut decoder = TokenDecoder::new(info.tds_version());
-        decoder.set_data_classification_version(info.data_classification_version());
-        decoder.set_column_encryption(info.column_encryption_version() > 0);
-        // With MARS, SMP starts once the login completes ([MC-SMP] 2.1).
-        let mux = if info.mars {
-            let mux = Mux::start(core::mem::replace(&mut io.transport, Transport::Closed));
-            io.transport = Transport::Mars(mux.open()?);
-            Some(mux)
-        } else {
-            None
-        };
-        Ok(Self {
-            io,
-            database: info.database.clone(),
-            info,
-            config,
-            decoder,
-            transaction: Rc::new(Cell::new(0)),
-            mux,
-            notification: None,
-            parameter_encryption: None,
-            reader: Reader::default(),
-            requests: 0,
-            writing: None,
-            prepared: HashMap::new(),
-            next_prepare: None,
-            pending_prepare: None,
-            reset_pending: false,
-        })
+        Ok((io, info))
     }
+}
 
+impl Client {
     /// Connects with `open`, which opens a stream to the server `config` names (its host and port), and follows the
     /// server's routing redirections, up to `config.max_redirections`: each opens a stream to the server routed to.
     /// Through a gateway, `open` gets the gateway's route to that server.
@@ -349,6 +381,9 @@ impl Client {
             next_prepare: None,
             pending_prepare: None,
             reset_pending: false,
+            recovery: None,
+            closed_idle: false,
+            reconnections: 0,
         })
     }
 
@@ -512,13 +547,97 @@ impl Client {
         self.reader.active || self.writing.is_some()
     }
 
-    /// Checks, without waiting, that the server has not closed an idle connection.
-    pub(crate) fn check_idle_alive(&mut self) -> bool {
+    /// Checks, without waiting, that the connection still works: `false` once it is broken, or when the server
+    /// closed it while it was idle (a restart, a failover, a killed session, an idle timeout on the way). A
+    /// connection closed while idle lost nothing, and [`Client::recover`] can replace it.
+    ///
+    /// The check reads nothing it would have to keep: it looks for the end of the stream, which an idle connection
+    /// only receives when it is closed. MARS sessions are not checked.
+    pub fn check_alive(&mut self) -> bool {
         if self.has_pending_response() {
-            // Data is expected: settling the response tells.
+            // Data is expected: reading the response tells.
             return !self.is_broken();
         }
-        self.io.poll_idle()
+        if self.is_broken() {
+            return false;
+        }
+        if self.io.poll_idle() {
+            return true;
+        }
+        self.closed_idle = true;
+        false
+    }
+
+    /// How many times the connection was replaced with its session restored ([`Client::recover`]).
+    pub fn reconnections(&self) -> u32 {
+        self.reconnections
+    }
+
+    /// `true` when [`Client::recover`] can restore the session on a new connection: the server closed this one
+    /// while it was idle ([`Client::check_alive`]) or it still works, the server supports session recovery and
+    /// marked the session state recoverable, and no transaction is open. MARS connections are not recovered.
+    ///
+    /// A connection that failed while in use is not: the end of its last response, which may have changed the
+    /// session, could be missing.
+    pub fn is_recoverable(&self) -> bool {
+        self.mux.is_none()
+            && (!self.is_broken() || self.closed_idle)
+            && !self.has_pending_response()
+            && self.transaction.get() == 0
+            && self.recovery.as_ref().is_some_and(SessionRecovery::is_recoverable)
+    }
+
+    /// Replaces the connection with one over `stream`, which the caller opened to the same server (or through the
+    /// same gateway route), and restores the session on it ([MS-TDS] 2.2.6.4 session recovery): the database,
+    /// language, collation and SET options come back, temporary tables and session variables of the server
+    /// side too while the server keeps them. Prepared statements are prepared again when next used.
+    ///
+    /// Nothing is retried, and nothing is sent again: a request that failed is the caller's to repeat. Retries
+    /// and the delay between them are the caller's ([`Config::connect_retry_count`] and
+    /// [`Config::connect_retry_interval`] say what the connection string asked for).
+    pub async fn recover<S: Stream + 'static>(&mut self, stream: S, options: ConnectOptions<'_>) -> Result<()> {
+        if !self.is_recoverable() {
+            return Err(Error::Usage(String::from(
+                "the session cannot be recovered: see Client::is_recoverable",
+            )));
+        }
+        let Some(recovery) = self.recovery.as_mut() else {
+            return Err(Error::Closed);
+        };
+        if self.reset_pending {
+            // The reset was not sent: the new session starts as the first one did.
+            recovery.reset();
+        }
+        let data = recovery
+            .feature_data()
+            .map_err(|error| Error::Protocol(error.to_string()))?;
+        let (io, info) = handshake(Box::new(stream), &self.config, options, Some(&data)).await?;
+        if info.tds_version() != self.info.tds_version() {
+            // [MS-TDS] 2.2.6.4: the recovered connection keeps the TDS version.
+            return Err(Error::Protocol(String::from(
+                "the server recovered the session with another TDS version",
+            )));
+        }
+        if info
+            .feature(ironsql_pdu::login7::feature_id::SESSION_RECOVERY)
+            .is_none()
+        {
+            self.recovery = None;
+        }
+        let old = core::mem::replace(&mut self.io, io);
+        drop(old);
+        self.decoder = decoder_for(&info);
+        self.reader = Reader::default();
+        self.database = info.database.clone();
+        self.info = info;
+        self.reset_pending = false;
+        self.closed_idle = false;
+        self.writing = None;
+        self.prepared.clear();
+        self.next_prepare = None;
+        self.pending_prepare = None;
+        self.reconnections += 1;
+        Ok(())
     }
 
     /// Ends what a previous user left: cancels a response not read to its end, abandons an unfinished bulk load.
@@ -664,6 +783,15 @@ impl Client {
 
     /// Session changes a token announces, and the handle of a statement being prepared.
     fn track(&mut self, token: &Token) {
+        if let Some(recovery) = &mut self.recovery {
+            recovery.on_token(token);
+        }
+        if let Token::Error(message) = token
+            && message.class >= 20
+        {
+            // The server ends the connection after a fatal error: it is not to be recovered.
+            self.io.set_broken();
+        }
         if let Token::ReturnValue(value) = token
             && value.name.eq_ignore_ascii_case(crate::prepared::HANDLE_PARAM)
             && let Some((statement, declarations)) = self.pending_prepare.take()
