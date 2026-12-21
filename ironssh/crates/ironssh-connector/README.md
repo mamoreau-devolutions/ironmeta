@@ -17,8 +17,10 @@ The sans-I/O SSH client sequence. Implemented so far:
   with the `+` / `-` / `^` modifiers, `PreferredAuthentications`, `GSSAPIAuthentication`, keepalives,
   `RekeyLimit`). `Include` is followed through a callback that loads the files (`parse_with_includes`, read in place as
   OpenSSH does, 16 levels deep at most); `Match` takes `all`, `host` (against
-  the `HostName` set so far, as OpenSSH's does) and `originalhost`, each negatable with `!`; a `Match` with
-  another criterion (`exec`, `user`, ...) is reported and its section skipped.
+  the `HostName` set so far, as OpenSSH's does), `originalhost`, `user` and `localuser` (case-sensitive,
+  against the users of a `MatchContext` given to `resolve_with`: the remote user is the caller's, else `User`
+  so far, else the local one), each negatable with `!`; a `Match` with another criterion (`exec`, `canonical`,
+  ...) is reported and its section skipped.
 - `ServerConnector`: a sans-I/O SSH server for tests (`curve25519-sha256`, Ed25519 host key, strict key
   exchange, rekeying either way, `password`, `publickey` and `keyboard-interactive` (configured prompts) against fixed credentials, the
   methods offered chosen by `ServerConfig::auth_methods`, session channels whose

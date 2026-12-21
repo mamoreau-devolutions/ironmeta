@@ -11,6 +11,13 @@ fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The local user name, for `Match localuser`: `USER`, or `USERNAME` on Windows.
+pub fn local_user() -> Option<String> {
+    ["USER", "USERNAME"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok().filter(|user| !user.is_empty()))
+}
+
 /// Replaces a leading `~` with the home directory (left as is when it is unknown).
 pub fn expand_home(path: &str) -> PathBuf {
     match (path.strip_prefix('~'), home()) {

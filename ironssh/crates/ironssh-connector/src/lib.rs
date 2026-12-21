@@ -18,7 +18,7 @@ pub use kerberos::{AsyncNetworkClient, KdcClient, KerberosContext, KerberosSetti
 pub use known_hosts::{KnownHostStatus, KnownHosts, host_name};
 pub use negotiate::NegotiatedAlgorithms;
 pub use server::{AuthAttempt, ServerConfig, ServerConnector, ServerEvent};
-pub use ssh_config::{HostConfig, SshConfig, SshConfigWarning};
+pub use ssh_config::{HostConfig, MatchContext, SshConfig, SshConfigWarning};
 /// sspi-rs, whose network client types ([`KerberosContext::step_with`]) are part of this API.
 pub use sspi;
 pub use zeroize::Zeroizing;

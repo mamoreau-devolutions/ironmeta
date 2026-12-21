@@ -17,7 +17,8 @@ use std::io::Write as _;
 use std::process::ExitCode;
 
 use ironssh_tokio::{
-    Agent, Client, Config, Credentials, HostConfig, HostKeyPolicy, UserKey, expand_home, load_ssh_config,
+    Agent, Client, Config, Credentials, HostConfig, HostKeyPolicy, MatchContext, UserKey, expand_home, load_ssh_config,
+    local_user,
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -41,7 +42,12 @@ async fn run() -> Result<ExitCode, String> {
             for warning in warnings {
                 let _ = writeln!(std::io::stderr(), "{path}:{}: {}", warning.line, warning.message);
             }
-            Some(ssh_config.resolve(&server))
+            let (user, local_user) = (var("IRONSSH_USER"), local_user());
+            let context = MatchContext {
+                user: user.as_deref(),
+                local_user: local_user.as_deref(),
+            };
+            Some(ssh_config.resolve_with(&server, &context))
         }
         None => None,
     };

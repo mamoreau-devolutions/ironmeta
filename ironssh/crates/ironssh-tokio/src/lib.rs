@@ -14,11 +14,11 @@ use std::collections::VecDeque;
 #[cfg(windows)]
 pub use agent::WINDOWS_AGENT_PIPE;
 pub use agent::{Agent, AgentIdentity};
-pub use config_file::{expand_home, load_ssh_config};
+pub use config_file::{expand_home, load_ssh_config, local_user};
 pub use error::{TokioError, TokioResult};
 pub use ironssh_connector::{
     AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostConfig, HostKeyPolicy, KerberosSettings,
-    KnownHostStatus, KnownHosts, NegotiatedAlgorithms, SshConfig, SshConfigWarning, UserKey,
+    KnownHostStatus, KnownHosts, MatchContext, NegotiatedAlgorithms, SshConfig, SshConfigWarning, UserKey,
 };
 use std::net::SocketAddr;
 

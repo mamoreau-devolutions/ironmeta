@@ -4,9 +4,10 @@
 //! Supported: `Host` sections with `*` / `?` wildcards and `!` negation (case-insensitive), `Keyword value` and
 //! `Keyword=value`, double-quoted arguments, comments, and the first-value-wins rule. The `%h`, `%n`, `%p`,
 //! `%r` and `%%` tokens are expanded in `HostName`, `IdentityFile`, `CertificateFile` and
-//! `UserKnownHostsFile`; a leading `~` is left to the caller, which knows the home directory. `Match` sections
-//! are skipped and `Include` is not followed (the caller may parse the included files and resolve them in
-//! turn); both are reported as warnings, as are keywords this module does not know.
+//! `UserKnownHostsFile`; a leading `~` is left to the caller, which knows the home directory. `Match` takes
+//! `all`, `host`, `originalhost`, `user` and `localuser` (the users from a [`MatchContext`]); a `Match` with
+//! another criterion is skipped with a warning, as are keywords this module does not know. `Include` is
+//! followed by [`SshConfig::parse_with_includes`].
 
 use crate::known_hosts::wildcard_match;
 use crate::{AuthMethodKind, Config};
@@ -40,6 +41,21 @@ enum CriterionKind {
     Host(Vec<String>),
     /// Against the name as given.
     OriginalHost(Vec<String>),
+    /// Against the remote user: the one given by the caller, else `User` from the sections before, else the
+    /// local user.
+    User(Vec<String>),
+    /// Against the local user.
+    LocalUser(Vec<String>),
+}
+
+/// What `Match user` and `Match localuser` are checked against, and `%u` expands to. Unknown users match no
+/// pattern (and `!` patterns then hold).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MatchContext<'a> {
+    /// The remote user given on the command line (`ssh -l user` or `user@host`), which wins over `User`.
+    pub user: Option<&'a str>,
+    /// The local user name.
+    pub local_user: Option<&'a str>,
 }
 
 /// Parses the arguments of `Match`, or says which criterion is not supported.
@@ -60,6 +76,8 @@ fn parse_criteria(args: &[String]) -> Result<Vec<Criterion>, String> {
             "all" => CriterionKind::All,
             "host" => CriterionKind::Host(list(name)?),
             "originalhost" => CriterionKind::OriginalHost(list(name)?),
+            "user" => CriterionKind::User(list(name)?),
+            "localuser" => CriterionKind::LocalUser(list(name)?),
             other => return Err(format!("`Match {other}` is not supported: section skipped")),
         };
         criteria.push(Criterion { negated, kind });
@@ -313,6 +331,12 @@ impl SshConfig {
     /// The options for `host` (the name given on the command line), from every section that matches it, the
     /// first value of each option winning.
     pub fn resolve(&self, host: &str) -> HostConfig {
+        self.resolve_with(host, &MatchContext::default())
+    }
+
+    /// [`resolve`](Self::resolve), with the users `Match user` and `Match localuser` are checked against. The
+    /// resolved `user` is `context.user` when it is set.
+    pub fn resolve_with(&self, host: &str, context: &MatchContext<'_>) -> HostConfig {
         let mut values: Vec<(Keyword, &[String])> = Vec::new();
         for section in &self.sections {
             if section
@@ -329,11 +353,26 @@ impl SshConfig {
                     .find(|(k, _)| *k == Keyword::HostName)
                     .and_then(|(_, args)| args.first())
                     .map_or_else(|| host.to_owned(), |name| expand(name, host, host, None, None));
+                let remote_user = context
+                    .user
+                    .or_else(|| {
+                        values
+                            .iter()
+                            .find(|(k, _)| *k == Keyword::User)
+                            .and_then(|(_, args)| args.first())
+                            .map(String::as_str)
+                    })
+                    .or(context.local_user);
+                let user_matches = |patterns: &[String], user: Option<&str>| {
+                    user.is_some_and(|user| patterns_match_case(patterns, user))
+                };
                 let holds = criteria.iter().all(|criterion| {
                     let matched = match &criterion.kind {
                         CriterionKind::All => true,
                         CriterionKind::Host(patterns) => patterns_match(patterns, &host_name),
                         CriterionKind::OriginalHost(patterns) => patterns_match(patterns, host),
+                        CriterionKind::User(patterns) => user_matches(patterns, remote_user),
+                        CriterionKind::LocalUser(patterns) => user_matches(patterns, context.local_user),
                     };
                     matched != criterion.negated
                 });
@@ -355,7 +394,7 @@ impl SshConfig {
         let host_name =
             word(Keyword::HostName).map_or_else(|| host.to_owned(), |name| expand(&name, host, host, None, None));
         let port = word(Keyword::Port).and_then(|port| port.parse().ok());
-        let user = word(Keyword::User);
+        let user = context.user.map(str::to_owned).or_else(|| word(Keyword::User));
         let expand_path = |path: &str| expand(path, host, &host_name, port, user.as_deref());
         let all = |keyword: Keyword| {
             values
@@ -568,15 +607,19 @@ fn split_args(text: &str) -> Result<Vec<String>, String> {
 
 /// Whether `host` matches a `Host` pattern list: one positive pattern matches and no negated one does.
 fn patterns_match(patterns: &[String], host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
+    let patterns: Vec<String> = patterns.iter().map(|pattern| pattern.to_ascii_lowercase()).collect();
+    patterns_match_case(&patterns, &host.to_ascii_lowercase())
+}
+
+/// [`patterns_match`], case-sensitive: user names (as OpenSSH compares them).
+fn patterns_match_case(patterns: &[String], name: &str) -> bool {
     let mut matched = false;
     for pattern in patterns {
-        let pattern = pattern.to_ascii_lowercase();
         if let Some(negated) = pattern.strip_prefix('!') {
-            if wildcard_match(negated, &host) {
+            if wildcard_match(negated, name) {
                 return false;
             }
-        } else if wildcard_match(&pattern, &host) {
+        } else if wildcard_match(pattern, name) {
             matched = true;
         }
     }
@@ -853,5 +896,52 @@ Host *
         assert_eq!(config.resolve("bastion.example.org").user, None, "negated");
         assert_eq!(config.resolve("db").port, Some(2222));
         assert_eq!(config.resolve("db").user, None);
+    }
+
+    #[test]
+    fn match_users() {
+        let text = "Host jump\n  User admin\n\
+                    Match user admin\n  Port 2200\n\
+                    Match localuser alice,!bob\n  ConnectTimeout 7\n\
+                    Match !user adm*\n  ForwardAgent yes\n";
+        let (config, warnings) = SshConfig::parse(text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // The remote user from `User`.
+        let jump = config.resolve("jump");
+        assert_eq!((jump.port, jump.user.as_deref()), (Some(2200), Some("admin")));
+        assert_eq!(jump.forward_agent, None);
+
+        // Unknown users match nothing; negated criteria then hold.
+        let other = config.resolve("other");
+        assert_eq!(
+            (other.port, other.connect_timeout, other.forward_agent),
+            (None, None, Some(true))
+        );
+
+        // The caller's user wins over `User`; with no remote user, the local user is the remote one.
+        let context = MatchContext {
+            user: Some("guest"),
+            local_user: Some("alice"),
+        };
+        let jump = config.resolve_with("jump", &context);
+        assert_eq!((jump.port, jump.user.as_deref()), (None, Some("guest")));
+        assert_eq!((jump.connect_timeout, jump.forward_agent), (Some(7), Some(true)));
+        let admin = MatchContext {
+            user: None,
+            local_user: Some("admin"),
+        };
+        assert_eq!(config.resolve_with("other", &admin).port, Some(2200));
+        // `!bob` excludes bob; user names are case-sensitive.
+        let bob = MatchContext {
+            user: None,
+            local_user: Some("bob"),
+        };
+        assert_eq!(config.resolve_with("other", &bob).connect_timeout, None);
+        let upper = MatchContext {
+            user: Some("Admin"),
+            local_user: None,
+        };
+        assert_eq!(config.resolve_with("other", &upper).port, None);
     }
 }
