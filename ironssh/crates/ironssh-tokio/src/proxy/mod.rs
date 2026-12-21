@@ -33,8 +33,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use ironssh_connector::{
-    AuthAttempt, ChannelId, ClientConnector, Config, ConnectorError, Event, KerberosContext, ServerConfig,
-    ServerConnector, ServerEvent, bound_port,
+    ChannelId, ClientConnector, Config, ConnectorError, Event, KerberosContext, ServerConnector, ServerEvent,
+    bound_port,
 };
 use ironssh_pdu::{ChannelOpenFailureReason, ChannelRequestKind, ChannelType, GlobalRequestKind};
 use ironssh_sftp::{PacketReader, Request, Response, StatusCode};
@@ -45,6 +45,8 @@ use crate::{Agent, KerberosSettings, TokioError, TokioResult};
 mod asciicast;
 
 pub use asciicast::AsciicastRecorder;
+/// The connector types of this API.
+pub use ironssh_connector::{AuthAttempt, ServerConfig};
 
 /// Data queued towards one side above which the other side's data is no longer credited.
 const MAX_QUEUED: usize = 1 << 20;
@@ -289,7 +291,11 @@ where
                 if n == 0 {
                     return Ok(());
                 }
-                relay.server.receive(down_buf.get(..n).unwrap_or_default())?;
+                match relay.server.receive(down_buf.get(..n).unwrap_or_default()) {
+                    // The client said goodbye.
+                    Err(ConnectorError::Disconnected { .. }) => return Ok(()),
+                    result => result?,
+                }
             }
             read = read_optional(up_reader, &mut up_buf) => {
                 let received = match read {
@@ -303,7 +309,11 @@ where
                     Err(e) => Err(e.into()),
                 };
                 // After the upstream login, the server going away ends the session.
-                if matches!(received, Err(TokioError::Closed { .. })) && relay.up.as_ref().is_some_and(|up| up.authenticated) {
+                let gone = matches!(
+                    received,
+                    Err(TokioError::Closed { .. } | TokioError::Connector(ConnectorError::Disconnected { .. }))
+                );
+                if gone && relay.up.as_ref().is_some_and(|up| up.authenticated) {
                     return Ok(());
                 }
                 relay.upstream_failure(received)?;

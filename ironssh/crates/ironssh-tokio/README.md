@@ -82,6 +82,10 @@ the methods the proxy offers (`ServerConfig::auth_methods`: others are refused b
 server (injection, publickey to the proxy, refusals, 6 MiB down and 3 MiB echoed, local and remote
 forwarding) and, live, to the lab's OpenSSH (exec and SFTP).
 
+`examples/proxy.rs` is a runnable proxy built from these pieces: password login to the proxy, injected
+credentials upstream, every channel and request logged, `exec` commands refused by substring, and session
+channels recorded as asciicast files.
+
 ## OpenSSH configuration files
 
 `load_ssh_config(path)` reads a client configuration file and parses it with the connector's
