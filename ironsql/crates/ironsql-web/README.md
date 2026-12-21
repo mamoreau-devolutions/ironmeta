@@ -54,6 +54,12 @@ association tokens may be single-use: give `new SqlOptions().reconnectUrl(() => 
 returns a URL with a fresh token (or a promise of one); without it, the first URL is opened again. A call that fails
 once sent is not repeated, and a session with an open transaction or on MARS is not recovered.
 
+Devolutions Gateway accepts a `/jet/fwd` association token a second time only when it carries a `jet_reuse` claim
+(a window in seconds), from the same client IP, for a session that was not killed, and at most 10 times in the
+window. Give `reconnectUrl` unless the token has `jet_reuse`: reopening the first URL is otherwise refused. (The
+stand-in, like the gateway's test configuration with `disable_token_validation`, does not check tokens, so its tests
+do not cover this.)
+
 ## Routes
 
 | Route | Encryption | Who runs TLS |

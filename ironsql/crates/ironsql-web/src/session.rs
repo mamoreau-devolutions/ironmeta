@@ -63,7 +63,9 @@ impl SqlOptions {
     /// promise of one), such as a URL with a fresh association token. When the server closes an idle connection
     /// (a restart, a failover, a killed session, an idle timeout), the next call opens a new WebSocket and
     /// restores the session first, up to `ConnectRetryCount` times (1 by default; 0 turns it off). Without this
-    /// function, the URL of the first connection is opened again.
+    /// function, the URL of the first connection is opened again, which Devolutions Gateway accepts only when its
+    /// association token carries a `jet_reuse` claim (and then from the same client IP, for a session that was not
+    /// killed, at most 10 times in the window): otherwise, return a URL with a fresh token.
     #[wasm_bindgen(js_name = reconnectUrl)]
     pub fn reconnect_url(mut self, url: js_sys::Function) -> Self {
         self.reconnect_url = Some(url);
