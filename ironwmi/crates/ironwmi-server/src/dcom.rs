@@ -2276,14 +2276,8 @@ async fn deliver_to(
     (host, port): (&str, u16),
     delivery: WbemResult<Delivery>,
 ) -> Result<(), String> {
-    use ironmsrpc_dcom::exporter::{OPNUM_RESOLVE_OXID2, ResolveOxid2Request, ResolveOxid2Response};
-    use ironmsrpc_dcom::remunknown::{OPNUM_REM_RELEASE, rem_release_stub};
-    use ironmsrpc_dcom::{IOBJECT_EXPORTER, IREM_UNKNOWN2, RemInterfaceRef};
-    use ironmsrpc_pdu::SyntaxId;
-    use ironmsrpc_tokio::RpcClient;
-    use ironmsrpc_tokio::connector::{BindConfig, Binder};
-    use ironmsrpc_tokio::dcom::orpc_this;
-    use ironwmi_pdu::{IID_IWBEM_OBJECT_SINK, Indicate, OPNUM_INDICATE, OPNUM_SET_STATUS, SetStatus, decode_status};
+    use ironmsrpc_tokio::dcom::{DcomClient, orpc_this};
+    use ironwmi_pdu::{Indicate, OPNUM_INDICATE, OPNUM_SET_STATUS, SetStatus, decode_status};
 
     fn text(error: impl core::fmt::Display) -> String {
         error.to_string()
@@ -2297,38 +2291,16 @@ async fn deliver_to(
             .copied()
             .unwrap_or(true)
     };
-    let std = *sink.std().ok_or("not a standard OBJREF")?;
     // Windows calls back as its machine account, then without authentication; this server only does the latter.
-    let binder = |interfaces| Binder::new(BindConfig::new(interfaces).with_ndr64(false)).map_err(text);
-    let resolver = RpcClient::connect_tcp(host, port, binder(vec![IOBJECT_EXPORTER])?)
-        .await
-        .map_err(text)?;
-    let syntax = resolver.context(&IOBJECT_EXPORTER).map_err(text)?.syntax;
-    let request = ResolveOxid2Request::new(std.oxid).to_stub(syntax).map_err(text)?;
-    let response = resolver
-        .call(&IOBJECT_EXPORTER, OPNUM_RESOLVE_OXID2, None, &request)
-        .await
-        .map_err(text)?;
-    let resolved = ResolveOxid2Response::from_stub(syntax, &response).map_err(text)?;
-    if resolved.status != 0 {
-        return Err(format!("ResolveOxid2 failed: {:#010x}", resolved.status));
-    }
-    let exporter_port = resolved
-        .bindings
-        .tcp_binding()
-        .and_then(|binding| binding.tcp_port())
-        .ok_or("the sink's exporter has no TCP binding")?;
-    let interface = SyntaxId::new(IID_IWBEM_OBJECT_SINK, 0, 0);
-    let exporter = RpcClient::connect_tcp(host, exporter_port, binder(vec![IREM_UNKNOWN2, interface])?)
+    let sink = DcomClient::unauthenticated(host)
+        .with_resolver_port(port)
+        .unmarshal(sink)
         .await
         .map_err(text)?;
     let call = |opnum: u16, stub: Vec<u8>| {
-        let exporter = &exporter;
+        let sink = &sink;
         async move {
-            let response = exporter
-                .call(&interface, opnum, Some(std.ipid), &stub)
-                .await
-                .map_err(text)?;
+            let response = sink.call(opnum, &stub).await.map_err(text)?;
             let status = decode_status(&response).map_err(text)?;
             if status.is_error() {
                 return Err(format!("the sink answered {status}"));
@@ -2404,24 +2376,8 @@ async fn deliver_to(
         SetStatus::complete(status).request(&orpc_this()).map_err(text)?,
     )
     .await?;
-    let release = rem_release_stub(
-        &orpc_this(),
-        &[RemInterfaceRef {
-            ipid: std.ipid,
-            public_refs: std.public_refs,
-            private_refs: 0,
-        }],
-    )
-    .map_err(text)?;
-    exporter
-        .call(
-            &IREM_UNKNOWN2,
-            OPNUM_REM_RELEASE,
-            Some(resolved.ipid_rem_unknown),
-            &release,
-        )
-        .await
-        .map_err(text)?;
+    // RemRelease of the references the OBJREF gave.
+    sink.release().await.map_err(text)?;
     Ok(())
 }
 

@@ -218,9 +218,9 @@ object resolver and exporter on one port, no authenticator) and exports each sin
 `saResAddr` naming that address and port; the `*Async` request carries the OBJREF, and the sink forwards
 `Indicate` and `SetStatus` to the `AsyncOperation` through a channel; `IEnumWbemClassObject::NextAsync`
 pages an enumeration to a sink the same way. The test server's `*Async` methods compute
-their result as the synchronous ones and a spawned task calls the sink back with ironmsrpc-tokio's `RpcClient`
-(`ResolveOxid2` on the named resolver, then the sink's IPID on the exporter, unauthenticated, and
-`RemRelease`). Windows calls back as its machine account first, which the client cannot accept, and without
+their result as the synchronous ones and a spawned task calls the sink back with ironmsrpc-tokio's
+`DcomClient::unauthenticated` (it unmarshals the sink with `ResolveOxid2` on the named resolver, calls it on
+the exporter and releases it). Windows calls back as its machine account first, which the client cannot accept, and without
 authentication only when its registry allows it. It also ignores the port in `saResAddr` and resolves on 135,
 the resolver's well-known endpoint ([MS-DCOM] 3.2.4.1.2.2): a client on Windows, where RPCSS holds 135, cannot
 host sinks for a Windows server, and a live check from the lab (all Windows) ended in `RPC_S_SERVER_UNAVAILABLE`.
