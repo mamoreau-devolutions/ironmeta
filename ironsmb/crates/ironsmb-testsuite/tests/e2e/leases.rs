@@ -1,7 +1,7 @@
 //! Oplocks and leases: grants, breaks and their acknowledgments ([MS-SMB2] 3.2.5.19, 3.3.4.6, 3.3.4.7,
 //! 3.3.5.22).
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ironsmb_server::Dialect;
 use ironsmb_tokio::pdu::fscc::OplockLevel;
@@ -23,7 +23,7 @@ fn rw() -> OpenOptions {
 }
 
 async fn next_break(breaks: &mut broadcast::Receiver<Break>) -> Break {
-    tokio::time::timeout(Duration::from_secs(5), breaks.recv())
+    tokio::time::timeout(crate::common::PATIENCE, breaks.recv())
         .await
         .expect("break in time")
         .expect("break")
@@ -69,7 +69,7 @@ async fn lease_breaks_between_connections() {
             let started = Instant::now();
             let reader = other.open("leased.txt", &rw()).await.expect("second open");
             assert!(
-                started.elapsed() < Duration::from_secs(5),
+                started.elapsed() < crate::common::ACKNOWLEDGED,
                 "acknowledged, not timed out"
             );
             let Break::Lease { current, new, .. } = next_break(&mut breaks).await else {
@@ -186,7 +186,7 @@ async fn closing_the_holder_releases_a_waiting_open() {
         .expect("open");
     let opening = tokio::spawn(async move { other.open("closed.txt", &rw()).await.map(|_| ()) });
     cached.close().await.expect("close");
-    tokio::time::timeout(Duration::from_secs(5), opening)
+    tokio::time::timeout(crate::common::PATIENCE, opening)
         .await
         .expect("in time")
         .expect("task")

@@ -124,7 +124,7 @@ async fn blocked_lock_is_granted_on_release() {
     second.metadata("wait.bin").await.expect("metadata while a lock waits");
 
     a.unlock(0, 10).await.expect("unlock");
-    let b = tokio::time::timeout(Duration::from_secs(5), waiter)
+    let b = tokio::time::timeout(crate::common::PATIENCE, waiter)
         .await
         .expect("granted after the release")
         .expect("join")
@@ -147,7 +147,7 @@ async fn blocked_lock_is_granted_when_the_owner_disconnects() {
     assert!(!waiter.is_finished());
     drop(a);
     first.disconnect().await.expect("tree disconnect");
-    tokio::time::timeout(Duration::from_secs(5), waiter)
+    tokio::time::timeout(crate::common::PATIENCE, waiter)
         .await
         .expect("granted after the tree disconnect")
         .expect("join")
@@ -173,8 +173,12 @@ async fn dropping_a_blocked_lock_cancels_it() {
         // The timeout drops the request future, which sends CANCEL.
         let result = tokio::time::timeout(Duration::from_millis(200), b.lock(0, 10, true)).await;
         assert!(result.is_err(), "still waiting when the timeout fires");
-        // Let the CANCEL reach the server, then check that the cancelled lock was not granted later.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The CANCEL goes out before the next request of the connection, which the server handles in order: once
+        // that request is answered, the lock is cancelled. Then check that it is not granted later.
+        second
+            .metadata("cancel.bin")
+            .await
+            .expect("round trip after the CANCEL");
         a.unlock(0, 10).await.expect("unlock");
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
@@ -205,7 +209,11 @@ async fn request_timeout_cancels_a_blocked_lock() {
     let error = b.lock(0, 10, true).await.expect_err("times out");
     assert!(matches!(error, Error::Timeout), "{error}");
     second.session().client().set_request_timeout(None);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // A round trip on the same connection: the CANCEL went out before it.
+    second
+        .metadata("timeout.bin")
+        .await
+        .expect("round trip after the CANCEL");
     a.unlock(0, 10).await.expect("unlock");
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(

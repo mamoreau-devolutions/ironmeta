@@ -31,7 +31,7 @@ async fn severable_tree(fixture: &Fixture, config: ClientConfig) -> (Tree, Sever
 
 /// Reconnects once the server noticed the lost connection: until then the handle is not found.
 async fn reconnect(tree: &Tree, handle: &DurableHandle) -> ironsmb_tokio::Result<File> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::common::PATIENCE;
     loop {
         match tree.reconnect(handle).await {
             Err(error) if error.status() == Some(NtStatus::OBJECT_NAME_NOT_FOUND) && Instant::now() < deadline => {
@@ -217,7 +217,7 @@ async fn opens_by_others_break_disconnected_durable_handles() {
         let started = Instant::now();
         let second = other.open("batch.txt", &rw()).await.expect("open by another client");
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < crate::common::ACKNOWLEDGED,
             "no wait for a lost connection"
         );
         let client = fixture.client(config.clone()).await;

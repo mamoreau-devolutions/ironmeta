@@ -7,18 +7,11 @@ use ironsmb_tokio::{ClientConfig, EncryptionMode, OpenOptions};
 
 use crate::common::{Fixture, PASSWORD, USER, credentials_for, pattern};
 
-const LIFETIME: Duration = Duration::from_millis(300);
-
+/// Long enough for a session setup, a tree connect and a transfer to fit in it on a loaded machine.
+/// The server expires the sessions when the test says so, rather than after a lifetime, which would make the tests
+/// depend on how fast a loaded machine runs them. `session_lifetime_expires_sessions` checks the lifetime itself.
 async fn expiring() -> Fixture {
-    Fixture::with_config(|mut config| {
-        config.session_lifetime = Some(LIFETIME);
-        config
-    })
-    .await
-}
-
-async fn wait_for_expiry() {
-    tokio::time::sleep(LIFETIME + Duration::from_millis(150)).await;
+    Fixture::start().await
 }
 
 #[tokio::test]
@@ -33,7 +26,7 @@ async fn expired_session_reauthenticates_on_every_dialect() {
         tree.write_file(&name, &data).await.expect("write");
         assert_eq!(tree.session().reauthentications(), 0);
 
-        wait_for_expiry().await;
+        fixture.expire_sessions();
         assert_eq!(
             tree.read_file(&name).await.expect("read after expiry"),
             data,
@@ -52,7 +45,6 @@ async fn expired_session_reauthenticates_on_every_dialect() {
 #[tokio::test]
 async fn reauthentication_keeps_encryption_and_signing() {
     let fixture = Fixture::with_config(|mut config| {
-        config.session_lifetime = Some(LIFETIME);
         config.require_signing = true;
         config
     })
@@ -70,7 +62,7 @@ async fn reauthentication_keeps_encryption_and_signing() {
             .await
             .expect("explicit reauthentication");
         assert_eq!(tree.session().reauthentications(), 1);
-        wait_for_expiry().await;
+        fixture.expire_sessions();
         assert_eq!(tree.read_file("secret.txt").await.expect("read"), b"classified");
         assert_eq!(tree.session().reauthentications(), 2);
     }
@@ -81,7 +73,7 @@ async fn concurrent_requests_reauthenticate_once() {
     let fixture = expiring().await;
     let tree = fixture.tree(ClientConfig::default()).await;
     tree.write_file("shared.bin", &pattern(10_000, 1)).await.expect("write");
-    wait_for_expiry().await;
+    fixture.expire_sessions();
 
     let tasks: Vec<_> = (0..16)
         .map(|_| {
@@ -104,7 +96,7 @@ async fn expired_session_still_closes_handles() {
         .open("open.txt", &OpenOptions::new().read(true))
         .await
         .expect("open");
-    wait_for_expiry().await;
+    fixture.expire_sessions();
     // CLOSE is allowed on an expired session, so no reauthentication happens.
     file.close().await.expect("close");
     assert_eq!(tree.session().reauthentications(), 0);
@@ -141,4 +133,21 @@ async fn reauthentication_with_new_credentials() {
         .await
         .expect("same user");
     tree.write_file("ok.txt", b"ok").await.expect("write");
+}
+
+#[tokio::test]
+async fn session_lifetime_expires_sessions() {
+    // Long enough that one request does not see the session expire twice (which fails it) on a loaded machine.
+    const LIFETIME: Duration = Duration::from_secs(1);
+    let fixture = Fixture::with_config(|mut config| {
+        config.session_lifetime = Some(LIFETIME);
+        config
+    })
+    .await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.write_file("aging.txt", b"old").await.expect("write");
+    tokio::time::sleep(LIFETIME + LIFETIME / 2).await;
+    assert_eq!(tree.read_file("aging.txt").await.expect("read after expiry"), b"old");
+    // At least once: on a loaded machine the new session may expire again before the read is done.
+    assert!(tree.session().reauthentications() >= 1);
 }

@@ -21,7 +21,7 @@ fn change(action: FileAction, name: &str) -> FileNotifyInformation {
 async fn collect(watcher: &Watcher, count: usize) -> Vec<FileNotifyInformation> {
     let mut all = Vec::new();
     while all.len() < count {
-        let changes = tokio::time::timeout(Duration::from_secs(5), watcher.next())
+        let changes = tokio::time::timeout(crate::common::PATIENCE, watcher.next())
             .await
             .expect("changes in time")
             .expect("change notify");

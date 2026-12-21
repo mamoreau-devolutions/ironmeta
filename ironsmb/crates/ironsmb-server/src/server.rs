@@ -23,6 +23,7 @@ use crate::oplocks::OplockTable;
 pub struct Server {
     listener: TcpListener,
     config: Arc<ServerConfig>,
+    sessions: Arc<SessionTable>,
 }
 
 impl Server {
@@ -32,6 +33,7 @@ impl Server {
         Ok(Self {
             listener,
             config: Arc::new(config),
+            sessions: Arc::new(SessionTable::default()),
         })
     }
 
@@ -51,6 +53,7 @@ impl Server {
     pub fn spawn(self) -> ServerHandle {
         let local_addr = self.local_addr();
         let (tx, rx) = oneshot::channel();
+        let sessions = Arc::clone(&self.sessions);
         let task = tokio::spawn(async move {
             if let Err(error) = self.run_until(rx).await {
                 warn!(%error, "server stopped");
@@ -58,6 +61,7 @@ impl Server {
         });
         ServerHandle {
             local_addr,
+            sessions,
             shutdown: Some(tx),
             task,
         }
@@ -72,7 +76,7 @@ impl Server {
             changes: ChangeHub::default(),
             oplocks: Arc::new(OplockTable::default()),
             durable: Arc::new(DurableTable::default()),
-            sessions: Arc::new(SessionTable::default()),
+            sessions: Arc::clone(&self.sessions),
         };
         let Shared {
             locks,
@@ -95,7 +99,16 @@ impl Server {
                     }
                 }
                 accepted = self.listener.accept() => {
-                    let (stream, peer) = accepted?;
+                    // A failed accept concerns one connection (reset before it was accepted, on Windows) or is
+                    // transient (out of descriptors): the server and its other connections go on.
+                    let (stream, peer) = match accepted {
+                        Ok(accepted) => accepted,
+                        Err(error) => {
+                            warn!(%error, "accept failed");
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        }
+                    };
                     let _ = stream.set_nodelay(true);
                     debug!(%peer, "connection accepted");
                     let shared = shared.clone();
@@ -116,6 +129,7 @@ impl Server {
 /// A server running in the background; stops it when dropped.
 pub struct ServerHandle {
     local_addr: SocketAddr,
+    sessions: Arc<SessionTable>,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
@@ -123,6 +137,13 @@ pub struct ServerHandle {
 impl ServerHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Expires every session now, as if its lifetime ([`ServerConfig::session_lifetime`]) had run out: their next
+    /// requests but LOGOFF, CLOSE and LOCK fail with `STATUS_NETWORK_SESSION_EXPIRED` until the client
+    /// reauthenticates. For tests of reauthentication that must not depend on timing.
+    pub fn expire_sessions(&self) {
+        self.sessions.expire_all();
     }
 
     /// Stops accepting connections and closes the open ones.

@@ -11,6 +11,14 @@ use tempfile::TempDir;
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::task::JoinHandle;
 
+/// The longest a test waits for something that must happen. Generous, so that a loaded machine (CI, other
+/// builds) slows the tests down without failing them; it only bounds a hang.
+pub(crate) const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Well under the test server's oplock break timeout (35 s): an open that waited for an unanswered break took at
+/// least that long, one whose break was acknowledged takes far less, even on a loaded machine.
+pub(crate) const ACKNOWLEDGED: std::time::Duration = std::time::Duration::from_secs(20);
+
 pub(crate) const USER: &str = "alice";
 pub(crate) const PASSWORD: &str = "Wonderland-2026";
 pub(crate) const SHARE: &str = "data";
@@ -57,6 +65,11 @@ impl Fixture {
             .expect("server running")
     }
 
+    /// Expires every session of the server now (see `ServerHandle::expire_sessions`).
+    pub(crate) fn expire_sessions(&self) {
+        self.handle.as_ref().expect("server running").expire_sessions();
+    }
+
     pub(crate) fn root(&self) -> &Path {
         self.dir.path()
     }
@@ -66,9 +79,12 @@ impl Fixture {
     }
 
     pub(crate) async fn client(&self, config: ClientConfig) -> Client {
-        Client::connect(self.addr(), "localhost", config)
+        let client = Client::connect(self.addr(), "localhost", config)
             .await
-            .expect("connect")
+            .expect("connect");
+        // A request the server never answers fails the test instead of hanging it.
+        client.set_request_timeout(Some(PATIENCE));
+        client
     }
 
     /// A client whose connection the test can cut, as a network failure would.
@@ -134,6 +150,7 @@ pub(crate) async fn severable_client(
     let client = Client::connect_stream(client_end, server_name, config)
         .await
         .expect("connect");
+    client.set_request_timeout(Some(PATIENCE));
     (client, Severable { relay })
 }
 

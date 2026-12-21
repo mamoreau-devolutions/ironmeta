@@ -211,6 +211,14 @@ impl SessionTable {
     fn lock(&self) -> MutexGuard<'_, HashMap<u64, Session>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Expires every established session now (see `ServerHandle::expire_sessions`).
+    pub(crate) fn expire_all(&self) {
+        let now = Instant::now();
+        for session in self.lock().values_mut() {
+            session.expires_at = Some(now);
+        }
+    }
 }
 
 /// A session binding in progress on a connection ([MS-SMB2] 3.3.5.5: `Connection.PreauthSessionTable`).

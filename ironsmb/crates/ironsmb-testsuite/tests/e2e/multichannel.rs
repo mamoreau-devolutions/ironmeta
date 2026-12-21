@@ -20,7 +20,7 @@ async fn session(fixture: &Fixture, config: ClientConfig) -> Session {
 
 /// Waits until the client noticed the channels it lost.
 async fn wait_for_channels(session: &Session, count: usize) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::common::PATIENCE;
     while session.channel_count() != count {
         assert!(
             Instant::now() < deadline,
@@ -133,7 +133,10 @@ async fn opens_survive_the_loss_of_their_channel() {
         let probe = other.open(&name, &OpenOptions::new().read(true).write(true)).await;
         let started = Instant::now();
         let probe = probe.expect("open by another client");
-        assert!(started.elapsed() < Duration::from_secs(5), "the break was acknowledged");
+        assert!(
+            started.elapsed() < crate::common::ACKNOWLEDGED,
+            "the break was acknowledged"
+        );
         assert!(
             !probe.try_lock(0, 4, true).await.expect("try lock"),
             "{name}: lock kept"
@@ -144,7 +147,7 @@ async fn opens_survive_the_loss_of_their_channel() {
         assert_eq!(file.caching().lease_state(), LeaseState::RH, "{name}");
         probe.close().await.expect("close");
     }
-    let broke = tokio::time::timeout(Duration::from_secs(1), breaks.recv()).await;
+    let broke = tokio::time::timeout(crate::common::PATIENCE, breaks.recv()).await;
     assert!(broke.is_ok(), "break events reach the session's subscribers");
     for file in files {
         file.close().await.expect("close");
@@ -220,9 +223,9 @@ async fn breaks_reach_the_session_on_any_channel() {
         assert_eq!(file.caching().lease_state(), LeaseState::RWH);
         let started = Instant::now();
         let second = other.open(&name, &OpenOptions::new().read(true)).await.expect("open");
-        assert!(started.elapsed() < Duration::from_secs(5), "acknowledged");
+        assert!(started.elapsed() < crate::common::ACKNOWLEDGED, "acknowledged");
         assert!(matches!(file.caching(), Caching::Lease { state, .. } if state == LeaseState::RH));
-        tokio::time::timeout(Duration::from_secs(1), breaks.recv())
+        tokio::time::timeout(crate::common::PATIENCE, breaks.recv())
             .await
             .expect("break event")
             .expect("break");
