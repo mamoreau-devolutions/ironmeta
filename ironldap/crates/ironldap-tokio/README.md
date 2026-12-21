@@ -39,7 +39,9 @@ The Tokio LDAP client on top of `ironldap-connector`:
   security layer runs end to end, so after such a bind the proxy passes the traffic through unseen, or closes
   it (`ProxyConfig::allow_sasl_layer`). `proxy::terminate` injects credentials instead: the client binds to
   the proxy (a simple bind an `Authenticator` checks), and the proxy sends its requests on a `Client` bound
-  with credentials of its own, under the client's message ids, so the filter sees everything.
+  with credentials of its own, under the client's message ids, so the filter sees everything. The client stream
+  can be anything (a gateway's WebSocket); `proxy::relay_streams` also takes the server stream from the caller,
+  so nothing is dialed.
 - `Client::send`: any request, with its responses as they come (`Exchange`), for proxies and operations
   without a method of their own.
 

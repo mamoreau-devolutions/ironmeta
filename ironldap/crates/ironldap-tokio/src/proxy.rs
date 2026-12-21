@@ -106,6 +106,18 @@ where
     run(Box::new(client), config, filter).await
 }
 
+/// Relays between two streams the caller connected, such as a gateway's WebSocket from the client and its own
+/// connection to the server: nothing is dialed. `config.upstream.tls` tells what `upstream` is (plain, or TLS that
+/// the caller already set up) and `config.upstream.host` names the server for a StartTLS the proxy forwards.
+pub async fn relay_streams<S, U, F>(client: S, upstream: U, config: &ProxyConfig, filter: F) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: MessageFilter,
+{
+    run_with(Box::new(client), Box::new(upstream), config, filter).await
+}
+
 /// Opens the connection to the server, with TLS as configured.
 async fn connect_upstream(upstream: &ClientConfig) -> Result<Boxed> {
     let connect = async {
@@ -126,8 +138,17 @@ async fn connect_upstream(upstream: &ClientConfig) -> Result<Boxed> {
         .map_err(|_| Error::Timeout)?
 }
 
-async fn run<F: MessageFilter>(mut client: Boxed, config: &ProxyConfig, filter: F) -> Result<()> {
-    let mut server = connect_upstream(&config.upstream).await?;
+async fn run<F: MessageFilter>(client: Boxed, config: &ProxyConfig, filter: F) -> Result<()> {
+    let server = connect_upstream(&config.upstream).await?;
+    run_with(client, server, config, filter).await
+}
+
+async fn run_with<F: MessageFilter>(
+    mut client: Boxed,
+    mut server: Boxed,
+    config: &ProxyConfig,
+    filter: F,
+) -> Result<()> {
     let start_tls = match (&config.tls, config.upstream.tls) {
         (None, _) => StartTlsMode::Deny,
         (Some(_), TlsMode::None) => StartTlsMode::Forward,
