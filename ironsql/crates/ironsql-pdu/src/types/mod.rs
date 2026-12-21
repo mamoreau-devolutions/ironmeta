@@ -6,7 +6,8 @@ mod temporal;
 mod value;
 
 pub use codec::{
-    decode_value, decode_value_no_textptr, encode_type_info_and_value, encode_value, param_type_info, read_plp,
+    decode_raw_value, decode_value, decode_value_no_textptr, encode_raw_value, encode_type_info_and_value,
+    encode_value, param_type_info, read_plp,
 };
 pub use collation::{CodePage, Collation};
 pub use temporal::{Date, DateTime, DateTime2, DateTimeOffset, SmallDateTime, Time};
@@ -398,6 +399,102 @@ impl TypeInfo {
     fn encode_collation(&self, dst: &mut WriteBuf) {
         if self.ty.has_collation() {
             self.collation.unwrap_or_default().encode(dst);
+        }
+    }
+
+    /// The TYPE_INFO of a T-SQL type declaration such as `int`, `nvarchar(50)`, `varchar(max)`, `decimal(10, 2)` or
+    /// `datetime2(3)` (the inverse of [`TypeInfo::sql_type_name`]); character types get the default collation.
+    /// `None` for anything else.
+    pub fn from_sql_type(declaration: &str) -> Option<Self> {
+        use DataType::*;
+        let declaration = declaration.trim().to_ascii_lowercase();
+        let (name, args) = match declaration.split_once('(') {
+            Some((name, rest)) => (name.trim(), Some(rest.strip_suffix(')')?)),
+            None => (declaration.as_str(), None),
+        };
+        let numbers = |args: Option<&str>| -> Option<Vec<u32>> {
+            args.map_or(Some(Vec::new()), |args| {
+                args.split(',').map(|n| n.trim().parse().ok()).collect()
+            })
+        };
+        let byte = |ty: DataType, n: u8| Self::new(ty, TypeLength::Byte(n));
+        let scaled = |ty: DataType, default: u8| -> Option<Self> {
+            let scale = match numbers(args)?.as_slice() {
+                [] => default,
+                [scale] if *scale <= 7 => u8::try_from(*scale).ok()?,
+                _ => return None,
+            };
+            Some(Self {
+                scale,
+                ..Self::new(ty, TypeLength::Scaled)
+            })
+        };
+        // A sized type: (type, maximum length in units, bytes per unit, has a collation).
+        let sized = |ty: DataType, max: u32, unit: u32, collated: bool| -> Option<Self> {
+            let length = match args.map(str::trim) {
+                Some("max") => TypeLength::Plp,
+                _ => {
+                    let n = match numbers(args)?.as_slice() {
+                        [] => 1,
+                        [n] if (1..=max).contains(n) => *n,
+                        _ => return None,
+                    };
+                    TypeLength::UShort(u16::try_from(n * unit).ok()?)
+                }
+            };
+            if matches!(length, TypeLength::Plp) && matches!(ty, BigChar | NChar | BigBinary) {
+                return None;
+            }
+            let mut info = Self::new(ty, length);
+            if collated {
+                info.collation = Some(Collation::default());
+            }
+            Some(info)
+        };
+        let fixed_args = |info: Self| args.is_none().then_some(info);
+        match name {
+            "bit" => fixed_args(byte(BitN, 1)),
+            "tinyint" => fixed_args(byte(IntN, 1)),
+            "smallint" => fixed_args(byte(IntN, 2)),
+            "int" => fixed_args(byte(IntN, 4)),
+            "bigint" => fixed_args(byte(IntN, 8)),
+            "real" => fixed_args(byte(FltN, 4)),
+            "float" => fixed_args(byte(FltN, 8)),
+            "smallmoney" => fixed_args(byte(MoneyN, 4)),
+            "money" => fixed_args(byte(MoneyN, 8)),
+            "uniqueidentifier" => fixed_args(byte(Guid, 16)),
+            "smalldatetime" => fixed_args(byte(DateTimN, 4)),
+            "datetime" => fixed_args(byte(DateTimN, 8)),
+            "date" => fixed_args(Self::new(DateN, TypeLength::Scaled)),
+            "time" => scaled(TimeN, 7),
+            "datetime2" => scaled(DateTime2N, 7),
+            "datetimeoffset" => scaled(DateTimeOffsetN, 7),
+            "decimal" | "numeric" => {
+                let (precision, scale) = match numbers(args)?.as_slice() {
+                    [] => (18, 0),
+                    [precision] => (*precision, 0),
+                    [precision, scale] => (*precision, *scale),
+                    _ => return None,
+                };
+                if !(1..=u32::from(value::Decimal::MAX_PRECISION)).contains(&precision) || scale > precision {
+                    return None;
+                }
+                let ty = if name == "decimal" { DecimalN } else { NumericN };
+                let precision = u8::try_from(precision).ok()?;
+                Some(Self {
+                    precision,
+                    scale: u8::try_from(scale).ok()?,
+                    ..byte(ty, u8::try_from(1 + value::Decimal::magnitude_size(precision)).ok()?)
+                })
+            }
+            "char" => sized(BigChar, 8000, 1, true),
+            "varchar" => sized(BigVarChar, 8000, 1, true),
+            "nchar" => sized(NChar, 4000, 2, true),
+            "nvarchar" => sized(NVarChar, 4000, 2, true),
+            "binary" => sized(BigBinary, 8000, 1, false),
+            "varbinary" => sized(BigVarBinary, 8000, 1, false),
+            "xml" => fixed_args(Self::new(Xml, TypeLength::Plp)),
+            _ => None,
         }
     }
 

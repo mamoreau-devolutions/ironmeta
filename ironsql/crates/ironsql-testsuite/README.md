@@ -55,8 +55,10 @@ When SQL Server runs as a virtual or machine account and no `MSSQLSvc` SPN is re
 ## Lab tests (`tests/lab.rs`)
 
 NTLM and Kerberos logins with the portable security library, including Kerberos through a KDC proxy (MS-KKDCP)
-trusted through its CA only (`KDC Proxy Exclude System Roots`), and refused without it. Skipped unless the server
-and a domain account are given:
+trusted through its CA only (`KDC Proxy Exclude System Roots`), and refused without it; a query notification
+delivered through Service Broker; and Always Encrypted (a throwaway database with a column master key the test
+generates, encrypted inserts of several types, decryption, a lookup on deterministic columns). The account needs
+`CREATE DATABASE`. Skipped unless the server and a domain account are given:
 
 ```powershell
 $env:IRONSQL_LAB_SERVER = 'sql.example.com'           # fully qualified, `host` or `host,port`

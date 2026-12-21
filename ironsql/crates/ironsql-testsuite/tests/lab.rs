@@ -270,3 +270,189 @@ async fn query_notification_is_delivered() {
         .unwrap();
     client.close().await.unwrap();
 }
+
+/// Always Encrypted end to end: a column master key the test generates (SQL Server only records its path), a column
+/// encryption key encrypted with it, a table with deterministic and randomized columns of several types, then
+/// inserts with encrypted parameters, reads, and an equality lookup on a deterministic column.
+#[tokio::test]
+async fn always_encrypted_round_trip() {
+    use std::sync::Arc;
+
+    use ironsql_tokio::connector::column_encryption::{
+        CERTIFICATE_STORE, ColumnEncryption, RsaKeyStoreProvider, encrypt_column_encryption_key,
+    };
+    use ironsql_tokio::{Date, Decimal, Money, SqlValue, Typed};
+    use picky::key::PrivateKey;
+
+    let Some(lab) = Lab::get("always_encrypted_round_trip") else {
+        return;
+    };
+    const DB: &str = "ironsql_ae_test";
+    const PATH: &str = "CurrentUser/My/0123456789ABCDEF0123456789ABCDEF01234567";
+    let master = PrivateKey::generate_rsa(2048).unwrap();
+    let encrypted_cek = encrypt_column_encryption_key(PATH, &[0x42; 32], &master).unwrap();
+    let hex: String = encrypted_cek.iter().map(|b| format!("{b:02X}")).collect();
+
+    let mut admin = Client::connect(lab.config(lab.sspi(SspiPackage::Ntlm))).await.unwrap();
+    admin
+        .execute(
+            &format!(
+                "IF DB_ID('{DB}') IS NOT NULL BEGIN ALTER DATABASE {DB} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+                 DROP DATABASE {DB}; END; CREATE DATABASE {DB};"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    admin.execute(&format!("USE {DB}"), &[]).await.unwrap();
+    let encrypted = |key_type: &str| {
+        format!(
+            "ENCRYPTED WITH (COLUMN_ENCRYPTION_KEY = ironsql_cek, ENCRYPTION_TYPE = {key_type}, \
+             ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256')"
+        )
+    };
+    for statement in [
+        format!(
+            "CREATE COLUMN MASTER KEY ironsql_cmk WITH (KEY_STORE_PROVIDER_NAME = '{CERTIFICATE_STORE}', \
+             KEY_PATH = '{PATH}')"
+        ),
+        format!(
+            "CREATE COLUMN ENCRYPTION KEY ironsql_cek WITH VALUES (COLUMN_MASTER_KEY = ironsql_cmk, \
+             ALGORITHM = 'RSA_OAEP', ENCRYPTED_VALUE = 0x{hex})"
+        ),
+        format!(
+            "CREATE TABLE dbo.People (id int NOT NULL, \
+             ssn nvarchar(11) COLLATE Latin1_General_BIN2 {det}, \
+             badge int {det}, \
+             salary money {rnd}, \
+             score decimal(10, 2) {rnd}, \
+             born date {rnd}, \
+             ratio float {rnd}, \
+             active bit {rnd}, \
+             note nvarchar(max) {rnd})",
+            det = encrypted("DETERMINISTIC"),
+            rnd = encrypted("RANDOMIZED"),
+        ),
+    ] {
+        admin.execute(&statement, &[]).await.unwrap();
+    }
+
+    let mut config = lab.config(lab.sspi(SspiPackage::Ntlm));
+    config.database = Some(String::from(DB));
+    config.column_encryption = Some(ColumnEncryption::new().with_provider(Arc::new(
+        RsaKeyStoreProvider::new(CERTIFICATE_STORE).with_key(PATH, master),
+    )));
+    let mut client = Client::connect(config).await.unwrap();
+    assert!(client.connection_info().column_encryption_version() >= 1);
+
+    let people = [
+        (
+            1,
+            "123-45-6789",
+            1001,
+            123_400,
+            "1234.56",
+            (1990, 5, 17),
+            0.25,
+            true,
+            "first",
+        ),
+        (
+            2,
+            "987-65-4321",
+            1002,
+            -100,
+            "-99.99",
+            (2001, 12, 31),
+            -1.5,
+            false,
+            "second",
+        ),
+    ];
+    for (id, ssn, badge, salary, score, born, ratio, active, note) in people {
+        let salary = SqlValue::Money(Money(salary));
+        let score = Typed::sql(score.parse::<Decimal>().unwrap(), "decimal(10, 2)").unwrap();
+        // Parameters for encrypted columns must have exactly the column's type.
+        let ssn = Typed::sql(ssn, "nvarchar(11)").unwrap();
+        let note = Typed::sql(note, "nvarchar(max)").unwrap();
+        let born = Date::from_ymd(born.0, born.1, born.2).unwrap();
+        let count = client
+            .execute(
+                "INSERT INTO dbo.People (id, ssn, badge, salary, score, born, ratio, active, note) \
+                 VALUES (@P1, @P2, @P3, @P4, @P5, @P6, @P7, @P8, @P9)",
+                &[&id, &ssn, &badge, &salary, &score, &born, &ratio, &active, &note],
+            )
+            .await
+            .unwrap();
+        assert_eq!(count.total(), 1);
+    }
+    client
+        .execute(
+            "INSERT INTO dbo.People (id, ssn) VALUES (@P1, @P2)",
+            &[&3, &Typed::sql(SqlValue::Null, "nvarchar(11)").unwrap()],
+        )
+        .await
+        .unwrap();
+
+    // Stored encrypted: without column encryption, the column is varbinary.
+    let mut plain = Client::connect(lab.config(lab.sspi(SspiPackage::Ntlm))).await.unwrap();
+    let raw = plain
+        .query(&format!("SELECT ssn FROM {DB}.dbo.People WHERE id = 1"), &[])
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(raw.values()[0], SqlValue::Binary(ref cell) if cell.len() >= 65 && cell[0] == 1));
+
+    let mut stream = client
+        .query(
+            "SELECT id, ssn, badge, salary, score, born, ratio, active, note FROM dbo.People ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    while let Some(row) = stream.next_row().await.unwrap() {
+        rows.push(row);
+    }
+    assert_eq!(rows.len(), 3);
+    for (row, person) in rows.iter().zip(people) {
+        assert_eq!(row.get::<i32>(0).unwrap(), person.0);
+        assert_eq!(row.get::<String>(1).unwrap(), person.1);
+        assert_eq!(row.get::<i32>(2).unwrap(), person.2);
+        assert_eq!(row.values()[3], SqlValue::Money(Money(person.3)));
+        assert_eq!(row.get::<Decimal>(4).unwrap().to_string(), person.4);
+        let born = row.get::<Date>(5).unwrap();
+        assert_eq!(born, Date::from_ymd(person.5.0, person.5.1, person.5.2).unwrap());
+        assert_eq!(row.get::<f64>(6).unwrap(), person.6);
+        assert_eq!(row.get::<bool>(7).unwrap(), person.7);
+        assert_eq!(row.get::<String>(8).unwrap(), person.8);
+    }
+    assert_eq!(rows[2].values()[1], SqlValue::Null);
+
+    // Deterministic encryption: the server finds the row by comparing ciphertexts.
+    let found = client
+        .query(
+            "SELECT id FROM dbo.People WHERE ssn = @P1 AND badge = @P2",
+            &[&Typed::sql("987-65-4321", "nvarchar(11)").unwrap(), &1002],
+        )
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.get::<i32>(0).unwrap(), 2);
+
+    drop(client);
+    drop(plain);
+    admin
+        .execute(
+            &format!("USE master; ALTER DATABASE {DB} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {DB};"),
+            &[],
+        )
+        .await
+        .unwrap();
+}

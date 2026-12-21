@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use ironsql_connector::column_encryption::plaintext_columns;
 use ironsql_pdu::token::{ColumnMetadata, Done, DoneStatus, ReturnValue, ServerMessage, Token};
 
 use crate::client::Client;
@@ -119,17 +120,23 @@ impl<'a> QueryStream<'a> {
 
             let item = match token {
                 Token::ColMetaData(columns) => {
+                    let columns = plaintext_columns(&columns);
                     self.columns = Some(Arc::clone(&columns));
                     if columns.is_empty() {
                         continue;
                     }
                     QueryItem::Metadata(columns)
                 }
-                Token::Row(values) => {
+                Token::Row(mut values) => {
                     let columns = self
                         .columns
                         .clone()
                         .ok_or_else(|| Error::Protocol(String::from("row without column metadata")))?;
+                    if let Some(encryption) = self.client.column_encryption()
+                        && columns.iter().any(|column| column.crypto.is_some())
+                    {
+                        encryption.decrypt_row(&columns, &mut values)?;
+                    }
                     QueryItem::Row(Row::new(columns, values))
                 }
                 Token::Done(done) => {

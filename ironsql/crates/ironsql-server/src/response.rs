@@ -1,15 +1,17 @@
 //! What a handler answers, and the token stream it becomes.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use ironsql_core::WriteBuf;
+use ironsql_pdu::encryption::EncryptionKeyInfo;
 use ironsql_pdu::token::{
     ColumnMetadata, Done, DoneStatus, EnvChange, ReturnValue, ServerMessage, SessionState, encode_colmetadata,
-    encode_return_status, encode_row, token_type,
+    encode_colmetadata_encrypted, encode_return_status, encode_row, token_type,
 };
 use ironsql_pdu::types::{SqlValue, TypeInfo, param_type_info};
 
-use crate::Result;
+use crate::{Error, Result};
 
 /// One part of a response.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +39,14 @@ pub enum Reply {
     Close,
     /// Raw token bytes.
     Raw(Vec<u8>),
+    /// A result set with Always Encrypted columns (the session must have negotiated column encryption): the
+    /// column encryption keys, then columns whose `crypto` gives the plaintext type and the key's index in
+    /// `keys`, their values being the ciphertexts (`varbinary`).
+    EncryptedRows {
+        keys: Vec<Arc<EncryptionKeyInfo>>,
+        columns: Vec<ColumnMetadata>,
+        rows: Vec<Vec<SqlValue>>,
+    },
 }
 
 impl Reply {
@@ -115,6 +125,8 @@ pub struct ResponseWriter {
     last_done: Option<usize>,
     /// A class 20+ error was written: the connection closes after the response.
     pub(crate) fatal: bool,
+    /// Column encryption was negotiated: COLMETADATA carries a CEK table.
+    column_encryption: bool,
 }
 
 impl ResponseWriter {
@@ -125,7 +137,13 @@ impl ResponseWriter {
             error: false,
             last_done: None,
             fatal: false,
+            column_encryption: false,
         }
+    }
+
+    /// Column encryption (Always Encrypted) was negotiated with the client.
+    pub fn set_column_encryption(&mut self, enabled: bool) {
+        self.column_encryption = enabled;
     }
 
     /// Bytes written and not taken yet.
@@ -144,6 +162,27 @@ impl ResponseWriter {
     /// Writes a reply. [`Reply::Delay`] and [`Reply::Close`] are the driver's: they write nothing.
     pub fn write(&mut self, reply: &Reply) -> Result<()> {
         match reply {
+            Reply::Rows { columns, rows } if self.column_encryption => {
+                encode_colmetadata_encrypted(&mut self.buf, &[], columns)?;
+                for row in rows {
+                    encode_row(&mut self.buf, columns, row, row.iter().any(SqlValue::is_null))?;
+                }
+                self.statement_done(DoneStatus::COUNT, rows.len() as u64);
+                return Ok(());
+            }
+            Reply::EncryptedRows { keys, columns, rows } => {
+                if !self.column_encryption {
+                    return Err(Error::Protocol(String::from(
+                        "encrypted columns for a client without column encryption",
+                    )));
+                }
+                encode_colmetadata_encrypted(&mut self.buf, keys, columns)?;
+                for row in rows {
+                    encode_row(&mut self.buf, columns, row, row.iter().any(SqlValue::is_null))?;
+                }
+                self.statement_done(DoneStatus::COUNT, rows.len() as u64);
+                return Ok(());
+            }
             Reply::Rows { columns, rows } => {
                 encode_colmetadata(&mut self.buf, columns)?;
                 for row in rows {

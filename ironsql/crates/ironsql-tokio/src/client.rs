@@ -6,6 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use ironsql_connector::column_encryption::{
+    ColumnEncryption, ParameterEncryption, describe_parameter_encryption, executesql_statement,
+};
 use ironsql_connector::config::DEFAULT_PORT;
 use ironsql_connector::{
     ClientConnector, Config, ConnectionResult, Credentials, EncryptionMode, SessionRecovery, SspiCredentials, Step,
@@ -18,12 +21,13 @@ use ironsql_pdu::rpc::{RpcCall, RpcRequest};
 use ironsql_pdu::sql_batch::SqlBatch;
 use ironsql_pdu::tm::{IsolationLevel, TmRequest, TransactionManagerRequest};
 use ironsql_pdu::token::{DoneStatus, EnvChange, FedAuthInfo, Token, TokenDecoder};
+use ironsql_pdu::types::SqlValue;
 use tokio::io::AsyncWriteExt as _;
 
 use crate::mars::Mux;
 use crate::params::{ToSql, sp_executesql};
 use crate::prepared::{PendingPrepare, PreparedHandle};
-use crate::stream::{ExecuteResult, QueryStream};
+use crate::stream::{ExecuteResult, QueryItem, QueryStream};
 use crate::transport::{BoxedStream, PacketIo, Stream, Transport};
 use crate::{Error, Result, browser, net};
 
@@ -160,6 +164,7 @@ impl Client {
         };
         let mut decoder = TokenDecoder::new(info.tds_version());
         decoder.set_data_classification_version(info.data_classification_version());
+        decoder.set_column_encryption(info.column_encryption_version() > 0);
         // MARS sessions share the connection: they are not recovered.
         let recovery = mux.is_none().then(|| SessionRecovery::from_login(&info)).flatten();
         Ok(Self {
@@ -261,6 +266,7 @@ impl Client {
             }
             let mut decoder = TokenDecoder::new(info.tds_version());
             decoder.set_data_classification_version(info.data_classification_version());
+            decoder.set_column_encryption(info.column_encryption_version() > 0);
             self.io = io;
             self.decoder = decoder;
             self.reader = ResponseReader::default();
@@ -329,6 +335,7 @@ impl Client {
         })?;
         let mut decoder = TokenDecoder::new(self.info.tds_version());
         decoder.set_data_classification_version(self.info.data_classification_version());
+        decoder.set_column_encryption(self.info.column_encryption_version() > 0);
         Ok(Client {
             io: PacketIo::with_transport(Transport::Mars(mux.open()?), self.io.packet_size),
             decoder,
@@ -398,7 +405,54 @@ impl Client {
         if params.is_empty() {
             return self.simple_query(sql).await;
         }
-        self.rpc(sp_executesql(sql, params)).await
+        let mut call = sp_executesql(sql, params);
+        self.encrypt_parameters(&mut call).await?;
+        self.rpc(call).await
+    }
+
+    /// Always Encrypted: asks the server which parameters of an `sp_executesql` call target encrypted columns
+    /// (`sp_describe_parameter_encryption`) and encrypts them. [`Client::query`] and [`Client::execute`] do it;
+    /// call it for an `sp_executesql` [`RpcCall`] of your own. Nothing happens without column encryption.
+    pub async fn encrypt_parameters(&mut self, call: &mut RpcCall<'_>) -> Result<()> {
+        let Some(encryption) = self.config.column_encryption.clone() else {
+            return Ok(());
+        };
+        if self.info.column_encryption_version() == 0 {
+            return Ok(());
+        }
+        let Some((sql, declarations)) = executesql_statement(call) else {
+            return Ok(());
+        };
+        let notification = self.notification.take();
+        let described = self.describe_parameter_encryption(&sql, &declarations).await;
+        self.notification = notification;
+        encryption.encrypt_parameters(call, &described?)?;
+        Ok(())
+    }
+
+    async fn describe_parameter_encryption(&mut self, sql: &str, declarations: &str) -> Result<ParameterEncryption> {
+        let mut stream = self.rpc(describe_parameter_encryption(sql, declarations)).await?;
+        let mut sets: Vec<Vec<Vec<SqlValue>>> = Vec::new();
+        while let Some(item) = stream.try_next().await? {
+            match item {
+                QueryItem::Metadata(_) => sets.push(Vec::new()),
+                QueryItem::Row(row) => {
+                    if let Some(set) = sets.last_mut() {
+                        set.push(row.into_values());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let empty = Vec::new();
+        Ok(ParameterEncryption::from_results(
+            sets.first().unwrap_or(&empty),
+            sets.get(1).unwrap_or(&empty),
+        )?)
+    }
+
+    pub(crate) fn column_encryption(&self) -> Option<&ColumnEncryption> {
+        self.config.column_encryption.as_ref()
     }
 
     /// Runs statements and returns the number of rows affected by each.

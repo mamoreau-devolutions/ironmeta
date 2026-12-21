@@ -9,7 +9,10 @@ mod other;
 
 use std::sync::Arc;
 
-pub use colmetadata::{ColumnFlags, ColumnMetadata, ReturnValue, ReturnValueStatus, encode_colmetadata, encode_row};
+pub use colmetadata::{
+    ColumnFlags, ColumnMetadata, ReturnValue, ReturnValueStatus, encode_colmetadata, encode_colmetadata_encrypted,
+    encode_row,
+};
 pub use done::{Done, DoneStatus};
 pub use envchange::{EnvChange, RoutingInfo};
 pub use ironsql_core::{DecodeError, DecodeResult, ReadCursor};
@@ -88,6 +91,7 @@ pub struct TokenDecoder {
     version: TdsVersion,
     columns: Option<Arc<[ColumnMetadata]>>,
     data_classification_version: u8,
+    column_encryption: bool,
 }
 
 impl Default for TokenDecoder {
@@ -102,6 +106,7 @@ impl TokenDecoder {
             version,
             columns: None,
             data_classification_version: 1,
+            column_encryption: false,
         }
     }
 
@@ -116,6 +121,11 @@ impl TokenDecoder {
     /// Sets the negotiated DATACLASSIFICATION version (2 adds sensitivity ranks).
     pub fn set_data_classification_version(&mut self, version: u8) {
         self.data_classification_version = version;
+    }
+
+    /// Column encryption was negotiated (Always Encrypted): COLMETADATA carries a CEK table.
+    pub fn set_column_encryption(&mut self, enabled: bool) {
+        self.column_encryption = enabled;
     }
 
     /// The metadata of the current result set.
@@ -137,7 +147,7 @@ impl TokenDecoder {
         let wide = self.version.is_7_2_or_later();
         Ok(match ty {
             token_type::COLMETADATA => {
-                let columns = colmetadata::decode_colmetadata(src, wide)?;
+                let columns = colmetadata::decode_colmetadata(src, wide, self.column_encryption)?;
                 let columns = match columns {
                     Some(columns) => Arc::<[ColumnMetadata]>::from(columns),
                     // NoMetaData: the client already holds the metadata.
@@ -335,6 +345,7 @@ mod tests {
             user_type: 0,
             flags: ColumnFlags::NULLABLE,
             type_info: param_type_info(&SqlValue::BigInt(0)),
+            crypto: None,
             value: SqlValue::BigInt(-5),
         };
         return_value.encode(&mut dst).unwrap();

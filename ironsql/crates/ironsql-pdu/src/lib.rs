@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod bulk;
+pub mod encryption;
 pub mod headers;
 pub mod login7;
 pub mod packet;

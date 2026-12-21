@@ -28,6 +28,11 @@ Wire formats of [MS-TDS], section 2:
 - `token`: a stateful `TokenDecoder` that keeps the current `COLMETADATA` to decode `ROW`/`NBCROW`
 - `types`: `TYPE_INFO`, value codecs (including PLP chunking, `sql_variant`, `vector`), collations mapped to
   code pages with `encoding_rs`, and the temporal and numeric types
+- `encryption` (Always Encrypted): the CEK table and crypto metadata of COLMETADATA and RETURNVALUE
+  ([MS-TDS] 2.2.7.4, 2.2.7.19, read once the decoder knows COLUMNENCRYPTION was negotiated), `ParamCipherInfo`
+  of encrypted RPC parameters (`ParamValue::Encrypted`, sent as `varbinary(max)`), and the version 1
+  normalization of plaintexts (integers and bits as 8 bytes, money as 8, decimals as 17, times in 100 ns units,
+  strings and binaries unpadded), built on the raw value codec
 
 ## ironsql-connector
 
@@ -87,6 +92,17 @@ split at the packet size of the login response.
 - rustls (0.23.48 or newer, aws-lc-rs provider with post-quantum `X25519MLKEM768` key exchange first, no
   `ring`) or native-tls backends, `tls-server-end-point` channel binding hash
   (certificate parsing and hashing with [picky], which sspi-rs already uses).
+
+`column_encryption` holds the Always Encrypted cryptography and the steps both clients share. `CellKey` derives
+the encryption, MAC and IV keys from a column encryption key and encrypts cells as `version || HMAC-SHA256 tag ||
+IV || AES-256-CBC` (the IV derived from the plaintext for deterministic encryption); the tag is checked before
+anything is decrypted. Column encryption keys come encrypted with a column master key (RSA-OAEP, signed with
+RSA PKCS#1 v1.5 SHA-256 over the key path and ciphertext); `ColumnEncryption` asks its `KeyStoreProvider`s to
+decrypt them and caches the result by key id and version. Keys and signatures go through picky, the ciphers it
+does not expose through RustCrypto at picky's versions (`rsa` for OAEP, `aes`, `cbc`, `hmac`, `sha1`, `sha2`).
+Clients turn encrypted columns into their plaintext type (`plaintext_columns`), decrypt rows (`decrypt_row`), and
+before an `sp_executesql` call read `sp_describe_parameter_encryption` (`ParameterEncryption`) to encrypt the
+parameters it names (`encrypt_parameters`). Known-answer vectors from SqlClient cover every type.
 
 ## ironsql-tokio
 
@@ -171,6 +187,9 @@ A minimal server, to test clients without SQL Server. It does not run SQL: a `Ha
 - `ServerAcceptor` is the server side of the connection sequence, sans I/O like `Connector`: `step` returns
   what to do next (receive, send, TLS handshake, drop TLS after a login-only exchange, ask the handler to
   authenticate, close), `decide` takes the handler's login decision (accept, reject, route, SSPI round).
+- Always Encrypted: the acceptor acknowledges COLUMNENCRYPTION (version 1), `ResponseWriter` then writes a CEK
+  table in every COLMETADATA, and `Reply::EncryptedRows` sends encrypted columns; encrypted parameters arrive
+  as `ParamValue::Encrypted`. The handler holds the keys, as a test needs.
 - `ResponseWriter` turns `Reply` values into tokens. It sets the DONE flags clients rely on: `MORE` on every
   DONE but the last, `ERROR` after an error, DONEINPROC inside RPCs closed by a DONEPROC, `ATTN` for an
   attention acknowledgment. The last DONE stays buffered so that its `MORE` flag can be cleared.

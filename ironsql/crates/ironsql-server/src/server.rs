@@ -212,6 +212,15 @@ impl Session {
         &self.info
     }
 
+    /// The client negotiated column encryption (Always Encrypted): result sets carry a CEK table, and
+    /// [`Reply::EncryptedRows`] may be used.
+    pub fn column_encryption(&self) -> bool {
+        self.login()
+            .features
+            .iter()
+            .any(|feature| feature.id() == ironsql_pdu::login7::feature_id::COLUMN_ENCRYPTION)
+    }
+
     pub fn login(&self) -> &Login7 {
         &self.info.login
     }
@@ -578,6 +587,7 @@ async fn handle_message<H: Handler>(
         Scope::Batch
     };
     let mut response = ResponseWriter::new(scope);
+    response.set_column_encryption(session.column_encryption());
     if matches!(request, Request::Attention) {
         // The response it cancels is already complete.
         response.attention_ack();
@@ -733,6 +743,7 @@ fn handle_output(name: &str, handle: i32) -> Reply {
         user_type: 0,
         flags: ColumnFlags::NULLABLE,
         type_info: param_type_info(&SqlValue::Int(0)),
+        crypto: None,
         value: SqlValue::Int(handle),
     }))
 }

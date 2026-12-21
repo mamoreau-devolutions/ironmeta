@@ -33,6 +33,13 @@ sans-I/O, and the I/O layer is a thin driver on top.
 - **Queries**: SQL batches, parameterized queries (`sp_executesql`), prepared statements (`sp_prepexec`, then
   `sp_execute` by handle), multiple result sets, streaming rows,
   info/error messages, stored procedures with output parameters and return status, table-valued parameters
+- **Always Encrypted** (`Column Encryption Setting=Enabled`): encrypted columns are decrypted as they are read,
+  and the parameters of `query`/`execute` that target encrypted columns are encrypted after asking the server
+  which ones (`sp_describe_parameter_encryption`); deterministic and randomized encryption
+  (AEAD_AES_256_CBC_HMAC_SHA256), checked byte for byte against Microsoft's SqlClient. Column encryption keys are
+  decrypted by key store providers: `RsaKeyStoreProvider` holds RSA column master keys by key path (exported
+  certificate store keys, for instance), and `KeyStoreProvider` plugs in others (Azure Key Vault, an HSM).
+  Encrypted-column parameters need the exact column type: `Typed::sql(value, "nvarchar(11)")`
 - **Data types**: all fixed and variable types, `(n)varchar(max)`/`varbinary(max)` (PLP), `decimal`/`numeric`,
   `money`, `uniqueidentifier`, `date`, `time`, `datetime2`, `datetimeoffset`, legacy `datetime`, `xml`,
   `sql_variant`, UDT bytes, `json` and `vector` (SQL Server 2025), collations and code pages
@@ -133,7 +140,7 @@ cargo run -p ironsql-cli -- "Server=tcp:localhost,1433;User Id=sa;Password=...;T
 
 Unit tests and the self-tests, which run the client against the in-process `ironsql-server` (encryption
 modes and certificate validation, logins, data types, packet sizes, cancellation, transactions, prepared
-statements, bulk insert, pooling, routing, federated authentication, connection resiliency), run with
+statements, bulk insert, pooling, routing, federated authentication, connection resiliency, Always Encrypted), run with
 `cargo test --workspace`.
 Integration tests run against SQL Server in Docker (from the `ironsql/` directory):
 
@@ -153,7 +160,9 @@ server responses on the stable toolchain, and [`fuzz/`](fuzz) has coverage-guide
 
 ## Known limitations
 
-- Always Encrypted (column encryption) is not implemented.
+- Always Encrypted: enclave computations (secure enclaves) are not supported, nor are the certificate store and
+  Azure Key Vault reached directly (hand their RSA keys to `RsaKeyStoreProvider`, or implement
+  `KeyStoreProvider`); encrypted output parameters are returned undecrypted, with their crypto metadata.
 - SQL Server 2022 RTM (16.0.1000) rejects RPC requests (parameterized queries, stored procedures) over TDS 8.0
   strict encryption with error 4002; Microsoft's ODBC Driver 18 fails the same way there. Batches work, and
   SQL Server 2025 accepts both.

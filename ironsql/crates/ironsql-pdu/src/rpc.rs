@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use bitflags::bitflags;
 use ironsql_core::{Decode, DecodeError, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf};
 
+use crate::encryption::{ParamCipherInfo, ciphertext_type};
 use crate::headers::AllHeaders;
 use crate::string::{read_b_varchar, read_utf16, write_b_varchar, write_us_varchar};
 use crate::tvp::TableValuedParameter;
@@ -111,6 +112,12 @@ pub enum ParamValue {
     Typed { type_info: TypeInfo, value: SqlValue },
     /// A table-valued parameter.
     Table(TableValuedParameter),
+    /// An encrypted value (Always Encrypted), sent as `varbinary(max)` with its cipher information; `None` is NULL,
+    /// which is not encrypted. The parameter's status must hold [`ParamStatus::ENCRYPTED`].
+    Encrypted {
+        ciphertext: Option<Vec<u8>>,
+        cipher: ParamCipherInfo,
+    },
 }
 
 impl ParamValue {
@@ -118,7 +125,7 @@ impl ParamValue {
     pub fn value(&self) -> Option<&SqlValue> {
         match self {
             Self::Value(value) | Self::Typed { value, .. } => Some(value),
-            Self::Table(_) => None,
+            Self::Table(_) | Self::Encrypted { .. } => None,
         }
     }
 
@@ -128,6 +135,7 @@ impl ParamValue {
             Self::Value(value) => Some(param_type_info(value)),
             Self::Typed { type_info, .. } => Some(type_info.clone()),
             Self::Table(_) => None,
+            Self::Encrypted { .. } => Some(ciphertext_type()),
         }
     }
 }
@@ -147,6 +155,15 @@ impl RpcParam {
             name: name.into(),
             status: ParamStatus::empty(),
             value: ParamValue::Value(value.into()),
+        }
+    }
+
+    /// An input parameter whose value is not a plain [`SqlValue`] (typed, table-valued, encrypted).
+    pub fn with_value(name: impl Into<String>, value: ParamValue) -> Self {
+        Self {
+            name: name.into(),
+            status: ParamStatus::empty(),
+            value,
         }
     }
 
@@ -216,6 +233,13 @@ impl Encode for RpcRequest<'_> {
                         encode_value(dst, type_info, value, false)?;
                     }
                     ParamValue::Table(tvp) => tvp.encode(dst)?,
+                    ParamValue::Encrypted { ciphertext, cipher } => {
+                        let info = ciphertext_type();
+                        info.encode(dst)?;
+                        let value = ciphertext.clone().map_or(SqlValue::Null, SqlValue::Binary);
+                        encode_value(dst, &info, &value, false)?;
+                        cipher.encode(dst)?;
+                    }
                 }
             }
         }
@@ -247,10 +271,24 @@ impl<'de> Decode<'de> for RpcRequest<'static> {
             while !src.is_empty() && src.peek_u8()? != BATCH_FLAG {
                 let name = read_b_varchar(src)?;
                 let status = ParamStatus::from_bits_retain(src.read_u8()?);
-                if status.contains(ParamStatus::ENCRYPTED) {
-                    return Err(DecodeError::unsupported(NAME, "encrypted parameters"));
-                }
-                let value = if src.peek_u8()? == DataType::Tvp as u8 {
+                let value = if status.contains(ParamStatus::ENCRYPTED) {
+                    let type_info = TypeInfo::decode(src)?;
+                    let ciphertext = match decode_value_no_textptr(src, &type_info)? {
+                        SqlValue::Binary(bytes) => Some(bytes),
+                        SqlValue::Null => None,
+                        _ => {
+                            return Err(DecodeError::invalid_field(
+                                NAME,
+                                "value",
+                                "an encrypted value is not binary",
+                            ));
+                        }
+                    };
+                    ParamValue::Encrypted {
+                        ciphertext,
+                        cipher: ParamCipherInfo::decode(src)?,
+                    }
+                } else if src.peek_u8()? == DataType::Tvp as u8 {
                     ParamValue::Table(TableValuedParameter::decode(src)?)
                 } else {
                     let type_info = TypeInfo::decode(src)?;

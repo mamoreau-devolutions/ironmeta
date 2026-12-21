@@ -167,6 +167,16 @@ fn decode_smalldatetime(data: &[u8]) -> SmallDateTime {
     }
 }
 
+/// The value of the bytes of a non-null value of type `info`, without length prefix or PLP chunks.
+pub fn decode_raw_value(info: &TypeInfo, data: &[u8]) -> DecodeResult<SqlValue> {
+    decode_bytes(info, data)
+}
+
+/// The bytes of a non-null `value` as type `info`, without length prefix or PLP chunks.
+pub fn encode_raw_value(info: &TypeInfo, value: &SqlValue) -> EncodeResult<Vec<u8>> {
+    value_bytes(info, value)
+}
+
 /// Converts the bytes of a non-null value into a [`SqlValue`].
 fn decode_bytes(info: &TypeInfo, data: &[u8]) -> DecodeResult<SqlValue> {
     use DataType::*;

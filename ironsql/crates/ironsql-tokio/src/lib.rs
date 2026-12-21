@@ -32,7 +32,7 @@ pub use ironsql_pdu::types::{
     Date, DateTime, DateTime2, DateTimeOffset, Decimal, Guid, Money, SmallDateTime, SqlValue, Time, TypeInfo,
     TypeLength, Vector,
 };
-pub use params::ToSql;
+pub use params::{ToSql, Typed};
 pub use pool::{Pool, PoolOptions, PoolStatus, PooledClient};
 pub use prepared::Statement;
 pub use raw::RawConnection;

@@ -103,6 +103,13 @@ impl ConnectionResult {
             .unwrap_or(0)
     }
 
+    /// The column encryption (Always Encrypted) version acknowledged by the server (0 when not negotiated).
+    pub fn column_encryption_version(&self) -> u8 {
+        self.feature(feature_id::COLUMN_ENCRYPTION)
+            .and_then(|d| d.first().copied())
+            .unwrap_or(0)
+    }
+
     /// Effective TDS version for the session.
     pub fn tds_version(&self) -> TdsVersion {
         self.login_ack.tds_version
@@ -511,6 +518,10 @@ impl ClientConnector {
         if features.vector {
             login.features.push(FeatureExt::VectorSupport(1));
         }
+        if config.column_encryption.is_some() {
+            // Version 1: column encryption without enclave computations.
+            login.features.push(FeatureExt::ColumnEncryption(1));
+        }
 
         let payload = encode_vec(&login)?;
         Ok((
@@ -548,6 +559,9 @@ impl ClientConnector {
                         && let Some(version) = ack.data.first()
                     {
                         self.decoder.set_data_classification_version(*version);
+                    }
+                    if acks.iter().any(|a| a.id == feature_id::COLUMN_ENCRYPTION) {
+                        self.decoder.set_column_encryption(true);
                     }
                     self.accumulated.features.extend(acks);
                 }

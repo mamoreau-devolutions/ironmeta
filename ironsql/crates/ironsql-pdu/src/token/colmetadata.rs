@@ -1,8 +1,11 @@
 //! COLMETADATA ([MS-TDS] 2.2.7.4) and RETURNVALUE ([MS-TDS] 2.2.7.19).
 
+use std::sync::Arc;
+
 use bitflags::bitflags;
 use ironsql_core::{DecodeError, DecodeResult, EncodeError, EncodeResult, ReadCursor, WriteBuf};
 
+use crate::encryption::{CryptoMetadata, EncryptionKeyInfo, decode_cek_table, encode_cek_table};
 use crate::string::{read_b_varchar, read_us_varchar, write_b_varchar, write_us_varchar};
 use crate::token::token_type;
 use crate::types::{SqlValue, TypeInfo, decode_value_no_textptr, encode_value};
@@ -35,6 +38,8 @@ pub struct ColumnMetadata {
     pub type_info: TypeInfo,
     /// Multi-part base table name, for text, ntext and image columns.
     pub table_name: Option<Vec<String>>,
+    /// How the column is encrypted (Always Encrypted): `type_info` is then `varbinary`, the ciphertext.
+    pub crypto: Option<CryptoMetadata>,
 }
 
 impl ColumnMetadata {
@@ -52,12 +57,31 @@ impl ColumnMetadata {
             flags: ColumnFlags::NULLABLE,
             table_name: type_info.ty.is_text_ptr_type().then(Vec::new),
             type_info,
+            crypto: None,
         }
     }
 }
 
 /// Writes a COLMETADATA token (TDS 7.2 and later layout).
 pub fn encode_colmetadata(dst: &mut WriteBuf, columns: &[ColumnMetadata]) -> EncodeResult<()> {
+    encode_colmetadata_inner(dst, columns, None)
+}
+
+/// Writes a COLMETADATA token when column encryption is negotiated: the CEK table, then the columns with the
+/// crypto metadata of the encrypted ones.
+pub fn encode_colmetadata_encrypted(
+    dst: &mut WriteBuf,
+    keys: &[Arc<EncryptionKeyInfo>],
+    columns: &[ColumnMetadata],
+) -> EncodeResult<()> {
+    encode_colmetadata_inner(dst, columns, Some(keys))
+}
+
+fn encode_colmetadata_inner(
+    dst: &mut WriteBuf,
+    columns: &[ColumnMetadata],
+    keys: Option<&[Arc<EncryptionKeyInfo>]>,
+) -> EncodeResult<()> {
     dst.write_u8(token_type::COLMETADATA);
     if columns.is_empty() {
         dst.write_u16(0xFFFF);
@@ -69,6 +93,9 @@ pub fn encode_colmetadata(dst: &mut WriteBuf, columns: &[ColumnMetadata]) -> Enc
             .filter(|&n| n < 0xFFFF)
             .ok_or_else(|| EncodeError::invalid_field("COLMETADATA", "Count", "too many columns"))?,
     );
+    if let Some(keys) = keys {
+        encode_cek_table(dst, keys)?;
+    }
     for column in columns {
         dst.write_u32(column.user_type);
         dst.write_u16(column.flags.bits());
@@ -79,6 +106,11 @@ pub fn encode_colmetadata(dst: &mut WriteBuf, columns: &[ColumnMetadata]) -> Enc
             for part in parts {
                 write_us_varchar(dst, part, "COLMETADATA")?;
             }
+        }
+        if keys.is_some()
+            && let Some(crypto) = &column.crypto
+        {
+            crypto.encode(dst, true)?;
         }
         write_b_varchar(dst, &column.name, "COLMETADATA")?;
     }
@@ -115,11 +147,20 @@ pub fn encode_row(dst: &mut WriteBuf, columns: &[ColumnMetadata], values: &[SqlV
 }
 
 /// Decodes the body of a COLMETADATA token. Returns `None` for `NoMetaData`.
-pub(crate) fn decode_colmetadata(src: &mut ReadCursor<'_>, wide: bool) -> DecodeResult<Option<Vec<ColumnMetadata>>> {
+pub(crate) fn decode_colmetadata(
+    src: &mut ReadCursor<'_>,
+    wide: bool,
+    column_encryption: bool,
+) -> DecodeResult<Option<Vec<ColumnMetadata>>> {
     let count = src.read_u16()?;
     if count == 0xFFFF {
         return Ok(None);
     }
+    let keys = if column_encryption {
+        decode_cek_table(src)?
+    } else {
+        Vec::new()
+    };
     let mut columns = Vec::with_capacity(usize::from(count));
     for _ in 0..count {
         let user_type = if wide {
@@ -128,7 +169,7 @@ pub(crate) fn decode_colmetadata(src: &mut ReadCursor<'_>, wide: bool) -> Decode
             u32::from(src.read_u16()?)
         };
         let flags = ColumnFlags::from_bits_retain(src.read_u16()?);
-        if flags.contains(ColumnFlags::ENCRYPTED) {
+        if flags.contains(ColumnFlags::ENCRYPTED) && !column_encryption {
             return Err(DecodeError::unsupported(
                 "COLMETADATA",
                 "Always Encrypted columns (COLUMNENCRYPTION was not negotiated)",
@@ -145,6 +186,11 @@ pub(crate) fn decode_colmetadata(src: &mut ReadCursor<'_>, wide: bool) -> Decode
         } else {
             None
         };
+        let crypto = if flags.contains(ColumnFlags::ENCRYPTED) {
+            Some(CryptoMetadata::decode(src, true, &keys)?)
+        } else {
+            None
+        };
         let name = read_b_varchar(src)?;
         columns.push(ColumnMetadata {
             name,
@@ -152,6 +198,7 @@ pub(crate) fn decode_colmetadata(src: &mut ReadCursor<'_>, wide: bool) -> Decode
             flags,
             type_info,
             table_name,
+            crypto,
         });
     }
     Ok(Some(columns))
@@ -176,6 +223,8 @@ pub struct ReturnValue {
     pub user_type: u32,
     pub flags: ColumnFlags,
     pub type_info: TypeInfo,
+    /// How the parameter is encrypted (Always Encrypted): `value` is then the ciphertext.
+    pub crypto: Option<CryptoMetadata>,
     pub value: SqlValue,
 }
 
@@ -193,6 +242,9 @@ impl ReturnValue {
         dst.write_u32(self.user_type);
         dst.write_u16(self.flags.bits());
         self.type_info.encode(dst)?;
+        if let Some(crypto) = &self.crypto {
+            crypto.encode(dst, false)?;
+        }
         encode_value(dst, &self.type_info, &self.value, false)
     }
 
@@ -210,10 +262,12 @@ impl ReturnValue {
             u32::from(src.read_u16()?)
         };
         let flags = ColumnFlags::from_bits_retain(src.read_u16()?);
-        if flags.contains(ColumnFlags::ENCRYPTED) {
-            return Err(DecodeError::unsupported("RETURNVALUE", "encrypted parameters"));
-        }
         let type_info = TypeInfo::decode(src)?;
+        let crypto = if flags.contains(ColumnFlags::ENCRYPTED) {
+            Some(CryptoMetadata::decode(src, false, &[])?)
+        } else {
+            None
+        };
         let value = decode_value_no_textptr(src, &type_info)?;
         Ok(Self {
             ordinal,
@@ -222,6 +276,7 @@ impl ReturnValue {
             user_type,
             flags,
             type_info,
+            crypto,
             value,
         })
     }

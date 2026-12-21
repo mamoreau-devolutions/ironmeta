@@ -2,6 +2,7 @@ use core::fmt;
 use std::io;
 
 use ironsql_connector::ConnectorError;
+use ironsql_connector::column_encryption::ColumnEncryptionError;
 use ironsql_pdu::row::ValueError;
 use ironsql_pdu::token::ServerMessage;
 use ironsql_pdu::{DecodeError, EncodeError};
@@ -27,6 +28,8 @@ pub enum Error {
     Closed,
     /// Invalid arguments or usage.
     Usage(String),
+    /// Always Encrypted: a column encryption key could not be decrypted, a value did not authenticate, ...
+    ColumnEncryption(ColumnEncryptionError),
 }
 
 impl Error {
@@ -56,6 +59,7 @@ impl fmt::Display for Error {
             Self::Conversion(reason) => write!(f, "conversion error: {reason}"),
             Self::Closed => f.write_str("connection closed"),
             Self::Usage(reason) => f.write_str(reason),
+            Self::ColumnEncryption(e) => write!(f, "{e}"),
         }
     }
 }
@@ -67,6 +71,7 @@ impl core::error::Error for Error {
             Self::Connector(e) => Some(e),
             Self::Decode(e) => Some(e),
             Self::Encode(e) => Some(e),
+            Self::ColumnEncryption(e) => Some(e),
             _ => None,
         }
     }
@@ -75,6 +80,12 @@ impl core::error::Error for Error {
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
+    }
+}
+
+impl From<ColumnEncryptionError> for Error {
+    fn from(e: ColumnEncryptionError) -> Self {
+        Self::ColumnEncryption(e)
     }
 }
 

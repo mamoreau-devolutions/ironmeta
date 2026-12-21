@@ -2,9 +2,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ironsql_pdu::params::statement_params;
 use ironsql_pdu::rpc::{ParamValue, ProcId, RpcCall, RpcParam, RpcProc};
 use ironsql_pdu::token::ReturnValue;
-use ironsql_pdu::types::{DataType, SqlValue, TypeInfo, TypeLength, param_type_info};
+use ironsql_pdu::types::{DataType, SqlValue, TypeInfo, TypeLength};
 
 use crate::Result;
 use crate::client::Client;
@@ -63,8 +64,7 @@ impl Client {
 
     /// Runs a prepared statement, preparing it on this connection first if needed.
     pub async fn query_prepared(&mut self, statement: &Statement, params: &[&dyn ToSql]) -> Result<QueryStream<'_>> {
-        let values: Vec<SqlValue> = params.iter().map(|p| p.to_sql()).collect();
-        let declarations = declarations(&values);
+        let (declarations, values) = statement_params(params);
         // The handle of the previous run comes after its rows: read it before deciding to prepare again.
         self.finish_response().await?;
         // A recovered connection has none of the old handles.
@@ -76,7 +76,7 @@ impl Client {
             Some(prepared) if prepared.declarations == declarations => {
                 let mut call = RpcCall::new(RpcProc::Id(ProcId::SpExecute));
                 call.params.push(RpcParam::new("", prepared.handle));
-                push_values(&mut call, values);
+                call.params.extend(values);
                 calls.push(call);
                 None
             }
@@ -96,7 +96,7 @@ impl Client {
                 ));
                 call.params.push(RpcParam::new("", declarations.clone()));
                 call.params.push(RpcParam::new("", statement.sql.clone()));
-                push_values(&mut call, values);
+                call.params.extend(values);
                 calls.push(call);
                 Some(PendingPrepare {
                     statement: statement.id,
@@ -148,21 +148,6 @@ impl PendingPrepare {
                 },
             )
         }))
-    }
-}
-
-fn declarations(values: &[SqlValue]) -> String {
-    values
-        .iter()
-        .enumerate()
-        .map(|(i, value)| format!("@P{} {}", i + 1, param_type_info(value).sql_type_name()))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn push_values(call: &mut RpcCall<'_>, values: Vec<SqlValue>) {
-    for (i, value) in values.into_iter().enumerate() {
-        call.params.push(RpcParam::new(format!("@P{}", i + 1), value));
     }
 }
 

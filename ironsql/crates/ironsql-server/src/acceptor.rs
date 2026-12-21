@@ -579,6 +579,8 @@ fn feature_acks(login: &Login7) -> Vec<FeatureAck> {
                 feature_id::UTF8_SUPPORT | feature_id::JSON_SUPPORT | feature_id::VECTOR_SUPPORT => vec![1],
                 feature_id::DATA_CLASSIFICATION => vec![1, 0],
                 feature_id::FED_AUTH => Vec::new(),
+                // Always Encrypted without enclaves.
+                feature_id::COLUMN_ENCRYPTION => vec![1],
                 _ => return None,
             };
             Some(FeatureAck { id: *id, data })

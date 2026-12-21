@@ -711,6 +711,7 @@ async fn procedures() {
                 user_type: 0,
                 flags: ColumnFlags::NULLABLE,
                 type_info: param_type_info(&SqlValue::Int(0)),
+                crypto: None,
                 value: SqlValue::Int(sum),
             })),
         ]
@@ -1159,4 +1160,206 @@ async fn multi_subnet_failover_connects() {
     config.multi_subnet_failover = true;
     let mut client = Client::connect(config).await.unwrap();
     assert_eq!(scalar_i32(&mut client, "SELECT 4").await, 4);
+}
+
+/// Always Encrypted against a test server that holds the column encryption key: the client asks which parameters
+/// to encrypt, encrypts them (deterministically, so equal plaintexts give equal ciphertexts), and decrypts
+/// encrypted columns, with the key it decrypts with the column master key of its key store provider.
+#[tokio::test]
+async fn always_encrypted() {
+    use ironsql_tokio::connector::column_encryption::{
+        CERTIFICATE_STORE, CellKey, ColumnEncryption, RSA_OAEP, RsaKeyStoreProvider, encrypt_column_encryption_key,
+    };
+    use ironsql_tokio::pdu::encryption::{
+        AEAD_AES_256_CBC_HMAC_SHA256, CryptoMetadata, EncryptionKeyInfo, EncryptionKeyValue, EncryptionType,
+        ciphertext_type, denormalize, normalize,
+    };
+    use ironsql_tokio::{ColumnMetadata, ParamValue};
+
+    const PATH: &str = "CurrentUser/My/00112233445566778899AABBCCDDEEFF00112233";
+    let master = PrivateKey::generate_rsa(2048).unwrap();
+    let cek = [5u8; 32];
+    let key = Arc::new(EncryptionKeyInfo {
+        database_id: 7,
+        cek_id: 1,
+        cek_version: 1,
+        cek_md_version: 0x1122_3344_5566_7788,
+        values: vec![EncryptionKeyValue {
+            encrypted_key: encrypt_column_encryption_key(PATH, &cek, &master).unwrap(),
+            key_store_name: String::from(CERTIFICATE_STORE),
+            key_path: String::from(PATH),
+            algorithm: String::from(RSA_OAEP),
+        }],
+    });
+    let ssn_type = param_type_info(&SqlValue::String(String::new()));
+
+    let stored = Arc::new(Mutex::new(Vec::<(Vec<u8>, String, i32)>::new()));
+    let table = Arc::clone(&stored);
+    let cell = CellKey::new(&cek).unwrap();
+    let select_key = Arc::clone(&key);
+    let select_type = ssn_type.clone();
+    let mut mock = Mock::new(move |session, query| {
+        assert!(session.column_encryption());
+        if query.sql.starts_with("INSERT") {
+            let ssn = &query.params.iter().find(|p| p.name == "@P1").unwrap();
+            assert!(ssn.status.contains(ParamStatus::ENCRYPTED));
+            let ParamValue::Encrypted { ciphertext, cipher } = &ssn.value else {
+                return vec![Reply::error(33299, "the parameter is not encrypted")];
+            };
+            assert_eq!(cipher.encryption_type, EncryptionType::Deterministic);
+            assert_eq!(
+                (cipher.database_id, cipher.cek_id, cipher.cek_md_version),
+                (7, 1, 0x1122_3344_5566_7788)
+            );
+            let ciphertext = ciphertext.clone().unwrap();
+            let plaintext = denormalize(&cell.decrypt(&ciphertext).unwrap(), &cipher.base_type).unwrap();
+            let SqlValue::String(plaintext) = plaintext else {
+                panic!("{plaintext:?}");
+            };
+            let Some(SqlValue::Int(id)) = query.param("P2") else {
+                panic!("plaintext parameter");
+            };
+            table.lock().unwrap().push((ciphertext, plaintext, *id));
+            return vec![Reply::Count(1)];
+        }
+        // SELECT id, ssn: the ssn column is encrypted.
+        let mut ssn = ColumnMetadata::new("ssn", ciphertext_type());
+        ssn.flags |= ColumnFlags::ENCRYPTED;
+        ssn.crypto = Some(CryptoMetadata {
+            ordinal: 0,
+            user_type: 0,
+            base_type: select_type.clone(),
+            algorithm: AEAD_AES_256_CBC_HMAC_SHA256,
+            algorithm_name: None,
+            encryption_type: EncryptionType::Deterministic,
+            normalization_version: 1,
+            key: Some(Arc::clone(&select_key)),
+        });
+        let columns = vec![ColumnMetadata::new("id", param_type_info(&SqlValue::Int(0))), ssn];
+        let rows = table
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(ciphertext, _, id)| vec![SqlValue::Int(*id), SqlValue::Binary(ciphertext.clone())])
+            .chain([vec![SqlValue::Int(0), SqlValue::Null]])
+            .collect();
+        vec![Reply::EncryptedRows {
+            keys: vec![Arc::clone(&select_key)],
+            columns,
+            rows,
+        }]
+    });
+    let describe_key = Arc::clone(&key);
+    mock.procedure = Some(Box::new(move |_session, call| {
+        assert_eq!(call.name, "sp_describe_parameter_encryption");
+        let value = &describe_key.values[0];
+        let keys = Reply::rows(
+            &[
+                "column_encryption_key_ordinal",
+                "database_id",
+                "column_encryption_key_id",
+                "column_encryption_key_version",
+                "column_encryption_key_metadata_version",
+                "column_encryption_key_encrypted_value",
+                "column_master_key_store_provider_name",
+                "column_master_key_path",
+                "column_encryption_key_encryption_algorithm_name",
+            ],
+            vec![vec![
+                SqlValue::Int(1),
+                SqlValue::Int(7),
+                SqlValue::Int(1),
+                SqlValue::Int(1),
+                SqlValue::Binary(describe_key.cek_md_version.to_le_bytes().to_vec()),
+                SqlValue::Binary(value.encrypted_key.clone()),
+                SqlValue::String(value.key_store_name.clone()),
+                SqlValue::String(value.key_path.clone()),
+                SqlValue::String(value.algorithm.clone()),
+            ]],
+        );
+        let params = Reply::rows(
+            &[
+                "parameter_ordinal",
+                "parameter_name",
+                "column_encryption_algorithm",
+                "column_encryption_type",
+                "column_encryption_key_ordinal",
+                "column_encryption_normalization_rule_version",
+            ],
+            vec![
+                vec![
+                    SqlValue::Int(1),
+                    SqlValue::String(String::from("@P1")),
+                    SqlValue::TinyInt(2),
+                    SqlValue::TinyInt(1),
+                    SqlValue::Int(1),
+                    SqlValue::TinyInt(1),
+                ],
+                vec![
+                    SqlValue::Int(2),
+                    SqlValue::String(String::from("@P2")),
+                    SqlValue::TinyInt(0),
+                    SqlValue::TinyInt(0),
+                    SqlValue::Int(0),
+                    SqlValue::TinyInt(0),
+                ],
+            ],
+        );
+        vec![keys, params]
+    }));
+    let server = start(mock).await;
+
+    let with_key = |key: PrivateKey| {
+        let mut config = config(&server, EncryptionMode::On);
+        config.column_encryption = Some(ColumnEncryption::new().with_provider(Arc::new(
+            RsaKeyStoreProvider::new(CERTIFICATE_STORE).with_key(PATH, key),
+        )));
+        config
+    };
+    let mut client = Client::connect(with_key(master.clone())).await.unwrap();
+    for (id, ssn) in [(1, "123-45-6789"), (2, "987-65-4321"), (3, "123-45-6789")] {
+        let count = client
+            .execute("INSERT INTO people (ssn, id) VALUES (@P1, @P2)", &[&ssn, &id])
+            .await
+            .unwrap();
+        assert_eq!(count.total(), 1);
+    }
+    {
+        let rows = stored.lock().unwrap();
+        assert_eq!(rows[0].1, "123-45-6789");
+        assert_eq!(rows[0].0, rows[2].0, "deterministic encryption");
+        assert_ne!(rows[0].0, rows[1].0);
+        let normalized = normalize(&SqlValue::String(String::from("987-65-4321")), &ssn_type).unwrap();
+        assert_eq!(CellKey::new(&cek).unwrap().decrypt(&rows[1].0).unwrap(), normalized);
+    }
+
+    let mut stream = client.query("SELECT id, ssn FROM people", &[]).await.unwrap();
+    let mut rows = Vec::new();
+    while let Some(row) = stream.next_row().await.unwrap() {
+        assert_eq!(row.columns()[1].type_info, ssn_type, "the plaintext type");
+        rows.push((row.get::<i32>(0).unwrap(), row.get::<Option<String>>(1).unwrap()));
+    }
+    assert_eq!(
+        rows,
+        [
+            (1, Some(String::from("123-45-6789"))),
+            (2, Some(String::from("987-65-4321"))),
+            (3, Some(String::from("123-45-6789"))),
+            (0, None),
+        ]
+    );
+    drop(client);
+
+    // Another column master key cannot decrypt the column encryption key.
+    let mut client = Client::connect(with_key(PrivateKey::generate_rsa(2048).unwrap()))
+        .await
+        .unwrap();
+    let error = client
+        .query("SELECT id, ssn FROM people", &[])
+        .await
+        .unwrap()
+        .next_row()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::ColumnEncryption(_)), "{error}");
 }

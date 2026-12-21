@@ -3,6 +3,9 @@
 use std::sync::Arc;
 
 use futures_util::io::AsyncWriteExt as _;
+use ironsql_connector::column_encryption::{
+    ParameterEncryption, describe_parameter_encryption, executesql_statement, plaintext_columns,
+};
 use ironsql_connector::config::DEFAULT_PORT;
 use ironsql_connector::network::AsyncNetworkClient;
 use ironsql_connector::{ClientConnector, Config, ConnectionResult, EncryptionMode, Step};
@@ -182,6 +185,7 @@ impl Client {
         io.packet_size = usize::try_from(info.packet_size).unwrap_or(io.packet_size);
         let mut decoder = TokenDecoder::new(info.tds_version());
         decoder.set_data_classification_version(info.data_classification_version());
+        decoder.set_column_encryption(info.column_encryption_version() > 0);
         Ok(Self {
             io,
             database: info.database.clone(),
@@ -231,7 +235,37 @@ impl Client {
         if params.is_empty() {
             return self.simple_query(sql).await;
         }
-        self.rpc(sp_executesql(sql, params)).await
+        let mut call = sp_executesql(sql, params);
+        self.encrypt_parameters(&mut call).await?;
+        self.rpc(call).await
+    }
+
+    /// Always Encrypted: asks the server which parameters of an `sp_executesql` call target encrypted columns
+    /// (`sp_describe_parameter_encryption`) and encrypts them. Nothing happens without column encryption.
+    pub async fn encrypt_parameters(&mut self, call: &mut RpcCall<'_>) -> Result<()> {
+        let Some(encryption) = self.config.column_encryption.clone() else {
+            return Ok(());
+        };
+        if self.info.column_encryption_version() == 0 {
+            return Ok(());
+        }
+        let Some((sql, declarations)) = executesql_statement(call) else {
+            return Ok(());
+        };
+        let notification = self.notification.take();
+        let described = self.rpc(describe_parameter_encryption(&sql, &declarations)).await;
+        self.notification = notification;
+        let described = described?;
+        let rows = |index: usize| -> Vec<Vec<ironsql_pdu::types::SqlValue>> {
+            described
+                .result_sets
+                .get(index)
+                .map(|set| set.rows.iter().map(|row| row.values().to_vec()).collect())
+                .unwrap_or_default()
+        };
+        let plan = ParameterEncryption::from_results(&rows(0), &rows(1))?;
+        encryption.encrypt_parameters(call, &plan)?;
+        Ok(())
     }
 
     /// Runs statements and returns the total number of rows affected.
@@ -338,10 +372,24 @@ impl Client {
         if let Some(set) = current.take() {
             results.result_sets.push(set);
         }
-        match error {
-            Some(error) => Err(Error::Server(error)),
-            None => Ok(results),
+        if let Some(error) = error {
+            return Err(Error::Server(error));
         }
+        if let Some(encryption) = &self.config.column_encryption {
+            for set in &mut results.result_sets {
+                let columns = plaintext_columns(&set.columns);
+                if Arc::ptr_eq(&columns, &set.columns) {
+                    continue;
+                }
+                for row in &mut set.rows {
+                    let mut values = core::mem::replace(row, Row::new(Arc::clone(&columns), Vec::new())).into_values();
+                    encryption.decrypt_row(&columns, &mut values)?;
+                    *row = Row::new(Arc::clone(&columns), values);
+                }
+                set.columns = columns;
+            }
+        }
+        Ok(results)
     }
 
     fn on_token(

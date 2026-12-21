@@ -6,6 +6,7 @@ use core::time::Duration;
 
 use ironsql_pdu::login7::AdalWorkflow;
 
+use crate::column_encryption::ColumnEncryption;
 use crate::{ConnectorError, ConnectorResult};
 
 /// Default TCP port of the default SQL Server instance.
@@ -267,6 +268,10 @@ pub struct Config {
     /// group listeners spanning several subnets. Otherwise the addresses are tried one after another.
     pub multi_subnet_failover: bool,
     pub features: Features,
+    /// Always Encrypted (`Column Encryption Setting=Enabled`): asks for column encryption at login, then decrypts
+    /// encrypted columns and encrypts the parameters of encrypted columns with the column encryption keys its key
+    /// store providers decrypt.
+    pub column_encryption: Option<ColumnEncryption>,
 }
 
 impl Default for Config {
@@ -293,6 +298,7 @@ impl Default for Config {
             connect_retry_interval: Duration::from_secs(10),
             multi_subnet_failover: false,
             features: Features::default(),
+            column_encryption: None,
         }
     }
 }
@@ -358,6 +364,17 @@ impl Config {
                 "sspilibrary" | "sspibackend" | "sspiprovider" => backend = value.parse()?,
                 "encrypt" => config.encryption = value.parse()?,
                 "trustservercertificate" => config.trust_server_certificate = parse_bool(&key, &value, false)?,
+                "columnencryptionsetting" => {
+                    config.column_encryption = match value.to_ascii_lowercase().as_str() {
+                        "enabled" => Some(config.column_encryption.take().unwrap_or_default()),
+                        "disabled" => None,
+                        _ => {
+                            return Err(ConnectorError::config(format!(
+                                "invalid Column Encryption Setting {value:?} (Enabled or Disabled)"
+                            )));
+                        }
+                    }
+                }
                 "multipleactiveresultsets" | "marsconnection" | "mars" => {
                     config.mars = parse_bool(&key, &value, false)?
                 }
