@@ -26,6 +26,8 @@ ironmsrpc-pdu = { workspace = true } # public
 ironmsrpc-connector = { workspace = true } # public
 ironmsrpc-tokio = { workspace = true, optional = true } # public
 sspi = { version = "0.24", default-features = false } # public
+picky-krb = "0.13"
+secrecy = "0.10"
 tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros"], optional = true }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 

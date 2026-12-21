@@ -9,6 +9,10 @@ An MS-RPC server for testing clients without a Windows machine ([C706], [MS-RPCE
   with or without header signing, responses split into fragments, faults, bind_nak;
 - `SspiAuthenticator`: NTLM (`RPC_C_AUTHN_WINNT`) and SPNEGO with NTLM (`RPC_C_AUTHN_GSS_NEGOTIATE`) for a list
   of users, with sspi-rs; other security packages plug in through `Authenticator`;
+- `KerberosService` (a service principal and its AES256 key, given or derived from the account's password):
+  with `SspiAuthenticator::with_kerberos`, Kerberos (`RPC_C_AUTHN_GSS_KERBEROS`) and SPNEGO whose client offers
+  Kerberos first are accepted, for any client with a ticket for the principal, named `user@REALM`. SPNEGO
+  clients that start with NTLM still get NTLM;
 - `Service`: the server side of an interface, one call at a time on the request stub; `Services` dispatches by
   interface;
 - `epm::EndpointMapper`: `ept_map` for the endpoints registered with it;

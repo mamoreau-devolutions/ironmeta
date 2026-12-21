@@ -57,7 +57,8 @@ are forwarded as they are, so both associations use the same transfer syntax (ND
 stay valid because each client connection gets its own outbound association. The outbound side takes any sspi network
 client, so a gateway can reach the KDC through a KDC proxy: the live test has the client authenticate to the
 proxy with NTLM as one of the proxy's own users while the proxy authenticates to Windows with Kerberos through
-`IRONMSRPC_TEST_KDC_PROXY`.
+`IRONMSRPC_TEST_KDC_PROXY`. With a `KerberosService` in the inbound authenticator, clients can bind to the proxy with
+Kerberos too (`live_kerberos_into_and_out_of_the_proxy`).
 
 [C706]: https://pubs.opengroup.org/onlinepubs/9629399/
 [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/

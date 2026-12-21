@@ -84,6 +84,7 @@ one. They pass without doing anything unless configured:
 | `IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` | domain credentials: `DOMAIN\user` for NTLM, `user@REALM` for Kerberos |
 | `IRONMSRPC_TEST_KDC`, `IRONMSRPC_TEST_SPN` | `tcp://dc:88` and `host/dc.example.com`: enable the Kerberos and SPNEGO tests (the KDC proxy test of ironmsrpc-tokio defaults them to the server) |
 | `IRONMSRPC_TEST_KDC_PROXY`, `IRONMSRPC_TEST_KDC_PROXY_CA` | a KDC proxy URL (`https://dc.example.com/KdcProxy`) and a file with the root of its certificate: a Kerberos bind through it, trusting only that root |
+| `IRONMSRPC_TEST_SERVICE_SPN`, `IRONMSRPC_TEST_SERVICE_ACCOUNT`, `IRONMSRPC_TEST_SERVICE_PASSWORD` | an SPN registered on a domain account (`account@REALM`, AES256 allowed) and its password: the test server, and the proxy in front of Windows, accept Kerberos for it (with the KDC proxy variables) |
 
 ## Known limitations
 

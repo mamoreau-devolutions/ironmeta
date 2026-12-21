@@ -3,19 +3,22 @@
 //! An [`Authenticator`] makes one [`ServerSecurityProvider`] per authenticated association, from the
 //! `auth_type` of the bind. [`SspiAuthenticator`] accepts NTLM (`RPC_C_AUTHN_WINNT`, three legs ending with an
 //! auth3) and SPNEGO with NTLM inside (`RPC_C_AUTHN_GSS_NEGOTIATE`, its last leg in an alter_context) for a list
-//! of users, with sspi-rs.
+//! of users, with sspi-rs. Given a [`KerberosService`] (a service principal and its key) it also accepts Kerberos
+//! (`RPC_C_AUTHN_GSS_KERBEROS`), and SPNEGO whose client prefers Kerberos.
 
 use core::fmt;
-use std::sync::Arc;
+use core::time::Duration;
+use std::sync::{Arc, Mutex};
 
 use ironmsrpc_connector::{ProtectedPdu, SecurityToken};
 use ironmsrpc_pdu::AuthType;
 use sspi::credssp::SspiContext;
+use sspi::kerberos::{AuthenticatorsCache, ClientPrincipal, ServerProperties};
 use sspi::ntlm::NtlmConfig;
 use sspi::{
-    AuthIdentity, BufferType, CredentialUse, CredentialsBuffers, DataRepresentation, EncryptionFlags, Negotiate,
-    NegotiateConfig, Ntlm, SecurityBuffer, SecurityBufferFlags, SecurityBufferRef, SecurityStatus, ServerRequestFlags,
-    Sspi as _, SspiImpl as _, Username,
+    AuthIdentity, BufferType, CredentialUse, CredentialsBuffers, DataRepresentation, EncryptionFlags, KdcResolution,
+    Kerberos, KerberosConfig, KerberosServerConfig, Negotiate, NegotiateConfig, Ntlm, SecurityBuffer,
+    SecurityBufferFlags, SecurityBufferRef, SecurityStatus, ServerRequestFlags, Sspi as _, SspiImpl as _, Username,
 };
 
 use crate::{ServerError, ServerResult};
@@ -74,11 +77,70 @@ impl User {
     }
 }
 
-/// NTLM and SPNEGO (NTLM) for a list of users, with sspi-rs.
+/// The largest clock difference a Kerberos authenticator may show.
+const MAX_TIME_SKEW: Duration = Duration::from_secs(300);
+
+/// A Kerberos service principal and its long-term key: what a keytab entry holds. Any client with a valid ticket
+/// for the principal is accepted, under the name `user@REALM`.
+#[derive(Clone)]
+pub struct KerberosService {
+    /// The name components, `["host", "server.example.com"]` for `host/server.example.com`.
+    components: Vec<String>,
+    key: Arc<Vec<u8>>,
+    /// The replay cache, shared by every context of the service.
+    cache: Arc<Mutex<AuthenticatorsCache>>,
+}
+
+impl fmt::Debug for KerberosService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KerberosService")
+            .field("principal", &self.components.join("/"))
+            .finish_non_exhaustive()
+    }
+}
+
+impl KerberosService {
+    /// `spn` (`service/host`, without the realm) and the key its tickets are encrypted with.
+    pub fn with_key(spn: &str, key: Vec<u8>) -> Self {
+        Self {
+            components: spn.split('/').map(str::to_owned).collect(),
+            key: Arc::new(key),
+            cache: Arc::default(),
+        }
+    }
+
+    /// `spn` registered on the account `account` of `realm`, with its AES256-CTS-HMAC-SHA1-96 key derived from
+    /// `password` (salt: the realm in upper case, then the account name). The account must allow AES256 tickets.
+    pub fn with_password(spn: &str, realm: &str, account: &str, password: &str) -> ServerResult<Self> {
+        use picky_krb::crypto::aes::{AesSize, derive_key_from_password};
+        let salt = format!("{}{account}", realm.to_ascii_uppercase());
+        let key = derive_key_from_password(password, salt, &AesSize::Aes256)
+            .map_err(|e| ServerError::protocol(format!("Kerberos key derivation: {e:?}")))?;
+        Ok(Self::with_key(spn, key))
+    }
+
+    fn server_config(&self, computer_name: &str) -> ServerResult<KerberosServerConfig> {
+        let components: Vec<&str> = self.components.iter().map(String::as_str).collect();
+        let server_properties = ServerProperties::new(
+            &components,
+            None,
+            MAX_TIME_SKEW,
+            Some(secrecy::SecretSlice::from(self.key.as_ref().clone())),
+            Arc::clone(&self.cache),
+        )?;
+        Ok(KerberosServerConfig {
+            kerberos_config: KerberosConfig::new(KdcResolution::KdcUrl(None), computer_name.to_owned()),
+            server_properties,
+        })
+    }
+}
+
+/// NTLM and SPNEGO (NTLM) for a list of users, with sspi-rs; Kerberos too with a [`KerberosService`].
 #[derive(Debug, Clone)]
 pub struct SspiAuthenticator {
     computer_name: String,
     users: Arc<Vec<User>>,
+    kerberos: Option<KerberosService>,
 }
 
 impl SspiAuthenticator {
@@ -86,7 +148,15 @@ impl SspiAuthenticator {
         Self {
             computer_name: computer_name.into(),
             users: Arc::new(users),
+            kerberos: None,
         }
+    }
+
+    /// Accepts Kerberos tickets for `service`.
+    #[must_use]
+    pub fn with_kerberos(mut self, service: KerberosService) -> Self {
+        self.kerberos = Some(service);
+        self
     }
 }
 
@@ -94,7 +164,11 @@ impl Authenticator for SspiAuthenticator {
     fn acceptor(&self, auth_type: AuthType) -> Option<Box<dyn ServerSecurityProvider>> {
         let acceptor = match auth_type {
             AuthType::WINNT => SspiAcceptor::ntlm(&self.computer_name, Arc::clone(&self.users)),
-            AuthType::GSS_NEGOTIATE => SspiAcceptor::negotiate(&self.computer_name, &self.users),
+            AuthType::GSS_NEGOTIATE => SspiAcceptor::negotiate(&self.computer_name, &self.users).map(|mut acceptor| {
+                acceptor.kerberos = self.kerberos.clone().map(|k| (k, self.computer_name.clone()));
+                acceptor
+            }),
+            AuthType::GSS_KERBEROS => SspiAcceptor::kerberos(&self.computer_name, self.kerberos.as_ref()?),
             _ => return None,
         };
         match acceptor {
@@ -114,6 +188,8 @@ pub struct SspiAcceptor {
     auth_type: AuthType,
     /// The users of raw NTLM: its AUTHENTICATE message picks the one the credentials handle names.
     ntlm_users: Option<Arc<Vec<User>>>,
+    /// SPNEGO before its first token: if the client prefers Kerberos, the context becomes SPNEGO with Kerberos.
+    kerberos: Option<(KerberosService, String)>,
     client: Option<String>,
 }
 
@@ -145,8 +221,35 @@ impl SspiAcceptor {
             credentials: None,
             auth_type: AuthType::WINNT,
             ntlm_users: Some(users),
+            kerberos: None,
             client: None,
         })
+    }
+
+    fn kerberos(computer_name: &str, service: &KerberosService) -> ServerResult<Self> {
+        let config = service.server_config(computer_name)?;
+        let kerberos = Kerberos::new_server_from_config(config.kerberos_config, config.server_properties)?;
+        Ok(Self {
+            context: SspiContext::Kerberos(kerberos),
+            credentials: None,
+            auth_type: AuthType::GSS_KERBEROS,
+            ntlm_users: None,
+            kerberos: None,
+            client: None,
+        })
+    }
+
+    /// SPNEGO with Kerberos only: any principal with a ticket for the service is accepted, and named after the
+    /// ticket.
+    fn negotiate_kerberos(&mut self, service: &KerberosService, computer_name: &str) -> ServerResult<()> {
+        let config = NegotiateConfig::new(
+            Box::new(service.server_config(computer_name)?),
+            Some(String::from("kerberos,!ntlm")),
+            computer_name.to_owned(),
+        );
+        self.context = SspiContext::Negotiate(Negotiate::new_server_authorizing_externally(config)?);
+        self.credentials = None;
+        Ok(())
     }
 
     fn negotiate(computer_name: &str, users: &[User]) -> ServerResult<Self> {
@@ -176,6 +279,7 @@ impl SspiAcceptor {
             credentials,
             auth_type: AuthType::GSS_NEGOTIATE,
             ntlm_users: None,
+            kerberos: None,
             client: None,
         })
     }
@@ -233,6 +337,11 @@ impl SspiAcceptor {
     }
 
     fn accept_unguarded(&mut self, client_token: &[u8]) -> ServerResult<SecurityToken> {
+        if let Some((service, computer_name)) = self.kerberos.take()
+            && prefers_kerberos(client_token)
+        {
+            self.negotiate_kerberos(&service, &computer_name)?;
+        }
         self.select_ntlm_user(client_token)?;
         let mut input = [SecurityBuffer::new(client_token.to_vec(), BufferType::Token)];
         let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
@@ -265,15 +374,43 @@ impl SspiAcceptor {
             other => return Err(ServerError::protocol(format!("unexpected SSPI status {other:?}"))),
         };
         if complete {
-            let names = self.context.query_context_names()?;
-            // `DOMAIN\user`, `user@suffix` or `user`, as the client gave it.
-            self.client = Some(names.username.inner().to_owned());
+            self.client = Some(match self.kerberos_client() {
+                // `user@REALM`, as the ticket names the client.
+                Some(principal) => format!("{}@{}", principal.components().join("/"), principal.realm()),
+                // `DOMAIN\user`, `user@suffix` or `user`, as the client gave it.
+                None => self.context.query_context_names()?.username.inner().to_owned(),
+            });
         }
         tracing::debug!(?status, token_len = output.buffer.len(), "SSPI AcceptSecurityContext");
         Ok(SecurityToken {
             token: output.buffer,
             complete,
         })
+    }
+}
+
+impl SspiAcceptor {
+    fn kerberos_client(&self) -> Option<&ClientPrincipal> {
+        match &self.context {
+            SspiContext::Kerberos(kerberos) => kerberos.client_principal(),
+            SspiContext::Negotiate(negotiate) => negotiate.client_principal(),
+            _ => None,
+        }
+    }
+}
+
+/// Whether the first mechanism an SPNEGO `NegTokenInit` names is Kerberos (RFC 4178 4.2.1): the earliest of the
+/// Kerberos and NTLM object identifiers in the token.
+fn prefers_kerberos(token: &[u8]) -> bool {
+    const KERBEROS: &[u8] = &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02];
+    const MS_KERBEROS: &[u8] = &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x82, 0xF7, 0x12, 0x01, 0x02, 0x02];
+    const NTLM: &[u8] = &[0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0A];
+    let find = |oid: &[u8]| token.windows(oid.len()).position(|w| w == oid);
+    let kerberos = [find(KERBEROS), find(MS_KERBEROS)].into_iter().flatten().min();
+    match (kerberos, find(NTLM)) {
+        (Some(kerberos), Some(ntlm)) => kerberos < ntlm,
+        (Some(_), None) => true,
+        (None, _) => false,
     }
 }
 
@@ -334,4 +471,24 @@ fn ntlm_authenticate_names(token: &[u8]) -> Option<(String, String)> {
         String::from_utf16(&units).ok()
     };
     Some((field(36)?, field(28)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefers_kerberos;
+
+    #[test]
+    fn spnego_mechanism_preference() {
+        let kerberos = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02];
+        let ms_kerberos = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x82, 0xF7, 0x12, 0x01, 0x02, 0x02];
+        let ntlm = [0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0A];
+        let spnego = [0x60, 0x40, 0x06, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02, 0xA0, 0x30];
+        assert!(prefers_kerberos(
+            &[&spnego[..], &ms_kerberos, &kerberos, &ntlm].concat()
+        ));
+        assert!(prefers_kerberos(&[&spnego[..], &kerberos].concat()));
+        assert!(!prefers_kerberos(&[&spnego[..], &ntlm, &kerberos].concat()));
+        assert!(!prefers_kerberos(&[&spnego[..], &ntlm].concat()));
+        assert!(!prefers_kerberos(b"NTLMSSP\0"));
+    }
 }

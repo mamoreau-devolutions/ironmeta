@@ -1419,6 +1419,8 @@ dependencies = [
  "ironmsrpc-ndr",
  "ironmsrpc-pdu",
  "ironmsrpc-tokio",
+ "picky-krb",
+ "secrecy",
  "sspi",
  "tokio",
  "tracing",

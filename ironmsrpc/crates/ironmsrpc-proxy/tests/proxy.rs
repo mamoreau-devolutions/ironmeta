@@ -2,7 +2,9 @@
 //! authentication level, and terminate-and-reoriginate with injected credentials, against the test server of
 //! ironmsrpc-server. The live tests run the same through the proxy to a Windows server: they need
 //! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` and `IRONMSRPC_TEST_PASSWORD`, and for the proxy's Kerberos
-//! through a KDC proxy `IRONMSRPC_TEST_KDC_PROXY` and `IRONMSRPC_TEST_KDC_PROXY_CA`.
+//! through a KDC proxy `IRONMSRPC_TEST_KDC_PROXY` and `IRONMSRPC_TEST_KDC_PROXY_CA`. Kerberos acceptance needs a
+//! service account too: `IRONMSRPC_TEST_SERVICE_SPN`, `IRONMSRPC_TEST_SERVICE_ACCOUNT` (`account@REALM`) and
+//! `IRONMSRPC_TEST_SERVICE_PASSWORD`.
 
 #![cfg(feature = "tokio")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -16,7 +18,9 @@ use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::{AuthLevel, MIN_MAX_FRAG, SyntaxId, status};
 use ironmsrpc_proxy::{BindInfo, Filter, Relay, RequestInfo, StubVisibility, Verdict, relay, reoriginate};
-use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
+use ironmsrpc_server::{
+    CallInfo, ConnectionConfig, KerberosService, Server, Service, Services, SspiAuthenticator, User,
+};
 use ironmsrpc_tokio::kdc_proxy::{KdcNetworkClient, KdcProxyOptions};
 use ironmsrpc_tokio::{
     Error, RpcClient, StreamTransport, TcpTransport, default_network_client, epm, sspi_binder, sspi_binder_with,
@@ -104,6 +108,10 @@ fn authenticator() -> Arc<SspiAuthenticator> {
 
 /// The test server, and the number of calls it served.
 async fn start_server() -> (SocketAddr, Arc<AtomicUsize>) {
+    start_server_with(authenticator()).await
+}
+
+async fn start_server_with(authenticator: Arc<SspiAuthenticator>) -> (SocketAddr, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let services = Services::new(vec![
         Arc::new(Echo {
@@ -115,7 +123,7 @@ async fn start_server() -> (SocketAddr, Arc<AtomicUsize>) {
             calls: Arc::clone(&calls),
         }),
     ]);
-    let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator);
     let (address, _task) = Server::new(services, config).spawn_local().await.unwrap();
     (address, calls)
 }
@@ -280,15 +288,15 @@ async fn bind_filtering() {
     assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"ok").await.unwrap(), b"ok");
 }
 
-/// A proxy that terminates clients (unauthenticated, or authenticated as the test server's users with
-/// `authenticate_clients`) and calls `server` with `credentials` at `PKT_PRIVACY`, reaching the KDC with `network`.
+/// A proxy that terminates clients (unauthenticated, or authenticated by `clients`) and calls `server` with
+/// `credentials` at `PKT_PRIVACY`, reaching the KDC with `network`.
 async fn start_reoriginating(
     server: String,
     spn: String,
     credentials: Credentials,
     interfaces: Vec<SyntaxId>,
     network: Arc<dyn NetworkClient + Send + Sync>,
-    authenticate_clients: bool,
+    clients: Option<Arc<SspiAuthenticator>>,
 ) -> (SocketAddr, TestFilter) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -297,13 +305,14 @@ async fn start_reoriginating(
     tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
-            let (server, spn, credentials, interfaces, mut filter, network) = (
+            let (server, spn, credentials, interfaces, mut filter, network, clients) = (
                 server.clone(),
                 spn.clone(),
                 credentials.clone(),
                 interfaces.clone(),
                 shared.clone(),
                 Arc::clone(&network),
+                clients.clone(),
             );
             tokio::spawn(async move {
                 let (host, port) = server.rsplit_once(':').unwrap();
@@ -315,8 +324,8 @@ async fn start_reoriginating(
                     .await
                     .unwrap();
                 let mut inbound = ConnectionConfig::new(interfaces);
-                if authenticate_clients {
-                    inbound = inbound.with_authenticator(authenticator());
+                if let Some(clients) = clients {
+                    inbound = inbound.with_authenticator(clients);
                 }
                 let result = reoriginate(StreamTransport::new(tcp), &outbound, inbound, &mut filter).await;
                 if let Err(error) = result {
@@ -338,7 +347,7 @@ async fn reoriginate_with_injected_credentials() {
         ntlm("EXAMPLE\\alice", "Passw0rd!"),
         vec![ECHO],
         default_network_client(),
-        false,
+        None,
     )
     .await;
     // The client does not authenticate; the server sees the proxy's identity.
@@ -402,7 +411,7 @@ async fn live_through_the_proxy() {
         ntlm(&user, &password),
         vec![epm::EPM],
         default_network_client(),
-        false,
+        None,
     )
     .await;
     let rpc = RpcClient::connect_tcp(
@@ -441,7 +450,7 @@ async fn live_through_the_proxy() {
         kerberos,
         vec![epm::EPM],
         Arc::new(KdcNetworkClient::new(options)),
-        true,
+        Some(authenticator()),
     )
     .await;
     // A wrong password for the proxy's user: NTLM's third leg has no answer, so the proxy refuses the first call,
@@ -545,4 +554,164 @@ async fn relay_between_streams() {
     rpc.close().await.unwrap();
     task.await.unwrap().unwrap();
     assert_eq!(filter.0.lock().unwrap().requests.len(), 1);
+}
+
+/// The lab's Kerberos service for the in-process server: `IRONMSRPC_TEST_SERVICE_SPN` registered on
+/// `IRONMSRPC_TEST_SERVICE_ACCOUNT` (`account@REALM`), whose password is `IRONMSRPC_TEST_SERVICE_PASSWORD`; and the
+/// client's Kerberos credentials through the KDC proxy.
+struct KerberosLab {
+    spn: String,
+    realm: String,
+    account: String,
+    service_password: String,
+    user: String,
+    password: String,
+    kdc_proxy: String,
+    network: Arc<KdcNetworkClient>,
+}
+
+fn kerberos_lab() -> Option<KerberosLab> {
+    let (spn, service, service_password) = (
+        env("IRONMSRPC_TEST_SERVICE_SPN")?,
+        env("IRONMSRPC_TEST_SERVICE_ACCOUNT")?,
+        env("IRONMSRPC_TEST_SERVICE_PASSWORD")?,
+    );
+    let (kdc_proxy, ca) = (env("IRONMSRPC_TEST_KDC_PROXY")?, env("IRONMSRPC_TEST_KDC_PROXY_CA")?);
+    let (user, password) = (env("IRONMSRPC_TEST_USER")?, env("IRONMSRPC_TEST_PASSWORD")?);
+    let (account, realm) = service
+        .split_once('@')
+        .expect("IRONMSRPC_TEST_SERVICE_ACCOUNT is account@REALM");
+    let ca = std::fs::read(ca).expect("the KDC proxy's CA certificate");
+    let options = KdcProxyOptions::default()
+        .with_exclude_system_roots(true)
+        .with_ca_certificate(ca);
+    Some(KerberosLab {
+        spn,
+        realm: realm.to_owned(),
+        account: account.to_owned(),
+        service_password,
+        user,
+        password,
+        kdc_proxy,
+        network: Arc::new(KdcNetworkClient::new(options)),
+    })
+}
+
+impl KerberosLab {
+    fn service(&self, password: &str) -> KerberosService {
+        KerberosService::with_password(&self.spn, &self.realm, &self.account, password).unwrap()
+    }
+
+    fn binder(&self, package: AuthPackage, interfaces: Vec<SyntaxId>) -> Binder {
+        let mut credentials =
+            Credentials::new(self.user.clone(), self.password.clone()).with_kdc_url(self.kdc_proxy.clone());
+        credentials.package = package;
+        let config = BindConfig::new(interfaces)
+            .with_ndr64(false)
+            .with_auth_level(AuthLevel::PKT_PRIVACY);
+        sspi_binder_with(config, &credentials, &self.spn, Arc::clone(&self.network) as _).unwrap()
+    }
+
+    /// The client's account name, as a ticket names it.
+    fn user_name(&self) -> String {
+        let user = self.user.rsplit('\\').next().unwrap_or(&self.user);
+        user.split('@').next().unwrap_or(user).to_ascii_lowercase()
+    }
+}
+
+/// The test server accepts Kerberos with a service key, raw and through SPNEGO: the client gets its ticket from
+/// the lab's KDC through the KDC proxy. A wrong key fails the bind.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_kerberos_acceptance() {
+    let Some(lab) = kerberos_lab() else { return };
+    let with_kerberos = Arc::new(
+        authenticator()
+            .as_ref()
+            .clone()
+            .with_kerberos(lab.service(&lab.service_password)),
+    );
+    let (server, _) = start_server_with(with_kerberos).await;
+    let expected = format!("{}@{}", lab.user_name(), lab.realm.to_ascii_lowercase());
+    for package in [AuthPackage::Kerberos, AuthPackage::Negotiate] {
+        let binder = lab.binder(package, vec![ECHO]);
+        let rpc = RpcClient::connect_tcp("127.0.0.1", server.port(), binder)
+            .await
+            .expect("Kerberos bind");
+        let whoami = rpc.call(&ECHO, OP_WHOAMI, None, b"").await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&whoami).to_ascii_lowercase(),
+            expected,
+            "{package:?}"
+        );
+        let big = vec![0xA5u8; 40_000];
+        assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big);
+        rpc.close().await.unwrap();
+    }
+    // NTLM through SPNEGO still works next to Kerberos.
+    let rpc = client(server, AuthLevel::PKT_PRIVACY, vec![ECHO]).await.unwrap();
+    assert_eq!(
+        rpc.call(&ECHO, OP_WHOAMI, None, b"")
+            .await
+            .unwrap()
+            .to_ascii_lowercase(),
+        b"example\\alice"
+    );
+    rpc.close().await.unwrap();
+
+    let wrong = Arc::new(
+        authenticator()
+            .as_ref()
+            .clone()
+            .with_kerberos(lab.service("not the password")),
+    );
+    let (server, served) = start_server_with(wrong).await;
+    let bound = RpcClient::connect_tcp(
+        "127.0.0.1",
+        server.port(),
+        lab.binder(AuthPackage::Kerberos, vec![ECHO]),
+    )
+    .await;
+    if let Ok(rpc) = bound {
+        assert!(
+            rpc.call(&ECHO, OP_ECHO, None, b"x").await.is_err(),
+            "a ticket the server cannot decrypt"
+        );
+    }
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+}
+
+/// Kerberos on both sides of the proxy, as a gateway in front of Windows: the client authenticates to the proxy
+/// with a ticket for the proxy's service; the proxy authenticates to the server with its own Kerberos credentials.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_kerberos_into_and_out_of_the_proxy() {
+    let Some(lab) = kerberos_lab() else { return };
+    let Some(server) = env("IRONMSRPC_TEST_SERVER") else {
+        return;
+    };
+    let clients =
+        Arc::new(SspiAuthenticator::new("PROXY", Vec::new()).with_kerberos(lab.service(&lab.service_password)));
+    let mut outbound = Credentials::new(lab.user.clone(), lab.password.clone()).with_kdc_url(lab.kdc_proxy.clone());
+    outbound.package = AuthPackage::Kerberos;
+    let (proxy, filter) = start_reoriginating(
+        format!("{server}:{}", epm::EPM_PORT),
+        env("IRONMSRPC_TEST_SPN").unwrap_or_else(|| format!("host/{server}")),
+        outbound,
+        vec![epm::EPM],
+        Arc::clone(&lab.network) as _,
+        Some(clients),
+    )
+    .await;
+    let rpc = RpcClient::connect_tcp(
+        "127.0.0.1",
+        proxy.port(),
+        lab.binder(AuthPackage::Negotiate, vec![epm::EPM]),
+    )
+    .await
+    .expect("Kerberos bind to the proxy");
+    let mapped = epm::map_tcp_with(&rpc, epm::EPM).await;
+    assert!(matches!(mapped, Ok(_) | Err(Error::EndpointNotFound)), "{mapped:?}");
+    rpc.close().await.unwrap();
+    let seen = filter.0.lock().unwrap();
+    assert_eq!(seen.requests.len(), 1);
+    assert_eq!(seen.requests[0].0.opnum, 3);
 }
