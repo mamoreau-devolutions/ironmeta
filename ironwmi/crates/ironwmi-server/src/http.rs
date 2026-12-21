@@ -96,7 +96,9 @@ async fn write_response(
     head.push_str("\r\n");
     let mut message = head.into_bytes();
     message.extend_from_slice(body);
-    stream.write_all(&message).await
+    stream.write_all(&message).await?;
+    // A WebSocket or TLS stream holds what is written until it is flushed.
+    stream.flush().await
 }
 
 /// The TLS settings of an HTTPS server, and the `SEC_CHANNEL_BINDINGS` of its certificate.

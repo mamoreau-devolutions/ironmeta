@@ -38,7 +38,27 @@ pub trait Session: Send {
     fn respond<'a>(&'a mut self, envelope: &'a str) -> BoxFuture<'a, String>;
 }
 
-struct RepositoryService(Arc<Mutex<Repository>>);
+/// The [`Service`] of a [`WinRmServer`]: requests answered from a [`Repository`]. For
+/// [`serve_connection`] on a stream the caller accepted.
+#[derive(Clone)]
+pub struct RepositoryService(Arc<Mutex<Repository>>);
+
+impl core::fmt::Debug for RepositoryService {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RepositoryService").finish_non_exhaustive()
+    }
+}
+
+impl RepositoryService {
+    pub fn new(repository: Repository) -> Self {
+        Self(Arc::new(Mutex::new(repository)))
+    }
+
+    /// Over a repository shared with the caller (to change while clients are connected).
+    pub fn shared(repository: Arc<Mutex<Repository>>) -> Self {
+        Self(repository)
+    }
+}
 
 impl Service for RepositoryService {
     fn session(&self, _user: &str) -> Box<dyn Session> {
