@@ -605,7 +605,9 @@ async fn reconnects() {
                 }),
             );
             let mut config = ServerConfig::with_user("alice", "s3cret!");
-            config.idle_timeout = Some(std::time::Duration::from_millis(800));
+            // Long enough that a loaded machine does not leave a fresh connection idle that long between its
+            // authentication and its first request (the client retries a lost request only once).
+            config.idle_timeout = Some(std::time::Duration::from_secs(3));
             config.requests_per_connection = Some(2);
             let server = WinRmServer::start(config, repository).await.expect("start the server");
             sender.send(server.address()).expect("send the address");
@@ -625,7 +627,7 @@ async fn reconnects() {
         assert_eq!(processes.len(), 1, "round {round}");
         if round == 2 {
             // Idle for longer than the server keeps the connection.
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
         }
     }
 
