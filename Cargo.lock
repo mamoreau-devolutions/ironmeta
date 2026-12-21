@@ -1921,6 +1921,7 @@ name = "ironsql-testsuite"
 version = "0.0.0"
 dependencies = [
  "ironsql-server",
+ "ironsql-tls",
  "ironsql-tokio",
  "picky",
  "picky-krb",

@@ -488,7 +488,7 @@ async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: Arc<H
             .ok_or_else(|| Error::Protocol(String::from("the client asks for TLS, which is not configured")))
     };
     let mut conn = if strict {
-        Conn::Tls(Box::new(ironsql_tls::server::accept(tcp, tls_config()?, false).await?))
+        Conn::tls(ironsql_tls::server::accept(tcp, tls_config()?, false).await?)
     } else {
         Conn::Plain(tcp)
     };
@@ -512,10 +512,10 @@ async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: Arc<H
                 let Conn::Plain(tcp) = core::mem::replace(&mut conn, Conn::Closed) else {
                     return Err(Error::Protocol(String::from("TLS is already established")));
                 };
-                conn = Conn::Tls(Box::new(ironsql_tls::server::accept(tcp, tls_config()?, true).await?));
+                conn = Conn::tls(ironsql_tls::server::accept(tcp, tls_config()?, true).await?);
             }
             Step::DisableTls => {
-                let Conn::Tls(tls) = core::mem::replace(&mut conn, Conn::Closed) else {
+                let Conn::Tls(tls, _) = core::mem::replace(&mut conn, Conn::Closed) else {
                     return Err(Error::Protocol(String::from("TLS is not established")));
                 };
                 conn = Conn::Plain(ironsql_tls::server::into_plain(*tls)?);

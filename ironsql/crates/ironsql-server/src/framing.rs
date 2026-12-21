@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use ironsql_core::{ReadCursor, WriteBuf};
 use ironsql_pdu::packet::{HEADER_SIZE, PacketHeader, PacketStatus, PacketType, write_message};
 use ironsql_tls::server::ServerTlsStream;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use tokio::io::{AsyncBufRead as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::Result;
@@ -125,7 +125,8 @@ impl PacketWriter {
 #[derive(Debug)]
 pub(crate) enum Conn {
     Plain(TcpStream),
-    Tls(Box<ServerTlsStream<TcpStream>>),
+    /// TLS, with what is left to read of the current record (see [`Conn::tls`]).
+    Tls(Box<ServerTlsStream<TcpStream>>, usize),
     /// Placeholder while TLS is being set up or torn down.
     Closed,
 }
@@ -134,11 +135,62 @@ fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "connection closed")
 }
 
+impl Conn {
+    pub(crate) fn tls(stream: ServerTlsStream<TcpStream>) -> Self {
+        Self::Tls(Box::new(stream), 0)
+    }
+}
+
+/// SMP header identifier ([MS-TDS] 2.2.1.6 refers to [MC-SMP]): MARS connections send SMP packets.
+const SMP_ID: u8 = 0x53;
+const SMP_HEADER_SIZE: usize = 16;
+
+/// SQL Server reads exactly one TDS packet (or, with MARS, one SMP packet) per TLS record from the client. A
+/// record that holds part of a packet, or more than one, ends the connection (error 4014, state 13) or leaves it
+/// waiting. The test server refuses such a record, so that a client or a gateway that joins or splits packets
+/// fails here as it would against SQL Server. rustls keeps each record's plaintext as its own chunk.
+fn check_record(record: &[u8]) -> io::Result<()> {
+    let declared = if record.first() == Some(&SMP_ID) && record.len() >= SMP_HEADER_SIZE {
+        usize::try_from(u32::from_le_bytes([record[4], record[5], record[6], record[7]])).ok()
+    } else if record.len() >= HEADER_SIZE {
+        Some(usize::from(u16::from_be_bytes([record[2], record[3]])))
+    } else {
+        None
+    };
+    if declared == Some(record.len()) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "a TLS record of {} bytes does not hold exactly one packet (it declares {declared:?} bytes): \
+                 SQL Server reads one TDS packet per TLS record",
+                record.len()
+            ),
+        ))
+    }
+}
+
 impl AsyncRead for Conn {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Tls(s, record_left) => {
+                let mut stream = Pin::new(s.as_mut());
+                let record = core::task::ready!(stream.as_mut().poll_fill_buf(cx))?;
+                if record.is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
+                if *record_left == 0 {
+                    check_record(record)?;
+                    *record_left = record.len();
+                }
+                let amount = buf.remaining().min(record.len()).min(*record_left);
+                buf.put_slice(&record[..amount]);
+                stream.consume(amount);
+                *record_left -= amount;
+                Poll::Ready(Ok(()))
+            }
             Self::Closed => Poll::Ready(Err(closed())),
         }
     }
@@ -148,7 +200,7 @@ impl AsyncWrite for Conn {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Tls(s, _) => Pin::new(s.as_mut()).poll_write(cx, buf),
             Self::Closed => Poll::Ready(Err(closed())),
         }
     }
@@ -156,7 +208,7 @@ impl AsyncWrite for Conn {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Tls(s, _) => Pin::new(s.as_mut()).poll_flush(cx),
             Self::Closed => Poll::Ready(Err(closed())),
         }
     }
@@ -164,7 +216,7 @@ impl AsyncWrite for Conn {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Tls(s, _) => Pin::new(s.as_mut()).poll_shutdown(cx),
             Self::Closed => Poll::Ready(Ok(())),
         }
     }

@@ -2226,3 +2226,48 @@ async fn bulk_insert_options() {
     }
     assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
 }
+
+/// Like SQL Server, the server reads exactly one TDS packet per TLS record from the client: a packet split over two
+/// records, or two packets in one record, ends the connection.
+#[tokio::test]
+async fn one_packet_per_tls_record() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // PRELOGIN with only the VERSION option.
+    let prelogin: Vec<u8> = vec![
+        0x12, 0x01, 0x00, 0x14, 0x00, 0x00, 0x01, 0x00, // header: PRELOGIN, end of message, 20 bytes
+        0x00, 0x00, 0x06, 0x00, 0x06, 0xff, // VERSION at offset 6, 6 bytes; terminator
+        0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let server = start(numbers()).await;
+    let options = ironsql_tls::TlsOptions {
+        server_name: String::from("localhost"),
+        trust_server_certificate: true,
+        alpn_tds8: true,
+        ..ironsql_tls::TlsOptions::default()
+    };
+    let mut answers = Vec::new();
+    for records in [
+        vec![prelogin.clone()],
+        vec![prelogin[..8].to_vec(), prelogin[8..].to_vec()],
+        vec![[prelogin.clone(), prelogin.clone()].concat()],
+    ] {
+        let tcp = tokio::net::TcpStream::connect(server.local_addr()).await.unwrap();
+        let mut tls = ironsql_tls::connect(tcp, &options, false).await.unwrap();
+        // tokio-rustls makes one record of each write.
+        for record in &records {
+            tls.write_all(record).await.unwrap();
+        }
+        tls.flush().await.unwrap();
+        let mut header = [0u8; 8];
+        let read = tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut header))
+            .await
+            .unwrap();
+        answers.push(read.is_ok().then_some(header[0]));
+    }
+    assert_eq!(
+        answers,
+        [Some(0x04), None, None],
+        "a whole packet is answered, the others end the connection"
+    );
+}

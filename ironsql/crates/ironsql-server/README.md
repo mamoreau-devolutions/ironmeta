@@ -18,6 +18,9 @@ it, without a SQL Server.
   statements (`sp_prepexec`, `sp_execute`, `sp_unprepare`), attention signals and abandoned requests (IGNORE, answered with a DONE_ERROR) itself. `Reply::Delay` and
   `Reply::Close` inject delays and dropped connections in the middle of a response;
   `ServerHandle::drop_connections` drops every connection at once, as a failover would.
+  Like SQL Server, it reads exactly one TDS packet (one SMP packet with MARS) per TLS record from the client, and
+  ends the connection on a record that holds part of a packet or more than one, so a client or gateway that
+  splits or joins packets fails against it as it would in production.
 - MARS ([MC-SMP]), with `AcceptorConfig::mars`: each session the client opens gets its own request loop, with
   SMP flow control both ways (a result the client stops reading waits for its window while other sessions run).
   The sessions share the login, the session id and the transaction; each has its own copy of the rest of the
