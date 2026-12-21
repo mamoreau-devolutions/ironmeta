@@ -1,0 +1,731 @@
+//! The print client against an in-memory spooler on the test server of ironmsrpc-server, with NTLM packet privacy in
+//! NDR20 and NDR64. The server answers every enumeration and `RpcGetPrinter` with `ERROR_INSUFFICIENT_BUFFER` first,
+//! as Windows does for an empty buffer, and builds the flat `_*_INFO_*` buffers with offsets from each structure.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use ironmsrpc_connector::{AuthPackage, BindConfig, Credentials};
+use ironmsrpc_core::{DecodeError, Uuid};
+use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, WideString, ndr_struct, ndr_union};
+use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
+use ironmsrpc_rprn::{
+    DevModeContainer, DocInfo1, ENVIRONMENT_X64, OPNUM_ABORT_PRINTER, OPNUM_CLOSE_PRINTER, OPNUM_ENUM_JOBS,
+    OPNUM_ENUM_PORTS, OPNUM_ENUM_PRINTER_DRIVERS, OPNUM_ENUM_PRINTERS, OPNUM_GET_PRINTER, OPNUM_OPEN_PRINTER,
+    OPNUM_START_DOC_PRINTER, PrintClient, SPOOLSS, SystemTime, access, attributes, enum_flags, error, job_status,
+};
+use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
+use ironmsrpc_tokio::{Error, RpcClient, Transport, sspi_binder};
+
+const SERVER: &str = "\\\\TESTSERVER";
+/// `ERROR_INVALID_HANDLE`.
+const INVALID_HANDLE: u32 = 6;
+/// `ERROR_INVALID_LEVEL`.
+const INVALID_LEVEL: u32 = 124;
+/// `ERROR_INVALID_NAME`.
+const INVALID_NAME: u32 = 123;
+/// `ERROR_INVALID_ENVIRONMENT`.
+const INVALID_ENVIRONMENT: u32 = 1805;
+/// `ERROR_SPL_NO_STARTDOC`.
+const NO_STARTDOC: u32 = 3005;
+/// `PRINTER_ENUM_ICON8`, the flag of a printer in a `_PRINTER_INFO_1`.
+const ICON8: u32 = 0x0080_0000;
+const SUBMITTED: SystemTime = SystemTime {
+    year: 2026,
+    month: 12,
+    day_of_week: 0,
+    day: 20,
+    hour: 23,
+    minute: 5,
+    second: 9,
+    milliseconds: 250,
+};
+
+ndr_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct DocInfoContainer {
+        level: u32,
+        doc_info: DocInfo,
+    }
+}
+
+ndr_union! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum DocInfo: u32 {
+        1 => Level1(Option<DocInfo1>),
+    }
+}
+
+impl Default for DocInfo {
+    fn default() -> Self {
+        Self::Level1(None)
+    }
+}
+
+struct Job {
+    id: u32,
+    user: String,
+    document: String,
+    datatype: String,
+    status: u32,
+    pages: u32,
+}
+
+struct Printer {
+    name: &'static str,
+    share: Option<&'static str>,
+    port: &'static str,
+    driver: &'static str,
+    location: &'static str,
+    comment: &'static str,
+    attributes: u32,
+    jobs: Vec<Job>,
+}
+
+struct Driver {
+    name: &'static str,
+    environment: &'static str,
+    version: u32,
+}
+
+const DRIVERS: &[Driver] = &[
+    Driver {
+        name: "Microsoft Print To PDF",
+        environment: ENVIRONMENT_X64,
+        version: 4,
+    },
+    Driver {
+        name: "HP Universal Printing PCL 6",
+        environment: ENVIRONMENT_X64,
+        version: 3,
+    },
+    Driver {
+        name: "HP Universal Printing PCL 6",
+        environment: "Windows NT x86",
+        version: 3,
+    },
+];
+const PORTS: &[&str] = &["LPT1:", "COM1:", "PORTPROMPT:", "10.0.0.50"];
+
+struct Open {
+    printer: Option<usize>,
+    access: u32,
+    job: Option<u32>,
+}
+
+struct State {
+    printers: Vec<Printer>,
+    handles: HashMap<Uuid, Open>,
+    next_job: u32,
+}
+
+struct Spooler {
+    state: Mutex<State>,
+    next_handle: AtomicU32,
+}
+
+/// A flat buffer of fixed-size structures whose strings follow them, at offsets from their structure.
+struct Flat {
+    buffer: Vec<u8>,
+    size: usize,
+}
+
+impl Flat {
+    fn new(count: usize, size: usize) -> Self {
+        Self {
+            buffer: vec![0; count * size],
+            size,
+        }
+    }
+
+    fn string(&mut self, index: usize, field: usize, value: Option<&str>) {
+        let Some(value) = value else { return };
+        let structure = index * self.size;
+        let offset = u32::try_from(self.buffer.len() - structure).unwrap();
+        self.u32(index, field, offset);
+        self.buffer
+            .extend(value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    }
+
+    fn u32(&mut self, index: usize, field: usize, value: u32) {
+        let at = index * self.size + field;
+        self.buffer[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn u16(&mut self, index: usize, field: usize, value: u16) {
+        let at = index * self.size + field;
+        self.buffer[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// The `[out, size_is(cbBuf)]` buffer and the needed size: the data when it fits in what the client offered (padded
+/// to it), else the error.
+fn sized(e: &mut NdrEncoder, data: Vec<u8>, offered: u32) -> bool {
+    let needed = u32::try_from(data.len()).unwrap();
+    let fits = needed <= offered;
+    let buffer = if fits {
+        let mut data = data;
+        data.resize(offered as usize, 0);
+        Some(data)
+    } else {
+        (offered > 0).then(|| vec![0; offered as usize])
+    };
+    e.write_value(&buffer).unwrap();
+    e.write_value(&needed).unwrap();
+    fits
+}
+
+/// An enumeration response: buffer, needed, returned and the Win32 error.
+fn enumeration(e: &mut NdrEncoder, flat: Flat, count: usize, offered: u32) {
+    let fits = sized(e, flat.buffer, offered);
+    e.write_value(&if fits { u32::try_from(count).unwrap() } else { 0 })
+        .unwrap();
+    e.write_value(&if fits {
+        error::SUCCESS
+    } else {
+        error::INSUFFICIENT_BUFFER
+    })
+    .unwrap();
+}
+
+/// An enumeration that fails before building anything.
+fn enumeration_error(e: &mut NdrEncoder, offered: u32, status: u32) {
+    e.write_value(&(offered > 0).then(|| vec![0u8; offered as usize]))
+        .unwrap();
+    e.write_value(&0u32).unwrap();
+    e.write_value(&0u32).unwrap();
+    e.write_value(&status).unwrap();
+}
+
+fn printer(name: &'static str, share: Option<&'static str>, port: &'static str, driver: &'static str) -> Printer {
+    Printer {
+        name,
+        share,
+        port,
+        driver,
+        location: "Floor 2",
+        comment: "",
+        attributes: attributes::QUEUED | attributes::LOCAL,
+        jobs: Vec::new(),
+    }
+}
+
+impl Spooler {
+    fn new() -> Self {
+        let mut office = printer("Office", Some("office"), "10.0.0.50", "HP Universal Printing PCL 6");
+        office.attributes |= attributes::SHARED | attributes::DEFAULT;
+        office.comment = "Color laser, second floor";
+        office.jobs = vec![
+            job(2, "alice", "Quarterly report.docx", job_status::PRINTING, 12),
+            job(3, "bob", "Boarding pass.pdf", job_status::PAUSED, 1),
+            job(5, "alice", "Slides.pptx", job_status::SPOOLING, 40),
+        ];
+        Self {
+            state: Mutex::new(State {
+                printers: vec![
+                    printer("Microsoft Print to PDF", None, "PORTPROMPT:", "Microsoft Print To PDF"),
+                    office,
+                ],
+                handles: HashMap::new(),
+                next_job: 6,
+            }),
+            next_handle: AtomicU32::new(1),
+        }
+    }
+
+    fn open_handles(&self) -> usize {
+        self.state.lock().unwrap().handles.len()
+    }
+
+    fn printer_info(state: &State, level: u32, indices: &[usize]) -> Option<Flat> {
+        match level {
+            1 => {
+                let mut flat = Flat::new(indices.len(), 16);
+                for (i, &p) in indices.iter().enumerate() {
+                    let p = &state.printers[p];
+                    flat.u32(i, 0, ICON8);
+                    let description = format!("{},{},{}", p.name, p.driver, p.location);
+                    flat.string(i, 4, Some(&description));
+                    flat.string(i, 8, Some(p.name));
+                    flat.string(i, 12, Some(p.comment));
+                }
+                Some(flat)
+            }
+            2 => {
+                let mut flat = Flat::new(indices.len(), 84);
+                for (i, &p) in indices.iter().enumerate() {
+                    let p = &state.printers[p];
+                    flat.string(i, 0, Some(SERVER));
+                    flat.string(i, 4, Some(p.name));
+                    flat.string(i, 8, p.share);
+                    flat.string(i, 12, Some(p.port));
+                    flat.string(i, 16, Some(p.driver));
+                    flat.string(i, 20, Some(p.comment));
+                    flat.string(i, 24, Some(p.location));
+                    flat.string(i, 36, Some("winprint"));
+                    flat.string(i, 40, Some("RAW"));
+                    flat.u32(i, 52, p.attributes);
+                    flat.u32(i, 56, 1);
+                    flat.u32(i, 76, u32::try_from(p.jobs.len()).unwrap());
+                }
+                Some(flat)
+            }
+            _ => None,
+        }
+    }
+
+    fn open(&self, state: &mut State, printer: Option<usize>, access: u32) -> ContextHandle {
+        let n = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        let uuid = Uuid::new(n, 0x5350, 0x4F4C, [0x80, 0, 0, 0, 0, 0, 0, 4]);
+        state.handles.insert(
+            uuid,
+            Open {
+                printer,
+                access,
+                job: None,
+            },
+        );
+        ContextHandle { attributes: 0, uuid }
+    }
+
+    #[expect(clippy::too_many_lines, reason = "one arm per method")]
+    fn dispatch(&self, syntax: NdrSyntax, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, DecodeError> {
+        let mut d = NdrDecoder::new(syntax, stub);
+        let mut e = NdrEncoder::new(syntax);
+        let mut state = self.state.lock().unwrap();
+        match opnum {
+            OPNUM_ENUM_PRINTERS => {
+                let _flags: u32 = d.read_value()?;
+                let name: Option<WideString> = d.read_value()?;
+                let level: u32 = d.read_value()?;
+                let _buffer: Option<Vec<u8>> = d.read_value()?;
+                let offered: u32 = d.read_value()?;
+                if name.is_some_and(|n| !n.0.eq_ignore_ascii_case(SERVER)) {
+                    enumeration_error(&mut e, offered, INVALID_NAME);
+                } else {
+                    let all: Vec<usize> = (0..state.printers.len()).collect();
+                    match Self::printer_info(&state, level, &all) {
+                        Some(flat) => enumeration(&mut e, flat, all.len(), offered),
+                        None => enumeration_error(&mut e, offered, INVALID_LEVEL),
+                    }
+                }
+            }
+            OPNUM_ENUM_PRINTER_DRIVERS => {
+                let _name: Option<WideString> = d.read_value()?;
+                let environment: Option<WideString> = d.read_value()?;
+                let level: u32 = d.read_value()?;
+                let _buffer: Option<Vec<u8>> = d.read_value()?;
+                let offered: u32 = d.read_value()?;
+                let environment = environment.map_or_else(|| ENVIRONMENT_X64.to_owned(), |s| s.0);
+                let drivers: Vec<&Driver> = DRIVERS
+                    .iter()
+                    .filter(|d| d.environment.eq_ignore_ascii_case(&environment))
+                    .collect();
+                if level != 2 {
+                    enumeration_error(&mut e, offered, INVALID_LEVEL);
+                } else if drivers.is_empty() {
+                    enumeration_error(&mut e, offered, INVALID_ENVIRONMENT);
+                } else {
+                    let mut flat = Flat::new(drivers.len(), 24);
+                    for (i, driver) in drivers.iter().enumerate() {
+                        let directory = format!("C:\\Windows\\System32\\spool\\DRIVERS\\{}\\3\\", driver.environment);
+                        flat.u32(i, 0, driver.version);
+                        flat.string(i, 4, Some(driver.name));
+                        flat.string(i, 8, Some(driver.environment));
+                        flat.string(i, 12, Some(&format!("{directory}unidrv.dll")));
+                        flat.string(i, 16, Some(&format!("{directory}{}.gpd", driver.name.len())));
+                        flat.string(i, 20, Some(&format!("{directory}unidrvui.dll")));
+                    }
+                    enumeration(&mut e, flat, drivers.len(), offered);
+                }
+            }
+            OPNUM_ENUM_PORTS => {
+                let _name: Option<WideString> = d.read_value()?;
+                let level: u32 = d.read_value()?;
+                let _buffer: Option<Vec<u8>> = d.read_value()?;
+                let offered: u32 = d.read_value()?;
+                if level == 1 {
+                    let mut flat = Flat::new(PORTS.len(), 4);
+                    for (i, port) in PORTS.iter().enumerate() {
+                        flat.string(i, 0, Some(port));
+                    }
+                    enumeration(&mut e, flat, PORTS.len(), offered);
+                } else {
+                    enumeration_error(&mut e, offered, INVALID_LEVEL);
+                }
+            }
+            OPNUM_OPEN_PRINTER => {
+                let name: Option<WideString> = d.read_value()?;
+                let _datatype: Option<WideString> = d.read_value()?;
+                let _dev_mode: DevModeContainer = d.read_value()?;
+                let access: u32 = d.read_value()?;
+                let name = name.map(|n| n.0).unwrap_or_default();
+                let local = name
+                    .get(..SERVER.len())
+                    .filter(|prefix| prefix.eq_ignore_ascii_case(SERVER))
+                    .and_then(|_| name.get(SERVER.len()..))
+                    .unwrap_or(&name);
+                let target = match local.strip_prefix('\\') {
+                    _ if local.is_empty() => Some(None),
+                    Some(printer) => state
+                        .printers
+                        .iter()
+                        .position(|p| p.name.eq_ignore_ascii_case(printer))
+                        .map(Some),
+                    None => None,
+                };
+                match target {
+                    Some(printer) => {
+                        let handle = self.open(&mut state, printer, access);
+                        e.write_value(&handle).unwrap();
+                        e.write_value(&error::SUCCESS).unwrap();
+                    }
+                    None => {
+                        e.write_value(&ContextHandle::default()).unwrap();
+                        e.write_value(&error::INVALID_PRINTER_NAME).unwrap();
+                    }
+                }
+            }
+            OPNUM_GET_PRINTER => {
+                let handle: ContextHandle = d.read_value()?;
+                let level: u32 = d.read_value()?;
+                let _buffer: Option<Vec<u8>> = d.read_value()?;
+                let offered: u32 = d.read_value()?;
+                let printer = state.handles.get(&handle.uuid).map(|open| open.printer);
+                let flat = match printer {
+                    Some(Some(p)) => Self::printer_info(&state, level, &[p]).ok_or(INVALID_LEVEL),
+                    _ => Err(INVALID_HANDLE),
+                };
+                match flat {
+                    Ok(flat) => {
+                        let fits = sized(&mut e, flat.buffer, offered);
+                        e.write_value(&if fits {
+                            error::SUCCESS
+                        } else {
+                            error::INSUFFICIENT_BUFFER
+                        })
+                        .unwrap();
+                    }
+                    Err(status) => {
+                        e.write_value(&(offered > 0).then(|| vec![0u8; offered as usize]))
+                            .unwrap();
+                        e.write_value(&0u32).unwrap();
+                        e.write_value(&status).unwrap();
+                    }
+                }
+            }
+            OPNUM_CLOSE_PRINTER => {
+                let handle: ContextHandle = d.read_value()?;
+                let closed = state.handles.remove(&handle.uuid).is_some();
+                e.write_value(&if closed { ContextHandle::default() } else { handle })
+                    .unwrap();
+                e.write_value(&if closed { error::SUCCESS } else { INVALID_HANDLE })
+                    .unwrap();
+            }
+            OPNUM_ENUM_JOBS => {
+                let handle: ContextHandle = d.read_value()?;
+                let first: u32 = d.read_value()?;
+                let count: u32 = d.read_value()?;
+                let level: u32 = d.read_value()?;
+                let _buffer: Option<Vec<u8>> = d.read_value()?;
+                let offered: u32 = d.read_value()?;
+                let printer = state.handles.get(&handle.uuid).and_then(|open| open.printer);
+                match (printer, level) {
+                    (None, _) => enumeration_error(&mut e, offered, INVALID_HANDLE),
+                    (Some(_), level) if level != 1 => enumeration_error(&mut e, offered, INVALID_LEVEL),
+                    (Some(p), _) => {
+                        let printer = &state.printers[p];
+                        let jobs: Vec<(usize, &Job)> = printer
+                            .jobs
+                            .iter()
+                            .enumerate()
+                            .skip(first as usize)
+                            .take(count as usize)
+                            .collect();
+                        let mut flat = Flat::new(jobs.len(), 64);
+                        for (i, &(position, job)) in jobs.iter().enumerate() {
+                            flat.u32(i, 0, job.id);
+                            flat.string(i, 4, Some(printer.name));
+                            flat.string(i, 8, Some("\\\\LAPTOP-7"));
+                            flat.string(i, 12, Some(&job.user));
+                            flat.string(i, 16, Some(&job.document));
+                            flat.string(i, 20, Some(&job.datatype));
+                            flat.u32(i, 28, job.status);
+                            flat.u32(i, 32, 1);
+                            flat.u32(i, 36, u32::try_from(position + 1).unwrap());
+                            flat.u32(i, 40, job.pages);
+                            let time = [
+                                SUBMITTED.year,
+                                SUBMITTED.month,
+                                SUBMITTED.day_of_week,
+                                SUBMITTED.day,
+                                SUBMITTED.hour,
+                                SUBMITTED.minute,
+                                SUBMITTED.second,
+                                SUBMITTED.milliseconds,
+                            ];
+                            for (n, word) in time.into_iter().enumerate() {
+                                flat.u16(i, 48 + 2 * n, word);
+                            }
+                        }
+                        let returned = jobs.len();
+                        enumeration(&mut e, flat, returned, offered);
+                    }
+                }
+            }
+            OPNUM_START_DOC_PRINTER => {
+                let handle: ContextHandle = d.read_value()?;
+                let container: DocInfoContainer = d.read_value()?;
+                let DocInfo::Level1(doc) = container.doc_info;
+                let next_job = state.next_job;
+                let result = match state.handles.get_mut(&handle.uuid) {
+                    None => Err(INVALID_HANDLE),
+                    Some(Open { printer: None, .. }) => Err(INVALID_HANDLE),
+                    Some(open) if open.access & access::PRINTER_ACCESS_USE == 0 => Err(error::ACCESS_DENIED),
+                    Some(open) => {
+                        open.job = Some(next_job);
+                        Ok(open.printer)
+                    }
+                };
+                match (result, doc) {
+                    (Ok(Some(p)), Some(doc)) => {
+                        state.next_job += 1;
+                        state.printers[p].jobs.push(Job {
+                            id: next_job,
+                            user: "alice".into(),
+                            document: doc.doc_name.map(|s| s.0).unwrap_or_default(),
+                            datatype: doc.datatype.map_or_else(|| "RAW".into(), |s| s.0),
+                            status: job_status::SPOOLING,
+                            pages: 0,
+                        });
+                        e.write_value(&next_job).unwrap();
+                        e.write_value(&error::SUCCESS).unwrap();
+                    }
+                    (Err(status), _) => {
+                        e.write_value(&0u32).unwrap();
+                        e.write_value(&status).unwrap();
+                    }
+                    (Ok(_), _) => return Err(DecodeError::not_enough_bytes("DOC_INFO_1", 0, 1)),
+                }
+            }
+            OPNUM_ABORT_PRINTER => {
+                let handle: ContextHandle = d.read_value()?;
+                let status = match state.handles.get_mut(&handle.uuid) {
+                    None => INVALID_HANDLE,
+                    Some(open) => match (open.printer, open.job.take()) {
+                        (Some(p), Some(job)) => {
+                            state.printers[p].jobs.retain(|j| j.id != job);
+                            error::SUCCESS
+                        }
+                        _ => NO_STARTDOC,
+                    },
+                };
+                e.write_value(&status).unwrap();
+            }
+            _ => return Ok(Vec::new()),
+        }
+        Ok(e.into_inner())
+    }
+}
+
+fn job(id: u32, user: &str, document: &str, status: u32, pages: u32) -> Job {
+    Job {
+        id,
+        user: user.into(),
+        document: document.into(),
+        datatype: "RAW".into(),
+        status,
+        pages,
+    }
+}
+
+const KNOWN: &[u16] = &[
+    OPNUM_ENUM_PRINTERS,
+    OPNUM_ENUM_PRINTER_DRIVERS,
+    OPNUM_ENUM_PORTS,
+    OPNUM_OPEN_PRINTER,
+    OPNUM_GET_PRINTER,
+    OPNUM_CLOSE_PRINTER,
+    OPNUM_ENUM_JOBS,
+    OPNUM_START_DOC_PRINTER,
+    OPNUM_ABORT_PRINTER,
+];
+
+impl Service for Spooler {
+    fn interface(&self) -> SyntaxId {
+        SPOOLSS
+    }
+
+    fn call(&self, call: &CallInfo<'_>, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        if !KNOWN.contains(&opnum) {
+            return Err(status::NCA_S_OP_RNG_ERROR);
+        }
+        self.dispatch(call.syntax, opnum, stub)
+            .map_err(|_| status::RPC_X_BAD_STUB_DATA)
+    }
+}
+
+fn status_of(error: Error) -> u32 {
+    match error {
+        Error::Status { status, .. } => status,
+        other => panic!("expected a status, got {other:?}"),
+    }
+}
+
+async fn exercise<T: Transport>(client: &PrintClient<T>, spooler: &Spooler) {
+    let printers = client.enum_printers(enum_flags::LOCAL, None).await.unwrap();
+    let names: Vec<_> = printers.iter().map(|p| p.name.as_deref().unwrap()).collect();
+    assert_eq!(names, ["Microsoft Print to PDF", "Office"]);
+    assert_eq!(printers[1].flags, ICON8);
+    assert_eq!(
+        printers[1].description.as_deref(),
+        Some("Office,HP Universal Printing PCL 6,Floor 2")
+    );
+    assert_eq!(printers[1].comment.as_deref(), Some("Color laser, second floor"));
+    let wrong = client
+        .enum_printers(enum_flags::NAME, Some("\\\\ELSEWHERE"))
+        .await
+        .unwrap_err();
+    assert_eq!(status_of(wrong), INVALID_NAME);
+    let wrong = client
+        .enum_printers_raw(enum_flags::LOCAL, Some(SERVER), 7)
+        .await
+        .unwrap_err();
+    assert_eq!(status_of(wrong), INVALID_LEVEL);
+
+    let detailed = client
+        .enum_printers_detailed(enum_flags::LOCAL, Some(SERVER))
+        .await
+        .unwrap();
+    let office = &detailed[1];
+    assert_eq!(office.server_name.as_deref(), Some(SERVER));
+    assert_eq!(office.share_name.as_deref(), Some("office"));
+    assert_eq!(office.port_name.as_deref(), Some("10.0.0.50"));
+    assert_eq!(office.print_processor.as_deref(), Some("winprint"));
+    assert_eq!(office.sep_file, None);
+    assert_eq!(office.jobs, 3);
+    assert_ne!(office.attributes & attributes::SHARED, 0);
+    assert_eq!(detailed[0].share_name, None);
+
+    let drivers = client.enum_printer_drivers(None).await.unwrap();
+    let drivers: Vec<_> = drivers
+        .iter()
+        .map(|d| (d.name.as_deref().unwrap(), d.version))
+        .collect();
+    assert_eq!(
+        drivers,
+        [("Microsoft Print To PDF", 4), ("HP Universal Printing PCL 6", 3)]
+    );
+    let x86 = client.enum_printer_drivers(Some("Windows NT x86")).await.unwrap();
+    assert_eq!(x86.len(), 1);
+    assert!(x86[0].driver_path.as_deref().unwrap().ends_with("unidrv.dll"));
+    let arm = client.enum_printer_drivers(Some("Windows ARM64")).await;
+    assert_eq!(status_of(arm.unwrap_err()), INVALID_ENVIRONMENT);
+
+    assert_eq!(client.enum_ports().await.unwrap(), PORTS);
+
+    // The print server, then printers by full and short names.
+    let server = client
+        .open_printer(Some(SERVER), access::SERVER_ACCESS_ENUMERATE)
+        .await
+        .unwrap();
+    assert_eq!(
+        status_of(client.get_printer(&server).await.unwrap_err()),
+        INVALID_HANDLE
+    );
+    client.close(&server).await.unwrap();
+    let missing = client
+        .open_printer(Some("\\\\TESTSERVER\\Nope"), access::PRINTER_ACCESS_USE)
+        .await
+        .unwrap_err();
+    assert_eq!(status_of(missing), error::INVALID_PRINTER_NAME);
+
+    let office = client
+        .open_printer(Some("\\\\TESTSERVER\\Office"), access::PRINTER_ACCESS_USE)
+        .await
+        .unwrap();
+    let info = client.get_printer(&office).await.unwrap();
+    assert_eq!(info.printer_name.as_deref(), Some("Office"));
+    assert_eq!(info.driver_name.as_deref(), Some("HP Universal Printing PCL 6"));
+
+    let jobs = client.enum_jobs(&office, 0, 10).await.unwrap();
+    let ids: Vec<_> = jobs.iter().map(|j| j.job_id).collect();
+    assert_eq!(ids, [2, 3, 5]);
+    assert_eq!(jobs[1].user_name.as_deref(), Some("bob"));
+    assert_eq!(jobs[1].status, job_status::PAUSED);
+    assert_eq!(jobs[2].total_pages, 40);
+    assert_eq!(jobs[0].submitted, SUBMITTED);
+    assert_eq!(jobs[0].machine_name.as_deref(), Some("\\\\LAPTOP-7"));
+    let page: Vec<_> = client
+        .enum_jobs(&office, 1, 1)
+        .await
+        .unwrap()
+        .iter()
+        .map(|j| (j.job_id, j.position))
+        .collect();
+    assert_eq!(page, [(3, 2)]);
+    assert!(client.enum_jobs(&office, 9, 5).await.unwrap().is_empty());
+
+    // A job started then aborted.
+    assert_eq!(status_of(client.abort(&office).await.unwrap_err()), NO_STARTDOC);
+    let doc = DocInfo1 {
+        doc_name: Some(WideString::from("Test page")),
+        output_file: None,
+        datatype: Some(WideString::from("XPS_PASS")),
+    };
+    let job = client.start_doc(&office, &doc).await.unwrap();
+    let queued = client.enum_jobs(&office, 0, 10).await.unwrap();
+    let last = queued.last().unwrap();
+    assert_eq!(
+        (last.job_id, last.document.as_deref(), last.datatype.as_deref()),
+        (job, Some("Test page"), Some("XPS_PASS"))
+    );
+    assert_eq!(last.status, job_status::SPOOLING);
+    client.abort(&office).await.unwrap();
+    assert_eq!(client.enum_jobs(&office, 0, 10).await.unwrap().len(), 3);
+    client.close(&office).await.unwrap();
+    assert_eq!(status_of(client.close(&office).await.unwrap_err()), INVALID_HANDLE);
+
+    // Printing needs PRINTER_ACCESS_USE.
+    let pdf = client
+        .open_printer(Some("\\\\TESTSERVER\\Microsoft Print to PDF"), 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        status_of(client.start_doc(&pdf, &doc).await.unwrap_err()),
+        error::ACCESS_DENIED
+    );
+    client.close(&pdf).await.unwrap();
+    assert_eq!(spooler.open_handles(), 0);
+
+    match client.rpc().call(&SPOOLSS, 200, None, &[]).await {
+        Err(Error::Fault { status, .. }) => assert_eq!(status, status::NCA_S_OP_RNG_ERROR),
+        other => panic!("expected a fault, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn printers_drivers_ports_and_jobs() {
+    let spooler = Arc::new(Spooler::new());
+    let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
+    let services = Services::new(vec![Arc::clone(&spooler) as Arc<dyn Service>]);
+    let (address, _task) = Server::new(services, config).spawn_local().await.unwrap();
+    for ndr64 in [false, true] {
+        let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
+        credentials.package = AuthPackage::Ntlm;
+        let config = BindConfig::new(vec![SPOOLSS])
+            .with_ndr64(ndr64)
+            .with_auth_level(AuthLevel::PKT_PRIVACY);
+        let binder = sspi_binder(config, &credentials, "host/testserver").unwrap();
+        let rpc = RpcClient::connect_tcp("127.0.0.1", address.port(), binder)
+            .await
+            .unwrap();
+        let client = PrintClient::new(rpc);
+        exercise(&client, &spooler).await;
+        client.into_rpc().close().await.unwrap();
+    }
+}
