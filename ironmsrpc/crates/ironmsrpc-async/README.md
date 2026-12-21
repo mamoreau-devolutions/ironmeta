@@ -7,9 +7,11 @@ executor's streams, or a browser WebSocket to [Devolutions Gateway] (see `ironms
 - `AsyncRpcClient`: bind (NTLM, Kerberos, SPNEGO; Kerberos sends its requests through an
   `AsyncNetworkClient`, a KDC proxy reached with `fetch` in a browser), alter_context, calls, `call_ndr`;
 - `epm::map_tcp`: the TCP port of an interface, from the endpoint mapper.
-- `http::HttpStream`: RPC over HTTP v2 straight to the server's `ncacn_http` endpoint (593) on two streams, the
-  OUT and IN connections, which may be two JMUX channels of one WebSocket; RTS PDUs and flow control (both
-  ways) are handled inside, so the client sees a plain byte stream.
+- `http::HttpStream`: RPC over HTTP v2 on two streams, the OUT and IN connections, which may be two JMUX
+  channels of one WebSocket: straight to the server's `ncacn_http` endpoint (593), or through an RPC proxy
+  (`through_proxy`, with `ProxyOptions` and NTLM or Negotiate `ProxyAuth`, or Basic). RTS PDUs and flow
+  control (both ways) are handled inside, so the client sees a plain byte stream. Channels are not recycled:
+  a virtual connection through a proxy sends at most its IN channel's content length (1 GiB by default).
 - `dcom::DcomClient`: DCOM activation (`RemoteCreateInstance`, `RemoteActivation`), ORPC calls,
   `QueryInterface`, unmarshaling (on the exporter connection, or through `ResolveOxid2`) and release, over
   connections a `Connect` opens: `JmuxConnect` makes each port a JMUX channel, so the object resolver and the

@@ -129,7 +129,7 @@ one. They pass without doing anything unless configured:
 | `ironmsrpc-tokio` | Tokio driver: TCP, named pipe and HTTP transports, endpoint mapper, DCOM client with pinging, KDC proxy ([MS-KKDCP]) |
 | `ironmsrpc-server` | an RPC server for tests: binds, NTLM and SPNEGO acceptance, packet protection, fragmentation, endpoint mapper, dispatch to services |
 | `ironmsrpc-proxy` | proxy building blocks: a sans-I/O relay with a filter (allow, deny, rewrite), its Tokio driver, terminate and re-originate with injected credentials |
-| `ironmsrpc-async` | runtime-agnostic client over `futures` I/O (any executor, browser WebSockets), endpoint mapper, JMUX client for Devolutions Gateway |
+| `ironmsrpc-async` | runtime-agnostic client over `futures` I/O (any executor, browser WebSockets), endpoint mapper, RPC over HTTP (direct or through an RPC proxy), JMUX client for Devolutions Gateway |
 | `ironmsrpc-web` | WebAssembly bindings for browsers: binds over a gateway WebSocket or JMUX channel, Kerberos through a KDC proxy with `fetch` |
 | `ironmsrpc-scmr` | [MS-SCMR] `svcctl`: enumerate and query services, create, configure, start, control and delete them, read and write their security |
 | `ironmsrpc-samr` | [MS-SAMR] `samr`: domains and their policies, users, groups and aliases, lookups, memberships both ways; create, change and delete users, groups and aliases, change their members |

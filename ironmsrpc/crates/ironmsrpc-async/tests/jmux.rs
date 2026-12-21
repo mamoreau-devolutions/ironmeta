@@ -155,3 +155,76 @@ async fn rpc_over_http_on_tcp() {
     assert_eq!(rpc.call(&ECHO, 0, None, &big).await.unwrap(), big);
     rpc.close().await.unwrap();
 }
+
+/// RPC over HTTP through an RPC proxy (the test server's), NTLM to the proxy on each connection, then a sealed
+/// bind: over two TCP connections and over two JMUX channels of one gateway WebSocket. Enough data both ways for
+/// flow control acknowledgments, and a refused password.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_over_http_through_a_proxy() {
+    use ironmsrpc_async::http::{HttpStream, ProxyAuth, ProxyOptions};
+    use ironmsrpc_tokio::http::RpcProxyChannels;
+
+    let user = || vec![User::new("alice", "EXAMPLE", "Passw0rd!")];
+    let config =
+        ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(SspiAuthenticator::new("TESTSERVER", user())));
+    let channels = RpcProxyChannels::with_authenticator(Arc::new(SspiAuthenticator::new("PROXY", user())));
+    let (proxy, _task) = Server::new(Services::new(vec![Arc::new(Echo)]), config)
+        .spawn_local_rpc_proxy(channels)
+        .await
+        .unwrap();
+    let auth = |password: &'static str| ProxyAuth {
+        scheme: String::from("NTLM"),
+        make: Box::new(move || {
+            let mut credentials = Credentials::new("EXAMPLE\\alice", password);
+            credentials.package = AuthPackage::Ntlm;
+            let provider = SspiProvider::new(&credentials, "HTTP/proxy.example.com", Arc::new(KdcClient))?.for_http();
+            Ok(Box::new(provider) as Box<dyn ironmsrpc_async::connector::SecurityProvider>)
+        }),
+        network: None,
+    };
+    let options = ProxyOptions::new("proxy.example.com", "server.example.com", 593);
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 247) as u8).collect();
+
+    let out_channel = Compat(TcpStream::connect(proxy).await.unwrap());
+    let in_channel = Compat(TcpStream::connect(proxy).await.unwrap());
+    let stream = HttpStream::through_proxy(out_channel, in_channel, &options, Some(&auth("Passw0rd!")))
+        .await
+        .expect("virtual connection through the proxy");
+    let mut rpc = AsyncRpcClient::bind(stream, ntlm_binder(vec![ECHO]), None)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(rpc.call(&ECHO, 0, None, &big).await.unwrap(), big);
+    }
+    rpc.close().await.unwrap();
+
+    let (jmux_server, stats) = start_jmux_server().await;
+    let (gateway, _) = start_gateway(jmux_server, 1000).await;
+    let socket = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000005?token=proxy")
+        .await
+        .unwrap();
+    let (mux, driver) = jmux::connect(socket);
+    let driver = tokio::spawn(driver);
+    let destination = format!("tcp://127.0.0.1:{}", proxy.port());
+    let out_channel = mux.open(&destination).await.unwrap();
+    let in_channel = mux.open(&destination).await.unwrap();
+    let stream = HttpStream::through_proxy(out_channel, in_channel, &options, Some(&auth("Passw0rd!")))
+        .await
+        .expect("virtual connection through the proxy over JMUX");
+    let mut rpc = AsyncRpcClient::bind(stream, ntlm_binder(vec![ECHO]), None)
+        .await
+        .unwrap();
+    assert_eq!(rpc.call(&ECHO, 0, None, &big).await.unwrap(), big);
+    rpc.close().await.unwrap();
+    assert_eq!(stats.opened.load(Ordering::SeqCst), 2);
+    driver.abort();
+
+    // A wrong password: the proxy refuses the connection.
+    let out_channel = Compat(TcpStream::connect(proxy).await.unwrap());
+    let in_channel = Compat(TcpStream::connect(proxy).await.unwrap());
+    let error = match HttpStream::through_proxy(out_channel, in_channel, &options, Some(&auth("wrong"))).await {
+        Ok(_) => panic!("the proxy took a wrong password"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+}

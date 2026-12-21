@@ -117,6 +117,64 @@ async fn live_rpc_over_http() {
     rpc.close().await.unwrap();
 }
 
+/// RPC over HTTP through an RPC proxy (IIS, `IRONMSRPC_TEST_RPC_PROXY`, port 80): NTLM, then Negotiate, to the
+/// proxy on each connection, a sealed bind to the server, and enough calls for flow control acknowledgments both
+/// ways.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_rpc_over_http_through_an_rpc_proxy() {
+    use ironmsrpc_async::http::{HttpStream, ProxyAuth, ProxyOptions};
+
+    let Some(server) = env("IRONMSRPC_TEST_SERVER") else {
+        return;
+    };
+    let (Some(user), Some(password)) = (env("IRONMSRPC_TEST_USER"), env("IRONMSRPC_TEST_PASSWORD")) else {
+        return;
+    };
+    let Some(proxy) = env("IRONMSRPC_TEST_RPC_PROXY") else {
+        return;
+    };
+    for (scheme, package) in [("NTLM", AuthPackage::Ntlm), ("Negotiate", AuthPackage::Negotiate)] {
+        let mut credentials = Credentials::new(user.clone(), password.clone());
+        credentials.package = package;
+        let proxy_spn = format!("HTTP/{proxy}");
+        let proxy_credentials = credentials.clone();
+        let auth = ProxyAuth {
+            scheme: String::from(scheme),
+            make: Box::new(move || {
+                let provider =
+                    SspiProvider::new(&proxy_credentials, proxy_spn.clone(), Arc::new(KdcClient))?.for_http();
+                Ok(Box::new(provider) as Box<dyn ironmsrpc_async::connector::SecurityProvider>)
+            }),
+            network: None,
+        };
+        let options = ProxyOptions::new(proxy.clone(), server.clone(), 593);
+        let out_channel = tokio::net::TcpStream::connect((proxy.as_str(), 80)).await.unwrap();
+        let in_channel = tokio::net::TcpStream::connect((proxy.as_str(), 80)).await.unwrap();
+        let stream = HttpStream::through_proxy(
+            common::Compat(out_channel),
+            common::Compat(in_channel),
+            &options,
+            Some(&auth),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("virtual connection through the proxy ({scheme}): {e}"));
+        credentials.package = AuthPackage::Ntlm;
+        let config = BindConfig::new(vec![epm::EPM]).with_auth_level(AuthLevel::PKT_PRIVACY);
+        let provider = SspiProvider::new(&credentials, format!("host/{server}"), Arc::new(KdcClient)).unwrap();
+        let binder = Binder::with_security(config, Box::new(provider)).unwrap();
+        let mut rpc = AsyncRpcClient::bind(stream, binder, None)
+            .await
+            .expect("bind through the proxy");
+        for i in 0..1000 {
+            match epm::map_tcp(&mut rpc, epm::EPM).await {
+                Ok(_) | Err(Error::EndpointNotFound) => {}
+                Err(e) => panic!("ept_map {i} through the proxy ({scheme}): {e}"),
+            }
+        }
+        rpc.close().await.unwrap();
+    }
+}
+
 const CLSID_WBEM_LEVEL1_LOGIN: ironmsrpc_core::Uuid = ironmsrpc_core::Uuid::new(
     0x8BC3_F05E,
     0xD86B,

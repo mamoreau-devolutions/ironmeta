@@ -227,8 +227,14 @@ The repository's `docs/gateway-and-wasm.md` describes the routes of Devolutions 
   `wasm32-unknown-unknown` without ring, aws-lc-rs or Tokio.
 - The proxy's `relay_streams` takes the two byte streams a gateway holds (the client's WebSocket, the server
   connection).
-- `http::HttpStream` is RPC over HTTP v2 direct on any two streams (two JMUX channels in a browser): one byte
-  stream for the client, the RTS PDUs and flow control acknowledgments handled inside.
+- `http::HttpStream` is RPC over HTTP v2 on any two streams (two JMUX channels in a browser), direct or through
+  an RPC proxy (`through_proxy`: NTLM or Negotiate echo requests with a `SecurityProvider` per connection, its
+  Kerberos steps through an `AsyncNetworkClient`, then CONN/A1, B1, A3, C2): one byte stream for the client,
+  the RTS PDUs and flow control handled inside. Through a proxy, the OUT channel's acknowledgments go on the IN
+  channel, so writes are tracked PDU by PDU (a header written in pieces is held back until its `frag_length`
+  is known) and an acknowledgment waits for the end of the PDU being written; the IN channel's
+  acknowledgments come on the OUT channel, which a write waiting for room reads, since the client reads only
+  after writing its request. Neither form recycles channels.
 - Named pipes over SMB (`ironmsrpc-async::np`, `ironmsrpc-web`'s `SmbConnection`) run on ironsmb-async, over a
   gateway WebSocket to port 445.
 
