@@ -243,6 +243,27 @@ impl SshSession {
         Ok(Shell::new(channel))
     }
 
+    /// Remote port forwarding: the server listens on `address:port` (0 lets it choose; read
+    /// [`RemoteListener::port`]) and each connection to it comes from [`RemoteListener::accept`], for the page
+    /// to answer. Fails if the server refuses (its `AllowTcpForwarding` or `GatewayPorts`).
+    #[wasm_bindgen(js_name = forwardRemote)]
+    pub async fn forward_remote(&self, address: String, port: u32) -> Result<RemoteListener, JsValue> {
+        let listener = self.client()?.forward_remote(&address, port).await.map_err(js_error)?;
+        Ok(RemoteListener::new(listener))
+    }
+
+    /// Remote forwarding of a Unix socket on the server (`streamlocal-forward@openssh.com`, OpenSSH servers
+    /// only), like [`forward_remote`](Self::forward_remote).
+    #[wasm_bindgen(js_name = forwardRemoteSocket)]
+    pub async fn forward_remote_socket(&self, socket_path: String) -> Result<RemoteListener, JsValue> {
+        let listener = self
+            .client()?
+            .forward_remote_socket(&socket_path)
+            .await
+            .map_err(js_error)?;
+        Ok(RemoteListener::new(listener))
+    }
+
     /// Starts SFTP on a new channel.
     pub async fn sftp(&self) -> Result<SftpSession, JsValue> {
         let sftp = self.client()?.sftp().await.map_err(js_error)?;
@@ -311,6 +332,8 @@ pub struct Shell {
     reader: Mutex<Channel>,
     writer: ChannelWriter,
     exit_status: Cell<Option<u32>>,
+    /// For a connection from a [`RemoteListener`]: the peer that connected to the server.
+    peer: (String, u32),
 }
 
 impl Shell {
@@ -319,6 +342,7 @@ impl Shell {
             writer: channel.writer(),
             reader: Mutex::new(channel),
             exit_status: Cell::new(None),
+            peer: (String::new(), 0),
         }
     }
 }
@@ -358,6 +382,19 @@ impl Shell {
         self.writer.signal(&name).await.map_err(js_error)
     }
 
+    /// For a connection from [`RemoteListener::accept`]: the address of the peer that connected to the
+    /// server (empty for a socket or another channel).
+    #[wasm_bindgen(getter, js_name = peerAddress)]
+    pub fn peer_address(&self) -> String {
+        self.peer.0.clone()
+    }
+
+    /// ... and its port (0 if none).
+    #[wasm_bindgen(getter, js_name = peerPort)]
+    pub fn peer_port(&self) -> u32 {
+        self.peer.1
+    }
+
     /// The exit status, once `read` has seen it.
     #[wasm_bindgen(getter, js_name = exitStatus)]
     pub fn exit_status(&self) -> Option<u32> {
@@ -367,6 +404,48 @@ impl Shell {
     /// Closes the channel.
     pub async fn close(&self) -> Result<(), JsValue> {
         self.writer.close().await.map_err(js_error)
+    }
+}
+
+/// What the server listens on for the page (remote forwarding), from [`SshSession::forward_remote`] or
+/// [`SshSession::forward_remote_socket`].
+#[wasm_bindgen]
+pub struct RemoteListener {
+    listener: Mutex<ironssh_async::RemoteListener>,
+    canceller: ironssh_async::RemoteCanceller,
+    port: u32,
+}
+
+impl RemoteListener {
+    fn new(listener: ironssh_async::RemoteListener) -> Self {
+        Self {
+            canceller: listener.canceller(),
+            port: listener.port(),
+            listener: Mutex::new(listener),
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl RemoteListener {
+    /// The port the server listens on (0 for a socket).
+    #[wasm_bindgen(getter)]
+    pub fn port(&self) -> u32 {
+        self.port
+    }
+
+    /// The next connection to the server's port or socket, as a channel (`peerAddress` and `peerPort` name
+    /// who connected), or `undefined` once the forwarding is closed or the session ends.
+    pub async fn accept(&self) -> Option<Shell> {
+        let (channel, peer) = self.listener.lock().await.accept().await?;
+        let mut shell = Shell::new(channel);
+        shell.peer = peer;
+        Some(shell)
+    }
+
+    /// Stops the forwarding (a pending `accept` gives `undefined`); connections already accepted stay.
+    pub fn close(&self) {
+        self.canceller.cancel();
     }
 }
 

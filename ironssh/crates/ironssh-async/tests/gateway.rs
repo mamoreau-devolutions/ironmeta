@@ -225,3 +225,47 @@ async fn forwarded_connections_as_channels() {
         Err(Error::ChannelOpenFailed { .. })
     ));
 }
+
+/// Remote forwarding: the server listens for the client and hands each connection back as a channel, for a
+/// port (its peer reported) and for a Unix socket; the application answers on the channel.
+#[tokio::test]
+async fn remote_forwarding() {
+    let (client, _connection) = connect_through_gateway(1000).await;
+    let mut port_listener = client.forward_remote("127.0.0.1", 0).await.unwrap();
+    let port = port_listener.port();
+    assert!(port > 40000, "{port}");
+    let mut socket_listener = client.forward_remote_socket("/tmp/app.sock").await.unwrap();
+    assert_eq!(socket_listener.port(), 0);
+    for (listener, greeting, peer) in [
+        (
+            &mut port_listener,
+            format!("hello from 127.0.0.1:{port}\n"),
+            ("198.51.100.7".to_owned(), 5555),
+        ),
+        (
+            &mut socket_listener,
+            "hello from /tmp/app.sock\n".to_owned(),
+            (String::new(), 0),
+        ),
+    ] {
+        let (mut channel, originator) = listener.accept().await.unwrap();
+        assert_eq!(originator, peer);
+        channel.write(b"answer").await.unwrap();
+        channel.eof().await.unwrap();
+        let mut received = Vec::new();
+        while let Some(event) = channel.next_event().await {
+            if let ChannelEvent::Data(data) = event {
+                received.extend(data);
+            }
+        }
+        assert_eq!(received, [greeting.as_bytes(), b"answer"].concat());
+    }
+    // A cancelled listener's pending `accept` ends.
+    let canceller = port_listener.canceller();
+    let (accepted, ()) = tokio::join!(port_listener.accept(), async { canceller.cancel() });
+    assert!(accepted.is_none());
+    drop(port_listener);
+    drop(socket_listener);
+    // The forwardings are cancelled; the connection goes on.
+    assert_eq!(client.exec("echo after").await.unwrap().stdout, b"after\n");
+}

@@ -14,7 +14,9 @@ wasm-bindgen bindings, over a WebSocket to [Devolutions Gateway].
   contact, then keep `session.hostKeySha256()`. One of them is required.
 - Port forwarding, browser style: `openTcp(host, port)` (`direct-tcpip`) and `openUnixSocket(path)`
   (`direct-streamlocal@openssh.com`) give a connection the server makes, as a channel to read and write; there
-  is no local listener in a page.
+  is no local listener in a page. The other way, `forwardRemote(address, port)` and `forwardRemoteSocket(path)`
+  make the server listen: `await listener.accept()` gives each connection as a channel for the page to answer
+  (`peerAddress`, `peerPort`), and `listener.close()` stops it.
 - Host key rotation: `updateHostKeys()` asks the server for every key it holds after the login;
   `await session.hostKeysSha256()` gives their fingerprints, each proven, to keep in place of the old ones.
 
@@ -47,7 +49,7 @@ stand-in is in `ironssh-async/tests/gateway.rs`.
 
 `tests/node.rs` runs the WebAssembly build in Node.js, whose `WebSocket` stands in for the browser's, against
 the test server behind ironssh-async's `/jet/fwd/tcp` stand-in: exec, a pty shell, a channel read and written
-side by side, SFTP, forwarded TCP and Unix socket connections, host key rotation, and the refusals (no trusted host key, a wrong fingerprint, a KDC that is not a proxy).
+side by side, SFTP, forwarded TCP and Unix socket connections both ways, host key rotation, and the refusals (no trusted host key, a wrong fingerprint, a KDC that is not a proxy).
 Start the stand-in, export the `IRONSSH_WEB_TEST_*` lines it prints, and run the tests with
 `wasm-bindgen-test-runner` (the same version as the `wasm-bindgen` crate in `Cargo.lock`):
 

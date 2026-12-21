@@ -20,7 +20,7 @@ pub enum Error {
         reason: u32,
         description: String,
     },
-    /// The server refused a channel request.
+    /// The server refused a channel request or a forwarding request.
     RequestRefused,
     /// An SFTP status other than OK.
     Sftp {
@@ -48,7 +48,7 @@ impl fmt::Display for Error {
             Self::ChannelOpenFailed { reason, description } => {
                 write!(f, "the server refused the channel (reason {reason}): {description}")
             }
-            Self::RequestRefused => f.write_str("the server refused the channel request"),
+            Self::RequestRefused => f.write_str("the server refused the request"),
             Self::Sftp { code, message } => write!(f, "SFTP status {}: {message}", code.0),
         }
     }

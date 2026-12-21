@@ -5,7 +5,7 @@ mod session;
 mod socket;
 
 pub use network::FetchNetworkClient;
-pub use session::{ExecResult, SftpSession, Shell, SshOptions, SshSession};
+pub use session::{ExecResult, RemoteListener, SftpSession, Shell, SshOptions, SshSession};
 
 // getrandom's WebAssembly backends are enabled through these dependencies; nothing here calls them.
 use getrandom as _;

@@ -161,6 +161,47 @@ impl Client {
         .await
     }
 
+    /// Remote port forwarding (`tcpip-forward`): the server listens on `address:port` (port 0 lets it choose)
+    /// and each connection to it comes from [`RemoteListener::accept`]. Fails with [`Error::RequestRefused`]
+    /// if the server refuses; dropping the listener cancels the forwarding.
+    pub async fn forward_remote(&self, address: &str, port: u32) -> Result<RemoteListener> {
+        self.listen(driver::RemoteTarget::Port {
+            address: address.to_owned(),
+            port,
+        })
+        .await
+    }
+
+    /// Remote forwarding of a Unix socket on the server (`streamlocal-forward@openssh.com`), like
+    /// [`forward_remote`](Self::forward_remote).
+    pub async fn forward_remote_socket(&self, socket_path: &str) -> Result<RemoteListener> {
+        self.listen(driver::RemoteTarget::Socket(socket_path.to_owned())).await
+    }
+
+    async fn listen(&self, target: driver::RemoteTarget) -> Result<RemoteListener> {
+        let (incoming, receiver) = mpsc::unbounded();
+        let requested = target.clone();
+        let port = call(&self.commands, |reply| Command::ForwardRemote {
+            target: requested,
+            incoming,
+            reply,
+        })
+        .await?;
+        let target = match target {
+            driver::RemoteTarget::Port { address, .. } => driver::RemoteTarget::Port { address, port },
+            socket => socket,
+        };
+        Ok(RemoteListener {
+            canceller: RemoteCanceller {
+                target: std::sync::Arc::new(std::sync::Mutex::new(Some(target))),
+                commands: self.commands.clone(),
+            },
+            port,
+            incoming: receiver,
+            commands: self.commands.clone(),
+        })
+    }
+
     async fn open_channel(&self, channel_type: ChannelType) -> Result<Channel> {
         let (id, events) = call(&self.commands, |reply| Command::Open { channel_type, reply }).await?;
         Ok(Channel {
@@ -406,6 +447,68 @@ impl Drop for Channel {
         if !self.closed {
             let (reply, _) = oneshot::channel();
             let _ = self.commands.unbounded_send(Command::Close { id: self.id, reply });
+        }
+    }
+}
+
+/// What the server listens on for this client (remote forwarding), from [`Client::forward_remote`] or
+/// [`Client::forward_remote_socket`]. Dropping it cancels the forwarding.
+#[derive(Debug)]
+pub struct RemoteListener {
+    canceller: RemoteCanceller,
+    port: u32,
+    incoming: mpsc::UnboundedReceiver<driver::Incoming>,
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+impl RemoteListener {
+    /// The port the server listens on (0 for a socket).
+    pub fn port(&self) -> u32 {
+        self.port
+    }
+
+    /// A handle that cancels the forwarding from elsewhere, such as while [`accept`](Self::accept) waits
+    /// (which then returns `None`).
+    pub fn canceller(&self) -> RemoteCanceller {
+        self.canceller.clone()
+    }
+
+    /// The next forwarded connection, as an open channel and the address and port of the peer that connected
+    /// to the server (empty and 0 for a socket); `None` once the connection to the server is gone.
+    pub async fn accept(&mut self) -> Option<(Channel, (String, u32))> {
+        let incoming = self.incoming.next().await?;
+        Some((
+            Channel {
+                id: incoming.id,
+                commands: self.commands.clone(),
+                events: incoming.events,
+                buffered: VecDeque::new(),
+                closed: false,
+            },
+            incoming.originator,
+        ))
+    }
+}
+
+impl Drop for RemoteListener {
+    fn drop(&mut self) {
+        self.canceller.cancel();
+    }
+}
+
+/// Cancels the forwarding of a [`RemoteListener`], from [`RemoteListener::canceller`]. Clones share it.
+#[derive(Debug, Clone)]
+pub struct RemoteCanceller {
+    target: std::sync::Arc<std::sync::Mutex<Option<driver::RemoteTarget>>>,
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+impl RemoteCanceller {
+    /// Asks the server to stop listening; connections already accepted stay. Later calls do nothing.
+    pub fn cancel(&self) {
+        let target = self.target.lock().ok().and_then(|mut target| target.take());
+        if let Some(target) = target {
+            let _ = self.commands.unbounded_send(Command::CancelForwardRemote { target });
         }
     }
 }

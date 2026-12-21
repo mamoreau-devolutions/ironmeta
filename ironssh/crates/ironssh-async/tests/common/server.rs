@@ -21,6 +21,9 @@ fn config() -> ServerConfig {
     // Forwarded connections to these echo, like `cat`.
     config.direct_tcpip_targets.push(("echo".to_owned(), 7));
     config.direct_streamlocal_targets.push("/run/echo.sock".to_owned());
+    // Each remote forwarding gets one connection back that greets, then echoes until EOF.
+    config.allow_tcpip_forward = true;
+    config.allow_streamlocal_forward = true;
     // A second host key, announced with `hostkeys-00@openssh.com` after the login.
     let extra = picky::ssh::SshPrivateKey::generate_ed25519(None, None).expect("key");
     config.extra_host_keys.push(UserKey::from_picky(extra).expect("key"));
@@ -45,6 +48,8 @@ struct State {
     /// Shells and the input line being read.
     shells: HashMap<ChannelId, Vec<u8>>,
     sftp: HashMap<ChannelId, SftpServer<MemoryFs>>,
+    /// Channels opened back for remote forwardings.
+    forwarded: HashSet<ChannelId>,
 }
 
 async fn serve(mut stream: TcpStream) {
@@ -103,6 +108,20 @@ fn handle(server: &mut ServerConnector, state: &mut State, event: ServerEvent) -
             state.cats.insert(channel);
             Ok(())
         }
+        ServerEvent::TcpipForward { address, port } => {
+            let channel = server.open_forwarded(&address, port, "198.51.100.7", 5555)?;
+            server.send_data(channel, format!("hello from {address}:{port}\n").as_bytes())?;
+            state.forwarded.insert(channel);
+            Ok(())
+        }
+        ServerEvent::StreamlocalForward { socket_path } => {
+            let channel = server.open_forwarded_streamlocal(&socket_path)?;
+            server.send_data(channel, format!("hello from {socket_path}\n").as_bytes())?;
+            state.forwarded.insert(channel);
+            Ok(())
+        }
+        ServerEvent::Data { channel, data } if state.forwarded.contains(&channel) => server.send_data(channel, &data),
+        ServerEvent::Eof(channel) if state.forwarded.remove(&channel) => server.close(channel),
         ServerEvent::Shell(channel) => {
             state.shells.insert(channel, Vec::new());
             server.send_data(channel, b"$ ")

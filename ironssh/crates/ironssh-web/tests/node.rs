@@ -111,6 +111,42 @@ async fn forwarded_connections() {
     session.close().await.unwrap();
 }
 
+/// Remote forwarding answered by the page: the server's connection back greets, and the page answers.
+#[wasm_bindgen_test]
+async fn remote_forwarding() {
+    let Some(session) = connect().await else {
+        return;
+    };
+    let listener = session.forward_remote("127.0.0.1".to_owned(), 0).await.unwrap();
+    let port = listener.port();
+    let channel = listener.accept().await.expect("connection");
+    assert_eq!(
+        (channel.peer_address(), channel.peer_port()),
+        ("198.51.100.7".to_owned(), 5555)
+    );
+    channel.write(b"answer".to_vec()).await.unwrap();
+    channel.eof().await.unwrap();
+    let mut received = Vec::new();
+    while let Some(data) = channel.read().await {
+        received.extend(data);
+    }
+    assert_eq!(received, format!("hello from 127.0.0.1:{port}\nanswer").into_bytes());
+    listener.close();
+    assert!(listener.accept().await.is_none());
+
+    let sockets = session.forward_remote_socket("/tmp/app.sock".to_owned()).await.unwrap();
+    assert_eq!(sockets.port(), 0);
+    let channel = sockets.accept().await.expect("connection");
+    assert_eq!(channel.peer_address(), "");
+    channel.eof().await.unwrap();
+    let mut received = Vec::new();
+    while let Some(data) = channel.read().await {
+        received.extend(data);
+    }
+    assert_eq!(received, b"hello from /tmp/app.sock\n");
+    session.close().await.unwrap();
+}
+
 /// Host key rotation: the test server announces a second key.
 #[wasm_bindgen_test]
 async fn host_keys_after_login() {

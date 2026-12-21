@@ -58,6 +58,38 @@ pub(crate) enum Command {
     Disconnect {
         reply: Reply<()>,
     },
+    /// `tcpip-forward` or `streamlocal-forward@openssh.com`: the reply is the bound port (0 for a socket), and
+    /// `incoming` gets the channels the server opens for it.
+    ForwardRemote {
+        target: RemoteTarget,
+        incoming: mpsc::UnboundedSender<Incoming>,
+        reply: Reply<u32>,
+    },
+    CancelForwardRemote {
+        target: RemoteTarget,
+    },
+}
+
+/// What the server listens on for a [`crate::RemoteListener`].
+#[derive(Debug, Clone)]
+pub(crate) enum RemoteTarget {
+    Port { address: String, port: u32 },
+    Socket(String),
+}
+
+/// A channel the server opened for a [`crate::RemoteListener`]: its id, events and the peer that connected
+/// to the server (empty and 0 for a socket).
+pub(crate) struct Incoming {
+    pub(crate) id: ChannelId,
+    pub(crate) events: Events,
+    pub(crate) originator: (String, u32),
+}
+
+/// A forwarding request waiting for the server's answer.
+struct PendingForward {
+    target: RemoteTarget,
+    incoming: mpsc::UnboundedSender<Incoming>,
+    reply: Reply<u32>,
 }
 
 /// Queued outgoing bytes per channel above which writers wait.
@@ -107,8 +139,12 @@ struct Driver<S> {
     failure: Option<Error>,
     gssapi_request: Option<Option<Vec<u8>>>,
     sign_request: bool,
-    /// Keepalives sent and not answered yet.
-    keepalives: VecDeque<()>,
+    /// Global requests sent and not answered yet, in order: `None` for a keepalive.
+    globals: VecDeque<Option<PendingForward>>,
+    /// Where the channels for each forwarded port go.
+    remote_listeners: HashMap<u32, mpsc::UnboundedSender<Incoming>>,
+    /// Where the channels for each forwarded socket go.
+    remote_socket_listeners: HashMap<String, mpsc::UnboundedSender<Incoming>>,
 }
 
 /// What one turn of the session loop saw.
@@ -216,12 +252,44 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                     }
                     continue;
                 }
-                Event::GlobalRequestResult { .. } => {
-                    self.keepalives.pop_front();
+                Event::GlobalRequestResult { success, data } => {
+                    if let Some(Some(forward)) = self.globals.pop_front() {
+                        if success {
+                            let port = match forward.target {
+                                RemoteTarget::Port { port: 0, .. } => ironssh_connector::bound_port(&data).unwrap_or(0),
+                                RemoteTarget::Port { port, .. } => port,
+                                RemoteTarget::Socket(path) => {
+                                    self.remote_socket_listeners.insert(path, forward.incoming);
+                                    let _ = forward.reply.send(Ok(0));
+                                    continue;
+                                }
+                            };
+                            self.remote_listeners.insert(port, forward.incoming);
+                            let _ = forward.reply.send(Ok(port));
+                        } else {
+                            let _ = forward.reply.send(Err(Error::RequestRefused));
+                        }
+                    }
                     continue;
                 }
-                // No forwarding was asked for: refuse what the server opens anyway.
-                Event::AgentChannelOpened(channel) | Event::ForwardedChannelOpened { channel, .. } => {
+                Event::ForwardedChannelOpened {
+                    channel,
+                    connected_port,
+                    originator_address,
+                    originator_port,
+                    ..
+                } => {
+                    let listener = self.remote_listeners.get(&connected_port).cloned();
+                    self.deliver(listener, channel, (originator_address, originator_port));
+                    continue;
+                }
+                Event::ForwardedStreamlocalOpened { channel, socket_path } => {
+                    let listener = self.remote_socket_listeners.get(&socket_path).cloned();
+                    self.deliver(listener, channel, (String::new(), 0));
+                    continue;
+                }
+                // No agent or X11 forwarding was asked for: refuse what the server opens anyway.
+                Event::AgentChannelOpened(channel) | Event::X11ChannelOpened { channel, .. } => {
                     if let Err(e) = self.connector.close_channel(channel) {
                         self.failure = Some(e.into());
                     }
@@ -266,8 +334,70 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     }
 
     /// Runs one command. Returns `false` when the connection must end.
+    /// Hands a channel the server opened to its listener, or closes it.
+    fn deliver(
+        &mut self,
+        listener: Option<mpsc::UnboundedSender<Incoming>>,
+        channel: ChannelId,
+        originator: (String, u32),
+    ) {
+        let (sender, events) = mpsc::unbounded();
+        let delivered = listener.is_some_and(|listener| {
+            listener
+                .unbounded_send(Incoming {
+                    id: channel,
+                    events,
+                    originator,
+                })
+                .is_ok()
+        });
+        if delivered {
+            self.channels.insert(channel, sender);
+        } else if let Err(e) = self.connector.close_channel(channel) {
+            self.failure = Some(e.into());
+        }
+    }
+
     fn command(&mut self, command: Command) -> bool {
         match command {
+            Command::ForwardRemote {
+                target,
+                incoming,
+                reply,
+            } => {
+                let result = match &target {
+                    RemoteTarget::Port { address, port } => self.connector.tcpip_forward(address, *port),
+                    RemoteTarget::Socket(path) => self.connector.streamlocal_forward(path),
+                };
+                match result {
+                    Ok(()) => self.globals.push_back(Some(PendingForward {
+                        target,
+                        incoming,
+                        reply,
+                    })),
+                    Err(e) => {
+                        let _ = reply.send(Err(e.into()));
+                    }
+                }
+            }
+            Command::CancelForwardRemote { target } => {
+                let request = match target {
+                    RemoteTarget::Port { address, port } => {
+                        self.remote_listeners.remove(&port);
+                        ironssh_pdu::GlobalRequestKind::CancelTcpipForward {
+                            address_to_bind: address,
+                            port_to_bind: port,
+                        }
+                    }
+                    RemoteTarget::Socket(socket_path) => {
+                        self.remote_socket_listeners.remove(&socket_path);
+                        ironssh_pdu::GlobalRequestKind::CancelStreamlocalForward { socket_path }
+                    }
+                };
+                if let Err(e) = self.connector.global_request(request, false) {
+                    self.failure = Some(e.into());
+                }
+            }
             Command::Open { channel_type, reply } => match self.connector.open_channel(channel_type) {
                 Ok(id) => {
                     let (sender, receiver) = mpsc::unbounded();
@@ -314,7 +444,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             }
             Command::Keepalive { reply } => {
                 let max = self.connector.config().keepalive_count_max;
-                let result = if u32::try_from(self.keepalives.len()).unwrap_or(u32::MAX) >= max {
+                let unanswered = self.globals.iter().filter(|pending| pending.is_none()).count();
+                let result = if u32::try_from(unanswered).unwrap_or(u32::MAX) >= max {
                     Err(Error::Closed {
                         reason: Some(format!("no answer from the server to {max} keepalives")),
                     })
@@ -323,7 +454,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 };
                 match result {
                     Ok(()) => {
-                        self.keepalives.push_back(());
+                        self.globals.push_back(None);
                         let _ = reply.send(Ok(()));
                     }
                     Err(e) => {
@@ -457,7 +588,9 @@ where
         failure: None,
         gssapi_request: None,
         sign_request: false,
-        keepalives: VecDeque::new(),
+        globals: VecDeque::new(),
+        remote_listeners: HashMap::new(),
+        remote_socket_listeners: HashMap::new(),
     };
     let mut buf = vec![0u8; 64 * 1024];
     let mut banners = Vec::new();
