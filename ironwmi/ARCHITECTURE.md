@@ -229,7 +229,10 @@ read-only policies apply to them; `CancelAsyncCall` names no target.
 information, and its failure does not stop the login (the interface is optional). `WmiBackupRestore` (tokio and
 runtime-agnostic) is a separate activation of `WbemBackupRestore`. The proxy reads its calls (`WmiCall::Backup`,
 `Restore`, `PauseServer`) and none is read-only: a backup writes a file on the server, a restore replaces the
-repository and a pause holds it. Nor is `WmiCall::QueryObjectSink`, whose sink lets the client raise events. The test server snapshots
+repository and a pause holds it. Nor is `WmiCall::QueryObjectSink`, whose sink lets the client raise events.
+Against Windows 11 (build 26100), an `Indicate` on that sink, with an instance of a temporary
+`__ExtrinsicEvent` subclass that no event provider registers, ended the WMI service (an unhandled C++
+exception); the live test that does it is opt-in (`IRONWMI_TEST_OBJECT_SINK`). The test server snapshots
 its repository for a backup and counts restores, so that the `IWbemServices` of earlier logins fail as the
 spec's deleted namespace connections do.
 

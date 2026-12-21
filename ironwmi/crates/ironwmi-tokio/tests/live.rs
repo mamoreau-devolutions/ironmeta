@@ -745,3 +745,81 @@ async fn client_info_and_backup() {
     admin.close().await.expect("close");
     client.close().await.expect("close");
 }
+
+/// `QueryObjectSink`: a temporary event class (derived from `__ExtrinsicEvent`) is created in `root\cimv2`,
+/// an instance indicated to the server's sink reaches an event subscription, and the class is deleted.
+/// Skipped unless `IRONWMI_TEST_OBJECT_SINK` is set.
+///
+/// On Windows 11 (build 26100) `QueryObjectSink` succeeds but `Indicate` ends the WMI service with an
+/// unhandled C++ exception (0xe06d7363), taking down the services in its svchost; the class, never committed,
+/// is gone after the restart. Run it only against a machine whose services may be restarted.
+#[tokio::test(flavor = "multi_thread")]
+async fn query_object_sink() {
+    use ironwmi_tokio::connector::{NotificationQuery, PutClass};
+    use ironwmi_tokio::wmio::{CimBaseType, ClassAndMethods, ClassType, EncodingUnit, ObjectBlock, Property};
+
+    if env("IRONWMI_TEST_OBJECT_SINK").is_none() {
+        return;
+    }
+    let Some(client) = connect().await else { return };
+    let name = format!("IronWmi_TestEvent{}", std::process::id());
+    let base = client.get_class("__ExtrinsicEvent").await.expect("__ExtrinsicEvent");
+    let mut class = base.current.class.clone();
+    class.derivation.insert(0, "__ExtrinsicEvent".into());
+    class.name = Some(name.clone());
+    class.qualifiers.clear();
+    class.encoded = None;
+    for property in &mut class.properties {
+        property.inherited = true;
+    }
+    let order = u16::try_from(class.properties.len()).unwrap();
+    let origin = u32::try_from(class.derivation.len()).unwrap();
+    class
+        .properties
+        .push(Property::new("Message", CimBaseType::String.into(), order, origin));
+    class.sort_properties();
+    client
+        .put_class(&PutClass::new(ClassType {
+            parent: base.current.clone(),
+            current: ClassAndMethods { class, methods: vec![] },
+        }))
+        .await
+        .expect("PutClass");
+
+    let checked = async {
+        let mut subscription = client
+            .exec_notification_query(&NotificationQuery::new(format!("SELECT * FROM {name}")))
+            .await?;
+        let sink = client.query_object_sink().await?;
+        let mut event = client.get_class(&name).await?.spawn_instance();
+        event
+            .set("Message", CimValue::String("from ironwmi".into()))
+            .expect("Message");
+        sink.indicate(vec![EncodingUnit::new(ObjectBlock::instance(event))])
+            .await?;
+        sink.release().await?;
+        let mut received = Vec::new();
+        for _ in 0..10 {
+            received = subscription.next_events(1, 1000).await?;
+            if !received.is_empty() {
+                break;
+            }
+        }
+        subscription.close().await?;
+        Ok::<_, ironwmi_tokio::Error>(received)
+    }
+    .await;
+    if client.delete_class(&name).await.is_err() {
+        // The connection may be gone: delete the class on a new one.
+        let again = connect().await.expect("reconnect");
+        again.delete_class(&name).await.expect("DeleteClass");
+        again.close().await.expect("close");
+    }
+    drop(client.close().await);
+
+    let received = checked.expect("events through QueryObjectSink");
+    assert_eq!(received.len(), 1, "one event");
+    let event = received[0].object.as_instance().expect("an instance");
+    assert!(event.class_name().eq_ignore_ascii_case(&name));
+    assert_eq!(event.get("Message").and_then(CimValue::as_str), Some("from ironwmi"));
+}
