@@ -220,7 +220,9 @@ Over DCOM, `ironwmi_pdu::inspect::WmiCall::decode` is the counterpart of `Reques
 sees the stubs in the clear (ironmsrpc-proxy's terminate-and-reoriginate mode): from the interface, the
 opnum and the request stub it reads the login namespace, the WQL text, the object path and method name, or the
 class of an enumeration or of the object put. A DCOM proxy also has to follow activation and OXID resolution
-across connections, which belongs to ironmsrpc.
+across connections, which belongs to ironmsrpc. `ironwmi-proxy`'s `dcom::WmiFilter` (feature `dcom`) plugs it into
+ironmsrpc-proxy as a `Filter` with a `WmiPolicy`; sealed calls, which it cannot read, are denied unless allowed
+explicitly.
 
 `ProxyHandler` is the proxy without a listener: `serve(stream)` takes any Tokio byte stream, such as the
 WebSocket of a client that Devolutions Gateway accepted (`ironwmi_server::compat::FuturesIo` adapts a

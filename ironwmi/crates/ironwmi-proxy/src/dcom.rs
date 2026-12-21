@@ -1,0 +1,210 @@
+//! A WMI-aware filter for [ironmsrpc-proxy](ironmsrpc_proxy)'s RPC relay: it reads each WMI call over DCOM
+//! ([`WmiCall`]: the login namespace, WQL text, object path and method, class) and asks a [`WmiPolicy`].
+//!
+//! **What it can see.** DCOM WMI clients authenticate at packet privacy, which encrypts every stub: a relay
+//! that only forwards PDUs then sees the interface and opnum of each call, never its parameters. The filter
+//! reads calls only when the stub is in the clear: in ironmsrpc-proxy's terminate-and-reoriginate mode (the
+//! proxy authenticates the client, then calls the server on an association of its own), or on an association
+//! below packet privacy. A sealed WMI call is denied by default ([`WmiFilter::allow_sealed`] changes that),
+//! since a filter that cannot read a call cannot vouch for it.
+//!
+//! Calls on other interfaces (activation, `IRemUnknown`, `IEnumWbemClassObject::Next`, ...) name no new
+//! target and go through.
+
+use ironmsrpc_proxy::{Filter, RequestInfo, StubVisibility, Verdict};
+use ironwmi_pdu::inspect::WmiCall;
+use ironwmi_pdu::{IID_IWBEM_LEVEL1_LOGIN, IID_IWBEM_SERVICES};
+
+/// The decisions on WMI calls.
+pub trait WmiPolicy: Send {
+    /// Whether `call` goes through: `Ok(())`, or `Err(status)` for the fault the client gets (such as
+    /// `ERROR_ACCESS_DENIED`, 5).
+    fn call(&mut self, call: &WmiCall) -> Result<(), u32>;
+}
+
+impl<F> WmiPolicy for F
+where
+    F: FnMut(&WmiCall) -> Result<(), u32> + Send,
+{
+    fn call(&mut self, call: &WmiCall) -> Result<(), u32> {
+        self(call)
+    }
+}
+
+/// `ERROR_ACCESS_DENIED`.
+pub const ACCESS_DENIED: u32 = 5;
+
+/// A policy that lets only reads through: logins, gets, enumerations and data queries; no writes, method
+/// calls or event subscriptions.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadOnly;
+
+impl WmiPolicy for ReadOnly {
+    fn call(&mut self, call: &WmiCall) -> Result<(), u32> {
+        if call.is_read_only() {
+            Ok(())
+        } else {
+            Err(ACCESS_DENIED)
+        }
+    }
+}
+
+/// An [`ironmsrpc_proxy::Filter`] that decides WMI calls with a [`WmiPolicy`].
+#[derive(Debug)]
+pub struct WmiFilter<P> {
+    policy: P,
+    allow_sealed: bool,
+}
+
+impl<P: WmiPolicy> WmiFilter<P> {
+    pub fn new(policy: P) -> Self {
+        Self {
+            policy,
+            allow_sealed: false,
+        }
+    }
+
+    /// Lets sealed WMI calls through unread (a relay that forwards packet-privacy associations as they are).
+    #[must_use]
+    pub fn allow_sealed(mut self) -> Self {
+        self.allow_sealed = true;
+        self
+    }
+
+    /// The policy.
+    pub fn policy(&self) -> &P {
+        &self.policy
+    }
+}
+
+fn is_wmi(request: &RequestInfo) -> bool {
+    request
+        .interface
+        .is_some_and(|i| i.uuid == IID_IWBEM_SERVICES || i.uuid == IID_IWBEM_LEVEL1_LOGIN)
+}
+
+impl<P: WmiPolicy> Filter for WmiFilter<P> {
+    fn wants_stub(&mut self, request: &RequestInfo) -> bool {
+        is_wmi(request)
+    }
+
+    fn on_request(&mut self, request: &RequestInfo, stub: Option<&[u8]>) -> Verdict {
+        let Some(interface) = request.interface.filter(|_| is_wmi(request)) else {
+            return Verdict::Allow;
+        };
+        let stub = match (stub, request.visibility) {
+            (Some(stub), StubVisibility::Clear | StubVisibility::Signed) => stub,
+            _ if self.allow_sealed => return Verdict::Allow,
+            _ => {
+                tracing::info!(
+                    opnum = request.opnum,
+                    "sealed WMI call denied: its parameters cannot be read"
+                );
+                return Verdict::deny();
+            }
+        };
+        match WmiCall::decode(interface.uuid, request.opnum, stub) {
+            Ok(call) => match self.policy.call(&call) {
+                Ok(()) => Verdict::Allow,
+                Err(status) => {
+                    tracing::info!(?call, status, "WMI call denied");
+                    Verdict::Deny(status)
+                }
+            },
+            Err(error) => {
+                tracing::info!(%error, opnum = request.opnum, "unreadable WMI call denied");
+                Verdict::deny()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironmsrpc_dcom::{ComVersion, OrpcThis};
+    use ironmsrpc_pdu::{AuthLevel, SyntaxId};
+    use ironwmi_pdu::Uuid;
+
+    use super::*;
+
+    fn request(interface: Uuid, opnum: u16, level: AuthLevel) -> RequestInfo {
+        RequestInfo {
+            call_id: 1,
+            context_id: 0,
+            interface: Some(SyntaxId {
+                uuid: interface,
+                version: 0,
+            }),
+            syntax: None,
+            opnum,
+            object: None,
+            auth_level: level,
+            visibility: StubVisibility::of(level),
+        }
+    }
+
+    fn this() -> OrpcThis {
+        OrpcThis {
+            version: ComVersion { major: 5, minor: 7 },
+            flags: 0,
+            reserved1: 0,
+            cid: Uuid::new(1, 2, 3, [4; 8]),
+            extensions: None,
+        }
+    }
+
+    #[test]
+    fn decides_wmi_calls() {
+        let mut filter = WmiFilter::new(|call: &WmiCall| match call {
+            WmiCall::ExecQuery { query, .. } if query.contains("Win32_Process") => Err(ACCESS_DENIED),
+            call if call.is_read_only() => Ok(()),
+            _ => Err(ACCESS_DENIED),
+        });
+        let clear = AuthLevel::CONNECT;
+        let query = |wql| ironwmi_pdu::exec_query_request(&this(), "WQL", wql, 0x30, None).unwrap();
+        let services = |opnum| request(IID_IWBEM_SERVICES, opnum, clear);
+
+        let allowed = query("SELECT * FROM Win32_Service");
+        assert!(filter.wants_stub(&services(ironwmi_pdu::OPNUM_EXEC_QUERY)));
+        assert_eq!(
+            filter.on_request(&services(ironwmi_pdu::OPNUM_EXEC_QUERY), Some(&allowed)),
+            Verdict::Allow
+        );
+        let denied = query("SELECT * FROM Win32_Process");
+        assert_eq!(
+            filter.on_request(&services(ironwmi_pdu::OPNUM_EXEC_QUERY), Some(&denied)),
+            Verdict::Deny(ACCESS_DENIED)
+        );
+        let method = ironwmi_pdu::exec_method_request(&this(), "Win32_Process", "Create", 0, None, None).unwrap();
+        assert_eq!(
+            filter.on_request(&services(ironwmi_pdu::OPNUM_EXEC_METHOD), Some(&method)),
+            Verdict::Deny(ACCESS_DENIED)
+        );
+        let login = ironwmi_pdu::ntlm_login_request(&this(), "//./root/cimv2", None).unwrap();
+        let login_request = request(IID_IWBEM_LEVEL1_LOGIN, ironwmi_pdu::OPNUM_NTLM_LOGIN, clear);
+        assert_eq!(filter.on_request(&login_request, Some(&login)), Verdict::Allow);
+
+        // Garbage is denied; other interfaces go through unread.
+        assert_eq!(
+            filter.on_request(&services(ironwmi_pdu::OPNUM_EXEC_QUERY), Some(&[1, 2, 3])),
+            Verdict::deny()
+        );
+        let other = request(Uuid::new(9, 9, 9, [9; 8]), 3, clear);
+        assert!(!filter.wants_stub(&other));
+        assert_eq!(filter.on_request(&other, None), Verdict::Allow);
+
+        // Sealed: denied unless allowed explicitly.
+        let sealed = request(
+            IID_IWBEM_SERVICES,
+            ironwmi_pdu::OPNUM_EXEC_QUERY,
+            AuthLevel::PKT_PRIVACY,
+        );
+        assert_eq!(filter.on_request(&sealed, None), Verdict::deny());
+        let mut open = WmiFilter::new(ReadOnly).allow_sealed();
+        assert_eq!(open.on_request(&sealed, None), Verdict::Allow);
+        assert_eq!(
+            open.on_request(&services(ironwmi_pdu::OPNUM_EXEC_METHOD), Some(&method)),
+            Verdict::Deny(ACCESS_DENIED)
+        );
+    }
+}

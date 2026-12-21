@@ -1,5 +1,8 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(feature = "dcom")]
+pub mod dcom;
+
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;

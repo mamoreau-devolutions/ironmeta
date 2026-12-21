@@ -50,3 +50,9 @@ Windows server.
 Tokio byte stream, such as a client WebSocket that Devolutions Gateway accepted (adapt a `futures` stream with
 `ironwmi_server::compat::FuturesIo`). The `gateway` test runs `ironwmi-winrm`'s client over a WebSocket into
 a `ProxyHandler` and on to ironwmi-server.
+
+With the `dcom` feature, `dcom::WmiFilter` is an `ironmsrpc_proxy::Filter` for DCOM relays: it reads each WMI
+call (`ironwmi_pdu::inspect::WmiCall`: login namespace, WQL, object path and method, class) and asks a
+`WmiPolicy` (a closure, or `ReadOnly`). It sees parameters only when stubs are in the clear: in
+ironmsrpc-proxy's terminate-and-reoriginate mode, or below packet privacy. Sealed WMI calls are denied
+unless `allow_sealed()` is set.

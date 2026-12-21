@@ -22,8 +22,13 @@ ironwmi-tokio = { workspace = true, features = ["winrm"] } # public
 ironwmi-wsman = { workspace = true } # public
 tokio = { workspace = true, features = ["sync"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+# The WMI filter of the DCOM relay (feature dcom).
+ironmsrpc-proxy = { workspace = true, optional = true } # public
+ironwmi-pdu = { workspace = true, optional = true } # public
 
 [dev-dependencies]
+ironmsrpc-dcom = { workspace = true }
+ironmsrpc-pdu = { workspace = true }
 # The client and WebSocket of the gateway test.
 ironwmi-winrm = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
@@ -37,6 +42,8 @@ rustls = { version = "0.23.48", default-features = false, features = ["std", "aw
 tls = ["ironwmi-tokio/winrm-tls"]
 # CredSSP upstreams.
 credssp = ["ironwmi-tokio/winrm-credssp"]
+# A WMI-aware filter for ironmsrpc-proxy's DCOM relay.
+dcom = ["dep:ironmsrpc-proxy", "dep:ironwmi-pdu"]
 
 [lints]
 workspace = true
