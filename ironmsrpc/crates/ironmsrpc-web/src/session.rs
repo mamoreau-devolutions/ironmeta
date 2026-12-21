@@ -1,0 +1,211 @@
+//! The JavaScript-facing API.
+
+use std::sync::Arc;
+
+use gloo_net::websocket::futures::WebSocket;
+use ironmsrpc_async::{AsyncRpcClient, epm};
+use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials, SspiProvider};
+use ironmsrpc_core::Uuid;
+use ironmsrpc_pdu::{AuthLevel, SyntaxId};
+use wasm_bindgen::prelude::*;
+
+use crate::network::{FetchNetworkClient, NoBlockingNetwork};
+
+fn js_error(e: impl core::fmt::Display) -> JsValue {
+    JsError::new(&e.to_string()).into()
+}
+
+/// An interface as `"uuid"` (version 1.0) or `"uuid:major.minor"`.
+fn parse_interface(text: &str) -> Result<SyntaxId, JsValue> {
+    let (uuid, version) = text.split_once(':').unwrap_or((text, "1.0"));
+    let uuid: Uuid = uuid.trim().parse().map_err(|_| js_error(format!("bad interface UUID {uuid:?}")))?;
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    let major = major.trim().parse().map_err(|_| js_error(format!("bad interface version {version:?}")))?;
+    let minor = minor.trim().parse().map_err(|_| js_error(format!("bad interface version {version:?}")))?;
+    Ok(SyntaxId::new(uuid, major, minor))
+}
+
+/// How to bind: the interfaces, and the credentials if the association is authenticated.
+#[wasm_bindgen]
+#[derive(Debug, Clone, Default)]
+pub struct ConnectOptions {
+    interfaces: Vec<String>,
+    username: Option<String>,
+    password: Option<String>,
+    domain: Option<String>,
+    package: Option<String>,
+    kdc_proxy_url: Option<String>,
+    spn: Option<String>,
+    auth_level: Option<u8>,
+    ndr64: bool,
+}
+
+#[wasm_bindgen]
+impl ConnectOptions {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds an interface to bind, `"uuid"` or `"uuid:major.minor"`.
+    #[wasm_bindgen(js_name = addInterface)]
+    pub fn add_interface(mut self, interface: String) -> Self {
+        self.interfaces.push(interface);
+        self
+    }
+
+    /// Authenticates as `username` (`DOMAIN\user`, `user@REALM` or `user` with a domain).
+    pub fn credentials(mut self, username: String, password: String) -> Self {
+        self.username = Some(username);
+        self.password = Some(password);
+        self
+    }
+
+    pub fn domain(mut self, domain: String) -> Self {
+        self.domain = Some(domain);
+        self
+    }
+
+    /// `"negotiate"` (default), `"kerberos"` or `"ntlm"`.
+    pub fn package(mut self, package: String) -> Self {
+        self.package = Some(package);
+        self
+    }
+
+    /// The KDC proxy for Kerberos: `https://gateway/jet/KdcProxy/{token}`.
+    #[wasm_bindgen(js_name = kdcProxyUrl)]
+    pub fn kdc_proxy_url(mut self, url: String) -> Self {
+        self.kdc_proxy_url = Some(url);
+        self
+    }
+
+    /// The server's SPN, `host/server.example.com`.
+    pub fn spn(mut self, spn: String) -> Self {
+        self.spn = Some(spn);
+        self
+    }
+
+    /// The authentication level, 2 (connect) to 6 (packet privacy, the default).
+    #[wasm_bindgen(js_name = authLevel)]
+    pub fn auth_level(mut self, level: u8) -> Self {
+        self.auth_level = Some(level);
+        self
+    }
+
+    /// Offers NDR64 besides NDR20.
+    pub fn ndr64(mut self, ndr64: bool) -> Self {
+        self.ndr64 = ndr64;
+        self
+    }
+}
+
+impl ConnectOptions {
+    fn binder(&self) -> Result<Binder, JsValue> {
+        let interfaces = self
+            .interfaces
+            .iter()
+            .map(|i| parse_interface(i))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut config = BindConfig::new(interfaces).with_ndr64(self.ndr64);
+        let (Some(username), Some(password)) = (&self.username, &self.password) else {
+            return Binder::new(config).map_err(js_error);
+        };
+        config = config.with_auth_level(AuthLevel(self.auth_level.unwrap_or(AuthLevel::PKT_PRIVACY.0)));
+        let mut credentials = Credentials::new(username.clone(), password.clone());
+        credentials.domain.clone_from(&self.domain);
+        credentials.kdc_url.clone_from(&self.kdc_proxy_url);
+        credentials.package = match self.package.as_deref().unwrap_or("negotiate") {
+            "negotiate" => AuthPackage::Negotiate,
+            "kerberos" => AuthPackage::Kerberos,
+            "ntlm" => AuthPackage::Ntlm,
+            other => return Err(js_error(format!("unknown security package {other:?}"))),
+        };
+        if credentials.package == AuthPackage::Kerberos && credentials.kdc_url.is_none() {
+            return Err(js_error("Kerberos in a browser needs a KDC proxy URL"));
+        }
+        let spn = self.spn.clone().unwrap_or_default();
+        let provider = SspiProvider::new(&credentials, spn, Arc::new(NoBlockingNetwork)).map_err(js_error)?;
+        Binder::with_security(config, Box::new(provider)).map_err(js_error)
+    }
+}
+
+/// An RPC association over a WebSocket to Devolutions Gateway (`wss://gateway/jet/fwd/tcp/{id}?token=...`), or
+/// any WebSocket that carries the TCP byte stream.
+#[wasm_bindgen]
+pub struct RpcSession {
+    client: Option<AsyncRpcClient<WebSocket>>,
+}
+
+#[wasm_bindgen]
+impl RpcSession {
+    /// Opens the WebSocket at `url` and binds.
+    pub async fn connect(url: String, options: ConnectOptions) -> Result<RpcSession, JsValue> {
+        let binder = options.binder()?;
+        let socket = WebSocket::open(&url).map_err(js_error)?;
+        let client = AsyncRpcClient::bind(socket, binder, Some(&FetchNetworkClient))
+            .await
+            .map_err(js_error)?;
+        Ok(Self { client: Some(client) })
+    }
+
+    fn client(&mut self) -> Result<&mut AsyncRpcClient<WebSocket>, JsValue> {
+        self.client.as_mut().ok_or_else(|| js_error("the session is closed"))
+    }
+
+    /// Calls `opnum` of `interface` with a marshaled stub; returns the response stub.
+    pub async fn call(&mut self, interface: String, opnum: u16, stub: Vec<u8>) -> Result<Vec<u8>, JsValue> {
+        let interface = parse_interface(&interface)?;
+        self.client()?.call(&interface, opnum, None, &stub).await.map_err(js_error)
+    }
+
+    /// Whether the interface is bound with NDR64 (else NDR20), for marshaling stubs.
+    #[wasm_bindgen(js_name = isNdr64)]
+    pub fn is_ndr64(&mut self, interface: String) -> Result<bool, JsValue> {
+        let interface = parse_interface(&interface)?;
+        let context = self.client()?.context(&interface).map_err(js_error)?;
+        Ok(context.syntax == ironmsrpc_connector::ndr::NdrSyntax::Ndr64)
+    }
+
+    /// Adds an interface to the association.
+    #[wasm_bindgen(js_name = alterContext)]
+    pub async fn alter_context(&mut self, interface: String, ndr64: bool) -> Result<(), JsValue> {
+        let interface = parse_interface(&interface)?;
+        self.client()?.alter_context(interface, ndr64).await.map_err(js_error)?;
+        Ok(())
+    }
+
+    /// The TCP port of `interface`, on an association bound to the endpoint mapper.
+    #[wasm_bindgen(js_name = mapTcpPort)]
+    pub async fn map_tcp_port(&mut self, interface: String) -> Result<u16, JsValue> {
+        let interface = parse_interface(&interface)?;
+        epm::map_tcp(self.client()?, interface).await.map_err(js_error)
+    }
+
+    /// The authentication level of the association.
+    #[wasm_bindgen(js_name = authLevel)]
+    pub fn auth_level(&mut self) -> Result<u8, JsValue> {
+        Ok(self.client()?.association().auth_level().0)
+    }
+
+    /// Closes the WebSocket.
+    pub async fn close(&mut self) -> Result<(), JsValue> {
+        match self.client.take() {
+            Some(client) => client.close().await.map_err(js_error),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn interfaces() {
+        let epm = parse_interface("e1af8308-5d1f-11c9-91a4-08002b14a0fa:3.0").unwrap();
+        assert_eq!(epm, epm::EPM);
+        assert_eq!(parse_interface("e1af8308-5d1f-11c9-91a4-08002b14a0fa").unwrap().version, 1);
+    }
+}

@@ -1,0 +1,23 @@
+# ironmsrpc-web
+
+MS-RPC from the browser: `ironmsrpc-async` compiled to WebAssembly (`wasm32-unknown-unknown`), with
+wasm-bindgen bindings, over a WebSocket to [Devolutions Gateway].
+
+- Transport: `gloo-net`'s WebSocket as `AsyncRead + AsyncWrite`, on a URL the caller gets from its gateway:
+  `wss://gateway/jet/fwd/tcp/{id}?token=...` (the gateway opens TCP to the token's `dst_hst` and copies bytes).
+- Kerberos: only through a KDC proxy, `https://gateway/jet/KdcProxy/{token}`, posted with `fetch`
+  (`FetchNetworkClient`); `tcp://` and `udp://` KDCs are refused. NTLM needs nothing more.
+- API: `RpcSession.connect(url, new ConnectOptions().addInterface(uuid).credentials(user, password)...)`, then
+  `call(interface, opnum, stub)` with stubs marshaled by the caller (`isNdr64` tells the transfer syntax),
+  `alterContext`, `mapTcpPort` on an endpoint mapper association, `close`.
+
+Which route to use: `/jet/fwd/tcp` is one TCP connection per association token. A service on a fixed port (the
+endpoint mapper on 135, a service configured with a static port) takes one token. Dynamic endpoints need a second
+token for the port the endpoint mapper returns, or a JMUX client (one WebSocket, many channels). Named pipes over
+SMB (445, one connection) and RPC over HTTP are the single-connection alternatives, not wired here yet.
+
+Build: `cargo build -p ironmsrpc-web --target wasm32-unknown-unknown`, then `wasm-bindgen` or `wasm-pack`. The
+getrandom WebAssembly backends sspi and picky need are enabled here, not in the libraries. The native test of the
+same client through a `/jet/fwd/tcp` stand-in is in `ironmsrpc-async/tests/client.rs`.
+
+[Devolutions Gateway]: https://github.com/Devolutions/devolutions-gateway
