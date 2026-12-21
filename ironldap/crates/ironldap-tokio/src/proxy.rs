@@ -239,7 +239,37 @@ where
     F: MessageFilter,
 {
     let upstream = Client::connect(&config.upstream).await?;
-    let result = Terminated::new(Box::new(client), config, authenticator, filter, upstream.clone())
+    terminate_with(Box::new(client), upstream, config, authenticator, filter).await
+}
+
+/// As [`terminate`], with the connection to the server opened by the caller (it is not dialed), such as a
+/// gateway's outbound connection: the proxy runs StartTLS or the LDAPS handshake over it as `config.upstream.tls`
+/// says, and binds with `config.upstream.auth`. The client binds to the proxy, which `authenticator` checks.
+pub async fn terminate_streams<S, U, A, F>(
+    client: S,
+    upstream: U,
+    config: &ProxyConfig,
+    authenticator: A,
+    filter: F,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    A: Authenticator,
+    F: MessageFilter,
+{
+    let upstream = Client::connect_over(upstream, &config.upstream).await?;
+    terminate_with(Box::new(client), upstream, config, authenticator, filter).await
+}
+
+async fn terminate_with<A: Authenticator, F: MessageFilter>(
+    client: Boxed,
+    upstream: Client,
+    config: &ProxyConfig,
+    authenticator: A,
+    filter: F,
+) -> Result<()> {
+    let result = Terminated::new(client, config, authenticator, filter, upstream.clone())
         .run()
         .await;
     let _ = upstream.unbind();

@@ -379,3 +379,63 @@ async fn credential_injection() {
         .unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::OPERATIONS_ERROR), "{error}");
 }
+
+/// Credential injection over two streams the caller opened, as a gateway feeds it: the client's side is an
+/// in-memory pipe, the server's a TCP connection the test dialed. The proxy runs the upstream TLS (StartTLS, LDAPS)
+/// over the given connection, or binds with a sealing NTLM layer on a plain one.
+#[tokio::test]
+async fn credential_injection_over_given_streams() {
+    let (ca, chain, key) = certificates();
+    let (server, server_ldaps) = start_server(Some((chain, key))).await;
+    let ntlm = || Auth::Sasl(Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm));
+    let upstream = |port, tls| {
+        let mut config = ClientConfig::new("127.0.0.1")
+            .with_port(port)
+            .with_tls(tls)
+            .with_auth(ntlm());
+        config.tls_options.server_name = Some(String::from("localhost"));
+        config.tls_options.ca_certificate = Some(ca.clone());
+        config
+    };
+    let authenticator = |request: &ironldap_pdu::BindRequest| match &request.authentication {
+        ironldap_pdu::Authentication::Simple(password) if request.name == "CN=Gateway" && password == b"token" => {
+            Ok(())
+        }
+        _ => Err(LdapResult::new(ResultCode::INVALID_CREDENTIALS, "wrong gateway token")),
+    };
+
+    for (port, tls) in [
+        (server, TlsMode::None),
+        (server, TlsMode::StartTls),
+        (server_ldaps, TlsMode::Ldaps),
+    ] {
+        let seen = Seen::default();
+        let config = Arc::new(ProxyConfig::new(upstream(port, tls)));
+        let outbound = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (client_end, proxy_end) = tokio::io::duplex(16 * 1024);
+        let filter = filter(Arc::clone(&seen));
+        let proxy =
+            tokio::spawn(
+                async move { proxy::terminate_streams(proxy_end, outbound, &config, authenticator, filter).await },
+            );
+
+        let client = Client::connect_with_stream(client_end, &client_config(0, TlsMode::None, None, gateway("token")))
+            .await
+            .unwrap();
+        check_filtered(&client, &seen).await;
+        client.unbind().unwrap();
+        proxy.await.unwrap().unwrap();
+    }
+
+    // A wrong token is refused by the proxy; the server's credentials never reach the client.
+    let config = Arc::new(ProxyConfig::new(upstream(server, TlsMode::None)));
+    let outbound = tokio::net::TcpStream::connect(("127.0.0.1", server)).await.unwrap();
+    let (client_end, proxy_end) = tokio::io::duplex(16 * 1024);
+    let seen = Seen::default();
+    let filter = filter(seen);
+    tokio::spawn(async move { proxy::terminate_streams(proxy_end, outbound, &config, authenticator, filter).await });
+    let error = Client::connect_with_stream(client_end, &client_config(0, TlsMode::None, None, gateway("wrong")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
+}

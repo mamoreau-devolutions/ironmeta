@@ -75,6 +75,24 @@ impl Client {
     async fn connect_inner(config: &ClientConfig) -> Result<Self> {
         let tcp = TcpStream::connect((config.host.as_str(), config.port())).await?;
         tcp.set_nodelay(true)?;
+        Self::over(tcp, config).await
+    }
+
+    /// As [`Client::connect`], over a connection to the server the caller opened (such as a gateway's outbound
+    /// connection): StartTLS or the LDAPS handshake as `config.tls` says, then the bind. `config.port` is not used.
+    pub async fn connect_over<S>(stream: S, config: &ClientConfig) -> Result<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        tokio::time::timeout(config.connect_timeout, Self::over(stream, config))
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+
+    async fn over<S>(tcp: S, config: &ClientConfig) -> Result<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         match config.tls {
             TlsMode::None => Self::setup(Setup::new(tcp), config, None).await,
             TlsMode::StartTls => {
