@@ -7,6 +7,7 @@ mod error;
 mod kdc_proxy;
 pub mod proxy;
 mod sftp;
+mod socks;
 mod stream;
 
 use std::collections::VecDeque;
@@ -206,6 +207,36 @@ impl Client {
                     let mut stream = channel.into_stream();
                     // Either side's EOF is passed on; the copy ends when both directions are done.
                     let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                });
+            }
+        })
+    }
+
+    /// Dynamic port forwarding (`ssh -D`): serves SOCKS5 (`CONNECT`, no authentication) and SOCKS4 / SOCKS4a
+    /// clients on `listener`, and joins each to a `direct-tcpip` channel to the destination it names, which the
+    /// server connects to. A destination the server refuses gets the protocol's refusal; host names are
+    /// passed to the server unresolved. The task runs until the listener fails or the connection ends.
+    pub fn forward_dynamic(&self, listener: TcpListener) -> tokio::task::JoinHandle<TokioResult<()>> {
+        let client = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, peer) = listener.accept().await?;
+                if client.commands.is_closed() {
+                    return Err(TokioError::closed());
+                }
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let Ok(request) = socks::accept(&mut socket).await else {
+                        return;
+                    };
+                    let channel = client.open_direct_tcpip(&request.host, request.port, peer).await;
+                    if request.reply(&mut socket, channel.is_ok()).await.is_err() {
+                        return;
+                    }
+                    if let Ok(channel) = channel {
+                        let mut stream = channel.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                    }
                 });
             }
         })

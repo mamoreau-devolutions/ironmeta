@@ -176,6 +176,10 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   accepts on a `TcpListener` and joins each connection to its own channel with `copy_bidirectional` over a
   `ChannelStream`, so EOF passes both ways and the window follows what the socket takes. A channel the server
   refuses only drops that connection. (Windows OpenSSH confirms a channel to a closed port, then closes it.)
+- Dynamic port forwarding: `forward_dynamic` reads a SOCKS5 (`CONNECT`, no authentication) or SOCKS4/4a
+  handshake on each accepted socket (`socks.rs`), opens a `direct-tcpip` channel to the named destination
+  (host names go to the server unresolved), answers the handshake with the outcome, then joins the two like
+  local forwarding.
 - Remote port forwarding: `Client::forward_remote` gives a `RemoteListener` (bound port, `accept` of
   channels; dropping it sends `cancel-tcpip-forward`); the driver routes each forwarded channel to the
   listener of its port and closes it if that listener is gone. `forward_remote_to` joins each one to a new

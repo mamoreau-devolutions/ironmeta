@@ -174,6 +174,74 @@ async fn local_port_forwarding() {
     forwarding.abort();
 }
 
+/// Dynamic forwarding: SOCKS5 and SOCKS4a clients reach `echo:7` through `direct-tcpip` channels, and a
+/// destination the server refuses gets each protocol's refusal.
+#[tokio::test]
+async fn dynamic_port_forwarding() {
+    let client = common::connect(common::server_config(&[]), password_config())
+        .await
+        .expect("connect");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let forwarding = client.forward_dynamic(listener);
+
+    // SOCKS5, no authentication, CONNECT echo:7.
+    let mut socket = tokio::net::TcpStream::connect(address).await.expect("connect");
+    socket.write_all(b"\x05\x01\x00").await.expect("greeting");
+    let mut choice = [0u8; 2];
+    socket.read_exact(&mut choice).await.expect("method");
+    assert_eq!(choice, [5, 0]);
+    socket
+        .write_all(b"\x05\x01\x00\x03\x04echo\x00\x07")
+        .await
+        .expect("request");
+    let mut reply = [0u8; 10];
+    socket.read_exact(&mut reply).await.expect("reply");
+    assert_eq!(reply[..2], [5, 0], "granted");
+    let data = vec![9u8; 100_000];
+    socket.write_all(&data).await.expect("write");
+    let mut echoed = vec![0; data.len()];
+    socket.read_exact(&mut echoed).await.expect("echo");
+    assert!(echoed == data);
+    socket.shutdown().await.expect("shutdown");
+    let mut rest = Vec::new();
+    socket.read_to_end(&mut rest).await.expect("eof");
+    assert!(rest.is_empty());
+
+    // SOCKS4a to echo:7.
+    let mut socket = tokio::net::TcpStream::connect(address).await.expect("connect");
+    socket
+        .write_all(b"\x04\x01\x00\x07\x00\x00\x00\x01me\x00echo\x00")
+        .await
+        .expect("request");
+    let mut reply = [0u8; 8];
+    socket.read_exact(&mut reply).await.expect("reply");
+    assert_eq!(reply[1], 0x5a, "granted");
+    socket.write_all(b"ping").await.expect("write");
+    let mut echoed = [0u8; 4];
+    socket.read_exact(&mut echoed).await.expect("echo");
+    assert_eq!(&echoed, b"ping");
+
+    // Refused destinations: SOCKS5 to elsewhere:7, SOCKS4 to 192.0.2.1:7.
+    let mut socket = tokio::net::TcpStream::connect(address).await.expect("connect");
+    socket
+        .write_all(b"\x05\x01\x00\x05\x01\x00\x03\x09elsewhere\x00\x07")
+        .await
+        .expect("request");
+    let mut reply = [0u8; 12];
+    socket.read_exact(&mut reply).await.expect("reply");
+    assert_eq!(reply[2..4], [5, 5], "connection refused");
+    let mut socket = tokio::net::TcpStream::connect(address).await.expect("connect");
+    socket
+        .write_all(b"\x04\x01\x00\x07\xc0\x00\x02\x01\x00")
+        .await
+        .expect("request");
+    let mut reply = [0u8; 8];
+    socket.read_exact(&mut reply).await.expect("reply");
+    assert_eq!(reply[1], 0x5b, "rejected");
+    forwarding.abort();
+}
+
 #[tokio::test]
 async fn remote_port_forwarding() {
     let client = common::connect(common::server_config(&[]), password_config())
