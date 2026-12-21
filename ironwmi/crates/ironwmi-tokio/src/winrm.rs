@@ -32,6 +32,78 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 type Stream = Box<dyn Io>;
 
+/// A connection to the WinRM server that the caller opened, such as the outbound connection of a gateway (which
+/// chose the target, may reach it through an agent tunnel, and audits it): the client authenticates over it as
+/// over a connection of its own.
+pub struct UpstreamStream {
+    stream: Stream,
+    /// `Some` when the caller already ran TLS with the server, with the server certificate if known.
+    tls: Option<Option<Vec<u8>>>,
+}
+
+impl core::fmt::Debug for UpstreamStream {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UpstreamStream")
+            .field("tls", &self.tls.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl UpstreamStream {
+    /// A byte stream to the server, at the TCP level: the client runs over it what it would over its own TCP
+    /// connection (the TLS handshake of [`WinRmConnector::https`], CredSSP, or plain HTTP with message
+    /// encryption).
+    pub fn plain<S>(stream: S) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self {
+            stream: Box::new(stream),
+            tls: None,
+        }
+    }
+
+    /// A stream on which the caller already ran the TLS handshake with the server (WinRM HTTPS, port 5986): the
+    /// client sends HTTPS requests without message encryption. `certificate` is the server's certificate (DER),
+    /// to which the authentication is bound (channel bindings, required when the server's
+    /// `CbtHardeningLevel` is `Strict`); `None` sends no channel bindings.
+    pub fn tls<S>(stream: S, certificate: Option<Vec<u8>>) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self {
+            stream: Box::new(stream),
+            tls: Some(certificate),
+        }
+    }
+
+    /// Whether the caller already ran TLS on the stream.
+    pub fn is_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+}
+
+/// A future of a [`Dial`].
+pub type DialFuture = core::pin::Pin<Box<dyn Future<Output = std::io::Result<UpstreamStream>> + Send>>;
+
+/// Opens the connections of a client to the server instead of a TCP connection of its own: the first, and those
+/// that replace a lost connection (the server closes idle connections). Implemented by closures returning a
+/// future.
+pub trait Dial: Send + Sync + 'static {
+    /// Opens a connection to the server.
+    fn dial(&self) -> DialFuture;
+}
+
+impl<F, Fut> Dial for F
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = std::io::Result<UpstreamStream>> + Send + 'static,
+{
+    fn dial(&self) -> DialFuture {
+        Box::pin(self())
+    }
+}
+
 /// A WinRM client for one server and one WMI namespace, over one authenticated HTTP connection.
 pub struct WinRmClient {
     stream: Stream,
@@ -66,6 +138,10 @@ struct Connector {
     credentials: Credentials,
     transport: Transport,
     kdc_proxy: KdcProxyConfig,
+    /// Opens the connections instead of a TCP connection to `server:port`.
+    dial: Option<std::sync::Arc<dyn Dial>>,
+    /// The caller supplies the connections: never open one to `server:port` without `dial`.
+    supplied: bool,
 }
 
 #[derive(Clone)]
@@ -136,9 +212,32 @@ impl WinRmConnector {
         self
     }
 
+    /// Opens the connections with `dial` instead of TCP connections to the server: the host given to the
+    /// connector still names the server (its SPN `HTTP/server`, the TLS server name, the `wsman` URL).
+    #[must_use]
+    pub fn with_dialer(mut self, dial: impl Dial) -> Self {
+        self.0.dial = Some(std::sync::Arc::new(dial));
+        self
+    }
+
+    /// As [`WinRmConnector::with_dialer`], with a shared dialer.
+    #[must_use]
+    pub fn with_shared_dialer(mut self, dial: std::sync::Arc<dyn Dial>) -> Self {
+        self.0.dial = Some(dial);
+        self
+    }
+
     /// Opens the connection, authenticates, and works in `namespace`.
     pub async fn connect(self, namespace: &str) -> Result<WinRmClient> {
         WinRmClient::open(self.0, namespace).await
+    }
+
+    /// As [`WinRmConnector::connect`], over a connection the caller opened (see [`UpstreamStream`]). When it is
+    /// lost, the client opens the next one with the dialer of [`WinRmConnector::with_dialer`]; without one,
+    /// requests then fail.
+    pub async fn connect_over(mut self, stream: UpstreamStream, namespace: &str) -> Result<WinRmClient> {
+        self.0.supplied = true;
+        WinRmClient::open_over(self.0, stream, namespace).await
     }
 }
 
@@ -200,20 +299,38 @@ impl WinRmClient {
 
     /// Opens a connection and authenticates on it.
     async fn open(connector: Connector, namespace: &str) -> Result<Self> {
-        let (server, port) = (connector.server.as_str(), connector.port);
-        match &connector.transport {
-            Transport::Http => {
-                let stream = tcp_connect(server, port).await?;
-                Box::pin(Self::start(Box::new(stream), "http", connector, namespace, None)).await
+        let stream = match &connector.dial {
+            Some(dial) => dial.dial().await.map_err(Error::Io)?,
+            None if connector.supplied => {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "the connection the caller supplied is lost, and no dialer opens another",
+                )));
             }
+            None => UpstreamStream::plain(tcp_connect(&connector.server, connector.port).await?),
+        };
+        Self::open_over(connector, stream, namespace).await
+    }
+
+    /// Authenticates on a connection to the server.
+    async fn open_over(connector: Connector, upstream: UpstreamStream, namespace: &str) -> Result<Self> {
+        let UpstreamStream { stream, tls } = upstream;
+        if let Some(certificate) = tls {
+            #[cfg(feature = "winrm-credssp")]
+            if matches!(connector.transport, Transport::CredSsp) {
+                return Err(http_error("CredSSP runs its own TLS session: supply a plain stream"));
+            }
+            return Box::pin(Self::start(stream, "https", connector, namespace, true, certificate)).await;
+        }
+        match &connector.transport {
+            Transport::Http => Box::pin(Self::start(stream, "http", connector, namespace, false, None)).await,
             #[cfg(feature = "winrm-tls")]
             Transport::Https(tls) => {
-                let tcp = tcp_connect(server, port).await?;
-                let name = rustls::pki_types::ServerName::try_from(server.to_owned())
+                let name = rustls::pki_types::ServerName::try_from(connector.server.clone())
                     .map_err(|e| http_error(format!("invalid server name: {e}")))?;
                 let stream = tokio::time::timeout(
                     CONNECT_TIMEOUT,
-                    tokio_rustls::TlsConnector::from(std::sync::Arc::clone(tls)).connect(name, tcp),
+                    tokio_rustls::TlsConnector::from(std::sync::Arc::clone(tls)).connect(name, stream),
                 )
                 .await
                 .map_err(|_| {
@@ -234,18 +351,19 @@ impl WinRmClient {
                     "https",
                     connector,
                     namespace,
+                    true,
                     certificate,
                 ))
                 .await
             }
             #[cfg(feature = "winrm-credssp")]
             Transport::CredSsp => {
-                let stream = tcp_connect(server, port).await?;
+                let server = connector.server.clone();
                 let security = HttpSecurity::new(&connector.credentials, format!("HTTP/{server}"))?;
-                let credssp = crate::credssp::CredSspSession::new(server)?;
-                let mut client = Self::new(Box::new(stream), security, "http", connector, namespace);
+                let credssp = crate::credssp::CredSspSession::new(&server)?;
+                let mut client = Self::new(stream, security, "http", connector, namespace);
                 client.credssp = Some(Box::new(credssp));
-                let (credentials, server) = (client.connector.credentials.clone(), client.connector.server.clone());
+                let credentials = client.connector.credentials.clone();
                 Box::pin(client.authenticate_credssp(&credentials, &server)).await?;
                 Ok(client)
             }
@@ -279,19 +397,15 @@ impl WinRmClient {
         scheme: &str,
         connector: Connector,
         namespace: &str,
+        tls: bool,
         tls_certificate: Option<Vec<u8>>,
     ) -> Result<Self> {
-        #[cfg_attr(
-            not(feature = "winrm-tls"),
-            expect(unused_mut, reason = "bound to a certificate only with TLS")
-        )]
         let mut security = HttpSecurity::new(&connector.credentials, format!("HTTP/{}", connector.server))?;
-        #[cfg(feature = "winrm-tls")]
         if let Some(certificate) = &tls_certificate {
             security.bind_to_certificate(certificate);
         }
         let mut client = Self::new(stream, security, scheme, connector, namespace);
-        client.encrypt = tls_certificate.is_none();
+        client.encrypt = !tls;
         client.authenticate().await?;
         Ok(client)
     }
@@ -939,6 +1053,8 @@ impl Connector {
             credentials,
             transport,
             kdc_proxy: KdcProxyConfig::default(),
+            dial: None,
+            supplied: false,
         }
     }
 

@@ -21,4 +21,4 @@ pub use ironwmi_wsman as wsman;
 #[cfg(feature = "winrm-tls")]
 pub use winrm::identify_https;
 #[cfg(feature = "winrm")]
-pub use winrm::{WinRmClient, WinRmConnector, WinRmSubscription, identify};
+pub use winrm::{Dial, DialFuture, UpstreamStream, WinRmClient, WinRmConnector, WinRmSubscription, identify};

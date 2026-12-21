@@ -51,6 +51,24 @@ Tokio byte stream, such as a client WebSocket that Devolutions Gateway accepted 
 `ironwmi_server::compat::FuturesIo`). The `gateway` test runs `ironwmi-winrm`'s client over a WebSocket into
 a `ProxyHandler` and on to ironwmi-server.
 
+When the caller routes the upstream itself (Devolutions Gateway's `/jet/cleanpath`: the target it selected, its
+agent tunnels, its audit), the proxy does not dial:
+
+- `handler.serve_over(client, None, upstream)` forwards over `upstream`, a connection to the server the caller
+  opened. `UpstreamStream::plain(tcp)` is a TCP-level stream, over which the proxy runs what the connector says
+  (plain HTTP with message encryption, the TLS handshake of `WinRmConnector::https`, or CredSSP);
+  `UpstreamStream::tls(stream, Some(certificate))` is one the caller already ran TLS on (port 5986), to whose
+  certificate the proxy binds the authentication. A supplied connection that is lost is replaced only by the
+  connector's dialer (`WinRmConnector::with_dialer`), never by a TCP connection of the proxy's own.
+- `handler.serve_dialing(client, None, dial)` takes every connection from `dial`, a closure returning a future of
+  an `UpstreamStream`: the first, at the client's first request, and those replacing a lost one (the server
+  closes idle connections).
+
+The connector the `Upstream` gives still names the server (SPN `HTTP/server`, TLS server name) and holds the
+credentials the proxy authenticates with (NTLM or Kerberos with a KDC proxy URL, CredSSP); its port is not
+dialed. `WinRmConnector::connect_over` and `with_dialer` do the same for a client. The `streams` test covers
+plain and TLS streams, TLS run by either side, a lost stream, and a dialer that replaces one.
+
 With the `dcom` feature, `dcom::WmiFilter` is an `ironmsrpc_proxy::Filter` for DCOM relays: it reads each WMI
 call (`ironwmi_pdu::inspect::WmiCall`: login namespace, WQL, object path and method, class) and asks a
 `WmiPolicy` (a closure, or `ReadOnly`). It sees parameters only when stubs are in the clear: in

@@ -233,7 +233,10 @@ explicitly.
 
 `ProxyHandler` is the proxy without a listener: `serve(stream)` takes any Tokio byte stream, such as the
 WebSocket of a client that Devolutions Gateway accepted (`ironwmi_server::compat::FuturesIo` adapts a
-`futures` stream), as `ironwmi_server::serve_connection` does for any `Service`.
+`futures` stream), as `ironwmi_server::serve_connection` does for any `Service`. `serve_over(stream, cb, upstream)` and
+`serve_dialing(stream, cb, dial)` also take the upstream from the caller (a connection it opened, or a dialer of
+`UpstreamStream`s), so that a gateway routes it through its own connection to the target it selected; the proxy
+authenticates over it as over its own (`WinRmConnector::connect_over`), and never dials the connector's port.
 
 Client-side authentication is ironwmi-server's acceptor: NTLM against the accounts of the `ServerConfig`, and
 Kerberos with a `KerberosService` (the service principal's name and long-term key, the way the gateway's

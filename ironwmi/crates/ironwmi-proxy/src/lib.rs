@@ -5,10 +5,12 @@ pub mod dcom;
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ironwmi_server::{BoxFuture, ServerConfig, Service, Session, WinRmServer};
 use ironwmi_tokio::{WinRmClient, WinRmConnector};
+
+pub use ironwmi_tokio::{Dial, DialFuture, UpstreamStream};
 use ironwmi_wsman::Fault;
 use ironwmi_wsman::inspect::{self, RequestInfo};
 
@@ -104,6 +106,7 @@ impl WinRmProxy {
         let service = Arc::new(ProxyService {
             upstream: Arc::new(upstream),
             policy: Arc::new(policy),
+            route: Route::Own,
         });
         Ok(Self {
             server: WinRmServer::bind_service(address, config, service).await?,
@@ -124,6 +127,7 @@ impl WinRmProxy {
         let service = Arc::new(ProxyService {
             upstream: Arc::new(upstream),
             policy: Arc::new(policy),
+            route: Route::Own,
         });
         Ok(Self {
             server: WinRmServer::bind_service_tls(address, config, service, chain, key).await?,
@@ -159,6 +163,7 @@ impl ProxyHandler {
             service: Arc::new(ProxyService {
                 upstream: Arc::new(upstream),
                 policy: Arc::new(policy),
+                route: Route::Own,
             }),
         }
     }
@@ -171,11 +176,69 @@ impl ProxyHandler {
     {
         ironwmi_server::serve_connection(stream, &self.config, self.service.as_ref(), channel_bindings).await
     }
+
+    /// As [`ProxyHandler::serve`], forwarding over `upstream`, a connection to the server the caller opened
+    /// (such as a gateway's outbound connection, to the target it selected): the proxy does not dial. It
+    /// authenticates over it with the credentials of the connector [`Upstream`] gives for the client's user
+    /// (NTLM or Kerberos, with its KDC proxy; CredSSP for a [`WinRmConnector::credssp`] connector) as it would
+    /// over its own connection: the TLS handshake of a [`WinRmConnector::https`] connector over an
+    /// [`UpstreamStream::plain`] stream, none over an [`UpstreamStream::tls`] one. The server and port of the
+    /// connector name the server (SPN `HTTP/server`, TLS server name); its port is not dialed.
+    ///
+    /// The server closes idle connections: when `upstream` is lost, the next connection comes from the dialer of
+    /// the connector ([`WinRmConnector::with_dialer`]), and without one the client's requests then fail. See
+    /// [`ProxyHandler::serve_dialing`] to supply every connection.
+    pub async fn serve_over<S>(
+        &self,
+        stream: S,
+        channel_bindings: Option<&[u8]>,
+        upstream: UpstreamStream,
+    ) -> io::Result<()>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    {
+        let service = self
+            .service
+            .with_route(Route::Stream(Arc::new(Mutex::new(Some(upstream)))));
+        ironwmi_server::serve_connection(stream, &self.config, &service, channel_bindings).await
+    }
+
+    /// As [`ProxyHandler::serve_over`], with every connection to the server opened by `dial`: the first, at the
+    /// client's first request, and those replacing a lost one.
+    pub async fn serve_dialing<S>(&self, stream: S, channel_bindings: Option<&[u8]>, dial: impl Dial) -> io::Result<()>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    {
+        let service = self.service.with_route(Route::Dial(Arc::new(dial)));
+        ironwmi_server::serve_connection(stream, &self.config, &service, channel_bindings).await
+    }
+}
+
+/// How the proxy reaches the server for one client connection.
+#[derive(Clone)]
+enum Route {
+    /// A TCP connection of its own (or the connector's dialer).
+    Own,
+    /// The connection the caller supplied, used once.
+    Stream(Arc<Mutex<Option<UpstreamStream>>>),
+    /// Connections from the caller's dialer.
+    Dial(Arc<dyn Dial>),
 }
 
 struct ProxyService {
     upstream: Arc<dyn Upstream>,
     policy: Arc<dyn Policy>,
+    route: Route,
+}
+
+impl ProxyService {
+    fn with_route(&self, route: Route) -> Self {
+        Self {
+            upstream: Arc::clone(&self.upstream),
+            policy: Arc::clone(&self.policy),
+            route,
+        }
+    }
 }
 
 impl Service for ProxyService {
@@ -184,6 +247,7 @@ impl Service for ProxyService {
             user: user.to_owned(),
             upstream: Arc::clone(&self.upstream),
             policy: Arc::clone(&self.policy),
+            route: self.route.clone(),
             client: None,
         })
     }
@@ -194,6 +258,7 @@ struct ProxySession {
     user: String,
     upstream: Arc<dyn Upstream>,
     policy: Arc<dyn Policy>,
+    route: Route,
     client: Option<WinRmClient>,
 }
 
@@ -237,7 +302,19 @@ impl ProxySession {
                 return deny("no server for this user");
             };
             let namespace = request.namespace.as_deref().unwrap_or("root/cimv2");
-            match connector.connect(namespace).await {
+            let connected = match &self.route {
+                Route::Own => connector.connect(namespace).await,
+                Route::Dial(dial) => connector.with_shared_dialer(Arc::clone(dial)).connect(namespace).await,
+                Route::Stream(slot) => {
+                    let stream = slot.lock().ok().and_then(|mut slot| slot.take());
+                    let Some(stream) = stream else {
+                        let fault = fault("w:InternalError", "the connection to the server was used".to_owned());
+                        return inspect::fault_envelope(&request.message_id, &fault);
+                    };
+                    connector.connect_over(stream, namespace).await
+                }
+            };
+            match connected {
                 Ok(client) => self.client = Some(client),
                 Err(error) => {
                     tracing::warn!(user = %self.user, %error, "connecting to the server failed");
