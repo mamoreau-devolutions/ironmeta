@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod client;
+pub mod compression;
 mod config;
 mod error;
 mod hostkeys;

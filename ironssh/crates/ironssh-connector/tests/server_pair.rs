@@ -181,6 +181,73 @@ fn large_transfers_and_rekeys_both_ways() {
     assert!(server.session_id().is_some());
 }
 
+/// `zlib` (from the first `NEWKEYS`) and `zlib@openssh.com` (from the login), each direction alone and
+/// both, through large transfers and rekeys both ways, which restart the streams.
+#[test]
+fn compression_through_transfers_and_rekeys() {
+    use ironssh_connector::compression::Compression;
+
+    for (client_list, server_list, expected) in [
+        (
+            &["zlib@openssh.com", "none"][..],
+            &["none", "zlib@openssh.com"][..],
+            Compression::ZlibOpenssh,
+        ),
+        (
+            &["zlib", "none"][..],
+            &["none", "zlib", "zlib@openssh.com"][..],
+            Compression::Zlib,
+        ),
+        // The server does not offer plain zlib by default: the client falls back.
+        (
+            &["zlib", "none"][..],
+            &["none", "zlib@openssh.com"][..],
+            Compression::None,
+        ),
+    ] {
+        let owned = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect::<Vec<_>>();
+        let mut server_config = ServerConfig::new(ed25519());
+        server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+        server_config.algorithms.compression = owned(server_list);
+        let mut server = ServerConnector::new(server_config).unwrap();
+        let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+        config.auth_methods = vec![AuthMethodKind::Password];
+        config.algorithms.compression = owned(client_list);
+        let mut client = ClientConnector::new(config).unwrap();
+        let events = pump(&mut client, &mut server);
+        assert!(events.contains(&Event::Authenticated), "{events:?}");
+        let negotiated = client.negotiated().unwrap();
+        assert_eq!(
+            (
+                negotiated.compression_client_to_server,
+                negotiated.compression_server_to_client
+            ),
+            (expected, expected)
+        );
+
+        server.rekey().unwrap();
+        let (stdout, status) = exec(&mut client, &mut server, "flood 1048576", b"");
+        assert_eq!((stdout.len(), status), (1 << 20, Some(0)));
+        let input: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
+        client.rekey().unwrap();
+        let (stdout, status) = exec(&mut client, &mut server, "cat", &input);
+        assert!(stdout == input, "echoed {} of {} bytes", stdout.len(), input.len());
+        assert_eq!(status, Some(0));
+    }
+
+    // Each direction negotiated on its own.
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    let mut server = ServerConnector::new(server_config).unwrap();
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    config.algorithms.prefer_compression();
+    let mut client = ClientConnector::new(config).unwrap();
+    pump(&mut client, &mut server);
+    let (stdout, status) = exec(&mut client, &mut server, "echo ok", b"");
+    assert_eq!((stdout, status), (b"ok\n".to_vec(), Some(0)));
+}
+
 /// `gssapi-with-mic` against the server's Kerberos acceptor: a token that is no AP-REQ fails the method, and
 /// the client goes on to the next one. (A real ticket needs a KDC: see ironssh-tokio's live tests.)
 #[test]

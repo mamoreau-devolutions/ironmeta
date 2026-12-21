@@ -307,6 +307,7 @@ enum Kex {
     /// Our NEWKEYS is out; the client's is awaited.
     AwaitNewKeys {
         opener: PacketOpener,
+        compression: crate::compression::Compression,
     },
 }
 
@@ -340,6 +341,9 @@ pub struct ServerConnector {
     session_id: Option<Vec<u8>>,
     /// Non-key-exchange payloads written during a key exchange.
     deferred: Vec<Vec<u8>>,
+    /// The number of deferred payloads up to `SSH_MSG_USERAUTH_SUCCESS`, when it was sent during a key
+    /// exchange: delayed compression starts after them.
+    authenticated_after_deferred: Option<usize>,
     authenticated: bool,
     channels: BTreeMap<u32, Channel>,
     /// Bound `tcpip-forward` addresses and ports.
@@ -383,6 +387,7 @@ impl ServerConnector {
             initial_kex_done: false,
             session_id: None,
             deferred: Vec::new(),
+            authenticated_after_deferred: None,
             authenticated: false,
             channels: BTreeMap::new(),
             forwards: Vec::new(),
@@ -686,8 +691,8 @@ impl ServerConnector {
             encryption_algorithms_server_to_client: list(&algorithms.ciphers),
             mac_algorithms_client_to_server: list(&algorithms.macs),
             mac_algorithms_server_to_client: list(&algorithms.macs),
-            compression_algorithms_client_to_server: NameList::from(["none"]),
-            compression_algorithms_server_to_client: NameList::from(["none"]),
+            compression_algorithms_client_to_server: algorithms.compression_list(),
+            compression_algorithms_server_to_client: algorithms.compression_list(),
             languages_client_to_server: NameList::new(),
             languages_server_to_client: NameList::new(),
             first_kex_packet_follows: false,
@@ -1146,15 +1151,23 @@ impl ServerConnector {
                 let opener = PacketOpener::new(negotiated.client_to_server, &keys.client_to_server)?;
                 self.packets.send(&encode_vec(&reply)?, &mut self.output)?;
                 self.packets.send(&encode_vec(&Message::NewKeys)?, &mut self.output)?;
-                self.packets.set_sealer(sealer, self.strict_kex);
-                self.kex = Kex::AwaitNewKeys { opener };
+                self.packets
+                    .set_sealer(sealer, negotiated.compression_server_to_client, self.strict_kex);
+                self.kex = Kex::AwaitNewKeys {
+                    opener,
+                    compression: negotiated.compression_client_to_server,
+                };
                 Ok(())
             }
-            (Kex::AwaitNewKeys { opener }, Message::NewKeys) => {
-                self.packets.set_opener(opener, self.strict_kex);
+            (Kex::AwaitNewKeys { opener, compression }, Message::NewKeys) => {
+                self.packets.set_opener(opener, compression, self.strict_kex);
                 self.initial_kex_done = true;
-                for payload in core::mem::take(&mut self.deferred) {
+                let authenticated_after = self.authenticated_after_deferred.take();
+                for (index, payload) in core::mem::take(&mut self.deferred).into_iter().enumerate() {
                     self.packets.send(&payload, &mut self.output)?;
+                    if authenticated_after == Some(index + 1) {
+                        self.packets.authenticated();
+                    }
                 }
                 let ids: Vec<u32> = self.channels.keys().copied().collect();
                 for id in ids {
@@ -1287,8 +1300,7 @@ impl ServerConnector {
         };
         match method {
             Some(method) => {
-                self.authenticated = true;
-                self.send(&Message::UserauthSuccess)?;
+                self.send_auth_success()?;
                 if self.config.announce_host_keys {
                     let keys: Vec<&[u8]> = self.host_keys().map(UserKey::public_key_blob).collect();
                     self.send(&Message::GlobalRequest(GlobalRequest {
@@ -1493,13 +1505,24 @@ impl ServerConnector {
         hostkeys::encode_strings(&signatures)
     }
 
+    /// Sends `SSH_MSG_USERAUTH_SUCCESS`, after which delayed compression starts in both directions.
+    fn send_auth_success(&mut self) -> ConnectorResult<()> {
+        self.authenticated = true;
+        self.send(&Message::UserauthSuccess)?;
+        if self.kex_in_progress() {
+            self.authenticated_after_deferred = Some(self.deferred.len());
+        } else {
+            self.packets.authenticated();
+        }
+        Ok(())
+    }
+
     /// Delegate mode: accepts the login of the last [`ServerEvent::AuthRequest`].
     pub fn accept_auth(&mut self) -> ConnectorResult<()> {
         let (user, method) = self.pending_auth.take().ok_or(ConnectorError::InvalidState {
             reason: "no authentication request to answer",
         })?;
-        self.authenticated = true;
-        self.send(&Message::UserauthSuccess)?;
+        self.send_auth_success()?;
         self.events.push_back(ServerEvent::Authenticated {
             user,
             method: method.to_owned(),

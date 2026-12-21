@@ -117,3 +117,14 @@ async fn every_key_exchange_with_openssh() {
         assert_eq!(output, "ok\n", "{kex}");
     }
 }
+
+/// `zlib@openssh.com` with OpenSSH's client (`Compression yes`), through a transfer large enough to span
+/// many packets of one zlib stream.
+#[tokio::test]
+async fn compression_with_openssh() {
+    let Ok(ssh) = std::env::var("IRONSSH_TEST_OPENSSH") else {
+        return;
+    };
+    let output = run_ssh(&ssh, &["Compression=yes"], "flood 1048576").await;
+    assert_eq!(output.len(), 1 << 20);
+}

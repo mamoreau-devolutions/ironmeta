@@ -147,6 +147,30 @@ async fn remote_forwarding() {
     session.close().await.unwrap();
 }
 
+/// Post-quantum key exchange by default, and compression when asked for, through a transfer of many
+/// packets of one zlib stream.
+#[wasm_bindgen_test]
+async fn compression_and_post_quantum_key_exchange() {
+    let (Some(url), Some(user), Some(password)) = (
+        env("IRONSSH_WEB_TEST_FWD"),
+        env("IRONSSH_WEB_TEST_USER"),
+        env("IRONSSH_WEB_TEST_PASSWORD"),
+    ) else {
+        return;
+    };
+    let options = SshOptions::new(user)
+        .password(password)
+        .accept_any_host_key()
+        .compression();
+    let session = SshSession::connect(url, options).await.expect("connect");
+    assert_eq!(session.key_exchange().unwrap(), "mlkem768x25519-sha256");
+    assert_eq!(session.compression().unwrap(), "zlib@openssh.com");
+    let result = session.exec("flood 300000".to_owned()).await.unwrap();
+    assert_eq!(result.exit_status(), Some(0));
+    assert_eq!(result.stdout().len(), 300_000);
+    session.close().await.unwrap();
+}
+
 /// Host key rotation: the test server announces a second key.
 #[wasm_bindgen_test]
 async fn host_keys_after_login() {

@@ -28,6 +28,7 @@ pub struct SshOptions {
     host_key_fingerprints: Vec<Vec<u8>>,
     accept_any_host_key: bool,
     update_host_keys: bool,
+    compression: bool,
 }
 
 #[wasm_bindgen]
@@ -83,6 +84,13 @@ impl SshOptions {
         self.update_host_keys = true;
         self
     }
+
+    /// Compresses the traffic after the login (`zlib@openssh.com`, as OpenSSH's `Compression yes`) when the
+    /// server supports it: worth it on slow links, for text-heavy sessions.
+    pub fn compression(mut self) -> Self {
+        self.compression = true;
+        self
+    }
 }
 
 impl SshOptions {
@@ -108,6 +116,9 @@ impl SshOptions {
         };
         let mut config = Config::new(credentials, policy);
         config.update_host_keys = self.update_host_keys;
+        if self.compression {
+            config.algorithms.prefer_compression();
+        }
         if let Some((service_host, kdc_proxy_url)) = &self.kerberos {
             if !kdc_proxy_url.starts_with("https://") && !kdc_proxy_url.starts_with("http://") {
                 return Err(js_error("Kerberos in a browser needs a KDC proxy URL (https://...)"));
@@ -163,6 +174,24 @@ impl SshSession {
     #[wasm_bindgen(js_name = serverIdentification)]
     pub fn server_identification(&self) -> Result<String, JsValue> {
         Ok(self.client()?.info().server_identification.clone())
+    }
+
+    /// The negotiated key exchange method, such as `mlkem768x25519-sha256`.
+    #[wasm_bindgen(js_name = keyExchange)]
+    pub fn key_exchange(&self) -> Result<String, JsValue> {
+        Ok(self.client()?.info().negotiated.kex_name.clone())
+    }
+
+    /// The negotiated compression of the server's traffic: `none` or `zlib@openssh.com` (with
+    /// [`SshOptions::compression`]).
+    pub fn compression(&self) -> Result<String, JsValue> {
+        Ok(self
+            .client()?
+            .info()
+            .negotiated
+            .compression_server_to_client
+            .name()
+            .to_owned())
     }
 
     /// The SHA-256 fingerprint of the server's key blob, to keep for [`SshOptions::host_key_sha256`].

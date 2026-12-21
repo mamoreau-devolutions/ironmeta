@@ -568,8 +568,8 @@ impl ClientConnector {
             encryption_algorithms_server_to_client: list(&algorithms.ciphers),
             mac_algorithms_client_to_server: list(&algorithms.macs),
             mac_algorithms_server_to_client: list(&algorithms.macs),
-            compression_algorithms_client_to_server: NameList::from(["none"]),
-            compression_algorithms_server_to_client: NameList::from(["none"]),
+            compression_algorithms_client_to_server: algorithms.compression_list(),
+            compression_algorithms_server_to_client: algorithms.compression_list(),
             languages_client_to_server: NameList::new(),
             languages_server_to_client: NameList::new(),
             first_kex_packet_follows: false,
@@ -807,7 +807,8 @@ impl ClientConnector {
                 let sealer = PacketSealer::new(negotiated.client_to_server, &keys.client_to_server)?;
                 let opener = PacketOpener::new(negotiated.server_to_client, &keys.server_to_client)?;
                 self.packets.send(&encode_vec(&Message::NewKeys)?, &mut self.output)?;
-                self.packets.set_sealer(sealer, self.strict_kex);
+                self.packets
+                    .set_sealer(sealer, negotiated.compression_client_to_server, self.strict_kex);
                 if self.host_key.is_none() {
                     self.host_key = Some(host_key);
                 }
@@ -815,7 +816,8 @@ impl ClientConnector {
                 Ok(())
             }
             (KexState::AwaitNewKeys { negotiated, opener }, Message::NewKeys) => {
-                self.packets.set_opener(opener, self.strict_kex);
+                self.packets
+                    .set_opener(opener, negotiated.compression_server_to_client, self.strict_kex);
                 self.negotiated = Some(negotiated);
                 let first = !self.initial_kex_done;
                 self.initial_kex_done = true;
@@ -1068,6 +1070,8 @@ impl ClientConnector {
             return Err(ConnectorError::protocol("unexpected SSH_MSG_USERAUTH_SUCCESS"));
         }
         self.auth = AuthState::Done;
+        // Delayed compression starts with the next packet either way.
+        self.packets.authenticated();
         self.events.push_back(Event::Authenticated);
         Ok(())
     }

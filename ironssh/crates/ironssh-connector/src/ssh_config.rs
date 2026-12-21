@@ -119,6 +119,7 @@ enum Keyword {
     RekeyLimit,
     ConnectTimeout,
     GssapiAuthentication,
+    Compression,
     Tag,
 }
 
@@ -145,6 +146,7 @@ impl Keyword {
             "rekeylimit" => Self::RekeyLimit,
             "connecttimeout" => Self::ConnectTimeout,
             "gssapiauthentication" => Self::GssapiAuthentication,
+            "compression" => Self::Compression,
             "tag" => Self::Tag,
             _ => return None,
         })
@@ -190,6 +192,8 @@ pub struct HostConfig {
     pub preferred_authentications: Option<Vec<String>>,
     pub forward_agent: Option<bool>,
     pub gssapi_authentication: Option<bool>,
+    /// `Compression`: whether to ask for `zlib@openssh.com`.
+    pub compression: Option<bool>,
     /// Bytes; `None` for `default` or unset.
     pub rekey_limit: Option<u64>,
     /// Seconds.
@@ -461,6 +465,7 @@ impl SshConfig {
                 .map(|list| list.split(',').map(str::to_owned).collect()),
             forward_agent: flag(Keyword::ForwardAgent),
             gssapi_authentication: flag(Keyword::GssapiAuthentication),
+            compression: flag(Keyword::Compression),
             rekey_limit: word(Keyword::RekeyLimit).and_then(|limit| parse_size(&limit)),
             connect_timeout: number(Keyword::ConnectTimeout),
             host_name,
@@ -473,7 +478,7 @@ impl SshConfig {
 impl HostConfig {
     /// Applies the options that map onto `config`: the algorithm lists (keeping only the names this crate
     /// supports), `PreferredAuthentications` (with `GSSAPIAuthentication no` dropping `gssapi-with-mic`),
-    /// `ServerAliveInterval` / `ServerAliveCountMax` and `RekeyLimit`. Host name, port, user, keys, known hosts
+    /// `ServerAliveInterval` / `ServerAliveCountMax`, `RekeyLimit` and `Compression`. Host name, port, user, keys, known hosts
     /// files, jump hosts and agent forwarding are for the caller, which does the I/O.
     ///
     /// Fails if an algorithm list leaves nothing this crate supports.
@@ -512,6 +517,11 @@ impl HostConfig {
                 }
                 *list = updated;
             }
+        }
+        match self.compression {
+            Some(true) => algorithms.prefer_compression(),
+            Some(false) => algorithms.compression = vec![crate::compression::NONE.to_owned()],
+            None => {}
         }
         if let Some(preferred) = &self.preferred_authentications {
             let methods = [
@@ -865,6 +875,13 @@ Host *
         };
         no_gssapi.apply(&mut config).unwrap();
         assert!(!config.auth_methods.contains(&AuthMethodKind::GssapiWithMic));
+
+        let (compressed, _) = SshConfig::parse("Host *\n  Compression yes\n");
+        compressed.resolve("any").apply(&mut config).unwrap();
+        assert_eq!(config.algorithms.compression, ["zlib@openssh.com", "none"]);
+        let (plain, _) = SshConfig::parse("Host *\n  Compression no\n");
+        plain.resolve("any").apply(&mut config).unwrap();
+        assert_eq!(config.algorithms.compression, ["none"]);
     }
 
     #[test]

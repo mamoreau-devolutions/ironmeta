@@ -17,6 +17,8 @@ wasm-bindgen bindings, over a WebSocket to [Devolutions Gateway].
   is no local listener in a page. The other way, `forwardRemote(address, port)` and `forwardRemoteSocket(path)`
   make the server listen: `await listener.accept()` gives each connection as a channel for the page to answer
   (`peerAddress`, `peerPort`), and `listener.close()` stops it.
+- `compression()` asks for `zlib@openssh.com` after the login; `session.compression()` and
+  `session.keyExchange()` give what was negotiated (`mlkem768x25519-sha256` by default).
 - Host key rotation: `updateHostKeys()` asks the server for every key it holds after the login;
   `await session.hostKeysSha256()` gives their fingerprints, each proven, to keep in place of the old ones.
 

@@ -772,3 +772,35 @@ async fn every_key_exchange_the_server_offers() {
         );
     }
 }
+
+/// `zlib@openssh.com` against the server (OpenSSH's `Compression delayed`, its default): a command whose
+/// output spans many packets of one zlib stream. Skipped when the server does not offer it.
+#[tokio::test]
+async fn delayed_compression() {
+    let Some((server, mut config)) = setup() else {
+        return;
+    };
+    config.algorithms.compression = vec!["zlib@openssh.com".to_owned()];
+    let client = match connect(&server, config).await {
+        Ok(client) => client,
+        // The server does not offer it (`Compression no` in sshd_config).
+        Err(TokioError::Connector(ironssh_tokio::ConnectorError::NoCommonAlgorithm { .. })) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let negotiated = &client.info().negotiated;
+    assert_eq!(
+        (
+            negotiated.compression_client_to_server.name(),
+            negotiated.compression_server_to_client.name()
+        ),
+        ("zlib@openssh.com", "zlib@openssh.com")
+    );
+    // About 400 KB of repetitive text, a few KB on the wire.
+    let output = client
+        .exec("powershell -NoProfile -Command \"1..20000 | % { 'line of output' }\"")
+        .await
+        .expect("exec");
+    assert_eq!(output.exit_status, Some(0));
+    let lines = String::from_utf8_lossy(&output.stdout).lines().count();
+    assert_eq!(lines, 20000);
+}

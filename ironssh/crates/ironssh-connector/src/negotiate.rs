@@ -6,9 +6,8 @@ use ironssh_crypto::{CipherAlgorithm, DirectionAlgorithms, KexMethod, MacAlgorit
 use ironssh_pdu::kex::{EXT_INFO_S, KEX_STRICT_S};
 use ironssh_pdu::{KexInit, NameList};
 
+use crate::compression::Compression;
 use crate::{ConnectorError, ConnectorResult};
-
-const COMPRESSION_NONE: &str = "none";
 
 /// The algorithms a key exchange settled on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +17,8 @@ pub struct NegotiatedAlgorithms {
     pub host_key: String,
     pub client_to_server: DirectionAlgorithms,
     pub server_to_client: DirectionAlgorithms,
+    pub compression_client_to_server: Compression,
+    pub compression_server_to_client: Compression,
     /// Whether both sides announced the strict key exchange (sequence numbers reset at each `NEWKEYS`).
     pub strict_kex: bool,
     /// Whether the server accepts `SSH_MSG_EXT_INFO` from the client.
@@ -36,8 +37,6 @@ fn direction(
     ciphers_server: &NameList,
     macs_client: &NameList,
     macs_server: &NameList,
-    compression_server: &NameList,
-    direction: &'static str,
 ) -> ConnectorResult<DirectionAlgorithms> {
     let cipher = first_match(ciphers_client, ciphers_server, "cipher")?;
     let cipher = CipherAlgorithm::from_name(&cipher).ok_or(ConnectorError::NoCommonAlgorithm { category: "cipher" })?;
@@ -47,10 +46,12 @@ fn direction(
         let mac = first_match(macs_client, macs_server, "MAC")?;
         Some(MacAlgorithm::from_name(&mac).ok_or(ConnectorError::NoCommonAlgorithm { category: "MAC" })?)
     };
-    if !compression_server.contains(COMPRESSION_NONE) {
-        return Err(ConnectorError::NoCommonAlgorithm { category: direction });
-    }
     Ok(DirectionAlgorithms { cipher, mac })
+}
+
+fn compression(client: &NameList, server: &NameList, category: &'static str) -> ConnectorResult<Compression> {
+    let name = first_match(client, server, category)?;
+    Compression::from_name(&name).ok_or(ConnectorError::NoCommonAlgorithm { category })
 }
 
 /// Negotiates the algorithms from the client's and the server's `KEXINIT`.
@@ -69,14 +70,20 @@ pub(crate) fn negotiate(client: &KexInit, server: &KexInit) -> ConnectorResult<N
         &server.encryption_algorithms_client_to_server,
         &client.mac_algorithms_client_to_server,
         &server.mac_algorithms_client_to_server,
-        &server.compression_algorithms_client_to_server,
-        "client-to-server compression",
     )?;
     let server_to_client = direction(
         &client.encryption_algorithms_server_to_client,
         &server.encryption_algorithms_server_to_client,
         &client.mac_algorithms_server_to_client,
         &server.mac_algorithms_server_to_client,
+    )?;
+    let compression_client_to_server = compression(
+        &client.compression_algorithms_client_to_server,
+        &server.compression_algorithms_client_to_server,
+        "client-to-server compression",
+    )?;
+    let compression_server_to_client = compression(
+        &client.compression_algorithms_server_to_client,
         &server.compression_algorithms_server_to_client,
         "server-to-client compression",
     )?;
@@ -86,6 +93,8 @@ pub(crate) fn negotiate(client: &KexInit, server: &KexInit) -> ConnectorResult<N
         host_key,
         client_to_server,
         server_to_client,
+        compression_client_to_server,
+        compression_server_to_client,
         strict_kex: server.kex_algorithms.contains(KEX_STRICT_S),
         server_ext_info: server.kex_algorithms.contains(EXT_INFO_S),
     })

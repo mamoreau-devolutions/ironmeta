@@ -86,6 +86,8 @@ pub struct Algorithms {
     pub host_key: Vec<String>,
     pub ciphers: Vec<String>,
     pub macs: Vec<String>,
+    /// Compression methods, both directions: `none` first by default (see [`Self::prefer_compression`]).
+    pub compression: Vec<String>,
 }
 
 impl Default for Algorithms {
@@ -96,11 +98,25 @@ impl Default for Algorithms {
             host_key: owned(HOST_KEY_ALGORITHMS),
             ciphers: owned(CIPHERS),
             macs: owned(MACS),
+            compression: owned(crate::compression::COMPRESSION),
         }
     }
 }
 
 impl Algorithms {
+    /// Puts `zlib@openssh.com` first, as OpenSSH's `Compression yes`, keeping `none` as a fallback: the
+    /// traffic after the login is compressed when the peer supports it.
+    pub fn prefer_compression(&mut self) {
+        self.compression = [crate::compression::ZLIB_OPENSSH, crate::compression::NONE]
+            .iter()
+            .map(|&name| name.to_owned())
+            .collect();
+    }
+
+    pub(crate) fn compression_list(&self) -> NameList {
+        self.compression.iter().map(String::as_str).collect()
+    }
+
     pub(crate) fn kex_list(&self) -> NameList {
         self.kex
             .iter()

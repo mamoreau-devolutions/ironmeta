@@ -8,6 +8,12 @@ The sans-I/O SSH client sequence. Implemented so far:
   `@revoked`, and `@cert-authority` for host certificates, checked for host type, principal and validity;
   the host key types it lists are offered first, and the certificate algorithms when a CA covers the host), `NEWKEYS` and the switch to the packet ciphers of
   `ironssh-crypto`.
+- Compression ([RFC 4253] section 6.2): `zlib@openssh.com` (from the login on) and `zlib` (from the first
+  `NEWKEYS`), negotiated per direction, both sides, with flate2's pure-Rust miniz_oxide backend. One zlib
+  stream per direction and per set of keys, a sync flush per packet, and a payload that expands past 256 KiB
+  refused. `none` comes first by default; `Algorithms::prefer_compression` (or `Compression yes` in an
+  OpenSSH config) asks for `zlib@openssh.com`. Plain `zlib` is not offered unless listed. Checked against
+  OpenSSH for Windows 9.5 and OpenSSH 10.6's client.
 - Strict key exchange (`kex-strict-c-v00@openssh.com`), `ext-info-c` and the server's `server-sig-algs`
   ([RFC 8308]), rekeying started by either side.
 - OpenSSH client configuration files (`SshConfig`, `ssh_config(5)`): `Host` sections with wildcards and
@@ -15,7 +21,7 @@ The sans-I/O SSH client sequence. Implemented so far:
   `HostConfig` (host name, port, user, identity and certificate files, `ProxyJump`, known hosts files,
   keepalives, algorithm lists, ...), and `HostConfig::apply` sets what maps onto `Config` (algorithm lists
   with the `+` / `-` / `^` modifiers, `PreferredAuthentications`, `GSSAPIAuthentication`, keepalives,
-  `RekeyLimit`). `Include` is followed through a callback that loads the files (`parse_with_includes`, read in place as
+  `RekeyLimit`, `Compression`). `Include` is followed through a callback that loads the files (`parse_with_includes`, read in place as
   OpenSSH does, 16 levels deep at most); `Match` takes `all`, `host` (against
   the `HostName` set so far, as OpenSSH's does), `originalhost`, `user` and `localuser` (case-sensitive,
   against the users of a `MatchContext` given to `resolve_with`: the remote user is the caller's, else `User`
