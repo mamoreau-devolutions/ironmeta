@@ -69,6 +69,8 @@ struct Settings {
     spn: String,
     auth_level: AuthLevel,
     network: Arc<dyn NetworkClient + Send + Sync>,
+    /// The object resolver's port: 135, unless a test server listens elsewhere.
+    resolver_port: u16,
 }
 
 impl Settings {
@@ -106,6 +108,7 @@ impl DcomClient {
             credentials,
             auth_level: AuthLevel::PKT_PRIVACY,
             network: default_network_client(),
+            resolver_port: OBJECT_RESOLVER_PORT,
         })
     }
 
@@ -124,6 +127,7 @@ impl DcomClient {
             spn: self.settings.spn.clone(),
             auth_level: self.settings.auth_level,
             network: Arc::clone(&self.settings.network),
+            resolver_port: self.settings.resolver_port,
         };
         f(&mut settings);
         let period = self.pinger.period;
@@ -151,6 +155,13 @@ impl DcomClient {
     #[must_use]
     pub fn with_network_client(self, network: Arc<dyn NetworkClient + Send + Sync>) -> Self {
         self.rebuild(|s| s.network = network)
+    }
+
+    /// The port of the object resolver (by default 135), for a server that is not on it, such as ironmsrpc-server's
+    /// DCOM test server. The exporters' ports come from the bindings it returns. Call before activating.
+    #[must_use]
+    pub fn with_resolver_port(self, port: u16) -> Self {
+        self.rebuild(|s| s.resolver_port = port)
     }
 
     /// How often to ping the objects (by default [`PING_PERIOD`]). Call before activating.
@@ -241,7 +252,7 @@ impl DcomClient {
             .std()
             .ok_or_else(|| Error::protocol("only standard OBJREFs can be unmarshaled"))?;
         let binder = self.settings.binder(vec![IOBJECT_EXPORTER])?;
-        let resolver = RpcClient::connect_tcp(&self.settings.host, OBJECT_RESOLVER_PORT, binder).await?;
+        let resolver = RpcClient::connect_tcp(&self.settings.host, self.settings.resolver_port, binder).await?;
         let syntax = resolver.context(&IOBJECT_EXPORTER)?.syntax;
         let stub = ResolveOxid2Request::new(std.oxid).to_stub(syntax)?;
         let stub = resolver
@@ -268,7 +279,7 @@ impl DcomClient {
     /// `IActivation::RemoteActivation` on the object resolver: the raw activation result.
     pub async fn remote_activation(&self, clsid: Uuid, iids: Vec<Uuid>) -> Result<ActivationResult> {
         let binder = self.settings.binder(vec![IACTIVATION])?;
-        let resolver = RpcClient::connect_tcp(&self.settings.host, OBJECT_RESOLVER_PORT, binder).await?;
+        let resolver = RpcClient::connect_tcp(&self.settings.host, self.settings.resolver_port, binder).await?;
         let request = ActivationRequest::new(clsid, iids);
         let stub = request.to_remote_activation_stub(&orpc_this(), 0)?;
         let stub = resolver
@@ -290,7 +301,7 @@ impl DcomClient {
     /// `RemoteCreateInstance` on the object resolver: the raw activation result.
     pub async fn create_instance(&self, clsid: Uuid, iids: Vec<Uuid>) -> Result<ActivationResult> {
         let binder = self.settings.binder(vec![IREMOTE_SCM_ACTIVATOR])?;
-        let resolver = RpcClient::connect_tcp(&self.settings.host, OBJECT_RESOLVER_PORT, binder).await?;
+        let resolver = RpcClient::connect_tcp(&self.settings.host, self.settings.resolver_port, binder).await?;
         let stub = ActivationRequest::new(clsid, iids).to_stub(&orpc_this(), OPNUM_REMOTE_CREATE_INSTANCE)?;
         let stub = resolver
             .call(&IREMOTE_SCM_ACTIVATOR, OPNUM_REMOTE_CREATE_INSTANCE, None, &stub)
@@ -604,7 +615,7 @@ impl PingState {
             Some(client) => client,
             None => {
                 let binder = self.settings.binder(vec![IOBJECT_EXPORTER])?;
-                let client = RpcClient::connect_tcp(&self.settings.host, OBJECT_RESOLVER_PORT, binder).await?;
+                let client = RpcClient::connect_tcp(&self.settings.host, self.settings.resolver_port, binder).await?;
                 self.client.insert(client)
             }
         };

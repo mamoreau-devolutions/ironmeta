@@ -1470,6 +1470,7 @@ dependencies = [
  "ironmsrpc-dcom",
  "ironmsrpc-ndr",
  "ironmsrpc-pdu",
+ "ironmsrpc-server",
  "ironsmb-tokio",
  "picky",
  "rustls",
