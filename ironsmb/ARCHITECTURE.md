@@ -157,7 +157,10 @@ the read caching of the directory's leases, except the one the changing open nam
 reclaimed, broken or expired. Sessions live in a fifth table, as multichannel binds them to more than one
 connection: a connection works on them while it handles a frame, and each open records the connection that
 holds its locks and oplock, which another channel takes over when that connection ends. Named pipes of `IPC$` are pluggable (`ServerConfig::with_pipe`, a `PipeHandler` per open, message mode):
-`srvsvc` is built in, `EchoPipe` serves tests. It negotiates
+`srvsvc` is built in, `EchoPipe` serves tests. A READ on a pipe with no message gets an interim response and
+waits in the connection's pending pipe reads, which the loop completes once the handler has a message (after
+the client's next write, for request/response RPC), on CANCEL, or with `STATUS_PIPE_BROKEN` when the handle
+closes. It negotiates
 every dialect (with configurable signing algorithms, ciphers and compression algorithms), authenticates users with the sspi-rs
 Negotiate acceptor (NTLM), signs and encrypts per session or per share, and serves directories with
 `std::fs`, confining paths to the share. It exists so the client can be tested end to end in CI without a

@@ -75,3 +75,56 @@ async fn unknown_pipe() {
         .expect_err("not served");
     assert_eq!(error.status(), Some(NtStatus::OBJECT_NAME_NOT_FOUND));
 }
+
+/// A READ on a pipe with no message yet waits for one ([MS-SMB2] 3.3.5.12), as a blocking-mode pipe does on
+/// Windows: an RPC client that reads while it writes gets the answer of its next write. CANCEL ends the wait.
+#[tokio::test]
+async fn pipe_read_waits_for_a_message() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use ironsmb_server::{EchoPipe, PipeFactory};
+
+    let fixture = Fixture::with_config(|config| {
+        let echo: PipeFactory = Arc::new(|| Box::new(EchoPipe::default()));
+        config.with_pipe("echo", echo)
+    })
+    .await;
+    for encryption in [EncryptionMode::Disabled, EncryptionMode::Required] {
+        let config = ClientConfig {
+            encryption,
+            ..ClientConfig::default()
+        };
+        let session = fixture.session(config).await;
+        let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+        let pipe = Arc::new(
+            ipc.open("echo", &OpenOptions::new().read(true).write(true))
+                .await
+                .expect("open the pipe"),
+        );
+
+        // The read goes first and waits.
+        let reader = {
+            let pipe = Arc::clone(&pipe);
+            tokio::spawn(async move { pipe.read_at(0, 4096).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!reader.is_finished(), "the read did not wait");
+        pipe.write_at(0, b"request").await.expect("write");
+        let answer = tokio::time::timeout(Duration::from_secs(10), reader)
+            .await
+            .expect("the read completes after the write")
+            .expect("task")
+            .expect("read");
+        assert_eq!(answer, b"request", "{encryption:?}");
+
+        // A waiting read that is dropped is cancelled; the pipe goes on.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), pipe.read_at(0, 4096))
+                .await
+                .is_err()
+        );
+        pipe.write_at(0, b"again").await.expect("write");
+        assert_eq!(pipe.read_at(0, 4096).await.expect("read"), b"again");
+    }
+}

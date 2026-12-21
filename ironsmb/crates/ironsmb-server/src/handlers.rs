@@ -42,8 +42,8 @@ use tracing::{debug, info, warn};
 use crate::auth::{Acceptor, AuthStep};
 use crate::config::Share;
 use crate::connection::{
-    Binding, Connection, Fail, HandlerResult, Negotiated, Open, PendingLock, PendingNotify, Reply, Search, Session,
-    TreeConnect,
+    Binding, Connection, Fail, HandlerResult, Negotiated, Open, PendingLock, PendingNotify, PendingPipeRead, Reply,
+    Search, Session, TreeConnect,
 };
 use crate::durable::{DurableInfo, DurableTable, Parked, next_file_id};
 use crate::fs::{self as sfs, Attributes, CLUSTER_SIZE, status_from_io};
@@ -1357,7 +1357,9 @@ impl Connection {
         Ok(Reply::ok(ResponseBody::Flush))
     }
 
-    pub(crate) fn read(&mut self, session_id: u64, tree_id: u32, request: &ReadRequest) -> HandlerResult {
+    pub(crate) fn read(&mut self, header: &Header, encrypted: bool, request: &ReadRequest) -> HandlerResult {
+        let (session_id, tree_id) = (header.session_id, header.tree_id);
+        let in_compound = self.in_compound;
         let locks = Arc::clone(&self.locks);
         let max_io = self.negotiated()?.max_io;
         if request.length > max_io {
@@ -1371,19 +1373,21 @@ impl Connection {
             return Err(NtStatus::ACCESS_DENIED.into());
         }
         if let Some(pipe) = open.pipe.as_mut() {
-            let (data, more) = pipe.read(request.length as usize).ok_or(NtStatus::PIPE_EMPTY)?;
-            let status = if more {
-                NtStatus::BUFFER_OVERFLOW
-            } else {
-                NtStatus::SUCCESS
-            };
-            return Ok(Reply::with_status(
-                status,
-                ResponseBody::Read(ReadResponse {
-                    data_remaining: 0,
-                    data,
-                }),
-            ));
+            if let Some((data, more)) = pipe.read(request.length as usize) {
+                let (status, body) = pipe_read_response(data, more);
+                return Ok(Reply::with_status(status, body));
+            }
+            // Nothing to read yet: the READ waits for a message, as on a blocking-mode pipe ([MS-SMB2]
+            // 3.3.5.12, [MS-FSCC] 2.1.2.x). Inside a compound it fails at once.
+            if in_compound {
+                return Err(NtStatus::PIPE_EMPTY.into());
+            }
+            let (pending, reply) = self.go_async(header, Command::Read, request.file_id, encrypted);
+            self.pending_pipe_reads.push(PendingPipeRead {
+                request: pending,
+                length: request.length,
+            });
+            return Ok(reply);
         }
         let owner = Owner {
             connection: open.owner,
@@ -2320,4 +2324,20 @@ pub(crate) fn notify_response(watch: &mut Watch, output_buffer_length: u32) -> (
             ResponseBody::ChangeNotify(OutputBufferResponse::default()),
         ),
     }
+}
+
+/// The response to a READ on a pipe: `STATUS_BUFFER_OVERFLOW` when the message has more.
+pub(crate) fn pipe_read_response(data: Vec<u8>, more: bool) -> (NtStatus, ResponseBody) {
+    let status = if more {
+        NtStatus::BUFFER_OVERFLOW
+    } else {
+        NtStatus::SUCCESS
+    };
+    (
+        status,
+        ResponseBody::Read(ReadResponse {
+            data_remaining: 0,
+            data,
+        }),
+    )
 }

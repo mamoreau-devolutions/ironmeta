@@ -127,6 +127,12 @@ pub(crate) struct PendingCreate {
     pub(crate) deadline: Instant,
 }
 
+/// A READ on a named pipe with no message yet: it waits for one, as a blocking-mode pipe read does on Windows.
+pub(crate) struct PendingPipeRead {
+    pub(crate) request: AsyncRequest,
+    pub(crate) length: u32,
+}
+
 /// A CHANGE_NOTIFY request waiting for changes.
 pub(crate) struct PendingNotify {
     pub(crate) request: AsyncRequest,
@@ -322,6 +328,7 @@ pub(crate) struct Connection {
     pub(crate) pending_locks: Vec<PendingLock>,
     pub(crate) changes: ChangeHub,
     pub(crate) pending_notifies: Vec<PendingNotify>,
+    pub(crate) pending_pipe_reads: Vec<PendingPipeRead>,
     pub(crate) oplocks: Arc<OplockTable>,
     pub(crate) pending_creates: Vec<PendingCreate>,
     pub(crate) durable: Arc<DurableTable>,
@@ -483,6 +490,7 @@ impl Connection {
             pending_locks: Vec::new(),
             changes,
             pending_notifies: Vec::new(),
+            pending_pipe_reads: Vec::new(),
             next_async_id: 1,
             in_compound: false,
             config,
@@ -567,6 +575,7 @@ impl Connection {
     fn complete_pending(&mut self) -> Result<Vec<Vec<u8>>, Disconnect> {
         let mut frames = self.retry_pending_locks()?;
         frames.extend(self.complete_notifies()?);
+        frames.extend(self.complete_pipe_reads()?);
         frames.extend(self.retry_pending_creates()?);
         Ok(frames)
     }
@@ -703,6 +712,37 @@ impl Connection {
         Ok(frames)
     }
 
+    /// Answers the pending pipe READs whose pipe has a message now (after a write to it, say), and those whose
+    /// handle was closed (`STATUS_PIPE_BROKEN`).
+    fn complete_pipe_reads(&mut self) -> Result<Vec<Vec<u8>>, Disconnect> {
+        let mut frames = Vec::new();
+        let mut index = 0;
+        while index < self.pending_pipe_reads.len() {
+            let PendingPipeRead { request, length } = self.pending_pipe_reads[index];
+            let pipe = self
+                .sessions
+                .get_mut(&request.session_id)
+                .and_then(|s| s.opens.get_mut(&request.file_id.volatile))
+                .and_then(|open| open.pipe.as_mut());
+            let (status, body) = match pipe {
+                None => (NtStatus::PIPE_BROKEN, ResponseBody::Error(ErrorResponse::default())),
+                Some(pipe) => match pipe.read(length as usize) {
+                    Some((data, more)) => crate::handlers::pipe_read_response(data, more),
+                    None => {
+                        index += 1;
+                        continue;
+                    }
+                },
+            };
+            self.pending_pipe_reads.remove(index);
+            debug!(async_id = request.async_id, %status, "pipe read completed");
+            if let Some(frame) = self.complete_async(&request, status, body)? {
+                frames.push(frame);
+            }
+        }
+        Ok(frames)
+    }
+
     /// Grants the pending locks whose range is now free (and cancels those whose open is gone); returns the
     /// response frames.
     fn retry_pending_locks(&mut self) -> Result<Vec<Vec<u8>>, Disconnect> {
@@ -795,6 +835,8 @@ impl Connection {
             self.pending_locks.remove(position).request
         } else if let Some(position) = self.pending_notifies.iter().position(|p| matches(&p.request)) {
             self.pending_notifies.remove(position).request
+        } else if let Some(position) = self.pending_pipe_reads.iter().position(|p| matches(&p.request)) {
+            self.pending_pipe_reads.remove(position).request
         } else if let Some(position) = self.pending_creates.iter().position(|p| matches(&p.request)) {
             self.pending_creates.remove(position).request
         } else {
@@ -1210,7 +1252,7 @@ impl Connection {
             RequestBody::Flush(request) => self.flush(sid, tid, file_id(request.file_id)),
             RequestBody::Read(mut request) => {
                 request.file_id = file_id(request.file_id);
-                self.read(sid, tid, &request)
+                self.read(header, encrypted, &request)
             }
             RequestBody::Write(mut request) => {
                 request.file_id = file_id(request.file_id);
