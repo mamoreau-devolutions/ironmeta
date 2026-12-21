@@ -109,7 +109,9 @@ impl<S: AsyncRead + Send + 'static> TransportReader for StreamReader<S> {
 
 impl<S: AsyncWrite + Send + 'static> TransportWriter for StreamWriter<S> {
     async fn send(&mut self, pdu: &[u8]) -> Result<()> {
+        // Flushed: over a buffered stream (TLS, a WebSocket) the PDU would otherwise wait for the next one.
         self.0.write_all(pdu).await?;
+        self.0.flush().await?;
         Ok(())
     }
 
@@ -270,5 +272,22 @@ mod tests {
         bad[8..10].copy_from_slice(&8u16.to_le_bytes());
         server.write_all(&bad).await.unwrap();
         assert!(matches!(transport.receive().await, Err(Error::Protocol(_))));
+    }
+
+    /// Each PDU reaches the peer when sent, even over a buffering stream (TLS, a gateway's WebSocket): nothing
+    /// else is written after it, so an unflushed PDU would never arrive.
+    #[tokio::test]
+    async fn sent_pdus_are_flushed() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (_reader, mut writer) = StreamTransport::new(tokio::io::BufWriter::new(client)).split();
+        let (mut peer, _peer_writer) = StreamTransport::new(server).split();
+        for len in [24, 40] {
+            let sent = pdu(len, 0x5A);
+            writer.send(&sent).await.unwrap();
+            let received = tokio::time::timeout(std::time::Duration::from_secs(5), peer.receive())
+                .await
+                .expect("the PDU was left in the buffer");
+            assert_eq!(received.unwrap(), sent);
+        }
     }
 }

@@ -40,6 +40,7 @@ where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     stream.write_all(LEGACY_SERVER_RESPONSE).await?;
+    stream.flush().await?;
     Ok(StreamTransport::new(stream))
 }
 
@@ -90,6 +91,7 @@ impl HttpChannels {
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         stream.write_all(LEGACY_SERVER_RESPONSE).await?;
+        stream.flush().await?;
         let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_pdu(&mut stream))
             .await
             .map_err(|_| Error::protocol("no RTS PDU on the ncacn_http connection"))??;
@@ -181,6 +183,7 @@ impl HttpChannels {
             ],
         );
         out_writer.write_all(&c1.encode()).await?;
+        out_writer.flush().await?;
         let b3 = RtsPdu::new(
             rts::flags::NONE,
             vec![
@@ -189,6 +192,7 @@ impl HttpChannels {
             ],
         );
         in_writer.write_all(&b3.encode()).await?;
+        in_writer.flush().await?;
         // The client sends only flow control acknowledgments on the OUT connection.
         tokio::spawn(drain(out_reader));
         tracing::debug!(%connection, "ncacn_http virtual connection established");
@@ -277,6 +281,7 @@ impl core::fmt::Debug for HttpServerWriter {
 impl TransportWriter for HttpServerWriter {
     async fn send(&mut self, pdu: &[u8]) -> Result<()> {
         self.out_channel.write_all(pdu).await?;
+        self.out_channel.flush().await?;
         Ok(())
     }
 

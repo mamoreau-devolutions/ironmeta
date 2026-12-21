@@ -167,11 +167,13 @@ impl HttpTransport {
         let mut out_request = options.request("RPC_OUT_DATA", 76);
         out_request.extend_from_slice(&RtsPdu::conn_a1(connection, out_cookie, RECEIVE_WINDOW).encode());
         out_write.write_all(&out_request).await?;
+        out_write.flush().await?;
         let mut in_request = options.request("RPC_IN_DATA", CHANNEL_LIFETIME);
         in_request.extend_from_slice(
             &RtsPdu::conn_b1(connection, in_cookie, CHANNEL_LIFETIME, KEEPALIVE, new_cid()).encode(),
         );
         in_write.write_all(&in_request).await?;
+        in_write.flush().await?;
 
         read_http_response(&mut out_read).await?;
         read_rts(&mut out_read, "CONN/A3").await?;
@@ -216,6 +218,7 @@ impl HttpTransport {
         out_write
             .write_all(&RtsPdu::conn_a2(connection, out_cookie, CHANNEL_LIFETIME, RECEIVE_WINDOW).encode())
             .await?;
+        out_write.flush().await?;
         in_write
             .write_all(
                 &RtsPdu::conn_b2(
@@ -229,6 +232,7 @@ impl HttpTransport {
                 .encode(),
             )
             .await?;
+        in_write.flush().await?;
         let c1 = read_rts(&mut out_read, "CONN/C1").await?;
         if c1.commands.len() != 3 {
             return Err(Error::protocol("unexpected RTS PDU instead of CONN/C1"));
@@ -342,7 +346,9 @@ impl HttpReader {
             bytes_received = self.received,
             "flow control acknowledgment of the OUT channel"
         );
-        self.acks.writer.lock().await.write_all(&pdu.encode()).await?;
+        let mut writer = self.acks.writer.lock().await;
+        writer.write_all(&pdu.encode()).await?;
+        writer.flush().await?;
         Ok(())
     }
 }
@@ -378,7 +384,9 @@ impl TransportWriter for HttpWriter {
             }
             *remaining -= len;
         }
-        self.in_channel.lock().await.write_all(pdu).await?;
+        let mut in_channel = self.in_channel.lock().await;
+        in_channel.write_all(pdu).await?;
+        in_channel.flush().await?;
         Ok(())
     }
 
