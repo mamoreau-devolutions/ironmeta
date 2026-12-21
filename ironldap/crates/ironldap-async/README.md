@@ -9,7 +9,9 @@ KDC reached through an `AsyncNetworkClient` (a KDC proxy) instead of blocking so
   what the handles queued, reads what arrived and queues each message for its request (by message ID), and a
   request that gets its message wakes the others so that one of them watches the transport. So a change
   notification search (`start_search`, `next_response`, `abandon`) runs on one handle while the others run
-  operations. The client is not `Send`. A bind changes the identity of every handle; `unbind` needs the last
+  operations. A request may hold `MAX_UNREAD_BYTES` (16 MiB, `set_max_unread`) of responses it has not read:
+  past it, it is abandoned and its next read fails; the request reading the transport lets the others catch up
+  before that. The client is not `Send`. A bind changes the identity of every handle; `unbind` needs the last
   handle, and `start_tls`, `map_stream` and `into_inner` panic when other handles exist.
 
 - `Client::new(stream)` on any `AsyncRead + AsyncWrite` stream: a TCP or TLS stream, or a WebSocket to Devolutions

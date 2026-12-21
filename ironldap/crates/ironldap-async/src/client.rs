@@ -88,6 +88,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         }
     }
 
+    /// Sets the most a request may have received and not read ([`MAX_UNREAD_BYTES`](crate::MAX_UNREAD_BYTES) by default), for every handle
+    /// of the connection: past it, the request is abandoned and its next read fails. A request being read never
+    /// gets near it (the reader of the transport lets it catch up); one nobody reads, such as a forgotten change
+    /// notification search, does.
+    pub fn set_max_unread(&self, bytes: usize) {
+        self.mux.borrow_mut().max_unread = bytes;
+    }
+
     /// How many handles share the connection (this one included).
     pub fn handles(&self) -> usize {
         Rc::strong_count(&self.mux)

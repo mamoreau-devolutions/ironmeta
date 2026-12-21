@@ -20,10 +20,22 @@ use crate::{Error, Result};
 /// The largest LDAP message accepted: 64 MiB.
 const MAX_MESSAGE_LEN: usize = 64 * 1024 * 1024;
 
-/// What a request received and has not read yet, and who waits for it.
+/// The most a request may have received and not read by default (its encoded messages): past it, the request is abandoned
+/// and its next read fails, rather than the memory of a request nobody reads (a change notification search)
+/// growing without end.
+pub const MAX_UNREAD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Once another request has this much unread (or half the connection's limit), the request reading the transport
+/// lets it run before reading on.
+const YIELD_BYTES: usize = 256 * 1024;
+
+/// What a request received and has not read yet (with its encoded size), and who waits for it.
 #[derive(Debug, Default)]
 struct Route {
-    queue: VecDeque<LdapMessage>,
+    queue: VecDeque<(LdapMessage, usize)>,
+    unread: usize,
+    /// Set once it received more than the connection's limit unread: it was abandoned.
+    overflowed: bool,
     waker: Option<Waker>,
 }
 
@@ -44,6 +56,8 @@ pub(crate) struct Mux<S> {
     outgoing: VecDeque<Vec<u8>>,
     written: usize,
     unflushed: bool,
+    /// The most a request may have received and not read.
+    pub(crate) max_unread: usize,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
@@ -59,6 +73,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
             outgoing: VecDeque::new(),
             written: 0,
             unflushed: false,
+            max_unread: MAX_UNREAD_BYTES,
         }
     }
 
@@ -75,6 +90,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
             outgoing: self.outgoing,
             written: self.written,
             unflushed: self.unflushed,
+            max_unread: self.max_unread,
         }
     }
 
@@ -177,7 +193,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
             let Some(route) = self.routes.get_mut(&id) else {
                 return Poll::Ready(Err(Error::Protocol(format!("no request {id} is outstanding"))));
             };
-            if let Some(message) = route.queue.pop_front() {
+            if route.overflowed {
+                self.routes.remove(&id);
+                self.wake_others(id);
+                return Poll::Ready(Err(Error::Protocol(format!(
+                    "request {id} received more than {} bytes not read: it was abandoned",
+                    self.max_unread
+                ))));
+            }
+            if let Some((message, len)) = route.queue.pop_front() {
+                route.unread -= len;
                 // This request may have been watching the transport: hand it over.
                 self.wake_others(id);
                 return Poll::Ready(Ok(message));
@@ -189,8 +214,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
                 return Poll::Ready(Err(error));
             }
             match self.next_message() {
-                Ok(Some(message)) => {
-                    self.dispatch(message);
+                Ok(Some((message, len))) => {
+                    let other = message.message_id;
+                    self.dispatch(message, len);
+                    if other != id
+                        && self
+                            .routes
+                            .get(&other)
+                            .is_some_and(|route| route.unread > YIELD_BYTES.min(self.max_unread / 2))
+                    {
+                        // Its request reads it before this one reads on (it was woken).
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
                     continue;
                 }
                 Ok(None) => {}
@@ -226,16 +262,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
     }
 
     /// Queues a message for its request; a notice of disconnection ends the connection.
-    fn dispatch(&mut self, message: LdapMessage) {
+    fn dispatch(&mut self, message: LdapMessage, len: usize) {
         if message.is_unsolicited() {
             let reason = disconnection_reason(&message);
             self.fail(reason);
             return;
         }
-        match self.routes.get_mut(&message.message_id) {
+        let id = message.message_id;
+        match self.routes.get_mut(&id) {
+            Some(route) if route.overflowed => {}
             Some(route) => {
-                route.queue.push_back(message);
-                if let Some(waker) = route.waker.take() {
+                route.unread += len;
+                if route.unread > self.max_unread {
+                    route.overflowed = true;
+                    route.queue.clear();
+                    route.unread = 0;
+                    let abandon = ProtocolOp::AbandonRequest(ironldap_pdu::AbandonRequest { message_id: id });
+                    if let Err(error) = self.enqueue(abandon, Vec::new(), false) {
+                        tracing::debug!(%error, "abandoning a request nobody reads");
+                    }
+                } else {
+                    route.queue.push_back((message, len));
+                }
+                if let Some(route) = self.routes.get_mut(&id)
+                    && let Some(waker) = route.waker.take()
+                {
                     waker.wake();
                 }
             }
@@ -259,8 +310,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
         }
     }
 
-    /// Decodes the next complete message, if the buffers hold one.
-    fn next_message(&mut self) -> Result<Option<LdapMessage>> {
+    /// Decodes the next complete message and its encoded length, if the buffers hold one.
+    fn next_message(&mut self) -> Result<Option<(LdapMessage, usize)>> {
         loop {
             match message_len(&self.plain) {
                 Ok(len) if len > MAX_MESSAGE_LEN => {
@@ -269,7 +320,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
                 Ok(len) if self.plain.len() >= len => {
                     let message = decode_exact(self.plain.get(..len).unwrap_or_default())?;
                     self.plain.drain(..len);
-                    return Ok(Some(message));
+                    return Ok(Some((message, len)));
                 }
                 Ok(_) => {}
                 Err(e) if e.is_incomplete() => {}

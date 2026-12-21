@@ -132,3 +132,54 @@ async fn concurrent_requests_and_a_dropped_one() {
     watch.abandon(id).await.unwrap();
     assert_eq!(b.search(all_users(), Vec::new()).await.unwrap().entries.len(), USERS);
 }
+
+#[tokio::test]
+async fn unread_responses_are_bounded() {
+    let mut watcher = sealed().await;
+    let mut client = watcher.new_handle();
+    client.set_max_unread(256);
+    let request = SearchRequest::new(users(), SearchScope::SingleLevel, Filter::present("objectClass"))
+        .with_attributes(["description"]);
+    let notification = Control::from_value(&Notification, true).unwrap();
+    let id = watcher.start_search(request, vec![notification]).await.unwrap();
+
+    // A search larger than the limit, while the watch waits on the transport: read as it comes, it completes.
+    let everything = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::present("objectClass"));
+    let (waited, found) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(300), watcher.next_response(id)),
+        client.search(everything, Vec::new())
+    );
+    assert!(waited.is_err());
+    let found = found.unwrap();
+    let size: usize = found
+        .entries
+        .iter()
+        .map(|entry| {
+            entry.object_name.len()
+                + entry
+                    .attributes
+                    .iter()
+                    .flat_map(|a| &a.values)
+                    .map(Vec::len)
+                    .sum::<usize>()
+        })
+        .sum();
+    assert!(size > 256, "{size}");
+
+    // Changes nobody reads: past the limit, the watch is abandoned and the other handle goes on.
+    for round in 0..4 {
+        for i in 0..USERS {
+            let text = format!("round {round} {}", "x".repeat(64));
+            client
+                .modify(describe(format!("CN=User{i},{}", users()), &text), Vec::new())
+                .await
+                .unwrap();
+        }
+    }
+    let error = watcher.next_response(id).await.unwrap_err();
+    assert!(error.to_string().contains("abandoned"), "{error}");
+    assert_eq!(
+        client.search(all_users(), Vec::new()).await.unwrap().entries.len(),
+        USERS
+    );
+}

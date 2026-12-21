@@ -1,5 +1,7 @@
 //! The JavaScript-facing API.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures_util::io::{AsyncReadExt as _, AsyncWriteExt};
@@ -198,7 +200,10 @@ impl LdapOptions {
 /// `.../jet/fwd/tls/{id}?token=...` for LDAPS), or any WebSocket that carries the LDAP byte stream.
 #[wasm_bindgen]
 pub struct LdapSession {
-    client: Option<Client<Transport>>,
+    /// The session's handle on the connection; each call runs on a handle of its own, so calls run at once.
+    client: RefCell<Option<Handle>>,
+    /// Set once the session closed: the last handle to go unbinds and closes the connection.
+    closing: Rc<Cell<bool>>,
     /// Whether the connection is TLS (from the gateway, or StartTLS), for the binds on it.
     tls: bool,
     /// The `tls-server-end-point` channel bindings of a StartTLS connection.
@@ -255,8 +260,13 @@ impl LdapSession {
             close(client.into_inner()).await;
             return Err(error);
         }
+        let closing = Rc::new(Cell::new(false));
         Ok(Self {
-            client: Some(client),
+            client: RefCell::new(Some(Handle {
+                client,
+                closing: Rc::clone(&closing),
+            })),
+            closing,
             tls,
             certificate_hash: hash,
         })
@@ -267,31 +277,40 @@ impl LdapSession {
     /// bind, the promise rejects and the connection is anonymous and without security layer, as Active Directory
     /// leaves it. Active Directory takes a new SASL bind on a connection with a security layer only when its
     /// rootDSE lists `LDAP_CAP_ACTIVE_DIRECTORY_LDAP_INTEG_OID`.
-    pub async fn rebind(&mut self, options: LdapOptions) -> Result<(), JsValue> {
+    pub async fn rebind(&self, options: LdapOptions) -> Result<(), JsValue> {
         let bind = options.bind(self.tls, self.certificate_hash.as_deref())?;
         self.client()?.bind(bind, &FetchNetworkClient).await.map_err(js_error)?;
         Ok(())
     }
 
-    fn client(&mut self) -> Result<&mut Client<Transport>, JsValue> {
-        self.client.as_mut().ok_or_else(|| js_error("the session is closed"))
+    /// A handle of this call's own on the connection.
+    fn client(&self) -> Result<Handle, JsValue> {
+        let own = self.client.borrow();
+        let own = own.as_ref().ok_or_else(|| js_error("the session is closed"))?;
+        Ok(Handle {
+            client: own.client.new_handle(),
+            closing: Rc::clone(&self.closing),
+        })
     }
 
     /// Whether every message is signed and sealed by the bind's SASL security layer.
     #[wasm_bindgen(js_name = hasSecurityLayer)]
     pub fn has_security_layer(&self) -> bool {
-        self.client.as_ref().is_some_and(Client::has_sasl_layer)
+        self.client
+            .borrow()
+            .as_ref()
+            .is_some_and(|own| own.client.has_sasl_layer())
     }
 
     /// The identity the server sees: `u:DOMAIN\user`, `dn:...` or empty.
     #[wasm_bindgen(js_name = whoAmI)]
-    pub async fn who_am_i(&mut self) -> Result<String, JsValue> {
+    pub async fn who_am_i(&self) -> Result<String, JsValue> {
         self.client()?.who_am_i().await.map_err(js_error)
     }
 
     /// The rootDSE, as an entry (`{ dn, attributes }`).
     #[wasm_bindgen(js_name = rootDse)]
-    pub async fn root_dse(&mut self) -> Result<JsValue, JsValue> {
+    pub async fn root_dse(&self) -> Result<JsValue, JsValue> {
         let result = self
             .client()?
             .search(ironldap_connector::RootDse::request(), Vec::new())
@@ -308,7 +327,7 @@ impl LdapSession {
     /// `{ dn, attributes: { name: [value, ...] } }`, each value a string, or a `Uint8Array` when it is not UTF-8
     /// (`objectSid`, `objectGUID`). With `pageSize`, reads every page of a paged search.
     pub async fn search(
-        &mut self,
+        &self,
         base: String,
         scope: String,
         filter: String,
@@ -316,7 +335,7 @@ impl LdapSession {
         page_size: Option<u32>,
     ) -> Result<Array, JsValue> {
         let request = search_request(base, &scope, &filter, attributes)?;
-        let client = self.client()?;
+        let mut client = self.client()?;
         let result = match page_size {
             Some(size) => client.search_paged(request, Vec::new(), size).await,
             None => client.search(request, Vec::new()).await,
@@ -330,7 +349,7 @@ impl LdapSession {
     /// view.
     #[wasm_bindgen(js_name = searchWith)]
     pub async fn search_with(
-        &mut self,
+        &self,
         base: String,
         scope: String,
         filter: String,
@@ -342,7 +361,7 @@ impl LdapSession {
         }
         let request = options.apply(search_request(base, &scope, &filter, attributes)?);
         let controls = options.controls().map_err(js_error)?;
-        let client = self.client()?;
+        let mut client = self.client()?;
         let result = match options.page_size {
             Some(size) => client.search_paged(request, controls, size).await,
             None => client.search(request, controls).await,
@@ -370,7 +389,7 @@ impl LdapSession {
     /// Directory's DirSync control; `flags` as in `LDAP_SERVER_DIRSYNC_OID` (1: object security, 0x800: ancestors
     /// first, 0x80000000: incremental values). Returns `{ entries, cookie }`; give `cookie` to the next call.
     pub async fn dirsync(
-        &mut self,
+        &self,
         base: String,
         filter: String,
         attributes: Vec<String>,
@@ -393,7 +412,7 @@ impl LdapSession {
     /// Every value of `attribute` of `dn`, through ranged retrieval (the members of a group larger than the
     /// server's `MaxValRange`).
     #[wasm_bindgen(js_name = readAllValues)]
-    pub async fn read_all_values(&mut self, dn: String, attribute: String) -> Result<Array, JsValue> {
+    pub async fn read_all_values(&self, dn: String, attribute: String) -> Result<Array, JsValue> {
         let values = self
             .client()?
             .read_all_values(&dn, &attribute, None)
@@ -405,12 +424,7 @@ impl LdapSession {
     /// Changes the password of `dn` in Active Directory, knowing the old one. The connection must be encrypted
     /// (TLS, or a sealing SASL bind).
     #[wasm_bindgen(js_name = changePassword)]
-    pub async fn change_password(
-        &mut self,
-        dn: String,
-        old_password: String,
-        new_password: String,
-    ) -> Result<(), JsValue> {
+    pub async fn change_password(&self, dn: String, old_password: String, new_password: String) -> Result<(), JsValue> {
         self.client()?
             .change_password(&dn, &old_password, &new_password)
             .await
@@ -420,12 +434,7 @@ impl LdapSession {
     /// Resets the password of `dn` in Active Directory (the "Reset Password" right); with `enforceHistory`, the
     /// password history applies as to a change (`LDAP_SERVER_POLICY_HINTS_OID`).
     #[wasm_bindgen(js_name = resetPassword)]
-    pub async fn reset_password(
-        &mut self,
-        dn: String,
-        new_password: String,
-        enforce_history: bool,
-    ) -> Result<(), JsValue> {
+    pub async fn reset_password(&self, dn: String, new_password: String, enforce_history: bool) -> Result<(), JsValue> {
         let controls = if enforce_history {
             vec![
                 Control::from_value(
@@ -447,7 +456,7 @@ impl LdapSession {
 
     /// Deletes `dn` and its whole subtree (`LDAP_SERVER_TREE_DELETE_OID`).
     #[wasm_bindgen(js_name = deleteTree)]
-    pub async fn delete_tree(&mut self, dn: String) -> Result<(), JsValue> {
+    pub async fn delete_tree(&self, dn: String) -> Result<(), JsValue> {
         let control = Control::from_value(&TreeDelete, true).map_err(js_error)?;
         self.client()?.delete(&dn, vec![control]).await.map_err(js_error)?;
         Ok(())
@@ -456,13 +465,13 @@ impl LdapSession {
     /// Refreshes the time to live of the dynamic object `dn` (RFC 2589) to `ttl` seconds; returns the time to
     /// live the server granted.
     #[wasm_bindgen(js_name = ttlRefresh)]
-    pub async fn ttl_refresh(&mut self, dn: String, ttl: u32) -> Result<u32, JsValue> {
+    pub async fn ttl_refresh(&self, dn: String, ttl: u32) -> Result<u32, JsValue> {
         self.client()?.ttl_refresh(&dn, ttl).await.map_err(js_error)
     }
 
     /// Modifies `dn` with `changes`: `[{ operation: "add" | "delete" | "replace", attribute, values: [...] }]`,
     /// values as strings or `Uint8Array`s.
-    pub async fn modify(&mut self, dn: String, changes: Array) -> Result<(), JsValue> {
+    pub async fn modify(&self, dn: String, changes: Array) -> Result<(), JsValue> {
         let changes = parse_changes(&changes)?;
         let request = ModifyRequest { object: dn, changes };
         self.client()?.modify(request, Vec::new()).await.map_err(js_error)?;
@@ -471,7 +480,7 @@ impl LdapSession {
 
     /// Adds `dn` with `attributes`: `{ name: [value, ...] }` (or a single value), values as strings or
     /// `Uint8Array`s.
-    pub async fn add(&mut self, dn: String, attributes: Object) -> Result<(), JsValue> {
+    pub async fn add(&self, dn: String, attributes: Object) -> Result<(), JsValue> {
         let attributes = parse_attributes(&attributes)?;
         let request = AddRequest { entry: dn, attributes };
         self.client()?.add(request, Vec::new()).await.map_err(js_error)?;
@@ -483,7 +492,7 @@ impl LdapSession {
     /// `{ operation: "modify", dn, changes }` or `{ operation: "delete", dn }`, with `attributes` and `changes` as
     /// `add` and `modify` take them. When one fails the domain controller applies none, and the promise rejects
     /// with an error naming the operation (its index) and its result. A domain controller takes at most 1100.
-    pub async fn batch(&mut self, operations: Array) -> Result<(), JsValue> {
+    pub async fn batch(&self, operations: Array) -> Result<(), JsValue> {
         let requests = operations
             .iter()
             .enumerate()
@@ -522,14 +531,14 @@ impl LdapSession {
         Ok(())
     }
 
-    pub async fn delete(&mut self, dn: String) -> Result<(), JsValue> {
+    pub async fn delete(&self, dn: String) -> Result<(), JsValue> {
         self.client()?.delete(&dn, Vec::new()).await.map_err(js_error)?;
         Ok(())
     }
 
     /// Renames `dn` to `newRdn` (such as `CN=New Name`), removing the old RDN value, and moves it under
     /// `newParent` when given.
-    pub async fn rename(&mut self, dn: String, new_rdn: String, new_parent: Option<String>) -> Result<(), JsValue> {
+    pub async fn rename(&self, dn: String, new_rdn: String, new_parent: Option<String>) -> Result<(), JsValue> {
         let request = ModifyDnRequest {
             entry: dn,
             new_rdn,
@@ -541,7 +550,7 @@ impl LdapSession {
     }
 
     /// Whether `dn` has `value` (a string or a `Uint8Array`) in `attribute`.
-    pub async fn compare(&mut self, dn: String, attribute: String, value: JsValue) -> Result<bool, JsValue> {
+    pub async fn compare(&self, dn: String, attribute: String, value: JsValue) -> Result<bool, JsValue> {
         let value = values(&value)?
             .pop()
             .ok_or_else(|| js_error("compare needs one value"))?;
@@ -555,7 +564,7 @@ impl LdapSession {
     /// Unbinds and closes the WebSocket.
     /// An extended operation: `oid` and its value (a `Uint8Array`, or none); returns the response's
     /// `{ name, value }` (a string and a `Uint8Array`, each `null` when absent). Rejects unless it succeeded.
-    pub async fn extended(&mut self, oid: String, value: Option<Uint8Array>) -> Result<JsValue, JsValue> {
+    pub async fn extended(&self, oid: String, value: Option<Uint8Array>) -> Result<JsValue, JsValue> {
         let request = ExtendedRequest {
             request_name: oid,
             request_value: value.map(|value| value.to_vec()),
@@ -578,7 +587,7 @@ impl LdapSession {
     /// Active Directory takes the scopes `"base"` and `"one"` only, the filter `(objectClass=*)` only, and at most
     /// 5 notification searches per connection. The connection closes once the session and its watches are closed.
     pub async fn watch(
-        &mut self,
+        &self,
         base: String,
         scope: String,
         filter: String,
@@ -586,7 +595,7 @@ impl LdapSession {
     ) -> Result<LdapWatch, JsValue> {
         let request = search_request(base, &scope, &filter, attributes)?;
         let control = Control::from_value(&Notification, true).map_err(js_error)?;
-        let mut client = self.client()?.new_handle();
+        let mut client = self.client()?;
         let id = client.start_search(request, vec![control]).await.map_err(js_error)?;
         Ok(LdapWatch {
             client: Some(client),
@@ -594,28 +603,71 @@ impl LdapSession {
         })
     }
 
-    /// Closes the session; the last of the session and its watches to close unbinds and closes the connection.
-    pub async fn close(&mut self) -> Result<(), JsValue> {
-        release(self.client.take()).await
+    /// Closes the session. The connection closes (unbind, then the WebSocket) once the session, its calls in
+    /// flight and its watches are done.
+    pub async fn close(&self) -> Result<(), JsValue> {
+        self.closing.set(true);
+        let own = self.client.borrow_mut().take();
+        release(own).await
     }
 }
 
-/// Lets go of a handle: the last one unbinds and closes the connection.
-async fn release(client: Option<Client<Transport>>) -> Result<(), JsValue> {
-    match client {
-        Some(client) if client.handles() == 1 => {
-            let transport = client.unbind().await.map_err(js_error)?;
-            wasm_bindgen_futures::spawn_local(finish(transport.into_socket()));
-            Ok(())
-        }
-        _ => Ok(()),
+/// A handle on a session's connection. Once the session closed, the last handle to go unbinds and closes the
+/// connection.
+struct Handle {
+    client: Client<Transport>,
+    closing: Rc<Cell<bool>>,
+}
+
+impl core::ops::Deref for Handle {
+    type Target = Client<Transport>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
     }
+}
+
+impl core::ops::DerefMut for Handle {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.client
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if self.closing.get() && self.client.handles() == 1 {
+            // This one goes after the call; the new one is then the last.
+            let last = self.client.new_handle();
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = unbind(last).await;
+            });
+        }
+    }
+}
+
+/// Lets go of a handle, unbinding when it is the last one and the session closed.
+async fn release(handle: Option<Handle>) -> Result<(), JsValue> {
+    let Some(handle) = handle else {
+        return Ok(());
+    };
+    // Taken out of the handle, whose drop then finds another handle and does nothing.
+    let client = handle.client.new_handle();
+    let last = handle.closing.get() && client.handles() == 2;
+    drop(handle);
+    if last { unbind(client).await } else { Ok(()) }
+}
+
+/// Unbinds and closes the connection, the last handle.
+async fn unbind(client: Client<Transport>) -> Result<(), JsValue> {
+    let transport = client.unbind().await.map_err(js_error)?;
+    wasm_bindgen_futures::spawn_local(finish(transport.into_socket()));
+    Ok(())
 }
 
 /// A change notification search, from [`LdapSession::watch`].
 #[wasm_bindgen]
 pub struct LdapWatch {
-    client: Option<Client<Transport>>,
+    client: Option<Handle>,
     id: u32,
 }
 

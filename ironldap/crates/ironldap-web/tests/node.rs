@@ -56,7 +56,7 @@ async fn test_server_through_jet_fwd_tcp() {
             .credentials("EXAMPLE\\admin".to_owned(), "P@ssw0rd".to_owned())
             .mechanism(mechanism.to_owned())
             .package("ntlm".to_owned());
-        let mut session = LdapSession::connect(url.clone(), options).await.expect("bind");
+        let session = LdapSession::connect(url.clone(), options).await.expect("bind");
         assert!(session.has_security_layer());
         assert_eq!(session.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
 
@@ -133,7 +133,7 @@ async fn test_server_through_jet_fwd_tls() {
         .credentials(ADMIN.to_owned(), "P@ssw0rd".to_owned())
         .mechanism("simple".to_owned());
     for options in [ntlm, simple] {
-        let mut session = LdapSession::connect(url.clone(), options).await.expect("bind");
+        let session = LdapSession::connect(url.clone(), options).await.expect("bind");
         assert!(!session.has_security_layer());
         assert_eq!(session.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
         let users = session
@@ -188,7 +188,7 @@ async fn start_tls_through_jet_fwd_tcp() {
             .mechanism("simple".to_owned())
     };
     for options in [tls(ntlm(), &ca), tls(simple(), &ca)] {
-        let mut session = LdapSession::connect(url.clone(), options)
+        let session = LdapSession::connect(url.clone(), options)
             .await
             .expect("StartTLS and bind");
         assert!(!session.has_security_layer());
@@ -219,7 +219,7 @@ async fn search_controls_and_directory_helpers() {
     let options = LdapOptions::new()
         .credentials("EXAMPLE\\admin".to_owned(), "P@ssw0rd".to_owned())
         .package("ntlm".to_owned());
-    let mut session = LdapSession::connect(url, options).await.expect("bind");
+    let session = LdapSession::connect(url, options).await.expect("bind");
     let search = |options: SearchOptions| {
         (
             BASE.to_owned(),
@@ -381,7 +381,7 @@ async fn batches() {
     let options = LdapOptions::new()
         .credentials("EXAMPLE\\admin".to_owned(), "P@ssw0rd".to_owned())
         .package("ntlm".to_owned());
-    let mut session = LdapSession::connect(url, options).await.expect("bind");
+    let session = LdapSession::connect(url, options).await.expect("bind");
     let suffix = (js_sys::Math::random() * 1e9) as u64;
     let container = format!("OU=Batch{suffix},{BASE}");
     let contact = format!("CN=Contact,{container}");
@@ -449,6 +449,37 @@ async fn batches() {
     session.close().await.unwrap();
 }
 
+/// Calls on one session at once (as `Promise.all` would run them), and a close while one is in flight: it
+/// completes, and the session takes no more.
+#[wasm_bindgen_test]
+async fn concurrent_calls() {
+    let Some(url) = env("IRONLDAP_WEB_TEST_URL") else {
+        return;
+    };
+    let options = LdapOptions::new()
+        .credentials("EXAMPLE\\admin".to_owned(), "P@ssw0rd".to_owned())
+        .package("ntlm".to_owned());
+    let session = LdapSession::connect(url, options).await.expect("bind");
+    let users = || {
+        session.search(
+            BASE.to_owned(),
+            "sub".to_owned(),
+            "(cn=User*)".to_owned(),
+            vec!["cn".to_owned()],
+            None,
+        )
+    };
+    let (who, first, second) = futures_util::future::join3(session.who_am_i(), users(), users()).await;
+    assert_eq!(who.unwrap(), format!("dn:{ADMIN}"));
+    assert_eq!(first.unwrap().length(), 9);
+    assert_eq!(second.unwrap().length(), 9);
+
+    let (found, closed) = futures_util::future::join(users(), session.close()).await;
+    assert_eq!(found.unwrap().length(), 9);
+    closed.unwrap();
+    assert!(session.who_am_i().await.is_err());
+}
+
 /// Binding again on a sealed session: a refused rebind leaves it anonymous and without security layer, and a
 /// rebind with another mechanism seals it again.
 #[wasm_bindgen_test]
@@ -462,7 +493,7 @@ async fn rebind() {
             .mechanism(mechanism.to_owned())
             .package("ntlm".to_owned())
     };
-    let mut session = LdapSession::connect(url, ntlm("P@ssw0rd", "gss-spnego"))
+    let session = LdapSession::connect(url, ntlm("P@ssw0rd", "gss-spnego"))
         .await
         .expect("bind");
     assert!(session.has_security_layer());
@@ -502,7 +533,7 @@ async fn extended_operations_and_change_notifications() {
             .credentials("EXAMPLE\\admin".to_owned(), "P@ssw0rd".to_owned())
             .package("ntlm".to_owned())
     };
-    let mut session = LdapSession::connect(url.clone(), options()).await.expect("bind");
+    let session = LdapSession::connect(url.clone(), options()).await.expect("bind");
     let response = session
         .extended("1.3.6.1.4.1.4203.1.11.3".to_owned(), None)
         .await
@@ -601,7 +632,7 @@ async fn domain_controller_with_kerberos_through_a_kdc_proxy() {
             .package("kerberos".to_owned())
             .kdc_proxy_url(kdc_proxy.clone())
             .server_name(server.clone());
-        let mut session = LdapSession::connect(url.clone(), options).await.expect("Kerberos bind");
+        let session = LdapSession::connect(url.clone(), options).await.expect("Kerberos bind");
         assert!(session.has_security_layer());
         let identity = session.who_am_i().await.unwrap();
         assert!(identity.starts_with("u:"), "{identity}");
@@ -619,7 +650,7 @@ async fn domain_controller_with_kerberos_through_a_kdc_proxy() {
             .unwrap();
         assert!(users.length() > 5, "{}", users.length());
         if mechanism == "gss-spnego" {
-            live_search_controls(&mut session, &base).await;
+            live_search_controls(&session, &base).await;
         }
         session.close().await.unwrap();
     }
@@ -642,7 +673,7 @@ async fn domain_controller_with_kerberos_through_a_kdc_proxy() {
             .start_tls(true)
             .ca_certificate(pem(&ca))
             .unwrap();
-        let mut session = LdapSession::connect(url.clone(), options)
+        let session = LdapSession::connect(url.clone(), options)
             .await
             .expect("StartTLS and bind");
         assert!(!session.has_security_layer());
@@ -656,7 +687,7 @@ async fn domain_controller_with_kerberos_through_a_kdc_proxy() {
 /// group and DACL of a security descriptor, a DirSync (of `name`: a DirSync of `cn` alone, the RDN attribute,
 /// returns next to nothing), and the members of `Administrators` through ranged
 /// retrieval.
-async fn live_search_controls(session: &mut LdapSession, base: &str) {
+async fn live_search_controls(session: &LdapSession, base: &str) {
     let people = || "(objectCategory=person)".to_owned();
     let options = SearchOptions::new().sort("cn".to_owned()).vlv(0, 2, 1, 0);
     let window = session

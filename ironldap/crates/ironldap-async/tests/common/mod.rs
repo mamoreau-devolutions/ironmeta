@@ -322,7 +322,14 @@ pub(crate) async fn start_gateway_on(
             let stats = Arc::clone(&shared);
             let route = route.clone();
             tokio::spawn(async move {
-                let _ = serve(stream, target, chunk, &route, &stats).await;
+                let peer = stream.peer_addr().ok();
+                if let Err(error) = serve(stream, target, chunk, &route, &stats).await {
+                    // For a run outside the test process (the stand-in): which session failed, and how.
+                    #[expect(clippy::print_stderr, reason = "the stand-in's log")]
+                    {
+                        eprintln!("gateway session from {peer:?}: {error}");
+                    }
+                }
             });
         }
     });
@@ -338,7 +345,9 @@ async fn serve(
 ) -> io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
-    let head = read_head(&mut reader).await?;
+    let head = read_head(&mut reader)
+        .await
+        .map_err(|e| io::Error::new(e.kind(), format!("reading the upgrade request: {e}")))?;
     let request = head.first().cloned().unwrap_or_default();
     let path = request.split_whitespace().nth(1).unwrap_or_default();
     let prefix = match route {
@@ -354,7 +363,9 @@ async fn serve(
         return Ok(());
     };
     stats.sessions.fetch_add(1, Ordering::SeqCst);
-    let tcp = TcpStream::connect(target).await?;
+    let tcp = TcpStream::connect(target)
+        .await
+        .map_err(|e| io::Error::new(e.kind(), format!("connecting to the target {target}: {e}")))?;
     let upstream: Box<dyn Upstream> = match route {
         Route::Tcp => Box::new(tcp),
         Route::Tls(config) => {

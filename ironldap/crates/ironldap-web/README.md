@@ -49,8 +49,10 @@ bindings, over a WebSocket to [Devolutions Gateway]. It is meant to replace the 
   const watch = await session.watch(ou, "one", "(objectClass=*)", ["description"]);  // beside other operations
   for (let entry; (entry = await watch.next()) !== null;) { ... }                // each entry as it changes
   await watch.close();                                            // abandons; the last one to close unbinds
-  await session.close();
+  await session.close();                                          // the connection closes after the calls in flight
   ```
+
+  Calls on a session run at once (`Promise.all`), each on a handle of its own on the connection.
 
   `SearchOptions`: `pageSize`, `sizeLimit`, `timeLimit`, `typesOnly`, `sort` (`-` for reverse order, `:rule` for
   an ordering rule), `vlv` and `vlvValue` (virtual list views, with `sort`), `extendedDn`, `sdFlags`,
@@ -75,7 +77,7 @@ through ironldap-async's stand-in for `/jet/fwd/tcp`:
 - against the test server: sealed `GSS-SPNEGO` and Sicily NTLM sessions (who am I, a paged search, a modify read
   back, an add and a delete), a refused password, a simple bind refused over `/jet/fwd/tcp`; search options
   (sort, virtual list view, extended DN, size limit), DirSync, ranged retrieval, password change and reset, a
-  tree delete, an extended operation, a change notification search (an add and a modify seen), a rebind (refused: anonymous, no security layer; then sealed again with Sicily), and batches (one applied, one whose failing second operation leaves the first unapplied);
+  tree delete, an extended operation, a change notification search (an add and a modify seen), concurrent calls and a close while one is in flight, a rebind (refused: anonymous, no security layer; then sealed again with Sicily), and batches (one applied, one whose failing second operation leaves the first unapplied);
 - through the stand-in's `/jet/fwd/tls` (TLS to the test server's LDAPS port): NTLM with no security layer and a
   simple bind, each with a paged search;
 - StartTLS through `/jet/fwd/tcp` against the stand-in's test CA (`IRONLDAP_WEB_TEST_CA`): NTLM with channel
