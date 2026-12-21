@@ -25,6 +25,8 @@ kdc-proxy = ["sspi/network_client", "sspi/aws-lc-rs"]
 [dependencies]
 ironldap-pdu = { workspace = true } # public
 sspi = { version = "0.24", default-features = false } # public
+# The AES key of a service password, for the Kerberos acceptor (already in sspi's tree).
+picky-krb = "0.13.3"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]

@@ -1,7 +1,7 @@
 //! The server: accepts connections and answers each one's requests in order.
 
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use ironldap_pdu::ad::{
     Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExpectedEntryCount,
@@ -35,9 +35,9 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
-use crate::auth::{Acceptor, AuthStep, NtlmUser, authenticate_user};
 use crate::directory::{Directory, Entry, LINKED_ATTRIBUTES, TIME_TO_DIE_ATTRIBUTE, entry_ttl};
 use crate::{dn, matching};
+use ironldap_connector::acceptor::{Acceptor, AuthStep, KerberosService, NtlmUser, authenticate_user};
 
 /// The attribute that holds a user's password, for simple and NTLM binds; never returned by searches.
 pub const PASSWORD_ATTRIBUTE: &str = "userPassword";
@@ -77,49 +77,6 @@ pub struct ServerConfig {
     /// ignored); naming any other fails the operation with `unavailable`, as Active Directory does with a GC it
     /// cannot reach.
     pub global_catalogs: Vec<String>,
-}
-
-/// A service principal and its key: the test server accepts Kerberos tickets for it, issued by a real KDC.
-/// The client is the entry whose `sAMAccountName` is the first component of the ticket's client name.
-#[derive(Clone)]
-pub struct KerberosService {
-    /// The service principal name without the realm, such as `ldap/dc.example.com`.
-    pub(crate) principal: String,
-    /// The principal's AES256-CTS-HMAC-SHA1-96 key.
-    pub(crate) key: Vec<u8>,
-    /// The replay cache of the authenticators, shared by every connection.
-    pub(crate) authenticators: Arc<Mutex<sspi::kerberos::AuthenticatorsCache>>,
-}
-
-impl KerberosService {
-    /// The service `principal` (without the realm, such as `ldap/dc.example.com`) and its AES256-CTS-HMAC-SHA1-96
-    /// key, as [`KerberosService::aes256_key`] derives it.
-    pub fn new(principal: impl Into<String>, key: Vec<u8>) -> Self {
-        Self {
-            principal: principal.into(),
-            key,
-            authenticators: Arc::default(),
-        }
-    }
-
-    /// Derives the AES256 key of a password ([RFC 3962]). Active Directory salts a user account's keys with the
-    /// realm in upper case followed by the `sAMAccountName` as written (`EXAMPLE.COMsvc-ldap`).
-    ///
-    /// [RFC 3962]: https://www.rfc-editor.org/rfc/rfc3962
-    pub fn aes256_key(password: &str, salt: &str) -> Result<Vec<u8>, String> {
-        picky_krb::crypto::CipherSuite::Aes256CtsHmacSha196
-            .cipher()
-            .generate_key_from_password(password.as_bytes(), salt.as_bytes())
-            .map_err(|e| e.to_string())
-    }
-}
-
-impl core::fmt::Debug for KerberosService {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("KerberosService")
-            .field("principal", &self.principal)
-            .finish_non_exhaustive()
-    }
 }
 
 impl Default for ServerConfig {

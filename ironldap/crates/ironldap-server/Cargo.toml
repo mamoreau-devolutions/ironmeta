@@ -16,6 +16,7 @@ doctest = false
 
 [dependencies]
 ironldap-pdu = { workspace = true } # public
+ironldap-connector = { workspace = true } # public
 sspi = { version = "0.24", default-features = false }
 picky-krb = "0.13.3"
 # aws-lc-rs is the crypto provider; ring is never used.
