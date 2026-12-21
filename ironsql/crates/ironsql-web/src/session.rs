@@ -11,8 +11,9 @@ use futures_util::future::{Either, select};
 use futures_util::io::AsyncReadExt as _;
 use gloo_net::websocket::futures::WebSocket;
 use ironsql_async::{
-    BulkOptions, Client, Config, ConnectOptions, Credentials, DetachedStream, EncryptionMode, IsolationLevel,
-    NegotiatedEncryption, QueryItem, Results, RustlsConnector, SqlValue, SspiPackage, Statement, ToSql,
+    BoxStream, BulkOptions, Client, Config, ConnectOptions, Credentials, DetachedStream, EncryptionMode,
+    IsolationLevel, LocalBoxFuture, NegotiatedEncryption, QueryItem, Reconnector, Results, RustlsConnector, SqlValue,
+    SspiPackage, Statement, ToSql,
 };
 use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::JsCast as _;
@@ -31,6 +32,7 @@ fn js_error(e: impl core::fmt::Display) -> JsValue {
 pub struct SqlOptions {
     ca_certificate: Option<String>,
     tls: Option<bool>,
+    reconnect_url: Option<js_sys::Function>,
 }
 
 #[wasm_bindgen]
@@ -55,6 +57,65 @@ impl SqlOptions {
     pub fn tls(mut self, tls: bool) -> Self {
         self.tls = Some(tls);
         self
+    }
+
+    /// For session recovery: a function that returns the gateway URL of a new WebSocket to the same server (or a
+    /// promise of one), such as a URL with a fresh association token. When the server closes an idle connection
+    /// (a restart, a failover, a killed session, an idle timeout), the next call opens a new WebSocket and
+    /// restores the session first, up to `ConnectRetryCount` times (1 by default; 0 turns it off). Without this
+    /// function, the URL of the first connection is opened again.
+    #[wasm_bindgen(js_name = reconnectUrl)]
+    pub fn reconnect_url(mut self, url: js_sys::Function) -> Self {
+        self.reconnect_url = Some(url);
+        self
+    }
+}
+
+/// Opens a new WebSocket for session recovery ([`Client::set_reconnector`]).
+struct WebReconnector {
+    url: String,
+    url_fn: Option<js_sys::Function>,
+    tls: RustlsConnector,
+    transport_is_tls: bool,
+    ca_certificate: Option<String>,
+}
+
+impl WebReconnector {
+    async fn url(&self) -> Result<String, JsValue> {
+        let Some(url_fn) = &self.url_fn else {
+            return Ok(self.url.clone());
+        };
+        let mut url = url_fn.call0(&JsValue::NULL)?;
+        if let Some(promise) = url.dyn_ref::<js_sys::Promise>() {
+            url = wasm_bindgen_futures::JsFuture::from(promise.clone()).await?;
+        }
+        url.as_string()
+            .ok_or_else(|| js_error("reconnectUrl must return a URL string"))
+    }
+}
+
+impl Reconnector for WebReconnector {
+    fn open(&self) -> LocalBoxFuture<'_, std::io::Result<BoxStream>> {
+        Box::pin(async move {
+            let url = self.url().await.map_err(|error| {
+                std::io::Error::other(format!(
+                    "reconnectUrl failed: {}",
+                    error.as_string().unwrap_or_else(|| format!("{error:?}"))
+                ))
+            })?;
+            let socket = WebSocket::open(&url).map_err(|error| std::io::Error::other(error.to_string()))?;
+            let stream: BoxStream = Box::new(Socket(Some(socket)));
+            Ok(stream)
+        })
+    }
+
+    fn options(&self) -> ConnectOptions<'_> {
+        ConnectOptions {
+            tls: Some(&self.tls),
+            network: Some(&FetchNetworkClient),
+            transport_is_tls: self.transport_is_tls,
+            ca_certificate: self.ca_certificate.as_deref().map(str::as_bytes),
+        }
     }
 }
 
@@ -184,9 +245,16 @@ impl SqlSession {
             ca_certificate: options.ca_certificate.as_deref().map(str::as_bytes),
         };
         let socket = Socket(Some(WebSocket::open(&url).map_err(js_error)?));
-        let client = Client::connect(socket, config, connect_options)
+        let mut client = Client::connect(socket, config, connect_options)
             .await
             .map_err(connect_error)?;
+        client.set_reconnector(WebReconnector {
+            url,
+            url_fn: options.reconnect_url,
+            tls,
+            transport_is_tls,
+            ca_certificate: options.ca_certificate,
+        });
         let shared = Shared::default();
         *shared.client.borrow_mut() = Some(client);
         Ok(Self {
@@ -212,6 +280,12 @@ impl SqlSession {
     pub fn server_version(&self) -> Option<String> {
         let version = self.shared.info(|client| client.connection_info().server_version)?;
         Some(format!("{}.{}.{}", version.major, version.minor, version.build))
+    }
+
+    /// How many times the session was restored on a new WebSocket (see `SqlOptions.reconnectUrl`).
+    #[wasm_bindgen(getter)]
+    pub fn reconnections(&self) -> u32 {
+        self.shared.info(Client::reconnections).unwrap_or(0)
     }
 
     /// `true` when the connection runs MARS (`MultipleActiveResultSets=true` in the connection string, and the

@@ -34,7 +34,7 @@ use ironsql_server::pdu::types::SqlValue;
 use base64::Engine as _;
 use ironsql_server::{
     AcceptorConfig, Handler, LoginDecision, LoginRequest, Query, Reply, Server, ServerConfig, ServerEncryption,
-    ServerTlsConfig, Session, message_with,
+    ServerHandle, ServerTlsConfig, Session, message_with,
 };
 use picky::hash::HashAlgorithm;
 use picky::key::{EcCurve, PrivateKey};
@@ -52,6 +52,9 @@ const OP_CLOSE: u8 = 8;
 const OP_PING: u8 = 9;
 /// The largest WebSocket message the stand-in sends to the client.
 const CHUNK: usize = 1000;
+
+/// The test server, for `OUTAGE`.
+static SERVER: std::sync::OnceLock<ServerHandle> = std::sync::OnceLock::new();
 
 #[derive(Clone)]
 struct Echo;
@@ -74,6 +77,17 @@ impl Handler for Echo {
         }
         match query.sql.as_str() {
             "TRAN" => vec![Reply::scalar("transaction", i64::from(session.transaction().is_some()))],
+            // Answers, then drops every connection, as a failover would: the client recovers its session.
+            "OUTAGE" => {
+                tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if let Some(server) = SERVER.get() {
+                        server.drop_connections();
+                    }
+                });
+                vec![Reply::scalar("outage", 1i32)]
+            }
+            "RECOVERED" => vec![Reply::scalar("recovered", session.recovered().is_some())],
             "FAIL" => vec![Reply::error(50000, "it failed")],
             "BIG" => vec![Reply::rows(
                 &["n"],
@@ -126,7 +140,9 @@ async fn main() {
         .unwrap()
         .spawn()
         .unwrap();
-    let gateway = start_gateway(server.local_addr().to_string()).await;
+    let address = server.local_addr();
+    let server = SERVER.get_or_init(|| server);
+    let gateway = start_gateway(address.to_string()).await;
     let router = Server::bind(
         "127.0.0.1:0",
         ServerConfig::default(),

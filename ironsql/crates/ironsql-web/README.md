@@ -45,6 +45,15 @@ stream's response first, and the stream ends. `stream.cancel()` also works while
 confirmed. SQL Server may hold rows in its output buffer while a statement runs, so cancel on a timer, not on the
 first row.
 
+## Session recovery
+
+When the server closes an idle connection (a restart, a failover, a killed session, an idle timeout on the way), the
+next call opens a new WebSocket and restores the session first ([MS-TDS] 2.2.6.4: database, language, SET options),
+up to `ConnectRetryCount` times (1 by default, 0 turns it off); `session.reconnections` counts it. Gateway
+association tokens may be single-use: give `new SqlOptions().reconnectUrl(() => fetchNewUrl())`, a function that
+returns a URL with a fresh token (or a promise of one); without it, the first URL is opened again. A call that fails
+once sent is not repeated, and a session with an open transaction or on MARS is not recovered.
+
 ## Routes
 
 | Route | Encryption | Who runs TLS |

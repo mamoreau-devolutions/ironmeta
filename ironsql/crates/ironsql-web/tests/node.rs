@@ -424,3 +424,95 @@ async fn live_stream(session: &mut SqlSession) {
     assert_eq!(scalar(&results).as_string(), None);
     assert!(scalar(&results).is_bigint());
 }
+
+/// Waits `ms` milliseconds (`setTimeout`).
+async fn sleep(ms: u32) {
+    let timer = js_sys::Function::new_with_args("ms", "return new Promise(resolve => setTimeout(resolve, ms))");
+    let promise: js_sys::Promise = timer.call1(&JsValue::NULL, &JsValue::from(ms)).unwrap().into();
+    wasm_bindgen_futures::JsFuture::from(promise).await.unwrap();
+}
+
+/// Session recovery: the stand-in's server drops every connection (`OUTAGE`, as a failover would), and the next
+/// call opens a new WebSocket, from the page's `reconnectUrl` or the first URL, and restores the session first.
+#[wasm_bindgen_test]
+async fn recovers_the_session_on_a_new_websocket() {
+    let (Some(tcp), Some(tls)) = (env("IRONSQL_WEB_TEST_TCP"), env("IRONSQL_WEB_TEST_TLS")) else {
+        return;
+    };
+    for (url, encrypt, callback) in [
+        (&tcp, "true", false),
+        (&tcp, "true", true),
+        (&tls, "Strict", false),
+        (&tls, "Strict", true),
+    ] {
+        let calls = Array::new();
+        let mut options = SqlOptions::new();
+        if callback {
+            // The page would ask its server for a URL with a new association token; here, a promise of the same one.
+            let record = calls.clone();
+            let url = url.clone();
+            let reconnect = wasm_bindgen::closure::Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
+                record.push(&JsValue::TRUE);
+                js_sys::Promise::resolve(&JsValue::from_str(&url))
+            });
+            options = options.reconnect_url(reconnect.into_js_value().into());
+        }
+        let connection_string = format!("Server=localhost;{LOGIN};Encrypt={encrypt}");
+        let mut session = SqlSession::connect(url.clone(), connection_string, options)
+            .await
+            .expect("login");
+        let case = format!("{url} callback={callback}");
+        let recovered = |results: &JsValue| scalar(results).as_bool().unwrap();
+        assert!(
+            !recovered(&session.query("RECOVERED".to_owned(), None).await.unwrap()),
+            "{case}"
+        );
+        session.query("OUTAGE".to_owned(), None).await.unwrap();
+        sleep(300).await;
+        let results = session.query("RECOVERED".to_owned(), None).await.expect("recovered");
+        assert!(recovered(&results), "{case}");
+        assert_eq!(session.reconnections(), 1, "{case}");
+        assert_eq!(calls.length(), u32::from(callback), "{case}");
+        session.close().await.unwrap();
+    }
+}
+
+/// Session recovery on a real server, over `/jet/fwd/tcp` and `/jet/fwd/tls`: a second session KILLs the first,
+/// whose next call opens a new WebSocket and comes back in the database it had chosen.
+#[wasm_bindgen_test]
+async fn real_server_recovers_a_killed_session() {
+    let (Some(url), Some(server), Some(user), Some(password), Some(kdc_proxy)) = (
+        env("IRONSQL_WEB_TEST_LIVE_TCP"),
+        env("IRONSQL_WEB_TEST_SERVER"),
+        env("IRONSQL_WEB_TEST_USER"),
+        env("IRONSQL_WEB_TEST_PASSWORD"),
+        env("IRONSQL_WEB_TEST_KDC_PROXY"),
+    ) else {
+        return;
+    };
+    let tls_url = url.replace("/jet/fwd/tcp/", "/jet/fwd/tls/");
+    for (url, encrypt) in [(url.as_str(), "true"), (tls_url.as_str(), "Strict")] {
+        let connection_string = format!(
+            "Server={server};Authentication=Kerberos;User Id={user};Password={password};\
+             KDC Proxy={kdc_proxy};Encrypt={encrypt};TrustServerCertificate=true"
+        );
+        let connect = || SqlSession::connect(url.to_owned(), connection_string.clone(), SqlOptions::new());
+        let mut session = connect().await.unwrap_or_else(|e| panic!("login over {url}: {e:?}"));
+        session.query("USE tempdb".to_owned(), None).await.unwrap();
+        let spid = scalar(&session.query("SELECT @@SPID".to_owned(), None).await.unwrap())
+            .as_f64()
+            .unwrap();
+        let mut killer = connect().await.unwrap();
+        killer.query(format!("KILL {spid}"), None).await.unwrap();
+        killer.close().await.unwrap();
+        sleep(500).await;
+
+        let database = session
+            .query("SELECT DB_NAME()".to_owned(), None)
+            .await
+            .unwrap_or_else(|e| panic!("recovery over {url}: {e:?}"));
+        assert_eq!(scalar(&database).as_string().as_deref(), Some("tempdb"), "{url}");
+        assert_eq!(session.reconnections(), 1, "{url}");
+        session.close().await.unwrap();
+    }
+}
