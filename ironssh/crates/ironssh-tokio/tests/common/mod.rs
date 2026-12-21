@@ -247,11 +247,31 @@ pub(crate) async fn connect_through_proxy(
     connect_through_proxy_to(client, Box::new(upstream), alice_key).await
 }
 
+/// The test proxy's own server side: its host key, and `keyboard-interactive` with one hidden prompt.
+pub(crate) fn proxy_config() -> ServerConfig {
+    let mut proxy = ServerConfig::new(ed25519());
+    proxy.keyboard_interactive = vec![("Proxy password: ".to_owned(), false)];
+    proxy
+}
+
 /// [`connect_through_proxy`] with any upstream.
 pub(crate) async fn connect_through_proxy_to(
     client: Config,
     upstream: Box<dyn Fn() -> Option<Upstream> + Send>,
     alice_key: Option<Vec<u8>>,
+) -> (
+    ironssh_tokio::TokioResult<Client>,
+    std::sync::Arc<std::sync::Mutex<ProxyLog>>,
+) {
+    connect_through_proxy_with(client, upstream, alice_key, proxy_config()).await
+}
+
+/// [`connect_through_proxy_to`] with the proxy's own server configuration.
+pub(crate) async fn connect_through_proxy_with(
+    client: Config,
+    upstream: Box<dyn Fn() -> Option<Upstream> + Send>,
+    alice_key: Option<Vec<u8>>,
+    proxy: ServerConfig,
 ) -> (
     ironssh_tokio::TokioResult<Client>,
     std::sync::Arc<std::sync::Mutex<ProxyLog>>,
@@ -265,8 +285,6 @@ pub(crate) async fn connect_through_proxy_to(
     };
     let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
     // The proxy's own host key; the client's policy accepts any.
-    let mut proxy = ServerConfig::new(ed25519());
-    proxy.keyboard_interactive = vec![("Proxy password: ".to_owned(), false)];
     tokio::spawn(relay(proxy_end, proxy, filter));
     (Client::connect_stream(client_end, client).await, log)
 }

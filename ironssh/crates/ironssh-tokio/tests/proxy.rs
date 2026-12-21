@@ -409,3 +409,48 @@ async fn kerberos_upstream_through_the_proxy() {
     );
     assert_eq!(log.lock().expect("log").logins, [("alice".to_owned(), "password")]);
 }
+
+/// The proxy offers only `publickey`: a password never reaches its filter, and the client is told what is
+/// offered.
+#[tokio::test]
+async fn the_proxy_chooses_the_login_methods() {
+    let upstream = || {
+        Some(Upstream::new(
+            Box::new(common::spawn_server(common::server_config(&[]))),
+            common::injected_config(),
+        ))
+    };
+    let mut proxy = common::proxy_config();
+    proxy.auth_methods = vec!["publickey".to_owned()];
+    let (client, log) =
+        common::connect_through_proxy_with(alice("proxy-pass"), Box::new(upstream), None, proxy.clone()).await;
+    let Err(error) = client else {
+        panic!("password is not offered");
+    };
+    assert!(
+        matches!(
+            &error,
+            TokioError::Connector(ironssh_tokio::ConnectorError::AuthenticationFailed { methods_that_can_continue })
+                if methods_that_can_continue == &["publickey"]
+        ),
+        "{error:?}"
+    );
+    assert!(log.lock().expect("log").logins.is_empty());
+
+    let key = common::ed25519();
+    let mut config = Config::new(
+        Credentials {
+            username: "alice".to_owned(),
+            password: Some("proxy-pass".to_owned()),
+            private_keys: vec![key.clone()],
+            external_keys: Vec::new(),
+        },
+        HostKeyPolicy::AcceptAny,
+    );
+    config.auth_methods = vec![AuthMethodKind::Password, AuthMethodKind::PublicKey];
+    let (client, log) =
+        common::connect_through_proxy_with(config, Box::new(upstream), Some(key.public_key_blob().to_vec()), proxy)
+            .await;
+    client.expect("publickey to the proxy");
+    assert_eq!(log.lock().expect("log").logins, [("alice".to_owned(), "publickey")]);
+}

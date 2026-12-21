@@ -77,7 +77,8 @@ is credited to each side only as the other side takes it, so a slow reader holds
 passwords, private keys, an SSH agent's keys (`Upstream::agent`) or Kerberos (`Config::kerberos`, KDC
 proxies included); when it fails, the client's attempt is refused as an ordinary authentication failure
 and `ProxyFilter::upstream_login_failed` hears why. The client may log in to the proxy with a password, a public key or
-`keyboard-interactive` (the answers to the proxy's `ServerConfig::keyboard_interactive` prompts). `tests/proxy.rs`: client -> proxy -> test
+`keyboard-interactive` (the answers to the proxy's `ServerConfig::keyboard_interactive` prompts), among
+the methods the proxy offers (`ServerConfig::auth_methods`: others are refused before the filter). `tests/proxy.rs`: client -> proxy -> test
 server (injection, publickey to the proxy, refusals, 6 MiB down and 3 MiB echoed, local and remote
 forwarding) and, live, to the lab's OpenSSH (exec and SFTP).
 

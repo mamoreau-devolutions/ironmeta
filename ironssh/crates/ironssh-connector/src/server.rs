@@ -44,6 +44,10 @@ pub struct ServerConfig {
     /// default, leaves the method out. Outside delegate mode a login succeeds when a hidden answer is the
     /// user's password from [`Self::passwords`].
     pub keyboard_interactive: Vec<(String, bool)>,
+    /// The login methods offered, in the order listed to the client (`publickey`, `password`,
+    /// `keyboard-interactive`; the last only with prompts). A request for any other is refused without
+    /// reaching the credentials or, in delegate mode, the application.
+    pub auth_methods: Vec<String>,
     /// Accepted user names and public key blobs (plain keys).
     pub authorized_keys: Vec<(String, Vec<u8>)>,
     /// `host:port` targets `direct-tcpip` channels may open (others fail with `CONNECT_FAILED`); the
@@ -79,6 +83,9 @@ impl ServerConfig {
             allow_agent_forwarding: false,
             delegate: false,
             keyboard_interactive: Vec::new(),
+            auth_methods: ["publickey", "password", "keyboard-interactive"]
+                .map(str::to_owned)
+                .to_vec(),
             auto_window_adjust: true,
             algorithms: Algorithms::default(),
         }
@@ -968,9 +975,15 @@ impl ServerConnector {
             return Err(ConnectorError::protocol("unexpected authentication request"));
         }
         self.keyboard_interactive_user = None;
-        if let AuthMethod::KeyboardInteractive { .. } = &request.method
-            && !self.config.keyboard_interactive.is_empty()
-        {
+        if !self.offered_methods().contains(&request.method.name()) {
+            if self.pending_auth.is_some() {
+                return Err(ConnectorError::protocol(
+                    "an authentication request before the answer to the last",
+                ));
+            }
+            return self.auth_failure();
+        }
+        if let AuthMethod::KeyboardInteractive { .. } = &request.method {
             if self.pending_auth.is_some() {
                 return Err(ConnectorError::protocol(
                     "an authentication request before the answer to the last",
@@ -1121,13 +1134,24 @@ impl ServerConnector {
         self.accept_auth()
     }
 
+    /// [`ServerConfig::auth_methods`] this server can run.
+    fn offered_methods(&self) -> Vec<&str> {
+        self.config
+            .auth_methods
+            .iter()
+            .map(String::as_str)
+            .filter(|method| match *method {
+                "publickey" | "password" => true,
+                "keyboard-interactive" => !self.config.keyboard_interactive.is_empty(),
+                _ => false,
+            })
+            .collect()
+    }
+
     fn auth_failure(&mut self) -> ConnectorResult<()> {
-        let mut methods = vec!["publickey", "password"];
-        if !self.config.keyboard_interactive.is_empty() {
-            methods.push("keyboard-interactive");
-        }
+        let methods: NameList = self.offered_methods().into_iter().collect();
         self.send(&Message::UserauthFailure(UserauthFailure {
-            authentications_that_can_continue: methods.into_iter().collect(),
+            authentications_that_can_continue: methods,
             partial_success: false,
         }))
     }
