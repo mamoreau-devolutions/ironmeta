@@ -4,17 +4,22 @@
 //! but has no `GSS_GetMIC`, so the MIC token ([RFC 4121] section 4.2.6.1) is built here from the context's
 //! session key, with the keyed checksum of picky-krb.
 //!
-//! Context steps talk to the KDC and block: run them where blocking is allowed (such as `spawn_blocking`).
+//! [`KerberosContext::step`] talks to the KDC and blocks: run it where blocking is allowed (such as
+//! `spawn_blocking`). [`KerberosContext::step_async`] sends the KDC exchanges through an
+//! [`AsyncNetworkClient`] instead (an HTTP client in a runtime, `fetch` in a browser).
 //!
 //! [RFC 4121]: https://www.rfc-editor.org/rfc/rfc4121#section-4.2.6.1
 
+use std::future::Future;
 use std::io::{Read as _, Write as _};
+use std::pin::Pin;
 use std::net::{TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::time::Duration;
 
 use picky_krb::crypto::ChecksumSuite;
 use picky_krb::gss_api::MicToken;
 use secrecy::ExposeSecret as _;
+use sspi::generator::GeneratorState;
 use sspi::network_client::NetworkClient;
 use sspi::{
     AuthIdentity, BufferType, ClientRequestFlags, CredentialUse, DataRepresentation, Kerberos, KerberosConfig,
@@ -22,6 +27,19 @@ use sspi::{
 };
 
 use crate::{ConnectorError, ConnectorResult};
+
+/// A future that borrows, and need not be `Send` (browser futures are not).
+pub type LocalBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+/// Sends sspi-rs's network requests (Kerberos to a KDC proxy, usually) without blocking a thread.
+pub trait AsyncNetworkClient {
+    /// The reply to `request`.
+    fn send<'a>(&'a self, request: &'a NetworkRequest) -> LocalBoxFuture<'a, sspi::Result<Vec<u8>>>;
+}
+
+const CONTEXT_FLAGS: ClientRequestFlags = ClientRequestFlags::ALLOCATE_MEMORY
+    .union(ClientRequestFlags::MUTUAL_AUTH)
+    .union(ClientRequestFlags::INTEGRITY);
 
 const KDC_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_KDC_PORT: u16 = 88;
@@ -143,13 +161,11 @@ impl KerberosContext {
         }
         let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
         // Mutual authentication: the server proves itself with an AP-REP. Integrity: the MIC.
-        let flags =
-            ClientRequestFlags::ALLOCATE_MEMORY | ClientRequestFlags::MUTUAL_AUTH | ClientRequestFlags::INTEGRITY;
         let provider = &mut *self.provider;
         let mut builder = provider
             .initialize_security_context()
             .with_credentials_handle(&mut self.handle)
-            .with_context_requirements(flags)
+            .with_context_requirements(CONTEXT_FLAGS)
             .with_target_data_representation(DataRepresentation::Native)
             .with_target_name(&self.target)
             .with_input(&mut input)
@@ -160,6 +176,48 @@ impl KerberosContext {
             .resolve_with_client(network)
             .map_err(sspi_error)?
             .status;
+        self.finish_step(status, output)
+    }
+
+    /// [`step`](Self::step) with the KDC exchanges sent through `network`, without blocking.
+    pub async fn step_async(
+        &mut self,
+        server_token: Option<&[u8]>,
+        network: &dyn AsyncNetworkClient,
+    ) -> ConnectorResult<Vec<u8>> {
+        let mut input = Vec::with_capacity(1);
+        if let Some(token) = server_token {
+            input.push(SecurityBuffer::new(token.to_vec(), BufferType::Token));
+        }
+        let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+        let status = {
+            let provider = &mut *self.provider;
+            let mut builder = provider
+                .initialize_security_context()
+                .with_credentials_handle(&mut self.handle)
+                .with_context_requirements(CONTEXT_FLAGS)
+                .with_target_data_representation(DataRepresentation::Native)
+                .with_target_name(&self.target)
+                .with_input(&mut input)
+                .with_output(&mut output);
+            let mut generator = provider
+                .initialize_security_context_impl(&mut builder)
+                .map_err(sspi_error)?;
+            let mut state = generator.start();
+            loop {
+                match state {
+                    GeneratorState::Suspended(request) => {
+                        let reply = network.send(&request).await;
+                        state = generator.resume(reply);
+                    }
+                    GeneratorState::Completed(result) => break result.map_err(sspi_error)?.status,
+                }
+            }
+        };
+        self.finish_step(status, output)
+    }
+
+    fn finish_step(&mut self, status: SecurityStatus, output: [SecurityBuffer; 1]) -> ConnectorResult<Vec<u8>> {
         self.complete = match status {
             SecurityStatus::Ok | SecurityStatus::CompleteNeeded => true,
             SecurityStatus::ContinueNeeded | SecurityStatus::CompleteAndContinue => false,

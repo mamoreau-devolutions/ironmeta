@@ -1,0 +1,570 @@
+//! The connection: authentication inline in [`connect`], then [`Connection::run`], which owns the stream and
+//! the connector and answers the handles' commands.
+
+use core::future::poll_fn;
+use core::pin::Pin;
+use core::task::{Context, Poll};
+use std::collections::{HashMap, VecDeque};
+
+use futures_channel::{mpsc, oneshot};
+use futures_util::StreamExt as _;
+use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use ironssh_connector::{
+    AsyncNetworkClient, ChannelId, ClientConnector, Config, ConnectorError, Event, KerberosContext, KerberosSettings,
+};
+use ironssh_pdu::{ChannelRequestKind, ChannelType};
+
+use crate::{ChannelEvent, Client, ConnectionInfo, Error, Result};
+
+type Reply<T> = oneshot::Sender<Result<T>>;
+pub(crate) type Events = mpsc::UnboundedReceiver<ChannelEvent>;
+type OpenReply = Reply<(ChannelId, Events)>;
+
+pub(crate) enum Command {
+    Open {
+        channel_type: ChannelType,
+        reply: OpenReply,
+    },
+    Request {
+        id: ChannelId,
+        request: ChannelRequestKind,
+        want_reply: bool,
+        reply: Reply<()>,
+    },
+    Data {
+        id: ChannelId,
+        data: Vec<u8>,
+        reply: Reply<()>,
+    },
+    Eof {
+        id: ChannelId,
+        reply: Reply<()>,
+    },
+    /// The application took `len` bytes of the channel's data.
+    Consumed {
+        id: ChannelId,
+        len: usize,
+    },
+    Close {
+        id: ChannelId,
+        reply: Reply<()>,
+    },
+    Keepalive {
+        reply: Reply<()>,
+    },
+    Rekey {
+        reply: Reply<()>,
+    },
+    Disconnect {
+        reply: Reply<()>,
+    },
+}
+
+/// Queued outgoing bytes per channel above which writers wait.
+const WRITE_HIGH_WATER: usize = 256 * 1024;
+
+/// The connection after authentication: run it ([`run`](Self::run)) for the [`Client`] and its channels to
+/// work. It spawns nothing and keeps no timer: drive it with the runtime's `spawn` (`tokio::spawn`,
+/// `wasm_bindgen_futures::spawn_local`) or next to the application's own future, and send keepalives with
+/// [`Client::keepalive`] from the caller's timer if needed.
+pub struct Connection<S> {
+    driver: Driver<S>,
+    commands: mpsc::UnboundedReceiver<Command>,
+}
+
+impl<S> core::fmt::Debug for Connection<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Connection").finish_non_exhaustive()
+    }
+}
+
+struct Driver<S> {
+    stream: S,
+    /// Connector output not written yet: written a piece at a time while reading goes on, so a server that
+    /// stops reading until it can send cannot deadlock the connection.
+    out: Vec<u8>,
+    /// A flush is due once `out` is written.
+    flush_due: bool,
+    connector: ClientConnector,
+    opening: HashMap<ChannelId, (OpenReply, mpsc::UnboundedSender<ChannelEvent>, Events)>,
+    channels: HashMap<ChannelId, mpsc::UnboundedSender<ChannelEvent>>,
+    /// Writes not acknowledged yet: their reply waits until the channel's queue drains below
+    /// [`WRITE_HIGH_WATER`].
+    writes: HashMap<ChannelId, Vec<Reply<()>>>,
+    /// An error from a command without a reply, which ends the connection.
+    failure: Option<Error>,
+    gssapi_request: Option<Option<Vec<u8>>>,
+    sign_request: bool,
+    /// Keepalives sent and not answered yet.
+    keepalives: VecDeque<()>,
+}
+
+/// What one turn of the session loop saw.
+enum Step {
+    Command(Option<Command>),
+    Read(usize),
+    Wrote,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
+    fn collect_output(&mut self) {
+        if self.connector.has_output() {
+            self.out.extend_from_slice(&self.connector.take_output());
+        }
+    }
+
+    /// Writes all pending output without reading: for authentication and the end of the connection.
+    async fn flush(&mut self) -> Result<()> {
+        self.collect_output();
+        if !self.out.is_empty() {
+            self.stream.write_all(&self.out).await?;
+            self.out.clear();
+            self.stream.flush().await?;
+        }
+        Ok(())
+    }
+
+    fn received(&mut self, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Err(Error::Closed {
+                reason: Some("the server closed the connection".to_owned()),
+            });
+        }
+        self.connector.receive(data)?;
+        Ok(())
+    }
+
+    fn release_writes(&mut self) {
+        let connector = &self.connector;
+        let channels = &self.channels;
+        self.writes.retain(|id, replies| {
+            if !channels.contains_key(id) {
+                for reply in replies.drain(..) {
+                    let _ = reply.send(Err(Error::closed()));
+                }
+                false
+            } else if connector.pending_data(*id) <= WRITE_HIGH_WATER {
+                for reply in replies.drain(..) {
+                    let _ = reply.send(Ok(()));
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Delivers connection events; returns `true` on `Authenticated`.
+    fn dispatch(&mut self, banners: &mut Vec<String>) -> bool {
+        let mut authenticated = false;
+        while let Some(event) = self.connector.poll_event() {
+            let (id, channel_event) = match event {
+                Event::Authenticated => {
+                    authenticated = true;
+                    continue;
+                }
+                Event::Banner(banner) => {
+                    banners.push(banner);
+                    continue;
+                }
+                Event::GssapiStep { server_token } => {
+                    self.gssapi_request = Some(server_token);
+                    continue;
+                }
+                Event::SignRequest { .. } => {
+                    self.sign_request = true;
+                    continue;
+                }
+                Event::ChannelOpened(id) => {
+                    if let Some((reply, sender, events)) = self.opening.remove(&id) {
+                        self.channels.insert(id, sender);
+                        let _ = reply.send(Ok((id, events)));
+                    }
+                    continue;
+                }
+                Event::ChannelOpenFailed {
+                    channel,
+                    reason,
+                    description,
+                } => {
+                    if let Some((reply, ..)) = self.opening.remove(&channel) {
+                        let _ = reply.send(Err(Error::ChannelOpenFailed {
+                            reason: reason.0,
+                            description,
+                        }));
+                    }
+                    continue;
+                }
+                Event::GlobalRequestResult { .. } => {
+                    self.keepalives.pop_front();
+                    continue;
+                }
+                // No forwarding was asked for: refuse what the server opens anyway.
+                Event::AgentChannelOpened(channel) | Event::ForwardedChannelOpened { channel, .. } => {
+                    if let Err(e) = self.connector.close_channel(channel) {
+                        self.failure = Some(e.into());
+                    }
+                    continue;
+                }
+                Event::ChannelData { channel, data } => (channel, ChannelEvent::Data(data)),
+                Event::ChannelExtendedData {
+                    channel,
+                    data_type,
+                    data,
+                } => (channel, ChannelEvent::ExtendedData { data_type, data }),
+                Event::ChannelEof(channel) => (channel, ChannelEvent::Eof),
+                Event::ChannelRequestResult { channel, success } => (channel, ChannelEvent::RequestResult { success }),
+                Event::ExitStatus { channel, status } => (channel, ChannelEvent::ExitStatus(status)),
+                Event::ExitSignal {
+                    channel,
+                    signal,
+                    core_dumped,
+                    message,
+                } => (
+                    channel,
+                    ChannelEvent::ExitSignal {
+                        signal,
+                        core_dumped,
+                        message,
+                    },
+                ),
+                Event::ChannelClosed(channel) => {
+                    if let Some(sender) = self.channels.remove(&channel) {
+                        let _ = sender.unbounded_send(ChannelEvent::Closed);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Some(sender) = self.channels.get(&id) {
+                // A dropped `Channel` closes itself; its late events are discarded.
+                let _ = sender.unbounded_send(channel_event);
+            }
+        }
+        authenticated
+    }
+
+    /// Runs one command. Returns `false` when the connection must end.
+    fn command(&mut self, command: Command) -> bool {
+        match command {
+            Command::Open { channel_type, reply } => match self.connector.open_channel(channel_type) {
+                Ok(id) => {
+                    let (sender, receiver) = mpsc::unbounded();
+                    self.opening.insert(id, (reply, sender, receiver));
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e.into()));
+                }
+            },
+            Command::Request {
+                id,
+                request,
+                want_reply,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.connector
+                        .channel_request(id, request, want_reply)
+                        .map_err(Into::into),
+                );
+            }
+            Command::Data { id, data, reply } => match self.connector.send_data(id, &data) {
+                Ok(()) => self.writes.entry(id).or_default().push(reply),
+                Err(e) => {
+                    let _ = reply.send(Err(e.into()));
+                }
+            },
+            Command::Consumed { id, len } => {
+                if let Err(e) = self.connector.consume(id, len) {
+                    self.failure = Some(e.into());
+                }
+            }
+            Command::Eof { id, reply } => {
+                let _ = reply.send(self.connector.send_eof(id).map_err(Into::into));
+            }
+            Command::Close { id, reply } => {
+                // Closing an already closed channel (such as from `Drop`) is not an error.
+                let result = if self.channels.contains_key(&id) {
+                    self.connector.close_channel(id).map_err(Into::into)
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            Command::Keepalive { reply } => {
+                let max = self.connector.config().keepalive_count_max;
+                let result = if u32::try_from(self.keepalives.len()).unwrap_or(u32::MAX) >= max {
+                    Err(Error::Closed {
+                        reason: Some(format!("no answer from the server to {max} keepalives")),
+                    })
+                } else {
+                    self.connector.keepalive().map_err(Into::into)
+                };
+                match result {
+                    Ok(()) => {
+                        self.keepalives.push_back(());
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(e) => {
+                        self.failure = Some(Error::Closed {
+                            reason: Some(e.to_string()),
+                        });
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            Command::Rekey { reply } => {
+                let _ = reply.send(self.connector.rekey().map_err(Into::into));
+            }
+            Command::Disconnect { reply } => {
+                let _ = reply.send(
+                    self.connector
+                        .disconnect("disconnected by the client")
+                        .map_err(Into::into),
+                );
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Waits for a command, received bytes, or progress writing the pending output.
+    fn poll_step(
+        &mut self,
+        cx: &mut Context<'_>,
+        commands: &mut mpsc::UnboundedReceiver<Command>,
+        buf: &mut [u8],
+    ) -> Poll<Result<Step>> {
+        if let Poll::Ready(command) = commands.poll_next_unpin(cx) {
+            return Poll::Ready(Ok(Step::Command(command)));
+        }
+        if let Poll::Ready(read) = Pin::new(&mut self.stream).poll_read(cx, buf) {
+            return Poll::Ready(read.map(Step::Read).map_err(Into::into));
+        }
+        if !self.out.is_empty() {
+            if let Poll::Ready(written) = Pin::new(&mut self.stream).poll_write(cx, &self.out) {
+                return Poll::Ready(match written {
+                    Ok(0) => Err(Error::Closed {
+                        reason: Some("the connection closed while writing".to_owned()),
+                    }),
+                    Ok(n) => {
+                        self.out.drain(..n.min(self.out.len()));
+                        self.flush_due = true;
+                        Ok(Step::Wrote)
+                    }
+                    Err(e) => Err(e.into()),
+                });
+            }
+        } else if self.flush_due
+            && let Poll::Ready(flushed) = Pin::new(&mut self.stream).poll_flush(cx)
+        {
+            self.flush_due = false;
+            return Poll::Ready(flushed.map(|()| Step::Wrote).map_err(Into::into));
+        }
+        Poll::Pending
+    }
+}
+
+/// Answers a `gssapi-with-mic` step with the Kerberos context, whose KDC exchanges go through `network`. A
+/// failing context abandons the method.
+async fn gssapi_step(
+    connector: &mut ClientConnector,
+    context: &mut Option<KerberosContext>,
+    settings: Option<&KerberosSettings>,
+    server_token: Option<Vec<u8>>,
+    network: &dyn AsyncNetworkClient,
+    error: &mut Option<String>,
+) -> Result<()> {
+    let mut current = match (context.take(), settings) {
+        (Some(context), _) => context,
+        (None, Some(settings)) => match KerberosContext::new(settings) {
+            Ok(context) => context,
+            Err(e) => {
+                *error = Some(e.to_string());
+                return Ok(connector.gssapi_failed()?);
+            }
+        },
+        (None, None) => {
+            *error = Some("no Kerberos settings in the configuration".to_owned());
+            return Ok(connector.gssapi_failed()?);
+        }
+    };
+    let mic_data = connector.gssapi_mic_data()?;
+    let step = match current.step_async(server_token.as_deref(), network).await {
+        Ok(token) if current.is_complete() => current.get_mic(&mic_data).map(|mic| (token, Some(mic))),
+        Ok(token) => Ok((token, None)),
+        Err(e) => Err(e),
+    };
+    match step {
+        Ok((token, mic)) => {
+            *context = Some(current);
+            connector.gssapi_step(token, mic)?;
+        }
+        Err(e) => {
+            *error = Some(e.to_string());
+            connector.gssapi_failed()?;
+        }
+    }
+    Ok(())
+}
+
+/// Connects over `stream` (a TCP socket, a browser WebSocket to Devolutions Gateway's `/jet/fwd/tcp`, ...):
+/// runs the key exchange and authenticates, then returns the client and the [`Connection`] to run.
+///
+/// `network` carries Kerberos's KDC exchanges for `gssapi-with-mic` (a KDC proxy over HTTP: `fetch` in a
+/// browser); give [`NoNetwork`](crate::NoNetwork) without Kerberos. Keys held by an agent are not supported
+/// here: give private keys or a password.
+pub async fn connect<S>(stream: S, config: Config, network: &dyn AsyncNetworkClient) -> Result<(Client, Connection<S>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut config = config;
+    let kerberos_settings = config.kerberos.clone();
+    // The window follows what the application reads (`Command::Consumed`).
+    config.auto_window_adjust = false;
+    let connector = ClientConnector::new(config)?;
+    let mut driver = Driver {
+        stream,
+        out: Vec::new(),
+        flush_due: false,
+        connector,
+        opening: HashMap::new(),
+        channels: HashMap::new(),
+        writes: HashMap::new(),
+        failure: None,
+        gssapi_request: None,
+        sign_request: false,
+        keepalives: VecDeque::new(),
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut banners = Vec::new();
+    let mut kerberos = None;
+    let mut gssapi_error = None;
+    let result: Result<()> = async {
+        loop {
+            driver.flush().await?;
+            if driver.dispatch(&mut banners) {
+                return Ok(());
+            }
+            if let Some(server_token) = driver.gssapi_request.take() {
+                gssapi_step(
+                    &mut driver.connector,
+                    &mut kerberos,
+                    kerberos_settings.as_ref(),
+                    server_token,
+                    network,
+                    &mut gssapi_error,
+                )
+                .await?;
+                continue;
+            }
+            if core::mem::take(&mut driver.sign_request) {
+                // No agent: try the next key or method.
+                driver.connector.sign_failed()?;
+                continue;
+            }
+            let n = driver.stream.read(&mut buf).await?;
+            driver.received(buf.get(..n).unwrap_or_default())?;
+        }
+    }
+    .await;
+    if let Err(e) = result {
+        // When authentication failed after the Kerberos context did, the context's error says more.
+        return Err(match (e, gssapi_error) {
+            (Error::Connector(e @ ConnectorError::AuthenticationFailed { .. }), Some(reason)) => {
+                Error::Connector(ConnectorError::Gssapi {
+                    reason: format!("{reason} ({e})"),
+                })
+            }
+            (e, _) => e,
+        });
+    }
+    let connector = &driver.connector;
+    let (Some(server_identification), Some(host_key), Some(negotiated)) = (
+        connector.server_identification(),
+        connector.host_key(),
+        connector.negotiated(),
+    ) else {
+        return Err(Error::closed());
+    };
+    let info = ConnectionInfo {
+        server_identification: server_identification.to_owned(),
+        host_key_type: host_key.key_type(),
+        host_key_fingerprint_sha256: host_key.fingerprint_sha256(),
+        negotiated: negotiated.clone(),
+    };
+    let (commands, receiver) = mpsc::unbounded();
+    let client = Client {
+        commands,
+        info,
+        banners,
+    };
+    Ok((
+        client,
+        Connection {
+            driver,
+            commands: receiver,
+        },
+    ))
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
+    /// Runs the session until the connection ends: `Ok` when every handle is gone or after
+    /// [`Client::disconnect`], the reason otherwise. Pending calls then fail with [`Error::Closed`].
+    pub async fn run(self) -> Result<()> {
+        let Self {
+            mut driver,
+            mut commands,
+        } = self;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut ignored_banners = Vec::new();
+        let result = loop {
+            driver.collect_output();
+            driver.dispatch(&mut ignored_banners);
+            driver.release_writes();
+            if let Some(e) = driver.failure.take() {
+                break Err(e);
+            }
+            match poll_fn(|cx| driver.poll_step(cx, &mut commands, &mut buf)).await {
+                Ok(Step::Command(None)) => {
+                    // Every handle is gone.
+                    let _ = driver.connector.disconnect("disconnected by the client");
+                    let _ = driver.flush().await;
+                    let _ = driver.stream.close().await;
+                    break Ok(());
+                }
+                Ok(Step::Command(Some(command))) => {
+                    if !driver.command(command) {
+                        let _ = driver.flush().await;
+                        let _ = driver.stream.close().await;
+                        break Ok(());
+                    }
+                }
+                Ok(Step::Read(n)) => {
+                    if let Err(e) = driver.received(buf.get(..n).unwrap_or_default()) {
+                        break Err(e);
+                    }
+                }
+                Ok(Step::Wrote) => {}
+                Err(e) => break Err(e),
+            }
+        };
+        let reason = match &result {
+            Ok(()) => "disconnected by the client".to_owned(),
+            Err(e) => e.to_string(),
+        };
+        // Fail whatever is still waiting.
+        for (_, (reply, ..)) in driver.opening.drain() {
+            let _ = reply.send(Err(Error::Closed {
+                reason: Some(reason.clone()),
+            }));
+        }
+        driver.channels.clear();
+        driver.release_writes();
+        commands.close();
+        while let Ok(command) = commands.try_recv() {
+            drop(command);
+        }
+        result
+    }
+}

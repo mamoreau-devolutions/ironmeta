@@ -1,0 +1,367 @@
+#![doc = include_str!("../README.md")]
+
+mod driver;
+mod error;
+mod sftp;
+
+use std::collections::VecDeque;
+
+use futures_channel::{mpsc, oneshot};
+use futures_util::StreamExt as _;
+use ironssh_connector::sspi::{self, NetworkRequest};
+use ironssh_pdu::{ChannelRequestKind, ChannelType, PtyRequest, TerminalModes};
+
+pub use driver::{Connection, connect};
+pub use error::{Error, Result};
+pub use ironssh_connector::{
+    AsyncNetworkClient, AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostKeyPolicy,
+    KerberosSettings, LocalBoxFuture, NegotiatedAlgorithms, UserKey,
+};
+pub use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, StatusCode};
+pub use sftp::{SftpClient, SftpFile};
+
+use crate::driver::{Command, Events};
+
+/// An [`AsyncNetworkClient`] for logins that never reach a KDC (password, public key): any request fails.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoNetwork;
+
+impl AsyncNetworkClient for NoNetwork {
+    fn send<'a>(&'a self, _request: &'a NetworkRequest) -> LocalBoxFuture<'a, sspi::Result<Vec<u8>>> {
+        Box::pin(core::future::ready(Err(sspi::Error::new(
+            sspi::ErrorKind::NoAuthenticatingAuthority,
+            "no KDC is reachable: give a KDC proxy for Kerberos",
+        ))))
+    }
+}
+
+/// Something that happened on a channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChannelEvent {
+    /// Standard output.
+    Data(Vec<u8>),
+    /// Extended data; `data_type` 1 is standard error.
+    ExtendedData {
+        data_type: u32,
+        data: Vec<u8>,
+    },
+    Eof,
+    /// The answer to a request sent with `want_reply`.
+    RequestResult {
+        success: bool,
+    },
+    ExitStatus(u32),
+    ExitSignal {
+        signal: String,
+        core_dumped: bool,
+        message: String,
+    },
+    /// The channel is closed; no event follows.
+    Closed,
+}
+
+/// What [`Client::exec`] collects.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// `None` when the server sent no exit status (such as when the command was killed by a signal).
+    pub exit_status: Option<u32>,
+    pub exit_signal: Option<String>,
+}
+
+/// Information about the connection, fixed once authenticated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionInfo {
+    pub server_identification: String,
+    pub host_key_type: &'static str,
+    pub host_key_fingerprint_sha256: Vec<u8>,
+    pub negotiated: NegotiatedAlgorithms,
+}
+
+/// An authenticated SSH connection, from [`connect`]. Clones are handles to the same connection, which works
+/// while its [`Connection`] runs and ends when the last handle and channel are dropped, or on
+/// [`disconnect`](Self::disconnect).
+#[derive(Debug, Clone)]
+pub struct Client {
+    commands: mpsc::UnboundedSender<Command>,
+    info: ConnectionInfo,
+    banners: Vec<String>,
+}
+
+async fn call<T>(
+    commands: &mpsc::UnboundedSender<Command>,
+    command: impl FnOnce(oneshot::Sender<Result<T>>) -> Command,
+) -> Result<T> {
+    let (reply, response) = oneshot::channel();
+    commands.unbounded_send(command(reply)).map_err(|_| Error::closed())?;
+    response.await.map_err(|_| Error::closed())?
+}
+
+impl Client {
+    pub fn info(&self) -> &ConnectionInfo {
+        &self.info
+    }
+
+    /// Banners the server sent during authentication.
+    pub fn banners(&self) -> &[String] {
+        &self.banners
+    }
+
+    /// Opens a session channel.
+    pub async fn open_session(&self) -> Result<Channel> {
+        self.open_channel(ChannelType::Session).await
+    }
+
+    /// Opens a `direct-tcpip` channel: the server connects to `host:port` and the channel carries that
+    /// connection. `originator` is the forwarded client's address and port, for the server's logs.
+    pub async fn open_direct_tcpip(&self, host: &str, port: u16, originator: (&str, u16)) -> Result<Channel> {
+        self.open_channel(ChannelType::DirectTcpip {
+            host_to_connect: host.to_owned(),
+            port_to_connect: u32::from(port),
+            originator_address: originator.0.to_owned(),
+            originator_port: u32::from(originator.1),
+        })
+        .await
+    }
+
+    async fn open_channel(&self, channel_type: ChannelType) -> Result<Channel> {
+        let (id, events) = call(&self.commands, |reply| Command::Open { channel_type, reply }).await?;
+        Ok(Channel {
+            id,
+            commands: self.commands.clone(),
+            events,
+            buffered: VecDeque::new(),
+            closed: false,
+        })
+    }
+
+    /// Starts an SFTP session on a new channel.
+    pub async fn sftp(&self) -> Result<SftpClient> {
+        SftpClient::start(self.open_session().await?).await
+    }
+
+    /// Runs `command` on a new session channel and collects its output.
+    pub async fn exec(&self, command: &str) -> Result<ExecOutput> {
+        let mut channel = self.open_session().await?;
+        channel.exec(command).await?;
+        channel.collect().await
+    }
+
+    /// Sends a keepalive (a global request the server must answer). After `keepalive_count_max` unanswered
+    /// ones, the connection ends. Call it from the caller's timer: this crate keeps none.
+    pub async fn keepalive(&self) -> Result<()> {
+        call(&self.commands, |reply| Command::Keepalive { reply }).await
+    }
+
+    /// Starts a key exchange.
+    pub async fn rekey(&self) -> Result<()> {
+        call(&self.commands, |reply| Command::Rekey { reply }).await
+    }
+
+    /// Sends `SSH_MSG_DISCONNECT` and closes the connection.
+    pub async fn disconnect(self) -> Result<()> {
+        call(&self.commands, |reply| Command::Disconnect { reply }).await
+    }
+}
+
+/// A channel. Its events come in order from [`next_event`](Self::next_event).
+///
+/// Data is credited back to the server's window as `next_event` hands it out. Writes return once the data is
+/// queued, and wait while more than 256 KiB is queued for lack of window.
+#[derive(Debug)]
+pub struct Channel {
+    id: ChannelId,
+    commands: mpsc::UnboundedSender<Command>,
+    events: Events,
+    /// Events read while waiting for a request result.
+    buffered: VecDeque<ChannelEvent>,
+    closed: bool,
+}
+
+impl Channel {
+    pub fn id(&self) -> ChannelId {
+        self.id
+    }
+
+    /// The next event, or `None` once the channel is closed.
+    pub async fn next_event(&mut self) -> Option<ChannelEvent> {
+        let event = if let Some(event) = self.buffered.pop_front() {
+            Some(event)
+        } else if self.closed {
+            None
+        } else {
+            let event = self.events.next().await;
+            if matches!(event, Some(ChannelEvent::Closed) | None) {
+                self.closed = true;
+            }
+            event
+        };
+        if let Some(ChannelEvent::Data(data) | ChannelEvent::ExtendedData { data, .. }) = &event {
+            let _ = self.commands.unbounded_send(Command::Consumed {
+                id: self.id,
+                len: data.len(),
+            });
+        }
+        event
+    }
+
+    /// Sends a channel request; with `want_reply`, waits for the answer and returns whether it succeeded.
+    pub async fn request(&mut self, request: ChannelRequestKind, want_reply: bool) -> Result<bool> {
+        let id = self.id;
+        call(&self.commands, |reply| Command::Request {
+            id,
+            request,
+            want_reply,
+            reply,
+        })
+        .await?;
+        if !want_reply {
+            return Ok(true);
+        }
+        loop {
+            if self.closed {
+                return Err(Error::closed());
+            }
+            match self.events.next().await {
+                Some(ChannelEvent::RequestResult { success }) => return Ok(success),
+                Some(event) => {
+                    if event == ChannelEvent::Closed {
+                        self.closed = true;
+                    }
+                    self.buffered.push_back(event);
+                }
+                None => {
+                    self.closed = true;
+                    return Err(Error::closed());
+                }
+            }
+        }
+    }
+
+    /// Sends a request with `want_reply` and fails with [`Error::RequestRefused`] if the server refuses.
+    async fn require(&mut self, request: ChannelRequestKind) -> Result<()> {
+        if self.request(request, true).await? {
+            Ok(())
+        } else {
+            Err(Error::RequestRefused)
+        }
+    }
+
+    /// Starts `command` (`exec`); fails if the server refuses it.
+    pub async fn exec(&mut self, command: &str) -> Result<()> {
+        self.require(ChannelRequestKind::Exec {
+            command: command.to_owned(),
+        })
+        .await
+    }
+
+    /// Asks for a pseudo-terminal (`pty-req`) of `width` columns and `height` rows, with the `TERM` value
+    /// `term` and no terminal modes. Call before [`shell`](Self::shell) or [`exec`](Self::exec).
+    pub async fn request_pty(&mut self, term: &str, width: u32, height: u32) -> Result<()> {
+        self.require(ChannelRequestKind::Pty(PtyRequest {
+            term: term.to_owned(),
+            width_chars: width,
+            height_rows: height,
+            width_pixels: 0,
+            height_pixels: 0,
+            modes: TerminalModes::default(),
+        }))
+        .await
+    }
+
+    /// Starts the user's default shell.
+    pub async fn shell(&mut self) -> Result<()> {
+        self.require(ChannelRequestKind::Shell).await
+    }
+
+    /// Starts a subsystem, such as `sftp`.
+    pub async fn subsystem(&mut self, name: &str) -> Result<()> {
+        self.require(ChannelRequestKind::Subsystem { name: name.to_owned() })
+            .await
+    }
+
+    /// Sets an environment variable for the command or shell to come; a refusal is `Ok(false)`.
+    pub async fn env(&mut self, name: &str, value: &str) -> Result<bool> {
+        self.request(
+            ChannelRequestKind::Env {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            },
+            true,
+        )
+        .await
+    }
+
+    /// Tells the server the terminal's new size (`window-change`, no reply).
+    pub async fn window_change(&mut self, width: u32, height: u32) -> Result<()> {
+        self.request(
+            ChannelRequestKind::WindowChange {
+                width_chars: width,
+                height_rows: height,
+                width_pixels: 0,
+                height_pixels: 0,
+            },
+            false,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Sends a signal (such as `INT`, without the `SIG` prefix) to the remote process.
+    pub async fn signal(&mut self, name: &str) -> Result<()> {
+        self.request(
+            ChannelRequestKind::Signal {
+                signal_name: name.to_owned(),
+            },
+            false,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Queues data for the server; this waits while too much is queued.
+    pub async fn write(&self, data: &[u8]) -> Result<()> {
+        let id = self.id;
+        let data = data.to_vec();
+        call(&self.commands, |reply| Command::Data { id, data, reply }).await
+    }
+
+    /// Sends EOF after the queued data.
+    pub async fn eof(&self) -> Result<()> {
+        let id = self.id;
+        call(&self.commands, |reply| Command::Eof { id, reply }).await
+    }
+
+    /// Closes the channel; [`ChannelEvent::Closed`] follows.
+    pub async fn close(&self) -> Result<()> {
+        let id = self.id;
+        call(&self.commands, |reply| Command::Close { id, reply }).await
+    }
+
+    /// Reads events until the channel closes and collects the output and exit status.
+    pub async fn collect(&mut self) -> Result<ExecOutput> {
+        let mut output = ExecOutput::default();
+        while let Some(event) = self.next_event().await {
+            match event {
+                ChannelEvent::Data(data) => output.stdout.extend_from_slice(&data),
+                ChannelEvent::ExtendedData { data_type: 1, data } => output.stderr.extend_from_slice(&data),
+                ChannelEvent::ExitStatus(status) => output.exit_status = Some(status),
+                ChannelEvent::ExitSignal { signal, .. } => output.exit_signal = Some(signal),
+                ChannelEvent::Closed => return Ok(output),
+                _ => {}
+            }
+        }
+        Err(Error::closed())
+    }
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        if !self.closed {
+            let (reply, _) = oneshot::channel();
+            let _ = self.commands.unbounded_send(Command::Close { id: self.id, reply });
+        }
+    }
+}

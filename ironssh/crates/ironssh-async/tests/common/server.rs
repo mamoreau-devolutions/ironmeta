@@ -1,0 +1,152 @@
+//! The SSH test server on a TCP port (the gateway stand-in's target), shared by the tests and the stand-in
+//! example: `user` / `secret` logs in; `echo X` prints X, `cat` echoes its input until EOF, `flood N` sends N
+//! bytes, `exit N` exits with N, anything else exits with 127; `shell` runs a line-based shell (`echo X`,
+//! `exit N`); the `sftp` subsystem serves an in-memory file system.
+
+use std::collections::{HashMap, HashSet};
+
+use ironssh_connector::{ChannelId, ConnectorError, ServerConfig, ServerConnector, ServerEvent, UserKey};
+use ironssh_sftp::memory::MemoryFs;
+use ironssh_sftp::server::SftpServer;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+
+pub(crate) const USER: &str = "user";
+pub(crate) const PASSWORD: &str = "secret";
+
+fn config() -> ServerConfig {
+    let key = picky::ssh::SshPrivateKey::generate_ed25519(None, None).expect("key");
+    let mut config = ServerConfig::new(UserKey::from_picky(key).expect("key"));
+    config.passwords.push((USER.to_owned(), PASSWORD.to_owned()));
+    config
+}
+
+/// Listens on a local port and serves each connection.
+pub(crate) async fn start_server() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(serve(stream));
+        }
+    });
+    address
+}
+
+#[derive(Default)]
+struct State {
+    cats: HashSet<ChannelId>,
+    /// Shells and the input line being read.
+    shells: HashMap<ChannelId, Vec<u8>>,
+    sftp: HashMap<ChannelId, SftpServer<MemoryFs>>,
+}
+
+async fn serve(mut stream: TcpStream) {
+    let Ok(mut server) = ServerConnector::new(config()) else {
+        return;
+    };
+    let mut state = State::default();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        while let Some(event) = server.poll_event() {
+            if handle(&mut server, &mut state, event).is_err() {
+                return;
+            }
+        }
+        let output = server.take_output();
+        if !output.is_empty() && stream.write_all(&output).await.is_err() {
+            return;
+        }
+        let n = match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        if server.receive(&buf[..n]).is_err() {
+            return;
+        }
+    }
+}
+
+fn finish(server: &mut ServerConnector, channel: ChannelId, status: u32) -> Result<(), ConnectorError> {
+    server.exit_status(channel, status)?;
+    server.close(channel)
+}
+
+fn handle(server: &mut ServerConnector, state: &mut State, event: ServerEvent) -> Result<(), ConnectorError> {
+    match event {
+        ServerEvent::Exec { channel, command } => {
+            let (name, argument) = command.split_once(' ').unwrap_or((&command, ""));
+            match name {
+                "echo" => {
+                    server.send_data(channel, format!("{argument}\n").as_bytes())?;
+                    finish(server, channel, 0)
+                }
+                "flood" => {
+                    server.send_data(channel, &vec![b'f'; argument.parse().unwrap_or(0)])?;
+                    finish(server, channel, 0)
+                }
+                "cat" => {
+                    state.cats.insert(channel);
+                    Ok(())
+                }
+                "exit" => finish(server, channel, argument.parse().unwrap_or(1)),
+                _ => finish(server, channel, 127),
+            }
+        }
+        ServerEvent::Shell(channel) => {
+            state.shells.insert(channel, Vec::new());
+            server.send_data(channel, b"$ ")
+        }
+        ServerEvent::Subsystem { channel, name } if name == "sftp" => {
+            state.sftp.insert(channel, SftpServer::new(MemoryFs::new()));
+            Ok(())
+        }
+        ServerEvent::Subsystem { channel, .. } => finish(server, channel, 127),
+        ServerEvent::Data { channel, data } => {
+            if let Some(sftp) = state.sftp.get_mut(&channel) {
+                if sftp.receive(&data).is_err() {
+                    state.sftp.remove(&channel);
+                    return finish(server, channel, 1);
+                }
+                while let Some(reply) = sftp.poll_reply() {
+                    server.send_data(channel, &reply)?;
+                }
+                Ok(())
+            } else if state.cats.contains(&channel) {
+                server.send_data(channel, &data)
+            } else if let Some(line) = state.shells.get_mut(&channel) {
+                line.extend(data);
+                while let Some(end) = line.iter().position(|&b| b == b'\n') {
+                    let text: Vec<u8> = line.drain(..=end).collect();
+                    let text = String::from_utf8_lossy(&text).trim_end().to_owned();
+                    let (name, argument) = text.split_once(' ').unwrap_or((&text, ""));
+                    match name {
+                        "exit" => {
+                            state.shells.remove(&channel);
+                            return finish(server, channel, argument.parse().unwrap_or(0));
+                        }
+                        "echo" => server.send_data(channel, format!("{argument}\n$ ").as_bytes())?,
+                        _ => server.send_data(channel, format!("{name}: not found\n$ ").as_bytes())?,
+                    }
+                }
+                Ok(())
+            } else {
+                Ok(())
+            }
+        }
+        ServerEvent::Eof(channel) => {
+            if state.cats.remove(&channel) || state.sftp.remove(&channel).is_some() {
+                finish(server, channel, 0)
+            } else {
+                Ok(())
+            }
+        }
+        ServerEvent::Closed(channel) => {
+            state.cats.remove(&channel);
+            state.shells.remove(&channel);
+            state.sftp.remove(&channel);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}

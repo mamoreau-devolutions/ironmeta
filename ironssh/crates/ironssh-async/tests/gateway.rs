@@ -1,0 +1,177 @@
+//! The client through an in-process stand-in for Devolutions Gateway's `/jet/fwd/tcp/{id}` WebSocket route,
+//! as a browser reaches SSH: client → WebSocket → stand-in → TCP → test server.
+
+#![allow(clippy::unwrap_used, reason = "tests")]
+
+mod common;
+
+use std::sync::atomic::Ordering;
+
+use common::server::{PASSWORD, USER, start_server};
+use common::{WsClient, start_gateway};
+use ironssh_async::{ChannelEvent, Client, Config, Credentials, Error, HostKeyPolicy, NoNetwork, connect};
+
+fn config(password: &str) -> Config {
+    Config::new(Credentials::password(USER, password), HostKeyPolicy::AcceptAny)
+}
+
+/// Connects through a new stand-in that cuts the server's bytes into messages of `chunk` bytes.
+async fn connect_through_gateway(chunk: usize) -> (Client, tokio::task::JoinHandle<ironssh_async::Result<()>>) {
+    let server = start_server().await;
+    let (gateway, stats) = start_gateway(server, chunk).await;
+    let stream = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000001?token=t")
+        .await
+        .unwrap();
+    let (client, connection) = connect(stream, config(PASSWORD), &NoNetwork).await.unwrap();
+    assert_eq!(stats.sessions.load(Ordering::SeqCst), 1);
+    (client, tokio::spawn(connection.run()))
+}
+
+#[tokio::test]
+async fn exec_through_the_gateway() {
+    let (client, connection) = connect_through_gateway(7).await;
+    let output = client.exec("echo through the gateway").await.unwrap();
+    assert_eq!(output.stdout, b"through the gateway\n");
+    assert_eq!(output.exit_status, Some(0));
+    assert_eq!(client.exec("exit 3").await.unwrap().exit_status, Some(3));
+    assert!(client.info().server_identification.starts_with("SSH-2.0-"));
+    client.disconnect().await.unwrap();
+    connection.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn several_channels_and_a_large_output() {
+    let (client, _connection) = connect_through_gateway(16 * 1024).await;
+    let (flood, echo) = tokio::join!(client.exec("flood 3000000"), client.exec("echo beside"));
+    let flood = flood.unwrap();
+    assert_eq!(flood.stdout.len(), 3_000_000);
+    assert!(flood.stdout.iter().all(|&b| b == b'f'));
+    assert_eq!(echo.unwrap().stdout, b"beside\n");
+}
+
+#[tokio::test]
+async fn cat_echoes_more_than_the_window() {
+    let (client, _connection) = connect_through_gateway(4096).await;
+    let mut cat = client.open_session().await.unwrap();
+    cat.exec("cat").await.unwrap();
+    let input: Vec<u8> = (0..2_500_000u32).map(|i| (i % 251) as u8).collect();
+    let mut echoed = Vec::new();
+    let mut sent = 0;
+    // Alternate writes and reads, as a single task in a browser would.
+    while echoed.len() < input.len() {
+        if sent < input.len() {
+            let end = (sent + 64 * 1024).min(input.len());
+            cat.write(&input[sent..end]).await.unwrap();
+            sent = end;
+            if sent == input.len() {
+                cat.eof().await.unwrap();
+            }
+        }
+        while echoed.len() < sent {
+            match cat.next_event().await {
+                Some(ChannelEvent::Data(data)) => echoed.extend(data),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert!(echoed == input);
+    let rest = cat.collect().await.unwrap();
+    assert_eq!(rest.exit_status, Some(0));
+}
+
+#[tokio::test]
+async fn a_shell_on_a_pty() {
+    let (client, _connection) = connect_through_gateway(3).await;
+    let mut shell = client.open_session().await.unwrap();
+    shell.request_pty("xterm-256color", 120, 40).await.unwrap();
+    shell.shell().await.unwrap();
+    shell.window_change(100, 30).await.unwrap();
+    shell.write(b"echo hello\nexit 4\n").await.unwrap();
+    let output = shell.collect().await.unwrap();
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "$ hello\n$ ");
+    assert_eq!(output.exit_status, Some(4));
+}
+
+#[tokio::test]
+async fn sftp_through_the_gateway() {
+    let (client, _connection) = connect_through_gateway(1000).await;
+    let sftp = client.sftp().await.unwrap();
+    assert!(sftp.version() >= 3);
+    sftp.mkdir("/docs").await.unwrap();
+    let data: Vec<u8> = (0..700_000u32).map(|i| (i * 7 % 256) as u8).collect();
+    sftp.write_file("/docs/big.bin", &data).await.unwrap();
+    assert!(sftp.read_file("/docs/big.bin").await.unwrap() == data);
+    assert_eq!(sftp.stat("/docs/big.bin").await.unwrap().size, Some(700_000));
+    sftp.rename("/docs/big.bin", "/docs/moved.bin").await.unwrap();
+    let names: Vec<String> = sftp
+        .read_dir("/docs")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.filename)
+        .collect();
+    assert_eq!(names, ["moved.bin"]);
+    let missing = sftp.stat("/docs/big.bin").await.unwrap_err();
+    assert!(matches!(missing, Error::Sftp { .. }), "{missing:?}");
+
+    // A dropped file is closed by the next call, whose answer is still right.
+    let file = sftp
+        .open("/docs/moved.bin", ironssh_async::OpenFlags::READ)
+        .await
+        .unwrap();
+    assert_eq!(file.read(0, 4).await.unwrap().unwrap(), &data[..4]);
+    drop(file);
+    assert_eq!(sftp.realpath("/docs/../docs").await.unwrap(), "/docs");
+    sftp.remove("/docs/moved.bin").await.unwrap();
+    sftp.rmdir("/docs").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_wrong_password_is_refused() {
+    let server = start_server().await;
+    let (gateway, _) = start_gateway(server, 64).await;
+    let stream = WsClient::connect(gateway, "/jet/fwd/tcp/1?token=t").await.unwrap();
+    let error = connect(stream, config("wrong"), &NoNetwork).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Connector(ironssh_async::ConnectorError::AuthenticationFailed { .. })
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_stand_in_wants_a_token() {
+    let server = start_server().await;
+    let (gateway, stats) = start_gateway(server, 64).await;
+    assert!(WsClient::connect(gateway, "/jet/fwd/tcp/1").await.is_err());
+    assert_eq!(stats.sessions.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn dropping_the_handles_ends_the_connection() {
+    let (client, connection) = connect_through_gateway(512).await;
+    let channel = client.open_session().await.unwrap();
+    drop(client);
+    drop(channel);
+    connection.await.unwrap().unwrap();
+}
+
+/// Without a runtime's spawn: the connection and the work joined in one future, as a single-threaded browser
+/// would run them.
+#[tokio::test(flavor = "current_thread")]
+async fn the_connection_joined_with_the_work() {
+    let server = start_server().await;
+    let (gateway, _) = start_gateway(server, 100).await;
+    let stream = WsClient::connect(gateway, "/jet/fwd/tcp/1?token=t").await.unwrap();
+    let (client, connection) = connect(stream, config(PASSWORD), &NoNetwork).await.unwrap();
+    let work = async move {
+        let output = client.exec("echo joined").await.unwrap();
+        client.disconnect().await.unwrap();
+        output
+    };
+    let (ran, output) = tokio::join!(connection.run(), work);
+    ran.unwrap();
+    assert_eq!(output.stdout, b"joined\n");
+}

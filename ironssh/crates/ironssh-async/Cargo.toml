@@ -1,0 +1,32 @@
+[package]
+name = "ironssh-async"
+version = "0.1.0"
+readme = "README.md"
+description = "Runtime-agnostic async SSH client over futures I/O: for any runtime, and the browser"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["ssh", "sftp", "async", "wasm"]
+categories = ["network-programming", "cryptography", "wasm"]
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ironssh-connector = { workspace = true } # public
+ironssh-pdu = { workspace = true } # public
+ironssh-sftp = { workspace = true } # public
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] } # public
+futures-channel = { version = "0.3", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+picky = { version = "7.0.0-rc.31", default-features = false, features = ["ssh"] }
+sha1 = "0.11"
+base64 = "0.23"
+
+[lints]
+workspace = true
