@@ -20,9 +20,7 @@ use ironsmb_pdu::{
     ResponseBody, SecurityMode, SessionSetupFlags, UNSOLICITED_MESSAGE_ID, chain_compound, split_compound,
     transport_frame, transport_frame_len,
 };
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
-use tokio::net::tcp::OwnedReadHalf;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, trace, warn};
 
@@ -332,24 +330,32 @@ pub(crate) struct Connection {
     pub(crate) in_compound: bool,
 }
 
-pub(crate) async fn serve(stream: TcpStream, shared: Shared, id: u64) -> io::Result<()> {
+/// Serves one connection: a TCP stream, or the bidirectional stream of a QUIC connection. `local_addr` is the
+/// address the client reached (reported as the server's interface).
+pub(crate) async fn serve<S>(stream: S, local_addr: Option<SocketAddr>, shared: Shared, id: u64) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
     let notices = shared.oplocks.add_connection(id);
     let locks = Arc::clone(&shared.locks);
     let mut connection = Connection::new(shared, id);
-    connection.local_addr = stream.local_addr().ok();
+    connection.local_addr = local_addr;
     let result = run(stream, &mut connection, &locks, notices).await;
     connection.with_sessions(Connection::disconnect);
     result
 }
 
-async fn run(
-    stream: TcpStream,
+async fn run<S>(
+    stream: S,
     connection: &mut Connection,
     locks: &LockTable,
     mut notices: mpsc::UnboundedReceiver<Notice>,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
     let oplocks = Arc::clone(&connection.oplocks);
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
     // Reading in its own task keeps `select!` from dropping a half-read frame.
     let (tx, mut frames) = mpsc::channel(4);
     let reader_task = tokio::spawn(async move {
@@ -437,12 +443,12 @@ impl Drop for AbortOnDrop {
     }
 }
 
-async fn write_response(writer: &mut tokio::net::tcp::OwnedWriteHalf, response: &[u8]) -> io::Result<()> {
+async fn write_response(writer: &mut (impl AsyncWrite + Unpin), response: &[u8]) -> io::Result<()> {
     let framed = transport_frame(response).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     writer.write_all(&framed).await
 }
 
-async fn read_frame(stream: &mut OwnedReadHalf) -> io::Result<Option<Vec<u8>>> {
+async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Vec<u8>>> {
     let mut header = [0u8; 4];
     match stream.read_exact(&mut header).await {
         Ok(_) => {}

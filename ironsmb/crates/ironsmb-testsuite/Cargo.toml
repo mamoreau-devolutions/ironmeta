@@ -13,8 +13,10 @@ doctest = false
 test = false
 
 [dev-dependencies]
-ironsmb-tokio = { workspace = true, features = ["kdc-proxy"] }
-ironsmb-server = { workspace = true }
+ironsmb-tokio = { workspace = true, features = ["kdc-proxy", "quic"] }
+ironsmb-server = { workspace = true, features = ["quic"] }
+# A self-signed certificate for the QUIC test server.
+picky = { version = "7.0.0-rc.31", default-features = false, features = ["x509"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }

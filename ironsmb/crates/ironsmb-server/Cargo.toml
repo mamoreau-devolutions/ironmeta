@@ -14,6 +14,10 @@ categories = ["network-programming", "filesystem"]
 [lib]
 doctest = false
 
+[features]
+# SMB over QUIC listener ([MS-SMB2] 2.1): quinn on rustls with the aws-lc-rs provider.
+quic = ["dep:quinn", "dep:rustls"]
+
 [dependencies]
 ironsmb-core = { workspace = true }
 ironsmb-pdu = { workspace = true } # public
@@ -23,6 +27,9 @@ secrecy = "0.10"
 getrandom = "0.3"
 tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+# aws-lc-rs is the crypto provider; ring is never used.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"], optional = true }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
 
 [lints]
 workspace = true

@@ -6,6 +6,8 @@
 //! - `IRONSMB_TEST_ALL_DIALECTS`: set to `1` to fail when the server rejects one of the dialects.
 //! - `IRONSMB_TEST_DFS_PATH`: `namespace\link`, a DFS link to the root of `IRONSMB_TEST_SHARE` on the same
 //!   server; the DFS test runs only when it is set.
+//! - `IRONSMB_TEST_QUIC`: `host` or `host:port` of the same server over QUIC (the name in its certificate), and
+//!   `IRONSMB_TEST_QUIC_CA` an extra root to trust (PEM or DER, or a path to one); the QUIC test runs only then.
 //! - `IRONSMB_TEST_DFS_DOMAIN_PATH`: `domain\namespace\link`, a link of a domain-based namespace to the root
 //!   of `IRONSMB_TEST_SHARE`; the domain DFS test runs only when it is set.
 //!
@@ -700,6 +702,52 @@ async fn remote_domain_dfs() {
         b"via domain dfs"
     );
     tree.remove_file(&name).await.expect("rm");
+}
+
+/// SMB over QUIC to `IRONSMB_TEST_QUIC` (`host` or `host:port`, port 443 by default; the host must be the name
+/// in the server's certificate), trusting `IRONSMB_TEST_QUIC_CA` (PEM or DER, or a path to one) on top of the
+/// system's roots.
+#[tokio::test]
+async fn remote_quic() {
+    let Some(target) = target() else { return };
+    let Some(quic) = std::env::var("IRONSMB_TEST_QUIC").ok().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let (host, address) = match quic.rsplit_once(':') {
+        Some((host, _)) if !host.contains(':') => (host.to_owned(), quic.clone()),
+        _ => (quic.clone(), format!("{quic}:{}", ironsmb_tokio::quic::DEFAULT_PORT)),
+    };
+    let mut options = ironsmb_tokio::QuicOptions::default();
+    if let Some(ca) = std::env::var("IRONSMB_TEST_QUIC_CA").ok().filter(|s| !s.is_empty()) {
+        let ca = if ca.starts_with("-----BEGIN") {
+            ca.into_bytes()
+        } else {
+            std::fs::read(&ca).unwrap_or_else(|e| panic!("cannot read the QUIC CA: {e}"))
+        };
+        options = options.with_ca_certificate(ca);
+    }
+    let credentials = credentials_for(&target.user, &target.password);
+    for encryption in [EncryptionMode::Disabled, EncryptionMode::Required] {
+        let config = ClientConfig {
+            encryption,
+            ..ClientConfig::default()
+        };
+        let client = Client::connect_quic(address.as_str(), &host, config, &options)
+            .await
+            .expect("connect over QUIC");
+        assert_eq!(client.connection_info().dialect, Dialect::SMB_3_1_1);
+        let session = client.authenticate(&credentials).await.expect("authenticate");
+        let tree = session.tree_connect(&target.share).await.expect("tree connect");
+        let dir = unique_dir("quic");
+        tree.create_directory(&dir).await.expect("mkdir");
+        let path = format!(r"{dir}\over-quic.bin");
+        let data = pattern(2_500_000, 9);
+        tree.write_file(&path, &data).await.expect("write");
+        assert!(tree.read_file(&path).await.expect("read") == data, "{encryption:?}");
+        tree.remove_file(&path).await.expect("rm");
+        tree.remove_directory(&dir).await.expect("rmdir");
+        session.logoff().await.expect("logoff");
+    }
 }
 
 /// Kerberos only (no NTLM fallback), with the KDC reached directly and through a KDC proxy.

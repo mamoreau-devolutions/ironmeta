@@ -24,7 +24,15 @@ pub struct Server {
     listener: TcpListener,
     config: Arc<ServerConfig>,
     sessions: Arc<SessionTable>,
+    #[cfg(feature = "quic")]
+    quic: Option<quinn::Endpoint>,
 }
+
+/// A QUIC connection attempt (none without the `quic` feature).
+#[cfg(feature = "quic")]
+type QuicIncoming = quinn::Incoming;
+#[cfg(not(feature = "quic"))]
+type QuicIncoming = ();
 
 impl Server {
     /// Binds to `addr` (use port 0 for an ephemeral port).
@@ -34,7 +42,60 @@ impl Server {
             listener,
             config: Arc::new(config),
             sessions: Arc::new(SessionTable::default()),
+            #[cfg(feature = "quic")]
+            quic: None,
         })
+    }
+
+    /// Also accepts SMB over QUIC ([MS-SMB2] 2.1) on UDP `addr` (port 0 for an ephemeral port), with ALPN `smb`,
+    /// presenting `certificate_chain` (DER, the server's first) and its PKCS #8 `private_key` (DER).
+    #[cfg(feature = "quic")]
+    pub fn with_quic(
+        mut self,
+        addr: SocketAddr,
+        certificate_chain: Vec<Vec<u8>>,
+        private_key: Vec<u8>,
+    ) -> io::Result<Self> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(io::Error::other)?
+            .with_no_client_auth()
+            .with_single_cert(
+                certificate_chain.into_iter().map(CertificateDer::from).collect(),
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(private_key)),
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        tls.alpn_protocols = vec![b"smb".to_vec()];
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
+        self.quic = Some(quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+            addr,
+        )?);
+        Ok(self)
+    }
+
+    /// The UDP address of the QUIC endpoint, when there is one.
+    pub fn quic_addr(&self) -> Option<SocketAddr> {
+        #[cfg(feature = "quic")]
+        {
+            self.quic.as_ref().and_then(|endpoint| endpoint.local_addr().ok())
+        }
+        #[cfg(not(feature = "quic"))]
+        {
+            None
+        }
+    }
+
+    /// The next QUIC connection attempt; never without a QUIC endpoint.
+    async fn accept_quic(&self) -> Option<QuicIncoming> {
+        #[cfg(feature = "quic")]
+        if let Some(endpoint) = &self.quic {
+            return endpoint.accept().await;
+        }
+        std::future::pending().await
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -52,6 +113,7 @@ impl Server {
     /// Runs the server in a background task.
     pub fn spawn(self) -> ServerHandle {
         let local_addr = self.local_addr();
+        let quic_addr = self.quic_addr();
         let (tx, rx) = oneshot::channel();
         let sessions = Arc::clone(&self.sessions);
         let task = tokio::spawn(async move {
@@ -61,6 +123,7 @@ impl Server {
         });
         ServerHandle {
             local_addr,
+            quic_addr,
             sessions,
             shutdown: Some(tx),
             task,
@@ -114,11 +177,18 @@ impl Server {
                     let shared = shared.clone();
                     next_connection += 1;
                     let id = next_connection;
+                    let local_addr = stream.local_addr().ok();
                     connections.spawn(async move {
-                        if let Err(error) = serve(stream, shared, id).await {
+                        if let Err(error) = serve(stream, local_addr, shared, id).await {
                             debug!(%peer, %error, "connection ended");
                         }
                     });
+                }
+                Some(incoming) = self.accept_quic() => {
+                    let shared = shared.clone();
+                    next_connection += 1;
+                    let id = next_connection;
+                    connections.spawn(serve_quic(incoming, shared, id));
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
             }
@@ -126,9 +196,43 @@ impl Server {
     }
 }
 
+/// Serves a QUIC connection: its first bidirectional stream carries SMB.
+#[cfg(feature = "quic")]
+async fn serve_quic(incoming: QuicIncoming, shared: Shared, id: u64) {
+    let peer = incoming.remote_address();
+    let connection = match incoming.await {
+        Ok(connection) => connection,
+        Err(error) => {
+            debug!(%peer, %error, "QUIC handshake failed");
+            return;
+        }
+    };
+    let (send, recv) = match connection.accept_bi().await {
+        Ok(stream) => stream,
+        Err(error) => {
+            debug!(%peer, %error, "QUIC connection without a stream");
+            return;
+        }
+    };
+    debug!(%peer, "QUIC connection accepted");
+    let local_addr = connection
+        .local_ip()
+        .map(|ip| SocketAddr::new(ip, 0))
+        .or_else(|| Some(SocketAddr::from(([127, 0, 0, 1], 0))));
+    if let Err(error) = serve(tokio::io::join(recv, send), local_addr, shared, id).await {
+        debug!(%peer, %error, "connection ended");
+    }
+    connection.close(0u32.into(), b"");
+}
+
+/// Never called: without a QUIC endpoint, no attempt arrives.
+#[cfg(not(feature = "quic"))]
+async fn serve_quic((): QuicIncoming, _shared: Shared, _id: u64) {}
+
 /// A server running in the background; stops it when dropped.
 pub struct ServerHandle {
     local_addr: SocketAddr,
+    quic_addr: Option<SocketAddr>,
     sessions: Arc<SessionTable>,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
@@ -137,6 +241,11 @@ pub struct ServerHandle {
 impl ServerHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// The UDP address of the QUIC endpoint ([`Server::with_quic`]).
+    pub fn quic_addr(&self) -> Option<SocketAddr> {
+        self.quic_addr
     }
 
     /// Expires every session now, as if its lifetime ([`ServerConfig::session_lifetime`]) had run out: their next

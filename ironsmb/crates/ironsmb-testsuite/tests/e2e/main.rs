@@ -9,6 +9,7 @@ mod local;
 mod locks;
 mod multichannel;
 mod notify;
+mod quic;
 mod reauth;
 mod remote;
 mod shares;

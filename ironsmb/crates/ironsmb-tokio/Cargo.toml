@@ -19,6 +19,8 @@ default = ["kdc-proxy"]
 # Kerberos through a KDC proxy (`https://` KDC URLs).
 # Kerberos through a KDC proxy ([MS-KKDCP], `https://` KDC URLs): rustls with the aws-lc-rs provider.
 kdc-proxy = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs"]
+# SMB over QUIC ([MS-SMB2] 2.1): quinn on rustls with the aws-lc-rs provider.
+quic = ["dep:quinn", "dep:rustls", "dep:rustls-native-certs"]
 
 [dependencies]
 ironsmb-core = { workspace = true }
@@ -32,6 +34,7 @@ getrandom = "0.3"
 rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"], optional = true }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "rt-multi-thread", "macros"] }

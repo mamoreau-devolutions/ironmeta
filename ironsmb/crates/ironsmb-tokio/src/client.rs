@@ -89,6 +89,31 @@ impl Client {
         Ok(client)
     }
 
+    /// Connects over QUIC ([MS-SMB2] 2.1, UDP port 443 unless `addr` says otherwise) and negotiates SMB 3.1.1,
+    /// the only dialect QUIC carries: `config` must allow it. `server_name` is the name the server's certificate
+    /// must carry. The client does not reconnect on its own (see [`Client::with_reconnect_address`]).
+    #[cfg(feature = "quic")]
+    pub async fn connect_quic(
+        addr: impl ToSocketAddrs,
+        server_name: &str,
+        config: ClientConfig,
+        options: &crate::quic::QuicOptions,
+    ) -> Result<Self> {
+        let addr = tokio::net::lookup_host(addr)
+            .await?
+            .next()
+            .ok_or_else(|| Error::InvalidInput(String::from("the address resolves to nothing")))?;
+        let stream = crate::quic::connect(addr, server_name, options).await?;
+        let client = Self::connect_stream(stream, server_name, config).await?;
+        if client.info.dialect != Dialect::SMB_3_1_1 {
+            return Err(Error::InvalidInput(format!(
+                "SMB over QUIC needs SMB 3.1.1, not {:?}",
+                client.info.dialect
+            )));
+        }
+        Ok(client)
+    }
+
     /// The server's address, when the client connected over TCP.
     pub fn peer(&self) -> Option<SocketAddr> {
         self.peer

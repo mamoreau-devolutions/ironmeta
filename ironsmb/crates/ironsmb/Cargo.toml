@@ -19,6 +19,8 @@ default = ["tokio", "kdc-proxy"]
 tokio = ["dep:ironsmb-tokio"]
 # Kerberos through a KDC proxy (`https://` KDC URLs).
 kdc-proxy = ["ironsmb-tokio?/kdc-proxy"]
+# SMB over QUIC.
+quic = ["ironsmb-tokio?/quic"]
 
 [dependencies]
 ironsmb-core = { workspace = true } # public

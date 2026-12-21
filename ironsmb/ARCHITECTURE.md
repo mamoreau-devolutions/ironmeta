@@ -118,6 +118,10 @@ an HTTP client: ironsmb-tokio's `KdcNetworkClient` (rustls with aws-lc-rs), or `
 - `kdc_proxy` (feature `kdc-proxy`): `KdcNetworkClient`, an MS-KKDCP client (HTTP/1.1 POST over rustls) with
   `KdcProxyOptions` (extra CA, `exclude_system_roots`, timeout, response cap). From the blocking SSPI thread it
   runs the request on the runtime and waits; as an `AsyncNetworkClient` it is awaited.
+- `quic` (feature `quic`): SMB over QUIC. A quinn client endpoint per connection (TLS 1.3, ALPN `smb`, a
+  10 s keep-alive) opens one bidirectional stream, which `Client::connect_stream` runs on like a TCP stream
+  (the Direct TCP framing is kept). The test server's `serve` is generic over the stream, so its QUIC
+  endpoint (`Server::with_quic`) hands each connection's first stream to the same loop.
 
 ## ironsmb-async
 
