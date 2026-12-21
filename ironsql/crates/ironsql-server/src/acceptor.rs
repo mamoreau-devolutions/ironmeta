@@ -535,7 +535,16 @@ impl ServerAcceptor {
             build: self.config.version.build,
         }
         .encode(&mut dst)?;
-        if let Some(routing) = routing {
+        if let Some(mut routing) = routing {
+            // Enhanced Routing (with a database) only goes to a client that asked for it.
+            let enhanced = info
+                .login
+                .features
+                .iter()
+                .any(|f| f.id() == feature_id::ENHANCED_ROUTING_SUPPORT);
+            if !enhanced {
+                routing.database = None;
+            }
             EnvChange::Routing(routing).encode(&mut dst)?;
         } else {
             EnvChange::PacketSize {
@@ -581,6 +590,7 @@ fn feature_acks(login: &Login7) -> Vec<FeatureAck> {
                 feature_id::FED_AUTH => Vec::new(),
                 // Always Encrypted without enclaves.
                 feature_id::COLUMN_ENCRYPTION => vec![1],
+                feature_id::ENHANCED_ROUTING_SUPPORT | feature_id::USER_AGENT => vec![1],
                 _ => return None,
             };
             Some(FeatureAck { id: *id, data })

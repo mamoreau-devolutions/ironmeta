@@ -525,6 +525,13 @@ impl ClientConnector {
             // Version 1: column encryption without enclave computations.
             login.features.push(FeatureExt::ColumnEncryption(1));
         }
+        if features.enhanced_routing {
+            login.features.push(FeatureExt::EnhancedRoutingSupport);
+        }
+        if features.user_agent {
+            // The server ignores the extension when the value holds characters outside its allowed set.
+            login.features.push(FeatureExt::UserAgent(user_agent()));
+        }
 
         let payload = encode_vec(&login)?;
         Ok((
@@ -641,6 +648,10 @@ impl ClientConnector {
         let login_ack = acc
             .login_ack
             .ok_or(ConnectorError::InvalidState("login not acknowledged"))?;
+        let enhanced_routing = acc
+            .features
+            .iter()
+            .all(|f| f.id != feature_id::ENHANCED_ROUTING_SUPPORT || f.data != [0]);
         Ok(ConnectionResult {
             login_ack,
             server_version: self.server_prelogin.as_ref().map(|p| p.version).unwrap_or_default(),
@@ -651,12 +662,36 @@ impl ClientConnector {
             collation: acc.collation,
             features: acc.features,
             messages: acc.messages,
-            routing: acc.routing,
+            // A server that turned Enhanced Routing off is not followed to another database ([MS-TDS] 2.2.7.11).
+            routing: acc
+                .routing
+                .filter(|routing| routing.database.is_none() || enhanced_routing),
             session_state: acc.session_state,
             mars: self.config.mars && self.server_prelogin.as_ref().is_some_and(|p| p.mars),
             server_certificate: None,
         })
     }
+}
+
+/// The `USERAGENT` value: letters, digits and `.+_-|` only ([MS-TDS] 2.2.6.4), at most 256 characters.
+fn user_agent() -> String {
+    let agent = format!(
+        "ironsql|{}|{}|{}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    agent
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || " .+_-|".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(256)
+        .collect()
 }
 
 /// Encryption negotiation table of [MS-TDS] 2.2.6.5 (`ENCRYPTION`).

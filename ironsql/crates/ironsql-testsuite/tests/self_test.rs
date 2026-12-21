@@ -919,6 +919,68 @@ async fn routing() {
     assert!(Client::connect(config(&looping, EncryptionMode::On)).await.is_err());
 }
 
+/// Enhanced Routing sends the client to another server and database, only when the client asked for it; the
+/// client also describes itself with a `USERAGENT` the server accepts.
+#[tokio::test]
+async fn enhanced_routing_and_user_agent() {
+    use ironsql_tokio::pdu::login7::{FeatureExt, feature_id};
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let target = start(numbers().login(move |request| {
+        let agent = request.login.features.iter().find_map(|feature| match feature {
+            FeatureExt::Unknown { id, data } if *id == feature_id::USER_AGENT => Some(data.clone()),
+            _ => None,
+        });
+        log.lock().unwrap().push((request.login.database.clone(), agent));
+        LoginDecision::Accept
+    }))
+    .await;
+    let port = target.local_addr().port();
+    let gateway = start(numbers().login(move |_| {
+        LoginDecision::Route(RoutingInfo {
+            host: String::from("127.0.0.1"),
+            port,
+            database: Some(String::from("sales")),
+        })
+    }))
+    .await;
+
+    let mut client = Client::connect(config(&gateway, EncryptionMode::On)).await.unwrap();
+    assert_eq!(scalar_i32(&mut client, "SELECT 9").await, 9);
+    assert_eq!(client.database(), Some("sales"));
+    assert_eq!(
+        client.connection_info().feature(feature_id::USER_AGENT),
+        Some(&[1u8][..])
+    );
+    let (database, agent) = seen.lock().unwrap().pop().unwrap();
+    assert_eq!(database, "sales");
+    // US_VARCHAR: a character count, then UTF-16LE.
+    let agent = agent.unwrap();
+    let text = String::from_utf16(
+        &agent[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(text.starts_with("ironsql|"), "{text}");
+    assert!(
+        text.chars().all(|c| c.is_ascii_alphanumeric() || " .+_-|".contains(c)),
+        "{text}"
+    );
+
+    // Without Enhanced Routing the server routes without the database (type 20), and no user agent is sent.
+    let mut plain = config(&gateway, EncryptionMode::On);
+    plain.features.enhanced_routing = false;
+    plain.features.user_agent = false;
+    let mut client = Client::connect(plain).await.unwrap();
+    assert_eq!(scalar_i32(&mut client, "SELECT 9").await, 9);
+    assert_eq!(seen.lock().unwrap().pop().unwrap(), (String::new(), None));
+}
+
 #[tokio::test]
 async fn federated_authentication() {
     let tokens = Arc::new(Mutex::new(Vec::new()));

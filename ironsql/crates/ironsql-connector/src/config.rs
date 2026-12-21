@@ -211,6 +211,10 @@ pub struct Features {
     /// Ask for session recovery data even without reconnection attempts ([`Config::connect_retry_count`] 0).
     /// It is always requested when reconnection is on.
     pub session_recovery: bool,
+    /// Accept Enhanced Routing: a redirection to another server that also names the database (Azure SQL).
+    pub enhanced_routing: bool,
+    /// Describe the client to the server (`USERAGENT`): `ironsql|<version>|<os>|<architecture>`.
+    pub user_agent: bool,
 }
 
 impl Default for Features {
@@ -221,6 +225,8 @@ impl Default for Features {
             vector: true,
             data_classification: false,
             session_recovery: false,
+            enhanced_routing: true,
+            user_agent: true,
         }
     }
 }

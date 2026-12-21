@@ -7,7 +7,8 @@ sans-I/O, and the I/O layer is a thin driver on top.
 ## Features
 
 - **Connection**: PRELOGIN, LOGIN7 with feature extensions (UTF-8, JSON, vector, data classification,
-  session recovery), routing (Azure SQL gateway, Always On read-only routing), named instances through SQL
+  session recovery, user agent), routing (Azure SQL gateway, Always On read-only routing, Enhanced Routing to
+  another server and database), named instances through SQL
   Server Browser ([MC-SQLR]), ADO.NET-style connection strings
 - **Encryption**: TDS 8.0 strict (TLS first, ALPN `tds/8.0`), full, login-only and none; certificate
   validation with the OS trust store or a given CA, `TrustServerCertificate`, `HostNameInCertificate`, or a
