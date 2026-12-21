@@ -558,8 +558,19 @@ async fn check() {
     assert_eq!(String::from_utf8_lossy(&invalid.stdout), "invalid\n");
 }
 
-/// Starts `ironldap proxy` in front of the test server with `extra` options; returns the child and its port.
-fn start_proxy(port: u16, extra: &[&str]) -> (std::process::Child, u16) {
+/// A running `ironldap proxy`, stopped when dropped: a failed assertion must not leave it holding the test's
+/// output pipes.
+struct Proxy(std::process::Child);
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Starts `ironldap proxy` in front of the test server with `extra` options; returns it and its port.
+fn start_proxy(port: u16, extra: &[&str]) -> (Proxy, u16) {
     use std::io::BufRead as _;
 
     let mut command = args(&["proxy", &format!("ldap://127.0.0.1:{port}/"), "--listen", "127.0.0.1:0"]);
@@ -572,10 +583,10 @@ fn start_proxy(port: u16, extra: &[&str]) -> (std::process::Child, u16) {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let child = Proxy(child);
     let mut line = String::new();
-    std::io::BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    std::io::BufReader::new(stdout).read_line(&mut line).unwrap();
     let address = line.trim().strip_prefix("listening on ").unwrap();
     let proxy_port = address.rsplit_once(':').unwrap().1.parse().unwrap();
     (child, proxy_port)
@@ -587,10 +598,26 @@ async fn proxy() {
     let delete = format!("dn: CN=User2,{BASE}\nchangetype: delete\n");
 
     // Read-only, passing the client's own bind through.
-    let (mut child, proxy) = start_proxy(port, &["--read-only"]);
+    let (child, proxy) = start_proxy(port, &["--read-only"]);
     let url = format!("ldap://127.0.0.1:{proxy}/");
-    let whoami = run(args(&["whoami", &url, "-u", "EXAMPLE\\admin", "--auth", "ntlm"])).await;
+    let whoami = run(args(&[
+        "whoami",
+        &url,
+        "-u",
+        "EXAMPLE\\admin",
+        "--auth",
+        "ntlm",
+        "--plain",
+    ]))
+    .await;
     assert_eq!(stdout(&whoami), format!("dn:CN=Admin,{BASE}\n"));
+    // A sealing layer would hide the delete from the rules: the proxy closes the connection, and the entry stays.
+    let sealed = args(&["modify", &url, "-", "-u", "EXAMPLE\\admin", "--auth", "ntlm"]);
+    let refused = run_with_input(sealed, delete.clone()).await;
+    assert!(!refused.status.success());
+    let direct = format!("ldap://127.0.0.1:{port}/CN=User2,{BASE}?1.1?base?(objectClass=*)");
+    let found = run(args(&["search", &direct, "-u", "EXAMPLE\\admin", "--auth", "ntlm"])).await;
+    assert_eq!(stdout(&found), format!("dn: CN=User2,{BASE}\n\n"));
     let search = run(args(&[
         "search",
         &format!("ldap://127.0.0.1:{proxy}/{BASE}?cn?one?(objectClass=user)"),
@@ -613,12 +640,11 @@ async fn proxy() {
     let refused = run_with_input(modify, delete.clone()).await;
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("read-only"));
-    child.kill().unwrap();
-    let _ = child.wait();
+    drop(child);
 
     // A subtree and a hidden attribute.
     let group = format!("CN=Group,{BASE}");
-    let (mut child, proxy) = start_proxy(port, &["--subtree", &group, "--hide", "member"]);
+    let (child, proxy) = start_proxy(port, &["--subtree", &group, "--hide", "member"]);
     let search = |base: &str| {
         run(args(&[
             "search",
@@ -655,11 +681,10 @@ async fn proxy() {
     let direct = format!("ldap://127.0.0.1:{port}/{BASE}?1.1?one?(cn=Smuggled)");
     let found = run(args(&["search", &direct, "-u", "EXAMPLE\\admin", "--auth", "ntlm"])).await;
     assert_eq!(stdout(&found), "");
-    child.kill().unwrap();
-    let _ = child.wait();
+    drop(child);
 
     // Credential injection: the client binds with the token, the proxy as the admin with NTLM.
-    let (mut child, proxy) = start_proxy(port, &["--inject", "-u", "EXAMPLE\\admin", "--auth", "ntlm"]);
+    let (child, proxy) = start_proxy(port, &["--inject", "-u", "EXAMPLE\\admin", "--auth", "ntlm"]);
     let url = format!("ldap://127.0.0.1:{proxy}/");
     let whoami = |password: &'static str| {
         let command = args(&["whoami", &url, "-u", "CN=Gateway", "--auth", "simple"]);
@@ -667,8 +692,7 @@ async fn proxy() {
     };
     assert_eq!(stdout(&whoami("token").await), format!("dn:CN=Admin,{BASE}\n"));
     assert!(!whoami("wrong").await.status.success());
-    child.kill().unwrap();
-    let _ = child.wait();
+    drop(child);
 }
 
 /// `modify --atomic` sends the records as one batch: a failure leaves nothing changed. `search --stats` prints how

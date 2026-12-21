@@ -60,7 +60,8 @@ pub struct ProxyConfig {
     /// `unavailable`. See [`server_tls_config`](crate::server_tls_config).
     pub tls: Option<Arc<rustls::ServerConfig>>,
     /// Pass through the traffic a SASL security layer hides from the filter; when `false`, the proxy closes the
-    /// connection instead.
+    /// connection instead. A filter that enforces rules (such as a non-empty
+    /// [`Policy`](ironldap_connector::Policy)) needs `false`: the messages a layer hides would bypass it.
     pub allow_sasl_layer: bool,
     /// The largest message accepted from either side.
     pub max_message_len: usize,

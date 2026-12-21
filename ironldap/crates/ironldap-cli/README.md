@@ -21,7 +21,9 @@
 - `refresh`: the time to live of a dynamic object (RFC 2589).
 - `proxy`: an LDAP proxy in front of the URL's server (`--listen`), with rules (`--read-only`, `--subtree`,
   `--hide`, `--deny-control`), optionally with credential injection (`--inject`: clients bind with
-  `$IRONLDAP_PROXY_TOKEN`, the proxy binds as `-u`); `-v` logs each message. With `--proxy-cert` and
+  `$IRONLDAP_PROXY_TOKEN`, the proxy binds as `-u`); `-v` logs each message. With rules and without
+  `--inject`, the proxy closes a connection whose bind set up a SASL security layer, since the layer would hide
+  the messages from the rules: clients reach it over TLS, or with `--plain`. With `--proxy-cert` and
   `--proxy-key`, clients may run StartTLS to the proxy.
 - `check`: whether a user's password is right, through Active Directory's fast concurrent bind, which logs
   nothing in.

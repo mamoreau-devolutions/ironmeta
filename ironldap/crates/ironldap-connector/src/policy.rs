@@ -7,6 +7,11 @@
 //! The rules reach inside Active Directory's batch requests (`LDAP_SERVER_BATCH_REQUEST_OID`): every batched
 //! request must pass them, as if sent alone, or the whole batch is refused, and the entries of a batch response
 //! are filtered like those of a search. The DN of a TTL refresh must lie in the allowed subtrees too.
+//!
+//! A policy sees only the messages the relay sees: once a client's bind sets up a SASL security layer (NTLM or
+//! Kerberos with sealing, the default without TLS), its messages are encrypted end to end and pass the proxy
+//! unseen. A proxy that enforces rules must refuse that traffic (`RelayOptions::allow_sasl_layer` false), or
+//! terminate the binds itself.
 
 use ironldap_pdu::extended::{
     BatchResponse, LDAP_SERVER_BATCH_REQUEST_OID, LDAP_TTL_REFRESH_OID, START_TLS_OID, WHO_AM_I_OID,
@@ -61,6 +66,15 @@ fn refused(reason: &str) -> Verdict {
 }
 
 impl Policy {
+    /// `true` when the policy has no rules, and lets everything through.
+    pub fn is_empty(&self) -> bool {
+        !self.read_only
+            && self.denied_operations.is_empty()
+            && self.subtrees.is_empty()
+            && self.hidden_attributes.is_empty()
+            && self.denied_controls.is_empty()
+    }
+
     /// The verdict of the rules on a message.
     pub fn check(&self, direction: Direction, message: &LdapMessage) -> Verdict {
         match direction {

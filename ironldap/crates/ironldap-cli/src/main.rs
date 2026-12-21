@@ -38,7 +38,9 @@ Commands:
                        change from the bind password (your own), or with --reset a reset (needs the right);
                        the connection must be encrypted (TLS, or the default sealing layer)
   proxy                an LDAP proxy in front of the URL's server (see --listen, --read-only, --inject);
-                       -v logs each message
+                       -v logs each message. With rules, the proxy closes connections whose bind set up a SASL
+                       security layer, which would hide the messages from the rules: clients use TLS (LDAPS or
+                       StartTLS to the proxy) or --plain
   check                check the password of --user with a simple bind in Active Directory's fast bind mode,
                        which logs nothing in; prints valid or invalid (and fails)
   refresh <seconds>    refresh the time to live of the URL's dynamic object (RFC 2589) and print the
@@ -476,6 +478,11 @@ async fn proxy(args: &Args) -> Result<(), String> {
     println!("listening on {address}");
     let _ = std::io::stdout().flush();
 
+    // Traffic under a SASL security layer passes the relay unseen, rules or not: with rules, refuse it. Clients
+    // then bind over TLS, or without a layer (`--plain`). Credential injection terminates binds and sees all.
+    if !args.inject && !args.policy.is_empty() {
+        config.allow_sasl_layer = false;
+    }
     let config = Arc::new(config);
     let (policy, verbose) = (args.policy.clone(), args.verbose);
     loop {
