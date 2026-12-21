@@ -170,7 +170,43 @@ async fn too_many_changes_overflow() {
     for i in 0..600 {
         tree.write_file(&format!("f{i:03}"), b"").await.expect("create");
     }
-    let changes = watcher.next().await.expect("change notify");
+    // The request left waiting above takes the first changes; the overflow comes with the next one.
+    let mut changes = watcher.next().await.expect("change notify");
+    if !changes.overflow {
+        assert!(!changes.changes.is_empty());
+        changes = watcher.next().await.expect("change notify");
+    }
     assert!(changes.overflow);
     assert!(changes.changes.is_empty());
+}
+
+/// A `next()` dropped while waiting (under a timeout) keeps its request on the server: the change that answers
+/// it reaches the next call, even when it lands as the first call is dropped.
+#[tokio::test]
+async fn a_dropped_wait_loses_no_change() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let other = fixture.tree(ClientConfig::default()).await;
+    let watcher = tree.watch("", NAMES, false).await.expect("watch");
+    for round in 0..20 {
+        // Give up waiting at about the moment the change comes.
+        let name = format!("race-{round}.txt");
+        let (waited, written) = tokio::join!(tokio::time::timeout(Duration::from_millis(5), watcher.next()), async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            other.write_file(&name, b"x").await
+        });
+        written.expect("write");
+        let mut seen = match waited {
+            Ok(changes) => changes.expect("change notify").changes,
+            Err(_) => Vec::new(),
+        };
+        while !seen.iter().any(|c| c.file_name == name) {
+            let changes = tokio::time::timeout(crate::common::PATIENCE, watcher.next())
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: the change of {name} was lost"))
+                .expect("change notify");
+            seen.extend(changes.changes);
+        }
+    }
+    watcher.close().await.expect("close");
 }

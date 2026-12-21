@@ -53,7 +53,9 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   `NETLOGON` of a domain go to a DC). The test server answers domain, DC and root referrals as a DC
   (`ServerConfig::with_dfs_domain`)
 - **Share enumeration**: srvsvc `NetrShareEnum` over DCE/RPC on the `\PIPE\srvsvc` named pipe
-- **Change notifications**: `Tree::watch` reports what changes in a directory (and its subdirectories)
+- **Change notifications**: `Tree::watch` reports what changes in a directory (and its subdirectories); a
+  `Watcher::next` dropped while waiting (in a `select!`, under a timeout) leaves its request on the server, and
+  the next call takes its answer, so no change is lost between calls
 - **Oplocks and leases**: opens can ask for an oplock or a lease (version 1 or 2, shared by opens with the
   same key); the client acknowledges breaks, `File::caching` shows the current state and `Client::breaks`
   reports each break. Directories get leases too on SMB 3.x (read, or read and handle caching): an open below a

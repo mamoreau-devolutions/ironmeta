@@ -427,9 +427,10 @@ impl Tree {
     pub async fn watch(&self, path: &str, filter: CompletionFilter, recursive: bool) -> Result<Watcher> {
         let directory = self.open(path, &OpenOptions::new().read(true).directory(true)).await?;
         Ok(Watcher {
-            directory,
+            directory: Arc::new(directory),
             filter,
             recursive,
+            pending: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -563,17 +564,30 @@ impl Tree {
 }
 
 /// A directory being watched for changes ([`Tree::watch`]).
+///
+/// Its CHANGE_NOTIFY request runs in a task of its own: a [`Watcher::next`] dropped before the changes come
+/// (in a `select!` or under a timeout) leaves the request on the server, and the next call takes its answer,
+/// so no change is lost between calls.
 #[derive(Debug)]
 pub struct Watcher {
-    directory: File,
+    directory: Arc<File>,
     filter: CompletionFilter,
     recursive: bool,
+    pending: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<DirectoryChanges>>>>,
 }
 
 impl Watcher {
     /// Waits for the next changes.
     pub async fn next(&self) -> Result<DirectoryChanges> {
-        self.directory.change_notify(self.filter, self.recursive).await
+        let mut pending = self.pending.lock().await;
+        let task = pending.get_or_insert_with(|| {
+            let directory = Arc::clone(&self.directory);
+            let (filter, recursive) = (self.filter, self.recursive);
+            tokio::spawn(async move { directory.change_notify(filter, recursive).await })
+        });
+        let joined = task.await;
+        *pending = None;
+        joined.map_err(|e| Error::protocol(format!("change notify task failed: {e}")))?
     }
 
     /// The open directory.
@@ -581,9 +595,27 @@ impl Watcher {
         &self.directory
     }
 
-    /// Stops watching.
-    pub async fn close(self) -> Result<()> {
-        self.directory.close().await
+    /// Stops watching: cancels the request in flight and closes the directory.
+    pub async fn close(mut self) -> Result<()> {
+        if let Some(task) = self.pending.get_mut().take() {
+            task.abort();
+            let _ = task.await;
+        }
+        let directory = Arc::clone(&self.directory);
+        drop(self);
+        match Arc::try_unwrap(directory) {
+            Ok(directory) => directory.close().await,
+            // Still shared (cannot happen once the task is gone): the last owner closes it when dropped.
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        if let Some(task) = self.pending.get_mut().take() {
+            task.abort();
+        }
     }
 }
 
