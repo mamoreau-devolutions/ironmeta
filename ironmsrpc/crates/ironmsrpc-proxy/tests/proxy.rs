@@ -247,7 +247,7 @@ async fn relay_at_each_level() {
         };
         // The association survives all of that.
         assert_eq!(
-            rpc.call(&ECHO, OP_ECHO, None, b"still here").await.unwrap(),
+            echoed(rpc.call(&ECHO, OP_ECHO, None, b"still here").await.unwrap()),
             b"still here"
         );
         rpc.close().await.unwrap();
@@ -287,7 +287,7 @@ async fn bind_filtering() {
     // An alter_context that adds it gets a fault; the association goes on (alter_context PDUs are not numbered).
     let rpc = client(proxy, AuthLevel::PKT_PRIVACY, vec![ECHO]).await.unwrap();
     assert!(rpc.alter_context(FORBIDDEN, false).await.is_err());
-    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"ok").await.unwrap(), b"ok");
+    assert_eq!(echoed(rpc.call(&ECHO, OP_ECHO, None, b"ok").await.unwrap()), b"ok");
 }
 
 /// A proxy that terminates clients (unauthenticated, or authenticated by `clients`) and calls `server` with
@@ -764,6 +764,15 @@ async fn bob(proxy: SocketAddr, interfaces: Vec<SyntaxId>) -> RpcClient<TcpTrans
     RpcClient::connect_tcp("127.0.0.1", proxy.port(), binder).await.unwrap()
 }
 
+/// An echoed stub without the 0 to 3 bytes of padding that aligned a verification trailer after it (the first
+/// request of a protected context carries one; the server removes the trailer, not the padding).
+fn echoed(mut stub: Vec<u8>) -> Vec<u8> {
+    while stub.last() == Some(&0) {
+        stub.pop();
+    }
+    stub
+}
+
 fn fault_of<T: core::fmt::Debug>(result: Result<T, Error>) -> u32 {
     match result {
         Err(Error::Fault { status, .. }) => status,
@@ -794,7 +803,10 @@ async fn reoriginate_streams_binds_lazily() {
     );
     // A later interface reaches the server through alter_context.
     rpc.alter_context(FORBIDDEN, false).await.unwrap();
-    assert_eq!(rpc.call(&FORBIDDEN, OP_ECHO, None, b"later").await.unwrap(), b"later");
+    assert_eq!(
+        echoed(rpc.call(&FORBIDDEN, OP_ECHO, None, b"later").await.unwrap()),
+        b"later"
+    );
     assert_eq!(bound_with.lock().unwrap().len(), 1);
     rpc.close().await.unwrap();
 

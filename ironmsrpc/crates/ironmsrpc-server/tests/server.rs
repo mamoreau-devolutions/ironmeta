@@ -12,7 +12,8 @@ use std::sync::Arc;
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::NdrSyntax;
-use ironmsrpc_pdu::{AuthLevel, MIN_MAX_FRAG, SyntaxId, status};
+use ironmsrpc_pdu::verification::{CLIENT_SUPPORT_HEADER_SIGNING, Header2};
+use ironmsrpc_pdu::{AuthLevel, MIN_MAX_FRAG, NDR64, SyntaxId, VerificationTrailer, status};
 use ironmsrpc_server::epm::{Endpoint, EndpointMapper};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
 use ironmsrpc_tokio::{Error, RpcClient, TcpTransport, epm, sspi_binder};
@@ -25,6 +26,7 @@ const OP_ECHO: u16 = 0;
 const OP_WHOAMI: u16 = 1;
 const OP_FAIL: u16 = 2;
 const OP_SYNTAX: u16 = 3;
+const OP_VERIFIED: u16 = 4;
 const FAILURE: u32 = 0x0000_1234;
 
 /// Echoes stubs, names the client, fails on demand.
@@ -41,6 +43,7 @@ impl Service for Echo {
             OP_WHOAMI => Ok(call.client.unwrap_or_default().as_bytes().to_vec()),
             OP_FAIL => Err(FAILURE),
             OP_SYNTAX => Ok(vec![u8::from(call.syntax == NdrSyntax::Ndr64), call.auth_level.0]),
+            OP_VERIFIED => Ok(vec![u8::from(call.verified)]),
             _ => Err(status::NCA_S_OP_RNG_ERROR),
         }
     }
@@ -167,8 +170,9 @@ async fn authenticated_round_trip(package: AuthPackage, level: AuthLevel) {
     assert_eq!(rpc.call(&ECHO, OP_SYNTAX, None, b"").await.unwrap()[1], level.0);
     let big: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
     assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big);
-    // The second interface, bound by an alter_context after the authentication.
-    assert_eq!(rpc.call(&OTHER, OP_ECHO, None, b"other").await.unwrap(), b"other");
+    // The second interface, bound by an alter_context after the authentication. The verification trailer of its
+    // first request is removed (the stub is 4 bytes long, so no alignment padding comes before it).
+    assert_eq!(rpc.call(&OTHER, OP_ECHO, None, b"othr").await.unwrap(), b"othr");
     // Concurrent calls, each with its own sequence numbers.
     let stubs: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 3000 + usize::from(i)]).collect();
     let calls = stubs.iter().map(|stub| rpc.call(&ECHO, OP_ECHO, None, stub));
@@ -232,6 +236,124 @@ async fn ntlm_privacy() {
 #[tokio::test(flavor = "multi_thread")]
 async fn spnego_privacy() {
     authenticated_round_trip(AuthPackage::Negotiate, AuthLevel::PKT_PRIVACY).await;
+}
+
+/// Whether each call carried a verification trailer that the server checked.
+async fn verified_calls(level: AuthLevel, header_signing: bool) -> Vec<bool> {
+    let address = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator())).await;
+    let config = BindConfig {
+        header_signing,
+        ..BindConfig::new(vec![ECHO, OTHER]).with_auth_level(level)
+    };
+    let rpc = connect(address, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
+        .await
+        .unwrap();
+    let mut verified = Vec::new();
+    for interface in [ECHO, ECHO, OTHER, OTHER] {
+        let answer = rpc.call(&interface, OP_VERIFIED, None, b"").await.unwrap();
+        verified.push(answer == [1]);
+    }
+    verified
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verification_trailers() {
+    // The first request of each context states the context (and the header signing offer).
+    assert_eq!(
+        verified_calls(AuthLevel::PKT_PRIVACY, true).await,
+        [true, false, true, false]
+    );
+    // Without header signing, every request states its header.
+    assert_eq!(
+        verified_calls(AuthLevel::PKT_INTEGRITY, false).await,
+        [true, true, true, true]
+    );
+    // Nothing without packet protection.
+    assert_eq!(
+        verified_calls(AuthLevel::CONNECT, true).await,
+        [false, false, false, false]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verification_trailer_mismatches() {
+    let address = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator())).await;
+    // A client that does not add trailers of its own: the tests write them into the stub.
+    let config = BindConfig {
+        verification_trailer: false,
+        header_signing: false,
+        ..BindConfig::new(vec![ECHO]).with_auth_level(AuthLevel::PKT_PRIVACY)
+    };
+    let rpc = connect(address, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
+        .await
+        .unwrap();
+    let with = |trailer: VerificationTrailer| {
+        let mut stub = b"abcd".to_vec();
+        trailer.append_to(&mut stub);
+        stub
+    };
+    let denied = |result: Result<Vec<u8>, Error>| {
+        matches!(
+            result,
+            Err(Error::Fault {
+                status: status::ERROR_ACCESS_DENIED,
+                ..
+            })
+        )
+    };
+
+    // The right context: accepted, and removed from the stub.
+    let right = with(VerificationTrailer {
+        pcontext: Some((ECHO, NDR64)),
+        ..VerificationTrailer::default()
+    });
+    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &right).await.unwrap(), b"abcd");
+    assert_eq!(rpc.call(&ECHO, OP_VERIFIED, None, &right).await.unwrap(), [1]);
+
+    // Another interface or transfer syntax than the bind negotiated (an altered bind).
+    let other = with(VerificationTrailer {
+        pcontext: Some((OTHER, NDR64)),
+        ..VerificationTrailer::default()
+    });
+    assert!(denied(rpc.call(&ECHO, OP_ECHO, None, &other).await));
+    let ndr20 = with(VerificationTrailer {
+        pcontext: Some((ECHO, ironmsrpc_pdu::NDR20)),
+        ..VerificationTrailer::default()
+    });
+    assert!(denied(rpc.call(&ECHO, OP_ECHO, None, &ndr20).await));
+
+    // The client offered header signing, and the bind arrived without the offer (stripped on the way).
+    let stripped = with(VerificationTrailer {
+        bitmask: Some(CLIENT_SUPPORT_HEADER_SIGNING),
+        ..VerificationTrailer::default()
+    });
+    assert!(denied(rpc.call(&ECHO, OP_ECHO, None, &stripped).await));
+
+    // A request header that is not the one the client sent (another operation).
+    let header = |opnum| {
+        with(VerificationTrailer {
+            header2: Some(Header2 {
+                packet_type: 0,
+                data_representation: [0x10, 0, 0, 0],
+                // The client's calls so far: 2 to 6.
+                call_id: 7,
+                context_id: 1,
+                opnum,
+            }),
+            ..VerificationTrailer::default()
+        })
+    };
+    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &header(OP_ECHO)).await.unwrap(), b"abcd");
+    assert!(denied(rpc.call(&ECHO, OP_ECHO, None, &header(OP_FAIL)).await));
+
+    // An unknown command the server must process.
+    let mut mandatory = b"abcd".to_vec();
+    mandatory.extend_from_slice(&ironmsrpc_pdu::verification::SIGNATURE);
+    mandatory.extend_from_slice(&0xC0FFu16.to_le_bytes());
+    mandatory.extend_from_slice(&0u16.to_le_bytes());
+    assert!(denied(rpc.call(&ECHO, OP_ECHO, None, &mandatory).await));
+    // The association still works.
+    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"after").await.unwrap(), b"after");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -298,7 +420,14 @@ async fn rpc_over_http() {
         // Enough for the client to acknowledge the OUT channel several times.
         let big: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
         assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big, "{level:?}");
-        assert_eq!(rpc.call(&OTHER, OP_ECHO, None, b"other").await.unwrap(), b"other");
+        // A first request on the context: its verification trailer, when protected, is removed, but not the
+        // padding that aligned it.
+        let other = rpc.call(&OTHER, OP_ECHO, None, b"other").await.unwrap();
+        if level >= AuthLevel::PKT_INTEGRITY {
+            assert_eq!(other, b"other\0\0\0");
+        } else {
+            assert_eq!(other, b"other");
+        }
         rpc.close().await.unwrap();
     }
 }

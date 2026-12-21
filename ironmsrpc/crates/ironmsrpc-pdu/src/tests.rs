@@ -543,3 +543,99 @@ fn rts_pdus() {
     assert_eq!(RtsPdu::decode(&padded.encode()).unwrap(), padded);
     assert!(RtsPdu::decode(&bytes[..30]).is_err());
 }
+
+mod verification_trailer {
+    use crate::verification::{
+        CLIENT_SUPPORT_HEADER_SIGNING, COMMAND_END, COMMAND_MUST_PROCESS, Header2, SIGNATURE, VerificationTrailer,
+    };
+    use crate::{NDR20, NDR64};
+
+    use super::EPM;
+
+    fn full() -> VerificationTrailer {
+        VerificationTrailer {
+            bitmask: Some(CLIENT_SUPPORT_HEADER_SIGNING),
+            pcontext: Some((EPM, NDR64)),
+            header2: Some(Header2 {
+                packet_type: 0,
+                data_representation: [0x10, 0, 0, 0],
+                call_id: 7,
+                context_id: 1,
+                opnum: 3,
+            }),
+            unknown: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn layout() {
+        // Three stub bytes: one byte of padding, then the trailer at offset 4.
+        let mut stub = vec![0xAA; 3];
+        full().append_to(&mut stub);
+        assert_eq!(&stub[..4], &[0xAA, 0xAA, 0xAA, 0]);
+        assert_eq!(&stub[4..12], &SIGNATURE);
+        // rpc_sec_vt_bitmask: command 1, length 4, bits 1.
+        assert_eq!(&stub[12..20], &[1, 0, 4, 0, 1, 0, 0, 0]);
+        // rpc_sec_vt_pcontext: command 2, length 0x28, the interface then the transfer syntax.
+        assert_eq!(&stub[20..24], &[2, 0, 0x28, 0]);
+        assert_eq!(&stub[24..28], &[0x08, 0x83, 0xAF, 0xE1]);
+        assert_eq!(&stub[40..44], &[3, 0, 0, 0]);
+        assert_eq!(&stub[44..48], &[0x33, 0x05, 0x71, 0x71]);
+        // rpc_sec_vt_header2, the last command: command 3 | END, length 0x10.
+        assert_eq!(&stub[64..68], &[3, 0x40, 0x10, 0]);
+        assert_eq!(&stub[68..84], &[0, 0, 0, 0, 0x10, 0, 0, 0, 7, 0, 0, 0, 1, 0, 3, 0]);
+        assert_eq!(stub.len(), 84);
+
+        let (offset, trailer) = VerificationTrailer::find(&stub).unwrap();
+        assert_eq!(offset, 4);
+        assert_eq!(trailer, full());
+    }
+
+    #[test]
+    fn single_command_and_absence() {
+        let only = VerificationTrailer {
+            pcontext: Some((EPM, NDR20)),
+            ..VerificationTrailer::default()
+        };
+        let mut stub = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        only.append_to(&mut stub);
+        assert_eq!(u16::from_le_bytes([stub[16], stub[17]]), 2 | COMMAND_END);
+        assert_eq!(VerificationTrailer::find(&stub), Some((8, only.clone())));
+
+        // No command, no trailer.
+        let mut unchanged = vec![1, 2, 3];
+        VerificationTrailer::default().append_to(&mut unchanged);
+        assert_eq!(unchanged, [1, 2, 3]);
+        assert_eq!(VerificationTrailer::find(&unchanged), None);
+        assert_eq!(VerificationTrailer::find(&[0; 64]), None);
+
+        // A signature whose commands do not end the stub is stub data.
+        let mut early = Vec::new();
+        only.append_to(&mut early);
+        early.extend_from_slice(&[0; 8]);
+        assert_eq!(VerificationTrailer::find(&early), None);
+    }
+
+    #[test]
+    fn unknown_commands() {
+        let mut stub = SIGNATURE.to_vec();
+        // An unknown command 0x0010 with two bytes, then an unknown mandatory one ending the trailer.
+        stub.extend_from_slice(&[0x10, 0, 2, 0, 0xFF, 0xFF]);
+        stub.extend_from_slice(&(0x0011 | COMMAND_END | COMMAND_MUST_PROCESS).to_le_bytes());
+        stub.extend_from_slice(&[0, 0]);
+        let (_, trailer) = VerificationTrailer::find(&stub).unwrap();
+        assert_eq!(trailer.unknown.len(), 2);
+        assert!(trailer.has_unknown_mandatory_command());
+
+        // A known command with the wrong length is invalid, as is a command twice.
+        let mut bad = SIGNATURE.to_vec();
+        bad.extend_from_slice(&(1 | COMMAND_END).to_le_bytes());
+        bad.extend_from_slice(&[2, 0, 0, 0]);
+        assert_eq!(VerificationTrailer::find(&bad), None);
+        let mut twice = SIGNATURE.to_vec();
+        twice.extend_from_slice(&[1, 0, 4, 0, 0, 0, 0, 0]);
+        twice.extend_from_slice(&(1 | COMMAND_END).to_le_bytes());
+        twice.extend_from_slice(&[4, 0, 0, 0, 0, 0]);
+        assert_eq!(VerificationTrailer::find(&twice), None);
+    }
+}

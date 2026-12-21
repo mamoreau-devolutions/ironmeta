@@ -88,7 +88,8 @@ where
         };
         assert_eq!(whoami.to_ascii_lowercase(), expected);
         rpc.alter_context(OTHER, true).await.unwrap();
-        assert_eq!(rpc.call(&OTHER, OP_ECHO, None, b"other").await.unwrap(), b"other");
+        // Four bytes: the alignment padding before a verification trailer would stay in the echo.
+        assert_eq!(rpc.call(&OTHER, OP_ECHO, None, b"othr").await.unwrap(), b"othr");
         assert!(matches!(
             rpc.call(&ECHO, OP_FAIL, None, b"").await,
             Err(Error::Fault { status: FAILURE, .. })

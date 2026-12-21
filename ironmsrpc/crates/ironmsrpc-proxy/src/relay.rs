@@ -13,7 +13,8 @@
 //! - a rewritten request (only when its stub is in the clear) is cut into fragments again.
 //!
 //! When the filter wants a request's stub, its fragments are held until the last one; otherwise each fragment
-//! goes on as soon as it arrives.
+//! goes on as soon as it arrives. The filter gets the stub data without the verification trailer that ends a
+//! signed request's stub ([MS-RPCE] 2.2.2.13), which goes to the server unchanged.
 
 use std::collections::HashMap;
 
@@ -21,7 +22,7 @@ use ironmsrpc_core::{Decode as _, ReadCursor, encode_vec};
 use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_pdu::{
     AuthLevel, AuthType, BindNak, ContextElement, DEFAULT_MAX_FRAG, Fault, HEADER_SIZE, Pdu, PduBody, PfcFlags,
-    REQUEST_HEADER_SIZE, RejectReason, Request, SyntaxId, Version, frame_len,
+    REQUEST_HEADER_SIZE, RejectReason, Request, SyntaxId, VerificationTrailer, Version, frame_len,
 };
 
 use crate::filter::{BindInfo, Filter, RequestInfo, StubVisibility, Verdict};
@@ -293,7 +294,12 @@ impl<F: Filter> Relay<F> {
                 let Some(CallState::Holding { info, fragments, stub }) = self.calls.remove(&call_id) else {
                     unreachable!()
                 };
-                let verdict = self.filter.on_request(&info, Some(&stub));
+                // A protected stub may end with a verification trailer: the filter gets the stub data before it.
+                let data = match VerificationTrailer::find(&stub) {
+                    Some((offset, _)) if info.visibility != StubVisibility::Clear => &stub[..offset],
+                    _ => &stub[..],
+                };
+                let verdict = self.filter.on_request(&info, Some(data));
                 Ok(self.apply(verdict, info, Some(fragments))?.unwrap_or_default())
             }
             None => Err(RelayError::Protocol(format!(

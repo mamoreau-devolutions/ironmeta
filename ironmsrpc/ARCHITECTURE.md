@@ -89,6 +89,12 @@ parses the body before it. The PDU layer stays a codec:
 - `Association::request` assigns the call ID, splits the stub into fragments that fit `max_xmit_frag` (a
   multiple of 16 bytes when protected, so that only the last fragment is padded), and protects each fragment in
   place. Fragments carry sequence numbers and are sent in order.
+- On a protected association, requests end with a verification trailer ([MS-RPCE] 2.2.2.13), as Windows
+  clients send it: the header signing offer on the first request, the presentation context on the first request
+  of each context, and the request header on every request when the header is not signed. Binds and the
+  unauthenticated alter_contexts are not protected; the server compares the trailer with what it received, so a
+  context or header signing offer changed on the way fails the call (Windows answers `ERROR_ACCESS_DENIED`). The
+  trailer goes whole into the last fragment. `ironmsrpc-server` checks it the same way and removes it.
 - `Association::receive` takes one PDU: it verifies and unseals responses (an unprotected response on a
   protected association is rejected as a downgrade), reassembles fragments per call ID, and reports faults,
   alter_context answers and shutdown. Faults are verified when they carry a verifier, and reported either way.
@@ -161,7 +167,8 @@ The repository's `docs/gateway-and-wasm.md` describes the routes of Devolutions 
   connection).
 - `http::HttpStream` is RPC over HTTP v2 direct on any two streams (two JMUX channels in a browser): one byte
   stream for the client, the RTS PDUs and flow control acknowledgments handled inside.
-- Not yet in the browser: named pipes over SMB (needs a runtime-agnostic ironsmb client).
+- Named pipes over SMB (`ironmsrpc-async::np`, `ironmsrpc-web`'s `SmbConnection`) run on ironsmb-async, over a
+  gateway WebSocket to port 445.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/
@@ -191,3 +198,4 @@ remote clients only under the "Allow Print Spooler to accept client connections"
 union: NDR64 aligns the union and its pointer arm to 8, and a hand-rolled discriminant field gets
 `nca_s_fault_invalid_tag`.
 [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
+[MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/

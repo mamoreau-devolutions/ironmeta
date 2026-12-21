@@ -2,7 +2,7 @@ use ironmsrpc_core::{Decode as _, ReadCursor, Uuid, encode_vec};
 use ironmsrpc_ndr::{ContextHandle, NdrSyntax};
 use ironmsrpc_pdu::{
     AuthLevel, AuthType, AuthVerifier, BindAck, BindNak, BindTimeFeatures, ContextResult, Fault, NDR20, NDR64, Pdu,
-    PduBody, PfcFlags, ProviderReason, RejectReason, Response, SyntaxId,
+    PduBody, PfcFlags, ProviderReason, RejectReason, Response, SyntaxId, VerificationTrailer, verification,
 };
 
 use crate::association::{Security, protect};
@@ -585,6 +585,8 @@ fn bind_protected(level: AuthLevel, header_signing: bool, max_xmit_frag: u16) ->
         provider: Box::new(MockProvider::three_leg()),
         level,
         sign_header: header_signing,
+        offered_header_sign: header_signing,
+        verification_trailer: true,
         token_size: TOKEN_SIZE,
     };
     (*association, server)
@@ -645,7 +647,13 @@ fn sealed_calls_round_trip() {
             }
             received.extend_from_slice(pdu.stub_data().unwrap());
         }
-        assert_eq!(received, stub);
+        // The stub, then the verification trailer of the first request.
+        assert_eq!(&received[..stub.len()], &stub[..]);
+        let (offset, trailer) = VerificationTrailer::find(&received).unwrap();
+        assert_eq!(offset, stub.len());
+        assert_eq!(trailer.bitmask.is_some(), header_signing);
+        assert_eq!(trailer.pcontext, Some((IFACE_A, NDR64)));
+        assert_eq!(trailer.header2.is_some(), !header_signing);
 
         let first = server_response(&mut server, call.call_id, PfcFlags::FIRST_FRAG, b"0123456789abcdefXYZ");
         assert!(matches!(
@@ -658,6 +666,112 @@ fn sealed_calls_round_trip() {
         };
         assert_eq!(stub_data, b"0123456789abcdefXYZtail");
     }
+}
+
+/// The requests of a protected association and their verification trailers.
+fn trailers(level: AuthLevel, header_signing: bool, stubs: &[usize]) -> Vec<Option<VerificationTrailer>> {
+    let (mut association, mut server) = bind_protected(level, header_signing, 1432);
+    stubs
+        .iter()
+        .map(|&len| {
+            let stub: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let call = association.request(1, 5, None, &stub).unwrap();
+            let mut received = Vec::new();
+            let mut last = Vec::new();
+            let count = call.fragments.len();
+            for (index, fragment) in call.fragments.into_iter().enumerate() {
+                let pdu = if level >= AuthLevel::PKT_INTEGRITY {
+                    server_receive(&mut server, fragment)
+                } else {
+                    decode(&fragment)
+                };
+                let data = pdu.stub_data().unwrap();
+                if index + 1 < count {
+                    // Not padded: a multiple of the alignment, and no part of the trailer.
+                    assert_eq!(data.len() % 16, 0);
+                    assert!(VerificationTrailer::find(data).is_none());
+                }
+                received.extend_from_slice(data);
+                last = data.to_vec();
+            }
+            assert_eq!(&received[..len], &stub[..]);
+            let found = VerificationTrailer::find(&received);
+            match &found {
+                Some((offset, trailer)) => {
+                    assert!(*offset >= len && *offset < len + 4);
+                    // Whole in the last fragment.
+                    assert!(last.windows(8).any(|w| w == verification::SIGNATURE));
+                    if let Some(header) = trailer.header2 {
+                        assert_eq!(header.call_id, call.call_id);
+                        assert_eq!((header.context_id, header.opnum), (1, 5));
+                        assert_eq!(header.data_representation, [0x10, 0, 0, 0]);
+                    }
+                }
+                None => assert_eq!(received.len(), len),
+            }
+            found.map(|(_, trailer)| trailer)
+        })
+        .collect()
+}
+
+#[test]
+fn verification_trailers() {
+    let pcontext = Some((IFACE_A, NDR64));
+    // With header signing: the bitmask and the context on the first request, nothing after.
+    let signed = trailers(AuthLevel::PKT_PRIVACY, true, &[10, 10]);
+    assert_eq!(
+        signed[0],
+        Some(VerificationTrailer {
+            bitmask: Some(verification::CLIENT_SUPPORT_HEADER_SIGNING),
+            pcontext,
+            ..VerificationTrailer::default()
+        })
+    );
+    assert_eq!(signed[1], None);
+
+    // Without header signing: the header on every request, no bitmask.
+    let unsigned = trailers(AuthLevel::PKT_INTEGRITY, false, &[10, 0]);
+    let first = unsigned[0].as_ref().unwrap();
+    assert_eq!((first.bitmask, first.pcontext), (None, pcontext));
+    assert!(first.header2.is_some());
+    let second = unsigned[1].as_ref().unwrap();
+    assert_eq!(second.pcontext, None);
+    assert!(second.header2.is_some());
+
+    // Fragmented: a trailer that would straddle two fragments goes whole into the last one, the fragment before
+    // it shorter. 2740 bytes of stub, 1376 per fragment: the trailer would start 12 bytes before the third.
+    let fragmented = trailers(AuthLevel::PKT_PRIVACY, true, &[2740, 2750, 5000]);
+    assert!(fragmented[0].is_some());
+
+    // Nothing below packet integrity, which would not protect it.
+    assert_eq!(trailers(AuthLevel::CONNECT, true, &[10]), [None]);
+}
+
+#[test]
+fn verification_trailer_disabled() {
+    let config = BindConfig {
+        verification_trailer: false,
+        ..BindConfig::new(vec![IFACE_A]).with_auth_level(AuthLevel::PKT_PRIVACY)
+    };
+    let mut binder = Binder::with_security(config, Box::new(MockProvider::three_leg())).unwrap();
+    binder.start().unwrap();
+    let ack = Pdu::new(1, PduBody::BindAck(bind_ack(accept_ndr64())))
+        .with_flags(PfcFlags::SINGLE_FRAG | PfcFlags::SUPPORT_HEADER_SIGN)
+        .with_auth(auth(AuthType::WINNT, b"CHALLENGE"));
+    let BindStep::Done { mut association, .. } = binder.step(&server_pdu(ack)).unwrap() else {
+        panic!()
+    };
+    let mut server = Security {
+        provider: Box::new(MockProvider::three_leg()),
+        level: AuthLevel::PKT_PRIVACY,
+        sign_header: true,
+        offered_header_sign: true,
+        verification_trailer: false,
+        token_size: TOKEN_SIZE,
+    };
+    let call = association.request(1, 3, None, b"0123456789").unwrap();
+    let pdu = server_receive(&mut server, call.fragments[0].clone());
+    assert_eq!(pdu.stub_data().unwrap(), b"0123456789");
 }
 
 #[test]

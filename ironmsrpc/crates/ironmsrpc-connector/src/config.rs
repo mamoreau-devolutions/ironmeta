@@ -22,6 +22,12 @@ pub struct BindConfig {
     pub auth_level: AuthLevel,
     /// Offer header signing (`PFC_SUPPORT_HEADER_SIGN`): the protection then covers the PDU headers too.
     pub header_signing: bool,
+    /// Add a verification trailer to the requests of a protected association ([MS-RPCE] 2.2.2.13), as Windows
+    /// does: it restates, under the protection, what the bind exchanged in the clear (the header signing offer,
+    /// the presentation contexts), so that the server detects a change made on the way.
+    ///
+    /// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
+    pub verification_trailer: bool,
 }
 
 impl BindConfig {
@@ -36,6 +42,7 @@ impl BindConfig {
             assoc_group_id: 0,
             auth_level: AuthLevel::PKT_PRIVACY,
             header_signing: true,
+            verification_trailer: true,
         }
     }
 

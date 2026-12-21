@@ -137,6 +137,7 @@ impl PipeServer {
                         object: call.object,
                         client: client.as_deref(),
                         auth_level: self.connection.auth_level(),
+                        verified: call.verification.is_some(),
                     };
                     let result = self
                         .services

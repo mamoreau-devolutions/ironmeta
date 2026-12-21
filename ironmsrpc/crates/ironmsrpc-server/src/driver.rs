@@ -142,6 +142,7 @@ impl Server {
                             object: call.object,
                             client: client.as_deref(),
                             auth_level: connection.auth_level(),
+                            verified: call.verification.is_some(),
                         };
                         let result = self
                             .services

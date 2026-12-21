@@ -7,6 +7,7 @@ mod header;
 mod pdu;
 pub mod rts;
 mod syntax;
+pub mod verification;
 
 pub use auth::{AuthLevel, AuthType, AuthVerifier};
 pub use bind::{
@@ -21,6 +22,7 @@ pub use header::{
 pub use ironmsrpc_core::{Decode, DecodeError, DecodeErrorKind, DecodeResult, Encode, EncodeError, EncodeResult, Uuid};
 pub use pdu::{Pdu, PduBody};
 pub use syntax::{BindTimeFeatures, NDR20, NDR64, SyntaxId};
+pub use verification::VerificationTrailer;
 
 #[cfg(test)]
 mod tests;

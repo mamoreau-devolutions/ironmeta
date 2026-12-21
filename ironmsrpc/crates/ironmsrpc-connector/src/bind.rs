@@ -345,6 +345,8 @@ impl Binder {
                     provider,
                     level: self.level,
                     sign_header: self.sign_header,
+                    offered_header_sign: self.config.header_signing,
+                    verification_trailer: self.config.verification_trailer,
                     token_size,
                 })
             }

@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use ironmsrpc_core::{Decode as _, ReadCursor, Uuid, encode_vec};
 use ironmsrpc_ndr::{NdrDecode, NdrEncode, NdrSyntax};
 use ironmsrpc_pdu::{
-    AUTH_LENGTH_OFFSET, AuthLevel, AuthVerifier, Bind, BindAck, BindTimeFeatures, ContextElement, HEADER_SIZE, Pdu,
-    PduBody, PfcFlags, REQUEST_HEADER_SIZE, RESPONSE_HEADER_SIZE, Request, SEC_TRAILER_SIZE, SyntaxId,
+    AUTH_LENGTH_OFFSET, AuthLevel, AuthVerifier, Bind, BindAck, BindTimeFeatures, ContextElement, DATA_REPRESENTATION,
+    HEADER_SIZE, PacketType, Pdu, PduBody, PfcFlags, REQUEST_HEADER_SIZE, RESPONSE_HEADER_SIZE, Request,
+    SEC_TRAILER_SIZE, SyntaxId, VerificationTrailer, verification,
 };
 
 use crate::bind::{alter_offers, select_altered};
@@ -34,6 +35,10 @@ pub(crate) struct Security {
     pub(crate) provider: Box<dyn SecurityProvider>,
     pub(crate) level: AuthLevel,
     pub(crate) sign_header: bool,
+    /// The bind offered header signing (whether or not the server agreed).
+    pub(crate) offered_header_sign: bool,
+    /// Requests carry a verification trailer ([`BindConfig::verification_trailer`](crate::BindConfig)).
+    pub(crate) verification_trailer: bool,
     /// Size of the token of a protected PDU; 0 below packet integrity.
     pub(crate) token_size: usize,
 }
@@ -98,6 +103,10 @@ pub struct Association {
     alter: Option<PendingAlter>,
     /// The first context ID no PDU has offered.
     next_context_id: u16,
+    /// A verification trailer stated the bitmask (sent on the first request only, as Windows does).
+    sent_bitmask: bool,
+    /// The contexts a verification trailer stated (on the first request of each, as Windows does).
+    sent_pcontexts: Vec<u16>,
 }
 
 impl Association {
@@ -123,6 +132,8 @@ impl Association {
             outstanding: HashMap::new(),
             alter: None,
             next_context_id,
+            sent_bitmask: false,
+            sent_pcontexts: Vec::new(),
         }
     }
 
@@ -210,6 +221,40 @@ impl Association {
             .ok_or_else(|| ConnectorError::protocol(format!("no presentation context {context_id}")))
     }
 
+    /// The verification trailer of a request ([MS-RPCE] 2.2.2.13), on a protected association: the bitmask on the
+    /// first request (when the bind offered header signing), the presentation context on the first request of each
+    /// context, and the header fields on every request when the header is not signed. The server checks them
+    /// against what it received, which detects a bind or alter_context changed on the way (those are not
+    /// protected) and, without header signing, a request header changed on the way.
+    fn verification_trailer(&mut self, context_id: u16, call_id: u32, opnum: u16) -> Option<VerificationTrailer> {
+        let security = self
+            .security
+            .as_ref()
+            .filter(|s| s.protects_packets() && s.verification_trailer)?;
+        let context = self.contexts.iter().find(|c| c.context_id == context_id)?;
+        let mut trailer = VerificationTrailer::default();
+        if !self.sent_bitmask && security.offered_header_sign {
+            trailer.bitmask = Some(verification::CLIENT_SUPPORT_HEADER_SIGNING);
+        }
+        if !self.sent_pcontexts.contains(&context_id) {
+            trailer.pcontext = Some((context.interface, SyntaxId::from(context.syntax)));
+        }
+        if !security.sign_header {
+            trailer.header2 = Some(verification::Header2 {
+                packet_type: PacketType::Request as u8,
+                data_representation: DATA_REPRESENTATION,
+                call_id,
+                context_id,
+                opnum,
+            });
+        }
+        self.sent_bitmask = true;
+        if !self.sent_pcontexts.contains(&context_id) {
+            self.sent_pcontexts.push(context_id);
+        }
+        (!trailer.is_empty()).then_some(trailer)
+    }
+
     /// Splits a request into fragments and protects them.
     pub fn request(&mut self, context_id: u16, opnum: u16, object: Option<Uuid>, stub: &[u8]) -> ConnectorResult<Call> {
         self.context_syntax(context_id)?;
@@ -229,11 +274,17 @@ impl Association {
         }
 
         let call_id = self.allocate_call_id();
-        let chunks: Vec<&[u8]> = if stub.is_empty() {
-            vec![stub]
-        } else {
-            stub.chunks(chunk_size).collect()
+        let with_trailer;
+        let (stub, trailer_start) = match self.verification_trailer(context_id, call_id, opnum) {
+            Some(trailer) => {
+                let mut extended = stub.to_vec();
+                trailer.append_to(&mut extended);
+                with_trailer = extended;
+                (&with_trailer[..], Some(stub.len()))
+            }
+            None => (stub, None),
         };
+        let chunks = split_stub(stub, chunk_size, trailer_start);
         let mut remaining = stub.len();
         let mut fragments = Vec::with_capacity(chunks.len());
         for (index, chunk) in chunks.iter().enumerate() {
@@ -424,6 +475,23 @@ impl Association {
                 other.packet_type()
             ))),
         }
+    }
+}
+
+/// Splits a stub into fragments of `chunk_size` bytes (a multiple of the padding alignment when protected), the
+/// verification trailer that starts at `trailer_start` whole in the last one ([MS-RPCE] 2.2.2.13): the fragment
+/// before it is then shorter, still a multiple of the alignment.
+fn split_stub(stub: &[u8], chunk_size: usize, trailer_start: Option<usize>) -> Vec<&[u8]> {
+    if stub.is_empty() {
+        return vec![stub];
+    }
+    let last_start = (stub.len() - 1) / chunk_size * chunk_size;
+    match trailer_start.map(|start| start - start % ironmsrpc_pdu::AUTH_PAD_ALIGNMENT) {
+        Some(tail) if tail < last_start && stub.len() - tail <= chunk_size => {
+            let (head, tail) = stub.split_at(tail);
+            head.chunks(chunk_size).chain(core::iter::once(tail)).collect()
+        }
+        _ => stub.chunks(chunk_size).collect(),
     }
 }
 

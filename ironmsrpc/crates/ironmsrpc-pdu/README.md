@@ -16,6 +16,9 @@ packet protection belong to `ironmsrpc-connector`.
   protection covers it (`Pdu::stub_data` strips it).
 - `BindNak` decodes the extended error information signature of [MS-RPCE] 2.2.2.9.
 - `status` names the `nca_s_*` fault codes.
+- `VerificationTrailer` ([MS-RPCE] 2.2.2.13) is the trailer a request's stub may end with: the header signing
+  offer, the presentation context and the request header restated under the packet protection.
+  `append_to` writes it, `find` searches a stub for it.
 
 Only the little-endian data representation is supported; a big-endian PDU fails to decode.
 

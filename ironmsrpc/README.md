@@ -7,7 +7,8 @@ sequence are sans-I/O, and the I/O layer is a thin driver on top.
 **Status: in progress.** Implemented: byte cursors (`ironmsrpc-core`), NDR20 and NDR64 marshaling
 (`ironmsrpc-ndr`), the connection-oriented PDUs (`ironmsrpc-pdu`) and the association state machine
 (`ironmsrpc-connector`: bind and alter context, NDR64 preference, bind time feature negotiation, NTLM, Kerberos
-and SPNEGO through sspi-rs, packet integrity and privacy with header signing, fragmentation and reassembly, and
+and SPNEGO through sspi-rs, packet integrity and privacy with header signing and verification trailers,
+fragmentation and reassembly, and
 an endpoint mapper client) and DCOM (`ironmsrpc-dcom`: object references, activation through
 `IRemoteSCMActivator`, and `IActivation` for servers older than COM 5.6, OXID resolution, `IRemUnknown`), and
 the Tokio driver (`ironmsrpc-tokio`: TCP with the endpoint mapper, SMB named pipes through ironsmb, RPC over
@@ -91,7 +92,9 @@ one. They pass without doing anything unless configured:
 - Little-endian data representation only (which every Windows and Samba peer uses).
 - NDR: no multidimensional conformant arrays, pipes or `[range]` checks; full pointers are encoded without
   aliasing.
-- No connectionless (`ncadg_*`) PDUs.
+- No connectionless (`ncadg_*`) PDUs: only Windows Server 2003 and earlier serve them ([MS-RPCE] 2.2.3).
+- The test server removes a verification trailer from the stub, but not the 0 to 3 bytes of alignment padding
+  before it (only unmarshaling would tell them from the stub data, and NDR ignores them).
 - Packet integrity without privacy needs NTLM: sspi-rs has no Kerberos `MakeSignature`. Kerberos and SPNEGO
   work at `PKT_PRIVACY` (the default) and `CONNECT`.
 - One security context per association (no security context multiplexing), and alter_context PDUs that add

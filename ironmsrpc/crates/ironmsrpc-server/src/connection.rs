@@ -13,7 +13,8 @@ use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_pdu::{
     AUTH_LENGTH_OFFSET, AUTH_PAD_ALIGNMENT, AuthLevel, AuthVerifier, Bind, BindAck, BindNak, BindTimeFeatures,
     ContextResult, DEFAULT_MAX_FRAG, Fault, HEADER_SIZE, MIN_MAX_FRAG, Pdu, PduBody, PfcFlags, ProviderReason,
-    REQUEST_HEADER_SIZE, RESPONSE_HEADER_SIZE, RejectReason, Response, SEC_TRAILER_SIZE, SyntaxId, Version, status,
+    REQUEST_HEADER_SIZE, RESPONSE_HEADER_SIZE, RejectReason, Response, SEC_TRAILER_SIZE, SyntaxId, VerificationTrailer,
+    Version, status, verification,
 };
 
 use crate::security::{Authenticator, ServerSecurityProvider};
@@ -106,7 +107,13 @@ pub struct IncomingCall {
     pub context: PresentationContext,
     pub opnum: u16,
     pub object: Option<Uuid>,
+    /// The stub data. When a verification trailer followed it, the trailer is removed, but not the 0 to 3 bytes
+    /// that aligned it (the server cannot tell them from the stub before unmarshaling it): NDR ignores them.
     pub stub: Vec<u8>,
+    /// The verification trailer of the request ([MS-RPCE] 2.2.2.13), checked against the bind and the request.
+    ///
+    /// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
+    pub verification: Option<VerificationTrailer>,
 }
 
 /// What the driver does after a PDU.
@@ -542,13 +549,33 @@ impl ServerConnection {
         if !pdu.is_last_frag() {
             return Ok(Vec::new());
         }
-        let partial = self.partial.remove(&call_id).unwrap_or_else(|| unreachable!());
+        let mut partial = self.partial.remove(&call_id).unwrap_or_else(|| unreachable!());
+        let mut verification = None;
+        // Only under packet protection: elsewhere a trailer protects nothing, and stub data may look like one.
+        if let Some(security) = self.security.as_ref().filter(|s| s.protects_packets())
+            && let Some((offset, trailer)) = VerificationTrailer::find(&partial.stub)
+        {
+            let header = verification::Header2 {
+                packet_type: input[2],
+                data_representation: [input[4], input[5], input[6], input[7]],
+                call_id,
+                context_id: request.context_id,
+                opnum: request.opnum,
+            };
+            if let Err(reason) = check_trailer(&trailer, security.sign_header, &partial.context, &header) {
+                tracing::warn!(call_id, reason, "verification trailer mismatch");
+                return self.fault(call_id, request.context_id, status::ERROR_ACCESS_DENIED, true);
+            }
+            partial.stub.truncate(offset);
+            verification = Some(trailer);
+        }
         Ok(vec![Event::Call(IncomingCall {
             call_id,
             context: partial.context,
             opnum: partial.opnum,
             object: partial.object,
             stub: partial.stub,
+            verification,
         })])
     }
 
@@ -646,6 +673,39 @@ impl ServerConnection {
         self.state = State::Closed;
         Ok(encode_vec(&Pdu::new(0, PduBody::Shutdown))?)
     }
+}
+
+/// Checks a verification trailer against what the server received ([MS-RPCE] 2.2.2.13): the bind's header signing
+/// offer, the presentation context of the request, its header.
+///
+/// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
+fn check_trailer(
+    trailer: &VerificationTrailer,
+    bind_offered_header_sign: bool,
+    context: &PresentationContext,
+    header: &verification::Header2,
+) -> Result<(), &'static str> {
+    if trailer.has_unknown_mandatory_command() {
+        return Err("an unknown command the server must process");
+    }
+    if trailer
+        .bitmask
+        .is_some_and(|bits| bits & verification::CLIENT_SUPPORT_HEADER_SIGNING != 0)
+        && !bind_offered_header_sign
+    {
+        return Err("the client offered header signing, the bind received did not");
+    }
+    if let Some((interface, transfer)) = &trailer.pcontext
+        && (*interface != context.interface || *transfer != SyntaxId::from(context.syntax))
+    {
+        return Err("another presentation context");
+    }
+    if let Some(sent) = &trailer.header2
+        && sent != header
+    {
+        return Err("another request header");
+    }
+    Ok(())
 }
 
 fn verifier(security: &Security, token: Vec<u8>, pad_length: u8) -> AuthVerifier {

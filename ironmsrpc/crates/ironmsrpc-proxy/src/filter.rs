@@ -94,7 +94,9 @@ pub trait Filter: Send {
         false
     }
 
-    /// A request: `stub` is its whole stub data when [`Filter::wants_stub`] said so, `None` otherwise.
+    /// A request: `stub` is its whole stub data when [`Filter::wants_stub`] said so, `None` otherwise. A
+    /// verification trailer after the stub data is not part of it; the alignment padding before the trailer (0 to 3
+    /// bytes) is.
     fn on_request(&mut self, request: &RequestInfo, stub: Option<&[u8]>) -> Verdict {
         let _ = (request, stub);
         Verdict::Allow

@@ -16,6 +16,10 @@ pub struct CallInfo<'a> {
     /// The authenticated client (`DOMAIN\user`), if the association is authenticated.
     pub client: Option<&'a str>,
     pub auth_level: AuthLevel,
+    /// The request carried a verification trailer ([MS-RPCE] 2.2.2.13), which matched the bind and the request.
+    ///
+    /// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
+    pub verified: bool,
 }
 
 /// The server side of one interface.

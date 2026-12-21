@@ -123,6 +123,75 @@ async fn concurrent_calls_on_one_connection() {
     rpc.close().await.unwrap();
 }
 
+/// Windows checks the verification trailer ([MS-RPCE] 2.2.2.13): a sealed endpoint mapper call whose trailer
+/// states another presentation context, or a header signing offer the bind did not carry, fails; the trailer of
+/// the right context passes. The client adds none of its own; the test writes them.
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_checks_the_verification_trailer() {
+    use ironmsrpc_connector::epm::{EptMapRequest, EptMapResponse, OPNUM_EPT_MAP};
+    use ironmsrpc_pdu::VerificationTrailer;
+    use ironmsrpc_pdu::verification::CLIENT_SUPPORT_HEADER_SIGNING;
+
+    let Some(server) = server() else { return };
+    let Some(credentials) = user().map(|(user, password)| Credentials::new(user, password)) else {
+        return;
+    };
+    let config = BindConfig {
+        verification_trailer: false,
+        header_signing: false,
+        ..BindConfig::new(vec![epm::EPM])
+    };
+    let binder = ironmsrpc_tokio::sspi_binder(config, &credentials, &format!("host/{server}")).unwrap();
+    let rpc = RpcClient::connect_tcp(&server, epm::EPM_PORT, binder)
+        .await
+        .expect("bind");
+    let context = rpc.context(&epm::EPM).unwrap();
+    let call = |trailer: VerificationTrailer| {
+        let mut stub = EptMapRequest::tcp(DRSUAPI).to_stub(context.syntax).unwrap();
+        trailer.append_to(&mut stub);
+        let rpc = &rpc;
+        async move { rpc.call(&epm::EPM, OPNUM_EPT_MAP, None, &stub).await }
+    };
+    let right = VerificationTrailer {
+        pcontext: Some((epm::EPM, SyntaxId::from(context.syntax))),
+        ..VerificationTrailer::default()
+    };
+    let response = call(right.clone()).await.expect("the right context");
+    assert_eq!(EptMapResponse::from_stub(context.syntax, &response).unwrap().status, 0);
+
+    let other_context = VerificationTrailer {
+        pcontext: Some((DRSUAPI, SyntaxId::from(context.syntax))),
+        ..VerificationTrailer::default()
+    };
+    let result = call(other_context).await;
+    assert!(
+        matches!(result, Err(Error::Fault { .. })),
+        "another context: {result:?}"
+    );
+
+    let stripped_offer = VerificationTrailer {
+        bitmask: Some(CLIENT_SUPPORT_HEADER_SIGNING),
+        ..VerificationTrailer::default()
+    };
+    // Each failure may close the connection: a new one.
+    let config = BindConfig {
+        verification_trailer: false,
+        header_signing: false,
+        ..BindConfig::new(vec![epm::EPM])
+    };
+    let binder = ironmsrpc_tokio::sspi_binder(config, &credentials, &format!("host/{server}")).unwrap();
+    let rpc2 = RpcClient::connect_tcp(&server, epm::EPM_PORT, binder)
+        .await
+        .expect("bind");
+    let mut stub = EptMapRequest::tcp(DRSUAPI).to_stub(context.syntax).unwrap();
+    stripped_offer.append_to(&mut stub);
+    let result = rpc2.call(&epm::EPM, OPNUM_EPT_MAP, None, &stub).await;
+    assert!(
+        matches!(result, Err(Error::Fault { .. })),
+        "stripped header signing offer: {result:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dcom_activation_and_pinging() {
     let Some(server) = server() else { return };
