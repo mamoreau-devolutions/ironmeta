@@ -73,6 +73,9 @@ impl Handler for Echo {
         if query.sql == "RECOVERED" {
             return vec![Reply::scalar("recovered", session.recovered().is_some())];
         }
+        if query.sql == "RESETS" {
+            return vec![Reply::scalar("resets", session.resets().to_string())];
+        }
         vec![Reply::scalar("sql", query.sql)]
     }
 
@@ -487,6 +490,54 @@ async fn terminate_injects_credentials_and_sees_everything() {
         assert!(log.contains(&String::from("< response")), "{log:?}");
         // The proxy authenticates the client itself: the filter never sees LOGIN7.
         assert!(!log.contains(&String::from("> login")), "{log:?}");
+    }
+}
+
+/// A pooled connection's reset, asked for on a request the filter denies, still happens.
+#[tokio::test]
+async fn terminate_resets_the_session_after_a_denied_request() {
+    let server = server(Echo::default()).await;
+    let (proxy, _) = terminating_proxy(&server, false, true).await;
+    let mut client = Client::connect(client_config(&proxy, EncryptionMode::On, PROXY_USER, PROXY_PASSWORD))
+        .await
+        .unwrap();
+    assert_eq!(scalar(&mut client, "RESETS").await, "0");
+    client.reset_connection();
+    let error = client.execute("DROP TABLE t", &[]).await.unwrap_err();
+    assert_eq!(error.code(), Some(50001), "{error}");
+    assert_eq!(scalar(&mut client, "RESETS").await, "1");
+    assert_eq!(scalar(&mut client, "RESETS").await, "1");
+}
+
+/// The client gets the features the server acknowledged, not those the proxy's own acceptor knows: with column
+/// encryption, say, it would look for key tables the server does not send.
+#[tokio::test]
+async fn terminate_acknowledges_the_servers_features() {
+    for supported in [false, true] {
+        let mut config = ServerConfig {
+            tls: Some(tls()),
+            ..ServerConfig::default()
+        };
+        if !supported {
+            config.acceptor.feature_acks = Some(Vec::new());
+        }
+        let server = Server::bind("127.0.0.1:0", config, Echo::default())
+            .await
+            .unwrap()
+            .spawn()
+            .unwrap();
+        let (proxy, _) = terminating_proxy(&server, false, true).await;
+
+        let mut config = client_config(&proxy, EncryptionMode::On, PROXY_USER, PROXY_PASSWORD);
+        config.column_encryption = Some(Default::default());
+        config.features.data_classification = true;
+        config.features.json = false;
+        let mut client = Client::connect(config).await.unwrap();
+        let info = client.connection_info();
+        assert_eq!(info.column_encryption_version(), u8::from(supported));
+        assert_eq!(info.data_classification_version(), u8::from(supported));
+        assert_eq!(info.utf8_enabled(), supported);
+        assert_eq!(scalar(&mut client, "SELECT 1").await, "SELECT 1");
     }
 }
 

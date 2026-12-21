@@ -150,12 +150,12 @@ impl<'a> QueryStream<'a> {
                     }
                     QueryItem::Row(Row::new(columns, values))
                 }
-                Token::Done(done) => {
-                    if done.status.contains(DoneStatus::ATTN) {
-                        return Err(Error::Cancelled);
-                    }
-                    QueryItem::Done(DoneInfo::new(&done, false))
+                Token::Done(done) | Token::DoneProc(done) | Token::DoneInProc(done)
+                    if done.status.contains(DoneStatus::ATTN) =>
+                {
+                    return Err(Error::Cancelled);
                 }
+                Token::Done(done) => QueryItem::Done(DoneInfo::new(&done, false)),
                 Token::DoneProc(done) | Token::DoneInProc(done) => QueryItem::Done(DoneInfo::new(&done, true)),
                 Token::Error(message) => return Err(Error::Server(message)),
                 Token::Info(message) => QueryItem::Message(message),

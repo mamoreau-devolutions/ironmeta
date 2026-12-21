@@ -247,10 +247,7 @@ impl Session {
     /// The client negotiated column encryption (Always Encrypted): result sets carry a CEK table, and
     /// [`Reply::EncryptedRows`] may be used.
     pub fn column_encryption(&self) -> bool {
-        self.login()
-            .features
-            .iter()
-            .any(|feature| feature.id() == ironsql_pdu::login7::feature_id::COLUMN_ENCRYPTION)
+        self.info.column_encryption
     }
 
     pub fn login(&self) -> &Login7 {

@@ -616,6 +616,133 @@ async fn streaming_and_cancellation() {
     client.close().await.unwrap();
 }
 
+/// A TCP forwarder in front of `server` that can hold back what goes through it, to choose when it arrives.
+struct Link {
+    address: std::net::SocketAddr,
+    held: tokio::sync::watch::Sender<bool>,
+}
+
+impl Link {
+    async fn new(server: std::net::SocketAddr) -> Self {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn pump(
+            mut from: tokio::net::tcp::OwnedReadHalf,
+            mut to: tokio::net::tcp::OwnedWriteHalf,
+            mut held: tokio::sync::watch::Receiver<bool>,
+        ) {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = from.read(&mut buf).await {
+                let open = held.wait_for(|held| !*held).await.is_ok();
+                if !open || to.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (held, watch) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let server = TcpStream::connect(server).await.unwrap();
+                let (client_read, client_write) = client.into_split();
+                let (server_read, server_write) = server.into_split();
+                // Requests always go through; `held` is for the responses.
+                let (_, open) = tokio::sync::watch::channel(false);
+                tokio::spawn(pump(client_read, server_write, open));
+                tokio::spawn(pump(server_read, client_write, watch.clone()));
+            }
+        });
+        Self { address, held }
+    }
+
+    /// Holds back what the server sends, or lets it go.
+    fn hold(&self, held: bool) {
+        self.held.send_replace(held);
+    }
+}
+
+/// A cancellation given up before its acknowledgement: the next request does not take it for its response.
+#[tokio::test]
+async fn abandoned_cancellation() {
+    use std::time::Duration;
+
+    let handle = server(ServerEncryption::NotSupported, None).await;
+    let link = Link::new(handle.local_addr()).await;
+    let stream = TcpStream::connect(link.address).await.unwrap().compat();
+    let config = config(&address(&handle), EncryptionMode::NotSupported);
+    let mut client = Client::connect(stream, config, ConnectOptions::default())
+        .await
+        .unwrap();
+
+    link.hold(true);
+    let stream = client.simple_query_stream("first").await.unwrap();
+    // The server is done with the request when the attention comes: it acknowledges it in a message of its own.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), stream.cancel())
+            .await
+            .is_err()
+    );
+    link.hold(false);
+    for sql in ["second", "third"] {
+        let row = client.simple_query(sql).await.unwrap().into_row();
+        assert_eq!(row.expect(sql).get::<String>(0).unwrap(), sql);
+    }
+}
+
+/// A reset asked for before the rest of a dropped response was read ends the transaction that response began.
+#[tokio::test]
+async fn reset_after_a_dropped_response() {
+    let handle = server(ServerEncryption::NotSupported, None).await;
+    let mut client = connect(&handle, config(&address(&handle), EncryptionMode::NotSupported), None)
+        .await
+        .unwrap();
+    let mut stream = client.simple_query_stream("BIG THEN BEGIN").await.unwrap();
+    assert!(stream.next_row().await.unwrap().is_some());
+    drop(stream);
+    client.reset_connection();
+    let row = client.simple_query("TRAN").await.unwrap().into_row().unwrap();
+    assert_eq!(row.get::<i64>(0).unwrap(), 0);
+}
+
+/// A request given up while it was being written leaves the connection out of step: nothing more is sent on it.
+#[tokio::test]
+async fn half_written_request_closes_the_connection() {
+    let handle = server(ServerEncryption::NotSupported, None).await;
+    // The login goes through; a request larger than the pipe does not, as nothing reads the rest.
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    let backend = handle.local_addr();
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let stopped = Arc::clone(&stop);
+    tokio::spawn(async move {
+        let mut far = far;
+        let mut server = TcpStream::connect(backend).await.unwrap();
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut far, &mut server) => {}
+            () = stopped.notified() => {}
+        }
+        std::future::pending::<()>().await;
+    });
+    let config = config(&address(&handle), EncryptionMode::NotSupported);
+    let mut client = Client::connect(near.compat(), config, ConnectOptions::default())
+        .await
+        .unwrap();
+    stop.notify_one();
+
+    let large = "x".repeat(1024 * 1024);
+    let timeout = std::time::Duration::from_millis(500);
+    assert!(
+        tokio::time::timeout(timeout, client.simple_query(&large))
+            .await
+            .is_err()
+    );
+    assert!(client.is_broken());
+    let next = tokio::time::timeout(timeout * 10, client.simple_query("SELECT 1")).await;
+    assert!(matches!(next, Ok(Err(Error::Closed))), "{next:?}");
+}
+
 /// Bulk inserts: a load spanning many packets, options, a load the server rejects, and one dropped half sent,
 /// which the next request abandons (IGNORE) before going on.
 #[tokio::test]

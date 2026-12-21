@@ -121,7 +121,9 @@ parameters carry no key in their crypto metadata, and `decrypt_return_value` tak
   least doubling before a retry), so large rows and result sets stream without quadratic re-decoding.
 - A response that is not read to its end is drained before the next request; with a command timeout, a drain
   that takes longer is cancelled. Cancellation sends an ATTENTION packet and reads until the DONE token with
-  the `ATTN` flag. Prepared statements drain first, since the handle of a `sp_prepexec` follows its rows.
+  the `ATTN` flag; past `set_cancel_timeout` (5 s by default) the connection is closed ([MS-TDS] 3.2.2). Every
+  request is encoded after that drain (`prepare_request`): the rest of a response may change the transaction
+  descriptor, and the handle of a `sp_prepexec` follows its rows.
 - `ENVCHANGE` tokens keep the transaction descriptor (sent in `ALL_HEADERS`), database and packet size current.
 - Connection resiliency (`ConnectRetryCount`, default 1, as in SqlClient): before each request, an idle
   connection is polled once without waiting. If the server closed it, the driver logs in again with the
@@ -167,6 +169,8 @@ parameters carry no key in their crypto metadata, and `decrypt_return_value` tak
   (the configured credentials, with the client's database, language, application name and packet size), gives the
   client that session's database and collation, then relays messages: requests through the filter, responses
   packet by packet (or buffered for the filter).
+  The upstream login asks for the features the client asked for, and the client gets the server's acknowledgements.
+- A session reset (`RESETCONNECTION`) on a request the filter withholds goes with the next one sent (`PendingReset`).
 
 ## ironsql-async
 

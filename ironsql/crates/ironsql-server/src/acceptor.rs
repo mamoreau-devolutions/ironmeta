@@ -67,6 +67,10 @@ pub struct AcceptorConfig {
     pub session_recovery: bool,
     /// The session state sent to clients that ask for session recovery.
     pub initial_session_state: Vec<SessionStateEntry>,
+    /// The features acknowledged to clients that ask for them, and with what data: a proxy gives what the server
+    /// behind it acknowledged. `None` acknowledges all those this crate knows. Session recovery and federated
+    /// authentication are not concerned.
+    pub feature_acks: Option<Vec<FeatureAck>>,
 }
 
 impl Default for AcceptorConfig {
@@ -92,6 +96,7 @@ impl Default for AcceptorConfig {
             default_database: String::from("master"),
             session_recovery: true,
             initial_session_state: vec![SessionStateEntry { id: 0, value: vec![0] }],
+            feature_acks: None,
         }
     }
 }
@@ -199,6 +204,8 @@ pub struct LoginInfo {
     pub mars: bool,
     /// Session recovery was negotiated: the server tracks and reports session state.
     pub session_recovery: bool,
+    /// Column encryption (Always Encrypted) was negotiated: result sets carry a key table.
+    pub column_encryption: bool,
     /// The session this login recovers, sent by the client (initial state, then the state to restore).
     pub recovered: Option<Box<SessionRecoveryFeature>>,
 }
@@ -534,6 +541,9 @@ impl ServerAcceptor {
         } else {
             login.tds_version
         };
+        let column_encryption = feature_acks(&login, self.config.feature_acks.as_deref())
+            .iter()
+            .any(|ack| ack.id == feature_id::COLUMN_ENCRYPTION);
         LoginInfo {
             login,
             credentials,
@@ -544,6 +554,7 @@ impl ServerAcceptor {
             tds_version,
             mars: self.mars,
             session_recovery: recovery.is_some(),
+            column_encryption,
             recovered,
         }
     }
@@ -604,7 +615,7 @@ impl ServerAcceptor {
                 new: info.packet_size,
             }
             .encode(&mut dst)?;
-            let mut acks = feature_acks(&info.login);
+            let mut acks = feature_acks(&info.login, self.config.feature_acks.as_deref());
             if info.session_recovery {
                 // The initial state of the session: for a recovery, the one the client sent.
                 let initial = info
@@ -627,8 +638,8 @@ impl ServerAcceptor {
     }
 }
 
-/// Acknowledges the features this server understands.
-fn feature_acks(login: &Login7) -> Vec<FeatureAck> {
+/// Acknowledges the features this server understands, or those of `granted`.
+fn feature_acks(login: &Login7, granted: Option<&[FeatureAck]>) -> Vec<FeatureAck> {
     login
         .features
         .iter()
@@ -636,6 +647,11 @@ fn feature_acks(login: &Login7) -> Vec<FeatureAck> {
             let FeatureExt::Unknown { id, .. } = feature else {
                 return None;
             };
+            if let Some(granted) = granted
+                && *id != feature_id::FED_AUTH
+            {
+                return granted.iter().find(|ack| ack.id == *id).cloned();
+            }
             let data = match *id {
                 feature_id::UTF8_SUPPORT | feature_id::JSON_SUPPORT | feature_id::VECTOR_SUPPORT => vec![1],
                 feature_id::DATA_CLASSIFICATION => vec![1, 0],

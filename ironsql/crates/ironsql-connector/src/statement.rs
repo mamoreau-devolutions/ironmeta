@@ -6,8 +6,10 @@
 //! one to a policy and denies the request when the policy denies any of its statements.
 //!
 //! The system procedures are recognized by id and by name (`sp_executesql`, `sys.sp_executesql`,
-//! `[master].[sys].[sp_executesql]`, in any case), so calling one by name does not hide its text. What the text
-//! itself runs (`EXEC`, dynamic SQL inside it) is the policy's to judge.
+//! `[master].[sys].[sp_executesql]`, in any case or width), so calling one by name does not hide its text. A name
+//! that may be one of them under the server's collation is [`Statement::Unreadable`]. Their text is found by
+//! position, as SQL Server does: it ignores the names given to their parameters. What the text itself runs
+//! (`EXEC`, dynamic SQL inside it) is the policy's to judge.
 
 use ironsql_pdu::packet::PacketType;
 use ironsql_pdu::rpc::{ProcId, RpcCall, RpcProc};
@@ -42,8 +44,8 @@ pub enum Statement<'a> {
     /// A system procedure that runs no statement of its own: fetching from or closing a cursor, setting its
     /// options, releasing a handle (`sp_cursorfetch`, `sp_unprepare`, ...).
     Housekeeping(ProcId),
-    /// A request whose statement text could not be found (a missing or non-text parameter, or a request that
-    /// did not decode). A policy should deny it: [`StatementFilter`] passes it on for the policy to judge.
+    /// A request whose statement text could not be found (a missing or non-text parameter, a procedure name that the
+    /// server's collation may take for a system procedure's, or a request that did not decode). A policy should deny it: [`StatementFilter`] passes it on for the policy to judge.
     Unreadable { via: Option<Via> },
 }
 
@@ -61,60 +63,125 @@ pub fn statements<'a>(content: &'a Content) -> Vec<Statement<'a>> {
 }
 
 /// The last part of a procedure name, without brackets or quotes, in lower case: `sp_executesql` for
-/// `[master].[sys].[SP_EXECUTESQL]`. A number suffix (`proc;1`) is dropped.
+/// `[master].[sys].[SP_EXECUTESQL]`. A number suffix (`proc;1`) is dropped, and so are trailing blanks, even inside
+/// brackets: SQL Server ignores them when it compares names.
 pub fn procedure_name(name: &str) -> String {
-    let last = last_part(name.trim());
-    let last = last.split(';').next().unwrap_or(last);
-    let unquoted = last
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .or_else(|| last.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-        .unwrap_or(last);
-    unquoted.replace("]]", "]").to_lowercase()
-}
-
-/// The text after the last `.` that is not inside brackets or quotes.
-fn last_part(name: &str) -> &str {
-    let mut start = 0;
-    let mut bracket = false;
-    let mut quote = false;
-    for (index, c) in name.char_indices() {
-        match c {
-            '[' if !quote => bracket = true,
-            ']' if !quote => bracket = false,
-            '"' if !bracket => quote = !quote,
-            '.' if !bracket && !quote => start = index + 1,
-            _ => {}
+    let mut chars = name.chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        let mut part = String::new();
+        let close = match chars.peek() {
+            Some('[') => Some(']'),
+            Some('"') => Some('"'),
+            _ => None,
+        };
+        if let Some(close) = close {
+            chars.next();
+            while let Some(c) = chars.next() {
+                // A doubled closing delimiter stands for itself.
+                if c == close && chars.next_if_eq(&close).is_none() {
+                    break;
+                }
+                part.push(c);
+            }
+        }
+        // The rest of an unquoted part; nothing is expected after a quoted one.
+        while let Some(c) = chars.next_if(|&c| c != '.' && c != ';') {
+            if close.is_none() {
+                part.push(c);
+            }
+        }
+        if chars.next() != Some('.') {
+            return part.trim_end().to_lowercase();
         }
     }
-    name.get(start..).unwrap_or(name).trim()
 }
 
-fn system_procedure(name: &str) -> Option<ProcId> {
-    let name = procedure_name(name);
-    (1..=15).filter_map(ProcId::from_u16).find(|id| id.name() == name)
+/// What a procedure name is to the policy.
+enum Name {
+    System(ProcId),
+    /// It has characters that some collations ignore, or take for others, and may be this procedure's.
+    MaybeSystem(ProcId),
+    Other,
+}
+
+/// Recognizes a system procedure by name, as SQL Server's collations compare names: case and width do not count
+/// (`\u{FF53}p_executesql` is `sp_executesql`). Whether other characters count depends on the server's collation
+/// (`sp_execute\u{200D}sql` runs with SQL_Latin1_General_CP1_CI_AS, `sp_ex\u{E9}cutesql` with an accent-insensitive
+/// one), which the filter does not know.
+fn system_procedure(name: &str) -> Name {
+    let name: Vec<char> = procedure_name(name)
+        .chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(u32::from(c) - 0xFEE0).unwrap_or(c).to_ascii_lowercase(),
+            '\u{3000}' => ' ',
+            _ => c,
+        })
+        .collect();
+    let end = name.iter().rposition(|&c| c != ' ').map_or(0, |last| last + 1);
+    let name = name.get(..end).unwrap_or(&name);
+    let mut ids = (1..=15).filter_map(ProcId::from_u16);
+    if let Some(id) = ids.clone().find(|id| id.name().chars().eq(name.iter().copied())) {
+        return Name::System(id);
+    }
+    if name.iter().all(char::is_ascii) {
+        return Name::Other;
+    }
+    ids.find(|id| may_match(name, id.name().as_bytes()))
+        .map_or(Name::Other, Name::MaybeSystem)
+}
+
+/// `true` when `name` may equal the ASCII name `target` under some collation: a character out of ASCII may have no
+/// weight, or that of an ASCII character, except for ideographs, kana and hangul.
+fn may_match(name: &[char], target: &[u8]) -> bool {
+    // The lengths of `target`'s prefixes that what was read of `name` may equal.
+    let mut reached = vec![false; target.len() + 1];
+    reached[0] = true;
+    for &c in name {
+        let ideograph = matches!(c, '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}' | '\u{4E00}'..='\u{9FA5}' | '\u{AC00}'..='\u{D7A3}');
+        if ideograph {
+            return false;
+        }
+        for len in (0..reached.len()).rev() {
+            let previous = len.checked_sub(1).is_some_and(|previous| reached[previous]);
+            reached[len] = if c.is_ascii() {
+                previous && len.checked_sub(1).and_then(|i| target.get(i)).copied().map(char::from) == Some(c)
+            } else {
+                reached[len] || previous
+            };
+        }
+    }
+    reached[target.len()]
 }
 
 fn call_statement<'a>(call: &'a RpcCall<'_>) -> Statement<'a> {
     let id = match &call.proc {
         RpcProc::Id(id) => *id,
         RpcProc::Name(name) => match system_procedure(name) {
-            Some(id) => id,
-            None => return Statement::Procedure { name: name.as_ref() },
+            Name::System(id) => id,
+            Name::MaybeSystem(id) => {
+                return Statement::Unreadable {
+                    via: Some(Via::Procedure(id)),
+                };
+            }
+            Name::Other => return Statement::Procedure { name: name.as_ref() },
         },
     };
     let via = Via::Procedure(id);
-    // Positions of the statement text (MS-TDS 2.2.6.6; the procedures' documented parameters), and the names a
-    // client may give instead.
-    let text = |position: usize, name: &str| text_param(call, position, name);
+    // Positions of the statement text (MS-TDS 2.2.6.6; the procedures' documented parameters). SQL Server goes by
+    // position whatever the names given: with `sp_executesql`, a parameter named `@stmt` is one of the statement's own.
+    let text = |position: usize| match call.params.get(position)?.value.value() {
+        Some(SqlValue::String(text)) => Some(text.as_str()),
+        _ => None,
+    };
     let unreadable = Statement::Unreadable { via: Some(via) };
     match id {
-        ProcId::SpExecuteSql => text(0, "@stmt").map_or(unreadable, |text| Statement::Sql { text, via }),
-        ProcId::SpPrepExec => text(2, "@stmt").map_or(unreadable, |text| Statement::Sql { text, via }),
-        ProcId::SpCursorOpen => text(1, "@stmt").map_or(unreadable, |text| Statement::Sql { text, via }),
-        ProcId::SpCursorPrepExec => text(3, "@stmt").map_or(unreadable, |text| Statement::Sql { text, via }),
+        ProcId::SpExecuteSql => text(0).map_or(unreadable, |text| Statement::Sql { text, via }),
+        ProcId::SpPrepExec => text(2).map_or(unreadable, |text| Statement::Sql { text, via }),
+        ProcId::SpCursorOpen => text(1).map_or(unreadable, |text| Statement::Sql { text, via }),
+        ProcId::SpCursorPrepExec => text(3).map_or(unreadable, |text| Statement::Sql { text, via }),
         ProcId::SpPrepare | ProcId::SpCursorPrepare => {
-            text(2, "@stmt").map_or(unreadable, |text| Statement::Prepare { text, via })
+            text(2).map_or(unreadable, |text| Statement::Prepare { text, via })
         }
         ProcId::SpExecute | ProcId::SpCursorExecute => Statement::ExecutePrepared {
             handle: call.params.first().and_then(|p| match p.value.value() {
@@ -123,26 +190,13 @@ fn call_statement<'a>(call: &'a RpcCall<'_>) -> Statement<'a> {
             }),
             via,
         },
-        ProcId::SpPrepExecRpc => text(1, "@rpccall").map_or(unreadable, |name| Statement::Procedure { name }),
+        ProcId::SpPrepExecRpc => text(1).map_or(unreadable, |name| Statement::Procedure { name }),
         ProcId::SpCursor
         | ProcId::SpCursorUnprepare
         | ProcId::SpCursorFetch
         | ProcId::SpCursorOption
         | ProcId::SpCursorClose
         | ProcId::SpUnprepare => Statement::Housekeeping(id),
-    }
-}
-
-/// The text of the parameter called `name`, or else of the unnamed one at `position`.
-fn text_param<'a>(call: &'a RpcCall<'_>, position: usize, name: &str) -> Option<&'a str> {
-    let param = call
-        .params
-        .iter()
-        .find(|p| p.name.eq_ignore_ascii_case(name))
-        .or_else(|| call.params.get(position).filter(|p| p.name.is_empty()))?;
-    match param.value.value() {
-        Some(SqlValue::String(text)) => Some(text),
-        _ => None,
     }
 }
 
@@ -232,8 +286,88 @@ mod tests {
         assert_eq!(procedure_name("\"dbo\".\"a.b\""), "a.b");
         assert_eq!(procedure_name("[a]]b]"), "a]b");
         assert_eq!(procedure_name("dbo.proc;1"), "proc");
-        assert_eq!(system_procedure("Master..Sp_ExecuteSql"), Some(ProcId::SpExecuteSql));
-        assert_eq!(system_procedure("dbo.my_proc"), None);
+        assert_eq!(procedure_name("[a]].b]"), "a].b");
+        assert_eq!(procedure_name("[proc;1];2"), "proc;1");
+        assert!(matches!(
+            system_procedure("Master..Sp_ExecuteSql"),
+            Name::System(ProcId::SpExecuteSql)
+        ));
+        assert!(matches!(system_procedure("dbo.my_proc"), Name::Other));
+    }
+
+    /// Names SQL Server runs `sp_executesql` for (checked on SQL Server 2022): none may pass for a procedure of the
+    /// user's.
+    #[test]
+    fn disguised_system_procedures() {
+        let statement = |name: &'static str| {
+            let request = rpc(vec![call(
+                RpcProc::Name(Cow::Borrowed(name)),
+                vec![positional("DROP TABLE t")],
+            )]);
+            format!("{:?}", statements(&request))
+        };
+        for name in [
+            "[sp_executesql ]",
+            "[sys].[sp_executesql  ]",
+            "[sp_executesql];1",
+            "...sp_executesql",
+            "\u{FF33}p_executesql",
+        ] {
+            assert!(statement(name).starts_with("[Sql { text: \"DROP TABLE t\""), "{name}");
+        }
+        for name in ["sp_execute\u{200D}sql", "sp_e\u{FDD0}xecutesql", "[sp_\u{E9}xecutesql]"] {
+            assert!(statement(name).starts_with("[Unreadable"), "{name}");
+        }
+        for name in [
+            "dbo.sp_ex\u{E9}cution",
+            "\u{53D6}\u{5F97}_\u{30C6}\u{30B9}",
+            "caf\u{E9}",
+        ] {
+            assert!(statement(name).starts_with("[Procedure"), "{name}");
+        }
+    }
+
+    /// SQL Server takes the statement by position, whatever the parameters are called.
+    #[test]
+    fn statement_text_goes_by_position() {
+        let request = rpc(vec![
+            // `@stmt` is a parameter of the statement.
+            call(
+                RpcProc::Id(ProcId::SpExecuteSql),
+                vec![
+                    positional("DROP TABLE t"),
+                    positional("@stmt nvarchar(20)"),
+                    RpcParam::new("@stmt", "SELECT 1"),
+                ],
+            ),
+            call(
+                RpcProc::Id(ProcId::SpExecuteSql),
+                vec![RpcParam::new("@statement", "DROP TABLE t")],
+            ),
+            call(
+                RpcProc::Id(ProcId::SpPrepExec),
+                vec![
+                    positional(SqlValue::Null),
+                    positional("@stmt nvarchar(20)"),
+                    positional("DROP TABLE t"),
+                    RpcParam::new("@stmt", "SELECT 1"),
+                ],
+            ),
+        ]);
+        let found = statements(&request);
+        assert_eq!(found.len(), 3);
+        for statement in found {
+            assert!(
+                matches!(
+                    statement,
+                    Statement::Sql {
+                        text: "DROP TABLE t",
+                        ..
+                    }
+                ),
+                "{statement:?}"
+            );
+        }
     }
 
     #[test]

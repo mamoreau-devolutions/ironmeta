@@ -51,6 +51,9 @@ impl ResponseReader {
     }
 }
 
+/// How long the server has to acknowledge an attention by default, as in SqlClient ([MS-TDS] 3.2.2, note 74).
+const DEFAULT_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A connection to SQL Server.
 #[derive(Debug)]
 pub struct Client {
@@ -64,6 +67,7 @@ pub struct Client {
     database: Option<String>,
     reset_pending: bool,
     command_timeout: Option<Duration>,
+    cancel_timeout: Option<Duration>,
     /// An attention was sent and its acknowledgement is not yet read.
     attention_pending: bool,
     /// Statements prepared on this connection, by statement id.
@@ -191,6 +195,7 @@ impl Client {
             transaction: Arc::new(AtomicU64::new(0)),
             reset_pending: false,
             command_timeout: None,
+            cancel_timeout: Some(DEFAULT_CANCEL_TIMEOUT),
             attention_pending: false,
             prepared: HashMap::new(),
             pending_prepare: None,
@@ -363,6 +368,7 @@ impl Client {
             database: self.database.clone(),
             reset_pending: false,
             command_timeout: self.command_timeout,
+            cancel_timeout: self.cancel_timeout,
             attention_pending: false,
             prepared: HashMap::new(),
             pending_prepare: None,
@@ -384,6 +390,13 @@ impl Client {
 
     pub fn command_timeout(&self) -> Option<Duration> {
         self.command_timeout
+    }
+
+    /// Maximum time to wait for the server to acknowledge a cancelled request ([MS-TDS] 3.2.2, the cancel timer), 5
+    /// seconds by default. On expiry the connection is closed and the cancellation fails with [`Error::Timeout`].
+    /// `None` waits forever.
+    pub fn set_cancel_timeout(&mut self, timeout: Option<Duration>) {
+        self.cancel_timeout = timeout;
     }
 
     /// Resets the session state (like `sp_reset_connection`) with the next request, as connection pools do.
@@ -411,6 +424,7 @@ impl Client {
 
     /// Runs a batch without parameters. The batch may contain several statements and return several result sets.
     pub async fn simple_query(&mut self, sql: &str) -> Result<QueryStream<'_>> {
+        self.prepare_request().await?;
         let payload = encode_vec(&SqlBatch {
             headers: self.request_headers(),
             sql: sql.into(),
@@ -523,6 +537,7 @@ impl Client {
         calls: Vec<RpcCall<'_>>,
         pending: Option<PendingPrepare>,
     ) -> Result<QueryStream<'_>> {
+        self.prepare_request().await?;
         let payload = encode_vec(&RpcRequest {
             headers: self.request_headers(),
             calls,
@@ -582,6 +597,7 @@ impl Client {
     }
 
     async fn transaction_request(&mut self, request: TmRequest) -> Result<()> {
+        self.prepare_request().await?;
         let payload = encode_vec(&TransactionManagerRequest {
             headers: self.headers(),
             request,
@@ -647,10 +663,26 @@ impl Client {
         self.io.packet_size
     }
 
-    /// Finishes reading any previous response, then sends a request message.
-    pub(crate) async fn send_request(&mut self, ty: PacketType, payload: &[u8]) -> Result<()> {
+    /// Makes the connection ready for a request: finishes reading the previous response, and replaces a connection
+    /// closed while idle. The request is encoded after that, as both may change the transaction it must name and
+    /// the statements that are prepared.
+    pub(crate) async fn prepare_request(&mut self) -> Result<()> {
+        if self.is_broken() {
+            // The next bytes on the wire belong to an earlier message.
+            return Err(Error::Closed);
+        }
         self.finish_response().await?;
         self.ensure_connected().await?;
+        if self.reset_pending {
+            // What the previous response brought since `reset_connection` ends with the reset too.
+            self.prepared.clear();
+            self.transaction.store(0, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Sends a request message, encoded after [`Client::prepare_request`].
+    async fn send_request(&mut self, ty: PacketType, payload: &[u8]) -> Result<()> {
         self.pending_prepare = None;
         let status = if core::mem::take(&mut self.reset_pending) {
             PacketStatus::RESET_CONNECTION
@@ -692,7 +724,7 @@ impl Client {
             self.reader.start();
         }
         if self.attention_pending {
-            return self.wait_attention_ack().await;
+            return self.cancel().await;
         }
         let Some(timeout) = self.command_timeout.filter(|_| self.reader.active) else {
             while self.next_token().await?.is_some() {}
@@ -709,11 +741,26 @@ impl Client {
         }
     }
 
-    /// Sends an attention signal and waits for the server to acknowledge it.
+    /// Sends an attention signal and waits for the server to acknowledge it, up to the cancel timeout.
     pub(crate) async fn cancel(&mut self) -> Result<()> {
         if !self.reader.active && !self.attention_pending {
             return Ok(());
         }
+        let Some(timeout) = self.cancel_timeout else {
+            return self.send_attention().await;
+        };
+        match tokio::time::timeout(timeout, self.send_attention()).await {
+            Ok(result) => result,
+            Err(_) => {
+                // [MS-TDS] 3.2.6: the connection must be closed.
+                self.broken = true;
+                self.io.transport = Transport::Closed;
+                Err(Error::Timeout)
+            }
+        }
+    }
+
+    async fn send_attention(&mut self) -> Result<()> {
         if !self.attention_pending {
             self.writing = true;
             let sent = self.io.send(PacketType::Attention, &[], PacketStatus::empty()).await;
@@ -725,20 +772,13 @@ impl Client {
     }
 
     async fn wait_attention_ack(&mut self) -> Result<()> {
-        loop {
-            match self.next_token().await? {
-                Some(Token::Done(done) | Token::DoneProc(done) | Token::DoneInProc(done))
-                    if done.status.contains(DoneStatus::ATTN) =>
-                {
-                    self.attention_pending = false;
-                    self.reader.active = false;
-                    return Ok(());
-                }
-                Some(_) => {}
-                // The acknowledgement may come in a message of its own.
-                None => self.reader.start(),
+        while self.attention_pending {
+            // The acknowledgement (see `on_token`) may come in a message of its own.
+            if self.next_token().await?.is_none() {
+                self.reader.start();
             }
         }
+        Ok(())
     }
 
     /// Reads the next token of the current response, or `None` at its end.
@@ -809,6 +849,13 @@ impl Client {
         {
             // The server ends the connection after a fatal error; it is not to be recovered.
             self.broken = true;
+        }
+        if let Token::Done(done) | Token::DoneProc(done) | Token::DoneInProc(done) = token
+            && done.status.contains(DoneStatus::ATTN)
+        {
+            // The acknowledgement of an attention, whoever reads it: it ends the response.
+            self.attention_pending = false;
+            self.reader.active = false;
         }
         if let Token::ReturnValue(value) = token
             && let Some(pending) = &self.pending_prepare

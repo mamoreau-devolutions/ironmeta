@@ -79,6 +79,14 @@ impl Date {
         (i32::try_from(y).unwrap_or(1), m, d)
     }
 
+    /// The date and time of day for a time rounded to `per_day` units a day, which may have reached the next day.
+    fn carry(self, time: u64, per_day: u64) -> Option<(Self, u64)> {
+        if time < per_day {
+            return Some((self, time));
+        }
+        Some((Self::from_days(self.days + 1)?, time - per_day))
+    }
+
     /// Days since 1970-01-01 (negative before).
     pub fn unix_days(self) -> i64 {
         i64::from(self.days) - UNIX_EPOCH_DAYS
@@ -255,12 +263,23 @@ impl DateTime {
         DateTime2::new(date, time)
     }
 
-    /// Converts from a date and time, rounding to the nearest tick.
+    /// Converts from a date and time, rounding to the nearest tick (the last instants of a day round to midnight of
+    /// the next). `None` out of the range of `datetime`, 1753-01-01 to 9999-12-31.
     pub fn from_datetime2(value: DateTime2) -> Option<Self> {
-        let days = i32::try_from(i64::from(value.date.days()) - SQL_EPOCH_DAYS).ok()?;
-        let nanos = value.time.nanos();
-        let ticks = u32::try_from((nanos * 300 + 500_000_000) / 1_000_000_000).ok()?;
-        Some(Self { days, ticks })
+        const TICKS_PER_DAY: u64 = 86_400 * 300;
+        /// 1753-01-01.
+        const MIN_DAYS: i64 = -53_690;
+
+        let ticks = (value.time.nanos() * 300 + 500_000_000) / 1_000_000_000;
+        let (date, ticks) = value.date.carry(ticks, TICKS_PER_DAY)?;
+        let days = i64::from(date.days()) - SQL_EPOCH_DAYS;
+        if days < MIN_DAYS {
+            return None;
+        }
+        Some(Self {
+            days: i32::try_from(days).ok()?,
+            ticks: u32::try_from(ticks).ok()?,
+        })
     }
 }
 
@@ -280,6 +299,17 @@ pub struct SmallDateTime {
 }
 
 impl SmallDateTime {
+    /// Converts from a date and time, rounding to the nearest minute (the last half minute of a day rounds to
+    /// midnight of the next). `None` out of the range of `smalldatetime`, 1900-01-01 to 2079-06-06.
+    pub fn from_datetime2(value: DateTime2) -> Option<Self> {
+        let minutes = (value.time.nanos() + 30_000_000_000) / 60_000_000_000;
+        let (date, minutes) = value.date.carry(minutes, 24 * 60)?;
+        Some(Self {
+            days: u16::try_from(i64::from(date.days()) - SQL_EPOCH_DAYS).ok()?,
+            minutes: u16::try_from(minutes).ok()?,
+        })
+    }
+
     pub fn to_datetime2(self) -> DateTime2 {
         let days = i64::from(self.days) + SQL_EPOCH_DAYS;
         let date = Date::from_days(u32::try_from(days).unwrap_or(0)).unwrap_or(Date { days: 0 });
@@ -330,6 +360,36 @@ mod tests {
         };
         assert_eq!(dt.to_string(), "2000-01-01 00:00:01.000");
         assert_eq!(DateTime::from_datetime2(dt.to_datetime2()), Some(dt));
+    }
+
+    /// Rounding carries into the next day, as SQL Server does; dates the types cannot hold are refused.
+    #[test]
+    fn legacy_rounding_and_range() {
+        let at = |y, m, d, time: (u32, u32, u32, u32)| {
+            DateTime2::new(
+                Date::from_ymd(y, m, d).unwrap(),
+                Time::from_hms_nano(time.0, time.1, time.2, time.3).unwrap(),
+            )
+        };
+        let last = (23, 59, 59, 999_000_000);
+        let datetime = |v| DateTime::from_datetime2(v).map(|v| v.to_string());
+        assert_eq!(datetime(at(2024, 1, 1, last)).unwrap(), "2024-01-02 00:00:00.000");
+        assert_eq!(
+            datetime(at(2024, 1, 1, (23, 59, 59, 997_000_000))).unwrap(),
+            "2024-01-01 23:59:59.996"
+        );
+        assert_eq!(datetime(at(9999, 12, 31, last)), None);
+        assert_eq!(
+            datetime(at(1753, 1, 1, (0, 0, 0, 0))).unwrap(),
+            "1753-01-01 00:00:00.000"
+        );
+        assert_eq!(datetime(at(1752, 12, 31, (12, 0, 0, 0))), None);
+
+        let small = |v| SmallDateTime::from_datetime2(v).map(|v| v.to_string());
+        assert_eq!(small(at(2024, 1, 1, (23, 59, 45, 0))).unwrap(), "2024-01-02 00:00:00");
+        assert_eq!(small(at(2024, 1, 1, (23, 59, 29, 0))).unwrap(), "2024-01-01 23:59:00");
+        assert_eq!(small(at(2079, 6, 6, (23, 59, 45, 0))), None);
+        assert_eq!(small(at(1899, 12, 31, (12, 0, 0, 0))), None);
     }
 
     #[test]

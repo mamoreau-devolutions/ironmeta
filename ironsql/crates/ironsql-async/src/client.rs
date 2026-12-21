@@ -127,6 +127,8 @@ pub struct Client {
     parameter_encryption: Option<ParameterEncryption>,
     /// The response being read.
     reader: Reader,
+    /// An attention was sent and its acknowledgement is not yet read.
+    attention_pending: bool,
     /// Counts requests, so that a [`DetachedStream`] attaches only to its own response.
     requests: u64,
     /// A bulk load was started and not finished: the next request abandons it first.
@@ -208,6 +210,7 @@ impl Client {
             notification: None,
             parameter_encryption: None,
             reader: Reader::default(),
+            attention_pending: false,
             requests: 0,
             writing: None,
             prepared: HashMap::new(),
@@ -419,6 +422,7 @@ impl Client {
             notification: None,
             parameter_encryption: None,
             reader: Reader::default(),
+            attention_pending: false,
             requests: 0,
             writing: None,
             prepared: HashMap::new(),
@@ -439,8 +443,7 @@ impl Client {
 
     /// Like [`Client::simple_query`], but the response is read as it arrives: see [`QueryStream`].
     pub async fn simple_query_stream(&mut self, sql: &str) -> Result<QueryStream<'_>> {
-        self.reconnect_if_closed().await?;
-        self.finish_response().await?;
+        self.prepare_request().await?;
         let payload = encode_vec(&SqlBatch {
             headers: self.request_headers(),
             sql: sql.into(),
@@ -460,8 +463,7 @@ impl Client {
 
     /// Like [`Client::rpc`], but the response is read as it arrives: see [`QueryStream`].
     pub async fn rpc_stream(&mut self, call: RpcCall<'_>) -> Result<QueryStream<'_>> {
-        self.reconnect_if_closed().await?;
-        self.finish_response().await?;
+        self.prepare_request().await?;
         let payload = encode_vec(&RpcRequest {
             headers: self.request_headers(),
             calls: vec![call],
@@ -559,8 +561,7 @@ impl Client {
     }
 
     async fn transaction_request(&mut self, request: TmRequest) -> Result<()> {
-        self.reconnect_if_closed().await?;
-        self.finish_response().await?;
+        self.prepare_request().await?;
         let payload = encode_vec(&TransactionManagerRequest {
             headers: self.headers(),
             request,
@@ -589,10 +590,10 @@ impl Client {
         self.io.is_broken()
     }
 
-    /// `true` while a response has not been read to its end (a dropped stream), or a bulk load was left
-    /// unfinished.
+    /// `true` while a response has not been read to its end (a dropped stream, or a cancellation not yet
+    /// acknowledged), or a bulk load was left unfinished.
     pub(crate) fn has_pending_response(&self) -> bool {
-        self.reader.active || self.writing.is_some()
+        self.reader.active || self.attention_pending || self.writing.is_some()
     }
 
     /// Checks, without waiting, that the connection still works: `false` once it is broken, or when the server
@@ -676,6 +677,7 @@ impl Client {
         drop(old);
         self.decoder = decoder_for(&info);
         self.reader = Reader::default();
+        self.attention_pending = false;
         self.database = info.database.clone();
         self.info = info;
         self.reset_pending = false;
@@ -698,8 +700,26 @@ impl Client {
         self.reconnector = Some(Rc::new(reconnector));
     }
 
+    /// Makes the connection ready for a request: replaces one closed while idle, and finishes reading the previous
+    /// response. The request is encoded after that, as both may change the transaction it must name and the
+    /// statements that are prepared.
+    pub(crate) async fn prepare_request(&mut self) -> Result<()> {
+        self.reconnect_if_closed().await?;
+        if self.is_broken() {
+            // The next bytes on the wire belong to an earlier message.
+            return Err(Error::Closed);
+        }
+        self.finish_response().await?;
+        if self.reset_pending {
+            // What the previous response brought since `reset_connection` ends with the reset too.
+            self.prepared.clear();
+            self.transaction.set(0);
+        }
+        Ok(())
+    }
+
     /// Before a request: replaces a connection the server closed while idle (see [`Client::set_reconnector`]).
-    pub(crate) async fn reconnect_if_closed(&mut self) -> Result<()> {
+    async fn reconnect_if_closed(&mut self) -> Result<()> {
         let Some(reconnector) = self.reconnector.clone() else {
             return Ok(());
         };
@@ -833,6 +853,9 @@ impl Client {
                 .await?;
             let _ = self.response();
         }
+        if self.attention_pending {
+            return self.wait_attention_ack().await;
+        }
         while self.next_token().await?.is_some() {}
         Ok(())
     }
@@ -840,25 +863,28 @@ impl Client {
     /// Cancels the request being answered ([MS-TDS] 2.2.1.7, attention): the server stops, and its response ends
     /// with an acknowledgement, which is read here with what came before it.
     async fn cancel_response(&mut self) -> Result<()> {
-        if !self.reader.active {
+        if !self.reader.active && !self.attention_pending {
             return Ok(());
         }
-        self.io.send(PacketType::Attention, &[], PacketStatus::empty()).await?;
-        // The acknowledgement may come in a message of its own after the end of the response.
-        loop {
-            while let Some(token) = self.next_token().await? {
-                if let Token::Done(done) = token
-                    && done.status.contains(DoneStatus::ATTN)
-                {
-                    self.reader.active = false;
-                    return Ok(());
-                }
-            }
-            self.reader = Reader {
-                active: true,
-                ..Reader::default()
-            };
+        if !self.attention_pending {
+            self.io.send(PacketType::Attention, &[], PacketStatus::empty()).await?;
+            // Remembered, as this future may be dropped before the acknowledgement.
+            self.attention_pending = true;
         }
+        self.wait_attention_ack().await
+    }
+
+    async fn wait_attention_ack(&mut self) -> Result<()> {
+        while self.attention_pending {
+            // The acknowledgement (see `track`) may come in a message of its own after the end of the response.
+            if self.next_token().await?.is_none() {
+                self.reader = Reader {
+                    active: true,
+                    ..Reader::default()
+                };
+            }
+        }
+        Ok(())
     }
 
     /// Session changes a token announces, and the handle of a statement being prepared.
@@ -871,6 +897,13 @@ impl Client {
         {
             // The server ends the connection after a fatal error: it is not to be recovered.
             self.io.set_broken();
+        }
+        if let Token::Done(done) | Token::DoneProc(done) | Token::DoneInProc(done) = token
+            && done.status.contains(DoneStatus::ATTN)
+        {
+            // The acknowledgement of an attention: it ends the response.
+            self.attention_pending = false;
+            self.reader.active = false;
         }
         if let Token::ReturnValue(value) = token
             && value.name.eq_ignore_ascii_case(crate::prepared::HANDLE_PARAM)

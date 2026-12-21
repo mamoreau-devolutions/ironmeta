@@ -176,6 +176,14 @@ impl MessageReader {
             if self.payload.len() + len > self.max_len {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "message too large").into());
             }
+            if header.status.contains(PacketStatus::IGNORE) && !header.is_end_of_message() {
+                // [MS-TDS] 2.2.3.1.2: END_OF_MESSAGE must be set too.
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "IGNORE on a packet that does not end its message",
+                )
+                .into());
+            }
             self.payload.extend_from_slice(&self.buf[HEADER_SIZE..len]);
             self.buf.drain(..len);
             let (ty, status) = *self.first.get_or_insert((header.ty, header.status));
@@ -279,6 +287,18 @@ impl From<ironsql_pdu::DecodeError> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// IGNORE without END_OF_MESSAGE is refused: it does not make an abandoned message.
+    #[tokio::test]
+    async fn stray_ignore_is_refused() {
+        let mut bytes = WriteBuf::new();
+        PacketHeader::new(PacketType::SqlBatch, PacketStatus::IGNORE, 10, 1).encode(&mut bytes);
+        bytes.write_slice(&[1, 2]);
+        PacketHeader::new(PacketType::SqlBatch, PacketStatus::END_OF_MESSAGE, 10, 2).encode(&mut bytes);
+        bytes.write_slice(&[3, 4]);
+        let message = MessageReader::new(1024).read(&mut bytes.as_slice()).await;
+        assert!(message.is_err(), "{message:?}");
+    }
 
     #[tokio::test]
     async fn abandoned_message_keeps_ignore() {

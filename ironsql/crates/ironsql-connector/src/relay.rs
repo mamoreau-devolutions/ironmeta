@@ -191,6 +191,51 @@ pub enum Verdict {
     Disconnect,
 }
 
+/// Session resets asked for by requests that did not reach the server, for proxies that send messages themselves
+/// ([`Relay`] does it for its own).
+///
+/// `RESETCONNECTION` travels on a request ([MS-TDS] 2.2.3.1.2): when a filter keeps that request from the server, the
+/// session is still to be reset before the next one, or it would run in the state a pool's previous user left.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PendingReset(PacketStatus);
+
+impl PendingReset {
+    /// A request the server does not get.
+    pub fn withheld(&mut self, request: &Message) {
+        if may_reset(request.ty) {
+            self.0 = Self::merge(self.0, request.status);
+        }
+    }
+
+    /// The status to send a request of type `ty` with, given its own: with the reset that is still to be done.
+    pub fn apply(&mut self, ty: PacketType, status: PacketStatus) -> PacketStatus {
+        if self.0.is_empty() || !may_reset(ty) {
+            return status;
+        }
+        (status - RESET_BITS) | Self::merge(core::mem::take(&mut self.0), status)
+    }
+
+    /// One reset for two: the flags exclude each other, and the one that also ends the transaction wins.
+    fn merge(a: PacketStatus, b: PacketStatus) -> PacketStatus {
+        let both = (a | b) & RESET_BITS;
+        if both.contains(PacketStatus::RESET_CONNECTION) {
+            PacketStatus::RESET_CONNECTION
+        } else {
+            both
+        }
+    }
+}
+
+const RESET_BITS: PacketStatus = PacketStatus::RESET_CONNECTION.union(PacketStatus::RESET_CONNECTION_SKIP_TRAN);
+
+/// The requests that may carry a reset.
+fn may_reset(ty: PacketType) -> bool {
+    matches!(
+        ty,
+        PacketType::SqlBatch | PacketType::Rpc | PacketType::TransactionManager
+    )
+}
+
 /// Decides the fate of each message the relay frames.
 pub trait MessageFilter {
     fn filter(&mut self, direction: Direction, message: &Message, content: &Content) -> Verdict;
@@ -318,6 +363,7 @@ pub struct Relay<F> {
     version: TdsVersion,
     /// The client's PRELOGIN went through; the next one from either side is TLS.
     client_prelogin_seen: bool,
+    pending_reset: PendingReset,
 }
 
 impl<F: MessageFilter> Relay<F> {
@@ -333,6 +379,7 @@ impl<F: MessageFilter> Relay<F> {
             packet_size: DEFAULT_PACKET_SIZE,
             version: TdsVersion::V7_4,
             client_prelogin_seen: false,
+            pending_reset: PendingReset::default(),
         }
     }
 
@@ -482,6 +529,16 @@ impl<F: MessageFilter> Relay<F> {
         {
             return Err(ConnectorError::protocol("packet type changed inside a message"));
         }
+        if direction == Direction::ClientToServer
+            && header.status.contains(PacketStatus::IGNORE)
+            && !header.is_end_of_message()
+        {
+            // [MS-TDS] 2.2.3.1.2: END_OF_MESSAGE must be set too. The message may still run (the server goes by its
+            // last packet), so it must not pass for an abandoned one, which the filter does not see.
+            return Err(ConnectorError::protocol(
+                "IGNORE on a packet that does not end its message",
+            ));
+        }
         if side.first.is_none() {
             side.first = Some((header.ty, header.status - PacketStatus::END_OF_MESSAGE));
             side.streaming = stream_responses && header.ty == PacketType::TabularResult;
@@ -546,7 +603,10 @@ impl<F: MessageFilter> Relay<F> {
 
         let content = self.decode(direction, &message);
         let verdict = self.filter.filter(direction, &message, &content);
-        let (message, raw) = match verdict {
+        if direction == Direction::ClientToServer && matches!(verdict, Verdict::Deny(_) | Verdict::Drop) {
+            self.pending_reset.withheld(&message);
+        }
+        let (mut message, mut raw) = match verdict {
             Verdict::Forward => (message, Some(raw)),
             Verdict::Rewrite(rewritten) => (rewritten, None),
             Verdict::Drop => return Ok(()),
@@ -578,6 +638,17 @@ impl<F: MessageFilter> Relay<F> {
                 return Ok(());
             }
         };
+
+        if direction == Direction::ClientToServer {
+            let status = self.pending_reset.apply(message.ty, message.status);
+            if status != message.status {
+                message.status = status;
+                // The status byte of the first packet header.
+                if let Some(byte) = raw.as_mut().and_then(|raw| raw.get_mut(1)) {
+                    *byte = (*byte & !RESET_BITS.bits()) | status.bits();
+                }
+            }
+        }
 
         // Track the connection state from what actually goes out.
         let message = self.track(direction, message, raw.is_some())?;
@@ -820,6 +891,74 @@ mod tests {
             statuses.push(header.status);
         }
         assert_eq!(statuses.last(), Some(&last), "{statuses:?}");
+    }
+
+    /// A relay past an unencrypted PRELOGIN, whose filter denies batches with `DROP`.
+    fn denying_relay() -> Relay<impl MessageFilter> {
+        let mut relay = Relay::new(
+            |_: Direction, _: &Message, content: &Content| match content {
+                Content::SqlBatch(batch) if batch.sql.contains("DROP") => Verdict::Deny(ServerMessage {
+                    number: 50000,
+                    state: 1,
+                    class: 16,
+                    message: String::from("no"),
+                    server: String::new(),
+                    procedure: String::new(),
+                    line: 1,
+                }),
+                _ => Verdict::Forward,
+            },
+            RelayOptions::default(),
+        );
+        let hello = |ty| Message::new(ty, prelogin(Encryption::NotSupported, false)).to_packets(4096);
+        relay.from_client(&hello(PacketType::PreLogin)).unwrap();
+        relay.from_server(&hello(PacketType::TabularResult)).unwrap();
+        relay
+    }
+
+    fn batch(sql: &str, status: PacketStatus) -> Message {
+        let mut message = Message::new(
+            PacketType::SqlBatch,
+            encode_vec(&SqlBatch {
+                headers: ironsql_pdu::headers::AllHeaders::with_transaction(0),
+                sql: sql.into(),
+            })
+            .unwrap(),
+        );
+        message.status = status;
+        message
+    }
+
+    /// IGNORE counts on the last packet only: on another, the server still runs the message, so it must not go
+    /// around the filter.
+    #[test]
+    fn stray_ignore_does_not_bypass_the_filter() {
+        let mut relay = denying_relay();
+        // Two packets: `to_packets` puts the status on the first, and END_OF_MESSAGE alone on the last.
+        let sql = format!("DROP TABLE t{}", " ".repeat(400));
+        let packets = batch(&sql, PacketStatus::IGNORE).to_packets(512);
+        assert_eq!(packets[1], PacketStatus::IGNORE.bits());
+        let outputs = relay.from_client(&packets);
+        assert!(outputs.is_err(), "{outputs:?}");
+    }
+
+    /// The reset asked for by a request the server does not get is done with the next one it gets.
+    #[test]
+    fn denied_request_leaves_its_reset_to_the_next() {
+        let mut relay = denying_relay();
+        let reset = PacketStatus::RESET_CONNECTION;
+        let outputs = relay
+            .from_client(&batch("DROP TABLE t", reset).to_packets(4096))
+            .unwrap();
+        assert_eq!(concat(&outputs, true), []);
+        let attention = Message::new(PacketType::Attention, Vec::new()).to_packets(4096);
+        assert_eq!(concat(&relay.from_client(&attention).unwrap(), true), attention);
+
+        // Then once, and in place of a reset that keeps the transaction.
+        let select = |status| batch("SELECT 1", status).to_packets(4096);
+        let mut send = |status| concat(&relay.from_client(&select(status)).unwrap(), true);
+        assert_eq!(send(PacketStatus::RESET_CONNECTION_SKIP_TRAN), select(reset));
+        assert_eq!(send(PacketStatus::empty()), select(PacketStatus::empty()));
     }
 
     #[test]

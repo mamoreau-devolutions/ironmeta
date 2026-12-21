@@ -472,7 +472,8 @@ fn as_datetime2(value: &SqlValue) -> Option<DateTime2> {
         SqlValue::Date(d) => DateTime2::new(*d, Time::new(0, 7)?),
         SqlValue::DateTime(v) => v.to_datetime2(),
         SqlValue::SmallDateTime(v) => v.to_datetime2(),
-        SqlValue::DateTimeOffset(v) => v.utc,
+        // Its local time, as SQL Server converts a datetimeoffset.
+        SqlValue::DateTimeOffset(v) => v.local(),
         SqlValue::Variant(v) => return as_datetime2(v),
         _ => return None,
     })
@@ -577,11 +578,12 @@ fn value_bytes(info: &TypeInfo, value: &SqlValue) -> EncodeResult<Vec<u8>> {
         DateTime | DateTim4 | DateTimN => {
             let dt = as_datetime2(value).ok_or_else(err)?;
             if int_len == 4 {
-                let legacy = super::DateTime::from_datetime2(dt).ok_or_else(err)?;
-                let days = u16::try_from(legacy.days).map_err(|_| err())?;
-                let minutes = u16::try_from((dt.time.nanos() + 30_000_000_000) / 60_000_000_000).map_err(|_| err())?;
-                let mut out = days.to_le_bytes().to_vec();
-                out.extend_from_slice(&minutes.to_le_bytes());
+                let legacy = match value {
+                    SqlValue::SmallDateTime(v) => *v,
+                    _ => SmallDateTime::from_datetime2(dt).ok_or_else(err)?,
+                };
+                let mut out = legacy.days.to_le_bytes().to_vec();
+                out.extend_from_slice(&legacy.minutes.to_le_bytes());
                 out
             } else {
                 let legacy = match value {
@@ -866,6 +868,25 @@ mod tests {
         let decoded = decode_value_no_textptr(&mut cursor, &decoded_info).unwrap();
         assert!(cursor.is_empty(), "trailing bytes for {value:?}");
         assert_eq!(decoded, value);
+    }
+
+    /// A `datetimeoffset` written to a column without an offset keeps its local time, as SQL Server converts it.
+    #[test]
+    fn datetimeoffset_converts_to_local_time() {
+        let value = SqlValue::DateTimeOffset(crate::types::DateTimeOffset {
+            utc: DateTime2::new(
+                Date::from_ymd(2023, 12, 31).unwrap(),
+                Time::from_hms_nano(22, 30, 0, 0).unwrap(),
+            ),
+            offset_minutes: 120,
+        });
+        let mut info = TypeInfo::new(DataType::DateTime2N, TypeLength::Byte(8));
+        info.scale = 7;
+        let raw = encode_raw_value(&info, &value).unwrap();
+        assert_eq!(
+            decode_datetime2(&raw, 7).unwrap().to_string(),
+            "2024-01-01 00:30:00.0000000"
+        );
     }
 
     #[test]

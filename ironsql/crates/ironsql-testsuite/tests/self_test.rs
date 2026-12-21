@@ -593,6 +593,168 @@ async fn cancel_and_timeout() {
     client.set_command_timeout(None);
 }
 
+/// A TCP forwarder in front of `server` that can hold back what goes through it, to choose when it arrives.
+struct Link {
+    address: std::net::SocketAddr,
+    held: tokio::sync::watch::Sender<bool>,
+}
+
+impl Link {
+    async fn new(server: std::net::SocketAddr) -> Self {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn pump(
+            mut from: tokio::net::tcp::OwnedReadHalf,
+            mut to: tokio::net::tcp::OwnedWriteHalf,
+            mut held: tokio::sync::watch::Receiver<bool>,
+        ) {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = from.read(&mut buf).await {
+                let open = held.wait_for(|held| !*held).await.is_ok();
+                if !open || to.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (held, watch) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let server = tokio::net::TcpStream::connect(server).await.unwrap();
+                let (client_read, client_write) = client.into_split();
+                let (server_read, server_write) = server.into_split();
+                // Requests always go through; `held` is for the responses.
+                let (_, open) = tokio::sync::watch::channel(false);
+                tokio::spawn(pump(client_read, server_write, open));
+                tokio::spawn(pump(server_read, client_write, watch.clone()));
+            }
+        });
+        Self { address, held }
+    }
+
+    /// Holds back what the server sends, or lets it go.
+    fn hold(&self, held: bool) {
+        self.held.send_replace(held);
+    }
+}
+
+impl Link {
+    async fn connect(&self, server: &ServerHandle) -> Client {
+        let mut config = config(server, EncryptionMode::NotSupported);
+        config
+            .set_server(&format!("127.0.0.1,{}", self.address.port()))
+            .unwrap();
+        Client::connect(config).await.unwrap()
+    }
+}
+
+/// A server that does not acknowledge an attention: the command timeout still ends, and the connection with it.
+#[tokio::test]
+async fn cancel_gives_up_on_a_mute_server() {
+    let server = start(numbers()).await;
+    let link = Link::new(server.local_addr()).await;
+    let mut client = link.connect(&server).await;
+    client.set_command_timeout(Some(Duration::from_millis(50)));
+    client.set_cancel_timeout(Some(Duration::from_millis(200)));
+
+    link.hold(true);
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        client.simple_query("SELECT 1").await?.into_results().await
+    })
+    .await
+    .expect("the cancellation is not waited for forever");
+    assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+    assert!(client.is_broken());
+}
+
+/// The acknowledgement of an abandoned cancellation, read by the stream, is not waited for again.
+#[tokio::test]
+async fn abandoned_cancellation_is_acknowledged_once() {
+    let server = start(Mock::new(|_, query| match query.sql.as_str() {
+        "WAIT" => vec![Reply::Delay(Duration::from_secs(60)), Reply::scalar("late", 1)],
+        _ => vec![Reply::scalar("ok", 42)],
+    }))
+    .await;
+    let link = Link::new(server.local_addr()).await;
+    let mut client = link.connect(&server).await;
+    client.set_command_timeout(Some(Duration::from_millis(50)));
+
+    let mut stream = client.simple_query("WAIT").await.unwrap();
+    link.hold(true);
+    // The command timeout sends the attention, and the caller gives up before its acknowledgement.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), stream.try_next())
+            .await
+            .is_err()
+    );
+    link.hold(false);
+    let next = stream.try_next().await;
+    assert!(matches!(next, Err(Error::Cancelled)), "{next:?}");
+    client.set_command_timeout(None);
+    assert_eq!(scalar_i32(&mut client, "OK").await, 42);
+}
+
+/// A request given up while it was being written leaves the connection out of step: nothing more is sent on it.
+#[tokio::test]
+async fn half_written_request_closes_the_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = start(numbers()).await;
+    let backend = server.local_addr();
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let stopped = Arc::clone(&stop);
+    // Forwards the login, then stops reading.
+    tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut server = tokio::net::TcpStream::connect(backend).await.unwrap();
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+            () = stopped.notified() => {}
+        }
+        core::future::pending::<()>().await;
+    });
+    let mut config = config(&server, EncryptionMode::NotSupported);
+    config.set_server(&format!("127.0.0.1,{}", address.port())).unwrap();
+    let mut client = Client::connect(config).await.unwrap();
+    stop.notify_one();
+
+    let large = "x".repeat(32 * 1024 * 1024);
+    let sent = tokio::time::timeout(Duration::from_millis(500), client.simple_query(&large)).await;
+    assert!(sent.is_err(), "the request does not fit in the socket buffers");
+    assert!(client.is_broken());
+    let next = tokio::time::timeout(Duration::from_secs(10), client.simple_query("SELECT 1")).await;
+    assert!(matches!(next, Ok(Err(Error::Closed))), "{next:?}");
+}
+
+/// The request after a dropped stream names the transaction the rest of the response began, and a reset ends it even
+/// when the reset was asked for before that was read.
+#[tokio::test]
+async fn dropped_response_changes_the_transaction() {
+    let server = start(Mock::new(|session, query| match query.sql.as_str() {
+        "BIG THEN BEGIN" => vec![
+            Reply::rows(&["n"], (0..20_000i32).map(|n| vec![SqlValue::Int(n)]).collect()),
+            session.begin_transaction(),
+            Reply::Done,
+        ],
+        "TRANCOUNT" => vec![Reply::scalar("trancount", i32::from(session.transaction().is_some()))],
+        _ => vec![Reply::Done],
+    }))
+    .await;
+    let mut client = connect(&server).await;
+    let mut stream = client.simple_query("BIG THEN BEGIN").await.unwrap();
+    assert!(stream.next_row().await.unwrap().is_some());
+    assert_eq!(scalar_i32(&mut client, "TRANCOUNT").await, 1);
+    client.rollback().await.unwrap();
+
+    let mut stream = client.simple_query("BIG THEN BEGIN").await.unwrap();
+    assert!(stream.next_row().await.unwrap().is_some());
+    client.reset_connection();
+    assert_eq!(scalar_i32(&mut client, "TRANCOUNT").await, 0);
+    assert!(!client.in_transaction());
+}
+
 #[tokio::test]
 async fn transactions() {
     let server = start(Mock::new(|session, query| match query.sql.as_str() {

@@ -6,7 +6,7 @@ use core::future::Future;
 use std::sync::Arc;
 
 use ironsql_connector::relay::{
-    Content, DEFAULT_MAX_MESSAGE_LEN, Direction, Message, MessageFilter, Verdict, decode_request,
+    Content, DEFAULT_MAX_MESSAGE_LEN, Direction, Message, MessageFilter, PendingReset, Verdict, decode_request,
 };
 use ironsql_connector::{Config, Credentials};
 use ironsql_core::ReadCursor;
@@ -299,6 +299,7 @@ where
     reader.set_max_len(config.max_message_len);
 
     let mut response: Option<Vec<u8>> = None;
+    let mut pending_reset = PendingReset::default();
     loop {
         tokio::select! {
             message = reader.read(&mut conn) => {
@@ -316,17 +317,22 @@ where
                 };
                 let content = decode_request(&message);
                 match filter.filter(Direction::ClientToServer, &message, &content) {
-                    Verdict::Forward => upstream.send(message.ty, message.status, &message.payload).await?,
+                    Verdict::Forward => {
+                        let status = pending_reset.apply(message.ty, message.status);
+                        upstream.send(message.ty, status, &message.payload).await?;
+                    }
                     Verdict::Rewrite(rewritten) => {
-                        upstream.send(rewritten.ty, rewritten.status, &rewritten.payload).await?;
+                        let status = pending_reset.apply(rewritten.ty, rewritten.status);
+                        upstream.send(rewritten.ty, status, &rewritten.payload).await?;
                     }
                     Verdict::Deny(error) => {
+                        pending_reset.withheld(&message);
                         if !matches!(content, Content::Attention) {
                             let denied = Message::error_response(&error)?;
                             writer.send(&mut conn, denied.ty, &denied.payload).await?;
                         }
                     }
-                    Verdict::Drop => {}
+                    Verdict::Drop => pending_reset.withheld(&message),
                     Verdict::Disconnect => break,
                 }
             }
@@ -387,10 +393,25 @@ fn upstream_config(base: &Config, request: &LoginRequest) -> Config {
         config.packet_size = login.packet_size;
     }
     config.mars = false;
+    // Features change what the server sends (a key table in COLMETADATA, new data types, ...): the login asks for
+    // those the client asked for, and `adopt` acknowledges those the server did.
+    let asked = |id: u8| login.features.iter().find(|feature| feature.id() == id);
+    config.features.utf8 &= asked(feature_id::UTF8_SUPPORT).is_some();
+    config.features.json &= asked(feature_id::JSON_SUPPORT).is_some();
+    config.features.vector &= asked(feature_id::VECTOR_SUPPORT).is_some();
+    config.features.data_classification = asked(feature_id::DATA_CLASSIFICATION).is_some_and(|feature| {
+        // The login asks for version 2, whose tokens a version 1 client does not know.
+        matches!(feature, FeatureExt::DataClassification(2..))
+            || matches!(feature, FeatureExt::Unknown { data, .. } if data.first().is_some_and(|&version| version >= 2))
+    });
+    // The keys are the client's: it decrypts.
+    config.column_encryption = asked(feature_id::COLUMN_ENCRYPTION).map(|_| Default::default());
+    // `client_recovery` gives the client's own request for session recovery.
+    config.features.session_recovery = false;
+    config.connect_retry_count = 0;
     config
 }
 
-/// Gives the client the session the server opened: database, collation, and no larger packets than the server's.
 /// The `SESSIONRECOVERY` data of the client's login (empty for a new session): passed on to the server, which
 /// restores the client's session.
 fn client_recovery(login: &Login7) -> Option<Vec<u8>> {
@@ -400,8 +421,11 @@ fn client_recovery(login: &Login7) -> Option<Vec<u8>> {
     })
 }
 
+/// Gives the client the session the server opened: database, collation, features, and no larger packets than the
+/// server's.
 fn adopt(acceptor: &mut AcceptorConfig, connection: &RawConnection, session_recovery: bool) {
     let info = connection.connection_info();
+    acceptor.feature_acks = Some(info.features.clone());
     // The server acknowledged session recovery: the client gets the server's initial session state, and its
     // recovery logins are passed on.
     if session_recovery && let Some(data) = info.feature(feature_id::SESSION_RECOVERY) {

@@ -70,9 +70,8 @@ impl Client {
         if self.config().column_encryption.is_some() && self.connection_info().column_encryption_version() > 0 {
             return self.query_stream(&statement.sql, params).await;
         }
-        self.reconnect_if_closed().await?;
         // The handle of the previous run comes after its rows: read it before deciding to prepare again.
-        self.finish_response().await?;
+        self.prepare_request().await?;
         let (declarations, values) = statement_params(params);
         let mut calls = Vec::with_capacity(2);
         match self.prepared.get(&statement.id).cloned() {

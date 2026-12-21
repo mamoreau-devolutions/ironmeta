@@ -66,9 +66,8 @@ impl Client {
     pub async fn query_prepared(&mut self, statement: &Statement, params: &[&dyn ToSql]) -> Result<QueryStream<'_>> {
         let (declarations, values) = statement_params(params);
         // The handle of the previous run comes after its rows: read it before deciding to prepare again.
-        self.finish_response().await?;
         // A recovered connection has none of the old handles.
-        self.ensure_connected().await?;
+        self.prepare_request().await?;
         let values = self
             .encrypt_statement_parameters(&statement.sql, &declarations, values)
             .await?;
@@ -121,6 +120,8 @@ impl Client {
 
     /// Releases the statement's plan on this connection, if it was prepared here.
     pub async fn unprepare(&mut self, statement: &Statement) -> Result<()> {
+        // The handle comes at the end of the response, which may not be read yet.
+        self.prepare_request().await?;
         let Some(prepared) = self.forget_prepared(statement.id) else {
             return Ok(());
         };
