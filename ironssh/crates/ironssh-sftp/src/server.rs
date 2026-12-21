@@ -110,6 +110,10 @@ fn extension_version(name: &str) -> &'static str {
     }
 }
 
+/// The default limit on open handles of [`SftpServer::with_max_handles`] (as many as OpenSSH's sftp-server
+/// keeps).
+pub const DEFAULT_MAX_HANDLES: usize = 512;
+
 /// `copy-data` reads and writes this much at a time.
 const COPY_CHUNK: u32 = 64 * 1024;
 
@@ -131,6 +135,7 @@ pub struct SftpServer<F: FileSystem> {
     initialized: bool,
     handles: BTreeMap<u32, Open<F>>,
     next_handle: u32,
+    max_handles: usize,
     replies: VecDeque<Vec<u8>>,
     /// The extensions announced and served.
     extensions: Vec<&'static str>,
@@ -212,10 +217,19 @@ impl<F: FileSystem> SftpServer<F> {
             initialized: false,
             handles: BTreeMap::new(),
             next_handle: 0,
+            max_handles: DEFAULT_MAX_HANDLES,
             replies: VecDeque::new(),
             extensions: EXTENSIONS.into_iter().filter(|name| fs.serves(name)).collect(),
             fs,
         }
+    }
+
+    /// Limits the files and directories open at once (default [`DEFAULT_MAX_HANDLES`]): past it, `OPEN` and
+    /// `OPENDIR` fail with `SSH_FX_FAILURE` before reaching the file system.
+    #[must_use]
+    pub fn with_max_handles(mut self, max_handles: usize) -> Self {
+        self.max_handles = max_handles;
+        self
     }
 
     /// Announces and serves only these of [`EXTENSIONS`] that the file system [serves](FileSystem::serves)
@@ -299,6 +313,9 @@ impl<F: FileSystem> SftpServer<F> {
     /// Answers one request (the replies of [`receive`](Self::receive) come from here).
     pub fn handle(&mut self, request: Request) -> Response {
         match request {
+            Request::Open { .. } | Request::Opendir { .. } if self.handles.len() >= self.max_handles => {
+                status(StatusCode::FAILURE)
+            }
             Request::Open { path, flags, attrs } => match self.fs.open(&path, flags, &attrs) {
                 Ok(file) => self.new_handle(Open::File(file)),
                 Err(code) => status(code),
@@ -447,8 +464,12 @@ impl<F: FileSystem> SftpServer<F> {
     }
 
     fn new_handle(&mut self, open: Open<F>) -> Response {
-        let id = self.next_handle;
-        self.next_handle = self.next_handle.wrapping_add(1);
+        // Handle numbers are not reused while open, even after wrapping around.
+        let mut id = self.next_handle;
+        while self.handles.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        self.next_handle = id.wrapping_add(1);
         self.handles.insert(id, open);
         Response::Handle(id.to_be_bytes().to_vec())
     }

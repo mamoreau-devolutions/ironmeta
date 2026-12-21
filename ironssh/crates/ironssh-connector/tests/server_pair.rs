@@ -513,3 +513,55 @@ fn host_certificates() {
     wrong.host_certificates = vec![host_certificate(&stranger, &stranger_ca, "server.test")];
     assert!(ServerConnector::new(wrong).is_err());
 }
+
+/// Channels past [`ServerConfig::max_channels`] (on the server) and [`Config::max_channels`] (on the client)
+/// are refused with `SSH_OPEN_RESOURCE_SHORTAGE`, and the connection goes on.
+#[test]
+fn channel_limits() {
+    use ironssh_pdu::ChannelOpenFailureReason;
+
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.max_channels = 2;
+    server_config.allow_tcpip_forward = true;
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    config.max_channels = 3;
+    let mut client = ClientConnector::new(config).expect("test harness");
+    assert!(pump(&mut client, &mut server).contains(&Event::Authenticated));
+
+    let channels: Vec<_> = (0..3).map(|_| client.open_session().expect("open")).collect();
+    let events = pump(&mut client, &mut server);
+    assert!(events.contains(&Event::ChannelOpened(channels[0])));
+    assert!(events.contains(&Event::ChannelOpened(channels[1])));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::ChannelOpenFailed { channel, reason, .. }
+            if *channel == channels[2] && *reason == ChannelOpenFailureReason::RESOURCE_SHORTAGE
+    )));
+
+    // The client holds two channels and one forwarded connection fills it; the next is refused.
+    client.tcpip_forward("localhost", 7000).expect("forward");
+    pump(&mut client, &mut server);
+    let first = server.open_forwarded("localhost", 7000, "127.0.0.1", 1).expect("open");
+    let second = server.open_forwarded("localhost", 7000, "127.0.0.1", 2).expect("open");
+    let mut refused = Vec::new();
+    let mut confirmed = Vec::new();
+    for _ in 0..8 {
+        let to_client = server.take_output();
+        let to_server = client.take_output();
+        client.receive(&to_client).expect("client");
+        server.receive(&to_server).expect("server");
+        while client.poll_event().is_some() {}
+        while let Some(event) = server.poll_event() {
+            match event {
+                ServerEvent::ChannelRefused(id) => refused.push(id),
+                ServerEvent::ChannelConfirmed(id) => confirmed.push(id),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(confirmed, [first]);
+    assert_eq!(refused, [second]);
+}

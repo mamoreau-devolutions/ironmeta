@@ -136,6 +136,10 @@ pub struct ServerConfig {
     /// each certifying one of the host keys. Each is offered as its `*-cert-v01@openssh.com` algorithms ahead
     /// of the plain ones, as OpenSSH's sshd does, and signs with the key it certifies.
     pub host_certificates: Vec<Vec<u8>>,
+    /// The most channels open at once (those the client asks for, in delegate mode those awaiting the
+    /// application's answer, and those the server opened); past it, the client's `SSH_MSG_CHANNEL_OPEN` is
+    /// refused with `SSH_OPEN_RESOURCE_SHORTAGE`. Default: 256.
+    pub max_channels: usize,
 }
 
 impl ServerConfig {
@@ -164,6 +168,7 @@ impl ServerConfig {
             extra_host_keys: Vec::new(),
             announce_host_keys: true,
             host_certificates: Vec::new(),
+            max_channels: 256,
         }
     }
 }
@@ -942,6 +947,16 @@ impl ServerConnector {
                 self.channels.remove(&id);
                 self.events.push_back(ServerEvent::ChannelRefused(ChannelId(id)));
                 Ok(())
+            }
+            Message::ChannelOpen(open)
+                if self.channels.len() + self.pending_opens.len() >= self.config.max_channels =>
+            {
+                self.send(&Message::ChannelOpenFailure(ChannelOpenFailure {
+                    recipient_channel: open.sender_channel,
+                    reason_code: ChannelOpenFailureReason::RESOURCE_SHORTAGE,
+                    description: "too many channels".to_owned(),
+                    language_tag: String::new(),
+                }))
             }
             Message::ChannelOpen(open) if self.config.delegate => {
                 // The number is reserved now, so the application can name the channel in its answer.

@@ -1556,6 +1556,12 @@ impl ClientConnector {
                 language_tag: String::new(),
             })
         };
+        if self.channels.len() >= self.config.max_channels {
+            return self.send(&refuse(
+                ChannelOpenFailureReason::RESOURCE_SHORTAGE,
+                "too many channels",
+            ));
+        }
         let event: Box<dyn FnOnce(ChannelId) -> Event> = match open.channel_type.clone() {
             ChannelType::ForwardedTcpip {
                 connected_address,

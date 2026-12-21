@@ -685,6 +685,29 @@ mod tests {
         assert_eq!(server.into_fs().nodes().len(), 2);
     }
 
+    /// `OPEN` and `OPENDIR` past the handle limit fail; closing a handle makes room again.
+    #[test]
+    fn handle_limit() {
+        let mut server = server().with_max_handles(2);
+        let opendir = || Request::Opendir { path: "/".to_owned() };
+        let Response::Handle(first) = call(&mut server, opendir()) else {
+            panic!("no handle");
+        };
+        assert!(matches!(call(&mut server, opendir()), Response::Handle(_)));
+        assert_eq!(code(&call(&mut server, opendir())), StatusCode::FAILURE);
+        let open = Request::Open {
+            path: "/f".to_owned(),
+            flags: OpenFlags::WRITE | OpenFlags::CREATE,
+            attrs: FileAttributes::default(),
+        };
+        assert_eq!(code(&call(&mut server, open.clone())), StatusCode::FAILURE);
+        assert_eq!(
+            code(&call(&mut server, Request::Close { handle: first })),
+            StatusCode::OK
+        );
+        assert!(matches!(call(&mut server, open), Response::Handle(_)));
+    }
+
     /// Writes at a huge offset, or size changes past the capacity, fail instead of allocating.
     #[test]
     fn capacity_limits_growth() {
