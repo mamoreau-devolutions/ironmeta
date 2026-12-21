@@ -2983,3 +2983,78 @@ async fn notification_limit() {
     let next = tokio::time::timeout(Duration::from_millis(300), search.next()).await;
     assert!(next.is_err(), "an abandoned notification still counts: {next:?}");
 }
+
+/// A batch request returns at most `MaxBatchReturnMessages` (1100) messages: one that would return more fails as a
+/// whole with `sizeLimitExceeded`, and its changes are rolled back.
+#[tokio::test]
+async fn batch_message_limit() {
+    use ironldap_pdu::{AddRequest, Change, ModifyOperation, ModifyRequest, PartialAttribute, ProtocolOp, ResultCode};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let unit = format!("OU=ildbatch{},{base}", stamp % 1_000_000_000);
+    let add = AddRequest {
+        entry: unit.clone(),
+        attributes: vec![
+            PartialAttribute::new("objectClass", ["organizationalUnit"]),
+            PartialAttribute::new("description", ["before"]),
+        ],
+    };
+    client.add(add, Vec::new()).await.unwrap();
+    let outcome = async {
+        // Base searches return two messages each.
+        let search = || {
+            let request = SearchRequest::new(&unit, SearchScope::BaseObject, Filter::present("objectClass"))
+                .with_attributes(["1.1"]);
+            (ProtocolOp::SearchRequest(request), Vec::new())
+        };
+        let searched = client.batch((0..550).map(|_| search()).collect()).await?.messages.len();
+        let too_many = client
+            .batch((0..551).map(|_| search()).collect())
+            .await
+            .err()
+            .and_then(|e| e.result_code());
+        let modify = |i: usize| {
+            let change = PartialAttribute::new("description", [format!("v{i}")]);
+            let request = ModifyRequest {
+                object: unit.clone(),
+                changes: vec![Change::new(ModifyOperation::Replace, change)],
+            };
+            (ProtocolOp::ModifyRequest(request), Vec::new())
+        };
+        let refused = client
+            .batch((0..1101).map(modify).collect())
+            .await
+            .err()
+            .and_then(|e| e.result_code());
+        let description = client
+            .search(
+                SearchRequest::new(&unit, SearchScope::BaseObject, Filter::present("objectClass"))
+                    .with_attributes(["description"]),
+                Vec::new(),
+            )
+            .await?
+            .collect()
+            .await?
+            .0
+            .remove(0)
+            .attribute("description")
+            .map(|a| a.values.clone());
+        Ok::<_, ironldap_tokio::Error>((searched, too_many, refused, description))
+    }
+    .await;
+    client.delete(&unit, Vec::new()).await.unwrap();
+    let (searched, too_many, refused, description) = outcome.unwrap();
+    assert_eq!(searched, 1100);
+    assert_eq!(too_many, Some(ResultCode::SIZE_LIMIT_EXCEEDED));
+    assert_eq!(refused, Some(ResultCode::SIZE_LIMIT_EXCEEDED));
+    assert_eq!(description, Some(vec![b"before".to_vec()]));
+}

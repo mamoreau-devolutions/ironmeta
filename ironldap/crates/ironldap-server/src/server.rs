@@ -96,6 +96,9 @@ pub struct ServerConfig {
     /// The most change notification searches a connection may have running (`MaxNotificationPerConn`): the next
     /// one ends at once with `adminLimitExceeded`.
     pub max_notifications_per_connection: usize,
+    /// The most messages a batch request returns (`MaxBatchReturnMessages`): one that would return more fails as
+    /// a whole with `sizeLimitExceeded`, and its changes are rolled back.
+    pub max_batch_return_messages: usize,
 }
 
 impl Default for ServerConfig {
@@ -113,6 +116,7 @@ impl Default for ServerConfig {
             max_receive_buffer: 10_485_760,
             max_pre_auth_receive_buffer: 262_144,
             max_notifications_per_connection: 5,
+            max_batch_return_messages: 1100,
         }
     }
 }
@@ -1322,6 +1326,7 @@ impl Connection<'_> {
         }
         let snapshot = self.server.read(Clone::clone);
         let mut messages = Vec::new();
+        let mut rolled_back = false;
         for request in requests {
             let answers = self.handle(request);
             let failed = answers.last().is_some_and(|last| match &last.protocol_op {
@@ -1332,10 +1337,22 @@ impl Connection<'_> {
                 _ => false,
             });
             messages.extend(answers);
-            if failed {
-                self.server.with_directory(|d| *d = snapshot);
+            if failed || messages.len() > self.server.config.max_batch_return_messages {
+                rolled_back = true;
                 break;
             }
+        }
+        if rolled_back {
+            self.server.with_directory(|d| *d = snapshot);
+        }
+        if messages.len() > self.server.config.max_batch_return_messages {
+            // As the lab's domain controller answers it: no messages, and nothing changed.
+            let result = LdapResult::new(
+                ResultCode::SIZE_LIMIT_EXCEEDED,
+                "00002023: LdapErr: DSID-0C091C5D, comment: The requested batch operation has exceeded the allowed \
+                 size limit., data 0, v65f4",
+            );
+            return response(result, None);
         }
         match (BatchResponse { messages }).encode_value() {
             Ok(value) => response(LdapResult::success(), Some(value)),

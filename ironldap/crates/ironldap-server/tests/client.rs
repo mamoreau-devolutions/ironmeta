@@ -2322,3 +2322,55 @@ async fn notification_limit() {
     let next = tokio::time::timeout(Duration::from_millis(300), search.next()).await;
     assert!(next.is_err(), "{next:?}");
 }
+
+/// A batch request returns at most `max_batch_return_messages` messages (1100, as a domain controller): one that
+/// would return more fails as a whole with `sizeLimitExceeded`, and its changes are rolled back.
+#[tokio::test]
+async fn batch_message_limit() {
+    use ironldap_pdu::ProtocolOp;
+
+    let config = ServerConfig {
+        max_batch_return_messages: 4,
+        ..ServerConfig::default()
+    };
+    let (_server, port) = start(config).await;
+    let client = connect(port, admin()).await.unwrap();
+    let search = || {
+        let request =
+            SearchRequest::new(ADMIN, SearchScope::BaseObject, Filter::present("objectClass")).with_attributes(["1.1"]);
+        (ProtocolOp::SearchRequest(request), Vec::new())
+    };
+    assert_eq!(client.batch(vec![search(), search()]).await.unwrap().messages.len(), 4);
+    let error = client.batch(vec![search(), search(), search()]).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::SIZE_LIMIT_EXCEEDED), "{error}");
+
+    let describe = |value: &str| {
+        let request = ModifyRequest {
+            object: ADMIN.to_owned(),
+            changes: vec![Change::new(
+                ModifyOperation::Replace,
+                PartialAttribute::new("description", [value]),
+            )],
+        };
+        (ProtocolOp::ModifyRequest(request), Vec::new())
+    };
+    let changes = vec![
+        describe("1"),
+        describe("2"),
+        describe("3"),
+        describe("4"),
+        describe("5"),
+    ];
+    let error = client.batch(changes).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::SIZE_LIMIT_EXCEEDED), "{error}");
+    let request = SearchRequest::new(ADMIN, SearchScope::BaseObject, Filter::present("objectClass"))
+        .with_attributes(["description"]);
+    let (entries, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert!(entries[0].attribute("description").is_none(), "{:?}", entries[0]);
+}
