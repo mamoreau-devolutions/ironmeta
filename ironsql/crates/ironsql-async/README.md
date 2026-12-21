@@ -21,7 +21,11 @@ timeouts. It builds for `wasm32-unknown-unknown`.
   safe: time it out, then cancel. A [`DetachedStream`] keeps a stream across calls where a borrow cannot be held
   (the JavaScript bindings).
 
-Not here (see `ironsql-tokio`): MARS, connection pooling and resiliency, bulk load, prepared statement handles,
+- **Bulk load**: [`BulkInsert`] (`INSERT BULK` and the bulk load stream) with the same [`BulkOptions`] as
+  `ironsql-tokio`; a bulk insert dropped before `finalize` is abandoned by the next request (a packet with IGNORE,
+  [MS-TDS] 2.2.1.6), and the server inserts none of it.
+
+Not here (see `ironsql-tokio`): MARS, connection pooling and resiliency, prepared statement handles,
 routing, TLS channel binding, timeouts (wrap calls in the caller's, and cancel the stream when one fires).
 
 [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/

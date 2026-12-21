@@ -10,8 +10,10 @@ use ironsql_async::{
     Client, Config, ConnectOptions, Credentials, EncryptionMode, Error, IsolationLevel, NegotiatedEncryption, RpcCall,
     RpcParam, RpcProc, RustlsConnector, SqlValue, TlsConnector as _, TlsOptions,
 };
+use ironsql_server::pdu::token::{ColumnFlags, ColumnMetadata};
+use ironsql_server::pdu::types::param_type_info;
 use ironsql_server::{
-    AcceptorConfig, Handler, Procedure, Query, Reply, Server, ServerConfig, ServerEncryption, ServerHandle,
+    AcceptorConfig, BulkLoad, Handler, Procedure, Query, Reply, Server, ServerConfig, ServerEncryption, ServerHandle,
     ServerTlsConfig, Session,
 };
 use picky::hash::HashAlgorithm;
@@ -26,6 +28,10 @@ use tokio_util::compat::TokioAsyncReadCompatExt as _;
 #[derive(Clone)]
 struct Echo;
 
+/// What the bulk test's loads reached the server as (one test uses them).
+static BULK_STATEMENTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static BULK_LOADS: std::sync::Mutex<Vec<BulkLoad>> = std::sync::Mutex::new(Vec::new());
+
 impl Handler for Echo {
     async fn query(&self, session: &mut Session, query: Query) -> Vec<Reply> {
         if let Some(value) = query.param("P1") {
@@ -35,6 +41,25 @@ impl Handler for Echo {
             "PRINT" => vec![Reply::info(0, "hello"), Reply::scalar("n", 1i32)],
             "FAIL" => vec![Reply::error(50000, "it failed")],
             "TRAN" => vec![Reply::scalar("transaction", i64::from(session.transaction().is_some()))],
+            "SELECT TOP 0 * FROM people" => {
+                let column = |name: &str, value: SqlValue, flags: ColumnFlags| {
+                    let mut column = ColumnMetadata::new(name, param_type_info(&value));
+                    column.flags = flags;
+                    column
+                };
+                vec![Reply::Rows {
+                    columns: vec![
+                        column("id", SqlValue::Int(0), ColumnFlags::IDENTITY),
+                        column("name", SqlValue::String(String::new()), ColumnFlags::NULLABLE),
+                        column("age", SqlValue::Int(0), ColumnFlags::NULLABLE),
+                    ],
+                    rows: Vec::new(),
+                }]
+            }
+            sql if sql.starts_with("INSERT BULK people ") => {
+                BULK_STATEMENTS.lock().unwrap().push(sql.to_owned());
+                vec![Reply::Done]
+            }
             "BIG" => vec![Reply::rows(
                 &["n", "pad"],
                 (0..50_000i32)
@@ -60,6 +85,23 @@ impl Handler for Echo {
             ],
             sql => vec![Reply::scalar("sql", sql.to_owned())],
         }
+    }
+
+    async fn bulk_load(&self, _session: &mut Session, load: BulkLoad) -> Vec<Reply> {
+        // A negative age breaks a constraint.
+        if load
+            .rows
+            .iter()
+            .any(|row| row.iter().any(|v| matches!(v, SqlValue::Int(n) if *n < 0)))
+        {
+            return vec![Reply::error(
+                547,
+                "The INSERT statement conflicted with the CHECK constraint \"CK_age\".",
+            )];
+        }
+        let count = load.rows.len() as u64;
+        BULK_LOADS.lock().unwrap().push(load);
+        vec![Reply::Count(count)]
     }
 
     async fn procedure(&self, _session: &mut Session, call: Procedure) -> Vec<Reply> {
@@ -569,5 +611,86 @@ async fn streaming_and_cancellation() {
     while stream.next().await.unwrap().is_some() {}
     stream.cancel().await.unwrap();
     assert_eq!(scalar(&mut client, "again").await, "again");
+    client.close().await.unwrap();
+}
+
+/// Bulk inserts: a load spanning many packets, options, a load the server rejects, and one dropped half sent,
+/// which the next request abandons (IGNORE) before going on.
+#[tokio::test]
+async fn bulk_insert() {
+    use ironsql_async::{BulkOptions, SortOrder};
+
+    let handle = server(ServerEncryption::NotSupported, None).await;
+    let mut client = connect(&handle, config(&address(&handle), EncryptionMode::NotSupported), None)
+        .await
+        .unwrap();
+
+    let mut bulk = client.bulk_insert("people").await.unwrap();
+    assert_eq!(bulk.columns().len(), 2);
+    for n in 0..5_000 {
+        let name = if n % 7 == 0 {
+            SqlValue::Null
+        } else {
+            SqlValue::String(format!("person {n}"))
+        };
+        bulk.send(&[name, SqlValue::Int(n)]).await.unwrap();
+    }
+    assert_eq!(bulk.finalize().await.unwrap(), 5_000);
+
+    let options = BulkOptions {
+        columns: Some(vec![String::from("age"), String::from("id")]),
+        keep_identity: true,
+        table_lock: true,
+        order: vec![(String::from("id"), SortOrder::Ascending)],
+        ..BulkOptions::default()
+    };
+    let mut bulk = client.bulk_insert_with("people", &options).await.unwrap();
+    bulk.send(&[SqlValue::Int(30), SqlValue::Int(100)]).await.unwrap();
+    assert_eq!(bulk.finalize().await.unwrap(), 1);
+
+    let statements = BULK_STATEMENTS.lock().unwrap().clone();
+    assert_eq!(
+        statements,
+        [
+            "INSERT BULK people ([name] nvarchar(4000), [age] int)",
+            "INSERT BULK people ([age] int, [id] int) WITH (TABLOCK, ORDER([id] ASC))",
+        ]
+    );
+    {
+        let loads = BULK_LOADS.lock().unwrap();
+        assert_eq!(loads[0].rows.len(), 5_000);
+        assert_eq!(loads[0].rows[0], [SqlValue::Null, SqlValue::Int(0)]);
+        assert_eq!(
+            loads[0].rows[4_999],
+            [SqlValue::from("person 4999"), SqlValue::Int(4_999)]
+        );
+        assert_eq!(loads[1].rows, [vec![SqlValue::Int(30), SqlValue::Int(100)]]);
+    }
+
+    // The server rejects the load; the connection goes on.
+    let mut bulk = client.bulk_insert("people").await.unwrap();
+    bulk.send(&[SqlValue::from("x"), SqlValue::Int(-1)]).await.unwrap();
+    let error = bulk.finalize().await.unwrap_err();
+    assert_eq!(error.code(), Some(547), "{error}");
+    assert_eq!(scalar(&mut client, "after rejection").await, "after rejection");
+
+    // Dropped after packets went out: the next request abandons the load, which the server never runs.
+    let mut bulk = client.bulk_insert("people").await.unwrap();
+    for n in 0..5_000 {
+        bulk.send(&[SqlValue::from("dropped"), SqlValue::Int(n)]).await.unwrap();
+    }
+    drop(bulk);
+    assert_eq!(scalar(&mut client, "after drop").await, "after drop");
+    assert_eq!(BULK_LOADS.lock().unwrap().len(), 2);
+
+    // Columns that cannot be inserted are refused before anything is sent.
+    let options = BulkOptions {
+        columns: Some(vec![String::from("id")]),
+        ..BulkOptions::default()
+    };
+    assert!(matches!(
+        client.bulk_insert_with("people", &options).await,
+        Err(Error::Usage(_))
+    ));
     client.close().await.unwrap();
 }

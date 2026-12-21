@@ -269,6 +269,15 @@ impl ResponseWriter {
     }
 
     /// Ends a batch: the last DONE loses its `MORE` flag, or a final DONE is added.
+    /// The answer to a message the client abandoned: a DONE with DONE_ERROR, and nothing else.
+    pub(crate) fn ignored(&mut self) {
+        Done {
+            status: DoneStatus::ERROR,
+            ..Done::default()
+        }
+        .encode(&mut self.buf);
+    }
+
     pub fn end_batch(&mut self) {
         if let Some(offset) = self.last_done.take()
             && !self.error

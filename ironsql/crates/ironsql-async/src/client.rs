@@ -95,7 +95,7 @@ impl Results {
 /// A connection to SQL Server over a futures stream: any runtime, any transport, WebAssembly. Nothing is spawned,
 /// and there are no timers: wrap calls in the caller's timeouts.
 pub struct Client {
-    io: PacketIo,
+    pub(crate) io: PacketIo,
     info: ConnectionResult,
     config: Config,
     decoder: TokenDecoder,
@@ -108,6 +108,8 @@ pub struct Client {
     reader: Reader,
     /// Counts requests, so that a [`DetachedStream`] attaches only to its own response.
     requests: u64,
+    /// A bulk load was started and not finished: the next request abandons it first.
+    pub(crate) writing: Option<PacketType>,
 }
 
 /// The response being read: received bytes not decoded yet.
@@ -227,6 +229,7 @@ impl Client {
             parameter_encryption: None,
             reader: Reader::default(),
             requests: 0,
+            writing: None,
         })
     }
 
@@ -403,15 +406,20 @@ impl Client {
 
     /// Sends a request; its response is read through the returned stream.
     async fn start(&mut self, ty: PacketType, payload: &[u8]) -> Result<QueryStream<'_>> {
-        let plan = self.parameter_encryption.take();
         self.io.send(ty, payload, PacketStatus::empty()).await?;
+        Ok(self.response())
+    }
+
+    /// The stream of the response to the request just sent.
+    pub(crate) fn response(&mut self) -> QueryStream<'_> {
+        let plan = self.parameter_encryption.take();
         self.reader = Reader {
             active: true,
             ..Reader::default()
         };
         self.requests += 1;
         let request = self.requests;
-        Ok(QueryStream {
+        QueryStream {
             client: self,
             state: DetachedStream {
                 request,
@@ -419,7 +427,7 @@ impl Client {
                 columns: None,
                 error: None,
             },
-        })
+        }
     }
 
     /// The next token of the response being read; `None` at its end.
@@ -457,7 +465,15 @@ impl Client {
     }
 
     /// Reads the rest of a response a dropped stream left (its session changes still count).
-    async fn finish_response(&mut self) -> Result<()> {
+    pub(crate) async fn finish_response(&mut self) -> Result<()> {
+        if let Some(ty) = self.writing.take() {
+            // A bulk insert dropped before `finalize`: its message is abandoned ([MS-TDS] 2.2.1.6), and the server
+            // answers with a DONE_ERROR.
+            self.io
+                .send_part(ty, &[], PacketStatus::END_OF_MESSAGE | PacketStatus::IGNORE)
+                .await?;
+            let _ = self.response();
+        }
         while self.next_token().await?.is_some() {}
         Ok(())
     }

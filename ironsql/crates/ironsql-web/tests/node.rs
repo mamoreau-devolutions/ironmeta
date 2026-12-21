@@ -139,6 +139,13 @@ async fn stream(session: &mut SqlSession) {
         assert!(items < 10);
     }
 
+    // A bulk insert, through the stand-in's `people` table.
+    let rows: Array = (0..1_000)
+        .map(|n| Array::of2(&JsValue::from_str(&format!("p{n}")), &JsValue::from(n)))
+        .collect();
+    let inserted = session.bulk_insert("people".to_owned(), rows, None).await.unwrap();
+    assert_eq!(inserted, 1_000.0);
+
     // Cancelled before the server's one-minute wait ends.
     let started = js_sys::Date::now();
     let mut stream = session.query_stream("SLOW".to_owned(), None).await.unwrap();
@@ -292,4 +299,28 @@ async fn live_stream(session: &mut SqlSession) {
     assert!(js_sys::Date::now() - started < 20_000.0);
     let results = session.query("SELECT 42".to_owned(), None).await.unwrap();
     assert_eq!(scalar(&results).as_f64(), Some(42.0));
+
+    session
+        .query(
+            "CREATE TABLE #web (id int IDENTITY PRIMARY KEY, name nvarchar(20), n int)".to_owned(),
+            None,
+        )
+        .await
+        .unwrap();
+    let rows: Array = (0..10_000)
+        .map(|n| Array::of2(&JsValue::from(n), &JsValue::from_str(&format!("r{n}"))))
+        .collect();
+    let options = js_sys::Object::new();
+    Reflect::set(&options, &"columns".into(), &Array::of2(&"n".into(), &"name".into())).unwrap();
+    let inserted = session
+        .bulk_insert("#web".to_owned(), rows, Some(options))
+        .await
+        .unwrap();
+    assert_eq!(inserted, 10_000.0);
+    let results = session
+        .query("SELECT SUM(CAST(n AS bigint)) FROM #web".to_owned(), None)
+        .await
+        .unwrap();
+    assert_eq!(scalar(&results).as_string(), None);
+    assert!(scalar(&results).is_bigint());
 }

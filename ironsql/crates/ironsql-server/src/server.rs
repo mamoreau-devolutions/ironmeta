@@ -642,6 +642,13 @@ async fn handle_message<H: Handler, W: AsyncWrite + Unpin>(
     rx: &mut mpsc::Receiver<Result<Incoming>>,
     output: &mut Output<'_, W>,
 ) -> Result<bool> {
+    if incoming.ignored {
+        // An abandoned request is answered by a single DONE with DONE_ERROR ([MS-TDS] 2.2.1.6).
+        let mut response = ResponseWriter::new(Scope::Batch);
+        response.ignored();
+        output.finish(&mut response).await?;
+        return Ok(true);
+    }
     let request = match Request::decode(incoming.ty, &incoming.payload) {
         Ok(request) => request,
         Err(error) => {

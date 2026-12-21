@@ -22,6 +22,8 @@ pub(crate) struct Incoming {
     /// Status of the first packet (carries `RESETCONNECTION`).
     pub(crate) status: PacketStatus,
     pub(crate) payload: Vec<u8>,
+    /// The client abandoned the message (IGNORE with END_OF_MESSAGE, [MS-TDS] 2.2.1.6).
+    pub(crate) ignored: bool,
 }
 
 /// Reads one message; `None` when the client closed the connection between messages.
@@ -44,7 +46,12 @@ pub(crate) async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result
         reader.read_exact(&mut payload[start..]).await?;
         let (ty, status) = *first.get_or_insert((header.ty, header.status));
         if header.is_end_of_message() {
-            return Ok(Some(Incoming { ty, status, payload }));
+            return Ok(Some(Incoming {
+                ty,
+                status,
+                payload,
+                ignored: header.status.contains(PacketStatus::IGNORE),
+            }));
         }
     }
 }

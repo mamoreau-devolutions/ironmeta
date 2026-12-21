@@ -250,3 +250,90 @@ async fn streaming_and_cancellation() {
     assert_eq!(scalar_i64(&mut client, "SELECT CAST(7 AS bigint)").await, 7);
     client.close().await.unwrap();
 }
+
+/// Bulk inserts into a temporary table: 50,000 rows with options, a row the CHECK constraint rejects, and a load
+/// dropped half sent, which the next request abandons (IGNORE): SQL Server inserts none of it.
+#[tokio::test]
+async fn bulk_insert() {
+    use ironsql_async::{BulkOptions, EncryptionMode, SqlValue};
+
+    let Some(lab) = Lab::get() else {
+        return;
+    };
+    let mut config = lab.config(SspiPackage::Ntlm);
+    config.encryption = EncryptionMode::On;
+    let stream = TcpStream::connect((lab.host.as_str(), 1433)).await.unwrap().compat();
+    let tls = rustls();
+    let options = ConnectOptions {
+        tls: Some(&tls),
+        ..ConnectOptions::default()
+    };
+    let mut client = Client::connect(stream, config, options).await.unwrap();
+    client
+        .simple_query(
+            "CREATE TABLE #people (id int IDENTITY(1,1) PRIMARY KEY, name nvarchar(50) NULL, \
+             age int NULL CONSTRAINT CK_age CHECK (age >= 0))",
+        )
+        .await
+        .unwrap();
+
+    let mut bulk = client.bulk_insert("#people").await.unwrap();
+    for n in 0..50_000 {
+        let name = if n % 7 == 0 {
+            SqlValue::Null
+        } else {
+            SqlValue::String(format!("person {n}"))
+        };
+        bulk.send(&[name, SqlValue::Int(n % 100)]).await.unwrap();
+    }
+    assert_eq!(bulk.finalize().await.unwrap(), 50_000);
+    let count = "SELECT CAST(COUNT(*) AS bigint) FROM #people";
+    assert_eq!(scalar_i64(&mut client, count).await, 50_000);
+
+    // Kept identity values.
+    let options = BulkOptions {
+        columns: Some(vec![String::from("id"), String::from("age")]),
+        keep_identity: true,
+        ..BulkOptions::default()
+    };
+    let mut bulk = client.bulk_insert_with("#people", &options).await.unwrap();
+    bulk.send(&[SqlValue::Int(1_000_000), SqlValue::Int(1)]).await.unwrap();
+    assert_eq!(bulk.finalize().await.unwrap(), 1);
+    assert_eq!(
+        scalar_i64(
+            &mut client,
+            "SELECT CAST(COUNT(*) AS bigint) FROM #people WHERE id = 1000000"
+        )
+        .await,
+        1
+    );
+
+    // CHECK_CONSTRAINTS rejects a negative age.
+    let options = BulkOptions {
+        check_constraints: true,
+        ..BulkOptions::default()
+    };
+    let mut bulk = client.bulk_insert_with("#people", &options).await.unwrap();
+    bulk.send(&[SqlValue::from("x"), SqlValue::Int(-1)]).await.unwrap();
+    let error = bulk.finalize().await.unwrap_err();
+    assert_eq!(error.code(), Some(547), "{error}");
+
+    // Dropped after packets went out: abandoned, nothing inserted, and the connection goes on.
+    let mut bulk = client.bulk_insert("#people").await.unwrap();
+    for n in 0..20_000 {
+        bulk.send(&[SqlValue::from("dropped"), SqlValue::Int(n % 100)])
+            .await
+            .unwrap();
+    }
+    drop(bulk);
+    assert_eq!(scalar_i64(&mut client, count).await, 50_001);
+    assert_eq!(
+        scalar_i64(
+            &mut client,
+            "SELECT CAST(COUNT(*) AS bigint) FROM #people WHERE name = N'dropped'"
+        )
+        .await,
+        0
+    );
+    client.close().await.unwrap();
+}

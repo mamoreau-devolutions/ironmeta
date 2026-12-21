@@ -95,6 +95,40 @@ impl PacketIo {
         }
     }
 
+    /// Sends part of a message whose packets are full (`status` empty), or its last part, which may be empty
+    /// (`status` holds `END_OF_MESSAGE`, with `IGNORE` to abandon the message).
+    pub(crate) async fn send_part(&mut self, ty: PacketType, payload: &[u8], status: PacketStatus) -> Result<()> {
+        let chunk_size = self.packet_size - HEADER_SIZE;
+        let last = status.contains(PacketStatus::END_OF_MESSAGE);
+        let mut buf = WriteBuf::with_capacity(payload.len() + HEADER_SIZE * (payload.len() / chunk_size + 1));
+        let mut chunks = payload.chunks(chunk_size).peekable();
+        if chunks.peek().is_none() && last {
+            PacketHeader::new(ty, status, 8, self.packet_id).encode(&mut buf);
+            self.packet_id = self.packet_id.wrapping_add(1);
+        }
+        while let Some(chunk) = chunks.next() {
+            let status = if last && chunks.peek().is_none() {
+                status
+            } else {
+                PacketStatus::empty()
+            };
+            // INVARIANT: chunk.len() + HEADER_SIZE <= packet_size <= 32767.
+            let length = u16::try_from(chunk.len() + HEADER_SIZE).unwrap_or(u16::MAX);
+            PacketHeader::new(ty, status, length, self.packet_id).encode(&mut buf);
+            buf.write_slice(chunk);
+            self.packet_id = self.packet_id.wrapping_add(1);
+        }
+        let mut packets = buf.as_slice();
+        while packets.len() >= HEADER_SIZE {
+            let len = usize::from(u16::from_be_bytes([packets[2], packets[3]])).clamp(HEADER_SIZE, packets.len());
+            let (packet, rest) = packets.split_at(len);
+            self.transport.write_all(packet).await?;
+            packets = rest;
+        }
+        self.transport.flush().await?;
+        Ok(())
+    }
+
     /// Sends a whole message, each packet written on its own (SQL Server decrypts TLS records packet by packet).
     pub(crate) async fn send(&mut self, ty: PacketType, payload: &[u8], first_status: PacketStatus) -> Result<()> {
         let mut buf = WriteBuf::with_capacity(payload.len() + HEADER_SIZE * (payload.len() / 512 + 1));

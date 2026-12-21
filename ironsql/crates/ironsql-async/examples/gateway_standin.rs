@@ -25,6 +25,8 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ironsql_server::pdu::types::SqlValue;
+
 use base64::Engine as _;
 use ironsql_server::{
     AcceptorConfig, Handler, LoginDecision, LoginRequest, Query, Reply, Server, ServerConfig, ServerEncryption,
@@ -71,10 +73,19 @@ impl Handler for Echo {
             "FAIL" => vec![Reply::error(50000, "it failed")],
             "BIG" => vec![Reply::rows(
                 &["n"],
-                (0..20_000i32)
-                    .map(|n| vec![ironsql_server::pdu::types::SqlValue::Int(n)])
-                    .collect(),
+                (0..20_000i32).map(|n| vec![SqlValue::Int(n)]).collect(),
             )],
+            "SELECT TOP 0 * FROM people" => vec![Reply::typed_rows(
+                vec![
+                    (
+                        "name",
+                        ironsql_server::pdu::types::param_type_info(&SqlValue::String(String::new())),
+                    ),
+                    ("n", ironsql_server::pdu::types::param_type_info(&SqlValue::Int(0))),
+                ],
+                Vec::new(),
+            )],
+            sql if sql.starts_with("INSERT BULK people ") => vec![Reply::Done],
             "SLOW" => vec![Reply::Delay(Duration::from_secs(60)), Reply::scalar("late", 1i32)],
             sql => vec![Reply::scalar("sql", sql.to_owned())],
         }

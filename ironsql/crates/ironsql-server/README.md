@@ -12,7 +12,7 @@ it, without a SQL Server.
   ENVCHANGEs, raw tokens) into a token stream, with the DONE/DONEINPROC/DONEPROC flags clients rely on.
 - `Server`: a Tokio server that answers requests with a `Handler`. It handles transactions (transaction manager
   requests and the transaction descriptor of every request), `RESETCONNECTION`, `sp_executesql`, prepared
-  statements (`sp_prepexec`, `sp_execute`, `sp_unprepare`) and attention signals itself. `Reply::Delay` and
+  statements (`sp_prepexec`, `sp_execute`, `sp_unprepare`), attention signals and abandoned requests (IGNORE, answered with a DONE_ERROR) itself. `Reply::Delay` and
   `Reply::Close` inject delays and dropped connections in the middle of a response;
   `ServerHandle::drop_connections` drops every connection at once, as a failover would.
 - MARS ([MC-SMP]), with `AcceptorConfig::mars`: each session the client opens gets its own request loop, with

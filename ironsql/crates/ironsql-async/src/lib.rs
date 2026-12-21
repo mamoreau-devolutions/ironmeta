@@ -1,14 +1,17 @@
 #![doc = include_str!("../README.md")]
 
+mod bulk;
 mod client;
 mod error;
 mod framed;
 mod tls;
 mod transport;
 
+pub use bulk::BulkInsert;
 pub use client::{Client, ConnectOptions, DetachedStream, QueryItem, QueryStream, ResultSet, Results};
 pub use error::{Error, Result};
 pub use framed::PreloginFramed;
+pub use ironsql_connector::bulk::{BulkOptions, SortOrder, quote_name};
 pub use ironsql_connector::network::{AsyncNetworkClient, LocalBoxFuture};
 pub use ironsql_connector::{
     Config, ConnectionResult, Credentials, EncryptionMode, NegotiatedEncryption, SspiCredentials, SspiPackage,

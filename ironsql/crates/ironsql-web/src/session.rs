@@ -7,8 +7,8 @@ use std::sync::Arc;
 use futures_util::io::AsyncReadExt as _;
 use gloo_net::websocket::futures::WebSocket;
 use ironsql_async::{
-    Client, Config, ConnectOptions, Credentials, DetachedStream, EncryptionMode, IsolationLevel, NegotiatedEncryption,
-    QueryItem, Results, RustlsConnector, SqlValue, SspiPackage, ToSql,
+    BulkOptions, Client, Config, ConnectOptions, Credentials, DetachedStream, EncryptionMode, IsolationLevel,
+    NegotiatedEncryption, QueryItem, Results, RustlsConnector, SqlValue, SspiPackage, ToSql,
 };
 use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::prelude::*;
@@ -107,6 +107,35 @@ impl Drop for Lease<'_> {
             *self.shared.client.borrow_mut() = Some(client);
         }
     }
+}
+
+fn bulk_options(options: Option<&Object>) -> Result<BulkOptions, JsValue> {
+    let mut bulk = BulkOptions::default();
+    let Some(options) = options else {
+        return Ok(bulk);
+    };
+    let flag = |name: &str| -> Result<bool, JsValue> {
+        Ok(Reflect::get(options, &JsValue::from_str(name))?
+            .as_bool()
+            .unwrap_or(false))
+    };
+    bulk.keep_identity = flag("keepIdentity")?;
+    bulk.keep_nulls = flag("keepNulls")?;
+    bulk.table_lock = flag("tableLock")?;
+    bulk.check_constraints = flag("checkConstraints")?;
+    bulk.fire_triggers = flag("fireTriggers")?;
+    let columns = Reflect::get(options, &JsValue::from_str("columns"))?;
+    if !columns.is_undefined() && !columns.is_null() {
+        let names = Array::from(&columns)
+            .iter()
+            .map(|name| {
+                name.as_string()
+                    .ok_or_else(|| js_error("columns must be an array of names"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        bulk.columns = Some(names);
+    }
+    Ok(bulk)
 }
 
 fn params(params: Option<Array>) -> Result<Vec<SqlValue>, JsValue> {
@@ -221,6 +250,39 @@ impl SqlSession {
         let results = self.query(sql, params).await?;
         let counts = Array::from(&Reflect::get(&results, &JsValue::from_str("rowCounts"))?);
         Ok(counts.iter().filter_map(|count| count.as_f64()).sum())
+    }
+
+    /// Inserts `rows` (an array of arrays of values, as parameters) into `table` with a bulk load, and returns the
+    /// number of rows inserted. By default rows hold every insertable column in table order (identity, computed
+    /// and `rowversion` columns are skipped); `options` may set `columns` (an array of names, the order of the
+    /// values), `keepIdentity`, `keepNulls`, `tableLock`, `checkConstraints` and `fireTriggers`.
+    #[wasm_bindgen(js_name = bulkInsert)]
+    pub async fn bulk_insert(&mut self, table: String, rows: Array, options: Option<Object>) -> Result<f64, JsValue> {
+        let options = bulk_options(options.as_ref())?;
+        let rows = rows
+            .iter()
+            .map(|row| {
+                if !Array::is_array(&row) {
+                    return Err(js_error("each row must be an array of values"));
+                }
+                Array::from(&row)
+                    .iter()
+                    .map(|v| value::from_js(&v).map_err(js_error))
+                    .collect()
+            })
+            .collect::<Result<Vec<Vec<SqlValue>>, JsValue>>()?;
+        let mut lease = self.shared.lease()?;
+        let mut bulk = lease
+            .client()
+            .bulk_insert_with(&table, &options)
+            .await
+            .map_err(js_error)?;
+        for row in &rows {
+            bulk.send(row).await.map_err(js_error)?;
+        }
+        let inserted = bulk.finalize().await.map_err(js_error)?;
+        #[expect(clippy::cast_precision_loss, reason = "row counts fit a JavaScript number")]
+        Ok(inserted as f64)
     }
 
     /// Begins a transaction (read committed).

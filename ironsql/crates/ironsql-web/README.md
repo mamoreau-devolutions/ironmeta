@@ -22,6 +22,9 @@ await stream.cancel(); // when the user stops it: the server stops, and the sess
 await session.close();
 ```
 
+`session.bulkInsert(table, rows, options)` inserts an array of rows with a bulk load (`options`: `columns`,
+`keepIdentity`, `keepNulls`, `tableLock`, `checkConstraints`, `fireTriggers`).
+
 `stream.next()` returns every part of the response (`metadata`, `row`, `done`, `message`, `returnStatus`, `output`)
 and `null` at its end; a server error rejects after what came before it. One call at a time per session: a call
 made while another is pending rejects as busy. A call on the session while a stream is open reads the rest of the
