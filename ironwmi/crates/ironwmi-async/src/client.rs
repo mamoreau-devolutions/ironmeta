@@ -1,0 +1,610 @@
+//! A WMI client over DCOM.
+
+use ironmsrpc_async::dcom::{ComObject, Connect, DcomClient, new_cid, orpc_this};
+use ironmsrpc_async::dcom_pdu::ObjRef;
+use ironwmi_connector::{
+    CallResult, DeleteInstance, ExecMethod, GetObject, InstanceEnum, Login, Page, Poll, PutInstance, Query,
+    QueryEnumeration, SmartEnumeration,
+};
+use ironwmi_connector::{ClassEnum, DeleteClass, NotificationQuery, OpenNamespace, PutClass};
+use ironwmi_pdu::{
+    CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_FETCH_SMART_ENUM, IID_IWBEM_LEVEL1_LOGIN, WbemContext, WbemStatus,
+};
+use ironwmi_wmio::{CimValue, ClassType, Encoding, EncodingUnit, InstanceType};
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use crate::error::{Error, Result};
+
+/// A connection to one WMI namespace of a server: the `IWbemServices` object of a login.
+#[derive(Debug)]
+pub struct WmiClient<C: Connect> {
+    dcom: DcomClient<C>,
+    services: ComObject<C>,
+    namespace: String,
+    smart_enum: bool,
+    context: Option<WbemContext>,
+    /// Classes fetched for [`WmiClient::call_method`], by lowercase name.
+    classes: Mutex<HashMap<String, ClassType>>,
+}
+
+impl<C: Connect> WmiClient<C> {
+    /// Logs in with `login` through `dcom`: activates `WbemLevel1Login`, calls `NTLMLogin`, and releases the
+    /// login object.
+    pub async fn connect_with(dcom: DcomClient<C>, login: Login) -> Result<Self> {
+        let level1 = dcom.activate(CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN).await?;
+        let result = async {
+            let response = level1.call(Login::OPNUM, &login.request(&orpc_this()?)?).await?;
+            let objref = Login::response(&response)?;
+            Ok::<_, Error>(level1.unmarshal(&objref).await?)
+        }
+        .await;
+        if let Err(error) = level1.release().await {
+            tracing::debug!(%error, "releasing IWbemLevel1Login");
+        }
+        Ok(Self {
+            dcom,
+            services: result?,
+            namespace: login.namespace,
+            smart_enum: true,
+            context: None,
+            classes: Mutex::default(),
+        })
+    }
+
+    /// Whether enumerations use the network-optimized enumerator (`IWbemWCOSmartEnum`) when the server
+    /// offers it, which sends each class once per enumeration; on by default.
+    pub fn set_smart_enum(&mut self, enabled: bool) {
+        self.smart_enum = enabled;
+    }
+
+    /// The `IWbemContext` sent with the calls of this client whose request has none; `None` by default.
+    pub fn set_context(&mut self, context: Option<WbemContext>) {
+        self.context = context;
+    }
+
+    pub fn context(&self) -> Option<&WbemContext> {
+        self.context.as_ref()
+    }
+
+    /// `context` if set, otherwise the context of the client.
+    fn context_or_default(&self, context: &Option<WbemContext>) -> Option<WbemContext> {
+        context.clone().or_else(|| self.context.clone())
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub fn dcom(&self) -> &DcomClient<C> {
+        &self.dcom
+    }
+
+    /// Starts a WQL query; read the results with [`QueryResults::next_page`].
+    pub async fn exec_query(&self, query: &Query, batch_size: u32) -> Result<QueryResults<C>> {
+        let query = Query {
+            context: self.context_or_default(&query.context),
+            ..query.clone()
+        };
+        let response = self.services.call(Query::OPNUM, &query.request(&orpc_this()?)?).await?;
+        self.enumerate(&Query::response(&response)?, batch_size).await
+    }
+
+    /// Enumerates the instances of `class` (`CreateInstanceEnum`); read the results with
+    /// [`QueryResults::next_page`].
+    pub async fn instance_enum(&self, request: &InstanceEnum, batch_size: u32) -> Result<QueryResults<C>> {
+        let request = InstanceEnum {
+            context: self.context_or_default(&request.context),
+            ..request.clone()
+        };
+        let response = self
+            .services
+            .call(InstanceEnum::OPNUM, &request.request(&orpc_this()?)?)
+            .await?;
+        self.enumerate(&InstanceEnum::response(&response)?, batch_size).await
+    }
+
+    /// Enumerates the subclasses of a class (`CreateClassEnum`); read the results with
+    /// [`QueryResults::next_page`].
+    pub async fn class_enum(&self, request: &ClassEnum, batch_size: u32) -> Result<QueryResults<C>> {
+        let request = ClassEnum {
+            context: self.context_or_default(&request.context),
+            ..request.clone()
+        };
+        let response = self
+            .services
+            .call(ClassEnum::OPNUM, &request.request(&orpc_this()?)?)
+            .await?;
+        self.enumerate(&ClassEnum::response(&response)?, batch_size).await
+    }
+
+    /// The classes derived from `superclass` (all classes of the namespace when empty).
+    pub async fn classes(&self, superclass: &str) -> Result<Vec<ClassType>> {
+        let mut results = self.class_enum(&ClassEnum::new(superclass), 64).await?;
+        let mut classes = Vec::new();
+        while let Some(page) = results.next_page().await? {
+            classes.extend(page.objects.into_iter().filter_map(|unit| match unit.object.encoding {
+                Encoding::Class(class) => Some(class),
+                Encoding::Instance(_) => None,
+            }));
+        }
+        Ok(classes)
+    }
+
+    /// Opens a namespace relative to this one (`OpenNamespace`), such as `subnamespace`, as a new client on
+    /// the same DCOM connection.
+    pub async fn open_namespace(&self, namespace: &str) -> Result<Self> {
+        let request = OpenNamespace {
+            context: self.context.clone(),
+            ..OpenNamespace::new(namespace)
+        };
+        let response = self
+            .services
+            .call(OpenNamespace::OPNUM, &request.request(&orpc_this()?)?)
+            .await?;
+        let services = self.services.unmarshal(&OpenNamespace::response(&response)?).await?;
+        Ok(Self {
+            dcom: self.dcom.clone(),
+            services,
+            namespace: format!("{}\\{namespace}", self.namespace),
+            smart_enum: self.smart_enum,
+            context: self.context.clone(),
+            classes: Mutex::default(),
+        })
+    }
+
+    /// Subscribes to events (`ExecNotificationQuery`); read them with [`EventSubscription::next_events`].
+    pub async fn exec_notification_query(&self, query: &NotificationQuery) -> Result<EventSubscription<C>> {
+        let query = NotificationQuery {
+            context: self.context_or_default(&query.context),
+            ..query.clone()
+        };
+        let response = self
+            .services
+            .call(NotificationQuery::OPNUM, &query.request(&orpc_this()?)?)
+            .await?;
+        let enumerator = self
+            .services
+            .unmarshal(&NotificationQuery::response(&response)?)
+            .await?;
+        Ok(EventSubscription {
+            enumerator: Some(enumerator),
+        })
+    }
+
+    /// All the instances of `class` and of its subclasses.
+    pub async fn instances(&self, class: &str) -> Result<Vec<InstanceType>> {
+        let mut results = self.instance_enum(&InstanceEnum::new(class), 64).await?;
+        let mut instances = Vec::new();
+        while let Some(page) = results.next_page().await? {
+            instances.extend(page.objects.into_iter().filter_map(|unit| unit.object.into_instance()));
+        }
+        Ok(instances)
+    }
+
+    async fn enumerate(&self, objref: &ObjRef, batch_size: u32) -> Result<QueryResults<C>> {
+        let enumerator = self.services.unmarshal(objref).await?;
+        let smart = if self.smart_enum {
+            match smart_enum(&enumerator).await {
+                Ok(smart) => Some(smart),
+                Err(error) => {
+                    tracing::debug!(%error, "no IWbemWCOSmartEnum, using IEnumWbemClassObject");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let paging = match smart {
+            Some(_) => Paging::Smart(SmartEnumeration::new(new_cid()?, batch_size)),
+            None => Paging::Standard(QueryEnumeration::new(batch_size)),
+        };
+        Ok(QueryResults {
+            enumerator: Some(enumerator),
+            smart,
+            paging,
+        })
+    }
+
+    /// The class or instance at `path` (`GetObject`).
+    pub async fn get_object(&self, path: &str) -> Result<EncodingUnit> {
+        let mut request = GetObject::new(path);
+        request.context = self.context.clone();
+        let response = self
+            .services
+            .call(GetObject::OPNUM, &request.request(&orpc_this()?)?)
+            .await?;
+        Ok(GetObject::response(&response)?)
+    }
+
+    /// The class `name`, with its methods.
+    pub async fn get_class(&self, name: &str) -> Result<ClassType> {
+        match self.get_object(name).await?.object.encoding {
+            Encoding::Class(class) => Ok(class),
+            Encoding::Instance(_) => Err(Error::Wmi(ironwmi_connector::Error::Protocol(format!(
+                "{name} is an instance, not a class"
+            )))),
+        }
+    }
+
+    /// The instance at `path`, such as `Win32_Process.Handle="4"`.
+    pub async fn get_instance(&self, path: &str) -> Result<InstanceType> {
+        self.get_object(path).await?.object.into_instance().ok_or_else(|| {
+            Error::Wmi(ironwmi_connector::Error::Protocol(format!(
+                "{path} is a class, not an instance"
+            )))
+        })
+    }
+
+    async fn pending(&self, objref: &ObjRef) -> Result<PendingCall<C>> {
+        Ok(PendingCall {
+            call_result: self.services.unmarshal(objref).await?,
+        })
+    }
+
+    /// Starts a semisynchronous `GetObject`; read the object with [`PendingCall::object`].
+    pub async fn get_object_semisync(&self, path: &str) -> Result<PendingCall<C>> {
+        let mut request = GetObject::new(path).semisync();
+        request.context = self.context.clone();
+        let response = self
+            .services
+            .call(GetObject::OPNUM, &request.request(&orpc_this()?)?)
+            .await?;
+        self.pending(&GetObject::call_result(&response)?).await
+    }
+
+    /// Starts a semisynchronous `ExecMethod`; read the output parameters with [`PendingCall::object`].
+    pub async fn exec_method_semisync(
+        &self,
+        path: &str,
+        method: &str,
+        input: Option<InstanceType>,
+    ) -> Result<PendingCall<C>> {
+        let mut request = ExecMethod::new(path, method, input).semisync();
+        request.context = self.context.clone();
+        let response = self
+            .services
+            .call(ExecMethod::OPNUM, &request.request(&orpc_this()?)?)
+            .await?;
+        self.pending(&ExecMethod::call_result(&response)?).await
+    }
+
+    /// Starts a semisynchronous `PutInstance`; read the path of the instance with [`PendingCall::string`].
+    pub async fn put_instance_semisync(&self, request: &PutInstance) -> Result<PendingCall<C>> {
+        let request = PutInstance {
+            context: self.context_or_default(&request.context),
+            ..request.clone()
+        }
+        .semisync();
+        let response = self
+            .services
+            .call(PutInstance::OPNUM, &request.request(&orpc_this()?)?)
+            .await?;
+        self.pending(&PutInstance::call_result(&response)?).await
+    }
+
+    /// Starts a semisynchronous `DeleteInstance`; wait for it with [`PendingCall::status`].
+    pub async fn delete_instance_semisync(&self, path: &str) -> Result<PendingCall<C>> {
+        let mut request = DeleteInstance::new(path).semisync();
+        request.context = self.context.clone();
+        let response = self
+            .services
+            .call(DeleteInstance::OPNUM, &request.request(&orpc_this()?)?)
+            .await?;
+        self.pending(&DeleteInstance::call_result(&response)?).await
+    }
+
+    /// Calls `method` on the class or instance at `path` with the input parameters `args`, and returns its
+    /// output parameters: fetches the class named by `path` (once per client), fills an instance of the
+    /// input signature of the method, then calls `ExecMethod`.
+    ///
+    /// ```rust,ignore
+    /// let output = client
+    ///     .call_method("Win32_Process", "Create", [("CommandLine", CimValue::String("notepad.exe".into()))])
+    ///     .await?;
+    /// ```
+    pub async fn call_method<'a>(
+        &self,
+        path: &str,
+        method: &str,
+        args: impl IntoIterator<Item = (&'a str, CimValue)>,
+    ) -> Result<Option<InstanceType>> {
+        let class_name = path
+            .split(['.', '='])
+            .next()
+            .unwrap_or(path)
+            .rsplit(':')
+            .next()
+            .unwrap_or(path);
+        let key = class_name.to_lowercase();
+        let cached = self.classes.lock().ok().and_then(|classes| classes.get(&key).cloned());
+        let class = match cached {
+            Some(class) => class,
+            None => {
+                let class = self.get_class(class_name).await?;
+                if let Ok(mut classes) = self.classes.lock() {
+                    classes.insert(key, class.clone());
+                }
+                class
+            }
+        };
+        let signature = class.method(method).ok_or_else(|| {
+            Error::Wmi(ironwmi_connector::Error::Protocol(format!(
+                "{class_name} has no method {method}"
+            )))
+        })?;
+        let mut args = args.into_iter().peekable();
+        let input = match signature.input_parameters() {
+            Some(mut input) => {
+                for (name, value) in args {
+                    input.set(name, value)?;
+                }
+                Some(input)
+            }
+            None if args.peek().is_some() => {
+                return Err(Error::Wmi(ironwmi_connector::Error::Protocol(format!(
+                    "{class_name}.{method} takes no input parameters"
+                ))));
+            }
+            None => None,
+        };
+        self.exec_method(path, method, input).await
+    }
+
+    /// Calls `method` on the class or instance at `path` and returns its output parameters (`ExecMethod`).
+    ///
+    /// Build `input` from the class: `client.get_class("Win32_Process").await?.method("Create")` then
+    /// [`Method::input_parameters`](ironwmi_wmio::Method::input_parameters).
+    pub async fn exec_method(
+        &self,
+        path: &str,
+        method: &str,
+        input: Option<InstanceType>,
+    ) -> Result<Option<InstanceType>> {
+        let mut request = ExecMethod::new(path, method, input);
+        request.context = self.context.clone();
+        let response = self
+            .services
+            .call(ExecMethod::OPNUM, &request.request(&orpc_this()?)?)
+            .await?;
+        Ok(ExecMethod::response(&response)?)
+    }
+
+    /// Creates or updates an instance (`PutInstance`), according to the flags of `request`.
+    pub async fn put_instance(&self, request: &PutInstance) -> Result<()> {
+        let request = PutInstance {
+            context: self.context_or_default(&request.context),
+            ..request.clone()
+        };
+        let response = self
+            .services
+            .call(PutInstance::OPNUM, &request.request(&orpc_this()?)?)
+            .await?;
+        Ok(PutInstance::response(&response)?)
+    }
+
+    /// Creates or updates a class (`PutClass`), according to the flags of `request`.
+    pub async fn put_class(&self, request: &PutClass) -> Result<()> {
+        let request = PutClass {
+            context: self.context_or_default(&request.context),
+            ..request.clone()
+        };
+        let response = self
+            .services
+            .call(PutClass::OPNUM, &request.request(&orpc_this()?)?)
+            .await?;
+        Ok(PutClass::response(&response)?)
+    }
+
+    /// Deletes the class `name`, its subclasses and their instances (`DeleteClass`).
+    pub async fn delete_class(&self, name: &str) -> Result<()> {
+        let mut request = DeleteClass::new(name);
+        request.context = self.context.clone();
+        let response = self
+            .services
+            .call(DeleteClass::OPNUM, &request.request(&orpc_this()?)?)
+            .await?;
+        Ok(DeleteClass::response(&response)?)
+    }
+
+    /// Deletes the instance at `path` (`DeleteInstance`).
+    pub async fn delete_instance(&self, path: &str) -> Result<()> {
+        let mut request = DeleteInstance::new(path);
+        request.context = self.context.clone();
+        let response = self
+            .services
+            .call(DeleteInstance::OPNUM, &request.request(&orpc_this()?)?)
+            .await?;
+        Ok(DeleteInstance::response(&response)?)
+    }
+
+    /// Runs a WQL query and returns all its objects.
+    pub async fn query(&self, wql: &str) -> Result<Vec<EncodingUnit>> {
+        let mut results = self.exec_query(&Query::new(wql), 64).await?;
+        let mut objects = Vec::new();
+        while let Some(page) = results.next_page().await? {
+            objects.extend(page.objects);
+        }
+        Ok(objects)
+    }
+
+    /// Runs a WQL query and returns its instances.
+    pub async fn query_instances(&self, wql: &str) -> Result<Vec<InstanceType>> {
+        let objects = self.query(wql).await?;
+        Ok(objects
+            .into_iter()
+            .filter_map(|unit| unit.object.into_instance())
+            .collect())
+    }
+
+    /// Releases `IWbemServices`.
+    pub async fn close(self) -> Result<()> {
+        Ok(self.services.release().await?)
+    }
+}
+
+/// The results of a query: an `IEnumWbemClassObject`, released once the last page is read.
+#[derive(Debug)]
+pub struct QueryResults<C: Connect> {
+    enumerator: Option<ComObject<C>>,
+    /// The `IWbemWCOSmartEnum` of the enumerator, when used.
+    smart: Option<ComObject<C>>,
+    paging: Paging,
+}
+
+#[derive(Debug)]
+enum Paging {
+    Standard(QueryEnumeration),
+    Smart(SmartEnumeration),
+}
+
+/// `IWbemFetchSmartEnum::GetSmartEnum` on the `IWbemFetchSmartEnum` of `enumerator`.
+async fn smart_enum<C: Connect>(enumerator: &ComObject<C>) -> Result<ComObject<C>> {
+    let fetch = enumerator.query_interface(IID_IWBEM_FETCH_SMART_ENUM).await?;
+    let result = async {
+        let response = fetch
+            .call(
+                SmartEnumeration::FETCH_OPNUM,
+                &SmartEnumeration::fetch_request(&orpc_this()?)?,
+            )
+            .await?;
+        let objref = SmartEnumeration::fetch_response(&response)?;
+        Ok::<_, Error>(fetch.unmarshal(&objref).await?)
+    }
+    .await;
+    if let Err(error) = fetch.release().await {
+        tracing::debug!(%error, "releasing IWbemFetchSmartEnum");
+    }
+    result
+}
+
+impl<C: Connect> QueryResults<C> {
+    /// Whether the results come through the network-optimized enumerator.
+    pub fn is_smart(&self) -> bool {
+        matches!(self.paging, Paging::Smart(_))
+    }
+
+    /// The next page of objects; `None` after the last one.
+    pub async fn next_page(&mut self) -> Result<Option<Page>> {
+        let orpc_this = orpc_this()?;
+        let (object, opnum, request) = match &self.paging {
+            Paging::Standard(paging) => (
+                self.enumerator.as_ref(),
+                QueryEnumeration::OPNUM,
+                paging.request(&orpc_this)?,
+            ),
+            Paging::Smart(paging) => (
+                self.smart.as_ref(),
+                SmartEnumeration::OPNUM,
+                paging.request(&orpc_this)?,
+            ),
+        };
+        let (Some(object), Some(request)) = (object, request) else {
+            return Ok(None);
+        };
+        let result = async {
+            let response = object.call(opnum, &request).await?;
+            Ok::<_, Error>(match &mut self.paging {
+                Paging::Standard(paging) => paging.response(&response)?,
+                Paging::Smart(paging) => paging.response(&response)?,
+            })
+        }
+        .await;
+        let done = match &self.paging {
+            Paging::Standard(paging) => paging.is_done(),
+            Paging::Smart(paging) => paging.is_done(),
+        };
+        if result.is_err() || done {
+            self.close().await?;
+        }
+        result.map(Some)
+    }
+
+    /// Releases the enumerator before the end of the results.
+    pub async fn close(&mut self) -> Result<()> {
+        if let Some(smart) = self.smart.take()
+            && let Err(error) = smart.release().await
+        {
+            tracing::debug!(%error, "releasing IWbemWCOSmartEnum");
+        }
+        if let Some(enumerator) = self.enumerator.take() {
+            enumerator.release().await?;
+        }
+        Ok(())
+    }
+}
+
+/// A semisynchronous operation: the `IWbemCallResult` of a call made with `WBEM_FLAG_RETURN_IMMEDIATELY`.
+/// Each method waits at most `timeout` milliseconds ([`WBEM_INFINITE`](ironwmi_pdu::WBEM_INFINITE) for no
+/// limit) and returns [`Poll::Pending`] if the operation is still running; a failed operation returns the
+/// error of the synchronous call.
+#[derive(Debug)]
+pub struct PendingCall<C: Connect> {
+    call_result: ComObject<C>,
+}
+
+impl<C: Connect> PendingCall<C> {
+    /// The object of `GetObject`, or the output parameters of `ExecMethod`.
+    pub async fn object(&self, timeout: i32) -> Result<Poll<Option<EncodingUnit>>> {
+        let response = self
+            .call_result
+            .call(CallResult::OBJECT_OPNUM, &CallResult::request(&orpc_this()?, timeout)?)
+            .await?;
+        Ok(CallResult::object_response(&response)?)
+    }
+
+    /// The path of the instance written by `PutInstance`.
+    pub async fn string(&self, timeout: i32) -> Result<Poll<String>> {
+        let response = self
+            .call_result
+            .call(CallResult::STRING_OPNUM, &CallResult::request(&orpc_this()?, timeout)?)
+            .await?;
+        Ok(CallResult::string_response(&response)?)
+    }
+
+    /// The status of the operation.
+    pub async fn status(&self, timeout: i32) -> Result<Poll<WbemStatus>> {
+        let response = self
+            .call_result
+            .call(CallResult::STATUS_OPNUM, &CallResult::request(&orpc_this()?, timeout)?)
+            .await?;
+        Ok(CallResult::status_response(&response)?)
+    }
+
+    /// Releases the `IWbemCallResult`.
+    pub async fn release(self) -> Result<()> {
+        Ok(self.call_result.release().await?)
+    }
+}
+
+/// An event subscription: the `IEnumWbemClassObject` of an `ExecNotificationQuery`. The subscription lasts
+/// until [`EventSubscription::close`].
+#[derive(Debug)]
+pub struct EventSubscription<C: Connect> {
+    enumerator: Option<ComObject<C>>,
+}
+
+impl<C: Connect> EventSubscription<C> {
+    /// Waits at most `timeout` milliseconds for up to `max` events; returns the events received, possibly
+    /// none.
+    pub async fn next_events(&mut self, max: u32, timeout: i32) -> Result<Vec<EncodingUnit>> {
+        let Some(enumerator) = &self.enumerator else {
+            return Ok(Vec::new());
+        };
+        let mut paging = QueryEnumeration::new(max).with_timeout(timeout);
+        let Some(request) = paging.request(&orpc_this()?)? else {
+            return Ok(Vec::new());
+        };
+        let response = enumerator.call(QueryEnumeration::OPNUM, &request).await?;
+        Ok(paging.response(&response)?.objects)
+    }
+
+    /// Ends the subscription.
+    pub async fn close(&mut self) -> Result<()> {
+        if let Some(enumerator) = self.enumerator.take() {
+            enumerator.release().await?;
+        }
+        Ok(())
+    }
+}

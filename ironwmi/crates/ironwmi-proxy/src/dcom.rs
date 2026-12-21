@@ -10,6 +10,10 @@
 //!
 //! Calls on other interfaces (activation, `IRemUnknown`, `IEnumWbemClassObject::Next`, ...) name no new
 //! target and go through.
+//!
+//! On a signed association, a denied call also ends its connection: the client gets the fault, then the relay
+//! closes the connection, since the dropped request leaves the client's and the server's sequence numbers
+//! apart. The client reconnects (a new DCOM login) to go on.
 
 use ironmsrpc_proxy::{Filter, RequestInfo, StubVisibility, Verdict};
 use ironwmi_pdu::inspect::WmiCall;

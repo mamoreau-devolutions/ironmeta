@@ -195,9 +195,16 @@ bindings).
 - `ironwmi_server::JetForwarder` stands in for `/jet/fwd/tcp` in tests: it checks the token before the
   upgrade, dials the target and copies bytes both ways.
 
-`ironwmi-tokio`'s `WinRmClient` keeps TLS, CredSSP, timeouts and reconnection on Tokio; moving its HTTP and
-authentication onto `ironwmi-winrm` is the next step, so that both share one implementation. DCOM from the
-browser follows ironmsrpc (`ironmsrpc-async`, `ironmsrpc-web`).
+`ironwmi-tokio`'s `WinRmClient` keeps TLS, CredSSP, timeouts and reconnection on Tokio, and shares
+`ironwmi-winrm`'s HTTP security context (NTLM, Kerberos, Negotiate, channel bindings, sealing).
+
+DCOM takes the same path through `ironmsrpc-async`: `ironwmi-async`'s `WmiClient` is `ironwmi-tokio`'s DCOM
+client made generic over a `Connect` (which opens the object resolver's port 135 and the object exporter's
+dynamic port) and driven by `ironwmi-connector`'s sans-I/O calls. In a browser, `ironwmi-web`'s
+`WmiDcomSession` opens one JMUX WebSocket to the gateway (`/jet/jmux`) and each port is a channel of it; the
+JMUX driver runs with `spawn_local`, and the caller pings (`DcomClient::ping`) to keep the objects alive.
+Natively, a `Connect` over TCP, or through ironmsrpc-proxy's relay with `ironwmi-proxy`'s `WmiFilter`, runs
+the same client (the live tests of `ironwmi-async`).
 
 ## Proxy
 

@@ -1,0 +1,35 @@
+[package]
+name = "ironwmi-async"
+version = "0.1.0"
+readme = "README.md"
+description = "Runtime-agnostic WMI client over DCOM (ironmsrpc-async), for Devolutions Gateway and WebAssembly"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["wmi", "dcom", "async", "wasm"]
+categories = ["network-programming", "wasm"]
+# Not published until ironmsrpc-async is.
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ironwmi-connector = { workspace = true } # public
+ironwmi-pdu = { workspace = true } # public
+ironwmi-wmio = { workspace = true } # public
+ironmsrpc-async = { workspace = true } # public
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# TokioIo: a Tokio TCP stream as futures I/O, for the live tests.
+ironwmi-server = { workspace = true }
+# The DCOM relay and its WMI filter, for the live filter test.
+ironmsrpc-proxy = { workspace = true, features = ["tokio"] }
+ironwmi-proxy = { workspace = true, features = ["dcom"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util"] }
+
+[lints]
+workspace = true

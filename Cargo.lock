@@ -1881,6 +1881,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironwmi-async"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-async",
+ "ironmsrpc-proxy",
+ "ironwmi-connector",
+ "ironwmi-pdu",
+ "ironwmi-proxy",
+ "ironwmi-server",
+ "ironwmi-wmio",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ironwmi-cli"
 version = "0.1.0"
 dependencies = [
@@ -1991,6 +2006,7 @@ dependencies = [
  "getrandom 0.4.4",
  "gloo-net",
  "gloo-timers",
+ "ironwmi-async",
  "ironwmi-winrm",
  "js-sys",
  "tracing",

@@ -1,6 +1,8 @@
 # ironwmi-web
 
-WMI over WinRM from a browser, compiled to WebAssembly with wasm-bindgen, through Devolutions Gateway:
+WMI from a browser, compiled to WebAssembly with wasm-bindgen, through Devolutions Gateway, over WinRM or DCOM.
+
+WinRM:
 
 - transport: a WebSocket (`gloo-net`) to the gateway's `wss://gateway/jet/fwd/tcp/{id}?token=...` (WinRM over
   HTTP, port 5985, with WinRM message encryption) or `wss://gateway/jet/fwd/tls/{id}?token=...` (HTTPS, port
@@ -12,7 +14,17 @@ WMI over WinRM from a browser, compiled to WebAssembly with wasm-bindgen, throug
   `get(class, selectors)`, `invoke(class, selectors, method, parameters)` and `close()`. Instances come back as
   `{ className, properties }` objects.
 
-The client is `ironwmi-winrm`'s, which runs over any `futures` stream; its tests run natively through an
+DCOM:
+
+- transport: one JMUX WebSocket (`wss://gateway/jet/jmux?token=...`) whose channels reach the object resolver
+  (135) and the object exporter's dynamic port of the server;
+- authentication: as above, at packet privacy by default (`setAuthLevel(5)` for packet integrity, which lets a
+  filtering gateway read the calls);
+- API: `WmiDcomSession.connect(new DcomConnectOptions(jmuxUrl, server, username, password))`, then
+  `query(wql)`, `getObject(path)`, `ping()` (more often than every 6 minutes) and `close()`. The client is
+  `ironwmi-async`'s.
+
+The WinRM client is `ironwmi-winrm`'s, which runs over any `futures` stream; its tests run natively through an
 in-process `/jet/fwd/tcp` stand-in (`ironwmi_server::JetForwarder`).
 
 ```sh

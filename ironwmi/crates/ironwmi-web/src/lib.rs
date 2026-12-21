@@ -1,8 +1,12 @@
 #![doc = include_str!("../README.md")]
 
 #[cfg(target_arch = "wasm32")]
+mod dcom;
+#[cfg(target_arch = "wasm32")]
 mod web;
 
+#[cfg(target_arch = "wasm32")]
+pub use dcom::{DcomConnectOptions, WmiDcomSession};
 #[cfg(target_arch = "wasm32")]
 pub use web::{ConnectOptions, WinRmSession};
 

@@ -80,6 +80,8 @@ ironwmi-tokio = { path = "ironwmi/crates/ironwmi-tokio", version = "0.1.0" }
 ironwmi-wsman = { path = "ironwmi/crates/ironwmi-wsman", version = "0.1.0" }
 ironwmi-server = { path = "ironwmi/crates/ironwmi-server", version = "0.1.0" }
 ironwmi-winrm = { path = "ironwmi/crates/ironwmi-winrm", version = "0.1.0" }
+ironwmi-async = { path = "ironwmi/crates/ironwmi-async", version = "0.1.0" }
+ironwmi-proxy = { path = "ironwmi/crates/ironwmi-proxy", version = "0.1.0" }
 ironwmi = { path = "ironwmi/crates/ironwmi", version = "0.1.0" }
 
 # == ironldap, ironmsrpc, ironwmi, ironssh == #
