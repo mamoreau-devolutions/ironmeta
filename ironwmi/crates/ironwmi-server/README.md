@@ -7,7 +7,15 @@ machine. It is not a WMI implementation: it serves the instances, methods and ev
 - HTTP with NTLM (`Negotiate` scheme, through sspi-rs) and WinRM message encryption; Kerberos with `ServerConfig::with_kerberos(KerberosService::new(&["HTTP", host], key))`: the server
   decrypts service tickets with the principal's long-term key (`KerberosService::aes256_key(password, salt)`),
   over SPNEGO or the `Kerberos` scheme, and authorizes the client principal against `users`
-  (`HTTP-SPNEGO-session-encrypted`); unencrypted messages are refused.
+  (`HTTP-SPNEGO-session-encrypted`); unencrypted messages are refused. `KerberosService::from_config` takes an
+  sspi-rs `KerberosServerConfig` as it is (re-exported as `ironwmi_server::sspi`), such as one with several
+  service keys and a synthetic KDC.
+- HTTP Basic, off by default as in WinRM: `ServerConfig::allow_basic` accepts it against `users` (`user`,
+  `DOMAIN\user`, `.\user`; the password compared in constant time) over HTTPS, and over HTTP only with
+  `allow_unencrypted`, the messages then in clear. Each request carries the credentials.
+- The verified client reaches the `Service` as a `ClientIdentity` (`user`, `domain` or Kerberos realm, and
+  `method`: `AuthMethod::Basic`, `Ntlm` or `Kerberos`) through `Service::session_for`, which by default calls
+  `Service::session` with `ClientIdentity::name()` (`DOMAIN\user`, `user` or `user@REALM`).
 - HTTPS (`WinRmServer::start_tls`, rustls with aws-lc-rs): NTLM bound to the certificate (the server checks the
   client's `tls-server-end-point` channel binding hash), messages in clear inside TLS.
   `ServerConfig::requiring_channel_binding` also refuses NTLM without a binding, as Windows with

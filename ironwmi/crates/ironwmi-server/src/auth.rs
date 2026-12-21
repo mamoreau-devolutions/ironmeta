@@ -8,7 +8,7 @@ use sspi::{
     SecurityBufferRef, SecurityStatus, ServerRequestFlags, Sspi, SspiImpl, Username,
 };
 
-use crate::{KerberosService, User};
+use crate::{AuthMethod, ClientIdentity, KerberosService, KerberosSource, User};
 
 /// DER of the Kerberos V5 mechanism OIDs: 1.2.840.113554.1.2.2 and Microsoft's 1.2.840.48018.1.2.2.
 const KERBEROS_OIDS: [&[u8]; 2] = [
@@ -83,8 +83,8 @@ pub(crate) struct Acceptor {
     context: Context,
     users: Vec<User>,
     domain: String,
-    /// The user of the AUTHENTICATE message, `DOMAIN\user` or `user`.
-    user: String,
+    /// The client, once known: from the AUTHENTICATE message (NTLM), from the ticket (Kerberos).
+    identity: Option<ClientIdentity>,
 }
 
 enum Context {
@@ -112,6 +112,31 @@ fn identities(domain: &str, users: &[User]) -> sspi::Result<Vec<AuthIdentity>> {
         }
     }
     Ok(identities)
+}
+
+/// The client of an HTTP Basic `credentials` (base64 of `user:password`), when it is one of the accounts of
+/// `config`: `user`, or `DOMAIN\user` with the server's domain (or `.`, the local machine). The password is
+/// compared in constant time.
+pub(crate) fn verify_basic(config: &crate::ServerConfig, credentials: &str) -> Option<ClientIdentity> {
+    let decoded = String::from_utf8(crate::base64::decode(credentials)?).ok()?;
+    let (given, password) = decoded.split_once(':')?;
+    let (domain, user) = match given.split_once('\\') {
+        Some((".", user)) => (None, user),
+        Some((domain, user)) if domain.eq_ignore_ascii_case(&config.domain) => (Some(config.domain.clone()), user),
+        Some(_) => return None,
+        None => (None, given),
+    };
+    let known = config.users.iter().find(|u| u.username.eq_ignore_ascii_case(user))?;
+    let (a, b) = (known.password.as_bytes(), password.as_bytes());
+    let differ = a.len() != b.len() || a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) != 0;
+    if differ {
+        return None;
+    }
+    Some(ClientIdentity {
+        user: known.username.clone(),
+        domain,
+        method: AuthMethod::Basic,
+    })
 }
 
 fn accept<C>(
@@ -219,14 +244,27 @@ impl Acceptor {
         kerberos: Option<&KerberosService>,
     ) -> sspi::Result<Self> {
         if let Some(service) = kerberos.filter(|_| offers_kerberos(first_token)) {
-            let properties = ServerProperties::new(
-                &service.service.iter().map(String::as_str).collect::<Vec<_>>(),
-                None,
-                service.max_time_skew,
-                Some(service.key.clone().into()),
-                std::sync::Arc::clone(&service.cache),
-            )?;
-            let kerberos_config = KerberosConfig::new(sspi::KdcResolution::KdcUrl(None), computer_name.to_owned());
+            let (kerberos_config, properties) = match &service.source {
+                KerberosSource::Key {
+                    service,
+                    key,
+                    max_time_skew,
+                    cache,
+                } => (
+                    KerberosConfig::new(sspi::KdcResolution::KdcUrl(None), computer_name.to_owned()),
+                    ServerProperties::new(
+                        &service.iter().map(String::as_str).collect::<Vec<_>>(),
+                        None,
+                        *max_time_skew,
+                        Some(key.clone().into()),
+                        std::sync::Arc::clone(cache),
+                    )?,
+                ),
+                KerberosSource::Config(config) => {
+                    let config = (**config).clone();
+                    (config.kerberos_config, config.server_properties)
+                }
+            };
             let context = if is_spnego(first_token) {
                 let config = NegotiateConfig::new(
                     Box::new(KerberosServerConfig {
@@ -256,7 +294,7 @@ impl Acceptor {
                 context,
                 users: users.to_vec(),
                 domain: domain.to_owned(),
-                user: String::new(),
+                identity: None,
             });
         }
         let identities = identities(domain, users)?;
@@ -275,7 +313,7 @@ impl Acceptor {
                 context: Context::Ntlm(Box::new(ntlm), handle),
                 users: users.to_vec(),
                 domain: domain.to_owned(),
-                user: String::new(),
+                identity: None,
             });
         }
         let mut negotiate = Negotiate::new_server(
@@ -297,7 +335,7 @@ impl Acceptor {
             context: Context::Negotiate(Box::new(negotiate), handle),
             users: users.to_vec(),
             domain: domain.to_owned(),
-            user: String::new(),
+            identity: None,
         })
     }
 
@@ -315,11 +353,11 @@ impl Acceptor {
         let Some(known) = known else {
             return Err(sspi::Error::new(sspi::ErrorKind::LogonDenied, "unknown user"));
         };
-        self.user = if wire_domain.is_empty() {
-            known.username.clone()
-        } else {
-            format!("{}\\{}", self.domain, known.username)
-        };
+        self.identity = Some(ClientIdentity {
+            user: known.username.clone(),
+            domain: (!wire_domain.is_empty()).then(|| self.domain.clone()),
+            method: AuthMethod::Ntlm,
+        });
         Ok(Some(AuthIdentity {
             username: Username::new(&user, (!wire_domain.is_empty()).then_some(wire_domain.as_str()))
                 .map_err(sspi_error)?,
@@ -391,7 +429,11 @@ impl Acceptor {
                 format!("{name}@{realm} is not a user"),
             ));
         }
-        self.user = format!("{name}@{realm}");
+        self.identity = Some(ClientIdentity {
+            user: name,
+            domain: Some(realm.to_owned()),
+            method: AuthMethod::Kerberos,
+        });
         Ok(())
     }
 
@@ -400,9 +442,9 @@ impl Acceptor {
         matches!(self.context, Context::Kerberos(..))
     }
 
-    /// The authenticated user, `DOMAIN\user` or `user` as the client gave it.
-    pub(crate) fn user(&self) -> &str {
-        &self.user
+    /// The authenticated client (once the exchange is done).
+    pub(crate) fn identity(&self) -> Option<&ClientIdentity> {
+        self.identity.as_ref()
     }
 
     /// Seals `plain`; returns the signature (security trailer) and the sealed bytes.

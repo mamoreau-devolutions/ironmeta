@@ -38,10 +38,19 @@ let proxy = WinRmProxy::bind(address, ServerConfig::with_user("alice", "proxy pa
 
 The client side authenticates with NTLM against the accounts of the `ServerConfig` (ironwmi-server's
 acceptor), over HTTP with message encryption or over HTTPS (`bind_tls`, NTLM bound to the proxy's
-certificate), and Kerberos with a `KerberosService` in the `ServerConfig` (the proxy's SPN and long-term key;
-the `kerberos` test gets a ticket from a real KDC for a domain account's `HTTP/` SPN). The upstream side is a
-full `WinRmClient`: HTTP with NTLM, Kerberos or Negotiate (a KDC proxy included), HTTPS (feature `tls`) or
-CredSSP (feature `credssp`).
+certificate), Kerberos with a `KerberosService` in the `ServerConfig` (the proxy's SPN and long-term key, or
+`KerberosService::from_config` with an sspi-rs `KerberosServerConfig`; the `kerberos` test gets a ticket from a
+real KDC for a domain account's `HTTP/` SPN and runs both), and Basic when `ServerConfig::allow_basic` is set
+(over HTTPS, or HTTP with `allow_unencrypted`). The upstream side is a full `WinRmClient`: HTTP with NTLM,
+Kerberos or Negotiate (a KDC proxy included) and its own message encryption, HTTPS (feature `tls`) or CredSSP
+(feature `credssp`): each side's messages are decrypted and encrypted with that side's security context.
+
+The proxy hands the identity it verified to the `Upstream` as a `ClientIdentity` (re-exported with
+`AuthMethod` and `KerberosService`): `Upstream::connector_for(&identity)` picks the server and the credentials
+to inject for that account, domain or realm, and method; by default it calls `Upstream::connector` with
+`identity.name()`. Policies get the same name. The `identity` test checks the identities of NTLM (with and
+without a domain) and Basic clients, and that Basic is refused when not enabled or over HTTP without
+`allow_unencrypted`.
 
 The tests run a client through the proxy to [ironwmi-server](../ironwmi-server), and, when
 `IRONWMI_WINRM_SERVER`, `IRONWMI_TEST_USER` and `IRONWMI_TEST_PASSWORD` are set, through the proxy to a

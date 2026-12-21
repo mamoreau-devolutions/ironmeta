@@ -28,6 +28,9 @@ pub use jmux::JmuxForwarder;
 pub use kdc_proxy::KdcProxyServer;
 pub use repository::{MethodHandler, Repository};
 pub use responder::Responder;
+/// The sspi-rs this crate authenticates with: build a [`KerberosService::from_config`] configuration with
+/// these types.
+pub use sspi;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -37,8 +40,57 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// What answers the WS-Management requests of authenticated connections: the [`Repository`] of a
 /// [`WinRmServer`], or something else on top of the same HTTP and authentication layer (a proxy, say).
 pub trait Service: Send + Sync + 'static {
-    /// The session of a connection, once `user` (`DOMAIN\user` or `user`) has authenticated.
+    /// The session of a connection, once `user` has authenticated: [`ClientIdentity::name`], `DOMAIN\user`
+    /// or `user` as the client gave it (NTLM, Basic), `name@REALM` (Kerberos).
     fn session(&self, user: &str) -> Box<dyn Session>;
+
+    /// The session of a connection, once `identity` has authenticated (what the server verified: the account,
+    /// its domain or realm, and how); by default [`Service::session`] with [`ClientIdentity::name`].
+    fn session_for(&self, identity: &ClientIdentity) -> Box<dyn Session> {
+        self.session(&identity.name())
+    }
+}
+
+/// How a client proved its identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AuthMethod {
+    /// HTTP Basic: a user name and password checked against the accounts of the [`ServerConfig`].
+    Basic,
+    /// NTLM, raw or inside SPNEGO (`Negotiate`).
+    Ntlm,
+    /// Kerberos, inside SPNEGO (`Negotiate`) or raw (the `Kerberos` scheme), with a [`KerberosService`].
+    Kerberos,
+}
+
+/// The identity an authenticated client proved, as a proxy needs it to choose the credentials it then
+/// authenticates to the server with (credential injection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientIdentity {
+    /// The account: a [`User::username`] of the [`ServerConfig`] for NTLM and Basic, the client principal's
+    /// name (its components joined by `/`) for Kerberos.
+    pub user: String,
+    /// The domain the client gave (NTLM, Basic: the [`ServerConfig::domain`], `None` when it gave none), or the
+    /// realm of the Kerberos ticket.
+    pub domain: Option<String>,
+    pub method: AuthMethod,
+}
+
+impl ClientIdentity {
+    /// `DOMAIN\user` (NTLM, Basic with a domain), `user` (without one), `user@REALM` (Kerberos).
+    pub fn name(&self) -> String {
+        match (&self.domain, self.method) {
+            (Some(realm), AuthMethod::Kerberos) => format!("{}@{realm}", self.user),
+            (Some(domain), _) => format!("{domain}\\{}", self.user),
+            (None, _) => self.user.clone(),
+        }
+    }
+}
+
+impl core::fmt::Display for ClientIdentity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.name())
+    }
 }
 
 /// The requests of one authenticated connection.
@@ -110,27 +162,46 @@ pub struct ServerConfig {
     /// absent or zero), as Windows does with Extended Protection required (WinRM `CbtHardeningLevel` Strict).
     /// A wrong binding is refused either way. Kerberos authenticators are not checked.
     pub require_channel_binding: bool,
+    /// Accepts HTTP Basic authentication against `users` (off by default, as in WinRM), over HTTPS, and over
+    /// HTTP only with `allow_unencrypted`. Each request carries the credentials, so a connection may change
+    /// user (a new session).
+    pub allow_basic: bool,
+    /// Accepts unencrypted SOAP messages over HTTP (WinRM's `AllowUnencrypted`): only after Basic, as NTLM and
+    /// Kerberos always encrypt over HTTP. Off by default.
+    pub allow_unencrypted: bool,
 }
 
 /// A Kerberos service principal and its long-term key, with which the server decrypts the service tickets
 /// that clients present: what a domain account with the SPN, or a synthetic KDC, issues tickets with.
 #[derive(Clone)]
 pub struct KerberosService {
-    /// The name components of the principal, without the realm: `["HTTP", "proxy.example.com"]`.
-    pub(crate) service: Vec<String>,
-    /// The long-term key of the principal for the ticket's encryption type.
-    pub(crate) key: Vec<u8>,
-    /// The largest clock difference accepted.
-    pub(crate) max_time_skew: std::time::Duration,
-    /// Authenticators already seen, shared by every connection, so that a replayed one is refused.
-    pub(crate) cache: Arc<Mutex<sspi::kerberos::AuthenticatorsCache>>,
+    pub(crate) source: KerberosSource,
+}
+
+#[derive(Clone)]
+pub(crate) enum KerberosSource {
+    Key {
+        /// The name components of the principal, without the realm: `["HTTP", "proxy.example.com"]`.
+        service: Vec<String>,
+        /// The long-term key of the principal for the ticket's encryption type.
+        key: Vec<u8>,
+        /// The largest clock difference accepted.
+        max_time_skew: std::time::Duration,
+        /// Authenticators already seen, shared by every connection, so that a replayed one is refused.
+        cache: Arc<Mutex<sspi::kerberos::AuthenticatorsCache>>,
+    },
+    /// An sspi-rs server configuration made by the caller.
+    Config(Box<sspi::KerberosServerConfig>),
 }
 
 impl core::fmt::Debug for KerberosService {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("KerberosService")
-            .field("service", &self.service)
-            .finish_non_exhaustive()
+        let mut debug = f.debug_struct("KerberosService");
+        match &self.source {
+            KerberosSource::Key { service, .. } => debug.field("service", service),
+            KerberosSource::Config(config) => debug.field("service", &config.server_properties.service_name),
+        };
+        debug.finish_non_exhaustive()
     }
 }
 
@@ -138,17 +209,32 @@ impl KerberosService {
     /// The service `service` (`["HTTP", "host.example.com"]`) with the long-term key `key`.
     pub fn new(service: &[&str], key: Vec<u8>) -> Self {
         Self {
-            service: service.iter().map(|s| (*s).to_owned()).collect(),
-            key,
-            max_time_skew: std::time::Duration::from_secs(300),
-            cache: Arc::default(),
+            source: KerberosSource::Key {
+                service: service.iter().map(|s| (*s).to_owned()).collect(),
+                key,
+                max_time_skew: std::time::Duration::from_secs(300),
+                cache: Arc::default(),
+            },
+        }
+    }
+
+    /// The acceptor of an sspi-rs server configuration as it is (its service names and keys, KDC settings,
+    /// authenticators cache, clock skew), such as the one Devolutions Gateway makes for a session whose
+    /// client gets its tickets from the Gateway's synthetic KDC. Each connection's context starts from a
+    /// clone. The client principal must still be one of the [`ServerConfig::users`].
+    pub fn from_config(config: sspi::KerberosServerConfig) -> Self {
+        Self {
+            source: KerberosSource::Config(Box::new(config)),
         }
     }
 
     /// Accepts clocks that differ by up to `skew` (5 minutes by default).
     #[must_use]
     pub fn with_max_time_skew(mut self, skew: std::time::Duration) -> Self {
-        self.max_time_skew = skew;
+        match &mut self.source {
+            KerberosSource::Key { max_time_skew, .. } => *max_time_skew = skew,
+            KerberosSource::Config(config) => config.server_properties.max_time_skew = skew,
+        }
         self
     }
 
@@ -178,6 +264,8 @@ impl ServerConfig {
             requests_per_connection: None,
             kerberos: None,
             require_channel_binding: false,
+            allow_basic: false,
+            allow_unencrypted: false,
         }
     }
 

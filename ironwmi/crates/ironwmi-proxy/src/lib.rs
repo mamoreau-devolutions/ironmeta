@@ -7,6 +7,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+pub use ironwmi_server::{AuthMethod, ClientIdentity, KerberosService};
 use ironwmi_server::{BoxFuture, ServerConfig, Service, Session, WinRmServer};
 use ironwmi_tokio::{WinRmClient, WinRmConnector};
 
@@ -136,8 +137,14 @@ impl Policy for DeniedClasses {
 /// Where the requests of a user go, and with which credentials: the proxy authenticates to the server on the
 /// user's behalf (credential injection), so the user never holds the server's credentials.
 pub trait Upstream: Send + Sync + 'static {
-    /// The connection settings for `user`; `None` refuses the user's requests.
+    /// The connection settings for `user` ([`ClientIdentity::name`]); `None` refuses the user's requests.
     fn connector(&self, user: &str) -> Option<WinRmConnector>;
+
+    /// The connection settings for the client the proxy authenticated (account, domain or realm, and method:
+    /// Basic, NTLM or Kerberos); by default [`Upstream::connector`] with [`ClientIdentity::name`].
+    fn connector_for(&self, identity: &ClientIdentity) -> Option<WinRmConnector> {
+        self.connector(&identity.name())
+    }
 }
 
 /// The same server and credentials for every user.
@@ -319,8 +326,18 @@ impl ProxyService {
 
 impl Service for ProxyService {
     fn session(&self, user: &str) -> Box<dyn Session> {
-        Box::new(ProxySession {
+        // ironwmi-server calls session_for; a bare name is an NTLM client.
+        self.session_for(&ClientIdentity {
             user: user.to_owned(),
+            domain: None,
+            method: AuthMethod::Ntlm,
+        })
+    }
+
+    fn session_for(&self, identity: &ClientIdentity) -> Box<dyn Session> {
+        Box::new(ProxySession {
+            user: identity.name(),
+            identity: identity.clone(),
             upstream: Arc::clone(&self.upstream),
             policy: Arc::clone(&self.policy),
             route: self.route.clone(),
@@ -331,7 +348,9 @@ impl Service for ProxyService {
 
 /// The requests of one client connection, and its server connection.
 struct ProxySession {
+    /// [`ClientIdentity::name`] of `identity`, as policies get it.
     user: String,
+    identity: ClientIdentity,
     upstream: Arc<dyn Upstream>,
     policy: Arc<dyn Policy>,
     route: Route,
@@ -374,7 +393,7 @@ impl ProxySession {
             }
         };
         if self.client.is_none() {
-            let Some(connector) = self.upstream.connector(&self.user) else {
+            let Some(connector) = self.upstream.connector_for(&self.identity) else {
                 return deny("no server for this user");
             };
             let namespace = request.namespace.as_deref().unwrap_or("root/cimv2");

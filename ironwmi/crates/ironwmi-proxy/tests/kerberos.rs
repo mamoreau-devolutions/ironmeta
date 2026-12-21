@@ -5,10 +5,16 @@
 //! `IRONWMI_TEST_SPN_ACCOUNT` and `IRONWMI_TEST_SPN_PASSWORD` (that account), `IRONWMI_TEST_REALM`,
 //! `IRONWMI_TEST_USER` / `IRONWMI_TEST_PASSWORD` (the client) and `IRONWMI_TEST_KDC` (`tcp://dc:88`, or a KDC
 //! proxy URL with `IRONWMI_TEST_KDC_PROXY_CA`).
+//!
+//! The proxy runs twice: with `KerberosService::new` (the SPN and its key), and with
+//! `KerberosService::from_config` (an sspi-rs server configuration as Devolutions Gateway makes one), and the
+//! upstream checks the identity it is given (the client's name and realm, Kerberos).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ironwmi_proxy::{AllowAll, ProxyHandler};
+use std::sync::{Arc, Mutex};
+
+use ironwmi_proxy::{AllowAll, AuthMethod, ClientIdentity, ProxyHandler, Upstream};
 use ironwmi_server::compat::TokioIo;
 use ironwmi_server::{KerberosService, Repository, ServerConfig, WinRmServer};
 use ironwmi_tokio::wsman::{Instance, Value};
@@ -61,9 +67,71 @@ async fn kerberos_client_through_the_proxy() {
     // The proxy accepts tickets for HTTP/<host>, from the account's key, for the client user only.
     let key = KerberosService::aes256_key(&account_password, &format!("{}{account}", realm.to_uppercase())).unwrap();
     let user_name = user.rsplit('\\').next().unwrap().to_owned();
-    let config = ServerConfig::with_user(user_name.clone(), "not used for Kerberos")
-        .with_kerberos(KerberosService::new(&["HTTP", &host], key));
-    let handler = ProxyHandler::new(config, upstream, AllowAll);
+    let from_config = KerberosService::from_config(ironwmi_server::sspi::KerberosServerConfig {
+        kerberos_config: ironwmi_server::sspi::KerberosConfig::new(
+            ironwmi_server::sspi::KdcResolution::KdcUrl(None),
+            "PROXY".to_owned(),
+        ),
+        server_properties: ironwmi_server::sspi::kerberos::ServerProperties::new(
+            &["HTTP", &host],
+            None,
+            std::time::Duration::from_secs(300),
+            Some(key.clone().into()),
+            Arc::default(),
+        )
+        .unwrap(),
+    });
+    for service in [KerberosService::new(&["HTTP", &host], key.clone()), from_config] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recording = Recording {
+            connector: upstream.clone(),
+            seen: Arc::clone(&seen),
+        };
+        let config = ServerConfig::with_user(user_name.clone(), "not used for Kerberos").with_kerberos(service);
+        run(
+            ProxyHandler::new(config, recording, AllowAll),
+            &host,
+            &user,
+            &password,
+            &kdc,
+        )
+        .await;
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "one session per package");
+        for identity in seen {
+            assert_eq!(identity.method, AuthMethod::Kerberos);
+            assert!(identity.user.eq_ignore_ascii_case(&user_name), "{identity}");
+            assert!(
+                identity
+                    .domain
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(&realm)),
+                "{identity}"
+            );
+        }
+    }
+}
+
+/// The upstream of every client, recording who asked.
+struct Recording {
+    connector: WinRmConnector,
+    seen: Arc<Mutex<Vec<ClientIdentity>>>,
+}
+
+impl Upstream for Recording {
+    fn connector(&self, _user: &str) -> Option<WinRmConnector> {
+        unreachable!("the proxy asks connector_for")
+    }
+
+    fn connector_for(&self, identity: &ClientIdentity) -> Option<WinRmConnector> {
+        self.seen.lock().unwrap().push(identity.clone());
+        Some(self.connector.clone())
+    }
+}
+
+/// Kerberos and Negotiate clients through `handler`, then a ticket for another service, refused.
+async fn run(handler: ProxyHandler, host: &str, user: &str, password: &str, kdc: &str) {
+    let (user, password, kdc) = (user.to_owned(), password.to_owned(), kdc.to_owned());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let serving = tokio::spawn(async move {

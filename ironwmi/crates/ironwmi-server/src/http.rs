@@ -1,4 +1,5 @@
-//! The HTTP side: one task per connection, `Negotiate` authentication, then encrypted SOAP messages.
+//! The HTTP side: one task per connection, `Negotiate` / `Kerberos` authentication, then encrypted SOAP
+//! messages; or Basic on each request, with plain SOAP messages (HTTPS, or HTTP with `allow_unencrypted`).
 
 use std::sync::Arc;
 
@@ -6,9 +7,8 @@ use ironwmi_wsman::encryption::{self, Protocol};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-use crate::ServerConfig;
-use crate::Session;
 use crate::auth::{Acceptor, AuthStep};
+use crate::{ClientIdentity, ServerConfig, Session};
 
 struct HttpRequest {
     headers: Vec<(String, String)>,
@@ -128,6 +128,31 @@ pub(crate) async fn serve(
     }
 }
 
+/// Answers the plain SOAP message `body` (HTTPS, or Basic over HTTP with `allow_unencrypted`); whether the
+/// connection is then closed (`requests_per_connection` reached).
+async fn respond_plain(
+    stream: &mut impl Stream,
+    session: &mut dyn Session,
+    body: &[u8],
+    config: &ServerConfig,
+    served: &mut usize,
+) -> std::io::Result<bool> {
+    let response = session.respond(&String::from_utf8_lossy(body)).await;
+    let status = if response.contains("<s:Fault>") {
+        "500 Internal Server Error"
+    } else {
+        "200 OK"
+    };
+    let mut headers = vec![("Content-Type", "application/soap+xml;charset=UTF-8".to_owned())];
+    *served += 1;
+    let last = config.requests_per_connection.is_some_and(|max| *served >= max);
+    if last {
+        headers.push(("Connection", "close".to_owned()));
+    }
+    write_response(stream, status, &headers, response.as_bytes()).await?;
+    Ok(last)
+}
+
 /// `bindings`: over HTTPS, the channel bindings of the certificate; messages are then not encrypted.
 pub(crate) async fn connection(
     stream: &mut impl Stream,
@@ -139,10 +164,16 @@ pub(crate) async fn connection(
     let mut acceptor: Option<Acceptor> = None;
     let mut authenticated = false;
     let mut session: Option<Box<dyn Session>> = None;
+    // The client of a Basic session, which each request authenticates again.
+    let mut basic_client: Option<ClientIdentity> = None;
+    let basic_allowed = config.allow_basic && (bindings.is_some() || config.allow_unencrypted);
     let challenge = || {
         let mut headers = vec![("WWW-Authenticate", "Negotiate".to_owned())];
         if config.kerberos.is_some() {
             headers.push(("WWW-Authenticate", "Kerberos".to_owned()));
+        }
+        if basic_allowed {
+            headers.push(("WWW-Authenticate", r#"Basic realm="WSMAN""#.to_owned()));
         }
         headers
     };
@@ -168,6 +199,35 @@ pub(crate) async fn connection(
         {
             let content_type = ("Content-Type", "application/soap+xml;charset=UTF-8".to_owned());
             write_response(stream, "200 OK", &[content_type], response.as_bytes()).await?;
+            continue;
+        }
+        let basic = request.header("authorization").and_then(|v| {
+            v.split_once(' ')
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+                .map(|(_, c)| c)
+        });
+        if let Some(credentials) = basic {
+            let verified = if basic_allowed {
+                crate::auth::verify_basic(config, credentials.trim())
+            } else {
+                None
+            };
+            let Some(verified) = verified else {
+                tracing::debug!("Basic authentication refused");
+                write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+                continue;
+            };
+            if basic_client.as_ref() != Some(&verified) {
+                session = Some(service.session_for(&verified));
+                basic_client = Some(verified);
+            }
+            // A Basic connection has no security context.
+            acceptor = None;
+            authenticated = false;
+            let Some(session) = session.as_mut() else { continue };
+            if respond_plain(stream, session.as_mut(), &request.body, config, &mut served).await? {
+                return Ok(());
+            }
             continue;
         }
         let authorization = request.header("authorization").and_then(|v| {
@@ -203,8 +263,15 @@ pub(crate) async fn connection(
                     write_response(stream, "401 Unauthorized", &[("WWW-Authenticate", header)], &[]).await?;
                 }
                 Ok(AuthStep::Done(token)) => {
+                    let Some(identity) = context.identity().cloned() else {
+                        tracing::debug!("authenticated without an identity");
+                        acceptor = None;
+                        write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+                        continue;
+                    };
                     authenticated = true;
-                    session = Some(service.session(context.user()));
+                    basic_client = None;
+                    session = Some(service.session_for(&identity));
                     let headers = if token.is_empty() {
                         Vec::new()
                     } else {
@@ -233,20 +300,7 @@ pub(crate) async fn connection(
                 .is_some_and(|t| t.starts_with("application/soap+xml"))
         {
             // HTTPS: TLS protects the messages.
-            let response = session.respond(&String::from_utf8_lossy(&request.body)).await;
-            let status = if response.contains("<s:Fault>") {
-                "500 Internal Server Error"
-            } else {
-                "200 OK"
-            };
-            let mut headers = vec![("Content-Type", "application/soap+xml;charset=UTF-8".to_owned())];
-            served += 1;
-            let last = config.requests_per_connection.is_some_and(|max| served >= max);
-            if last {
-                headers.push(("Connection", "close".to_owned()));
-            }
-            write_response(stream, status, &headers, response.as_bytes()).await?;
-            if last {
+            if respond_plain(stream, session.as_mut(), &request.body, config, &mut served).await? {
                 return Ok(());
             }
             continue;
