@@ -51,7 +51,10 @@ timeouts. It builds for `wasm32-unknown-unknown`.
   resiliency does; the reconnector waits between attempts if it wants to. A request that fails once sent is not
   repeated: its error is returned.
 
-Not here (see `ironsql-tokio`): automatic reconnection inside a request, TLS channel binding, timeouts (wrap calls
+TLS channel binding (`Channel Binding`, on by default with `Encrypt=Strict`) is sent when the client runs the TLS;
+over a transport that already is TLS (`transport_is_tls`) the certificate is not seen, so no binding is sent.
+
+Not here (see `ironsql-tokio`): automatic reconnection inside a request, timeouts (wrap calls
 in the caller's, and cancel the stream when one fires).
 
 [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/

@@ -190,15 +190,15 @@ impl LoginAuthenticator {
         self
     }
 
-    /// Checks NTLM logins against the TLS channel (Extended Protection): a client that binds its login to a
+    /// Checks Windows logins against the TLS channel (Extended Protection): a client that binds its login to a
     /// TLS channel (`tls-server-end-point`, RFC 5929, as ironsql clients and Windows clients over TDS 8.0 do) must
     /// have bound it to this server's certificate, `certificate_der` (the leaf the TLS configuration presents).
-    /// A login relayed from another TLS channel is refused. With `require`, an NTLM login without a channel
-    /// binding is refused too, as SQL Server's `Required` setting does.
-    ///
-    /// Kerberos logins are not checked (sspi-rs does not verify their channel binding); a Kerberos ticket only
-    /// opens the service it was issued for, so it cannot be relayed to another one. Clients that bind TDS 7.x
-    /// logins with `tls-unique` (Windows clients) are refused: use this with TDS 8.0 clients and ironsql clients.
+    /// A login relayed from another TLS channel is refused, NTLM (`MsvAvChannelBindings`) and Kerberos (the
+    /// authenticator checksum's binding, which sspi-rs checks) alike. With `require`, an NTLM login without a
+    /// channel binding is refused too, as SQL Server's `Required` setting does; a Kerberos login without one
+    /// passes (its authenticator is encrypted, and a ticket only opens the service it names). Clients that bind
+    /// TDS 7.x logins with `tls-unique` (Windows clients) are refused: use this with TDS 8.0 clients and ironsql
+    /// clients.
     #[must_use]
     pub fn with_channel_binding(mut self, certificate_der: &[u8], require: bool) -> Self {
         let hash = ironsql_tls::certificate_hash(certificate_der);

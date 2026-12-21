@@ -130,7 +130,8 @@ pub struct SspiCredentials {
     /// instance, `MSSQLSvc/<host>:<instance>` is tried next when the KDC does not know the first (Kerberos only:
     /// Negotiate falls back to NTLM instead).
     pub spn: Option<String>,
-    /// Feed the TLS `tls-server-end-point` channel binding into SSPI (Extended Protection).
+    /// Feed the TLS `tls-server-end-point` channel binding into SSPI (Extended Protection). From a connection
+    /// string, `Channel Binding` defaults to on with `Encrypt=Strict` (TDS 8.0) and off otherwise.
     pub channel_binding: bool,
 }
 
@@ -379,7 +380,7 @@ impl Config {
         let mut kdc_proxy_certificate = None;
         let mut kdc_proxy_exclude_system_roots = false;
         let mut spn = None;
-        let mut channel_binding = false;
+        let mut channel_binding = None;
         let mut backend = SspiBackend::default();
         let mut access_token = None;
 
@@ -401,7 +402,7 @@ impl Config {
                 "kdcproxycertificate" => kdc_proxy_certificate = Some(value),
                 "kdcproxyexcludesystemroots" => kdc_proxy_exclude_system_roots = parse_bool(&key, &value, false)?,
                 "serverspn" | "spn" => spn = Some(value),
-                "channelbinding" => channel_binding = parse_bool(&key, &value, false)?,
+                "channelbinding" => channel_binding = Some(parse_bool(&key, &value, false)?),
                 "sspilibrary" | "sspibackend" | "sspiprovider" => backend = value.parse()?,
                 "encrypt" => config.encryption = value.parse()?,
                 "trustservercertificate" => config.trust_server_certificate = parse_bool(&key, &value, false)?,
@@ -505,7 +506,9 @@ impl Config {
                 kdc_proxy_certificate,
                 kdc_proxy_exclude_system_roots,
                 spn,
-                channel_binding,
+                // On by default over TDS 8.0, where SQL Server 2022 with Extended Protection accepts the
+                // `tls-server-end-point` binding; off over TDS 7.x, where it expects `tls-unique` instead.
+                channel_binding: channel_binding.unwrap_or(config.encryption == EncryptionMode::Strict),
             })
         } else {
             Credentials::SqlServer {
@@ -719,6 +722,25 @@ mod tests {
     #[test]
     fn reject_bad_encrypt() {
         assert!(Config::from_connection_string("Server=x;Encrypt=maybe").is_err());
+    }
+
+    #[test]
+    fn channel_binding_defaults_to_strict() {
+        let binding = |extra: &str| {
+            let config = Config::from_connection_string(&format!(
+                "Server=db;User Id=EXAMPLE\\bob;Password=x;Authentication=Ntlm;{extra}"
+            ))
+            .unwrap();
+            match config.credentials {
+                Credentials::Sspi(sspi) => sspi.channel_binding,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(binding("Encrypt=Strict"));
+        assert!(!binding("Encrypt=Strict;Channel Binding=false"));
+        assert!(!binding("Encrypt=true"));
+        assert!(binding("Encrypt=true;ChannelBinding=true"));
+        assert!(!binding(""));
     }
 
     #[test]

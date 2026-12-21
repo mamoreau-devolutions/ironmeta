@@ -758,7 +758,7 @@ async fn terminate_accepts_kerberos_clients() {
                 password: SERVER_PASSWORD.to_owned(),
             })
         });
-    let authenticator = LoginAuthenticator::new("PROXY").with_kerberos(service);
+    let authenticator = LoginAuthenticator::new("PROXY").with_kerberos(service.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = format!("127.0.0.1,{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move {
@@ -798,6 +798,54 @@ async fn terminate_accepts_kerberos_clients() {
                 "{identity:?}"
             );
         }
+    }
+
+    // Extended Protection for Kerberos (sspi checks the authenticator's channel binding): a client that binds to
+    // the proxy's certificate is accepted, one whose login is bound to another TLS channel is refused.
+    let (tls, certificate) = tls_and_certificate();
+    let (_, other_certificate) = tls_and_certificate();
+    for (bound_to, accepted) in [(&certificate, true), (&other_certificate, false)] {
+        let mut upstream_config = client_config(&server.server(), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
+        upstream_config.connect_retry_count = 0;
+        let config = TerminateConfig::new(upstream_config).with_tls(tls.clone());
+        let authenticator = LoginAuthenticator::new("PROXY")
+            .with_kerberos(service.clone())
+            .with_channel_binding(bound_to, false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("127.0.0.1,{}", listener.local_addr().unwrap().port());
+        let task = tokio::spawn(async move {
+            loop {
+                let (client, _) = listener.accept().await.unwrap();
+                let (config, authenticator) = (config.clone(), authenticator.clone());
+                tokio::spawn(async move {
+                    let _ = ironsql_proxy::terminate(client, &config, authenticator, ForwardAll).await;
+                });
+            }
+        });
+        for mode in [EncryptionMode::Strict, EncryptionMode::On] {
+            let mut config = client_config(&proxy, mode, "", "");
+            config.credentials = Credentials::Sspi(SspiCredentials {
+                package: SspiPackage::Kerberos,
+                backend: SspiBackend::Portable,
+                username: format!("{account}@{realm}"),
+                password: password.clone(),
+                spn: Some(spn.clone()),
+                channel_binding: true,
+                ..SspiCredentials::default()
+            });
+            let case = format!("{mode:?} bound to own certificate={accepted}");
+            match Client::connect(config).await {
+                Ok(client) => {
+                    assert!(accepted, "{case}: accepted");
+                    client.close().await.unwrap();
+                }
+                Err(error) => {
+                    assert!(!accepted, "{case}: {error}");
+                    assert!(error.to_string().contains("18452"), "{case}: {error}");
+                }
+            }
+        }
+        task.abort();
     }
 }
 
@@ -1158,4 +1206,60 @@ async fn terminate_logs_in_upstream_with_entra() {
     assert_eq!(requests.len(), 1, "the token is cached");
     assert_eq!(requests[0].user_id.as_deref(), Some("injected-app"));
     assert_eq!(requests[0].scope(), "https://database.example.com/.default");
+}
+
+/// Extended Protection with ironsql-async running TLS itself: the client binds its NTLM login to the proxy's
+/// certificate (`tls-server-end-point`), which a proxy that requires channel binding accepts, in TDS 8.0 and 7.x.
+#[tokio::test]
+async fn async_client_binds_to_the_tls_certificate() {
+    use ironsql_proxy::LoginAuthenticator;
+    use ironsql_tokio::{SspiBackend, SspiCredentials, SspiPackage};
+    use tokio_util::compat::TokioAsyncReadCompatExt as _;
+
+    let echo = Echo::default();
+    let server = server(echo.clone()).await;
+    let upstream_config = client_config(&server.server(), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
+    let (tls, certificate) = tls_and_certificate();
+    let config = TerminateConfig::new(upstream_config).with_tls(tls);
+    let authenticator = LoginAuthenticator::new("PROXY")
+        .with_windows_user("EXAMPLE", "alice", "Alice-Passw0rd")
+        .with_channel_binding(&certificate, true);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let (config, authenticator) = (config.clone(), authenticator.clone());
+            tokio::spawn(async move {
+                let _ = ironsql_proxy::terminate(client, &config, authenticator, ForwardAll).await;
+            });
+        }
+    });
+
+    let tls = ironsql_async::RustlsConnector::new(Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    for mode in [EncryptionMode::Strict, EncryptionMode::On] {
+        for binds in [true, false] {
+            let mut client = client_config(&format!("127.0.0.1,{}", address.port()), mode, "", "");
+            client.credentials = Credentials::Sspi(SspiCredentials {
+                package: SspiPackage::Ntlm,
+                backend: SspiBackend::Portable,
+                username: String::from("EXAMPLE\\alice"),
+                password: String::from("Alice-Passw0rd"),
+                channel_binding: binds,
+                ..SspiCredentials::default()
+            });
+            let options = ironsql_async::ConnectOptions {
+                tls: Some(&tls),
+                ..ironsql_async::ConnectOptions::default()
+            };
+            let stream = TcpStream::connect(address).await.unwrap().compat();
+            let result = ironsql_async::Client::connect(stream, client, options).await;
+            match (binds, result) {
+                (true, Ok(client)) => client.close().await.unwrap(),
+                (false, Err(error)) => assert!(error.to_string().contains("18452"), "{mode:?}: {error}"),
+                (binds, Err(error)) => panic!("{mode:?} binds={binds}: {error}"),
+                (binds, Ok(_)) => panic!("{mode:?} binds={binds}: accepted without a binding"),
+            }
+        }
+    }
 }

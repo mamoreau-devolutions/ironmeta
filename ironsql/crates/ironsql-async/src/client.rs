@@ -297,7 +297,12 @@ async fn handshake(
                         .await?;
                     server_certificate = tls.peer_certificate();
                     io.transport = Transport::Tls(tls);
-                    connector.tls_established(None)?;
+                    // Extended Protection: the certificate's `tls-server-end-point` binding, used when the
+                    // configuration asks for channel binding.
+                    let binding = server_certificate
+                        .as_deref()
+                        .map(ironsql_connector::certificate::tls_server_end_point);
+                    connector.tls_established(binding)?;
                 }
                 Step::FedAuthTokenRequired(info) => {
                     let (Credentials::Entra(credentials), Some(source)) = (&config.credentials, options.token_source)

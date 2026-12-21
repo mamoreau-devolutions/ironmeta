@@ -3,6 +3,10 @@
 #[cfg(not(any(feature = "rustls", feature = "native-tls")))]
 compile_error!("enable the `rustls` or the `native-tls` feature");
 
+// With both features, rustls is the backend: the native-tls crates are linked but unused.
+#[cfg(all(feature = "native-tls", feature = "rustls"))]
+use {native_tls as _, tokio_native_tls as _};
+
 mod framed;
 #[cfg(feature = "server")]
 pub mod server;

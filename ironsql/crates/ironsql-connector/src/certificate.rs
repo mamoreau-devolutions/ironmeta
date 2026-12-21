@@ -8,6 +8,22 @@
 
 use picky::hash::HashAlgorithm;
 
+/// The `tls-server-end-point` channel binding data of a server certificate (RFC 5929 section 4.1): its hash with
+/// the hash algorithm of its signature, SHA-256 when that is MD5 or SHA-1 or cannot be determined.
+pub fn tls_server_end_point(der: &[u8]) -> Vec<u8> {
+    use picky::hash::HashAlgorithm;
+    use picky::signature::SignatureAlgorithm;
+
+    let signature = picky::x509::Cert::from_der(der)
+        .ok()
+        .and_then(|cert| SignatureAlgorithm::from_algorithm_identifier(cert.signature_algorithm()).ok());
+    let hash = match signature.map(|signature| signature.hash_algorithm()) {
+        None | Some(HashAlgorithm::MD5 | HashAlgorithm::SHA1) => HashAlgorithm::SHA2_256,
+        Some(hash) => hash,
+    };
+    hash.digest(der)
+}
+
 /// The SHA-256 hash of a DER certificate, the thumbprint a pin compares.
 pub fn sha256(der: &[u8]) -> [u8; 32] {
     let digest = HashAlgorithm::SHA2_256.digest(der);

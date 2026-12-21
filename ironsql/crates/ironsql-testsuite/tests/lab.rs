@@ -555,6 +555,9 @@ async fn pinned_server_certificate() {
 ///   NTLM, which names the SPN (`MsvAvTargetName`), from sspi-rs as from the system library;
 /// - over TDS 7.x (TLS 1.2 inside PRELOGIN) it needs a `tls-unique` channel binding, which rustls does not expose:
 ///   every Windows login is refused.
+///
+/// Each case runs with and without `ChannelBinding` (`tls-server-end-point`): over TDS 8.0 SQL Server accepts the
+/// binding as well as its absence.
 #[tokio::test]
 async fn extended_protection_required() {
     let Some(lab) = Lab::get("extended_protection_required") else {
@@ -574,15 +577,16 @@ async fn extended_protection_required() {
     }
     let mut failures = Vec::new();
     for (package, backend, strict_passes) in cases {
-        for strict in [true, false] {
+        for (strict, binds) in [(true, false), (true, true), (false, false), (false, true)] {
             let mut credentials = lab.sspi(package);
             credentials.backend = backend;
+            credentials.channel_binding = binds;
             let mut config = lab.config(credentials);
             if strict {
                 config.encryption = ironsql_tokio::EncryptionMode::Strict;
             }
             let expected = strict && strict_passes;
-            let case = format!("{package:?} {backend:?} strict={strict}");
+            let case = format!("{package:?} {backend:?} strict={strict} binds={binds}");
             match Client::connect(config).await {
                 Ok(mut client) => {
                     eprintln!("{case}: {}", auth_scheme(&mut client).await);
