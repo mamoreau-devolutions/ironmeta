@@ -21,15 +21,38 @@ pub(crate) fn components(name: &str) -> Result<Vec<&str>, NtStatus> {
         if part.is_empty() {
             continue;
         }
-        if part == "." || part == ".." {
+        // Windows drops the trailing dots and spaces of a component: `.. ` and `...` would be `..` there.
+        if part.trim_end_matches(['.', ' ']).is_empty() {
             return Err(NtStatus::OBJECT_PATH_SYNTAX_BAD);
         }
-        if part.contains([':', '\0', '*', '?', '"', '<', '>', '|']) {
+        if part.contains([':', '\0', '*', '?', '"', '<', '>', '|']) || part.chars().any(char::is_control) {
+            return Err(NtStatus::OBJECT_NAME_INVALID);
+        }
+        if cfg!(windows) && is_device_name(part) {
+            // `CON`, `NUL`, `COM1.txt`, ... name devices, not files in the share.
             return Err(NtStatus::OBJECT_NAME_INVALID);
         }
         parts.push(part);
     }
     Ok(parts)
+}
+
+/// Whether Windows takes `part` for a device (`CON`, `NUL`, `COM1.txt`, ...) wherever it is in a path.
+fn is_device_name(part: &str) -> bool {
+    let base = part
+        .split('.')
+        .next()
+        .unwrap_or(part)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    let mut chars = base.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    let rest: Vec<char> = chars.collect();
+    (prefix == "COM" || prefix == "LPT")
+        && matches!(rest.as_slice(), [c] if c.is_ascii_digit() || matches!(c, '\u{b9}' | '\u{b2}' | '\u{b3}'))
 }
 
 /// Resolves `name`, relative to the share root, to a local path.
@@ -223,6 +246,24 @@ mod tests {
         assert_eq!(components("a:stream"), Err(NtStatus::OBJECT_NAME_INVALID));
         assert_eq!(components("\\a\\\\b/c").unwrap(), ["a", "b", "c"]);
         assert!(components("").unwrap().is_empty());
+        for dots in ["...", ".. ", ". .", " ..", r"a\.. \b"] {
+            assert!(components(dots).is_err(), "{dots:?}");
+        }
+        assert!(components("a\\x\u{1}").is_err());
+        assert_eq!(components(r"..a\b..").unwrap(), ["..a", "b.."]);
+    }
+
+    #[test]
+    fn device_names() {
+        for device in ["CON", "nul", "Com1", "lpt9.txt", "aux .log", "conin$", "COM\u{b9}"] {
+            assert!(is_device_name(device), "{device:?}");
+        }
+        for name in ["CONSOLE", "com", "com10", "nul_", "x.con"] {
+            assert!(!is_device_name(name), "{name:?}");
+        }
+        if cfg!(windows) {
+            assert_eq!(components(r"dir\nul"), Err(NtStatus::OBJECT_NAME_INVALID));
+        }
     }
 
     #[test]

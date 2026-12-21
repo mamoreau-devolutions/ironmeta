@@ -529,8 +529,12 @@ async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<
         Err(e) => return Err(e),
     }
     let len = transport_frame_len(header).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut frame = vec![0u8; len];
-    stream.read_exact(&mut frame).await?;
+    // Grows as the bytes come: a peer announcing 16 MiB and sending nothing costs little.
+    let mut frame = Vec::with_capacity(len.min(64 * 1024));
+    let read = (&mut *stream).take(len as u64).read_to_end(&mut frame).await?;
+    if read < len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(Some(frame))
 }
 
@@ -975,6 +979,17 @@ impl Connection {
         {
             return self.cancel(&header, message);
         }
+        // The whole chain is paid with the credits the client holds now: those granted with its responses have not
+        // reached it yet.
+        let charged: u32 = messages
+            .iter()
+            .filter_map(|message| Header::decode(&mut ironsmb_core::ReadCursor::new(message)).ok())
+            .filter(|header| header.command() != Some(Command::Cancel))
+            .map(|header| u32::from(header.credit_charge.max(1)))
+            .sum();
+        if charged > self.credits {
+            return Err(Disconnect("requests beyond the credits granted"));
+        }
         self.in_compound = messages.len() > 1;
         let mut state = CompoundState::default();
         let mut outgoing = Vec::with_capacity(messages.len());
@@ -1054,9 +1069,8 @@ impl Connection {
         Ok(self.compress(messages.concat(), compress))
     }
 
+    /// The credits granted with the response to `header`, whose charge its request already spent.
     fn grant_credits(&mut self, header: &Header) -> u16 {
-        let charge = u32::from(header.credit_charge.max(1));
-        self.credits = self.credits.saturating_sub(charge);
         let requested = u32::from(header.credits.max(1));
         let mut grant = requested.min(MAX_CREDITS.saturating_sub(self.credits));
         if self.credits + grant == 0 {
@@ -1104,6 +1118,13 @@ impl Connection {
         if command == Some(Command::Cancel) {
             return Ok(None);
         }
+        // [MS-SMB2] 3.3.5.2.3: a request spends the credits it is charged (CANCEL spends none); a client spending
+        // credits it was not granted is ended, so it cannot pile up requests (pending ones especially).
+        let charge = u32::from(header.credit_charge.max(1));
+        if charge > self.credits {
+            return Err(Disconnect("a request beyond the credits granted"));
+        }
+        self.credits -= charge;
         if self.negotiated.is_none() && command != Some(Command::Negotiate) {
             return Err(Disconnect("request before NEGOTIATE"));
         }

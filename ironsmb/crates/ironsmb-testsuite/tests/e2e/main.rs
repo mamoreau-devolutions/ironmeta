@@ -4,6 +4,7 @@ mod common;
 mod compression;
 mod dfs;
 mod durable;
+mod hostile;
 mod leases;
 mod local;
 mod locks;
