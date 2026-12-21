@@ -334,6 +334,18 @@ impl Responder {
                 let items = self.associations(&namespace, filter)?;
                 return Ok(self.start_enumeration(enumerate, items));
             }
+            Some(filter) if filter.attribute("Dialect") == Some(WQL_DIALECT) && is_association_query(&filter.text) => {
+                let query = wql::parse_association(&filter.text).ok_or_else(|| {
+                    fault(
+                        "s:Sender",
+                        "w:CannotProcessFilter",
+                        "invalid query",
+                        Some(WBEM_E_INVALID_QUERY),
+                    )
+                })?;
+                let items = self.evaluate_associations(&namespace, &query);
+                return Ok(self.start_enumeration(enumerate, items));
+            }
             Some(filter) => {
                 if filter.attribute("Dialect") != Some(WQL_DIALECT) {
                     return Err(fault(
@@ -416,12 +428,41 @@ impl Responder {
             .and_then(Reference::from_element)
             .ok_or_else(|| invalid("no valid b:Object"))?;
         let condition = |name: &str| query.child(name).map(|e| e.text.trim().to_owned());
-        let role = condition("Role");
-        let result_class = condition("ResultClassName");
-        let (association_class, result_role) = if associators {
-            (condition("AssociationClassName"), condition("ResultRole"))
-        } else {
-            (None, None)
+        let association = wql::AssociationQuery {
+            associators,
+            class: object.class_name().to_owned(),
+            selectors: object.selectors.clone(),
+            association_class: condition("AssociationClassName").filter(|_| associators),
+            result_class: condition("ResultClassName"),
+            role: condition("Role"),
+            result_role: condition("ResultRole").filter(|_| associators),
+        };
+        Ok(self.evaluate_associations(namespace, &association))
+    }
+
+    /// The instances an association query returns, as `w:Items` content.
+    fn evaluate_associations(&mut self, namespace: &str, query: &wql::AssociationQuery) -> Vec<String> {
+        let wql::AssociationQuery {
+            associators,
+            association_class,
+            result_class,
+            role,
+            result_role,
+            ..
+        } = query;
+        let associators = *associators;
+        let repository = self.repository();
+        // A single unnamed key (`Class="value"`) is the class's only key.
+        let mut selectors = query.selectors.clone();
+        if let ([(name, _)], [key]) = (selectors.as_mut_slice(), repository.keys(namespace, &query.class))
+            && name.is_empty()
+        {
+            name.clone_from(key);
+        }
+        let object = Reference {
+            address: String::new(),
+            resource_uri: wmi_resource_uri(namespace, &query.class),
+            selectors,
         };
         let same = |a: &Option<String>, b: &str| a.as_ref().is_none_or(|a| a.eq_ignore_ascii_case(b));
         let refers_to_object = |reference: &Reference| {
@@ -434,7 +475,6 @@ impl Responder {
                         .any(|(n, v)| n.eq_ignore_ascii_case(name) && v.eq_ignore_ascii_case(value))
                 })
         };
-        let repository = self.repository();
         let mut items = Vec::new();
         let mut seen = Vec::new();
         for association in repository.instances_in(namespace) {
@@ -445,12 +485,12 @@ impl Responder {
             let Some((object_role, _)) = association
                 .properties
                 .iter()
-                .find(|(name, value)| matches!(value, Value::Reference(r) if refers_to_object(r)) && same(&role, name))
+                .find(|(name, value)| matches!(value, Value::Reference(r) if refers_to_object(r)) && same(role, name))
             else {
                 continue;
             };
             if !associators {
-                if same(&result_class, association_name) {
+                if same(result_class, association_name) {
                     items.push(instance_body(
                         association,
                         &wmi_resource_uri(namespace, association_name),
@@ -458,14 +498,14 @@ impl Responder {
                 }
                 continue;
             }
-            if !same(&association_class, association_name) {
+            if !same(association_class, association_name) {
                 continue;
             }
             for (name, value) in &association.properties {
                 let Value::Reference(other) = value else { continue };
                 if name.eq_ignore_ascii_case(object_role)
-                    || !same(&result_role, name)
-                    || !same(&result_class, other.class_name())
+                    || !same(result_role, name)
+                    || !same(result_class, other.class_name())
                 {
                     continue;
                 }
@@ -482,7 +522,7 @@ impl Responder {
                 }
             }
         }
-        Ok(items)
+        items
     }
 
     /// The next `max` items of the enumeration `context`, with the context or the end of sequence.
@@ -622,6 +662,13 @@ impl Responder {
             &output,
         ))
     }
+}
+
+/// Whether the WQL text is an `ASSOCIATORS OF` or `REFERENCES OF` query.
+fn is_association_query(text: &str) -> bool {
+    text.split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("ASSOCIATORS") || w.eq_ignore_ascii_case("REFERENCES"))
 }
 
 fn max_elements(element: &Element) -> usize {

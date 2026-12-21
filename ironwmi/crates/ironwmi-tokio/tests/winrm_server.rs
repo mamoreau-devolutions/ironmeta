@@ -353,6 +353,7 @@ async fn associations() {
         NAMESPACE,
         Instance::new("Win32_ComputerSystem", "").with("Name", Value::Text("HOST".into())),
     );
+    repository.set_keys(NAMESPACE, "Win32_Service", &["Name"]);
     repository.add(NAMESPACE, dependency("RpcSs", "Winmgmt"));
     repository.add(NAMESPACE, dependency("RpcEptMapper", "RpcSs"));
     repository.add(NAMESPACE, dependency("Winmgmt", "Other"));
@@ -438,6 +439,24 @@ async fn associations() {
         panic!("{as_dependent:?}");
     };
     assert_eq!(antecedent.to_path(), r#"Win32_Service.Name="RpcSs""#);
+
+    // The same through WQL.
+    let wql = client
+        .query(r#"ASSOCIATORS OF {Win32_Service.Name="Winmgmt"} WHERE AssocClass = Win32_DependentService Role = Dependent"#)
+        .await
+        .expect("WQL associators");
+    assert_eq!(names(&wql), ["RpcSs"]);
+    let wql = client
+        .query(r#"ASSOCIATORS OF {\\.\root\cimv2:Win32_Service="winmgmt"}"#)
+        .await
+        .expect("WQL associators, unnamed key");
+    assert_eq!(names(&wql), ["HOST", "Other", "RpcSs"]);
+    let wql = client
+        .query(r#"REFERENCES OF {Win32_Service.Name="Winmgmt"} WHERE ResultClass = Win32_SystemServices"#)
+        .await
+        .expect("WQL references");
+    assert_eq!(wql.len(), 1);
+    assert!(client.query("ASSOCIATORS OF Win32_Service").await.is_err());
 
     let none = client
         .associators(
