@@ -77,6 +77,9 @@ pub fn controls(data: &[u8]) {
             Some(&filtered)
         );
     }
+    // And as a security descriptor written in SDDL: it must not panic.
+    let _ = ironldap_pdu::sddl::security_descriptor(rest);
+    let _ = ironldap_pdu::sddl::sid(rest);
     let value = (selector & 0x80 == 0).then_some(rest);
     let decoders: [fn(Option<&[u8]>); 30] = [
         control::<PagedResults>,

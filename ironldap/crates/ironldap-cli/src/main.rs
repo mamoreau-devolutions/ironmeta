@@ -76,6 +76,9 @@ Options:
       --domain-scope       no continuation references to other naming contexts (Active Directory)
       --sd-flags <parts>   the parts of nTSecurityDescriptor to read: owner, group, dacl, sacl, comma-separated
                            (Active Directory; reading the SACL needs the security privilege)
+      --decode             write SIDs (objectSid, tokenGroups, ...) as S-1-... strings, GUIDs (objectGUID,
+                           schemaIDGUID, ...) as dashed strings and security descriptors (nTSecurityDescriptor,
+                           ...) in SDDL, instead of base64 (the output is then no longer LDIF for those)
       --phantom-root       from the empty base, search every naming context (Active Directory; on port 389
                            that base holds nothing below it otherwise)
       --extended-dn        DNs as <GUID=…>;<SID=…>;dn (Active Directory's extended DN control)
@@ -236,6 +239,7 @@ fn parse_args() -> Result<Args, String> {
                 sd_flags = Some(flags);
             }
             "--phantom-root" => phantom_root = true,
+            "--decode" => DECODE.store(true, core::sync::atomic::Ordering::Relaxed),
             "--notify" => notify = true,
             "--tree-delete" => tree_delete = true,
             "--permissive" => permissive = true,
@@ -770,8 +774,60 @@ fn print_entry(entry: &SearchResultEntry) {
     println!();
 }
 
-/// An LDIF line (RFC 2849): the value as is when it is a safe string, else in base64 after `::`.
+/// Whether `--decode` was given: values are printed by [`print_value`], far from the arguments.
+static DECODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The text of a binary Active Directory value: a SID, GUID or security descriptor, by attribute.
+fn decoded(attribute: &str, value: &[u8]) -> Option<String> {
+    use ironldap::pdu::ad::{guid_string, sid_string};
+    use ironldap::pdu::sddl;
+
+    const SIDS: &[&str] = &[
+        "objectSid",
+        "sIDHistory",
+        "tokenGroups",
+        "tokenGroupsGlobalAndUniversal",
+        "tokenGroupsNoGCAcceptable",
+        "securityIdentifier",
+        "mS-DS-CreatorSID",
+    ];
+    const GUIDS: &[&str] = &[
+        "objectGUID",
+        "schemaIDGUID",
+        "attributeSecurityGUID",
+        "msDS-ConsistencyGuid",
+        "mS-DS-ConsistencyGuid",
+        "invocationId",
+        "netbootGUID",
+    ];
+    const DESCRIPTORS: &[&str] = &[
+        "nTSecurityDescriptor",
+        "msDS-AllowedToActOnBehalfOfOtherIdentity",
+        "msDS-GroupMSAMembership",
+        "fRSRootSecurity",
+    ];
+    let name = attribute.split(';').next().unwrap_or_default();
+    let is = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
+    if is(SIDS) {
+        sid_string(value)
+    } else if is(GUIDS) {
+        guid_string(value)
+    } else if is(DESCRIPTORS) {
+        sddl::security_descriptor(value)
+    } else {
+        None
+    }
+}
+
+/// An LDIF line (RFC 2849): the value as is when it is a safe string, else in base64 after `::`; with
+/// `--decode`, a SID, GUID or security descriptor as text.
 fn print_value(attribute: &str, value: &[u8]) {
+    if DECODE.load(core::sync::atomic::Ordering::Relaxed)
+        && let Some(text) = decoded(attribute, value)
+    {
+        println!("{attribute}: {text}");
+        return;
+    }
     let safe = core::str::from_utf8(value).ok().filter(|text| {
         !text.starts_with([' ', ':', '<']) && !text.ends_with(' ') && !text.chars().any(|c| c.is_control())
     });

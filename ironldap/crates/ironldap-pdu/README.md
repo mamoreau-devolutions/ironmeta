@@ -14,6 +14,8 @@ BER primitives of `ironldap-core`.
   and assertion.
 - `ad`: the `LDAP_SERVER_*` controls of [MS-ADTS] 3.1.1.3.4.1 (SD flags, show deleted and recycled,
   DirSync, extended DN, search options, tree delete, ASQ, quota, policy hints, search hints, …).
+- `sddl`: the SDDL text of security descriptors and SIDs ([MS-DTYP] 2.5.1), the same as Windows writes, for
+  reading `nTSecurityDescriptor`.
 - `extended`: StartTLS, "Who am I?", fast bind, TTL refresh, batched requests, password modify, cancel,
   and the Notice of Disconnection.
 - `ValueRange`: ranged retrieval of attribute values ([MS-ADTS] 3.1.1.3.1.3.3), `member;range=0-1499`, and
@@ -28,4 +30,5 @@ This crate performs no I/O.
 [RFC 2696]: https://www.rfc-editor.org/rfc/rfc2696
 [RFC 2891]: https://www.rfc-editor.org/rfc/rfc2891
 [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+[MS-DTYP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/
 [RFC 4516]: https://www.rfc-editor.org/rfc/rfc4516

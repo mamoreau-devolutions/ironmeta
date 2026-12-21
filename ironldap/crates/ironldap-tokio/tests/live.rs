@@ -1810,6 +1810,42 @@ async fn security_descriptor_flags() {
     assert_eq!(usual, [1, 1, 0, 1]);
 }
 
+/// The SDDL of the domain object's security descriptor, read whole (SACL included): owned by `BA` or a domain
+/// SID, with an auto-inherited DACL that grants the replication extended right (`DS-Replication-Get-Changes`) as
+/// an object ACE, and a SACL. (Checked once against Windows' own conversion, which gives the same text.)
+#[tokio::test]
+async fn security_descriptor_sddl() {
+    use ironldap_pdu::sddl;
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let client = Client::connect(&ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab)))
+        .await
+        .unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let request =
+        SearchRequest::new(&base, SearchScope::BaseObject, Filter::default()).with_attributes(["nTSecurityDescriptor"]);
+    let (entries, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    client.unbind().unwrap();
+    let descriptor = entries[0]
+        .attribute("nTSecurityDescriptor")
+        .unwrap()
+        .first_value()
+        .unwrap();
+    let text = sddl::security_descriptor(descriptor).unwrap();
+    assert!(text.starts_with("O:BAG:") || text.starts_with("O:S-1-5-21-"), "{text}");
+    assert!(text.contains("D:AI("), "{text}");
+    assert!(text.contains(";CR;1131f6aa-9c07-11d1-f79f-00c04fc2dcd2;;"), "{text}");
+    assert!(text.contains("S:"), "{text}");
+}
+
 /// Controls that change nothing a client sees, on a domain controller: a modify of a contact the test creates
 /// and deletes succeeds with `LDAP_SERVER_LAZY_COMMIT_OID` and with `LDAP_SERVER_SET_CORRELATION_ID_OID`, both
 /// critical, and the description is written.

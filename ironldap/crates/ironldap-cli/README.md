@@ -7,8 +7,8 @@
   of what changed since a saved cookie (`--dirsync`); kept open to print changes as they happen (`--notify`);
   over the entries a DN-valued attribute names (`--asq`); with extended DNs (`--extended-dn`), deleted
   objects (`--show-deleted`), Active Directory's search options (`--domain-scope`, `--phantom-root`), the
-  parts of security descriptors to read (`--sd-flags`), and
-  referrals and continuation references followed to other servers (`--follow`).
+  parts of security descriptors to read (`--sd-flags`), SIDs, GUIDs and security descriptors (in SDDL)
+  written as text (`--decode`), and referrals and continuation references followed to other servers (`--follow`).
 - `values`: every value of a large attribute, through ranged retrieval.
 - `modify`: the change records of an LDIF file (RFC 2849: add, delete, modify, modrdn), applied in order;
   deletes of whole subtrees with `--tree-delete`, modifies that tolerate existing or missing values with
