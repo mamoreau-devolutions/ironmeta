@@ -13,14 +13,20 @@
 //! is set, with `IRONSMB_TEST_KERBEROS_USER` (`user@REALM`), `IRONSMB_TEST_KERBEROS_PASSWORD`,
 //! `IRONSMB_TEST_KERBEROS_SPN`, `IRONSMB_TEST_KERBEROS_SHARE` and `IRONSMB_TEST_KDC_URLS`: the KDC URLs to try,
 //! comma-separated (`tcp://dc:88`, or a KDC proxy such as `https://proxy/KdcProxy`, whose certificate must
-//! be trusted: `SSL_CERT_FILE` names a PEM file of trusted roots).
+//! be trusted by the system).
+//!
+//! With `IRONSMB_TEST_KDC_PROXY` (a KDC proxy URL) and `IRONSMB_TEST_KDC_PROXY_CA` (its root CA: PEM or DER, or a
+//! path to one), the KDC proxy test also authenticates through the proxy trusting only that CA
+//! (`exclude_system_roots`), and checks that without it nothing reaches the KDC.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ironsmb_server::Dialect;
 use ironsmb_tokio::connector::{SspiBackend, SspiPackage};
 use ironsmb_tokio::pdu::NtStatus;
-use ironsmb_tokio::{Client, ClientConfig, Credentials, DfsResolver, EncryptionMode, OpenOptions, Tree};
+use ironsmb_tokio::{
+    Client, ClientConfig, Credentials, DfsResolver, EncryptionMode, KdcProxyOptions, OpenOptions, Tree,
+};
 
 use crate::common::{credentials_for, init_tracing, pattern, severable_client};
 
@@ -505,4 +511,77 @@ async fn remote_kerberos() {
             session.logoff().await.expect("logoff");
         }
     }
+}
+
+/// The CA of `IRONSMB_TEST_KDC_PROXY_CA`: the certificate itself, or a file holding it.
+fn kdc_proxy_ca() -> Vec<u8> {
+    let value = std::env::var("IRONSMB_TEST_KDC_PROXY_CA").expect("IRONSMB_TEST_KDC_PROXY_CA is not set");
+    if value.starts_with("-----BEGIN") {
+        value.into_bytes()
+    } else {
+        std::fs::read(&value).unwrap_or_else(|e| panic!("cannot read the KDC proxy CA: {e}"))
+    }
+}
+
+/// Kerberos through a KDC proxy whose certificate chains to the given CA only, and refused without it.
+#[tokio::test]
+async fn remote_kerberos_kdc_proxy() {
+    let (Some(server), Some(proxy)) = (
+        std::env::var("IRONSMB_TEST_KERBEROS_SERVER")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        std::env::var("IRONSMB_TEST_KDC_PROXY").ok().filter(|s| !s.is_empty()),
+    ) else {
+        return;
+    };
+    init_tracing();
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    let (user, password) = (var("IRONSMB_TEST_KERBEROS_USER"), var("IRONSMB_TEST_KERBEROS_PASSWORD"));
+    let (spn, share) = (var("IRONSMB_TEST_KERBEROS_SPN"), var("IRONSMB_TEST_KERBEROS_SHARE"));
+    let host = server
+        .rsplit_once(':')
+        .map_or(server.as_str(), |(host, _)| host)
+        .to_owned();
+    let mut credentials = Credentials::new(&user, &password).with_package(SspiPackage::Kerberos);
+    credentials.backend = SspiBackend::Portable;
+    credentials.kdc_url = Some(proxy.clone());
+    credentials.spn = Some(spn);
+
+    // Only the lab CA is trusted: the session is set up, encrypted with keys from the Kerberos session key.
+    let trusted = KdcProxyOptions::default()
+        .with_ca_certificate(kdc_proxy_ca())
+        .with_exclude_system_roots(true);
+    let config = ClientConfig {
+        encryption: EncryptionMode::Required,
+        ..ClientConfig::default()
+    };
+    let client = Client::connect(server.as_str(), &host, config.clone())
+        .await
+        .expect("connect")
+        .with_kdc_proxy(trusted);
+    let session = client
+        .authenticate(&credentials)
+        .await
+        .unwrap_or_else(|error| panic!("Kerberos through {proxy}: {error}"));
+    let tree = session.tree_connect(&share).await.expect("tree connect");
+    let path = unique_dir("kdcproxy");
+    let data = pattern(50_000, 5);
+    tree.write_file(&path, &data).await.expect("write");
+    assert!(tree.read_file(&path).await.expect("read") == data);
+    tree.remove_file(&path).await.expect("remove");
+    // A reauthentication goes through the same proxy.
+    session.reauthenticate().await.expect("reauthenticate");
+    session.logoff().await.expect("logoff");
+
+    // No trusted root at all: the TLS handshake with the proxy fails, and so does the authentication.
+    let untrusted = KdcProxyOptions::default().with_exclude_system_roots(true);
+    let client = Client::connect(server.as_str(), &host, config)
+        .await
+        .expect("connect")
+        .with_kdc_proxy(untrusted);
+    let error = client
+        .authenticate(&credentials)
+        .await
+        .expect_err("a proxy with an untrusted certificate");
+    assert!(error.to_string().contains("KDC proxy"), "{error}");
 }

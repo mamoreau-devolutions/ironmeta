@@ -180,7 +180,7 @@ pub struct Credentials {
     /// NetBIOS domain name, when not part of `username`.
     pub domain: Option<String>,
     /// KDC address, such as `tcp://dc.example.com:88`, or a KDC proxy URL such as
-    /// `https://gateway.example.com/KdcProxy` (with the `kdc-proxy` feature). When missing, the KDC is
+    /// `https://gateway.example.com/KdcProxy` (served by ironsmb-tokio with its `kdc-proxy` feature, or by the browser). When missing, the KDC is
     /// discovered.
     pub kdc_url: Option<String>,
     /// Service principal name. Defaults to `cifs/<host>`.

@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use ironsmb::connector::{SspiBackend, SspiPackage};
 use ironsmb::pdu::fscc::FileAction;
 use ironsmb::pdu::{CompletionFilter, Dialect};
-use ironsmb::tokio::{Client, ClientConfig, Credentials, DfsResolver, EncryptionMode, Tree, UncPath};
+use ironsmb::tokio::{Client, ClientConfig, Credentials, DfsResolver, EncryptionMode, KdcProxyOptions, Tree, UncPath};
 use tokio::io::AsyncWriteExt as _;
 
 const USAGE: &str = "\
@@ -35,6 +35,8 @@ Options:
       --sspi <library>      auto (default), sspi-rs or system
       --kdc <url>           KDC URL, such as tcp://dc.example.com:88 or a KDC proxy
                             https://gateway.example.com/KdcProxy
+      --kdc-ca <file>       extra trusted CA certificate (PEM or DER) for a KDC proxy
+      --kdc-ca-only         trust only --kdc-ca for the KDC proxy, not the system's roots
       --min <dialect>       lowest dialect to offer (2.0.2)
       --max <dialect>       highest dialect to offer (3.1.1)
       --encrypt <mode>      auto (default), required or disabled
@@ -48,6 +50,7 @@ struct Args {
     extra: Option<String>,
     credentials: Credentials,
     config: ClientConfig,
+    kdc_proxy: KdcProxyOptions,
     verbose: bool,
 }
 
@@ -59,6 +62,7 @@ fn parse_args() -> Result<Args, String> {
     let mut max = Dialect::SMB_3_1_1;
     let mut password = None;
     let mut verbose = false;
+    let mut kdc_proxy = KdcProxyOptions::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -68,6 +72,12 @@ fn parse_args() -> Result<Args, String> {
             "--package" => credentials.package = value(&arg)?.parse::<SspiPackage>().map_err(|e| e.to_string())?,
             "--sspi" => credentials.backend = value(&arg)?.parse::<SspiBackend>().map_err(|e| e.to_string())?,
             "--kdc" => credentials.kdc_url = Some(value(&arg)?),
+            "--kdc-ca" => {
+                let file = value(&arg)?;
+                let ca = std::fs::read(&file).map_err(|e| format!("cannot read {file}: {e}"))?;
+                kdc_proxy = kdc_proxy.with_ca_certificate(ca);
+            }
+            "--kdc-ca-only" => kdc_proxy = kdc_proxy.with_exclude_system_roots(true),
             "--min" => min = value(&arg)?.parse()?,
             "--max" => max = value(&arg)?.parse()?,
             "--encrypt" => config.encryption = value(&arg)?.parse::<EncryptionMode>().map_err(|e| e.to_string())?,
@@ -91,6 +101,7 @@ fn parse_args() -> Result<Args, String> {
         extra: positional.next(),
         credentials,
         config,
+        kdc_proxy,
         verbose,
     })
 }
@@ -129,15 +140,19 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let path: UncPath = args.target.parse()?;
     if args.command == "resolve" {
         let port = path.port;
-        let resolver = DfsResolver::new(args.credentials, args.config).with_address_resolver(move |host| match port {
-            Some(port) => format!("{host}:{port}"),
-            None => format!("{host}:445"),
-        });
+        let resolver = DfsResolver::new(args.credentials, args.config)
+            .with_kdc_proxy(args.kdc_proxy)
+            .with_address_resolver(move |host| match port {
+                Some(port) => format!("{host}:{port}"),
+                None => format!("{host}:445"),
+            });
         let resolved = resolver.resolve(&args.target).await?;
         println!("{}", resolved.unc);
         return Ok(());
     }
-    let client = Client::connect(path.address(), &path.server, args.config).await?;
+    let client = Client::connect(path.address(), &path.server, args.config)
+        .await?
+        .with_kdc_proxy(args.kdc_proxy);
     let session = client.authenticate(&args.credentials).await?;
     if args.command == "shares" {
         let mut shares = session.list_shares().await?;

@@ -5,8 +5,9 @@ the runtime-specific code is a thin driver.
 
 ```text
 ironsmb-cli ──► ironsmb (meta) ──► ironsmb-tokio ──► ironsmb-connector ──► ironsmb-crypto ──► ironsmb-pdu ──► ironsmb-core
-                                                            │                    │
-                                                            └──► sspi-rs         └──► picky, RustCrypto
+                                                     ▲      │                    │
+                                   ironsmb-async ────┘      └──► sspi-rs         └──► picky, RustCrypto
+                                   (futures I/O, no runtime)
 
 ironsmb-server ──► ironsmb-crypto, ironsmb-pdu, sspi-rs        (test server)
 ironsmb-testsuite ──► ironsmb-tokio + ironsmb-server
@@ -57,12 +58,15 @@ Sans-I/O state machines for the parts of the connection that are a sequence of m
 | `SessionSetup` | runs SPNEGO through SSPI (`SessionStep::Send` / `Established`), derives and checks session keys |
 | `ClientConfig`, `Credentials` | dialects, signing and encryption policy, ciphers, security package and library |
 | `UncPath` | `\\server\share\path`, `//server/share` and `smb://` parsing |
+| `codec` | message protection shared by the drivers: `seal_request` (sign or encrypt), `open_frame` (decrypt), `verify_response` |
+| `OpenOptions`, `Metadata` | what an open asks for and returns, shared by the drivers |
+| `AsyncNetworkClient` | sspi-rs's network requests sent asynchronously; `start_async` / `response_received_async` drive the SSPI generator with awaits (the sync methods run the same code polled once) |
 
 The SSPI layer wraps sspi-rs (`Negotiate`, with NTLM and Kerberos, and a blocking KDC client) and, on Windows,
 the system SSPI (`AcquireCredentialsHandleW` / `InitializeSecurityContextW`, including the current user's
-credentials). Kerberos steps may block on the KDC, so the driver runs them on a blocking thread. `KdcClient`
-reaches the KDC over TCP or UDP itself and, with the `kdc-proxy` feature, hands `https://` KDC URLs to sspi's
-reqwest client (KDC proxy messages over HTTPS, rustls with aws-lc-rs).
+credentials). Kerberos steps may block on the KDC, so the Tokio driver runs the sync steps on a blocking thread;
+the futures driver uses the async steps instead. `KdcClient` reaches the KDC over TCP or UDP; KDC proxy URLs need
+an HTTP client: ironsmb-tokio's `KdcNetworkClient` (rustls with aws-lc-rs), or `fetch` in the browser.
 
 ## ironsmb-tokio
 
@@ -95,6 +99,20 @@ reqwest client (KDC proxy messages over HTTPS, rustls with aws-lc-rs).
 - Cancel ordering: the CANCEL of a dropped request is queued and written before the next request, so a
   cancelled CHANGE_NOTIFY cannot be completed by what a later request changes.
 
+- `kdc_proxy` (feature `kdc-proxy`): `KdcNetworkClient`, an MS-KKDCP client (HTTP/1.1 POST over rustls) with
+  `KdcProxyOptions` (extra CA, `exclude_system_roots`, timeout, response cap). From the blocking SSPI thread it
+  runs the request on the runtime and waits; as an `AsyncNetworkClient` it is awaited.
+
+## ironsmb-async
+
+The client over `futures` I/O. `Connection::new(stream)` returns a handle and a `Driver` future: the driver
+splits the stream, writes the frames queued by the requests (an unbounded channel) and dispatches each frame read
+to the request waiting for it (a oneshot per message id). Requests take message ids and credits under one lock and
+queue their frame under it, so they leave in order; a request short of credits waits for the next response. A
+dropped request queues its CANCEL; a dropped `File` queues its CLOSE without waiting. Nothing spawns, sleeps or
+blocks, so the client runs on any executor and in a browser (`Connection::new_local` for a stream that is not
+`Send`). `Pipe` adapts a named pipe to `AsyncRead + AsyncWrite` with one READ or WRITE per call.
+
 ## ironsmb-server
 
 A test server: a Tokio listener, one task per connection processing its requests in order, plus a lock
@@ -104,7 +122,8 @@ changes made through the server, buffered by each watching handle) and oplocks a
 to wait for breaks stays pending; break notifications reach the holder's connection through a channel). Durable opens of a connection that ends move to a fourth table until they are
 reclaimed, broken or expired. Sessions live in a fifth table, as multichannel binds them to more than one
 connection: a connection works on them while it handles a frame, and each open records the connection that
-holds its locks and oplock, which another channel takes over when that connection ends. It negotiates
+holds its locks and oplock, which another channel takes over when that connection ends. Named pipes of `IPC$` are pluggable (`ServerConfig::with_pipe`, a `PipeHandler` per open, message mode):
+`srvsvc` is built in, `EchoPipe` serves tests. It negotiates
 every dialect (with configurable signing algorithms and ciphers), authenticates users with the sspi-rs
 Negotiate acceptor (NTLM), signs and encrypts per session or per share, and serves directories with
 `std::fs`, confining paths to the share. It exists so the client can be tested end to end in CI without a

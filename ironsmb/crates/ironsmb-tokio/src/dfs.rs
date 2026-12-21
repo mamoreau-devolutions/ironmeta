@@ -1,6 +1,7 @@
 //! DFS path resolution ([MS-DFSC] 3.1.4): follows referrals from a DFS namespace to the share that holds a
 //! path, possibly on another server.
 
+use ironsmb_connector::sspi::network_client::NetworkClient;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ pub struct DfsResolver {
     config: ClientConfig,
     address: Arc<AddressResolver>,
     sessions: tokio::sync::Mutex<HashMap<String, Session>>,
+    network: Option<Arc<dyn NetworkClient + Send + Sync>>,
 }
 
 impl fmt::Debug for DfsResolver {
@@ -55,7 +57,23 @@ impl DfsResolver {
                 }
             }),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
+            network: None,
         }
+    }
+
+    /// Reaches the KDC (or a KDC proxy) through `network` for every server's session (see
+    /// [`Client::with_network_client`]).
+    #[must_use]
+    pub fn with_network_client(mut self, network: Arc<dyn NetworkClient + Send + Sync>) -> Self {
+        self.network = Some(network);
+        self
+    }
+
+    /// Sends KDC proxy requests with these options, for every server's session (see [`Client::with_kdc_proxy`]).
+    #[cfg(feature = "kdc-proxy")]
+    #[must_use]
+    pub fn with_kdc_proxy(self, options: crate::kdc_proxy::KdcProxyOptions) -> Self {
+        self.with_network_client(Arc::new(crate::kdc_proxy::KdcNetworkClient::new(options)))
     }
 
     /// Sets how a server name from a referral becomes the `host:port` to connect to (port 445 by default).
@@ -76,7 +94,10 @@ impl DfsResolver {
             Some(_) => unc.address(),
             None => (self.address)(&unc.server),
         };
-        let client = Client::connect(address.as_str(), &unc.server, self.config.clone()).await?;
+        let mut client = Client::connect(address.as_str(), &unc.server, self.config.clone()).await?;
+        if let Some(network) = &self.network {
+            client = client.with_network_client(Arc::clone(network));
+        }
         let session = client.authenticate(&self.credentials).await?;
         sessions.insert(key, session.clone());
         Ok(session)

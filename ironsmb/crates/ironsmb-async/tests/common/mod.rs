@@ -12,8 +12,6 @@ use ironsmb_async::{Client, ClientConfig, Credentials, NoNetwork, Session, Tree}
 use ironsmb_server::{EchoPipe, PipeFactory, Server, ServerConfig, ServerHandle, Share, User};
 use tempfile::TempDir;
 
-pub(crate) use ws::{Compat, WsClient, start_gateway};
-
 pub(crate) const USER: &str = "alice";
 pub(crate) const PASSWORD: &str = "Wonderland-2026";
 pub(crate) const SHARE: &str = "data";
@@ -51,7 +49,7 @@ impl Fixture {
     pub(crate) async fn client(&self, config: ClientConfig) -> Client {
         let stream = tokio::net::TcpStream::connect(self.addr()).await.unwrap();
         stream.set_nodelay(true).unwrap();
-        let (client, driver) = Client::connect(Compat(stream), "localhost", config).await.unwrap();
+        let (client, driver) = Client::connect(ws::Compat(stream), "localhost", config).await.unwrap();
         tokio::spawn(driver);
         client
     }

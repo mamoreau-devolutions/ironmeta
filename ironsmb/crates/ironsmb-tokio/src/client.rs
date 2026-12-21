@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
+use ironsmb_connector::sspi::network_client::NetworkClient;
 use ironsmb_connector::{
-    ClientConfig, ConnectionInfo, Credentials, KdcClient, Negotiator, SessionInfo, SessionSetup, SessionStep,
+    ClientConfig, ConnectionInfo, Credentials, Negotiator, SessionInfo, SessionSetup, SessionStep,
 };
 use ironsmb_pdu::dfs::{DfsReferralRequest, DfsReferralResponse};
 use ironsmb_pdu::fscc::fsctl;
@@ -37,7 +38,7 @@ pub(crate) struct Limits {
 }
 
 /// An SMB connection to a server, after NEGOTIATE.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Client {
     connection: Connection,
     info: Arc<ConnectionInfo>,
@@ -46,6 +47,32 @@ pub struct Client {
     config: Arc<ClientConfig>,
     /// The server's address, when the client connected over TCP.
     peer: Option<SocketAddr>,
+    /// Reaches the KDC (or a KDC proxy) for Kerberos.
+    network: Arc<dyn NetworkClient + Send + Sync>,
+}
+
+impl core::fmt::Debug for Client {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Client")
+            .field("info", &self.info)
+            .field("peer", &self.peer)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The network client of a new connection: KDC proxy URLs on the current runtime (with the `kdc-proxy` feature),
+/// the KDC itself over TCP or UDP.
+fn default_network() -> Arc<dyn NetworkClient + Send + Sync> {
+    #[cfg(feature = "kdc-proxy")]
+    {
+        Arc::new(crate::kdc_proxy::KdcNetworkClient::new(
+            crate::kdc_proxy::KdcProxyOptions::default(),
+        ))
+    }
+    #[cfg(not(feature = "kdc-proxy"))]
+    {
+        Arc::new(ironsmb_connector::KdcClient)
+    }
 }
 
 impl Client {
@@ -89,7 +116,26 @@ impl Client {
             limits,
             config: kept,
             peer: None,
+            network: default_network(),
         })
+    }
+
+    /// Sends Kerberos's KDC proxy requests ([MS-KKDCP], `https://` KDC URLs) with these options: an extra
+    /// trusted CA, or only that CA (`exclude_system_roots`), a timeout. Sessions authenticated from then on use
+    /// them, and so do their reauthentications and channels.
+    #[cfg(feature = "kdc-proxy")]
+    #[must_use]
+    pub fn with_kdc_proxy(mut self, options: crate::kdc_proxy::KdcProxyOptions) -> Self {
+        self.network = Arc::new(crate::kdc_proxy::KdcNetworkClient::new(options));
+        self
+    }
+
+    /// Reaches the KDC through `network` (sspi-rs's blocking network client interface, called from a blocking
+    /// thread) instead of the default.
+    #[must_use]
+    pub fn with_network_client(mut self, network: Arc<dyn NetworkClient + Send + Sync>) -> Self {
+        self.network = network;
+        self
     }
 
     /// What was negotiated.
@@ -129,7 +175,7 @@ impl Client {
     /// Authenticates a new session. The session keeps the credentials, to reauthenticate when the server
     /// reports that the session expired.
     pub async fn authenticate(&self, credentials: &Credentials) -> Result<Session> {
-        let setup = SessionSetup::new(&self.info, credentials, Arc::new(KdcClient))?;
+        let setup = SessionSetup::new(&self.info, credentials, Arc::clone(&self.network))?;
         let info = match self.run_session_setup(setup, None, false).await? {
             SessionStep::Established(info) => info,
             _ => return Err(Error::protocol("SESSION_SETUP ended without a session")),
@@ -314,7 +360,7 @@ impl Session {
         let setup = SessionSetup::reauthenticate(
             &self.client.info,
             &credentials,
-            Arc::new(KdcClient),
+            Arc::clone(&self.client.network),
             self.info.session_id,
         )?;
         let result = self
@@ -460,7 +506,7 @@ impl Session {
         let setup = SessionSetup::bind(
             &client.info,
             &credentials,
-            Arc::new(KdcClient),
+            Arc::clone(&self.client.network),
             self.info.session_id,
             keys.signer.clone(),
         )?;
@@ -500,7 +546,8 @@ impl Session {
     /// Connects to `addr` (one of [`Session::network_interfaces`], say) with the session's configuration and
     /// binds the new connection to the session (see [`Session::bind`]).
     pub async fn add_channel(&self, addr: SocketAddr) -> Result<Client> {
-        let client = Client::connect(addr, &self.client.info.server_name, (*self.client.config).clone()).await?;
+        let mut client = Client::connect(addr, &self.client.info.server_name, (*self.client.config).clone()).await?;
+        client.network = Arc::clone(&self.client.network);
         self.bind(&client).await?;
         Ok(client)
     }

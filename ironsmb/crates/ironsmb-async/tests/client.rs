@@ -5,7 +5,8 @@
 
 mod common;
 
-use common::{Fixture, SHARE, WsClient, credentials, pattern, start_gateway};
+use common::ws::{WsClient, start_gateway};
+use common::{Fixture, SHARE, credentials, pattern};
 use futures_util::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use ironsmb_async::pdu::{Dialect, NtStatus};
 use ironsmb_async::{Client, ClientConfig, EncryptionMode, NoNetwork, OpenOptions, Tree};

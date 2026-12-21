@@ -302,12 +302,9 @@ pub(crate) fn parse_username(username: &str, domain: Option<&str>) -> ConnectorR
     result.map_err(|e| ConnectorError::config(format!("invalid user name `{username}`: {e}")))
 }
 
-/// A blocking [`NetworkClient`] talking to the KDC directly over TCP or UDP with `std::net`, or through a KDC
-/// proxy ([MS-KKDCP]) for `https://` (and `http://`) URLs with the `kdc-proxy` feature.
-///
-/// The KDC proxy client verifies the proxy's certificate against the system's trusted roots (or the PEM file
-/// named by `SSL_CERT_FILE`), and negotiates TLS with rustls and the aws-lc-rs provider, which prefers the
-/// post-quantum hybrid key exchange X25519MLKEM768.
+/// A blocking [`NetworkClient`] talking to the KDC directly over TCP or UDP with `std::net`. KDC proxy URLs
+/// ([MS-KKDCP], `https://`) need an HTTP client: ironsmb-tokio's `KdcNetworkClient` serves them (and hands the
+/// rest to this one), and a browser sends them with `fetch` through an [`AsyncNetworkClient`].
 ///
 /// [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
 #[derive(Debug, Clone, Copy, Default)]
@@ -394,15 +391,10 @@ impl NetworkClient for KdcClient {
         match request.protocol {
             NetworkProtocol::Tcp => Self::send_tcp(request),
             NetworkProtocol::Udp => Self::send_udp(request),
-            #[cfg(feature = "kdc-proxy")]
-            NetworkProtocol::Http | NetworkProtocol::Https => {
-                sspi::network_client::reqwest_network_client::ReqwestNetworkClient.send(request)
-            }
-            #[cfg(not(feature = "kdc-proxy"))]
             NetworkProtocol::Http | NetworkProtocol::Https => Err(sspi::Error::new(
                 sspi::ErrorKind::NoAuthenticatingAuthority,
-                "KDC proxy (HTTP/HTTPS) support is not built in (the `kdc-proxy` feature); use a tcp:// or udp:// \
-                 KDC URL",
+                "a KDC proxy URL needs an HTTP client: use ironsmb-tokio's KdcNetworkClient, or an \
+                 AsyncNetworkClient",
             )),
         }
     }
@@ -433,22 +425,13 @@ mod tests {
     }
 
     #[test]
-    fn kdc_proxy_urls_go_over_https() {
-        // Nothing listens on the port: the request gets as far as the HTTPS client.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("free port")
-            .port();
+    fn kdc_proxy_urls_need_an_http_client() {
         let request = NetworkRequest {
             protocol: NetworkProtocol::Https,
-            url: url::Url::parse(&format!("https://127.0.0.1:{port}/KdcProxy")).expect("URL"),
+            url: url::Url::parse("https://127.0.0.1/KdcProxy").expect("URL"),
             data: vec![0, 0, 0, 1, 0],
         };
-        let error = KdcClient.send(&request).expect_err("no proxy there").to_string();
-        if cfg!(feature = "kdc-proxy") {
-            assert!(error.contains("KDC Proxy"), "{error}");
-        } else {
-            assert!(error.contains("not built in"), "{error}");
-        }
+        let error = KdcClient.send(&request).expect_err("no HTTP client").to_string();
+        assert!(error.contains("HTTP client"), "{error}");
     }
 }

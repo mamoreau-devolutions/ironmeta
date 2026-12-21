@@ -25,6 +25,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 ironsmb-server = { workspace = true }
+ironsmb-tokio = { workspace = true, features = ["kdc-proxy"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 sha1 = "0.11"
 base64 = "0.23"

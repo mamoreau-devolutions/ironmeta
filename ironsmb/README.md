@@ -17,10 +17,14 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   current user)
 - **Kerberos through a KDC proxy** ([MS-KKDCP]): a `https://` KDC URL (`Credentials::kdc_url`, or `--kdc` in
   the CLI) sends the Kerberos exchanges over HTTPS, as through a Devolutions Gateway or a Windows KDC proxy.
-  TLS is rustls with the aws-lc-rs provider, which negotiates the post-quantum hybrid key exchange
-  X25519MLKEM768 when the proxy offers it; the proxy's certificate is checked against the system's roots
-  (or the PEM file named by `SSL_CERT_FILE`). The `kdc-proxy` feature, on by default, brings this in; without
-  it the crates have no TLS or HTTP dependency, and ring is never one.
+  `Client::with_kdc_proxy(KdcProxyOptions)` adds a trusted CA, or trusts only that CA (`exclude_system_roots`;
+  `--kdc-ca` and `--kdc-ca-only` in the CLI), with a timeout and a response size cap. TLS is rustls with the
+  aws-lc-rs provider, which negotiates the post-quantum hybrid key exchange X25519MLKEM768 when the proxy offers
+  it. The `kdc-proxy` feature of `ironsmb-tokio`, on by default, brings this in; ring is never a dependency. In
+  the browser, `ironsmb-web` reaches the proxy with `fetch`.
+- **Runtime-agnostic client** (`ironsmb-async`): the same protocol code over `futures` I/O, with no spawn, timers
+  or blocking threads, for any executor and for WebAssembly; files and named pipes (`transact`, and the pipe as
+  an `AsyncRead + AsyncWrite` stream for DCE/RPC)
 - **Client**: concurrent requests on one connection, credit management, multi-credit (large MTU) reads and
   writes, pipelined transfers, compound responses, interim `STATUS_PENDING` responses; open, read, write,
   list (with wildcards), stat, rename, delete, truncate, flush, query and set information, FSCTLs
@@ -40,7 +44,7 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 - **Multichannel** (SMB 3.x): `Session::network_interfaces` lists the server's interfaces
   (`FSCTL_QUERY_NETWORK_INTERFACE_INFO`), `Session::add_channel` binds another connection to the session with
   its own signing key, requests take turns on the channels, and the session goes on when one of them is lost
-- **Test server**: a small SMB2/SMB3 server backed by local directories, used for end-to-end tests of every
+- **Test server**: a small SMB2/SMB3 server backed by local directories, with pluggable named pipes, used for end-to-end tests of every
   dialect, signing algorithm and cipher, and of session expiry, locks, DFS namespaces, share enumeration,
   change notifications, oplocks, leases, durable handles and multichannel
 
@@ -52,7 +56,8 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 | [`ironsmb-pdu`](crates/ironsmb-pdu) | SMB2 header, commands, negotiate contexts, transform header, file information classes |
 | [`ironsmb-crypto`](crates/ironsmb-crypto) | Key derivation, signing, encryption and the preauthentication hash |
 | [`ironsmb-connector`](crates/ironsmb-connector) | Sans-I/O NEGOTIATE and SESSION_SETUP state machines, configuration, SSPI |
-| [`ironsmb-tokio`](crates/ironsmb-tokio) | Asynchronous client |
+| [`ironsmb-tokio`](crates/ironsmb-tokio) | Asynchronous client on Tokio, KDC proxy client |
+| [`ironsmb-async`](crates/ironsmb-async) | Runtime-agnostic client over `futures` I/O (any executor, WebAssembly) |
 | [`ironsmb`](crates/ironsmb) | Meta crate re-exporting the above |
 | [`ironsmb-server`](crates/ironsmb-server) | Directory-backed SMB2/SMB3 server for end-to-end testing |
 | [`ironsmb-cli`](crates/ironsmb-cli) | Command-line client |

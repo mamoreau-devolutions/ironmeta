@@ -1563,6 +1563,7 @@ dependencies = [
  "ironsmb-crypto",
  "ironsmb-pdu",
  "ironsmb-server",
+ "ironsmb-tokio",
  "sha1",
  "tempfile",
  "tokio",
@@ -1656,7 +1657,10 @@ dependencies = [
  "ironsmb-core",
  "ironsmb-crypto",
  "ironsmb-pdu",
+ "rustls",
+ "rustls-native-certs",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 

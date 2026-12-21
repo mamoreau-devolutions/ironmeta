@@ -5,6 +5,8 @@ mod connection;
 mod dfs;
 mod error;
 mod file;
+#[cfg(feature = "kdc-proxy")]
+pub mod kdc_proxy;
 mod oplock;
 mod rpc;
 mod transport;
@@ -19,6 +21,8 @@ pub use ironsmb_connector::{ClientConfig, ConnectionInfo, Credentials, Encryptio
 pub use ironsmb_pdu as pdu;
 pub use ironsmb_pdu::network::NetworkInterfaceInfo;
 pub use ironsmb_pdu::rpc::ShareInfo1;
+#[cfg(feature = "kdc-proxy")]
+pub use kdc_proxy::{KdcNetworkClient, KdcProxyOptions};
 pub use oplock::{Break, Caching};
 pub use tree::{DurableHandle, OpenOptions, Tree, Watcher};
 
