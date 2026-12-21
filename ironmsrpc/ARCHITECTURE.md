@@ -147,7 +147,16 @@ only speaks TCP and UDP.
   (`streams`) reach it as `Event::StreamStart` and `Event::StreamPart` (sans-I/O `ServerConnection`, through
   `set_streaming`); the driver runs `call_streaming` on a blocking thread, with channels of 8 parts each way,
   and sends the response fragments as the service writes them (`start_response`, `response_part`,
-  `finish_response`). PDUs of other calls wait until the streaming call ends.
+  `finish_response`). PDUs of other calls wait until the streaming call ends. `PipeServer` (sans I/O, its
+  `write` cannot wait) runs a streaming call on a thread of its own, fed through an unbounded channel, and
+  collects what it writes into a shared outbox that `next_message` and each `write` turn into fragments; the
+  write of the last request fragment joins the thread, so that the whole response is queued when a waiting
+  pipe READ is retried.
+- The re-originating proxy has every request streamed by its `ServerConnection`. A call whose stub the filter
+  wants is held until its end and made whole, as before; the others go to the server as they come
+  (`RpcClient::start_call` on the outbound association), their response back fragment by fragment
+  (`start_response`, `response_part`). A denied streamed call reads the rest of its request and faults; one the
+  client orphans is dropped on the outbound side too (finished empty and abandoned).
 - `http::HttpTransport` is RPC over HTTP v2: the OUT channel is the reading half, the IN channel the writing
   half. Through a proxy it sends `RPC_OUT_DATA` with CONN/A1 and `RPC_IN_DATA` with CONN/B1, then reads the
   HTTP 200, CONN/A3 and CONN/C2; `direct` plays the proxies' part toward the server's `ncacn_http` endpoint

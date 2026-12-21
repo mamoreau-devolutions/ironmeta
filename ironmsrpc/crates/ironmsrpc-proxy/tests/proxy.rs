@@ -37,6 +37,11 @@ const OP_WHOAMI: u16 = 1;
 const OP_DENIED: u16 = 7;
 /// The filter holds its stub and rewrites `secret` into `public`.
 const OP_REWRITTEN: u16 = 8;
+/// Streams on the server: the request is echoed part by part.
+const OP_STREAM: u16 = 9;
+
+/// The streaming echo got the first part of a request.
+static STREAM_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Echoes stubs and names the client; counts the calls it serves.
 struct Echo {
@@ -52,10 +57,36 @@ impl Service for Echo {
     fn call(&self, call: &CallInfo<'_>, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         match opnum {
-            OP_ECHO | OP_DENIED | OP_REWRITTEN => Ok(stub.to_vec()),
+            OP_ECHO | OP_DENIED | OP_REWRITTEN | OP_STREAM => Ok(stub.to_vec()),
             OP_WHOAMI => Ok(call.client.unwrap_or_default().as_bytes().to_vec()),
             _ => Err(status::NCA_S_OP_RNG_ERROR),
         }
+    }
+
+    fn streams(&self, opnum: u16) -> bool {
+        opnum == OP_STREAM
+    }
+
+    fn call_streaming(
+        &self,
+        _call: &CallInfo<'_>,
+        _opnum: u16,
+        input: &mut ironmsrpc_server::StubInput,
+        output: &mut ironmsrpc_server::StubOutput,
+    ) -> Result<(), u32> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut parts = Vec::new();
+        for part in input {
+            STREAM_STARTED.store(true, Ordering::SeqCst);
+            parts.push(part);
+        }
+        // [in] pipes are read before [out] pipes are written, as a DCE server does.
+        for part in parts {
+            if !output.send(part) {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -77,7 +108,7 @@ impl Filter for TestFilter {
     }
 
     fn wants_stub(&mut self, request: &RequestInfo) -> bool {
-        request.opnum == OP_REWRITTEN || request.opnum == OP_ECHO
+        request.opnum == OP_REWRITTEN || request.opnum == OP_ECHO || request.interface == Some(epm::EPM)
     }
 
     fn on_request(&mut self, request: &RequestInfo, stub: Option<&[u8]>) -> Verdict {
@@ -366,13 +397,49 @@ async fn reoriginate_with_injected_credentials() {
     let before = served.load(Ordering::SeqCst);
     assert!(is_denied(&rpc.call(&ECHO, OP_DENIED, None, b"x").await));
     assert_eq!(served.load(Ordering::SeqCst), before);
+
+    // A request whose stub the filter does not want streams to the server: the server has its first part
+    // before the client sends the rest. The response streams back.
+    let big: Vec<u8> = (0..120_000u32).map(|i| (i % 251) as u8).collect();
+    let mut call = rpc.start_call(&ECHO, OP_STREAM, None).await.unwrap();
+    call.send(&big[..30_000]).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !STREAM_STARTED.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the proxy forwards a streamed request before its end");
+    call.send(&big[30_000..]).await.unwrap();
+    let mut response = call.finish(b"").unwrap();
+    let mut echoed = Vec::new();
+    let mut parts = 0;
+    while let Some(part) = response.next().await.unwrap() {
+        echoed.extend_from_slice(&part);
+        parts += 1;
+    }
+    assert_eq!(echoed, big);
+    assert!(parts > 1);
+    drop(response);
+    // Abandoned halfway, then a call on the same connection.
+    {
+        let mut call = rpc.start_call(&ECHO, OP_STREAM, None).await.unwrap();
+        call.send(&big).await.unwrap();
+    }
+    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"after").await.unwrap(), b"after");
+    // A denied streamed call faults once the client has sent its request, which never reaches the server.
+    let before = served.load(Ordering::SeqCst);
+    let mut call = rpc.start_call(&ECHO, OP_DENIED, None).await.unwrap();
+    call.send(&big).await.unwrap();
+    assert!(is_denied(&call.finish(b"").unwrap().collect().await));
+    assert_eq!(served.load(Ordering::SeqCst), before);
     rpc.close().await.unwrap();
     let seen = filter.0.lock().unwrap();
-    assert!(
-        seen.requests
-            .iter()
-            .all(|(r, stub)| r.visibility == StubVisibility::Clear && stub.is_some())
-    );
+    // The filter gets the stubs it asks for, in the clear; the others stream past it.
+    assert!(seen.requests.iter().all(|(r, stub)| {
+        r.visibility == StubVisibility::Clear && stub.is_some() == matches!(r.opnum, OP_ECHO | OP_REWRITTEN)
+    }));
+    assert!(seen.requests.iter().any(|(r, _)| r.opnum == OP_STREAM));
 }
 
 fn env(name: &str) -> Option<String> {

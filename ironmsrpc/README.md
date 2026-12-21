@@ -92,8 +92,10 @@ one. They pass without doing anything unless configured:
 
 - Little-endian data representation only (which every Windows and Samba peer uses).
 - NDR: full pointers are encoded without aliasing. Pipes stream across fragments in both clients
-  (`RpcClient::start_call`, `AsyncRpcClient::start_call`) and in the test server's Tokio driver
-  (`Service::call_streaming`); the sans-I/O `PipeServer` and the proxy hand services whole requests.
+  (`RpcClient::start_call`, `AsyncRpcClient::start_call`), in the test server (`Service::call_streaming`, over
+  TCP, RPC over HTTP and the sans-I/O `PipeServer`) and through the re-originating proxy. A streaming call reads
+  its response only after sending its whole request, as DCE servers read `[in]` pipes before writing `[out]`
+  ones: a service that writes early can stall a client whose request outgrows the buffers on the way.
 - No connectionless (`ncadg_*`) PDUs: only Windows Server 2003 and earlier serve them ([MS-RPCE] 2.2.3).
 - The test server removes a verification trailer from the stub, but not the 0 to 3 bytes of alignment padding
   before it (only unmarshaling would tell them from the stub data, and NDR ignores them).

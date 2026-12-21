@@ -7,23 +7,27 @@
 //! - [`reoriginate`]: terminates the client's association on the proxy (an ironmsrpc-server
 //!   [`ServerConnection`], authenticating the client or not) and makes each allowed call again on an
 //!   association the proxy opened to the server with its own credentials (credential injection). The filter
-//!   sees every stub in the clear, whatever the authentication levels.
+//!   gets every stub it asks for ([`Filter::wants_stub`]) in the clear, whatever the authentication levels; the
+//!   other calls stream through, fragment by fragment, both ways.
 //! - [`reoriginate_streams`]: the same over a stream to the server that the caller opened (a gateway's), binding
 //!   the outbound association only once the client has authenticated and makes its first call, with the
 //!   interfaces it bound: the proxy need not know them in advance.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_pdu::SyntaxId;
-use ironmsrpc_server::{ConnectionConfig, Event, ServerConnection};
+use ironmsrpc_server::{ConnectionConfig, Event, IncomingCall, ServerConnection};
 use ironmsrpc_tokio::connector::Binder;
-use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, Transport, TransportReader, TransportWriter};
+use ironmsrpc_tokio::{
+    Error, RpcClient, StreamTransport, StreamingResponse, Transport, TransportReader, TransportWriter,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 
 use crate::filter::{Filter, RequestInfo, StubVisibility, Verdict};
-use crate::relay::{Output, Relay};
+use crate::relay::{MAX_HELD_STUB, Output, Relay};
 
 /// Why a proxied connection ended.
 #[derive(Debug)]
@@ -247,81 +251,325 @@ where
         inbound.syntaxes = vec![NdrSyntax::Ndr20];
     }
     let mut connection = ServerConnection::new(Arc::new(inbound), 0x5150);
+    // Every request comes fragment by fragment: one whose stub the filter does not want streams to the server.
+    connection.set_streaming(Arc::new(|_, _| true));
     let (mut reader, mut writer) = client.split();
+    let mut pending = VecDeque::new();
+    let mut inbound = Inbound {
+        connection: &mut connection,
+        reader: &mut reader,
+        pending: &mut pending,
+    };
     loop {
-        let pdu = match reader.receive().await {
-            Ok(pdu) => pdu,
-            Err(Error::Closed) => return Ok(()),
-            Err(error) => return Err(error.into()),
+        let event = match inbound.pending.pop_front() {
+            Some(event) => event,
+            None => {
+                let pdu = match inbound.reader.receive().await {
+                    Ok(pdu) => pdu,
+                    Err(Error::Closed) => return Ok(()),
+                    Err(error) => return Err(error.into()),
+                };
+                let events = inbound
+                    .connection
+                    .receive(&pdu)
+                    .map_err(|e| ProxyError::Protocol(e.to_string()))?;
+                inbound.pending.extend(events);
+                continue;
+            }
         };
-        let events = connection
-            .receive(&pdu)
-            .map_err(|e| ProxyError::Protocol(e.to_string()))?;
-        for event in events {
-            match event {
-                Event::Send(pdu) => writer.send(&pdu).await?,
-                Event::Close => {
-                    let _ = writer.close().await;
-                    return Ok(());
-                }
-                Event::Call(call) => {
-                    let info = RequestInfo {
-                        call_id: call.call_id,
-                        context_id: call.context.context_id,
-                        interface: Some(call.context.interface),
-                        syntax: Some(call.context.syntax),
-                        opnum: call.opnum,
-                        object: call.object,
-                        auth_level: connection.auth_level(),
-                        // The proxy terminated the association: the stub is in the clear.
-                        visibility: StubVisibility::Clear,
-                    };
-                    let stub = match filter.on_request(&info, Some(&call.stub)) {
-                        Verdict::Allow => Ok(call.stub.clone()),
-                        Verdict::Rewrite(stub) => Ok(stub),
-                        Verdict::Deny(status) => Err(status),
-                    };
-                    let result = match stub {
-                        Ok(stub) => {
-                            let mut interfaces: Vec<SyntaxId> = Vec::new();
-                            for context in connection.contexts() {
-                                if !interfaces.contains(&context.interface) {
-                                    interfaces.push(context.interface);
+        let (call, stub, streamed) = match event {
+            Event::Send(pdu) => {
+                writer.send(&pdu).await?;
+                continue;
+            }
+            Event::Close => {
+                let _ = writer.close().await;
+                return Ok(());
+            }
+            Event::Call(call) => {
+                let stub = call.stub.clone();
+                (call, stub, None)
+            }
+            Event::StreamStart { call, last } => {
+                let info = inbound.info(&call);
+                if filter.wants_stub(&info) {
+                    // Held until its end, for the filter.
+                    let mut stub = call.stub.clone();
+                    let mut done = last;
+                    while !done {
+                        match inbound.next_part(call.call_id).await? {
+                            Part::Data(part, last) => {
+                                if stub.len() + part.len() > MAX_HELD_STUB {
+                                    return Err(ProxyError::Protocol("request too large".to_owned()));
                                 }
+                                stub.extend_from_slice(&part);
+                                done = last;
                             }
-                            match outbound.association(&interfaces).await {
-                                Ok(association) => {
-                                    forward(association, &call.context.interface, call.context.syntax, &info, &stub)
-                                        .await
-                                }
-                                Err(status) => Err(status),
-                            }
+                            Part::Aborted => break,
+                            Part::Closed => return Ok(()),
                         }
-                        Err(status) => Err(status),
-                    };
-                    filter.on_response(&info, result.as_ref().map(|s| Some(s.as_slice())).map_err(|s| *s));
-                    let fragments = connection
-                        .respond(&call, result)
+                    }
+                    if !done {
+                        continue;
+                    }
+                    (call, stub, None)
+                } else {
+                    let stub = call.stub.clone();
+                    (call, stub, Some(last))
+                }
+            }
+            // Parts of a call that ended.
+            Event::StreamPart { .. } | Event::StreamAborted { .. } => continue,
+        };
+        let info = inbound.info(&call);
+        let verdict = filter.on_request(&info, streamed.is_none().then_some(stub.as_slice()));
+        let mut interfaces: Vec<SyntaxId> = Vec::new();
+        for context in inbound.connection.contexts() {
+            if !interfaces.contains(&context.interface) {
+                interfaces.push(context.interface);
+            }
+        }
+        let Some(last) = streamed else {
+            let stub = match verdict {
+                Verdict::Allow => Ok(stub),
+                Verdict::Rewrite(stub) => Ok(stub),
+                Verdict::Deny(status) => Err(status),
+            };
+            let result = match stub {
+                Ok(stub) => match outbound.association(&interfaces).await {
+                    Ok(association) => {
+                        forward(association, &call.context.interface, call.context.syntax, &info, &stub).await
+                    }
+                    Err(status) => Err(status),
+                },
+                Err(status) => Err(status),
+            };
+            filter.on_response(&info, result.as_ref().map(|s| Some(s.as_slice())).map_err(|s| *s));
+            let fragments = inbound
+                .connection
+                .respond(&call, result)
+                .map_err(|e| ProxyError::Protocol(e.to_string()))?;
+            for fragment in fragments {
+                writer.send(&fragment).await?;
+            }
+            continue;
+        };
+        let denied = match verdict {
+            Verdict::Allow => None,
+            Verdict::Deny(status) => Some(status),
+            Verdict::Rewrite(_) => {
+                tracing::warn!(opnum = info.opnum, "a streamed request cannot be rewritten: denied");
+                Some(ironmsrpc_pdu::status::ERROR_ACCESS_DENIED)
+            }
+        };
+        let association = match denied {
+            None => outbound.association(&interfaces).await,
+            Some(status) => Err(status),
+        };
+        let result = match association {
+            Ok(association) => inbound.stream(association, &call, last, &mut writer).await?,
+            Err(status) => match inbound.skip(call.call_id, last).await? {
+                Part::Closed => return Ok(()),
+                Part::Aborted => None,
+                Part::Data(..) => {
+                    let fragments = inbound
+                        .connection
+                        .fault_fragments(call.call_id, call.context.context_id, status)
                         .map_err(|e| ProxyError::Protocol(e.to_string()))?;
                     for fragment in fragments {
                         writer.send(&fragment).await?;
                     }
+                    Some(Err(status))
                 }
-                // The proxy's connections do not stream calls: each request is forwarded whole.
-                Event::StreamStart { .. } | Event::StreamPart { .. } | Event::StreamAborted { .. } => {}
-            }
+            },
+        };
+        match result {
+            Some(result) => filter.on_response(&info, result.map(|()| None)),
+            None => tracing::debug!(call_id = call.call_id, "the client abandoned a streamed call"),
         }
     }
 }
 
-/// Makes a call on the outbound association: its response stub, or a fault status for the client.
-async fn forward<S: Transport>(
+/// What the proxy reads of the client's side of a terminated association.
+struct Inbound<'a, R> {
+    connection: &'a mut ServerConnection,
+    reader: &'a mut R,
+    /// Events read, not handled yet (those of other calls, while one streams).
+    pending: &'a mut VecDeque<Event>,
+}
+
+/// The next piece of a streamed request.
+enum Part {
+    /// Stub data; `true` for the last.
+    Data(Vec<u8>, bool),
+    /// The client orphaned the call.
+    Aborted,
+    /// The client closed the connection.
+    Closed,
+}
+
+impl<R: TransportReader> Inbound<'_, R> {
+    fn info(&self, call: &IncomingCall) -> RequestInfo {
+        RequestInfo {
+            call_id: call.call_id,
+            context_id: call.context.context_id,
+            interface: Some(call.context.interface),
+            syntax: Some(call.context.syntax),
+            opnum: call.opnum,
+            object: call.object,
+            auth_level: self.connection.auth_level(),
+            // The proxy terminated the association: the stub is in the clear.
+            visibility: StubVisibility::Clear,
+        }
+    }
+
+    /// Reads the client until the next piece of call `call_id`, keeping the events of the others for later.
+    async fn next_part(&mut self, call_id: u32) -> Result<Part, ProxyError> {
+        loop {
+            let pdu = match self.reader.receive().await {
+                Ok(pdu) => pdu,
+                Err(Error::Closed) => return Ok(Part::Closed),
+                Err(error) => return Err(error.into()),
+            };
+            let events = self
+                .connection
+                .receive(&pdu)
+                .map_err(|e| ProxyError::Protocol(e.to_string()))?;
+            let mut part = None;
+            for event in events {
+                match event {
+                    Event::StreamPart {
+                        call_id: id,
+                        stub,
+                        last,
+                    } if id == call_id && part.is_none() => {
+                        part = Some(Part::Data(stub, last));
+                    }
+                    Event::StreamAborted { call_id: id } if id == call_id && part.is_none() => {
+                        part = Some(Part::Aborted);
+                    }
+                    other => self.pending.push_back(other),
+                }
+            }
+            if let Some(part) = part {
+                return Ok(part);
+            }
+        }
+    }
+
+    /// Reads the rest of a request that goes nowhere: `Part::Data` once it ended.
+    async fn skip(&mut self, call_id: u32, mut last: bool) -> Result<Part, ProxyError> {
+        while !last {
+            match self.next_part(call_id).await? {
+                Part::Data(_, l) => last = l,
+                other => return Ok(other),
+            }
+        }
+        Ok(Part::Data(Vec::new(), true))
+    }
+
+    /// Streams a call to the server and its response back: `None` if the client abandoned it, else how it ended.
+    async fn stream<S: Transport, W: TransportWriter>(
+        &mut self,
+        outbound: &RpcClient<S>,
+        call: &IncomingCall,
+        last: bool,
+        writer: &mut W,
+    ) -> Result<Option<Result<(), u32>>, ProxyError> {
+        let interface = call.context.interface;
+        let status = match outbound_context(outbound, &interface, call.context.syntax).await {
+            Ok(()) => match outbound.start_call(&interface, call.opnum, call.object).await {
+                Ok(mut request) => {
+                    let mut sent = request.send(&call.stub).await;
+                    let mut done = last;
+                    while !done {
+                        match self.next_part(call.call_id).await? {
+                            Part::Data(stub, l) => {
+                                done = l;
+                                if sent.is_ok() {
+                                    sent = request.send(&stub).await;
+                                }
+                            }
+                            // Dropped, the outbound call is abandoned too.
+                            Part::Aborted => return Ok(None),
+                            Part::Closed => return Err(ProxyError::Transport(Error::Closed)),
+                        }
+                    }
+                    match sent.and_then(|()| request.finish(&[])) {
+                        Ok(response) => return self.relay_response(response, call, writer).await.map(Some),
+                        Err(error) => outbound_status(&error),
+                    }
+                }
+                Err(error) => outbound_status(&error),
+            },
+            Err(status) => status,
+        };
+        match self.skip(call.call_id, last).await? {
+            Part::Aborted => return Ok(None),
+            Part::Closed => return Err(ProxyError::Transport(Error::Closed)),
+            Part::Data(..) => {}
+        }
+        let fragments = self
+            .connection
+            .fault_fragments(call.call_id, call.context.context_id, status)
+            .map_err(|e| ProxyError::Protocol(e.to_string()))?;
+        for fragment in fragments {
+            writer.send(&fragment).await?;
+        }
+        Ok(Some(Err(status)))
+    }
+
+    /// Sends the response of a streamed call to the client as its fragments come from the server.
+    async fn relay_response<S: Transport, W: TransportWriter>(
+        &mut self,
+        mut response: StreamingResponse<'_, S>,
+        call: &IncomingCall,
+        writer: &mut W,
+    ) -> Result<Result<(), u32>, ProxyError> {
+        let protocol = |e: ironmsrpc_server::ServerError| ProxyError::Protocol(e.to_string());
+        let mut stream = self.connection.start_response(call);
+        let (fragments, result) = loop {
+            match response.next().await {
+                Ok(Some(part)) => {
+                    for fragment in self.connection.response_part(&mut stream, &part).map_err(protocol)? {
+                        writer.send(&fragment).await?;
+                    }
+                }
+                Ok(None) => break (self.connection.finish_response(stream, &[]).map_err(protocol)?, Ok(())),
+                Err(error) => {
+                    let status = outbound_status(&error);
+                    let fragments = self
+                        .connection
+                        .fault_fragments(call.call_id, call.context.context_id, status)
+                        .map_err(protocol)?;
+                    break (fragments, Err(status));
+                }
+            }
+        };
+        for fragment in fragments {
+            writer.send(&fragment).await?;
+        }
+        Ok(result)
+    }
+}
+
+/// The fault for the client of an outbound call that failed.
+fn outbound_status(error: &Error) -> u32 {
+    match error {
+        Error::Fault { status, .. } => *status,
+        error => {
+            tracing::debug!(%error, "the outbound call failed");
+            ironmsrpc_pdu::status::NCA_S_FAULT_UNSPEC
+        }
+    }
+}
+
+/// Makes sure the outbound association has a context for `interface`, in the client's transfer syntax.
+async fn outbound_context<S: Transport>(
     outbound: &RpcClient<S>,
     interface: &SyntaxId,
     syntax: NdrSyntax,
-    info: &RequestInfo,
-    stub: &[u8],
-) -> Result<Vec<u8>, u32> {
+) -> Result<(), u32> {
     let context = match outbound.context(interface) {
         Ok(context) => context,
         Err(_) => match outbound.alter_context(*interface, syntax == NdrSyntax::Ndr64).await {
@@ -336,6 +584,18 @@ async fn forward<S: Transport>(
         tracing::warn!(?syntax, outbound = ?context.syntax, "the two associations use different transfer syntaxes");
         return Err(ironmsrpc_pdu::status::NCA_S_UNSUPPORTED_TYPE);
     }
+    Ok(())
+}
+
+/// Makes a call on the outbound association: its response stub, or a fault status for the client.
+async fn forward<S: Transport>(
+    outbound: &RpcClient<S>,
+    interface: &SyntaxId,
+    syntax: NdrSyntax,
+    info: &RequestInfo,
+    stub: &[u8],
+) -> Result<Vec<u8>, u32> {
+    outbound_context(outbound, interface, syntax).await?;
     match outbound.call(interface, info.opnum, info.object, stub).await {
         Ok(response) => Ok(response),
         Err(Error::Fault { status, .. }) => Err(status),

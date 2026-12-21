@@ -20,7 +20,9 @@ An MS-RPC server for testing clients without a Windows machine ([C706], [MS-RPCE
 - `epm::EndpointMapper`: `ept_map` for the endpoints registered with it;
 - `PipeEndpoint` and `PipeServer`: the server end of a named pipe, sans I/O. An SMB server hands each open's
   `PipeServer` what the client wrote (whole PDUs or pieces of them) and sends back its messages, one per PDU;
-  ironsmb-server's `PipeHandler` has that shape;
+  ironsmb-server's `PipeHandler` has that shape. With the `tokio` feature, streaming operations run on a thread
+  of their own as their request is written, and the write of the request's last fragment returns once the
+  whole response is queued (a pipe READ that waits is answered only after a write);
 - `dcom::DcomServer`: a DCOM object resolver and object exporter on the same server. It activates the
   `ComClass`es registered with it (`RemoteCreateInstance`), answers `ResolveOxid2`, `SimplePing`, `ComplexPing`
   and `ServerAlive`, `IRemUnknown` and `IRemUnknown2` (`RemQueryInterface`, `RemAddRef`, `RemRelease`), and

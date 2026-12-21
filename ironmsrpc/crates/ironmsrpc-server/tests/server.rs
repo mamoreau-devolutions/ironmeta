@@ -445,7 +445,7 @@ async fn abandoned_calls() {
     let big: Vec<u8> = (0..50_000u32).map(|i| (i % 241) as u8).collect();
     for _ in 0..3 {
         let slow = tokio::time::timeout(Duration::from_millis(50), rpc.call(&ECHO, OP_SLOW, None, &big)).await;
-        assert!(slow.is_err(), "the slow call answered in time");
+        assert!(slow.is_err(), "the slow call answered in time: {slow:?}");
         assert_eq!(rpc.association().outstanding_calls(), 0);
         // Dropped before its first poll ended: written whole all the same.
         assert!(poll_once(rpc.call(&ECHO, OP_ECHO, None, &big)).await.is_none());

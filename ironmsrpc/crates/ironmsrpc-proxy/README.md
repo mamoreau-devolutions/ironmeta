@@ -71,7 +71,10 @@ answers the denied call with a fault, waits for its last fragment, then asks to 
 When the stubs are sealed, or the proxy should authenticate to the server itself (credential injection),
 `reoriginate` terminates the client's association on the proxy with ironmsrpc-server (authenticating the
 client with an `Authenticator`, or not at all) and makes each allowed call again on an association the proxy
-opened with its own credentials. The filter sees every stub in the clear and may rewrite any of them. The stubs
+opened with its own credentials. The filter gets in the clear every stub it asks for (`wants_stub`) and may
+rewrite it; the other calls stream through, each fragment of the request forwarded as it comes (through the
+outbound association's `start_call`) and each fragment of the response returned as it comes, so a call with
+pipes goes through without being held whole (their `on_request` and `on_response` get no stub). The stubs
 are forwarded as they are, so both associations use the same transfer syntax (NDR20 by default); context handles
 stay valid because each client connection gets its own outbound association. The outbound side takes any sspi network
 client, so a gateway can reach the KDC through a KDC proxy: the live test has the client authenticate to the

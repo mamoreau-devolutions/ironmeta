@@ -7,6 +7,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::connection::{ConnectionConfig, Event, ServerConnection};
 use crate::service::{CallInfo, Services};
+#[cfg(feature = "tokio")]
+use crate::{
+    connection::{IncomingCall, ResponseStream},
+    service::{InputParts, Outbox, OutputParts, StubInput, StubOutput},
+};
 
 /// The offset and size of `frag_length` in the common PDU header.
 const FRAG_LENGTH: core::ops::Range<usize> = 8..10;
@@ -52,12 +57,35 @@ impl PipeEndpoint {
 /// [`PipeServer::write`] takes the bytes of a WRITE (or the input of `FSCTL_PIPE_TRANSCEIVE`), which may hold part
 /// of a PDU or several; [`PipeServer::next_message`] returns the PDUs to send back, each as one pipe message.
 /// The calls run synchronously, inside `write`. ironsmb-server's `PipeHandler` has this shape.
+///
+/// With the `tokio` feature, operations a service marks as streaming ([`Service::streams`](crate::Service::streams))
+/// run on a thread of their own from their first request fragment: `call_streaming` reads the request as the
+/// client writes it, and what it writes before the end of the request comes out of
+/// [`next_message`](Self::next_message) (the client reads while it writes). The write of the request's last
+/// fragment returns once the call is done, its whole response queued, since a pipe READ waiting for a message
+/// is only answered after a write. Other calls wait until it ends.
 pub struct PipeServer {
     connection: ServerConnection,
     services: Services,
     input: Vec<u8>,
     output: VecDeque<Vec<u8>>,
     closed: bool,
+    #[cfg(feature = "tokio")]
+    stream: Option<PipeStream>,
+    /// Events of other calls, while a call streams.
+    #[cfg(feature = "tokio")]
+    waiting: VecDeque<Event>,
+}
+
+/// A streaming call of a pipe.
+#[cfg(feature = "tokio")]
+struct PipeStream {
+    call: IncomingCall,
+    input: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    received: usize,
+    outbox: Arc<std::sync::Mutex<Outbox>>,
+    response: ResponseStream,
+    worker: std::thread::JoinHandle<Result<(), u32>>,
 }
 
 impl core::fmt::Debug for PipeServer {
@@ -79,7 +107,26 @@ impl PipeServer {
             input: Vec::new(),
             output: VecDeque::new(),
             closed: false,
+            #[cfg(feature = "tokio")]
+            stream: None,
+            #[cfg(feature = "tokio")]
+            waiting: VecDeque::new(),
         }
+        .streaming()
+    }
+
+    #[cfg(feature = "tokio")]
+    fn streaming(mut self) -> Self {
+        let services = self.services.clone();
+        self.connection.set_streaming(Arc::new(move |interface, opnum| {
+            services.find(interface).is_some_and(|s| s.streams(opnum))
+        }));
+        self
+    }
+
+    #[cfg(not(feature = "tokio"))]
+    fn streaming(self) -> Self {
+        self
     }
 
     /// Whether the association ended (a protocol error, or the server closed it); later writes are ignored.
@@ -105,6 +152,13 @@ impl PipeServer {
 
     /// The next PDU for the client, if one is ready.
     pub fn next_message(&mut self) -> Option<Vec<u8>> {
+        #[cfg(feature = "tokio")]
+        if self.output.is_empty()
+            && let Err(error) = self.drain_stream()
+        {
+            tracing::debug!(%error, "named pipe association ended");
+            self.closed = true;
+        }
         self.output.pop_front()
     }
 
@@ -122,7 +176,41 @@ impl PipeServer {
     }
 
     fn handle(&mut self, pdu: &[u8]) -> crate::ServerResult<()> {
-        for event in self.connection.receive(pdu)? {
+        let events = self.connection.receive(pdu)?;
+        #[cfg(feature = "tokio")]
+        let events = {
+            let mut others = Vec::new();
+            for event in events {
+                match event {
+                    Event::StreamStart { call, last } => self.start_stream(call, last)?,
+                    Event::StreamPart { call_id, stub, last }
+                        if self.stream.as_ref().is_some_and(|s| s.call.call_id == call_id) =>
+                    {
+                        self.stream_part(stub, last)?;
+                    }
+                    Event::StreamAborted { call_id }
+                        if self.stream.as_ref().is_some_and(|s| s.call.call_id == call_id) =>
+                    {
+                        self.abort_stream();
+                    }
+                    // Parts of a call that ended.
+                    Event::StreamPart { .. } | Event::StreamAborted { .. } => {}
+                    other if self.stream.is_some() => self.waiting.push_back(other),
+                    other => others.push(other),
+                }
+            }
+            if self.stream.is_some() {
+                self.drain_stream()?;
+            } else {
+                others.extend(self.waiting.drain(..));
+            }
+            others
+        };
+        self.run(events)
+    }
+
+    fn run(&mut self, events: Vec<Event>) -> crate::ServerResult<()> {
+        for event in events {
             match event {
                 Event::Send(pdu) => self.output.push_back(pdu),
                 Event::Close => {
@@ -144,10 +232,142 @@ impl PipeServer {
                         .dispatch(&call.context.interface, &info, call.opnum, &call.stub);
                     self.output.extend(self.connection.respond(&call, result)?);
                 }
-                // Calls stream only on connections that ask for it (the Tokio driver).
+                // Handled before (with the `tokio` feature), or never sent.
                 Event::StreamStart { .. } | Event::StreamPart { .. } | Event::StreamAborted { .. } => {}
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl PipeServer {
+    fn start_stream(&mut self, call: IncomingCall, last: bool) -> crate::ServerResult<()> {
+        let Some(service) = self.services.find(&call.context.interface).cloned() else {
+            let fragments = self
+                .connection
+                .respond(&call, Err(ironmsrpc_pdu::status::NCA_S_UNK_IF))?;
+            self.output.extend(fragments);
+            return Ok(());
+        };
+        let (input, parts) = tokio::sync::mpsc::unbounded_channel();
+        let outbox = Arc::new(std::sync::Mutex::new(Outbox::default()));
+        let client = self.connection.client_name();
+        let auth_level = self.connection.auth_level();
+        let (call_id, syntax, object, opnum) = (call.call_id, call.context.syntax, call.object, call.opnum);
+        let shared = Arc::clone(&outbox);
+        let worker = std::thread::Builder::new()
+            .name("ironmsrpc-pipe-call".to_owned())
+            .spawn(move || {
+                let info = CallInfo {
+                    call_id,
+                    syntax,
+                    object,
+                    client: client.as_deref(),
+                    auth_level,
+                    verified: false,
+                };
+                service.call_streaming(
+                    &info,
+                    opnum,
+                    &mut StubInput {
+                        parts: InputParts::Unbounded(parts),
+                    },
+                    &mut StubOutput {
+                        parts: OutputParts::Shared(shared),
+                    },
+                )
+            })
+            .map_err(|e| crate::ServerError::protocol(format!("cannot start a streaming call: {e}")))?;
+        let response = self.connection.start_response(&call);
+        let first = call.stub.clone();
+        self.stream = Some(PipeStream {
+            call,
+            input: Some(input),
+            received: 0,
+            outbox,
+            response,
+            worker,
+        });
+        self.stream_part(first, last)
+    }
+
+    fn stream_part(&mut self, stub: Vec<u8>, last: bool) -> crate::ServerResult<()> {
+        let Some(stream) = self.stream.as_mut() else {
+            return Ok(());
+        };
+        stream.received += stub.len();
+        if stream.received > ironmsrpc_connector::MAX_STUB_SIZE {
+            return Err(crate::ServerError::protocol("request too large"));
+        }
+        if let Some(input) = &stream.input {
+            // An error: the service stopped reading.
+            let _ = input.send(stub);
+        }
+        if last {
+            stream.input = None;
+            self.finish_stream()?;
+        }
+        Ok(())
+    }
+
+    /// Turns what the streaming call wrote so far into response fragments.
+    fn drain_stream(&mut self) -> crate::ServerResult<()> {
+        let Some(stream) = self.stream.as_mut() else {
+            return Ok(());
+        };
+        let parts: Vec<Vec<u8>> = {
+            let mut outbox = stream.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            outbox.parts.drain(..).collect()
+        };
+        for part in parts {
+            let fragments = self.connection.response_part(&mut stream.response, &part)?;
+            self.output.extend(fragments);
+        }
+        Ok(())
+    }
+
+    /// Waits for the end of the streaming call, after the last fragment of its request, and queues the rest of its
+    /// response, then the calls that waited.
+    fn finish_stream(&mut self) -> crate::ServerResult<()> {
+        let Some(stream) = self.stream.take() else {
+            return Ok(());
+        };
+        let result = stream
+            .worker
+            .join()
+            .unwrap_or(Err(ironmsrpc_pdu::status::NCA_S_FAULT_UNSPEC));
+        let mut response = stream.response;
+        let parts: Vec<Vec<u8>> = {
+            let mut outbox = stream.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            outbox.parts.drain(..).collect()
+        };
+        let fragments = match result {
+            Ok(()) => {
+                for part in parts {
+                    let fragments = self.connection.response_part(&mut response, &part)?;
+                    self.output.extend(fragments);
+                }
+                self.connection.finish_response(response, &[])?
+            }
+            Err(status) => {
+                self.connection
+                    .fault_fragments(stream.call.call_id, stream.call.context.context_id, status)?
+            }
+        };
+        self.output.extend(fragments);
+        let waiting: Vec<Event> = self.waiting.drain(..).collect();
+        self.run(waiting)
+    }
+
+    /// The client orphaned the streaming call: its thread ends on its own, unanswered.
+    fn abort_stream(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            stream
+                .outbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .closed = true;
+        }
     }
 }

@@ -59,14 +59,26 @@ pub trait Service: Send + Sync {
 /// multiples of 8 but for the last, as the client cut them: decode with `ironmsrpc_ndr::StreamDecoder`).
 #[derive(Debug)]
 pub struct StubInput {
-    pub(crate) parts: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    pub(crate) parts: InputParts,
+}
+
+#[cfg(feature = "tokio")]
+#[derive(Debug)]
+pub(crate) enum InputParts {
+    /// From the Tokio driver, which waits when the service does not keep up.
+    Bounded(tokio::sync::mpsc::Receiver<Vec<u8>>),
+    /// From a [`PipeServer`](crate::PipeServer), whose writes cannot wait.
+    Unbounded(tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>),
 }
 
 #[cfg(feature = "tokio")]
 impl StubInput {
     /// Whether the client sent all of the request (what is left of it may still wait to be read).
     pub fn request_complete(&self) -> bool {
-        self.parts.is_closed()
+        match &self.parts {
+            InputParts::Bounded(parts) => parts.is_closed(),
+            InputParts::Unbounded(parts) => parts.is_closed(),
+        }
     }
 }
 
@@ -76,7 +88,10 @@ impl Iterator for StubInput {
 
     /// The next part, `None` after the last one (or when the client abandoned the call).
     fn next(&mut self) -> Option<Vec<u8>> {
-        self.parts.blocking_recv()
+        match &mut self.parts {
+            InputParts::Bounded(parts) => parts.blocking_recv(),
+            InputParts::Unbounded(parts) => parts.blocking_recv(),
+        }
     }
 }
 
@@ -84,7 +99,25 @@ impl Iterator for StubInput {
 /// The response stub data of a streaming call, sent as it is written.
 #[derive(Debug)]
 pub struct StubOutput {
-    pub(crate) parts: tokio::sync::mpsc::Sender<Vec<u8>>,
+    pub(crate) parts: OutputParts,
+}
+
+#[cfg(feature = "tokio")]
+#[derive(Debug)]
+pub(crate) enum OutputParts {
+    /// To the Tokio driver, which sends them as they come and makes the service wait when the client lags.
+    Bounded(tokio::sync::mpsc::Sender<Vec<u8>>),
+    /// To a [`PipeServer`](crate::PipeServer), which hands them out as the client reads.
+    Shared(Arc<std::sync::Mutex<Outbox>>),
+}
+
+/// What a streaming call of a [`PipeServer`](crate::PipeServer) wrote and the pipe has not taken yet.
+#[cfg(feature = "tokio")]
+#[derive(Debug, Default)]
+pub(crate) struct Outbox {
+    pub(crate) parts: std::collections::VecDeque<Vec<u8>>,
+    /// The call was abandoned: what it writes is dropped.
+    pub(crate) closed: bool,
 }
 
 #[cfg(feature = "tokio")]
@@ -92,7 +125,16 @@ impl StubOutput {
     /// Sends more of the response (cut with `NdrEncoder::take_written`, so that it keeps its alignment); `false`
     /// when the call ended (the client abandoned it): stop then.
     pub fn send(&mut self, stub: Vec<u8>) -> bool {
-        self.parts.blocking_send(stub).is_ok()
+        match &mut self.parts {
+            OutputParts::Bounded(parts) => parts.blocking_send(stub).is_ok(),
+            OutputParts::Shared(outbox) => {
+                let mut outbox = outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !outbox.closed {
+                    outbox.parts.push_back(stub);
+                }
+                !outbox.closed
+            }
+        }
     }
 }
 

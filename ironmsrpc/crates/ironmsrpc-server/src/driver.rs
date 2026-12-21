@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::connection::{ConnectionConfig, Event, IncomingCall, ServerConnection};
-use crate::service::{CallInfo, Services, StubInput, StubOutput};
+use crate::service::{CallInfo, InputParts, OutputParts, Services, StubInput, StubOutput};
 use crate::{ServerError, ServerResult};
 
 /// An RPC server: its services and how connections are bound.
@@ -65,7 +65,9 @@ impl Server {
     /// Serves the connections of `listener`, each on a task of its own, until accepting fails.
     pub async fn serve_tcp(&self, listener: TcpListener) -> std::io::Result<()> {
         loop {
-            let (tcp, peer) = listener.accept().await?;
+            let Some((tcp, peer)) = accept(&listener).await? else {
+                continue;
+            };
             let _ = tcp.set_nodelay(true);
             let server = self.clone();
             tokio::spawn(async move {
@@ -95,7 +97,9 @@ impl Server {
     pub async fn serve_http(&self, listener: TcpListener) -> std::io::Result<()> {
         let channels = HttpChannels::new();
         loop {
-            let (tcp, peer) = listener.accept().await?;
+            let Some((tcp, peer)) = accept(&listener).await? else {
+                continue;
+            };
             let _ = tcp.set_nodelay(true);
             let (server, channels) = (self.clone(), channels.clone());
             tokio::spawn(async move {
@@ -132,7 +136,9 @@ impl Server {
     /// [`spawn_local_rpc_proxy`](Self::spawn_local_rpc_proxy)), until accepting fails.
     pub async fn serve_rpc_proxy(&self, listener: TcpListener, channels: RpcProxyChannels) -> std::io::Result<()> {
         loop {
-            let (tcp, peer) = listener.accept().await?;
+            let Some((tcp, peer)) = accept(&listener).await? else {
+                continue;
+            };
             let _ = tcp.set_nodelay(true);
             let (server, channels) = (self.clone(), channels.clone());
             tokio::spawn(async move {
@@ -261,20 +267,29 @@ impl Server {
             service.call_streaming(
                 &info,
                 opnum,
-                &mut StubInput { parts: input },
-                &mut StubOutput { parts: output },
+                &mut StubInput {
+                    parts: InputParts::Bounded(input),
+                },
+                &mut StubOutput {
+                    parts: OutputParts::Bounded(output),
+                },
             )
         });
         let mut input_tx = Some(input_tx);
-        if let Some(tx) = &input_tx {
-            let _ = tx.send(call.stub.clone()).await;
-        }
-        if last {
-            input_tx = None;
-        }
+        // Request parts the service has not taken yet: they go to it while its output is sent, so that a service
+        // that writes before reading everything never waits on the driver while the driver waits on it.
+        let mut backlog: VecDeque<Vec<u8>> = VecDeque::from([call.stub.clone()]);
+        let mut request_done = last;
         let mut response = Some(connection.start_response(&call));
         let mut reading = true;
         loop {
+            if request_done && backlog.is_empty() {
+                input_tx = None;
+            }
+            let reserve = input_tx
+                .clone()
+                .filter(|_| !backlog.is_empty())
+                .map(mpsc::Sender::reserve_owned);
             tokio::select! {
                 part = output_rx.recv() => match part {
                     Some(part) => {
@@ -286,12 +301,27 @@ impl Server {
                     }
                     None => break,
                 },
-                pdu = incoming.recv(), if reading => {
+                permit = async { reserve.unwrap_or_else(|| unreachable!()).await }, if reserve.is_some() => match permit {
+                    Ok(permit) => {
+                        if let Some(part) = backlog.pop_front() {
+                            permit.send(part);
+                        }
+                    }
+                    // The service stopped reading.
+                    Err(_) => {
+                        input_tx = None;
+                        backlog.clear();
+                        request_done = true;
+                    }
+                },
+                pdu = incoming.recv(), if reading && backlog.len() < STREAM_BUFFER => {
                     let pdu = match pdu {
                         Some(Ok(pdu)) => pdu,
                         None | Some(Err(ironmsrpc_tokio::Error::Closed)) => {
                             reading = false;
                             input_tx = None;
+                            backlog.clear();
+                            request_done = true;
                             response = None;
                             continue;
                         }
@@ -299,17 +329,14 @@ impl Server {
                     };
                     for event in connection.receive(&pdu)? {
                         match event {
-                            Event::StreamPart { call_id: id, stub, last } if id == call_id => {
-                                if let Some(tx) = &input_tx {
-                                    // An error: the service stopped reading.
-                                    let _ = tx.send(stub).await;
-                                }
-                                if last {
-                                    input_tx = None;
-                                }
+                            Event::StreamPart { call_id: id, stub, last } if id == call_id && !request_done => {
+                                backlog.push_back(stub);
+                                request_done = last;
                             }
                             Event::StreamAborted { call_id: id } if id == call_id => {
                                 input_tx = None;
+                                backlog.clear();
+                                request_done = true;
                                 response = None;
                                 output_rx.close();
                             }
@@ -331,6 +358,26 @@ impl Server {
             }
         }
         Ok(!reading)
+    }
+}
+
+/// The next connection; `None` after an error about one client only (it reset the connection before it was
+/// accepted, as Windows reports), which ends no server.
+async fn accept(listener: &TcpListener) -> std::io::Result<Option<(tokio::net::TcpStream, SocketAddr)>> {
+    match listener.accept().await {
+        Ok(accepted) => Ok(Some(accepted)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::Interrupted
+            ) =>
+        {
+            tracing::debug!(%error, "a client left before it was accepted");
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 

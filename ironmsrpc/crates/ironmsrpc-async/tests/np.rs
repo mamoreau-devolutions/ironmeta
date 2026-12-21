@@ -8,6 +8,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::Compat;
 use ironmsrpc_async::connector::{AuthPackage, BindConfig, Binder, Credentials, KdcClient, SspiProvider};
@@ -16,7 +17,8 @@ use ironmsrpc_async::{AsyncRpcClient, Error};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
 use ironmsrpc_server::{
-    CallInfo, ConnectionConfig, PipeEndpoint, PipeServer, Service, Services, SspiAuthenticator, User as RpcUser,
+    CallInfo, ConnectionConfig, PipeEndpoint, PipeServer, Service, Services, SspiAuthenticator, StubInput, StubOutput,
+    User as RpcUser,
 };
 use ironsmb_server::{PipeFactory, PipeHandler, Server, ServerConfig, User as SmbUser};
 
@@ -37,7 +39,34 @@ impl Service for Echo {
             _ => Err(status::NCA_S_OP_RNG_ERROR),
         }
     }
+
+    fn streams(&self, opnum: u16) -> bool {
+        opnum == OP_STREAM
+    }
+
+    /// Echoes each part of the request as it comes.
+    fn call_streaming(
+        &self,
+        _call: &CallInfo<'_>,
+        _opnum: u16,
+        input: &mut StubInput,
+        output: &mut StubOutput,
+    ) -> Result<(), u32> {
+        for part in input.by_ref() {
+            STREAMED_PARTS.fetch_add(1, Ordering::Relaxed);
+            if !output.send(part) {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
+
+/// Streams: the request is echoed part by part.
+const OP_STREAM: u16 = 2;
+
+/// The parts of requests the streaming echo got.
+static STREAMED_PARTS: AtomicUsize = AtomicUsize::new(0);
 
 /// ironmsrpc-server's pipe endpoint as ironsmb-server's pipe handler.
 struct RpcPipe(PipeServer);
@@ -89,6 +118,25 @@ where
         Err(Error::Fault { status, .. }) => assert_eq!(status, status::NCA_S_OP_RNG_ERROR),
         other => panic!("an unknown opnum: {other:?}"),
     }
+
+    // A streaming call: the pipe server hands the service the request as it is written.
+    let big: Vec<u8> = (0..100_000u32).map(|i| u8::try_from(i % 251).unwrap()).collect();
+    let before = STREAMED_PARTS.load(Ordering::Relaxed);
+    let mut call = rpc.start_call(&ECHO, OP_STREAM, None).await.unwrap();
+    for piece in big.chunks(9000) {
+        call.send(piece).await.unwrap();
+    }
+    let echoed = call.finish(b"end").await.unwrap().collect().await.unwrap();
+    assert_eq!(echoed.len(), big.len() + 3);
+    assert_eq!(&echoed[..big.len()], &big[..]);
+    // Fragment by fragment, not whole.
+    assert!(STREAMED_PARTS.load(Ordering::Relaxed) - before > 10);
+    // Dropped halfway: the next call goes on.
+    {
+        let mut call = rpc.start_call(&ECHO, OP_STREAM, None).await.unwrap();
+        call.send(&big).await.unwrap();
+    }
+    assert_eq!(rpc.call(&ECHO, 0, None, b"next").await.unwrap(), b"next");
 }
 
 #[tokio::test(flavor = "multi_thread")]
