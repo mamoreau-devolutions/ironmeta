@@ -20,6 +20,9 @@ const STEERING_REQUESTS: &[&str] = &[
     "eow@openssh.com",
 ];
 
+const STREAMLOCAL_FORWARD: &str = "streamlocal-forward@openssh.com";
+const CANCEL_STREAMLOCAL_FORWARD: &str = "cancel-streamlocal-forward@openssh.com";
+
 /// Global requests with no effect on the server; a policy never refuses them.
 const HARMLESS_GLOBAL_REQUESTS: &[&str] = &["keepalive@openssh.com", "no-more-sessions@openssh.com"];
 
@@ -100,6 +103,7 @@ pub struct ProxyPolicy {
     agent_forwarding: bool,
     local_forwarding: Allow,
     remote_forwarding: Allow,
+    streamlocal: Allow,
     other: bool,
     sftp: SftpPolicy,
 }
@@ -118,6 +122,7 @@ impl ProxyPolicy {
             agent_forwarding: true,
             local_forwarding: Allow::All,
             remote_forwarding: Allow::All,
+            streamlocal: Allow::All,
             other: true,
             sftp: SftpPolicy::allow_all(),
         }
@@ -137,6 +142,7 @@ impl ProxyPolicy {
             agent_forwarding: false,
             local_forwarding: Allow::Nothing,
             remote_forwarding: Allow::Nothing,
+            streamlocal: Allow::Nothing,
             other: false,
             sftp: SftpPolicy::allow_all(),
         }
@@ -215,6 +221,15 @@ impl ProxyPolicy {
         self
     }
 
+    /// Unix socket forwarding: `direct-streamlocal@openssh.com` channels to sockets on the server, and
+    /// `streamlocal-forward@openssh.com` (with the `forwarded-streamlocal@openssh.com` channels that follow),
+    /// matched against the socket path.
+    #[must_use]
+    pub fn with_streamlocal_forwarding(mut self, socket_paths: Allow) -> Self {
+        self.streamlocal = socket_paths;
+        self
+    }
+
     /// Channel types, channel requests and global requests this policy does not name (`streamlocal`
     /// forwarding, vendor extensions, ...).
     #[must_use]
@@ -248,8 +263,10 @@ impl ProxyPolicy {
                 .local_forwarding
                 .allows(&format!("{host_to_connect}:{port_to_connect}")),
             ChannelType::ForwardedTcpip { .. } => self.remote_forwarding != Allow::Nothing,
+            ChannelType::DirectStreamlocal { socket_path } => self.streamlocal.allows(socket_path),
+            ChannelType::ForwardedStreamlocal { .. } => self.streamlocal != Allow::Nothing,
             ChannelType::Other { name, .. } if name == super::AGENT_CHANNEL => self.agent_forwarding,
-            ChannelType::Other { .. } => self.other,
+            _ => self.other,
         }
     }
 
@@ -282,6 +299,12 @@ impl ProxyPolicy {
                 .remote_forwarding
                 .allows(&format!("{address_to_bind}:{port_to_bind}")),
             GlobalRequestKind::CancelTcpipForward { .. } => true,
+            GlobalRequestKind::Other { name, data } if name == STREAMLOCAL_FORWARD => {
+                ironssh_pdu::ReadCursor::new(data)
+                    .read_utf8()
+                    .is_ok_and(|path| self.streamlocal.allows(path))
+            }
+            GlobalRequestKind::Other { name, .. } if name == CANCEL_STREAMLOCAL_FORWARD => true,
             GlobalRequestKind::Other { name, .. } => self.other || HARMLESS_GLOBAL_REQUESTS.contains(&name.as_str()),
         }
     }
@@ -733,5 +756,19 @@ mod tests {
         };
         assert!(!policy.allows_channel_request(&agent));
         assert!(ProxyPolicy::allow_all().allows_channel_request(&agent));
+
+        let docker = ProxyPolicy::deny_all().with_streamlocal_forwarding(Allow::only(["/var/run/docker.sock"]));
+        let socket = |path: &str| ChannelType::DirectStreamlocal {
+            socket_path: path.to_owned(),
+        };
+        assert!(docker.allows_channel_open(&socket("/var/run/docker.sock")));
+        assert!(!docker.allows_channel_open(&socket("/run/other.sock")));
+        assert!(!policy.allows_channel_open(&socket("/var/run/docker.sock")));
+        let bind = |path: &str| GlobalRequestKind::Other {
+            name: STREAMLOCAL_FORWARD.to_owned(),
+            data: [&(path.len() as u32).to_be_bytes()[..], path.as_bytes()].concat(),
+        };
+        assert!(docker.allows_global_request(&bind("/var/run/docker.sock")));
+        assert!(!docker.allows_global_request(&bind("/tmp/x")));
     }
 }

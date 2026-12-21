@@ -11,12 +11,15 @@ pub const CHANNEL_SESSION: &str = "session";
 pub const CHANNEL_X11: &str = "x11";
 pub const CHANNEL_FORWARDED_TCPIP: &str = "forwarded-tcpip";
 pub const CHANNEL_DIRECT_TCPIP: &str = "direct-tcpip";
+pub const CHANNEL_DIRECT_STREAMLOCAL: &str = "direct-streamlocal@openssh.com";
+pub const CHANNEL_FORWARDED_STREAMLOCAL: &str = "forwarded-streamlocal@openssh.com";
 
 /// `data_type_code` of `SSH_MSG_CHANNEL_EXTENDED_DATA` for standard error.
 pub const EXTENDED_DATA_STDERR: u32 = 1;
 
 /// The type of `SSH_MSG_CHANNEL_OPEN` and its type specific fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChannelType {
     /// `session`: a shell, a command or a subsystem.
     Session,
@@ -39,6 +42,12 @@ pub enum ChannelType {
         originator_address: String,
         originator_port: u32,
     },
+    /// `direct-streamlocal@openssh.com`: a connection the server makes to a Unix socket of its own on behalf
+    /// of the client (OpenSSH `PROTOCOL`, section 2.4).
+    DirectStreamlocal { socket_path: String },
+    /// `forwarded-streamlocal@openssh.com`: a connection to a Unix socket forwarded with
+    /// `streamlocal-forward@openssh.com`.
+    ForwardedStreamlocal { socket_path: String },
     /// Any other type, with its fields undecoded.
     Other { name: String, data: Vec<u8> },
 }
@@ -50,6 +59,8 @@ impl ChannelType {
             Self::X11 { .. } => CHANNEL_X11,
             Self::ForwardedTcpip { .. } => CHANNEL_FORWARDED_TCPIP,
             Self::DirectTcpip { .. } => CHANNEL_DIRECT_TCPIP,
+            Self::DirectStreamlocal { .. } => CHANNEL_DIRECT_STREAMLOCAL,
+            Self::ForwardedStreamlocal { .. } => CHANNEL_FORWARDED_STREAMLOCAL,
             Self::Other { name, .. } => name,
         }
     }
@@ -102,6 +113,16 @@ impl Encode for ChannelOpen {
                 dst.write_utf8(originator_address)?;
                 dst.write_u32(*originator_port);
             }
+            // The reserved fields: a string and a uint32 for direct, a string for forwarded.
+            ChannelType::DirectStreamlocal { socket_path } => {
+                dst.write_utf8(socket_path)?;
+                dst.write_utf8("")?;
+                dst.write_u32(0);
+            }
+            ChannelType::ForwardedStreamlocal { socket_path } => {
+                dst.write_utf8(socket_path)?;
+                dst.write_utf8("")?;
+            }
             ChannelType::Other { data, .. } => dst.write_slice(data),
         }
         Ok(())
@@ -137,6 +158,16 @@ impl Decode<'_> for ChannelOpen {
                 originator_address: src.read_utf8()?.to_owned(),
                 originator_port: src.read_u32()?,
             },
+            CHANNEL_DIRECT_STREAMLOCAL | CHANNEL_FORWARDED_STREAMLOCAL => {
+                let socket_path = src.read_utf8()?.to_owned();
+                // The reserved fields are skipped, whatever they hold.
+                src.read_slice(src.remaining().len())?;
+                if name == CHANNEL_DIRECT_STREAMLOCAL {
+                    ChannelType::DirectStreamlocal { socket_path }
+                } else {
+                    ChannelType::ForwardedStreamlocal { socket_path }
+                }
+            }
             other => ChannelType::Other {
                 name: other.to_owned(),
                 data: src.read_remaining().to_vec(),
@@ -328,6 +359,12 @@ mod tests {
             ChannelType::Other {
                 name: "auth-agent@openssh.com".to_owned(),
                 data: vec![],
+            },
+            ChannelType::DirectStreamlocal {
+                socket_path: "/var/run/docker.sock".to_owned(),
+            },
+            ChannelType::ForwardedStreamlocal {
+                socket_path: "/tmp/s".to_owned(),
             },
         ] {
             roundtrip(

@@ -58,6 +58,7 @@ pub(crate) fn server_config(authorized_keys: &[&UserKey]) -> ServerConfig {
     let mut config = ServerConfig::new(ed25519());
     config.passwords.push(("user".to_owned(), "secret".to_owned()));
     config.direct_tcpip_targets.push(("echo".to_owned(), 7));
+    config.direct_streamlocal_targets.push("/run/echo.sock".to_owned());
     config.allow_tcpip_forward = true;
     config.allow_agent_forwarding = true;
     config.allow_x11_forwarding = true;
@@ -659,7 +660,7 @@ fn handle(
             server.close(channel)
         }
         // `direct-tcpip` to `echo:7` echoes like `cat`.
-        ServerEvent::DirectTcpip { channel, .. } => {
+        ServerEvent::DirectTcpip { channel, .. } | ServerEvent::DirectStreamlocal { channel, .. } => {
             state.cats.insert(channel);
             Ok(())
         }

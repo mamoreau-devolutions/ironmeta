@@ -78,6 +78,9 @@ pub struct ServerConfig {
     /// `host:port` targets `direct-tcpip` channels may open (others fail with `CONNECT_FAILED`); the
     /// application serves accepted ones from [`ServerEvent::DirectTcpip`].
     pub direct_tcpip_targets: Vec<(String, u32)>,
+    /// The Unix socket paths `direct-streamlocal@openssh.com` channels may name (the application connects to
+    /// them on [`ServerEvent::DirectStreamlocal`]); empty refuses them all.
+    pub direct_streamlocal_targets: Vec<String>,
     /// Whether `tcpip-forward` is accepted (port 0 binds a made-up port from 40000 up). The application opens
     /// the forwarded channels with [`ServerConnector::open_forwarded`].
     pub allow_tcpip_forward: bool,
@@ -118,6 +121,7 @@ impl ServerConfig {
             kerberos: None,
             kerberos_principals: Vec::new(),
             direct_tcpip_targets: Vec::new(),
+            direct_streamlocal_targets: Vec::new(),
             allow_tcpip_forward: false,
             allow_agent_forwarding: false,
             allow_x11_forwarding: false,
@@ -260,6 +264,12 @@ pub enum ServerEvent {
         channel: ChannelId,
         host: String,
         port: u32,
+    },
+    /// A `direct-streamlocal@openssh.com` channel to one of [`ServerConfig::direct_streamlocal_targets`]
+    /// (already accepted).
+    DirectStreamlocal {
+        channel: ChannelId,
+        socket_path: String,
     },
     Data {
         channel: ChannelId,
@@ -825,9 +835,13 @@ impl ServerConnector {
                             .any(|(host, port)| host == host_to_connect && port == port_to_connect);
                         (!allowed).then_some((ChannelOpenFailureReason::CONNECT_FAILED, "target refused"))
                     }
+                    ChannelType::DirectStreamlocal { socket_path } => {
+                        let allowed = self.config.direct_streamlocal_targets.contains(socket_path);
+                        (!allowed).then_some((ChannelOpenFailureReason::CONNECT_FAILED, "socket refused"))
+                    }
                     _ => Some((
                         ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
-                        "only session and direct-tcpip channels",
+                        "only session, direct-tcpip and direct-streamlocal channels",
                     )),
                 };
                 if let Some((reason_code, description)) = refusal {
@@ -855,17 +869,23 @@ impl ServerConnector {
                         close_sent: false,
                     },
                 );
-                if let ChannelType::DirectTcpip {
-                    host_to_connect,
-                    port_to_connect,
-                    ..
-                } = open.channel_type
-                {
-                    self.events.push_back(ServerEvent::DirectTcpip {
+                match open.channel_type {
+                    ChannelType::DirectTcpip {
+                        host_to_connect,
+                        port_to_connect,
+                        ..
+                    } => self.events.push_back(ServerEvent::DirectTcpip {
                         channel: ChannelId(id),
                         host: host_to_connect,
                         port: port_to_connect,
-                    });
+                    }),
+                    ChannelType::DirectStreamlocal { socket_path } => {
+                        self.events.push_back(ServerEvent::DirectStreamlocal {
+                            channel: ChannelId(id),
+                            socket_path,
+                        });
+                    }
+                    _ => {}
                 }
                 self.send(&Message::ChannelOpenConfirmation(ChannelOpenConfirmation {
                     recipient_channel: open.sender_channel,

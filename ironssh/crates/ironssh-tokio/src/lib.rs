@@ -215,6 +215,43 @@ impl Client {
         .await
     }
 
+    /// Opens a `direct-streamlocal@openssh.com` channel: the server connects to its Unix socket `socket_path`
+    /// (a Docker or database socket, say), and the channel carries that connection.
+    pub async fn open_direct_streamlocal(&self, socket_path: &str) -> TokioResult<Channel> {
+        self.open_channel(ChannelType::DirectStreamlocal {
+            socket_path: socket_path.to_owned(),
+        })
+        .await
+    }
+
+    /// Local forwarding to a Unix socket on the server (`ssh -L port:/path/to.sock`): each connection
+    /// accepted on `listener` is joined to a new `direct-streamlocal@openssh.com` channel to `socket_path`.
+    /// Connections the server refuses are dropped; the task runs until the listener fails or the connection
+    /// ends.
+    pub fn forward_local_to_socket(
+        &self,
+        listener: TcpListener,
+        socket_path: &str,
+    ) -> tokio::task::JoinHandle<TokioResult<()>> {
+        let client = self.clone();
+        let socket_path = socket_path.to_owned();
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await?;
+                let channel = match client.open_direct_streamlocal(&socket_path).await {
+                    Ok(channel) => channel,
+                    Err(TokioError::ChannelOpenFailed { .. }) => continue,
+                    Err(e) => return Err(e),
+                };
+                tokio::spawn(async move {
+                    let mut socket = socket;
+                    let mut stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                });
+            }
+        })
+    }
+
     /// Connects to the SSH server at `host:port` through this one, as OpenSSH's `ProxyJump` does: the new
     /// connection runs over a `direct-tcpip` channel, end to end encrypted, with its own host key check and
     /// authentication from `config`. It ends when this connection does.

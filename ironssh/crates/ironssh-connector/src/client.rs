@@ -1366,6 +1366,15 @@ impl ClientConnector {
         })
     }
 
+    /// Opens a `direct-streamlocal@openssh.com` channel (OpenSSH `PROTOCOL` section 2.4, `ssh -L` to a
+    /// socket): the server connects to its Unix socket `socket_path`, and the channel carries that
+    /// connection's bytes. [`Event::ChannelOpened`] or [`Event::ChannelOpenFailed`] follows.
+    pub fn open_direct_streamlocal(&mut self, socket_path: &str) -> ConnectorResult<ChannelId> {
+        self.open_channel(ChannelType::DirectStreamlocal {
+            socket_path: socket_path.to_owned(),
+        })
+    }
+
     /// Sends a global request ([RFC 4254] section 4); with `want_reply`, [`Event::GlobalRequestResult`]
     /// follows.
     ///

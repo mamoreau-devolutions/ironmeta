@@ -346,6 +346,28 @@ async fn x11_forwarding() {
     forwarding.abort();
 }
 
+/// `direct-streamlocal@openssh.com`: a socket the server allows echoes (the harness's stand-in for a
+/// service on a Unix socket); another one is refused.
+#[tokio::test]
+async fn unix_socket_forwarding() {
+    let client = common::connect(common::server_config(&[]), password_config())
+        .await
+        .expect("connect");
+    assert!(matches!(
+        client.open_direct_streamlocal("/var/run/docker.sock").await,
+        Err(TokioError::ChannelOpenFailed { .. })
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let task = client.forward_local_to_socket(listener, "/run/echo.sock");
+    let mut socket = tokio::net::TcpStream::connect(address).await.expect("connect");
+    socket.write_all(b"ping").await.expect("write");
+    let mut reply = [0u8; 4];
+    socket.read_exact(&mut reply).await.expect("read");
+    assert_eq!(&reply, b"ping");
+    task.abort();
+}
+
 #[tokio::test]
 async fn remote_port_forwarding() {
     let client = common::connect(common::server_config(&[]), password_config())
