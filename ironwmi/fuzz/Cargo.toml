@@ -17,6 +17,10 @@ members = ["."]
 ironwmi-fuzzing = { path = "../crates/ironwmi-fuzzing" }
 libfuzzer-sys = "0.4"
 
+# The sspi-rs the workspace builds with (its root Cargo.toml [patch.crates-io]): keep the rev equal to it.
+[patch.crates-io]
+sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "d6b37b56981207803832aa77050e92285109436a" }
+
 [profile.release]
 debug = 1
 

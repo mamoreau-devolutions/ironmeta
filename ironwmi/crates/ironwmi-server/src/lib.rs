@@ -168,7 +168,9 @@ pub struct ServerConfig {
     pub kerberos: Option<KerberosService>,
     /// Over HTTPS, refuses an NTLM authentication that carries no channel binding (`MsvAvChannelBindings`
     /// absent or zero), as Windows does with Extended Protection required (WinRM `CbtHardeningLevel` Strict).
-    /// A wrong binding is refused either way. Kerberos authenticators are not checked.
+    /// A wrong binding is refused either way, for NTLM and for Kerberos (the `Bnd` of the authenticator
+    /// checksum). A Kerberos authenticator without a binding is refused only when the client announced one
+    /// (`KERB_AP_OPTIONS_CBT`), not by this setting.
     pub require_channel_binding: bool,
     /// Accepts HTTP Basic authentication against `users` (off by default, as in WinRM), over HTTPS, and over
     /// HTTP only with `allow_unencrypted`. Each request carries the credentials, so a connection may change

@@ -183,7 +183,9 @@ password of the matching account). Over HTTPS the acceptor gets the `tls-server-
 server certificate, so the NTLM check of the client's channel binding hash is tested too. sspi-rs refuses
 only a wrong hash; with `ServerConfig::require_channel_binding` the server also refuses an NTLM
 AUTHENTICATE message without one (`MsvAvChannelBindings` absent or zero), as Windows does when
-`CbtHardeningLevel` is `Strict`. Kerberos authenticators are not checked for it.
+`CbtHardeningLevel` is `Strict`. sspi-rs also checks the `Bnd` field of a Kerberos authenticator checksum
+against the same bindings and refuses a wrong one, or a missing one when the client announced channel binding
+(`KERB_AP_OPTIONS_CBT`); `require_channel_binding` does not yet refuse a Kerberos authenticator without any.
 
 The HTTP and authentication layer answers through a `Service` / `Session` pair: the repository's `Responder` is
 one session per connection, and `WinRmServer::bind_service` puts anything else behind the same layer.
