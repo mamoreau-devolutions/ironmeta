@@ -105,8 +105,8 @@ access control beyond "bind to write" and no persistence.
   subtree), Compare, the "Who am I?" extended operation, Abandon and Unbind.
 - Names and values compare without regard to ASCII case, as most Active Directory syntaxes do.
 - TLS (`Server::with_tls`, rustls on aws-lc-rs): LDAPS (`Server::listen_ldaps`) and StartTLS, with optional
-  client certificates from a given CA. NTLM binds on TLS accept the client's channel binding without checking
-  it.
+  client certificates from a given CA. NTLM and Kerberos binds on TLS are checked for the client's channel
+  binding to the server's certificate, as `ServerConfig::channel_binding` says (see above).
 - Unknown critical controls get `unavailableCriticalExtension`; a message that does not decode gets a Notice of
   Disconnection.
 

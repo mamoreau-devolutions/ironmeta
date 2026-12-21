@@ -10,8 +10,9 @@ bindings, over a WebSocket to [Devolutions Gateway]. It is meant to replace the 
   plaintext).
 - Binds: `GSS-SPNEGO` (Negotiate, Kerberos or NTLM), `GSSAPI` (Kerberos), Sicily NTLM, simple (only over TLS)
   and anonymous. Over `/jet/fwd/tcp` SASL binds sign and seal every message; over `/jet/fwd/tls` they negotiate
-  no security layer, which Active Directory refuses on TLS. The page never sees the server's certificate there,
-  so there is no TLS channel binding.
+  no security layer, which Active Directory refuses on TLS. The page never sees the server's certificate there:
+  for a domain controller that requires channel binding, give its `tls-server-end-point` hash with
+  `endPointHash(hex)` (the token's `cert_thumb256` for a certificate signed with SHA-256 or weaker).
 - StartTLS (`startTls(true)`, over `/jet/fwd/tcp`): TLS from the page to the server, end to end through the
   gateway, with rustls on the pure-Rust `rustls-rustcrypto` provider. The certificate must name `serverName` and
   chain to a `caCertificate` (PEM text or DER bytes; a browser has no system store to read). The bind then

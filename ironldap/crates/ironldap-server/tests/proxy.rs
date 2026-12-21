@@ -1010,12 +1010,12 @@ async fn credential_injection_checks_channel_binding() {
     let (ca, chain, key) = certificates();
     let (_, other_chain, _) = certificates();
     let (server, _) = start_server(None).await;
-    let serve = |check: ChannelBindingCheck, certificate: Vec<u8>, ldaps: bool| {
+    let serve = |check: ChannelBindingCheck, certificate: Option<Vec<u8>>, ldaps: bool| {
         let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
         upstream.allow_cleartext_password = true;
         let mut config = ProxyConfig::new(upstream).with_tls_certificate(&chain, &key).unwrap();
         config.client_channel_binding = check;
-        config.tls_certificate = Some(certificate);
+        config.tls_certificate = certificate;
         config.client_sasl = Some(proxy::ClientSasl::new(
             "GATEWAY",
             "GATEWAY",
@@ -1058,11 +1058,14 @@ async fn credential_injection_checks_channel_binding() {
 
     for ldaps in [false, true] {
         let tls = if ldaps { TlsMode::Ldaps } else { TlsMode::StartTls };
-        let always = serve(ChannelBindingCheck::Always, own.clone(), ldaps).await;
-        let when_supported = serve(ChannelBindingCheck::WhenSupported, own.clone(), ldaps).await;
+        let always = serve(ChannelBindingCheck::Always, Some(own.clone()), ldaps).await;
+        let when_supported = serve(ChannelBindingCheck::WhenSupported, Some(own.clone()), ldaps).await;
         // The certificate the proxy checks is not the one the client sees, as behind another TLS endpoint.
-        let elsewhere = serve(ChannelBindingCheck::WhenSupported, other.clone(), ldaps).await;
-        let never = serve(ChannelBindingCheck::Never, other.clone(), ldaps).await;
+        let elsewhere = serve(ChannelBindingCheck::WhenSupported, Some(other.clone()), ldaps).await;
+        let never = serve(ChannelBindingCheck::Never, Some(other.clone()), ldaps).await;
+        // The proxy's certificate unknown (`with_tls` alone): required bindings fail closed.
+        let unknown_always = serve(ChannelBindingCheck::Always, None, ldaps).await;
+        let unknown_when_supported = serve(ChannelBindingCheck::WhenSupported, None, ldaps).await;
         for auth in &binds {
             bind(always, tls, auth, true).await.unwrap();
             refused(bind(always, tls, auth, false).await);
@@ -1071,6 +1074,9 @@ async fn credential_injection_checks_channel_binding() {
             refused(bind(elsewhere, tls, auth, true).await);
             bind(elsewhere, tls, auth, false).await.unwrap();
             bind(never, tls, auth, true).await.unwrap();
+            refused(bind(unknown_always, tls, auth, true).await);
+            refused(bind(unknown_always, tls, auth, false).await);
+            bind(unknown_when_supported, tls, auth, true).await.unwrap();
             if !ldaps {
                 // Without TLS there is nothing to bind to.
                 bind(always, TlsMode::None, auth, false).await.unwrap();
@@ -1257,8 +1263,8 @@ async fn credential_injection_by_certificate() {
     let (server, _) = start_server(None).await;
     let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
     upstream.allow_cleartext_password = true;
-    let tls = ironldap_tokio::server_tls_config_with_client_ca(&chain, &key, &client_ca).unwrap();
-    let config = Arc::new(ProxyConfig::new(upstream).with_tls(tls));
+    let config = ProxyConfig::new(upstream).with_tls_certificate_and_client_ca(&chain, &key, &client_ca);
+    let config = Arc::new(config.unwrap());
     let mapper = Mapper::default();
     let mut ports = Vec::new();
     for ldaps in [false, true] {

@@ -90,8 +90,9 @@ pub struct ProxyConfig {
     /// [`ChannelBindingCheck::Always`]. `WhenSupported` by default.
     pub client_channel_binding: ChannelBindingCheck,
     /// The certificate (DER) the proxy's TLS presents to clients, for [`ProxyConfig::client_channel_binding`];
-    /// [`ProxyConfig::with_tls_certificate`] sets it with [`ProxyConfig::tls`]. Without it, bindings are not
-    /// checked.
+    /// [`ProxyConfig::with_tls_certificate`] and [`ProxyConfig::with_tls_certificate_and_client_ca`] set it with
+    /// [`ProxyConfig::tls`]. Without it the binding is unknown: with `WhenSupported` bindings are not checked (a
+    /// warning is logged), with `Always` NTLM and Kerberos binds on TLS are refused.
     pub tls_certificate: Option<Vec<u8>>,
     /// In [`terminate`] and [`terminate_streams`], the client's stream is already protected by TLS that the
     /// caller ended, such as a gateway's WebSocket over HTTPS: the client's binds are checked as on LDAPS (set
@@ -154,6 +155,21 @@ impl ProxyConfig {
         Ok(self)
     }
 
+    /// As [`ProxyConfig::with_tls_certificate`], and the proxy asks clients for a certificate issued by
+    /// `client_ca`, for SASL `EXTERNAL` (see [`server_tls_config_with_client_ca`](crate::server_tls_config_with_client_ca)).
+    pub fn with_tls_certificate_and_client_ca(
+        mut self,
+        chain: &[Vec<u8>],
+        private_key: &[u8],
+        client_ca: &[u8],
+    ) -> Result<Self> {
+        self.tls = Some(crate::server_tls_config_with_client_ca(chain, private_key, client_ca)?);
+        self.tls_certificate = chain.first().cloned();
+        Ok(self)
+    }
+
+    /// The proxy's own TLS. Set [`ProxyConfig::tls_certificate`] as well, or client channel bindings cannot be
+    /// checked; [`ProxyConfig::with_tls_certificate`] does both.
     pub fn with_tls(mut self, tls: Arc<rustls::ServerConfig>) -> Self {
         self.tls = Some(tls);
         self
@@ -1044,10 +1060,20 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
 
     /// The binding the client's NTLM and Kerberos binds must carry, on TLS with the proxy's certificate known.
     fn channel_binding(&self) -> Option<(Vec<u8>, ChannelBindingCheck)> {
-        let certificate = self.config.tls_certificate.as_deref().filter(|_| self.client_tls)?;
+        let check = self.config.client_channel_binding;
+        if !self.client_tls || check == ChannelBindingCheck::Never {
+            return None;
+        }
+        let Some(certificate) = self.config.tls_certificate.as_deref() else {
+            tracing::warn!(
+                ?check,
+                "ProxyConfig::tls_certificate is not set: the client's channel binding cannot be checked"
+            );
+            // Under `Always`, an end point without a hash, which no client binding matches: the bind is refused.
+            return (check == ChannelBindingCheck::Always).then(|| (b"tls-server-end-point:".to_vec(), check));
+        };
         let data = ironldap_connector::tls_server_end_point(&crate::certificate_hash(certificate));
-        (self.config.client_channel_binding != ChannelBindingCheck::Never)
-            .then_some((data, self.config.client_channel_binding))
+        Some((data, check))
     }
 
     /// The AUTHENTICATE step of a Sicily bind: the user it names must be one of the proxy credentials.

@@ -42,6 +42,7 @@ pub struct LdapOptions {
     tls: Option<bool>,
     start_tls: bool,
     ca_certificates: Vec<Vec<u8>>,
+    end_point_hash: Option<Vec<u8>>,
 }
 
 #[wasm_bindgen]
@@ -111,6 +112,17 @@ impl LdapOptions {
     pub fn start_tls(mut self, start_tls: bool) -> Self {
         self.start_tls = start_tls;
         self
+    }
+
+    /// Over `/jet/fwd/tls`, binds NTLM and Kerberos to the TLS session the gateway runs with the server, which a
+    /// domain controller enforcing channel binding (`LdapEnforceChannelBinding` 2) requires. `hex`: the
+    /// `tls-server-end-point` hash of the server's certificate. For a certificate signed with SHA-256, SHA-1 or
+    /// MD5 that is its SHA-256 thumbprint, the association token's `cert_thumb256`; one signed with SHA-384 or
+    /// SHA-512 needs that hash of it instead. Ignored with `startTls`, whose TLS the browser sees itself.
+    #[wasm_bindgen(js_name = endPointHash)]
+    pub fn end_point_hash(mut self, hex: &str) -> Result<LdapOptions, JsValue> {
+        self.end_point_hash = Some(crate::end_point_hash(hex).map_err(js_error)?);
+        Ok(self)
     }
 
     /// A trusted root for StartTLS: DER bytes (`Uint8Array`) or PEM text, with one or more certificates.
@@ -249,6 +261,8 @@ impl LdapSession {
         };
         let hash = match &*client.get_ref() {
             Transport::Tls(stream) => peer_certificate_hash(stream),
+            // The gateway's TLS with the server, as the page knows it.
+            Transport::Plain(_) if gateway_tls => options.end_point_hash.clone(),
             Transport::Plain(_) => None,
         };
         let tls = gateway_tls || options.start_tls;
