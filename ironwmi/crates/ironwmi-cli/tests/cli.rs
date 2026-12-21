@@ -287,3 +287,48 @@ async fn classes() {
     assert!(ok, "{over_winrm}");
     assert_eq!(over_winrm, over_dcom, "WinRM gives the inherited members too");
 }
+
+/// `--arch` and `--context` reach a provider over both transports: an `IWbemContext` over DCOM, `wmi:`
+/// options over WinRM.
+#[tokio::test(flavor = "multi_thread")]
+async fn context() {
+    let with_context = || {
+        let mut repository = repository();
+        repository
+            .add_class(
+                "root\\cimv2",
+                r#"<CLASS NAME="Test_Context"><METHOD NAME="Read" TYPE="uint32">
+<QUALIFIER NAME="Static" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER>
+<PARAMETER NAME="Context" TYPE="string"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+</METHOD></CLASS>"#,
+            )
+            .unwrap();
+        repository.on_method_with_context(
+            "root\\cimv2",
+            "Test_Context",
+            "Read",
+            Box::new(|_, _, context| {
+                let text: Vec<String> = context.iter().map(|(n, v)| format!("{n}:{v}")).collect();
+                Ok(vec![
+                    ("ReturnValue".into(), Value::Text("0".into())),
+                    ("Context".into(), Value::Text(text.join(";"))),
+                ])
+            }),
+        );
+        repository
+    };
+    let config = || ServerConfig::with_user("alice", "s3cret!");
+    let winrm = WinRmServer::start(config(), with_context()).await.unwrap();
+    let dcom = ironwmi_server::dcom::WmiDcomServer::start(config(), with_context())
+        .await
+        .unwrap();
+    let call = ["call", "Test_Context", "Read", "--arch", "32", "--context", "Tag=x"];
+    let expected = "Context = __ProviderArchitecture:32;__RequiredArchitecture:true;Tag:x";
+
+    let (ok, over_winrm) = ironwmi(&winrm, &call).await;
+    assert!(ok && over_winrm.contains(expected), "{over_winrm}");
+    let (ok, over_dcom) = run(dcom.address(), &["-t", "dcom", "--auth", "ntlm"], &call).await;
+    assert!(ok && over_dcom.contains(expected), "{over_dcom}");
+    let (ok, without) = ironwmi(&winrm, &call[..3]).await;
+    assert!(ok && without.contains("Context = \n"), "no context: {without:?}");
+}

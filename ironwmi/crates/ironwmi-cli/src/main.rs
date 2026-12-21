@@ -8,8 +8,11 @@ use std::sync::Arc;
 use ironwmi::connector::{Login, NotificationQuery, PutInstance};
 use ironwmi::pdu::flags;
 use ironwmi::wmio::{CimValue, InstanceType};
-use ironwmi::wsman::{AssociationFilter, ClassSchema, Instance, PropertySchema, Value, cim_type_name};
-use ironwmi::{AuthPackage, Credentials, DcomClient, KdcProxyConfig, WinRmClient, WinRmConnector, WmiClient};
+use ironwmi::wsman::{AssociationFilter, ClassSchema, Instance, PropertySchema, Value, WsOption, cim_type_name};
+use ironwmi::{
+    AuthPackage, ContextValue, Credentials, DcomClient, KdcProxyConfig, WbemContext, WinRmClient, WinRmConnector,
+    WmiClient,
+};
 
 const USAGE: &str = "\
 Usage: ironwmi <command> <host> [arguments] [options]
@@ -45,6 +48,11 @@ Options:
       --count <n>            watch: stop after n events
       --shallow              classes: only the immediate subclasses
       --timeout <seconds>    WinRM: the operation timeout the server applies (default 60)
+      --context <n=v>        a WMI context property sent with every call (repeatable), such as a provider's
+                             option; values as for call (integers fit in 32 bits). An IWbemContext over
+                             DCOM, a typed wmi: option over WinRM
+      --arch <32|64>         the provider architecture: __ProviderArchitecture and __RequiredArchitecture
+                             (--arch 32 reaches the 32-bit registry view, WOW6432Node)
       --assoc-class <class>  associators: only through this association class
       --result-class <class> associators, references: only results of this class
       --role <role>          associators, references: only where the instance plays this role
@@ -81,6 +89,8 @@ struct Args {
     association: AssociationFilter,
     /// classes: only the immediate subclasses.
     shallow: bool,
+    /// The WMI context of every call.
+    context: Vec<(String, ContextValue)>,
     verbose: bool,
 }
 
@@ -100,6 +110,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut association = AssociationFilter::default();
     let mut verbose = false;
     let mut shallow = false;
+    let mut context: Vec<(String, ContextValue)> = Vec::new();
+    let mut set = |name: &str, value: ContextValue| {
+        context.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        context.push((name.to_owned(), value));
+    };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -150,6 +165,19 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             }
             "-v" | "--verbose" => verbose = true,
             "--shallow" => shallow = true,
+            "--context" => {
+                let (name, value) = parse_argument(&value(&arg)?)?;
+                set(&name, context_value(&name, value)?);
+            }
+            "--arch" => {
+                let bits = match value(&arg)?.as_str() {
+                    "32" => 32,
+                    "64" => 64,
+                    other => return Err(format!("--arch is 32 or 64, not {other}")),
+                };
+                set("__ProviderArchitecture", ContextValue::I4(bits));
+                set("__RequiredArchitecture", ContextValue::Bool(true));
+            }
             "-h" | "--help" => return Err(String::new()),
             flag if flag.starts_with('-') && flag.len() > 1 => return Err(format!("unknown option {flag}")),
             _ => positional.push(arg),
@@ -192,8 +220,52 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         anonymous,
         association,
         shallow,
+        context,
         verbose,
     })
+}
+
+/// A `--context` value as a context property value: a 32-bit integer, a boolean or text.
+fn context_value(name: &str, value: CimValue) -> Result<ContextValue, String> {
+    Ok(match value {
+        CimValue::Sint64(n) => {
+            ContextValue::I4(i32::try_from(n).map_err(|_| format!("--context {name}: {n} does not fit in 32 bits"))?)
+        }
+        CimValue::Uint64(n) => return Err(format!("--context {name}: {n} does not fit in 32 bits")),
+        CimValue::Boolean(b) => ContextValue::Bool(b),
+        CimValue::String(s) => ContextValue::Bstr(s),
+        other => return Err(format!("--context {name}: unexpected value {other:?}")),
+    })
+}
+
+/// The context as typed `wmi:` options, which Windows puts in the call's `IWbemContext` (untyped, the values
+/// reach the provider as strings).
+fn context_options(context: &[(String, ContextValue)]) -> Vec<WsOption> {
+    context
+        .iter()
+        .filter_map(|(name, value)| match value {
+            ContextValue::I4(n) => Some(WsOption::wmi_int(name, *n)),
+            ContextValue::Bool(b) => Some(WsOption::wmi_bool(name, *b)),
+            ContextValue::Bstr(s) => Some(WsOption::wmi_string(name, s.clone())),
+            // --context makes no other kind.
+            _ => None,
+        })
+        .collect()
+}
+
+/// A GUID for the context buffer: unique enough per run (the process, the time).
+fn context_guid() -> ironwmi::pdu::Uuid {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let [a, b, c, d, e, f, g, h, rest @ ..] = nanos.to_le_bytes();
+    let pid = std::process::id().to_le_bytes();
+    ironwmi::pdu::Uuid::new(
+        u32::from_le_bytes([a, b, c, d]),
+        u16::from_le_bytes([e, f]),
+        u16::from_le_bytes([g, h]),
+        [rest[0], rest[1], rest[2], rest[3], pid[0], pid[1], pid[2], pid[3]],
+    )
 }
 
 /// `Class.Key="value",Other=5`, `Class=@` or `Class` → the class and the keys (as text).
@@ -567,6 +639,15 @@ async fn connect(args: &Args) -> Result<Client, Box<dyn std::error::Error>> {
     };
     if let (Some(seconds), Client::WinRm(client)) = (args.timeout, &mut client) {
         client.set_operation_timeout(std::time::Duration::from_secs(seconds));
+    }
+    if !args.context.is_empty() {
+        match &mut client {
+            Client::Dcom(client) => client.set_context(Some(WbemContext {
+                guid: context_guid(),
+                properties: args.context.clone(),
+            })),
+            Client::WinRm(client) => client.set_options(context_options(&args.context)),
+        }
     }
     Ok(client)
 }
@@ -959,5 +1040,36 @@ mod tests {
             parse_args(["query", "h", "-u", "u", "-p", "p", "--timeout", "300"].map(String::from)).unwrap();
         assert_eq!(with_timeout.timeout, Some(300));
         assert!(parse_args(["query", "h", "-u", "u", "-p", "p", "--timeout", "0"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn context() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["query", "h", "-u", "u", "-p", "p"];
+            args.extend_from_slice(extra);
+            parse_args(args.into_iter().map(String::from))
+        };
+        let args = parse(&[
+            "--arch",
+            "64",
+            "--context",
+            "Tag='7'",
+            "--context",
+            "__ProviderArchitecture=32",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.context,
+            [
+                ("__RequiredArchitecture".to_owned(), ContextValue::Bool(true)),
+                ("Tag".to_owned(), ContextValue::Bstr("7".into())),
+                ("__ProviderArchitecture".to_owned(), ContextValue::I4(32)),
+            ]
+        );
+        let options = context_options(&args.context);
+        assert_eq!(options[2], WsOption::wmi_int("__ProviderArchitecture", 32));
+        assert!(parse(&["--arch", "16"]).is_err());
+        assert!(parse(&["--context", "Big=5000000000"]).is_err());
+        assert!(parse(&["--context", "novalue"]).is_err());
     }
 }
