@@ -60,6 +60,7 @@ ironssh-crypto = { path = "ironssh/crates/ironssh-crypto", version = "0.1.0" }
 ironssh-connector = { path = "ironssh/crates/ironssh-connector", version = "0.1.0" }
 ironssh-tokio = { path = "ironssh/crates/ironssh-tokio", version = "0.1.0" }
 ironssh-sftp = { path = "ironssh/crates/ironssh-sftp", version = "0.1.0" }
+ironssh-async = { path = "ironssh/crates/ironssh-async", version = "0.1.0" }
 
 # == ironldap == #
 ironldap-core = { path = "ironldap/crates/ironldap-core", version = "0.1.0" }

@@ -1737,6 +1737,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironssh-async"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "futures-channel",
+ "futures-util",
+ "ironssh-connector",
+ "ironssh-pdu",
+ "ironssh-sftp",
+ "picky",
+ "sha1",
+ "tokio",
+]
+
+[[package]]
 name = "ironssh-connector"
 version = "0.1.0"
 dependencies = [
@@ -1819,6 +1834,22 @@ dependencies = [
  "rustls-native-certs",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "ironssh-web"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "getrandom 0.3.4",
+ "getrandom 0.4.4",
+ "gloo-net",
+ "ironssh-async",
+ "ironssh-connector",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
 ]
 
 [[package]]
