@@ -41,7 +41,8 @@ acceptor), over HTTP with message encryption or over HTTPS (`bind_tls`, NTLM bou
 certificate), Kerberos with a `KerberosService` in the `ServerConfig` (the proxy's SPN and long-term key, or
 `KerberosService::from_config` with an sspi-rs `KerberosServerConfig`; the `kerberos` test gets a ticket from a
 real KDC for a domain account's `HTTP/` SPN and runs both), and Basic when `ServerConfig::allow_basic` is set
-(over HTTPS, or HTTP with `allow_unencrypted`). The upstream side is a full `WinRmClient`: HTTP with NTLM,
+(over HTTPS, or HTTP with `allow_unencrypted`), and CredSSP with `ServerConfig::with_credssp` (the `credssp`
+test: a CredSSP client through the proxy, with responses of several sealed parts). The upstream side is a full `WinRmClient`: HTTP with NTLM,
 Kerberos or Negotiate (a KDC proxy included) and its own message encryption, HTTPS (feature `tls`) or CredSSP
 (feature `credssp`): each side's messages are decrypted and encrypted with that side's security context.
 

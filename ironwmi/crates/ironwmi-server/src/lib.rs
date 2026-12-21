@@ -3,6 +3,7 @@
 mod auth;
 mod base64;
 pub mod compat;
+mod credssp;
 #[cfg(feature = "dcom")]
 pub mod dcom;
 mod http;
@@ -19,6 +20,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+pub use credssp::CredSspService;
 #[cfg(feature = "dcom")]
 pub use dcom::{WmiDcomServer, wmi_dcom_server};
 pub use ironwmi_wsman as wsman;
@@ -61,6 +63,9 @@ pub enum AuthMethod {
     Ntlm,
     /// Kerberos, inside SPNEGO (`Negotiate`) or raw (the `Kerberos` scheme), with a [`KerberosService`].
     Kerberos,
+    /// CredSSP with a [`CredSspService`]: NTLM inside TLS, then the client's delegated user name and
+    /// password, checked against the accounts.
+    CredSsp,
 }
 
 /// The identity an authenticated client proved, as a proxy needs it to choose the credentials it then
@@ -169,6 +174,9 @@ pub struct ServerConfig {
     /// Accepts unencrypted SOAP messages over HTTP (WinRM's `AllowUnencrypted`): only after Basic, as NTLM and
     /// Kerberos always encrypt over HTTP. Off by default.
     pub allow_unencrypted: bool,
+    /// Accepts CredSSP (the `CredSSP` scheme) in a TLS session with this certificate; off when `None`, as in
+    /// WinRM. The client's delegated credentials must be those of one of `users`.
+    pub credssp: Option<CredSspService>,
 }
 
 /// A Kerberos service principal and its long-term key, with which the server decrypts the service tickets
@@ -266,6 +274,7 @@ impl ServerConfig {
             require_channel_binding: false,
             allow_basic: false,
             allow_unencrypted: false,
+            credssp: None,
         }
     }
 
@@ -280,6 +289,13 @@ impl ServerConfig {
     #[must_use]
     pub fn with_kerberos(mut self, service: KerberosService) -> Self {
         self.kerberos = Some(service);
+        self
+    }
+
+    /// Also accepts CredSSP, with `service`'s certificate.
+    #[must_use]
+    pub fn with_credssp(mut self, service: CredSspService) -> Self {
+        self.credssp = Some(service);
         self
     }
 }

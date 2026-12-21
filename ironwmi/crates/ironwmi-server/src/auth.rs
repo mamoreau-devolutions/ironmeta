@@ -101,7 +101,7 @@ fn sspi_error(error: impl ToString) -> sspi::Error {
 }
 
 /// Each user with and without the domain: sspi-rs matches the user name and the domain exactly.
-fn identities(domain: &str, users: &[User]) -> sspi::Result<Vec<AuthIdentity>> {
+pub(crate) fn identities(domain: &str, users: &[User]) -> sspi::Result<Vec<AuthIdentity>> {
     let mut identities = Vec::new();
     for user in users {
         for domain in [Some(domain), None] {
@@ -126,17 +126,20 @@ pub(crate) fn verify_basic(config: &crate::ServerConfig, credentials: &str) -> O
         Some(_) => return None,
         None => (None, given),
     };
-    let known = config.users.iter().find(|u| u.username.eq_ignore_ascii_case(user))?;
-    let (a, b) = (known.password.as_bytes(), password.as_bytes());
-    let differ = a.len() != b.len() || a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) != 0;
-    if differ {
-        return None;
-    }
+    let known = verify_password(config, user, password)?;
     Some(ClientIdentity {
         user: known.username.clone(),
         domain,
         method: AuthMethod::Basic,
     })
+}
+
+/// The account named `user` (case ignored) when `password` is its password, compared in constant time.
+pub(crate) fn verify_password<'a>(config: &'a crate::ServerConfig, user: &str, password: &str) -> Option<&'a User> {
+    let known = config.users.iter().find(|u| u.username.eq_ignore_ascii_case(user))?;
+    let (a, b) = (known.password.as_bytes(), password.as_bytes());
+    let differ = a.len() != b.len() || a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) != 0;
+    (!differ).then_some(known)
 }
 
 fn accept<C>(

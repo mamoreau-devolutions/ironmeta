@@ -1,5 +1,6 @@
 //! The HTTP side: one task per connection, `Negotiate` / `Kerberos` authentication, then encrypted SOAP
-//! messages; or Basic on each request, with plain SOAP messages (HTTPS, or HTTP with `allow_unencrypted`).
+//! messages; `CredSSP`, then messages sealed with its TLS session; or Basic on each request, with plain SOAP
+//! messages (HTTPS, or HTTP with `allow_unencrypted`).
 
 use std::sync::Arc;
 
@@ -8,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use crate::auth::{Acceptor, AuthStep};
+use crate::credssp::{CredSspAcceptor, CredSspStep};
 use crate::{ClientIdentity, ServerConfig, Session};
 
 struct HttpRequest {
@@ -166,11 +168,17 @@ pub(crate) async fn connection(
     let mut session: Option<Box<dyn Session>> = None;
     // The client of a Basic session, which each request authenticates again.
     let mut basic_client: Option<ClientIdentity> = None;
+    // A CredSSP context, and whether its client is authenticated.
+    let mut credssp: Option<CredSspAcceptor> = None;
+    let mut credssp_done = false;
     let basic_allowed = config.allow_basic && (bindings.is_some() || config.allow_unencrypted);
     let challenge = || {
         let mut headers = vec![("WWW-Authenticate", "Negotiate".to_owned())];
         if config.kerberos.is_some() {
             headers.push(("WWW-Authenticate", "Kerberos".to_owned()));
+        }
+        if config.credssp.is_some() {
+            headers.push(("WWW-Authenticate", "CredSSP".to_owned()));
         }
         if basic_allowed {
             headers.push(("WWW-Authenticate", r#"Basic realm="WSMAN""#.to_owned()));
@@ -224,8 +232,92 @@ pub(crate) async fn connection(
             // A Basic connection has no security context.
             acceptor = None;
             authenticated = false;
+            credssp = None;
+            credssp_done = false;
             let Some(session) = session.as_mut() else { continue };
             if respond_plain(stream, session.as_mut(), &request.body, config, &mut served).await? {
+                return Ok(());
+            }
+            continue;
+        }
+        let credssp_records = request
+            .header("authorization")
+            .and_then(|v| v.strip_prefix("CredSSP "))
+            .and_then(crate::base64::decode);
+        if let (Some(records), Some(certificate)) = (credssp_records, config.credssp.as_ref()) {
+            if credssp_done || credssp.is_none() {
+                credssp = CredSspAcceptor::new(certificate, config)
+                    .inspect_err(|error| tracing::debug!(%error, "no CredSSP context"))
+                    .ok();
+                credssp_done = false;
+            }
+            let Some(context) = credssp.as_mut() else {
+                write_response(stream, "500 Internal Server Error", &[], &[]).await?;
+                continue;
+            };
+            match context.step(&records, config) {
+                Ok(CredSspStep::Continue(records)) => {
+                    let header = format!("CredSSP {}", crate::base64::encode(&records));
+                    write_response(stream, "401 Unauthorized", &[("WWW-Authenticate", header)], &[]).await?;
+                }
+                Ok(CredSspStep::Done(identity, records)) => {
+                    credssp_done = true;
+                    acceptor = None;
+                    authenticated = false;
+                    basic_client = None;
+                    session = Some(service.session_for(&identity));
+                    let headers = if records.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![(
+                            "WWW-Authenticate",
+                            format!("CredSSP {}", crate::base64::encode(&records)),
+                        )]
+                    };
+                    write_response(stream, "200 OK", &headers, &[]).await?;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "CredSSP authentication failed");
+                    credssp = None;
+                    write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+                }
+            }
+            continue;
+        }
+        if credssp_done && let (Some(context), Some(session)) = (credssp.as_mut(), session.as_mut()) {
+            let content_type = request.header("content-type").unwrap_or_default();
+            if bindings.is_some() && content_type.starts_with("application/soap+xml") {
+                if respond_plain(stream, session.as_mut(), &request.body, config, &mut served).await? {
+                    return Ok(());
+                }
+                continue;
+            }
+            if !content_type.starts_with("multipart/") {
+                write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+                continue;
+            }
+            let Ok(plain) = context.unseal(&request.body) else {
+                write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+                continue;
+            };
+            let response = session.respond(&String::from_utf8_lossy(&plain)).await;
+            let status = if response.contains("<s:Fault>") {
+                "500 Internal Server Error"
+            } else {
+                "200 OK"
+            };
+            let Ok((body, content_type)) = context.seal(response.as_bytes()) else {
+                write_response(stream, "500 Internal Server Error", &[], &[]).await?;
+                continue;
+            };
+            let mut headers = vec![("Content-Type", content_type)];
+            served += 1;
+            let last = config.requests_per_connection.is_some_and(|max| served >= max);
+            if last {
+                headers.push(("Connection", "close".to_owned()));
+            }
+            write_response(stream, status, &headers, &body).await?;
+            if last {
                 return Ok(());
             }
             continue;
@@ -271,6 +363,8 @@ pub(crate) async fn connection(
                     };
                     authenticated = true;
                     basic_client = None;
+                    credssp = None;
+                    credssp_done = false;
                     session = Some(service.session_for(&identity));
                     let headers = if token.is_empty() {
                         Vec::new()

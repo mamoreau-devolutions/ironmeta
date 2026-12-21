@@ -13,6 +13,11 @@ machine. It is not a WMI implementation: it serves the instances, methods and ev
 - HTTP Basic, off by default as in WinRM: `ServerConfig::allow_basic` accepts it against `users` (`user`,
   `DOMAIN\user`, `.\user`; the password compared in constant time) over HTTPS, and over HTTP only with
   `allow_unencrypted`, the messages then in clear. Each request carries the credentials.
+- CredSSP, off by default as in WinRM: `ServerConfig::with_credssp(CredSspService::new(chain, pkcs8_key))` runs
+  the TLS 1.2 session of the `CredSSP` scheme with that certificate (clients do not check it against a CA,
+  self-signed is what Windows uses), SPNEGO with NTLM inside it, then takes the client's delegated
+  credentials, which must be those of one of `users`; messages are then sealed with the TLS session
+  (`HTTP-CredSSP-session-encrypted`, in 16 KiB parts), or in clear over HTTPS.
 - The verified client reaches the `Service` as a `ClientIdentity` (`user`, `domain` or Kerberos realm, and
   `method`: `AuthMethod::Basic`, `Ntlm` or `Kerberos`) through `Service::session_for`, which by default calls
   `Service::session` with `ClientIdentity::name()` (`DOMAIN\user`, `user` or `user@REALM`).
