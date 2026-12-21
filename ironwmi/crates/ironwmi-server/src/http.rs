@@ -378,7 +378,13 @@ pub(crate) async fn connection(
             };
             let unbound = config.require_channel_binding
                 && bindings.is_some()
-                && matches!(crate::auth::ntlm_channel_binding(&token), Some(None));
+                && (matches!(crate::auth::ntlm_channel_binding(&token), Some(None))
+                    || config.kerberos.as_ref().is_some_and(|kerberos| {
+                        matches!(
+                            crate::auth::kerberos_channel_binding(&token, &kerberos.service_keys()),
+                            Some(None)
+                        )
+                    }));
             let step = if unbound {
                 Err(sspi::Error::new(sspi::ErrorKind::LogonDenied, "no channel binding"))
             } else {

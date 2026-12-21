@@ -70,6 +70,90 @@ pub(crate) fn ntlm_channel_binding(token: &[u8]) -> Option<Option<[u8; 16]>> {
     Some(None)
 }
 
+/// The channel binding of a Kerberos AP-REQ in `token` (raw GSS or inside SPNEGO): `None` when `token` holds
+/// no AP-REQ, `Some(None)` when its authenticator carries no binding (no GSS checksum, or a zero `Bnd`,
+/// [RFC 4121] 4.1.1.2) or when none of the service `keys` decrypts the ticket (a user-to-user ticket is
+/// encrypted with a session key the server does not hold), `Some(Some(bnd))` otherwise.
+///
+/// [RFC 4121]: https://www.rfc-editor.org/rfc/rfc4121#section-4.1.1.2
+pub(crate) fn kerberos_channel_binding(token: &[u8], keys: &[&[u8]]) -> Option<Option<[u8; 16]>> {
+    let ap_req = kerberos_ap_req(token)?;
+    Some(keys.iter().find_map(|key| kerberos_binding(ap_req, key)).flatten())
+}
+
+/// The AP-REQ after a Kerberos mechanism OID and the AP-REQ token ID (`01 00`), application tag 14. In SPNEGO
+/// the OIDs come first in the list of mechanisms, so every occurrence is tried.
+fn kerberos_ap_req(token: &[u8]) -> Option<&[u8]> {
+    KERBEROS_OIDS.iter().find_map(|oid| {
+        token.windows(oid.len()).enumerate().find_map(|(at, window)| {
+            let rest = token.get(at + oid.len()..).filter(|_| window == *oid)?;
+            let ap_req = rest.strip_prefix(&[0x01, 0x00])?;
+            (ap_req.first() == Some(&0x6E)).then(|| der_element(ap_req)).flatten()
+        })
+    })
+}
+
+/// The first DER element of `bytes`, with its header.
+fn der_element(bytes: &[u8]) -> Option<&[u8]> {
+    let first = usize::from(*bytes.get(1)?);
+    let (header, len) = if first < 0x80 {
+        (2, first)
+    } else {
+        let count = first & 0x7F;
+        if count > size_of::<usize>() {
+            return None;
+        }
+        let mut len = 0usize;
+        for byte in bytes.get(2..2 + count)? {
+            len = len.checked_mul(256)?.checked_add(usize::from(*byte))?;
+        }
+        (2 + count, len)
+    };
+    bytes.get(..header.checked_add(len)?)
+}
+
+/// The `Bnd` of the authenticator of `ap_req`, decrypting its ticket with `key`: `None` when the ticket or the
+/// authenticator does not decrypt or parse, `Some(None)` when the binding is absent or zero.
+fn kerberos_binding(ap_req: &[u8], key: &[u8]) -> Option<Option<[u8; 16]>> {
+    use picky_krb::constants::key_usages::{AP_REQ_AUTHENTICATOR, TICKET_REP};
+    use picky_krb::crypto::CipherSuite;
+    use picky_krb::data_types::{Authenticator, EncTicketPart};
+    use picky_krb::messages::ApReq;
+
+    /// The GSS checksum type of an AP-REQ authenticator (RFC 4121 4.1.1).
+    const GSS_CHECKSUM: [u8; 2] = [0x80, 0x03];
+    let decrypt = |key: &[u8], etype: &[u8], usage: i32, cipher: &[u8]| {
+        CipherSuite::try_from(etype)
+            .ok()?
+            .cipher()
+            .decrypt(key, usage, cipher)
+            .ok()
+    };
+    let ap_req: ApReq = picky_asn1_der::from_bytes(ap_req).ok()?;
+    let ticket = &ap_req.0.ticket.0.0.enc_part.0;
+    let part = decrypt(key, &ticket.etype.0.0, TICKET_REP, &ticket.cipher.0.0)?;
+    let part: EncTicketPart = picky_asn1_der::from_bytes(&part).ok()?;
+    let session = &part.0.key.0;
+    let authenticator = &ap_req.0.authenticator.0;
+    let plain = decrypt(
+        &session.key_value.0.0,
+        &session.key_type.0.0,
+        AP_REQ_AUTHENTICATOR,
+        &authenticator.cipher.0.0,
+    )?;
+    let authenticator: Authenticator = picky_asn1_der::from_bytes(&plain).ok()?;
+    let Some(checksum) = authenticator.0.cksum.0.as_ref() else {
+        return Some(None);
+    };
+    let kind = checksum.0.cksumtype.0.0.as_slice();
+    let kind = &kind[kind.iter().position(|b| *b != 0).unwrap_or(kind.len())..];
+    let bnd = (kind == GSS_CHECKSUM)
+        .then(|| checksum.0.checksum.0.0.get(4..20))
+        .flatten()
+        .and_then(|bnd| <[u8; 16]>::try_from(bnd).ok());
+    Some(bnd.filter(|bnd| *bnd != [0; 16]))
+}
+
 pub(crate) enum AuthStep {
     /// The exchange continues: answer 401 with the token.
     Continue(Vec<u8>),
@@ -484,5 +568,164 @@ impl Acceptor {
             }
             Context::Kerberos(context, _) => unseal(&mut **context, signature, sealed),
         }
+    }
+}
+
+#[cfg(test)]
+mod kerberos_binding_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use picky_asn1::bit_string::BitString;
+    use picky_asn1::date::GeneralizedTime;
+    use picky_asn1::restricted_string::IA5String;
+    use picky_asn1::wrapper::{
+        Asn1SequenceOf, BitStringAsn1, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2,
+        ExplicitContextTag3, ExplicitContextTag4, ExplicitContextTag5, ExplicitContextTag7, IntegerAsn1,
+        OctetStringAsn1, Optional,
+    };
+    use picky_krb::constants::key_usages::{AP_REQ_AUTHENTICATOR, TICKET_REP};
+    use picky_krb::crypto::CipherSuite;
+    use picky_krb::data_types::{
+        Authenticator, AuthenticatorInner, Checksum, EncTicketPart, EncTicketPartInner, EncryptedData, EncryptionKey,
+        KerberosStringAsn1, PrincipalName, Ticket, TicketInner, TransitedEncoding,
+    };
+    use picky_krb::messages::{ApReq, ApReqInner};
+
+    use super::kerberos_channel_binding;
+
+    const SERVICE_KEY: [u8; 32] = [0x11; 32];
+    const SESSION_KEY: [u8; 32] = [0x22; 32];
+    const KRB5_OID: [u8; 11] = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02];
+
+    fn name(components: &[&str]) -> PrincipalName {
+        PrincipalName {
+            name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![1])),
+            name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(
+                components
+                    .iter()
+                    .map(|c| KerberosStringAsn1::from(IA5String::from_string((*c).to_owned()).unwrap()))
+                    .collect::<Vec<_>>(),
+            )),
+        }
+    }
+
+    fn encrypted(key: &[u8], usage: i32, plain: &[u8]) -> EncryptedData {
+        let suite = CipherSuite::Aes256CtsHmacSha196;
+        EncryptedData {
+            etype: ExplicitContextTag0::from(IntegerAsn1::from(vec![(&suite).into()])),
+            kvno: Optional::from(None),
+            cipher: ExplicitContextTag2::from(OctetStringAsn1::from(
+                suite.cipher().encrypt(key, usage, plain).unwrap(),
+            )),
+        }
+    }
+
+    /// A GSS initial context token holding an AP-REQ whose authenticator checksum is `checksum`.
+    fn token(checksum: Option<Vec<u8>>) -> Vec<u8> {
+        let realm = || KerberosStringAsn1::from(IA5String::from_string("EXAMPLE.COM".to_owned()).unwrap());
+        let now = || picky_asn1::wrapper::GeneralizedTimeAsn1::from(GeneralizedTime::new(2030, 1, 1, 0, 0, 0).unwrap());
+        let part = EncTicketPart::from(EncTicketPartInner {
+            flags: ExplicitContextTag0::from(BitStringAsn1::from(BitString::with_bytes(vec![0; 4]))),
+            key: ExplicitContextTag1::from(EncryptionKey {
+                key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![18])),
+                key_value: ExplicitContextTag1::from(OctetStringAsn1::from(SESSION_KEY.to_vec())),
+            }),
+            crealm: ExplicitContextTag2::from(realm()),
+            cname: ExplicitContextTag3::from(name(&["alice"])),
+            transited: ExplicitContextTag4::from(TransitedEncoding {
+                tr_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![0])),
+                contents: ExplicitContextTag1::from(OctetStringAsn1::from(Vec::new())),
+            }),
+            auth_time: ExplicitContextTag5::from(now()),
+            starttime: Optional::from(None),
+            endtime: ExplicitContextTag7::from(now()),
+            renew_till: Optional::from(None),
+            caddr: Optional::from(None),
+            authorization_data: Optional::from(None),
+        });
+        let ticket = Ticket::from(TicketInner {
+            tkt_vno: ExplicitContextTag0::from(IntegerAsn1::from(vec![5])),
+            realm: ExplicitContextTag1::from(realm()),
+            sname: ExplicitContextTag2::from(name(&["HTTP", "server.example.com"])),
+            enc_part: ExplicitContextTag3::from(encrypted(
+                &SERVICE_KEY,
+                TICKET_REP,
+                &picky_asn1_der::to_vec(&part).unwrap(),
+            )),
+        });
+        let authenticator = Authenticator::from(AuthenticatorInner {
+            authenticator_vno: ExplicitContextTag0::from(IntegerAsn1::from(vec![5])),
+            crealm: ExplicitContextTag1::from(realm()),
+            cname: ExplicitContextTag2::from(name(&["alice"])),
+            cksum: Optional::from(checksum.map(|value| {
+                ExplicitContextTag3::from(Checksum {
+                    cksumtype: ExplicitContextTag0::from(IntegerAsn1::from(vec![0x00, 0x80, 0x03])),
+                    checksum: ExplicitContextTag1::from(OctetStringAsn1::from(value)),
+                })
+            })),
+            cusec: ExplicitContextTag4::from(IntegerAsn1::from(vec![0])),
+            ctime: ExplicitContextTag5::from(now()),
+            subkey: Optional::from(None),
+            seq_number: Optional::from(None),
+            authorization_data: Optional::from(None),
+        });
+        let ap_req = ApReq::from(ApReqInner {
+            pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![5])),
+            msg_type: ExplicitContextTag1::from(IntegerAsn1::from(vec![14])),
+            ap_options: ExplicitContextTag2::from(BitStringAsn1::from(BitString::with_bytes(vec![0; 4]))),
+            ticket: ExplicitContextTag3::from(ticket),
+            authenticator: ExplicitContextTag4::from(encrypted(
+                &SESSION_KEY,
+                AP_REQ_AUTHENTICATOR,
+                &picky_asn1_der::to_vec(&authenticator).unwrap(),
+            )),
+        });
+        let mut inner = KRB5_OID.to_vec();
+        inner.extend_from_slice(&[0x01, 0x00]);
+        inner.extend_from_slice(&picky_asn1_der::to_vec(&ap_req).unwrap());
+        let mut token = vec![0x60, 0x82];
+        token.extend_from_slice(&u16::try_from(inner.len()).unwrap().to_be_bytes());
+        token.extend_from_slice(&inner);
+        token
+    }
+
+    /// A GSS checksum (RFC 4121 4.1.1): Lgth, Bnd, Flags.
+    fn gss_checksum(bnd: [u8; 16]) -> Vec<u8> {
+        let mut value = 16u32.to_le_bytes().to_vec();
+        value.extend_from_slice(&bnd);
+        value.extend_from_slice(&0u32.to_le_bytes());
+        value
+    }
+
+    #[test]
+    fn the_binding_of_an_ap_req_is_read_with_the_service_key() {
+        let keys: &[&[u8]] = &[&[0x99; 32], &SERVICE_KEY];
+        assert_eq!(
+            kerberos_channel_binding(&token(Some(gss_checksum([7; 16]))), keys),
+            Some(Some([7; 16]))
+        );
+    }
+
+    // What require_channel_binding refuses: an AP-REQ whose binding is absent, zero or unreadable.
+    #[test]
+    fn an_ap_req_without_a_readable_binding_is_unbound() {
+        let keys: &[&[u8]] = &[&SERVICE_KEY];
+        assert_eq!(kerberos_channel_binding(&token(None), keys), Some(None), "no checksum");
+        assert_eq!(
+            kerberos_channel_binding(&token(Some(gss_checksum([0; 16]))), keys),
+            Some(None),
+            "a zero Bnd"
+        );
+        assert_eq!(
+            kerberos_channel_binding(&token(Some(gss_checksum([7; 16]))), &[&[0x99; 32]]),
+            Some(None),
+            "no key decrypts the ticket"
+        );
+    }
+
+    #[test]
+    fn a_token_without_an_ap_req_is_not_judged() {
+        assert_eq!(kerberos_channel_binding(b"NTLMSSP\0\x01\0\0\0", &[&SERVICE_KEY]), None);
+        assert_eq!(kerberos_channel_binding(&KRB5_OID, &[&SERVICE_KEY]), None);
     }
 }

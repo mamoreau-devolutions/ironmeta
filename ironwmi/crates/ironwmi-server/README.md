@@ -61,7 +61,8 @@ machine. It is not a WMI implementation: it serves the instances, methods and ev
   class keys (reference keys as nested endpoint references).
 - `Identify`: unauthenticated with the `WSMANIDENTIFY: unauthenticated` header (no security profiles), and on
   authenticated connections (with them), as WinRM.
-- Lost connections, for client tests: `ServerConfig::idle_timeout` closes idle connections (as HTTP.sys),
+- Lost connections, for client tests: `ServerConfig::idle_timeout` closes idle connections (as HTTP.sys,
+  after 2 minutes by default),
   `requests_per_connection` answers with `Connection: close` and closes after that many requests.
 - Methods (`{resource URI}/{method}` actions) through `Repository::on_method` handlers.
 - WS-Eventing `Subscribe` with pull delivery: events queued with `Repository::raise_event` go to the

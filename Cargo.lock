@@ -2226,6 +2226,8 @@ dependencies = [
  "ironwmi-wmio",
  "ironwmi-wsman",
  "picky",
+ "picky-asn1",
+ "picky-asn1-der",
  "picky-krb",
  "rustls",
  "secrecy",

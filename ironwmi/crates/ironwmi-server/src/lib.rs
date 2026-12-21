@@ -157,8 +157,9 @@ pub struct ServerConfig {
     /// The domain users may give (they may also give none).
     pub domain: String,
     pub users: Vec<User>,
-    /// Closes connections that stay idle this long, as HTTP.sys does (after 2 minutes by default); never
-    /// when `None`.
+    /// Closes a connection that stays idle this long, or takes this long to send a request: by default
+    /// [`DEFAULT_IDLE_TIMEOUT`], HTTP.sys's connection idle timer that WinRM runs behind, so that a client
+    /// cannot hold a connection (and its buffers) open without sending anything. Never when `None`.
     pub idle_timeout: Option<std::time::Duration>,
     /// Answers this many WS-Management requests per connection, the last one with `Connection: close`, then
     /// closes it; no limit when `None`.
@@ -168,9 +169,9 @@ pub struct ServerConfig {
     pub kerberos: Option<KerberosService>,
     /// Over HTTPS, refuses an NTLM authentication that carries no channel binding (`MsvAvChannelBindings`
     /// absent or zero), as Windows does with Extended Protection required (WinRM `CbtHardeningLevel` Strict).
-    /// A wrong binding is refused either way, for NTLM and for Kerberos (the `Bnd` of the authenticator
-    /// checksum). A Kerberos authenticator without a binding is refused only when the client announced one
-    /// (`KERB_AP_OPTIONS_CBT`), not by this setting.
+    /// A Kerberos AP-REQ is refused likewise when its authenticator carries no `Bnd`, or when the server cannot
+    /// read it (a user-to-user ticket, encrypted with a session key the server does not hold). A wrong binding
+    /// is refused either way, for NTLM and for Kerberos.
     pub require_channel_binding: bool,
     /// Accepts HTTP Basic authentication against `users` (off by default, as in WinRM), over HTTPS, and over
     /// HTTP only with `allow_unencrypted`. Each request carries the credentials, so a connection may change
@@ -183,6 +184,9 @@ pub struct ServerConfig {
     /// WinRM. The client's delegated credentials must be those of one of `users`.
     pub credssp: Option<CredSspService>,
 }
+
+/// The default [`ServerConfig::idle_timeout`]: two minutes, as HTTP.sys (`TimerConnectionIdle`).
+pub const DEFAULT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// A Kerberos service principal and its long-term key, with which the server decrypts the service tickets
 /// that clients present: what a domain account with the SPN, or a synthetic KDC, issues tickets with.
@@ -221,6 +225,28 @@ impl core::fmt::Debug for KerberosService {
 }
 
 impl KerberosService {
+    /// The long-term keys the server decrypts service tickets with.
+    pub(crate) fn service_keys(&self) -> Vec<&[u8]> {
+        use secrecy::ExposeSecret as _;
+        match &self.source {
+            KerberosSource::Key { key, .. } => vec![key.as_slice()],
+            KerberosSource::Config(config) => {
+                let properties = &config.server_properties;
+                properties
+                    .ticket_decryption_key
+                    .iter()
+                    .map(|key| key.expose_secret())
+                    .chain(
+                        properties
+                            .additional_service_keys
+                            .iter()
+                            .map(|(_, key)| key.expose_secret()),
+                    )
+                    .collect()
+            }
+        }
+    }
+
     /// The service `service` (`["HTTP", "host.example.com"]`) with the long-term key `key`.
     pub fn new(service: &[&str], key: Vec<u8>) -> Self {
         Self {
@@ -288,7 +314,7 @@ impl ServerConfig {
                 username: username.into(),
                 password: password.into(),
             }],
-            idle_timeout: None,
+            idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             requests_per_connection: None,
             kerberos: None,
             require_channel_binding: false,
@@ -492,4 +518,19 @@ fn channel_bindings(der: &[u8]) -> Vec<u8> {
     bindings.extend_from_slice(&32u32.to_le_bytes());
     bindings.extend_from_slice(&data);
     bindings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_IDLE_TIMEOUT, ServerConfig};
+
+    // A client that connects and sends nothing must not hold the connection forever.
+    #[test]
+    fn idle_connections_are_closed_by_default() {
+        assert_eq!(
+            ServerConfig::with_user("alice", "secret").idle_timeout,
+            Some(DEFAULT_IDLE_TIMEOUT)
+        );
+        assert_eq!(DEFAULT_IDLE_TIMEOUT.as_secs(), 120);
+    }
 }
