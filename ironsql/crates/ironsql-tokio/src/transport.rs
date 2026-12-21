@@ -215,6 +215,16 @@ impl PacketIo {
         Ok(())
     }
 
+    /// Abandons a message being streamed, whose packets so far were whole: one packet with `IGNORE` and
+    /// `END_OF_MESSAGE` ([MS-TDS] 2.2.1.6), which the server answers with a DONE_ERROR.
+    pub(crate) async fn send_ignore(&mut self, ty: PacketType) -> Result<()> {
+        let mut buf = WriteBuf::with_capacity(HEADER_SIZE);
+        let status = PacketStatus::END_OF_MESSAGE | PacketStatus::IGNORE;
+        PacketHeader::new(ty, status, 8, self.packet_id).encode(&mut buf);
+        self.packet_id = self.packet_id.wrapping_add(1);
+        self.write_packets(buf.as_slice()).await
+    }
+
     /// Sends packets of a message being streamed. All packets but the last must be full, so `payload` must
     /// be a multiple of the packet payload size unless `last` is set.
     pub(crate) async fn send_packets(&mut self, ty: PacketType, payload: &[u8], last: bool) -> Result<()> {

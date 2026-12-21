@@ -11,7 +11,11 @@ use crate::client::Client;
 use crate::stream::QueryItem;
 use crate::{Error, Result};
 
-/// A bulk insert in progress, created by [`Client::bulk_insert`].
+/// A bulk insert in progress, created by [`Client::bulk_insert`]. Dropped before [`BulkInsert::finalize`], it is
+/// abandoned by the next request (a packet with IGNORE, [MS-TDS] 2.2.1.6): the server inserts none of it, and the
+/// connection goes on.
+///
+/// [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/
 #[derive(Debug)]
 pub struct BulkInsert<'a> {
     client: &'a mut Client,

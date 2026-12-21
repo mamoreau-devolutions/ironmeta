@@ -78,6 +78,8 @@ pub struct Client {
     broken: bool,
     /// A message is being written: if that is abandoned (the future dropped), the stream is out of step.
     writing: bool,
+    /// A streamed message (a bulk load) stopped between whole packets: the next request abandons it (IGNORE).
+    unfinished: Option<PacketType>,
     /// Session state to restore on a new connection, when the server supports session recovery.
     recovery: Option<SessionRecovery>,
     reconnections: u32,
@@ -186,6 +188,7 @@ impl Client {
             mux,
             broken: false,
             writing: false,
+            unfinished: None,
             recovery,
             reconnections: 0,
             notification: None,
@@ -283,6 +286,7 @@ impl Client {
             self.pending_prepare = None;
             self.broken = false;
             self.writing = false;
+            self.unfinished = None;
             self.reconnections += 1;
             tracing::info!(reconnections = self.reconnections, "connection recovered");
             return Ok(());
@@ -356,6 +360,7 @@ impl Client {
             mux: Some(mux.clone()),
             broken: false,
             writing: false,
+            unfinished: None,
             recovery: None,
             reconnections: 0,
             notification: None,
@@ -654,9 +659,10 @@ impl Client {
     pub(crate) async fn send_partial(&mut self, ty: PacketType, payload: &[u8], last: bool) -> Result<()> {
         self.writing = true;
         let sent = self.io.send_packets(ty, payload, last).await;
-        // A streamed message stays incomplete until its last packet.
-        self.writing = !last;
+        self.writing = false;
         self.track(sent)?;
+        // A streamed message stays incomplete until its last packet: between whole packets it can be abandoned.
+        self.unfinished = (!last).then_some(ty);
         if last {
             self.reader.start();
         }
@@ -667,6 +673,14 @@ impl Client {
     /// Reads the rest of an unfinished response (one whose stream was dropped). Past the command timeout, the
     /// response is cancelled instead.
     pub(crate) async fn finish_response(&mut self) -> Result<()> {
+        if let Some(ty) = self.unfinished.take() {
+            // A bulk insert dropped before `finalize`: the server inserts none of it.
+            self.writing = true;
+            let sent = self.io.send_ignore(ty).await;
+            self.writing = false;
+            self.track(sent)?;
+            self.reader.start();
+        }
         if self.attention_pending {
             return self.wait_attention_ack().await;
         }

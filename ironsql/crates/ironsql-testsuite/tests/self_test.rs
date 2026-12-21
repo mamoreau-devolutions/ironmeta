@@ -2174,6 +2174,7 @@ async fn bulk_insert_options() {
     }
     assert_eq!(statements[1], "INSERT BULK #opts ([b] int, [a] nvarchar(10))");
     assert_eq!(statements[2], "INSERT BULK #opts ([a] nvarchar(10), [b] int, [c] int)");
+    let all_loads = Arc::clone(&loads);
     let loads = loads.lock().unwrap().drain(..).collect::<Vec<_>>();
     let names = |load: &BulkLoad| load.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(&loads[0]), ["id", "a", "b", "c"]);
@@ -2198,6 +2199,19 @@ async fn bulk_insert_options() {
     bulk.send(&[SqlValue::Int(-1)]).await.unwrap();
     let error = bulk.finalize().await.unwrap_err();
     assert_eq!(error.code(), Some(547), "{error}");
+
+    // Dropped after packets went out: the next request abandons it (IGNORE), the server loads nothing, and the
+    // connection is not broken.
+    let mut bulk = client.bulk_insert("#opts").await.unwrap();
+    for n in 0..5_000 {
+        bulk.send(&[SqlValue::from("dropped"), SqlValue::Int(n), SqlValue::Int(n)])
+            .await
+            .unwrap();
+    }
+    drop(bulk);
+    assert!(!client.is_broken());
+    assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
+    assert!(all_loads.lock().unwrap().is_empty());
 
     // Unknown, computed and (without keep_identity) identity columns are refused before anything is sent.
     for column in ["missing", "d", "id"] {

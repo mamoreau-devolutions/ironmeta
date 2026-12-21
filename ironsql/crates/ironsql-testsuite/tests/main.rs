@@ -1020,6 +1020,20 @@ async fn bulk_insert_options() {
         client.bulk_insert_with("#opts", &options).await,
         Err(Error::Usage(_))
     ));
+
+    // Dropped after packets went out: the next request abandons it (IGNORE), and SQL Server inserts none of it.
+    let before = scalar::<i32>(&mut client, "SELECT COUNT(*) FROM #opts").await;
+    let options = BulkOptions {
+        columns: Some(vec![String::from("a"), String::from("b")]),
+        ..BulkOptions::default()
+    };
+    let mut bulk = client.bulk_insert_with("#opts", &options).await.unwrap();
+    for n in 0..20_000 {
+        bulk.send(&[SqlValue::from("dropped"), SqlValue::Int(n)]).await.unwrap();
+    }
+    drop(bulk);
+    assert!(!client.is_broken());
+    assert_eq!(scalar::<i32>(&mut client, "SELECT COUNT(*) FROM #opts").await, before);
     client.execute("SELECT 1", &[]).await.unwrap();
 }
 
