@@ -115,6 +115,12 @@ pub struct DfsLink {
     pub path: String,
     /// Targets, such as `\\server\share\dir`, in order of preference.
     pub targets: Vec<String>,
+    /// The target set of each target, 0 for the first ([MS-DFSC] 2.2.5.4 `TargetSetBoundary`).
+    pub target_sets: Vec<usize>,
+    /// Seconds clients keep the referral.
+    pub time_to_live: u32,
+    /// `TargetFailback` ([MS-DFSC] 2.2.4): clients go back to the first target set when they refresh it.
+    pub target_failback: bool,
 }
 
 impl Share {
@@ -162,17 +168,43 @@ impl Share {
     /// Adds a DFS link (and makes the share a DFS root): requests for `path` and below get
     /// `STATUS_PATH_NOT_COVERED`, and referrals send the client to `targets` (`\\server\share[\path]`).
     #[must_use]
-    pub fn with_dfs_link<T: Into<String>>(mut self, path: &str, targets: impl IntoIterator<Item = T>) -> Self {
+    pub fn with_dfs_link<T: Into<String>>(self, path: &str, targets: impl IntoIterator<Item = T>) -> Self {
+        self.with_dfs_target_sets(path, [targets], 300, false)
+    }
+
+    /// Adds a DFS link whose targets come in target sets, in order of preference ([MS-DFSC] 3.2.1.1), kept by
+    /// clients for `time_to_live` seconds, with `TargetFailback` when `target_failback`.
+    #[must_use]
+    pub fn with_dfs_target_sets<T: Into<String>, S: IntoIterator<Item = T>>(
+        mut self,
+        path: &str,
+        sets: impl IntoIterator<Item = S>,
+        time_to_live: u32,
+        target_failback: bool,
+    ) -> Self {
         let path = path
             .split(['\\', '/'])
             .filter(|c| !c.is_empty())
             .collect::<Vec<_>>()
             .join("\\");
-        let targets = targets
-            .into_iter()
-            .map(|t| format!("\\{}", t.into().trim_start_matches(['\\', '/']).replace('/', "\\")))
-            .collect();
-        self.dfs_links.push(DfsLink { path, targets });
+        let mut targets = Vec::new();
+        let mut target_sets = Vec::new();
+        for (set, members) in sets.into_iter().enumerate() {
+            for target in members {
+                targets.push(format!(
+                    "\\{}",
+                    target.into().trim_start_matches(['\\', '/']).replace('/', "\\")
+                ));
+                target_sets.push(set);
+            }
+        }
+        self.dfs_links.push(DfsLink {
+            path,
+            targets,
+            target_sets,
+            time_to_live,
+            target_failback,
+        });
         self.dfs_root = true;
         self
     }

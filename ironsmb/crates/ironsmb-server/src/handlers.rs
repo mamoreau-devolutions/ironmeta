@@ -1647,15 +1647,27 @@ impl Connection {
             .find_share(share_name)
             .filter(|s| s.is_dfs())
             .ok_or(NtStatus::NOT_FOUND)?;
-        let (consumed, server_type, header_flags, targets) = match share.find_link(rest) {
-            Some((link, depth)) => (2 + depth, 0, ReferralHeaderFlags::STORAGE_SERVERS, link.targets.clone()),
+        let (consumed, server_type, mut header_flags, targets, sets, ttl) = match share.find_link(rest) {
+            Some((link, depth)) => (
+                2 + depth,
+                0,
+                ReferralHeaderFlags::STORAGE_SERVERS,
+                link.targets.clone(),
+                link.target_sets.clone(),
+                link.time_to_live,
+            ),
             None => (
                 2,
                 dfs::SERVER_TYPE_ROOT,
                 ReferralHeaderFlags::REFERRAL_SERVERS | ReferralHeaderFlags::STORAGE_SERVERS,
                 vec![format!("\\{server}\\{}", share.name)],
+                vec![0],
+                300,
             ),
         };
+        if share.find_link(rest).is_some_and(|(link, _)| link.target_failback) {
+            header_flags |= ReferralHeaderFlags::TARGET_FAILBACK;
+        }
         let dfs_path = format!("\\{}", components[..consumed].join("\\"));
         let referrals = targets
             .into_iter()
@@ -1663,12 +1675,13 @@ impl Connection {
             .map(|(index, target)| DfsReferral {
                 version,
                 server_type,
-                flags: if version == 4 && index == 0 {
+                // The first target of each set ([MS-DFSC] 3.2.5.5.4), in V4 referrals.
+                flags: if version == 4 && (index == 0 || sets.get(index) != sets.get(index - 1)) {
                     ReferralEntryFlags::TARGET_SET_BOUNDARY
                 } else {
                     ReferralEntryFlags::empty()
                 },
-                time_to_live: 300,
+                time_to_live: ttl,
                 dfs_path: dfs_path.clone(),
                 dfs_alternate_path: dfs_path.clone(),
                 network_address: target,

@@ -321,3 +321,61 @@ async fn resolver_caches_referrals() {
         .await
         .expect_err("the namespace server is gone");
 }
+
+/// When an expired referral is refreshed ([MS-DFSC] 3.1.5.4.3), the hint stays on the target that worked while the
+/// target sets are the same; with `TargetFailback`, it goes back to the first target set.
+#[tokio::test]
+async fn refreshed_referrals_keep_their_hint_or_fail_back() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let near = Fixture::start().await;
+    let far = Fixture::start().await;
+    let (near_addr, far_addr) = (near.addr(), far.addr());
+    let down = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("free port");
+    let root = tempfile::tempdir().expect("temporary directory");
+    let root_path = root.path().to_path_buf();
+    let fixture = Fixture::with_config(move |config| {
+        config.with_share(
+            Share::new("dfs", root_path)
+                .with_dfs_target_sets("sticky", [["\\\\near\\data"], ["\\\\far\\data"]], 1, false)
+                .with_dfs_target_sets("failback", [["\\\\near\\data"], ["\\\\far\\data"]], 1, true),
+        )
+    })
+    .await;
+    let addr = fixture.addr();
+    let near_up = Arc::new(AtomicBool::new(false));
+    let resolver = DfsResolver::new(credentials(), ClientConfig::default()).with_address_resolver({
+        let near_up = Arc::clone(&near_up);
+        move |host| match host.to_ascii_lowercase().as_str() {
+            "near" if near_up.load(Ordering::SeqCst) => near_addr.to_string(),
+            "near" => down.to_string(),
+            "far" => far_addr.to_string(),
+            _ => addr.to_string(),
+        }
+    });
+    let resolve = |link: &'static str| {
+        let resolver = &resolver;
+        async move {
+            resolver
+                .resolve(&format!("\\\\localhost\\dfs\\{link}\\file.bin"))
+                .await
+                .expect("resolve")
+                .unc
+        }
+    };
+    // The first set is down: both go to the second.
+    assert_eq!(resolve("sticky").await, "\\\\far\\data\\file.bin");
+    assert_eq!(resolve("failback").await, "\\\\far\\data\\file.bin");
+
+    near_up.store(true, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(resolve("sticky").await, "\\\\far\\data\\file.bin", "the hint stays");
+    assert_eq!(
+        resolve("failback").await,
+        "\\\\near\\data\\file.bin",
+        "back to the first set"
+    );
+}

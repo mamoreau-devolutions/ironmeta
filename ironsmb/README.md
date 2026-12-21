@@ -191,9 +191,10 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
   them finds its connection lost; trees without a durable open are not reconnected.
 - The client caches no data or handles: it holds oplocks and leases for the application to use, and
   acknowledges breaks at once.
-- DFS: referrals are cached for their time to live and a failed target makes way for the next one, but
-  target sets (priority classes, `TARGET_SET_BOUNDARY`) and site costing are not used; the DC referral goes
-  to the host the domain name resolves to (no bootstrap DC or domain referral).
+- DFS: targets are tried in the server's order (it applies site costing and priorities), and a refreshed
+  referral keeps its hint while its target sets are the same, or goes back to the first set with
+  `TargetFailback`; failback happens only at refresh. The DC referral goes to the host the domain name resolves
+  to (no bootstrap DC or domain referral).
 - DCE/RPC is limited to share enumeration, without RPC-level authentication.
 - Logging in as the current user needs the system security library, which is Windows SSPI only: GSSAPI is not
   supported yet, so elsewhere sspi-rs with explicit credentials is used.

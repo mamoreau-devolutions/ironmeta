@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use ironsmb_connector::{ClientConfig, Credentials, UncPath};
 use ironsmb_pdu::NtStatus;
-use ironsmb_pdu::dfs::ReferralEntryFlags;
+use ironsmb_pdu::dfs::{DfsReferralResponse, ReferralEntryFlags, ReferralHeaderFlags};
 
 use crate::client::{Client, Session};
 use crate::tree::Tree;
@@ -40,9 +40,66 @@ pub struct DfsResolver {
 struct CachedReferral {
     /// `server\share[\path]` of each target, in the order of the referral.
     targets: Vec<String>,
+    /// The target set of each target ([MS-DFSC] 2.2.5.4: `TargetSetBoundary`), 0 for the first; all 0 before V4.
+    sets: Vec<usize>,
     /// The target that worked last ([MS-DFSC] 3.1.5.1: TargetHint), tried first.
     hint: usize,
+    /// `TargetFailback`: on refresh, the hint goes back to the first target set.
+    failback: bool,
     expires: Instant,
+}
+
+/// The targets of a referral response, for the ReferralCache.
+struct Referred {
+    targets: Vec<String>,
+    sets: Vec<usize>,
+    ttl: u32,
+    failback: bool,
+}
+
+impl Referred {
+    /// The targets of `response` (name list referrals left out); `None` without any.
+    fn of(response: &DfsReferralResponse) -> Option<Self> {
+        let mut targets = Vec::new();
+        let mut sets = Vec::new();
+        let mut set = 0;
+        for referral in &response.referrals {
+            if referral.flags.contains(ReferralEntryFlags::NAME_LIST_REFERRAL) {
+                continue;
+            }
+            let target = target_name(&referral.network_address);
+            if target.is_empty() {
+                continue;
+            }
+            if referral.flags.contains(ReferralEntryFlags::TARGET_SET_BOUNDARY) && !targets.is_empty() {
+                set += 1;
+            }
+            targets.push(target);
+            sets.push(set);
+        }
+        let ttl = response.referrals.first()?.time_to_live;
+        (!targets.is_empty()).then_some(Self {
+            targets,
+            sets,
+            ttl,
+            failback: response.header_flags.contains(ReferralHeaderFlags::TARGET_FAILBACK),
+        })
+    }
+
+    /// Each target set, its targets sorted: two referrals with the same are equivalent ([MS-DFSC] 3.1.5.4.3).
+    fn grouped(targets: &[String], sets: &[usize]) -> Vec<Vec<String>> {
+        let mut grouped: Vec<Vec<String>> = Vec::new();
+        for (target, &set) in targets.iter().zip(sets) {
+            if grouped.len() <= set {
+                grouped.resize_with(set + 1, Vec::new);
+            }
+            grouped[set].push(target.to_ascii_lowercase());
+        }
+        for set in &mut grouped {
+            set.sort();
+        }
+        grouped
+    }
 }
 
 /// A target to try: its path, and the cache entry and index it comes from.
@@ -181,22 +238,12 @@ impl DfsResolver {
                 }
                 Err(error) => return Err(error),
             };
-            let targets: Vec<String> = referral
-                .referrals
-                .iter()
-                .filter(|r| !r.flags.contains(ReferralEntryFlags::NAME_LIST_REFERRAL))
-                .map(|r| target_name(&r.network_address))
-                .filter(|t| !t.is_empty())
-                .collect();
-            let Some(ttl) = referral.referrals.first().map(|r| r.time_to_live) else {
+            let Some(referred) = Referred::of(&referral) else {
                 return Ok(resolved(tree, current));
             };
-            if targets.is_empty() {
-                return Ok(resolved(tree, current));
-            }
             let remaining = referral.remaining_path(&request);
             let prefix = request.get(..request.len() - remaining.len()).unwrap_or(&request);
-            let key = self.remember(prefix, targets, ttl);
+            let key = self.remember(prefix, referred);
             let next = self.cached(&request)?.unwrap_or_default();
             tracing::debug!(from = %request, prefix = %key, targets = next.len(), "DFS referral");
             if next.is_empty() || next.iter().any(|c| same_path(&c.unc, &current)) {
@@ -249,18 +296,42 @@ impl DfsResolver {
         Err(last_error.unwrap_or_else(|| Error::protocol("a DFS referral without targets")))
     }
 
-    /// Caches the targets of `prefix` for `ttl` seconds; returns its key.
-    fn remember(&self, prefix: &str, targets: Vec<String>, ttl: u32) -> String {
+    /// Caches the targets of `prefix` for their time to live; returns its key. An entry that is there already
+    /// (expired) is refreshed ([MS-DFSC] 3.1.5.4.3): its targets and hint stay when the referral has the same
+    /// target sets, the hint follows its target otherwise, and with `TargetFailback` it goes back to the first
+    /// target set.
+    fn remember(&self, prefix: &str, referred: Referred) -> String {
         let key = prefix.trim_end_matches('\\').to_ascii_lowercase();
+        let expires = Instant::now() + Duration::from_secs(u64::from(referred.ttl));
         let mut referrals = self.referrals.lock().unwrap_or_else(PoisonError::into_inner);
-        referrals.insert(
-            key.clone(),
-            CachedReferral {
-                targets,
+        let entry = match referrals.remove(&key) {
+            Some(mut entry) => {
+                let same = Referred::grouped(&entry.targets, &entry.sets)
+                    == Referred::grouped(&referred.targets, &referred.sets);
+                if !same {
+                    let hinted = entry.targets.get(entry.hint).map(|t| t.to_ascii_lowercase());
+                    entry.hint = hinted
+                        .and_then(|hinted| referred.targets.iter().position(|t| t.eq_ignore_ascii_case(&hinted)))
+                        .unwrap_or(0);
+                    entry.targets = referred.targets;
+                    entry.sets = referred.sets;
+                }
+                entry.failback = referred.failback;
+                if entry.failback && entry.sets.get(entry.hint).is_some_and(|&set| set != 0) {
+                    entry.hint = 0;
+                }
+                entry.expires = expires;
+                entry
+            }
+            None => CachedReferral {
+                targets: referred.targets,
+                sets: referred.sets,
                 hint: 0,
-                expires: Instant::now() + Duration::from_secs(u64::from(ttl)),
+                failback: referred.failback,
+                expires,
             },
-        );
+        };
+        referrals.insert(key.clone(), entry);
         key
     }
 
@@ -279,13 +350,15 @@ impl DfsResolver {
     /// rest of the path; `None` when no live entry covers it.
     fn cached(&self, request: &str) -> Result<Option<Vec<Candidate>>> {
         let lower = request.to_ascii_lowercase();
-        let mut referrals = self.referrals.lock().unwrap_or_else(PoisonError::into_inner);
+        let referrals = self.referrals.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        referrals.retain(|_, entry| entry.expires > now);
+        // Expired entries stay until a referral refreshes them, keeping their hint.
         let Some((key, entry)) = referrals
             .iter()
-            .filter(|(key, _)| {
-                lower.starts_with(key.as_str()) && matches!(lower.as_bytes().get(key.len()), None | Some(b'\\'))
+            .filter(|(key, entry)| {
+                entry.expires > now
+                    && lower.starts_with(key.as_str())
+                    && matches!(lower.as_bytes().get(key.len()), None | Some(b'\\'))
             })
             .max_by_key(|(key, _)| key.len())
         else {
@@ -375,21 +448,11 @@ impl DfsResolver {
             };
             match referral {
                 Ok(response) => {
-                    let targets: Vec<String> = response
-                        .referrals
-                        .iter()
-                        .filter(|r| !r.flags.contains(ReferralEntryFlags::NAME_LIST_REFERRAL))
-                        .map(|r| target_name(&r.network_address))
-                        .filter(|t| !t.is_empty())
-                        .collect();
-                    let Some(ttl) = response.referrals.first().map(|r| r.time_to_live) else {
+                    let Some(referred) = Referred::of(&response) else {
                         return Err(Error::protocol("a domain root referral without targets"));
                     };
-                    if targets.is_empty() {
-                        return Err(Error::protocol("a domain root referral without targets"));
-                    }
-                    tracing::debug!(root = %root, dc = %dc, targets = ?targets, "domain root referral");
-                    self.remember(&root, targets, ttl);
+                    tracing::debug!(root = %root, dc = %dc, targets = ?referred.targets, "domain root referral");
+                    self.remember(&root, referred);
                     return self.cached(&request_path(unc));
                 }
                 Err(error) => {
