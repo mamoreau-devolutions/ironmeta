@@ -33,10 +33,12 @@ acquires tokens over the client's own HTTP/1.1 client:
 | `ActiveDirectoryManagedIdentity` / `MSI` | App Service `IDENTITY_ENDPOINT` (`X-IDENTITY-HEADER`) or the instance metadata service (`Metadata: true`); `User ID` a user-assigned identity's client id |
 | `ActiveDirectoryWorkloadIdentity` | `AZURE_FEDERATED_TOKEN_FILE` as a client assertion, for `AZURE_CLIENT_ID` (or `User ID`) in `AZURE_TENANT_ID` |
 | `ActiveDirectoryDefault` | workload identity, then `AZURE_CLIENT_SECRET`, then managed identity |
+| `ActiveDirectoryDeviceCodeFlow` | device authorization grant: `device_code_callback` shows the code, then the token endpoint is polled |
 
 Scopes are `<resource>/.default` (v2.0 endpoint); managed identity endpoints take the resource. Not built in:
-certificate assertions, device code, Azure CLI and other developer credentials of `DefaultAzureCredential`,
-`ActiveDirectoryIntegrated` and `ActiveDirectoryInteractive`; a provider does those. `ActiveDirectoryIntegrated` and `ActiveDirectoryInteractive` need the
+certificate assertions, Azure CLI and other developer credentials of `DefaultAzureCredential`,
+`ActiveDirectoryIntegrated` and `ActiveDirectoryInteractive`; a provider does those. A refused request reports the identity platform's `error` and
+`error_description` (such as an `AADSTS` code). `ActiveDirectoryIntegrated` and `ActiveDirectoryInteractive` need the
 Windows identity or a browser, which a provider has to bring. Sessions with Entra credentials are not recovered
 automatically. None of this was tested against Microsoft Entra ID or Azure SQL: the tests use the test server's
 FEDAUTHINFO, with the byte values checked against SqlClient's `TdsEnums`.

@@ -86,6 +86,8 @@ impl EntraAuthenticator {
 ///   `AZURE_CLIENT_ID` or `User ID`, `AZURE_TENANT_ID`, `AZURE_AUTHORITY_HOST`).
 /// - `ActiveDirectoryDefault`: workload identity, then a client secret from the environment (`AZURE_CLIENT_ID`,
 ///   `AZURE_CLIENT_SECRET`, `AZURE_TENANT_ID`), then managed identity.
+/// - `ActiveDirectoryDeviceCodeFlow`: the device authorization grant through the public client; `device_code_callback`
+///   shows the user the code and where to enter it, then the token endpoint is polled until they did.
 ///
 /// [`BuiltinTokenProvider::from_environment`] reads those variables; `default()` reads none.
 #[cfg(feature = "entra-flows")]
@@ -103,6 +105,24 @@ pub struct BuiltinTokenProvider {
     pub workload_identity: Option<WorkloadIdentity>,
     /// A client secret from the environment for `ActiveDirectoryDefault`: tenant, client id, secret.
     pub environment_secret: Option<(String, String, String)>,
+    /// Shows the device code to the user (`ActiveDirectoryDeviceCodeFlow`).
+    pub device_code_callback: Option<DeviceCodeCallback>,
+}
+
+/// Shows a [`DeviceCode`] to the user.
+#[cfg(feature = "entra-flows")]
+pub type DeviceCodeCallback = Arc<dyn Fn(&DeviceCode) + Send + Sync>;
+
+/// What the user needs for `ActiveDirectoryDeviceCodeFlow`: the code to enter, and where.
+#[cfg(feature = "entra-flows")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeviceCode {
+    pub user_code: String,
+    pub verification_uri: String,
+    /// The identity platform's sentence for the user, with the code and URL.
+    pub message: String,
+    pub expires_in: core::time::Duration,
 }
 
 /// Kubernetes workload identity: a federated token in a file, exchanged for an Entra token.
@@ -142,6 +162,7 @@ impl Default for BuiltinTokenProvider {
             app_service: None,
             workload_identity: None,
             environment_secret: None,
+            device_code_callback: None,
         }
     }
 }
@@ -203,7 +224,8 @@ impl BuiltinTokenProvider {
                 ("Metadata", "true"),
             ),
         };
-        let body = flows::send(self, "GET", &url, &[header], b"").await?;
+        let (status, body) = flows::send(self, "GET", &url, &[header], b"").await?;
+        flows::json(status, &body)?;
         flows::parse_token(&body)
     }
 
@@ -232,9 +254,68 @@ impl BuiltinTokenProvider {
         self.post_form(&endpoint, &form).await
     }
 
+    async fn device_code(&self, parameters: &AuthenticationParameters) -> Result<AccessToken> {
+        use core::time::Duration;
+
+        let Some(callback) = &self.device_code_callback else {
+            return Err(crate::Error::Usage(String::from(
+                "ActiveDirectoryDeviceCodeFlow needs BuiltinTokenProvider::device_code_callback to show the code",
+            )));
+        };
+        let authority = parameters.authority.trim_end_matches('/');
+        let scope = parameters.scope();
+        let form = flows::form(&[("client_id", &self.public_client_id), ("scope", &scope)]);
+        let headers = [("Content-Type", "application/x-www-form-urlencoded")];
+        let url = format!("{authority}/oauth2/v2.0/devicecode");
+        let (status, body) = flows::send(self, "POST", &url, &headers, form.as_bytes()).await?;
+        let json = flows::json(status, &body)?;
+        let text = |name: &str| json.get(name).and_then(serde_json::Value::as_str).map(str::to_owned);
+        let number = |name: &str| match json.get(name) {
+            Some(serde_json::Value::Number(n)) => n.as_u64(),
+            Some(serde_json::Value::String(s)) => s.parse().ok(),
+            _ => None,
+        };
+        let device_code = text("device_code")
+            .ok_or_else(|| crate::Error::Protocol(String::from("device code response without device_code")))?;
+        let code = DeviceCode {
+            user_code: text("user_code").unwrap_or_default(),
+            verification_uri: text("verification_uri").unwrap_or_default(),
+            message: text("message").unwrap_or_default(),
+            expires_in: Duration::from_secs(number("expires_in").unwrap_or(900)),
+        };
+        callback(&code);
+        let deadline = tokio::time::Instant::now() + code.expires_in;
+        let mut interval = Duration::from_secs(number("interval").unwrap_or(5));
+        let form = flows::form(&[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("client_id", &self.public_client_id),
+            ("device_code", &device_code),
+        ]);
+        let endpoint = flows::token_endpoint(authority);
+        loop {
+            tokio::time::sleep(interval).await;
+            let (status, body) = flows::send(self, "POST", &endpoint, &headers, form.as_bytes()).await?;
+            if status == 200 {
+                return flows::parse_token(&body);
+            }
+            let error = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|json| json.get("error").and_then(serde_json::Value::as_str).map(str::to_owned));
+            match error.as_deref() {
+                Some("authorization_pending") if tokio::time::Instant::now() < deadline => {}
+                Some("slow_down") if tokio::time::Instant::now() < deadline => interval += Duration::from_secs(5),
+                _ => {
+                    return flows::json(status, &body)
+                        .and_then(|_| Err(crate::Error::Protocol(format!("token endpoint: HTTP {status}"))));
+                }
+            }
+        }
+    }
+
     async fn post_form(&self, url: &str, form: &str) -> Result<AccessToken> {
         let headers = [("Content-Type", "application/x-www-form-urlencoded")];
-        let body = flows::send(self, "POST", url, &headers, form.as_bytes()).await?;
+        let (status, body) = flows::send(self, "POST", url, &headers, form.as_bytes()).await?;
+        flows::json(status, &body)?;
         flows::parse_token(&body)
     }
 }
@@ -291,7 +372,8 @@ impl EntraTokenProvider for BuiltinTokenProvider {
                             .await
                     }
                 }
-                _ => usage("needs a browser, a device or the Windows identity: use an EntraTokenProvider"),
+                EntraMethod::DeviceCodeFlow => self.device_code(parameters).await,
+                _ => usage("needs a browser or the Windows identity: use an EntraTokenProvider"),
             }
         })
     }
@@ -344,14 +426,34 @@ mod flows {
         out
     }
 
-    /// An HTTP request to `url`: the body of its `200` response.
+    /// The JSON of a response; for a status other than `200`, an error with the identity platform's `error` and
+    /// `error_description`.
+    pub(super) fn json(status: u16, body: &[u8]) -> Result<serde_json::Value> {
+        let json = serde_json::from_slice::<serde_json::Value>(body);
+        if status == 200 {
+            return json.map_err(|e| Error::Protocol(format!("token response: {e}")));
+        }
+        let field = |name: &str| {
+            json.as_ref()
+                .ok()
+                .and_then(|json| json.get(name).and_then(serde_json::Value::as_str).map(str::to_owned))
+        };
+        let detail = match (field("error"), field("error_description")) {
+            (Some(error), Some(description)) => format!(": {error}: {description}"),
+            (Some(error), None) => format!(": {error}"),
+            _ => String::new(),
+        };
+        Err(Error::Protocol(format!("token endpoint: HTTP {status}{detail}")))
+    }
+
+    /// An HTTP request to `url`: the status and body of its response.
     pub(super) async fn send(
         provider: &BuiltinTokenProvider,
         method: &str,
         url: &str,
         headers: &[(&str, &str)],
         body: &[u8],
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(u16, Vec<u8>)> {
         let (https, rest) = if let Some(rest) = url.strip_prefix("https://") {
             (true, rest)
         } else if let Some(rest) = url.strip_prefix("http://") {
@@ -373,7 +475,16 @@ mod flows {
             ..TlsOptions::default()
         });
         let target = if target.is_empty() { "/" } else { target };
-        Ok(crate::kdc_proxy::http_request(method, host, port, target, headers, body, tls.as_ref()).await?)
+        let request = crate::kdc_proxy::HttpRequest {
+            method,
+            host,
+            port,
+            target,
+            headers,
+            body,
+            tls: tls.as_ref(),
+        };
+        Ok(request.send(true).await?)
     }
 
     /// `access_token`, with `expires_in` (seconds, a number or a string) or `expires_on` (Unix time).

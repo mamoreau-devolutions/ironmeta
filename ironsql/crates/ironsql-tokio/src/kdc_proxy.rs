@@ -127,7 +127,44 @@ pub(crate) async fn http_request(
     body: &[u8],
     tls: Option<&TlsOptions>,
 ) -> io::Result<Vec<u8>> {
-    {
+    let request = HttpRequest {
+        method,
+        host,
+        port,
+        target,
+        headers,
+        body,
+        tls,
+    };
+    request.send(false).await.map(|(_, body)| body)
+}
+
+/// An HTTP/1.1 request, sent with `Connection: close`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HttpRequest<'a> {
+    pub(crate) method: &'a str,
+    pub(crate) host: &'a str,
+    pub(crate) port: u16,
+    /// Path and query.
+    pub(crate) target: &'a str,
+    pub(crate) headers: &'a [(&'a str, &'a str)],
+    pub(crate) body: &'a [u8],
+    /// Over TLS when given.
+    pub(crate) tls: Option<&'a TlsOptions>,
+}
+
+impl HttpRequest<'_> {
+    /// The status and body of the response; with `any_status` false, a status other than `200` is an error.
+    pub(crate) async fn send(self, any_status: bool) -> io::Result<(u16, Vec<u8>)> {
+        let Self {
+            method,
+            host,
+            port,
+            target,
+            headers,
+            body,
+            tls,
+        } = self;
         let tcp = TcpStream::connect((host, port)).await?;
         tcp.set_nodelay(true)?;
         let host = if host.contains(':') {
@@ -148,20 +185,27 @@ pub(crate) async fn http_request(
         match tls {
             Some(options) => {
                 let mut tls = ironsql_tls::connect(tcp, options, false).await?;
-                exchange(&mut tls, &request).await
+                exchange(&mut tls, &request, any_status).await
             }
             None => {
                 let mut tcp = tcp;
-                exchange(&mut tcp, &request).await
+                exchange(&mut tcp, &request, any_status).await
             }
         }
     }
 }
 
-async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, request: &[u8]) -> io::Result<Vec<u8>> {
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    request: &[u8],
+    any_status: bool,
+) -> io::Result<(u16, Vec<u8>)> {
     stream.write_all(request).await?;
     stream.flush().await?;
-    let mut response = HttpResponse::default();
+    let mut response = HttpResponse {
+        any_status,
+        ..HttpResponse::default()
+    };
     let mut buf = [0u8; 8192];
     loop {
         let n = match stream.read(&mut buf).await {
@@ -171,7 +215,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, request: &[
             Err(e) => return Err(e),
         };
         if let Some(body) = response.feed(&buf[..n], n == 0)? {
-            return Ok(body);
+            return Ok((response.status, body));
         }
     }
 }
@@ -184,6 +228,9 @@ struct HttpResponse {
     body_start: Option<usize>,
     content_length: Option<usize>,
     chunked: bool,
+    status: u16,
+    /// Reads the body of any status, not only `200`.
+    any_status: bool,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -234,7 +281,8 @@ impl HttpResponse {
             .nth(1)
             .and_then(|code| code.parse::<u16>().ok())
             .ok_or_else(|| invalid("malformed status line"))?;
-        if status != 200 {
+        self.status = status;
+        if status != 200 && !self.any_status {
             return Err(io::Error::other(format!("HTTP status {status_line}")));
         }
         for line in lines {

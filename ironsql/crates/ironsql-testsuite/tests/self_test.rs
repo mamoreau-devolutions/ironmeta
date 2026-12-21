@@ -2397,6 +2397,8 @@ async fn entra_authentication_methods() {
 
 /// A stand-in for an STS and the managed identity endpoints: answers every HTTP request with a token
 /// (`eyJ.<n>`), with `expires_on` for App Service requests and `expires_in` otherwise, and keeps the requests.
+/// Device authorization requests get a device code, whose first poll is `authorization_pending`; client id
+/// `bad-app` gets `invalid_client`.
 async fn mock_sts() -> (u16, Arc<Mutex<Vec<String>>>) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -2405,6 +2407,7 @@ async fn mock_sts() -> (u16, Arc<Mutex<Vec<String>>>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&requests);
     tokio::spawn(async move {
+        let mut polls = 0;
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut data = Vec::new();
@@ -2428,15 +2431,38 @@ async fn mock_sts() -> (u16, Arc<Mutex<Vec<String>>>) {
                 log.push(request.clone());
                 log.len()
             };
-            let body = if request.contains("X-IDENTITY-HEADER") {
-                format!(
-                    r#"{{"access_token":"eyJ.{n}","expires_on":"4102444800","resource":"x","token_type":"Bearer"}}"#
+            let (status, body) = if request.contains("/oauth2/v2.0/devicecode ") {
+                (
+                    "200 OK",
+                    String::from(
+                        r#"{"device_code":"dev-123","user_code":"ABCD-EFGH","verification_uri":"https://microsoft.com/devicelogin","expires_in":900,"interval":0,"message":"To sign in, enter ABCD-EFGH"}"#,
+                    ),
+                )
+            } else if request.contains("grant-type%3Adevice_code") && polls == 0 {
+                polls += 1;
+                ("400 Bad Request", String::from(r#"{"error":"authorization_pending"}"#))
+            } else if request.contains("client_id=bad-app") {
+                (
+                    "401 Unauthorized",
+                    String::from(
+                        r#"{"error":"invalid_client","error_description":"AADSTS7000215: Invalid client secret."}"#,
+                    ),
+                )
+            } else if request.contains("X-IDENTITY-HEADER") {
+                (
+                    "200 OK",
+                    format!(
+                        r#"{{"access_token":"eyJ.{n}","expires_on":"4102444800","resource":"x","token_type":"Bearer"}}"#
+                    ),
                 )
             } else {
-                format!(r#"{{"token_type":"Bearer","expires_in":3599,"access_token":"eyJ.{n}"}}"#)
+                (
+                    "200 OK",
+                    format!(r#"{{"token_type":"Bearer","expires_in":3599,"access_token":"eyJ.{n}"}}"#),
+                )
             };
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
             stream.write_all(response.as_bytes()).await.unwrap();
@@ -2580,6 +2606,63 @@ async fn entra_builtin_flows() {
         assert_eq!(tokens.lock().unwrap()[n], format!("eyJ.{}", n + 1), "{authentication}");
     }
     std::fs::remove_file(&token_file).unwrap();
+
+    // Device code: the callback gets the code, the first poll is pending, the second gets the token.
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let mut device = BuiltinTokenProvider::default();
+    let seen = Arc::clone(&shown);
+    device.device_code_callback = Some(Arc::new(move |code: &ironsql_tokio::DeviceCode| {
+        seen.lock().unwrap().push(code.clone());
+    }));
+    let first = requests.lock().unwrap().len();
+    let config = Config::from_connection_string(&format!(
+        "Server={};Authentication=ActiveDirectoryDeviceCodeFlow;Encrypt=true;TrustServerCertificate=true",
+        server.server()
+    ))
+    .unwrap();
+    let mut client = Client::connect_with_entra(config, &EntraAuthenticator::new(device))
+        .await
+        .unwrap();
+    assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
+    let shown = shown.lock().unwrap().clone();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].user_code, "ABCD-EFGH");
+    assert_eq!(shown[0].verification_uri, "https://microsoft.com/devicelogin");
+    let device_requests = requests.lock().unwrap()[first..].to_vec();
+    assert_eq!(device_requests.len(), 3);
+    assert!(device_requests[0].starts_with("POST /contoso/oauth2/v2.0/devicecode HTTP/1.1\r\n"));
+    assert!(device_requests[0].ends_with(&format!(
+        "\r\n\r\nclient_id=2fd908ad-0664-4344-b9be-cd3e8b574c38&{scope}"
+    )));
+    for poll in &device_requests[1..] {
+        assert!(
+            poll.starts_with("POST /contoso/oauth2/v2.0/token HTTP/1.1\r\n"),
+            "{poll}"
+        );
+        assert!(
+            poll.ends_with(
+                "\r\n\r\ngrant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&\
+             client_id=2fd908ad-0664-4344-b9be-cd3e8b574c38&device_code=dev-123"
+            ),
+            "{poll}"
+        );
+    }
+    assert_eq!(tokens.lock().unwrap().last().unwrap(), &format!("eyJ.{}", first + 3));
+
+    // The identity platform's error reaches the caller.
+    let config = Config::from_connection_string(&format!(
+        "Server={};Authentication=ActiveDirectoryServicePrincipal;User ID=bad-app;Password=x;Encrypt=true;\
+         TrustServerCertificate=true",
+        server.server()
+    ))
+    .unwrap();
+    let error = Client::connect_with_entra(config, &EntraAuthenticator::new(BuiltinTokenProvider::default()))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("HTTP 401: invalid_client: AADSTS7000215"),
+        "{error}"
+    );
 
     // Methods that need a person or the Windows identity are left to a provider.
     let config = Config::from_connection_string(&format!(
