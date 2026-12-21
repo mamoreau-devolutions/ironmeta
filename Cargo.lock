@@ -1958,6 +1958,7 @@ dependencies = [
  "secrecy",
  "sha1",
  "sspi",
+ "zeroize",
 ]
 
 [[package]]
