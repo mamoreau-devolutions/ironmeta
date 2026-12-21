@@ -36,6 +36,9 @@
 //! takes it, so a slow reader holds the writer back rather than filling the proxy's memory.
 //! A client that has not logged in within [`ServerConfig::login_grace_time`] (120 seconds by default) is
 //! disconnected, and [`relay`] returns [`TokioError::Closed`].
+//! The upstream login's [`Config::keepalive_interval`] and `keepalive_count_max` apply as in a client: after
+//! that long without a byte from the server the proxy sends a `keepalive@openssh.com` (its answer is not
+//! passed to the client), and the session ends when that many go unanswered.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -252,6 +255,14 @@ struct Upside {
     authenticated: bool,
 }
 
+/// A global request sent upstream that waits for its answer.
+enum PendingGlobal {
+    /// The client's, with the forwarding request it is when the proxy must track it.
+    Client(Option<GlobalRequestKind>),
+    /// The proxy's own `keepalive@openssh.com` ([`Config::keepalive_interval`] of the upstream login).
+    Keepalive,
+}
+
 struct Relay<F> {
     server: ServerConnector,
     filter: F,
@@ -259,8 +270,10 @@ struct Relay<F> {
     /// Upstream channels being opened for the client, with the client's channel number.
     opening: BTreeMap<u32, (ChannelId, ChannelType)>,
     links: Vec<Link>,
-    /// Global requests sent upstream that wait for an answer: the `tcpip-forward` or cancellation each is.
-    globals: VecDeque<Option<GlobalRequestKind>>,
+    /// Global requests sent upstream that wait for an answer, in order.
+    globals: VecDeque<PendingGlobal>,
+    /// Upstream keepalives sent since the server last sent anything.
+    keepalives_unanswered: u32,
     /// The client's session that last asked for agent forwarding: agent channels from the server go to the
     /// client through it.
     agent_session: Option<ChannelId>,
@@ -285,10 +298,12 @@ where
         opening: BTreeMap::new(),
         links: Vec::new(),
         globals: VecDeque::new(),
+        keepalives_unanswered: 0,
         agent_session: None,
         x11_session: None,
     };
     let (mut down_reader, mut down_writer) = tokio::io::split(downstream);
+    let mut keepalive_at: Option<tokio::time::Instant> = None;
     let mut down_buf = vec![0u8; 64 * 1024];
     let mut up_buf = vec![0u8; 64 * 1024];
     let result: TokioResult<()> = async {
@@ -313,9 +328,35 @@ where
                 relay.upstream_failure(written)?;
             }
         }
-        let up_reader = relay.up.as_mut().map(|up| &mut up.reader);
         let login_deadline = login_deadline.filter(|_| !relay.server.is_authenticated());
+        let keepalive = relay
+            .up
+            .as_ref()
+            .filter(|up| up.authenticated)
+            .and_then(|up| up.connector.config().keepalive_interval.map(|interval| (interval, up.connector.config().keepalive_count_max)));
+        if keepalive.is_none() {
+            keepalive_at = None;
+        } else if keepalive_at.is_none() {
+            keepalive_at = keepalive.map(|(interval, _)| tokio::time::Instant::now() + interval);
+        }
+        let up_reader = relay.up.as_mut().map(|up| &mut up.reader);
         tokio::select! {
+            () = sleep_until_optional(keepalive_at) => {
+                let Some((interval, count_max)) = keepalive else {
+                    continue;
+                };
+                if relay.keepalives_unanswered >= count_max {
+                    return Err(TokioError::Closed {
+                        reason: Some(format!("the server answered none of {count_max} keepalives")),
+                    });
+                }
+                if let Some(up) = &mut relay.up {
+                    up.connector.keepalive()?;
+                }
+                relay.globals.push_back(PendingGlobal::Keepalive);
+                relay.keepalives_unanswered += 1;
+                keepalive_at = Some(tokio::time::Instant::now() + interval);
+            }
             () = sleep_until_optional(login_deadline) => {
                 relay.server.disconnect(DisconnectReason::BY_APPLICATION, "login grace time exceeded")?;
                 let output = relay.server.take_output();
@@ -342,10 +383,15 @@ where
                     Ok(0) => Err(TokioError::Closed {
                         reason: Some("the server closed the connection".to_owned()),
                     }),
-                    Ok(n) => match &mut relay.up {
-                        Some(up) => up.connector.receive(up_buf.get(..n).unwrap_or_default()).map_err(TokioError::from),
-                        None => Ok(()),
-                    },
+                    Ok(n) => {
+                        // Anything from the server shows it is alive.
+                        relay.keepalives_unanswered = 0;
+                        keepalive_at = None;
+                        match &mut relay.up {
+                            Some(up) => up.connector.receive(up_buf.get(..n).unwrap_or_default()).map_err(TokioError::from),
+                            None => Ok(()),
+                        }
+                    }
                     Err(e) => Err(e.into()),
                 };
                 // After the upstream login, the server going away ends the session.
@@ -535,7 +581,8 @@ impl<F: ProxyFilter> Relay<F> {
                                 | GlobalRequestKind::StreamlocalForward { .. }
                                 | GlobalRequestKind::CancelStreamlocalForward { .. }
                         );
-                        self.globals.push_back(forward.then(|| request.clone()));
+                        self.globals
+                            .push_back(PendingGlobal::Client(forward.then(|| request.clone())));
                     }
                     self.up()?.global_request(request, want_reply)?;
                 } else if want_reply {
@@ -787,7 +834,12 @@ impl<F: ProxyFilter> Relay<F> {
                 }
             }
             Event::GlobalRequestResult { success, data } => {
-                if let Some(request) = self.globals.pop_front().flatten() {
+                let pending = self.globals.pop_front();
+                if matches!(pending, Some(PendingGlobal::Keepalive)) {
+                    // The proxy's own: the server is alive, and the client never asked.
+                    return Ok(());
+                }
+                if let Some(PendingGlobal::Client(Some(request))) = pending {
                     match request {
                         GlobalRequestKind::TcpipForward {
                             address_to_bind,

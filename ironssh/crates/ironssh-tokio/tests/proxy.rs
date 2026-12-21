@@ -381,6 +381,52 @@ async fn login_grace_time() {
     assert_eq!(client.exec("echo later").await.expect("exec").stdout, b"later\n");
 }
 
+/// The proxy keeps the upstream connection checked with the upstream login's keepalives: an idle session
+/// lives on (the keepalive replies are the proxy's, the client never sees them), and once the server goes
+/// silent the session ends after `keepalive_count_max` unanswered keepalives.
+#[tokio::test]
+async fn upstream_keepalives() {
+    let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let valve = std::sync::Arc::clone(&cut);
+    let upstream = move || {
+        // The server's bytes towards the proxy stop flowing (the connection stays open) once `cut` is set.
+        let server = common::spawn_server(common::server_config(&[]));
+        let (proxy_end, valve_end) = tokio::io::duplex(256 * 1024);
+        let valve = std::sync::Arc::clone(&valve);
+        tokio::spawn(async move {
+            let (mut server_read, mut server_write) = tokio::io::split(server);
+            let (mut valve_read, mut valve_write) = tokio::io::split(valve_end);
+            let up = tokio::spawn(async move { tokio::io::copy(&mut valve_read, &mut server_write).await });
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Ok(n) = server_read.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if !valve.load(std::sync::atomic::Ordering::SeqCst) && valve_write.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            // Hold the proxy's side open while the server is cut off.
+            let _ = up.await;
+        });
+        let mut config = common::injected_config();
+        config.keepalive_interval = Some(Duration::from_millis(100));
+        config.keepalive_count_max = 2;
+        Some(Upstream::new(Box::new(proxy_end), config))
+    };
+    let (client, _) = common::connect_through_proxy_to(alice("proxy-pass"), Box::new(upstream), None).await;
+    let client = client.expect("login");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(client.exec("echo alive").await.expect("exec").stdout, b"alive\n");
+
+    cut.store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = tokio::time::timeout(Duration::from_secs(5), client.exec("echo never")).await;
+    assert!(
+        matches!(result, Ok(Err(_))),
+        "the session must end once the server stops answering: {result:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_stalled_server_holds_the_client_back() {
     let upstream = || {
