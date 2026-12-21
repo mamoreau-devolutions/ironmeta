@@ -732,7 +732,7 @@ ndr_struct! {
 ndr_union! {
     /// The arm of `SHARE_INFO` this crate writes with `NetrShareSetInfo`.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    enum ShareInfoUpdate: u32 {
+    pub enum ShareInfoUpdate: u32 {
         1004 => Remark(Option<ShareInfo1004>),
     }
 }
