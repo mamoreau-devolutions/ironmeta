@@ -280,3 +280,56 @@ async fn endpoint_mapper_then_dynamic_port_over_one_websocket() {
     assert!(!driver.is_finished());
     driver.abort();
 }
+
+/// RPC over HTTP v2 straight to the server's `ncacn_http` endpoint, its IN and OUT connections two channels of
+/// one JMUX WebSocket.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_over_http_on_two_channels() {
+    let services = Services::new(vec![Arc::new(Echo)]);
+    let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
+    let (server, _task) = Server::new(services, config).spawn_local_http().await.unwrap();
+    let (jmux_server, stats) = start_jmux_server().await;
+    let (gateway, _) = start_gateway(jmux_server, 1000).await;
+    let socket = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000004?token=http")
+        .await
+        .unwrap();
+    let (mux, driver) = jmux::connect(socket);
+    let driver = tokio::spawn(driver);
+    let destination = format!("tcp://127.0.0.1:{}", server.port());
+    let out_channel = mux.open(&destination).await.unwrap();
+    let in_channel = mux.open(&destination).await.unwrap();
+    let stream = ironmsrpc_async::http::HttpStream::direct(out_channel, in_channel)
+        .await
+        .unwrap();
+    let mut rpc = AsyncRpcClient::bind(stream, ntlm_binder(vec![ECHO]), None)
+        .await
+        .unwrap();
+    // Enough for several flow control acknowledgments of the OUT channel.
+    let big: Vec<u8> = (0..400_000u32).map(|i| (i % 249) as u8).collect();
+    assert_eq!(rpc.call(&ECHO, 0, None, &big).await.unwrap(), big);
+    assert_eq!(rpc.call(&ECHO, 0, None, b"again").await.unwrap(), b"again");
+    rpc.close().await.unwrap();
+    assert_eq!(stats.opened.load(Ordering::SeqCst), 2);
+    driver.abort();
+}
+
+/// The same over two plain TCP connections, as a native client would.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_over_http_on_tcp() {
+    let (server, _task) = Server::new(Services::new(vec![Arc::new(Echo)]), ConnectionConfig::new(Vec::new()))
+        .spawn_local_http()
+        .await
+        .unwrap();
+    let out_channel = Compat(TcpStream::connect(server).await.unwrap());
+    let in_channel = Compat(TcpStream::connect(server).await.unwrap());
+    let stream = ironmsrpc_async::http::HttpStream::direct(out_channel, in_channel)
+        .await
+        .unwrap();
+    let mut rpc = AsyncRpcClient::bind(stream, Binder::new(BindConfig::new(vec![ECHO])).unwrap(), None)
+        .await
+        .unwrap();
+    let big = vec![7u8; 150_000];
+    assert_eq!(rpc.call(&ECHO, 0, None, &big).await.unwrap(), big);
+    rpc.close().await.unwrap();
+}
