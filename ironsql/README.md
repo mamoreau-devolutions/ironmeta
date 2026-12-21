@@ -172,8 +172,9 @@ server responses on the stable toolchain, and [`fuzz/`](fuzz) has coverage-guide
   TLS 1.2 Finished message), which rustls does not expose; ironsql's `Channel Binding=true` sends
   `tls-server-end-point`, which SQL Server refuses, so over TDS 7.x Windows logins fail with Required (leave
   `Channel Binding` off). Over TDS 8.0 (`Encrypt=Strict`, TLS 1.3) SQL Server 2022 checks the service binding
-  (SPN) instead: Kerberos and system-library NTLM pass, and so does Kerberos through a gateway that runs the TLS
-  (`ironsql-async` with `transport_is_tls`); sspi-rs NTLM sends no SPN (`MsvAvTargetName`) and is refused.
+  (SPN) instead: Kerberos and NTLM pass, sspi-rs NTLM included (it names the SPN in `MsvAvTargetName`, with the
+  sspi-rs fix the workspace patches in), and so do both through a gateway that runs the TLS (`ironsql-async`
+  with `transport_is_tls`). Use `Encrypt=Strict` where Extended Protection is required.
 - SQL Server 2022 RTM (16.0.1000) rejects RPC requests (parameterized queries, stored procedures) over TDS 8.0
   strict encryption with error 4002; Microsoft's ODBC Driver 18 fails the same way there. Batches work, and
   SQL Server 2025 accepts both.

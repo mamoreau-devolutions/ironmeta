@@ -552,8 +552,7 @@ async fn pinned_server_certificate() {
 /// 2022 applies it:
 ///
 /// - over TDS 8.0 (TLS 1.3, which has no `tls-unique`) it checks the service binding: Kerberos passes, and so does
-///   NTLM from the system library, which names the SPN (`MsvAvTargetName`); sspi-rs NTLM does not name it and is
-///   refused;
+///   NTLM, which names the SPN (`MsvAvTargetName`), from sspi-rs as from the system library;
 /// - over TDS 7.x (TLS 1.2 inside PRELOGIN) it needs a `tls-unique` channel binding, which rustls does not expose:
 ///   every Windows login is refused.
 #[tokio::test]
@@ -567,7 +566,7 @@ async fn extended_protection_required() {
     }
     let mut cases = vec![
         (SspiPackage::Kerberos, SspiBackend::Portable, true),
-        (SspiPackage::Ntlm, SspiBackend::Portable, false),
+        (SspiPackage::Ntlm, SspiBackend::Portable, true),
     ];
     if cfg!(windows) {
         cases.push((SspiPackage::Ntlm, SspiBackend::System, true));

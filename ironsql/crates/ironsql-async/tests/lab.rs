@@ -95,13 +95,13 @@ async fn scheme(client: &mut Client) -> String {
 }
 
 /// Over TLS 1.3 (TDS 8.0, the gateway's TLS) SQL Server checks the service binding, not a channel binding: Kerberos
-/// passes, with nothing from the TLS session; sspi-rs NTLM names no SPN (`MsvAvTargetName`) and is refused.
+/// passes, with nothing from the TLS session, and so does NTLM, which names the SPN (`MsvAvTargetName`).
 #[tokio::test]
 async fn windows_logins_over_a_gateway_tls() {
     let Some(lab) = Lab::extended_protection() else {
         return;
     };
-    for (package, passes) in [(SspiPackage::Kerberos, true), (SspiPackage::Ntlm, false)] {
+    for (package, passes) in [(SspiPackage::Kerberos, true), (SspiPackage::Ntlm, true)] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let host = lab.host.clone();
@@ -137,7 +137,12 @@ async fn windows_logins_over_a_gateway_tls() {
             match Client::connect(stream, lab.config(package), options).await {
                 Ok(mut client) => {
                     assert!(passes, "{package:?} accepted");
-                    assert_eq!(scheme(&mut client).await, "KERBEROS");
+                    let expected = if package == SspiPackage::Kerberos {
+                        "KERBEROS"
+                    } else {
+                        "NTLM"
+                    };
+                    assert_eq!(scheme(&mut client).await, expected);
                     client.close().await.unwrap();
                 }
                 Err(error) => {
