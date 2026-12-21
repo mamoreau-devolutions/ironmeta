@@ -207,6 +207,15 @@ only speaks TCP and UDP.
   cookie. `RpcProxyChannels` takes successor channels by connection cookie (of the same user) and hands them
   to the live virtual connection; with `with_out_channel_lifetime` it recycles OUT channels itself, in either
   form (`ChannelRecycling`), which is how OUT recycling is tested.
+- Every wait on the other side of a virtual connection through a proxy is bounded, so that a channel lost on the
+  way (a connection dropped, never answered, or answered by nothing) fails the virtual connection instead of
+  leaving its calls waiting: the client's opening (`ProxyOptions::timeout`), each recycling step on both IN and
+  OUT channels (`ProxyOptions::recycle_timeout`), and the proxy's recycling steps
+  (`RpcProxyChannels::with_recycle_timeout`); 30 s each by default. A proxy whose OUT channel recycling fails
+  shuts the OUT channel down, since the reader half of the virtual connection would keep it open.
+  `rpc_over_http_recycling_with_a_failed_connection` fails each connection of a recycling virtual connection
+  in turn (an error, a late error, a closed connection, one the proxy gets but the client abandons, one that
+  stalls).
 - `dcom::DcomClient` activates on the object resolver (`RemoteCreateInstance`, or `RemoteActivation` with
   `activate_legacy`), connects to the exporter that the activation names and
   binds `IRemUnknown2` with the object's interface (NDR20). `ComObject` makes ORPC calls on its IPID,

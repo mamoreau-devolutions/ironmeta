@@ -66,8 +66,8 @@ const KEEPALIVE: u32 = 300_000;
 const MIN_CHANNEL_LIFETIME: u32 = 128 * 1024;
 /// What the IN channel keeps for the PDUs that close it (IN_R1/A5) and the acknowledgments sent meanwhile.
 const IN_RESERVE: u64 = 4096;
-/// How long a recycling step may wait for the proxy.
-const RECYCLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the proxy may take to answer, by default (`ProxyOptions::timeout`).
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The IN channel, shared by the writer and the acknowledgments of the OUT channel.
 struct InChannel {
@@ -210,6 +210,12 @@ pub struct ProxyOptions {
     /// The content length of IN channel requests: the IN channel is recycled when it is used up. 1 GiB by default,
     /// as Windows clients; at least 128 KiB.
     pub channel_lifetime: u32,
+    /// How long the opening of the virtual connection may take, with the authentication of its channels; 30 s
+    /// by default.
+    pub timeout: Duration,
+    /// How long each step of a channel recycling may wait for the proxy before the virtual connection fails; 30 s
+    /// by default.
+    pub recycle_timeout: Duration,
 }
 
 impl ProxyOptions {
@@ -222,6 +228,8 @@ impl ProxyOptions {
             authorization: None,
             auth: None,
             channel_lifetime: CHANNEL_LIFETIME,
+            timeout: ANSWER_TIMEOUT,
+            recycle_timeout: ANSWER_TIMEOUT,
         }
     }
 
@@ -308,16 +316,25 @@ impl HttpTransport {
         I: AsyncRead + AsyncWrite + Send + Unpin + 'static,
         O: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        Self::open_through_proxy(Box::new(in_channel), Box::new(out_channel), options, None).await
+        tokio::time::timeout(
+            options.timeout,
+            Self::open_through_proxy(Box::new(in_channel), Box::new(out_channel), options, None),
+        )
+        .await
+        .map_err(|_| Error::protocol("the RPC proxy did not open the virtual connection in time"))?
     }
 
     /// RPC over HTTP v2 through an RPC proxy, on connections from `connector`: two for the virtual connection,
     /// and one for each channel it recycles. Reading must go on while writing (as [`RpcClient`](crate::RpcClient)
     /// does): the recycling of the IN channel waits for the proxy's answer on the OUT channel.
     pub async fn connect_proxy(connector: Arc<dyn ProxyConnector>, options: &ProxyOptions) -> Result<Self> {
-        let out_channel = connector.connect().await?;
-        let in_channel = connector.connect().await?;
-        Self::open_through_proxy(in_channel, out_channel, options, Some(connector)).await
+        tokio::time::timeout(options.timeout, async {
+            let out_channel = connector.connect().await?;
+            let in_channel = connector.connect().await?;
+            Self::open_through_proxy(in_channel, out_channel, options, Some(connector)).await
+        })
+        .await
+        .map_err(|_| Error::protocol("the RPC proxy did not open the virtual connection in time"))?
     }
 
     async fn open_through_proxy(
@@ -673,12 +690,21 @@ impl HttpReader {
         Ok(())
     }
 
+    /// How long a step of the OUT channel recycling may take.
+    fn recycle_timeout(&self) -> Duration {
+        self.recycler
+            .as_ref()
+            .map_or(ANSWER_TIMEOUT, |recycler| recycler.options.recycle_timeout)
+    }
+
     /// Makes the successor OUT channel the OUT channel, and closes the predecessor.
     async fn switch_out(&mut self) -> Result<()> {
         let Some(mut successor) = self.successor.take() else {
             return Err(Error::protocol("no successor OUT channel"));
         };
-        read_http_response(&mut successor.read).await?;
+        tokio::time::timeout(self.recycle_timeout(), read_http_response(&mut successor.read))
+            .await
+            .map_err(|_| Error::protocol("the proxy did not answer the successor OUT channel"))??;
         // Both halves of the predecessor are dropped: its connection closes.
         self.out = successor.read;
         self.out_cookie = successor.cookie;
@@ -692,7 +718,14 @@ impl HttpReader {
 impl TransportReader for HttpReader {
     async fn receive(&mut self) -> Result<Vec<u8>> {
         loop {
-            let pdu = read_pdu(&mut self.out).await?;
+            // While the OUT channel recycles, the proxy owes the next step: bounded, as the IN channel's is.
+            let pdu = if self.successor.is_some() {
+                tokio::time::timeout(self.recycle_timeout(), read_pdu(&mut self.out))
+                    .await
+                    .map_err(|_| Error::protocol("the proxy did not go on with the OUT channel recycling"))??
+            } else {
+                read_pdu(&mut self.out).await?
+            };
             if !RtsPdu::is_rts(&pdu) {
                 self.acknowledge(u32::try_from(pdu.len()).unwrap_or(u32::MAX)).await?;
                 return Ok(pdu);
@@ -732,7 +765,7 @@ impl HttpWriter {
         write.write_all(&request).await?;
         write.flush().await?;
         tokio::spawn(drain(Box::new(read)));
-        let window = tokio::time::timeout(RECYCLE_TIMEOUT, answer)
+        let window = tokio::time::timeout(recycler.options.recycle_timeout, answer)
             .await
             .map_err(|_| Error::protocol("the proxy did not answer the IN channel recycling"))?
             .map_err(|_| Error::protocol("the OUT channel ended during the IN channel recycling"))?;

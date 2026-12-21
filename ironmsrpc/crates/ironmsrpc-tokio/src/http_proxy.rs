@@ -125,6 +125,8 @@ pub struct RpcProxyChannels {
     authenticator: Option<Arc<dyn HttpAuthenticator>>,
     recycling: ChannelRecycling,
     out_lifetime: Option<u64>,
+    /// How long a recycling step waits for the client; 30 s by default.
+    recycle_timeout: Option<Duration>,
     stats: Arc<RecyclingStats>,
 }
 
@@ -253,6 +255,14 @@ impl RpcProxyChannels {
             self.stats.in_channels.load(Ordering::Relaxed),
             self.stats.out_channels.load(Ordering::Relaxed),
         )
+    }
+
+    /// How long a recycling step waits for the client (its successor channel, its next RTS PDU) before the
+    /// virtual connection is closed; 30 s by default.
+    #[must_use]
+    pub fn with_recycle_timeout(mut self, timeout: Duration) -> Self {
+        self.recycle_timeout = Some(timeout);
+        self
     }
 
     /// How channels are recycled.
@@ -524,6 +534,7 @@ impl RpcProxyChannels {
                         in_receiver,
                         Arc::clone(&out_window),
                         items,
+                        self.recycle_timeout.unwrap_or(RECYCLE_TIMEOUT),
                     ));
                     (incoming, AbortOnDrop(task))
                 },
@@ -538,6 +549,7 @@ impl RpcProxyChannels {
                 successors: out_receiver,
                 lifetime: self.out_lifetime,
                 recycling: self.recycling,
+                recycle_timeout: self.recycle_timeout.unwrap_or(RECYCLE_TIMEOUT),
             },
         };
         Ok(Some(ProxiedConnection {
@@ -626,6 +638,7 @@ async fn read_in(
     mut successors: mpsc::UnboundedReceiver<Successor>,
     out_window: Arc<SendWindow>,
     items: mpsc::UnboundedSender<Result<InItem>>,
+    recycle_timeout: Duration,
 ) {
     let result: Result<()> = async {
         loop {
@@ -642,7 +655,7 @@ async fn read_in(
             }
             // IN_R1/A5: the last PDU of the predecessor IN channel, naming its successor.
             if let (rts::flags::NONE, [RtsCommand::Cookie(cookie)]) = (rts.flags, &rts.commands[..]) {
-                let successor = tokio::time::timeout(RECYCLE_TIMEOUT, successors.recv())
+                let successor = tokio::time::timeout(recycle_timeout, successors.recv())
                     .await
                     .map_err(|_| Error::protocol("no successor IN channel after IN_R1/A5"))?
                     .ok_or_else(|| Error::protocol("no successor IN channel after IN_R1/A5"))?;
@@ -699,6 +712,7 @@ pub struct ProxyServerWriter {
     successors: mpsc::UnboundedReceiver<Successor>,
     lifetime: Option<u64>,
     recycling: ChannelRecycling,
+    recycle_timeout: Duration,
 }
 
 impl core::fmt::Debug for ProxyServerWriter {
@@ -712,7 +726,7 @@ impl ProxyServerWriter {
     /// and OUT_R1/A10 (A11 back on the successor), or OUT_R2/A6 (C1 back) and OUT_R2/B3.
     async fn recycle(&mut self) -> Result<()> {
         self.out.lock().await.write(&RtsPdu::out_r1_a2().encode()).await?;
-        let mut successor = tokio::time::timeout(RECYCLE_TIMEOUT, self.successors.recv())
+        let mut successor = tokio::time::timeout(self.recycle_timeout, self.successors.recv())
             .await
             .map_err(|_| Error::protocol("the client did not open the successor OUT channel"))?
             .ok_or_else(|| Error::protocol("the client did not open the successor OUT channel"))?;
@@ -726,7 +740,7 @@ impl ProxyServerWriter {
             ChannelRecycling::SameProxy => out.write(&RtsPdu::out_r2_a6().encode()).await?,
         }
         // OUT_R1/A11 or OUT_R2/C1 completes the successor's request body.
-        let last = tokio::time::timeout(RECYCLE_TIMEOUT, read_pdu(&mut successor.reader))
+        let last = tokio::time::timeout(self.recycle_timeout, read_pdu(&mut successor.reader))
             .await
             .map_err(|_| Error::protocol("the client did not complete the successor OUT channel"))??;
         if !RtsPdu::is_rts(&last) {
@@ -755,8 +769,13 @@ impl TransportWriter for ProxyServerWriter {
     async fn send(&mut self, pdu: &[u8]) -> Result<()> {
         if let Some(lifetime) = self.lifetime {
             let sent = self.out.lock().await.sent;
-            if sent + pdu.len() as u64 > lifetime {
-                self.recycle().await?;
+            if sent + pdu.len() as u64 > lifetime
+                && let Err(error) = self.recycle().await
+            {
+                // The OUT channel is spent: close it, or a client still waiting for the recycling would wait on it
+                // forever (the reader half keeps it open).
+                let _ = self.out.lock().await.writer.shutdown().await;
+                return Err(error);
             }
         }
         self.out_window.reserve(pdu.len()).await;

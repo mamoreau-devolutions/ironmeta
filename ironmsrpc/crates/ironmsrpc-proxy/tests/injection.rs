@@ -395,44 +395,6 @@ impl PipeHandler for RpcPipe {
     }
 }
 
-/// A pipe of the proxy's SMB server whose byte stream goes to an injecting proxy: what the client writes reaches
-/// it, and each PDU it answers is one pipe message. ironsmb-server's pipes are synchronous: it reads the answer
-/// of an `FSCTL_PIPE_TRANSCEIVE` right after the write, so the pipe waits for it when the PDU written expects one.
-struct ProxyPipe {
-    to_proxy: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    from_proxy: std::sync::mpsc::Receiver<Vec<u8>>,
-    written: PduFramer,
-    /// A bind, alter_context or last fragment of a request was written, not yet answered in full.
-    expecting: bool,
-}
-
-impl PipeHandler for ProxyPipe {
-    fn write(&mut self, data: &[u8]) {
-        for pdu in self.written.push(data).unwrap_or_default() {
-            let (kind, flags) = (pdu[2], pdu[3]);
-            // request (0) with PFC_LAST_FRAG, bind (11), alter_context (14).
-            if (kind == 0 && flags & 0x02 != 0) || kind == 11 || kind == 14 {
-                self.expecting = true;
-            }
-        }
-        let _ = self.to_proxy.send(data.to_vec());
-    }
-
-    fn next_message(&mut self) -> Option<Vec<u8>> {
-        let message = if self.expecting {
-            tokio::task::block_in_place(|| self.from_proxy.recv_timeout(std::time::Duration::from_secs(10))).ok()
-        } else {
-            self.from_proxy.try_recv().ok()
-        }?;
-        // A response, until its last fragment; any other answer is whole.
-        let (kind, flags) = (message[2], message[3]);
-        if kind != 2 || flags & 0x02 != 0 {
-            self.expecting = false;
-        }
-        Some(message)
-    }
-}
-
 async fn smb_ipc(server: SocketAddr, user: &str, password: &str) -> smb::Tree {
     let client = smb::Client::connect(server, "localhost", smb::ClientConfig::default())
         .await
@@ -466,12 +428,11 @@ async fn over_named_pipes() {
 
     let seen = Seen::default();
     let shared = seen.clone();
-    let runtime = tokio::runtime::Handle::current();
-    let factory: PipeFactory = Arc::new(move || {
-        let (to_proxy, mut from_client) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        let (to_client, from_proxy) = std::sync::mpsc::channel();
+    // The proxy's pipe: what the client writes goes to an injecting proxy, and each PDU it answers is one pipe
+    // message, sent when it comes (an async pipe of ironsmb-server).
+    let factory = ironsmb_server::async_pipe(move |mut end: ironsmb_server::PipeEnd| {
         let seen = shared.clone();
-        runtime.spawn(async move {
+        async move {
             let (mut pipe, proxy_side) = tokio::io::duplex(64 * 1024);
             tokio::spawn(proxy_one(
                 StreamTransport::new(proxy_side),
@@ -487,25 +448,19 @@ async fn over_named_pipes() {
             let mut buffer = vec![0; 64 * 1024];
             loop {
                 tokio::select! {
-                    written = from_client.recv() => match written {
+                    written = end.incoming.recv() => match written {
                         Some(bytes) => if pipe.write_all(&bytes).await.is_err() { break },
                         None => break,
                     },
                     read = pipe.read(&mut buffer) => match read {
                         Ok(0) | Err(_) => break,
                         Ok(n) => for pdu in framer.push(&buffer[..n]).unwrap() {
-                            if to_client.send(pdu).is_err() { return }
+                            if !end.outgoing.send(pdu) { return }
                         },
                     },
                 }
             }
-        });
-        Box::new(ProxyPipe {
-            to_proxy,
-            from_proxy,
-            written: PduFramer::new(),
-            expecting: false,
-        })
+        }
     });
     let proxy = ironsmb_server::Server::bind(
         "127.0.0.1:0",

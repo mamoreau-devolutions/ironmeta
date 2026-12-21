@@ -162,7 +162,31 @@ fn credentials(package: AuthPackage, password: &str) -> Credentials {
 }
 
 async fn connect(address: SocketAddr, binder: Binder) -> Result<RpcClient<TcpTransport>, Error> {
-    RpcClient::connect_tcp("127.0.0.1", address.port(), binder).await
+    let tcp = retry_dropped(|| TcpTransport::connect("127.0.0.1", address.port())).await?;
+    RpcClient::bind(tcp, binder).await
+}
+
+/// Whether the machine dropped a loopback connection: a connect that timed out, or a connection reset.
+fn dropped(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+/// Connects again when the machine dropped the connection. A loaded Windows machine was seen to drop every
+/// loopback connection for about 20 s (other processes' too): that says nothing of the code under test.
+async fn retry_dropped<T, Fut>(mut connect: impl FnMut() -> Fut) -> Result<T, Error>
+where
+    Fut: Future<Output = Result<T, Error>>,
+{
+    for _ in 0..2 {
+        match connect().await {
+            Err(Error::Io(error)) if dropped(&error) => tracing::warn!(%error, "connecting again"),
+            result => return result,
+        }
+    }
+    connect().await
 }
 
 fn authenticated(config: BindConfig, package: AuthPackage, password: &str) -> Binder {
@@ -515,7 +539,7 @@ async fn rpc_over_http() {
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
     let (address, _task) = Server::new(services, config).spawn_local_http().await.unwrap();
     for level in [AuthLevel::NONE, AuthLevel::PKT_PRIVACY] {
-        let transport = ironmsrpc_tokio::http::HttpTransport::direct("127.0.0.1", address.port())
+        let transport = retry_dropped(|| ironmsrpc_tokio::http::HttpTransport::direct("127.0.0.1", address.port()))
             .await
             .unwrap();
         let mut config = BindConfig::new(vec![ECHO, OTHER]).with_auth_level(level);
@@ -547,8 +571,8 @@ async fn through_proxy(
     address: SocketAddr,
     auth: Option<ironmsrpc_tokio::http::ProxyAuth>,
 ) -> Result<ironmsrpc_tokio::http::HttpTransport, Error> {
-    let in_channel = tokio::net::TcpStream::connect(address).await?;
-    let out_channel = tokio::net::TcpStream::connect(address).await?;
+    let in_channel = retry_dropped(|| async { Ok(tokio::net::TcpStream::connect(address).await?) }).await?;
+    let out_channel = retry_dropped(|| async { Ok(tokio::net::TcpStream::connect(address).await?) }).await?;
     let mut options = ironmsrpc_tokio::http::ProxyOptions::new("proxy.example.com", "server.example.com", 593);
     options.auth = auth;
     ironmsrpc_tokio::http::HttpTransport::through_proxy(in_channel, out_channel, &options).await
@@ -593,7 +617,7 @@ async fn rpc_over_http_through_a_proxy() {
         ),
     ];
     for (address, auth, level) in cases {
-        let transport = through_proxy(address, auth).await.unwrap();
+        let transport = retry_dropped(|| through_proxy(address, auth.clone())).await.unwrap();
         let config = BindConfig::new(vec![ECHO]).with_auth_level(level);
         let binder = if level == AuthLevel::NONE {
             Binder::new(config).unwrap()
@@ -621,7 +645,9 @@ async fn rpc_over_http_through_a_proxy() {
         options.auth = Some(proxy_auth(AuthPackage::Ntlm, "Passw0rd!"));
         options.channel_lifetime = 128 * 1024;
         let connector = Arc::new(TcpProxyConnector::new("127.0.0.1", proxy.port()));
-        let transport = HttpTransport::connect_proxy(connector, &options).await.unwrap();
+        let transport = retry_dropped(|| HttpTransport::connect_proxy(Arc::clone(&connector) as _, &options))
+            .await
+            .unwrap();
         let config = BindConfig::new(vec![ECHO]).with_auth_level(AuthLevel::PKT_PRIVACY);
         let rpc = RpcClient::bind(transport, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
             .await
@@ -750,5 +776,130 @@ async fn streaming_pipes() {
             fault.collect().await,
             Err(Error::Fault { status: FAILURE, .. })
         ));
+    }
+}
+
+/// A proxy connection that cannot be made, at any point of a virtual connection that recycles its channels (as a
+/// machine that drops connections for a while does): the calls fail or succeed, and none waits forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_over_http_recycling_with_a_failed_connection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ironmsrpc_tokio::http::{
+        ChannelRecycling, HttpTransport, ProxyConnecting, ProxyConnector, ProxyOptions, RpcProxyChannels,
+        TcpProxyConnector,
+    };
+
+    #[derive(Debug, Clone, Copy)]
+    enum Failure {
+        /// The connection times out, a while later.
+        Late,
+        /// The connection is made, then closed by the other end at once.
+        Closed,
+        /// The proxy gets the connection; the client gives up on it.
+        Abandoned,
+        /// The connection is made, and nothing gets through it, either way.
+        Stalled,
+    }
+
+    /// Fails its `fail`-th connection (counted from 1).
+    struct Failing {
+        inner: TcpProxyConnector,
+        made: AtomicUsize,
+        fail: usize,
+        how: Failure,
+        /// The other ends of stalled connections, kept open.
+        stalled: std::sync::Mutex<Vec<tokio::io::DuplexStream>>,
+    }
+
+    impl ProxyConnector for Failing {
+        fn connect(&self) -> ProxyConnecting<'_> {
+            let n = self.made.fetch_add(1, Ordering::SeqCst) + 1;
+            if n != self.fail {
+                return self.inner.connect();
+            }
+            let how = self.how;
+            if let Failure::Stalled = how {
+                let (stream, other) = tokio::io::duplex(1 << 20);
+                self.stalled.lock().unwrap().push(other);
+                return Box::pin(async move { Ok(Box::new(stream) as Box<dyn ironmsrpc_tokio::http::ProxyStream>) });
+            }
+            let real = self.inner.connect();
+            Box::pin(async move {
+                let error = |kind| std::io::Error::new(kind, "the connection failed");
+                match how {
+                    Failure::Late => {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        Err(error(std::io::ErrorKind::TimedOut))
+                    }
+                    Failure::Closed => {
+                        let (stream, other) = tokio::io::duplex(1024);
+                        drop(other);
+                        Ok(Box::new(stream) as Box<dyn ironmsrpc_tokio::http::ProxyStream>)
+                    }
+                    Failure::Abandoned => {
+                        drop(real.await?);
+                        Err(error(std::io::ErrorKind::TimedOut))
+                    }
+                    Failure::Stalled => unreachable!("answered above"),
+                }
+            })
+        }
+    }
+
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    for recycling in [ChannelRecycling::SameProxy, ChannelRecycling::OtherProxy] {
+        // Short recycling time-outs, so that a stalled step fails soon.
+        let channels = RpcProxyChannels::new()
+            .with_out_channel_lifetime(100_000)
+            .with_recycling(recycling)
+            .with_recycle_timeout(Duration::from_secs(1));
+        let services = Services::new(vec![Arc::new(Echo(ECHO))]);
+        let (proxy, _task) = Server::new(services, ConnectionConfig::new(Vec::new()))
+            .spawn_local_rpc_proxy(channels)
+            .await
+            .unwrap();
+        // The first two connections open the virtual connection; the later ones recycle its channels.
+        for (fail, how) in (3..9).flat_map(|n| {
+            [
+                (n, Failure::Late),
+                (n, Failure::Closed),
+                (n, Failure::Abandoned),
+                (n, Failure::Stalled),
+            ]
+        }) {
+            let mut options = ProxyOptions::new("proxy.example.com", "server.example.com", 593);
+            options.channel_lifetime = 128 * 1024;
+            options.recycle_timeout = Duration::from_secs(1);
+            let failing = || {
+                Arc::new(Failing {
+                    inner: TcpProxyConnector::new("127.0.0.1", proxy.port()),
+                    made: AtomicUsize::new(0),
+                    fail,
+                    how,
+                    stalled: std::sync::Mutex::default(),
+                })
+            };
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let transport = retry_dropped(|| HttpTransport::connect_proxy(failing(), &options))
+                    .await
+                    .unwrap();
+                let rpc = RpcClient::bind(transport, Binder::new(BindConfig::new(vec![ECHO])).unwrap())
+                    .await
+                    .unwrap();
+                for _ in 0..3 {
+                    let _ = rpc.call(&ECHO, OP_ECHO, None, &big).await;
+                }
+                let calls = (0..8).map(|i| {
+                    let rpc = &rpc;
+                    let stub = vec![i; 50_000];
+                    async move { rpc.call(&ECHO, OP_ECHO, None, &stub).await }
+                });
+                futures_join_all(calls).await;
+                let _ = rpc.close().await;
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{recycling:?}: hung with connection {fail} failed ({how:?})"));
+        }
     }
 }
