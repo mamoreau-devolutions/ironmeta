@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 
+use core::future::Future;
+
 mod association;
 mod bind;
 mod config;
@@ -11,8 +13,21 @@ pub use association::{Association, Call, MAX_STUB_SIZE, PresentationContext, Rec
 pub use bind::{BindStep, Binder};
 pub use config::{AuthPackage, BindConfig, Credentials};
 pub use error::{ConnectorError, ConnectorResult};
-pub use security::{KdcClient, ProtectedPdu, SecurityProvider, SecurityToken, SspiProvider};
+pub use security::{
+    AsyncNetworkClient, KdcClient, LocalBoxFuture, ProtectedPdu, SecurityProvider, SecurityToken, SspiProvider,
+};
 pub use {ironmsrpc_ndr as ndr, ironmsrpc_pdu as pdu, sspi};
 
 #[cfg(test)]
 mod tests;
+
+/// Polls `future` once: its output if it is ready. The synchronous entry points run their asynchronous
+/// counterparts with network clients whose futures are always ready.
+pub(crate) fn now<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = core::pin::pin!(future);
+    let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        core::task::Poll::Ready(output) => Some(output),
+        core::task::Poll::Pending => None,
+    }
+}

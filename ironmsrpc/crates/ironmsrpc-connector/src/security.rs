@@ -3,6 +3,8 @@
 //! [`SspiProvider`] implements it with sspi-rs; tests and other security libraries can bring their own.
 
 use core::fmt;
+use core::future::Future;
+use core::pin::Pin;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::sync::Arc;
@@ -10,6 +12,7 @@ use std::time::Duration;
 
 use ironmsrpc_pdu::AuthType;
 use sspi::credssp::SspiContext;
+use sspi::generator::GeneratorState;
 use sspi::network_client::NetworkClient;
 use sspi::ntlm::NtlmConfig;
 use sspi::{
@@ -48,6 +51,25 @@ pub struct ProtectedPdu<'a> {
     pub seal: bool,
 }
 
+/// A future that borrows, and need not be `Send` (browser futures are not).
+pub type LocalBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+/// Sends sspi-rs's network requests (Kerberos to the KDC, or to a KDC proxy) asynchronously, without blocking a
+/// thread: an HTTP client in a runtime, `fetch` in a browser.
+pub trait AsyncNetworkClient {
+    /// The reply to `request`.
+    fn send<'a>(&'a self, request: &'a NetworkRequest) -> LocalBoxFuture<'a, sspi::Result<Vec<u8>>>;
+}
+
+/// A blocking [`NetworkClient`] seen as an [`AsyncNetworkClient`] whose futures are ready at once.
+struct Blocking<'a>(&'a dyn NetworkClient);
+
+impl AsyncNetworkClient for Blocking<'_> {
+    fn send<'a>(&'a self, request: &'a NetworkRequest) -> LocalBoxFuture<'a, sspi::Result<Vec<u8>>> {
+        Box::pin(core::future::ready(self.0.send(request)))
+    }
+}
+
 /// A client security context: the token exchange, then the signing and sealing of PDUs.
 pub trait SecurityProvider: fmt::Debug + Send {
     /// The `auth_type` of the `sec_trailer`.
@@ -57,6 +79,17 @@ pub trait SecurityProvider: fmt::Debug + Send {
     ///
     /// Kerberos may talk to the KDC here, which blocks.
     fn step(&mut self, server_token: Option<&[u8]>) -> ConnectorResult<SecurityToken>;
+
+    /// [`SecurityProvider::step`], with the network requests sent through `network`, asynchronously. The default
+    /// runs [`SecurityProvider::step`].
+    fn step_async<'a>(
+        &'a mut self,
+        server_token: Option<&'a [u8]>,
+        network: &'a dyn AsyncNetworkClient,
+    ) -> LocalBoxFuture<'a, ConnectorResult<SecurityToken>> {
+        let _ = network;
+        Box::pin(core::future::ready(self.step(server_token)))
+    }
 
     /// Size of the token that protects a PDU, once the context is established.
     fn token_size(&mut self) -> ConnectorResult<usize>;
@@ -167,22 +200,12 @@ impl SspiProvider {
         buffers
     }
 
-    fn check_level(&self, pdu: &ProtectedPdu<'_>) -> ConnectorResult<()> {
-        if !pdu.seal && self.auth_type != AuthType::WINNT {
-            return Err(ConnectorError::config(
-                "packet integrity without privacy is only supported with NTLM: use PKT_PRIVACY",
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl SecurityProvider for SspiProvider {
-    fn auth_type(&self) -> AuthType {
-        self.auth_type
-    }
-
-    fn step(&mut self, server_token: Option<&[u8]>) -> ConnectorResult<SecurityToken> {
+    /// One step of the exchange, the network requests going through `network`.
+    async fn run_step(
+        &mut self,
+        server_token: Option<&[u8]>,
+        network: &dyn AsyncNetworkClient,
+    ) -> ConnectorResult<SecurityToken> {
         let mut input = Vec::with_capacity(1);
         if let Some(token) = server_token {
             input.push(SecurityBuffer::new(token.to_vec(), BufferType::Token));
@@ -207,10 +230,17 @@ impl SecurityProvider for SspiProvider {
                 .with_target_name(&self.target)
                 .with_input(&mut input)
                 .with_output(&mut output);
-            self.context
-                .initialize_security_context_impl(&mut builder)?
-                .resolve_with_client(self.network.as_ref())?
-                .status
+            let mut generator = self.context.initialize_security_context_impl(&mut builder)?;
+            let mut state = generator.start();
+            loop {
+                match state {
+                    GeneratorState::Suspended(request) => {
+                        let reply = network.send(&request).await;
+                        state = generator.resume(reply);
+                    }
+                    GeneratorState::Completed(result) => break result?.status,
+                }
+            }
         };
         let complete = match status {
             SecurityStatus::Ok | SecurityStatus::CompleteNeeded => true,
@@ -227,6 +257,35 @@ impl SecurityProvider for SspiProvider {
             token: output.buffer,
             complete,
         })
+    }
+
+    fn check_level(&self, pdu: &ProtectedPdu<'_>) -> ConnectorResult<()> {
+        if !pdu.seal && self.auth_type != AuthType::WINNT {
+            return Err(ConnectorError::config(
+                "packet integrity without privacy is only supported with NTLM: use PKT_PRIVACY",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl SecurityProvider for SspiProvider {
+    fn auth_type(&self) -> AuthType {
+        self.auth_type
+    }
+
+    fn step(&mut self, server_token: Option<&[u8]>) -> ConnectorResult<SecurityToken> {
+        let network = Arc::clone(&self.network);
+        crate::now(self.run_step(server_token, &Blocking(network.as_ref())))
+            .unwrap_or_else(|| Err(ConnectorError::protocol("a blocking network request did not complete")))
+    }
+
+    fn step_async<'a>(
+        &'a mut self,
+        server_token: Option<&'a [u8]>,
+        network: &'a dyn AsyncNetworkClient,
+    ) -> LocalBoxFuture<'a, ConnectorResult<SecurityToken>> {
+        Box::pin(self.run_step(server_token, network))
     }
 
     fn token_size(&mut self) -> ConnectorResult<usize> {

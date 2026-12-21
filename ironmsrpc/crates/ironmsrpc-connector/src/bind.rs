@@ -18,7 +18,7 @@ use ironmsrpc_pdu::{
 
 use crate::association::{Association, PresentationContext, Security};
 use crate::config::BindConfig;
-use crate::security::SecurityProvider;
+use crate::security::{AsyncNetworkClient, SecurityProvider, SecurityToken};
 use crate::{ConnectorError, ConnectorResult};
 
 /// Call ID of the bind exchange; calls start after it.
@@ -124,7 +124,18 @@ impl Binder {
     }
 
     /// The bind PDU.
+    ///
+    /// Kerberos may talk to the KDC here, which blocks: [`Binder::start_async`] does not.
     pub fn start(&mut self) -> ConnectorResult<Vec<u8>> {
+        crate::now(self.start_with(None)).unwrap_or_else(|| Err(not_ready()))
+    }
+
+    /// [`Binder::start`], with the security provider's network requests sent through `network`.
+    pub async fn start_async(&mut self, network: &dyn AsyncNetworkClient) -> ConnectorResult<Vec<u8>> {
+        self.start_with(Some(network)).await
+    }
+
+    async fn start_with(&mut self, network: Option<&dyn AsyncNetworkClient>) -> ConnectorResult<Vec<u8>> {
         if self.state != State::Initial {
             return Err(ConnectorError::InvalidState("the bind has already started"));
         }
@@ -151,7 +162,7 @@ impl Binder {
         let mut pdu =
             Pdu::new(BIND_CALL_ID, PduBody::Bind(bind)).with_flags(PfcFlags::SINGLE_FRAG | PfcFlags::CONC_MPX);
         if let Some(security) = &mut self.security {
-            let output = security.step(None)?;
+            let output = security_step(security.as_mut(), None, network).await?;
             pdu.auth = Some(verifier(security.as_ref(), self.level, output.token));
             if self.config.header_signing {
                 pdu.flags |= PfcFlags::SUPPORT_HEADER_SIGN;
@@ -162,7 +173,18 @@ impl Binder {
     }
 
     /// Processes the server's answer to the last PDU sent.
+    ///
+    /// Kerberos may talk to the KDC here, which blocks: [`Binder::step_async`] does not.
     pub fn step(&mut self, input: &[u8]) -> ConnectorResult<BindStep> {
+        crate::now(self.step_with(input, None)).unwrap_or_else(|| Err(not_ready()))
+    }
+
+    /// [`Binder::step`], with the security provider's network requests sent through `network`.
+    pub async fn step_async(&mut self, input: &[u8], network: &dyn AsyncNetworkClient) -> ConnectorResult<BindStep> {
+        self.step_with(input, Some(network)).await
+    }
+
+    async fn step_with(&mut self, input: &[u8], network: Option<&dyn AsyncNetworkClient>) -> ConnectorResult<BindStep> {
         let pdu = Pdu::decode(&mut ReadCursor::new(input))?;
         if pdu.call_id != BIND_CALL_ID {
             return Err(ConnectorError::protocol(format!(
@@ -184,13 +206,15 @@ impl Binder {
                     && self.config.header_signing
                     && pdu.flags.contains(PfcFlags::SUPPORT_HEADER_SIGN);
                 self.ack = Some(ack);
-                self.continue_authentication(pdu.auth)
+                self.continue_authentication(pdu.auth, network).await
             }
             (State::AwaitingBindAck, PduBody::BindNak(nak)) => {
                 self.state = State::Done;
                 Err(ConnectorError::BindNak(nak.reject_reason))
             }
-            (State::AwaitingAuthentication, PduBody::AlterContextResponse(_)) => self.continue_authentication(pdu.auth),
+            (State::AwaitingAuthentication, PduBody::AlterContextResponse(_)) => {
+                self.continue_authentication(pdu.auth, network).await
+            }
             (State::AwaitingInterface, PduBody::AlterContextResponse(ack)) => {
                 let offered = core::mem::take(&mut self.altering);
                 match select_altered(&offered, &ack.results) {
@@ -218,7 +242,11 @@ impl Binder {
     }
 
     /// Runs the next leg of the authentication with the server's token, if the context is not established.
-    fn continue_authentication(&mut self, auth: Option<AuthVerifier>) -> ConnectorResult<BindStep> {
+    async fn continue_authentication(
+        &mut self,
+        auth: Option<AuthVerifier>,
+        network: Option<&dyn AsyncNetworkClient>,
+    ) -> ConnectorResult<BindStep> {
         let Some(security) = &mut self.security else {
             return self.next_interface(None);
         };
@@ -239,7 +267,7 @@ impl Binder {
                 Err(ConnectorError::protocol("the bind_ack has no authentication token"))
             };
         }
-        let output = security.step(Some(&server_token))?;
+        let output = security_step(security.as_mut(), Some(&server_token), network).await?;
         if output.token.is_empty() {
             return if output.complete {
                 self.next_interface(None)
@@ -346,6 +374,22 @@ impl Binder {
             association: Box::new(association),
         })
     }
+}
+
+/// A step of the security provider: blocking without a network client, asynchronous with one.
+async fn security_step(
+    security: &mut dyn SecurityProvider,
+    server_token: Option<&[u8]>,
+    network: Option<&dyn AsyncNetworkClient>,
+) -> ConnectorResult<SecurityToken> {
+    match network {
+        Some(network) => security.step_async(server_token, network).await,
+        None => security.step(server_token),
+    }
+}
+
+fn not_ready() -> ConnectorError {
+    ConnectorError::protocol("the security provider waits for the network: use the asynchronous bind")
 }
 
 fn verifier(security: &dyn SecurityProvider, level: AuthLevel, token: Vec<u8>) -> AuthVerifier {
