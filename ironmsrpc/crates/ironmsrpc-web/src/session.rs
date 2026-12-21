@@ -5,19 +5,19 @@ use std::sync::Arc;
 use gloo_net::websocket::futures::WebSocket;
 use ironmsrpc_async::http::HttpStream;
 use ironmsrpc_async::{AsyncRpcClient, epm, jmux};
-use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials, SspiProvider};
+use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, ConnectorError, Credentials, SspiProvider};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::{AuthLevel, SyntaxId};
 use wasm_bindgen::prelude::*;
 
 use crate::network::{FetchNetworkClient, NoBlockingNetwork};
 
-fn js_error(e: impl core::fmt::Display) -> JsValue {
+pub(crate) fn js_error(e: impl core::fmt::Display) -> JsValue {
     JsError::new(&e.to_string()).into()
 }
 
 /// An interface as `"uuid"` (version 1.0) or `"uuid:major.minor"`.
-fn parse_interface(text: &str) -> Result<SyntaxId, JsValue> {
+pub(crate) fn parse_interface(text: &str) -> Result<SyntaxId, JsValue> {
     let (uuid, version) = text.split_once(':').unwrap_or((text, "1.0"));
     let uuid: Uuid = uuid
         .trim()
@@ -116,9 +116,15 @@ impl ConnectOptions {
             .iter()
             .map(|i| parse_interface(i))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut config = BindConfig::new(interfaces).with_ndr64(self.ndr64);
+        self.binder_for(interfaces, self.ndr64).map_err(js_error)
+    }
+
+    /// The binder of an association for `interfaces`, with these credentials.
+    pub(crate) fn binder_for(&self, interfaces: Vec<SyntaxId>, ndr64: bool) -> Result<Binder, ConnectorError> {
+        let config_error = |reason: String| ConnectorError::Config(reason);
+        let mut config = BindConfig::new(interfaces).with_ndr64(ndr64);
         let (Some(username), Some(password)) = (&self.username, &self.password) else {
-            return Binder::new(config).map_err(js_error);
+            return Binder::new(config);
         };
         config = config.with_auth_level(AuthLevel(self.auth_level.unwrap_or(AuthLevel::PKT_PRIVACY.0)));
         let mut credentials = Credentials::new(username.clone(), password.clone());
@@ -128,14 +134,16 @@ impl ConnectOptions {
             "negotiate" => AuthPackage::Negotiate,
             "kerberos" => AuthPackage::Kerberos,
             "ntlm" => AuthPackage::Ntlm,
-            other => return Err(js_error(format!("unknown security package {other:?}"))),
+            other => return Err(config_error(format!("unknown security package {other:?}"))),
         };
         if credentials.package == AuthPackage::Kerberos && credentials.kdc_url.is_none() {
-            return Err(js_error("Kerberos in a browser needs a KDC proxy URL"));
+            return Err(config_error(String::from(
+                "Kerberos in a browser needs a KDC proxy URL",
+            )));
         }
         let spn = self.spn.clone().unwrap_or_default();
-        let provider = SspiProvider::new(&credentials, spn, Arc::new(NoBlockingNetwork)).map_err(js_error)?;
-        Binder::with_security(config, Box::new(provider)).map_err(js_error)
+        let provider = SspiProvider::new(&credentials, spn, Arc::new(NoBlockingNetwork))?;
+        Binder::with_security(config, Box::new(provider))
     }
 }
 
@@ -144,7 +152,7 @@ impl ConnectOptions {
 #[wasm_bindgen]
 #[derive(Clone)]
 pub struct JmuxConnection {
-    mux: jmux::Jmux,
+    pub(crate) mux: jmux::Jmux,
 }
 
 #[wasm_bindgen]

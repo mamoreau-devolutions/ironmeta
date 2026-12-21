@@ -13,9 +13,9 @@
 //! (PEM) since `fetch` checks its certificate as a browser would.
 
 #![cfg(target_arch = "wasm32")]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use ironmsrpc_web::{ConnectOptions, JmuxConnection, RpcSession};
+use ironmsrpc_web::{ConnectOptions, DcomSession, JmuxConnection, RpcSession};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -135,5 +135,61 @@ async fn kerberos_through_a_kdc_proxy() {
         let big = pattern(50_000);
         assert_eq!(session.call(ECHO.to_owned(), 0, big.clone()).await.unwrap(), big);
         session.close().await.unwrap();
+    }
+}
+
+const CLSID_WBEM_LEVEL1_LOGIN: &str = "8bc3f05e-d86b-11d0-a075-00c04fb68820";
+const IID_IWBEM_LEVEL1_LOGIN: &str = "f309ad18-d86a-11d0-a075-00c04fb68820";
+const IID_IUNKNOWN: &str = "00000000-0000-0000-c000-000000000046";
+
+/// DCOM against a real server (`IRONMSRPC_TEST_SERVER`, which the stand-in's JMUX then allows): activation of
+/// `IWbemLevel1Login`, an ORPC call, `QueryInterface`, pings and release, all over one JMUX WebSocket. NTLM, and
+/// Kerberos through the KDC proxy when `IRONMSRPC_TEST_KDC_PROXY` is set.
+#[wasm_bindgen_test]
+async fn dcom_over_jmux() {
+    let (Some(url), Some(server), Some(user), Some(password)) = (
+        env("IRONMSRPC_WEB_TEST_JMUX"),
+        env("IRONMSRPC_TEST_SERVER"),
+        env("IRONMSRPC_TEST_USER"),
+        env("IRONMSRPC_TEST_PASSWORD"),
+    ) else {
+        return;
+    };
+    let spn = env("IRONMSRPC_TEST_SPN").unwrap_or_else(|| format!("host/{server}"));
+    let mut variants = vec![("ntlm", None)];
+    if let Some(proxy) = env("IRONMSRPC_TEST_KDC_PROXY") {
+        variants.push(("kerberos", Some(proxy)));
+    }
+    for (package, proxy) in variants {
+        let mut options = ConnectOptions::new()
+            .credentials(user.clone(), password.clone())
+            .package(package.to_owned())
+            .spn(spn.clone());
+        if let Some(proxy) = proxy {
+            options = options.kdc_proxy_url(proxy);
+        }
+        let jmux = JmuxConnection::connect(url.clone()).expect("WebSocket");
+        let dcom = DcomSession::connect(&jmux, server.clone(), options).expect("options");
+        let mut login = dcom
+            .activate(CLSID_WBEM_LEVEL1_LOGIN.to_owned(), IID_IWBEM_LEVEL1_LOGIN.to_owned())
+            .await
+            .unwrap_or_else(|e| panic!("{package} activation: {e:?}"));
+        // IWbemLevel1Login::EstablishPosition(wszLocaleList = NULL, dwNumLocales = 0, [out] reserved).
+        let results = login.call_orpc(3, vec![0; 8]).await.expect("EstablishPosition");
+        assert_eq!(results.len(), 8, "reserved, then the HRESULT");
+        assert_eq!(results[4..], [0, 0, 0, 0], "S_OK");
+        let mut unknown = login
+            .query_interface(IID_IUNKNOWN.to_owned())
+            .await
+            .expect("QueryInterface");
+        assert_eq!(unknown.oid().unwrap(), login.oid().unwrap());
+        assert_eq!(dcom.live_objects(), 1);
+        assert!(dcom.ping().await.expect("ComplexPing"));
+        assert!(dcom.ping().await.expect("SimplePing"));
+        unknown.release().await.expect("release");
+        login.release().await.expect("release");
+        assert!(login.oid().is_err(), "released");
+        assert!(dcom.ping().await.expect("the last ComplexPing"));
+        assert!(!dcom.ping().await.unwrap());
     }
 }

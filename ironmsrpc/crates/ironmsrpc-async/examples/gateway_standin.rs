@@ -10,7 +10,8 @@
 //! `12345678-9abc-def0-0102-030405060708` version 1.0 (opnum 0 returns its stub, opnum 1 the client's name), whose
 //! port its endpoint mapper names. RPC over HTTP is on a second port. With `IRONMSRPC_TEST_SERVICE_SPN`,
 //! `IRONMSRPC_TEST_SERVICE_ACCOUNT` (`account@REALM`) and `IRONMSRPC_TEST_SERVICE_PASSWORD` it accepts Kerberos
-//! tickets for that SPN too.
+//! tickets for that SPN too. The JMUX stand-in opens channels to `127.0.0.1`, and to `IRONMSRPC_TEST_SERVER` when
+//! it is set.
 
 #![allow(clippy::unwrap_used, clippy::print_stdout, clippy::indexing_slicing)]
 
@@ -22,7 +23,7 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::jmux_server::start_jmux_server;
+use common::jmux_server::start_jmux_server_allowing;
 use common::start_gateway;
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::{SyntaxId, status};
@@ -80,7 +81,9 @@ async fn main() {
         .await
         .unwrap();
     let (fwd, _) = start_gateway(server, 1000).await;
-    let (jmux, _) = start_jmux_server().await;
+    // The JMUX stand-in also reaches IRONMSRPC_TEST_SERVER when it is set, for DCOM against a real server.
+    let (jmux, _) =
+        start_jmux_server_allowing(std::env::var("IRONMSRPC_TEST_SERVER").ok().filter(|v| !v.is_empty())).await;
     let (jmux_gateway, _) = start_gateway(jmux, 1000).await;
     println!("IRONMSRPC_WEB_TEST_FWD=ws://{fwd}/jet/fwd/tcp/00000000-0000-0000-0000-000000000001?token=test");
     println!("IRONMSRPC_WEB_TEST_JMUX=ws://{jmux_gateway}/jet/jmux?token=test");
