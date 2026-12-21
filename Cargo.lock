@@ -2218,6 +2218,7 @@ dependencies = [
  "ironwmi-wsman",
  "picky-krb",
  "rustls",
+ "secrecy",
  "sha2",
  "sspi",
  "tokio",
