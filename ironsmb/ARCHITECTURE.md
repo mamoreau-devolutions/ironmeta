@@ -88,7 +88,9 @@ an HTTP client: ironsmb-tokio's `KdcNetworkClient` (rustls with aws-lc-rs), or `
 - Cancel: a request whose future is dropped before its response arrives is cancelled with SMB2 CANCEL, using
   the `AsyncId` of its interim response when it got one.
 - `DfsResolver`: referral requests over `IPC$` and one session per server, following links until a share
-  that is not DFS, or the DFS root itself, holds the path.
+  that is not DFS, or the DFS root itself, holds the path. A first component that answers a DC referral is a
+  domain (kept in a DomainCache with its DCs): the root referral goes to one of its DCs, and the root target
+  it names starts the walk.
 - `rpc`: DCE/RPC over a named pipe with `FSCTL_PIPE_TRANSCEIVE` and reads, for `Session::list_shares`.
 - Oplocks and leases: opens granted one are registered with their connection. The reader task matches break
   notifications (`MessageId` 0xFFFFFFFFFFFFFFFF) to them by `FileId` or lease key, updates their state and

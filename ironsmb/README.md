@@ -48,7 +48,10 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 - **Locks and cancel**: byte-range locks (shared or exclusive, blocking or not); dropping a request future,
   or a request timeout, sends SMB2 CANCEL
 - **DFS**: DFS shares (`SMB2_FLAGS_DFS_OPERATIONS` paths), referrals (`FSCTL_DFS_GET_REFERRALS`, versions 1
-  to 4) and a resolver that follows links across shares and servers
+  to 4) and a resolver that follows links across shares and servers, and domain-based namespaces
+  (`\\domain\namespace`: a DC referral to the domain, then a root referral from one of its DCs; `SYSVOL` and
+  `NETLOGON` of a domain go to a DC). The test server answers domain, DC and root referrals as a DC
+  (`ServerConfig::with_dfs_domain`)
 - **Share enumeration**: srvsvc `NetrShareEnum` over DCE/RPC on the `\PIPE\srvsvc` named pipe
 - **Change notifications**: `Tree::watch` reports what changes in a directory (and its subdirectories)
 - **Oplocks and leases**: opens can ask for an oplock or a lease (version 1 or 2, shared by opens with the
@@ -167,8 +170,9 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
   the new session does not send a `PreviousSessionId`, and trees without a durable open are not reconnected.
 - The client caches no data or handles: it holds oplocks and leases for the application to use, and
   acknowledges breaks at once.
-- DFS: domain-based namespaces need the domain and DC referrals of [MS-DFSC], which are not implemented
-  (namespace servers can be named directly); referrals are not cached, and the first target is used.
+- DFS: only the DomainCache is kept (which names are domains, and their DCs); referrals are not cached, the
+  first target is used, and the DC referral goes to the host the domain name resolves to (no bootstrap DC
+  or domain referral).
 - DCE/RPC is limited to share enumeration, without RPC-level authentication.
 - Logging in as the current user needs the system security library, which is Windows SSPI only: GSSAPI is not
   supported yet, so elsewhere sspi-rs with explicit credentials is used.

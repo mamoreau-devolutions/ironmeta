@@ -69,6 +69,45 @@ pub struct Share {
     pub compress_data: bool,
 }
 
+/// A domain whose DFS referrals the server answers as one of its domain controllers.
+#[derive(Debug, Clone, Default)]
+pub struct DfsDomain {
+    /// Fully qualified name (`corp.example`); the NetBIOS name is the first label, upper case.
+    pub name: String,
+    /// Domain controllers listed in DC referrals (host names).
+    pub controllers: Vec<String>,
+    /// Domain-based namespaces: name and root targets (`\\server\share`).
+    pub namespaces: Vec<(String, Vec<String>)>,
+}
+
+impl DfsDomain {
+    pub fn new(name: &str, controllers: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            name: name.to_owned(),
+            controllers: controllers.into_iter().map(Into::into).collect(),
+            namespaces: Vec::new(),
+        }
+    }
+
+    /// Adds a domain-based namespace `\\<domain>\<name>` whose root is on `targets` (`\\server\share`).
+    #[must_use]
+    pub fn with_namespace(mut self, name: &str, targets: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.namespaces
+            .push((name.to_owned(), targets.into_iter().map(Into::into).collect()));
+        self
+    }
+
+    /// The NetBIOS name of the domain.
+    pub fn netbios_name(&self) -> String {
+        self.name.split('.').next().unwrap_or_default().to_uppercase()
+    }
+
+    /// `true` when `name` is the domain, by either name.
+    pub fn is(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case(&self.name) || name.eq_ignore_ascii_case(&self.netbios_name())
+    }
+}
+
 /// A DFS link: a path of a DFS root share whose content lives elsewhere.
 #[derive(Debug, Clone)]
 pub struct DfsLink {
@@ -209,6 +248,8 @@ pub struct ServerConfig {
     pub durable_handle_timeout: Duration,
     /// Lets clients bind more connections to their SMB 3.x sessions (`SMB2_GLOBAL_CAP_MULTI_CHANNEL`).
     pub multichannel: bool,
+    /// Answers domain, DC and domain root referrals as a domain controller of this domain ([MS-DFSC] 3.2.5.5).
+    pub dfs_domain: Option<DfsDomain>,
     /// Interfaces `FSCTL_QUERY_NETWORK_INTERFACE_INFO` reports; empty (the default) reports the address the client
     /// reached, RSS-capable at 10 Gbit/s. A port of 0 means the port of the connection.
     pub network_interfaces: Vec<ironsmb_pdu::network::NetworkInterfaceInfo>,
@@ -264,6 +305,7 @@ impl Default for ServerConfig {
             durable_handle_timeout: Duration::from_secs(60),
             persistent_handles: true,
             multichannel: true,
+            dfs_domain: None,
             network_interfaces: Vec::new(),
             compression: Some(ironsmb_pdu::compression::CompressionContext::supported()),
             users: Vec::new(),
@@ -277,6 +319,13 @@ impl ServerConfig {
     #[must_use]
     pub fn with_user(mut self, user: User) -> Self {
         self.users.push(user);
+        self
+    }
+
+    /// Makes the server a domain controller of `domain` for DFS referrals (see [`DfsDomain`]).
+    #[must_use]
+    pub fn with_dfs_domain(mut self, domain: DfsDomain) -> Self {
+        self.dfs_domain = Some(domain);
         self
     }
 

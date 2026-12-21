@@ -6,6 +6,8 @@
 //! - `IRONSMB_TEST_ALL_DIALECTS`: set to `1` to fail when the server rejects one of the dialects.
 //! - `IRONSMB_TEST_DFS_PATH`: `namespace\link`, a DFS link to the root of `IRONSMB_TEST_SHARE` on the same
 //!   server; the DFS test runs only when it is set.
+//! - `IRONSMB_TEST_DFS_DOMAIN_PATH`: `domain\namespace\link`, a link of a domain-based namespace to the root
+//!   of `IRONSMB_TEST_SHARE`; the domain DFS test runs only when it is set.
 //!
 //! Without `IRONSMB_TEST_SERVER`, the tests pass without doing anything.
 //!
@@ -651,6 +653,53 @@ async fn remote_automatic_reclaim() {
         tree.remove_file(&path).await.expect("rm");
         tree.remove_directory(&dir).await.expect("rmdir");
     }
+}
+
+/// A domain-based namespace: `IRONSMB_TEST_DFS_DOMAIN_PATH` is `domain\\namespace\\link`, where the link leads to
+/// the test share. The domain and its DCs are reached through DNS.
+#[tokio::test]
+async fn remote_domain_dfs() {
+    let Some(target) = target() else { return };
+    let Some(dfs_path) = std::env::var("IRONSMB_TEST_DFS_DOMAIN_PATH")
+        .ok()
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let resolver = DfsResolver::new(credentials_for(&target.user, &target.password), ClientConfig::default());
+    let mut parts = dfs_path.splitn(3, ['\\', '/']);
+    let (domain, namespace) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    let root = resolver
+        .resolve(&format!("\\\\{domain}\\{namespace}"))
+        .await
+        .expect("resolve the namespace root");
+    assert!(root.tree.is_dfs(), "{} is not a DFS root", root.unc);
+    assert!(
+        !root
+            .unc
+            .to_ascii_lowercase()
+            .starts_with(&format!("\\\\{}\\", domain.to_ascii_lowercase())),
+        "{} still names the domain",
+        root.unc
+    );
+
+    let name = format!("{}.txt", unique_dir("domain-dfs"));
+    let resolved = resolver
+        .resolve(&format!("\\\\{dfs_path}\\{name}"))
+        .await
+        .expect("resolve the link");
+    assert_eq!(resolved.path, name);
+    resolved
+        .tree
+        .write_file(&resolved.path, b"via domain dfs")
+        .await
+        .expect("write through the link");
+    let tree = connect(&target, ClientConfig::default()).await.expect("connect");
+    assert_eq!(
+        tree.read_file(&name).await.expect("read through the share"),
+        b"via domain dfs"
+    );
+    tree.remove_file(&name).await.expect("rm");
 }
 
 /// Kerberos only (no NTLM fallback), with the KDC reached directly and through a KDC proxy.

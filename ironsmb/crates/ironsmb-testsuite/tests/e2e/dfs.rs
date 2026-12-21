@@ -159,3 +159,90 @@ async fn resolver_follows_links_to_other_servers() {
         .expect("resolve");
     assert!(shallow.tree.is_dfs());
 }
+
+/// A domain-based namespace: a DC referral to the domain name lists its DCs, a root referral from one of them
+/// names the namespace root, and the root's link leads to the share ([MS-DFSC] 3.1.4.1).
+#[tokio::test]
+async fn resolver_follows_domain_namespaces() {
+    use ironsmb_server::DfsDomain;
+
+    let (fixture, _root) = {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let root_path = root.path().to_path_buf();
+        let fixture = Fixture::with_config(move |config| {
+            config
+                .with_share(Share::new("nsroot", root_path).with_dfs_link("docs", ["\\\\files\\data\\docs"]))
+                .with_dfs_domain(
+                    DfsDomain::new("corp.example", ["dc1.corp.example", "dc2.corp.example"])
+                        .with_namespace("ns", ["\\\\nsserver\\nsroot"]),
+                )
+        })
+        .await;
+        (fixture, root)
+    };
+    std::fs::create_dir(fixture.path("docs")).expect("mkdir");
+    std::fs::write(fixture.path("docs/report.txt"), b"in the domain").expect("write");
+    let addr = fixture.addr();
+    let session = fixture.session(ClientConfig::default()).await;
+
+    // The referrals as a DC answers them.
+    let dcs = session.dfs_referral("\\\\corp.example").await.expect("DC referral");
+    assert_eq!(dcs.referrals.len(), 1);
+    assert_eq!(dcs.referrals[0].dfs_path, "\\corp.example");
+    assert_eq!(
+        dcs.referrals[0].expanded_names,
+        ["\\dc1.corp.example", "\\dc2.corp.example"]
+    );
+    let short = session.dfs_referral("\\\\CORP").await.expect("NetBIOS DC referral");
+    assert_eq!(short.referrals[0].expanded_names, ["\\dc1", "\\dc2"]);
+    let root = session
+        .dfs_referral("\\\\corp.example\\ns")
+        .await
+        .expect("root referral");
+    assert!(root.referrals[0].is_root());
+    assert_eq!(root.referrals[0].network_address, "\\nsserver\\nsroot");
+    let missing = session.dfs_referral("\\\\corp.example\\nothing").await;
+    assert_eq!(
+        missing.expect_err("no such namespace").status(),
+        Some(NtStatus::NOT_FOUND)
+    );
+
+    let resolver =
+        DfsResolver::new(credentials(), ClientConfig::default()).with_address_resolver(move |_| addr.to_string());
+    let resolved = resolver
+        .resolve("\\\\corp.example\\ns\\docs\\report.txt")
+        .await
+        .expect("resolve a domain path");
+    assert_eq!(resolved.unc, "\\\\files\\data\\docs\\report.txt");
+    assert_eq!(
+        resolved.tree.read_file(&resolved.path).await.expect("read"),
+        b"in the domain"
+    );
+    // The namespace root itself.
+    let root = resolver
+        .resolve("\\\\CORP\\ns\\plain.txt")
+        .await
+        .expect("resolve the root");
+    assert!(root.tree.is_dfs());
+    assert_eq!(root.unc, "\\\\nsserver\\nsroot\\plain.txt");
+    // SYSVOL goes to a DC.
+    let sysvol = resolver.resolve("\\\\corp.example\\SYSVOL\\policies").await;
+    assert!(
+        sysvol
+            .as_ref()
+            .is_err_and(|e| e.status() == Some(NtStatus::BAD_NETWORK_NAME)),
+        "the test DC has no SYSVOL share: {sysvol:?}"
+    );
+    // A name that is no domain is a server.
+    let plain = resolver
+        .resolve(&format!("\\\\localhost\\{SHARE}\\x.txt"))
+        .await
+        .expect("plain");
+    assert_eq!(plain.unc, format!("\\\\localhost\\{SHARE}\\x.txt"));
+    // A domain without the namespace fails with the DC's answer.
+    let unknown = resolver.resolve("\\\\corp.example\\nothing\\x.txt").await;
+    assert_eq!(
+        unknown.expect_err("unknown namespace").status(),
+        Some(NtStatus::NOT_FOUND)
+    );
+}

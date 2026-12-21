@@ -1577,6 +1577,9 @@ impl Connection {
         }
         let version = input.max_referral_level.min(dfs::MAX_REFERRAL_LEVEL);
         let components: Vec<&str> = input.request_file_name.split('\\').filter(|c| !c.is_empty()).collect();
+        if let Some(response) = self.domain_referral(&components, version) {
+            return Self::referral_reply(request, &response?);
+        }
         let [server, share_name, rest @ ..] = components.as_slice() else {
             return Err(NtStatus::NOT_FOUND.into());
         };
@@ -1613,13 +1616,88 @@ impl Connection {
                 expanded_names: Vec::new(),
             })
             .collect();
-        let output = DfsReferralResponse {
+        let response = DfsReferralResponse {
             path_consumed: u16::try_from(dfs_path.encode_utf16().count() * 2).unwrap_or(u16::MAX),
             header_flags,
             referrals,
+        };
+        Self::referral_reply(request, &response)
+    }
+
+    /// Domain ([MS-DFSC] 3.2.5.5.1), DC (3.2.5.5.2) and domain root (3.2.5.5.3) referrals, when the server is a
+    /// domain controller (`ServerConfig::dfs_domain`) and the path names its domain.
+    fn domain_referral(&self, components: &[&str], version: u16) -> Option<Result<DfsReferralResponse, NtStatus>> {
+        let domain = self.config.dfs_domain.as_ref()?;
+        let name_list = |special: String, expanded: Vec<String>| DfsReferral {
+            version: 3,
+            flags: ReferralEntryFlags::NAME_LIST_REFERRAL,
+            time_to_live: 600,
+            dfs_path: special,
+            expanded_names: expanded,
+            ..DfsReferral::default()
+        };
+        match components {
+            [] => Some(Ok(DfsReferralResponse {
+                path_consumed: 0,
+                header_flags: ReferralHeaderFlags::empty(),
+                referrals: vec![
+                    name_list(format!("\\{}", domain.netbios_name()), Vec::new()),
+                    name_list(format!("\\{}", domain.name), Vec::new()),
+                ],
+            })),
+            [name] if domain.is(name) => {
+                // The DC names in the form of the request's domain name (NetBIOS or FQDN).
+                let fqdn = name.contains('.');
+                let controllers = domain
+                    .controllers
+                    .iter()
+                    .map(|dc| {
+                        let dc = if fqdn {
+                            dc.as_str()
+                        } else {
+                            dc.split('.').next().unwrap_or_default()
+                        };
+                        format!("\\{dc}")
+                    })
+                    .collect();
+                Some(Ok(DfsReferralResponse {
+                    path_consumed: 0,
+                    header_flags: ReferralHeaderFlags::empty(),
+                    referrals: vec![name_list(format!("\\{name}"), controllers)],
+                }))
+            }
+            [name, namespace, ..] if domain.is(name) => {
+                let Some((_, targets)) = domain
+                    .namespaces
+                    .iter()
+                    .find(|(ns, _)| ns.eq_ignore_ascii_case(namespace))
+                else {
+                    return Some(Err(NtStatus::NOT_FOUND));
+                };
+                let dfs_path = format!("\\{name}\\{namespace}");
+                Some(Ok(DfsReferralResponse {
+                    path_consumed: u16::try_from(dfs_path.encode_utf16().count() * 2).unwrap_or(u16::MAX),
+                    header_flags: ReferralHeaderFlags::REFERRAL_SERVERS | ReferralHeaderFlags::STORAGE_SERVERS,
+                    referrals: targets
+                        .iter()
+                        .map(|target| DfsReferral {
+                            version,
+                            server_type: dfs::SERVER_TYPE_ROOT,
+                            time_to_live: 300,
+                            dfs_path: dfs_path.clone(),
+                            dfs_alternate_path: dfs_path.clone(),
+                            network_address: format!("\\{}", target.trim_start_matches('\\')),
+                            ..DfsReferral::default()
+                        })
+                        .collect(),
+                }))
+            }
+            _ => None,
         }
-        .encode()
-        .map_err(|_| NtStatus::INVALID_PARAMETER)?;
+    }
+
+    fn referral_reply(request: &IoctlRequest, response: &DfsReferralResponse) -> HandlerResult {
+        let output = response.encode().map_err(|_| NtStatus::INVALID_PARAMETER)?;
         if output.len() > request.max_output_response as usize {
             return Err(NtStatus::BUFFER_TOO_SMALL.into());
         }

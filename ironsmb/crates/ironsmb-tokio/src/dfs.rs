@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use ironsmb_connector::{ClientConfig, Credentials, UncPath};
 use ironsmb_pdu::NtStatus;
+use ironsmb_pdu::dfs::ReferralEntryFlags;
 
 use crate::client::{Client, Session};
 use crate::tree::Tree;
@@ -24,6 +25,9 @@ pub struct DfsResolver {
     config: ClientConfig,
     address: Arc<AddressResolver>,
     sessions: tokio::sync::Mutex<HashMap<String, Session>>,
+    /// DomainCache ([MS-DFSC] 3.1.1): the domain controllers of a first path component that is a domain name,
+    /// `None` for a component that is not one.
+    domains: tokio::sync::Mutex<HashMap<String, Option<Vec<String>>>>,
     network: Option<Arc<dyn NetworkClient + Send + Sync>>,
 }
 
@@ -57,6 +61,7 @@ impl DfsResolver {
                 }
             }),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
+            domains: tokio::sync::Mutex::new(HashMap::new()),
             network: None,
         }
     }
@@ -85,16 +90,21 @@ impl DfsResolver {
 
     /// The session to `unc`'s server, connecting and authenticating once per server.
     async fn session(&self, unc: &UncPath) -> Result<Session> {
-        let key = unc.server.to_ascii_lowercase();
-        let mut sessions = self.sessions.lock().await;
-        if let Some(session) = sessions.get(&key) {
-            return Ok(session.clone());
-        }
         let address = match unc.port {
             Some(_) => unc.address(),
             None => (self.address)(&unc.server),
         };
-        let mut client = Client::connect(address.as_str(), &unc.server, self.config.clone()).await?;
+        self.session_at(&unc.server, &address).await
+    }
+
+    /// The session to `server` at `address`, connecting and authenticating once per server.
+    async fn session_at(&self, server: &str, address: &str) -> Result<Session> {
+        let key = server.to_ascii_lowercase();
+        let mut sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get(&key) {
+            return Ok(session.clone());
+        }
+        let mut client = Client::connect(address, server, self.config.clone()).await?;
         if let Some(network) = &self.network {
             client = client.with_network_client(Arc::clone(network));
         }
@@ -105,8 +115,16 @@ impl DfsResolver {
 
     /// Follows the DFS links of `unc` (`\\server\share\path` or `smb://server/share/path`) and connects to the
     /// share that holds it. Paths of shares that are not DFS resolve to themselves.
+    ///
+    /// A path whose first component is a domain (`\\corp.example\namespace\path`) goes through a domain
+    /// controller first: a DC referral lists the domain's DCs (the domain name reaches one through DNS), and a
+    /// root referral from one of them names the servers of the namespace root ([MS-DFSC] 3.1.4.1). `SYSVOL` and
+    /// `NETLOGON` of a domain resolve to a DC's share.
     pub async fn resolve(&self, unc: &str) -> Result<ResolvedPath> {
         let mut current: UncPath = unc.parse()?;
+        if let Some(root) = self.domain_root(&current).await? {
+            current = root;
+        }
         for _ in 0..MAX_HOPS {
             let session = self.session(&current).await?;
             let tree = session.tree_connect(&current.share_path()).await?;
@@ -147,6 +165,90 @@ impl DfsResolver {
             current = next;
         }
         Err(Error::protocol("too many DFS referrals"))
+    }
+}
+
+impl DfsResolver {
+    /// The domain controllers of `name` when it is a domain: a DC referral ([MS-DFSC] 3.1.4.2, 3.1.5.4.2) sent
+    /// to the host the name resolves to. Cached, whatever the answer.
+    async fn domain_controllers(&self, name: &str) -> Option<Vec<String>> {
+        let key = name.to_ascii_lowercase();
+        if let Some(cached) = self.domains.lock().await.get(&key) {
+            return cached.clone();
+        }
+        let controllers = match self.session_at(name, &(self.address)(name)).await {
+            Ok(session) => match session.dfs_referral(&format!("\\{name}")).await {
+                Ok(response) => response
+                    .referrals
+                    .into_iter()
+                    .find(|r| r.flags.contains(ReferralEntryFlags::NAME_LIST_REFERRAL))
+                    .map(|r| {
+                        r.expanded_names
+                            .iter()
+                            .map(|dc| dc.trim_start_matches('\\').to_owned())
+                            .filter(|dc| !dc.is_empty())
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|dcs| !dcs.is_empty()),
+                Err(error) => {
+                    tracing::debug!(%error, name, "no DC referral: not a domain");
+                    None
+                }
+            },
+            Err(error) => {
+                tracing::debug!(%error, name, "no DC referral: unreachable");
+                None
+            }
+        };
+        self.domains.lock().await.insert(key, controllers.clone());
+        controllers
+    }
+
+    /// For a path in a domain-based namespace (or `SYSVOL` / `NETLOGON` of a domain), the path on a root target
+    /// of the namespace (or on a DC); `None` when the first component is not a domain.
+    async fn domain_root(&self, unc: &UncPath) -> Result<Option<UncPath>> {
+        if unc.share.is_empty() || unc.port.is_some() || unc.share.eq_ignore_ascii_case("IPC$") {
+            return Ok(None);
+        }
+        let Some(controllers) = self.domain_controllers(&unc.server).await else {
+            return Ok(None);
+        };
+        let rest = if unc.path.is_empty() {
+            String::new()
+        } else {
+            format!("\\{}", unc.path)
+        };
+        let special = unc.share.eq_ignore_ascii_case("SYSVOL") || unc.share.eq_ignore_ascii_case("NETLOGON");
+        let root = format!("\\{}\\{}", unc.server, unc.share);
+        let mut last_error = None;
+        for dc in &controllers {
+            if special {
+                return Ok(Some(format!("\\\\{dc}\\{}{rest}", unc.share).parse()?));
+            }
+            let referral = match self.session_at(dc, &(self.address)(dc)).await {
+                Ok(session) => session.dfs_referral(&root).await,
+                Err(error) => Err(error),
+            };
+            match referral {
+                Ok(response) => {
+                    let Some(target) = response
+                        .referrals
+                        .iter()
+                        .find(|r| !r.flags.contains(ReferralEntryFlags::NAME_LIST_REFERRAL))
+                    else {
+                        return Err(Error::protocol("a domain root referral without targets"));
+                    };
+                    let target = target.network_address.trim_start_matches('\\').trim_end_matches('\\');
+                    tracing::debug!(root = %root, dc = %dc, target = %target, "domain root referral");
+                    return Ok(Some(format!("\\\\{target}{rest}").parse()?));
+                }
+                Err(error) => {
+                    tracing::debug!(%error, dc = %dc, "domain root referral failed");
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Error::protocol("no domain controller")))
     }
 }
 

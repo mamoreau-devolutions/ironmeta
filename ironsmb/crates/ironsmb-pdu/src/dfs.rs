@@ -107,7 +107,8 @@ const V3_ENTRY_SIZE: usize = 34;
 impl DfsReferralResponse {
     const CTX: &'static str = "DfsReferralResponse";
 
-    /// Encodes V3 or V4 entries (by their `version`), which must not be name list referrals.
+    /// Encodes V3 or V4 entries (by their `version`). A name list referral (domain or DC referral, [MS-DFSC]
+    /// 2.2.5.3.2) carries its domain in `dfs_path` and its DCs in `expanded_names`.
     pub fn encode(&self) -> EncodeResult<Vec<u8>> {
         let mut dst = WriteBuf::new();
         dst.write_u16(self.path_consumed);
@@ -128,12 +129,26 @@ impl DfsReferralResponse {
             dst.write_u16(referral.version);
             dst.write_u16(V3_ENTRY_SIZE as u16);
             dst.write_u16(referral.server_type);
-            dst.write_u16(referral.flags.bits() & !ReferralEntryFlags::NAME_LIST_REFERRAL.bits());
+            dst.write_u16(referral.flags.bits());
             dst.write_u32(referral.time_to_live);
-            dst.write_u16(string_offset(&referral.dfs_path, entry)?);
-            dst.write_u16(string_offset(&referral.dfs_alternate_path, entry)?);
-            dst.write_u16(string_offset(&referral.network_address, entry)?);
-            dst.write_zeroes(16);
+            if referral.flags.contains(ReferralEntryFlags::NAME_LIST_REFERRAL) {
+                dst.write_u16(string_offset(&referral.dfs_path, entry)?);
+                dst.write_u16(len_u16(Self::CTX, referral.expanded_names.len())?);
+                let mut first = 0;
+                for (index, name) in referral.expanded_names.iter().enumerate() {
+                    let offset = string_offset(name, entry)?;
+                    if index == 0 {
+                        first = offset;
+                    }
+                }
+                dst.write_u16(first);
+                dst.write_zeroes(16);
+            } else {
+                dst.write_u16(string_offset(&referral.dfs_path, entry)?);
+                dst.write_u16(string_offset(&referral.dfs_alternate_path, entry)?);
+                dst.write_u16(string_offset(&referral.network_address, entry)?);
+                dst.write_zeroes(16);
+            }
         }
         dst.write_slice(strings.as_slice());
         Ok(dst.into_inner())
@@ -254,6 +269,33 @@ fn null_terminated(context: &'static str, bytes: &[u8]) -> DecodeResult<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_list_referrals_round_trip() {
+        let response = DfsReferralResponse {
+            path_consumed: 0,
+            header_flags: ReferralHeaderFlags::empty(),
+            referrals: vec![
+                DfsReferral {
+                    version: 3,
+                    flags: ReferralEntryFlags::NAME_LIST_REFERRAL,
+                    time_to_live: 600,
+                    dfs_path: String::from("\\corp.example"),
+                    expanded_names: vec![String::from("\\dc1.corp.example"), String::from("\\dc2.corp.example")],
+                    ..DfsReferral::default()
+                },
+                DfsReferral {
+                    version: 3,
+                    flags: ReferralEntryFlags::NAME_LIST_REFERRAL,
+                    time_to_live: 600,
+                    dfs_path: String::from("\\CORP"),
+                    ..DfsReferral::default()
+                },
+            ],
+        };
+        let encoded = response.encode().expect("encode");
+        assert_eq!(DfsReferralResponse::decode(&encoded).expect("decode"), response);
+    }
 
     #[test]
     fn request_round_trip() {
