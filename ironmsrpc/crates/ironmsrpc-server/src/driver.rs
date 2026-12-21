@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use ironmsrpc_tokio::http::HttpChannels;
+use ironmsrpc_tokio::http::{HttpChannels, RpcProxyChannels};
 use ironmsrpc_tokio::{StreamTransport, Transport, TransportReader as _, TransportWriter as _};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -103,6 +103,46 @@ impl Server {
                 };
                 if let Err(error) = result {
                     tracing::debug!(%peer, %error, "ncacn_http connection ended");
+                }
+            });
+        }
+    }
+
+    /// Listens on 127.0.0.1 on a free port as an RPC over HTTP proxy (`/rpc/rpcproxy.dll`, plain HTTP) that is
+    /// also the server: the clients' virtual connections, authenticated by `channels`, are served here whatever
+    /// server their URL names.
+    pub async fn spawn_local_rpc_proxy(
+        self,
+        channels: RpcProxyChannels,
+    ) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            if let Err(error) = self.serve_rpc_proxy(listener, channels).await {
+                tracing::warn!(%error, "accept failed");
+            }
+        });
+        Ok((address, task))
+    }
+
+    /// Serves the virtual connections of RPC over HTTP clients through a proxy on `listener` (see
+    /// [`spawn_local_rpc_proxy`](Self::spawn_local_rpc_proxy)), until accepting fails.
+    pub async fn serve_rpc_proxy(&self, listener: TcpListener, channels: RpcProxyChannels) -> std::io::Result<()> {
+        loop {
+            let (tcp, peer) = listener.accept().await?;
+            let _ = tcp.set_nodelay(true);
+            let (server, channels) = (self.clone(), channels.clone());
+            tokio::spawn(async move {
+                let result = match channels.offer(tcp).await {
+                    Ok(Some(connection)) => {
+                        tracing::debug!(%peer, user = ?connection.user, "RPC proxy virtual connection");
+                        server.serve(connection.transport).await
+                    }
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(transport_error(error)),
+                };
+                if let Err(error) = result {
+                    tracing::debug!(%peer, %error, "RPC proxy connection ended");
                 }
             });
         }

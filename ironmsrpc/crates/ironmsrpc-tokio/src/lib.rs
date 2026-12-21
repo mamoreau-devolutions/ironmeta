@@ -5,6 +5,8 @@ pub mod dcom;
 pub mod epm;
 mod error;
 pub mod http;
+mod http_auth;
+mod http_proxy;
 mod http_server;
 #[cfg(feature = "kdc-proxy")]
 pub mod kdc_proxy;

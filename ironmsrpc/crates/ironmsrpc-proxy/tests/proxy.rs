@@ -535,6 +535,102 @@ async fn relay_over_http() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+/// An RPC over HTTP proxy (`/rpc/rpcproxy.dll`) made of the building blocks: the client's channels,
+/// authenticated with NTLM over HTTP, paired by `RpcProxyChannels`, relayed through the filter to the server's
+/// `ncacn_http` endpoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_over_http_proxy() {
+    use ironmsrpc_tokio::http::{HttpTransport, ProxyAuth, ProxyOptions, RpcProxyChannels};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let services = Services::new(vec![Arc::new(Echo {
+        interface: ECHO,
+        calls: Arc::clone(&calls),
+    })]);
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
+    let (server, _task) = Server::new(services, config).spawn_local_http().await.unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let filter = TestFilter::default();
+    let shared = filter.clone();
+    let users = Arc::new(Mutex::new(Vec::new()));
+    let seen_users = Arc::clone(&users);
+    tokio::spawn(async move {
+        // The proxy's own users, not the server's.
+        let channels = RpcProxyChannels::with_authenticator(Arc::new(SspiAuthenticator::new(
+            "PROXY",
+            vec![User::new("bob", "EXAMPLE", "S3cret!")],
+        )));
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (channels, filter, users) = (channels.clone(), shared.clone(), Arc::clone(&seen_users));
+            tokio::spawn(async move {
+                let Ok(Some(inbound)) = channels.offer(tcp).await else {
+                    return;
+                };
+                // The proxy decides where the client may go: here only to the one server it knows.
+                assert_eq!((inbound.server.as_str(), inbound.port), ("server.example.com", 593));
+                users.lock().unwrap().push(inbound.user.clone());
+                let outbound = HttpTransport::direct("127.0.0.1", server.port()).await.unwrap();
+                let _ = relay(inbound.transport, outbound, Relay::new(filter)).await;
+            });
+        }
+    });
+
+    let proxy_auth = |password: &str| {
+        ProxyAuth::with_credentials(
+            ntlm("EXAMPLE\\bob", password),
+            "HTTP/proxy.example.com",
+            default_network_client(),
+        )
+    };
+    let open = async |auth: ProxyAuth| {
+        let mut options = ProxyOptions::new("proxy.example.com", "server.example.com", 593);
+        options.auth = Some(auth);
+        let in_channel = tokio::net::TcpStream::connect(proxy).await.unwrap();
+        let out_channel = tokio::net::TcpStream::connect(proxy).await.unwrap();
+        HttpTransport::through_proxy(in_channel, out_channel, &options).await
+    };
+
+    // The proxy authenticates bob; the server, alice.
+    let mut config = BindConfig::new(vec![ECHO]).with_auth_level(AuthLevel::PKT_PRIVACY);
+    config.max_xmit_frag = MIN_MAX_FRAG;
+    config.max_recv_frag = MIN_MAX_FRAG;
+    let binder = sspi_binder(config, &ntlm("EXAMPLE\\alice", "Passw0rd!"), "host/testserver").unwrap();
+    let transport = open(proxy_auth("S3cret!")).await.unwrap();
+    let rpc = RpcClient::bind(transport, binder).await.unwrap();
+    let big: Vec<u8> = (0..200_000u32).map(|i| (i % 241) as u8).collect();
+    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big);
+    let whoami = rpc.call(&ECHO, OP_WHOAMI, None, b"").await.unwrap();
+    assert_eq!(whoami.to_ascii_lowercase(), b"example\\alice");
+    rpc.close().await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        filter
+            .0
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|(r, _)| r.visibility == StubVisibility::Sealed)
+    );
+    assert_eq!(
+        users
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .map(|u| u.to_ascii_lowercase())
+            .collect::<Vec<_>>(),
+        ["example\\bob"]
+    );
+
+    // A wrong proxy password: the proxy refuses the channels and never reaches the server.
+    assert!(open(proxy_auth("wrong")).await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
 /// A gateway's case: the client side is a byte stream handed over (here one end of an in-memory pipe, for the
 /// gateway's WebSocket), the server side the TCP connection the gateway opened.
 #[tokio::test(flavor = "multi_thread")]

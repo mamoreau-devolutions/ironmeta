@@ -1,6 +1,9 @@
 //! Live tests against a Windows server. They do nothing unless `IRONMSRPC_TEST_SERVER` is set (a domain
 //! controller), and the authenticated ones also need `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and
-//! `IRONMSRPC_TEST_PASSWORD`, of an administrator for DCOM.
+//! `IRONMSRPC_TEST_PASSWORD`, of an administrator for DCOM. `IRONMSRPC_TEST_RPC_PROXY` names an RPC over HTTP
+//! proxy (IIS `/rpc/rpcproxy.dll` over plain HTTP, with Windows authentication) that lets clients reach the
+//! server's port 593; with `IRONMSRPC_TEST_KDC` (`tcp://dc:88`) and a `user@REALM` user, the test authenticates
+//! to it with Kerberos.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -314,6 +317,56 @@ async fn rpc_over_http() {
     let binder = Binder::new(BindConfig::new(vec![epm::EPM])).unwrap();
     let rpc = RpcClient::bind(transport, binder).await.expect("bind over HTTP v1");
     epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map over HTTP v1");
+}
+
+/// RPC over HTTP v2 through an RPC proxy (IIS): the proxy authenticates each channel's connection with NTLM or
+/// Negotiate over HTTP, then the bind authenticates to the server, sealed.
+#[tokio::test(flavor = "multi_thread")]
+async fn through_an_rpc_proxy() {
+    use ironmsrpc_connector::AuthPackage;
+    use ironmsrpc_tokio::http::{HttpTransport, ProxyAuth, ProxyOptions};
+
+    let Some(server) = server() else { return };
+    let Some((user, password)) = user() else { return };
+    let Some(proxy) = env("IRONMSRPC_TEST_RPC_PROXY") else {
+        return;
+    };
+    // Kerberos to the proxy (`HTTP/proxy`) when a KDC is given; the user is then `user@REALM`.
+    let kdc = env("IRONMSRPC_TEST_KDC");
+    let mut cases = vec![AuthPackage::Ntlm, AuthPackage::Negotiate];
+    if kdc.is_some() {
+        cases = vec![AuthPackage::Kerberos];
+    }
+    for package in cases {
+        let mut credentials = Credentials::new(user.clone(), password.clone());
+        credentials.package = package;
+        if let Some(kdc) = &kdc {
+            credentials = credentials.with_kdc_url(kdc.clone());
+        }
+        let mut options = ProxyOptions::new(proxy.clone(), server.clone(), 593);
+        options.auth = Some(ProxyAuth::with_credentials(
+            credentials.clone(),
+            format!("HTTP/{proxy}"),
+            ironmsrpc_tokio::default_network_client(),
+        ));
+        let in_channel = tokio::net::TcpStream::connect((proxy.as_str(), 80)).await.unwrap();
+        let out_channel = tokio::net::TcpStream::connect((proxy.as_str(), 80)).await.unwrap();
+        let transport = HttpTransport::through_proxy(in_channel, out_channel, &options)
+            .await
+            .unwrap_or_else(|e| panic!("virtual connection through the proxy ({package:?}): {e}"));
+        let mut config = BindConfig::new(vec![epm::EPM]);
+        config.auth_level = ironmsrpc_pdu::AuthLevel::PKT_PRIVACY;
+        let binder = ironmsrpc_tokio::sspi_binder(config, &credentials, &format!("host/{server}")).unwrap();
+        let rpc = RpcClient::bind(transport, binder)
+            .await
+            .expect("authenticated bind through the proxy");
+        // Enough calls for flow control acknowledgments to the outbound proxy.
+        let port = epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map");
+        for _ in 0..300 {
+            assert_eq!(epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map"), port);
+        }
+        rpc.close().await.unwrap();
+    }
 }
 
 /// `IActivation::RemoteActivation`, the activation of servers older than COM 5.6, which Windows still serves.

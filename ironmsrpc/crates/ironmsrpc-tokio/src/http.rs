@@ -11,6 +11,10 @@
 //!
 //! - The server side, for an RPC server or a proxy accepting RPC over HTTP: [`HttpChannels`] pairs the IN and
 //!   OUT connections of v2 virtual connections into an [`HttpServerTransport`]; [`accept_v1`] serves v1.
+//! - The RPC proxy's side: [`RpcProxyChannels`] takes the client's `RPC_IN_DATA` and `RPC_OUT_DATA`
+//!   connections, authenticates them ([`HttpAuthenticator`]) and pairs them into a [`ProxiedConnection`].
+//! - HTTP authentication to the proxy: Basic ([`ProxyOptions::authorization`]), NTLM or Negotiate
+//!   ([`ProxyOptions::auth`], a [`ProxyAuth`]).
 //!
 //! The transport acknowledges what it receives on the OUT channel (flow control). It does not recycle channels:
 //! a virtual connection lasts as long as the IN channel's content length (1 GiB) and the OUT channel's
@@ -26,6 +30,8 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 use crate::dcom::new_cid;
+pub use crate::http_auth::{HttpAcceptor, HttpAuthStep, HttpAuthenticator, ProxyAuth, ProxyAuthFactory};
+pub use crate::http_proxy::{ProxiedConnection, RpcProxyChannels};
 pub use crate::http_server::{HttpChannels, HttpServerReader, HttpServerTransport, HttpServerWriter, accept_v1};
 use crate::transport::{StreamTransport, TcpTransport, Transport, TransportReader, TransportWriter, read_pdu};
 use crate::{Error, Result};
@@ -41,6 +47,8 @@ const RECEIVE_WINDOW: u32 = 0x1_0000;
 const CHANNEL_LIFETIME: u32 = 0x4000_0000;
 /// Connection time-out announced to the server, in milliseconds.
 const CONNECTION_TIMEOUT: u32 = 120_000;
+/// The body of an echo request, as Windows clients send it ([MS-RPCH] 2.1.2.1.5, note 12).
+const ECHO_BODY: [u8; 4] = [0xF8, 0xE8, 0x18, 0x08];
 /// Keep-alive interval asked of the inbound proxy, in milliseconds.
 const KEEPALIVE: u32 = 300_000;
 
@@ -74,8 +82,10 @@ pub struct ProxyOptions {
     pub port: u16,
     /// The proxy's path, by default `/rpc/rpcproxy.dll`.
     pub path: String,
-    /// An `Authorization` header value for the proxy (`Basic ...`), if it needs one.
+    /// An `Authorization` header value for the proxy (`Basic ...`), sent with each request, if it needs one.
     pub authorization: Option<String>,
+    /// NTLM or Negotiate authentication of each connection to the proxy, before its channel request.
+    pub auth: Option<ProxyAuth>,
 }
 
 impl ProxyOptions {
@@ -86,17 +96,30 @@ impl ProxyOptions {
             port,
             path: String::from("/rpc/rpcproxy.dll"),
             authorization: None,
+            auth: None,
         }
     }
 
     fn request(&self, method: &str, content_length: u32) -> Vec<u8> {
+        self.head(method, content_length, self.authorization.as_deref())
+    }
+
+    /// An echo request ([MS-RPCH] 2.1.2.1.5) carrying an authentication leg, with the body of Windows clients
+    /// (IIS answers an empty one with 500).
+    fn echo(&self, method: &str, authorization: &str) -> Vec<u8> {
+        let mut request = self.head(method, ECHO_BODY.len() as u32, Some(authorization));
+        request.extend_from_slice(&ECHO_BODY);
+        request
+    }
+
+    fn head(&self, method: &str, content_length: u32, authorization: Option<&str>) -> Vec<u8> {
         let mut request = format!(
             "{method} {}?{}:{} HTTP/1.1\r\nAccept: application/rpc\r\nCache-Control: no-cache\r\n\
              Connection: Keep-Alive\r\nContent-Length: {content_length}\r\nHost: {}\r\nPragma: No-cache\r\n\
              User-Agent: MSRPC\r\n",
             self.path, self.server, self.port, self.proxy_host
         );
-        if let Some(authorization) = &self.authorization {
+        if let Some(authorization) = authorization {
             request.push_str("Authorization: ");
             request.push_str(authorization);
             request.push_str("\r\n");
@@ -158,6 +181,13 @@ impl HttpTransport {
         I: AsyncRead + AsyncWrite + Send + Unpin + 'static,
         O: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        let (mut in_channel, mut out_channel) = (in_channel, out_channel);
+        if let Some(auth) = &options.auth {
+            auth.authenticate(&mut out_channel, |a| options.echo("RPC_OUT_DATA", a))
+                .await?;
+            auth.authenticate(&mut in_channel, |a| options.echo("RPC_IN_DATA", a))
+                .await?;
+        }
         let connection = new_cid();
         let in_cookie = new_cid();
         let out_cookie = new_cid();

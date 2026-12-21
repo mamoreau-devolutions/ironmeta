@@ -473,6 +473,52 @@ fn ntlm_authenticate_names(token: &[u8]) -> Option<(String, String)> {
     Some((field(36)?, field(28)?))
 }
 
+/// HTTP authentication of an RPC over HTTP proxy's clients ([MS-NTHT], SPNEGO): `NTLM` and `Negotiate` with
+/// the same users (and Kerberos service) as the RPC binds.
+#[cfg(feature = "tokio")]
+impl ironmsrpc_tokio::http::HttpAuthenticator for SspiAuthenticator {
+    fn schemes(&self) -> Vec<String> {
+        vec![String::from("Negotiate"), String::from("NTLM")]
+    }
+
+    fn acceptor(&self, scheme: &str) -> Option<Box<dyn ironmsrpc_tokio::http::HttpAcceptor>> {
+        let auth_type = if scheme.eq_ignore_ascii_case("NTLM") {
+            AuthType::WINNT
+        } else if scheme.eq_ignore_ascii_case("Negotiate") {
+            AuthType::GSS_NEGOTIATE
+        } else {
+            return None;
+        };
+        let context = Authenticator::acceptor(self, auth_type)?;
+        Some(Box::new(HttpSspiAcceptor { context }))
+    }
+}
+
+/// A [`ServerSecurityProvider`] running the HTTP authentication of a connection.
+#[cfg(feature = "tokio")]
+struct HttpSspiAcceptor {
+    context: Box<dyn ServerSecurityProvider>,
+}
+
+#[cfg(feature = "tokio")]
+impl ironmsrpc_tokio::http::HttpAcceptor for HttpSspiAcceptor {
+    fn accept(&mut self, token: &[u8]) -> ironmsrpc_tokio::Result<ironmsrpc_tokio::http::HttpAuthStep> {
+        let step = self
+            .context
+            .accept(token)
+            .map_err(|e| ironmsrpc_tokio::Error::Protocol(format!("HTTP authentication failed: {e}")))?;
+        Ok(ironmsrpc_tokio::http::HttpAuthStep {
+            token: step.token,
+            complete: step.complete,
+            user: if step.complete {
+                self.context.client_name()
+            } else {
+                None
+            },
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::prefers_kerberos;

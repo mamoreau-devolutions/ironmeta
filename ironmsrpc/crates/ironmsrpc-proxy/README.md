@@ -18,7 +18,9 @@ and level, the fragment sizes. A `Filter` decides:
 
 `relay` (feature `tokio`, on by default) drives it between two ironmsrpc-tokio transports. From the client: a TCP
 connection or any byte stream (`StreamTransport`), or RPC over HTTP (`http::HttpChannels` pairs the two
-connections of a virtual connection into an `HttpServerTransport`). Towards the server: TCP, an SMB named pipe
+connections of a virtual connection into an `HttpServerTransport`; `http::RpcProxyChannels` does it for clients
+that come as to an RPC proxy, `/rpc/rpcproxy.dll`, authenticating them over HTTP and telling which server they
+ask for, so that the relay makes an RPC over HTTP proxy). Towards the server: TCP, an SMB named pipe
 (`PipeTransport`) or RPC over HTTP (`HttpTransport`). Accepting named pipes takes an SMB server that hands the
 pipe's byte stream to the proxy; ironsmb's test server serves only `srvsvc` itself so far.
 

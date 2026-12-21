@@ -52,7 +52,8 @@ controller, without authentication and with NTLM, Kerberos and SPNEGO at each au
 `RemQueryInterface` and `RemRelease` on its exporter, with NTLM (any Windows host where the user is an
 administrator). Those of `ironmsrpc-tokio` map an endpoint over TCP and over the `epmapper` named pipe, and run
 concurrent calls on one sealed connection, RPC over HTTP v2 and v1 to the endpoint mapper's port 593 (sealed,
-past the flow control window), and the DCOM client: activation (also through `IActivation`), concurrent
+past the flow control window), RPC over HTTP v2 through an IIS RPC proxy (`IRONMSRPC_TEST_RPC_PROXY`: plain
+HTTP, NTLM, SPNEGO or Kerberos to the proxy, then a sealed bind to the server), and the DCOM client: activation (also through `IActivation`), concurrent
 `QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. Those of `ironmsrpc-scmr` create, change,
 query and delete a demand-start service that never runs, and read its DACL and write it back, and enumerate the
 services and query `RpcSs` over the `svcctl` named pipe, and over TCP when `IRONMSRPC_TEST_SCMR_TCP=1` (Windows
@@ -103,10 +104,10 @@ one. They pass without doing anything unless configured:
   on the port of the exporter's TCP binding (the bindings name the server by its own names) and keeps one exporter
   connection per activated object (shared by the interfaces and objects unmarshaled from it).
 - RPC over HTTP ([MS-RPCH]): no channel recycling (a virtual connection ends when its IN channel's 1 GiB
-  content length is used up or the server recycles the OUT channel), no HTTP authentication other than a
-  caller-provided `Authorization` header (Basic), TLS left to the caller (who provides the two connections to
-  the proxy), and the IN channel ignores the server's receive window. The proxy path is tested against a mock
-  proxy only.
+  content length is used up or the server recycles the OUT channel), TLS left to the caller (who provides the
+  two connections to the proxy), and the IN channel ignores the server's receive window. The proxy path is
+  tested against the in-process RPC proxy (`http::RpcProxyChannels`) and live against IIS. HTTP authentication
+  to the proxy: Basic, NTLM, SPNEGO and Kerberos (`http::ProxyAuth`).
 
 ## Crates
 

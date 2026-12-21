@@ -6,7 +6,9 @@ The Tokio driver of IronMSRPC, on top of `ironmsrpc-connector` and `ironmsrpc-dc
   feature `smb`, on by default) and `http::HttpTransport` (`ncacn_http`, RPC over HTTP v2 through an RPC proxy
   or straight to the server's endpoint), and the server side of `ncacn_http` for test servers and proxies:
   `http::HttpChannels` pairs the IN and OUT connections of v2 virtual connections into an `HttpServerTransport`,
-  `http::accept_v1` serves v1;
+  `http::accept_v1` serves v1, and `http::RpcProxyChannels` is an RPC proxy's side of the client's channels
+  (with HTTP authentication through an `http::HttpAuthenticator`); `http::ProxyAuth` authenticates the client to
+  a proxy with NTLM, SPNEGO or Kerberos;
 - `RpcClient`: bind (with sspi-rs authentication, Kerberos steps on a blocking thread), alter_context, calls;
 - `epm`: endpoint resolution through the endpoint mapper;
 - `dcom::DcomClient`: activation, ORPC calls, `QueryInterface`, `RemRelease`, and a background task that pings

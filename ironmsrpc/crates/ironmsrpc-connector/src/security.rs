@@ -108,6 +108,8 @@ pub struct SspiProvider {
     auth_type: AuthType,
     target: String,
     network: Arc<dyn NetworkClient + Send + Sync>,
+    /// DCE style (three legs for Kerberos), as RPC binds use; off for HTTP.
+    dce_style: bool,
 }
 
 impl fmt::Debug for SspiProvider {
@@ -173,7 +175,16 @@ impl SspiProvider {
             auth_type,
             target: target.into(),
             network,
+            dce_style: true,
         })
+    }
+
+    /// The context for HTTP authentication (to an RPC over HTTP proxy, `HTTP/proxy` as the target): the plain
+    /// GSS-API exchange, without the DCE style of RPC binds, which HTTP servers reject.
+    #[must_use]
+    pub fn for_http(mut self) -> Self {
+        self.dce_style = false;
+        self
     }
 
     /// The buffers of a PDU, in the layout of [MS-RPCE] 3.3.1.5.2.2.
@@ -211,21 +222,22 @@ impl SspiProvider {
             input.push(SecurityBuffer::new(token.to_vec(), BufferType::Token));
         }
         let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+        // As the sspi-rs DPAPI client does: DCE style, mutual authentication, signing and sealing.
+        // USE_SESSION_KEY would start Kerberos user-to-user, which servers reject.
+        let mut flags = ClientRequestFlags::MUTUAL_AUTH
+            | ClientRequestFlags::INTEGRITY
+            | ClientRequestFlags::CONFIDENTIALITY
+            | ClientRequestFlags::SEQUENCE_DETECT
+            | ClientRequestFlags::REPLAY_DETECT;
+        if self.dce_style {
+            flags |= ClientRequestFlags::USE_DCE_STYLE;
+        }
         let status = {
             let mut builder = self
                 .context
                 .initialize_security_context()
                 .with_credentials_handle(&mut self.credentials)
-                .with_context_requirements(
-                    // As the sspi-rs DPAPI client does: DCE style, mutual authentication, signing and sealing.
-                    // USE_SESSION_KEY would start Kerberos user-to-user, which servers reject.
-                    ClientRequestFlags::MUTUAL_AUTH
-                        | ClientRequestFlags::INTEGRITY
-                        | ClientRequestFlags::CONFIDENTIALITY
-                        | ClientRequestFlags::USE_DCE_STYLE
-                        | ClientRequestFlags::SEQUENCE_DETECT
-                        | ClientRequestFlags::REPLAY_DETECT,
-                )
+                .with_context_requirements(flags)
                 .with_target_data_representation(DataRepresentation::Native)
                 .with_target_name(&self.target)
                 .with_input(&mut input)

@@ -459,6 +459,77 @@ async fn rpc_over_http() {
     }
 }
 
+/// Two TCP connections to the proxy at `address`, then the virtual connection through it.
+async fn through_proxy(
+    address: SocketAddr,
+    auth: Option<ironmsrpc_tokio::http::ProxyAuth>,
+) -> Result<ironmsrpc_tokio::http::HttpTransport, Error> {
+    let in_channel = tokio::net::TcpStream::connect(address).await?;
+    let out_channel = tokio::net::TcpStream::connect(address).await?;
+    let mut options = ironmsrpc_tokio::http::ProxyOptions::new("proxy.example.com", "server.example.com", 593);
+    options.auth = auth;
+    ironmsrpc_tokio::http::HttpTransport::through_proxy(in_channel, out_channel, &options).await
+}
+
+fn proxy_auth(package: AuthPackage, password: &str) -> ironmsrpc_tokio::http::ProxyAuth {
+    ironmsrpc_tokio::http::ProxyAuth::with_credentials(
+        credentials(package, password),
+        "HTTP/proxy.example.com",
+        ironmsrpc_tokio::default_network_client(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_over_http_through_a_proxy() {
+    let services = Services::new(vec![Arc::new(Echo(ECHO))]);
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
+    let server = Server::new(services, config);
+    let (open, _open_task) = server
+        .clone()
+        .spawn_local_rpc_proxy(ironmsrpc_tokio::http::RpcProxyChannels::new())
+        .await
+        .unwrap();
+    let (guarded, _guarded_task) = server
+        .spawn_local_rpc_proxy(ironmsrpc_tokio::http::RpcProxyChannels::with_authenticator(
+            authenticator(),
+        ))
+        .await
+        .unwrap();
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let cases = [
+        (open, None, AuthLevel::NONE),
+        (
+            guarded,
+            Some(proxy_auth(AuthPackage::Ntlm, "Passw0rd!")),
+            AuthLevel::PKT_PRIVACY,
+        ),
+        (
+            guarded,
+            Some(proxy_auth(AuthPackage::Negotiate, "Passw0rd!")),
+            AuthLevel::NONE,
+        ),
+    ];
+    for (address, auth, level) in cases {
+        let transport = through_proxy(address, auth).await.unwrap();
+        let config = BindConfig::new(vec![ECHO]).with_auth_level(level);
+        let binder = if level == AuthLevel::NONE {
+            Binder::new(config).unwrap()
+        } else {
+            authenticated(config, AuthPackage::Ntlm, "Passw0rd!")
+        };
+        let rpc = RpcClient::bind(transport, binder).await.unwrap();
+        // Enough for the client to acknowledge the OUT channel through the proxy several times.
+        assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big, "{level:?}");
+        rpc.close().await.unwrap();
+    }
+
+    // Without authentication, or with a wrong password, the proxy refuses the channels.
+    for auth in [None, Some(proxy_auth(AuthPackage::Ntlm, "wrong"))] {
+        let error = through_proxy(guarded, auth).await.unwrap_err();
+        assert!(error.to_string().contains("RPC proxy"), "{error}");
+    }
+}
+
 /// Polls `future` once and drops it: `None` if it was not done (the call was sent and then abandoned).
 async fn poll_once<F: Future>(future: F) -> Option<F::Output> {
     let mut future = core::pin::pin!(future);

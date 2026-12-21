@@ -140,6 +140,19 @@ only speaks TCP and UDP.
   channel's data every half window (FlowControlAckWithDestination through the IN channel to the outbound
   proxy, FlowControlAck on the OUT connection when direct). The RTS PDUs are in `ironmsrpc-pdu` (`rts`).
   `http::connect_v1` is RPC over HTTP v1 to the endpoint: plain RPC after the legacy server response.
+- `http::ProxyAuth` authenticates each connection to an RPC proxy before its channel request: NTLM and Negotiate
+  authenticate the connection, not the request, so the token exchange runs on echo requests (`RPC_IN_DATA` or
+  `RPC_OUT_DATA` with the 4-byte body of Windows clients; IIS answers an empty one with 500), each answered by
+  `401` and the proxy's next token until the echo response, which may carry the last SPNEGO token. The
+  contexts are `SspiProvider::for_http`: without the DCE style of binds, which HTTP servers reject.
+- `http::RpcProxyChannels` is the proxy's side: it reads each connection's requests, authenticates it with an
+  `HttpAuthenticator` (`ironmsrpc-server`'s `SspiAuthenticator` offers `Negotiate` and `NTLM`), answers echo
+  requests, and pairs CONN/A1 and CONN/B1 by connection cookie, answering CONN/A3 and CONN/C2 on the OUT
+  channel. The pair is a `ProxiedConnection`: an `HttpServerTransport` over the client's channels, the server
+  and port of the URL, and the user, which both channels must share. A refused connection is answered, then
+  read for a moment before it is closed, so that the unread request body does not reset the response away.
+  The test server serves these connections itself (`Server::spawn_local_rpc_proxy`); a real proxy relays them
+  (`ironmsrpc-proxy`) to the server's `ncacn_http` endpoint, after checking the server the client asked for.
 - `dcom::DcomClient` activates on the object resolver (`RemoteCreateInstance`, or `RemoteActivation` with
   `activate_legacy`), connects to the exporter that the activation names and
   binds `IRemUnknown2` with the object's interface (NDR20). `ComObject` makes ORPC calls on its IPID,

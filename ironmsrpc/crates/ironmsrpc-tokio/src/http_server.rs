@@ -20,8 +20,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use crate::transport::{StreamTransport, Transport, TransportReader, TransportWriter, read_pdu};
 use crate::{Error, Result};
 
-type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
-type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
+pub(crate) type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
+pub(crate) type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// The legacy server response ([MS-RPCH] 2.1.1.2.1, 2.1.2.2.1).
 const LEGACY_SERVER_RESPONSE: &[u8] = b"ncacn_http/1.0";
@@ -206,7 +206,7 @@ impl HttpChannels {
     }
 }
 
-async fn drain(mut stream: BoxRead) {
+pub(crate) async fn drain(mut stream: BoxRead) {
     let mut buffer = [0; 1024];
     while let Ok(n) = stream.read(&mut buffer).await {
         if n == 0 {
@@ -219,6 +219,19 @@ async fn drain(mut stream: BoxRead) {
 pub struct HttpServerTransport {
     reader: HttpServerReader,
     writer: HttpServerWriter,
+}
+
+impl HttpServerTransport {
+    /// A virtual connection that reads `in_channel` and writes `out_channel`; `in_writer` is kept open.
+    pub(crate) fn new(in_channel: BoxRead, out_channel: BoxWrite, in_writer: BoxWrite) -> Self {
+        Self {
+            reader: HttpServerReader { in_channel },
+            writer: HttpServerWriter {
+                out_channel,
+                _in_channel: in_writer,
+            },
+        }
+    }
 }
 
 impl core::fmt::Debug for HttpServerTransport {

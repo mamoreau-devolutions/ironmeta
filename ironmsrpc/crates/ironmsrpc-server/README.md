@@ -25,7 +25,10 @@ An MS-RPC server for testing clients without a Windows machine ([C706], [MS-RPCE
   dispatches ORPC calls by IPID to the `ComObject`s, past the `ORPCTHIS` and before the `ORPCTHAT`. Objects live
   until their last reference is released; pings are recorded, nothing is collected;
 - `Server` (feature `tokio`, on by default): serves TCP connections (`spawn_local`, `serve_tcp`), RPC over HTTP v2
-  virtual connections (`spawn_local_http`, `serve_http`), any byte stream or any ironmsrpc-tokio transport.
+  virtual connections (`spawn_local_http`, `serve_http`), RPC over HTTP through itself as the RPC proxy
+  (`spawn_local_rpc_proxy`, `serve_rpc_proxy`, authenticating the HTTP connections with an `RpcProxyChannels`
+  that `SspiAuthenticator` can back: it offers `Negotiate` and `NTLM`), any byte stream or any ironmsrpc-tokio
+  transport.
 
 ```rust,ignore
 let services = Services::new(vec![Arc::new(EndpointMapper::new()), Arc::new(MyService)]);
