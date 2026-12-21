@@ -494,3 +494,72 @@ async fn credential_injection_with_client_ntlm() {
         assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
     }
 }
+
+/// A simple bind without a password authenticates nobody, even with an authenticator that accepts every bind:
+/// anonymous succeeds and leaves the client unbound, a name without a password is refused (RFC 4513 5.1.2).
+#[tokio::test]
+async fn credential_injection_ignores_binds_without_password() {
+    use ironldap_pdu::BindRequest;
+
+    let (server, _) = start_server(None).await;
+    let mut upstream = ClientConfig::new("127.0.0.1")
+        .with_port(server)
+        .with_auth(Auth::Simple {
+            name: format!("CN=Admin,{BASE}"),
+            password: PASSWORD.to_owned(),
+        });
+    upstream.allow_cleartext_password = true;
+    let config = Arc::new(ProxyConfig::new(upstream));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let config = Arc::clone(&config);
+            let everyone = |_: &BindRequest| Ok(());
+            let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+            tokio::spawn(async move { proxy::terminate(stream, &config, everyone, forward).await });
+        }
+    });
+
+    let client = Client::connect(&client_config(port, TlsMode::None, None, Auth::None))
+        .await
+        .unwrap();
+    let bind = |name: &str| ProtocolOp::BindRequest(BindRequest::simple(name, ""));
+    let result_of = |message: LdapMessage| match message.protocol_op {
+        ProtocolOp::BindResponse(response) => response.result.result_code,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        result_of(client.request(bind(""), Vec::new()).await.unwrap()),
+        ResultCode::SUCCESS
+    );
+    assert_eq!(
+        result_of(client.request(bind("CN=Gateway"), Vec::new()).await.unwrap()),
+        ResultCode::UNWILLING_TO_PERFORM
+    );
+    // Still unbound: the proxy does not lend its identity.
+    let request = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::present("objectClass"));
+    let error = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::OPERATIONS_ERROR), "{error}");
+    // With a password, the authenticator decides.
+    assert_eq!(
+        result_of(
+            client
+                .request(
+                    ProtocolOp::BindRequest(BindRequest::simple("CN=Gateway", "x")),
+                    Vec::new()
+                )
+                .await
+                .unwrap()
+        ),
+        ResultCode::SUCCESS
+    );
+    assert!(client.who_am_i().await.unwrap().contains("Admin"));
+}

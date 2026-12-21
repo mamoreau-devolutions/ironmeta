@@ -251,7 +251,9 @@ async fn run_with<F: MessageFilter>(
 /// Decides whether a client that binds to the proxy may use it, in [`terminate`].
 pub trait Authenticator: Send {
     /// Accepts the bind (`Ok`), or refuses it with the result the client gets, such as `invalidCredentials`.
-    /// Only simple binds get here: the proxy answers other methods with `authMethodNotSupported`.
+    /// Only simple binds with a password get here: the proxy answers an anonymous bind itself (the client stays
+    /// unbound), refuses an unauthenticated one (a name without a password), and handles SASL and Sicily binds
+    /// with [`ProxyConfig::client_sasl`].
     fn authenticate(&mut self, request: &BindRequest) -> core::result::Result<(), LdapResult>;
 
     /// Accepts a client that a `GSS-SPNEGO` or Sicily bind authenticated as `account` (with
@@ -479,11 +481,26 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
     async fn bind(&mut self, id: u32, request: &BindRequest) -> Result<()> {
         self.bound = false;
         let mut next_layer = Some(None);
+        let mut anonymous = false;
         let failed = |message: &str| LdapResult::new(ResultCode::INVALID_CREDENTIALS, message);
         let mut raw_reply = None;
         let mut creds = None;
         let sasl = self.config.client_sasl.as_ref();
         let result = match (&request.authentication, sasl) {
+            // A simple bind without a password authenticates nobody (RFC 4513 5.1.1 and 5.1.2), whatever an
+            // authenticator would say: anonymous succeeds and leaves the client unbound, an unauthenticated bind
+            // (a name without a password) is refused.
+            (Authentication::Simple(password), _) if password.is_empty() => {
+                anonymous = true;
+                if request.name.is_empty() {
+                    LdapResult::success()
+                } else {
+                    LdapResult::new(
+                        ResultCode::UNWILLING_TO_PERFORM,
+                        "unauthenticated binds are not allowed",
+                    )
+                }
+            }
             (Authentication::Simple(_), _) => match self.authenticator.authenticate(request) {
                 Ok(()) => LdapResult::success(),
                 Err(result) => result,
@@ -556,7 +573,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         if next_layer.is_some() {
             self.negotiation = None;
         }
-        self.bound = result.is_success() && next_layer.is_some();
+        self.bound = result.is_success() && next_layer.is_some() && !anonymous;
         match raw_reply {
             Some(server_creds) => {
                 let bytes = encode_sicily_response(id, result.result_code, "", &server_creds)?;

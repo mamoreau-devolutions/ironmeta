@@ -468,7 +468,11 @@ async fn proxy(args: &Args) -> Result<(), String> {
         if matches!(args.config.auth, Auth::Anonymous) {
             return Err(String::from("--inject needs the proxy's own credentials (-u)"));
         }
-        Some(std::env::var("IRONLDAP_PROXY_TOKEN").map_err(|_| "--inject needs $IRONLDAP_PROXY_TOKEN")?)
+        let token = std::env::var("IRONLDAP_PROXY_TOKEN").map_err(|_| "--inject needs $IRONLDAP_PROXY_TOKEN")?;
+        if token.is_empty() {
+            return Err(String::from("$IRONLDAP_PROXY_TOKEN is empty"));
+        }
+        Some(token)
     } else {
         None
     };
@@ -519,7 +523,7 @@ async fn proxy(args: &Args) -> Result<(), String> {
             let result = match token {
                 Some(token) => {
                     let authenticator = move |request: &BindRequest| match &request.authentication {
-                        Authentication::Simple(password) if password.as_slice() == token.as_bytes() => Ok(()),
+                        Authentication::Simple(password) if same_secret(password, token.as_bytes()) => Ok(()),
                         _ => Err(LdapResult::new(ResultCode::INVALID_CREDENTIALS, "wrong proxy token")),
                     };
                     proxy::terminate(stream, &config, authenticator, filter).await
@@ -836,6 +840,11 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
         other => return Err(format!("unknown command {other}")),
     }
     Ok(())
+}
+
+/// Compares a password with a secret in a time that does not depend on where they differ.
+fn same_secret(password: &[u8], secret: &[u8]) -> bool {
+    password.len() == secret.len() && password.iter().zip(secret).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
 }
 
 /// Prints the statistics of `LDAP_SERVER_GET_STATS_OID` as comments, named by the server (the extended format)
