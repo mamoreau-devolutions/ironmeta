@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use ironldap_connector::{
     Bind, BindStep, Bound, Credentials, KdcClient, RootDse, SaslLayer, SaslMechanism, SaslOptions, SecurityLayer,
-    SspiBackend, SspiPackage, check_start_tls_response, start_tls_request,
+    SspiPackage, check_start_tls_response, start_tls_request,
 };
 use ironldap_pdu::ad::{GetStats, GetStatsFlags, GetStatsResponse, SdFlags, SecurityInformation, SetOwner, StatName};
 use ironldap_pdu::controls::PagedResults;
@@ -710,7 +710,7 @@ fn system_sspi() {
     let (Some(server), Some(user)) = (server(), user()) else {
         return;
     };
-    let system = |credentials: Credentials| credentials.with_backend(SspiBackend::System);
+    let system = |credentials: Credentials| credentials.with_backend(ironldap_connector::SspiBackend::System);
     // Kerberos needs `user@REALM`: a machine outside the domain finds the KDC through the realm's DNS name.
     let (kerberos_credentials, host) = kerberos(&server, &user);
 
