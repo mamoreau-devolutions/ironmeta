@@ -20,11 +20,11 @@ use ironldap_pdu::extended::{
     decode_batch_request, decode_ttl_refresh_request,
 };
 use ironldap_pdu::{
-    Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage, LdapResult, ProtocolOp, ResultCode, SearchScope,
-    find_control,
+    Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage, LdapResult, LdapUrl, ProtocolOp, ResultCode,
+    SearchResultReference, SearchScope, find_control,
 };
 
-use crate::relay::{Direction, MessageFilter, Verdict};
+use crate::relay::{Direction, MessageFilter, Verdict, result_mut};
 
 /// An operation a [`Policy`] may refuse.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -52,7 +52,7 @@ pub struct Policy {
     /// there (or read the rootDSE); entries elsewhere are removed from the results. A DN the proxy cannot place
     /// (`<GUID=…>`, `<SID=…>`) is refused.
     pub subtrees: Vec<String>,
-    /// Attributes hidden from the client: removed from entries, and refused in filters, compares, writes, sort
+    /// Attributes hidden from the client (with the attributes that hold the same links, [`LINKED_ATTRIBUTES`]): removed from entries, and refused in filters, compares, writes, sort
     /// keys and attribute scoped queries. While attributes are hidden, requests may not name attributes by OID,
     /// use `anr`, or use an extensible match without an attribute ([`Policy::conceals`]).
     pub hidden_attributes: Vec<String>,
@@ -65,6 +65,26 @@ impl MessageFilter for Policy {
         self.check(direction, message)
     }
 }
+
+/// Attributes of Active Directory that hold the same links seen from either end, or derived from them: hiding one
+/// hides the others, or a client would read from one what another hides. Group membership is in `member`, its
+/// back-link `memberOf`, their transitive forms, and the groups of a user's token.
+pub const LINKED_ATTRIBUTES: &[&[&str]] = &[
+    &[
+        "member",
+        "memberOf",
+        "msds-memberTransitive",
+        "msds-memberOfTransitive",
+        "tokenGroups",
+        "tokenGroupsGlobalAndUniversal",
+        "tokenGroupsNoGCAcceptable",
+        "msds-tokenGroupNames",
+        "msds-tokenGroupNamesGlobalAndUniversal",
+        "msds-tokenGroupNamesNoGCAcceptable",
+    ],
+    &["manager", "directReports"],
+    &["managedBy", "managedObjects"],
+];
 
 fn refused(reason: &str) -> Verdict {
     Verdict::Deny(LdapResult::new(ResultCode::INSUFFICIENT_ACCESS_RIGHTS, reason))
@@ -246,7 +266,8 @@ impl Policy {
             {
                 return self.batch_response(message, response);
             }
-            _ => return Verdict::Forward,
+            ProtocolOp::SearchResultReference(reference) => return self.references(message, &reference.uris),
+            _ => return self.scrub_result(message),
         };
         if !self.subtrees.is_empty() && !entry.object_name.is_empty() && !self.in_subtrees(&entry.object_name) {
             return Verdict::Drop;
@@ -259,6 +280,72 @@ impl Policy {
             entry.attributes.retain(|a| !self.is_hidden(&a.attr_type));
         }
         Verdict::Rewrite(rewritten)
+    }
+
+    /// Keeps the continuation references whose URL names a DN in the allowed subtrees; drops the message when
+    /// none is left.
+    fn references(&self, message: &LdapMessage, uris: &[String]) -> Verdict {
+        if self.subtrees.is_empty() {
+            return Verdict::Forward;
+        }
+        let kept: Vec<String> = uris.iter().filter(|uri| self.url_in_subtrees(uri)).cloned().collect();
+        if kept.len() == uris.len() {
+            return Verdict::Forward;
+        }
+        if kept.is_empty() {
+            return Verdict::Drop;
+        }
+        let mut rewritten = message.clone();
+        rewritten.protocol_op = ProtocolOp::SearchResultReference(SearchResultReference { uris: kept });
+        Verdict::Rewrite(rewritten)
+    }
+
+    /// Removes from a result the DNs outside the allowed subtrees: the `matchedDN` of an error (which Active
+    /// Directory repeats in its diagnostic message, after `best match of:`), and the URLs of a referral. A referral
+    /// with no URL left becomes `insufficientAccessRights`.
+    fn scrub_result(&self, message: &LdapMessage) -> Verdict {
+        if self.subtrees.is_empty() {
+            return Verdict::Forward;
+        }
+        let mut rewritten = message.clone();
+        let Some(result) = result_mut(&mut rewritten.protocol_op) else {
+            return Verdict::Forward;
+        };
+        let mut changed = false;
+        if !result.matched_dn.is_empty() && !self.in_subtrees(&result.matched_dn) {
+            let lowercase = result.diagnostic_message.to_ascii_lowercase();
+            if let Some(start) = lowercase.find("best match of") {
+                result.diagnostic_message.truncate(start);
+                let kept = result.diagnostic_message.trim_end_matches([',', ' ', '\n', '\t']).len();
+                result.diagnostic_message.truncate(kept);
+            }
+            result.diagnostic_message = result.diagnostic_message.replace(result.matched_dn.as_str(), "");
+            result.matched_dn.clear();
+            changed = true;
+        }
+        if let Some(urls) = &mut result.referral {
+            let before = urls.len();
+            urls.retain(|url| self.url_in_subtrees(url));
+            if urls.len() != before {
+                changed = true;
+                if urls.is_empty() {
+                    *result = LdapResult::new(
+                        ResultCode::INSUFFICIENT_ACCESS_RIGHTS,
+                        "the proxy does not allow this part of the directory",
+                    );
+                }
+            }
+        }
+        if changed {
+            Verdict::Rewrite(rewritten)
+        } else {
+            Verdict::Forward
+        }
+    }
+
+    /// `true` when the LDAP URL `url` names a DN in the allowed subtrees.
+    fn url_in_subtrees(&self, url: &str) -> bool {
+        LdapUrl::parse(url).is_ok_and(|url| self.in_subtrees(&url.dn))
     }
 
     /// Filters the entries of a batch response as those of a search; a response the proxy cannot read is
@@ -325,12 +412,18 @@ impl Policy {
             || oid.starts_with(|c: char| c.is_ascii_digit())
     }
 
-    /// `true` when `attribute` (with or without options such as `;range=0-1499`) is hidden.
+    /// `true` when `attribute` (with or without options such as `;range=0-1499`) is hidden: one of
+    /// [`Policy::hidden_attributes`], or an attribute that holds the same links as one of them ([`LINKED_ATTRIBUTES`]), such as
+    /// `memberOf` when `member` is hidden.
     pub fn is_hidden(&self, attribute: &str) -> bool {
         let name = attribute.split(';').next().unwrap_or_default();
-        self.hidden_attributes
-            .iter()
-            .any(|hidden| hidden.eq_ignore_ascii_case(name))
+        self.hidden_attributes.iter().any(|hidden| {
+            hidden.eq_ignore_ascii_case(name)
+                || LINKED_ATTRIBUTES.iter().any(|group| {
+                    group.iter().any(|a| a.eq_ignore_ascii_case(hidden))
+                        && group.iter().any(|a| a.eq_ignore_ascii_case(name))
+                })
+        })
     }
 
     /// `true` when `dn` is one of [`Policy::subtrees`] or below one.
@@ -714,5 +807,105 @@ mod tests {
             code(&policy.check(Direction::ServerToClient, &unreadable)),
             Some(ResultCode::OPERATIONS_ERROR)
         );
+    }
+
+    /// Responses name no DN outside the subtrees: not in an error's matched DN or its Active Directory
+    /// diagnostic, not in referrals or continuation references.
+    #[test]
+    fn responses_name_no_dn_elsewhere() {
+        use ironldap_pdu::SearchResultReference;
+
+        let policy = Policy {
+            subtrees: vec![String::from("OU=Sales,DC=example,DC=com")],
+            ..Policy::default()
+        };
+        let respond = |op: ProtocolOp| policy.check(Direction::ServerToClient, &LdapMessage::new(1, op));
+        let missing = LdapResult {
+            matched_dn: String::from("DC=example,DC=com"),
+            ..LdapResult::new(
+                ResultCode::NO_SUCH_OBJECT,
+                "0000208D: NameErr: DSID-0310028F, problem 2001 (NO_OBJECT), data 0, best match of:\n\t'DC=example,DC=com'\n",
+            )
+        };
+        let Verdict::Rewrite(scrubbed) = respond(ProtocolOp::SearchResultDone(missing)) else {
+            panic!()
+        };
+        let ProtocolOp::SearchResultDone(result) = scrubbed.protocol_op else {
+            panic!()
+        };
+        assert_eq!(result.matched_dn, "");
+        assert_eq!(
+            result.diagnostic_message,
+            "0000208D: NameErr: DSID-0310028F, problem 2001 (NO_OBJECT), data 0"
+        );
+        let inside = LdapResult {
+            matched_dn: String::from("OU=Sales,DC=example,DC=com"),
+            ..LdapResult::new(ResultCode::NO_SUCH_OBJECT, "")
+        };
+        assert_eq!(respond(ProtocolOp::DelResponse(inside)), Verdict::Forward);
+
+        // Referrals keep their URLs in the subtrees; with none left, the result is a refusal.
+        let referral = |urls: &[&str]| LdapResult {
+            referral: Some(urls.iter().map(|u| (*u).to_owned()).collect()),
+            ..LdapResult::new(ResultCode::REFERRAL, "")
+        };
+        let Verdict::Rewrite(kept) = respond(ProtocolOp::ModifyResponse(referral(&[
+            "ldap://a/OU=Sales,DC=example,DC=com",
+            "ldap://b/DC=other,DC=com",
+        ]))) else {
+            panic!()
+        };
+        let ProtocolOp::ModifyResponse(result) = kept.protocol_op else {
+            panic!()
+        };
+        assert_eq!(
+            result.referral,
+            Some(vec![String::from("ldap://a/OU=Sales,DC=example,DC=com")])
+        );
+        let Verdict::Rewrite(refused) = respond(ProtocolOp::ModifyResponse(referral(&["ldap://b/DC=other,DC=com"])))
+        else {
+            panic!()
+        };
+        let ProtocolOp::ModifyResponse(result) = refused.protocol_op else {
+            panic!()
+        };
+        assert_eq!(result.result_code, ResultCode::INSUFFICIENT_ACCESS_RIGHTS);
+        assert_eq!(result.referral, None);
+
+        let reference = |uris: &[&str]| {
+            ProtocolOp::SearchResultReference(SearchResultReference {
+                uris: uris.iter().map(|u| (*u).to_owned()).collect(),
+            })
+        };
+        assert_eq!(
+            respond(reference(&["ldap://b/CN=Configuration,DC=example,DC=com??base"])),
+            Verdict::Drop
+        );
+        assert_eq!(
+            respond(reference(&["ldap://a/OU=West,OU=Sales,DC=example,DC=com"])),
+            Verdict::Forward
+        );
+        assert_eq!(respond(reference(&["not a url"])), Verdict::Drop);
+    }
+
+    /// Hiding an attribute hides the attributes that hold the same links.
+    #[test]
+    fn linked_attributes() {
+        let policy = Policy {
+            hidden_attributes: vec![String::from("Member")],
+            ..Policy::default()
+        };
+        for attribute in ["member", "memberOf;range=0-*", "TOKENGROUPS", "msds-memberOfTransitive"] {
+            assert!(policy.is_hidden(attribute), "{attribute}");
+        }
+        assert!(!policy.is_hidden("manager"));
+        let filter = "(memberOf:1.2.840.113556.1.4.1941:=CN=Admins,DC=example,DC=com)";
+        let probe = search("DC=example,DC=com", filter.parse().unwrap());
+        assert_eq!(code(&policy.check(Direction::ClientToServer, &probe)), DENIED);
+        let managers = Policy {
+            hidden_attributes: vec![String::from("directReports")],
+            ..Policy::default()
+        };
+        assert!(managers.is_hidden("manager") && !managers.is_hidden("member"));
     }
 }

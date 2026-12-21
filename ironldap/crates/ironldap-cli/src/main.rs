@@ -101,11 +101,12 @@ Options:
       --listen <address>   proxy: the address to listen on (127.0.0.1:3890 by default)
       --read-only          proxy: refuse adds, modifies, deletes, renames and extended operations (but StartTLS
                            and who am I)
-      --subtree <dn>       proxy: allow only this entry and its subtree (repeatable); entries elsewhere are
-                           removed from search results
-      --hide <attribute>   proxy: hide this attribute (repeatable): removed from entries, refused in filters,
-                           compares, writes, sort keys and --asq; with it, attributes named by OID and anr
-                           filters are refused too
+      --subtree <dn>       proxy: allow only this entry and its subtree (repeatable); entries, references and
+                           DNs in errors elsewhere are removed from responses
+      --hide <attribute>   proxy: hide this attribute (repeatable), and those holding the same links (memberOf
+                           and tokenGroups with member, directReports with manager): removed from entries,
+                           refused in filters, compares, writes, sort keys and --asq; with it, attributes
+                           named by OID and anr filters are refused too
       --deny-control <oid> proxy: refuse this control when critical, remove it otherwise (repeatable)
       --inject             proxy: credential injection; clients bind to the proxy with a simple bind whose
                            password is $IRONLDAP_PROXY_TOKEN, and the proxy binds to the server as -u

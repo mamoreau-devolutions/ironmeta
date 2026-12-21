@@ -16,7 +16,9 @@ The sans-I/O LDAP connection sequence:
   (forwarded to the server or answered locally) and notices when a SASL security layer hides the messages,
   which it then passes through unseen or refuses (`RelayOptions`)
 - `Policy`: a ready-made filter for the relay: read-only, refused operations, allowed DN subtrees (entries
-  elsewhere are removed from results), hidden attributes (removed from entries, refused in filters, compares,
+  elsewhere are removed from results, and so are continuation references, referral URLs and the matched DN of
+  errors that name a DN elsewhere), hidden attributes (with the attributes holding the same links, such as
+  `memberOf` and `tokenGroups` with `member`; removed from entries, refused in filters, compares,
   writes, sort keys and attribute scoped queries; while attributes are hidden, attribute OIDs, `anr` and
   extensible matches without an attribute, which could reach them, are refused too) and refused controls. The rules reach inside Active Directory's batch requests: each batched
   request is checked as if sent alone (one refused refuses the batch), and the entries of a batch response are

@@ -2049,9 +2049,11 @@ async fn proxy_policy_batches() {
         .unwrap();
     let base = direct.root_dse().await.unwrap().default_naming_context.unwrap();
     let users = format!("CN=Users,{base}");
+    // A second subtree that does not exist: the domain controller's best match for it lies outside.
+    let missing = format!("OU=ildmissing,{base}");
     let policy = Policy {
-        subtrees: vec![users.clone()],
-        hidden_attributes: vec![String::from("description")],
+        subtrees: vec![users.clone(), missing.clone()],
+        hidden_attributes: vec![String::from("description"), String::from("member")],
         ..Policy::default()
     };
     let upstream = ClientConfig::new(&lab.host)
@@ -2132,6 +2134,44 @@ async fn proxy_policy_batches() {
         Err(error) => error,
     };
     assert_eq!(error.result_code(), Some(ResultCode::INSUFFICIENT_ACCESS_RIGHTS));
+
+    // memberOf holds the links member holds: hidden with it.
+    let request = SearchRequest::new(
+        format!("CN=Administrator,{users}"),
+        SearchScope::BaseObject,
+        Filter::default(),
+    )
+    .with_attributes(["cn", "memberOf"]);
+    let (entries, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert!(entries[0].attribute("cn").is_some());
+    assert!(entries[0].attribute("memberOf").is_none(), "{:?}", entries[0]);
+
+    // An error names no DN outside the subtrees: not as matched DN, not in the diagnostic message.
+    let request = SearchRequest::new(
+        format!("CN=nothing,{missing}"),
+        SearchScope::BaseObject,
+        Filter::default(),
+    );
+    let error = match client.search(request, Vec::new()).await {
+        Ok(search) => search.collect().await.unwrap_err(),
+        Err(error) => error,
+    };
+    let ironldap_tokio::Error::Operation { result, .. } = &error else {
+        panic!("{error}")
+    };
+    assert_eq!(result.result_code, ResultCode::NO_SUCH_OBJECT);
+    assert_eq!(result.matched_dn, "");
+    assert!(
+        !result.diagnostic_message.to_ascii_lowercase().contains("dc="),
+        "{}",
+        result.diagnostic_message
+    );
 
     // A batched add outside CN=Users: refused, and nothing created.
     let stamp = std::time::SystemTime::now()
