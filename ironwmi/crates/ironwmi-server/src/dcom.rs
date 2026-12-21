@@ -595,23 +595,24 @@ impl ComObject for Services {
                     let object: Option<MInterfacePointer> = params.read_value().map_err(bad)?;
                     let flags = header(params)?;
                     if opnum == opnum::PUT_INSTANCE {
-                        (self.put_instance(object.as_ref(), flags), flags)
+                        (self.put_instance(object.as_ref(), flags).map(Outcome::Path), flags)
                     } else {
-                        (self.put_class(object.as_ref(), flags), flags)
+                        (self.put_class(object.as_ref(), flags).map(|()| Outcome::Done), flags)
                     }
                 } else {
                     let path = text(params)?;
                     let flags = header(params)?;
-                    if opnum == opnum::DELETE_INSTANCE {
-                        (self.delete_instance(&path), flags)
+                    let result = if opnum == opnum::DELETE_INSTANCE {
+                        self.delete_instance(&path)
                     } else {
-                        (self.delete_class(&path), flags)
-                    }
+                        self.delete_class(&path)
+                    };
+                    (result.map(|()| Outcome::Done), flags)
                 };
                 let (result, flags) = result;
                 let wants_result = in_out(params)?;
                 if semisync(flags) {
-                    let call_result = CallResult::new(self.context.clone(), result.map(|()| Outcome::Done));
+                    let call_result = CallResult::new(self.context.clone(), result);
                     write_in_out(results, wants_result, Some(call_result.export()?))?;
                     results.write_u32(0);
                 } else {
@@ -883,7 +884,9 @@ impl Services {
         }
     }
 
-    fn put_instance(&self, pointer: Option<&MInterfacePointer>, flags: i32) -> WbemResult<()> {
+    /// `PutInstance`: creates or updates the instance; the path of the instance, as `IWbemCallResult`
+    /// gives it (`Win32_Service.Name="Later"`; empty when the class has no key the instance sets).
+    fn put_instance(&self, pointer: Option<&MInterfacePointer>, flags: i32) -> WbemResult<String> {
         let invalid = wbem(WbemStatus::WBEM_E_INVALID_PARAMETER);
         let unit = class_object_from_interface(pointer.ok_or(invalid)?).map_err(|_| invalid)?;
         let instance = from_wmio(&unit, &self.namespace).ok_or(invalid)?;
@@ -909,12 +912,14 @@ impl Services {
                         None => existing.properties.push((name, value)),
                     }
                 }
-                Ok(())
+                let updated = existing.clone();
+                Ok(path_of(&repository, &self.namespace, &updated).unwrap_or_default())
             }
             None if flags & flags::UPDATE_ONLY != 0 => Err(wbem(WbemStatus::WBEM_E_NOT_FOUND)),
             None => {
+                let path = path_of(&repository, &self.namespace, &instance).unwrap_or_default();
                 repository.add(&self.namespace, instance);
-                Ok(())
+                Ok(path)
             }
         }
     }
@@ -1491,6 +1496,8 @@ impl ComObject for SmartEnum {
 enum Outcome {
     Object(Option<Box<EncodingUnit>>),
     Services(String),
+    /// The path of the instance a `PutInstance` wrote.
+    Path(String),
     Done,
 }
 
@@ -1539,8 +1546,14 @@ impl ComObject for CallResult {
                 results.write_u32(hresult);
             }
             ironwmi_pdu::OPNUM_GET_RESULT_STRING => {
-                Bstr::from("").write(results).map_err(bad)?;
-                results.write_u32(self.status());
+                // MS-WMI 3.1.4.5.2: the path a PutInstance assigned; no result string is an invalid operation.
+                let (path, hresult) = match &self.result {
+                    Ok(Outcome::Path(path)) if !path.is_empty() => (path.as_str(), 0),
+                    Ok(_) => ("", wbem(WbemStatus::WBEM_E_INVALID_OPERATION)),
+                    Err(e) => ("", *e),
+                };
+                Bstr::from(path).write(results).map_err(bad)?;
+                results.write_u32(hresult);
             }
             ironwmi_pdu::OPNUM_GET_RESULT_SERVICES => {
                 let (services, hresult) = match &self.result {
@@ -2093,6 +2106,9 @@ enum Delivery {
     Page(Vec<EncodingUnit>, WbemStatus),
     /// A page of `NextAsync` on an event enumerator: `count` events of the source, as they are raised.
     EventPage(Arc<Mutex<Source>>, usize),
+    /// The instance `PutInstanceAsync` wrote: its path goes with the final status (`strParam`, MS-WMI
+    /// 3.1.4.2.2), as `GetResultString` gives it.
+    Written(String),
 }
 
 impl Services {
@@ -2153,11 +2169,11 @@ impl Services {
                 OPNUM_PUT_CLASS_ASYNC | OPNUM_PUT_INSTANCE_ASYNC => {
                     let object: Option<MInterfacePointer> = params.read_value().map_err(bad)?;
                     let flags = header(params)?;
-                    done(if opnum == OPNUM_PUT_CLASS_ASYNC {
-                        self.put_class(object.as_ref(), flags)
+                    if opnum == OPNUM_PUT_CLASS_ASYNC {
+                        done(self.put_class(object.as_ref(), flags))
                     } else {
-                        self.put_instance(object.as_ref(), flags)
-                    })
+                        self.put_instance(object.as_ref(), flags).map(Delivery::Written)
+                    }
                 }
                 OPNUM_DELETE_CLASS_ASYNC | OPNUM_DELETE_INSTANCE_ASYNC => {
                     let path = text(params)?;
@@ -2315,7 +2331,12 @@ async fn deliver_to(
         )
         .await
     };
+    let mut param = None;
     let status = match delivery {
+        Ok(Delivery::Written(path)) => {
+            param = Some(path).filter(|p| !p.is_empty());
+            WbemStatus::WBEM_S_NO_ERROR
+        }
         Ok(Delivery::Objects(objects)) => {
             for batch in objects.chunks(16) {
                 if cancelled() {
@@ -2373,7 +2394,12 @@ async fn deliver_to(
         .remove(&ipid);
     call(
         OPNUM_SET_STATUS,
-        SetStatus::complete(status).request(&orpc_this()).map_err(text)?,
+        SetStatus {
+            param,
+            ..SetStatus::complete(status)
+        }
+        .request(&orpc_this())
+        .map_err(text)?,
     )
     .await?;
     // RemRelease of the references the OBJREF gave.

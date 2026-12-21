@@ -16,8 +16,10 @@ WinRM:
   `udp://` KDC URLs are refused;
 - API: `WinRmSession.connect(new ConnectOptions(gatewayUrl, server, username, password))`, then `query(wql)`,
   `get(class, selectors)`, `invoke(class, selectors, method, parameters)`, `create(class, properties)`,
-  `put(class, selectors, properties)`, `delete(class, selectors)`, `subscribe(wql)` (a `WinRmEvents` with
-  `next(max, timeoutMs)`, `expiresMs` and `close()`, pulling over the same session),
+  `put(class, selectors, properties)`, `delete(class, selectors)`, `subscribe(wql, expiresMs)` (a `WinRmEvents`
+  with `next(max, timeoutMs)`, `expiresMs`, `renew(expiresMs)` (WinRM refuses: subscribe again) and `close()`,
+  pulling over the same session), `identify()` (`{ protocolVersions, productVendor, productVersion,
+  securityProfiles }`),
   `associators(class, selectors, filter)` and `references(class, selectors, filter)` (`filter` may name
   `associationClass`, `role`, `resultClass`, `resultRole`), `getClass(class)` and `close()`. Instances
   come back as `{ className, properties }` objects.
@@ -36,7 +38,7 @@ DCOM:
   filtering gateway read the calls);
 - API: `WmiDcomSession.connect(new DcomConnectOptions(jmuxUrl, server, username, password))`, then
   `query(wql)`, `getObject(path)`, `callMethod(path, method, parameters)`, `createInstance(class, properties)`,
-  `updateInstance(path, properties)`, `deleteInstance(path)`, `subscribe(wql)` (a `WmiDcomEvents` with
+  `updateInstance(path, properties)`, `deleteInstance(path)`, `deleteClass(name)`, `subscribe(wql)` (a `WmiDcomEvents` with
   `next(max, timeoutMs)` and `close()`), `refresher()` (a `WmiDcomRefresher` with `addObject(path)`,
   `addEnum(class)`, `isRemote(id)`, `refresh()` → `[{ id, instances }]`, `remove(id)` and `close()`, closed
   before the session), `getClass(class)`, `classes(superclass, shallow)`, `openNamespace(child)`, `ping()` (more often than every 6 minutes) and
@@ -44,9 +46,11 @@ DCOM:
   integers, strings for date-times and references, arrays for arrays; 64-bit integers come back as strings.
   The client is `ironwmi-async`'s. `DcomConnectOptions.setClientInfo(machine, processId)` sends
   `IWbemLoginClientID::SetClientInfo` at the login. Asynchronous calls need the server to call the client back,
-  which a page cannot accept: `startGetObject(path)`, `startMethod(path, method, parameters)` and
+  which a page cannot accept: `startGetObject(path)`, `startMethod(path, method, parameters)`,
+  `startCreateInstance(class, properties)`, `startUpdateInstance(path, properties)` and
   `startDeleteInstance(path)` are the semisynchronous stand-in, returning a `WmiDcomPendingCall` at once whose
-  `poll(timeoutMs)` resolves to `{ done: false }` or `{ done: true, value }` (then `close()`);
+  `poll(timeoutMs)` resolves to `{ done: false }` or `{ done: true, value }` (the object, the path of the
+  instance a put wrote, or null; then `close()`);
 - administration: `WmiDcomBackupRestore.connect(options)` (its own JMUX connection) with `backup(file)`,
   `restore(file)` (ends every session), `pause()`, `resume()` (when `isExtended`) and `close()`; paths are
   the server's and the calls need an administrator.

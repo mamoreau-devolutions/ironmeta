@@ -305,15 +305,32 @@ impl WinRmSession {
     }
 
     /// Subscribes to a WQL event query (WS-Eventing, pull delivery); the events are pulled over this session,
-    /// one request at a time with its other requests.
-    pub async fn subscribe(&self, wql: String) -> Result<WinRmEvents, JsValue> {
+    /// one request at a time with its other requests. With `expiresMs` the subscription ends after that long
+    /// unless renewed (the server chooses otherwise; WinRM: 10 minutes).
+    pub async fn subscribe(&self, wql: String, expires_ms: Option<u32>) -> Result<WinRmEvents, JsValue> {
         let mut client = self.take()?;
-        let result = client.subscribe(&wql).await;
+        let result = client.subscribe_expiring(&wql, expires_ms).await;
         self.put(client);
         Ok(WinRmEvents {
             session: self.clone(),
             subscription: Rc::new(RefCell::new(Some(result.map_err(error)?))),
         })
+    }
+
+    /// What the server is (WS-Management `Identify`, on the authenticated session): `{ protocolVersions,
+    /// productVendor, productVersion, securityProfiles }`.
+    pub async fn identify(&self) -> Result<JsValue, JsValue> {
+        let mut client = self.take()?;
+        let result = client.identify().await;
+        self.put(client);
+        let identity = result.map_err(error)?;
+        let strings = |items: &[String]| -> Array { items.iter().map(|s| JsValue::from_str(s)).collect() };
+        let object = Object::new();
+        set(&object, "protocolVersions", &strings(&identity.protocol_versions));
+        set(&object, "productVendor", &JsValue::from_str(&identity.product_vendor));
+        set(&object, "productVersion", &JsValue::from_str(&identity.product_version));
+        set(&object, "securityProfiles", &strings(&identity.security_profiles));
+        Ok(object.into())
     }
 
     /// Closes the session.
@@ -350,6 +367,26 @@ impl WinRmEvents {
         };
         *self.subscription.borrow_mut() = Some(subscription);
         Ok(result?.iter().map(instance_to_js).collect())
+    }
+
+    /// Extends the subscription by `expiresMs`; resolves to the lifetime the server granted, in milliseconds,
+    /// when it says. WinRM refuses (`e:UnableToRenew`): subscribe again before `expiresMs` is over. The
+    /// subscription is kept either way.
+    pub async fn renew(&self, expires_ms: u32) -> Result<Option<f64>, JsValue> {
+        let Some(mut subscription) = self.subscription.borrow_mut().take() else {
+            return Err(error("the subscription is closed or busy"));
+        };
+        let result = match self.session.take() {
+            Ok(mut client) => {
+                let result = client.renew(&mut subscription, expires_ms).await;
+                self.session.put(client);
+                result.map_err(error)
+            }
+            Err(e) => Err(e),
+        };
+        *self.subscription.borrow_mut() = Some(subscription);
+        #[expect(clippy::cast_precision_loss, reason = "a lifetime in milliseconds, far below 2^53")]
+        Ok(result?.map(|ms| ms as f64))
     }
 
     /// The lifetime the server granted the subscription, in milliseconds, when it said.

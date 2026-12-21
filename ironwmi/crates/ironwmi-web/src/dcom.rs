@@ -271,6 +271,14 @@ impl WmiDcomSession {
         self.client.put_instance(&request).await.map_err(error)
     }
 
+    /// Deletes the class `name`, its subclasses and their instances.
+    #[wasm_bindgen(js_name = deleteClass)]
+    pub async fn delete_class(&self, name: String) -> Result<(), JsValue> {
+        self.client.delete_class(&name).await.map_err(error)?;
+        self.classes.borrow_mut().clear();
+        Ok(())
+    }
+
     /// Deletes the instance at `path`.
     #[wasm_bindgen(js_name = deleteInstance)]
     pub async fn delete_instance(&self, path: String) -> Result<(), JsValue> {
@@ -366,7 +374,7 @@ impl WmiDcomSession {
     #[wasm_bindgen(js_name = startGetObject)]
     pub async fn start_get_object(&self, path: String) -> Result<WmiDcomPendingCall, JsValue> {
         let call = self.client.get_object_semisync(&path).await.map_err(error)?;
-        Ok(WmiDcomPendingCall::new(call, true))
+        Ok(WmiDcomPendingCall::new(call, Gives::Object))
     }
 
     /// Starts `callMethod` without waiting for it; `poll` gives the output parameters.
@@ -383,14 +391,40 @@ impl WmiDcomSession {
             .exec_method_semisync(&path, &method, input)
             .await
             .map_err(error)?;
-        Ok(WmiDcomPendingCall::new(call, true))
+        Ok(WmiDcomPendingCall::new(call, Gives::Object))
     }
 
     /// Starts `deleteInstance` without waiting for it; `poll` gives null once it is done.
     #[wasm_bindgen(js_name = startDeleteInstance)]
     pub async fn start_delete_instance(&self, path: String) -> Result<WmiDcomPendingCall, JsValue> {
         let call = self.client.delete_instance_semisync(&path).await.map_err(error)?;
-        Ok(WmiDcomPendingCall::new(call, false))
+        Ok(WmiDcomPendingCall::new(call, Gives::Status))
+    }
+
+    /// Starts `createInstance` without waiting for it; `poll` gives the path of the new instance.
+    #[wasm_bindgen(js_name = startCreateInstance)]
+    pub async fn start_create_instance(
+        &self,
+        class: String,
+        properties: Object,
+    ) -> Result<WmiDcomPendingCall, JsValue> {
+        let mut instance = self.class(&class).await?.spawn_instance();
+        fill(&mut instance, entries(&properties)?)?;
+        let mut request = PutInstance::new(instance);
+        request.flags = flags::CREATE_ONLY;
+        let call = self.client.put_instance_semisync(&request).await.map_err(error)?;
+        Ok(WmiDcomPendingCall::new(call, Gives::Path))
+    }
+
+    /// Starts `updateInstance` without waiting for it; `poll` gives the path of the instance.
+    #[wasm_bindgen(js_name = startUpdateInstance)]
+    pub async fn start_update_instance(&self, path: String, properties: Object) -> Result<WmiDcomPendingCall, JsValue> {
+        let mut instance = self.client.get_instance(&path).await.map_err(error)?;
+        fill(&mut instance, entries(&properties)?)?;
+        let mut request = PutInstance::new(instance);
+        request.flags = flags::UPDATE_ONLY;
+        let call = self.client.put_instance_semisync(&request).await.map_err(error)?;
+        Ok(WmiDcomPendingCall::new(call, Gives::Path))
     }
 }
 
@@ -481,19 +515,29 @@ impl WmiDcomBackupRestore {
     }
 }
 
+/// What a pending call gives when it is done.
+#[derive(Debug, Clone, Copy)]
+enum Gives {
+    /// An object (`GetObject`, `ExecMethod`).
+    Object,
+    /// The path of an instance (`PutInstance`).
+    Path,
+    /// Only its status (`DeleteInstance`).
+    Status,
+}
+
 /// A call started without waiting (`IWbemCallResult`).
 #[wasm_bindgen]
 pub struct WmiDcomPendingCall {
     call: RefCell<Option<ironwmi_async::PendingCall<JmuxConnect>>>,
-    /// Whether the call gives an object (`GetObject`, `ExecMethod`) rather than only a status.
-    object: bool,
+    gives: Gives,
 }
 
 impl WmiDcomPendingCall {
-    fn new(call: ironwmi_async::PendingCall<JmuxConnect>, object: bool) -> Self {
+    fn new(call: ironwmi_async::PendingCall<JmuxConnect>, gives: Gives) -> Self {
         Self {
             call: RefCell::new(Some(call)),
-            object,
+            gives,
         }
     }
 }
@@ -502,7 +546,7 @@ impl WmiDcomPendingCall {
 impl WmiDcomPendingCall {
     /// Waits at most `timeoutMs` (-1: no limit) for the call; resolves to `{ done: false }` if it is still
     /// running, else `{ done: true, value }` (the object, or the output parameters, as `{ className,
-    /// properties }`, or null). A failed call rejects with its error.
+    /// properties }`; the path of the instance a put wrote; or null). A failed call rejects with its error.
     pub async fn poll(&self, timeout_ms: i32) -> Result<JsValue, JsValue> {
         use ironwmi_async::connector::Poll;
 
@@ -511,8 +555,8 @@ impl WmiDcomPendingCall {
             .borrow_mut()
             .take()
             .ok_or_else(|| error("the call is closed or already being polled"))?;
-        let result = if self.object {
-            call.object(timeout_ms).await.map(|poll| match poll {
+        let result = match self.gives {
+            Gives::Object => call.object(timeout_ms).await.map(|poll| match poll {
                 Poll::Pending => None,
                 Poll::Ready(object) => Some(
                     object
@@ -520,12 +564,15 @@ impl WmiDcomPendingCall {
                         .and_then(|unit| unit.object.as_instance())
                         .map_or(JsValue::NULL, instance_to_js),
                 ),
-            })
-        } else {
-            call.status(timeout_ms).await.map(|poll| match poll {
+            }),
+            Gives::Path => call.string(timeout_ms).await.map(|poll| match poll {
+                Poll::Pending => None,
+                Poll::Ready(path) => Some(JsValue::from_str(&path)),
+            }),
+            Gives::Status => call.status(timeout_ms).await.map(|poll| match poll {
                 Poll::Pending => None,
                 Poll::Ready(_) => Some(JsValue::NULL),
-            })
+            }),
         };
         *self.call.borrow_mut() = Some(call);
         let value = result.map_err(error)?;

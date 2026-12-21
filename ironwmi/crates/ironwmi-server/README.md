@@ -55,7 +55,9 @@ WQL, associations, `__NAMESPACE`), `CreateInstanceEnum`, `CreateClassEnum`, `Exe
 handlers, output typed by the class), `PutInstance` (`WBEM_FLAG_CREATE_ONLY` / `UPDATE_ONLY`),
 `DeleteInstance`, `PutClass`, `DeleteClass`, `OpenNamespace` and `ExecNotificationQuery` (the `raise_event`
 events of the namespace; `Next` answers `WBEM_S_TIMEDOUT` at once when there is none), synchronously or with
-`IWbemCallResult`. Enumerators page through `Next` or the network-optimized `IWbemWCOSmartEnum`, and support
+`IWbemCallResult` (whose `GetResultString` gives the path of the instance a `PutInstance` wrote, and
+`WBEM_E_INVALID_OPERATION` after another call; `PutInstanceAsync` sends that path with its final `SetStatus`).
+Enumerators page through `Next` or the network-optimized `IWbemWCOSmartEnum`, and support
 `Skip`, `Reset` and `Clone` (not on forward-only enumerations, as WMI). Class and instance enumerations are
 deep unless `WBEM_FLAG_SHALLOW`. `IWbemRefreshingServices` adds objects and enumerations to a refresher:
 the classes `add_class` defines are refreshed by `IWbemRemoteRefresher::RemoteRefresh`, the others are left

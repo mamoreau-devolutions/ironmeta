@@ -168,7 +168,13 @@ async fn winrm_instances(session: &WinRmSession) {
 
 /// WinRM: the creation event of a process `Create` started, pulled over the session.
 async fn winrm_events(session: &WinRmSession) {
-    let events = session.subscribe(PROCESS_CREATION.to_owned()).await.unwrap();
+    let events = session
+        .subscribe(PROCESS_CREATION.to_owned(), Some(60_000))
+        .await
+        .unwrap();
+    assert_eq!(events.expires_ms(), Some(60_000.0));
+    // As WinRM, the test server cannot renew; the subscription goes on.
+    assert!(events.renew(60_000).await.is_err());
     let output = session
         .invoke(
             "Win32_Process".to_owned(),
@@ -225,6 +231,24 @@ async fn finish(call: WmiDcomPendingCall) -> JsValue {
 
 /// DCOM: the semisynchronous stand-ins for asynchronous calls.
 async fn dcom_semisync(session: &WmiDcomSession) {
+    let call = session
+        .start_create_instance(
+            "Win32_Service".to_owned(),
+            object(&[("Name", "Later"), ("State", "Stopped")]),
+        )
+        .await
+        .unwrap();
+    let path = finish(call).await.as_string().expect("the path of the new instance");
+    assert!(path.contains("Later"), "{path}");
+    let call = session
+        .start_update_instance(path.clone(), object(&[("State", "Running")]))
+        .await
+        .unwrap();
+    assert!(finish(call).await.as_string().is_some_and(|p| p.contains("Later")));
+    let read = session.get_object(path.clone()).await.unwrap();
+    assert_eq!(text(&get(&read, "properties"), "State").as_deref(), Some("Running"));
+    session.delete_instance(path).await.unwrap();
+
     let system_path = || "Win32_Process.Handle=\"4\"".to_owned();
     let system = finish(session.start_get_object(system_path()).await.unwrap()).await;
     assert_eq!(text(&get(&system, "properties"), "Name").as_deref(), Some("System"));
@@ -376,6 +400,9 @@ async fn winrm_through_jet_fwd_tcp() {
             .length(),
         3
     );
+    let identity = session.identify().await.unwrap();
+    assert!(!text(&identity, "productVendor").unwrap_or_default().is_empty());
+    assert!(Array::from(&get(&identity, "protocolVersions")).length() > 0);
     winrm_instances(&session).await;
     winrm_events(&session).await;
     session.close().await.unwrap();
@@ -438,6 +465,7 @@ async fn dcom_through_jet_jmux() {
         assert_eq!(JSON::stringify(&class).unwrap().as_string().unwrap(), over_winrm);
     }
     dcom_instances(&session).await;
+    assert!(session.delete_class("No_Such_Class".to_owned()).await.is_err());
     dcom_semisync(&session).await;
     dcom_refresher(&session).await;
     dcom_events(&session).await;

@@ -323,6 +323,31 @@ async fn semisynchronous_calls() {
     );
     pending.release().await.expect("release");
     assert_eq!(client.instances("Win32_Process").await.expect("instances").len(), 24);
+
+    // PutInstance gives the path of the instance it wrote, as Windows does, and its failure as the error.
+    let mut instance = client.get_class("Win32_Process").await.expect("class").spawn_instance();
+    instance.set("Handle", CimValue::String("2000".into())).unwrap();
+    instance.set("Name", CimValue::String("later.exe".into())).unwrap();
+    let put = |flags| PutInstance {
+        flags,
+        ..PutInstance::new(instance.clone())
+    };
+    let pending = client
+        .put_instance_semisync(&put(flags::CREATE_ONLY))
+        .await
+        .expect("PutInstance");
+    assert_eq!(
+        pending.string(0).await.expect("path"),
+        Poll::Ready("Win32_Process.Handle=\"2000\"".to_owned())
+    );
+    pending.release().await.expect("release");
+    let pending = client
+        .put_instance_semisync(&put(flags::CREATE_ONLY))
+        .await
+        .expect("PutInstance");
+    let error = pending.string(0).await.expect_err("exists");
+    assert_eq!(error.status(), Some(WbemStatus::WBEM_E_ALREADY_EXISTS));
+    pending.release().await.expect("release");
 }
 
 #[tokio::test]
@@ -852,6 +877,21 @@ async fn asynchronous_calls() {
         .unwrap();
     assert!(objects.is_empty());
     assert_eq!(client.instances("Win32_Process").await.unwrap().len(), 24);
+
+    // PutInstanceAsync: the path of the instance comes with the final status (strParam).
+    let mut instance = client.get_class("Win32_Process").await.unwrap().spawn_instance();
+    instance.set("Handle", CimValue::String("3000".into())).unwrap();
+    let unit = ironwmi_tokio::wmio::EncodingUnit::new(ObjectBlock::instance(instance));
+    let (objects, status) = client
+        .call_async(AsyncCall::PutInstance { instance: &unit }, 0)
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert!(objects.is_empty());
+    assert_eq!(status.param.as_deref(), Some("Win32_Process.Handle=\"3000\""));
+    client.delete_instance("Win32_Process.Handle=\"3000\"").await.unwrap();
 
     // Events come until the call is cancelled.
     let mut events = client
