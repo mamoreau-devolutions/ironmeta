@@ -59,6 +59,7 @@ pub struct ConnectOptions {
     kdc_proxy_url: Option<String>,
     namespace: String,
     port: Option<u16>,
+    end_point_hash: Option<Vec<u8>>,
 }
 
 #[wasm_bindgen]
@@ -78,6 +79,7 @@ impl ConnectOptions {
             kdc_proxy_url: None,
             namespace: "root\\cimv2".to_owned(),
             port: None,
+            end_point_hash: None,
         }
     }
 
@@ -97,6 +99,17 @@ impl ConnectOptions {
     #[wasm_bindgen(js_name = setNamespace)]
     pub fn set_namespace(&mut self, namespace: String) {
         self.namespace = namespace;
+    }
+
+    /// Over `/jet/fwd/tls`, binds the authentication to the TLS session the gateway runs with the server,
+    /// which a server enforcing Extended Protection (WinRM `CbtHardeningLevel` Strict) requires. `hex`: the
+    /// `tls-server-end-point` hash of the server certificate. For a certificate signed with SHA-256, SHA-1 or
+    /// MD5 that is its SHA-256 thumbprint, the token's `cert_thumb256`; a certificate signed with SHA-384 or
+    /// SHA-512 needs its SHA-384 or SHA-512 hash instead, which the thumbprint cannot give.
+    #[wasm_bindgen(js_name = setEndPointHash)]
+    pub fn set_end_point_hash(&mut self, hex: &str) -> Result<(), JsValue> {
+        self.end_point_hash = Some(crate::end_point_hash(hex).map_err(error)?);
+        Ok(())
     }
 
     /// The server port the gateway dials, for the `Host` header (5985 or 5986 by default).
@@ -149,6 +162,7 @@ impl WinRmSession {
         if let Some(port) = options.port {
             target.port = port;
         }
+        target.end_point_hash = options.end_point_hash.clone();
         let ws = open(&options.gateway_url).await?;
         let client = WinRmClient::connect(ws, &target, &credentials, &options.namespace, &mut FetchKdc)
             .await

@@ -795,3 +795,102 @@ async fn kerberos_through_a_real_kdc_proxy() {
         1
     );
 }
+
+/// TLS run outside the client, as Devolutions Gateway runs it on `/jet/fwd/tls`, to `IRONWMI_WINRM_HTTPS_SERVER`:
+/// NTLM bound with the certificate's SHA-256 thumbprint as the `tls-server-end-point` hash (the server
+/// certificate must be signed with SHA-256). With `IRONWMI_WINRM_CBT_STRICT` set (the server's
+/// `CbtHardeningLevel` is Strict), a client without a binding, or with a wrong one, must be refused.
+#[cfg(feature = "winrm-tls")]
+#[tokio::test(flavor = "multi_thread")]
+async fn end_point_hash_over_https() {
+    use std::sync::Arc;
+
+    use ironwmi_server::compat::TokioIo;
+    use ironwmi_winrm::{NoKdc, Target};
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+
+    #[derive(Debug)]
+    struct AnyCertificate(Arc<rustls::crypto::CryptoProvider>);
+    impl ServerCertVerifier for AnyCertificate {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    let (Ok(server), Ok(user), Ok(password)) = (
+        std::env::var("IRONWMI_WINRM_HTTPS_SERVER"),
+        std::env::var("IRONWMI_TEST_USER"),
+        std::env::var("IRONWMI_TEST_PASSWORD"),
+    ) else {
+        return;
+    };
+    let strict = std::env::var_os("IRONWMI_WINRM_CBT_STRICT").is_some();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("protocols")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+            .with_no_client_auth(),
+    ));
+    let credentials = Credentials::new(user, password).with_package(AuthPackage::Ntlm);
+    let base = Target::https(&server);
+    // The certificate's thumbprint, as a gateway token pins it.
+    let connect = async |hash: Option<Vec<u8>>| {
+        let tcp = tokio::net::TcpStream::connect((base.server.as_str(), base.port))
+            .await
+            .expect("TCP");
+        let name = ServerName::try_from(base.server.clone()).expect("server name");
+        let tls = connector.connect(name, tcp).await.expect("TLS");
+        let certificate = tls.get_ref().1.peer_certificates().expect("certificate")[0].to_vec();
+        let thumbprint = picky::hash::HashAlgorithm::SHA2_256.digest(&certificate);
+        let mut target = base.clone();
+        target.end_point_hash = hash.map(|hash| if hash.is_empty() { thumbprint } else { hash });
+        ironwmi_winrm::WinRmClient::connect(TokioIo(tls), &target, &credentials, "root\\cimv2", &mut NoKdc).await
+    };
+
+    let unbound = Box::pin(connect(None)).await;
+    let wrong = Box::pin(connect(Some(vec![0x55; 32]))).await;
+    if strict {
+        assert!(unbound.is_err(), "a Strict server refuses a client without a binding");
+        assert!(wrong.is_err(), "a Strict server refuses a wrong binding");
+    }
+    let mut client = Box::pin(connect(Some(Vec::new())))
+        .await
+        .expect("bound with the thumbprint");
+    let os = client
+        .query("SELECT * FROM Win32_OperatingSystem")
+        .await
+        .expect("query");
+    assert!(os[0].text("Caption").expect("Caption").contains("Windows"));
+    client.close().await.expect("close");
+}

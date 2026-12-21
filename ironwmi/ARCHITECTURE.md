@@ -179,7 +179,10 @@ clients send raw NTLM under the `Negotiate` scheme, so the acceptor is raw NTLM 
 message and SPNEGO otherwise. sspi-rs checks the NTLMv2 response with the user name and domain of its
 credentials handle, so before the AUTHENTICATE message the server puts there those of the message (with the
 password of the matching account). Over HTTPS the acceptor gets the `tls-server-end-point` bindings of the
-server certificate, so the NTLM check of the client's channel binding hash is tested too.
+server certificate, so the NTLM check of the client's channel binding hash is tested too. sspi-rs refuses
+only a wrong hash; with `ServerConfig::require_channel_binding` the server also refuses an NTLM
+AUTHENTICATE message without one (`MsvAvChannelBindings` absent or zero), as Windows does when
+`CbtHardeningLevel` is `Strict`. Kerberos authenticators are not checked for it.
 
 The HTTP and authentication layer answers through a `Service` / `Session` pair: the repository's `Responder` is
 one session per connection, and `WinRmServer::bind_service` puts anything else behind the same layer.
@@ -213,8 +216,12 @@ so that releasing one reference keeps the others), and the others are `WBEM_REFR
 
 WinRM is the browser path ([docs/gateway-and-wasm.md](../docs/gateway-and-wasm.md)): a WebSocket to the
 gateway's `/jet/fwd/tcp/{id}` (port 5985: HTTP with WinRM message encryption) or `/jet/fwd/tls/{id}` (port
-5986: the gateway does TLS, so the client speaks plain HTTP without message encryption and without channel
-bindings).
+5986: the gateway does TLS, so the client speaks plain HTTP without message encryption). On `/jet/fwd/tls` the
+client never sees the certificate, so `Target::end_point_hash` gives the binding instead: the
+`tls-server-end-point` hash, which for a certificate signed with SHA-256, SHA-1 or MD5 is its SHA-256
+thumbprint, the `cert_thumb256` the gateway token pins. A certificate signed with SHA-384 or SHA-512 needs that
+hash, which the thumbprint cannot give. Without it, a server whose `CbtHardeningLevel` is `Strict` refuses the
+authentication; tested live against Windows set to `Strict`.
 
 - `ironwmi-winrm` is a second WinRM client, generic over a `futures` `AsyncRead + AsyncWrite` stream that the
   caller opens. Nothing in it spawns, sleeps or blocks; timeouts and reconnection are the caller's. Its

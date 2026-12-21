@@ -143,8 +143,18 @@ impl HttpSecurity {
     ///
     /// [RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929
     pub fn bind_to_certificate(&mut self, certificate: &[u8]) {
+        self.bind_to_end_point_hash(&certificate_hash(certificate));
+    }
+
+    /// Binds the authentication to the TLS connection with a precomputed `tls-server-end-point` hash: the
+    /// hash of the server certificate with the hash function of its signature algorithm, SHA-256 for MD5 and
+    /// SHA-1 ([RFC 5929] 4.1). For a certificate signed with SHA-256, SHA-1 or MD5 it is the certificate's
+    /// SHA-256 thumbprint; a certificate signed with SHA-384 or SHA-512 needs that hash instead.
+    ///
+    /// [RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929
+    pub fn bind_to_end_point_hash(&mut self, hash: &[u8]) {
         let mut data = b"tls-server-end-point:".to_vec();
-        data.extend_from_slice(&certificate_hash(certificate));
+        data.extend_from_slice(hash);
         let mut bindings = Vec::with_capacity(32 + data.len());
         // Initiator and acceptor address types, lengths and offsets: all zero.
         bindings.extend_from_slice(&[0; 24]);

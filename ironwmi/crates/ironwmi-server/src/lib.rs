@@ -102,6 +102,10 @@ pub struct ServerConfig {
     /// Accepts Kerberos tickets for this service (SPNEGO offering Kerberos, or the `Kerberos` scheme); the
     /// client principal must be one of `users` (by name; passwords are not used). NTLM only when `None`.
     pub kerberos: Option<KerberosService>,
+    /// Over HTTPS, refuses an NTLM authentication that carries no channel binding (`MsvAvChannelBindings`
+    /// absent or zero), as Windows does with Extended Protection required (WinRM `CbtHardeningLevel` Strict).
+    /// A wrong binding is refused either way. Kerberos authenticators are not checked.
+    pub require_channel_binding: bool,
 }
 
 /// A Kerberos service principal and its long-term key, with which the server decrypts the service tickets
@@ -169,7 +173,15 @@ impl ServerConfig {
             idle_timeout: None,
             requests_per_connection: None,
             kerberos: None,
+            require_channel_binding: false,
         }
+    }
+
+    /// Requires a channel binding over HTTPS (see [`ServerConfig::require_channel_binding`]).
+    #[must_use]
+    pub fn requiring_channel_binding(mut self) -> Self {
+        self.require_channel_binding = true;
+        self
     }
 
     /// Also accepts Kerberos tickets for `service`.

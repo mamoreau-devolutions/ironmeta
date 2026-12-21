@@ -30,6 +30,46 @@ fn offers_kerberos(token: &[u8]) -> bool {
         .any(|oid| token.windows(oid.len()).take(64).any(|w| w == *oid))
 }
 
+/// The `MsvAvChannelBindings` of an NTLM AUTHENTICATE message, raw or inside SPNEGO: `None` when `token`
+/// holds no AUTHENTICATE message, `Some(None)` when it carries no binding (absent or all zeros, as clients
+/// without one send it, [MS-NLMP] 2.2.2.1).
+///
+/// [MS-NLMP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/
+pub(crate) fn ntlm_channel_binding(token: &[u8]) -> Option<Option<[u8; 16]>> {
+    const SIGNATURE: &[u8] = b"NTLMSSP\0";
+    const AV_EOL: u16 = 0;
+    const AV_CHANNEL_BINDINGS: u16 = 10;
+    let start = token.windows(SIGNATURE.len()).position(|w| w == SIGNATURE)?;
+    let message = token.get(start..)?;
+    let u16_at = |bytes: &[u8], at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |at: usize| {
+        message
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    if u32_at(8)? != 3 {
+        return None;
+    }
+    // NtChallengeResponseFields: length, maximum length, offset.
+    let length = usize::from(u16_at(message, 20)?);
+    let offset = usize::try_from(u32_at(24)?).ok()?;
+    let response = message.get(offset..offset.checked_add(length)?)?;
+    // NTLMv2_RESPONSE: NTProofStr (16), then NTLMv2_CLIENT_CHALLENGE with its AV pairs after 28 bytes.
+    let mut pairs = response.get(16 + 28..)?;
+    while let (Some(id), Some(len)) = (u16_at(pairs, 0), u16_at(pairs, 2)) {
+        let value = pairs.get(4..4 + usize::from(len))?;
+        match id {
+            AV_EOL => break,
+            AV_CHANNEL_BINDINGS => {
+                let hash: [u8; 16] = value.try_into().ok()?;
+                return Some((hash != [0; 16]).then_some(hash));
+            }
+            _ => pairs = pairs.get(4 + usize::from(len)..)?,
+        }
+    }
+    Some(None)
+}
+
 pub(crate) enum AuthStep {
     /// The exchange continues: answer 401 with the token.
     Continue(Vec<u8>),

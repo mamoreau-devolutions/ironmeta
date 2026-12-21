@@ -6,7 +6,11 @@ WinRM:
 
 - transport: a WebSocket (`gloo-net`) to the gateway's `wss://gateway/jet/fwd/tcp/{id}?token=...` (WinRM over
   HTTP, port 5985, with WinRM message encryption) or `wss://gateway/jet/fwd/tls/{id}?token=...` (HTTPS, port
-  5986, TLS done by the gateway); the caller supplies the URL with its association token;
+  5986, TLS done by the gateway); the caller supplies the URL with its association token. Over `/jet/fwd/tls`,
+  `setEndPointHash(hex)` binds the authentication to the gateway's TLS session with the server (required when
+  WinRM's `CbtHardeningLevel` is `Strict`): pass the token's `cert_thumb256`, which is the `tls-server-end-point`
+  hash of a certificate signed with SHA-256, SHA-1 or MD5 (a SHA-384 or SHA-512 signature needs that hash
+  instead);
 - authentication: Negotiate, Kerberos or NTLM through sspi-rs. Kerberos only through a KDC proxy, such as the
   gateway's `https://gateway/jet/KdcProxy/{token}`, with sspi-rs's requests sent by `fetch`; `tcp://` and
   `udp://` KDC URLs are refused;

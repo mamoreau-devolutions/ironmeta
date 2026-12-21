@@ -99,7 +99,8 @@ pub struct DcomConnectOptions {
 #[wasm_bindgen]
 impl DcomConnectOptions {
     /// `jmux_url`: the gateway's JMUX WebSocket (`wss://gateway/jet/jmux?token=...`, a token allowing
-    /// `tcp://server:*`); `server`: the host name the gateway connects to.
+    /// `tcp://server:0`, any port: DCOM reaches port 135, then the dynamic port of the object exporter);
+    /// `server`: the host name the gateway connects to.
     #[wasm_bindgen(constructor)]
     pub fn new(jmux_url: String, server: String, username: String, password: String) -> Self {
         Self {

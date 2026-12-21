@@ -2,7 +2,8 @@
 
 A WinRM (WS-Management) client for WMI over any `futures` byte stream: a TCP socket, a TLS stream, or a
 WebSocket to Devolutions Gateway's `/jet/fwd/tcp` (port 5985) or `/jet/fwd/tls` (port 5986, the gateway doing
-TLS). It spawns no task, uses no timer and never blocks, so it runs on any executor and in a browser
+TLS; `Target::end_point_hash` then binds the authentication with a known `tls-server-end-point` hash, such as
+the certificate thumbprint the gateway token pins). It spawns no task, uses no timer and never blocks, so it runs on any executor and in a browser
 (`wasm32-unknown-unknown`, see `ironwmi-web`).
 
 - Authentication: NTLM, Kerberos or Negotiate through sspi-rs, with WinRM message encryption over HTTP. KDC

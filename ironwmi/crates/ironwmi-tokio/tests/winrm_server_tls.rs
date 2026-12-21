@@ -92,3 +92,125 @@ async fn https_with_channel_bindings() {
         );
     }
 }
+
+/// TLS run outside the client, as Devolutions Gateway runs it on `/jet/fwd/tls`: the client never sees the
+/// certificate and binds its authentication with the `tls-server-end-point` hash it is given. A server
+/// requiring a channel binding (WinRM `CbtHardeningLevel` Strict) refuses NTLM without one, or with a wrong one.
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_binding_without_the_certificate() {
+    use ironwmi_server::compat::TokioIo;
+    use ironwmi_winrm::{AuthPackage, NoKdc, Target};
+
+    let (ca, chain, key) = certificates(HashAlgorithm::SHA2_256);
+    // For a certificate signed with SHA-256, the end-point hash is its SHA-256 thumbprint.
+    let thumbprint = HashAlgorithm::SHA2_256.digest(&chain[0]);
+    let mut repository = Repository::new();
+    repository.add(
+        "root\\cimv2",
+        Instance::new("Win32_OperatingSystem", "").with("Caption", Value::Text("ironwmi CBT OS".into())),
+    );
+    let config = ServerConfig::with_user("alice", "s3cret!").requiring_channel_binding();
+    let server = WinRmServer::start_tls(config, repository, chain, key).await.unwrap();
+    let host = format!("localhost:{}", server.address().port());
+    let connector = tokio_rustls::TlsConnector::from(client_config(&ca));
+    let credentials = Credentials::new("alice".to_owned(), "s3cret!".to_owned()).with_package(AuthPackage::Ntlm);
+    let connect = async |server: &WinRmServer, target: Target| {
+        let tcp = tokio::net::TcpStream::connect(server.address()).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = connector.connect(name, tcp).await.unwrap();
+        ironwmi_winrm::WinRmClient::connect(TokioIo(tls), &target, &credentials, "root\\cimv2", &mut NoKdc).await
+    };
+
+    let error = Box::pin(connect(&server, Target::https(&host)))
+        .await
+        .expect_err("refused without a binding");
+    assert!(error.to_string().contains("401"), "{error}");
+    assert!(
+        Box::pin(connect(&server, Target::https(&host).with_end_point_hash(vec![0; 32])))
+            .await
+            .is_err(),
+        "refused with a wrong binding"
+    );
+    let mut client = Box::pin(connect(&server, Target::https(&host).with_end_point_hash(thumbprint)))
+        .await
+        .expect("accepted with the thumbprint as the binding");
+    let os = client.query("SELECT * FROM Win32_OperatingSystem").await.unwrap();
+    assert_eq!(os[0].text("Caption"), Some("ironwmi CBT OS"));
+    client.close().await.unwrap();
+
+    // The same unbound client, accepted by a server that does not require a binding.
+    let (_, chain, key) = certificates(HashAlgorithm::SHA2_256);
+    let lenient = WinRmServer::start_tls(
+        ServerConfig::with_user("alice", "s3cret!"),
+        Repository::new(),
+        chain,
+        key,
+    )
+    .await
+    .unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCertificate))
+            .with_no_client_auth(),
+    ));
+    let tcp = tokio::net::TcpStream::connect(lenient.address()).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let tls = connector.connect(name, tcp).await.unwrap();
+    let target = Target::https(&format!("localhost:{}", lenient.address().port()));
+    Box::pin(ironwmi_winrm::WinRmClient::connect(
+        TokioIo(tls),
+        &target,
+        &credentials,
+        "root\\cimv2",
+        &mut NoKdc,
+    ))
+    .await
+    .expect("accepted without a binding when none is required")
+    .close()
+    .await
+    .unwrap();
+}
+
+/// Accepts any server certificate (the lenient server's CA is not kept).
+#[derive(Debug)]
+struct AnyCertificate;
+
+impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}

@@ -55,6 +55,29 @@ pub fn gateway_route(url: &str) -> Result<bool, String> {
     }
 }
 
+/// Parses a `tls-server-end-point` hash given in hexadecimal (such as a token's `cert_thumb256`; colons and
+/// spaces are ignored): 32, 48 or 64 bytes, for SHA-256, SHA-384 or SHA-512.
+pub fn end_point_hash(hex: &str) -> Result<Vec<u8>, String> {
+    let digits: Vec<u8> = hex
+        .bytes()
+        .filter(|b| !matches!(b, b':' | b' ' | b'-'))
+        .map(|b| match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(format!("not a hexadecimal hash: {hex}")),
+        })
+        .collect::<Result<_, _>>()?;
+    let bytes: Vec<u8> = digits
+        .chunks(2)
+        .map(|pair| pair.iter().fold(0, |acc, d| acc << 4 | d))
+        .collect();
+    if !digits.len().is_multiple_of(2) || ![32, 48, 64].contains(&bytes.len()) {
+        return Err(format!("a tls-server-end-point hash has 32, 48 or 64 bytes: {hex}"));
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,5 +93,10 @@ mod tests {
         assert_eq!(gateway_route("wss://gw/jet/fwd/tcp/1?token=t"), Ok(false));
         assert!(gateway_route("https://gw/jet/fwd/tcp/1").is_err());
         assert!(gateway_route("wss://gw/jet/rdp").is_err());
+        let hash = end_point_hash(&"0A".repeat(32)).unwrap();
+        assert_eq!(hash, vec![0x0A; 32]);
+        assert_eq!(end_point_hash(&"ab:".repeat(48)).unwrap(), vec![0xAB; 48]);
+        assert!(end_point_hash("abcd").is_err());
+        assert!(end_point_hash(&"zz".repeat(32)).is_err());
     }
 }

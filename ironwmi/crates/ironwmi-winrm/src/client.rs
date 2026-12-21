@@ -42,6 +42,12 @@ pub struct Target {
     /// The server certificate (DER), when the client sees it: binds the authentication to the TLS session
     /// (`tls-server-end-point`). None over a gateway, which does TLS itself.
     pub certificate: Option<Vec<u8>>,
+    /// The `tls-server-end-point` hash of the server certificate, when the client knows it without seeing
+    /// the certificate (over a gateway's `/jet/fwd/tls`, the SHA-256 thumbprint its token pins): binds the
+    /// authentication as [`Target::certificate`] does, which a server enforcing Extended Protection
+    /// (WinRM `CbtHardeningLevel` Strict) requires. Used when `certificate` is None. See
+    /// [`HttpSecurity::bind_to_end_point_hash`](crate::HttpSecurity::bind_to_end_point_hash) for which hash.
+    pub end_point_hash: Option<Vec<u8>>,
 }
 
 impl Target {
@@ -53,6 +59,7 @@ impl Target {
             port,
             https: false,
             certificate: None,
+            end_point_hash: None,
         }
     }
 
@@ -64,6 +71,7 @@ impl Target {
             port,
             https: true,
             certificate: None,
+            end_point_hash: None,
         }
     }
 
@@ -71,6 +79,14 @@ impl Target {
     #[must_use]
     pub fn with_certificate(mut self, der: Vec<u8>) -> Self {
         self.certificate = Some(der);
+        self
+    }
+
+    /// Binds the authentication to the TLS session with the precomputed `tls-server-end-point` hash `hash`
+    /// (see [`Target::end_point_hash`]).
+    #[must_use]
+    pub fn with_end_point_hash(mut self, hash: Vec<u8>) -> Self {
+        self.end_point_hash = Some(hash);
         self
     }
 
@@ -134,6 +150,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WinRmClient<S> {
         let mut security = HttpSecurity::new(credentials, format!("HTTP/{}", target.server))?;
         if let Some(certificate) = &target.certificate {
             security.bind_to_certificate(certificate);
+        } else if let Some(hash) = &target.end_point_hash {
+            security.bind_to_end_point_hash(hash);
         }
         let mut client = Self::with_security(stream, target, security, namespace);
         client.authenticate(kdc).await?;

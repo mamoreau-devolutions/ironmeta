@@ -189,7 +189,15 @@ pub(crate) async fn connection(
                 write_response(stream, "500 Internal Server Error", &[], &[]).await?;
                 continue;
             };
-            match context.step(&token, bindings) {
+            let unbound = config.require_channel_binding
+                && bindings.is_some()
+                && matches!(crate::auth::ntlm_channel_binding(&token), Some(None));
+            let step = if unbound {
+                Err(sspi::Error::new(sspi::ErrorKind::LogonDenied, "no channel binding"))
+            } else {
+                context.step(&token, bindings)
+            };
+            match step {
                 Ok(AuthStep::Continue(token)) => {
                     let header = format!("{scheme} {}", crate::base64::encode(&token));
                     write_response(stream, "401 Unauthorized", &[("WWW-Authenticate", header)], &[]).await?;
