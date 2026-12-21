@@ -832,3 +832,120 @@ async fn terminate_serves_a_client_whose_transport_is_tls() {
     client.close().await.unwrap();
     proxy.await.unwrap().unwrap();
 }
+
+/// Terminate and re-originate against a real SQL Server: skipped unless `IRONSQL_LAB_SERVER` (host name),
+/// `RDP_USERNAME` (`DOMAIN\user`) and `RDP_PASSWORD` are set. Clients log in to the proxy with proxy credentials
+/// (a SQL Server login, NTLM); the proxy logs in to SQL Server as the lab account with NTLM or Kerberos. Every mix
+/// of TDS 7.x and TDS 8.0 on the two sides works: SQL Server sees the lab account with the upstream method, and the
+/// client gets its own encryption.
+#[tokio::test]
+async fn terminate_reoriginates_to_a_real_server() {
+    use ironsql_proxy::LoginAuthenticator;
+    use ironsql_tokio::{SspiBackend, SspiCredentials, SspiPackage};
+
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let (Some(host), Some(user), Some(password)) =
+        (env("IRONSQL_LAB_SERVER"), env("RDP_USERNAME"), env("RDP_PASSWORD"))
+    else {
+        return;
+    };
+    let account = user.rsplit('\\').next().unwrap().to_owned();
+    let realm = host
+        .split_once('.')
+        .map(|(_, domain)| domain.to_ascii_uppercase())
+        .unwrap();
+
+    for (upstream_package, upstream_mode) in [
+        (SspiPackage::Ntlm, EncryptionMode::On),
+        (SspiPackage::Kerberos, EncryptionMode::On),
+        (SspiPackage::Ntlm, EncryptionMode::Strict),
+        (SspiPackage::Kerberos, EncryptionMode::Strict),
+    ] {
+        let mut upstream =
+            Config::from_connection_string(&format!("Server={host};TrustServerCertificate=true;Connect Timeout=30"))
+                .unwrap();
+        upstream.encryption = upstream_mode;
+        upstream.credentials = Credentials::Sspi(SspiCredentials {
+            package: upstream_package,
+            backend: SspiBackend::Portable,
+            username: if upstream_package == SspiPackage::Kerberos {
+                format!("{account}@{realm}")
+            } else {
+                user.clone()
+            },
+            password: password.clone(),
+            ..SspiCredentials::default()
+        });
+        let config = TerminateConfig::new(upstream).with_tls(tls());
+        let authenticator = LoginAuthenticator::new("PROXY")
+            .with_sql_login("carol", "Carol-Passw0rd")
+            .with_windows_user("PROXY", "alice", "Alice-Passw0rd");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("127.0.0.1,{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            loop {
+                let (client, _) = listener.accept().await.unwrap();
+                let (config, authenticator) = (config.clone(), authenticator.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = ironsql_proxy::terminate(client, &config, authenticator, ForwardAll).await {
+                        eprintln!("proxy: {error}");
+                    }
+                });
+            }
+        });
+
+        for client_mode in [EncryptionMode::On, EncryptionMode::Strict, EncryptionMode::NotSupported] {
+            for windows in [false, true] {
+                let mut config = client_config(&proxy, client_mode, "carol", "Carol-Passw0rd");
+                if windows {
+                    config.credentials = Credentials::Sspi(SspiCredentials {
+                        package: SspiPackage::Negotiate,
+                        backend: SspiBackend::Portable,
+                        username: String::from("PROXY\\alice"),
+                        password: String::from("Alice-Passw0rd"),
+                        ..SspiCredentials::default()
+                    });
+                }
+                let case =
+                    format!("{upstream_package:?} {upstream_mode:?} <- client {client_mode:?} windows={windows}");
+                let mut client = Client::connect(config).await.unwrap_or_else(|e| panic!("{case}: {e}"));
+                let expected = match client_mode {
+                    EncryptionMode::Strict => NegotiatedEncryption::Strict,
+                    EncryptionMode::NotSupported => NegotiatedEncryption::None,
+                    _ => NegotiatedEncryption::Full,
+                };
+                assert_eq!(client.connection_info().encryption, expected, "{case}");
+                let row = client
+                    .simple_query(
+                        "SELECT auth_scheme, SUSER_SNAME(), encrypt_option FROM sys.dm_exec_connections \
+                         WHERE session_id = @@SPID",
+                    )
+                    .await
+                    .unwrap()
+                    .into_row()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let scheme = row.get::<String>(0).unwrap();
+                let login = row.get::<String>(1).unwrap();
+                assert!(
+                    scheme.eq_ignore_ascii_case(&format!("{upstream_package:?}")),
+                    "{case}: {scheme}"
+                );
+                assert!(
+                    login
+                        .to_ascii_lowercase()
+                        .ends_with(&format!("\\{}", account.to_ascii_lowercase())),
+                    "{case}"
+                );
+                assert_eq!(
+                    row.get::<String>(2).unwrap(),
+                    "TRUE",
+                    "{case}: the proxy's side is encrypted"
+                );
+                client.close().await.unwrap();
+            }
+        }
+        server.abort();
+    }
+}
