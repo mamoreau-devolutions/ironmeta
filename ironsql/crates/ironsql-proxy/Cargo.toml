@@ -19,7 +19,7 @@ ironsql-core = { workspace = true }
 ironsql-pdu = { workspace = true } # public
 ironsql-connector = { workspace = true } # public
 ironsql-tokio = { workspace = true, features = ["rustls"] } # public
-ironsql-server = { workspace = true } # public
+ironsql-server = { workspace = true, features = ["sspi"] } # public
 ironsql-tls = { workspace = true, features = ["server"] }
 tokio = { workspace = true, features = ["net", "io-util", "time", "macros"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }

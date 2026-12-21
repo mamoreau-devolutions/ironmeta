@@ -610,3 +610,182 @@ async fn statement_policy_sees_batches_rpcs_and_prepared_statements() {
         "{seen:?}"
     );
 }
+
+/// The gateway's case: the proxy checks the client's own login (SQL Server authentication, NTLM raw or inside
+/// SPNEGO) like SQL Server would, then logs in to the server with the credentials it maps that identity to, over
+/// TDS 7.x and TDS 8.0. An identity without credentials, a wrong password and an unknown user are turned away.
+#[tokio::test]
+async fn terminate_maps_verified_clients_to_server_credentials() {
+    use ironsql_proxy::{AuthMethod, ClientIdentity, LoginAuthenticator};
+    use ironsql_tokio::{SspiBackend, SspiCredentials, SspiPackage};
+
+    let echo = Echo::default();
+    let server = server(echo.clone()).await;
+    let seen: Arc<Mutex<Vec<ClientIdentity>>> = Arc::default();
+    let mapped = Arc::clone(&seen);
+    let upstream_config = client_config(&server.server(), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
+    let config = TerminateConfig::new(upstream_config)
+        .with_tls(tls())
+        .with_credentials_for(move |identity, _request| {
+            mapped.lock().unwrap().push(identity.clone());
+            // bob is a known Windows user with no server credentials.
+            (identity.name != "bob").then(|| Credentials::SqlServer {
+                username: SERVER_USER.to_owned(),
+                password: SERVER_PASSWORD.to_owned(),
+            })
+        });
+    let authenticator = LoginAuthenticator::new("PROXY")
+        .with_sql_login("carol", "Carol-Passw0rd")
+        .with_windows_user("EXAMPLE", "alice", "Alice-Passw0rd")
+        .with_windows_user("EXAMPLE", "bob", "Bob-Passw0rd");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("127.0.0.1,{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let (config, authenticator) = (config.clone(), authenticator.clone());
+            tokio::spawn(async move {
+                let _ = ironsql_proxy::terminate(client, &config, authenticator, ForwardAll).await;
+            });
+        }
+    });
+    let windows = |package, username: &str, password: &str, mode| {
+        let mut config = client_config(&proxy, mode, "", "");
+        config.credentials = Credentials::Sspi(SspiCredentials {
+            package,
+            backend: SspiBackend::Portable,
+            username: username.to_owned(),
+            password: password.to_owned(),
+            ..SspiCredentials::default()
+        });
+        config
+    };
+
+    for mode in [EncryptionMode::Strict, EncryptionMode::On] {
+        let mut cases = vec![(
+            client_config(&proxy, mode, "carol", "Carol-Passw0rd"),
+            AuthMethod::SqlServer,
+            "carol",
+        )];
+        for package in [SspiPackage::Ntlm, SspiPackage::Negotiate] {
+            cases.push((
+                windows(package, "EXAMPLE\\alice", "Alice-Passw0rd", mode),
+                AuthMethod::Ntlm,
+                "alice",
+            ));
+        }
+        for (config, method, name) in cases {
+            seen.lock().unwrap().clear();
+            *echo.login.lock().unwrap() = None;
+            let mut client = Client::connect(config)
+                .await
+                .unwrap_or_else(|e| panic!("{method:?} {name} {mode:?}: {e}"));
+            assert_eq!(scalar(&mut client, "SELECT 1").await, "SELECT 1");
+            client.close().await.unwrap();
+            let identity = seen.lock().unwrap().pop().unwrap();
+            assert_eq!((identity.method, identity.name.as_str()), (method, name), "{mode:?}");
+            if method == AuthMethod::Ntlm {
+                assert_eq!(identity.domain.as_deref(), Some("EXAMPLE"));
+            }
+            assert_eq!(echo.login.lock().unwrap().clone().unwrap().username, SERVER_USER);
+        }
+
+        let refused = [
+            (windows(SspiPackage::Ntlm, "EXAMPLE\\bob", "Bob-Passw0rd", mode), 18456),
+            (windows(SspiPackage::Ntlm, "EXAMPLE\\alice", "wrong", mode), 18452),
+            (windows(SspiPackage::Negotiate, "EXAMPLE\\mallory", "x", mode), 18452),
+            (client_config(&proxy, mode, "carol", "wrong"), 18456),
+        ];
+        for (config, code) in refused {
+            *echo.login.lock().unwrap() = None;
+            let error = Client::connect(config).await.unwrap_err();
+            assert_eq!(error.code(), Some(code), "{mode:?}: {error}");
+            assert!(echo.login.lock().unwrap().is_none(), "no login reached the server");
+        }
+    }
+}
+
+/// Kerberos into the proxy, against the lab's KDC: skipped unless `IRONSQL_PROXY_TEST_SPN` (a test SPN such as
+/// `MSSQLSvc/proxy.example.com:1433`, registered on the account of `RDP_USERNAME`, which allows AES tickets),
+/// `RDP_USERNAME` (`DOMAIN\user`), `RDP_PASSWORD` and `IRONSQL_PROXY_TEST_REALM` are set. The client asks for a
+/// ticket for the SPN, the proxy decrypts it with the key derived from the account's password, and names the
+/// client `user` in the realm; raw Kerberos and Negotiate (SPNEGO), over TDS 7.x and 8.0.
+#[tokio::test]
+async fn terminate_accepts_kerberos_clients() {
+    use ironsql_proxy::{AuthMethod, ClientIdentity, KerberosService, LoginAuthenticator};
+    use ironsql_tokio::{SspiBackend, SspiCredentials, SspiPackage};
+
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let (Some(spn), Some(user), Some(password), Some(realm)) = (
+        env("IRONSQL_PROXY_TEST_SPN"),
+        env("RDP_USERNAME"),
+        env("RDP_PASSWORD"),
+        env("IRONSQL_PROXY_TEST_REALM"),
+    ) else {
+        return;
+    };
+    let account = user.rsplit('\\').next().unwrap().to_owned();
+    // `IRONSQL_PROXY_TEST_SALT`: the account's AES salt when it is not the usual realm and account name.
+    let service = match env("IRONSQL_PROXY_TEST_SALT") {
+        Some(salt) => KerberosService::with_salt(&spn, &salt, &password),
+        None => KerberosService::with_password(&spn, &realm, &account, &password),
+    }
+    .unwrap();
+
+    let echo = Echo::default();
+    let server = server(echo.clone()).await;
+    let seen: Arc<Mutex<Vec<ClientIdentity>>> = Arc::default();
+    let mapped = Arc::clone(&seen);
+    let upstream_config = client_config(&server.server(), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
+    let config = TerminateConfig::new(upstream_config)
+        .with_tls(tls())
+        .with_credentials_for(move |identity, _request| {
+            mapped.lock().unwrap().push(identity.clone());
+            Some(Credentials::SqlServer {
+                username: SERVER_USER.to_owned(),
+                password: SERVER_PASSWORD.to_owned(),
+            })
+        });
+    let authenticator = LoginAuthenticator::new("PROXY").with_kerberos(service);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("127.0.0.1,{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let (config, authenticator) = (config.clone(), authenticator.clone());
+            tokio::spawn(async move {
+                let _ = ironsql_proxy::terminate(client, &config, authenticator, ForwardAll).await;
+            });
+        }
+    });
+
+    for mode in [EncryptionMode::Strict, EncryptionMode::On] {
+        for package in [SspiPackage::Kerberos, SspiPackage::Negotiate] {
+            let mut config = client_config(&proxy, mode, "", "");
+            config.credentials = Credentials::Sspi(SspiCredentials {
+                package,
+                backend: SspiBackend::Portable,
+                username: format!("{account}@{realm}"),
+                password: password.clone(),
+                spn: Some(spn.clone()),
+                ..SspiCredentials::default()
+            });
+            let mut client = Client::connect(config)
+                .await
+                .unwrap_or_else(|e| panic!("{package:?} {mode:?}: {e}"));
+            assert_eq!(scalar(&mut client, "SELECT 1").await, "SELECT 1");
+            client.close().await.unwrap();
+            let identity = seen.lock().unwrap().pop().unwrap();
+            assert_eq!(identity.method, AuthMethod::Kerberos, "{package:?} {mode:?}");
+            assert!(identity.name.eq_ignore_ascii_case(&account), "{identity:?}");
+            assert!(
+                identity
+                    .domain
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(&realm)),
+                "{identity:?}"
+            );
+        }
+    }
+}

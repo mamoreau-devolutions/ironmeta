@@ -139,6 +139,31 @@ pub struct LoginRequest {
 /// [`LoginDecision::SspiContinue`] until done). See [`Handler::authenticator`](crate::Handler::authenticator).
 pub trait Authenticator {
     fn authenticate(&mut self, request: &LoginRequest) -> LoginDecision;
+
+    /// Who the client proved to be, once a login was accepted: for a proxy that maps it to the credentials it logs
+    /// in to the real server with. `None` when the authenticator does not say.
+    fn identity(&self) -> Option<ClientIdentity> {
+        None
+    }
+}
+
+/// A client identity an [`Authenticator`] verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientIdentity {
+    pub method: AuthMethod,
+    /// The login name (SQL Server authentication), or the account name (Windows authentication).
+    pub name: String,
+    /// The domain as the NTLM client gave it, or the Kerberos realm; `None` for SQL Server authentication and for
+    /// NTLM clients that sent none.
+    pub domain: Option<String>,
+}
+
+/// How a client proved its identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMethod {
+    SqlServer,
+    Ntlm,
+    Kerberos,
 }
 
 impl<F: FnMut(&LoginRequest) -> LoginDecision> Authenticator for F {
@@ -157,6 +182,8 @@ pub enum LoginDecision {
     Route(RoutingInfo),
     /// Continue SSPI authentication with this server token.
     SspiContinue(Vec<u8>),
+    /// Accept, sending this last SSPI token (a Kerberos AP-REP, the end of SPNEGO) with the login response.
+    AcceptWithToken(Vec<u8>),
 }
 
 /// A completed login.
@@ -265,21 +292,33 @@ impl ServerAcceptor {
         };
         let LoginRequest { login, credentials } = *request;
         let decision = match (decision, self.recovery_request(&login)) {
-            (LoginDecision::Accept, Err(error)) => LoginDecision::Reject(ServerMessage {
-                number: 18456,
-                state: 1,
-                class: 14,
-                message: format!("Login failed: invalid session recovery data ({error})."),
-                server: self.config.server_name.clone(),
-                procedure: String::new(),
-                line: 1,
-            }),
+            (LoginDecision::Accept | LoginDecision::AcceptWithToken(_), Err(error)) => {
+                LoginDecision::Reject(ServerMessage {
+                    number: 18456,
+                    state: 1,
+                    class: 14,
+                    message: format!("Login failed: invalid session recovery data ({error})."),
+                    server: self.config.server_name.clone(),
+                    procedure: String::new(),
+                    line: 1,
+                })
+            }
             (decision, _) => decision,
         };
         match decision {
-            LoginDecision::Accept => {
+            LoginDecision::Accept | LoginDecision::AcceptWithToken(_) => {
+                let token = match decision {
+                    LoginDecision::AcceptWithToken(token) => token,
+                    _ => Vec::new(),
+                };
                 let info = self.login_info(login, credentials);
-                let payload = self.login_response(&info, None)?;
+                let mut payload = Vec::new();
+                if !token.is_empty() {
+                    let mut dst = WriteBuf::new();
+                    encode_sspi(&mut dst, &token)?;
+                    payload = dst.into_inner();
+                }
+                payload.extend(self.login_response(&info, None)?);
                 self.send(PacketType::TabularResult, payload);
                 self.pending.push_back(Step::Accepted(Box::new(info)));
             }

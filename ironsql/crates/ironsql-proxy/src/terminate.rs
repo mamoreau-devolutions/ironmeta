@@ -3,14 +3,18 @@
 
 use core::future::Future;
 
-use ironsql_connector::Config;
+use std::sync::Arc;
+
 use ironsql_connector::relay::{
     Content, DEFAULT_MAX_MESSAGE_LEN, Direction, Message, MessageFilter, Verdict, decode_request,
 };
+use ironsql_connector::{Config, Credentials};
 use ironsql_pdu::packet::PacketStatus;
 use ironsql_pdu::token::ServerMessage;
 use ironsql_server::acceptor::{Message as AcceptorMessage, Step};
-use ironsql_server::{AcceptorConfig, LoginDecision, LoginRequest, ServerAcceptor, ServerEncryption, ServerTlsConfig};
+use ironsql_server::{
+    AcceptorConfig, ClientIdentity, LoginDecision, LoginRequest, ServerAcceptor, ServerEncryption, ServerTlsConfig,
+};
 use ironsql_tokio::{RawConnection, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 
@@ -36,7 +40,14 @@ pub struct TerminateConfig {
     pub filter_responses: bool,
     /// The largest message buffered from either side.
     pub max_message_len: usize,
+    /// Picks the credentials the proxy logs in to the server with, from the identity the authenticator verified
+    /// ([`Authenticator::identity`]) and the login: `None` turns the client away (error 18456). Without it, every
+    /// client logs in with `upstream.credentials`.
+    pub credentials_for: Option<CredentialsFor>,
 }
+
+/// See [`TerminateConfig::credentials_for`].
+pub type CredentialsFor = Arc<dyn Fn(&ClientIdentity, &LoginRequest) -> Option<Credentials> + Send + Sync>;
 
 impl TerminateConfig {
     pub fn new(upstream: Config) -> Self {
@@ -46,7 +57,19 @@ impl TerminateConfig {
             upstream,
             filter_responses: false,
             max_message_len: DEFAULT_MAX_MESSAGE_LEN,
+            credentials_for: None,
         }
+    }
+
+    /// Maps each verified client to the credentials the proxy logs in with (see
+    /// [`TerminateConfig::credentials_for`]).
+    #[must_use]
+    pub fn with_credentials_for(
+        mut self,
+        map: impl Fn(&ClientIdentity, &LoginRequest) -> Option<Credentials> + Send + Sync + 'static,
+    ) -> Self {
+        self.credentials_for = Some(Arc::new(map));
+        self
     }
 
     pub fn with_tls(mut self, tls: ServerTlsConfig) -> Self {
@@ -63,6 +86,7 @@ impl core::fmt::Debug for TerminateConfig {
             .field("upstream", &self.upstream)
             .field("filter_responses", &self.filter_responses)
             .field("max_message_len", &self.max_message_len)
+            .field("credentials_for", &self.credentials_for.is_some())
             .finish()
     }
 }
@@ -175,17 +199,42 @@ where
             }
             Step::Authenticate(request) => {
                 let decision = match authenticator.authenticate(&request) {
-                    LoginDecision::Accept => {
+                    accepted @ (LoginDecision::Accept | LoginDecision::AcceptWithToken(_)) => {
+                        let mut upstream_config = upstream_config(&config.upstream, &request);
+                        let mapped = match &config.credentials_for {
+                            None => true,
+                            Some(map) => match authenticator.identity().and_then(|identity| map(&identity, &request)) {
+                                Some(credentials) => {
+                                    upstream_config.credentials = credentials;
+                                    true
+                                }
+                                None => false,
+                            },
+                        };
                         let connect = connect
                             .take()
                             .ok_or_else(|| Error::Config(String::from("the login was decided twice")))?;
-                        match connect(upstream_config(&config.upstream, &request)).await {
-                            Ok(connection) => {
+                        let connected = if mapped {
+                            Some(connect(upstream_config).await)
+                        } else {
+                            None
+                        };
+                        match connected {
+                            None => LoginDecision::Reject(ServerMessage {
+                                number: 18456,
+                                state: 1,
+                                class: 14,
+                                message: String::from("Login failed: no server credentials for this client."),
+                                server: config.acceptor.server_name.clone(),
+                                procedure: String::new(),
+                                line: 1,
+                            }),
+                            Some(Ok(connection)) => {
                                 adopt(acceptor.config_mut(), &connection);
                                 upstream = Some(connection);
-                                LoginDecision::Accept
+                                accepted
                             }
-                            Err(error) => {
+                            Some(Err(error)) => {
                                 tracing::debug!(%error, "login to the server failed");
                                 LoginDecision::Reject(upstream_failure(&config.acceptor, &error))
                             }

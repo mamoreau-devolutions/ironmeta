@@ -12,8 +12,9 @@ pub use ironsql_connector::relay::{
 };
 pub use ironsql_connector::statement::{Decision, Statement, StatementFilter, Via, procedure_name, statements};
 pub use ironsql_server::{
-    AcceptorConfig, LoginCredentials, LoginDecision, LoginRequest, ServerEncryption, ServerTlsConfig,
+    AcceptorConfig, AuthMethod, ClientIdentity, KerberosService, LoginAuthenticator, LoginCredentials, LoginDecision,
+    LoginRequest, ServerEncryption, ServerTlsConfig,
 };
 pub use relay::{relay, relay_streams};
-pub use terminate::{Authenticator, TerminateConfig, terminate, terminate_streams};
+pub use terminate::{Authenticator, CredentialsFor, TerminateConfig, terminate, terminate_streams};
 pub use {ironsql_connector as connector, ironsql_pdu as pdu};

@@ -12,7 +12,26 @@ when the caller connected it.
 - **Terminate and re-originate** ([`terminate`], [`terminate_streams`]): the proxy is the server for the client,
   with its own certificate and its own check of the client's login ([`Authenticator`]), and a client of the real
   server, logged in with credentials of its own (credential injection: the client never learns them). Every
-  request and response is visible to the filter, whatever encryption either side uses.
+  request and response is visible to the filter, whatever encryption either side uses. TDS 7.x (TLS inside
+  PRELOGIN) and TDS 8.0 strict (TLS first) clients are both served.
+
+### Credential injection by identity
+
+[`LoginAuthenticator`] checks a client's login as SQL Server would, with sspi-rs for Windows logins:
+
+- SQL Server authentication against `with_sql_login(name, password)` entries;
+- NTLM, raw or inside SPNEGO (`Authentication=Ntlm` or `Negotiate`, Windows SSPI's Negotiate when it falls back
+  to NTLM), against `with_windows_user(domain, name, password)` entries;
+- Kerberos, raw or inside SPNEGO when the client prefers it, for a service principal whose key the proxy holds:
+  `with_kerberos(KerberosService::with_password(spn, realm, account, password))` (or `with_key`, or
+  `with_salt` for an account whose AES salt is not the realm and account name). Clients ask for a ticket for
+  that SPN (`MSSQLSvc/host:port`).
+
+Once the client is in, `Authenticator::identity` names it: a `ClientIdentity` with the method (`SqlServer`, `Ntlm`,
+`Kerberos`), the name and the domain (NTLM) or realm (Kerberos). `TerminateConfig::with_credentials_for(|identity,
+login| ...)` maps it to the `Credentials` the proxy logs in to the server with; `None` turns the client away
+(18456), as do a wrong password and an unknown user (18456 for SQL Server logins, 18452 for Windows logins), all
+before anything reaches the server. A clone of the authenticator serves one connection.
 
 ## Filters
 

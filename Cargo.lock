@@ -1904,6 +1904,9 @@ dependencies = [
  "ironsql-core",
  "ironsql-pdu",
  "ironsql-tls",
+ "picky-krb",
+ "secrecy",
+ "sspi",
  "tokio",
  "tracing",
 ]

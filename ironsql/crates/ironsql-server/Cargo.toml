@@ -20,6 +20,13 @@ ironsql-pdu = { workspace = true } # public
 ironsql-tls = { workspace = true, features = ["server"] } # public
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "sync", "macros"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+# `sspi`: Windows authentication of clients (NTLM, Kerberos, SPNEGO) with sspi-rs.
+sspi = { version = "0.24", default-features = false, optional = true } # public
+picky-krb = { version = "0.13", optional = true }
+secrecy = { version = "0.10", optional = true }
+
+[features]
+sspi = ["dep:sspi", "dep:picky-krb", "dep:secrecy"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "macros"] }
