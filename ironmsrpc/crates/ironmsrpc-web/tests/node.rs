@@ -15,12 +15,13 @@
 #![cfg(target_arch = "wasm32")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use ironmsrpc_web::{ConnectOptions, DcomSession, JmuxConnection, RpcSession, SmbConnection};
+use ironmsrpc_web::{ConnectOptions, DcomSession, JmuxConnection, RpcProxyOptions, RpcSession, SmbConnection};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 const ECHO: &str = "12345678-9abc-def0-0102-030405060708:1.0";
 const EPM: &str = "e1af8308-5d1f-11c9-91a4-08002b14a0fa:3.0";
+const DRSUAPI: &str = "e3514235-4b06-11d1-ab04-00c04fc2dcd2:4.0";
 
 /// Node.js 22 has no global `CloseEvent`, which gloo-net's WebSocket dispatches when it is dropped so that its
 /// close listener goes away before its closure is freed; without it, the socket's real close event later calls
@@ -135,6 +136,67 @@ async fn kerberos_through_a_kdc_proxy() {
         let big = pattern(50_000);
         assert_eq!(session.call(ECHO.to_owned(), 0, big.clone()).await.unwrap(), big);
         session.close().await.unwrap();
+    }
+}
+
+/// RPC over HTTP through the stand-in's RPC proxy, over two channels of one JMUX WebSocket: NTLM to the proxy on
+/// each, then a sealed NTLM bind, with enough data for flow control both ways; and a wrong password, refused.
+#[wasm_bindgen_test]
+async fn rpc_over_http_through_a_proxy() {
+    let (Some(url), Some(proxy)) = (env("IRONMSRPC_WEB_TEST_JMUX"), env("IRONMSRPC_WEB_TEST_RPC_PROXY")) else {
+        return;
+    };
+    let jmux = JmuxConnection::connect(url).expect("WebSocket");
+    let through = || RpcProxyOptions::new("proxy.example.com".to_owned(), "server.example.com".to_owned(), 593);
+    let mut rpc = RpcSession::connect_http_proxy(&jmux, proxy.clone(), through(), ntlm(ECHO))
+        .await
+        .expect("RPC over HTTP through the proxy");
+    let big = pattern(300_000);
+    assert_eq!(rpc.call(ECHO.to_owned(), 0, big.clone()).await.unwrap(), big);
+    rpc.close().await.unwrap();
+
+    let wrong = ntlm(ECHO).credentials("alice".to_owned(), "wrong".to_owned());
+    assert!(
+        RpcSession::connect_http_proxy(&jmux, proxy, through(), wrong)
+            .await
+            .is_err()
+    );
+}
+
+/// RPC over HTTP through a real RPC proxy (IIS, `IRONMSRPC_TEST_RPC_PROXY`, port 80, which the stand-in's JMUX then
+/// allows) to the endpoint mapper of `IRONMSRPC_TEST_SERVER`: Kerberos to the proxy (`HTTP/proxy`) and to the
+/// server, its tickets fetched from the KDC proxy (`IRONMSRPC_TEST_KDC_PROXY`; the user as `user@REALM`).
+#[wasm_bindgen_test]
+async fn kerberos_to_an_rpc_proxy_through_a_kdc_proxy() {
+    let (Some(url), Some(rpc_proxy), Some(server), Some(kdc_proxy), Some(user), Some(password)) = (
+        env("IRONMSRPC_WEB_TEST_JMUX"),
+        env("IRONMSRPC_TEST_RPC_PROXY"),
+        env("IRONMSRPC_TEST_SERVER"),
+        env("IRONMSRPC_TEST_KDC_PROXY"),
+        env("IRONMSRPC_TEST_USER"),
+        env("IRONMSRPC_TEST_PASSWORD"),
+    ) else {
+        return;
+    };
+    let jmux = JmuxConnection::connect(url).expect("WebSocket");
+    for package in ["kerberos", "negotiate"] {
+        let options = ConnectOptions::new()
+            .add_interface(EPM.to_owned())
+            .credentials(user.clone(), password.clone())
+            .package(package.to_owned())
+            .kdc_proxy_url(kdc_proxy.clone())
+            .spn(format!("host/{server}"));
+        let proxy = RpcProxyOptions::new(rpc_proxy.clone(), server.clone(), 593);
+        let mut rpc = RpcSession::connect_http_proxy(&jmux, format!("tcp://{rpc_proxy}:80"), proxy, options)
+            .await
+            .unwrap_or_else(|e| panic!("{package} through the RPC proxy: {e:?}"));
+        assert_eq!(rpc.auth_level().unwrap(), 6);
+        // drsuapi, which a domain controller registers on TCP.
+        let port = rpc.map_tcp_port(DRSUAPI.to_owned()).await.expect("ept_map");
+        for _ in 0..200 {
+            assert_eq!(rpc.map_tcp_port(DRSUAPI.to_owned()).await.expect("ept_map"), port);
+        }
+        rpc.close().await.unwrap();
     }
 }
 

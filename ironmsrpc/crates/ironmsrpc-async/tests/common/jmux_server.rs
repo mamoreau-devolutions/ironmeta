@@ -28,7 +28,8 @@ pub(crate) async fn start_jmux_server() -> (SocketAddr, Arc<JmuxStats>) {
     start_jmux_server_allowing(None).await
 }
 
-/// [`start_jmux_server`] that also opens channels to `host` (as a token's `dst_hst` would allow).
+/// [`start_jmux_server`] that also opens channels to `host` (as a token's `dst_hst` would allow; several hosts are
+/// separated by commas).
 pub(crate) async fn start_jmux_server_allowing(host: Option<String>) -> (SocketAddr, Arc<JmuxStats>) {
     start_jmux_server_routing(host, None).await
 }
@@ -97,7 +98,10 @@ async fn serve_jmux(
                         .map(|(_, address)| *address)
                 });
                 let target = target.filter(|(host, _)| {
-                    host == "127.0.0.1" || allowed.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(host))
+                    host == "127.0.0.1"
+                        || allowed
+                            .as_deref()
+                            .is_some_and(|a| a.split(',').any(|a| a.trim().eq_ignore_ascii_case(host)))
                 });
                 let connected = match (routed, target) {
                     (Some(address), _) => TcpStream::connect(address).await.ok(),

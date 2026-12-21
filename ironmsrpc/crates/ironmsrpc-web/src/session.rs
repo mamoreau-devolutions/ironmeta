@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gloo_net::websocket::futures::WebSocket;
-use ironmsrpc_async::http::HttpStream;
+use ironmsrpc_async::http::{HttpStream, ProxyAuth, ProxyOptions};
 use ironmsrpc_async::{AsyncRpcClient, epm, jmux, np};
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, ConnectorError, Credentials, SspiProvider};
 use ironmsrpc_core::Uuid;
@@ -160,6 +160,57 @@ impl ConnectOptions {
     }
 }
 
+/// An RPC proxy (IIS's `/rpc/rpcproxy.dll`) between the gateway and the server, for
+/// [`RpcSession::connect_http_proxy`].
+#[wasm_bindgen]
+#[derive(Debug, Clone)]
+pub struct RpcProxyOptions {
+    options: ProxyOptions,
+    /// Whether to authenticate to the proxy with the session's credentials (NTLM, or Negotiate: Kerberos through
+    /// the KDC proxy, `HTTP/proxy` as the SPN).
+    authenticate: bool,
+    spn: Option<String>,
+}
+
+#[wasm_bindgen]
+impl RpcProxyOptions {
+    /// The proxy's name (`proxy_host`, its `Host` header) and the server and `ncacn_http` port it should reach
+    /// (`server`, `593`).
+    #[wasm_bindgen(constructor)]
+    pub fn new(proxy_host: String, server: String, port: u16) -> Self {
+        Self {
+            options: ProxyOptions::new(proxy_host, server, port),
+            authenticate: true,
+            spn: None,
+        }
+    }
+
+    /// The proxy's path, `/rpc/rpcproxy.dll` by default.
+    pub fn path(mut self, path: String) -> Self {
+        self.options.path = path;
+        self
+    }
+
+    /// A `Basic ...` `Authorization` header instead of NTLM or Negotiate.
+    pub fn basic(mut self, authorization: String) -> Self {
+        self.options.authorization = Some(authorization);
+        self.authenticate = false;
+        self
+    }
+
+    /// No authentication to the proxy (a proxy that allows anonymous access).
+    pub fn anonymous(mut self) -> Self {
+        self.authenticate = false;
+        self
+    }
+
+    /// The proxy's SPN, `HTTP/{proxy host}` by default.
+    pub fn spn(mut self, spn: String) -> Self {
+        self.spn = Some(spn);
+        self
+    }
+}
+
 /// A JMUX connection to Devolutions Gateway (`wss://gateway/jet/jmux?token=...`): many TCP channels over one
 /// WebSocket, such as the endpoint mapper and then the port it names.
 #[wasm_bindgen]
@@ -311,6 +362,53 @@ impl RpcSession {
         let out_channel = jmux.mux.open(&destination).await.map_err(js_error)?;
         let in_channel = jmux.mux.open(&destination).await.map_err(js_error)?;
         let stream = HttpStream::direct(out_channel, in_channel).await.map_err(js_error)?;
+        let client = AsyncRpcClient::bind(Stream::Http(Box::new(stream)), binder, Some(&FetchNetworkClient))
+            .await
+            .map_err(js_error)?;
+        Ok(Self { client: Some(client) })
+    }
+
+    /// RPC over HTTP v2 through an RPC proxy at `destination` (`tcp://proxy:80`): two channels of the JMUX
+    /// connection, each authenticated to the proxy with the options' credentials unless `proxy` says otherwise,
+    /// then the bind to the server `proxy` names.
+    #[wasm_bindgen(js_name = connectHttpProxy)]
+    pub async fn connect_http_proxy(
+        jmux: &JmuxConnection,
+        destination: String,
+        proxy: RpcProxyOptions,
+        options: ConnectOptions,
+    ) -> Result<RpcSession, JsValue> {
+        let binder = options.binder()?;
+        let credentials = if proxy.authenticate {
+            options.to_credentials().map_err(js_error)?
+        } else {
+            None
+        };
+        let auth = credentials.map(|credentials| {
+            let scheme = if credentials.package == AuthPackage::Ntlm {
+                "NTLM"
+            } else {
+                "Negotiate"
+            };
+            let spn = proxy
+                .spn
+                .clone()
+                .unwrap_or_else(|| format!("HTTP/{}", proxy.options.proxy_host));
+            ProxyAuth {
+                scheme: String::from(scheme),
+                make: Box::new(move || {
+                    let provider =
+                        SspiProvider::new(&credentials, spn.clone(), Arc::new(NoBlockingNetwork))?.for_http();
+                    Ok(Box::new(provider) as Box<dyn ironmsrpc_connector::SecurityProvider>)
+                }),
+                network: Some(&FetchNetworkClient),
+            }
+        });
+        let out_channel = jmux.mux.open(&destination).await.map_err(js_error)?;
+        let in_channel = jmux.mux.open(&destination).await.map_err(js_error)?;
+        let stream = HttpStream::through_proxy(out_channel, in_channel, &proxy.options, auth.as_ref())
+            .await
+            .map_err(js_error)?;
         let client = AsyncRpcClient::bind(Stream::Http(Box::new(stream)), binder, Some(&FetchNetworkClient))
             .await
             .map_err(js_error)?;

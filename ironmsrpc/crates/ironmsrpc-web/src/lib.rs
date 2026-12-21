@@ -7,5 +7,5 @@ mod smb;
 
 pub use dcom::{ComObject, DcomSession};
 pub use network::FetchNetworkClient;
-pub use session::{ConnectOptions, JmuxConnection, RpcSession};
+pub use session::{ConnectOptions, JmuxConnection, RpcProxyOptions, RpcSession};
 pub use smb::SmbConnection;

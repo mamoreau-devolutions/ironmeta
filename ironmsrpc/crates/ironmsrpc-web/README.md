@@ -22,7 +22,10 @@ JMUX connection; `activate(clsid, iid)` returns a `ComObject` with `call`, `call
 `ORPCTHAT`), `queryInterface` and `release`. Call `ping()` at least every 6 minutes while objects are alive. The Node.js tests run it against the
 stand-in's DCOM test server (`dcom_against_the_test_server`) and, with the lab variables, against Windows.
 `RpcSession.connectHttp(jmux, "tcp://server:593", options)` runs RPC over HTTP v2 on two channels of the same
-JMUX connection.
+JMUX connection. `RpcSession.connectHttpProxy(jmux, "tcp://proxy:80", new RpcProxyOptions("proxy", "server", 593),
+options)` goes through an RPC proxy (IIS's `/rpc/rpcproxy.dll`) instead: each channel authenticates to the proxy
+with the options' credentials (NTLM, or Negotiate, whose Kerberos tickets for `HTTP/proxy` come from the KDC proxy
+like the bind's), or `basic(...)` / `anonymous()`; TLS to a proxy on 443 is not done here.
 
 Named pipes (`ncacn_np`): `SmbConnection.connect("wss://gateway/jet/fwd/tcp/...", "server", options)` (or
 `SmbConnection.connectChannel(jmux, "tcp://server:445", "server", options)`) authenticates an SMB session with the
@@ -43,7 +46,9 @@ same client through a `/jet/fwd/tcp` stand-in is in `ironmsrpc-async/tests/clien
 
 `tests/node.rs` runs the WebAssembly build in Node.js, whose `WebSocket` and `fetch` stand in for the browser's,
 against the test server behind ironmsrpc-async's stand-ins for `/jet/fwd/tcp` and `/jet/jmux`: an NTLM bind and
-calls over `/jet/fwd/tcp`, then the endpoint mapper, the port it names and RPC over HTTP over one JMUX WebSocket.
+calls over `/jet/fwd/tcp`, then the endpoint mapper, the port it names, RPC over HTTP direct and through the
+stand-in's RPC proxy over one JMUX WebSocket. With `IRONMSRPC_TEST_RPC_PROXY` (IIS), `IRONMSRPC_TEST_SERVER` and
+the KDC proxy variables, another test goes through IIS with Kerberos to both the proxy and the server.
 Start the stand-ins, export the `IRONMSRPC_WEB_TEST_*` lines they print, and run the tests with
 `wasm-bindgen-test-runner` (the same version as the `wasm-bindgen` crate in `Cargo.lock`):
 

@@ -102,7 +102,8 @@ impl PipeHandler for RpcPipe {
     }
 }
 
-fn config() -> ConnectionConfig {
+/// The users of the stand-in's servers: alice by NTLM, and the service account's Kerberos when it is given.
+fn authenticator() -> Arc<SspiAuthenticator> {
     let mut authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     if let (Some(spn), Some(account), Some(password)) = (
@@ -116,7 +117,11 @@ fn config() -> ConnectionConfig {
         let service = KerberosService::with_password(&spn, realm, account, &password).unwrap();
         authenticator = authenticator.with_kerberos(service);
     }
-    ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator))
+    Arc::new(authenticator)
+}
+
+fn config() -> ConnectionConfig {
+    ConnectionConfig::new(Vec::new()).with_authenticator(authenticator())
 }
 
 #[tokio::main]
@@ -138,9 +143,21 @@ async fn main() {
         .await
         .unwrap();
     dcom.set_endpoint(DCOM_HOST, dcom_server.port());
-    // The JMUX stand-in also reaches IRONMSRPC_TEST_SERVER when it is set, for DCOM against a real server.
+    // An RPC proxy (as IIS's /rpc/rpcproxy.dll) in front of the echo server, authenticating with the same users.
+    let (rpc_proxy, _task) = Server::new(Services::new(vec![Arc::new(Echo)]), config())
+        .spawn_local_rpc_proxy(ironmsrpc_tokio::http::RpcProxyChannels::with_authenticator(
+            authenticator(),
+        ))
+        .await
+        .unwrap();
+    // The JMUX stand-in also reaches IRONMSRPC_TEST_SERVER and IRONMSRPC_TEST_RPC_PROXY when they are set, for DCOM
+    // and RPC over HTTP against real servers.
+    let real_hosts: Vec<String> = ["IRONMSRPC_TEST_SERVER", "IRONMSRPC_TEST_RPC_PROXY"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+        .collect();
     let (jmux, _) = start_jmux_server_routing(
-        std::env::var("IRONMSRPC_TEST_SERVER").ok().filter(|v| !v.is_empty()),
+        Some(real_hosts.join(",")).filter(|hosts| !hosts.is_empty()),
         Some((DCOM_HOST.to_owned(), dcom_server)),
     )
     .await;
@@ -159,6 +176,7 @@ async fn main() {
     println!("IRONMSRPC_WEB_TEST_JMUX=ws://{jmux_gateway}/jet/jmux?token=test");
     println!("IRONMSRPC_WEB_TEST_SERVER=tcp://127.0.0.1:{}", server.port());
     println!("IRONMSRPC_WEB_TEST_HTTP=tcp://127.0.0.1:{}", http.port());
+    println!("IRONMSRPC_WEB_TEST_RPC_PROXY=tcp://127.0.0.1:{}", rpc_proxy.port());
     println!("IRONMSRPC_WEB_TEST_DCOM={DCOM_HOST}");
     println!("IRONMSRPC_WEB_TEST_SMB_FWD=ws://{smb_fwd}/jet/fwd/tcp/00000000-0000-0000-0000-000000000445?token=test");
     println!("IRONMSRPC_WEB_TEST_SMB=tcp://{}", smb.local_addr());
