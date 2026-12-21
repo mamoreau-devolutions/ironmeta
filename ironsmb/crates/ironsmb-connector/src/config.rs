@@ -42,6 +42,10 @@ pub struct ClientConfig {
     pub client_guid: [u8; 16],
     /// Require signed messages even when the server does not.
     pub require_signing: bool,
+    /// Sign every request of an authenticated session, even when neither side requires signing (the default).
+    /// Off, requests are signed only when signing is required ([MS-SMB2] 3.2.4.1.1), as Windows clients do;
+    /// responses that are signed are still verified.
+    pub always_sign: bool,
     pub encryption: EncryptionMode,
     /// Ciphers to offer (3.1.1), most preferred first.
     pub ciphers: Vec<Cipher>,
@@ -60,6 +64,7 @@ impl Default for ClientConfig {
             dialects: Dialect::ALL.to_vec(),
             client_guid,
             require_signing: false,
+            always_sign: true,
             encryption: EncryptionMode::Auto,
             ciphers: Cipher::PREFERENCE.to_vec(),
             signing_algorithms: vec![

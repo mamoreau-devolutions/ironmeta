@@ -181,12 +181,7 @@ impl Client {
             _ => return Err(Error::protocol("SESSION_SETUP ended without a session")),
         };
 
-        let crypto = Arc::new(SessionCrypto {
-            signer: info.keys.as_ref().map(|k| k.signer.clone()),
-            encryption: info.keys.as_ref().and_then(|k| k.client_to_server.clone()),
-            decryption: info.keys.as_ref().and_then(|k| k.server_to_client.clone()),
-            signing_required: info.signing_required,
-        });
+        let crypto = Arc::new(SessionCrypto::from_session(&info));
         self.connection.register_session(info.session_id, Arc::clone(&crypto));
         Ok(Session {
             client: self.clone(),
@@ -261,6 +256,30 @@ where
     {
         Ok(pair) => pair,
         Err(e) => panic!("SSPI task failed: {e}"),
+    }
+}
+
+/// The final response to [`Session::request_raw`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawResponse {
+    pub header: ironsmb_pdu::Header,
+    pub body: ResponseBody,
+    /// `true` when the server encrypted it.
+    pub encrypted: bool,
+}
+
+/// The largest of what a request sends and what its response may carry, for its credit charge.
+fn payload_size(body: &RequestBody) -> usize {
+    let len = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+    match body {
+        RequestBody::Read(r) => len(r.length),
+        RequestBody::Write(w) => w.data.len(),
+        RequestBody::Ioctl(i) => i.input.len().max(len(i.max_output_response)),
+        RequestBody::QueryDirectory(q) => len(q.output_buffer_length),
+        RequestBody::ChangeNotify(c) => len(c.output_buffer_length),
+        RequestBody::QueryInfo(q) => q.input.len().max(len(q.output_buffer_length)),
+        RequestBody::SetInfo(s) => s.buffer.len(),
+        _ => 0,
     }
 }
 
@@ -380,6 +399,30 @@ impl Session {
                 Err(error)
             }
         }
+    }
+
+    /// Sends any request of this session and returns its final response, even an error: what a proxy that
+    /// terminated a client's session forwards (ironsmb-proxy's re-origination).
+    ///
+    /// `tree_id` is 0 for requests outside a tree. The request is encrypted when the session is, or when `encrypt`
+    /// is set (a tree whose TREE_CONNECT response asked for it). The credit charge follows the body's payload.
+    /// Dropping the future cancels the request.
+    pub async fn request_raw(
+        &self,
+        body: RequestBody,
+        tree_id: u32,
+        encrypt: bool,
+        flags: HeaderFlags,
+    ) -> Result<RawResponse> {
+        let payload_size = payload_size(&body);
+        let response = self
+            .send_with_flags(body, tree_id, encrypt, payload_size, flags)
+            .await?;
+        Ok(RawResponse {
+            header: response.header,
+            body: response.body,
+            encrypted: response.encrypted,
+        })
     }
 
     /// Sends a request of this session; after `STATUS_NETWORK_SESSION_EXPIRED`, reauthenticates and sends it
@@ -516,6 +559,7 @@ impl Session {
             encryption: None,
             decryption: None,
             signing_required: true,
+            sign_requests: true,
         };
         let SessionStep::Bound(signer) = client.run_session_setup(setup, Some(&binding), false).await? else {
             return Err(Error::protocol("session binding ended without a channel"));
@@ -526,6 +570,7 @@ impl Session {
             encryption: self.crypto.encryption.clone(),
             decryption: self.crypto.decryption.clone(),
             signing_required: self.crypto.signing_required,
+            sign_requests: true,
         });
         client.connection.share_breaks_with(&self.client.connection);
         client

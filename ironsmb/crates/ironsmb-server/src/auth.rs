@@ -1,4 +1,5 @@
-//! SPNEGO/NTLM acceptor on top of sspi-rs.
+//! SPNEGO/NTLM acceptor on top of sspi-rs: the users of a [`ServerConfig`], also for a proxy that authenticates
+//! clients itself.
 
 use secrecy::ExposeSecret as _;
 use sspi::ntlm::NtlmConfig;
@@ -10,7 +11,7 @@ use sspi::{
 use crate::config::ServerConfig;
 
 /// Outcome of one acceptor step.
-pub(crate) enum AuthStep {
+pub enum AuthStep {
     /// The exchange continues: send the token with `STATUS_MORE_PROCESSING_REQUIRED`.
     Continue(Vec<u8>),
     /// The client is authenticated: send the (possibly empty) token with `STATUS_SUCCESS`.
@@ -21,13 +22,13 @@ pub(crate) enum AuthStep {
     },
 }
 
-pub(crate) struct Acceptor {
+pub struct Acceptor {
     negotiate: Negotiate,
     handle: <Negotiate as SspiImpl>::CredentialsHandle,
 }
 
 impl Acceptor {
-    pub(crate) fn new(config: &ServerConfig) -> sspi::Result<Self> {
+    pub fn new(config: &ServerConfig) -> sspi::Result<Self> {
         // sspi-rs matches the user name and the domain exactly: a user with a domain is registered both as
         // `DOMAIN\user` and as `user`.
         let mut identities = Vec::new();
@@ -68,7 +69,7 @@ impl Acceptor {
         Ok(Self { negotiate, handle })
     }
 
-    pub(crate) fn step(&mut self, token: &[u8]) -> sspi::Result<AuthStep> {
+    pub fn step(&mut self, token: &[u8]) -> sspi::Result<AuthStep> {
         let mut input = [SecurityBuffer::new(token.to_vec(), BufferType::Token)];
         let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
 

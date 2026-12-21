@@ -1624,6 +1624,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironsmb-proxy"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "ironsmb-core",
+ "ironsmb-crypto",
+ "ironsmb-pdu",
+ "ironsmb-server",
+ "ironsmb-tokio",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ironsmb-server"
 version = "0.1.0"
 dependencies = [

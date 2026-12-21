@@ -1,0 +1,209 @@
+//! A [`Filter`] from rules, as a gateway configures one.
+
+use ironsmb_pdu::fscc::{AccessMask, CreateDisposition, CreateOptions};
+use ironsmb_pdu::{Command, RequestBody};
+
+use crate::filter::{Filter, OpaqueFrame, RequestInfo, Verdict, share_name};
+
+/// FSCTLs a client needs on any share: `FSCTL_VALIDATE_NEGOTIATE_INFO`, `FSCTL_DFS_GET_REFERRALS(_EX)`,
+/// `FSCTL_QUERY_NETWORK_INTERFACE_INFO`, and `FSCTL_PIPE_TRANSCEIVE`/`FSCTL_PIPE_WAIT` for named pipes.
+pub const BASELINE_FSCTLS: [u32; 6] = [
+    0x0014_0204,
+    0x0006_0194,
+    0x0006_01B0,
+    0x0014_01FC,
+    0x0011_C017,
+    0x0011_0018,
+];
+
+/// A filter that denies what its rules do not allow.
+///
+/// - Shares: only those allowed by name (`allow_share`, case-insensitive), or any (`allow_any_share`). `IPC$` is a
+///   share like the others: allow it for named pipes.
+/// - Named pipes: when `allow_pipe` was called, only those pipes may be opened on `IPC$`.
+/// - Paths: with `allow_path_prefix`, a CREATE on a disk share must name a path under one of the prefixes.
+/// - `read_only`: denies opening for writing or deleting, creating or overwriting, WRITE and SET_INFO (except on
+///   named pipes).
+/// - Commands: `deny_command` refuses a command outright.
+/// - IOCTLs: when `allow_fsctl` was called, only [`BASELINE_FSCTLS`] and those codes pass.
+/// - Encrypted or compressed frames cannot be inspected: refused (the connection ends) unless `allow_opaque`.
+///   With session encryption (`SMB2_SESSION_FLAG_ENCRYPT_DATA`) every request after SESSION_SETUP is encrypted,
+///   so share and path rules cannot be enforced: terminate and re-originate instead.
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    any_share: bool,
+    shares: Vec<String>,
+    pipes: Option<Vec<String>>,
+    path_prefixes: Option<Vec<String>>,
+    read_only: bool,
+    denied_commands: Vec<Command>,
+    fsctls: Option<Vec<u32>>,
+    allow_opaque: bool,
+}
+
+impl Policy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn allow_share(mut self, share: &str) -> Self {
+        self.shares.push(share.trim_start_matches('\\').to_ascii_lowercase());
+        self
+    }
+
+    pub fn allow_any_share(mut self) -> Self {
+        self.any_share = true;
+        self
+    }
+
+    pub fn allow_pipe(mut self, pipe: &str) -> Self {
+        self.pipes
+            .get_or_insert_with(Vec::new)
+            .push(pipe.trim_start_matches('\\').to_ascii_lowercase());
+        self
+    }
+
+    /// Allows paths under `prefix` (backslashes, relative to the share, case-insensitive): `docs` allows `docs`
+    /// and `docs\a.txt`, not `docs2`. The share root stays reachable, for listing it.
+    pub fn allow_path_prefix(mut self, prefix: &str) -> Self {
+        self.path_prefixes.get_or_insert_with(Vec::new).push(normalize(prefix));
+        self
+    }
+
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    pub fn deny_command(mut self, command: Command) -> Self {
+        self.denied_commands.push(command);
+        self
+    }
+
+    pub fn allow_fsctl(mut self, code: u32) -> Self {
+        self.fsctls.get_or_insert_with(|| BASELINE_FSCTLS.to_vec()).push(code);
+        self
+    }
+
+    pub fn allow_opaque(mut self, allow: bool) -> Self {
+        self.allow_opaque = allow;
+        self
+    }
+
+    fn share_allowed(&self, share: Option<&str>) -> bool {
+        self.any_share || share.is_some_and(|s| self.shares.iter().any(|allowed| *allowed == share_name(s)))
+    }
+
+    fn path_allowed(&self, path: &str) -> bool {
+        let Some(prefixes) = &self.path_prefixes else {
+            return true;
+        };
+        let path = normalize(path);
+        path.is_empty()
+            || prefixes
+                .iter()
+                .any(|p| path == *p || path.strip_prefix(p.as_str()).is_some_and(|rest| rest.starts_with('\\')))
+    }
+
+    fn decide(&self, request: &RequestInfo) -> Result<(), &'static str> {
+        if self.denied_commands.contains(&request.command) {
+            return Err("command denied");
+        }
+        let Some(body) = &request.body else {
+            return Err("request not understood");
+        };
+        let ipc = request.share_name().as_deref() == Some("ipc$");
+        match body {
+            RequestBody::Negotiate(_)
+            | RequestBody::SessionSetup(_)
+            | RequestBody::Logoff
+            | RequestBody::Echo
+            | RequestBody::Cancel
+            | RequestBody::TreeDisconnect
+            | RequestBody::OplockBreak(_) => return Ok(()),
+            RequestBody::TreeConnect(tc) => {
+                return if self.share_allowed(Some(&tc.path)) {
+                    Ok(())
+                } else {
+                    Err("share not allowed")
+                };
+            }
+            _ => {}
+        }
+        if !self.share_allowed(request.share.as_deref()) {
+            return Err("share not allowed");
+        }
+        match body {
+            RequestBody::Create(create) if ipc => {
+                if let Some(pipes) = &self.pipes
+                    && !pipes.contains(&normalize(&create.name))
+                {
+                    return Err("pipe not allowed");
+                }
+            }
+            RequestBody::Create(create) => {
+                if !self.path_allowed(&create.name) {
+                    return Err("path not allowed");
+                }
+                if self.read_only && writes(create.desired_access, create.create_disposition, create.create_options) {
+                    return Err("read-only");
+                }
+            }
+            RequestBody::Write(_) | RequestBody::SetInfo(_) if self.read_only && !ipc => return Err("read-only"),
+            RequestBody::Ioctl(ioctl) => {
+                if let Some(codes) = &self.fsctls
+                    && !codes.contains(&ioctl.ctl_code)
+                {
+                    return Err("FSCTL not allowed");
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn normalize(path: &str) -> String {
+    path.replace('/', "\\").trim_matches('\\').to_ascii_lowercase()
+}
+
+/// Whether a CREATE may change the file system.
+fn writes(access: AccessMask, disposition: CreateDisposition, options: CreateOptions) -> bool {
+    let write = AccessMask::FILE_WRITE_DATA
+        | AccessMask::FILE_APPEND_DATA
+        | AccessMask::FILE_WRITE_EA
+        | AccessMask::FILE_WRITE_ATTRIBUTES
+        | AccessMask::FILE_DELETE_CHILD
+        | AccessMask::DELETE
+        | AccessMask::WRITE_DAC
+        | AccessMask::WRITE_OWNER
+        | AccessMask::GENERIC_WRITE
+        | AccessMask::GENERIC_ALL
+        | AccessMask::MAXIMUM_ALLOWED;
+    access.intersects(write)
+        || disposition != CreateDisposition::OPEN
+        || options.contains(CreateOptions::DELETE_ON_CLOSE)
+}
+
+impl Filter for Policy {
+    fn on_request(&mut self, request: &RequestInfo) -> Verdict {
+        match self.decide(request) {
+            Ok(()) => Verdict::Allow,
+            Err(reason) => {
+                tracing::info!(
+                    command = ?request.command,
+                    share = request.share.as_deref(),
+                    path = request.path.as_deref(),
+                    reason,
+                    "request denied by the policy"
+                );
+                Verdict::deny()
+            }
+        }
+    }
+
+    fn on_opaque(&mut self, frame: &OpaqueFrame) -> bool {
+        let _ = frame;
+        self.allow_opaque
+    }
+}

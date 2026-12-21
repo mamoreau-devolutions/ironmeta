@@ -1,0 +1,381 @@
+//! A client, the proxy and the test server, each on its own ephemeral port.
+
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ironsmb_proxy::{
+    Filter, InboundConfig, Policy, Relay, RequestInfo, Verdict, Visibility, ntlm_users, relay_streams, reoriginate,
+};
+use ironsmb_server::{Server, ServerConfig, ServerHandle, Share, User};
+use ironsmb_tokio::connector::SspiPackage;
+use ironsmb_tokio::pdu::{NtStatus, RequestBody};
+use ironsmb_tokio::{Client, ClientConfig, Credentials, Error, Session};
+use tempfile::TempDir;
+use tokio::net::{TcpListener, TcpStream};
+
+const SERVER_USER: &str = "alice";
+const SERVER_PASSWORD: &str = "Wonderland-2026";
+const PROXY_USER: &str = "bob";
+const PROXY_PASSWORD: &str = "Builder-2026";
+
+struct Backend {
+    data: TempDir,
+    _other: TempDir,
+    handle: ServerHandle,
+}
+
+async fn backend(customize: impl FnOnce(ServerConfig) -> ServerConfig) -> Backend {
+    let data = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    std::fs::create_dir(data.path().join("docs")).unwrap();
+    std::fs::write(data.path().join("docs").join("real.txt"), b"the real file").unwrap();
+    std::fs::write(data.path().join("secret.txt"), b"secret").unwrap();
+    let config = ServerConfig::default()
+        .with_user(User::new(SERVER_USER, SERVER_PASSWORD))
+        .with_share(Share::new("data", data.path()))
+        .with_share(Share::new("other", other.path()));
+    let server = Server::bind("127.0.0.1:0", customize(config)).await.unwrap();
+    Backend {
+        data,
+        _other: other,
+        handle: server.spawn(),
+    }
+}
+
+fn credentials(user: &str, password: &str) -> Credentials {
+    Credentials::new(user, password).with_package(SspiPackage::Ntlm)
+}
+
+async fn open_session(
+    addr: SocketAddr,
+    config: ClientConfig,
+    user: &str,
+    password: &str,
+) -> ironsmb_tokio::Result<Session> {
+    let client = Client::connect(addr, "127.0.0.1", config).await?;
+    client.authenticate(&credentials(user, password)).await
+}
+
+/// A relay proxy for one connection; the filter comes back through the join handle.
+async fn relay_proxy<F: Filter + 'static>(
+    server: SocketAddr,
+    filter: F,
+) -> (SocketAddr, tokio::task::JoinHandle<Option<F>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let upstream = TcpStream::connect(server).await.unwrap();
+        relay_streams(client, upstream, Relay::new(filter))
+            .await
+            .ok()
+            .map(Relay::into_filter)
+    });
+    (addr, task)
+}
+
+fn unsigned() -> ClientConfig {
+    ClientConfig {
+        require_signing: false,
+        always_sign: false,
+        ..ClientConfig::default()
+    }
+}
+
+fn status(error: &Error) -> Option<NtStatus> {
+    match error {
+        Error::Status { status, .. } => Some(*status),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn relay_enforces_a_policy_on_unsigned_sessions() {
+    let backend = backend(|c| ServerConfig {
+        require_signing: false,
+        ..c
+    })
+    .await;
+    let policy = Policy::new().allow_share("data").read_only();
+    let (proxy, task) = relay_proxy(backend.handle.local_addr(), policy).await;
+
+    let session = open_session(proxy, unsigned(), SERVER_USER, SERVER_PASSWORD)
+        .await
+        .unwrap();
+    let error = session.tree_connect("other").await.unwrap_err();
+    assert_eq!(status(&error), Some(NtStatus::ACCESS_DENIED), "{error}");
+
+    let tree = session.tree_connect("data").await.unwrap();
+    assert_eq!(tree.read_file(r"docs\real.txt").await.unwrap(), b"the real file");
+    // Many denials: each one goes to the server as an ECHO, so the credits stay in step.
+    for i in 0..300 {
+        let error = tree.write_file(&format!("new-{i}.txt"), b"x").await.unwrap_err();
+        assert_eq!(status(&error), Some(NtStatus::ACCESS_DENIED), "{error}");
+    }
+    let error = tree.remove_file("secret.txt").await.unwrap_err();
+    assert_eq!(status(&error), Some(NtStatus::ACCESS_DENIED), "{error}");
+    assert_eq!(tree.read_file("secret.txt").await.unwrap(), b"secret");
+    assert!(!backend.data.path().join("new-0.txt").exists());
+    let names: Vec<String> = tree
+        .list_directory("docs")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.file_name)
+        .collect();
+    assert!(names.contains(&"real.txt".to_owned()), "{names:?}");
+    session.logoff().await.unwrap();
+    drop(tree);
+    task.await.unwrap();
+    backend.handle.shutdown().await;
+}
+
+/// Opens `docs\alias.txt` as `docs\real.txt`, and counts what it saw.
+#[derive(Default)]
+struct Alias {
+    seen: Arc<AtomicUsize>,
+}
+
+impl Filter for Alias {
+    fn on_request(&mut self, request: &RequestInfo) -> Verdict {
+        self.seen.fetch_add(1, Ordering::Relaxed);
+        match &request.body {
+            Some(RequestBody::Create(create)) if create.name.eq_ignore_ascii_case(r"docs\alias.txt") => {
+                assert_ne!(request.visibility, Visibility::Signed);
+                let mut create = create.clone();
+                create.name = r"docs\real.txt".to_owned();
+                Verdict::Rewrite(RequestBody::Create(create))
+            }
+            _ => Verdict::Allow,
+        }
+    }
+}
+
+#[tokio::test]
+async fn relay_rewrites_unsigned_requests() {
+    let backend = backend(|c| ServerConfig {
+        require_signing: false,
+        ..c
+    })
+    .await;
+    let seen = Arc::new(AtomicUsize::new(0));
+    let (proxy, task) = relay_proxy(
+        backend.handle.local_addr(),
+        Alias {
+            seen: Arc::clone(&seen),
+        },
+    )
+    .await;
+    let session = open_session(proxy, unsigned(), SERVER_USER, SERVER_PASSWORD)
+        .await
+        .unwrap();
+    let tree = session.tree_connect("data").await.unwrap();
+    assert_eq!(tree.read_file(r"docs\alias.txt").await.unwrap(), b"the real file");
+    session.logoff().await.unwrap();
+    drop(tree);
+    task.await.unwrap();
+    assert!(seen.load(Ordering::Relaxed) > 4);
+    backend.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_closes_on_a_denied_signed_request() {
+    let backend = backend(|c| c).await;
+    let (proxy, task) = relay_proxy(
+        backend.handle.local_addr(),
+        Policy::new().allow_share("data").read_only(),
+    )
+    .await;
+    let session = open_session(proxy, ClientConfig::default(), SERVER_USER, SERVER_PASSWORD)
+        .await
+        .unwrap();
+    let tree = session.tree_connect("data").await.unwrap();
+    // Signed requests are read and allowed as they are.
+    assert_eq!(tree.read_file(r"docs\real.txt").await.unwrap(), b"the real file");
+    // Denying one cannot be answered with a signed error: the connection ends.
+    let error = tree.write_file("new.txt", b"x").await.unwrap_err();
+    assert_ne!(status(&error), Some(NtStatus::ACCESS_DENIED), "{error}");
+    assert!(tree.read_file(r"docs\real.txt").await.is_err());
+    assert!(task.await.unwrap().is_some());
+    assert!(!backend.data.path().join("new.txt").exists());
+    backend.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_refuses_encrypted_sessions_unless_allowed() {
+    let backend = backend(|c| ServerConfig {
+        encrypt_sessions: true,
+        ..c
+    })
+    .await;
+    let server = backend.handle.local_addr();
+
+    let (proxy, task) = relay_proxy(server, Policy::new().allow_share("data")).await;
+    let session = open_session(proxy, ClientConfig::default(), SERVER_USER, SERVER_PASSWORD)
+        .await
+        .unwrap();
+    assert!(session.tree_connect("data").await.is_err());
+    task.await.unwrap();
+
+    let (proxy, task) = relay_proxy(server, Policy::new().allow_share("data").allow_opaque(true)).await;
+    let session = open_session(proxy, ClientConfig::default(), SERVER_USER, SERVER_PASSWORD)
+        .await
+        .unwrap();
+    let tree = session.tree_connect("data").await.unwrap();
+    assert_eq!(tree.read_file(r"docs\real.txt").await.unwrap(), b"the real file");
+    session.logoff().await.unwrap();
+    drop(tree);
+    task.await.unwrap();
+    backend.handle.shutdown().await;
+}
+
+/// A terminating proxy for one connection: clients authenticate as the proxy's user, the proxy as the server's.
+async fn terminating_proxy<F: Filter + 'static>(
+    server: SocketAddr,
+    inbound: InboundConfig,
+    filter: F,
+) -> (SocketAddr, tokio::task::JoinHandle<F>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let inbound = Arc::new(inbound);
+    let task = tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        // Credential injection: the proxy's own session to the server, encrypted.
+        let config = ClientConfig {
+            encryption: ironsmb_tokio::EncryptionMode::Required,
+            ..ClientConfig::default()
+        };
+        let outbound = open_session(server, config, SERVER_USER, SERVER_PASSWORD)
+            .await
+            .unwrap();
+        reoriginate(client, outbound, inbound, filter).await.unwrap()
+    });
+    (addr, task)
+}
+
+fn inbound() -> InboundConfig {
+    InboundConfig::new(ntlm_users(vec![User::new(PROXY_USER, PROXY_PASSWORD)], "PROXY"))
+}
+
+#[tokio::test]
+async fn reoriginate_injects_credentials_and_filters_encrypted_sessions() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_share("data").allow_path_prefix("docs");
+    let (proxy, task) = terminating_proxy(
+        backend.handle.local_addr(),
+        inbound().with_encrypted_sessions(true),
+        policy,
+    )
+    .await;
+
+    // The client knows only the proxy's account.
+    let session = open_session(proxy, ClientConfig::default(), PROXY_USER, PROXY_PASSWORD)
+        .await
+        .unwrap();
+    assert!(session.is_encrypted());
+    let error = session.tree_connect("other").await.unwrap_err();
+    assert_eq!(status(&error), Some(NtStatus::ACCESS_DENIED), "{error}");
+    let tree = session.tree_connect("data").await.unwrap();
+    assert_eq!(tree.read_file(r"docs\real.txt").await.unwrap(), b"the real file");
+
+    // Denials leave the connection up: the proxy answers them itself.
+    let error = tree.read_file("secret.txt").await.unwrap_err();
+    assert_eq!(status(&error), Some(NtStatus::ACCESS_DENIED), "{error}");
+    let big: Vec<u8> = (0..3 * 1024 * 1024).map(|i: u32| (i % 251) as u8).collect();
+    tree.write_file(r"docs\big.bin", &big).await.unwrap();
+    assert_eq!(tree.read_file(r"docs\big.bin").await.unwrap(), big);
+    assert_eq!(
+        std::fs::read(backend.data.path().join("docs").join("big.bin")).unwrap(),
+        big
+    );
+    let names: Vec<String> = tree
+        .list_directory("docs")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.file_name)
+        .collect();
+    assert!(names.contains(&"big.bin".to_owned()), "{names:?}");
+    tree.remove_file(r"docs\big.bin").await.unwrap();
+    session.logoff().await.unwrap();
+    drop(tree);
+    task.await.unwrap();
+    backend.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn reoriginate_rejects_unknown_users() {
+    let backend = backend(|c| c).await;
+    let (proxy, task) =
+        terminating_proxy(backend.handle.local_addr(), inbound(), Policy::new().allow_any_share()).await;
+    // The server's own account is not one of the proxy's.
+    let error = open_session(proxy, ClientConfig::default(), SERVER_USER, SERVER_PASSWORD)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("LOGON_FAILURE"), "{error}");
+    task.abort();
+    backend.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn reoriginate_serves_every_dialect() {
+    let backend = backend(|c| c).await;
+    for dialect in ironsmb_tokio::pdu::Dialect::ALL {
+        let (proxy, task) =
+            terminating_proxy(backend.handle.local_addr(), inbound(), Policy::new().allow_any_share()).await;
+        let config = ClientConfig::default().with_dialect_range(dialect, dialect);
+        let session = open_session(proxy, config, PROXY_USER, PROXY_PASSWORD).await.unwrap();
+        assert_eq!(session.client().dialect(), dialect);
+        let tree = session.tree_connect("data").await.unwrap();
+        assert_eq!(
+            tree.read_file(r"docs\real.txt").await.unwrap(),
+            b"the real file",
+            "{dialect:?}"
+        );
+        session.logoff().await.unwrap();
+        drop(tree);
+        task.await.unwrap();
+    }
+    backend.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn reoriginate_goes_async_and_cancels() {
+    use ironsmb_tokio::pdu::CompletionFilter;
+
+    let backend = backend(|c| c).await;
+    let (proxy, task) =
+        terminating_proxy(backend.handle.local_addr(), inbound(), Policy::new().allow_any_share()).await;
+    let session = open_session(proxy, ClientConfig::default(), PROXY_USER, PROXY_PASSWORD)
+        .await
+        .unwrap();
+    let tree = session.tree_connect("data").await.unwrap();
+
+    // A change notification outlasts the interim delay: the client gets STATUS_PENDING, then the changes.
+    let watcher = tree.watch("docs", CompletionFilter::FILE_NAME, false).await.unwrap();
+    let writer = tree.clone();
+    let changes = tokio::join!(watcher.next(), async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        writer.write_file(r"docs\new.txt", b"new").await.unwrap();
+    })
+    .0
+    .unwrap();
+    assert!(
+        changes.changes.iter().any(|c| c.file_name == "new.txt"),
+        "{:?}",
+        changes.changes
+    );
+
+    // Dropping a pending notification cancels it, through the proxy to the server; the session goes on.
+    let pending = tokio::time::timeout(std::time::Duration::from_millis(800), watcher.next()).await;
+    assert!(pending.is_err());
+    watcher.close().await.unwrap();
+    assert_eq!(tree.read_file(r"docs\new.txt").await.unwrap(), b"new");
+    session.logoff().await.unwrap();
+    drop(tree);
+    task.await.unwrap();
+    backend.handle.shutdown().await;
+}

@@ -25,9 +25,16 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 - **Runtime-agnostic client** (`ironsmb-async`): the same protocol code over `futures` I/O, with no spawn, timers
   or blocking threads, for any executor and for WebAssembly; files and named pipes (`transact`, and the pipe as
   an `AsyncRead + AsyncWrite` stream for DCE/RPC)
+- **Proxy building blocks** (`ironsmb-proxy`): a sans-I/O relay that follows trees and opens and applies a
+  per-request filter (allow, deny, rewrite by command, share, path, create options, FSCTL), with a rule-based
+  `Policy` and a Tokio driver over two caller-provided streams; and a terminate-and-reoriginate mode that
+  authenticates the client to the proxy and makes each request again on the proxy's own session (credential
+  injection), seeing every request in the clear whatever the signing and encryption
 - **Client**: concurrent requests on one connection, credit management, multi-credit (large MTU) reads and
   writes, pipelined transfers, compound responses, interim `STATUS_PENDING` responses; open, read, write,
-  list (with wildcards), stat, rename, delete, truncate, flush, query and set information, FSCTLs
+  list (with wildcards), stat, rename, delete, truncate, flush, query and set information, FSCTLs; any request
+  as it is (`Session::request_raw`); requests of an authenticated session are signed even when neither side
+  requires it, unless `ClientConfig::always_sign` is off (then only when required, as Windows clients do)
 - **Sessions**: reauthentication when the server reports `STATUS_NETWORK_SESSION_EXPIRED` (the failed request
   is sent again), or on demand with the same or new credentials
 - **Locks and cancel**: byte-range locks (shared or exclusive, blocking or not); dropping a request future,
@@ -58,6 +65,7 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 | [`ironsmb-connector`](crates/ironsmb-connector) | Sans-I/O NEGOTIATE and SESSION_SETUP state machines, configuration, SSPI |
 | [`ironsmb-tokio`](crates/ironsmb-tokio) | Asynchronous client on Tokio, KDC proxy client |
 | [`ironsmb-async`](crates/ironsmb-async) | Runtime-agnostic client over `futures` I/O (any executor, WebAssembly) |
+| [`ironsmb-proxy`](crates/ironsmb-proxy) | Proxy building blocks: filtering relay, terminate and re-originate |
 | [`ironsmb`](crates/ironsmb) | Meta crate re-exporting the above |
 | [`ironsmb-server`](crates/ironsmb-server) | Directory-backed SMB2/SMB3 server for end-to-end testing |
 | [`ironsmb-cli`](crates/ironsmb-cli) | Command-line client |

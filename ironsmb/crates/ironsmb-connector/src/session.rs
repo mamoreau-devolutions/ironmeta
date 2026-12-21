@@ -24,6 +24,8 @@ pub struct SessionInfo {
     pub keys: Option<SessionKeys>,
     /// The server or the client requires signed messages.
     pub signing_required: bool,
+    /// Requests are signed: signing is required, or the client always signs.
+    pub sign_requests: bool,
     /// Every message of the session must be encrypted.
     pub encrypt_data: bool,
 }
@@ -358,6 +360,7 @@ impl SessionSetup {
             session_id: self.session_id,
             flags,
             signing_required: self.info.require_signing && !unauthenticated,
+            sign_requests: keys.is_some() && (self.info.require_signing || self.info.always_sign),
             encrypt_data,
             keys,
         }))

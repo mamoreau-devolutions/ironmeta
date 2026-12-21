@@ -1,0 +1,337 @@
+//! The Tokio driver of the terminate-and-reoriginate mode.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use ironsmb_pdu::{
+    Command, CreateContext, FileId, Header, HeaderFlags, NtStatus, RequestBody, ResponseBody, ShareFlags,
+    fscc::OplockLevel,
+};
+use ironsmb_tokio::Session;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
+use tokio::sync::mpsc;
+use tokio::task::{AbortHandle, JoinSet};
+
+use crate::driver::{ProxyError, write_frames};
+use crate::filter::{Filter, RequestInfo, Verdict, Visibility, request_file_id, set_request_file_id};
+use crate::relay::FrameReader;
+use crate::terminate::{Call, Event, InboundConfig, Terminator};
+
+/// How long a call may take before the client gets an interim response: clients time out requests that neither
+/// complete nor go async.
+const INTERIM_DELAY: Duration = Duration::from_millis(500);
+
+/// Create contexts that tie an open to the client's connection: oplock-free re-origination drops them.
+const DROPPED_CONTEXTS: [&[u8]; 5] = [b"RqLs", b"DHnQ", b"DH2Q", b"DHnC", b"DH2C"];
+
+#[derive(Debug, Default)]
+struct Tracker {
+    /// Share path and encryption of each tree.
+    trees: HashMap<u32, (String, bool)>,
+    /// Share and path of each open.
+    opens: HashMap<FileId, (Option<String>, String)>,
+}
+
+struct InFlight {
+    call: Call,
+    abort: AbortHandle,
+    async_id: Arc<Mutex<Option<u64>>>,
+}
+
+type Shared<T> = Arc<Mutex<T>>;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Terminates a client's connection on the proxy and makes each request again on `outbound`, a session the proxy
+/// set up to the server with its own credentials (credential injection). Runs until the client closes the
+/// connection; returns the filter.
+///
+/// The client negotiates with and authenticates to the proxy ([`InboundConfig`]); the filter sees every request
+/// in the clear ([`Visibility::Terminated`]) and may deny or rewrite any of them. Opens are made without oplocks,
+/// leases or durable handles, which belong to a connection the client does not have.
+pub async fn reoriginate<C, F>(
+    client: C,
+    outbound: Session,
+    inbound: Arc<InboundConfig>,
+    filter: F,
+) -> Result<F, ProxyError>
+where
+    C: AsyncRead + AsyncWrite + Send + 'static,
+    F: Filter + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(client);
+    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            write_frames(&mut writer, vec![frame]).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    });
+
+    let terminator = Arc::new(Mutex::new(Terminator::new(inbound)));
+    let filter = Arc::new(Mutex::new(filter));
+    let tracker: Shared<Tracker> = Arc::default();
+    let in_flight: Shared<HashMap<u64, InFlight>> = Arc::default();
+    let mut tasks = JoinSet::new();
+    let mut frames = FrameReader::new();
+    let mut buf = vec![0u8; 64 * 1024];
+
+    let result = 'outer: loop {
+        // Reap finished calls.
+        while let Some(done) = tasks.try_join_next() {
+            if let Err(e) = done
+                && e.is_panic()
+            {
+                break 'outer Err(ProxyError::Protocol("a call panicked".to_owned()));
+            }
+        }
+        let n = match reader.read(&mut buf).await {
+            Ok(0) => break Ok(()),
+            Ok(n) => n,
+            Err(e) => break Err(e.into()),
+        };
+        frames.push(&buf[..n]);
+        loop {
+            let frame = match frames.next_frame() {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(e) => break 'outer Err(e.into()),
+            };
+            let events = lock(&terminator).receive(&frame);
+            for event in events {
+                match event {
+                    Event::Send(frame) => {
+                        let _ = tx.send(frame);
+                    }
+                    Event::Close(reason) => {
+                        tracing::debug!(reason, "closing the client connection");
+                        break 'outer Ok(());
+                    }
+                    Event::Cancel { message_id, async_id } => {
+                        let found = {
+                            let mut in_flight = lock(&in_flight);
+                            let key = in_flight
+                                .iter()
+                                .find(|(id, f)| match async_id {
+                                    Some(a) => *lock(&f.async_id) == Some(a),
+                                    None => **id == message_id,
+                                })
+                                .map(|(id, _)| *id);
+                            key.and_then(|k| in_flight.remove(&k))
+                        };
+                        if let Some(flight) = found {
+                            flight.abort.abort();
+                            let async_id = *lock(&flight.async_id);
+                            if let Ok(frame) =
+                                lock(&terminator).respond_error(&flight.call, NtStatus::CANCELLED, async_id)
+                            {
+                                let _ = tx.send(frame);
+                            }
+                        }
+                    }
+                    Event::Calls(calls) => {
+                        let groups: Vec<Vec<Call>> = if calls.iter().any(|c| c.related) {
+                            vec![calls]
+                        } else {
+                            calls.into_iter().map(|c| vec![c]).collect()
+                        };
+                        for group in groups {
+                            let ids: Vec<(u64, Call)> =
+                                group.iter().map(|c| (c.header.message_id, c.clone())).collect();
+                            let async_ids: Vec<Arc<Mutex<Option<u64>>>> = ids.iter().map(|_| Arc::default()).collect();
+                            let context = CallContext {
+                                outbound: outbound.clone(),
+                                terminator: Arc::clone(&terminator),
+                                filter: Arc::clone(&filter),
+                                tracker: Arc::clone(&tracker),
+                                in_flight: Arc::clone(&in_flight),
+                                tx: tx.clone(),
+                            };
+                            let task_async_ids = async_ids.clone();
+                            // Registered before the task can finish: it removes its calls when they complete.
+                            let mut in_flight = lock(&in_flight);
+                            let abort = tasks.spawn(async move { context.run(group, task_async_ids).await });
+                            for ((message_id, call), async_id) in ids.into_iter().zip(async_ids) {
+                                in_flight.insert(
+                                    message_id,
+                                    InFlight {
+                                        call,
+                                        abort: abort.clone(),
+                                        async_id,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    tasks.abort_all();
+    drop(tx);
+    let _ = writer_task.await;
+    let filter = Arc::try_unwrap(filter)
+        .map_err(|_| ProxyError::Protocol("the filter is still in use".to_owned()))?
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    result.map(|()| filter)
+}
+
+struct CallContext<F> {
+    outbound: Session,
+    terminator: Shared<Terminator>,
+    filter: Shared<F>,
+    tracker: Shared<Tracker>,
+    in_flight: Shared<HashMap<u64, InFlight>>,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl<F: Filter> CallContext<F> {
+    /// Makes the calls of a group in order; a related call uses the handle the previous one opened.
+    async fn run(self, calls: Vec<Call>, async_ids: Vec<Arc<Mutex<Option<u64>>>>) {
+        let mut previous_file: Option<FileId> = None;
+        let mut previous_failed: Option<NtStatus> = None;
+        for (mut call, async_id) in calls.into_iter().zip(async_ids) {
+            let message_id = call.header.message_id;
+            if call.related {
+                if let Some(status) = previous_failed {
+                    self.finish(&call, Err(status), None);
+                    continue;
+                }
+                if request_file_id(&call.body) == Some(FileId::RELATED)
+                    && let Some(file_id) = previous_file
+                {
+                    set_request_file_id(&mut call.body, file_id);
+                }
+            }
+            let result = self.call(&call, &async_id).await;
+            if lock(&self.in_flight).remove(&message_id).is_none() {
+                // Cancelled meanwhile: the client already has its answer.
+                continue;
+            }
+            match &result {
+                Ok((_, ResponseBody::Create(create))) => previous_file = Some(create.file_id),
+                Ok((header, _)) if header.status.is_error() => previous_failed = Some(header.status),
+                Err(status) => previous_failed = Some(*status),
+                _ => {}
+            }
+            let async_id = *lock(&async_id);
+            self.finish(&call, result, async_id);
+        }
+    }
+
+    fn finish(&self, call: &Call, result: Result<(Header, ResponseBody), NtStatus>, async_id: Option<u64>) {
+        let mut terminator = lock(&self.terminator);
+        let frame = match result {
+            Ok((header, body)) => terminator.respond(call, header.status, header.tree_id, body, async_id),
+            Err(status) => terminator.respond_error(call, status, async_id),
+        };
+        match frame {
+            Ok(frame) => {
+                let _ = self.tx.send(frame);
+            }
+            Err(reason) => tracing::warn!(reason, "cannot answer the client"),
+        }
+    }
+
+    fn describe(&self, call: &Call) -> RequestInfo {
+        let tracker = lock(&self.tracker);
+        let file_id = request_file_id(&call.body);
+        let open = file_id.and_then(|id| tracker.opens.get(&id));
+        let share = match &call.body {
+            RequestBody::TreeConnect(tc) => Some(tc.path.clone()),
+            _ => tracker
+                .trees
+                .get(&call.header.tree_id)
+                .map(|(share, _)| share.clone())
+                .or_else(|| open.and_then(|o| o.0.clone())),
+        };
+        let path = match &call.body {
+            RequestBody::Create(create) => Some(create.name.clone()),
+            _ => open.map(|o| o.1.clone()),
+        };
+        RequestInfo {
+            command: call.body.command(),
+            message_id: call.header.message_id,
+            session_id: call.header.session_id,
+            tree_id: call.header.tree_id,
+            share,
+            path,
+            file_id,
+            visibility: Visibility::Terminated,
+            body: Some(call.body.clone()),
+        }
+    }
+
+    async fn call(&self, call: &Call, async_id: &Mutex<Option<u64>>) -> Result<(Header, ResponseBody), NtStatus> {
+        let info = self.describe(call);
+        let verdict = lock(&self.filter).on_request(&info);
+        let mut body = match verdict {
+            Verdict::Allow => call.body.clone(),
+            Verdict::Rewrite(body) => body,
+            Verdict::Deny(status) => return Err(status),
+        };
+        if let RequestBody::Create(create) = &mut body {
+            create.requested_oplock_level = OplockLevel::NONE;
+            create
+                .contexts
+                .retain(|c: &CreateContext| !DROPPED_CONTEXTS.contains(&c.name.as_slice()));
+        }
+        let tree_id = call.header.tree_id;
+        let encrypt = lock(&self.tracker).trees.get(&tree_id).is_some_and(|t| t.1);
+        let flags = call.header.flags & HeaderFlags::DFS_OPERATIONS;
+        let request = self.outbound.request_raw(body, tree_id, encrypt, flags);
+        tokio::pin!(request);
+        let response = tokio::select! {
+            response = &mut request => response,
+            () = tokio::time::sleep(INTERIM_DELAY) => {
+                let interim = lock(&self.terminator).interim(call);
+                if let Ok((id, frame)) = interim {
+                    *lock(async_id) = Some(id);
+                    let _ = self.tx.send(frame);
+                }
+                request.await
+            }
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::debug!(%error, "the outbound request failed");
+                return Err(NtStatus::UNEXPECTED_NETWORK_ERROR);
+            }
+        };
+        self.learn(&info, &response.header, &response.body);
+        lock(&self.filter).on_response(&info, response.header.status);
+        Ok((response.header, response.body))
+    }
+
+    fn learn(&self, request: &RequestInfo, header: &Header, body: &ResponseBody) {
+        let mut tracker = lock(&self.tracker);
+        match (request.command, body) {
+            (Command::TreeConnect, ResponseBody::TreeConnect(tc)) => {
+                let encrypt = tc.share_flags.contains(ShareFlags::ENCRYPT_DATA);
+                tracker
+                    .trees
+                    .insert(header.tree_id, (request.share.clone().unwrap_or_default(), encrypt));
+            }
+            (Command::TreeDisconnect, _) => {
+                tracker.trees.remove(&request.tree_id);
+            }
+            (Command::Create, ResponseBody::Create(create)) => {
+                tracker.opens.insert(
+                    create.file_id,
+                    (request.share.clone(), request.path.clone().unwrap_or_default()),
+                );
+            }
+            (Command::Close, _) => {
+                if let Some(file_id) = request.file_id {
+                    tracker.opens.remove(&file_id);
+                }
+            }
+            _ => {}
+        }
+    }
+}

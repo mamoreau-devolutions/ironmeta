@@ -10,6 +10,7 @@ ironsmb-cli ──► ironsmb (meta) ──► ironsmb-tokio ──► ironsmb-c
                                    (futures I/O, no runtime)
 
 ironsmb-server ──► ironsmb-crypto, ironsmb-pdu, sspi-rs        (test server)
+ironsmb-proxy ──► ironsmb-pdu, ironsmb-crypto; tokio driver ──► ironsmb-tokio, ironsmb-server (inbound NTLM)
 ironsmb-testsuite ──► ironsmb-tokio + ironsmb-server
 ```
 
@@ -112,6 +113,18 @@ queue their frame under it, so they leave in order; a request short of credits w
 dropped request queues its CANCEL; a dropped `File` queues its CLOSE without waiting. Nothing spawns, sleeps or
 blocks, so the client runs on any executor and in a browser (`Connection::new_local` for a stream that is not
 `Send`). `Pipe` adapts a named pipe to `AsyncRead + AsyncWrite` with one READ or WRITE per call.
+
+## ironsmb-proxy
+
+`Relay` is sans I/O: frames in, frames out (`Output`), with the trees, opens and pending requests it saw, so a
+`Filter` gets the share and path of each request. A denied request that is not signed goes to the server as an
+ECHO with the same message ID and credit charge, and its response becomes the client's error response, so both
+sides keep one message sequence and one credit count; a denied signed request ends the connection, since only the
+two endpoints can sign. `Terminator` is the client side of a terminated connection, sans I/O too: it negotiates,
+authenticates (an `Authenticator`), verifies, decrypts, signs and encrypts, and yields the other requests as
+`Call`s that `reoriginate` makes again with `Session::request_raw` of ironsmb-tokio, one task per call (one per
+related chain), with an interim response after half a second. See the crate's README for what a relay sees at
+each protection level.
 
 ## ironsmb-server
 

@@ -30,6 +30,8 @@ pub struct ConnectionInfo {
     pub preauth: PreauthHash,
     /// Signing is required by the client or the server.
     pub require_signing: bool,
+    /// The client signs requests even when signing is not required ([`ClientConfig::always_sign`]).
+    pub always_sign: bool,
     pub encryption: EncryptionMode,
     // What the client sent, for FSCTL_VALIDATE_NEGOTIATE_INFO.
     pub client_guid: [u8; 16],
@@ -247,6 +249,7 @@ impl Negotiator {
             signing_algorithm: SigningAlgorithm::for_dialect(dialect, signing_id),
             preauth: self.preauth,
             require_signing: self.config.require_signing || security_mode.contains(SecurityMode::SIGNING_REQUIRED),
+            always_sign: self.config.always_sign,
             encryption: self.config.encryption,
             client_guid: self.request.client_guid,
             client_security_mode: self.request.security_mode,

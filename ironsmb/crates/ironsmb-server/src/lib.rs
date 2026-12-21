@@ -12,6 +12,7 @@ mod oplocks;
 mod pipe;
 mod server;
 
+pub use auth::{Acceptor, AuthStep};
 pub use config::{DfsLink, ServerConfig, Share, User};
 pub use ironsmb_crypto::{Cipher, SigningAlgorithm};
 pub use ironsmb_pdu::Dialect;

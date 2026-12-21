@@ -12,7 +12,7 @@ mod rpc;
 mod transport;
 mod tree;
 
-pub use client::{Client, Session};
+pub use client::{Client, RawResponse, Session};
 pub use dfs::{DfsResolver, ResolvedPath};
 pub use error::{Error, Result};
 pub use file::{DirectoryChanges, DirectoryEntry, File, Metadata};

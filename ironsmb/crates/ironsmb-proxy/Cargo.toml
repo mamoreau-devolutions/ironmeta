@@ -1,0 +1,39 @@
+[package]
+name = "ironsmb-proxy"
+version = "0.1.0"
+readme = "README.md"
+description = "Building blocks of an SMB2/SMB3 proxy: a filtering relay and a terminate-and-reoriginate mode"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["smb", "smb2", "smb3", "proxy", "protocol"]
+categories = ["network-programming"]
+
+[lib]
+doctest = false
+
+[features]
+default = ["tokio"]
+# The Tokio drivers: the relay between two byte streams, and the terminate-and-reoriginate mode.
+tokio = ["dep:tokio", "dep:ironsmb-tokio", "dep:ironsmb-server"]
+
+[dependencies]
+ironsmb-core = { workspace = true }
+ironsmb-pdu = { workspace = true } # public
+ironsmb-crypto = { workspace = true } # public
+ironsmb-tokio = { workspace = true, optional = true } # public
+ironsmb-server = { workspace = true, optional = true } # public
+getrandom = "0.3"
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "macros", "time"], optional = true }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+ironsmb-server = { workspace = true }
+ironsmb-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "rt-multi-thread", "macros"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,405 @@
+//! The sans-I/O relay: forwards whole SMB2 frames between a client and a server, follows the trees and opens,
+//! and applies a [`Filter`] to every request it can read.
+
+use std::collections::{HashMap, HashSet};
+
+use ironsmb_pdu::{
+    Command, ErrorResponse, FileId, FrameKind, HEADER_SIZE, Header, HeaderFlags, Message, NtStatus, ReadCursor,
+    RequestBody, ResponseBody, SessionFlags, chain_compound, split_compound, transport_frame_len,
+};
+
+use crate::filter::{Filter, OpaqueFrame, RequestInfo, Verdict, Visibility, request_file_id};
+
+/// Why the relay gave up on a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayError(pub String);
+
+impl core::fmt::Display for RelayError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for RelayError {}
+
+pub type RelayResult<T> = Result<T, RelayError>;
+
+fn error(e: impl core::fmt::Display) -> RelayError {
+    RelayError(e.to_string())
+}
+
+/// What to send after a frame, each a frame without its 4-byte Direct TCP header.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Output {
+    pub to_client: Vec<Vec<u8>>,
+    pub to_server: Vec<Vec<u8>>,
+    /// Close both connections after sending the above: a signed request was denied, or an opaque frame refused.
+    pub close: bool,
+}
+
+/// Cuts Direct TCP frames ([MS-SMB2] 2.1) out of a byte stream.
+#[derive(Debug, Default)]
+pub struct FrameReader {
+    buffer: Vec<u8>,
+}
+
+impl FrameReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds bytes read from the stream.
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    /// The next whole frame (without its 4-byte header), if one was received.
+    pub fn next_frame(&mut self) -> RelayResult<Option<Vec<u8>>> {
+        let Some(header) = self.buffer.get(..4) else {
+            return Ok(None);
+        };
+        let len = transport_frame_len([header[0], header[1], header[2], header[3]]).map_err(error)?;
+        if self.buffer.len() < 4 + len {
+            return Ok(None);
+        }
+        let frame = self.buffer[4..4 + len].to_vec();
+        self.buffer.drain(..4 + len);
+        Ok(Some(frame))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OpenInfo {
+    share: Option<String>,
+    path: String,
+}
+
+#[derive(Debug)]
+enum Pending {
+    /// Forwarded: the filter hears of its response.
+    Forwarded(Box<RequestInfo>),
+    /// Replaced with an ECHO: its response becomes an error response with this status.
+    Denied { header: Header, status: NtStatus },
+}
+
+/// The relay of one client connection to one server connection.
+///
+/// It forwards every frame byte for byte unless the filter denies or rewrites a request. A denied request that
+/// is not signed is sent to the server as an ECHO with the same message ID and credit charge (so both sides keep
+/// the same message sequence and credits) and the client gets an error response carrying the credits the server
+/// granted. A denied or rewritten signed request ends the connection ([`Output::close`]).
+#[derive(Debug)]
+pub struct Relay<F> {
+    filter: F,
+    trees: HashMap<(u64, u32), String>,
+    opens: HashMap<FileId, OpenInfo>,
+    pending: HashMap<u64, Pending>,
+    encrypted_sessions: HashSet<u64>,
+}
+
+impl<F: Filter> Relay<F> {
+    pub fn new(filter: F) -> Self {
+        Self {
+            filter,
+            trees: HashMap::new(),
+            opens: HashMap::new(),
+            pending: HashMap::new(),
+            encrypted_sessions: HashSet::new(),
+        }
+    }
+
+    pub fn filter(&self) -> &F {
+        &self.filter
+    }
+
+    pub fn filter_mut(&mut self) -> &mut F {
+        &mut self.filter
+    }
+
+    pub fn into_filter(self) -> F {
+        self.filter
+    }
+
+    /// Sessions the server asked to encrypt (`SMB2_SESSION_FLAG_ENCRYPT_DATA`), as far as the relay saw.
+    pub fn is_session_encrypted(&self, session_id: u64) -> bool {
+        self.encrypted_sessions.contains(&session_id)
+    }
+
+    /// A frame from the client (without its 4-byte header).
+    pub fn from_client(&mut self, frame: &[u8]) -> RelayResult<Output> {
+        let mut output = Output::default();
+        match FrameKind::detect(frame).map_err(error)? {
+            FrameKind::Smb1 => output.to_server.push(frame.to_vec()),
+            kind @ (FrameKind::Transform | FrameKind::Compressed) => {
+                let opaque = OpaqueFrame {
+                    session_id: (kind == FrameKind::Transform)
+                        .then(|| ironsmb_crypto::transform_session_id(frame))
+                        .flatten(),
+                    encrypted: kind == FrameKind::Transform,
+                };
+                if self.filter.on_opaque(&opaque) {
+                    output.to_server.push(frame.to_vec());
+                } else {
+                    output.close = true;
+                }
+            }
+            FrameKind::Smb2 => self.client_messages(frame, &mut output)?,
+        }
+        Ok(output)
+    }
+
+    fn client_messages(&mut self, frame: &[u8], output: &mut Output) -> RelayResult<()> {
+        let messages = split_compound(frame).map_err(error)?;
+        struct Decided {
+            header: Header,
+            info: RequestInfo,
+            verdict: Verdict,
+        }
+        let mut decided: Vec<Decided> = Vec::with_capacity(messages.len());
+        for raw in &messages {
+            let mut header = Header::decode(&mut ReadCursor::new(raw)).map_err(error)?;
+            let command = header
+                .command()
+                .ok_or_else(|| RelayError(format!("unknown command 0x{:04X}", header.command)))?;
+            let related = header.flags.contains(HeaderFlags::RELATED_OPERATIONS);
+            let previous = decided.last();
+            if related && let Some(previous) = previous {
+                // [MS-SMB2] 3.3.5.2.7.2: related requests use the session and tree of the previous one.
+                header.session_id = previous.header.session_id;
+                header.tree_id = previous.header.tree_id;
+            }
+            let body = Message::decode_request(raw).ok().map(|m| m.body);
+            let mut info = self.describe(&header, command, body);
+            if related
+                && info.file_id == Some(FileId::RELATED)
+                && let Some(previous) = previous
+            {
+                info.path = previous.info.path.clone();
+            }
+            let verdict = match previous {
+                // A related request after a denied one fails with it.
+                Some(previous) if related && matches!(previous.verdict, Verdict::Deny(_)) => previous.verdict.clone(),
+                _ => self.filter.on_request(&info),
+            };
+            decided.push(Decided { header, info, verdict });
+        }
+
+        let unchanged = decided.iter().all(|d| d.verdict == Verdict::Allow);
+        let signed = decided.iter().any(|d| d.info.visibility == Visibility::Signed);
+        if !unchanged && signed {
+            tracing::info!("a signed request was denied or rewritten: closing the connection");
+            output.close = true;
+            return Ok(());
+        }
+        if unchanged {
+            output.to_server.push(frame.to_vec());
+            for d in decided {
+                self.remember(d.header.message_id, d.info);
+            }
+            return Ok(());
+        }
+
+        let mut rebuilt = Vec::with_capacity(decided.len());
+        for (d, raw) in decided.into_iter().zip(&messages) {
+            let message_id = d.header.message_id;
+            match d.verdict {
+                Verdict::Allow => {
+                    rebuilt.push(trim_padding(raw)?);
+                    self.remember(message_id, d.info);
+                }
+                Verdict::Rewrite(body) => {
+                    let mut header = Header::decode(&mut ReadCursor::new(raw)).map_err(error)?;
+                    header.next_command = 0;
+                    rebuilt.push(body.encode_request(&header).map_err(error)?);
+                    let info = RequestInfo {
+                        file_id: request_file_id(&body).or(d.info.file_id),
+                        body: Some(body),
+                        ..d.info
+                    };
+                    self.remember(message_id, info);
+                }
+                Verdict::Deny(status) => {
+                    let original = Header::decode(&mut ReadCursor::new(raw)).map_err(error)?;
+                    let echo = Header {
+                        credit_charge: original.credit_charge,
+                        credits: original.credits,
+                        message_id,
+                        ..Header::new(Command::Echo)
+                    };
+                    rebuilt.push(RequestBody::Echo.encode_request(&echo).map_err(error)?);
+                    tracing::debug!(command = ?d.info.command, %status, "request denied");
+                    self.pending.insert(
+                        message_id,
+                        Pending::Denied {
+                            header: original,
+                            status,
+                        },
+                    );
+                }
+            }
+        }
+        // The relay re-chains every message, so a related flag stays on messages whose predecessor is still
+        // the request they relate to: a denied request takes its related followers with it.
+        chain_compound(&mut rebuilt);
+        output.to_server.push(rebuilt.concat());
+        Ok(())
+    }
+
+    fn describe(&self, header: &Header, command: Command, body: Option<RequestBody>) -> RequestInfo {
+        let visibility = if header.flags.contains(HeaderFlags::SIGNED) {
+            Visibility::Signed
+        } else {
+            Visibility::Clear
+        };
+        let file_id = body.as_ref().and_then(request_file_id);
+        let open = file_id.and_then(|id| self.opens.get(&id));
+        let share = match &body {
+            Some(RequestBody::TreeConnect(tc)) => Some(tc.path.clone()),
+            _ => self
+                .trees
+                .get(&(header.session_id, header.tree_id))
+                .cloned()
+                .or_else(|| open.and_then(|o| o.share.clone())),
+        };
+        let path = match &body {
+            Some(RequestBody::Create(create)) => Some(create.name.clone()),
+            _ => open.map(|o| o.path.clone()),
+        };
+        RequestInfo {
+            command,
+            message_id: header.message_id,
+            session_id: header.session_id,
+            tree_id: header.tree_id,
+            share,
+            path,
+            file_id,
+            visibility,
+            body,
+        }
+    }
+
+    fn remember(&mut self, message_id: u64, info: RequestInfo) {
+        if info.command != Command::Cancel {
+            self.pending.insert(message_id, Pending::Forwarded(Box::new(info)));
+        }
+    }
+
+    /// A frame from the server (without its 4-byte header).
+    pub fn from_server(&mut self, frame: &[u8]) -> RelayResult<Output> {
+        let mut output = Output::default();
+        if FrameKind::detect(frame).map_err(error)? != FrameKind::Smb2 {
+            output.to_client.push(frame.to_vec());
+            return Ok(output);
+        }
+        let messages = split_compound(frame).map_err(error)?;
+        let mut changed = false;
+        let mut rebuilt = Vec::with_capacity(messages.len());
+        for raw in messages {
+            let header = Header::decode(&mut ReadCursor::new(raw)).map_err(error)?;
+            let interim = header.status == NtStatus::PENDING && header.is_async();
+            match self.pending.remove(&header.message_id) {
+                Some(Pending::Denied {
+                    header: request,
+                    status,
+                }) => {
+                    changed = true;
+                    let reply = Header {
+                        credit_charge: request.credit_charge,
+                        status,
+                        command: request.command,
+                        credits: header.credits,
+                        flags: HeaderFlags::SERVER_TO_REDIR,
+                        next_command: 0,
+                        message_id: request.message_id,
+                        async_id: 0,
+                        tree_id: request.tree_id,
+                        session_id: request.session_id,
+                        signature: [0; 16],
+                    };
+                    let error = Message::response(reply, ResponseBody::Error(ErrorResponse::default()));
+                    rebuilt.push(error.encode().map_err(self::error)?);
+                }
+                Some(Pending::Forwarded(info)) if interim => {
+                    self.pending.insert(header.message_id, Pending::Forwarded(info));
+                    rebuilt.push(trim_padding(raw)?);
+                }
+                Some(Pending::Forwarded(info)) => {
+                    self.learn(&info, &header, raw);
+                    self.filter.on_response(&info, header.status);
+                    rebuilt.push(trim_padding(raw)?);
+                }
+                None => rebuilt.push(trim_padding(raw)?),
+            }
+        }
+        if changed {
+            chain_compound(&mut rebuilt);
+            output.to_client.push(rebuilt.concat());
+        } else {
+            output.to_client.push(frame.to_vec());
+        }
+        Ok(output)
+    }
+
+    /// Follows the trees, opens and sessions from a final response.
+    fn learn(&mut self, request: &RequestInfo, header: &Header, raw: &[u8]) {
+        let success = header.status.is_success();
+        match request.command {
+            Command::SessionSetup if header.status == NtStatus::SUCCESS => {
+                if let Ok(Message {
+                    body: ResponseBody::SessionSetup(response),
+                    ..
+                }) = Message::decode_response(raw)
+                    && response.session_flags.contains(SessionFlags::ENCRYPT_DATA)
+                {
+                    self.encrypted_sessions.insert(header.session_id);
+                }
+            }
+            Command::Logoff => {
+                self.trees.retain(|(session, _), _| *session != request.session_id);
+                self.encrypted_sessions.remove(&request.session_id);
+            }
+            Command::TreeConnect if success => {
+                if let Some(share) = &request.share {
+                    self.trees.insert((header.session_id, header.tree_id), share.clone());
+                }
+            }
+            Command::TreeDisconnect => {
+                self.trees.remove(&(request.session_id, request.tree_id));
+            }
+            Command::Create if success => {
+                if let Ok(Message {
+                    body: ResponseBody::Create(response),
+                    ..
+                }) = Message::decode_response(raw)
+                {
+                    self.opens.insert(
+                        response.file_id,
+                        OpenInfo {
+                            share: request.share.clone(),
+                            path: request.path.clone().unwrap_or_default(),
+                        },
+                    );
+                }
+            }
+            Command::Close => {
+                if let Some(file_id) = request.file_id {
+                    self.opens.remove(&file_id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A message of a compound without its padding and with `NextCommand` cleared, ready to be chained again.
+///
+/// Only used for frames the relay changes, which are not signed (a signature covers `NextCommand`).
+fn trim_padding(raw: &[u8]) -> RelayResult<Vec<u8>> {
+    let mut message = raw.to_vec();
+    if message.len() < HEADER_SIZE {
+        return Err(RelayError("message shorter than its header".to_owned()));
+    }
+    message[ironsmb_pdu::NEXT_COMMAND_OFFSET..ironsmb_pdu::NEXT_COMMAND_OFFSET + 4].fill(0);
+    Ok(message)
+}

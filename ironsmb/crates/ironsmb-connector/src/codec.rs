@@ -20,6 +20,8 @@ pub struct SessionCrypto {
     pub decryption: Option<EncryptionKey>,
     /// Every response must be signed (or encrypted).
     pub signing_required: bool,
+    /// Requests are signed (when not encrypted).
+    pub sign_requests: bool,
 }
 
 impl SessionCrypto {
@@ -30,6 +32,7 @@ impl SessionCrypto {
             encryption: info.keys.as_ref().and_then(|k| k.client_to_server.clone()),
             decryption: info.keys.as_ref().and_then(|k| k.server_to_client.clone()),
             signing_required: info.signing_required,
+            sign_requests: info.sign_requests,
         }
     }
 }
@@ -73,7 +76,7 @@ pub fn seal_request(
         None
     };
     let signer = match (encryption, session) {
-        (None, Some(s)) => s.signer.as_ref(),
+        (None, Some(s)) if s.sign_requests => s.signer.as_ref(),
         _ => None,
     };
     if signer.is_some() {
@@ -194,6 +197,7 @@ mod tests {
             encryption: keys.client_to_server.clone(),
             decryption: keys.client_to_server,
             signing_required: true,
+            sign_requests: true,
         }
     }
 
