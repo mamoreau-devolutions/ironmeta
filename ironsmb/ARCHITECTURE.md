@@ -102,6 +102,10 @@ an HTTP client: ironsmb-tokio's `KdcNetworkClient` (rustls with aws-lc-rs), or `
   BINDING flag through the connector's `SessionSetup::bind`, signed with the session's key; the channel key
   comes from the new authentication (and, on 3.1.1, the new connection's preauthentication hash). The
   channels share one break registry, so a break reaches the open whatever connection it arrives on.
+  Each channel carries its link speed and a count of requests in flight, from which the session picks the
+  least loaded. The session's `ChannelSequence` goes in the Status field of every SMB 3.x request (multichannel
+  or persistent handles): `send_inner` counts a lost channel once and resends a request that failed with its
+  connection on another channel, flagged as a replay (`Session::replays` decides which requests may go twice).
 - Cancel ordering: the CANCEL of a dropped request is queued and written before the next request, so a
   cancelled CHANGE_NOTIFY cannot be completed by what a later request changes.
 

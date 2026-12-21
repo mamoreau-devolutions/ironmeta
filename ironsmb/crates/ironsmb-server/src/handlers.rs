@@ -503,13 +503,17 @@ impl Connection {
         if !self.negotiated()?.dialect.is_smb3() || !self.config.multichannel {
             return Err(NtStatus::INVALID_DEVICE_REQUEST.into());
         }
-        let address = self.local_addr.ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
-        let output = NetworkInterfaceInfo::encode_list(&[NetworkInterfaceInfo {
-            if_index: 1,
-            capability: InterfaceCapability::RSS_CAPABLE,
-            link_speed: 10_000_000_000,
-            address,
-        }]);
+        let output = if self.config.network_interfaces.is_empty() {
+            let address = self.local_addr.ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
+            NetworkInterfaceInfo::encode_list(&[NetworkInterfaceInfo {
+                if_index: 1,
+                capability: InterfaceCapability::RSS_CAPABLE,
+                link_speed: 10_000_000_000,
+                address,
+            }])
+        } else {
+            NetworkInterfaceInfo::encode_list(&self.config.network_interfaces)
+        };
         if output.len() > request.max_output_response as usize {
             return Err(NtStatus::BUFFER_TOO_SMALL.into());
         }
@@ -938,6 +942,7 @@ impl Connection {
                 pipe: None,
                 watch: None,
                 replay_guid,
+                channel_sequence: 0,
             },
         );
 
@@ -1294,6 +1299,7 @@ impl Connection {
                 })),
                 watch: None,
                 replay_guid: None,
+                channel_sequence: 0,
             },
         );
         let mut reply = Reply::ok(ResponseBody::Create(CreateResponse {

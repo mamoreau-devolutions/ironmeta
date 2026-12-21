@@ -273,6 +273,8 @@ pub(crate) struct Open {
     /// `Open.CreateGuid` and `Open.IsReplayEligible` ([MS-SMB2] 3.3.5.9.10): a replayed CREATE with this
     /// `CreateGuid` gets this open back.
     pub(crate) replay_guid: Option<[u8; 16]>,
+    /// `Open.ChannelSequence` ([MS-SMB2] 3.3.5.2.10).
+    pub(crate) channel_sequence: u16,
 }
 
 /// State of a directory enumeration.
@@ -1170,6 +1172,9 @@ impl Connection {
         };
         let sid = header.session_id;
         let tid = header.tree_id;
+        if let Some(id) = request_file_id(&body) {
+            self.verify_channel_sequence(sid, file_id(id), header, &body)?;
+        }
         match body {
             RequestBody::Negotiate(request) => self.negotiate(&request),
             RequestBody::SessionSetup(request) => self.session_setup(raw, header, &request),
@@ -1325,5 +1330,58 @@ impl Connection {
     /// ([MS-SMB2] 3.3.4.6).
     pub(crate) fn close_lost_durable(&self, path: &Path) {
         close_lost_durable(&self.durable, &self.locks, &self.changes, &self.oplocks, path);
+    }
+}
+
+/// The open a request works on, for the commands whose ChannelSequence the server verifies.
+fn request_file_id(body: &RequestBody) -> Option<FileId> {
+    match body {
+        RequestBody::Read(r) => Some(r.file_id),
+        RequestBody::Write(r) => Some(r.file_id),
+        RequestBody::SetInfo(r) => Some(r.file_id),
+        RequestBody::QueryInfo(r) => Some(r.file_id),
+        RequestBody::Ioctl(r) if r.file_id != FileId::RELATED && r.file_id.volatile != u64::MAX => Some(r.file_id),
+        RequestBody::Lock(r) => Some(r.file_id),
+        RequestBody::Flush(r) => Some(r.file_id),
+        _ => None,
+    }
+}
+
+impl Connection {
+    /// Verifies the ChannelSequence of a request on an open ([MS-SMB2] 3.3.5.2.10), without the outstanding
+    /// request counts: a newer sequence (a channel was lost) becomes the open's; an older one fails the requests
+    /// that change the file, which a replay on another channel already did or will do.
+    fn verify_channel_sequence(
+        &mut self,
+        session_id: u64,
+        id: FileId,
+        header: &Header,
+        body: &RequestBody,
+    ) -> Result<(), Fail> {
+        if !self.negotiated()?.dialect.is_smb3() {
+            return Ok(());
+        }
+        let sequence = (header.status.0 & 0xFFFF) as u16;
+        let Some(open) = self
+            .channel_session_mut(session_id)
+            .and_then(|session| session.opens.get_mut(&id.volatile))
+        else {
+            return Ok(());
+        };
+        if sequence == open.channel_sequence {
+            return Ok(());
+        }
+        if sequence.wrapping_sub(open.channel_sequence) <= 0x7FFF {
+            open.channel_sequence = sequence;
+            return Ok(());
+        }
+        if matches!(
+            body,
+            RequestBody::Write(_) | RequestBody::SetInfo(_) | RequestBody::Ioctl(_)
+        ) {
+            debug!(sequence, current = open.channel_sequence, "stale ChannelSequence");
+            return Err(NtStatus::FILE_NOT_AVAILABLE.into());
+        }
+        Ok(())
     }
 }

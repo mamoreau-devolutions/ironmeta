@@ -62,7 +62,11 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   CREATE sent again with `SMB2_FLAGS_REPLAY_OPERATION` and the same `CreateGuid` gets the first open back
 - **Multichannel** (SMB 3.x): `Session::network_interfaces` lists the server's interfaces
   (`FSCTL_QUERY_NETWORK_INTERFACE_INFO`), `Session::add_channel` binds another connection to the session with
-  its own signing key, requests take turns on the channels, and the session goes on when one of them is lost
+  its own signing key, and `Session::connect_interfaces` adds channels on the reachable interfaces (the
+  fastest first, up to four on an RSS-capable one). Each request goes on the channel with the fewest requests
+  in flight for its link speed. When a channel is lost, the session counts it in its `ChannelSequence`, and
+  the requests lost with it go again on another channel with `SMB2_FLAGS_REPLAY_OPERATION` (a CREATE only
+  with a `CreateGuid`, never a LOCK); a request answered `STATUS_FILE_NOT_AVAILABLE` is replayed too
 - **Test server**: a small SMB2/SMB3 server backed by local directories, with pluggable named pipes, used for end-to-end tests of every
   dialect, signing algorithm and cipher, and of session expiry, locks, DFS namespaces, share enumeration,
   change notifications, oplocks, leases, durable handles and multichannel
@@ -153,8 +157,9 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 - A parent lease key travels in a lease request only: an open without a lease of its own breaks the
   directory leases of its client like any other change.
 - Compression: LZ4 is not supported, and nothing but READ and WRITE data is compressed (as Windows does).
-- Multichannel: the client adds the channels it is asked to (it picks no interfaces on its own), spreads
-  requests round robin without regard to link speed, and does not replay a request lost with its channel.
+- Multichannel: channels are added when the application asks (`add_channel` or `connect_interfaces`), not
+  when the server's interfaces change; RDMA is not supported. The test server checks the ChannelSequence of
+  each open without counting the outstanding requests of the older sequence ([MS-SMB2] 3.3.5.2.10).
 - Durable handles are not reclaimed by the client on its own: the application calls `Tree::reconnect` on a
   new connection made with the same `ClientConfig` (a lease is tied to its `ClientGuid`).
 - The client caches no data or handles: it holds oplocks and leases for the application to use, and

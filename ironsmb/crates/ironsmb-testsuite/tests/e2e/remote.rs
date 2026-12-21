@@ -537,6 +537,75 @@ async fn remote_multichannel() {
     session.logoff().await.expect("logoff");
 }
 
+/// Channels on the interfaces the server reports (those reachable from here), then requests lost with a
+/// severed channel replayed on another one, which the server accepts with the new ChannelSequence.
+#[tokio::test]
+async fn remote_interfaces_and_replay() {
+    let Some(target) = target() else { return };
+    let config = ClientConfig::default().with_dialect_range(Dialect::SMB_3_0, Dialect::SMB_3_1_1);
+    let client = match Client::connect(target.address.as_str(), &target.host, config.clone()).await {
+        Ok(client) => client,
+        Err(error) if error.status() == Some(NtStatus::NOT_SUPPORTED) => return,
+        Err(error) => panic!("connect: {error}"),
+    };
+    if !client.connection_info().supports_multichannel() {
+        return;
+    }
+    let credentials = credentials_for(&target.user, &target.password);
+    let session = client.authenticate(&credentials).await.expect("authenticate");
+    let added = session.connect_interfaces(4).await.expect("connect interfaces");
+    assert_eq!(session.channel_count(), 1 + added.len());
+    let tree = session.tree_connect(&target.share).await.expect("tree connect");
+    let dir = unique_dir("interfaces");
+    tree.create_directory(&dir).await.expect("mkdir");
+    let path = format!(r"{dir}\spread.bin");
+    let data = pattern(2_000_000, 6);
+    tree.write_file(&path, &data).await.expect("write");
+    assert!(tree.read_file(&path).await.expect("read") == data);
+    tree.remove_file(&path).await.expect("rm");
+    session.logoff().await.expect("logoff");
+
+    // Replay: the first channel goes in the middle of writes.
+    let (primary, relay) = severable_client(target.address.as_str(), &target.host, config).await;
+    let session = primary.authenticate(&credentials).await.expect("authenticate");
+    let address = tokio::net::lookup_host(target.address.as_str())
+        .await
+        .expect("resolve")
+        .next()
+        .expect("an address");
+    session.add_channel(address).await.expect("add a channel");
+    let tree = session.tree_connect(&target.share).await.expect("tree connect");
+    let path = format!(r"{dir}\replayed.bin");
+    let file = std::sync::Arc::new(
+        tree.open(&path, &OpenOptions::new().read(true).write(true).create(true))
+            .await
+            .expect("open"),
+    );
+    let block = 16 * 1024;
+    let count = 128;
+    let data = pattern(block * count, 7);
+    let mut writes = tokio::task::JoinSet::new();
+    let mut relay = Some(relay);
+    for i in 0..count {
+        let file = std::sync::Arc::clone(&file);
+        let chunk = data[i * block..(i + 1) * block].to_vec();
+        writes.spawn(async move { file.write_all_at((i * block) as u64, &chunk).await });
+        if i == count / 4
+            && let Some(relay) = relay.take()
+        {
+            relay.sever();
+        }
+    }
+    while let Some(result) = writes.join_next().await {
+        result.expect("task").expect("write");
+    }
+    assert!(file.read_to_end().await.expect("read") == data);
+    assert_eq!(session.channel_sequence(), 1);
+    drop(file);
+    tree.remove_file(&path).await.expect("rm");
+    tree.remove_directory(&dir).await.expect("rmdir");
+}
+
 /// Kerberos only (no NTLM fallback), with the KDC reached directly and through a KDC proxy.
 #[tokio::test]
 async fn remote_kerberos() {

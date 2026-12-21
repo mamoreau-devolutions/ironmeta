@@ -233,3 +233,83 @@ async fn breaks_reach_the_session_on_any_channel() {
         file.close().await.expect("close");
     }
 }
+
+/// Requests lost with their channel go again on another one, marked as replays, with the session's
+/// ChannelSequence counting the loss ([MS-SMB2] 3.2.7.1, 3.3.5.2.10).
+#[tokio::test]
+async fn requests_lost_with_their_channel_are_replayed() {
+    let fixture = Fixture::start().await;
+    let (primary, relay) = fixture.severable_client(ClientConfig::default()).await;
+    let session = primary.authenticate(&credentials()).await.expect("authenticate");
+    session.add_channel(fixture.addr()).await.expect("add a channel");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    assert_eq!(session.channel_sequence(), 0);
+    let file = std::sync::Arc::new(
+        tree.open("replayed.bin", &OpenOptions::new().read(true).write(true).create(true))
+            .await
+            .expect("open"),
+    );
+
+    // Writes in flight on both channels when one of them goes.
+    let block = 4096;
+    let count = 256;
+    let data = pattern(block * count, 3);
+    let mut writes = tokio::task::JoinSet::new();
+    let mut relay = Some(relay);
+    for i in 0..count {
+        let file = std::sync::Arc::clone(&file);
+        let chunk = data[i * block..(i + 1) * block].to_vec();
+        writes.spawn(async move { file.write_all_at((i * block) as u64, &chunk).await });
+        if i == count / 4
+            && let Some(relay) = relay.take()
+        {
+            relay.sever();
+        }
+    }
+    while let Some(result) = writes.join_next().await {
+        result
+            .expect("task")
+            .expect("every write completes, on the remaining channel if need be");
+    }
+    wait_for_channels(&session, 1).await;
+    assert_eq!(session.channel_sequence(), 1, "one channel lost");
+    assert!(file.read_to_end().await.expect("read") == data);
+    // Requests go on with the new ChannelSequence.
+    file.write_all_at(0, b"after").await.expect("write");
+}
+
+/// `Session::connect_interfaces` adds channels on the reachable interfaces, several on an RSS-capable one.
+#[tokio::test]
+async fn connect_interfaces_picks_reachable_interfaces() {
+    use ironsmb_tokio::pdu::network::{InterfaceCapability, NetworkInterfaceInfo};
+
+    let fixture = Fixture::with_config(|mut config: ServerConfig| {
+        config.network_interfaces = vec![
+            NetworkInterfaceInfo {
+                if_index: 1,
+                capability: InterfaceCapability::RSS_CAPABLE,
+                link_speed: 10_000_000_000,
+                address: "127.0.0.1:0".parse().expect("address"),
+            },
+            // Faster, so tried first, but nothing listens there.
+            NetworkInterfaceInfo {
+                if_index: 2,
+                capability: InterfaceCapability::RSS_CAPABLE,
+                link_speed: 40_000_000_000,
+                address: "127.0.0.2:0".parse().expect("address"),
+            },
+        ];
+        config
+    })
+    .await;
+    let session = session(&fixture, ClientConfig::default()).await;
+    let added = session.connect_interfaces(3).await.expect("connect interfaces");
+    assert_eq!(added.len(), 2);
+    assert_eq!(session.channel_count(), 3);
+    // Asked for no more than there are.
+    assert!(session.connect_interfaces(3).await.expect("again").is_empty());
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    let data = pattern(1 << 20, 4);
+    tree.write_file("spread.bin", &data).await.expect("write");
+    assert!(tree.read_file("spread.bin").await.expect("read") == data);
+}

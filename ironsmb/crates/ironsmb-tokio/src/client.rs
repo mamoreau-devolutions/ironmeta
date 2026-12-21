@@ -1,8 +1,10 @@
 //! Connection establishment, sessions and tree connects.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -12,10 +14,11 @@ use ironsmb_connector::{
 };
 use ironsmb_pdu::dfs::{DfsReferralRequest, DfsReferralResponse};
 use ironsmb_pdu::fscc::fsctl;
-use ironsmb_pdu::network::NetworkInterfaceInfo;
+use ironsmb_pdu::network::{InterfaceCapability, NetworkInterfaceInfo};
 use ironsmb_pdu::{
-    Command, Dialect, FileId, HeaderFlags, IoctlFlags, IoctlRequest, NtStatus, RequestBody, ResponseBody, ShareFlags,
-    ShareType, TreeConnectRequest, ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse,
+    Command, CreateContext, Dialect, FileId, HeaderFlags, IoctlFlags, IoctlRequest, NtStatus, RequestBody,
+    ResponseBody, ShareFlags, ShareType, TreeConnectRequest, ValidateNegotiateInfoRequest,
+    ValidateNegotiateInfoResponse, find_create_context,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, ToSocketAddrs};
@@ -194,6 +197,8 @@ impl Client {
                 generation: AtomicU64::new(0),
                 channels: std::sync::RwLock::new(Vec::new()),
                 next_channel: AtomicUsize::new(0),
+                primary: Arc::new(ChannelState::default()),
+                channel_sequence: AtomicU16::new(0),
             }),
         })
     }
@@ -306,6 +311,10 @@ struct SessionShared {
     channels: std::sync::RwLock<Vec<Channel>>,
     /// Spreads requests over the channels.
     next_channel: AtomicUsize,
+    /// What the session knows of its first channel.
+    primary: Arc<ChannelState>,
+    /// `Session.ChannelSequence` ([MS-SMB2] 3.2.7.1): incremented when a channel is lost.
+    channel_sequence: AtomicU16,
 }
 
 /// A connection of a session, with the keys that protect the session's messages on it.
@@ -313,7 +322,45 @@ struct SessionShared {
 struct Channel {
     client: Client,
     crypto: Arc<SessionCrypto>,
+    state: Arc<ChannelState>,
 }
+
+/// What the session knows of a channel, to choose one for each request.
+#[derive(Debug, Default)]
+struct ChannelState {
+    /// Link speed in bits per second, from the server's interface list; 0 when unknown.
+    speed: AtomicU64,
+    /// Requests sent on the channel and not answered yet.
+    in_flight: AtomicUsize,
+    /// The loss of the channel was counted in the session's `ChannelSequence`.
+    lost: AtomicBool,
+}
+
+/// Link speed assumed for a channel whose interface the server did not report.
+const DEFAULT_LINK_SPEED: u64 = 1_000_000_000;
+
+/// Counts a request in flight on a channel while it lives.
+struct InFlight<'a>(&'a ChannelState);
+
+impl<'a> InFlight<'a> {
+    fn new(state: &'a ChannelState) -> Self {
+        state.in_flight.fetch_add(1, Ordering::Relaxed);
+        Self(state)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// How long [`Session::connect_interfaces`] waits for a TCP connection to an interface.
+const INTERFACE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Connections an interface gets in [`Session::connect_interfaces`]: several when it spreads them over its
+/// processors (RSS), one otherwise.
+const RSS_CONNECTIONS: usize = 4;
 
 impl Session {
     pub fn info(&self) -> &SessionInfo {
@@ -475,11 +522,36 @@ impl Session {
     ) -> Result<Response> {
         let gate = self.shared.gate.read().await;
         let generation = self.reauthentications();
-        let channel = self.next_channel();
-        let mut request = self.request(&channel.crypto, Cow::Borrowed(&body), tree_id, encrypt, payload_size);
-        request.flags = flags;
-        request.compress = compress;
-        let response = channel.client.connection.send(request).await?;
+        let mut flags = flags;
+        let response = loop {
+            let channel = self.next_channel();
+            let mut request = self.request(&channel.crypto, Cow::Borrowed(&body), tree_id, encrypt, payload_size);
+            request.flags = flags;
+            request.compress = compress;
+            let in_flight = InFlight::new(&channel.state);
+            let result = channel.client.connection.send(request).await;
+            drop(in_flight);
+            match result {
+                Err(error) if self.replays(&channel, &body, &error, flags) => {
+                    // [MS-SMB2] 3.2.7.1: the request goes again on another channel, marked as a replay.
+                    tracing::debug!(session_id = self.info.session_id, %error, "replaying on another channel");
+                    flags |= HeaderFlags::REPLAY_OPERATION;
+                }
+                // [MS-SMB2] 3.2.5.1.x: an older ChannelSequence than the open's; the request goes again.
+                Ok(response)
+                    if response.header.status == NtStatus::FILE_NOT_AVAILABLE
+                        && self.client.info.dialect.is_smb3()
+                        && !flags.contains(HeaderFlags::REPLAY_OPERATION) =>
+                {
+                    tracing::debug!(
+                        session_id = self.info.session_id,
+                        "replaying after STATUS_FILE_NOT_AVAILABLE"
+                    );
+                    flags |= HeaderFlags::REPLAY_OPERATION;
+                }
+                result => break result?,
+            }
+        };
         drop(gate);
         if response.header.status != NtStatus::NETWORK_SESSION_EXPIRED {
             return Ok(response);
@@ -491,7 +563,41 @@ impl Session {
         let mut request = self.request(&channel.crypto, Cow::Owned(body), tree_id, encrypt, payload_size);
         request.flags = flags;
         request.compress = compress;
+        let _in_flight = InFlight::new(&channel.state);
         channel.client.connection.send(request).await
+    }
+
+    /// `true` when a request that failed with `error` on `channel` goes again on another channel: the channel
+    /// is lost, another one is open (SMB 3.x multichannel), the request was not a replay already, and sending it
+    /// twice is safe (a CREATE only with a `CreateGuid`, no LOCK). Counts the loss in `ChannelSequence`.
+    fn replays(&self, channel: &Channel, body: &RequestBody, error: &Error, flags: HeaderFlags) -> bool {
+        if !matches!(error, Error::Closed(_) | Error::Io(_))
+            || !channel.client.connection.is_closed()
+            || !self.client.info.dialect.is_smb3()
+            || flags.contains(HeaderFlags::REPLAY_OPERATION)
+        {
+            return false;
+        }
+        if !channel.state.lost.swap(true, Ordering::Relaxed) {
+            self.shared.channel_sequence.fetch_add(1, Ordering::Relaxed);
+        }
+        let replayable = match body {
+            RequestBody::Create(create) => {
+                find_create_context(&create.contexts, CreateContext::DURABLE_HANDLE_REQUEST_V2).is_some()
+            }
+            RequestBody::Lock(_)
+            | RequestBody::Negotiate(_)
+            | RequestBody::SessionSetup(_)
+            | RequestBody::Logoff
+            | RequestBody::Cancel => false,
+            _ => true,
+        };
+        replayable && self.channel_count() > 0
+    }
+
+    /// `Session.ChannelSequence`: how many of the session's channels were lost (modulo 2^16).
+    pub fn channel_sequence(&self) -> u16 {
+        self.shared.channel_sequence.load(Ordering::Relaxed)
     }
 
     fn request<'a>(
@@ -511,6 +617,13 @@ impl Session {
             payload_size,
             flags: HeaderFlags::empty(),
             compress: false,
+            channel_sequence: if self.client.info.supports_multichannel()
+                || self.client.info.supports_persistent_handles()
+            {
+                self.channel_sequence()
+            } else {
+                0
+            },
         }
     }
 
@@ -519,10 +632,12 @@ impl Session {
         Channel {
             client: self.client.clone(),
             crypto: Arc::clone(&self.crypto),
+            state: Arc::clone(&self.shared.primary),
         }
     }
 
-    /// The channel for the next request: the open channels take turns.
+    /// The channel for the next request: of the open channels, the one with the fewest requests in flight for
+    /// its link speed; channels that tie take turns.
     fn next_channel(&self) -> Channel {
         let channels = self.shared.channels.read().unwrap_or_else(PoisonError::into_inner);
         if channels.is_empty() {
@@ -537,7 +652,25 @@ impl Session {
             return primary;
         }
         let turn = self.shared.next_channel.fetch_add(1, Ordering::Relaxed);
-        open[turn % open.len()].clone()
+        // Requests in flight (the new one included) per Gbit/s, compared as fractions.
+        let load = |channel: &Channel| {
+            let speed = match channel.state.speed.load(Ordering::Relaxed) {
+                0 => DEFAULT_LINK_SPEED,
+                speed => speed,
+            };
+            let in_flight = channel.state.in_flight.load(Ordering::Relaxed) as u128 + 1;
+            (in_flight, u128::from(speed))
+        };
+        let mut best = open[turn % open.len()];
+        let (mut best_in_flight, mut best_speed) = load(best);
+        for offset in 1..open.len() {
+            let candidate = open[(turn + offset) % open.len()];
+            let (in_flight, speed) = load(candidate);
+            if in_flight * best_speed < best_in_flight * speed {
+                (best, best_in_flight, best_speed) = (candidate, in_flight, speed);
+            }
+        }
+        best.clone()
     }
 
     /// Number of open connections of the session (1 without multichannel).
@@ -612,6 +745,7 @@ impl Session {
             .push(Channel {
                 client: client.clone(),
                 crypto,
+                state: Arc::new(ChannelState::default()),
             });
         tracing::debug!(session_id = self.info.session_id, "channel added");
         Ok(())
@@ -620,10 +754,108 @@ impl Session {
     /// Connects to `addr` (one of [`Session::network_interfaces`], say) with the session's configuration and
     /// binds the new connection to the session (see [`Session::bind`]).
     pub async fn add_channel(&self, addr: SocketAddr) -> Result<Client> {
-        let mut client = Client::connect(addr, &self.client.info.server_name, (*self.client.config).clone()).await?;
+        self.add_channel_over(TcpStream::connect(addr).await?).await
+    }
+
+    /// [`Session::add_channel`] over a connected socket.
+    async fn add_channel_over(&self, stream: TcpStream) -> Result<Client> {
+        stream.set_nodelay(true)?;
+        let peer = stream.peer_addr().ok();
+        let mut client =
+            Client::connect_stream(stream, &self.client.info.server_name, (*self.client.config).clone()).await?;
+        client.peer = peer;
         client.network = Arc::clone(&self.client.network);
         self.bind(&client).await?;
         Ok(client)
+    }
+
+    /// Adds channels on the server's interfaces ([MS-SMB2] 3.2.4.1.7, [`Session::network_interfaces`]) until the
+    /// session has `max_channels` connections: the fastest interfaces first, RSS-capable ones before the others,
+    /// one connection per interface, then more on the RSS-capable ones (up to four each). The link speeds weigh the
+    /// choice of channel for each request. An interface that cannot be reached within five seconds is skipped, and
+    /// so are IPv6 link-local addresses, which need a scope the server cannot give. Returns the new channels.
+    pub async fn connect_interfaces(&self, max_channels: usize) -> Result<Vec<Client>> {
+        let mut interfaces = self.network_interfaces().await?;
+        interfaces.sort_by(|a, b| {
+            let rss = |i: &NetworkInterfaceInfo| i.capability.contains(InterfaceCapability::RSS_CAPABLE);
+            rss(b).cmp(&rss(a)).then(b.link_speed.cmp(&a.link_speed))
+        });
+        interfaces.dedup_by_key(|i| i.address);
+        interfaces.retain(|i| match i.address {
+            SocketAddr::V6(v6) => (v6.ip().segments()[0] & 0xFFC0) != 0xFE80 || v6.scope_id() != 0,
+            SocketAddr::V4(_) => true,
+        });
+        let mut connections: HashMap<IpAddr, usize> = HashMap::new();
+        if let Some(peer) = self.client.peer {
+            *connections.entry(peer.ip()).or_default() += 1;
+            if let Some(interface) = interfaces.iter().find(|i| i.address.ip() == peer.ip()) {
+                self.shared.primary.speed.store(interface.link_speed, Ordering::Relaxed);
+            }
+        }
+        for channel in self
+            .shared
+            .channels
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            if !channel.client.connection.is_closed()
+                && let Some(peer) = channel.client.peer
+            {
+                *connections.entry(peer.ip()).or_default() += 1;
+            }
+        }
+        let mut unreachable = Vec::new();
+        let mut added = Vec::new();
+        loop {
+            let mut progress = false;
+            for interface in &interfaces {
+                if self.channel_count() >= max_channels {
+                    return Ok(added);
+                }
+                let ip = interface.address.ip();
+                let limit = if interface.capability.contains(InterfaceCapability::RSS_CAPABLE) {
+                    RSS_CONNECTIONS
+                } else {
+                    1
+                };
+                let count = connections.get(&ip).copied().unwrap_or(0);
+                if count >= limit || unreachable.contains(&ip) {
+                    continue;
+                }
+                let connected = tokio::time::timeout(INTERFACE_CONNECT_TIMEOUT, TcpStream::connect(interface.address))
+                    .await
+                    .map_err(|_| Error::Timeout)
+                    .and_then(|result| result.map_err(Error::from));
+                let channel = match connected {
+                    Ok(stream) => self.add_channel_over(stream).await,
+                    Err(error) => Err(error),
+                };
+                match channel {
+                    Ok(client) => {
+                        if let Some(channel) = self
+                            .shared
+                            .channels
+                            .read()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .last()
+                        {
+                            channel.state.speed.store(interface.link_speed, Ordering::Relaxed);
+                        }
+                        *connections.entry(ip).or_default() += 1;
+                        added.push(client);
+                        progress = true;
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, address = %interface.address, "interface unreachable");
+                        unreachable.push(ip);
+                    }
+                }
+            }
+            if !progress {
+                return Ok(added);
+            }
+        }
     }
 
     /// The server's network interfaces (`FSCTL_QUERY_NETWORK_INTERFACE_INFO`, [MS-SMB2] 3.2.4.20.10), for

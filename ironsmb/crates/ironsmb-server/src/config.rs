@@ -209,6 +209,9 @@ pub struct ServerConfig {
     pub durable_handle_timeout: Duration,
     /// Lets clients bind more connections to their SMB 3.x sessions (`SMB2_GLOBAL_CAP_MULTI_CHANNEL`).
     pub multichannel: bool,
+    /// Interfaces `FSCTL_QUERY_NETWORK_INTERFACE_INFO` reports; empty (the default) reports the address the client
+    /// reached, RSS-capable at 10 Gbit/s. A port of 0 means the port of the connection.
+    pub network_interfaces: Vec<ironsmb_pdu::network::NetworkInterfaceInfo>,
     /// Compression algorithms (3.1.1) and chaining the server supports; `None` disables compression. The server
     /// decompresses requests and compresses the READ responses that ask for it
     /// (`SMB2_READFLAG_REQUEST_COMPRESSED`).
@@ -261,6 +264,7 @@ impl Default for ServerConfig {
             durable_handle_timeout: Duration::from_secs(60),
             persistent_handles: true,
             multichannel: true,
+            network_interfaces: Vec::new(),
             compression: Some(ironsmb_pdu::compression::CompressionContext::supported()),
             users: Vec::new(),
             shares: Vec::new(),

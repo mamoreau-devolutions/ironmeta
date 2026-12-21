@@ -74,6 +74,8 @@ pub(crate) struct Request<'a> {
     pub(crate) flags: HeaderFlags,
     /// Compress the request when the connection negotiated compression (a WRITE on a compressing tree).
     pub(crate) compress: bool,
+    /// `ChannelSequence` of the header (SMB 3.x, [MS-SMB2] 3.2.4.1.2).
+    pub(crate) channel_sequence: u16,
 }
 
 impl Request<'_> {
@@ -87,6 +89,7 @@ impl Request<'_> {
             payload_size: 0,
             flags: HeaderFlags::empty(),
             compress: false,
+            channel_sequence: 0,
         }
     }
 }
@@ -386,6 +389,7 @@ impl Connection {
                 payload_size: 0,
                 flags: HeaderFlags::empty(),
                 compress: false,
+                channel_sequence: 0,
             };
             match connection.send(request).await {
                 Ok(response) if response.header.status == NtStatus::SUCCESS => {}
@@ -589,6 +593,8 @@ impl Connection {
         header.session_id = request.session_id;
         header.tree_id = request.tree_id;
         header.flags |= request.flags;
+        // In a request, the Status field carries the ChannelSequence (SMB 3.x).
+        header.status = NtStatus(u32::from(request.channel_sequence));
 
         let encrypted = request.encrypt;
         let compression = if request.compress {
