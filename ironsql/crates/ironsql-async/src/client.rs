@@ -124,6 +124,8 @@ pub struct Client {
     pub(crate) next_prepare: Option<(u64, String)>,
     /// The `sp_prepexec` of the response being read.
     pending_prepare: Option<(u64, String)>,
+    /// The next request resets the session state (`RESETCONNECTION`).
+    reset_pending: bool,
 }
 
 /// The response being read: received bytes not decoded yet.
@@ -255,6 +257,7 @@ impl Client {
             prepared: HashMap::new(),
             next_prepare: None,
             pending_prepare: None,
+            reset_pending: false,
         })
     }
 
@@ -345,6 +348,7 @@ impl Client {
             prepared: HashMap::new(),
             next_prepare: None,
             pending_prepare: None,
+            reset_pending: false,
         })
     }
 
@@ -485,6 +489,46 @@ impl Client {
             .map(|_| ())
     }
 
+    /// Resets the session state (like `sp_reset_connection`) with the next request, as connection pools do:
+    /// temporary tables, `SET` options, an open transaction and prepared statements are gone. Statements
+    /// prepared on the connection are prepared again when they next run.
+    pub fn reset_connection(&mut self) {
+        self.reset_pending = true;
+        self.prepared.clear();
+        self.next_prepare = None;
+        // The reset ends any transaction, so the next request must not name it.
+        self.transaction.set(0);
+    }
+
+    /// `true` once the connection can no longer be used: an I/O, framing or decoding error happened, or a request
+    /// was abandoned while it was being written. Such a connection must be dropped.
+    pub fn is_broken(&self) -> bool {
+        self.io.is_broken()
+    }
+
+    /// `true` while a response has not been read to its end (a dropped stream), or a bulk load was left
+    /// unfinished.
+    pub(crate) fn has_pending_response(&self) -> bool {
+        self.reader.active || self.writing.is_some()
+    }
+
+    /// Checks, without waiting, that the server has not closed an idle connection.
+    pub(crate) fn check_idle_alive(&mut self) -> bool {
+        if self.has_pending_response() {
+            // Data is expected: settling the response tells.
+            return !self.is_broken();
+        }
+        self.io.poll_idle()
+    }
+
+    /// Ends what a previous user left: cancels a response not read to its end, abandons an unfinished bulk load.
+    pub(crate) async fn settle(&mut self) -> Result<()> {
+        if self.reader.active && self.writing.is_none() {
+            self.cancel_response().await?;
+        }
+        self.finish_response().await
+    }
+
     /// Closes the connection.
     pub async fn close(mut self) -> Result<()> {
         self.io.transport.close().await?;
@@ -512,7 +556,12 @@ impl Client {
 
     /// Sends a request; its response is read through the returned stream.
     pub(crate) async fn start(&mut self, ty: PacketType, payload: &[u8]) -> Result<QueryStream<'_>> {
-        self.io.send(ty, payload, PacketStatus::empty()).await?;
+        let status = if core::mem::take(&mut self.reset_pending) {
+            PacketStatus::RESET_CONNECTION
+        } else {
+            PacketStatus::empty()
+        };
+        self.io.send(ty, payload, status).await?;
         Ok(self.response())
     }
 
@@ -557,6 +606,8 @@ impl Client {
                     Err(e) if e.is_incomplete() && !reader.eom => {}
                     Err(e) => {
                         reader.active = false;
+                        // The rest of the stream cannot be framed any more.
+                        self.io.set_broken();
                         return Err(e.into());
                     }
                 }
@@ -628,6 +679,8 @@ impl Client {
                 | EnvChange::TransactionEnded(_)
                 | EnvChange::DefectTransaction(_) => self.transaction.set(0),
                 EnvChange::Database { new, .. } => self.database = Some(new.clone()),
+                // A reset returns the session to the login's state, without a database change of its own.
+                EnvChange::ResetConnectionAck => self.database = self.info.database.clone(),
                 EnvChange::PacketSize { new, .. } => {
                     self.io.packet_size = usize::try_from(*new).unwrap_or(self.io.packet_size);
                 }

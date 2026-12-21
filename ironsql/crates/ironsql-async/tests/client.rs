@@ -41,6 +41,8 @@ impl Handler for Echo {
             "PRINT" => vec![Reply::info(0, "hello"), Reply::scalar("n", 1i32)],
             "FAIL" => vec![Reply::error(50000, "it failed")],
             "TRAN" => vec![Reply::scalar("transaction", i64::from(session.transaction().is_some()))],
+            "RESETS" => vec![Reply::scalar("resets", i64::from(session.resets()))],
+            "CLOSE" => vec![Reply::Close],
             "SELECT TOP 0 * FROM people" => {
                 let column = |name: &str, value: SqlValue, flags: ColumnFlags| {
                     let mut column = ColumnMetadata::new(name, param_type_info(&value));
@@ -917,4 +919,107 @@ async fn mars_sessions() {
     let plain = connect(&handle, config_for(&handle), None).await.unwrap();
     assert!(!plain.is_mars());
     assert!(matches!(plain.new_session(), Err(Error::Usage(_))));
+}
+
+/// The pool: connections reused and reset, callers beyond the limit served in turn (and leaving the queue when
+/// they give up), an unread response cancelled before reuse, broken and expired connections closed.
+#[tokio::test]
+async fn pool() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use futures_util::FutureExt as _;
+    use ironsql_async::{Pool, PoolOptions, PoolStatus};
+
+    let handle = server(ServerEncryption::NotSupported, None).await;
+    let connects = Rc::new(Cell::new(0));
+    let open = {
+        let (address, config, connects) = (handle.local_addr(), config_for(&handle), Rc::clone(&connects));
+        move || {
+            let config = config.clone();
+            connects.set(connects.get() + 1);
+            async move {
+                let stream = TcpStream::connect(address).await.unwrap().compat();
+                Client::connect(stream, config, ConnectOptions::default()).await
+            }
+        }
+    };
+    let options = PoolOptions {
+        max_size: 2,
+        ..PoolOptions::default()
+    };
+    let pool = Pool::new(options.clone(), open.clone());
+    let status = |open, idle, waiting| (open, idle, waiting);
+    let counts = |status: PoolStatus| (status.open, status.idle, status.waiting);
+
+    let mut first = pool.get().await.unwrap();
+    let second = pool.get().await.unwrap();
+    assert_eq!(counts(pool.status()), status(2, 0, 0));
+
+    // A third caller waits; one that gives up leaves the queue.
+    let mut third = std::pin::pin!(pool.get());
+    assert!((&mut third).now_or_never().is_none());
+    {
+        let mut fourth = std::pin::pin!(pool.get());
+        assert!((&mut fourth).now_or_never().is_none());
+        assert_eq!(counts(pool.status()), status(2, 0, 2));
+    }
+    assert_eq!(counts(pool.status()), status(2, 0, 1));
+
+    // The first connection comes back reset: its transaction is gone, and the server saw the reset.
+    first.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    assert_ne!(first.transaction_descriptor(), 0);
+    drop(first);
+    let mut third = third.await.unwrap();
+    assert_eq!(third.transaction_descriptor(), 0);
+    let row = third.simple_query("RESETS").await.unwrap().into_row().unwrap();
+    assert_eq!(row.get::<i64>(0).unwrap(), 1);
+    assert_eq!(connects.get(), 2);
+
+    // A response left unread is cancelled before the connection is handed out again.
+    let mut stream = third.simple_query_stream("BIG").await.unwrap();
+    assert!(stream.next_row().await.unwrap().is_some());
+    drop(stream);
+    drop(third);
+    let mut again = pool.get().await.unwrap();
+    assert_eq!(scalar(&mut again, "after").await, "after");
+    assert_eq!(connects.get(), 2);
+
+    // A connection the server closed is broken, and is not kept.
+    assert!(again.simple_query("CLOSE").await.is_err());
+    assert!(again.is_broken());
+    drop(again);
+    assert_eq!(counts(pool.status()), status(1, 0, 0));
+    drop(second);
+    assert_eq!(counts(pool.status()), status(1, 1, 0));
+
+    // A discarded connection is closed; a detached one leaves the pool's count.
+    pool.get().await.unwrap().discard();
+    assert_eq!(counts(pool.status()), status(0, 0, 0));
+    let detached = pool.get().await.unwrap().detach();
+    assert_eq!(counts(pool.status()), status(0, 0, 0));
+    drop(detached);
+
+    // With a clock, idle connections expire.
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    let clock = {
+        let now = Rc::clone(&now);
+        Rc::new(move || now.get())
+    };
+    let options = PoolOptions {
+        idle_timeout: Some(Duration::from_secs(10)),
+        ..options
+    };
+    let pool = Pool::with_clock(options, clock, open);
+    let before = connects.get();
+    drop(pool.get().await.unwrap());
+    now.set(Duration::from_secs(5));
+    drop(pool.get().await.unwrap());
+    assert_eq!(connects.get(), before + 1);
+    now.set(Duration::from_secs(16));
+    let mut fresh = pool.get().await.unwrap();
+    assert_eq!(connects.get(), before + 2);
+    assert_eq!(scalar(&mut fresh, "fresh").await, "fresh");
+    assert_eq!(counts(pool.status()), status(1, 0, 0));
 }

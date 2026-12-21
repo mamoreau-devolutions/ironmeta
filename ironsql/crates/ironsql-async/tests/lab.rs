@@ -490,3 +490,44 @@ async fn mars_sessions() {
     third.close().await.unwrap();
     first.close().await.unwrap();
 }
+
+/// The pool against SQL Server: a connection comes back on the same server session (same SPID) with its state
+/// reset (a temporary table gone, the database back to the login's).
+#[tokio::test]
+async fn pool_resets_sessions() {
+    use ironsql_async::{EncryptionMode, Pool, PoolOptions};
+
+    let Some(lab) = Lab::get() else {
+        return;
+    };
+    let host = lab.host.clone();
+    let mut config = lab.config(SspiPackage::Ntlm);
+    config.encryption = EncryptionMode::On;
+    let pool = Pool::new(PoolOptions::default(), move || {
+        let (host, config) = (host.clone(), config.clone());
+        async move {
+            let stream = TcpStream::connect((host.as_str(), 1433)).await.unwrap().compat();
+            let tls = rustls();
+            let options = ConnectOptions {
+                tls: Some(&tls),
+                ..ConnectOptions::default()
+            };
+            Client::connect(stream, config, options).await
+        }
+    });
+
+    let mut client = pool.get().await.unwrap();
+    let spid = scalar_i64(&mut client, "SELECT CAST(@@SPID AS bigint)").await;
+    client
+        .simple_query("CREATE TABLE #pooled (n int); USE tempdb")
+        .await
+        .unwrap();
+    assert_eq!(client.database(), Some("tempdb"));
+    drop(client);
+
+    let mut client = pool.get().await.unwrap();
+    assert_eq!(scalar_i64(&mut client, "SELECT CAST(@@SPID AS bigint)").await, spid);
+    let gone = "SELECT CAST(CASE WHEN OBJECT_ID('tempdb..#pooled') IS NULL THEN 1 ELSE 0 END AS bigint)";
+    assert_eq!(scalar_i64(&mut client, gone).await, 1);
+    assert_ne!(client.database(), Some("tempdb"));
+}

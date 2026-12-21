@@ -36,8 +36,14 @@ timeouts. It builds for `wasm32-unknown-unknown`.
   Nothing runs in the background: whichever session is polled moves the bytes of all of them, so a session waiting
   on the server makes progress while another is driven.
 
-Not here (see `ironsql-tokio`): connection pooling and resiliency, TLS channel binding, timeouts (wrap calls in the
-caller's, and cancel the stream when one fires).
+- **Connection pooling**: [`Pool`] hands out connections up to `Max Pool Size`, in turn, resets their session
+  state between users (`RESETCONNECTION`), cancels a response a previous user left unread, and closes broken
+  ones (`Client::is_broken`). Nothing runs in the background: there is no checkout deadline (wrap `get` in the
+  caller's timeout; it is cancel safe), and idle and lifetime expiry need a clock ([`Pool::with_clock`]:
+  `instant_clock()` where `Instant` exists, `performance.now()` in a page). Not `Send`, like the connections.
+
+Not here (see `ironsql-tokio`): reconnection and session recovery, TLS channel binding, timeouts (wrap calls in
+the caller's, and cancel the stream when one fires).
 
 [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/
 [MC-SMP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-smp/

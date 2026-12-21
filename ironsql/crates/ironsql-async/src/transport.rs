@@ -2,7 +2,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use ironsql_core::{ReadCursor, WriteBuf};
@@ -92,6 +92,10 @@ pub(crate) struct PacketIo {
     header: [u8; HEADER_SIZE],
     header_filled: usize,
     body_remaining: Option<usize>,
+    /// An I/O or framing error happened: the connection cannot be used any more.
+    broken: bool,
+    /// Packets are being written: still set if the write was abandoned half-way, which breaks the framing.
+    writing: bool,
 }
 
 impl PacketIo {
@@ -107,7 +111,38 @@ impl PacketIo {
             header: [0; HEADER_SIZE],
             header_filled: 0,
             body_remaining: None,
+            broken: false,
+            writing: false,
         }
+    }
+
+    /// `true` once the connection can no longer be used: an I/O or framing error happened, or packets were
+    /// abandoned while being written.
+    pub(crate) fn is_broken(&self) -> bool {
+        self.broken || self.writing
+    }
+
+    pub(crate) fn set_broken(&mut self) {
+        self.broken = true;
+    }
+
+    /// Checks, without waiting, that an idle connection was not closed by the server: `false` (and broken) when
+    /// the stream ended, failed or has unexpected data. MARS sessions are not checked (polling one moves the
+    /// bytes of all of them).
+    pub(crate) fn poll_idle(&mut self) -> bool {
+        if self.is_broken() {
+            return false;
+        }
+        if matches!(self.transport, Transport::Mars(_)) {
+            return true;
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut byte = [0u8; 1];
+        let alive = Pin::new(&mut self.transport).poll_read(&mut cx, &mut byte).is_pending();
+        if !alive {
+            self.broken = true;
+        }
+        alive
     }
 
     /// Sends part of a message whose packets are full (`status` empty), or its last part, which may be empty
@@ -142,7 +177,17 @@ impl PacketIo {
     /// the session (error 4014, input error 50). TLS cuts a record per write, but under backpressure it may take
     /// only part of a write, and the rest of the packet would go in the next record. Flushing after each packet
     /// empties its buffer, so that the next packet (at most 16 KiB under TLS) is taken whole.
-    async fn write_packets(&mut self, mut packets: &[u8]) -> Result<()> {
+    async fn write_packets(&mut self, packets: &[u8]) -> Result<()> {
+        self.writing = true;
+        let written = self.write_each(packets).await;
+        if written.is_err() {
+            self.broken = true;
+        }
+        self.writing = false;
+        written
+    }
+
+    async fn write_each(&mut self, mut packets: &[u8]) -> Result<()> {
         while packets.len() >= HEADER_SIZE {
             let len = usize::from(u16::from_be_bytes([packets[2], packets[3]])).clamp(HEADER_SIZE, packets.len());
             let (packet, rest) = packets.split_at(len);
@@ -171,6 +216,14 @@ impl PacketIo {
     ///
     /// Cancel safe: a partially read packet is resumed by the next call, as long as `dst` is kept.
     pub(crate) async fn read_packet(&mut self, dst: &mut Vec<u8>) -> Result<PacketHeader> {
+        let read = self.read_one(dst).await;
+        if read.is_err() {
+            self.broken = true;
+        }
+        read
+    }
+
+    async fn read_one(&mut self, dst: &mut Vec<u8>) -> Result<PacketHeader> {
         while self.header_filled < HEADER_SIZE {
             let n = self.transport.read(&mut self.header[self.header_filled..]).await?;
             if n == 0 {

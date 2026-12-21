@@ -818,6 +818,8 @@ impl Client {
                 | EnvChange::TransactionEnded(_)
                 | EnvChange::DefectTransaction(_) => self.transaction.store(0, Ordering::Relaxed),
                 EnvChange::Database { new, .. } => self.database = Some(new.clone()),
+                // A reset returns the session to the login's state, without a database change of its own.
+                EnvChange::ResetConnectionAck => self.database = self.info.database.clone(),
                 EnvChange::PacketSize { new, .. } => {
                     self.io.packet_size = usize::try_from(*new).unwrap_or(self.io.packet_size);
                 }

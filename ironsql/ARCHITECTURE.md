@@ -184,6 +184,11 @@ parameters carry no key in their crypto metadata, and `decrypt_return_value` tak
   or ends, wakes the others so that one of them keeps watching the transport. Packets go out one per write,
   each flushed before the next (one per TLS record). Writers wait on the send window and on 128 KiB queued. A
   session's FIN goes out with the next bytes any session moves; the last session to close closes the transport.
+- Pooling without a runtime: `Pool` is `Rc`-based. Its semaphore is a queue of waiters in the pool's state: a
+  freed slot goes to the first waiter (woken), a waiter that gives up leaves the queue, one granted after giving
+  up passes the slot on. Expiry reads an optional caller clock (`Fn() -> Duration`). `PacketIo` marks the
+  connection broken on I/O or framing errors and on a write abandoned half-way; an idle connection is checked
+  with one `poll_read` on a no-op waker (pending means alive; not done for MARS sessions).
 
 ## ironsql-web
 

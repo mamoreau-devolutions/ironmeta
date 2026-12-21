@@ -5,6 +5,7 @@ mod client;
 mod error;
 mod framed;
 mod mars;
+mod pool;
 mod prepared;
 mod tls;
 mod transport;
@@ -24,6 +25,9 @@ pub use ironsql_pdu::row::{ColumnIndex, FromSql, Row, ValueError};
 pub use ironsql_pdu::rpc::{ProcId, RpcCall, RpcParam, RpcProc};
 pub use ironsql_pdu::tm::IsolationLevel;
 pub use ironsql_pdu::types::SqlValue;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub use pool::instant_clock;
+pub use pool::{Clock, Pool, PoolOptions, PoolStatus, PooledClient};
 pub use prepared::Statement;
 #[cfg(feature = "rustls")]
 pub use tls::RustlsConnector;

@@ -1283,14 +1283,16 @@ async fn connection_pool() {
     // Session state does not leak to the next user of a connection.
     let mut first = pool.get().await.unwrap();
     let spid: i16 = scalar(&mut first, "SELECT @@SPID").await;
+    let login_database = scalar::<String>(&mut first, "SELECT DB_NAME()").await;
     first
-        .simple_query("CREATE TABLE #pooled (n int); SET CONTEXT_INFO 0x01; BEGIN TRANSACTION")
+        .simple_query("CREATE TABLE #pooled (n int); SET CONTEXT_INFO 0x01; BEGIN TRANSACTION; USE tempdb")
         .await
         .unwrap()
         .into_results()
         .await
         .unwrap();
     assert_eq!(scalar::<i32>(&mut first, "SELECT @@TRANCOUNT").await, 1);
+    assert_eq!(first.database(), Some("tempdb"));
     drop(first);
     assert_eq!(pool.status().idle, 1);
 
@@ -1301,6 +1303,9 @@ async fn connection_pool() {
         "the connection is reused"
     );
     assert_eq!(scalar::<i32>(&mut second, "SELECT @@TRANCOUNT").await, 0);
+    // The reset returns to the login's database, which SQL Server does not announce with a database change.
+    assert_eq!(scalar::<String>(&mut second, "SELECT DB_NAME()").await, login_database);
+    assert_eq!(second.database(), Some(login_database.as_str()));
     assert_eq!(
         scalar::<i32>(
             &mut second,
