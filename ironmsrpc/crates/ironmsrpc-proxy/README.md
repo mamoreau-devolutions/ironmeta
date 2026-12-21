@@ -22,6 +22,10 @@ connections of a virtual connection into an `HttpServerTransport`). Towards the 
 (`PipeTransport`) or RPC over HTTP (`HttpTransport`). Accepting named pipes takes an SMB server that hands the
 pipe's byte stream to the proxy; ironsmb's test server serves only `srvsvc` itself so far.
 
+`relay_streams` takes two byte streams (Tokio `AsyncRead + AsyncWrite`) instead: what Devolutions Gateway has
+once it accepted a client's WebSocket and opened the connection to the server. The relay itself is sans I/O, so
+another runtime drives it the same way.
+
 ## What a relay sees
 
 The PDU headers are never encrypted: the interface of each presentation context (in the bind or

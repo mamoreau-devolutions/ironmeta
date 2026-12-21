@@ -452,3 +452,26 @@ async fn relay_over_http() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+/// A gateway's case: the client side is a byte stream handed over (here one end of an in-memory pipe, for the
+/// gateway's WebSocket), the server side the TCP connection the gateway opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_between_streams() {
+    let (server, _) = start_server().await;
+    let (client_end, gateway_end) = tokio::io::duplex(4096);
+    let filter = TestFilter::default();
+    let shared = filter.clone();
+    let task = tokio::spawn(async move {
+        let upstream = tokio::net::TcpStream::connect(server).await.unwrap();
+        ironmsrpc_proxy::relay_streams(gateway_end, upstream, Relay::new(shared)).await
+    });
+    let mut config = BindConfig::new(vec![ECHO]).with_auth_level(AuthLevel::PKT_PRIVACY);
+    config.max_xmit_frag = MIN_MAX_FRAG;
+    let binder = sspi_binder(config, &ntlm("EXAMPLE\\alice", "Passw0rd!"), "host/testserver").unwrap();
+    let rpc = RpcClient::bind(StreamTransport::new(client_end), binder).await.unwrap();
+    let big = vec![0xA5u8; 30_000];
+    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big);
+    rpc.close().await.unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(filter.0.lock().unwrap().requests.len(), 1);
+}

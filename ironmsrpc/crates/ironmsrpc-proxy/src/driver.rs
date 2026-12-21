@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_server::{ConnectionConfig, Event, ServerConnection};
-use ironmsrpc_tokio::{Error, RpcClient, Transport, TransportReader, TransportWriter};
+use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, Transport, TransportReader, TransportWriter};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 
 use crate::filter::{Filter, RequestInfo, StubVisibility, Verdict};
@@ -103,6 +104,17 @@ where
         Ok(()) | Err(ProxyError::Transport(Error::Closed)) => Ok(relay),
         Err(error) => Err(error),
     }
+}
+
+/// [`relay`] between two byte streams: what a gateway hands over (its WebSocket from the client, as a Tokio
+/// stream) and the connection it opened to the server.
+pub async fn relay_streams<C, S, F>(client: C, server: S, relay: Relay<F>) -> Result<Relay<F>, ProxyError>
+where
+    C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    F: Filter + 'static,
+{
+    self::relay(StreamTransport::new(client), StreamTransport::new(server), relay).await
 }
 
 /// Terminates the client's association and makes each call again on `outbound`, which the proxy bound to the
