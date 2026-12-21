@@ -103,8 +103,8 @@ one. They pass without doing anything unless configured:
   work at `PKT_PRIVACY` (the default) and `CONNECT`.
 - One security context per association (no security context multiplexing), and alter_context PDUs that add
   interfaces carry no authentication; client side only.
-- DCOM: the test server's `dcom::DcomServer` (activation, object exporter, `IRemUnknown`, ORPC calls) records
-  pings but never collects objects: they live until released. The DCOM client connects to the host it was given,
+- DCOM: the test server's `dcom::DcomServer` reclaims unpinged objects only when a DCOM call comes in (or on
+  `collect_unpinged`), not on a timer of its own. The DCOM client connects to the host it was given,
   on the port of the exporter's TCP binding (the bindings name the server by its own names) and keeps one exporter
   connection per activated object (shared by the interfaces and objects unmarshaled from it).
 - RPC over HTTP ([MS-RPCH]): channels are recycled only through a proxy reached with

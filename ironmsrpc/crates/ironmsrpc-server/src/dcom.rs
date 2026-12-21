@@ -4,8 +4,11 @@
 //! of registered classes.
 //!
 //! One [`Server`](crate::Server) serves both the resolver and the exporter: the activation names its own endpoint
-//! ([`DcomServer::set_endpoint`]) as the exporter's binding. Objects live until their last reference is released;
-//! the pings are recorded but nothing is collected.
+//! ([`DcomServer::set_endpoint`]) as the exporter's binding. Objects live until their last reference is released,
+//! or until their clients stop pinging ([MS-DCOM] 3.1.2.6, 3.1.1.6.2): a ping set not pinged for three ping periods
+//! (6 minutes; [`DcomServer::set_ping_timeout`]) is dropped, and an object no ping set holds and not called in that
+//! time is reclaimed, its interface pointers with it. Reclamation runs on the server's next DCOM call (a ping from
+//! any client, say) or on [`DcomServer::collect_unpinged`].
 //!
 //! An object can return new objects, as `IWbemLevel1Login::NTLMLogin` returns an `IWbemServices`: it calls
 //! [`DcomServer::export`] and writes the [`ObjRef`] as an `MInterfacePointer` out-parameter. Objects reach the
@@ -16,6 +19,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use ironmsrpc_core::Uuid;
 use ironmsrpc_dcom::activation::{
@@ -49,6 +53,9 @@ pub const RPC_E_INVALID_OBJECT: u32 = 0x8001_0114;
 pub const E_NOTIMPL: u32 = 0x8000_4001;
 /// The public references each new interface pointer carries, as Windows gives them.
 const PUBLIC_REFS: u32 = 5;
+/// How long a ping set lives without a ping, and an object outside every ping set without a call: three ping
+/// periods of 2 minutes ([MS-DCOM] 3.1.2.2).
+pub const PING_TIMEOUT: Duration = Duration::from_secs(360);
 
 /// A stub that does not decode, or a response that does not encode.
 fn bad<E>(_: E) -> u32 {
@@ -114,6 +121,24 @@ struct Object {
     /// The interfaces it implements, `IUnknown` implied.
     iids: Vec<Uuid>,
     object: Arc<dyn ComObject>,
+    /// When it was created or last called.
+    used: Instant,
+}
+
+impl Object {
+    fn new(iids: Vec<Uuid>, object: Arc<dyn ComObject>) -> Self {
+        Self {
+            iids,
+            object,
+            used: Instant::now(),
+        }
+    }
+}
+
+/// A ping set: the OIDs a client keeps alive, and its last ping.
+struct PingSet {
+    oids: BTreeSet<u64>,
+    pinged: Instant,
 }
 
 impl Object {
@@ -127,9 +152,11 @@ impl Object {
 struct State {
     objects: HashMap<u64, Object>,
     ipids: HashMap<Uuid, InterfacePointer>,
-    sets: HashMap<u64, BTreeSet<u64>>,
+    sets: HashMap<u64, PingSet>,
     next_id: u64,
     stats: DcomStats,
+    /// [`PING_TIMEOUT`] unless set.
+    ping_timeout: Option<Duration>,
 }
 
 impl State {
@@ -160,6 +187,35 @@ impl State {
         self.objects.retain(|oid, _| live.contains(oid));
         self.stats.destroyed += before - self.objects.len();
     }
+
+    /// Drops the ping sets not pinged within the time-out, then reclaims the objects no ping set holds that were not
+    /// called within it either.
+    fn collect_unpinged(&mut self, now: Instant) {
+        let timeout = self.ping_timeout.unwrap_or(PING_TIMEOUT);
+        let expired = |since: Instant| now.saturating_duration_since(since) >= timeout;
+        self.sets.retain(|_, set| !expired(set.pinged));
+        let held: BTreeSet<u64> = self.sets.values().flat_map(|set| set.oids.iter().copied()).collect();
+        let reclaimed: BTreeSet<u64> = self
+            .objects
+            .iter()
+            .filter(|(oid, object)| !held.contains(oid) && expired(object.used))
+            .map(|(oid, _)| *oid)
+            .collect();
+        if reclaimed.is_empty() {
+            return;
+        }
+        tracing::debug!(?reclaimed, "objects no client pings any more");
+        self.objects.retain(|oid, _| !reclaimed.contains(oid));
+        self.ipids.retain(|_, pointer| !reclaimed.contains(&pointer.oid));
+        self.stats.reclaimed += reclaimed.len();
+    }
+
+    /// Marks the object of `oid` used now.
+    fn touch(&mut self, oid: u64) {
+        if let Some(object) = self.objects.get_mut(&oid) {
+            object.used = Instant::now();
+        }
+    }
 }
 
 /// Counters of a [`DcomServer`].
@@ -170,7 +226,10 @@ pub struct DcomStats {
     pub exports: usize,
     pub simple_pings: usize,
     pub complex_pings: usize,
+    /// Objects whose last reference was released.
     pub destroyed: usize,
+    /// Objects reclaimed because no client pinged them.
+    pub reclaimed: usize,
 }
 
 /// The DCOM side of a test server: an object resolver and one object exporter.
@@ -224,7 +283,7 @@ impl DcomServer {
     ///
     /// Call it from [`ComObject::call`]: the server holds no lock while an object runs.
     pub fn export(&self, object: Arc<dyn ComObject>, iids: Vec<Uuid>, iid: Uuid) -> Result<ObjRef, u32> {
-        let object = Object { iids, object };
+        let object = Object::new(iids, object);
         if !object.implements(iid) {
             return Err(hresult::E_NOINTERFACE);
         }
@@ -241,6 +300,17 @@ impl DcomServer {
                 resolver_address: DualStringArray::default(),
             },
         })
+    }
+
+    /// How long a ping set lives without a ping, and an object outside every ping set without a call, before it is
+    /// reclaimed ([`PING_TIMEOUT`] by default).
+    pub fn set_ping_timeout(&self, timeout: Duration) {
+        self.state().ping_timeout = Some(timeout);
+    }
+
+    /// Reclaims now the objects whose clients stopped pinging (each DCOM call does it too).
+    pub fn collect_unpinged(&self) {
+        self.state().collect_unpinged(Instant::now());
     }
 
     /// The exporter's endpoint, as activation and `ResolveOxid2` return it: `host[port]` over TCP.
@@ -270,7 +340,11 @@ impl DcomServer {
 
     /// The OIDs in ping sets.
     pub fn pinged_oids(&self) -> BTreeSet<u64> {
-        self.state().sets.values().flatten().copied().collect()
+        self.state()
+            .sets
+            .values()
+            .flat_map(|set| set.oids.iter().copied())
+            .collect()
     }
 
     /// The services to add to the server: the resolver's, `IRemUnknown` and `IRemUnknown2`, and one per
@@ -306,13 +380,9 @@ impl DcomServer {
         let mut state = self.state();
         state.stats.activations += 1;
         let oid = state.next();
-        state.objects.insert(
-            oid,
-            Object {
-                iids: class.iids.clone(),
-                object: (class.create)(),
-            },
-        );
+        state
+            .objects
+            .insert(oid, Object::new(class.iids.clone(), (class.create)()));
         let interfaces: Vec<ActivatedInterface> = request
             .iids
             .iter()
@@ -362,8 +432,14 @@ impl DcomServer {
                 let set_id = simple_ping_set_id(syntax, stub).map_err(bad)?;
                 let mut state = self.state();
                 state.stats.simple_pings += 1;
-                // OR_INVALID_SET.
-                let result = if state.sets.contains_key(&set_id) { 0 } else { 1912 };
+                let result = match state.sets.get_mut(&set_id) {
+                    Some(set) => {
+                        set.pinged = Instant::now();
+                        0
+                    }
+                    // OR_INVALID_SET: unknown, or dropped after missed pings.
+                    None => 1912,
+                };
                 drop(state);
                 status_stub(syntax, result).map_err(bad)
             }
@@ -376,10 +452,24 @@ impl DcomServer {
                 } else {
                     request.set_id
                 };
-                let set = state.sets.entry(set_id).or_default();
-                set.extend(&request.add_to_set);
+                // A set dropped after missed pings is not revived: its OIDs may be gone.
+                if request.set_id != 0 && !state.sets.contains_key(&set_id) {
+                    drop(state);
+                    let response = ComplexPingResponse {
+                        set_id,
+                        ping_backoff_factor: 0,
+                        status: 1912,
+                    };
+                    return response.to_stub(syntax).map_err(bad);
+                }
+                let set = state.sets.entry(set_id).or_insert_with(|| PingSet {
+                    oids: BTreeSet::new(),
+                    pinged: Instant::now(),
+                });
+                set.pinged = Instant::now();
+                set.oids.extend(&request.add_to_set);
                 for oid in &request.del_from_set {
-                    set.remove(oid);
+                    set.oids.remove(oid);
                 }
                 drop(state);
                 let response = ComplexPingResponse {
@@ -422,6 +512,7 @@ impl DcomServer {
                     drop(state);
                     return rem_query_interface_response_stub(&[], RPC_E_INVALID_OBJECT).map_err(bad);
                 };
+                state.touch(pointer.oid);
                 let iids = state.objects.get(&pointer.oid).map(|o| o.iids.clone());
                 let implements = |iid| iid == IID_IUNKNOWN || iids.as_ref().is_some_and(|i| i.contains(&iid));
                 let mut results = Vec::with_capacity(request.iids.len());
@@ -486,13 +577,16 @@ impl DcomServer {
 
     fn object_call(&self, call: &CallInfo<'_>, iid: Uuid, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
         let object = {
-            let state = self.state();
+            let mut state = self.state();
             let pointer = call
                 .object
                 .and_then(|ipid| state.ipids.get(&ipid))
                 .filter(|p| p.iid == iid)
+                .copied()
                 .ok_or(RPC_E_INVALID_OBJECT)?;
-            Arc::clone(&state.objects.get(&pointer.oid).ok_or(RPC_E_INVALID_OBJECT)?.object)
+            let object = state.objects.get_mut(&pointer.oid).ok_or(RPC_E_INVALID_OBJECT)?;
+            object.used = Instant::now();
+            Arc::clone(&object.object)
         };
         orpc_call(stub, |_, params, results| {
             object.call(call, iid, opnum, params, results)
@@ -522,6 +616,7 @@ impl Service for Part {
     }
 
     fn call(&self, call: &CallInfo<'_>, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        self.0.state().collect_unpinged(Instant::now());
         match self.1 {
             Role::Activator if opnum == OPNUM_REMOTE_CREATE_INSTANCE || opnum == OPNUM_REMOTE_GET_CLASS_OBJECT => {
                 self.0.activate(stub, opnum)

@@ -128,6 +128,48 @@ async fn dcom_against_the_test_server() {
     .expect("the OID leaves the ping set");
 }
 
+/// Objects whose client stops pinging are reclaimed after the ping time-out ([MS-DCOM] 3.1.2.6); those still
+/// pinged live on.
+#[tokio::test(flavor = "multi_thread")]
+async fn unpinged_objects_are_reclaimed() {
+    let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
+    server.set_ping_timeout(Duration::from_millis(400));
+    let (address, _task) = Server::new(Services::new(server.services()), ConnectionConfig::new(Vec::new()))
+        .spawn_local()
+        .await
+        .unwrap();
+    server.set_endpoint("testserver", address.port());
+    let client = |period| {
+        DcomClient::unauthenticated("127.0.0.1")
+            .with_resolver_port(address.port())
+            .with_ping_period(period)
+    };
+    let pinging = client(Duration::from_millis(50));
+    let silent = client(Duration::from_secs(3600));
+    let kept = pinging.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
+    let lost = silent.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
+    assert_eq!(add(&lost.call(OPNUM_ADD, &add_stub(1, 1)).await.unwrap()), 2);
+
+    // The pings of the other client run the collection.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while server.stats().reclaimed == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the unpinged object is reclaimed");
+    assert_eq!(server.live_objects(), 1);
+    assert!(lost.call(OPNUM_ADD, &add_stub(1, 1)).await.is_err());
+    // Well past the time-out, the pinged object is still there.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    server.collect_unpinged();
+    assert_eq!(add(&kept.call(OPNUM_ADD, &add_stub(40, 2)).await.unwrap()), 42);
+    assert_eq!(server.pinged_oids().into_iter().collect::<Vec<_>>(), [kept.oid()]);
+    assert_eq!(server.stats().reclaimed, 1);
+    kept.release().await.unwrap();
+    assert_eq!(server.live_objects(), 0);
+}
+
 const CLSID_LOGIN: Uuid = Uuid::new(0x1061_0001, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_ILOGIN: Uuid = Uuid::new(0x1061_0002, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 /// An interface only exported objects implement: no class lists it.

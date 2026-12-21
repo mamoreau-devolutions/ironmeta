@@ -27,7 +27,9 @@ An MS-RPC server for testing clients without a Windows machine ([C706], [MS-RPCE
   `ComClass`es registered with it (`RemoteCreateInstance`), answers `ResolveOxid2`, `SimplePing`, `ComplexPing`
   and `ServerAlive`, `IRemUnknown` and `IRemUnknown2` (`RemQueryInterface`, `RemAddRef`, `RemRelease`), and
   dispatches ORPC calls by IPID to the `ComObject`s, past the `ORPCTHIS` and before the `ORPCTHAT`. Objects live
-  until their last reference is released; pings are recorded, nothing is collected;
+  until their last reference is released, or until no client pings them: a ping set not pinged for three ping
+  periods (`PING_TIMEOUT`, 6 minutes, or `set_ping_timeout`) is dropped, and the objects no set holds and not
+  called in that time are reclaimed, on the next DCOM call or `collect_unpinged` ([MS-DCOM] 3.1.2.6);
 - `Server` (feature `tokio`, on by default): serves TCP connections (`spawn_local`, `serve_tcp`), RPC over HTTP v2
   virtual connections (`spawn_local_http`, `serve_http`), RPC over HTTP through itself as the RPC proxy
   (`spawn_local_rpc_proxy`, `serve_rpc_proxy`, authenticating the HTTP connections with an `RpcProxyChannels`
