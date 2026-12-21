@@ -7,8 +7,11 @@
 //! proxy URL with `IRONWMI_TEST_KDC_PROXY_CA`).
 //!
 //! The proxy runs twice: with `KerberosService::new` (the SPN and its key), and with
-//! `KerberosService::from_config` (an sspi-rs server configuration as Devolutions Gateway makes one), and the
-//! upstream checks the identity it is given (the client's name and realm, Kerberos).
+//! `KerberosService::from_config` (an sspi-rs server configuration), and as Devolutions Gateway configures it
+//! (`clean_path/winrm.rs`: `ServerConfig::with_user` with `DOMAIN\user`, computer name `GATEWAY`, and its
+//! session KDC's `server_kerberos_config`: the first service principal with an acceptor identity, the others
+//! added with `add_service_key`, an in-process KDC URL the acceptor never calls). The upstream checks the
+//! identity it is given (the client's name and realm, Kerberos).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -81,13 +84,50 @@ async fn kerberos_client_through_the_proxy() {
         )
         .unwrap(),
     });
-    for service in [KerberosService::new(&["HTTP", &host], key.clone()), from_config] {
+    // The gateway's shape: the client's ticket names the second principal, the first is another name of the
+    // target; the KDC URL is the gateway's in-process one, unreachable here.
+    let mut properties = ironwmi_server::sspi::kerberos::ServerProperties::new(
+        &["HTTP", &format!("alias-{host}")],
+        Some(ironwmi_server::sspi::CredentialsBuffers::AuthIdentity(
+            ironwmi_server::sspi::AuthIdentityBuffers::from_utf8("jet", &realm.to_uppercase(), "acceptor password"),
+        )),
+        std::time::Duration::from_secs(300),
+        Some(key.clone().into()),
+        Arc::default(),
+    )
+    .unwrap();
+    properties
+        .add_service_key(&["HTTP", &host], key.clone().into())
+        .unwrap();
+    let gateway = KerberosService::from_config(ironwmi_server::sspi::KerberosServerConfig {
+        kerberos_config: ironwmi_server::sspi::KerberosConfig::new(
+            ironwmi_server::sspi::KdcResolution::KdcUrl(Some(
+                "http://in-process-kdc.invalid/00000000-0000-0000-0000-000000000000"
+                    .parse()
+                    .unwrap(),
+            )),
+            "127.0.0.1:0".to_owned(),
+        ),
+        server_properties: properties,
+    });
+    let netbios = realm.split('.').next().unwrap().to_uppercase();
+    let services = [
+        (KerberosService::new(&["HTTP", &host], key.clone()), false),
+        (from_config, false),
+        (gateway, true),
+    ];
+    for (service, gateway_style) in services {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recording = Recording {
             connector: upstream.clone(),
             seen: Arc::clone(&seen),
         };
-        let config = ServerConfig::with_user(user_name.clone(), "not used for Kerberos").with_kerberos(service);
+        let mut config = ServerConfig::with_user(user_name.clone(), "not used for Kerberos");
+        if gateway_style {
+            config.computer_name = "GATEWAY".to_owned();
+            config.domain = netbios.clone();
+        }
+        let config = config.with_kerberos(service);
         run(
             ProxyHandler::new(config, recording, AllowAll),
             &host,
