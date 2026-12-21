@@ -18,9 +18,9 @@ use ironwmi_wsman::response::Identity;
 use ironwmi_wsman::schema::{self, ClassSchema, TypedInstance};
 
 use crate::error::{Error, Result};
-use ironwmi_winrm::HttpSecurity;
 use crate::kdc::{KdcNetwork, KdcProxyConfig};
 use ironmsrpc_tokio::connector::sspi::network_client::NetworkClient;
+use ironwmi_winrm::HttpSecurity;
 
 /// The default WinRM HTTP port.
 pub const HTTP_PORT: u16 = 5985;
@@ -241,8 +241,7 @@ impl WinRmClient {
             #[cfg(feature = "winrm-credssp")]
             Transport::CredSsp => {
                 let stream = tcp_connect(server, port).await?;
-                let security =
-                    HttpSecurity::new(&connector.credentials, format!("HTTP/{server}"))?;
+                let security = HttpSecurity::new(&connector.credentials, format!("HTTP/{server}"))?;
                 let credssp = crate::credssp::CredSspSession::new(server)?;
                 let mut client = Self::new(Box::new(stream), security, "http", connector, namespace);
                 client.credssp = Some(Box::new(credssp));
