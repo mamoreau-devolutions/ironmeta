@@ -1,7 +1,10 @@
 //! CredSSP clients ([MS-CSSP], [MS-WSMV] 2.2.9.1.2): a TLS 1.2 session tunneled through the `CredSSP`
-//! HTTP authentication headers, the CredSSP exchange inside it (SPNEGO with NTLM, then the client's delegated
-//! credentials, which must be those of one of the accounts), and then messages sealed with that TLS session
-//! (`application/HTTP-CredSSP-session-encrypted`).
+//! HTTP authentication headers, the CredSSP exchange inside it, and then messages sealed with that TLS session
+//! (`application/HTTP-CredSSP-session-encrypted`). Inside it, an NTLM client (raw, as Windows sends it, or in
+//! SPNEGO) is authenticated by the credentials it delegates, which must be those of one of the accounts; with a
+//! [`KerberosService`](crate::KerberosService), a client whose SPNEGO token offers Kerberos is authenticated by
+//! its ticket, and its principal must name one of the accounts (its delegated credentials, those of its own
+//! account, are not checked).
 //!
 //! [MS-CSSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/
 //! [MS-WSMV]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wsmv/
@@ -123,6 +126,7 @@ pub(crate) struct CredSspAcceptor {
     public_key: Vec<u8>,
     identities: Vec<AuthIdentity>,
     computer_name: String,
+    kerberos: Option<crate::KerberosService>,
 }
 
 fn error(e: impl core::fmt::Display) -> String {
@@ -140,16 +144,31 @@ impl CredSspAcceptor {
             public_key: service.public_key.clone(),
             identities,
             computer_name: config.computer_name.clone(),
+            kerberos: config.kerberos.clone(),
         })
     }
 
     fn server(&mut self, request: &TsRequest) -> Result<&mut CredSspServer<Accounts>, String> {
         if self.server.is_none() {
-            let raw_ntlm = request
-                .nego_tokens
-                .as_deref()
-                .is_some_and(|token| token.starts_with(NTLM_SIGNATURE));
+            let token = request.nego_tokens.as_deref().unwrap_or_default();
+            let raw_ntlm = token.starts_with(NTLM_SIGNATURE);
+            let kerberos = self
+                .kerberos
+                .as_ref()
+                .filter(|_| !raw_ntlm && crate::auth::offers_kerberos(token));
             let ntlm = NtlmConfig::new(self.computer_name.clone());
+            let accounts = Accounts(self.identities.clone());
+            if let Some(service) = kerberos {
+                let config = crate::auth::server_config(service, &self.computer_name).map_err(error)?;
+                let mode = ServerMode::Negotiate(NegotiateConfig::new(
+                    Box::new(config),
+                    Some("kerberos,!ntlm".to_owned()),
+                    self.computer_name.clone(),
+                ));
+                let server = CredSspServer::new(self.public_key.clone(), accounts, mode).map_err(error)?;
+                self.server = Some(server.authorizing_kerberos_externally());
+                return self.server.as_mut().ok_or_else(|| error("no server"));
+            }
             let mode = if raw_ntlm {
                 ServerMode::Ntlm(ntlm)
             } else {
@@ -159,7 +178,6 @@ impl CredSspAcceptor {
                     self.computer_name.clone(),
                 ))
             };
-            let accounts = Accounts(self.identities.clone());
             self.server = Some(CredSspServer::new(self.public_key.clone(), accounts, mode).map_err(error)?);
         }
         self.server.as_mut().ok_or_else(|| error("no server"))
@@ -176,7 +194,13 @@ impl CredSspAcceptor {
             return Ok(CredSspStep::Continue(self.outgoing()?));
         }
         let request = TsRequest::from_buffer(&plain).map_err(error)?;
-        let state = self.server(&request)?.process(request).resolve_to_result();
+        let kdc_client = self.kerberos.as_ref().and_then(|service| service.kdc_client.clone());
+        let mut process = self.server(&request)?.process(request);
+        let state = match kdc_client {
+            Some(client) => process.resolve_with_client(client.as_ref()),
+            None => process.resolve_to_result(),
+        };
+        drop(process);
         match state {
             Ok(ServerState::ReplyNeeded(reply)) => {
                 let mut encoded = Vec::new();
@@ -184,8 +208,30 @@ impl CredSspAcceptor {
                 Ok(CredSspStep::Continue(self.wrap(&encoded)?))
             }
             Ok(ServerState::Finished(delegated)) => {
-                let identity = verify_delegated(config, &delegated)
-                    .ok_or_else(|| error("the delegated credentials are not those of an account"))?;
+                let principal = self
+                    .server
+                    .as_ref()
+                    .and_then(|server| server.client_principal())
+                    .cloned();
+                let identity = match principal {
+                    Some(principal) => {
+                        let realm = principal.realm();
+                        let user = crate::auth::authorize_principal(
+                            &config.users,
+                            &config.domain,
+                            principal.components(),
+                            realm,
+                        )
+                        .map_err(error)?;
+                        ClientIdentity {
+                            user,
+                            domain: Some(realm.to_owned()),
+                            method: AuthMethod::CredSspKerberos,
+                        }
+                    }
+                    None => verify_delegated(config, &delegated)
+                        .ok_or_else(|| error("the delegated credentials are not those of an account"))?,
+                };
                 let records = self.outgoing()?;
                 let tls = self.tls.take().ok_or_else(|| error("the exchange is over"))?;
                 self.sealing = Some(Sealing::new(tls.dangerous_extract_secrets().map_err(error)?)?);

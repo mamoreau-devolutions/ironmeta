@@ -3,6 +3,8 @@
 //! default), accepts the account `TEST\alice` / `proxy-secret` with CredSSP (and NTLM), prints each request
 //! and each client identity it verified, and relays to an in-process ironwmi-server with other credentials.
 //!
+//! Kerberos inside CredSSP instead, for a domain user: see [`kerberos`].
+//!
 //! The Windows client must be allowed to delegate fresh credentials to `wsman/*` (the
 //! `AllowFreshCredentials` and `AllowFreshCredentialsWhenNTLMOnly` policies), its WinRM client must allow
 //! CredSSP (`Set-Item WSMan:\localhost\Client\Auth\CredSSP $true`), and it must name the server by host
@@ -19,7 +21,7 @@
 #![allow(clippy::unwrap_used, clippy::print_stdout)]
 
 use ironwmi_proxy::{ClientIdentity, Decision, Upstream, WinRmProxy};
-use ironwmi_server::{CredSspService, Repository, ServerConfig, WinRmServer};
+use ironwmi_server::{CredSspService, KerberosService, Repository, ServerConfig, WinRmServer};
 use ironwmi_tokio::wsman::inspect::RequestInfo;
 use ironwmi_tokio::wsman::{Instance, Value};
 use ironwmi_tokio::{Credentials, WinRmConnector};
@@ -58,6 +60,42 @@ fn certificate() -> CredSspService {
     CredSspService::new(vec![certificate.to_der().unwrap()], key.to_pkcs8().unwrap()).unwrap()
 }
 
+/// With `IRONWMI_STANDIN_SPN_HOST`, `IRONWMI_STANDIN_SPN_ACCOUNT`, `IRONWMI_STANDIN_SPN_PASSWORD` (a domain
+/// account with the SPNs `HTTP/<host>` and `WSMAN/<host>`), `IRONWMI_STANDIN_REALM`, `IRONWMI_STANDIN_KDC`
+/// (`tcp://dc:88`) and `IRONWMI_STANDIN_USER`: Kerberos inside
+/// CredSSP for that user, with the account's key, instead of the `TEST\alice` account.
+fn kerberos() -> Option<(String, KerberosService)> {
+    let var = |name: &str| std::env::var(format!("IRONWMI_STANDIN_{name}")).ok();
+    let (host, account, password) = (var("SPN_HOST")?, var("SPN_ACCOUNT")?, var("SPN_PASSWORD")?);
+    let (realm, user, kdc) = (var("REALM")?.to_uppercase(), var("USER")?, var("KDC")?);
+    let key = KerberosService::aes256_key(&password, &format!("{realm}{account}")).unwrap();
+    // Windows CredSSP clients ask for a ticket for `WSMAN/<host>`, other clients for `HTTP/<host>`. Both ask
+    // for user-to-user: the acceptor gets a ticket-granting ticket of its own, for the account, from the KDC.
+    // sspi-rs takes the user-to-user request (TGT-REQ) for its first service name only: `WSMAN/<host>`, for
+    // Windows.
+    let mut properties = ironwmi_server::sspi::kerberos::ServerProperties::new(
+        &["WSMAN", &host],
+        Some(ironwmi_server::sspi::CredentialsBuffers::AuthIdentity(
+            ironwmi_server::sspi::AuthIdentityBuffers::from_utf8(&account, &realm, &password),
+        )),
+        std::time::Duration::from_secs(300),
+        Some(key.clone().into()),
+        std::sync::Arc::default(),
+    )
+    .unwrap();
+    properties.add_service_key(&["HTTP", &host], key.into()).unwrap();
+    let config = ironwmi_server::sspi::KerberosServerConfig {
+        kerberos_config: ironwmi_server::sspi::KerberosConfig::new(
+            ironwmi_server::sspi::KdcResolution::KdcUrl(Some(kdc.parse().unwrap())),
+            "PROXY".to_owned(),
+        ),
+        server_properties: properties,
+    };
+    println!("Kerberos: HTTP/{host} and WSMAN/{host}, for {user}");
+    let kdc_client = ironwmi_tokio::KdcProxyConfig::default().network_client();
+    Some((user, KerberosService::from_config(config).with_kdc_client(kdc_client)))
+}
+
 /// Forwards every request, printing what it is.
 fn log(user: &str, request: &RequestInfo, _envelope: &str) -> Decision {
     println!("{user}: {:?} {}", request.operation, request.resource_uri);
@@ -67,7 +105,11 @@ fn log(user: &str, request: &RequestInfo, _envelope: &str) -> Decision {
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
+        .with_max_level(if std::env::var_os("IRONWMI_STANDIN_DEBUG").is_some() {
+            tracing::Level::DEBUG
+        } else {
+            tracing::Level::INFO
+        })
         .with_writer(std::io::stderr)
         .init();
     let mut args = std::env::args().skip(1);
@@ -94,7 +136,11 @@ async fn main() {
         &server.address().to_string(),
         Credentials::new("service".to_owned(), "server secret".to_owned()),
     ));
-    let config = ServerConfig::with_user("alice", "proxy-secret").with_credssp(certificate());
+    let config = match kerberos() {
+        Some((user, service)) => ServerConfig::with_user(user, "not used for Kerberos").with_kerberos(service),
+        None => ServerConfig::with_user("alice", "proxy-secret"),
+    }
+    .with_credssp(certificate());
     let proxy = WinRmProxy::bind((address, port).into(), config, upstream, log)
         .await
         .unwrap();

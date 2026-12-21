@@ -1,5 +1,6 @@
 //! CredSSP clients of the proxy: the proxy terminates CredSSP (TLS, NTLM inside it, then the delegated
-//! credentials, which must be the proxy account's) and forwards with its own credentials over NTLM.
+//! credentials, which must be the proxy account's; or Kerberos inside it, the client principal one of the
+//! accounts) and forwards with its own credentials over NTLM.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -129,5 +130,117 @@ async fn credssp_off_by_default() {
         panic!("CredSSP accepted while off");
     };
     assert!(error.to_string().contains("CredSSP"), "{error}");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// Kerberos inside CredSSP: the client gets a ticket for the proxy's `HTTP/` principal from a real KDC (user to
+/// user, as sspi-rs clients ask), the proxy accepts it with the principal's key and authorizes the client
+/// principal against its accounts.
+///
+/// Live only, with the variables of the `kerberos` test: `IRONWMI_TEST_SPN_HOST`, `IRONWMI_TEST_SPN_ACCOUNT`,
+/// `IRONWMI_TEST_SPN_PASSWORD`, `IRONWMI_TEST_REALM`, `IRONWMI_TEST_USER`, `IRONWMI_TEST_PASSWORD` and
+/// `IRONWMI_TEST_KDC` (with `IRONWMI_TEST_KDC_PROXY_CA` for a KDC proxy).
+#[tokio::test(flavor = "multi_thread")]
+async fn kerberos_credssp_client_through_the_proxy() {
+    let vars = [
+        "IRONWMI_TEST_SPN_HOST",
+        "IRONWMI_TEST_SPN_ACCOUNT",
+        "IRONWMI_TEST_SPN_PASSWORD",
+        "IRONWMI_TEST_REALM",
+        "IRONWMI_TEST_USER",
+        "IRONWMI_TEST_PASSWORD",
+        "IRONWMI_TEST_KDC",
+    ]
+    .map(std::env::var);
+    let [
+        Ok(host),
+        Ok(account),
+        Ok(account_password),
+        Ok(realm),
+        Ok(user),
+        Ok(password),
+        Ok(kdc),
+    ] = vars
+    else {
+        return;
+    };
+    let key =
+        ironwmi_server::KerberosService::aes256_key(&account_password, &format!("{}{account}", realm.to_uppercase()))
+            .unwrap();
+    let user_name = user.rsplit('\\').next().unwrap().to_owned();
+    let kdc_proxy = ironwmi_tokio::KdcProxyConfig {
+        ca_certificate: std::env::var("IRONWMI_TEST_KDC_PROXY_CA")
+            .ok()
+            .map(|path| std::fs::read(path).unwrap()),
+        ..ironwmi_tokio::KdcProxyConfig::default()
+    };
+    // The SPN is the proxy's name; the connection goes to its local address.
+    let client = |proxy: &WinRmProxy| {
+        let address = proxy.address();
+        WinRmConnector::credssp(
+            &host,
+            Credentials::new(user.clone(), password.clone()).with_kdc_url(kdc.clone()),
+        )
+        .with_kdc_proxy(kdc_proxy.clone())
+        .with_dialer(move || async move {
+            tokio::net::TcpStream::connect(address)
+                .await
+                .map(ironwmi_tokio::UpstreamStream::plain)
+        })
+    };
+    // sspi-rs CredSSP clients ask for user-to-user: the acceptor gets a ticket-granting ticket of its own, for
+    // the account of the SPN, from the KDC.
+    let service = || {
+        use ironwmi_server::sspi;
+        let properties = sspi::kerberos::ServerProperties::new(
+            &["HTTP", &host],
+            Some(sspi::CredentialsBuffers::AuthIdentity(
+                sspi::AuthIdentityBuffers::from_utf8(&account, &realm.to_uppercase(), &account_password),
+            )),
+            std::time::Duration::from_secs(300),
+            Some(key.clone().into()),
+            Arc::default(),
+        )
+        .unwrap();
+        let config = sspi::KerberosServerConfig {
+            kerberos_config: sspi::KerberosConfig::new(
+                sspi::KdcResolution::KdcUrl(Some(kdc.parse().unwrap())),
+                "PROXY".to_owned(),
+            ),
+            server_properties: properties,
+        };
+        ironwmi_server::KerberosService::from_config(config).with_kdc_client(kdc_proxy.network_client())
+    };
+
+    // The client principal is one of the accounts (its password there is not what it authenticates with).
+    let config = ServerConfig::with_user(user_name.clone(), "not used for Kerberos")
+        .with_kerberos(service())
+        .with_credssp(certificate());
+    let (_server, proxy, seen) = setup(config).await;
+    let mut session = client(&proxy)
+        .connect(NAMESPACE)
+        .await
+        .expect("Kerberos inside CredSSP");
+    let processes = session.query("SELECT * FROM Win32_Process").await.expect("query");
+    assert_eq!(processes.len(), 2);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, AuthMethod::CredSspKerberos);
+    assert!(seen[0].user.eq_ignore_ascii_case(&user_name), "{}", seen[0]);
+    assert!(
+        seen[0]
+            .domain
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(&realm)),
+        "{}",
+        seen[0]
+    );
+
+    // A principal that is not an account is refused before the upstream is asked.
+    let config = ServerConfig::with_user("someone-else", "x")
+        .with_kerberos(service())
+        .with_credssp(certificate());
+    let (_server, proxy, seen) = setup(config).await;
+    assert!(client(&proxy).connect(NAMESPACE).await.is_err());
     assert!(seen.lock().unwrap().is_empty());
 }

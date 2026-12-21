@@ -22,10 +22,20 @@ machine. It is not a WMI implementation: it serves the instances, methods and ev
   delegates the credentials; a record sequence number skipped before it (records are opened by the sequence
   number their explicit nonce gives); envelopes in UTF-16. Checked live with `winrm enumerate` and the CIM
   cmdlets of a Windows 11 client (the proxy's `credssp_standin` example).
+- Kerberos inside CredSSP, with `with_kerberos` as well: a client whose SPNEGO token offers Kerberos is
+  authenticated by its ticket (sspi-rs authorizes nothing, `CredSspServer::authorizing_kerberos_externally`);
+  its principal must name one of `users`, as for HTTP Kerberos, and its delegated credentials (those of its own
+  domain account) are not checked. The identity is `AuthMethod::CredSspKerberos`, `user@REALM`. Windows and
+  sspi-rs CredSSP clients ask for user-to-user: the acceptor then needs the account of its principal
+  (`ServerProperties::user`, so `KerberosService::from_config`), a KDC URL, and
+  `KerberosService::with_kdc_client(network_client)` to get its own ticket-granting ticket. Windows asks for
+  `WSMAN/<host>` (sspi-rs clients for `HTTP/<host>`), and sspi-rs takes the user-to-user request for the first
+  service name of its configuration only. Checked live: a Windows 11 client's CIM cmdlets through the proxy,
+  and the proxy's `credssp` test (an sspi-rs client, real KDC).
 - Resource URIs of the DMTF CIM schema (`http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/<class>`, the
   namespace in the `__cimnamespace` selector), which the CIM cmdlets send, are those of the WMI class.
 - The verified client reaches the `Service` as a `ClientIdentity` (`user`, `domain` or Kerberos realm, and
-  `method`: `AuthMethod::Basic`, `Ntlm` or `Kerberos`) through `Service::session_for`, which by default calls
+  `method`: `AuthMethod::Basic`, `Ntlm`, `Kerberos`, `CredSsp` or `CredSspKerberos`) through `Service::session_for`, which by default calls
   `Service::session` with `ClientIdentity::name()` (`DOMAIN\user`, `user` or `user@REALM`).
 - HTTPS (`WinRmServer::start_tls`, rustls with aws-lc-rs): NTLM bound to the certificate (the server checks the
   client's `tls-server-end-point` channel binding hash), messages in clear inside TLS.

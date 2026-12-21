@@ -24,7 +24,7 @@ fn is_spnego(token: &[u8]) -> bool {
 }
 
 /// Whether a first token offers or carries Kerberos.
-fn offers_kerberos(token: &[u8]) -> bool {
+pub(crate) fn offers_kerberos(token: &[u8]) -> bool {
     KERBEROS_OIDS
         .iter()
         .any(|oid| token.windows(oid.len()).take(64).any(|w| w == *oid))
@@ -236,6 +236,56 @@ fn authenticate_names(token: &[u8]) -> Option<(String, String)> {
     Some((field(36)?, field(28)?))
 }
 
+/// The sspi-rs configuration of the Kerberos acceptor of `service`.
+pub(crate) fn server_config(service: &KerberosService, computer_name: &str) -> sspi::Result<KerberosServerConfig> {
+    Ok(match &service.source {
+        KerberosSource::Key {
+            service,
+            key,
+            max_time_skew,
+            cache,
+        } => KerberosServerConfig {
+            kerberos_config: KerberosConfig::new(sspi::KdcResolution::KdcUrl(None), computer_name.to_owned()),
+            server_properties: ServerProperties::new(
+                &service.iter().map(String::as_str).collect::<Vec<_>>(),
+                None,
+                *max_time_skew,
+                Some(key.clone().into()),
+                std::sync::Arc::clone(cache),
+            )?,
+        },
+        KerberosSource::Config(config) => (**config).clone(),
+    })
+}
+
+/// Authorizes the Kerberos client `components@realm`: one of `users`, named `user`, `user@REALM` or
+/// `DOMAIN\user` (`domain` or the realm's first label). Returns its name (the components joined by `/`).
+pub(crate) fn authorize_principal(
+    users: &[User],
+    domain: &str,
+    components: &[String],
+    realm: &str,
+) -> sspi::Result<String> {
+    let name = components.join("/");
+    let label = realm.split('.').next().unwrap_or(realm);
+    let known = users.iter().any(|u| {
+        let user = u.username.as_str();
+        user.eq_ignore_ascii_case(&name)
+            || user.eq_ignore_ascii_case(&format!("{name}@{realm}"))
+            || user.split_once('\\').is_some_and(|(d, n)| {
+                n.eq_ignore_ascii_case(&name) && (d.eq_ignore_ascii_case(label) || d.eq_ignore_ascii_case(domain))
+            })
+    });
+    if known {
+        Ok(name)
+    } else {
+        Err(sspi::Error::new(
+            sspi::ErrorKind::LogonDenied,
+            format!("{name}@{realm} is not a user"),
+        ))
+    }
+}
+
 impl Acceptor {
     /// The acceptor for a first token: raw NTLM when it is an NTLM message; with `kerberos`, Kerberos for a raw
     /// Kerberos token or an SPNEGO token that offers Kerberos; SPNEGO with NTLM otherwise.
@@ -247,27 +297,10 @@ impl Acceptor {
         kerberos: Option<&KerberosService>,
     ) -> sspi::Result<Self> {
         if let Some(service) = kerberos.filter(|_| offers_kerberos(first_token)) {
-            let (kerberos_config, properties) = match &service.source {
-                KerberosSource::Key {
-                    service,
-                    key,
-                    max_time_skew,
-                    cache,
-                } => (
-                    KerberosConfig::new(sspi::KdcResolution::KdcUrl(None), computer_name.to_owned()),
-                    ServerProperties::new(
-                        &service.iter().map(String::as_str).collect::<Vec<_>>(),
-                        None,
-                        *max_time_skew,
-                        Some(key.clone().into()),
-                        std::sync::Arc::clone(cache),
-                    )?,
-                ),
-                KerberosSource::Config(config) => {
-                    let config = (**config).clone();
-                    (config.kerberos_config, config.server_properties)
-                }
-            };
+            let KerberosServerConfig {
+                kerberos_config,
+                server_properties: properties,
+            } = server_config(service, computer_name)?;
             let context = if is_spnego(first_token) {
                 let config = NegotiateConfig::new(
                     Box::new(KerberosServerConfig {
@@ -412,26 +445,9 @@ impl Acceptor {
         }
     }
 
-    /// Authorizes the Kerberos client `components@realm`: one of the users, named `user`, `user@REALM` or
-    /// `DOMAIN\user` (the domain or the realm's first label).
+    /// Authorizes the Kerberos client `components@realm` (see [`authorize_principal`]).
     fn authorize(&mut self, components: &[String], realm: &str) -> sspi::Result<()> {
-        let name = components.join("/");
-        let label = realm.split('.').next().unwrap_or(realm);
-        let known = self.users.iter().any(|u| {
-            let user = u.username.as_str();
-            user.eq_ignore_ascii_case(&name)
-                || user.eq_ignore_ascii_case(&format!("{name}@{realm}"))
-                || user.split_once('\\').is_some_and(|(d, n)| {
-                    n.eq_ignore_ascii_case(&name)
-                        && (d.eq_ignore_ascii_case(label) || d.eq_ignore_ascii_case(&self.domain))
-                })
-        });
-        if !known {
-            return Err(sspi::Error::new(
-                sspi::ErrorKind::LogonDenied,
-                format!("{name}@{realm} is not a user"),
-            ));
-        }
+        let name = authorize_principal(&self.users, &self.domain, components, realm)?;
         self.identity = Some(ClientIdentity {
             user: name,
             domain: Some(realm.to_owned()),

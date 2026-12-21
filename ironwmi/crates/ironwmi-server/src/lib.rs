@@ -66,14 +66,17 @@ pub enum AuthMethod {
     /// CredSSP with a [`CredSspService`]: NTLM inside TLS, then the client's delegated user name and
     /// password, checked against the accounts.
     CredSsp,
+    /// CredSSP with a [`CredSspService`] and a [`KerberosService`]: Kerberos inside TLS, the client principal
+    /// authorized against the accounts (its delegated credentials are not checked).
+    CredSspKerberos,
 }
 
 /// The identity an authenticated client proved, as a proxy needs it to choose the credentials it then
 /// authenticates to the server with (credential injection).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientIdentity {
-    /// The account: a [`User::username`] of the [`ServerConfig`] for NTLM and Basic, the client principal's
-    /// name (its components joined by `/`) for Kerberos.
+    /// The account: a [`User::username`] of the [`ServerConfig`] for NTLM, Basic and CredSSP, the client
+    /// principal's name (its components joined by `/`) for Kerberos and CredSSP with Kerberos.
     pub user: String,
     /// The domain the client gave (NTLM, Basic: the [`ServerConfig::domain`], `None` when it gave none), or the
     /// realm of the Kerberos ticket.
@@ -85,7 +88,7 @@ impl ClientIdentity {
     /// `DOMAIN\user` (NTLM, Basic with a domain), `user` (without one), `user@REALM` (Kerberos).
     pub fn name(&self) -> String {
         match (&self.domain, self.method) {
-            (Some(realm), AuthMethod::Kerberos) => format!("{}@{realm}", self.user),
+            (Some(realm), AuthMethod::Kerberos | AuthMethod::CredSspKerberos) => format!("{}@{realm}", self.user),
             (Some(domain), _) => format!("{domain}\\{}", self.user),
             (None, _) => self.user.clone(),
         }
@@ -184,6 +187,8 @@ pub struct ServerConfig {
 #[derive(Clone)]
 pub struct KerberosService {
     pub(crate) source: KerberosSource,
+    /// Reaches the KDC when the acceptor needs a ticket of its own (Kerberos user-to-user).
+    pub(crate) kdc_client: Option<Arc<dyn sspi::network_client::NetworkClient>>,
 }
 
 #[derive(Clone)]
@@ -223,6 +228,7 @@ impl KerberosService {
                 max_time_skew: std::time::Duration::from_secs(300),
                 cache: Arc::default(),
             },
+            kdc_client: None,
         }
     }
 
@@ -233,7 +239,19 @@ impl KerberosService {
     pub fn from_config(config: sspi::KerberosServerConfig) -> Self {
         Self {
             source: KerberosSource::Config(Box::new(config)),
+            kdc_client: None,
         }
+    }
+
+    /// Sends the acceptor's own requests to the KDC through `client`. Kerberos user-to-user needs them: the
+    /// acceptor then gets a ticket-granting ticket for the account of its configuration
+    /// (`ServerProperties::user`, so [`KerberosService::from_config`]) from the KDC URL of that configuration.
+    /// sspi-rs CredSSP clients (FreeRDP's, ironposh's) always ask for user-to-user; Windows clients present a
+    /// service ticket. The client is called from the connection's task and may block it.
+    #[must_use]
+    pub fn with_kdc_client(mut self, client: Arc<dyn sspi::network_client::NetworkClient>) -> Self {
+        self.kdc_client = Some(client);
+        self
     }
 
     /// Accepts clocks that differ by up to `skew` (5 minutes by default).
