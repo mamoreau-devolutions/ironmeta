@@ -29,6 +29,9 @@ const OBJECT_SIZE: usize = 16;
 pub struct ConnectionConfig {
     /// The interfaces the server accepts presentation contexts for.
     pub interfaces: Vec<SyntaxId>,
+    /// Accepts a presentation context for any interface, whatever `interfaces` lists: for a proxy that terminates
+    /// the association and leaves the answer to the server behind it.
+    pub accept_any_interface: bool,
     /// The transfer syntaxes accepted: NDR20 and NDR64 by default.
     pub syntaxes: Vec<NdrSyntax>,
     /// The bind time features supported.
@@ -47,6 +50,7 @@ impl ConnectionConfig {
     pub fn new(interfaces: Vec<SyntaxId>) -> Self {
         Self {
             interfaces,
+            accept_any_interface: false,
             syntaxes: vec![NdrSyntax::Ndr20, NdrSyntax::Ndr64],
             bind_time_features: BindTimeFeatures::SECURITY_CONTEXT_MULTIPLEXING
                 | BindTimeFeatures::KEEP_CONNECTION_ON_ORPHAN,
@@ -60,6 +64,13 @@ impl ConnectionConfig {
     #[must_use]
     pub fn with_authenticator(mut self, authenticator: Arc<dyn Authenticator>) -> Self {
         self.authenticator = Some(authenticator);
+        self
+    }
+
+    /// Accepts a presentation context for any interface ([`accept_any_interface`](Self::accept_any_interface)).
+    #[must_use]
+    pub fn with_any_interface(mut self) -> Self {
+        self.accept_any_interface = true;
         self
     }
 
@@ -256,11 +267,12 @@ impl ServerConnection {
             {
                 self.features = features & self.config.bind_time_features;
                 ContextResult::negotiate_ack(self.features)
-            } else if !self
-                .config
-                .interfaces
-                .iter()
-                .any(|i| i.uuid == element.abstract_syntax.uuid && i.major() == element.abstract_syntax.major())
+            } else if !self.config.accept_any_interface
+                && !self
+                    .config
+                    .interfaces
+                    .iter()
+                    .any(|i| i.uuid == element.abstract_syntax.uuid && i.major() == element.abstract_syntax.major())
             {
                 ContextResult::rejected(ProviderReason::ABSTRACT_SYNTAX_NOT_SUPPORTED)
             } else if let Some((id, syntax)) = element.transfer_syntaxes.iter().find_map(|id| {

@@ -17,7 +17,9 @@ use ironmsrpc_connector::sspi::network_client::NetworkClient;
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::{AuthLevel, MIN_MAX_FRAG, SyntaxId, status};
-use ironmsrpc_proxy::{BindInfo, Filter, Relay, RequestInfo, StubVisibility, Verdict, relay, reoriginate};
+use ironmsrpc_proxy::{
+    BindInfo, Filter, Relay, RequestInfo, StubVisibility, Verdict, relay, reoriginate, reoriginate_streams,
+};
 use ironmsrpc_server::{
     CallInfo, ConnectionConfig, KerberosService, Server, Service, Services, SspiAuthenticator, User,
 };
@@ -714,4 +716,116 @@ async fn live_kerberos_into_and_out_of_the_proxy() {
     let seen = filter.0.lock().unwrap();
     assert_eq!(seen.requests.len(), 1);
     assert_eq!(seen.requests[0].0.opnum, 3);
+}
+
+/// An interface the test server does not offer.
+const UNOFFERED: SyntaxId = SyntaxId::new(Uuid::new(0x0BAD_0BAD, 0, 0, [0; 8]), 1, 0);
+
+/// The interface lists `binder_for` was called with, one per proxied connection that bound to the server.
+type BoundWith = Arc<Mutex<Vec<Vec<SyntaxId>>>>;
+
+/// A gateway-like proxy: it knows no interface, authenticates its clients as `bob` (at packet privacy), opens its
+/// own stream to `server` for each client, and binds it as `outbound` only when the client first calls.
+async fn start_lazy(server: SocketAddr, outbound: Credentials) -> (SocketAddr, BoundWith) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let bound_with = BoundWith::default();
+    let shared = Arc::clone(&bound_with);
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (outbound, bound_with) = (outbound.clone(), Arc::clone(&shared));
+            tokio::spawn(async move {
+                let upstream = tokio::net::TcpStream::connect(server).await.unwrap();
+                let binder_for = move |interfaces: &[SyntaxId]| {
+                    bound_with.lock().unwrap().push(interfaces.to_vec());
+                    let config = BindConfig::new(interfaces.to_vec())
+                        .with_ndr64(false)
+                        .with_auth_level(AuthLevel::PKT_PRIVACY);
+                    sspi_binder(config, &outbound, "host/testserver")
+                };
+                let clients = SspiAuthenticator::new("PROXY", vec![User::new("bob", "GATEWAY", "pr0xy!")]);
+                let inbound = ConnectionConfig::new(Vec::new())
+                    .with_authenticator(Arc::new(clients))
+                    .with_min_auth_level(AuthLevel::PKT_PRIVACY);
+                let mut filter = TestFilter::default();
+                if let Err(error) = reoriginate_streams(tcp, upstream, binder_for, inbound, &mut filter).await {
+                    tracing::debug!(%error, "lazy proxy ended");
+                }
+            });
+        }
+    });
+    (address, bound_with)
+}
+
+async fn bob(proxy: SocketAddr, interfaces: Vec<SyntaxId>) -> RpcClient<TcpTransport> {
+    let config = BindConfig::new(interfaces).with_auth_level(AuthLevel::PKT_PRIVACY);
+    let binder = sspi_binder(config, &ntlm("GATEWAY\\bob", "pr0xy!"), "host/proxy").unwrap();
+    RpcClient::connect_tcp("127.0.0.1", proxy.port(), binder).await.unwrap()
+}
+
+fn fault_of<T: core::fmt::Debug>(result: Result<T, Error>) -> u32 {
+    match result {
+        Err(Error::Fault { status, .. }) => status,
+        other => panic!("expected a fault, got {other:?}"),
+    }
+}
+
+/// The proxy accepts whatever the client binds, binds to the server at the first call with those interfaces and
+/// its own credentials, adds later interfaces with alter_context, and leaves the server to refuse what it does
+/// not offer.
+#[tokio::test(flavor = "multi_thread")]
+async fn reoriginate_streams_binds_lazily() {
+    let (server, _) = start_server().await;
+    let (proxy, bound_with) = start_lazy(server, ntlm("EXAMPLE\\alice", "Passw0rd!")).await;
+
+    let rpc = bob(proxy, vec![ECHO, UNOFFERED]).await;
+    // Bound and authenticated to the proxy, but no call yet: the proxy has not bound to the server.
+    assert!(bound_with.lock().unwrap().is_empty());
+    let whoami = rpc.call(&ECHO, OP_WHOAMI, None, b"").await.unwrap();
+    assert_eq!(whoami.to_ascii_lowercase(), b"example\\alice");
+    assert_eq!(*bound_with.lock().unwrap(), [vec![ECHO, UNOFFERED]]);
+    let big = vec![0xA5u8; 40_000];
+    assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big);
+    // The server does not offer it.
+    assert_eq!(
+        fault_of(rpc.call(&UNOFFERED, OP_ECHO, None, b"x").await),
+        status::NCA_S_UNK_IF
+    );
+    // A later interface reaches the server through alter_context.
+    rpc.alter_context(FORBIDDEN, false).await.unwrap();
+    assert_eq!(rpc.call(&FORBIDDEN, OP_ECHO, None, b"later").await.unwrap(), b"later");
+    assert_eq!(bound_with.lock().unwrap().len(), 1);
+    rpc.close().await.unwrap();
+
+    // A client that does not authenticate to the proxy never makes it bind to the server.
+    let anonymous = client(proxy, AuthLevel::NONE, vec![ECHO]).await.unwrap();
+    assert!(is_denied(&anonymous.call(&ECHO, OP_WHOAMI, None, b"").await));
+    anonymous.close().await.unwrap();
+    assert_eq!(bound_with.lock().unwrap().len(), 1);
+}
+
+/// When the proxy cannot bind to the server (here its KDC is unreachable), the client's calls fault with
+/// RPC_S_SERVER_UNAVAILABLE. With a wrong NTLM password the bind ends with an auth3 the server does not answer, so
+/// the server's own refusal reaches the client at its first call.
+#[tokio::test(flavor = "multi_thread")]
+async fn reoriginate_streams_outbound_failure() {
+    let (server, _) = start_server().await;
+    let mut kerberos = Credentials::new("alice@EXAMPLE.COM", "Passw0rd!").with_kdc_url("tcp://127.0.0.1:9");
+    kerberos.package = AuthPackage::Kerberos;
+    let (proxy, bound_with) = start_lazy(server, kerberos).await;
+    let rpc = bob(proxy, vec![ECHO]).await;
+    assert_eq!(fault_of(rpc.call(&ECHO, OP_WHOAMI, None, b"").await), 1722);
+    assert_eq!(fault_of(rpc.call(&ECHO, OP_ECHO, None, b"x").await), 1722);
+    // One attempt only.
+    assert_eq!(bound_with.lock().unwrap().len(), 1);
+    rpc.close().await.unwrap();
+
+    let (proxy, _) = start_lazy(server, ntlm("EXAMPLE\\alice", "wrong")).await;
+    let rpc = bob(proxy, vec![ECHO]).await;
+    assert_eq!(
+        fault_of(rpc.call(&ECHO, OP_WHOAMI, None, b"").await),
+        status::ERROR_ACCESS_DENIED
+    );
+    rpc.close().await.unwrap();
 }

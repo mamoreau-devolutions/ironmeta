@@ -8,11 +8,16 @@
 //!   [`ServerConnection`], authenticating the client or not) and makes each allowed call again on an
 //!   association the proxy opened to the server with its own credentials (credential injection). The filter
 //!   sees every stub in the clear, whatever the authentication levels.
+//! - [`reoriginate_streams`]: the same over a stream to the server that the caller opened (a gateway's), binding
+//!   the outbound association only once the client has authenticated and makes its first call, with the
+//!   interfaces it bound: the proxy need not know them in advance.
 
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use ironmsrpc_ndr::NdrSyntax;
+use ironmsrpc_pdu::SyntaxId;
 use ironmsrpc_server::{ConnectionConfig, Event, ServerConnection};
+use ironmsrpc_tokio::connector::Binder;
 use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, Transport, TransportReader, TransportWriter};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
@@ -117,6 +122,60 @@ where
     self::relay(StreamTransport::new(client), StreamTransport::new(server), relay).await
 }
 
+/// `RPC_S_SERVER_UNAVAILABLE`: the fault of the calls when the proxy could not bind to the server.
+const RPC_S_SERVER_UNAVAILABLE: u32 = 1722;
+
+/// Where the calls go: an association bound in advance, or one bound at the first call.
+trait Outbound {
+    type Transport: Transport;
+
+    /// The association, `interfaces` being those the client has bound so far; a fault status if there is none.
+    async fn association(&mut self, interfaces: &[SyntaxId]) -> Result<&RpcClient<Self::Transport>, u32>;
+}
+
+impl<S: Transport> Outbound for &RpcClient<S> {
+    type Transport = S;
+
+    async fn association(&mut self, _: &[SyntaxId]) -> Result<&RpcClient<S>, u32> {
+        Ok(*self)
+    }
+}
+
+/// The outbound association of [`reoriginate_streams`]: the stream and the binder until the first call.
+enum Lazy<U: AsyncRead + AsyncWrite + Unpin + Send + 'static, B> {
+    Pending(U, B),
+    Bound(RpcClient<StreamTransport<U>>),
+    Failed,
+}
+
+impl<U, B> Outbound for Lazy<U, B>
+where
+    U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: FnOnce(&[SyntaxId]) -> ironmsrpc_tokio::Result<Binder>,
+{
+    type Transport = StreamTransport<U>;
+
+    async fn association(&mut self, interfaces: &[SyntaxId]) -> Result<&RpcClient<StreamTransport<U>>, u32> {
+        if let Self::Pending(..) = self {
+            let Self::Pending(upstream, binder_for) = core::mem::replace(self, Self::Failed) else {
+                unreachable!("checked above")
+            };
+            let bound = match binder_for(interfaces) {
+                Ok(binder) => RpcClient::bind(StreamTransport::new(upstream), binder).await,
+                Err(error) => Err(error),
+            };
+            match bound {
+                Ok(client) => *self = Self::Bound(client),
+                Err(error) => tracing::warn!(%error, ?interfaces, "the proxy could not bind to the server"),
+            }
+        }
+        match self {
+            Self::Bound(client) => Ok(client),
+            Self::Pending(..) | Self::Failed => Err(RPC_S_SERVER_UNAVAILABLE),
+        }
+    }
+}
+
 /// Terminates the client's association and makes each call again on `outbound`, which the proxy bound to the
 /// server with its own credentials. Runs until the client closes the connection.
 ///
@@ -127,12 +186,61 @@ where
 pub async fn reoriginate<C, S, F>(
     client: C,
     outbound: &RpcClient<S>,
-    mut inbound: ConnectionConfig,
+    inbound: ConnectionConfig,
     filter: &mut F,
 ) -> Result<(), ProxyError>
 where
     C: Transport,
     S: Transport,
+    F: Filter,
+{
+    terminate(client, outbound, inbound, filter).await
+}
+
+/// [`reoriginate`] towards a server the proxy reaches over `upstream`, a stream the caller opened (TCP, or a
+/// gateway's), for a proxy that does not know in advance which interfaces its clients use.
+///
+/// The client may bind any interface (`inbound` is given [`ConnectionConfig::with_any_interface`]); whether the
+/// server offers it is the server's answer: a call on an interface it refuses faults with `NCA_S_UNK_IF`. Once
+/// the client has authenticated to the proxy (as `inbound` requires) and makes its first call, `binder_for`
+/// builds the outbound binder for the interfaces the client has bound, with the proxy's credentials for the
+/// server, and the outbound association is bound over `upstream`; later interfaces are added with
+/// alter_context. Build the binder with `with_ndr64(false)` unless `inbound.syntaxes` offers NDR64. If
+/// `binder_for` or the bind fails, every call faults with `RPC_S_SERVER_UNAVAILABLE` (1722).
+///
+/// Binding at the first call rather than at the client's bind keeps a client that has not authenticated from
+/// making the proxy authenticate to the server.
+pub async fn reoriginate_streams<C, U, B, F>(
+    client: C,
+    upstream: U,
+    binder_for: B,
+    inbound: ConnectionConfig,
+    filter: &mut F,
+) -> Result<(), ProxyError>
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: FnOnce(&[SyntaxId]) -> ironmsrpc_tokio::Result<Binder>,
+    F: Filter,
+{
+    terminate(
+        StreamTransport::new(client),
+        Lazy::Pending(upstream, binder_for),
+        inbound.with_any_interface(),
+        filter,
+    )
+    .await
+}
+
+async fn terminate<C, O, F>(
+    client: C,
+    mut outbound: O,
+    mut inbound: ConnectionConfig,
+    filter: &mut F,
+) -> Result<(), ProxyError>
+where
+    C: Transport,
+    O: Outbound,
     F: Filter,
 {
     if inbound.syntaxes == ConnectionConfig::new(Vec::new()).syntaxes {
@@ -174,7 +282,21 @@ where
                         Verdict::Deny(status) => Err(status),
                     };
                     let result = match stub {
-                        Ok(stub) => forward(outbound, &call.context.interface, call.context.syntax, &info, &stub).await,
+                        Ok(stub) => {
+                            let mut interfaces: Vec<SyntaxId> = Vec::new();
+                            for context in connection.contexts() {
+                                if !interfaces.contains(&context.interface) {
+                                    interfaces.push(context.interface);
+                                }
+                            }
+                            match outbound.association(&interfaces).await {
+                                Ok(association) => {
+                                    forward(association, &call.context.interface, call.context.syntax, &info, &stub)
+                                        .await
+                                }
+                                Err(status) => Err(status),
+                            }
+                        }
                         Err(status) => Err(status),
                     };
                     filter.on_response(&info, result.as_ref().map(|s| Some(s.as_slice())).map_err(|s| *s));
@@ -193,7 +315,7 @@ where
 /// Makes a call on the outbound association: its response stub, or a fault status for the client.
 async fn forward<S: Transport>(
     outbound: &RpcClient<S>,
-    interface: &ironmsrpc_pdu::SyntaxId,
+    interface: &SyntaxId,
     syntax: NdrSyntax,
     info: &RequestInfo,
     stub: &[u8],
