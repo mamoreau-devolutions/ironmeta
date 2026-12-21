@@ -971,6 +971,9 @@ impl WinRmClient {
         let mut message = head.into_bytes();
         message.extend_from_slice(body);
         let mut received = false;
+        // Broken until the reply has been read: if this future is dropped half way (a caller's own timeout),
+        // the reply of this request would otherwise be read as that of the next one.
+        self.broken = true;
         let stream = &mut self.stream;
         let result = tokio::time::timeout(self.timeout, async {
             stream.write_all(&message).await.map_err(Error::Io)?;
@@ -1140,37 +1143,45 @@ const CLOSED_BEFORE_REPLY: &str = "connection closed before the response";
 /// Reads one HTTP response; `received` tells whether any octet of it came.
 async fn read_reply(stream: &mut Stream, received: &mut bool) -> Result<Reply> {
     let mut buffer = Vec::with_capacity(8192);
-    let head_end = loop {
-        if let Some(i) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i;
+    let (status, headers, mut rest) = loop {
+        let head_end = loop {
+            if let Some(i) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i;
+            }
+            if buffer.len() > MAX_HEAD {
+                return Err(http_error("response head too large"));
+            }
+            let mut chunk = [0; 8192];
+            let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
+            if n == 0 {
+                return Err(http_error(if buffer.is_empty() {
+                    CLOSED_BEFORE_REPLY
+                } else {
+                    "connection closed in the response head"
+                }));
+            }
+            *received = true;
+            buffer.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
+        let rest = buffer.split_off(head_end + 4);
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| http_error("malformed status line"))?;
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
+            .collect();
+        // An interim response (`100 Continue`) comes before the final one (RFC 9110 15.2).
+        if (100..200).contains(&status) {
+            buffer = rest;
+            continue;
         }
-        if buffer.len() > MAX_HEAD {
-            return Err(http_error("response head too large"));
-        }
-        let mut chunk = [0; 8192];
-        let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
-        if n == 0 {
-            return Err(http_error(if buffer.is_empty() {
-                CLOSED_BEFORE_REPLY
-            } else {
-                "connection closed in the response head"
-            }));
-        }
-        *received = true;
-        buffer.extend_from_slice(&chunk[..n]);
+        break (status, headers, rest);
     };
-    let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
-    let mut rest = buffer.split_off(head_end + 4);
-    let mut lines = head.split("\r\n");
-    let status = lines
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| http_error("malformed status line"))?;
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|line| line.split_once(':'))
-        .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
-        .collect();
     let find = |name: &str| {
         headers
             .iter()
@@ -1180,7 +1191,31 @@ async fn read_reply(stream: &mut Stream, received: &mut bool) -> Result<Reply> {
     let body = if find("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
         read_chunked(stream, rest).await?
     } else {
-        let length: usize = find("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let length = match find("content-length") {
+            Some(value) => value
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| value.parse::<usize>().ok())
+                .flatten()
+                .ok_or_else(|| http_error("invalid Content-Length"))?,
+            // No body by definition (RFC 9112 6.3).
+            None if status == 204 || status == 304 => 0,
+            // Otherwise the body runs to the end of the connection.
+            None => {
+                loop {
+                    if rest.len() > MAX_BODY {
+                        return Err(http_error("response body too large"));
+                    }
+                    let mut chunk = [0; 8192];
+                    let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
+                    if n == 0 {
+                        break;
+                    }
+                    rest.extend_from_slice(&chunk[..n]);
+                }
+                rest.len()
+            }
+        };
         if length > MAX_BODY {
             return Err(http_error("response body too large"));
         }
@@ -1310,6 +1345,33 @@ mod tests {
         drop(stream);
         let _ = writer.await;
         reply
+    }
+
+    // A close-delimited body used to read as empty, an invalid Content-Length as 0, and 100 Continue as the reply.
+    #[tokio::test]
+    async fn reply_framing() {
+        let close = reply_of(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<s:Envelope/>".to_vec(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(close.body, b"<s:Envelope/>");
+        assert!(
+            reply_of(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 12x\r\n\r\n0123456789abcdef".to_vec(),
+                false
+            )
+            .await
+            .is_err()
+        );
+        let interim = reply_of(
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!((interim.status, interim.body.as_slice()), (200, &b"ok"[..]));
     }
 
     #[tokio::test]

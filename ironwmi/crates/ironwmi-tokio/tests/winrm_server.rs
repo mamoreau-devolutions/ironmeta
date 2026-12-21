@@ -783,3 +783,33 @@ async fn requests_are_flushed() {
         .expect("query");
     assert_eq!(processes.len(), 1);
 }
+
+/// A call dropped by the caller's own timeout used to leave its reply on the connection, to be read as the reply
+/// of the next call; the client now opens a new connection instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_call_does_not_answer_the_next_one() {
+    let mut repository = Repository::new();
+    for (method, value, wait) in [("Slow", "slow", 500), ("Fast", "fast", 0)] {
+        repository.on_method(
+            "root/cimv2",
+            "Timing",
+            method,
+            Box::new(move |_, _| {
+                tokio::task::block_in_place(|| std::thread::sleep(std::time::Duration::from_millis(wait)));
+                Ok(vec![("ReturnValue".into(), Value::Text(value.into()))])
+            }),
+        );
+    }
+    let server = WinRmServer::start(ServerConfig::with_user("alice", "s3cret!"), repository)
+        .await
+        .unwrap();
+    let mut client = connect(&server).await;
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        client.invoke("Timing", &[], "Slow", &[]),
+    )
+    .await;
+    assert!(cancelled.is_err(), "{cancelled:?}");
+    let fast = client.invoke("Timing", &[], "Fast", &[]).await.unwrap();
+    assert_eq!(fast.text("ReturnValue"), Some("fast"));
+}

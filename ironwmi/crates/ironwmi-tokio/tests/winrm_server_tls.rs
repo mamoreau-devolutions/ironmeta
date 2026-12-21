@@ -214,3 +214,23 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
             .supported_schemes()
     }
 }
+
+/// A client that opens the TLS port and never starts the handshake used to hold the connection forever: the
+/// idle timeout covers the handshake too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_client_is_dropped_before_the_handshake() {
+    use tokio::io::AsyncReadExt as _;
+
+    let (_ca, chain, key) = certificates(HashAlgorithm::SHA2_256);
+    let mut config = ServerConfig::with_user("alice", "s3cret!");
+    config.idle_timeout = Some(std::time::Duration::from_millis(300));
+    let server = WinRmServer::start_tls(config, Repository::new(), chain, key)
+        .await
+        .unwrap();
+    let mut tcp = tokio::net::TcpStream::connect(server.address()).await.unwrap();
+    let mut byte = [0u8; 1];
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), tcp.read(&mut byte))
+        .await
+        .expect("the server closes the connection");
+    assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+}

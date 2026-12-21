@@ -142,10 +142,24 @@ pub(crate) async fn serve(
             let mut stream = stream;
             connection(&mut stream, &config, service.as_ref(), None).await
         }
-        Some(tls) => match tls.acceptor.accept(stream).await {
-            Ok(mut stream) => connection(&mut stream, &config, service.as_ref(), Some(&tls.bindings)).await,
-            Err(error) => Err(error),
-        },
+        // The handshake is bounded like a request: a client that connects and sends nothing must not hold the
+        // connection (idle_timeout only starts once the handshake is over).
+        Some(tls) => {
+            let handshake = tls.acceptor.accept(stream);
+            let handshake = match config.idle_timeout {
+                Some(idle) => tokio::time::timeout(idle, handshake).await.unwrap_or_else(|_| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "TLS handshake timed out",
+                    ))
+                }),
+                None => handshake.await,
+            };
+            match handshake {
+                Ok(mut stream) => connection(&mut stream, &config, service.as_ref(), Some(&tls.bindings)).await,
+                Err(error) => Err(error),
+            }
+        }
     };
     if let Err(error) = result {
         tracing::debug!(%error, "WinRM connection ended");

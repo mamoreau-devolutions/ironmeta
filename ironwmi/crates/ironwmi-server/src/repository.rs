@@ -36,6 +36,9 @@ pub struct Repository {
     pub(crate) events: HashMap<String, Vec<Instance>>,
 }
 
+/// The events [`Repository::raise_event`] keeps per namespace until a subscription takes them.
+pub const MAX_PENDING_EVENTS: usize = 10_000;
+
 impl core::fmt::Debug for Repository {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Repository")
@@ -289,8 +292,14 @@ impl Repository {
 
     /// Queues the event `event` (an instance of an event class, such as `__InstanceCreationEvent`) for the
     /// subscriptions of `namespace`.
+    /// Raises `event` in `namespace`. Pending events are bounded by [`MAX_PENDING_EVENTS`] per namespace: the
+    /// oldest is dropped beyond it, as WMI drops events its consumers do not take in time.
     pub fn raise_event(&mut self, namespace: &str, event: Instance) {
-        self.events.entry(normalize(namespace)).or_default().push(event);
+        let pending = self.events.entry(normalize(namespace)).or_default();
+        if pending.len() >= MAX_PENDING_EVENTS {
+            pending.remove(0);
+        }
+        pending.push(event);
     }
 
     /// The instances of `class` in `namespace`.
@@ -452,4 +461,25 @@ pub(crate) fn matches(instance: &Instance, selectors: &[(String, String)]) -> bo
             .and_then(value_text)
             .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_PENDING_EVENTS, Repository};
+    use ironwmi_wsman::Instance;
+
+    // With no subscription to take them, events used to pile up forever.
+    #[test]
+    fn pending_events_are_bounded() {
+        let mut repository = Repository::new();
+        for i in 0..=MAX_PENDING_EVENTS {
+            repository.raise_event(
+                "root\\cimv2",
+                Instance::new("Event", "").with("N", ironwmi_wsman::Value::Text(i.to_string())),
+            );
+        }
+        let pending = &repository.events["root/cimv2"];
+        assert_eq!(pending.len(), MAX_PENDING_EVENTS);
+        assert_eq!(pending[0].text("N"), Some("1"), "the oldest is dropped");
+    }
 }

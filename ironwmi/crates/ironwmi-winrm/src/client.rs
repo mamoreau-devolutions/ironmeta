@@ -301,6 +301,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WinRmClient<S> {
     async fn exchange(&mut self, headers: &[(&str, &str)], body: &[u8]) -> Result<Reply> {
         let message = http::request(&self.host, headers, body);
         let mut received = false;
+        // Broken until the reply has been read: if this future is dropped half way (a caller's timeout), the
+        // reply of this request would otherwise be read as that of the next one.
+        self.broken = true;
         let result = http::exchange(&mut self.stream, &message, &mut received).await;
         self.broken = result.as_ref().map_or(true, Reply::closes);
         result

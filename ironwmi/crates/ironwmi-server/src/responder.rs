@@ -108,6 +108,19 @@ fn fault(code: &str, subcode: &str, reason: &str, wsman_code: Option<u32>) -> Fa
     }
 }
 
+/// The enumerations, and the subscriptions, a connection may keep open at once.
+const MAX_OPEN_OPERATIONS: usize = 256;
+
+/// The fault WinRM answers when a quota of operations is exceeded.
+fn quota_limit() -> Fault {
+    fault(
+        "s:Sender",
+        "w:QuotaLimit",
+        "too many open enumerations or subscriptions on this connection",
+        None,
+    )
+}
+
 fn not_found(what: &str) -> Fault {
     fault(
         "s:Sender",
@@ -464,6 +477,10 @@ impl Responder {
                 Some(0x8033_8068),
             ));
         }
+        // Contexts do not expire, so a client that never pulls nor releases them would grow the map forever.
+        if self.enumerations.len() >= MAX_OPEN_OPERATIONS {
+            return Err(quota_limit());
+        }
         let context = self.new_id();
         self.enumerations.insert(context.clone(), Enumeration { items });
         if enumerate.child("OptimizeEnumeration").is_some() {
@@ -612,6 +629,9 @@ impl Responder {
             )
         })?;
         let ms = requested_lifetime(subscribe)?.unwrap_or(DEFAULT_SUBSCRIPTION_MS);
+        if self.subscriptions.len() >= MAX_OPEN_OPERATIONS {
+            return Err(quota_limit());
+        }
         let identifier = self.new_id();
         self.subscriptions.insert(
             identifier.clone(),
@@ -955,6 +975,18 @@ mod tests {
             context,
             [("Tags", "a,b"), ("__ProviderArchitecture", "32")].map(|(n, v)| (n.to_owned(), v.to_owned()))
         );
+    }
+
+    // Contexts never expire: a client opening enumerations without pulling them used to grow the map forever.
+    #[test]
+    fn open_enumerations_are_bounded() {
+        let mut r = responder();
+        let enumerate = request::enumerate_wql("root\\cimv2", "SELECT * FROM Win32_Process", 1);
+        for _ in 0..MAX_OPEN_OPERATIONS {
+            assert!(!send(&mut r, &enumerate).contains("QuotaLimit"));
+        }
+        assert!(send(&mut r, &enumerate).contains("QuotaLimit"));
+        assert_eq!(r.enumerations.len(), MAX_OPEN_OPERATIONS);
     }
 
     // Without selectors every instance of the class matched, and all were deleted.
