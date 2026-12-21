@@ -140,7 +140,20 @@ impl<F: Filter> Relay<F> {
             return Ok(output);
         }
         match kind {
-            FrameKind::Smb1 => output.to_server.push(frame.to_vec()),
+            // An SMB1 NEGOTIATE may open an SMB2 connection ([MS-SMB2] 3.3.5.3); what follows it in SMB1 is
+            // something the filter cannot read.
+            FrameKind::Smb1 => {
+                const SMB1_NEGOTIATE: u8 = 0x72;
+                let opaque = OpaqueFrame {
+                    session_id: None,
+                    encrypted: false,
+                };
+                if frame.get(4) == Some(&SMB1_NEGOTIATE) || self.filter.on_opaque(&opaque) {
+                    output.to_server.push(frame.to_vec());
+                } else {
+                    output.close = true;
+                }
+            }
             kind @ (FrameKind::Transform | FrameKind::Compressed) => {
                 let opaque = OpaqueFrame {
                     session_id: (kind == FrameKind::Transform)

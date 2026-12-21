@@ -488,3 +488,25 @@ async fn a_new_session_ends_the_one_it_replaces() {
         file.close().await.expect("close");
     }
 }
+
+/// A durable open keeps its byte-range locks while its connection is gone ([MS-SMB2] 3.3.7.1 keeps the open).
+#[tokio::test]
+async fn a_durable_handle_keeps_its_locks() {
+    let fixture = Fixture::start().await;
+    let config = ClientConfig::default();
+    let (tree, relay) = severable_tree(&fixture, config.clone()).await;
+    let file = tree
+        .open("locked.txt", &rw().create(true).lease(LeaseState::RWH).durable(true))
+        .await
+        .expect("open");
+    let handle = file.durable_handle().expect("durable");
+    assert!(file.try_lock(0, 10, true).await.expect("lock"));
+    relay.sever();
+
+    let client = fixture.client(config).await;
+    let tree = tree_of(&client, None).await;
+    let file = reconnect(&tree, &handle).await.expect("reconnect");
+    // Only the lock it still holds can be released.
+    file.unlock(0, 10).await.expect("still locked");
+    file.close().await.expect("close");
+}

@@ -2,6 +2,9 @@
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+#[path = "../../ironsmb-testsuite/tests/e2e/raw.rs"]
+mod raw;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,8 +14,13 @@ use ironsmb_proxy::{
 };
 use ironsmb_server::{Server, ServerConfig, ServerHandle, Share, User};
 use ironsmb_tokio::connector::SspiPackage;
-use ironsmb_tokio::pdu::{NtStatus, RequestBody};
+use ironsmb_tokio::pdu::fscc::{AccessMask, CreateDisposition, ShareAccess};
+use ironsmb_tokio::pdu::{
+    ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, Command, CompletionFilter, CreateRequest, FileId,
+    Header, HeaderFlags, Message, NtStatus, ReadRequest, RequestBody, ResponseBody, TreeConnectRequest,
+};
 use ironsmb_tokio::{Client, ClientConfig, Credentials, Error, Session};
+use raw::RawClient;
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -597,7 +605,7 @@ async fn path_prefixes_hold_for_renames_and_dot_dot() {
         (r"docs\..a\b.txt", true),
     ] {
         let request = RequestInfo {
-            command: ironsmb_tokio::pdu::Command::Create,
+            command: Command::Create,
             message_id: 1,
             session_id: 1,
             tree_id: 1,
@@ -605,7 +613,7 @@ async fn path_prefixes_hold_for_renames_and_dot_dot() {
             path: Some(name.to_owned()),
             file_id: None,
             visibility: Visibility::Clear,
-            body: Some(RequestBody::Create(ironsmb_tokio::pdu::CreateRequest {
+            body: Some(RequestBody::Create(CreateRequest {
                 name: name.to_owned(),
                 ..Default::default()
             })),
@@ -622,11 +630,9 @@ async fn path_prefixes_hold_for_renames_and_dot_dot() {
 /// answered in its place would be taken for that request's response.
 #[test]
 fn cancel_is_never_denied() {
-    let mut policy = Policy::new()
-        .allow_any_share()
-        .deny_command(ironsmb_tokio::pdu::Command::Cancel);
+    let mut policy = Policy::new().allow_any_share().deny_command(Command::Cancel);
     let request = RequestInfo {
-        command: ironsmb_tokio::pdu::Command::Cancel,
+        command: Command::Cancel,
         message_id: 7,
         session_id: 1,
         tree_id: 1,
@@ -637,4 +643,237 @@ fn cancel_is_never_denied() {
         body: Some(RequestBody::Cancel),
     };
     assert_eq!(policy.on_request(&request), Verdict::Allow);
+}
+
+/// [MS-SMB2] 3.3.5.3 lets an SMB1 NEGOTIATE open an SMB2 connection. Any other SMB1 message is something the filter
+/// cannot read: a policy that refuses opaque frames must not let it through.
+#[test]
+fn relay_does_not_forward_smb1_past_the_filter() {
+    let mut smb1 = b"\xFFSMB".to_vec();
+    smb1.push(0x72);
+    smb1.resize(64, 0);
+    let mut relay = Relay::new(Policy::new());
+    let output = relay.from_client(&smb1).unwrap();
+    assert!(!output.close);
+    assert_eq!(output.to_server, [smb1.clone()]);
+    // SMB_COM_TREE_CONNECT_ANDX.
+    smb1[4] = 0x75;
+    let output = relay.from_client(&smb1).unwrap();
+    assert!(output.close);
+    assert!(output.to_server.is_empty());
+}
+
+/// A hand-made client of the terminating proxy, connected to the `data` share.
+async fn raw_client(proxy: SocketAddr) -> (RawClient, u32) {
+    let mut client = RawClient::connect(proxy, patient(ClientConfig::default())).await;
+    client.authenticate(&credentials(PROXY_USER, PROXY_PASSWORD)).await;
+    let header = client.header(Command::TreeConnect);
+    let body = RequestBody::TreeConnect(TreeConnectRequest {
+        flags: 0,
+        path: r"\\localhost\data".to_owned(),
+    });
+    client.send_encrypted(vec![(header, body)]).await;
+    let response = finals(&mut client, 1).await.remove(0);
+    assert_eq!(response.header.status, NtStatus::SUCCESS);
+    (client, response.header.tree_id)
+}
+
+/// The next `count` final responses, by message id.
+async fn finals(client: &mut RawClient, count: usize) -> Vec<Message<ResponseBody>> {
+    let mut responses = Vec::new();
+    while responses.len() < count {
+        let messages = client.receive().await.expect("the connection goes on");
+        responses.extend(messages.into_iter().filter(|m| m.header.status != NtStatus::PENDING));
+    }
+    responses.sort_by_key(|m| m.header.message_id);
+    responses
+}
+
+fn on_tree(client: &mut RawClient, tree_id: u32, command: Command, related: bool) -> Header {
+    let mut header = client.header(command);
+    header.tree_id = tree_id;
+    if related {
+        header.flags |= HeaderFlags::RELATED_OPERATIONS;
+    }
+    header
+}
+
+fn create(name: &str) -> RequestBody {
+    RequestBody::Create(CreateRequest {
+        desired_access: AccessMask::GENERIC_READ,
+        share_access: ShareAccess::READ | ShareAccess::WRITE | ShareAccess::DELETE,
+        create_disposition: CreateDisposition::OPEN,
+        name: name.to_owned(),
+        ..CreateRequest::default()
+    })
+}
+
+fn close(file_id: FileId) -> RequestBody {
+    RequestBody::Close(CloseRequest {
+        flags: CloseFlags::empty(),
+        file_id,
+    })
+}
+
+fn read(file_id: FileId, offset: u64) -> RequestBody {
+    RequestBody::Read(ReadRequest {
+        file_id,
+        offset,
+        length: 100,
+        ..ReadRequest::default()
+    })
+}
+
+fn statuses(responses: &[Message<ResponseBody>]) -> Vec<NtStatus> {
+    responses.iter().map(|m| m.header.status).collect()
+}
+
+/// A related call after one that failed goes on, unless that was the CREATE: the CLOSE of a CREATE, READ, CLOSE
+/// chain is made even when the READ is past the end, or the handle would stay open on the server.
+#[tokio::test]
+async fn a_failed_read_does_not_fail_the_close_after_it() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (mut client, tree) = raw_client(proxy).await;
+    let chain = vec![
+        (
+            on_tree(&mut client, tree, Command::Create, false),
+            create(r"docs\real.txt"),
+        ),
+        (
+            on_tree(&mut client, tree, Command::Read, true),
+            read(FileId::RELATED, 1 << 20),
+        ),
+        (on_tree(&mut client, tree, Command::Close, true), close(FileId::RELATED)),
+    ];
+    client.send_encrypted(chain).await;
+    let responses = finals(&mut client, 3).await;
+    assert_eq!(
+        statuses(&responses),
+        [NtStatus::SUCCESS, NtStatus::END_OF_FILE, NtStatus::SUCCESS]
+    );
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// A chain that starts with a request naming a handle: the related requests after it mean that handle.
+#[tokio::test]
+async fn related_calls_use_the_handle_the_first_one_names() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (mut client, tree) = raw_client(proxy).await;
+    let header = on_tree(&mut client, tree, Command::Create, false);
+    client.send_encrypted(vec![(header, create(r"docs\real.txt"))]).await;
+    let ResponseBody::Create(opened) = finals(&mut client, 1).await.remove(0).body else {
+        panic!("CREATE response expected");
+    };
+    let chain = vec![
+        (
+            on_tree(&mut client, tree, Command::Read, false),
+            read(opened.file_id, 0),
+        ),
+        (on_tree(&mut client, tree, Command::Close, true), close(FileId::RELATED)),
+    ];
+    client.send_encrypted(chain).await;
+    let responses = finals(&mut client, 2).await;
+    assert_eq!(statuses(&responses), [NtStatus::SUCCESS, NtStatus::SUCCESS]);
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// Watches `docs` in a compound that closes it afterwards; returns the `AsyncId` of the pending CHANGE_NOTIFY.
+async fn pending_watch(client: &mut RawClient, tree: u32) -> u64 {
+    let notify = RequestBody::ChangeNotify(ChangeNotifyRequest {
+        flags: ChangeNotifyFlags::empty(),
+        output_buffer_length: 4096,
+        file_id: FileId::RELATED,
+        completion_filter: CompletionFilter::FILE_NAME,
+    });
+    let chain = vec![
+        (on_tree(client, tree, Command::Create, false), create("docs")),
+        (on_tree(client, tree, Command::ChangeNotify, true), notify),
+        (on_tree(client, tree, Command::Close, true), close(FileId::RELATED)),
+    ];
+    client.send_encrypted(chain).await;
+    loop {
+        for message in client.receive().await.expect("the connection goes on") {
+            if message.header.status == NtStatus::PENDING {
+                return message.header.async_id;
+            }
+            assert_eq!(message.header.status, NtStatus::SUCCESS);
+        }
+    }
+}
+
+/// CANCEL ends one call of a compound; the ones after it are still made and answered.
+#[tokio::test]
+async fn cancelling_one_call_of_a_compound_leaves_the_others() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (mut client, tree) = raw_client(proxy).await;
+    let async_id = pending_watch(&mut client, tree).await;
+    let mut cancel = Header::new(Command::Cancel);
+    cancel.session_id = client.session_id;
+    cancel.flags |= HeaderFlags::ASYNC_COMMAND;
+    cancel.async_id = async_id;
+    client.send_encrypted(vec![(cancel, RequestBody::Cancel)]).await;
+    let responses = finals(&mut client, 2).await;
+    assert_eq!(statuses(&responses), [NtStatus::CANCELLED, NtStatus::SUCCESS]);
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// The proxy gives its filter back when the client leaves with a call still pending.
+#[tokio::test]
+async fn reoriginate_ends_cleanly_with_a_call_pending() {
+    let backend = backend(|c| c).await;
+    for _ in 0..20 {
+        let policy = Policy::new().allow_any_share();
+        let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+        let (mut client, tree) = raw_client(proxy).await;
+        pending_watch(&mut client, tree).await;
+        drop(client);
+        // Panics when `reoriginate` returns an error.
+        finish(task).await;
+    }
+    backend.handle.shutdown().await;
+}
+
+/// [MS-SMB2] 3.3.5.2.3: a client that spends credits it was not granted is ended.
+#[tokio::test]
+async fn reoriginate_ends_clients_that_overspend_credits() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (mut client, _) = raw_client(proxy).await;
+    let mut header = client.header(Command::Echo);
+    header.credit_charge = u16::MAX;
+    client.send_encrypted(vec![(header, RequestBody::Echo)]).await;
+    assert!(client.receive().await.is_none(), "credits it was not granted");
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// [MS-SMB2] 3.3.5.2.1.1: an encrypted request names the session whose key decrypted it.
+#[tokio::test]
+async fn reoriginate_ends_clients_that_mix_sessions() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (mut client, _) = raw_client(proxy).await;
+    let mut header = client.header(Command::Echo);
+    header.session_id += 1;
+    client.send_encrypted(vec![(header, RequestBody::Echo)]).await;
+    assert!(
+        client.receive().await.is_none(),
+        "another session than the one that encrypts"
+    );
+    finish(task).await;
+    backend.handle.shutdown().await;
 }

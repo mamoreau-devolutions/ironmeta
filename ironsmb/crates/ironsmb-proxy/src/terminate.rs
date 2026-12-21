@@ -211,8 +211,8 @@ impl Terminator {
     }
 
     fn receive_inner(&mut self, frame: &[u8]) -> Result<Vec<Event>, &'static str> {
-        let (plain, encrypted) = match FrameKind::detect(frame).map_err(|_| "not an SMB2 frame")? {
-            FrameKind::Smb2 => (frame.to_vec(), false),
+        let (plain, encrypted_by) = match FrameKind::detect(frame).map_err(|_| "not an SMB2 frame")? {
+            FrameKind::Smb2 => (frame.to_vec(), None),
             FrameKind::Transform => {
                 let session_id = ironsmb_crypto::transform_session_id(frame).ok_or("bad transform header")?;
                 let key = self
@@ -221,20 +221,37 @@ impl Terminator {
                     .and_then(|s| s.keys.as_ref())
                     .and_then(|k| k.client_to_server.as_ref())
                     .ok_or("encrypted message for an unknown session")?;
-                (key.decrypt(frame).map_err(|_| "decryption failed")?, true)
+                (key.decrypt(frame).map_err(|_| "decryption failed")?, Some(session_id))
             }
             FrameKind::Smb1 => return Err("SMB1 is not supported: the client must negotiate SMB2"),
             FrameKind::Compressed => return Err("compressed messages are not supported"),
         };
+        let encrypted = encrypted_by.is_some();
         let mut events = Vec::new();
         let mut calls = Vec::new();
         let mut previous: Option<Header> = None;
-        for raw in split_compound(&plain).map_err(|_| "bad compound")? {
+        let messages = split_compound(&plain).map_err(|_| "bad compound")?;
+        // The whole chain is paid with the credits the client holds now ([MS-SMB2] 3.3.5.2.3).
+        let mut charged = 0u32;
+        for raw in &messages {
+            let header = Header::decode(&mut ReadCursor::new(raw)).map_err(|_| "bad header")?;
+            if header.command != Command::Cancel as u16 {
+                charged = charged.saturating_add(u32::from(header.credit_charge.max(1)));
+            }
+        }
+        if charged > self.credits {
+            return Err("requests beyond the credits granted");
+        }
+        for raw in messages {
             let mut header = Header::decode(&mut ReadCursor::new(raw)).map_err(|_| "bad header")?;
             let related = header.flags.contains(HeaderFlags::RELATED_OPERATIONS);
             if related && let Some(previous) = &previous {
                 header.session_id = previous.session_id;
                 header.tree_id = previous.tree_id;
+            }
+            // An encrypted message belongs to the session whose key decrypted it ([MS-SMB2] 3.3.5.2.1.1).
+            if encrypted_by.is_some_and(|session_id| session_id != header.session_id) {
+                return Err("the encrypted message names another session");
             }
             previous = Some(header.clone());
             if header.command == Command::Cancel as u16 {

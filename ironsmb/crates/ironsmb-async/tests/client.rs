@@ -4,6 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 mod common;
+#[path = "../../ironsmb-testsuite/tests/e2e/forger.rs"]
+mod forger;
 
 use common::ws::{WsClient, start_gateway};
 use common::{Fixture, SHARE, credentials, pattern};
@@ -296,4 +298,29 @@ async fn connection_end_fails_requests() {
         matches!(error, ironsmb_async::Error::Closed(_) | ironsmb_async::Error::Io(_)),
         "{error}"
     );
+}
+
+/// As with the Tokio client: a response is checked with the keys of the session of its request, so one naming a
+/// session the client does not know does not go through unchecked.
+#[tokio::test]
+async fn forged_responses_are_refused() {
+    let fixture = Fixture::start().await;
+    std::fs::write(fixture.dir.path().join("true.txt"), b"true").unwrap();
+    let (relay, forging) = forger::forging_relay(fixture.addr()).await;
+    let stream = tokio::net::TcpStream::connect(relay).await.unwrap();
+    let config = ClientConfig {
+        require_signing: true,
+        ..ClientConfig::default()
+    };
+    let (client, driver) = Client::connect(common::ws::Compat(stream), "localhost", config)
+        .await
+        .unwrap();
+    tokio::spawn(driver);
+    let session = client.authenticate(&credentials(), &NoNetwork).await.unwrap();
+    let tree = session.tree_connect(SHARE).await.unwrap();
+    let file = tree.open("true.txt", &OpenOptions::new().read(true)).await.unwrap();
+    assert_eq!(file.read_at(0, 4).await.unwrap(), b"true"[..]);
+    forging.store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = file.read_at(0, 4).await;
+    assert!(matches!(result, Err(ironsmb_async::Error::Connector(_))), "{result:?}");
 }

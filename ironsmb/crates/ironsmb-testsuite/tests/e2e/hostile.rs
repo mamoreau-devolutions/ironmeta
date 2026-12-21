@@ -1,15 +1,19 @@
 //! Clients that break the rules on purpose, against the test server.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ironsmb_tokio::pdu::{
-    Capabilities, Dialect, Header, Message, NegotiateRequest, RequestBody, SecurityMode, chain_compound,
+    Capabilities, Command, Dialect, Header, Message, NegotiateRequest, RequestBody, SecurityMode, chain_compound,
     transport_frame, transport_frame_len,
 };
+use ironsmb_tokio::{Client, ClientConfig, Error, OpenOptions};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-use crate::common::{Fixture, PATIENCE};
+use crate::common::{Fixture, PATIENCE, SHARE, credentials, patient};
+use crate::forger::forging_relay;
+use crate::raw::RawClient;
 
 fn request(message_id: u64, credit_charge: u16, body: RequestBody) -> Vec<u8> {
     let header = Header {
@@ -93,4 +97,44 @@ async fn an_announced_frame_that_never_comes() {
     send(&mut stream, &request(1, 1, RequestBody::Echo)).await;
     assert!(receive(&mut stream).await.is_some());
     drop(idle);
+}
+
+/// [MS-SMB2] 3.3.5.2.1.1: an encrypted request whose header names another session than the one whose key decrypted
+/// it, or that starts with a related operation, ends the connection.
+#[tokio::test]
+async fn encrypted_requests_name_their_own_session() {
+    let fixture = Fixture::start().await;
+    let mut client = RawClient::connect(fixture.addr(), ClientConfig::default()).await;
+    client.authenticate(&credentials()).await;
+    let header = client.header(Command::Echo);
+    client.send_encrypted(vec![(header, RequestBody::Echo)]).await;
+    assert!(client.receive().await.is_some(), "its own session");
+    let mut header = client.header(Command::Echo);
+    header.session_id += 1;
+    client.send_encrypted(vec![(header, RequestBody::Echo)]).await;
+    assert!(client.receive().await.is_none(), "another session");
+}
+
+/// [MS-SMB2] 3.2.5.1.3: the client checks a response with the keys of the session of its request. A response naming
+/// a session the client does not know used to go through unchecked.
+#[tokio::test]
+async fn forged_responses_are_refused() {
+    let fixture = Fixture::start().await;
+    std::fs::write(fixture.path("true.txt"), b"true").expect("write");
+    let (relay, forging) = forging_relay(fixture.addr()).await;
+    let config = ClientConfig {
+        require_signing: true,
+        ..patient(ClientConfig::default())
+    };
+    let client = Client::connect(relay, "localhost", config).await.expect("connect");
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    let file = tree
+        .open("true.txt", &OpenOptions::new().read(true))
+        .await
+        .expect("open");
+    assert_eq!(file.read_at(0, 4).await.expect("read"), b"true"[..]);
+    forging.store(true, Ordering::SeqCst);
+    let result = file.read_at(0, 4).await;
+    assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
 }

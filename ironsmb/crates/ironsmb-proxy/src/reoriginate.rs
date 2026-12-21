@@ -10,8 +10,8 @@ use ironsmb_pdu::{
 };
 use ironsmb_tokio::Session;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
-use tokio::sync::mpsc;
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinSet;
 
 use crate::driver::{ProxyError, write_frames};
 use crate::filter::{Filter, RequestInfo, Verdict, Visibility, request_file_id, set_request_file_id};
@@ -35,7 +35,8 @@ struct Tracker {
 
 struct InFlight {
     call: Call,
-    abort: AbortHandle,
+    /// Ends this call, not the others of its compound.
+    cancel: Arc<Notify>,
     async_id: Arc<Mutex<Option<u64>>>,
 }
 
@@ -123,7 +124,7 @@ where
                             key.and_then(|k| in_flight.remove(&k))
                         };
                         if let Some(flight) = found {
-                            flight.abort.abort();
+                            flight.cancel.notify_one();
                             let async_id = *lock(&flight.async_id);
                             if let Ok(frame) =
                                 lock(&terminator).respond_error(&flight.call, NtStatus::CANCELLED, async_id)
@@ -142,6 +143,7 @@ where
                             let ids: Vec<(u64, Call)> =
                                 group.iter().map(|c| (c.header.message_id, c.clone())).collect();
                             let async_ids: Vec<Arc<Mutex<Option<u64>>>> = ids.iter().map(|_| Arc::default()).collect();
+                            let cancels: Vec<Arc<Notify>> = ids.iter().map(|_| Arc::default()).collect();
                             let context = CallContext {
                                 outbound: outbound.clone(),
                                 terminator: Arc::clone(&terminator),
@@ -150,19 +152,13 @@ where
                                 in_flight: Arc::clone(&in_flight),
                                 tx: tx.clone(),
                             };
-                            let task_async_ids = async_ids.clone();
+                            let (task_async_ids, task_cancels) = (async_ids.clone(), cancels.clone());
                             // Registered before the task can finish: it removes its calls when they complete.
                             let mut in_flight = lock(&in_flight);
-                            let abort = tasks.spawn(async move { context.run(group, task_async_ids).await });
-                            for ((message_id, call), async_id) in ids.into_iter().zip(async_ids) {
-                                in_flight.insert(
-                                    message_id,
-                                    InFlight {
-                                        call,
-                                        abort: abort.clone(),
-                                        async_id,
-                                    },
-                                );
+                            tasks.spawn(async move { context.run(group, task_async_ids, task_cancels).await });
+                            for (((message_id, call), async_id), cancel) in ids.into_iter().zip(async_ids).zip(cancels)
+                            {
+                                in_flight.insert(message_id, InFlight { call, cancel, async_id });
                             }
                         }
                     }
@@ -170,7 +166,8 @@ where
             }
         }
     };
-    tasks.abort_all();
+    // The calls hold the filter: they must be gone, not only told to stop.
+    tasks.shutdown().await;
     drop(tx);
     let _ = writer_task.await;
     let filter = Arc::try_unwrap(filter)
@@ -191,32 +188,45 @@ struct CallContext<F> {
 
 impl<F: Filter> CallContext<F> {
     /// Makes the calls of a group in order; a related call uses the handle the previous one opened.
-    async fn run(self, calls: Vec<Call>, async_ids: Vec<Arc<Mutex<Option<u64>>>>) {
+    async fn run(self, calls: Vec<Call>, async_ids: Vec<Arc<Mutex<Option<u64>>>>, cancels: Vec<Arc<Notify>>) {
         let mut previous_file: Option<FileId> = None;
-        let mut previous_failed: Option<NtStatus> = None;
-        for (mut call, async_id) in calls.into_iter().zip(async_ids) {
+        // A failed CREATE fails the related calls after it; after another failure they go on, so that the CLOSE of a
+        // CREATE, READ, CLOSE chain is made whatever the READ gives.
+        let mut create_failed: Option<NtStatus> = None;
+        for ((mut call, async_id), cancel) in calls.into_iter().zip(async_ids).zip(cancels) {
             let message_id = call.header.message_id;
-            if call.related {
-                if let Some(status) = previous_failed {
+            if !call.related {
+                previous_file = None;
+                create_failed = None;
+            } else if let Some(status) = create_failed {
+                // Unless it was cancelled, and answered so.
+                if lock(&self.in_flight).remove(&message_id).is_some() {
                     self.finish(&call, Err(status), None);
-                    continue;
                 }
-                if request_file_id(&call.body) == Some(FileId::RELATED)
-                    && let Some(file_id) = previous_file
-                {
-                    set_request_file_id(&mut call.body, file_id);
-                }
+                continue;
             }
-            let result = self.call(&call, &async_id).await;
+            if request_file_id(&call.body) == Some(FileId::RELATED)
+                && let Some(file_id) = previous_file
+            {
+                set_request_file_id(&mut call.body, file_id);
+            }
+            // The handle a later related call means: the one this call names, or opens.
+            previous_file = request_file_id(&call.body).or(previous_file);
+            let result = tokio::select! {
+                // First, so that a call cancelled before its turn is not made.
+                biased;
+                () = cancel.notified() => Err(NtStatus::CANCELLED),
+                result = self.call(&call, &async_id) => result,
+            };
+            match &result {
+                Ok((_, ResponseBody::Create(create))) => previous_file = Some(create.file_id),
+                Ok((header, _)) if call.body.command() == Command::Create => create_failed = Some(header.status),
+                Err(status) if call.body.command() == Command::Create => create_failed = Some(*status),
+                _ => {}
+            }
             if lock(&self.in_flight).remove(&message_id).is_none() {
                 // Cancelled meanwhile: the client already has its answer.
                 continue;
-            }
-            match &result {
-                Ok((_, ResponseBody::Create(create))) => previous_file = Some(create.file_id),
-                Ok((header, _)) if header.status.is_error() => previous_failed = Some(header.status),
-                Err(status) => previous_failed = Some(*status),
-                _ => {}
             }
             let async_id = *lock(&async_id);
             self.finish(&call, result, async_id);

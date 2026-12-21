@@ -233,3 +233,22 @@ async fn ranges_past_the_end_of_the_file_space_are_invalid() {
     assert!(file.try_lock(u64::MAX - 9, 10, true).await.expect("up to 2^64 - 1"));
     file.unlock(u64::MAX - 9, 10).await.expect("unlock");
 }
+
+/// The locks of an open follow its file when it is renamed.
+#[tokio::test]
+async fn locks_follow_a_rename() {
+    let fixture = Fixture::start().await;
+    let first = fixture.tree(ClientConfig::default()).await;
+    let second = fixture.tree(ClientConfig::default()).await;
+    first.write_file("before.bin", &[7; 100]).await.expect("write");
+    let holder = first
+        .open("before.bin", &OpenOptions::new().read(true).write(true).delete(true))
+        .await
+        .expect("open");
+    assert!(holder.try_lock(0, 10, true).await.expect("lock"));
+    first.rename("before.bin", "after.bin", false).await.expect("rename");
+    let other = open_rw(&second, "after.bin").await;
+    assert!(!other.try_lock(0, 10, true).await.expect("conflict"), "still locked");
+    holder.unlock(0, 10).await.expect("unlock");
+    assert!(other.try_lock(0, 10, true).await.expect("free"));
+}

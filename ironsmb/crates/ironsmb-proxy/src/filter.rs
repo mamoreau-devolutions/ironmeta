@@ -77,12 +77,12 @@ impl Verdict {
     }
 }
 
-/// A frame the relay cannot read: encrypted (`TRANSFORM_HEADER`) or compressed.
+/// A frame the relay cannot read: encrypted (`TRANSFORM_HEADER`), compressed, or SMB1 (other than NEGOTIATE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpaqueFrame {
     /// The session of an encrypted frame.
     pub session_id: Option<u64>,
-    /// `true` when encrypted, `false` when compressed with an algorithm the relay does not know (it reads the
+    /// `true` when encrypted, `false` when SMB1 or compressed with an algorithm the relay does not know (it reads the
     /// other compressed frames).
     pub encrypted: bool,
 }

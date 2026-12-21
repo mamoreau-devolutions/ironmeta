@@ -1132,6 +1132,7 @@ impl Connection {
             debug!(path = %path.display(), "durable open vanished");
             return Err(NtStatus::OBJECT_NAME_NOT_FOUND.into());
         };
+        self.locks.rehome(owner, open_info.owner);
         debug!(path = %open.path.display(), "durable open reclaimed");
         let mut contexts = Vec::new();
         if let Some(lease) = lease {
@@ -2193,6 +2194,7 @@ impl Connection {
         );
 
         // Opens under the old path follow the rename.
+        let locks = Arc::clone(&self.locks);
         let session = self.session(session_id)?;
         let opens_on_path: Vec<u64> = session
             .opens
@@ -2215,7 +2217,14 @@ impl Connection {
                 open.relative = format!("{target_relative}{rest}");
                 let (path, _) = sfs::resolve(&share.path, &open.relative)?;
                 open.path = path;
+            } else {
+                continue;
             }
+            let owner = Owner {
+                connection: open.owner,
+                file: id,
+            };
+            locks.renamed(owner, &open.path);
         }
         Ok(Reply::ok(ResponseBody::SetInfo))
     }

@@ -1,0 +1,128 @@
+//! A client whose frames the test makes itself, to send what a correct client never does. The tests of
+//! ironsmb-proxy use it too (`#[path]`).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ironsmb_tokio::connector::codec::{SessionCrypto, open_frame};
+use ironsmb_tokio::connector::{KdcClient, Negotiator, SessionSetup, SessionStep};
+use ironsmb_tokio::pdu::{
+    Command, Header, Message, RequestBody, ResponseBody, chain_compound, transport_frame, transport_frame_len,
+};
+use ironsmb_tokio::{ClientConfig, ConnectionInfo, Credentials};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+
+const PATIENCE: Duration = Duration::from_secs(60);
+
+pub(crate) struct RawClient {
+    stream: TcpStream,
+    info: ConnectionInfo,
+    crypto: Option<SessionCrypto>,
+    pub(crate) session_id: u64,
+    next_message_id: u64,
+}
+
+impl RawClient {
+    /// A connection past NEGOTIATE.
+    pub(crate) async fn connect(addr: SocketAddr, config: ClientConfig) -> Self {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        let mut negotiator = Negotiator::new(config, "localhost").expect("negotiator");
+        let mut header = Header::new(Command::Negotiate);
+        header.credits = 1;
+        let body = RequestBody::Negotiate(negotiator.request().clone());
+        let message = body.encode_request(&header).expect("encode");
+        write(&mut stream, &message).await;
+        negotiator.request_sent(&message);
+        let response = read(&mut stream).await.expect("NEGOTIATE response");
+        Self {
+            stream,
+            info: negotiator.response_received(&response).expect("negotiated"),
+            crypto: None,
+            session_id: 0,
+            next_message_id: 1,
+        }
+    }
+
+    /// Opens a session, whose keys the later messages use.
+    pub(crate) async fn authenticate(&mut self, credentials: &Credentials) {
+        let mut setup = SessionSetup::new(&self.info, credentials, Arc::new(KdcClient)).expect("setup");
+        let mut request = setup.start().expect("first token");
+        loop {
+            self.session_id = setup.session_id();
+            let header = self.header(Command::SessionSetup);
+            let message = RequestBody::SessionSetup(request)
+                .encode_request(&header)
+                .expect("encode");
+            write(&mut self.stream, &message).await;
+            setup.request_sent(&message);
+            let response = read(&mut self.stream).await.expect("SESSION_SETUP response");
+            match setup.response_received(&response).expect("accepted") {
+                SessionStep::Send(next) => request = next,
+                SessionStep::Established(info) => {
+                    self.session_id = info.session_id;
+                    self.crypto = Some(SessionCrypto::from_session(&info));
+                    return;
+                }
+                other => panic!("unexpected step {other:?}"),
+            }
+        }
+    }
+
+    /// The header of the next request: one credit charged, 64 asked for.
+    pub(crate) fn header(&mut self, command: Command) -> Header {
+        let mut header = Header::new(command);
+        header.message_id = self.next_message_id;
+        header.credit_charge = 1;
+        header.credits = 64;
+        header.session_id = self.session_id;
+        self.next_message_id += 1;
+        header
+    }
+
+    /// Sends the requests as one encrypted chain, in the session of this client whatever their headers say.
+    pub(crate) async fn send_encrypted(&mut self, requests: Vec<(Header, RequestBody)>) {
+        let key = self
+            .crypto
+            .as_ref()
+            .and_then(|c| c.encryption.as_ref())
+            .expect("encryption key");
+        let mut chain: Vec<Vec<u8>> = requests
+            .into_iter()
+            .map(|(header, body)| Message::request(header, body).encode().expect("encode"))
+            .collect();
+        chain_compound(&mut chain);
+        let frame = key.encrypt(self.session_id, &chain.concat()).expect("encrypt");
+        write(&mut self.stream, &frame).await;
+    }
+
+    /// The messages of the next frame, or `None` once the server closed the connection.
+    pub(crate) async fn receive(&mut self) -> Option<Vec<Message<ResponseBody>>> {
+        let frame = read(&mut self.stream).await?;
+        let opened = open_frame(frame, |_| self.crypto.as_ref().and_then(|c| c.decryption.clone())).expect("open");
+        let messages = opened.messages().expect("messages");
+        Some(
+            messages
+                .into_iter()
+                .map(|m| Message::decode_response(m).expect("response"))
+                .collect(),
+        )
+    }
+}
+
+async fn write(stream: &mut TcpStream, message: &[u8]) {
+    let frame = transport_frame(message).expect("frame");
+    stream.write_all(&frame).await.expect("write");
+}
+
+async fn read(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut prefix = [0u8; 4];
+    tokio::time::timeout(PATIENCE, stream.read_exact(&mut prefix))
+        .await
+        .expect("the server answers or closes")
+        .ok()?;
+    let mut frame = vec![0u8; transport_frame_len(prefix).expect("length")];
+    stream.read_exact(&mut frame).await.ok()?;
+    Some(frame)
+}

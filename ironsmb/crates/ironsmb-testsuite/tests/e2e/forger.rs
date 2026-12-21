@@ -1,0 +1,52 @@
+//! A man in the middle that forges responses. The tests of ironsmb-async use it too (`#[path]`).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ironsmb_tokio::pdu::{HEADER_SIZE, transport_frame, transport_frame_len};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+
+/// Relays one connection to `server`. Once the flag is set, each response is changed on its way: the last byte
+/// flipped, the signature removed, and the `SessionId` replaced with one the client does not know.
+pub(crate) async fn forging_relay(server: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let forging = Arc::new(AtomicBool::new(false));
+    let armed = Arc::clone(&forging);
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.expect("accept");
+        let server = TcpStream::connect(server).await.expect("connect");
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+        loop {
+            let mut prefix = [0u8; 4];
+            if from_server.read_exact(&mut prefix).await.is_err() {
+                return;
+            }
+            let mut frame = vec![0u8; transport_frame_len(prefix).expect("length")];
+            if from_server.read_exact(&mut frame).await.is_err() {
+                return;
+            }
+            if armed.load(Ordering::SeqCst) {
+                // SMB2_FLAGS_SIGNED, SessionId, Signature, and the data.
+                frame[16] &= !0x08;
+                frame[40..48].copy_from_slice(&0xBAD0_BAD0_u64.to_le_bytes());
+                frame[48..HEADER_SIZE].fill(0);
+                if let Some(last) = frame[HEADER_SIZE..].last_mut() {
+                    *last ^= 0xFF;
+                }
+            }
+            if to_client
+                .write_all(&transport_frame(&frame).expect("frame"))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    (addr, forging)
+}

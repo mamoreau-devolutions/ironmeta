@@ -98,6 +98,10 @@ struct Pending {
     tx: oneshot::Sender<Result<Response>>,
     /// `AsyncId` from an interim response, which a CANCEL must use.
     async_id: Option<u64>,
+    /// The session of the request, whatever session its response names ([MS-SMB2] 3.2.5.1.3).
+    session_id: u64,
+    /// Its keys when the request left, for a response that comes after the session is gone.
+    session: Option<Arc<SessionCrypto>>,
 }
 
 struct State {
@@ -479,7 +483,16 @@ impl Connection {
                     let message_id = state.next_message_id;
                     state.next_message_id += u64::from(charge);
                     let (tx, rx) = oneshot::channel();
-                    state.pending.insert(message_id, Pending { tx, async_id: None });
+                    let session = state.sessions.get(&request.session_id).cloned();
+                    state.pending.insert(
+                        message_id,
+                        Pending {
+                            tx,
+                            async_id: None,
+                            session_id: request.session_id,
+                            session,
+                        },
+                    );
                     // Ask for what this request consumes, plus enough to reach the target balance.
                     let wanted = u32::from(charge) + TARGET_CREDITS.saturating_sub(state.credits).max(EXTRA_CREDITS);
                     break (message_id, rx, u16::try_from(wanted).unwrap_or(u16::MAX));
@@ -683,9 +696,11 @@ impl Inner {
     /// connection.
     fn dispatch(&self, frame: Vec<u8>) -> core::result::Result<Vec<OplockBreakResponse>, String> {
         let compression = self.compression();
+        let mut encrypted_by = None;
         let opened = open_frame_with(
             frame,
             |session_id| {
+                encrypted_by = Some(session_id);
                 self.lock_state()
                     .sessions
                     .get(&session_id)
@@ -694,16 +709,16 @@ impl Inner {
             compression.as_deref(),
         )
         .map_err(|e| e.to_string())?;
-        let encrypted = opened.encrypted;
         let messages = opened.messages().map_err(|e| e.to_string())?;
         let mut breaks = Vec::new();
         for message in messages {
-            self.dispatch_message(message, encrypted, &mut breaks);
+            self.dispatch_message(message, encrypted_by, &mut breaks);
         }
         Ok(breaks)
     }
 
-    fn dispatch_message(&self, message: &[u8], encrypted: bool, breaks: &mut Vec<OplockBreakResponse>) {
+    /// `encrypted_by` is the session whose key decrypted the message, if it was encrypted.
+    fn dispatch_message(&self, message: &[u8], encrypted_by: Option<u64>, breaks: &mut Vec<OplockBreakResponse>) {
         let header = match Header::decode(&mut ReadCursor::new(message)) {
             Ok(h) => h,
             Err(e) => {
@@ -723,14 +738,6 @@ impl Inner {
             }
             return;
         }
-
-        let session = self.lock_state().sessions.get(&header.session_id).cloned();
-        let signature_error = verify_response(message, &header, session.as_deref(), encrypted)
-            .err()
-            .map(|e| match e {
-                ironsmb_connector::ConnectorError::Protocol(reason) => reason,
-                other => other.to_string(),
-            });
 
         let interim = header.status == NtStatus::PENDING && header.is_async();
         let pending = {
@@ -759,6 +766,19 @@ impl Inner {
             return;
         };
 
+        let session = self
+            .lock_state()
+            .sessions
+            .get(&pending.session_id)
+            .cloned()
+            .or(pending.session);
+        let encrypted = encrypted_by == Some(pending.session_id);
+        let signature_error = verify_response(message, &header, session.as_deref(), encrypted)
+            .err()
+            .map(|e| match e {
+                ironsmb_connector::ConnectorError::Protocol(reason) => reason,
+                other => other.to_string(),
+            });
         let result = match signature_error {
             Some(e) => Err(Error::Protocol(e)),
             None => Message::decode_response(message)

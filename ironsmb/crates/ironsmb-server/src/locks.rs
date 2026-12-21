@@ -116,6 +116,19 @@ impl LockTable {
         }
     }
 
+    /// Moves the locks of an open to the path its file was renamed to.
+    pub(crate) fn renamed(&self, owner: Owner, path: &Path) {
+        let mut files = self.files();
+        let mut moved = Vec::new();
+        files.retain(|_, locks| {
+            moved.extend(locks.extract_if(.., |l| l.owner == owner));
+            !locks.is_empty()
+        });
+        if !moved.is_empty() {
+            files.entry(path.to_path_buf()).or_default().append(&mut moved);
+        }
+    }
+
     /// Releases the locks of a closed open, or of every open of a connection when `file` is `None`.
     pub(crate) fn release(&self, connection: u64, file: Option<u64>) {
         let mut released = false;

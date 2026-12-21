@@ -86,6 +86,10 @@ struct Pending {
     tx: Option<oneshot::Sender<Result<Response>>>,
     /// `AsyncId` from an interim response, which a CANCEL must use.
     async_id: Option<u64>,
+    /// The session of the request, whatever session its response names ([MS-SMB2] 3.2.5.1.3).
+    session_id: u64,
+    /// Its keys when the request left, for a response that comes after the session is gone.
+    session: Option<Arc<SessionCrypto>>,
 }
 
 enum Outgoing {
@@ -140,20 +144,25 @@ impl Shared {
     /// Handles one frame from the server. An error closes the connection.
     fn dispatch(&self, frame: Vec<u8>) -> core::result::Result<(), String> {
         let compression = self.lock().compression.clone();
+        let mut encrypted_by = None;
         let opened = open_frame_with(
             frame,
-            |session_id| self.lock().sessions.get(&session_id).and_then(|s| s.decryption.clone()),
+            |session_id| {
+                encrypted_by = Some(session_id);
+                self.lock().sessions.get(&session_id).and_then(|s| s.decryption.clone())
+            },
             compression.as_deref(),
         )
         .map_err(|e| e.to_string())?;
         let messages = opened.messages().map_err(|e| e.to_string())?;
         for message in messages {
-            self.dispatch_message(message, opened.encrypted);
+            self.dispatch_message(message, encrypted_by);
         }
         Ok(())
     }
 
-    fn dispatch_message(&self, message: &[u8], encrypted: bool) {
+    /// `encrypted_by` is the session whose key decrypted the message, if it was encrypted.
+    fn dispatch_message(&self, message: &[u8], encrypted_by: Option<u64>) {
         let header = match message_header(message) {
             Ok(h) => h,
             Err(e) => {
@@ -167,7 +176,7 @@ impl Shared {
             return;
         }
         let interim = header.status == NtStatus::PENDING && header.is_async();
-        let (pending, session, waiters) = {
+        let (pending, waiters) = {
             let mut state = self.lock();
             state.credits = state.credits.saturating_add(u32::from(header.credits));
             let pending = if interim {
@@ -178,8 +187,7 @@ impl Shared {
             } else {
                 state.pending.remove(&header.message_id)
             };
-            let session = state.sessions.get(&header.session_id).cloned();
-            (pending, session, core::mem::take(&mut state.credit_waiters))
+            (pending, core::mem::take(&mut state.credit_waiters))
         };
         for waiter in waiters {
             let _ = waiter.send(());
@@ -188,10 +196,18 @@ impl Shared {
             tracing::trace!(message_id = header.message_id, "interim response");
             return;
         }
-        let Some(Pending { tx: Some(tx), .. }) = pending else {
+        let Some(Pending {
+            tx: Some(tx),
+            session_id,
+            session,
+            ..
+        }) = pending
+        else {
             tracing::trace!(message_id = header.message_id, "response nobody waits for");
             return;
         };
+        let session = self.lock().sessions.get(&session_id).cloned().or(session);
+        let encrypted = encrypted_by == Some(session_id);
         let result = verify_response(message, &header, session.as_deref(), encrypted)
             .map_err(Error::from)
             .and_then(|()| {
@@ -552,7 +568,15 @@ impl Connection {
         } else {
             (None, None)
         };
-        state.pending.insert(message_id, Pending { tx, async_id: None });
+        state.pending.insert(
+            message_id,
+            Pending {
+                tx,
+                async_id: None,
+                session_id: request.session_id,
+                session: registered,
+            },
+        );
         Ok((message_id, rx))
     }
 

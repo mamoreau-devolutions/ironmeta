@@ -972,6 +972,9 @@ impl Connection {
         };
 
         let messages = split_compound(&plain).map_err(|_| Disconnect("malformed compound"))?;
+        if let Some(session_id) = encrypted_session {
+            check_encrypted_session(&messages, session_id)?;
+        }
         // CANCEL is answered (if at all) by the response of the request it cancels.
         if let [message] = messages.as_slice()
             && let Ok(header) = Header::decode(&mut ironsmb_core::ReadCursor::new(message))
@@ -1476,9 +1479,9 @@ impl Connection {
                 }
             }
         }
-        self.locks.release(connection, None);
 
-        // The other sessions end: their opens close, except the durable ones.
+        // The other sessions end: their opens close (which releases their locks), except the durable ones, which
+        // keep their locks.
         let owner = |file| Owner { connection, file };
         let mut durable = Vec::new();
         for session_id in ended {
@@ -1601,4 +1604,20 @@ impl Connection {
             open.outstanding_pre = open.outstanding_pre.saturating_sub(1);
         }
     }
+}
+
+/// An encrypted message belongs to the session whose key decrypted it ([MS-SMB2] 3.3.5.2.1.1).
+fn check_encrypted_session(messages: &[&[u8]], session_id: u64) -> Result<(), Disconnect> {
+    for (index, message) in messages.iter().enumerate() {
+        let header = Header::decode(&mut ironsmb_core::ReadCursor::new(message))
+            .map_err(|_| Disconnect("malformed header in an encrypted message"))?;
+        let related = header.flags.contains(HeaderFlags::RELATED_OPERATIONS);
+        if related && index == 0 {
+            return Err(Disconnect("an encrypted chain starts with a related operation"));
+        }
+        if !related && header.session_id != session_id {
+            return Err(Disconnect("the encrypted message names another session"));
+        }
+    }
+    Ok(())
 }
