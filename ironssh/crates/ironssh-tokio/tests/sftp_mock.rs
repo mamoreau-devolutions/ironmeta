@@ -462,6 +462,107 @@ async fn the_proxy_inspects_a_first_packet_that_is_not_init() {
     assert!(!log.lock().expect("log").sftp.iter().any(|r| r.contains("remove")));
 }
 
+/// Round 3 bug: a request the proxy refused was answered at once, even in the middle of a server response
+/// still arriving in pieces, which corrupted the client's SFTP stream. The refusal now waits for the
+/// response's end.
+#[tokio::test]
+async fn a_refusal_does_not_split_a_response() {
+    use ironssh_sftp::{Request, Response};
+    use ironssh_tokio::proxy::{Allow, ProxyPolicy, SftpPolicy};
+
+    let ok = |id: u32| {
+        let status = Response::Status {
+            code: StatusCode::OK,
+            message: "a long enough message".to_owned(),
+            language_tag: String::new(),
+        };
+        status.encode_packet(id).expect("status")
+    };
+    let handler: common::SubsystemHandler = Box::new(move |name, mut stream| {
+        if name != "sftp" {
+            return false;
+        }
+        tokio::spawn(async move {
+            // VERSION for the INIT, then the answer to the first request in two pieces, far apart.
+            let mut reader = PacketReader::new();
+            let mut buf = vec![0u8; 4096];
+            let mut packets = 0;
+            while packets < 2 {
+                let n = stream.read(&mut buf).await.expect("read");
+                reader.push(&buf[..n]);
+                while reader.next_packet().expect("packet").is_some() {
+                    packets += 1;
+                }
+            }
+            let version = Hello {
+                version: 3,
+                extensions: Vec::new(),
+            };
+            stream
+                .write_all(&version.encode_packet(packet_type::VERSION).expect("version"))
+                .await
+                .expect("write");
+            let answer = ok(1);
+            stream.write_all(&answer[..10]).await.expect("write");
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            stream.write_all(&answer[10..]).await.expect("write");
+            let _ = stream.read(&mut buf).await;
+        });
+        true
+    });
+    let policy = ProxyPolicy::deny_all()
+        .with_sessions(true)
+        .with_subsystems(Allow::only(["sftp"]))
+        .with_sftp(SftpPolicy::allow_all().read_only());
+    let mut config = ironssh_tokio::Config::new(
+        ironssh_tokio::Credentials::password("alice", "proxy-pass"),
+        ironssh_tokio::HostKeyPolicy::AcceptAny,
+    );
+    config.auth_methods = vec![ironssh_tokio::AuthMethodKind::Password];
+    let (client, _log) = common::connect_through_proxy_with_policy(config, Some(handler), policy).await;
+    let client = client.expect("login through the proxy");
+    let mut channel = client.open_session().await.expect("session");
+    channel.subsystem("sftp").await.expect("subsystem");
+    let mut stream = channel.into_stream();
+    let init = Hello {
+        version: 3,
+        extensions: Vec::new(),
+    };
+    stream
+        .write_all(&init.encode_packet(packet_type::INIT).expect("init"))
+        .await
+        .expect("write");
+    let stat = Request::Stat { path: "/x".to_owned() };
+    stream
+        .write_all(&stat.encode_packet(1).expect("stat"))
+        .await
+        .expect("write");
+    // While the answer to the STAT is half-way, a REMOVE the read-only policy refuses.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let remove = Request::Remove { path: "/x".to_owned() };
+    stream
+        .write_all(&remove.encode_packet(2).expect("remove"))
+        .await
+        .expect("write");
+    let mut reader = PacketReader::new();
+    let mut packets = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    while packets.len() < 3 {
+        let n = stream.read(&mut buf).await.expect("read");
+        assert!(n > 0, "closed early");
+        reader.push(&buf[..n]);
+        while let Some(packet) = reader.next_packet().expect("framing") {
+            packets.push(packet);
+        }
+    }
+    Hello::decode_packet(&packets[0], packet_type::VERSION).expect("version");
+    let ids: Vec<u32> = packets[1..]
+        .iter()
+        .map(|packet| Response::decode_packet(packet).expect("response").0)
+        .collect();
+    assert_eq!(ids, [1, 2]);
+}
+
 /// With every extension it serves announced, the server answers OpenSSH's extensions: a hard link,
 /// `copy-data` (whole file, a range within one file, and the refusals), `statvfs` / `fstatvfs` and
 /// `home-directory`.

@@ -98,6 +98,7 @@ pub const HOST_CERT_ALGORITHMS: &[&str] = &[
     "rsa-sha2-256-cert-v01@openssh.com",
 ];
 
+const SSH_CERT_TYPE_USER: u32 = 1;
 const SSH_CERT_TYPE_HOST: u32 = 2;
 
 /// An OpenSSH certificate: a host key, or a user key presented for `publickey`. Its CA signature is checked
@@ -210,6 +211,10 @@ impl HostKey {
         public_key.write_slice(&blob[fields_start..src.pos()]);
         let _serial = src.read_u64()?;
         let cert_type = src.read_u32()?;
+        // Anything else would otherwise pass for a user certificate.
+        if !matches!(cert_type, SSH_CERT_TYPE_USER | SSH_CERT_TYPE_HOST) {
+            return Err(CryptoError::invalid_host_key("unknown certificate type"));
+        }
         let key_id = src.read_utf8()?.to_owned();
         let mut principals = Vec::new();
         let mut list = ReadCursor::new(src.read_string()?);

@@ -215,6 +215,9 @@ struct Link {
     owed_down: usize,
     /// SFTP parsing, once the `sftp` subsystem is requested.
     sftp: Option<SftpInspector>,
+    /// The client's channel requests waiting for an answer, in order: `true` when forwarded upstream, `false`
+    /// when refused by the proxy behind forwarded ones (its failure waits for their answers).
+    requests: VecDeque<bool>,
 }
 
 /// The SFTP packets of a channel, both ways.
@@ -227,6 +230,9 @@ struct SftpInspector {
     version_seen: bool,
     /// Responses that did not parse: they are passed on without inspection from then on.
     to_client_broken: bool,
+    /// The proxy's own refusals, held until the server's responses reach a packet boundary: written in the
+    /// middle of a response, they would corrupt the client's stream.
+    held: Vec<u8>,
 }
 
 /// What became of client data on an SFTP channel.
@@ -261,6 +267,9 @@ enum PendingGlobal {
     Client(Option<GlobalRequestKind>),
     /// The proxy's own `keepalive@openssh.com` ([`Config::keepalive_interval`] of the upstream login).
     Keepalive,
+    /// A client's request the proxy refused while earlier ones were upstream: its failure goes out after
+    /// their answers, as replies must come in request order (RFC 4254 section 4).
+    Refused,
 }
 
 struct Relay<F> {
@@ -495,6 +504,15 @@ impl<F: ProxyFilter> Relay<F> {
             })
     }
 
+    /// Answers the refused global requests now at the front of the queue (their turn has come).
+    fn answer_refused_globals(&mut self) -> TokioResult<()> {
+        while matches!(self.globals.front(), Some(PendingGlobal::Refused)) {
+            self.globals.pop_front();
+            self.server.global_reply(None)?;
+        }
+        Ok(())
+    }
+
     fn link_by_down(&mut self, down: ChannelId) -> Option<&mut Link> {
         self.links.iter_mut().find(|link| link.down == down)
     }
@@ -553,7 +571,9 @@ impl<F: ProxyFilter> Relay<F> {
             } => {
                 let up = self.link_by_down(channel).map(|link| link.up);
                 match up {
-                    Some(up) if self.filter.channel_request(channel, &request) => {
+                    // A malformed request of a known type (an `exec` command that is not UTF-8) would look
+                    // like an unknown one to the filter: always refused.
+                    Some(up) if !request.is_malformed() && self.filter.channel_request(channel, &request) => {
                         if matches!(&request, ChannelRequestKind::Other { name, .. } if name == AGENT_REQUEST) {
                             self.agent_session = Some(channel);
                         }
@@ -565,9 +585,18 @@ impl<F: ProxyFilter> Relay<F> {
                         {
                             link.sftp = Some(SftpInspector::default());
                         }
+                        if want_reply && let Some(link) = self.link_by_down(channel) {
+                            link.requests.push_back(true);
+                        }
                         self.up()?.channel_request(up, request, want_reply)?;
                     }
-                    _ if want_reply => self.server.request_reply(channel, false)?,
+                    _ if want_reply => {
+                        // After the answers to forwarded requests still pending on the channel.
+                        match self.link_by_down(channel) {
+                            Some(link) if link.requests.contains(&true) => link.requests.push_back(false),
+                            _ => self.server.request_reply(channel, false)?,
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -586,7 +615,15 @@ impl<F: ProxyFilter> Relay<F> {
                     }
                     self.up()?.global_request(request, want_reply)?;
                 } else if want_reply {
-                    self.server.global_reply(None)?;
+                    if self
+                        .globals
+                        .iter()
+                        .any(|pending| matches!(pending, PendingGlobal::Client(_)))
+                    {
+                        self.globals.push_back(PendingGlobal::Refused);
+                    } else {
+                        self.server.global_reply(None)?;
+                    }
                 }
             }
             ServerEvent::Data { channel, data } | ServerEvent::ExtendedData { channel, data, .. } => {
@@ -657,6 +694,7 @@ impl<F: ProxyFilter> Relay<F> {
                         owed: 0,
                         owed_down: 0,
                         sftp: None,
+                        requests: VecDeque::new(),
                     });
                 }
             }
@@ -700,6 +738,7 @@ impl<F: ProxyFilter> Relay<F> {
                         owed: 0,
                         owed_down: 0,
                         sftp: None,
+                        requests: VecDeque::new(),
                     }),
                     Err(_) => lenient(self.up()?.close_channel(channel))?,
                 }
@@ -723,6 +762,7 @@ impl<F: ProxyFilter> Relay<F> {
                         owed: 0,
                         owed_down: 0,
                         sftp: None,
+                        requests: VecDeque::new(),
                     }),
                     None => lenient(self.up()?.close_channel(channel))?,
                 }
@@ -752,6 +792,7 @@ impl<F: ProxyFilter> Relay<F> {
                         owed: 0,
                         owed_down: 0,
                         sftp: None,
+                        requests: VecDeque::new(),
                     }),
                     None => lenient(self.up()?.close_channel(channel))?,
                 }
@@ -776,6 +817,7 @@ impl<F: ProxyFilter> Relay<F> {
                         owed: 0,
                         owed_down: 0,
                         sftp: None,
+                        requests: VecDeque::new(),
                     }),
                     None => lenient(self.up()?.close_channel(channel))?,
                 }
@@ -783,8 +825,19 @@ impl<F: ProxyFilter> Relay<F> {
             Event::ChannelData { channel, data } => self.pass_to_client(channel, &data, false)?,
             Event::ChannelExtendedData { channel, data, .. } => self.pass_to_client(channel, &data, true)?,
             Event::ChannelRequestResult { channel, success } => {
-                if let Some(down) = self.link_by_up(channel).map(|link| link.down) {
+                if let Some(link) = self.link_by_up(channel) {
+                    let down = link.down;
+                    link.requests.pop_front();
+                    // Then the refusals that waited for this answer.
+                    let mut refused = 0;
+                    while link.requests.front() == Some(&false) {
+                        link.requests.pop_front();
+                        refused += 1;
+                    }
                     lenient(self.server.request_reply(down, success))?;
+                    for _ in 0..refused {
+                        lenient(self.server.request_reply(down, false))?;
+                    }
                 }
             }
             Event::ExitStatus { channel, status } => {
@@ -837,7 +890,7 @@ impl<F: ProxyFilter> Relay<F> {
                 let pending = self.globals.pop_front();
                 if matches!(pending, Some(PendingGlobal::Keepalive)) {
                     // The proxy's own: the server is alive, and the client never asked.
-                    return Ok(());
+                    return self.answer_refused_globals();
                 }
                 if let Some(PendingGlobal::Client(Some(request))) = pending {
                     match request {
@@ -866,6 +919,7 @@ impl<F: ProxyFilter> Relay<F> {
                     }
                 }
                 self.server.global_reply(success.then_some(data))?;
+                self.answer_refused_globals()?;
             }
             Event::SignRequest {
                 public_key,
@@ -911,7 +965,8 @@ impl<F: ProxyFilter> Relay<F> {
         if stderr {
             lenient(self.server.send_stderr(down, data))
         } else {
-            lenient(self.server.send_data(down, data))
+            lenient(self.server.send_data(down, data))?;
+            self.release_sftp_refusals(down)
         }
     }
 
@@ -976,10 +1031,29 @@ impl<F: ProxyFilter> Relay<F> {
                 message: "refused by the proxy".to_owned(),
                 language_tag: String::new(),
             };
-            let packet = status.encode_packet(id).map_err(ConnectorError::from)?;
-            lenient(self.server.send_data(channel, &packet))?;
+            sftp.held
+                .extend(status.encode_packet(id).map_err(ConnectorError::from)?);
         }
+        self.release_sftp_refusals(channel)?;
         Ok(SftpVerdict::Forward(forward))
+    }
+
+    /// Sends the refusals held for `channel` once the server's responses are at a packet boundary (or no
+    /// longer parsed, when boundaries are unknown).
+    fn release_sftp_refusals(&mut self, channel: ChannelId) -> TokioResult<()> {
+        let Some(sftp) = self
+            .links
+            .iter_mut()
+            .find(|link| link.down == channel)
+            .and_then(|link| link.sftp.as_mut())
+        else {
+            return Ok(());
+        };
+        if sftp.held.is_empty() || (!sftp.to_client_broken && sftp.to_client.buffered() != 0) {
+            return Ok(());
+        }
+        let held = core::mem::take(&mut sftp.held);
+        lenient(self.server.send_data(channel, &held))
     }
 
     /// Server data on an SFTP channel: its responses, for the filter.

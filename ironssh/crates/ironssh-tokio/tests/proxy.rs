@@ -187,6 +187,24 @@ async fn port_forwarding_through_the_proxy() {
     );
 }
 
+/// Round 3 bug: the proxy answered a request it refused at once, ahead of the answer to an earlier request
+/// still upstream, so the client (which matches answers in order, RFC 4254 section 4) took the refusal for
+/// the earlier request and the upstream answer for the refused one.
+#[tokio::test]
+async fn refusals_wait_their_turn() {
+    let (client, _log) = common::connect_through_proxy(alice("proxy-pass"), None, None).await;
+    let client = client.expect("login");
+    for _ in 0..5 {
+        // Both sent before either is answered; 7777 is the proxy's to refuse.
+        let (allowed, refused) = tokio::join!(
+            client.forward_remote("127.0.0.1", 0),
+            client.forward_remote("127.0.0.1", 7777)
+        );
+        assert!(allowed.is_ok(), "{:?}", allowed.err());
+        assert!(refused.is_err());
+    }
+}
+
 /// Live: through the proxy to the lab's OpenSSH, which the proxy logs in to with the lab account while the
 /// client only knows the proxy's own password.
 #[tokio::test]

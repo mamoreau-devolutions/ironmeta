@@ -163,6 +163,44 @@ mod tests {
 
     /// Certificates issued by `UserKey::sign_user_certificate`, with Ed25519 and RSA CAs and subjects, pass
     /// the server's check; principals, validity and critical options are as asked.
+    /// Round 3 bug: any certificate type but 2 (host) passed for a user certificate; only 1 is one.
+    #[test]
+    fn unknown_certificate_types_are_refused() {
+        use crate::{HostKey, UserCertificateOptions, UserKey};
+
+        let (ca, subject) = (
+            UserKey::generate_ed25519().expect("key"),
+            UserKey::generate_ed25519().expect("key"),
+        );
+        let options = UserCertificateOptions::new("id", vec!["user".to_owned()], 1_800_000_000, 600);
+        let line = ca.sign_user_certificate(&subject, &options).expect("issue");
+        let mut blob = subject
+            .with_certificate(&line)
+            .expect("attach")
+            .certificate()
+            .expect("certificate")
+            .blob()
+            .to_vec();
+        // The type follows the algorithm name, the nonce, the Ed25519 key and the serial number.
+        let mut at = 0;
+        for _ in 0..3 {
+            at += 4 + u32::from_be_bytes(blob[at..at + 4].try_into().expect("length")) as usize;
+        }
+        at += 8;
+        assert_eq!(blob[at..at + 4], [0, 0, 0, 1]);
+        // Signed again by the CA, so that only the type is wrong.
+        let signature_len = 4 + 4 + "ssh-ed25519".len() + 4 + 64;
+        blob.truncate(blob.len() - signature_len);
+        for (kind, accepted) in [(1u8, true), (0, false), (3, false)] {
+            blob[at + 3] = kind;
+            let signature = ca.sign("ssh-ed25519", &blob).expect("sign");
+            let mut signed = blob.clone();
+            signed.extend(u32::try_from(signature.len()).expect("length").to_be_bytes());
+            signed.extend(&signature);
+            assert_eq!(HostKey::parse(&signed).is_ok(), accepted, "type {kind}");
+        }
+    }
+
     #[test]
     fn issued_certificates() {
         use crate::{UserCertificateOptions, UserKey};

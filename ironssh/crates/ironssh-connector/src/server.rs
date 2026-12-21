@@ -13,15 +13,17 @@ use zeroize::Zeroizing;
 
 use ironssh_crypto::kex::KexMethod;
 use ironssh_crypto::{EcdhExchange, HostKey, PacketOpener, PacketSealer, SessionKeys, Transcript, UserKey};
-use ironssh_pdu::kex::{KEX_STRICT_C, KEX_STRICT_S};
+use ironssh_pdu::ext_info::SERVER_SIG_ALGS;
+use ironssh_pdu::kex::{EXT_INFO_C, KEX_STRICT_C, KEX_STRICT_S};
 use ironssh_pdu::transport::{SERVICE_CONNECTION, SERVICE_USERAUTH};
 use ironssh_pdu::userauth::KRB5_MECHANISM_OID;
 use ironssh_pdu::{
     AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelExtendedData, ChannelFailure, ChannelOpen,
     ChannelOpenConfirmation, ChannelOpenFailure, ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind,
-    ChannelSuccess, ChannelType, ChannelWindowAdjust, DecodeErrorKind, Disconnect, DisconnectReason, GlobalRequestKind,
-    Identification, KexEcdhInit, KexInit, Message, NameList, Prompt, RequestSuccess, ServiceAccept, UserauthFailure,
-    UserauthInfoRequest, UserauthInfoResponse, UserauthPkOk, VersionLine, encode_vec, read_version_line,
+    ChannelSuccess, ChannelType, ChannelWindowAdjust, DecodeErrorKind, Disconnect, DisconnectReason, ExtInfo,
+    Extension, GlobalRequestKind, Identification, KexEcdhInit, KexInit, Message, NameList, Prompt, RequestSuccess,
+    ServiceAccept, UserauthFailure, UserauthInfoRequest, UserauthInfoResponse, UserauthPkOk, VersionLine, encode_vec,
+    read_version_line,
 };
 use ironssh_pdu::{
     GlobalRequest, RawMessage, UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken, gssapi_mic_data, msg,
@@ -62,6 +64,15 @@ fn key_algorithms(key: &UserKey) -> Vec<&'static str> {
         key_type => vec![key_type],
     }
 }
+/// The signature algorithms accepted from user keys, announced as `server-sig-algs`.
+const USER_SIGNATURE_ALGORITHMS: [&str; 6] = [
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "rsa-sha2-512",
+    "rsa-sha2-256",
+];
 const LOCAL_WINDOW: u32 = 1 << 20;
 const LOCAL_MAX_PACKET: u32 = 32 * 1024;
 const MAX_PREAMBLE: usize = 64 * 1024;
@@ -387,6 +398,8 @@ pub struct ServerConnector {
     peer_kexinit_seq: u32,
     /// The client's guessed key exchange packet is next and must be ignored (its guess was wrong).
     skip_guessed_packet: bool,
+    /// The client offered `ext-info-c` (RFC 8308).
+    client_takes_ext_info: bool,
     initial_kex_done: bool,
     session_id: Option<Vec<u8>>,
     /// Non-key-exchange payloads written during a key exchange.
@@ -453,6 +466,7 @@ impl ServerConnector {
             strict_kex: false,
             peer_kexinit_seq: 0,
             skip_guessed_packet: false,
+            client_takes_ext_info: false,
             initial_kex_done: false,
             session_id: None,
             deferred: Vec::new(),
@@ -1242,7 +1256,9 @@ impl ServerConnector {
                 let id = close.recipient_channel;
                 self.close_now(id)?;
                 self.channels.remove(&id);
+                // The number is reused: the next session must not inherit what this one asked for.
                 self.agent_sessions.remove(&id);
+                self.x11_sessions.remove(&id);
                 self.events.push_back(ServerEvent::Closed(ChannelId(id)));
                 Ok(())
             }
@@ -1272,6 +1288,7 @@ impl ServerConnector {
                 self.skip_guessed_packet = crate::negotiate::wrong_guess(&client, &negotiated);
                 if !self.initial_kex_done {
                     self.strict_kex = client.kex_algorithms.contains(KEX_STRICT_C);
+                    self.client_takes_ext_info = client.kex_algorithms.contains(EXT_INFO_C);
                     // Strict key exchange: the client's KEXINIT must be its very first packet.
                     if self.strict_kex && self.peer_kexinit_seq != 0 {
                         return Err(ConnectorError::protocol(
@@ -1323,6 +1340,15 @@ impl ServerConnector {
                 self.packets.send(&encode_vec(&Message::NewKeys)?, &mut self.output)?;
                 self.packets
                     .set_sealer(sealer, negotiated.compression_server_to_client, self.strict_kex);
+                // Right after the first NEWKEYS (RFC 8308 section 2.4). Without `server-sig-algs` a client
+                // cannot know that an RSA key may sign with SHA-2, and OpenSSH then skips it.
+                if !self.initial_kex_done && self.client_takes_ext_info {
+                    let algorithms = USER_SIGNATURE_ALGORITHMS.into_iter().collect::<NameList>();
+                    let ext_info = Message::ExtInfo(ExtInfo {
+                        extensions: vec![Extension::with_name_list(SERVER_SIG_ALGS, &algorithms)?],
+                    });
+                    self.packets.send(&encode_vec(&ext_info)?, &mut self.output)?;
+                }
                 self.kex = Kex::AwaitNewKeys {
                     opener,
                     compression: negotiated.compression_client_to_server,

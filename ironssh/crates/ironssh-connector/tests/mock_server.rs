@@ -67,6 +67,12 @@ struct MockServer {
     forwards: Vec<(String, u32)>,
     /// Server channel numbers of the `forwarded-tcpip` opens the client refused.
     refused_opens: Vec<u32>,
+    /// Asks for the password again and again in `keyboard-interactive`.
+    endless_prompts: bool,
+    /// Answers `password` with a request to change it, and offers no other method.
+    password_expired: bool,
+    /// The methods the client tried.
+    tried: Vec<String>,
 }
 
 impl MockServer {
@@ -99,6 +105,9 @@ impl MockServer {
             checked_signatures: Vec::new(),
             forwards: Vec::new(),
             refused_opens: Vec::new(),
+            endless_prompts: false,
+            password_expired: false,
+            tried: Vec::new(),
         };
         let line = encode_vec(&server.identification).expect("mock server");
         server.output.extend_from_slice(&line);
@@ -238,6 +247,18 @@ impl MockServer {
                     service_name: request.service_name,
                 }));
             }
+            Message::UserauthRequest(request) if self.password_expired => {
+                self.tried.push(request.method.name().to_owned());
+                if let AuthMethod::Password(_) = request.method {
+                    // SSH_MSG_USERAUTH_PASSWD_CHANGEREQ: a prompt and a language tag.
+                    self.send_payload(b"\x3c\0\0\0\x07expired\0\0\0\0");
+                } else {
+                    self.send(&Message::UserauthFailure(UserauthFailure {
+                        authentications_that_can_continue: NameList::from(["password"]),
+                        partial_success: false,
+                    }));
+                }
+            }
             Message::UserauthRequest(request) => {
                 assert_eq!(request.user_name, USER);
                 match request.method {
@@ -339,6 +360,15 @@ impl MockServer {
                     }
                 }
             }
+            Message::UserauthMethod(_) if self.endless_prompts => self.send_payload(
+                &encode_vec(&UserauthInfoRequest {
+                    name: String::new(),
+                    instruction: String::new(),
+                    language_tag: String::new(),
+                    prompts: Vec::new(),
+                })
+                .expect("mock server"),
+            ),
             Message::UserauthMethod(raw) => {
                 let mut payload = vec![raw.number];
                 payload.extend_from_slice(&raw.data);
@@ -973,4 +1003,32 @@ fn agent_channels_need_an_agent_forwarding_request() {
     assert_ne!(channel, session);
     assert_eq!(server.client_channel, Some(channel.0));
     assert_eq!(server.refused_opens, [7]);
+}
+
+/// Round 3 bug: a server that kept prompting in `keyboard-interactive` ended the login; only the method is
+/// given up, and the next one is tried.
+#[test]
+fn endless_prompts_fall_back_to_password() {
+    let mut server = MockServer::new();
+    server.endless_prompts = true;
+    let config = config(
+        vec![AuthMethodKind::KeyboardInteractive, AuthMethodKind::Password],
+        PASSWORD,
+    );
+    let mut client = ClientConnector::new(config).unwrap();
+    let events = pump(&mut client, &mut server).unwrap();
+    assert!(events.contains(&Event::Authenticated), "{events:?}");
+}
+
+/// Round 3 bug: after a request to change the password, the client went on with methods the server had not
+/// listed.
+#[test]
+fn an_expired_password_leaves_only_the_listed_methods() {
+    let mut server = MockServer::new();
+    server.password_expired = true;
+    let config = config(vec![AuthMethodKind::Password, AuthMethodKind::GssapiWithMic], PASSWORD);
+    let mut client = ClientConnector::new(config).unwrap();
+    let error = pump(&mut client, &mut server).unwrap_err();
+    assert!(matches!(error, ConnectorError::AuthenticationFailed { .. }), "{error}");
+    assert_eq!(server.tried, ["none", "password"]);
 }

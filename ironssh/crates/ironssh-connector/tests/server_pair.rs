@@ -951,3 +951,64 @@ fn nothing_follows_the_servers_close() {
     server.receive(&client.take_output()).expect("server");
     assert!(server.take_output().is_empty(), "no reply after our CLOSE");
 }
+
+/// Round 3 bug: an `exec` command that is not UTF-8 ended the connection. It is refused, and the next runs.
+#[test]
+fn a_command_that_is_not_utf8_is_only_refused() {
+    let (mut client, mut server, _) = pair(vec![AuthMethodKind::Password], Credentials::password("user", "secret"));
+    let channel = client.open_session().expect("open");
+    pump(&mut client, &mut server);
+    let latin1 = ironssh_pdu::ChannelRequestKind::Other {
+        name: "exec".to_owned(),
+        data: b"\0\0\0\x04caf\xe9".to_vec(),
+    };
+    client.channel_request(channel, latin1, true).expect("request");
+    let events = pump(&mut client, &mut server);
+    assert!(events.contains(&Event::ChannelRequestResult {
+        channel,
+        success: false
+    }));
+    client
+        .channel_request(channel, ironssh_pdu::ChannelRequestKind::Shell, true)
+        .expect("request");
+    let events = pump(&mut client, &mut server);
+    assert!(events.contains(&Event::ChannelRequestResult { channel, success: true }));
+}
+
+/// Round 3 bug: the server never announced `server-sig-algs` (RFC 8308), without which OpenSSH does not
+/// offer its RSA keys.
+#[test]
+fn the_server_announces_its_signature_algorithms() {
+    let (client, _, _) = pair(vec![AuthMethodKind::Password], Credentials::password("user", "secret"));
+    let algorithms = client.server_sig_algs().expect("server-sig-algs");
+    assert!(algorithms.contains("rsa-sha2-512") && algorithms.contains("ssh-ed25519"));
+    assert!(!algorithms.contains("ssh-rsa"));
+}
+
+/// Round 3 bug: a session number freed by a close kept its X11 permission for the next session.
+#[test]
+fn x11_permission_ends_with_its_session() {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.allow_x11_forwarding = true;
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let mut client = ClientConnector::new(config).expect("test harness");
+    pump(&mut client, &mut server);
+    let first = client.open_session().expect("open");
+    pump(&mut client, &mut server);
+    let x11 = ironssh_pdu::ChannelRequestKind::X11 {
+        single_connection: false,
+        auth_protocol: "MIT-MAGIC-COOKIE-1".to_owned(),
+        auth_cookie: "00".repeat(16),
+        screen_number: 0,
+    };
+    client.channel_request(first, x11, true).expect("x11");
+    pump(&mut client, &mut server);
+    client.close_channel(first).expect("close");
+    pump(&mut client, &mut server);
+    client.open_session().expect("open");
+    pump(&mut client, &mut server);
+    assert!(server.open_x11(ChannelId(0), "127.0.0.1", 6000).is_err());
+}

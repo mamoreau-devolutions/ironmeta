@@ -130,6 +130,16 @@ fn apply_attributes(path: &Path, file: Option<&File>, attrs: &FileAttributes) ->
             None => OpenOptions::new().write(true).open(path)?.set_len(size)?,
         }
     }
+    // Times before permissions: a mode without write access set first would make the times fail half-way.
+    if let Some((atime, mtime)) = attrs.atime_mtime {
+        let times = fs::FileTimes::new()
+            .set_accessed(UNIX_EPOCH + Duration::from_secs(atime.into()))
+            .set_modified(UNIX_EPOCH + Duration::from_secs(mtime.into()));
+        match file {
+            Some(file) => file.set_times(times)?,
+            None => open_for_times(path)?.set_times(times)?,
+        }
+    }
     if let Some(mode) = attrs.permissions {
         let mut permissions = fs::metadata(path)?.permissions();
         #[cfg(unix)]
@@ -141,16 +151,24 @@ fn apply_attributes(path: &Path, file: Option<&File>, attrs: &FileAttributes) ->
         permissions.set_readonly(mode & 0o222 == 0);
         fs::set_permissions(path, permissions)?;
     }
-    if let Some((atime, mtime)) = attrs.atime_mtime {
-        let times = fs::FileTimes::new()
-            .set_accessed(UNIX_EPOCH + Duration::from_secs(atime.into()))
-            .set_modified(UNIX_EPOCH + Duration::from_secs(mtime.into()));
-        match file {
-            Some(file) => file.set_times(times)?,
-            None => OpenOptions::new().write(true).open(path)?.set_times(times)?,
-        }
-    }
     Ok(())
+}
+
+/// Opens `path` (a file or a directory) only to set its times: no write access to the contents is needed
+/// (a read-only file's owner may still set them), and directories open too.
+fn open_for_times(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    File::open(path)
 }
 
 impl LocalFs {
@@ -169,6 +187,18 @@ impl LocalFs {
 
     /// The local path of a client's path, checked to stay under the root: the longest part that exists must
     /// resolve (through any symbolic links) under it.
+    /// The local path of `path` for an operation on a final symbolic link itself (lstat, readlink, remove,
+    /// rename): its parent is resolved and checked, the last name is not followed.
+    fn resolve_link(&self, path: &str) -> SftpResult<PathBuf> {
+        let mut components = virtual_components(path)?;
+        let Some(name) = components.pop() else {
+            return self.resolve(path);
+        };
+        let mut local = self.resolve(&components.join("/"))?;
+        local.push(name);
+        Ok(local)
+    }
+
     fn resolve(&self, path: &str) -> SftpResult<PathBuf> {
         let mut local = self.root.clone();
         local.extend(virtual_components(path)?);
@@ -177,6 +207,10 @@ impl LocalFs {
             match fs::canonicalize(existing) {
                 Ok(canonical) if canonical.starts_with(&self.canonical_root) => return Ok(local),
                 Ok(_) => return Err(StatusCode::PERMISSION_DENIED),
+                // Something is there but does not resolve: a dangling symbolic link, whose target (possibly
+                // out of the root) a create would follow. Only names that do not exist fall back to their
+                // parent.
+                Err(_) if fs::symlink_metadata(existing).is_ok() => return Err(StatusCode::PERMISSION_DENIED),
                 Err(_) => match existing.parent() {
                     Some(parent) if parent.starts_with(&self.root) => existing = parent,
                     _ => return Err(StatusCode::PERMISSION_DENIED),
@@ -313,7 +347,7 @@ impl FileSystem for LocalFs {
     }
 
     fn lstat(&mut self, path: &str) -> SftpResult<FileAttributes> {
-        fs::symlink_metadata(self.resolve(path)?)
+        fs::symlink_metadata(self.resolve_link(path)?)
             .map(|m| attributes(&m))
             .map_err(|e| status(&e))
     }
@@ -323,7 +357,7 @@ impl FileSystem for LocalFs {
     }
 
     fn remove(&mut self, path: &str) -> SftpResult<()> {
-        fs::remove_file(self.resolve(path)?).map_err(|e| status(&e))
+        fs::remove_file(self.resolve_link(path)?).map_err(|e| status(&e))
     }
 
     fn mkdir(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()> {
@@ -352,7 +386,7 @@ impl FileSystem for LocalFs {
     }
 
     fn rename(&mut self, from: &str, to: &str, overwrite: bool) -> SftpResult<()> {
-        let (from, to) = (self.resolve(from)?, self.resolve(to)?);
+        let (from, to) = (self.resolve_link(from)?, self.resolve_link(to)?);
         if !overwrite && fs::symlink_metadata(&to).is_ok() {
             return Err(StatusCode::FAILURE);
         }
@@ -362,7 +396,7 @@ impl FileSystem for LocalFs {
     /// The target as stored when it is relative; an absolute one is given as a path under the root, and
     /// refused if it points out of it.
     fn readlink(&mut self, path: &str) -> SftpResult<String> {
-        let target = fs::read_link(self.resolve(path)?).map_err(|e| status(&e))?;
+        let target = fs::read_link(self.resolve_link(path)?).map_err(|e| status(&e))?;
         if target.is_relative() {
             return Ok(target.to_string_lossy().replace('\\', "/"));
         }
@@ -516,5 +550,75 @@ mod tests {
         local.mkdir("/sub", &FileAttributes::default()).expect("mkdir");
         local.rmdir("/sub").expect("rmdir");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Round 3 bug: setting times through SETSTAT opened the path for writing, which fails on a directory (so
+    /// `put -rp` could not keep directory times) and on a read-only file; and permissions went first, so
+    /// a read-only mode with times changed the mode and then failed.
+    #[test]
+    fn times_on_directories_and_read_only_files() {
+        use crate::server::FileSystem as _;
+
+        let dir = scratch("times");
+        let mut local = LocalFs::new(&dir).expect("root");
+        local.mkdir("/d", &FileAttributes::default()).expect("mkdir");
+        let times = FileAttributes {
+            atime_mtime: Some((1_000_000, 2_000_000)),
+            ..FileAttributes::default()
+        };
+        local.setstat("/d", &times).expect("directory times");
+        assert_eq!(
+            local.stat("/d").expect("stat").atime_mtime.map(|t| t.1),
+            Some(2_000_000)
+        );
+        fs::write(dir.join("f"), b"x").expect("file");
+        let read_only_with_times = FileAttributes {
+            permissions: Some(0o444),
+            atime_mtime: Some((1_000_000, 3_000_000)),
+            ..FileAttributes::default()
+        };
+        local.setstat("/f", &read_only_with_times).expect("read-only and times");
+        assert_eq!(
+            local.stat("/f").expect("stat").atime_mtime.map(|t| t.1),
+            Some(3_000_000)
+        );
+        // And again, now that the file is read-only.
+        local.setstat("/f", &times).expect("times on a read-only file");
+        assert_eq!(
+            local.stat("/f").expect("stat").atime_mtime.map(|t| t.1),
+            Some(2_000_000)
+        );
+        let writable = FileAttributes {
+            permissions: Some(0o644),
+            ..FileAttributes::default()
+        };
+        local.setstat("/f", &writable).expect("writable again");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Round 3 bug: a dangling symbolic link resolved as its parent, inside the root, so opening it with
+    /// CREATE created its target, out of the root.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_links_out_of_the_root_are_refused() {
+        use crate::server::FileSystem as _;
+
+        let dir = scratch("dangling");
+        let outside = scratch("dangling-outside");
+        let target = outside.join("created");
+        std::os::unix::fs::symlink(&target, dir.join("l")).expect("symlink");
+        let mut local = LocalFs::new(&dir).expect("root");
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE;
+        assert!(local.open("/l", flags, &FileAttributes::default()).is_err());
+        assert!(!target.exists(), "created out of the root");
+        // A name that does not exist yet is still fine.
+        local.open("/new", flags, &FileAttributes::default()).expect("create");
+        // The link itself can still be looked at and removed.
+        local.lstat("/l").expect("lstat");
+        // Its target, a path of the server, is not told.
+        assert_eq!(local.readlink("/l"), Err(StatusCode::PERMISSION_DENIED));
+        local.remove("/l").expect("remove");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

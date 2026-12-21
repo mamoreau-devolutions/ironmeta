@@ -658,6 +658,11 @@ impl PacketReader {
         self.buf.extend_from_slice(data);
     }
 
+    /// Bytes pushed but not yet returned as a packet: 0 at a packet boundary.
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
     /// The next complete packet, or `None` if more bytes are needed. A packet over [`MAX_PACKET_LEN`] is an
     /// error.
     pub fn next_packet(&mut self) -> DecodeResult<Option<Vec<u8>>> {

@@ -2,7 +2,7 @@
 //!
 //! [RFC 4254]: https://www.rfc-editor.org/rfc/rfc4254#section-6
 
-use ironssh_core::{Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf};
+use ironssh_core::{Decode, DecodeError, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf};
 
 use crate::msg;
 use crate::wire::expect_number;
@@ -240,13 +240,42 @@ impl Encode for ChannelRequest {
 }
 
 impl Decode<'_> for ChannelRequest {
+    /// A request of a known type whose own fields do not decode (such as an `exec` command that is not
+    /// UTF-8: RFC 4254 only says `string`) becomes a [`ChannelRequestKind::Other`] with that name, which
+    /// [`ChannelRequestKind::is_malformed`] tells: it concerns one request, to refuse, not the connection.
     fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
-        use ChannelRequestKind as K;
-
         expect_number(src, Self::NAME, Self::NUMBER)?;
         let recipient_channel = src.read_u32()?;
         let name = src.read_utf8()?;
         let want_reply = src.read_bool()?;
+        let data = src.read_remaining();
+        let request = match ChannelRequestKind::decode_known(name, data) {
+            Ok(Some(request)) => request,
+            Ok(None) | Err(_) => ChannelRequestKind::Other {
+                name: name.to_owned(),
+                data: data.to_vec(),
+            },
+        };
+        Ok(Self {
+            recipient_channel,
+            want_reply,
+            request,
+        })
+    }
+}
+
+impl ChannelRequestKind {
+    /// Whether this is a request of a known type whose fields did not decode. It must be refused, and never
+    /// passed on: a check on the known types would not see it.
+    pub fn is_malformed(&self) -> bool {
+        matches!(self, Self::Other { name, data } if !matches!(Self::decode_known(name, data), Ok(None)))
+    }
+
+    /// The fields of a request of a known type; `None` for an unknown one.
+    fn decode_known(name: &str, data: &[u8]) -> DecodeResult<Option<Self>> {
+        use ChannelRequestKind as K;
+
+        let src = &mut ReadCursor::new(data);
         let request = match name {
             REQUEST_PTY => K::Pty(PtyRequest {
                 term: src.read_utf8()?.to_owned(),
@@ -291,19 +320,20 @@ impl Decode<'_> for ChannelRequest {
             REQUEST_EXIT_SIGNAL => K::ExitSignal {
                 signal_name: src.read_utf8()?.to_owned(),
                 core_dumped: src.read_bool()?,
-                error_message: src.read_utf8()?.to_owned(),
+                // For people to read: better mangled than lost with the rest of the request.
+                error_message: String::from_utf8_lossy(src.read_string()?).into_owned(),
                 language_tag: src.read_utf8()?.to_owned(),
             },
-            other => K::Other {
-                name: other.to_owned(),
-                data: src.read_remaining().to_vec(),
-            },
+            _ => return Ok(None),
         };
-        Ok(Self {
-            recipient_channel,
-            want_reply,
-            request,
-        })
+        if !src.is_empty() {
+            return Err(DecodeError::invalid_field(
+                ChannelRequest::NAME,
+                "request",
+                "trailing bytes",
+            ));
+        }
+        Ok(Some(request))
     }
 }
 
@@ -318,6 +348,23 @@ mod tests {
             want_reply,
             request,
         }
+    }
+
+    /// Round 3 bug: a command that is not UTF-8 (Latin-1 here) failed the whole message, and with it the
+    /// connection. It is now a malformed request, to refuse.
+    #[test]
+    fn a_malformed_known_request_is_kept_apart() {
+        let mut bytes = vec![98, 0, 0, 0, 5, 0, 0, 0, 4];
+        bytes.extend(b"exec\x01\0\0\0\x04caf\xe9");
+        let decoded = ChannelRequest::decode(&mut ReadCursor::new(&bytes)).expect("decodes");
+        assert_eq!((decoded.recipient_channel, decoded.want_reply), (5, true));
+        assert!(decoded.request.is_malformed(), "{:?}", decoded.request);
+        let unknown = ChannelRequestKind::Other {
+            name: "keepalive@openssh.com".to_owned(),
+            data: vec![0xe9],
+        };
+        assert!(!unknown.is_malformed());
+        assert!(!ChannelRequestKind::Shell.is_malformed());
     }
 
     #[test]

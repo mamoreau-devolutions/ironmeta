@@ -1108,9 +1108,9 @@ impl ClientConnector {
             } => {
                 let request: UserauthInfoRequest = raw.decode_as()?;
                 if info_requests >= MAX_INFO_REQUESTS {
-                    return Err(ConnectorError::AuthenticationFailed {
-                        methods_that_can_continue: Vec::new(),
-                    });
+                    // Give the method up, not the login: a new request abandons it (RFC 4252 section 5).
+                    self.tried_methods.push(AuthMethodKind::KeyboardInteractive);
+                    return self.try_next_method(&self.can_continue.clone());
                 }
                 self.auth = AuthState::Pending {
                     method: Some(AuthMethodKind::KeyboardInteractive),
@@ -1134,10 +1134,10 @@ impl ClientConnector {
                 method: Some(AuthMethodKind::Password),
                 ..
             } => {
-                // SSH_MSG_USERAUTH_PASSWD_CHANGEREQ: changing the password is not supported, try another method.
+                // SSH_MSG_USERAUTH_PASSWD_CHANGEREQ: changing the password is not supported, try another method
+                // among those the server listed.
                 self.tried_methods.push(AuthMethodKind::Password);
-                let all: NameList = self.config.auth_methods.iter().map(|m| m.name()).collect();
-                self.try_next_method(&all)
+                self.try_next_method(&self.can_continue.clone())
             }
             AuthState::Pending {
                 method: Some(AuthMethodKind::GssapiWithMic),
