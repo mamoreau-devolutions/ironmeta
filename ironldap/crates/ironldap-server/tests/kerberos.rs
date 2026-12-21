@@ -8,12 +8,34 @@
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`, who may
 //! create users in `CN=Users`) and `IRONLDAP_TEST_PASSWORD` are set. The KDC is on port 88 of the same host.
 
-use ironldap_connector::{Credentials, SaslMechanism, SspiPackage};
+use ironldap_connector::{Credentials, Direction, SaslMechanism, SspiPackage, Verdict};
 use ironldap_pdu::{
-    AddRequest, Change, Filter, ModifyOperation, ModifyRequest, PartialAttribute, SearchRequest, SearchScope,
+    AddRequest, BindRequest, Change, Filter, LdapMessage, LdapResult, ModifyOperation, ModifyRequest, PartialAttribute,
+    SearchRequest, SearchScope,
 };
 use ironldap_server::{Directory, KerberosService, Server, ServerConfig};
+use ironldap_tokio::proxy::{self, Authenticator, ProxyConfig};
 use ironldap_tokio::{Auth, Client, ClientConfig};
+
+/// Refuses simple binds; records the accounts Kerberos authenticated.
+struct Accounts(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Authenticator for Accounts {
+    fn authenticate(&mut self, _request: &BindRequest) -> Result<(), LdapResult> {
+        Err(LdapResult::new(
+            ironldap_pdu::ResultCode::INVALID_CREDENTIALS,
+            "Kerberos only",
+        ))
+    }
+
+    fn authenticate_account(&mut self, account: &str) -> Result<(), LdapResult> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(account.to_owned());
+        Ok(())
+    }
+}
 
 const BASE: &str = "DC=example,DC=com";
 
@@ -32,6 +54,7 @@ async fn kerberos_bind() {
         Some((host, port)) => (host.to_owned(), port.parse().unwrap()),
         None => (server, 389),
     };
+    let port_of_dc = port;
     let (_, account) = user.split_once('\\').expect("IRONLDAP_TEST_USER is DOMAIN\\user");
 
     // The service account, over a sealed NTLM connection (unicodePwd needs one).
@@ -145,6 +168,35 @@ async fn kerberos_bind() {
         .await?;
         assert_eq!(client.who_am_i().await?, format!("dn:{user_dn}"));
         client.unbind()?;
+
+        // The credential-injection proxy with the same service key: the client binds to it with a Kerberos
+        // ticket, sealed, and the proxy reaches the domain controller with NTLM as the test user.
+        let upstream = ClientConfig::new(&host).with_port(port_of_dc).with_auth(Auth::Sasl(
+            Credentials::new(&user, &password).with_package(SspiPackage::Ntlm),
+        ));
+        let mut proxy_config = ProxyConfig::new(upstream);
+        let key = KerberosService::aes256_key(&service_password, &format!("{realm}{service_account}")).unwrap();
+        proxy_config.client_sasl =
+            Some(proxy::ClientSasl::new("PROXY", "PROXY", Vec::new()).with_kerberos(KerberosService::new(&spn, key)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let accounts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&accounts);
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let authenticator = Accounts(seen);
+            let filter = |_: Direction, _: &LdapMessage| Verdict::Forward;
+            proxy::terminate(stream, &proxy_config, authenticator, filter).await
+        });
+        let client = Client::connect(&client_config(proxy_port)).await?;
+        assert!(client.has_sasl_layer());
+        let identity = client.who_am_i().await?;
+        assert!(
+            identity.to_ascii_lowercase().ends_with(&account.to_ascii_lowercase()),
+            "{identity}"
+        );
+        client.unbind()?;
+        assert_eq!(accounts.lock().unwrap().as_slice(), [account.to_owned()]);
         ironldap_tokio::Result::Ok(())
     }
     .await;
