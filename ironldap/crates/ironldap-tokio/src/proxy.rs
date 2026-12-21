@@ -32,7 +32,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use ironldap_connector::acceptor::{Acceptor, AuthStep, KerberosService, NtlmUser, authenticate_user};
 use ironldap_connector::{
@@ -75,6 +75,11 @@ pub struct ProxyConfig {
     /// closes its connection: Active Directory's `MaxConnIdleTime`, 900 s. `None` keeps it open. (A relay leaves
     /// this to the server, which closes an idle connection, and the relay with it.)
     pub max_idle_time: Option<Duration>,
+    /// In [`terminate`], the most requests of a client the proxy has in progress at the server, so that a client
+    /// that keeps sending without reading its responses cannot make the proxy hold the answers of all of them.
+    /// Beyond it, requests wait for room, in order (up to [`MAX_QUEUED_BYTES`] of them, after which the proxy
+    /// stops reading the client); abandons and unbinds never wait. 20 by default, as Active Directory's `MaxActiveQueries`.
+    pub max_requests_in_flight: usize,
 }
 
 /// The proxy credentials a client may bind with in [`terminate`], besides simple binds: `GSS-SPNEGO` (NTLM for
@@ -116,6 +121,7 @@ impl ProxyConfig {
             client_sasl: None,
             init_recv_timeout: Some(Duration::from_secs(120)),
             max_idle_time: Some(Duration::from_secs(900)),
+            max_requests_in_flight: 20,
         }
     }
 
@@ -394,6 +400,18 @@ where
 /// A response for the client: its message id there, the message from the server, and whether it is the last.
 type Upward = (u32, LdapMessage, bool);
 
+/// How many bytes of requests may wait for room in [`terminate`] (see [`ProxyConfig::max_requests_in_flight`])
+/// before the proxy stops reading the client.
+pub const MAX_QUEUED_BYTES: usize = 1024 * 1024;
+
+/// A request of the client in progress at the server.
+struct InFlight {
+    /// Its message id on the server connection.
+    upstream: Option<u32>,
+    /// The task that relays its responses.
+    task: tokio::task::AbortHandle,
+}
+
 struct Terminated<'a, A, F> {
     client: Boxed,
     config: &'a ProxyConfig,
@@ -401,8 +419,14 @@ struct Terminated<'a, A, F> {
     filter: F,
     upstream: Upstream,
     bound: bool,
-    /// Requests in flight: the client's message id, and the id on the server connection.
-    in_flight: HashMap<u32, Option<u32>>,
+    /// Requests in flight, by the client's message id.
+    in_flight: HashMap<u32, InFlight>,
+    /// Whether the client has yet to send its first request, and when it or the server last did something.
+    first_request: bool,
+    active: tokio::time::Instant,
+    /// Requests received that wait for room among those in flight, and their size.
+    queued: VecDeque<(LdapMessage, usize)>,
+    queued_bytes: usize,
     responses: (mpsc::UnboundedSender<Upward>, mpsc::UnboundedReceiver<Upward>),
     /// Bytes from the client as received, and LDAP bytes once the client's security layer unwrapped them.
     raw: Vec<u8>,
@@ -425,6 +449,10 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             upstream,
             bound: false,
             in_flight: HashMap::new(),
+            first_request: true,
+            active: tokio::time::Instant::now(),
+            queued: VecDeque::new(),
+            queued_bytes: 0,
             responses: mpsc::unbounded_channel(),
             raw: Vec::new(),
             buffer: Vec::new(),
@@ -489,48 +517,101 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         let mut read = vec![0u8; 16 * 1024];
         // The client's first request is due within `init_recv_timeout`; after it, an idle client (nothing in
         // progress) is closed after `max_idle_time`.
-        let mut first_request = true;
-        let mut active = tokio::time::Instant::now();
         loop {
-            let limit = if first_request {
+            let limit = if self.first_request {
                 self.config.init_recv_timeout
             } else if self.in_flight.is_empty() {
                 self.config.max_idle_time
             } else {
                 None
             };
-            let deadline = limit.map(|limit| active + limit);
+            let deadline = limit.map(|limit| self.active + limit);
+            let reading = self.queued_bytes < MAX_QUEUED_BYTES;
             tokio::select! {
-                n = self.client.read(&mut read) => {
+                n = self.client.read(&mut read), if reading => {
                     let n = n?;
                     if n == 0 {
                         return Ok(());
                     }
                     self.raw.extend_from_slice(&read[..n]);
                     self.unwrap_layer()?;
-                    while let Some(message) = self.next_message()? {
-                        first_request = false;
-                        active = tokio::time::Instant::now();
-                        if !self.request(message).await? {
-                            let _ = self.client.shutdown().await;
-                            return Ok(());
-                        }
+                    if !self.requests().await? {
+                        let _ = self.client.shutdown().await;
+                        return Ok(());
                     }
                 }
                 Some((id, message, last)) = self.responses.1.recv() => {
-                    if last {
-                        self.in_flight.remove(&id);
+                    // An abandoned request is no longer in flight: what the server still sends for it is dropped.
+                    if self.in_flight.contains_key(&id) {
+                        if last {
+                            self.in_flight.remove(&id);
+                        }
+                        self.response(id, message).await?;
+                        self.active = tokio::time::Instant::now();
                     }
-                    active = tokio::time::Instant::now();
-                    self.response(id, message).await?;
+                    // Requests that waited for room.
+                    if !self.requests().await? {
+                        let _ = self.client.shutdown().await;
+                        return Ok(());
+                    }
                 }
                 () = sleep_until(deadline) => {
-                    tracing::debug!(first_request, "the client was idle too long");
+                    tracing::debug!(self.first_request, "the client was idle too long");
                     let _ = self.client.shutdown().await;
                     return Ok(());
                 }
             }
             self.client.flush().await?;
+        }
+    }
+
+    fn limit(&self) -> usize {
+        self.config.max_requests_in_flight.max(1)
+    }
+
+    /// Handles the requests received: those there is room for, abandons and unbinds at once, the others queued
+    /// up to the limit. `false` to close the connection.
+    async fn requests(&mut self) -> Result<bool> {
+        loop {
+            while self.in_flight.len() < self.limit()
+                && let Some((message, size)) = self.queued.pop_front()
+            {
+                self.queued_bytes -= size;
+                if !self.request(message).await? {
+                    return Ok(false);
+                }
+                // Idle from the end of the request on: a bind can take long, when the proxy binds to the server.
+                self.active = tokio::time::Instant::now();
+            }
+            if self.queued_bytes >= MAX_QUEUED_BYTES {
+                return Ok(true);
+            }
+            let before = self.buffer.len();
+            let Some(message) = self.next_message()? else {
+                return Ok(true);
+            };
+            let size = before - self.buffer.len();
+            self.first_request = false;
+            self.active = tokio::time::Instant::now();
+            match &message.protocol_op {
+                // A request still waiting is dropped with its abandon: the server never saw it.
+                ProtocolOp::AbandonRequest(abandon)
+                    if self.queued.iter().any(|(q, _)| q.message_id == abandon.message_id) =>
+                {
+                    let id = abandon.message_id;
+                    self.queued.retain(|(q, _)| q.message_id != id);
+                    self.queued_bytes = self.queued.iter().map(|(_, size)| size).sum();
+                }
+                ProtocolOp::AbandonRequest(_) | ProtocolOp::UnbindRequest => {
+                    if !self.request(message).await? {
+                        return Ok(false);
+                    }
+                }
+                _ => {
+                    self.queued_bytes += size;
+                    self.queued.push_back((message, size));
+                }
+            }
         }
     }
 
@@ -782,10 +863,12 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             ProtocolOp::UnbindRequest => return Ok(false),
             ProtocolOp::BindRequest(request) => self.bind(id, &request).await?,
             ProtocolOp::AbandonRequest(request) => {
-                if let Some(Some(upstream)) = self.in_flight.get(&request.message_id)
-                    && let Some(client) = self.upstream.client()
-                {
-                    client.abandon(*upstream)?;
+                // The client expects nothing more for it ([RFC 4511] 4.11): it no longer takes room.
+                if let Some(abandoned) = self.in_flight.remove(&request.message_id) {
+                    abandoned.task.abort();
+                    if let (Some(upstream), Some(client)) = (abandoned.upstream, self.upstream.client()) {
+                        client.abandon(upstream)?;
+                    }
                 }
             }
             ProtocolOp::ExtendedRequest(request) if request.request_name == START_TLS_OID => {
@@ -841,9 +924,9 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                         return Ok(true);
                     }
                 };
-                self.in_flight.insert(id, exchange.message_id());
+                let upstream = exchange.message_id();
                 let sender = self.responses.0.clone();
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
                     loop {
                         match exchange.next().await {
                             Ok(Some(message)) => {
@@ -863,6 +946,8 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                         }
                     }
                 });
+                let task = task.abort_handle();
+                self.in_flight.insert(id, InFlight { upstream, task });
             }
         }
         Ok(true)

@@ -660,7 +660,6 @@ async fn credential_injection_connects_on_first_need() {
             password: PASSWORD.to_owned(),
         });
         upstream.allow_cleartext_password = true;
-        upstream.connect_timeout = Duration::from_secs(2);
         upstream
     };
     let (port, _) = start_terminating_proxy(ProxyConfig::new(upstream(forwarded))).await;
@@ -696,9 +695,106 @@ async fn credential_injection_connects_on_first_need() {
     let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let unreachable = closed.local_addr().unwrap().port();
     drop(closed);
-    let (port, _) = start_terminating_proxy(ProxyConfig::new(upstream(unreachable))).await;
+    let mut config = upstream(unreachable);
+    config.connect_timeout = Duration::from_secs(2);
+    let (port, _) = start_terminating_proxy(ProxyConfig::new(config)).await;
     let error = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
         .await
         .unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::UNAVAILABLE), "{error}");
+}
+
+/// Credential injection has at most `max_requests_in_flight` requests of a client at the server; the next ones
+/// wait their turn, and an abandon makes room.
+#[tokio::test]
+async fn credential_injection_requests_in_flight() {
+    use std::time::Duration;
+
+    use ironldap_pdu::ad::Notification;
+    use ironldap_pdu::{Control, ExtendedRequest};
+
+    let (server, _) = start_server(None).await;
+    let mut upstream = ClientConfig::new("127.0.0.1")
+        .with_port(server)
+        .with_auth(Auth::Simple {
+            name: format!("CN=Admin,{BASE}"),
+            password: PASSWORD.to_owned(),
+        });
+    upstream.allow_cleartext_password = true;
+    let mut config = ProxyConfig::new(upstream);
+    config.max_requests_in_flight = 2;
+    let (port, _) = start_terminating_proxy(config).await;
+    let client = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+        .await
+        .unwrap();
+
+    // Change notifications run until abandoned: two of them fill the room.
+    let watch = || {
+        let request = SearchRequest::new(BASE, SearchScope::SingleLevel, Filter::present("objectClass"));
+        let notification = vec![Control::from_value(&Notification, true).unwrap()];
+        client.search(request, notification)
+    };
+    let first = watch().await.unwrap();
+    let _second = watch().await.unwrap();
+    let who_am_i = || ProtocolOp::ExtendedRequest(ExtendedRequest::who_am_i());
+    let mut waiting = client.send(who_am_i(), Vec::new()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), waiting.next())
+            .await
+            .is_err(),
+        "a third request ran"
+    );
+    // A queued request abandoned is dropped; dropping a search abandons it, which lets the waiting one run.
+    let dropped = client.send(who_am_i(), Vec::new()).unwrap();
+    client.abandon(dropped.message_id().unwrap()).unwrap();
+    drop(first);
+    let answer = tokio::time::timeout(Duration::from_secs(5), waiting.next())
+        .await
+        .expect("the waiting request never ran")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(answer.protocol_op, ProtocolOp::ExtendedResponse(_)),
+        "{answer:?}"
+    );
+    // One notification is left: requests go one at a time, and keep working.
+    for _ in 0..3 {
+        assert!(client.who_am_i().await.unwrap().contains("Admin"));
+    }
+}
+
+/// The idle time of a client counts from the end of its last request: a bind that waits for the proxy's own
+/// connection to the server, longer than `max_idle_time`, leaves the client connected.
+#[tokio::test]
+async fn credential_injection_idle_after_slow_bind() {
+    use std::time::Duration;
+
+    let (server, _) = start_server(None).await;
+    // The proxy's connection to the server takes 600 ms.
+    let forwarder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let forwarded = forwarder.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut inbound, _) = forwarder.accept().await.unwrap();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let mut outbound = tokio::net::TcpStream::connect(("127.0.0.1", server)).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            });
+        }
+    });
+    let mut upstream = ClientConfig::new("127.0.0.1")
+        .with_port(forwarded)
+        .with_auth(Auth::Simple {
+            name: format!("CN=Admin,{BASE}"),
+            password: PASSWORD.to_owned(),
+        });
+    upstream.allow_cleartext_password = true;
+    let mut config = ProxyConfig::new(upstream);
+    config.max_idle_time = Some(Duration::from_millis(300));
+    let (port, _) = start_terminating_proxy(config).await;
+    let client = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+        .await
+        .unwrap();
+    assert!(client.who_am_i().await.unwrap().contains("Admin"));
 }
