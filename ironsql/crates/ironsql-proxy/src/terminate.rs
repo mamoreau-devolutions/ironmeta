@@ -17,7 +17,7 @@ use ironsql_server::acceptor::{Message as AcceptorMessage, Step};
 use ironsql_server::{
     AcceptorConfig, ClientIdentity, LoginDecision, LoginRequest, ServerAcceptor, ServerEncryption, ServerTlsConfig,
 };
-use ironsql_tokio::{RawConnection, Stream};
+use ironsql_tokio::{EntraAuthenticator, RawConnection, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 
 use crate::framing::{Conn, MessageReader, PacketWriter, Prefixed};
@@ -53,6 +53,9 @@ pub struct TerminateConfig {
     /// TDS directly, and the proxy takes it as a strict connection without a TLS handshake of its own. A client
     /// that starts with a TLS handshake anyway is still served.
     pub client_transport_is_tls: bool,
+    /// Acquires Microsoft Entra ID tokens when the upstream credentials are `Credentials::Entra`
+    /// (`Authentication=ActiveDirectory...`): the proxy logs in to the server with a token of the injected identity.
+    pub entra: Option<EntraAuthenticator>,
 }
 
 /// See [`TerminateConfig::credentials_for`].
@@ -68,7 +71,15 @@ impl TerminateConfig {
             max_message_len: DEFAULT_MAX_MESSAGE_LEN,
             credentials_for: None,
             client_transport_is_tls: false,
+            entra: None,
         }
+    }
+
+    /// Logs in to the server with tokens from `authenticator` for `Credentials::Entra` upstream credentials.
+    #[must_use]
+    pub fn with_entra(mut self, authenticator: EntraAuthenticator) -> Self {
+        self.entra = Some(authenticator);
+        self
     }
 
     /// Maps each verified client to the credentials the proxy logs in with (see
@@ -97,6 +108,7 @@ impl core::fmt::Debug for TerminateConfig {
             .field("filter_responses", &self.filter_responses)
             .field("max_message_len", &self.max_message_len)
             .field("credentials_for", &self.credentials_for.is_some())
+            .field("entra", &self.entra.is_some())
             .field("client_transport_is_tls", &self.client_transport_is_tls)
             .finish()
     }
@@ -115,8 +127,9 @@ where
     F: MessageFilter,
 {
     // Boxed: the login and relay state is large.
+    let entra = config.entra.clone();
     let connect = |config: Config, recovery: Option<Vec<u8>>| async move {
-        RawConnection::connect_recovering(config, recovery.as_deref()).await
+        RawConnection::connect_with_entra(config, recovery.as_deref(), entra.as_ref()).await
     };
     Box::pin(run(client, config, authenticator, filter, connect)).await
 }
@@ -136,8 +149,9 @@ where
     A: Authenticator,
     F: MessageFilter,
 {
+    let entra = config.entra.clone();
     let connect = |config: Config, recovery: Option<Vec<u8>>| async move {
-        RawConnection::connect_over_recovering(upstream, config, recovery.as_deref()).await
+        RawConnection::connect_over_with_entra(upstream, config, recovery.as_deref(), entra.as_ref()).await
     };
     Box::pin(run(client, config, authenticator, filter, connect)).await
 }

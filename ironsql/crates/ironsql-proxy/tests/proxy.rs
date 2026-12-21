@@ -46,6 +46,14 @@ struct Echo {
 
 impl Handler for Echo {
     fn login(&self, request: &LoginRequest) -> LoginDecision {
+        if let LoginCredentials::AccessToken(token) = &request.credentials {
+            *self.login.lock().unwrap() = Some(SeenLogin {
+                username: format!("token:{token}"),
+                app_name: request.login.app_name.clone(),
+                database: request.login.database.clone(),
+            });
+            return LoginDecision::Accept;
+        }
         let LoginCredentials::SqlServer { username, password } = &request.credentials else {
             return LoginDecision::Reject(message_with(18456, 14, "Login failed."));
         };
@@ -1084,4 +1092,70 @@ async fn terminate_passes_session_recovery_through() {
     assert!(recovered(client.simple_query("RECOVERED").await.unwrap()));
     assert_eq!(client.reconnections(), 1);
     assert_eq!(echo.login.lock().unwrap().clone().unwrap().username, SERVER_USER);
+}
+
+/// The proxy logs in to the server with a Microsoft Entra ID token of the injected identity
+/// (`Credentials::Entra` and `TerminateConfig::with_entra`); the token is cached across clients.
+#[tokio::test]
+async fn terminate_logs_in_upstream_with_entra() {
+    use std::time::{Duration, SystemTime};
+
+    use ironsql_tokio::{
+        AccessToken, AuthenticationParameters, EntraAuthenticator, EntraCredentials, EntraMethod, EntraTokenProvider,
+    };
+
+    struct Provider(Arc<Mutex<Vec<AuthenticationParameters>>>);
+    impl EntraTokenProvider for Provider {
+        fn acquire<'a>(
+            &'a self,
+            parameters: &'a AuthenticationParameters,
+        ) -> core::pin::Pin<Box<dyn Future<Output = ironsql_tokio::Result<AccessToken>> + Send + 'a>> {
+            self.0.lock().unwrap().push(parameters.clone());
+            Box::pin(async {
+                Ok(AccessToken {
+                    token: String::from("eyJ.injected"),
+                    expires_on: SystemTime::now() + Duration::from_secs(3600),
+                })
+            })
+        }
+    }
+
+    let echo = Echo::default();
+    let server = server(echo.clone()).await;
+    let mut upstream_config = client_config(&server.server(), EncryptionMode::On, "", "");
+    upstream_config.credentials = Credentials::Entra(EntraCredentials {
+        method: EntraMethod::ServicePrincipal,
+        user_id: Some(String::from("injected-app")),
+        password: Some(String::from("injected-secret")),
+    });
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let config = TerminateConfig::new(upstream_config)
+        .with_tls(tls())
+        .with_entra(EntraAuthenticator::new(Provider(Arc::clone(&requests))));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("127.0.0.1,{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let config = config.clone();
+            tokio::spawn(async move {
+                let _ = ironsql_proxy::terminate(client, &config, proxy_authenticator, ForwardAll).await;
+            });
+        }
+    });
+
+    for _ in 0..2 {
+        let client = Client::connect(client_config(&proxy, EncryptionMode::On, PROXY_USER, PROXY_PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(
+            echo.login.lock().unwrap().clone().unwrap().username,
+            "token:eyJ.injected"
+        );
+        client.close().await.unwrap();
+    }
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "the token is cached");
+    assert_eq!(requests[0].user_id.as_deref(), Some("injected-app"));
+    assert_eq!(requests[0].scope(), "https://database.example.com/.default");
 }

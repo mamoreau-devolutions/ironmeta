@@ -140,17 +140,11 @@ impl Client {
     /// Connects with `Authentication=ActiveDirectory...` credentials, acquiring the token the server asks for
     /// through `authenticator` (which caches it). Other credentials connect as [`Client::connect`] does.
     pub async fn connect_with_entra(config: Config, authenticator: &crate::EntraAuthenticator) -> Result<Self> {
-        let Credentials::Entra(credentials) = &config.credentials else {
+        if !matches!(config.credentials, Credentials::Entra(_)) {
             return Self::connect(config).await;
-        };
-        let (credentials, request_config) = (credentials.clone(), config.clone());
-        Self::connect_with_token_provider(config, move |info: FedAuthInfo| {
-            let parameters =
-                ironsql_connector::entra::AuthenticationParameters::new(&credentials, &info, &request_config);
-            let authenticator = authenticator.clone();
-            async move { authenticator.token(&parameters).await }
-        })
-        .await
+        }
+        let token_provider = crate::entra::token_callback(&config, Some(authenticator));
+        Self::connect_with_token_provider(config, token_provider).await
     }
 
     pub async fn connect_over_with_token_provider<S, F, Fut>(

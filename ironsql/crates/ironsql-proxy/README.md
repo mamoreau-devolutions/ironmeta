@@ -48,6 +48,12 @@ client that reconnects after a failover sends its recovery data in the login, wh
 server with the injected credentials (`RawConnection::connect_recovering`). Set `acceptor.session_recovery` to
 `false` to turn it off.
 
+The injected identity can be a Microsoft Entra ID one: with `Credentials::Entra` upstream credentials
+(`Authentication=ActiveDirectory...`) and `TerminateConfig::with_entra(authenticator)`, the proxy answers the
+server's FEDAUTHINFO with a token from the `EntraAuthenticator` (a provider of the caller's, or the built-in flows of
+ironsql-tokio's `entra-flows` feature), cached across clients. A token the gateway already holds is
+`Credentials::AccessToken`. Untested against Azure SQL.
+
 ## Filters
 
 A [`MessageFilter`] gets each message with its decoded [`Content`]: PRELOGIN, LOGIN7, SQL batches (text and

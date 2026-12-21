@@ -5,7 +5,7 @@ use std::time::Duration;
 use ironsql_connector::{Config, ConnectionResult};
 use ironsql_pdu::packet::{PacketHeader, PacketStatus, PacketType};
 
-use crate::client::{establish, handshake_over, no_token_provider};
+use crate::client::{establish, handshake_over};
 use crate::transport::{BoxedStream, PacketIo, Stream};
 use crate::{Error, Result};
 
@@ -39,10 +39,20 @@ impl RawConnection {
     /// server restores the client's session. The server's state of the session then flows through the responses
     /// (`SESSIONSTATE` tokens) and the `SESSIONRECOVERY` acknowledgement
     /// ([`ConnectionResult::feature`](ironsql_connector::ConnectionResult::feature)).
-    pub async fn connect_recovering(mut config: Config, recovery: Option<&[u8]>) -> Result<Self> {
+    pub async fn connect_recovering(config: Config, recovery: Option<&[u8]>) -> Result<Self> {
+        Self::connect_with_entra(config, recovery, None).await
+    }
+
+    /// As [`RawConnection::connect_recovering`], acquiring the token for `Credentials::Entra` through `entra`
+    /// (a proxy's upstream login with Microsoft Entra ID).
+    pub async fn connect_with_entra(
+        mut config: Config,
+        recovery: Option<&[u8]>,
+        entra: Option<&crate::EntraAuthenticator>,
+    ) -> Result<Self> {
         config.mars = false;
         let timeout = config.connect_timeout;
-        let mut token_provider = no_token_provider;
+        let mut token_provider = crate::entra::token_callback(&config, entra);
         let (io, info, _) = with_timeout(timeout, Box::pin(establish(config, &mut token_provider, recovery))).await?;
         Ok(Self::new(io, info))
     }
@@ -50,11 +60,21 @@ impl RawConnection {
     /// As [`RawConnection::connect_over`], with session recovery data (see [`RawConnection::connect_recovering`]).
     pub async fn connect_over_recovering<S: Stream>(
         stream: S,
-        mut config: Config,
+        config: Config,
         recovery: Option<&[u8]>,
     ) -> Result<Self> {
+        Self::connect_over_with_entra(stream, config, recovery, None).await
+    }
+
+    /// As [`RawConnection::connect_over_recovering`], acquiring the token for `Credentials::Entra` through `entra`.
+    pub async fn connect_over_with_entra<S: Stream>(
+        stream: S,
+        mut config: Config,
+        recovery: Option<&[u8]>,
+        entra: Option<&crate::EntraAuthenticator>,
+    ) -> Result<Self> {
         config.mars = false;
-        let mut token_provider = no_token_provider;
+        let mut token_provider = crate::entra::token_callback(&config, entra);
         let (io, info) = with_timeout(
             config.connect_timeout,
             Box::pin(handshake_over(

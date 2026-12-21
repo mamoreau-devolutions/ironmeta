@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use ironsql_connector::entra::{AccessToken, AuthenticationParameters, TokenCache};
+use ironsql_connector::{Config, Credentials};
+use ironsql_pdu::token::FedAuthInfo;
 
 use crate::Result;
 
@@ -19,6 +21,32 @@ pub trait EntraTokenProvider: Send + Sync {
         &'a self,
         parameters: &'a AuthenticationParameters,
     ) -> Pin<Box<dyn Future<Output = Result<AccessToken>> + Send + 'a>>;
+}
+
+pub(crate) type TokenFuture = Pin<Box<dyn Future<Output = Result<String>> + Send>>;
+
+/// The token callback of a login with `config`'s credentials: `authenticator` gets the token for
+/// `Credentials::Entra`; any other server request for a token is an error.
+pub(crate) fn token_callback(
+    config: &Config,
+    authenticator: Option<&EntraAuthenticator>,
+) -> impl FnMut(FedAuthInfo) -> TokenFuture + Send + use<> {
+    let entra = match (&config.credentials, authenticator) {
+        (Credentials::Entra(credentials), Some(authenticator)) => {
+            Some((credentials.clone(), authenticator.clone(), config.clone()))
+        }
+        _ => None,
+    };
+    move |info: FedAuthInfo| -> TokenFuture {
+        match &entra {
+            Some((credentials, authenticator, config)) => {
+                let parameters = AuthenticationParameters::new(credentials, &info, config);
+                let authenticator = authenticator.clone();
+                Box::pin(async move { authenticator.token(&parameters).await })
+            }
+            None => Box::pin(crate::client::no_token_provider(info)),
+        }
+    }
 }
 
 /// A provider with a token cache, shared by the connections and pools that clone it: a token is reused until it
