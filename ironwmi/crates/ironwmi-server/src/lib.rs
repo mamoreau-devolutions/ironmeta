@@ -7,6 +7,8 @@ pub mod compat;
 pub mod dcom;
 mod http;
 pub mod jet;
+#[cfg(feature = "dcom")]
+pub mod jmux;
 pub mod kdc_proxy;
 pub mod repository;
 pub mod responder;
@@ -21,6 +23,8 @@ use std::sync::{Arc, Mutex};
 pub use dcom::{WmiDcomServer, wmi_dcom_server};
 pub use ironwmi_wsman as wsman;
 pub use jet::JetForwarder;
+#[cfg(feature = "dcom")]
+pub use jmux::JmuxForwarder;
 pub use kdc_proxy::KdcProxyServer;
 pub use repository::{MethodHandler, Repository};
 pub use responder::Responder;

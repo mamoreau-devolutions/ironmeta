@@ -19,6 +19,7 @@ doctest = false
 [features]
 # WMI over DCOM ([MS-WMI]) on the same repository (`dcom::WmiDcomServer`).
 dcom = [
+    "dep:ironmsrpc-async",
     "dep:ironmsrpc-core",
     "dep:ironmsrpc-dcom",
     "dep:ironmsrpc-ndr",
@@ -43,7 +44,8 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_
 sha2 = "0.11"
 # Kerberos keys from passwords (the version sspi uses).
 picky-krb = "0.13"
-# The DCOM side (feature `dcom`).
+# The DCOM side (feature `dcom`); the JMUX protocol of the /jet/jmux stand-in.
+ironmsrpc-async = { workspace = true, optional = true }
 ironmsrpc-core = { workspace = true, optional = true }
 ironmsrpc-dcom = { workspace = true, optional = true }
 ironmsrpc-ndr = { workspace = true, optional = true }
@@ -56,6 +58,10 @@ ironwmi-wmio = { workspace = true, optional = true } # public
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "macros"] }
+
+[[example]]
+name = "gateway_standin"
+required-features = ["dcom"]
 
 [lints]
 workspace = true

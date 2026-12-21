@@ -2085,6 +2085,7 @@ dependencies = [
  "ironwmi-pdu",
  "ironwmi-proxy",
  "ironwmi-server",
+ "ironwmi-winrm",
  "ironwmi-wmio",
  "tokio",
  "tracing",
@@ -2163,6 +2164,7 @@ name = "ironwmi-server"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "ironmsrpc-async",
  "ironmsrpc-core",
  "ironmsrpc-dcom",
  "ironmsrpc-ndr",
@@ -2219,6 +2221,7 @@ dependencies = [
  "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-bindgen-test",
 ]
 
 [[package]]

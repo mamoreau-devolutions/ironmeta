@@ -54,6 +54,17 @@ DCOM:
 The WinRM client is `ironwmi-winrm`'s, which runs over any `futures` stream; its tests run natively through an
 in-process `/jet/fwd/tcp` stand-in (`ironwmi_server::JetForwarder`).
 
+`tests/node.rs` runs the WebAssembly build in Node.js 22 (its `WebSocket` is the browser's; a shim supplies the
+missing `CloseEvent`) through ironwmi-server's stand-ins for the gateway, `/jet/fwd/tcp` in front of the WinRM
+test server and `/jet/jmux` in front of the DCOM one. Both sessions query, get, call methods and read
+`Win32_Process`'s definition, which must be the same JavaScript object over both transports; WinRM also follows
+associations, DCOM lists classes.
+
 ```sh
-cargo check -p ironwmi-web --target wasm32-unknown-unknown
+cargo run -p ironwmi-server --features dcom --example gateway_standin   # prints IRONWMI_WEB_TEST_...=...
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+    cargo test -p ironwmi-web --target wasm32-unknown-unknown
 ```
+
+Put the printed variables in the environment first; without them the tests return at once. A panic aborts the
+WebAssembly module, so one failing test can fail the others running with it: read the first panic.

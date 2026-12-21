@@ -26,6 +26,8 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 [dev-dependencies]
 # TokioIo: a Tokio TCP stream as futures I/O, for the live tests; the DCOM test server.
 ironwmi-server = { workspace = true, features = ["dcom"] }
+# The WebSocket client of the JMUX test (the browser's WebSocket, natively).
+ironwmi-winrm = { workspace = true }
 # The DCOM relay and its WMI filter, for the live filter test.
 ironmsrpc-proxy = { workspace = true, features = ["tokio"] }
 ironwmi-proxy = { workspace = true, features = ["dcom"] }

@@ -306,3 +306,38 @@ async fn semisynchronous_calls() {
     pending.release().await.expect("release");
     client.close().await.expect("close");
 }
+
+/// Through ironwmi-server's `/jet/jmux` stand-in, over a WebSocket, as ironwmi-web does in a browser: the
+/// resolver (135) and the exporter's port are channels to the server's name.
+#[tokio::test(flavor = "multi_thread")]
+async fn through_jmux() {
+    use ironwmi_async::JmuxConnect;
+    use ironwmi_async::ironmsrpc_async::jmux;
+    use ironwmi_server::JmuxForwarder;
+
+    let server = server().await;
+    let gateway = JmuxForwarder::start("dcomtest", server.address(), Some("token".to_owned()))
+        .await
+        .unwrap();
+    let tcp = tokio::net::TcpStream::connect(gateway.address()).await.unwrap();
+    let refused = ironwmi_winrm::websocket::connect(TokioIo(tcp), "gateway", "/jet/jmux?token=wrong").await;
+    assert!(refused.is_err(), "a wrong token is refused");
+
+    let tcp = tokio::net::TcpStream::connect(gateway.address()).await.unwrap();
+    let socket = ironwmi_winrm::websocket::connect(TokioIo(tcp), "gateway", "/jet/jmux?token=token")
+        .await
+        .unwrap();
+    let (mux, driver) = jmux::connect(socket);
+    let driver = tokio::spawn(driver);
+    let connect = JmuxConnect {
+        jmux: mux,
+        host: "dcomtest".to_owned(),
+    };
+    let dcom = DcomClient::new(connect, make_binder(AuthLevel::PKT_PRIVACY), None);
+    let client = WmiClient::connect_with(dcom, Login::new(NAMESPACE)).await.unwrap();
+    let processes = client.query_instances("SELECT * FROM Win32_Process").await.unwrap();
+    assert_eq!(processes.len(), 3);
+    client.close().await.unwrap();
+    assert!(gateway.channels() >= 2, "resolver and exporter channels");
+    driver.abort();
+}

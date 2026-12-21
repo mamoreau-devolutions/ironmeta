@@ -1,0 +1,307 @@
+//! An in-process stand-in for Devolutions Gateway's `/jet/jmux` route, for tests of DCOM through JMUX (such as
+//! ironwmi-web's in Node.js): it accepts a WebSocket, checks the association token if one is configured, and
+//! serves the JMUX protocol on it, opening each channel to `tcp://<host>:<port>` as the gateway would, with
+//! flow control both ways.
+//!
+//! A DCOM client reaches the object resolver (135) and then the object exporter's port of the same host, so
+//! the stand-in sends every channel to one host name, whatever the port, to one address: a [`WmiDcomServer`]
+//! answering as both. Channels to `127.0.0.1` go where they say.
+//!
+//! [`WmiDcomServer`]: crate::WmiDcomServer
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+use futures_util::io::{AsyncReadExt as _, AsyncWriteExt as _, WriteHalf};
+use ironmsrpc_async::jmux::proto::{self, Message};
+use ironwmi_winrm::websocket::{self, WebSocketStream};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, Notify, mpsc};
+
+use crate::compat::TokioIo;
+
+/// The stand-in's window and packet size per channel: small, so that flow control matters.
+const WINDOW: u32 = 64 * 1024;
+const MAX_PACKET: u16 = 4096;
+
+type Writer = Arc<Mutex<WriteHalf<WebSocketStream<TokioIo<TcpStream>>>>>;
+
+/// A `/jet/jmux` stand-in on a local port.
+#[derive(Debug)]
+pub struct JmuxForwarder {
+    address: SocketAddr,
+    channels: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for JmuxForwarder {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl JmuxForwarder {
+    /// Listens on a free local port. Channels to `host` (any port, case ignored) go to `target`; with `token`,
+    /// the WebSocket request must carry `?token=<token>` (answered 401 otherwise).
+    pub async fn start(host: &str, target: SocketAddr, token: Option<String>) -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let channels = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&channels);
+        let host = host.to_owned();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let route = Route {
+                    host: host.clone(),
+                    target,
+                };
+                let token = token.clone();
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    if let Err(error) = serve(stream, route, token.as_deref(), &counter).await {
+                        tracing::debug!(%error, "jmux stand-in: connection ended");
+                    }
+                });
+            }
+        });
+        Ok(Self {
+            address,
+            channels,
+            task,
+        })
+    }
+
+    /// The listening address.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// The WebSocket URL with `token`: `ws://127.0.0.1:port/jet/jmux?token=...`.
+    pub fn url(&self, token: &str) -> String {
+        format!("ws://{}/jet/jmux?token={token}", self.address)
+    }
+
+    /// How many channels were opened.
+    pub fn channels(&self) -> usize {
+        self.channels.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone)]
+struct Route {
+    host: String,
+    target: SocketAddr,
+}
+
+impl Route {
+    /// The address of a channel's `tcp://host:port`, if the stand-in opens it.
+    fn resolve(&self, url: &str) -> Option<SocketAddr> {
+        let (host, port) = url.strip_prefix("tcp://")?.rsplit_once(':')?;
+        let port: u16 = port.parse().ok()?;
+        if host.eq_ignore_ascii_case(&self.host) {
+            Some(self.target)
+        } else if host == "127.0.0.1" {
+            Some(SocketAddr::from(([127, 0, 0, 1], port)))
+        } else {
+            None
+        }
+    }
+}
+
+struct Channel {
+    /// The client's ID of the channel.
+    client_id: u32,
+    to_target: mpsc::UnboundedSender<Option<Vec<u8>>>,
+    /// What the client still accepts.
+    window: Arc<AtomicU32>,
+    window_changed: Arc<Notify>,
+}
+
+async fn send(writer: &Writer, message: Message) -> std::io::Result<()> {
+    let bytes = message.encode()?;
+    let mut writer = writer.lock().await;
+    writer.write_all(&bytes).await?;
+    writer.flush().await
+}
+
+async fn serve(stream: TcpStream, route: Route, token: Option<&str>, counter: &AtomicUsize) -> std::io::Result<()> {
+    let refuse = |path: &str| {
+        let given = path
+            .split_once("token=")
+            .map(|(_, t)| t.split('&').next().unwrap_or(""));
+        if !path.starts_with("/jet/jmux") {
+            Some("404 Not Found")
+        } else if token.is_some_and(|t| given != Some(t)) {
+            Some("401 Unauthorized")
+        } else {
+            None
+        }
+    };
+    let Some((ws, _)) = websocket::accept_if(TokioIo(stream), refuse).await? else {
+        return Ok(());
+    };
+    let (mut reader, writer) = ws.split();
+    let writer: Writer = Arc::new(Mutex::new(writer));
+    let mut channels: HashMap<u32, Channel> = HashMap::new();
+    let mut next_id = 1000u32;
+    loop {
+        let message = proto::read_message(&mut reader).await?;
+        match message {
+            Message::Open {
+                sender,
+                window,
+                max_packet,
+                url,
+            } => {
+                let connected = match route.resolve(&url) {
+                    Some(address) => TcpStream::connect(address).await.ok(),
+                    None => None,
+                };
+                let Some(target) = connected else {
+                    let failure = Message::OpenFailure {
+                        recipient: sender,
+                        reason: 2,
+                        description: format!("{url} is not allowed"),
+                    };
+                    send(&writer, failure).await?;
+                    continue;
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                let id = next_id;
+                next_id += 1;
+                let client_window = Arc::new(AtomicU32::new(window));
+                let window_changed = Arc::new(Notify::new());
+                let (to_target, from_client) = mpsc::unbounded_channel();
+                channels.insert(
+                    id,
+                    Channel {
+                        client_id: sender,
+                        to_target,
+                        window: Arc::clone(&client_window),
+                        window_changed: Arc::clone(&window_changed),
+                    },
+                );
+                let success = Message::OpenSuccess {
+                    recipient: sender,
+                    sender: id,
+                    window: WINDOW,
+                    max_packet: MAX_PACKET,
+                };
+                send(&writer, success).await?;
+                let (target_reader, target_writer) = target.into_split();
+                tokio::spawn(upstream(from_client, target_writer, Arc::clone(&writer), sender));
+                let downstream = Downstream {
+                    writer: Arc::clone(&writer),
+                    recipient: sender,
+                    max_packet,
+                    window: client_window,
+                    window_changed,
+                };
+                tokio::spawn(downstream.run(target_reader));
+            }
+            Message::Data { recipient, data } => {
+                if data.len() > usize::from(MAX_PACKET) {
+                    return Err(std::io::Error::other("the client exceeded the packet size"));
+                }
+                if let Some(channel) = channels.get(&recipient) {
+                    let _ = channel.to_target.send(Some(data));
+                }
+            }
+            Message::WindowAdjust { recipient, adjustment } => {
+                if let Some(channel) = channels.get(&recipient) {
+                    channel.window.fetch_add(adjustment, Ordering::SeqCst);
+                    channel.window_changed.notify_one();
+                }
+            }
+            Message::Eof { recipient } => {
+                if let Some(channel) = channels.get(&recipient) {
+                    let _ = channel.to_target.send(None);
+                }
+            }
+            Message::Close { recipient } => {
+                if let Some(channel) = channels.remove(&recipient) {
+                    let _ = channel.to_target.send(None);
+                    send(
+                        &writer,
+                        Message::Close {
+                            recipient: channel.client_id,
+                        },
+                    )
+                    .await?;
+                }
+            }
+            other => return Err(std::io::Error::other(format!("unexpected {other:?} from the client"))),
+        }
+    }
+}
+
+/// Client to target, granting the window back as it is written.
+async fn upstream(
+    mut from_client: mpsc::UnboundedReceiver<Option<Vec<u8>>>,
+    mut target: tokio::net::tcp::OwnedWriteHalf,
+    writer: Writer,
+    recipient: u32,
+) {
+    while let Some(Some(data)) = from_client.recv().await {
+        if target.write_all(&data).await.is_err() {
+            break;
+        }
+        let Ok(adjustment) = u32::try_from(data.len()) else {
+            break;
+        };
+        if send(&writer, Message::WindowAdjust { recipient, adjustment })
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    let _ = target.shutdown().await;
+}
+
+/// Target to client, within the client's window and packet size.
+struct Downstream {
+    writer: Writer,
+    recipient: u32,
+    max_packet: u16,
+    window: Arc<AtomicU32>,
+    window_changed: Arc<Notify>,
+}
+
+impl Downstream {
+    async fn run(self, mut target: tokio::net::tcp::OwnedReadHalf) {
+        let mut buffer = vec![0; usize::from(self.max_packet.max(1))];
+        loop {
+            let n = match target.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let mut rest = buffer.get(..n).unwrap_or_default();
+            while !rest.is_empty() {
+                let available = usize::try_from(self.window.load(Ordering::SeqCst)).unwrap_or(usize::MAX);
+                if available == 0 {
+                    self.window_changed.notified().await;
+                    continue;
+                }
+                let (chunk, tail) = rest.split_at(rest.len().min(available));
+                // The chunk is at most max_packet bytes, so it fits in a u32.
+                self.window
+                    .fetch_sub(u32::try_from(chunk.len()).unwrap_or(u32::MAX), Ordering::SeqCst);
+                let data = Message::Data {
+                    recipient: self.recipient,
+                    data: chunk.to_vec(),
+                };
+                if send(&self.writer, data).await.is_err() {
+                    return;
+                }
+                rest = tail;
+            }
+        }
+        let recipient = self.recipient;
+        let _ = send(&self.writer, Message::Eof { recipient }).await;
+        let _ = send(&self.writer, Message::Close { recipient }).await;
+    }
+}
