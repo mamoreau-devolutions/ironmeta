@@ -32,7 +32,9 @@ ironmsrpc (meta) ──► ironmsrpc-tokio ──► ironmsrpc-dcom ──► ir
 - `ironmsrpc-server`: an RPC server for tests (sans-I/O `ServerConnection`, NTLM and SPNEGO acceptance,
   endpoint mapper, dispatch to `Service`s), with a Tokio driver for TCP and RPC over HTTP.
 - `ironmsrpc-proxy`: the sans-I/O `Relay` and its `Filter`, the Tokio `relay` driver and `reoriginate`
-  (terminate and re-originate with injected credentials).
+  (terminate and re-originate with injected credentials), `reoriginate_streams` and `reoriginate_to` (the
+  outbound association bound at the client's first call: by a binder over a stream, or by the caller's
+  connector over any transport, given the verified `ClientIdentity`).
 
 ## NDR marshaling
 
@@ -160,6 +162,11 @@ only speaks TCP and UDP.
   (`RpcClient::start_call` on the outbound association), their response back fragment by fragment
   (`start_response`, `response_part`). A denied streamed call reads the rest of its request and faults; one the
   client orphans is dropped on the outbound side too (finished empty and abandoned).
+- The terminating drivers ask `Filter::on_client` once, at the first call, with the identity of the
+  `ServerConnection` (`client_name`, `auth_type`, `auth_level`, set only once the security context is complete).
+  A refused client gets `ERROR_ACCESS_DENIED` on every call and no outbound association. The lazy outbound
+  (`Connecting` for `reoriginate_to`, `Lazy` for `reoriginate_streams`) connects at most once: if that fails,
+  every call faults with `RPC_S_SERVER_UNAVAILABLE`.
 - `http::HttpTransport` is RPC over HTTP v2: the OUT channel is the reading half, the IN channel the writing
   half. Through a proxy it sends `RPC_OUT_DATA` with CONN/A1 and `RPC_IN_DATA` with CONN/B1, then reads the
   HTTP 200, CONN/A3 and CONN/C2; `direct` plays the proxies' part toward the server's `ncacn_http` endpoint

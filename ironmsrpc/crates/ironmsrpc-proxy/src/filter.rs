@@ -45,6 +45,18 @@ pub struct BindInfo {
     pub auth: Option<(AuthType, AuthLevel)>,
 }
 
+/// The client a terminating proxy authenticated: what it verified, for [`Filter::on_client`] and the upstream
+/// connector of [`reoriginate_to`](crate::reoriginate_to).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientIdentity {
+    /// The name the security package gave: `DOMAIN\user` for NTLM, the principal (`user@REALM`) for Kerberos.
+    pub name: String,
+    /// The `auth_type` of the bind (`WINNT`, `GSS_KERBEROS`, `GSS_NEGOTIATE`).
+    pub auth_type: AuthType,
+    /// The authentication level of the client's association.
+    pub auth_level: AuthLevel,
+}
+
 /// A request from the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestInfo {
@@ -84,6 +96,15 @@ pub trait Filter: Send {
     /// A bind or alter_context: allowed, or denied (a bind_nak, or a fault for an alter_context).
     fn on_bind(&mut self, bind: &BindInfo) -> bool {
         let _ = bind;
+        true
+    }
+
+    /// The client a terminating proxy ([`reoriginate_to`](crate::reoriginate_to) and the other `reoriginate`
+    /// functions) authenticated, once, before its first call is forwarded (`None` for a client that did not
+    /// authenticate). `false` denies every call of the connection (`ERROR_ACCESS_DENIED`) and the proxy never
+    /// connects to the server. A relay that forwards the PDUs as they are never asks.
+    fn on_client(&mut self, client: Option<&ClientIdentity>) -> bool {
+        let _ = client;
         true
     }
 

@@ -18,7 +18,8 @@ use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::{AuthLevel, MIN_MAX_FRAG, SyntaxId, status};
 use ironmsrpc_proxy::{
-    BindInfo, Filter, Relay, RequestInfo, StubVisibility, Verdict, relay, reoriginate, reoriginate_streams,
+    BindInfo, ClientIdentity, Filter, Relay, RequestInfo, StubVisibility, Verdict, relay, reoriginate,
+    reoriginate_streams,
 };
 use ironmsrpc_server::{
     CallInfo, ConnectionConfig, KerberosService, Server, Service, Services, SspiAuthenticator, User,
@@ -96,12 +97,19 @@ struct Seen {
     binds: Vec<BindInfo>,
     requests: Vec<(RequestInfo, Option<Vec<u8>>)>,
     responses: usize,
+    /// What a terminating proxy said of each client.
+    clients: Vec<Option<ClientIdentity>>,
 }
 
 #[derive(Clone, Default)]
 struct TestFilter(Arc<Mutex<Seen>>);
 
 impl Filter for TestFilter {
+    fn on_client(&mut self, client: Option<&ClientIdentity>) -> bool {
+        self.0.lock().unwrap().clients.push(client.cloned());
+        true
+    }
+
     fn on_bind(&mut self, bind: &BindInfo) -> bool {
         self.0.lock().unwrap().binds.push(bind.clone());
         !bind.interfaces.contains(&FORBIDDEN)
@@ -440,6 +448,8 @@ async fn reoriginate_with_injected_credentials() {
         r.visibility == StubVisibility::Clear && stub.is_some() == matches!(r.opnum, OP_ECHO | OP_REWRITTEN)
     }));
     assert!(seen.requests.iter().any(|(r, _)| r.opnum == OP_STREAM));
+    // An unauthenticated client, told to the filter once.
+    assert_eq!(seen.clients, vec![None]);
 }
 
 fn env(name: &str) -> Option<String> {
@@ -879,6 +889,13 @@ async fn live_kerberos_into_and_out_of_the_proxy() {
     let seen = filter.0.lock().unwrap();
     assert_eq!(seen.requests.len(), 1);
     assert_eq!(seen.requests[0].0.opnum, 3);
+    // The identity the proxy verified from the client's ticket.
+    let client = seen.clients[0].clone().expect("a Kerberos client");
+    assert_eq!(
+        client.name.to_ascii_lowercase(),
+        format!("{}@{}", lab.user_name(), lab.realm.to_ascii_lowercase())
+    );
+    assert_eq!(client.auth_type, ironmsrpc_pdu::AuthType::GSS_NEGOTIATE);
 }
 
 /// An interface the test server does not offer.

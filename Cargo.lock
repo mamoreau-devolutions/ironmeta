@@ -1462,6 +1462,7 @@ dependencies = [
  "ironmsrpc-samr",
  "ironmsrpc-server",
  "ironmsrpc-tokio",
+ "ironsmb-server",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -26,7 +26,7 @@ use ironmsrpc_tokio::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 
-use crate::filter::{Filter, RequestInfo, StubVisibility, Verdict};
+use crate::filter::{ClientIdentity, Filter, RequestInfo, StubVisibility, Verdict};
 use crate::relay::{MAX_HELD_STUB, Output, Relay};
 
 /// Why a proxied connection ended.
@@ -134,14 +134,54 @@ trait Outbound {
     type Transport: Transport;
 
     /// The association, `interfaces` being those the client has bound so far; a fault status if there is none.
-    async fn association(&mut self, interfaces: &[SyntaxId]) -> Result<&RpcClient<Self::Transport>, u32>;
+    async fn association(
+        &mut self,
+        client: Option<&ClientIdentity>,
+        interfaces: &[SyntaxId],
+    ) -> Result<&RpcClient<Self::Transport>, u32>;
 }
 
 impl<S: Transport> Outbound for &RpcClient<S> {
     type Transport = S;
 
-    async fn association(&mut self, _: &[SyntaxId]) -> Result<&RpcClient<S>, u32> {
+    async fn association(&mut self, _: Option<&ClientIdentity>, _: &[SyntaxId]) -> Result<&RpcClient<S>, u32> {
         Ok(*self)
+    }
+}
+
+/// The outbound association of [`reoriginate_to`]: the connector until the first call.
+enum Connecting<U, S: Transport> {
+    Pending(U),
+    Bound(RpcClient<S>),
+    Failed,
+}
+
+impl<U, S, Fut> Outbound for Connecting<U, S>
+where
+    S: Transport,
+    U: FnOnce(Option<ClientIdentity>, Vec<SyntaxId>) -> Fut,
+    Fut: Future<Output = ironmsrpc_tokio::Result<RpcClient<S>>>,
+{
+    type Transport = S;
+
+    async fn association(
+        &mut self,
+        client: Option<&ClientIdentity>,
+        interfaces: &[SyntaxId],
+    ) -> Result<&RpcClient<S>, u32> {
+        if let Self::Pending(_) = self {
+            let Self::Pending(connect) = core::mem::replace(self, Self::Failed) else {
+                unreachable!("checked above")
+            };
+            match connect(client.cloned(), interfaces.to_vec()).await {
+                Ok(association) => *self = Self::Bound(association),
+                Err(error) => tracing::warn!(%error, ?interfaces, "the proxy could not bind to the server"),
+            }
+        }
+        match self {
+            Self::Bound(association) => Ok(association),
+            Self::Pending(_) | Self::Failed => Err(RPC_S_SERVER_UNAVAILABLE),
+        }
     }
 }
 
@@ -159,7 +199,11 @@ where
 {
     type Transport = StreamTransport<U>;
 
-    async fn association(&mut self, interfaces: &[SyntaxId]) -> Result<&RpcClient<StreamTransport<U>>, u32> {
+    async fn association(
+        &mut self,
+        _: Option<&ClientIdentity>,
+        interfaces: &[SyntaxId],
+    ) -> Result<&RpcClient<StreamTransport<U>>, u32> {
         if let Self::Pending(..) = self {
             let Self::Pending(upstream, binder_for) = core::mem::replace(self, Self::Failed) else {
                 unreachable!("checked above")
@@ -236,6 +280,49 @@ where
     .await
 }
 
+/// Credential injection: terminates the client's association on the proxy, authenticating the client as
+/// `inbound` says, then connects to the server with credentials of the caller's choosing and makes each allowed
+/// call again there, protected on each side by that side's security context (signed or sealed again).
+///
+/// - The client side is any ironmsrpc-tokio [`Transport`]: a TCP connection or any byte stream
+///   ([`StreamTransport`]: a gateway's WebSocket, the byte stream of a named pipe an SMB server accepted, TLS),
+///   or RPC over HTTP (`ironmsrpc_tokio::http::HttpServerTransport`, from `HttpChannels` or `RpcProxyChannels`).
+/// - `inbound` is an ironmsrpc-server [`ConnectionConfig`] with an `Authenticator`: `SspiAuthenticator` accepts
+///   NTLM for its users, and Kerberos and SPNEGO with a `KerberosService` (a service key, such as the acceptor key
+///   of a gateway's own KDC, or a service account's password), at the connect, integrity and privacy levels;
+///   `with_min_auth_level` sets the lowest level a client may use. The client may bind any interface.
+/// - Once the client has authenticated and makes its first call, [`Filter::on_client`] gets the verified
+///   [`ClientIdentity`] (`false` denies every call), then `connect(identity, interfaces)` returns the outbound
+///   association, bound with the interfaces the client has bound so far and the target credentials, over any
+///   transport: TCP (`RpcClient::connect_tcp`), a stream (`RpcClient::bind`), an SMB named pipe
+///   (`PipeTransport`) or RPC over HTTP (`HttpTransport`). Later interfaces are added with alter_context. Bind
+///   it with NDR20 only (`with_ndr64(false)`) unless `inbound.syntaxes` offers NDR64: the stubs are forwarded as
+///   they are. If `connect` fails, every call faults with `RPC_S_SERVER_UNAVAILABLE` (1722).
+///
+/// Runs until the client closes the connection. Binding at the first call keeps a client that has not
+/// authenticated from making the proxy authenticate to the server.
+pub async fn reoriginate_to<C, S, U, Fut, F>(
+    client: C,
+    connect: U,
+    inbound: ConnectionConfig,
+    filter: &mut F,
+) -> Result<(), ProxyError>
+where
+    C: Transport,
+    S: Transport,
+    U: FnOnce(Option<ClientIdentity>, Vec<SyntaxId>) -> Fut,
+    Fut: Future<Output = ironmsrpc_tokio::Result<RpcClient<S>>>,
+    F: Filter,
+{
+    terminate(
+        client,
+        Connecting::Pending(connect),
+        inbound.with_any_interface(),
+        filter,
+    )
+    .await
+}
+
 async fn terminate<C, O, F>(
     client: C,
     mut outbound: O,
@@ -255,6 +342,8 @@ where
     connection.set_streaming(Arc::new(|_, _| true));
     let (mut reader, mut writer) = client.split();
     let mut pending = VecDeque::new();
+    // The verified client and the filter's answer about it, from the first call on.
+    let mut client_checked: Option<(Option<ClientIdentity>, bool)> = None;
     let mut inbound = Inbound {
         connection: &mut connection,
         reader: &mut reader,
@@ -322,7 +411,20 @@ where
             Event::StreamPart { .. } | Event::StreamAborted { .. } => continue,
         };
         let info = inbound.info(&call);
-        let verdict = filter.on_request(&info, streamed.is_none().then_some(stub.as_slice()));
+        let (identity, client_allowed) = client_checked.get_or_insert_with(|| {
+            let identity = inbound.identity();
+            let allowed = filter.on_client(identity.as_ref());
+            if !allowed {
+                tracing::info!(client = ?identity, "the filter refused the client: every call is denied");
+            }
+            (identity, allowed)
+        });
+        let identity = identity.clone();
+        let verdict = if *client_allowed {
+            filter.on_request(&info, streamed.is_none().then_some(stub.as_slice()))
+        } else {
+            Verdict::Deny(ironmsrpc_pdu::status::ERROR_ACCESS_DENIED)
+        };
         let mut interfaces: Vec<SyntaxId> = Vec::new();
         for context in inbound.connection.contexts() {
             if !interfaces.contains(&context.interface) {
@@ -336,7 +438,7 @@ where
                 Verdict::Deny(status) => Err(status),
             };
             let result = match stub {
-                Ok(stub) => match outbound.association(&interfaces).await {
+                Ok(stub) => match outbound.association(identity.as_ref(), &interfaces).await {
                     Ok(association) => {
                         forward(association, &call.context.interface, call.context.syntax, &info, &stub).await
                     }
@@ -363,7 +465,7 @@ where
             }
         };
         let association = match denied {
-            None => outbound.association(&interfaces).await,
+            None => outbound.association(identity.as_ref(), &interfaces).await,
             Some(status) => Err(status),
         };
         let result = match association {
@@ -409,6 +511,15 @@ enum Part {
 }
 
 impl<R: TransportReader> Inbound<'_, R> {
+    /// The client the terminated association authenticated, if it did.
+    fn identity(&self) -> Option<ClientIdentity> {
+        Some(ClientIdentity {
+            name: self.connection.client_name()?,
+            auth_type: self.connection.auth_type()?,
+            auth_level: self.connection.auth_level(),
+        })
+    }
+
     fn info(&self, call: &IncomingCall) -> RequestInfo {
         RequestInfo {
             call_id: call.call_id,

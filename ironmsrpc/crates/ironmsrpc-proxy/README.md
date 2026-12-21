@@ -89,5 +89,26 @@ proxy with NTLM as one of the proxy's own users while the proxy authenticates to
 `IRONMSRPC_TEST_KDC_PROXY`. With a `KerberosService` in the inbound authenticator, clients can bind to the proxy with
 Kerberos too (`live_kerberos_into_and_out_of_the_proxy`).
 
+### Credential injection, as a gateway does it
+
+`reoriginate_to(client, connect, inbound, filter)` is the building block for credential injection in the RDP
+style: the client authenticates to the proxy with a proxy credential, the proxy verifies it, then binds to the
+server with the target credential.
+
+- `client` is any ironmsrpc-tokio `Transport`: TCP or any byte stream (`StreamTransport`: a WebSocket, the
+  byte stream of a named pipe), or RPC over HTTP (`HttpChannels` / `RpcProxyChannels`).
+- `inbound` authenticates the client with an `SspiAuthenticator`: NTLM for its users, Kerberos and SPNEGO
+  with a `KerberosService` (a service key). Clients may bind at the connect, integrity or privacy level, no
+  lower than `with_min_auth_level`.
+- At the client's first call, `Filter::on_client` gets the verified `ClientIdentity` (name, `auth_type`,
+  `auth_level`); `false` denies every call.
+- Then `connect(identity, interfaces)` returns the outbound `RpcClient`, bound with the interfaces the client
+  has bound, over TCP, a stream, an SMB named pipe or RPC over HTTP.
+
+Each side keeps its own security context, so every PDU is checked and unsealed on one side and signed or
+sealed again on the other. `reoriginate_streams` (a byte stream to the server, a binder for its interfaces)
+is a special case of it. `tests/injection.rs` runs NTLM and SPNEGO at each level over TCP, RPC over HTTP and
+named pipes on both sides, and live to Windows over TCP, the `epmapper` pipe and an RPC proxy.
+
 [C706]: https://pubs.opengroup.org/onlinepubs/9629399/
 [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/

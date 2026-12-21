@@ -254,6 +254,14 @@ impl ServerConnection {
             .and_then(|s| s.provider.client_name())
     }
 
+    /// The security package of the established context (the `auth_type` of the bind).
+    pub fn auth_type(&self) -> Option<ironmsrpc_pdu::AuthType> {
+        self.security
+            .as_ref()
+            .filter(|s| s.complete && !s.failed)
+            .map(|s| s.provider.auth_type())
+    }
+
     /// The bind time features both sides support.
     pub fn bind_time_features(&self) -> BindTimeFeatures {
         self.features
