@@ -23,10 +23,20 @@ integrated `0x02`, the rest `0x03`); the server answers with its authority and r
 secret, a user-assigned identity's client id). `EntraAuthenticator` caches tokens across connections and acquires a
 new one within 10 minutes of expiry (`with_refresh_margin`).
 
-Feature `entra-flows` adds `BuiltinTokenProvider`, which acquires tokens itself over the client's HTTP/1.1 client:
-`ActiveDirectoryServicePrincipal` with a secret (client credentials grant to `{authority}/oauth2/v2.0/token`, scope
-`<resource>/.default`). Not built in yet: certificate assertions, password, managed identity, workload identity and
-device code; a provider does those. `ActiveDirectoryIntegrated` and `ActiveDirectoryInteractive` need the
+Feature `entra-flows` adds `BuiltinTokenProvider` (`from_environment()` reads Azure.Identity's variables), which
+acquires tokens over the client's own HTTP/1.1 client:
+
+| Method | Request |
+| --- | --- |
+| `ActiveDirectoryServicePrincipal` | client credentials grant to `{authority}/oauth2/v2.0/token`, `User ID` and `Password` the client id and secret |
+| `ActiveDirectoryPassword` | resource owner password grant, through SqlClient's public client id |
+| `ActiveDirectoryManagedIdentity` / `MSI` | App Service `IDENTITY_ENDPOINT` (`X-IDENTITY-HEADER`) or the instance metadata service (`Metadata: true`); `User ID` a user-assigned identity's client id |
+| `ActiveDirectoryWorkloadIdentity` | `AZURE_FEDERATED_TOKEN_FILE` as a client assertion, for `AZURE_CLIENT_ID` (or `User ID`) in `AZURE_TENANT_ID` |
+| `ActiveDirectoryDefault` | workload identity, then `AZURE_CLIENT_SECRET`, then managed identity |
+
+Scopes are `<resource>/.default` (v2.0 endpoint); managed identity endpoints take the resource. Not built in:
+certificate assertions, device code, Azure CLI and other developer credentials of `DefaultAzureCredential`,
+`ActiveDirectoryIntegrated` and `ActiveDirectoryInteractive`; a provider does those. `ActiveDirectoryIntegrated` and `ActiveDirectoryInteractive` need the
 Windows identity or a browser, which a provider has to bring. Sessions with Entra credentials are not recovered
 automatically. None of this was tested against Microsoft Entra ID or Azure SQL: the tests use the test server's
 FEDAUTHINFO, with the byte values checked against SqlClient's `TdsEnums`.

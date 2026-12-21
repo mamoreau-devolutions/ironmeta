@@ -75,13 +75,168 @@ impl EntraAuthenticator {
     }
 }
 
-/// Built-in token acquisition for the headless flows (feature `entra-flows`), over the client's own HTTP/1.1
-/// client: `ActiveDirectoryServicePrincipal` with a client secret (OAuth 2.0 client credentials grant).
+/// Built-in token acquisition for the headless flows (feature `entra-flows`), over the client's own HTTP/1.1 client:
+///
+/// - `ActiveDirectoryServicePrincipal`: client credentials grant, `User ID` the client id and `Password` the secret.
+/// - `ActiveDirectoryPassword`: resource owner password grant through the public client `public_client_id`.
+/// - `ActiveDirectoryManagedIdentity`/`MSI`: the App Service identity endpoint when the environment names one
+///   (`IDENTITY_ENDPOINT`, `IDENTITY_HEADER`), else the instance metadata service; `User ID` names a user-assigned
+///   identity by client id.
+/// - `ActiveDirectoryWorkloadIdentity`: the federated token file as a client assertion (`AZURE_FEDERATED_TOKEN_FILE`,
+///   `AZURE_CLIENT_ID` or `User ID`, `AZURE_TENANT_ID`, `AZURE_AUTHORITY_HOST`).
+/// - `ActiveDirectoryDefault`: workload identity, then a client secret from the environment (`AZURE_CLIENT_ID`,
+///   `AZURE_CLIENT_SECRET`, `AZURE_TENANT_ID`), then managed identity.
+///
+/// [`BuiltinTokenProvider::from_environment`] reads those variables; `default()` reads none.
 #[cfg(feature = "entra-flows")]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone)]
+#[non_exhaustive]
 pub struct BuiltinTokenProvider {
-    /// Extra trusted certificate (PEM or DER) for the token endpoint, such as a test STS's.
+    /// Extra trusted certificate (PEM or DER) for the token endpoints, such as a test STS's.
     pub ca_certificate: Option<Vec<u8>>,
+    /// The public client application of the password flow: SqlClient's by default.
+    pub public_client_id: String,
+    /// The instance metadata service's token URL.
+    pub imds_endpoint: String,
+    /// The App Service identity endpoint and its secret header value.
+    pub app_service: Option<(String, String)>,
+    pub workload_identity: Option<WorkloadIdentity>,
+    /// A client secret from the environment for `ActiveDirectoryDefault`: tenant, client id, secret.
+    pub environment_secret: Option<(String, String, String)>,
+}
+
+/// Kubernetes workload identity: a federated token in a file, exchanged for an Entra token.
+#[cfg(feature = "entra-flows")]
+#[derive(Debug, Clone)]
+pub struct WorkloadIdentity {
+    pub tenant_id: String,
+    pub client_id: String,
+    pub token_file: std::path::PathBuf,
+    /// Such as `https://login.microsoftonline.com/`; the server's authority host when `None`.
+    pub authority_host: Option<String>,
+}
+
+#[cfg(feature = "entra-flows")]
+impl core::fmt::Debug for BuiltinTokenProvider {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BuiltinTokenProvider")
+            .field("public_client_id", &self.public_client_id)
+            .field("imds_endpoint", &self.imds_endpoint)
+            .field("app_service", &self.app_service.as_ref().map(|(endpoint, _)| endpoint))
+            .field("workload_identity", &self.workload_identity)
+            .field(
+                "environment_secret",
+                &self.environment_secret.as_ref().map(|(tenant, id, _)| (tenant, id)),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "entra-flows")]
+impl Default for BuiltinTokenProvider {
+    fn default() -> Self {
+        Self {
+            ca_certificate: None,
+            public_client_id: String::from(flows::SQLCLIENT_CLIENT_ID),
+            imds_endpoint: String::from("http://169.254.169.254/metadata/identity/oauth2/token"),
+            app_service: None,
+            workload_identity: None,
+            environment_secret: None,
+        }
+    }
+}
+
+#[cfg(feature = "entra-flows")]
+impl BuiltinTokenProvider {
+    /// A provider configured from Azure.Identity's environment variables.
+    pub fn from_environment() -> Self {
+        let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let mut provider = Self::default();
+        if let (Some(endpoint), Some(header)) = (var("IDENTITY_ENDPOINT"), var("IDENTITY_HEADER")) {
+            provider.app_service = Some((endpoint, header));
+        }
+        if let (Some(tenant_id), Some(client_id)) = (var("AZURE_TENANT_ID"), var("AZURE_CLIENT_ID")) {
+            if let Some(file) = var("AZURE_FEDERATED_TOKEN_FILE") {
+                provider.workload_identity = Some(WorkloadIdentity {
+                    tenant_id: tenant_id.clone(),
+                    client_id: client_id.clone(),
+                    token_file: file.into(),
+                    authority_host: var("AZURE_AUTHORITY_HOST"),
+                });
+            }
+            if let Some(secret) = var("AZURE_CLIENT_SECRET") {
+                provider.environment_secret = Some((tenant_id, client_id, secret));
+            }
+        }
+        provider
+    }
+
+    async fn client_secret(&self, endpoint: &str, client_id: &str, secret: &str, scope: &str) -> Result<AccessToken> {
+        let form = flows::form(&[
+            ("grant_type", "client_credentials"),
+            ("client_id", client_id),
+            ("client_secret", secret),
+            ("scope", scope),
+        ]);
+        self.post_form(endpoint, &form).await
+    }
+
+    async fn managed_identity(&self, client_id: Option<&str>, resource: &str) -> Result<AccessToken> {
+        let resource = resource.strip_suffix("/.default").unwrap_or(resource);
+        let client_id = client_id
+            .map(|id| format!("&client_id={}", flows::encode(id)))
+            .unwrap_or_default();
+        let (url, header) = match &self.app_service {
+            Some((endpoint, secret)) => (
+                format!(
+                    "{endpoint}?api-version=2019-08-01&resource={}{client_id}",
+                    flows::encode(resource)
+                ),
+                ("X-IDENTITY-HEADER", secret.as_str()),
+            ),
+            None => (
+                format!(
+                    "{}?api-version=2018-02-01&resource={}{client_id}",
+                    self.imds_endpoint,
+                    flows::encode(resource)
+                ),
+                ("Metadata", "true"),
+            ),
+        };
+        let body = flows::send(self, "GET", &url, &[header], b"").await?;
+        flows::parse_token(&body)
+    }
+
+    async fn workload(
+        &self,
+        identity: &WorkloadIdentity,
+        parameters: &AuthenticationParameters,
+    ) -> Result<AccessToken> {
+        let assertion = std::fs::read_to_string(&identity.token_file)?;
+        let host = identity
+            .authority_host
+            .clone()
+            .unwrap_or_else(|| flows::authority_host(&parameters.authority));
+        let endpoint = flows::token_endpoint(&format!("{}/{}", host.trim_end_matches('/'), identity.tenant_id));
+        let client_id = parameters.user_id.as_deref().unwrap_or(&identity.client_id);
+        let form = flows::form(&[
+            ("grant_type", "client_credentials"),
+            ("client_id", client_id),
+            (
+                "client_assertion_type",
+                "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            ),
+            ("client_assertion", assertion.trim()),
+            ("scope", &parameters.scope()),
+        ]);
+        self.post_form(&endpoint, &form).await
+    }
+
+    async fn post_form(&self, url: &str, form: &str) -> Result<AccessToken> {
+        let headers = [("Content-Type", "application/x-www-form-urlencoded")];
+        let body = flows::send(self, "POST", url, &headers, form.as_bytes()).await?;
+        flows::parse_token(&body)
+    }
 }
 
 #[cfg(feature = "entra-flows")]
@@ -92,24 +247,51 @@ impl EntraTokenProvider for BuiltinTokenProvider {
     ) -> Pin<Box<dyn Future<Output = Result<AccessToken>> + Send + 'a>> {
         Box::pin(async move {
             use ironsql_connector::entra::EntraMethod;
+            let usage = |message: &str| Err(crate::Error::Usage(format!("{:?}: {message}", parameters.method)));
+            let endpoint = flows::token_endpoint(&parameters.authority);
             match parameters.method {
                 EntraMethod::ServicePrincipal => {
                     let (Some(client_id), Some(secret)) = (&parameters.user_id, &parameters.password) else {
-                        return Err(crate::Error::Usage(String::from(
-                            "ActiveDirectoryServicePrincipal needs User ID (the client id) and Password (the secret)",
-                        )));
+                        return usage("needs User ID (the client id) and Password (the secret)");
+                    };
+                    self.client_secret(&endpoint, client_id, secret, &parameters.scope())
+                        .await
+                }
+                EntraMethod::Password => {
+                    let (Some(user), Some(password)) = (&parameters.user_id, &parameters.password) else {
+                        return usage("needs User ID and Password");
                     };
                     let form = flows::form(&[
-                        ("grant_type", "client_credentials"),
-                        ("client_id", client_id),
-                        ("client_secret", secret),
+                        ("grant_type", "password"),
+                        ("client_id", &self.public_client_id),
+                        ("username", user),
+                        ("password", password),
                         ("scope", &parameters.scope()),
                     ]);
-                    flows::token_request(&flows::token_endpoint(&parameters.authority), &form, self).await
+                    self.post_form(&endpoint, &form).await
                 }
-                other => Err(crate::Error::Usage(format!(
-                    "{other:?}: no built-in token acquisition yet; use an EntraTokenProvider"
-                ))),
+                EntraMethod::ManagedIdentity => {
+                    self.managed_identity(parameters.user_id.as_deref(), &parameters.resource)
+                        .await
+                }
+                EntraMethod::WorkloadIdentity => match &self.workload_identity {
+                    Some(identity) => self.workload(identity, parameters).await,
+                    None => usage("AZURE_FEDERATED_TOKEN_FILE, AZURE_CLIENT_ID and AZURE_TENANT_ID are not set"),
+                },
+                EntraMethod::Default => {
+                    if let Some(identity) = &self.workload_identity {
+                        self.workload(identity, parameters).await
+                    } else if let Some((tenant, client_id, secret)) = &self.environment_secret {
+                        let host = flows::authority_host(&parameters.authority);
+                        let endpoint = flows::token_endpoint(&format!("{}/{tenant}", host.trim_end_matches('/')));
+                        self.client_secret(&endpoint, client_id, secret, &parameters.scope())
+                            .await
+                    } else {
+                        self.managed_identity(parameters.user_id.as_deref(), &parameters.resource)
+                            .await
+                    }
+                }
+                _ => usage("needs a browser, a device or the Windows identity: use an EntraTokenProvider"),
             }
         })
     }
@@ -125,9 +307,21 @@ mod flows {
     use super::BuiltinTokenProvider;
     use crate::{Error, Result};
 
+    /// Microsoft.Data.SqlClient's public client application id, which it uses for the password and device code flows.
+    pub(super) const SQLCLIENT_CLIENT_ID: &str = "2fd908ad-0664-4344-b9be-cd3e8b574c38";
+
     /// `{authority}/oauth2/v2.0/token`: the authority is the STS URL with the tenant.
     pub(super) fn token_endpoint(authority: &str) -> String {
         format!("{}/oauth2/v2.0/token", authority.trim_end_matches('/'))
+    }
+
+    /// The authority without its tenant: `https://login.microsoftonline.com/contoso/` → `https://login.microsoftonline.com`.
+    pub(super) fn authority_host(authority: &str) -> String {
+        let trimmed = authority.trim_end_matches('/');
+        match trimmed.rsplit_once('/') {
+            Some((host, _)) if host.contains("://") && !host.ends_with('/') => host.to_owned(),
+            _ => trimmed.to_owned(),
+        }
     }
 
     /// `application/x-www-form-urlencoded`.
@@ -139,20 +333,25 @@ mod flows {
             .join("&")
     }
 
-    fn encode(value: &str) -> String {
+    pub(super) fn encode(value: &str) -> String {
         let mut out = String::new();
         for byte in value.bytes() {
             match byte {
                 b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(char::from(byte)),
-                b' ' => out.push('+'),
                 _ => out.push_str(&format!("%{byte:02X}")),
             }
         }
         out
     }
 
-    /// POSTs a token request and reads `access_token` and `expires_in` from the JSON answer.
-    pub(super) async fn token_request(url: &str, form: &str, provider: &BuiltinTokenProvider) -> Result<AccessToken> {
+    /// An HTTP request to `url`: the body of its `200` response.
+    pub(super) async fn send(
+        provider: &BuiltinTokenProvider,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<Vec<u8>> {
         let (https, rest) = if let Some(rest) = url.strip_prefix("https://") {
             (true, rest)
         } else if let Some(rest) = url.strip_prefix("http://") {
@@ -162,7 +361,7 @@ mod flows {
         };
         let (authority, target) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
         let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) if !host.contains(']') || host.ends_with(']') => (
+            Some((host, port)) if !host.contains('[') || host.ends_with(']') => (
                 host.trim_matches(|c| c == '[' || c == ']'),
                 port.parse().map_err(|_| Error::Usage(format!("bad port in {url}")))?,
             ),
@@ -173,13 +372,11 @@ mod flows {
             ca_certificate: provider.ca_certificate.clone(),
             ..TlsOptions::default()
         });
-        let headers = [("Content-Type", "application/x-www-form-urlencoded")];
         let target = if target.is_empty() { "/" } else { target };
-        let body =
-            crate::kdc_proxy::http_request("POST", host, port, target, &headers, form.as_bytes(), tls.as_ref()).await?;
-        parse_token(&body)
+        Ok(crate::kdc_proxy::http_request(method, host, port, target, headers, body, tls.as_ref()).await?)
     }
 
+    /// `access_token`, with `expires_in` (seconds, a number or a string) or `expires_on` (Unix time).
     pub(super) fn parse_token(body: &[u8]) -> Result<AccessToken> {
         let json: serde_json::Value =
             serde_json::from_slice(body).map_err(|e| Error::Protocol(format!("token response: {e}")))?;
@@ -187,16 +384,19 @@ mod flows {
             .get("access_token")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| Error::Protocol(String::from("token response without access_token")))?;
-        // Seconds, as a number (v2.0 endpoint) or a string (managed identity endpoints).
-        let expires_in = match json.get("expires_in") {
+        let seconds = |name: &str| match json.get(name) {
             Some(serde_json::Value::Number(n)) => n.as_u64(),
             Some(serde_json::Value::String(s)) => s.parse().ok(),
             _ => None,
-        }
-        .unwrap_or(3600);
+        };
+        let expires_on = match (seconds("expires_in"), seconds("expires_on")) {
+            (Some(expires_in), _) => SystemTime::now() + Duration::from_secs(expires_in),
+            (None, Some(unix)) => SystemTime::UNIX_EPOCH + Duration::from_secs(unix),
+            (None, None) => SystemTime::now() + Duration::from_secs(3600),
+        };
         Ok(AccessToken {
             token: token.to_owned(),
-            expires_on: SystemTime::now() + Duration::from_secs(expires_in),
+            expires_on,
         })
     }
 }

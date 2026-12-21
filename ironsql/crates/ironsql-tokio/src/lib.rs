@@ -20,7 +20,7 @@ mod transport;
 pub use bulk::{BulkInsert, BulkOptions, SortOrder, quote_name};
 pub use client::Client;
 #[cfg(feature = "entra-flows")]
-pub use entra::BuiltinTokenProvider;
+pub use entra::{BuiltinTokenProvider, WorkloadIdentity};
 pub use entra::{EntraAuthenticator, EntraTokenProvider};
 pub use error::{Error, Result};
 pub use ironsql_connector::entra::{AccessToken, AuthenticationParameters, EntraCredentials, EntraMethod};

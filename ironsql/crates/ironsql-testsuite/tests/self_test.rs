@@ -2395,44 +2395,64 @@ async fn entra_authentication_methods() {
     );
 }
 
-/// `ActiveDirectoryServicePrincipal` with the built-in client credentials flow: the client POSTs
-/// `grant_type=client_credentials` with its id, secret and the `<resource>/.default` scope to the authority's v2.0
-/// token endpoint (a mock STS here), then logs in with the token.
-#[tokio::test]
-async fn entra_client_credentials_flow() {
+/// A stand-in for an STS and the managed identity endpoints: answers every HTTP request with a token
+/// (`eyJ.<n>`), with `expires_on` for App Service requests and `expires_in` otherwise, and keeps the requests.
+async fn mock_sts() -> (u16, Arc<Mutex<Vec<String>>>) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let sts = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let sts_port = sts.local_addr().unwrap().port();
-    let request = tokio::spawn(async move {
-        let (mut stream, _) = sts.accept().await.unwrap();
-        let mut data = Vec::new();
-        let mut buf = [0u8; 4096];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&requests);
+    tokio::spawn(async move {
         loop {
-            let n = stream.read(&mut buf).await.unwrap();
-            data.extend_from_slice(&buf[..n]);
-            let text = String::from_utf8_lossy(&data).into_owned();
-            if let Some((head, body)) = text.split_once("\r\n\r\n") {
-                let len: usize = head
-                    .lines()
-                    .find_map(|l| l.strip_prefix("Content-Length: "))
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                if body.len() >= len {
-                    break;
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            let request = loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                data.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&data).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .map_or(0, |len| len.parse().unwrap());
+                    if body.len() >= len {
+                        break text;
+                    }
                 }
-            }
+            };
+            let n = {
+                let mut log = log.lock().unwrap();
+                log.push(request.clone());
+                log.len()
+            };
+            let body = if request.contains("X-IDENTITY-HEADER") {
+                format!(
+                    r#"{{"access_token":"eyJ.{n}","expires_on":"4102444800","resource":"x","token_type":"Bearer"}}"#
+                )
+            } else {
+                format!(r#"{{"token_type":"Bearer","expires_in":3599,"access_token":"eyJ.{n}"}}"#)
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
         }
-        let body = r#"{"token_type":"Bearer","expires_in":3599,"access_token":"eyJ.client.credentials"}"#;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(response.as_bytes()).await.unwrap();
-        String::from_utf8(data).unwrap()
     });
+    (port, requests)
+}
 
+/// The built-in flows of feature `entra-flows` against a mock STS, whose URL the test server gives in FEDAUTHINFO:
+/// the request each method sends (checked against the Microsoft identity platform's documented shapes), and the
+/// token reaching the server.
+#[tokio::test]
+async fn entra_builtin_flows() {
+    use ironsql_tokio::{BuiltinTokenProvider, EntraAuthenticator, WorkloadIdentity};
+
+    let (sts_port, requests) = mock_sts().await;
     let tokens = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&tokens);
     let handler = numbers().login(move |request| match &request.credentials {
@@ -2446,30 +2466,128 @@ async fn entra_client_credentials_flow() {
         config.acceptor.fed_auth_info.sts_url = Some(format!("http://127.0.0.1:{sts_port}/contoso/"));
     })
     .await;
+    let token_file = std::env::temp_dir().join(format!("ironsql-federated-token-{}", std::process::id()));
+    std::fs::write(&token_file, "eyJ.federated\n").unwrap();
+
+    let mut imds = BuiltinTokenProvider::default();
+    imds.imds_endpoint = format!("http://127.0.0.1:{sts_port}/metadata/identity/oauth2/token");
+    let mut app_service = BuiltinTokenProvider::default();
+    app_service.app_service = Some((
+        format!("http://127.0.0.1:{sts_port}/msi/token"),
+        String::from("header-secret"),
+    ));
+    let mut workload = BuiltinTokenProvider::default();
+    workload.workload_identity = Some(WorkloadIdentity {
+        tenant_id: String::from("fabrikam"),
+        client_id: String::from("wl-client"),
+        token_file: token_file.clone(),
+        authority_host: None,
+    });
+    let mut environment = BuiltinTokenProvider::default();
+    environment.environment_secret = Some((
+        String::from("fabrikam"),
+        String::from("env-client"),
+        String::from("env secret"),
+    ));
+    let scope = "scope=https%3A%2F%2Fdatabase.example.com%2F.default";
+    let resource = "resource=https%3A%2F%2Fdatabase.example.com%2F";
+
+    let cases: Vec<(&str, &str, BuiltinTokenProvider, String, Vec<String>)> = vec![
+        (
+            "ActiveDirectoryServicePrincipal",
+            "User ID=app-id;Password=s3cret&x",
+            BuiltinTokenProvider::default(),
+            String::from("POST /contoso/oauth2/v2.0/token HTTP/1.1\r\n"),
+            vec![format!(
+                "\r\n\r\ngrant_type=client_credentials&client_id=app-id&client_secret=s3cret%26x&{scope}"
+            )],
+        ),
+        (
+            "ActiveDirectoryPassword",
+            "User ID=user@contoso.com;Password=pa ss",
+            BuiltinTokenProvider::default(),
+            String::from("POST /contoso/oauth2/v2.0/token HTTP/1.1\r\n"),
+            vec![format!(
+                "\r\n\r\ngrant_type=password&client_id=2fd908ad-0664-4344-b9be-cd3e8b574c38&\
+                 username=user%40contoso.com&password=pa%20ss&{scope}"
+            )],
+        ),
+        (
+            "ActiveDirectoryManagedIdentity",
+            "User ID=mi-client",
+            imds.clone(),
+            format!(
+                "GET /metadata/identity/oauth2/token?api-version=2018-02-01&{resource}&client_id=mi-client HTTP/1.1\r\n"
+            ),
+            vec![String::from("\r\nMetadata: true\r\n")],
+        ),
+        (
+            "ActiveDirectoryMSI",
+            "",
+            app_service,
+            format!("GET /msi/token?api-version=2019-08-01&{resource} HTTP/1.1\r\n"),
+            vec![String::from("\r\nX-IDENTITY-HEADER: header-secret\r\n")],
+        ),
+        (
+            "ActiveDirectoryWorkloadIdentity",
+            "",
+            workload.clone(),
+            String::from("POST /fabrikam/oauth2/v2.0/token HTTP/1.1\r\n"),
+            vec![format!(
+                "\r\n\r\ngrant_type=client_credentials&client_id=wl-client&\
+                 client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&\
+                 client_assertion=eyJ.federated&{scope}"
+            )],
+        ),
+        (
+            "ActiveDirectoryDefault",
+            "",
+            workload,
+            String::from("POST /fabrikam/oauth2/v2.0/token HTTP/1.1\r\n"),
+            vec![String::from("client_assertion=eyJ.federated")],
+        ),
+        (
+            "ActiveDirectoryDefault",
+            "",
+            environment,
+            String::from("POST /fabrikam/oauth2/v2.0/token HTTP/1.1\r\n"),
+            vec![format!(
+                "\r\n\r\ngrant_type=client_credentials&client_id=env-client&client_secret=env%20secret&{scope}"
+            )],
+        ),
+        (
+            "ActiveDirectoryDefault",
+            "",
+            imds,
+            format!("GET /metadata/identity/oauth2/token?api-version=2018-02-01&{resource} HTTP/1.1\r\n"),
+            vec![String::from("\r\nMetadata: true\r\n")],
+        ),
+    ];
+    for (n, (authentication, extra, provider, request_line, contains)) in cases.into_iter().enumerate() {
+        let config = Config::from_connection_string(&format!(
+            "Server={};Authentication={authentication};{extra};Encrypt=true;TrustServerCertificate=true",
+            server.server()
+        ))
+        .unwrap();
+        let authenticator = EntraAuthenticator::new(provider);
+        let mut client = Client::connect_with_entra(config, &authenticator).await.unwrap();
+        assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
+        let request = requests.lock().unwrap()[n].clone();
+        assert!(request.starts_with(&request_line), "{authentication}: {request}");
+        for part in contains {
+            assert!(request.contains(&part), "{authentication}: {part} in {request}");
+        }
+        assert_eq!(tokens.lock().unwrap()[n], format!("eyJ.{}", n + 1), "{authentication}");
+    }
+    std::fs::remove_file(&token_file).unwrap();
+
+    // Methods that need a person or the Windows identity are left to a provider.
     let config = Config::from_connection_string(&format!(
-        "Server={};Authentication=ActiveDirectoryServicePrincipal;User ID=app-id;Password=s3cret&x;Encrypt=true;\
-         TrustServerCertificate=true",
+        "Server={};Authentication=ActiveDirectoryInteractive;Encrypt=true;TrustServerCertificate=true",
         server.server()
     ))
     .unwrap();
-    let authenticator = ironsql_tokio::EntraAuthenticator::new(ironsql_tokio::BuiltinTokenProvider::default());
-    let mut client = Client::connect_with_entra(config, &authenticator).await.unwrap();
-    assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
-    assert_eq!(*tokens.lock().unwrap(), ["eyJ.client.credentials"]);
-
-    let request = request.await.unwrap();
-    assert!(
-        request.starts_with("POST /contoso/oauth2/v2.0/token HTTP/1.1\r\n"),
-        "{request}"
-    );
-    assert!(
-        request.contains("Content-Type: application/x-www-form-urlencoded\r\n"),
-        "{request}"
-    );
-    let body = request.split_once("\r\n\r\n").unwrap().1;
-    assert_eq!(
-        body,
-        "grant_type=client_credentials&client_id=app-id&client_secret=s3cret%26x&\
-         scope=https%3A%2F%2Fdatabase.example.com%2F.default"
-    );
+    let authenticator = EntraAuthenticator::new(BuiltinTokenProvider::default());
+    let error = Client::connect_with_entra(config, &authenticator).await.unwrap_err();
+    assert!(error.to_string().contains("EntraTokenProvider"), "{error}");
 }
