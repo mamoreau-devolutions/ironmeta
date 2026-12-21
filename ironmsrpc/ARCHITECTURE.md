@@ -159,8 +159,9 @@ The repository's `docs/gateway-and-wasm.md` describes the routes of Devolutions 
   `wasm32-unknown-unknown` without ring, aws-lc-rs or Tokio.
 - The proxy's `relay_streams` takes the two byte streams a gateway holds (the client's WebSocket, the server
   connection).
-- Not yet in the browser: named pipes over SMB (needs a runtime-agnostic ironsmb client) and RPC over HTTP
-  (two channels, which JMUX could carry).
+- `http::HttpStream` is RPC over HTTP v2 direct on any two streams (two JMUX channels in a browser): one byte
+  stream for the client, the RTS PDUs and flow control acknowledgments handled inside.
+- Not yet in the browser: named pipes over SMB (needs a runtime-agnostic ironsmb client).
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/

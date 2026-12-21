@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use gloo_net::websocket::futures::WebSocket;
+use ironmsrpc_async::http::HttpStream;
 use ironmsrpc_async::{AsyncRpcClient, epm, jmux};
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials, SspiProvider};
 use ironmsrpc_core::Uuid;
@@ -165,6 +166,7 @@ impl JmuxConnection {
 enum Stream {
     WebSocket(WebSocket),
     Jmux(jmux::JmuxChannel),
+    Http(Box<HttpStream<jmux::JmuxChannel, jmux::JmuxChannel>>),
 }
 
 impl futures_util::io::AsyncRead for Stream {
@@ -176,6 +178,7 @@ impl futures_util::io::AsyncRead for Stream {
         match self.get_mut() {
             Self::WebSocket(s) => core::pin::Pin::new(s).poll_read(cx, buf),
             Self::Jmux(s) => core::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Http(s) => core::pin::Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -189,6 +192,7 @@ impl futures_util::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::WebSocket(s) => core::pin::Pin::new(s).poll_write(cx, buf),
             Self::Jmux(s) => core::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Http(s) => core::pin::Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
 
@@ -199,6 +203,7 @@ impl futures_util::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::WebSocket(s) => core::pin::Pin::new(s).poll_flush(cx),
             Self::Jmux(s) => core::pin::Pin::new(s).poll_flush(cx),
+            Self::Http(s) => core::pin::Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
 
@@ -209,6 +214,7 @@ impl futures_util::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::WebSocket(s) => core::pin::Pin::new(s).poll_close(cx),
             Self::Jmux(s) => core::pin::Pin::new(s).poll_close(cx),
+            Self::Http(s) => core::pin::Pin::new(s.as_mut()).poll_close(cx),
         }
     }
 }
@@ -249,6 +255,24 @@ impl RpcSession {
 
     fn client(&mut self) -> Result<&mut AsyncRpcClient<Stream>, JsValue> {
         self.client.as_mut().ok_or_else(|| js_error("the session is closed"))
+    }
+
+    /// RPC over HTTP v2 to `destination`, the server's `ncacn_http` endpoint (`tcp://server:593`): its two
+    /// connections are two channels of the JMUX connection.
+    #[wasm_bindgen(js_name = connectHttp)]
+    pub async fn connect_http(
+        jmux: &JmuxConnection,
+        destination: String,
+        options: ConnectOptions,
+    ) -> Result<RpcSession, JsValue> {
+        let binder = options.binder()?;
+        let out_channel = jmux.mux.open(&destination).await.map_err(js_error)?;
+        let in_channel = jmux.mux.open(&destination).await.map_err(js_error)?;
+        let stream = HttpStream::direct(out_channel, in_channel).await.map_err(js_error)?;
+        let client = AsyncRpcClient::bind(Stream::Http(Box::new(stream)), binder, Some(&FetchNetworkClient))
+            .await
+            .map_err(js_error)?;
+        Ok(Self { client: Some(client) })
     }
 
     /// Calls `opnum` of `interface` with a marshaled stub; returns the response stub.
