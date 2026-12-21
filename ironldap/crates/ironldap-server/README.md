@@ -28,7 +28,8 @@ access control beyond "bind to write" and no persistence.
   With `LDAP_DIRSYNC_INCREMENTAL_VALUES`, `member` comes back as its changed values only: added ones as
   `member;range=1-1`, removed ones as `member;range=0-0`, as a domain controller returns them.
   A round returns at most the size limit's worth of entries, oldest changes first, and sets `more results`
-  when it stops early; the cookie carries on from there.
+  when it stops early; the cookie carries on from there. DirSync EX (`LDAP_SERVER_DIRSYNC_EX_OID`) also returns,
+  unchanged, the attributes asked for as `name;dirSyncAlwaysReturn` with each entry it returns.
   Attribute scoped queries (`LDAP_SERVER_ASQ_OID`) search the entries a DN-valued attribute of the base names,
   as a domain controller does: another scope than base, or an attribute that is not DN-valued, fails the search
   with `unavailableCriticalExtension` and the reason in the response control (critical or not), and a value
@@ -38,7 +39,9 @@ access control beyond "bind to write" and no persistence.
   `LDAP_SERVER_DOMAIN_SCOPE_OID` and the domain scope flag of `LDAP_SERVER_SEARCH_OPTIONS_OID` drop continuation
   references; a subtree search from the empty base fails with `noSuchObject`, as on a domain controller's port
   389, unless the phantom root flag asks for every naming context.
-  Lazy commit and correlation ID controls are accepted and ignored, as nothing a client sees depends on them.
+  Lazy commit and correlation ID controls are accepted and ignored, as nothing a client sees depends on them; so
+  are force update, bypass quota, search hints, show deactivated links, range retrieval without error and thread
+  trace override.
   With `LDAP_SERVER_SD_FLAGS_OID`, an `nTSecurityDescriptor` comes back with only the parts the flags name, as a
   domain controller returns it.
   Dynamic objects (RFC 2589): an entry with the `dynamicObject` class keeps its expiry in place of its
@@ -60,7 +63,9 @@ access control beyond "bind to write" and no persistence.
   An add or modify whose verify name control names a global catalog outside `ServerConfig::global_catalogs`
   fails with `unavailable`, as on a domain controller; the DN input control is accepted and ignored.
   A delete with the tree delete control removes the entry's whole subtree (without it, an entry with children
-  is `notAllowedOnNonLeaf`, as on a domain controller).
+  is `notAllowedOnNonLeaf`, as on a domain controller); the extended tree delete control removes at most its count
+  of objects (2 to 16384), the deepest first, and answers `adminLimitExceeded` until the subtree is gone. An add
+  with `LDAP_SERVER_SET_OWNER_OID` sets the owner of its `nTSecurityDescriptor` (one is made when none is given).
   A deleted entry stays as a deleted object, which searches find only with `LDAP_SERVER_SHOW_DELETED` (or
   `SHOW_RECYCLED`), as `CN=<name>\0ADEL:<guid>,CN=Deleted Objects,<naming context>` with its attributes,
   `isDeleted` and `lastKnownParent`; a modify with the control that removes `isDeleted` and sets

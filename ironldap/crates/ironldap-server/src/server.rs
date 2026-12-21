@@ -4,15 +4,19 @@ use std::io;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use ironldap_pdu::ad::{
-    Asq, AsqResponse, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, ExpectedEntryCount,
-    ExtendedDn, ExtendedDnFormat, LDAP_SERVER_ASQ_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_DN_INPUT_OID,
-    LDAP_SERVER_DOMAIN_SCOPE_OID, LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID, LDAP_SERVER_EXTENDED_DN_OID,
+    Asq, AsqResponse, DirSyncExRequest, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse,
+    ExpectedEntryCount, ExtendedDn, ExtendedDnFormat, LDAP_SERVER_ASQ_OID, LDAP_SERVER_BYPASS_QUOTA_OID,
+    LDAP_SERVER_DIRSYNC_EX_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_DN_INPUT_OID, LDAP_SERVER_DOMAIN_SCOPE_OID,
+    LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_FORCE_UPDATE_OID,
     LDAP_SERVER_LAZY_COMMIT_OID, LDAP_SERVER_NOTIFICATION_OID, LDAP_SERVER_PERMISSIVE_MODIFY_OID,
     LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID, LDAP_SERVER_POLICY_HINTS_OID, LDAP_SERVER_RANGE_OPTION_OID,
-    LDAP_SERVER_SD_FLAGS_OID, LDAP_SERVER_SEARCH_OPTIONS_OID, LDAP_SERVER_SET_CORRELATION_ID_OID,
-    LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_TREE_DELETE_OID,
+    LDAP_SERVER_RANGE_RETRIEVAL_NOERR_OID, LDAP_SERVER_SD_FLAGS_OID, LDAP_SERVER_SEARCH_HINTS_OID,
+    LDAP_SERVER_SEARCH_OPTIONS_OID, LDAP_SERVER_SET_CORRELATION_ID_OID, LDAP_SERVER_SET_OWNER_OID,
+    LDAP_SERVER_SHOW_DEACTIVATED_LINK_OID, LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID,
+    LDAP_SERVER_THREAD_TRACE_OVERRIDE_OID, LDAP_SERVER_TREE_DELETE_EX_OID, LDAP_SERVER_TREE_DELETE_OID,
     LDAP_SERVER_VERIFY_NAME_OID, PolicyHints, PolicyHintsDeprecated, SdFlags, SearchOptions, SearchOptionsFlags,
-    UNICODE_PWD, VerifyName, decode_unicode_pwd, extended_dn, filter_security_descriptor,
+    SetOwner, TreeDeleteEx, UNICODE_PWD, VerifyName, decode_unicode_pwd, extended_dn, filter_security_descriptor,
+    security_descriptor_with_owner, sid_from_string,
 };
 use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
@@ -450,20 +454,29 @@ impl Connection<'_> {
                 None => Vec::new(),
             },
             ProtocolOp::SearchRequest(request) => self.search(id, &request, &controls),
-            ProtocolOp::AddRequest(request) => {
-                let result = self.write(|d| d.add(&request.entry, request.attributes));
+            ProtocolOp::AddRequest(mut request) => {
+                // LDAP_SERVER_SET_OWNER_OID: the owner of the new object's security descriptor.
+                let result = match set_owner(&mut request.attributes, &controls) {
+                    Ok(()) => self.write(|d| d.add(&request.entry, request.attributes)),
+                    Err(result) => result,
+                };
                 reply(id, ProtocolOp::AddResponse(result))
             }
             ProtocolOp::DelRequest(request) => {
                 // The tree delete control removes the entry's subtree with it.
+                // The tree delete control removes the entry's subtree with it; the extended one at most so many
+                // objects at a time ([MS-ADTS] 3.1.1.3.4.1.31: between 2 and 16384).
                 let tree = controls.iter().any(|c| c.control_type == LDAP_SERVER_TREE_DELETE_OID);
-                let result = self.write(|d| {
-                    if tree {
-                        d.delete_tree(&request.entry)
-                    } else {
-                        d.delete(&request.entry)
+                let result = match find_control::<TreeDeleteEx>(&controls) {
+                    Ok(Some(limit)) => {
+                        let limit = limit.count_of_objects_to_delete.clamp(2, 16_384);
+                        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+                        self.write(|d| d.delete_tree_limited(&request.entry, limit))
                     }
-                });
+                    Ok(None) if tree => self.write(|d| d.delete_tree(&request.entry)),
+                    Ok(None) => self.write(|d| d.delete(&request.entry)),
+                    Err(error) => LdapResult::new(ResultCode::PROTOCOL_ERROR, error.to_string()),
+                };
                 reply(id, ProtocolOp::DelResponse(result))
             }
             ProtocolOp::ModifyRequest(request)
@@ -1083,8 +1096,13 @@ impl Connection<'_> {
         if controls.iter().any(|c| c.control_type == LDAP_SERVER_NOTIFICATION_OID) {
             return self.watch(id, request);
         }
-        match find_control::<DirSyncRequest>(controls) {
-            Ok(Some(dirsync)) => return self.dirsync(id, request, &dirsync.0),
+        let dirsync = find_control::<DirSyncRequest>(controls).map(|d| d.map(|d| (d.0, false)));
+        let dirsync = match dirsync {
+            Ok(None) => find_control::<DirSyncExRequest>(controls).map(|d| d.map(|d| (d.0, true))),
+            other => other,
+        };
+        match dirsync {
+            Ok(Some((value, ex))) => return self.dirsync(id, request, &value, ex),
             Ok(None) => {}
             Err(error) => {
                 return vec![done(
@@ -1352,8 +1370,11 @@ impl Connection<'_> {
     /// `description` misses a deletion, a search for every attribute does not. The new cookie is the highest USN.
     /// The base must be a naming context; the scope is always the subtree.
     ///
+    /// With `ex` (`LDAP_SERVER_DIRSYNC_EX_OID`, 3.1.1.3.4.1.29), an attribute asked for as
+    /// `name;dirSyncAlwaysReturn` comes back with every entry returned, changed or not.
+    ///
     /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
-    fn dirsync(&self, id: u32, request: &SearchRequest, value: &DirSyncRequestValue) -> Vec<LdapMessage> {
+    fn dirsync(&self, id: u32, request: &SearchRequest, value: &DirSyncRequestValue, ex: bool) -> Vec<LdapMessage> {
         let done = |result: LdapResult, controls: Vec<Control>| {
             LdapMessage::new(id, ProtocolOp::SearchResultDone(result)).with_controls(controls)
         };
@@ -1368,13 +1389,31 @@ impl Connection<'_> {
             },
         };
         let incremental = value.flags.contains(DirSyncFlags::INCREMENTAL_VALUES);
+        const ALWAYS_RETURN: &str = ";dirsyncalwaysreturn";
+        let always_return = |attribute: &str| -> Option<String> {
+            let split = attribute.len().checked_sub(ALWAYS_RETURN.len())?;
+            let (name, suffix) = (attribute.get(..split)?, attribute.get(split..)?);
+            suffix.eq_ignore_ascii_case(ALWAYS_RETURN).then(|| name.to_owned())
+        };
+        let names: Vec<String> = request
+            .attributes
+            .iter()
+            .map(|a| {
+                if ex {
+                    always_return(a).unwrap_or_else(|| a.clone())
+                } else {
+                    a.clone()
+                }
+            })
+            .collect();
+        let always: Vec<String> = if ex {
+            request.attributes.iter().filter_map(|a| always_return(a)).collect()
+        } else {
+            Vec::new()
+        };
         let wanted = |name: &str| {
             !name.eq_ignore_ascii_case(PASSWORD_ATTRIBUTE)
-                && (request.attributes.is_empty()
-                    || request
-                        .attributes
-                        .iter()
-                        .any(|a| a == "*" || a.eq_ignore_ascii_case(name)))
+                && (names.is_empty() || names.iter().any(|a| a == "*" || a.eq_ignore_ascii_case(name)))
         };
         let selected = self.server.read(|directory| {
             let Some(base) = dn::normalize(&request.base_object) else {
@@ -1427,6 +1466,13 @@ impl Connection<'_> {
                 // its objectGUID (when it has one) first.
                 if attributes.is_empty() {
                     continue;
+                }
+                for name in &always {
+                    if !attributes.iter().any(|a| a.attr_type.eq_ignore_ascii_case(name))
+                        && let Some(attribute) = entry.attribute(name)
+                    {
+                        attributes.push(attribute.clone());
+                    }
                 }
                 if !attributes
                     .iter()
@@ -1962,6 +2008,32 @@ fn insufficient_access() -> LdapResult {
     LdapResult::new(ResultCode::INSUFFICIENT_ACCESS_RIGHTS, "bind first")
 }
 
+/// Applies `LDAP_SERVER_SET_OWNER_OID` ([MS-ADTS] 3.1.1.3.4.1.34) to the attributes of an add: the owner of
+/// `nTSecurityDescriptor` becomes the control's SID, with the rest of a given descriptor kept.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+fn set_owner(attributes: &mut Vec<PartialAttribute>, controls: &[Control]) -> Result<(), LdapResult> {
+    const DESCRIPTOR: &str = "nTSecurityDescriptor";
+    let owner = match find_control::<SetOwner>(controls) {
+        Ok(Some(owner)) => owner,
+        Ok(None) => return Ok(()),
+        Err(error) => return Err(LdapResult::new(ResultCode::PROTOCOL_ERROR, error.to_string())),
+    };
+    let unwilling = |message: String| LdapResult::new(ResultCode::UNWILLING_TO_PERFORM, message);
+    let sid = sid_from_string(&owner.sid).ok_or_else(|| unwilling(format!("{:?} is not a SID", owner.sid)))?;
+    let index = attributes
+        .iter()
+        .position(|a| a.attr_type.eq_ignore_ascii_case(DESCRIPTOR));
+    let given = index.and_then(|i| attributes[i].values.first().cloned());
+    let descriptor = security_descriptor_with_owner(given.as_deref(), &sid)
+        .ok_or_else(|| unwilling(String::from("malformed nTSecurityDescriptor")))?;
+    match index {
+        Some(i) => attributes[i].values = vec![descriptor],
+        None => attributes.push(PartialAttribute::new(DESCRIPTOR, [descriptor])),
+    }
+    Ok(())
+}
+
 fn is_supported(oid: &str) -> bool {
     [
         PAGED_RESULTS_OID,
@@ -1969,9 +2041,12 @@ fn is_supported(oid: &str) -> bool {
         VLV_REQUEST_OID,
         LDAP_SERVER_RANGE_OPTION_OID,
         LDAP_SERVER_DIRSYNC_OID,
+        LDAP_SERVER_DIRSYNC_EX_OID,
         LDAP_SERVER_ASQ_OID,
         LDAP_SERVER_EXTENDED_DN_OID,
         LDAP_SERVER_TREE_DELETE_OID,
+        LDAP_SERVER_TREE_DELETE_EX_OID,
+        LDAP_SERVER_SET_OWNER_OID,
         LDAP_SERVER_SHOW_DELETED_OID,
         LDAP_SERVER_SHOW_RECYCLED_OID,
         LDAP_SERVER_PERMISSIVE_MODIFY_OID,
@@ -1988,6 +2063,15 @@ fn is_supported(oid: &str) -> bool {
         LDAP_SERVER_DN_INPUT_OID,
         LDAP_SERVER_LAZY_COMMIT_OID,
         LDAP_SERVER_SET_CORRELATION_ID_OID,
+        // Also accepted and ignored: the test server keeps no replication stamps (force update), quotas (bypass
+        // quota), search plans (hints), deactivated link values, traces; its ranged retrieval returns no error
+        // past the last value anyway.
+        LDAP_SERVER_FORCE_UPDATE_OID,
+        LDAP_SERVER_BYPASS_QUOTA_OID,
+        LDAP_SERVER_SEARCH_HINTS_OID,
+        LDAP_SERVER_SHOW_DEACTIVATED_LINK_OID,
+        LDAP_SERVER_RANGE_RETRIEVAL_NOERR_OID,
+        LDAP_SERVER_THREAD_TRACE_OVERRIDE_OID,
         MANAGE_DSA_IT_OID,
     ]
     .contains(&oid)

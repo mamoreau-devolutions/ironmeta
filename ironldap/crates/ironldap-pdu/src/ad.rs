@@ -1128,6 +1128,82 @@ pub fn sid_string(sid: &[u8]) -> Option<String> {
     Some(text)
 }
 
+/// The bytes of a SID from its string form ([MS-DTYP] 2.4.2.1), `S-1-5-21-…-500`: the inverse of [`sid_string`].
+/// `None` when the text is not a SID.
+///
+/// [MS-DTYP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/
+pub fn sid_from_string(text: &str) -> Option<Vec<u8>> {
+    let mut parts = text.strip_prefix("S-").or_else(|| text.strip_prefix("s-"))?.split('-');
+    let revision: u8 = parts.next()?.parse().ok()?;
+    let authority = parts.next()?;
+    let authority = match authority.strip_prefix("0x").or_else(|| authority.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).ok()?,
+        None => authority.parse().ok()?,
+    };
+    if authority >= 1 << 48 {
+        return None;
+    }
+    let sub_authorities = parts.map(|p| p.parse::<u32>().ok()).collect::<Option<Vec<_>>>()?;
+    let count = u8::try_from(sub_authorities.len())
+        .ok()
+        .filter(|c| (1..=15).contains(c))?;
+    let mut sid = vec![revision, count];
+    sid.extend_from_slice(&authority.to_be_bytes()[2..]);
+    for sub_authority in sub_authorities {
+        sid.extend_from_slice(&sub_authority.to_le_bytes());
+    }
+    Some(sid)
+}
+
+/// A self-relative security descriptor ([MS-DTYP] 2.4.6) with `owner` (the bytes of a SID) as its owner: the
+/// other parts of `descriptor` are kept; with no descriptor, one with only the owner. What
+/// `LDAP_SERVER_SET_OWNER_OID` asks of an add. `None` when `descriptor` is malformed.
+///
+/// [MS-DTYP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/
+pub fn security_descriptor_with_owner(descriptor: Option<&[u8]>, owner: &[u8]) -> Option<Vec<u8>> {
+    const SE_SELF_RELATIVE: u16 = 0x8000;
+    const HEADER: usize = 20;
+    let mut out = vec![0u8; HEADER];
+    out[0] = 1;
+    let mut parts: [Option<&[u8]>; 4] = [Some(owner), None, None, None];
+    let mut control = SE_SELF_RELATIVE;
+    if let Some(descriptor) = descriptor {
+        let header = descriptor.get(..HEADER)?;
+        out[0] = header[0];
+        control |= u16::from_le_bytes([header[2], header[3]]);
+        let offset = |at: usize| -> Option<usize> {
+            let bytes: [u8; 4] = header.get(at..at + 4)?.try_into().ok()?;
+            usize::try_from(u32::from_le_bytes(bytes)).ok()
+        };
+        // OffsetGroup, OffsetSacl and OffsetDacl: a SID's length from its SubAuthorityCount, an ACL's from its
+        // AclSize.
+        for (index, at, is_sid) in [(1, 8, true), (2, 12, false), (3, 16, false)] {
+            let start = offset(at)?;
+            if start == 0 {
+                continue;
+            }
+            let length = if is_sid {
+                8 + 4 * usize::from(*descriptor.get(start + 1)?)
+            } else {
+                let bytes: [u8; 2] = descriptor.get(start + 2..start + 4)?.try_into().ok()?;
+                usize::from(u16::from_le_bytes(bytes))
+            };
+            parts[index] = Some(descriptor.get(start..start.checked_add(length)?)?);
+        }
+    }
+    out[2..4].copy_from_slice(&control.to_le_bytes());
+    // Owner, group, SACL and DACL in their header slots (4, 8, 12, 16).
+    for (part, at) in parts.into_iter().zip([4usize, 8, 12, 16]) {
+        let Some(part) = part else {
+            continue;
+        };
+        let start = u32::try_from(out.len()).ok()?;
+        out.extend_from_slice(part);
+        out[at..at + 4].copy_from_slice(&start.to_le_bytes());
+    }
+    Some(out)
+}
+
 /// The extended form of a DN that [`ExtendedDn`] asks for: `<GUID=…>;<SID=…>;dn`, each part present when the
 /// object has the attribute (`objectGUID`, `objectSid`), in hexadecimal or as strings.
 pub fn extended_dn(format: ExtendedDnFormat, guid: Option<&[u8]>, sid: Option<&[u8]>, dn: &str) -> String {
@@ -1220,6 +1296,38 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(text.get(i..i + 2).unwrap(), 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn sid_strings_and_owner() {
+        for text in [
+            "S-1-5-21-1004336348-1177238915-682003330-512",
+            "S-1-5-32-544",
+            "S-1-0x123456789ABC-1",
+        ] {
+            let sid = sid_from_string(text).unwrap();
+            assert_eq!(sid_string(&sid).as_deref(), Some(text));
+        }
+        for bad in ["", "S-1", "S-1-5", "S-1-5-x", "X-1-5-32", "S-1-0x1000000000000-1"] {
+            assert_eq!(sid_from_string(bad), None, "{bad}");
+        }
+        let owner = sid_from_string("S-1-5-32-544").unwrap();
+        let alone = security_descriptor_with_owner(None, &owner).unwrap();
+        assert_eq!(crate::sddl::security_descriptor(&alone).as_deref(), Some("O:BA"));
+
+        // An owner, a group and an empty DACL: the owner changes, the rest stays.
+        let group = sid_from_string("S-1-5-18").unwrap();
+        let mut descriptor = vec![1, 0, 0x04, 0x80, 20, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0, 48, 0, 0, 0];
+        descriptor.extend_from_slice(&owner);
+        descriptor.extend_from_slice(&group);
+        descriptor.extend_from_slice(&[2, 0, 8, 0, 0, 0, 0, 0]);
+        let users = sid_from_string("S-1-5-32-545").unwrap();
+        let changed = security_descriptor_with_owner(Some(&descriptor), &users).unwrap();
+        assert_eq!(
+            crate::sddl::security_descriptor(&changed).as_deref(),
+            Some("O:BUG:SYD:")
+        );
+        assert_eq!(security_descriptor_with_owner(Some(&descriptor[..10]), &users), None);
     }
 
     #[test]

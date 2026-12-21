@@ -3,7 +3,8 @@
 //! a simple bind, LDAPS with the channel binding, fast binds, referrals, search scoping, security descriptor
 //! flags, the global catalog (port 3268), and, on objects the tests create and delete, password resets and
 //! changes, DirSync, change notifications, attribute scoped queries, extended DNs, expected entry counts,
-//! password policy hints, dynamic objects, permissive modifies, tree deletes and the restore of deleted objects;
+//! password policy hints, dynamic objects, permissive modifies, tree deletes (and the extended one), DirSync EX,
+//! set owner and the restore of deleted objects;
 //! and the LDAP proxy in front of the domain controller (filtering, StartTLS, sealed binds passed through,
 //! credential injection with Kerberos).
 //!
@@ -2342,4 +2343,154 @@ async fn verify_name_and_dn_input() {
     let (entries, _) = found.unwrap();
     assert_eq!(entries.len(), 1);
     assert!(entries[0].attributes.is_empty(), "{:?}", entries[0].attributes);
+}
+
+/// The newer Active Directory controls on objects the test creates: DirSync EX with an attribute asked for as
+/// `name;dirSyncAlwaysReturn` (3.1.1.3.4.1.29), `LDAP_SERVER_SET_OWNER_OID` on an add (3.1.1.3.4.1.34), and the
+/// extended tree delete (3.1.1.3.4.1.31), which deletes at most so many objects per request and answers
+/// `adminLimitExceeded` until the subtree is gone. The test server follows what this shows.
+#[tokio::test]
+async fn dirsync_ex_set_owner_tree_delete_ex() {
+    use ironldap_pdu::ad::{
+        DirSyncExRequest, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, SdFlags, SecurityInformation, SetOwner,
+        TreeDelete, TreeDeleteEx,
+    };
+    use ironldap_pdu::{
+        AddRequest, Change, Control, ModifyOperation, ModifyRequest, PartialAttribute, ResultCode, SearchResultEntry,
+        find_control, sddl,
+    };
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("ildex{}", stamp % 1_000_000_000);
+    let unit = format!("OU={name},{base}");
+    let ou = AddRequest {
+        entry: unit.clone(),
+        attributes: vec![PartialAttribute::new("objectClass", ["organizationalUnit"])],
+    };
+    client.add(ou, Vec::new()).await.unwrap();
+    // In a task of its own, so that a failure still leaves the cleanup below to run.
+    let (task_client, unit_dn) = (client.clone(), unit.clone());
+    let outcome = async move {
+        let (client, unit) = (task_client, unit_dn);
+        let add = |dn: String, attributes: Vec<PartialAttribute>, controls: Vec<Control>| {
+            client.add(AddRequest { entry: dn, attributes }, controls)
+        };
+        let contact = |i: usize| format!("CN={name}-{i},{unit}");
+        let contact_attributes = || {
+            vec![
+                PartialAttribute::new("objectClass", ["contact"]),
+                PartialAttribute::new("description", [name.as_str()]),
+            ]
+        };
+        for i in 0..5 {
+            add(contact(i), contact_attributes(), Vec::new()).await.unwrap();
+        }
+
+        // DirSync EX from no cookie: the contacts, each with its cn.
+        let sync = |cookie: Vec<u8>, ex: bool, attributes: [&'static str; 2]| {
+            let value = DirSyncRequestValue {
+                cookie,
+                ..DirSyncRequestValue::default()
+            };
+            let control = if ex {
+                Control::from_value(&DirSyncExRequest(value), true)
+            } else {
+                Control::from_value(&DirSyncRequest(value), true)
+            }
+            .unwrap();
+            let filter = format!("(description={name})").parse::<Filter>().unwrap();
+            let request = SearchRequest::new(&base, SearchScope::WholeSubtree, filter).with_attributes(attributes);
+            let search = client.search(request, vec![control]);
+            async move {
+                let (entries, done) = search.await.unwrap().collect().await.unwrap();
+                let response: DirSyncResponse = find_control(&done.controls).unwrap().expect("DirSync response");
+                (entries, response.cookie)
+            }
+        };
+        let cn = |entry: &SearchResultEntry| entry.attribute("cn").and_then(|a| a.first_value()).map(<[u8]>::to_vec);
+        let (entries, cookie) = sync(Vec::new(), true, ["description", "cn;dirSyncAlwaysReturn"]).await;
+        assert_eq!(entries.len(), 5);
+        assert!(entries.iter().all(|e| cn(e).is_some()));
+
+        let modify = ModifyRequest {
+            object: contact(2),
+            changes: vec![Change::new(
+                ModifyOperation::Replace,
+                PartialAttribute::new("displayName", ["changed"]),
+            )],
+        };
+        client.modify(modify, Vec::new()).await.unwrap();
+        let (entries, _) = sync(cookie.clone(), true, ["displayName", "cn;dirSyncAlwaysReturn"]).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(cn(&entries[0]), Some(format!("{name}-2").into_bytes()));
+        assert!(entries[0].attribute("displayName").is_some());
+        let (entries, _) = sync(cookie, false, ["displayName", "cn;dirSyncAlwaysReturn"]).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(cn(&entries[0]), None);
+
+        // SET_OWNER: BUILTIN\Administrators owns the new contact.
+        let owner = Control::from_value(
+            &SetOwner {
+                sid: "S-1-5-32-544".to_owned(),
+            },
+            true,
+        )
+        .unwrap();
+        add(contact(5), contact_attributes(), vec![owner]).await.unwrap();
+        let flags = SdFlags {
+            flags: SecurityInformation::OWNER,
+        };
+        let request = SearchRequest::new(contact(5), SearchScope::BaseObject, Filter::default())
+            .with_attributes(["nTSecurityDescriptor"]);
+        let (entries, _) = client
+            .search(request, vec![Control::from_value(&flags, true).unwrap()])
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let descriptor = entries[0]
+            .attribute("nTSecurityDescriptor")
+            .unwrap()
+            .first_value()
+            .unwrap();
+        assert_eq!(sddl::security_descriptor(descriptor).as_deref(), Some("O:BA"));
+
+        // TREE_DELETE_EX of 2 (7 objects): adminLimitExceeded until the last request, the OU there to the end.
+        let limited = Control::from_value(
+            &TreeDeleteEx {
+                count_of_objects_to_delete: 2,
+            },
+            true,
+        )
+        .unwrap();
+        let mut refusals = 0;
+        loop {
+            match client.delete(&unit, vec![limited.clone()]).await {
+                Ok(_) => break,
+                Err(error) => {
+                    assert_eq!(error.result_code(), Some(ResultCode::ADMIN_LIMIT_EXCEEDED), "{error}");
+                    refusals += 1;
+                    assert!(refusals < 10);
+                }
+            }
+        }
+        refusals
+    };
+    let outcome = tokio::spawn(outcome).await;
+    // Whatever happened, nothing stays behind.
+    let tree = Control::from_value(&TreeDelete, true).unwrap();
+    let _ = client.delete(&unit, vec![tree]).await;
+    client.unbind().unwrap();
+    let refusals = outcome.unwrap();
+    assert!(refusals >= 3, "{refusals}");
 }

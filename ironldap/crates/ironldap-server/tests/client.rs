@@ -1721,3 +1721,193 @@ async fn lazy_commit_and_correlation_id() {
     assert_eq!(entries[0].attribute("description").unwrap().values, [b"lazy".to_vec()]);
     client.unbind().unwrap();
 }
+
+/// The extended tree delete ([MS-ADTS] 3.1.1.3.4.1.31): at most so many objects per delete, the deepest first and
+/// never the root before the end, with `adminLimitExceeded` until the subtree is gone.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+#[tokio::test]
+async fn tree_delete_ex() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::TreeDeleteEx;
+
+    let (server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let users = format!("CN=Users,{BASE}");
+    let count = || server.with_directory(|d| d.subtree_len(&users));
+    assert_eq!(count(), 9);
+    let delete = |limit: u32| {
+        let control = Control::from_value(
+            &TreeDeleteEx {
+                count_of_objects_to_delete: limit,
+            },
+            true,
+        )
+        .unwrap();
+        client.delete(&users, vec![control])
+    };
+    // 0 means 2.
+    let error = delete(0).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::ADMIN_LIMIT_EXCEEDED));
+    assert_eq!(count(), 7);
+    let error = delete(3).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::ADMIN_LIMIT_EXCEEDED));
+    assert_eq!(count(), 4);
+    delete(4).await.unwrap();
+    assert_eq!(count(), 0);
+    client.unbind().unwrap();
+}
+
+/// DirSync EX ([MS-ADTS] 3.1.1.3.4.1.29): as DirSync, and an attribute asked for as `name;dirSyncAlwaysReturn`
+/// comes back with each changed entry even when it did not change; plain DirSync knows no such attribute.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+#[tokio::test]
+async fn dirsync_ex() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::{DirSyncExRequest, DirSyncRequest, DirSyncRequestValue, DirSyncResponse};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let sync = |cookie: Vec<u8>, ex: bool| {
+        let client = client.clone();
+        async move {
+            let value = DirSyncRequestValue {
+                cookie,
+                ..DirSyncRequestValue::default()
+            };
+            let control = if ex {
+                Control::from_value(&DirSyncExRequest(value), true)
+            } else {
+                Control::from_value(&DirSyncRequest(value), true)
+            }
+            .unwrap();
+            let request = SearchRequest::new(
+                BASE,
+                SearchScope::WholeSubtree,
+                Filter::parse("(objectClass=user)").unwrap(),
+            )
+            .with_attributes(["description", "cn;dirSyncAlwaysReturn"]);
+            let (entries, done) = client
+                .search(request, vec![control])
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let response: DirSyncResponse = ironldap_pdu::find_control(&done.controls).unwrap().unwrap();
+            (entries, response.cookie)
+        }
+    };
+    // Every user has a cn: all come back the first time through DirSync EX, none through DirSync.
+    let (entries, _) = sync(Vec::new(), false).await;
+    assert!(entries.is_empty());
+    let (entries, cookie) = sync(Vec::new(), true).await;
+    assert_eq!(entries.len(), 8);
+
+    let user = format!("CN=User1,CN=Users,{BASE}");
+    let modify = ModifyRequest {
+        object: user.clone(),
+        changes: vec![Change::new(
+            ModifyOperation::Replace,
+            PartialAttribute::new("description", ["changed"]),
+        )],
+    };
+    client.modify(modify, Vec::new()).await.unwrap();
+    let (entries, _) = sync(cookie.clone(), true).await;
+    assert_eq!(names(&entries), std::slice::from_ref(&user));
+    assert_eq!(entries[0].attribute("cn").unwrap().first_value(), Some(&b"User1"[..]));
+    assert!(entries[0].attribute("description").is_some());
+    let (entries, _) = sync(cookie, false).await;
+    assert_eq!(names(&entries), [user]);
+    assert!(entries[0].attribute("cn").is_none());
+    client.unbind().unwrap();
+}
+
+/// `LDAP_SERVER_SET_OWNER_OID` on an add ([MS-ADTS] 3.1.1.3.4.1.34): the owner of the new object's security
+/// descriptor, in one made for it or in the one given, whose other parts stay.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+#[tokio::test]
+async fn set_owner() {
+    use ironldap_pdu::ad::{SetOwner, sid_from_string};
+    use ironldap_pdu::{AddRequest, Control, sddl};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let owner = |sid: &str| Control::from_value(&SetOwner { sid: sid.to_owned() }, true).unwrap();
+    let add = |name: &str, descriptor: Option<Vec<u8>>, sid: &str| {
+        let mut attributes = vec![PartialAttribute::new("objectClass", ["contact"])];
+        attributes.extend(descriptor.map(|d| PartialAttribute::new("nTSecurityDescriptor", [d])));
+        let request = AddRequest {
+            entry: format!("CN={name},{BASE}"),
+            attributes,
+        };
+        client.add(request, vec![owner(sid)])
+    };
+    let descriptor_of = |name: &str| {
+        let request = SearchRequest::new(format!("CN={name},{BASE}"), SearchScope::BaseObject, Filter::default())
+            .with_attributes(["nTSecurityDescriptor"]);
+        let search = client.search(request, Vec::new());
+        async move {
+            let (entries, _) = search.await.unwrap().collect().await.unwrap();
+            let value = entries[0]
+                .attribute("nTSecurityDescriptor")
+                .unwrap()
+                .first_value()
+                .unwrap();
+            sddl::security_descriptor(value).unwrap()
+        }
+    };
+
+    add("Alone", None, "S-1-5-32-544").await.unwrap();
+    assert_eq!(descriptor_of("Alone").await, "O:BA");
+
+    // A descriptor with owner SYSTEM, group SYSTEM and an empty DACL: the control's owner wins.
+    let system = sid_from_string("S-1-5-18").unwrap();
+    let mut given = vec![1, 0, 0x04, 0x80, 20, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 44, 0, 0, 0];
+    given.extend_from_slice(&system);
+    given.extend_from_slice(&system);
+    given.extend_from_slice(&[2, 0, 8, 0, 0, 0, 0, 0]);
+    add("Given", Some(given), "S-1-5-32-545").await.unwrap();
+    assert_eq!(descriptor_of("Given").await, "O:BUG:SYD:");
+
+    let error = add("Bad", None, "not a SID").await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::UNWILLING_TO_PERFORM));
+    client.unbind().unwrap();
+}
+
+/// Controls that change nothing the test server shows are accepted as critical, as on a domain controller.
+#[tokio::test]
+async fn accepted_controls() {
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::{
+        BypassQuota, ForceUpdate, LDAP_SERVER_SEARCH_HINTS_OID, RangeRetrievalNoErr, ShowDeactivatedLink,
+        ThreadTraceOverride,
+    };
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let controls = vec![
+        Control::from_value(&ShowDeactivatedLink, true).unwrap(),
+        Control::from_value(&RangeRetrievalNoErr, true).unwrap(),
+        Control::from_value(&ThreadTraceOverride, true).unwrap(),
+        Control::new(LDAP_SERVER_SEARCH_HINTS_OID, true, None),
+    ];
+    let request = SearchRequest::new(format!("CN=Group,{BASE}"), SearchScope::BaseObject, Filter::default());
+    let (entries, _) = client.search(request, controls).await.unwrap().collect().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    let modify = ModifyRequest {
+        object: format!("CN=Group,{BASE}"),
+        changes: vec![Change::new(
+            ModifyOperation::Replace,
+            PartialAttribute::new("description", ["forced"]),
+        )],
+    };
+    let controls = vec![
+        Control::from_value(&ForceUpdate, true).unwrap(),
+        Control::from_value(&BypassQuota, true).unwrap(),
+    ];
+    client.modify(modify, controls).await.unwrap();
+    client.unbind().unwrap();
+}

@@ -567,6 +567,37 @@ impl Directory {
         Ok(())
     }
 
+    /// The number of entries in the subtree of `dn`, itself included: 0 when there is no such entry.
+    pub fn subtree_len(&self, dn: &str) -> usize {
+        match key_of(dn) {
+            Ok(key) if self.entries.contains_key(&key) => self.subtree(&key).count(),
+            _ => 0,
+        }
+    }
+
+    /// A tree delete of at most `limit` objects (`LDAP_SERVER_TREE_DELETE_EX_OID`): the whole subtree when it is
+    /// that small; otherwise `limit` of its deepest objects, never `dn` itself, and `adminLimitExceeded` so that
+    /// the client deletes again.
+    pub fn delete_tree_limited(&mut self, dn: &str, limit: usize) -> Result<(), LdapResult> {
+        let key = key_of(dn)?;
+        if !self.entries.contains_key(&key) {
+            return Err(self.no_such_object(&key, dn));
+        }
+        let mut keys: Vec<String> = self.subtree(&key).map(|(k, _)| k.to_owned()).collect();
+        if keys.len() <= limit {
+            return self.delete_tree(dn);
+        }
+        // The deepest first: each object goes after everything under it.
+        keys.sort_by_key(|k| core::cmp::Reverse(dn::rdns(k).len()));
+        for key in keys.into_iter().filter(|k| *k != key).take(limit) {
+            self.remove(&key);
+        }
+        Err(error(
+            ResultCode::ADMIN_LIMIT_EXCEEDED,
+            "00002141: SvcErr: DSID-..., problem 5003 (WILL_NOT_PERFORM): the tree delete is not finished",
+        ))
+    }
+
     /// The entries changed after `usn` (added, modified or renamed), with their keys.
     pub(crate) fn changed_since(&self, usn: u64) -> impl Iterator<Item = (&str, &Entry)> {
         self.changes
