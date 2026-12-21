@@ -38,6 +38,22 @@ Semisynchronous calls (`get_object_semisync`, `exec_method_semisync`, `put_insta
 `delete_instance_semisync`) return a `PendingCall` (an `IWbemCallResult`) whose `object`, `string` and
 `status` wait up to a timeout for the result.
 
+Asynchronous calls (feature `async-calls`): `call_async` starts any `*Async` method of `IWbemServices`
+(`ironwmi_pdu::AsyncCall`), `exec_query_async` a query, with an `IWbemObjectSink` the client hosts. The server
+calls the sink back with the results (`Indicate`) and the final status (`SetStatus`); the `AsyncOperation`
+returns them as `SinkEvent`s (`next`), all at once (`finish`, an error status as an error), or stops the call
+(`cancel`, `CancelAsyncCall`). The sinks live on a callback server of the client (ironmsrpc-server, object
+resolver and exporter) that accepts unauthenticated calls only, on the local address that reaches the server
+(`set_callback_address`) and a free port (`set_callback_port`). Windows resolves the sinks on port 135 whatever
+the OBJREF says ([MS-DCOM] 3.2.4.1.2.2), so against Windows the callback server needs port 135 of an address
+where no other object resolver listens (not a Windows client, whose RPCSS holds it), and the server must accept
+to call back without authentication: `AllowAnonymousCallback` = 1 and `UnsecAppAccessControlDefault` = 0 in its
+`HKLM\SOFTWARE\Microsoft\WBEM\CIMOM`, otherwise it calls back only as its machine account.
+
+```rust,ignore
+let (objects, status) = client.exec_query_async("SELECT * FROM Win32_Service").await?.finish().await?;
+```
+
 `WmiClient::set_context` sets the `IWbemContext` sent with every call whose request has none, for example
 `__ProviderArchitecture` 32 to reach the 32-bit view of the registry through `StdRegProv`.
 
@@ -95,3 +111,4 @@ with concurrent calls on one client, and `call_method`) run when `IRONWMI_TEST_S
 are set.
 
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
+[MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/

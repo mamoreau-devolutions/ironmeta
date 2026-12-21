@@ -105,6 +105,39 @@ pub const OPNUM_STOP_REFRESHING: u16 = 4;
 
 /// `IWbemLevel1Login::NTLMLogin` ([MS-WMI] 3.1.4.1.4).
 pub const OPNUM_NTLM_LOGIN: u16 = 6;
+/// `IWbemObjectSink`: the client's response handler of asynchronous calls ([MS-WMI] 3.1.4.2).
+pub const IID_IWBEM_OBJECT_SINK: Uuid = Uuid::new(
+    0x7C85_7801,
+    0x7381,
+    0x11CF,
+    [0x88, 0x4D, 0x00, 0xAA, 0x00, 0x4B, 0x2E, 0x24],
+);
+/// `IWbemObjectSink::Indicate`.
+pub const OPNUM_INDICATE: u16 = 3;
+/// `IWbemObjectSink::SetStatus`.
+pub const OPNUM_SET_STATUS: u16 = 4;
+/// `IWbemServices::CancelAsyncCall`.
+pub const OPNUM_CANCEL_ASYNC_CALL: u16 = 4;
+/// `IWbemServices::GetObjectAsync`.
+pub const OPNUM_GET_OBJECT_ASYNC: u16 = 7;
+/// `IWbemServices::PutClassAsync`.
+pub const OPNUM_PUT_CLASS_ASYNC: u16 = 9;
+/// `IWbemServices::DeleteClassAsync`.
+pub const OPNUM_DELETE_CLASS_ASYNC: u16 = 11;
+/// `IWbemServices::CreateClassEnumAsync`.
+pub const OPNUM_CREATE_CLASS_ENUM_ASYNC: u16 = 13;
+/// `IWbemServices::PutInstanceAsync`.
+pub const OPNUM_PUT_INSTANCE_ASYNC: u16 = 15;
+/// `IWbemServices::DeleteInstanceAsync`.
+pub const OPNUM_DELETE_INSTANCE_ASYNC: u16 = 17;
+/// `IWbemServices::CreateInstanceEnumAsync`.
+pub const OPNUM_CREATE_INSTANCE_ENUM_ASYNC: u16 = 19;
+/// `IWbemServices::ExecQueryAsync`.
+pub const OPNUM_EXEC_QUERY_ASYNC: u16 = 21;
+/// `IWbemServices::ExecNotificationQueryAsync`.
+pub const OPNUM_EXEC_NOTIFICATION_QUERY_ASYNC: u16 = 23;
+/// `IWbemServices::ExecMethodAsync`.
+pub const OPNUM_EXEC_METHOD_ASYNC: u16 = 25;
 /// `IWbemServices::OpenNamespace` ([MS-WMI] 3.1.4.3.1).
 pub const OPNUM_OPEN_NAMESPACE: u16 = 3;
 /// `IWbemServices::ExecNotificationQuery` ([MS-WMI] 3.1.4.3.20).
@@ -166,6 +199,8 @@ pub mod flags {
     pub const CREATE_OR_UPDATE: i32 = 0x0;
     /// `PutInstance`: update an existing instance only.
     pub const UPDATE_ONLY: i32 = 0x1;
+    /// Asynchronous calls: progress through intermediate `IWbemObjectSink::SetStatus` calls.
+    pub const SEND_STATUS: i32 = 0x80;
     /// `PutInstance`: create a new instance only.
     pub const CREATE_ONLY: i32 = 0x2;
 }

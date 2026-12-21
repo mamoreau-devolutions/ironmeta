@@ -57,7 +57,10 @@ events of the namespace; `Next` answers `WBEM_S_TIMEDOUT` at once when there is 
 `Skip`, `Reset` and `Clone` (not on forward-only enumerations, as WMI). Class and instance enumerations are
 deep unless `WBEM_FLAG_SHALLOW`. `IWbemRefreshingServices` adds objects and enumerations to a refresher:
 the classes `add_class` defines are refreshed by `IWbemRemoteRefresher::RemoteRefresh`, the others are left
-to the client (`WBEM_REFRESH_TYPE_NON_HIPERF`). Clients
+to the client (`WBEM_REFRESH_TYPE_NON_HIPERF`). The asynchronous forms of the calls (`ExecQueryAsync`,
+`GetObjectAsync`, ...) run at once and a task delivers their results to the client's `IWbemObjectSink`
+(`Indicate` in batches of 16, then `SetStatus`), calling it back without authentication at the resolver
+address and port its OBJREF names; `ExecNotificationQueryAsync` delivers events until `CancelAsyncCall`. Clients
 reach the object resolver on the server's port rather than 135. `wmi_dcom_server` gives the `DcomServer` alone,
 for a caller's own RPC server.
 

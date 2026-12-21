@@ -29,6 +29,15 @@ pub struct WmiClient {
     context: Option<WbemContext>,
     /// Classes fetched for [`WmiClient::call_method`], by lowercase name.
     classes: Mutex<HashMap<String, ClassType>>,
+    /// The address the callback server listens on; the one that reaches the server when `None`.
+    #[cfg(feature = "async-calls")]
+    callback_ip: Option<std::net::IpAddr>,
+    /// The port of the callback server: any free one when 0.
+    #[cfg(feature = "async-calls")]
+    callback_port: u16,
+    /// The server of the sinks of asynchronous calls, started by the first one.
+    #[cfg(feature = "async-calls")]
+    callbacks: tokio::sync::OnceCell<crate::callback::CallbackServer>,
 }
 
 impl WmiClient {
@@ -74,6 +83,12 @@ impl WmiClient {
             smart_enum: true,
             context: None,
             classes: Mutex::default(),
+            #[cfg(feature = "async-calls")]
+            callback_ip: None,
+            #[cfg(feature = "async-calls")]
+            callback_port: 0,
+            #[cfg(feature = "async-calls")]
+            callbacks: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -101,7 +116,42 @@ impl WmiClient {
         &self.namespace
     }
 
-    /// The `IWbemServices` object.
+    /// The address the server calls the sinks of asynchronous calls back on (by default the local address
+    /// that reaches the server). Set it before the first asynchronous call.
+    #[cfg(feature = "async-calls")]
+    pub fn set_callback_address(&mut self, ip: std::net::IpAddr) {
+        self.callback_ip = Some(ip);
+    }
+
+    /// The port of the callback server (by default any free port, which the sinks' OBJREFs name). A Windows
+    /// server ignores that port and resolves the sinks at the object resolver's well-known endpoint, 135
+    /// ([MS-DCOM] 3.2.4.1.2.2): for one, set 135, on an address where no other object resolver listens (not
+    /// a Windows client's, whose RPCSS holds 135). Set it before the first asynchronous call.
+    ///
+    /// [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/
+    #[cfg(feature = "async-calls")]
+    pub fn set_callback_port(&mut self, port: u16) {
+        self.callback_port = port;
+    }
+
+    #[cfg(feature = "async-calls")]
+    pub(crate) async fn callbacks(&self) -> Result<&crate::callback::CallbackServer> {
+        self.callbacks
+            .get_or_try_init(|| async {
+                let ip = match self.callback_ip {
+                    Some(ip) => ip,
+                    None => crate::callback::local_address_toward(self.dcom.host()).await?,
+                };
+                crate::callback::CallbackServer::start(std::net::SocketAddr::new(ip, self.callback_port)).await
+            })
+            .await
+    }
+
+    #[cfg(feature = "async-calls")]
+    pub(crate) fn callback_server(&self) -> Option<&crate::callback::CallbackServer> {
+        self.callbacks.get()
+    }
+
     pub(crate) fn services(&self) -> &ComObject {
         &self.services
     }
@@ -180,6 +230,12 @@ impl WmiClient {
             smart_enum: self.smart_enum,
             context: self.context.clone(),
             classes: Mutex::default(),
+            #[cfg(feature = "async-calls")]
+            callback_ip: None,
+            #[cfg(feature = "async-calls")]
+            callback_port: 0,
+            #[cfg(feature = "async-calls")]
+            callbacks: tokio::sync::OnceCell::new(),
         })
     }
 

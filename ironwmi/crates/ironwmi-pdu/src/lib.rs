@@ -7,6 +7,7 @@ mod context;
 pub mod inspect;
 mod refresher;
 mod services;
+mod sink;
 mod smart_enum;
 mod status;
 
@@ -33,6 +34,9 @@ pub use services::{
     ObjectResponse, StatusResponse, call_result_request, class_object_interface, create_class_enum_request,
     create_instance_enum_request, decode_call_status, decode_result_object, decode_result_string, delete_class_request,
     delete_instance_request, exec_method_request, get_object_request, put_class_request, put_instance_request,
+};
+pub use sink::{
+    AsyncCall, Indicate, SetStatus, WBEM_STATUS_COMPLETE, WBEM_STATUS_PROGRESS, cancel_async_call_request, read_sink,
 };
 pub use smart_enum::{
     ObjectArrayDecoder, ObjectArrayEncoder, SmartNextResponse, get_smart_enum_request, smart_next_request,

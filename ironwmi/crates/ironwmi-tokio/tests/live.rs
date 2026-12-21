@@ -670,3 +670,48 @@ async fn refresher() {
     assert!(third.iter().all(|r| r.id != processors));
     refresher.close().await.expect("close");
 }
+
+/// Asynchronous calls: the server calls back the sink the client hosts. The server must reach the client (its
+/// address toward the server, or `IRONWMI_TEST_CALLBACK_ADDRESS`) on port 135 (`IRONWMI_TEST_CALLBACK_PORT`
+/// otherwise: Windows resolves the sinks there, so the client host must not run its own object resolver,
+/// as a Windows client does) and accept to call back without
+/// authentication ([MS-WMI] 3.1.1.1.3: `AllowAnonymousCallback` 1 and `UnsecAppAccessControlDefault` 0 in
+/// `HKLM\SOFTWARE\Microsoft\WBEM\CIMOM`). Skipped unless `IRONWMI_TEST_ASYNC` is set.
+///
+/// [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
+#[cfg(feature = "async-calls")]
+#[tokio::test(flavor = "multi_thread")]
+async fn asynchronous_calls() {
+    if env("IRONWMI_TEST_ASYNC").is_none() {
+        return;
+    }
+    let Some(mut client) = connect().await else { return };
+    if let Some(address) = env("IRONWMI_TEST_CALLBACK_ADDRESS") {
+        client.set_callback_address(address.parse().expect("an IP address"));
+    }
+    client.set_callback_port(env("IRONWMI_TEST_CALLBACK_PORT").map_or(135, |port| port.parse().expect("a port")));
+    let (objects, status) = client
+        .exec_query_async("SELECT Name FROM Win32_Service")
+        .await
+        .expect("ExecQueryAsync")
+        .finish()
+        .await
+        .expect("results");
+    assert!(objects.len() > 10, "{} services", objects.len());
+    assert_eq!(status.status, ironwmi_tokio::pdu::WbemStatus::WBEM_S_NO_ERROR);
+
+    let error = client
+        .call_async(
+            ironwmi_tokio::pdu::AsyncCall::GetObject {
+                path: "Win32_Service.Name=\"NoSuchService\"",
+            },
+            0,
+        )
+        .await
+        .expect("GetObjectAsync starts")
+        .finish()
+        .await
+        .expect_err("no such service");
+    assert!(not_found(&error), "{error}");
+    client.close().await.expect("close");
+}

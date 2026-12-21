@@ -210,6 +210,20 @@ their `__DERIVATION`. Every `IWbemServices` also implements `IWbemRefreshingServ
 repository defines are refreshed by one `IWbemRemoteRefresher` per refresher id (exported again for each answer,
 so that releasing one reference keeps the others), and the others are `WBEM_REFRESH_TYPE_NON_HIPERF`.
 
+Asynchronous calls ([MS-WMI] 3.1.1.1.3) turn the roles around: the client hosts an `IWbemObjectSink` and the
+server calls it. `ironwmi-tokio`'s `async-calls` feature runs an ironmsrpc-server `DcomServer` on the client (an
+object resolver and exporter on one port, no authenticator) and exports each sink there, its OBJREF's
+`saResAddr` naming that address and port; the `*Async` request carries the OBJREF, and the sink forwards
+`Indicate` and `SetStatus` to the `AsyncOperation` through a channel. The test server's `*Async` methods compute
+their result as the synchronous ones and a spawned task calls the sink back with ironmsrpc-tokio's `RpcClient`
+(`ResolveOxid2` on the named resolver, then the sink's IPID on the exporter, unauthenticated, and
+`RemRelease`). Windows calls back as its machine account first, which the client cannot accept, and without
+authentication only when its registry allows it. It also ignores the port in `saResAddr` and resolves on 135,
+the resolver's well-known endpoint ([MS-DCOM] 3.2.4.1.2.2): a client on Windows, where RPCSS holds 135, cannot
+host sinks for a Windows server, and a live check from the lab (all Windows) ended in `RPC_S_SERVER_UNAVAILABLE`.
+A proxy inspects the `*Async` calls as their synchronous forms (same leading parameters), so the class and
+read-only policies apply to them; `CancelAsyncCall` names no target.
+
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
 
 ## Gateway and browser

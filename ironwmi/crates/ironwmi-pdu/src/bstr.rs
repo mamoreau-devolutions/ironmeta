@@ -41,6 +41,16 @@ impl Bstr {
         e.write_value(&Some(self.blob()?))
     }
 
+    /// Reads a top-level `BSTR` that may be NULL.
+    pub fn read_optional(d: &mut NdrDecoder<'_>) -> DecodeResult<Option<String>> {
+        let blob: Option<FlaggedWordBlob> = d.read_value()?;
+        Ok(blob.map(|b| {
+            char::decode_utf16(b.as_data)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect()
+        }))
+    }
+
     /// Reads a top-level `BSTR`; a NULL `BSTR` reads as an empty string.
     pub fn read(d: &mut NdrDecoder<'_>) -> DecodeResult<Self> {
         let blob: Option<FlaggedWordBlob> = d.read_value()?;

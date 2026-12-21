@@ -164,6 +164,7 @@ pub fn wmi_dcom_server(repository: Arc<Mutex<Repository>>) -> Arc<DcomServer> {
             dcom: Weak::clone(dcom),
             repository,
             refreshers: Arc::default(),
+            operations: Arc::default(),
         };
         vec![ComClass::new(
             CLSID_WBEM_LEVEL1_LOGIN,
@@ -180,6 +181,8 @@ struct Context {
     repository: Arc<Mutex<Repository>>,
     /// The remote refreshers, by refresher id (`m_guidRefresherId`).
     refreshers: Arc<Mutex<HashMap<Uuid, Arc<RemoteRefresher>>>>,
+    /// The asynchronous operations in progress, by the IPID of their sink: whether they were cancelled.
+    operations: Arc<Mutex<HashMap<Uuid, bool>>>,
 }
 
 impl Context {
@@ -300,6 +303,9 @@ impl ComObject for Services {
         }
         if iid != IID_IWBEM_SERVICES {
             return Err(status::NCA_S_OP_RNG_ERROR);
+        }
+        if let Some(result) = self.asynchronous(opnum, params, results) {
+            return result;
         }
         let text = |params: &mut NdrDecoder<'_>| Bstr::read(params).map(|b| b.0).map_err(bad);
         let header = |params: &mut NdrDecoder<'_>| -> Result<i32, u32> {
@@ -1756,6 +1762,319 @@ fn class_to_cim_xml(class: &ClassType) -> String {
     }
     xml.push_str("</CLASS>");
     xml
+}
+
+/// What an asynchronous operation delivers to its sink.
+enum Delivery {
+    /// These objects, then the final status.
+    Objects(Vec<EncodingUnit>),
+    /// The events of a notification query, as they are raised, until the operation is cancelled.
+    Events(Source),
+}
+
+impl Services {
+    /// The asynchronous calls ([MS-WMI] 3.1.1.1.3): `None` for another opnum. The operation runs at once, as
+    /// its synchronous form; a task then delivers its results to the client's sink (`Indicate`) and its status
+    /// (`SetStatus`), calling the sink back through the object resolver its OBJREF names, without
+    /// authentication.
+    fn asynchronous(
+        &self,
+        opnum: u16,
+        params: &mut NdrDecoder<'_>,
+        results: &mut NdrEncoder,
+    ) -> Option<Result<(), u32>> {
+        use ironwmi_pdu::{
+            OPNUM_CANCEL_ASYNC_CALL, OPNUM_CREATE_CLASS_ENUM_ASYNC, OPNUM_CREATE_INSTANCE_ENUM_ASYNC,
+            OPNUM_DELETE_CLASS_ASYNC, OPNUM_DELETE_INSTANCE_ASYNC, OPNUM_EXEC_METHOD_ASYNC,
+            OPNUM_EXEC_NOTIFICATION_QUERY_ASYNC, OPNUM_EXEC_QUERY_ASYNC, OPNUM_GET_OBJECT_ASYNC, OPNUM_PUT_CLASS_ASYNC,
+            OPNUM_PUT_INSTANCE_ASYNC,
+        };
+        let asynchronous = [
+            OPNUM_GET_OBJECT_ASYNC,
+            OPNUM_PUT_CLASS_ASYNC,
+            OPNUM_DELETE_CLASS_ASYNC,
+            OPNUM_CREATE_CLASS_ENUM_ASYNC,
+            OPNUM_PUT_INSTANCE_ASYNC,
+            OPNUM_DELETE_INSTANCE_ASYNC,
+            OPNUM_CREATE_INSTANCE_ENUM_ASYNC,
+            OPNUM_EXEC_QUERY_ASYNC,
+            OPNUM_EXEC_NOTIFICATION_QUERY_ASYNC,
+            OPNUM_EXEC_METHOD_ASYNC,
+        ];
+        if opnum == OPNUM_CANCEL_ASYNC_CALL {
+            return Some(self.cancel(params, results));
+        }
+        if !asynchronous.contains(&opnum) {
+            return None;
+        }
+        Some((|| {
+            let text = |params: &mut NdrDecoder<'_>| Bstr::read(params).map(|b| b.0).map_err(bad);
+            let header = |params: &mut NdrDecoder<'_>| -> Result<i32, u32> {
+                let flags = params.read_i32().map_err(bad)?;
+                let _context: Option<MInterfacePointer> = params.read_value().map_err(bad)?;
+                Ok(flags)
+            };
+            let objects =
+                |result: WbemResult<Option<EncodingUnit>>| result.map(|o| Delivery::Objects(o.into_iter().collect()));
+            let done = |result: WbemResult<()>| result.map(|()| Delivery::Objects(Vec::new()));
+            let listed = |source: Source| match source {
+                Source::Objects { objects, .. } => Delivery::Objects(objects),
+                events @ Source::Events { .. } => Delivery::Events(events),
+            };
+            let delivery = match opnum {
+                OPNUM_GET_OBJECT_ASYNC => {
+                    let path = text(params)?;
+                    header(params)?;
+                    objects(self.get_object(&path))
+                }
+                OPNUM_PUT_CLASS_ASYNC | OPNUM_PUT_INSTANCE_ASYNC => {
+                    let object: Option<MInterfacePointer> = params.read_value().map_err(bad)?;
+                    let flags = header(params)?;
+                    done(if opnum == OPNUM_PUT_CLASS_ASYNC {
+                        self.put_class(object.as_ref(), flags)
+                    } else {
+                        self.put_instance(object.as_ref(), flags)
+                    })
+                }
+                OPNUM_DELETE_CLASS_ASYNC | OPNUM_DELETE_INSTANCE_ASYNC => {
+                    let path = text(params)?;
+                    header(params)?;
+                    done(if opnum == OPNUM_DELETE_CLASS_ASYNC {
+                        self.delete_class(&path)
+                    } else {
+                        self.delete_instance(&path)
+                    })
+                }
+                OPNUM_CREATE_CLASS_ENUM_ASYNC => {
+                    let superclass = text(params)?;
+                    let flags = header(params)?;
+                    self.classes(&superclass, flags).map(listed)
+                }
+                OPNUM_CREATE_INSTANCE_ENUM_ASYNC => {
+                    let class = text(params)?;
+                    let flags = header(params)?;
+                    Ok(listed(self.instances(&class, flags)))
+                }
+                OPNUM_EXEC_METHOD_ASYNC => {
+                    let path = text(params)?;
+                    let method = text(params)?;
+                    header(params)?;
+                    let input: Option<MInterfacePointer> = params.read_value().map_err(bad)?;
+                    objects(self.exec_method(&path, &method, input.as_ref()))
+                }
+                _ => {
+                    let language = text(params)?;
+                    let query = text(params)?;
+                    header(params)?;
+                    if !language.eq_ignore_ascii_case("WQL") {
+                        Err(wbem(WbemStatus::WBEM_E_INVALID_QUERY_TYPE))
+                    } else if opnum == OPNUM_EXEC_QUERY_ASYNC {
+                        self.query(&query).map(|objects| Delivery::Objects(objects.into()))
+                    } else {
+                        self.notification_query(&query).map(listed)
+                    }
+                }
+            };
+            let sink = ironwmi_pdu::read_sink(params).map_err(bad)?;
+            // The operation starts: the call succeeds and the outcome, a failure too, goes to the sink.
+            let std = *sink.std().ok_or(wbem(WbemStatus::WBEM_E_INVALID_PARAMETER))?;
+            let Some(resolver) = callback_resolver(&sink) else {
+                results.write_u32(wbem(WbemStatus::WBEM_E_INVALID_PARAMETER));
+                return Ok(());
+            };
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                results.write_u32(wbem(WbemStatus::WBEM_E_FAILED));
+                return Ok(());
+            };
+            self.context
+                .operations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(std.ipid, false);
+            runtime.spawn(deliver(self.context.clone(), sink, std.ipid, resolver, delivery));
+            results.write_u32(0);
+            Ok(())
+        })())
+    }
+
+    /// `CancelAsyncCall`: no more deliveries for the operation of the sink; it ends with
+    /// `WBEM_E_CALL_CANCELLED`.
+    fn cancel(&self, params: &mut NdrDecoder<'_>, results: &mut NdrEncoder) -> Result<(), u32> {
+        let sink = ironwmi_pdu::read_sink(params).map_err(bad)?;
+        let ipid = sink.std().map(|std| std.ipid);
+        let mut operations = self.context.operations.lock().unwrap_or_else(PoisonError::into_inner);
+        match ipid.and_then(|ipid| operations.get_mut(&ipid)) {
+            Some(cancelled) => {
+                *cancelled = true;
+                results.write_u32(0);
+            }
+            None => results.write_u32(wbem(WbemStatus::WBEM_E_INVALID_PARAMETER)),
+        }
+        Ok(())
+    }
+}
+
+/// The object resolver a sink's OBJREF names (`saResAddr`, `host[port]` over TCP).
+fn callback_resolver(sink: &ObjRef) -> Option<(String, u16)> {
+    let ironmsrpc_dcom::ObjRefKind::Standard { resolver_address, .. } = &sink.kind else {
+        return None;
+    };
+    let binding = resolver_address.tcp_binding()?;
+    Some((
+        binding.network_address.split('[').next()?.to_owned(),
+        binding.tcp_port().unwrap_or(135),
+    ))
+}
+
+/// Delivers the outcome of an asynchronous operation to its sink, then releases it.
+async fn deliver(
+    context: Context,
+    sink: ObjRef,
+    ipid: Uuid,
+    (host, port): (String, u16),
+    delivery: WbemResult<Delivery>,
+) {
+    if let Err(error) = deliver_to(&context, &sink, ipid, (&host, port), delivery).await {
+        tracing::debug!(%error, "delivering to a sink");
+    }
+    context
+        .operations
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&ipid);
+}
+
+async fn deliver_to(
+    context: &Context,
+    sink: &ObjRef,
+    ipid: Uuid,
+    (host, port): (&str, u16),
+    delivery: WbemResult<Delivery>,
+) -> Result<(), String> {
+    use ironmsrpc_dcom::exporter::{OPNUM_RESOLVE_OXID2, ResolveOxid2Request, ResolveOxid2Response};
+    use ironmsrpc_dcom::remunknown::{OPNUM_REM_RELEASE, rem_release_stub};
+    use ironmsrpc_dcom::{IOBJECT_EXPORTER, IREM_UNKNOWN2, RemInterfaceRef};
+    use ironmsrpc_pdu::SyntaxId;
+    use ironmsrpc_tokio::RpcClient;
+    use ironmsrpc_tokio::connector::{BindConfig, Binder};
+    use ironmsrpc_tokio::dcom::orpc_this;
+    use ironwmi_pdu::{IID_IWBEM_OBJECT_SINK, Indicate, OPNUM_INDICATE, OPNUM_SET_STATUS, SetStatus, decode_status};
+
+    fn text(error: impl core::fmt::Display) -> String {
+        error.to_string()
+    }
+    let cancelled = || {
+        context
+            .operations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&ipid)
+            .copied()
+            .unwrap_or(true)
+    };
+    let std = *sink.std().ok_or("not a standard OBJREF")?;
+    // Windows calls back as its machine account, then without authentication; this server only does the latter.
+    let binder = |interfaces| Binder::new(BindConfig::new(interfaces).with_ndr64(false)).map_err(text);
+    let resolver = RpcClient::connect_tcp(host, port, binder(vec![IOBJECT_EXPORTER])?)
+        .await
+        .map_err(text)?;
+    let syntax = resolver.context(&IOBJECT_EXPORTER).map_err(text)?.syntax;
+    let request = ResolveOxid2Request::new(std.oxid).to_stub(syntax).map_err(text)?;
+    let response = resolver
+        .call(&IOBJECT_EXPORTER, OPNUM_RESOLVE_OXID2, None, &request)
+        .await
+        .map_err(text)?;
+    let resolved = ResolveOxid2Response::from_stub(syntax, &response).map_err(text)?;
+    if resolved.status != 0 {
+        return Err(format!("ResolveOxid2 failed: {:#010x}", resolved.status));
+    }
+    let exporter_port = resolved
+        .bindings
+        .tcp_binding()
+        .and_then(|binding| binding.tcp_port())
+        .ok_or("the sink's exporter has no TCP binding")?;
+    let interface = SyntaxId::new(IID_IWBEM_OBJECT_SINK, 0, 0);
+    let exporter = RpcClient::connect_tcp(host, exporter_port, binder(vec![IREM_UNKNOWN2, interface])?)
+        .await
+        .map_err(text)?;
+    let call = |opnum: u16, stub: Vec<u8>| {
+        let exporter = &exporter;
+        async move {
+            let response = exporter
+                .call(&interface, opnum, Some(std.ipid), &stub)
+                .await
+                .map_err(text)?;
+            let status = decode_status(&response).map_err(text)?;
+            if status.is_error() {
+                return Err(format!("the sink answered {status}"));
+            }
+            Ok::<_, String>(())
+        }
+    };
+    let indicate = |objects: Vec<EncodingUnit>| async {
+        call(
+            OPNUM_INDICATE,
+            Indicate { objects }.request(&orpc_this()).map_err(text)?,
+        )
+        .await
+    };
+    let status = match delivery {
+        Ok(Delivery::Objects(objects)) => {
+            for batch in objects.chunks(16) {
+                if cancelled() {
+                    break;
+                }
+                indicate(batch.to_vec()).await?;
+            }
+            if cancelled() {
+                WbemStatus::WBEM_E_CALL_CANCELLED
+            } else {
+                WbemStatus::WBEM_S_NO_ERROR
+            }
+        }
+        Ok(Delivery::Events(mut source)) => {
+            while !cancelled() {
+                let taken = context.take(&mut source, 16);
+                if taken.objects.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                } else {
+                    indicate(taken.objects).await?;
+                }
+            }
+            WbemStatus::WBEM_E_CALL_CANCELLED
+        }
+        Err(status) => WbemStatus(status),
+    };
+    // The operation is over: it can no longer be cancelled.
+    context
+        .operations
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&ipid);
+    call(
+        OPNUM_SET_STATUS,
+        SetStatus::complete(status).request(&orpc_this()).map_err(text)?,
+    )
+    .await?;
+    let release = rem_release_stub(
+        &orpc_this(),
+        &[RemInterfaceRef {
+            ipid: std.ipid,
+            public_refs: std.public_refs,
+            private_refs: 0,
+        }],
+    )
+    .map_err(text)?;
+    exporter
+        .call(
+            &IREM_UNKNOWN2,
+            OPNUM_REM_RELEASE,
+            Some(resolved.ipid_rem_unknown),
+            &release,
+        )
+        .await
+        .map_err(text)?;
+    Ok(())
 }
 
 #[cfg(test)]

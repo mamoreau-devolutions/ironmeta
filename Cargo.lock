@@ -2166,6 +2166,7 @@ dependencies = [
  "ironmsrpc-ndr",
  "ironmsrpc-pdu",
  "ironmsrpc-server",
+ "ironmsrpc-tokio",
  "ironwmi-pdu",
  "ironwmi-winrm",
  "ironwmi-wmio",
@@ -2184,6 +2185,7 @@ name = "ironwmi-tokio"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "ironmsrpc-server",
  "ironmsrpc-tokio",
  "ironwmi-connector",
  "ironwmi-pdu",

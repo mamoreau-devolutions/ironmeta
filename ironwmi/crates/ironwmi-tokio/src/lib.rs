@@ -1,9 +1,13 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(feature = "async-calls")]
+mod callback;
 mod client;
 mod error;
 mod refresher;
 
+#[cfg(feature = "async-calls")]
+pub use callback::{AsyncOperation, SinkEvent};
 pub use client::{EventSubscription, PendingCall, QueryResults, WmiClient};
 pub use error::{Error, Result};
 pub use ironmsrpc_tokio::connector::{AuthPackage, Credentials};

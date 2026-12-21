@@ -23,6 +23,8 @@ winrm = ["dep:ironwmi-wsman", "dep:ironwmi-winrm"]
 winrm-tls = ["winrm", "dep:rustls", "dep:tokio-rustls"]
 # CredSSP authentication for WinRM (credential delegation), over a rustls TLS session.
 winrm-credssp = ["winrm", "dep:rustls", "dep:aws-lc-rs"]
+# Asynchronous WMI calls: a callback server hosting the IWbemObjectSink of each call.
+async-calls = ["dep:ironmsrpc-server", "tokio/sync"]
 
 [dependencies]
 ironwmi-connector = { workspace = true } # public
@@ -34,6 +36,7 @@ ironwmi-wsman = { workspace = true, optional = true } # public
 # The HTTP security context shared with the runtime-agnostic client.
 ironwmi-winrm = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt"] }
+ironmsrpc-server = { workspace = true, features = ["tokio"], optional = true }
 rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"], optional = true } # public
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"], optional = true }
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"], optional = true }

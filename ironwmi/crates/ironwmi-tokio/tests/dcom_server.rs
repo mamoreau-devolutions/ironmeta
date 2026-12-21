@@ -742,3 +742,118 @@ async fn refresher() {
     assert_eq!(refresher.refresh().await.expect("refresh").len(), 2);
     refresher.close().await.expect("close");
 }
+
+/// Asynchronous calls: the server calls back a sink the client hosts with the results and the final status.
+#[cfg(feature = "async-calls")]
+#[tokio::test]
+async fn asynchronous_calls() {
+    use ironwmi_tokio::SinkEvent;
+    use ironwmi_tokio::pdu::AsyncCall;
+
+    let server = server().await;
+    let mut client = connect(&server, NAMESPACE).await.expect("login");
+    client.set_callback_address(std::net::Ipv4Addr::LOCALHOST.into());
+
+    let (objects, status) = client
+        .exec_query_async("SELECT * FROM Win32_Process")
+        .await
+        .expect("ExecQueryAsync")
+        .finish()
+        .await
+        .expect("results");
+    assert_eq!(objects.len(), 25, "delivered in batches");
+    assert_eq!(status.status, WbemStatus::WBEM_S_NO_ERROR);
+    assert!(client.callback_address().is_some());
+
+    // A failure comes as the final status, not as the call's result.
+    let error = client
+        .call_async(
+            AsyncCall::GetObject {
+                path: "Win32_Process.Handle=\"9\"",
+            },
+            0,
+        )
+        .await
+        .expect("GetObjectAsync starts")
+        .finish()
+        .await
+        .expect_err("no such instance");
+    assert_eq!(error.status(), Some(WbemStatus::WBEM_E_NOT_FOUND));
+
+    let (objects, _) = client
+        .call_async(AsyncCall::GetObject { path: "Win32_Process" }, 0)
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert!(objects[0].object.as_class().is_some());
+    let (objects, _) = client
+        .call_async(AsyncCall::CreateInstanceEnum { class: "Win32_Process" }, 0)
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(objects.len(), 25);
+    let (output, _) = client
+        .call_async(
+            AsyncCall::ExecMethod {
+                path: "Win32_Process.Handle=\"1003\"",
+                method: "GetOwner",
+                input: None,
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    let output = output[0].object.as_instance().expect("output parameters");
+    assert_eq!(output.get("User"), Some(&CimValue::String("owner-of-p3.exe".into())));
+    let (objects, _) = client
+        .call_async(
+            AsyncCall::DeleteInstance {
+                path: "Win32_Process.Handle=\"1000\"",
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert!(objects.is_empty());
+    assert_eq!(client.instances("Win32_Process").await.unwrap().len(), 24);
+
+    // Events come until the call is cancelled.
+    let mut events = client
+        .call_async(
+            AsyncCall::ExecNotificationQuery {
+                query: "SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'",
+            },
+            0,
+        )
+        .await
+        .expect("ExecNotificationQueryAsync");
+    server.repository().lock().unwrap().raise_event(
+        NAMESPACE,
+        Instance::new("__InstanceCreationEvent", "")
+            .with("TargetInstance", Value::Instance(process("started.exe", 5000))),
+    );
+    let Some(SinkEvent::Objects(delivered)) = events.next().await else {
+        panic!("no event");
+    };
+    assert_eq!(delivered.len(), 1);
+    events.cancel().await.expect("CancelAsyncCall");
+    let Some(SinkEvent::Done(status)) = events.next().await else {
+        panic!("no final status");
+    };
+    assert_eq!(status.status, WbemStatus::WBEM_E_CALL_CANCELLED);
+    assert!(events.next().await.is_none());
+    // A sink that is not in use: nothing to cancel.
+    assert!(events.cancel().await.is_err());
+
+    client.close().await.expect("close");
+}
