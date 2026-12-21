@@ -135,6 +135,18 @@ pub struct LoginRequest {
     pub credentials: LoginCredentials,
 }
 
+/// Decides on the logins of one connection, keeping state between the rounds of an SSPI exchange (answer
+/// [`LoginDecision::SspiContinue`] until done). See [`Handler::authenticator`](crate::Handler::authenticator).
+pub trait Authenticator {
+    fn authenticate(&mut self, request: &LoginRequest) -> LoginDecision;
+}
+
+impl<F: FnMut(&LoginRequest) -> LoginDecision> Authenticator for F {
+    fn authenticate(&mut self, request: &LoginRequest) -> LoginDecision {
+        self(request)
+    }
+}
+
 /// The answer to a [`LoginRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginDecision {

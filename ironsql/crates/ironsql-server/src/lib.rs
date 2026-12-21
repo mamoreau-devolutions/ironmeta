@@ -9,8 +9,8 @@ pub mod response;
 mod server;
 
 pub use acceptor::{
-    AcceptorConfig, LoginCredentials, LoginDecision, LoginInfo, LoginRequest, NegotiatedEncryption, ServerAcceptor,
-    ServerEncryption,
+    AcceptorConfig, Authenticator, LoginCredentials, LoginDecision, LoginInfo, LoginRequest, NegotiatedEncryption,
+    ServerAcceptor, ServerEncryption,
 };
 pub use error::{Error, Result};
 pub use ironsql_pdu as pdu;

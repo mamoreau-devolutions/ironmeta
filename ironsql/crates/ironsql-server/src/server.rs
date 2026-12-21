@@ -21,7 +21,9 @@ use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
-use crate::acceptor::{AcceptorConfig, LoginDecision, LoginInfo, LoginRequest, Message, ServerAcceptor, Step};
+use crate::acceptor::{
+    AcceptorConfig, Authenticator, LoginDecision, LoginInfo, LoginRequest, Message, ServerAcceptor, Step,
+};
 use crate::framing::{Conn, Incoming, PacketWriter, read_message};
 use crate::request::{BulkLoad, Request};
 use crate::response::{Reply, ResponseWriter, Scope, message_with};
@@ -350,6 +352,12 @@ pub trait Handler: Send + Sync + 'static {
         LoginDecision::Accept
     }
 
+    /// An authenticator for one connection, when logins need state between rounds (an SSPI exchange: NTLM,
+    /// Kerberos, SPNEGO). When there is one, it decides the connection's login instead of [`Handler::login`].
+    fn authenticator(&self) -> Option<Box<dyn Authenticator + Send>> {
+        None
+    }
+
     /// Answers a query.
     fn query(&self, session: &mut Session, query: Query) -> impl Future<Output = Vec<Reply>> + Send;
 
@@ -490,6 +498,7 @@ async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: Arc<H
         acceptor_config.encryption = crate::ServerEncryption::NotSupported;
     }
     let mut acceptor = ServerAcceptor::new(acceptor_config, strict);
+    let mut authenticator = handler.authenticator();
     let mut writer = PacketWriter::new(4096);
     let mut input = None;
     let info = loop {
@@ -511,7 +520,13 @@ async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: Arc<H
                 };
                 conn = Conn::Plain(ironsql_tls::server::into_plain(*tls)?);
             }
-            Step::Authenticate(request) => acceptor.decide(handler.login(&request))?,
+            Step::Authenticate(request) => {
+                let decision = match authenticator.as_mut() {
+                    Some(authenticator) => authenticator.authenticate(&request),
+                    None => handler.login(&request),
+                };
+                acceptor.decide(decision)?;
+            }
             Step::Close => {
                 let _ = conn.shutdown().await;
                 return Ok(());

@@ -6,6 +6,8 @@ it, without a SQL Server.
 - `ServerAcceptor`: the server side of the connection sequence, sans I/O. PRELOGIN and the encryption table,
   TLS (wrapped in PRELOGIN for TDS 7.x, or first for TDS 8.0 strict), login-only encryption, LOGIN7 with SQL
   Server logins, access tokens, federated authentication (FEDAUTHINFO, then FEDAUTH_TOKEN) and SSPI rounds, routing.
+  `Handler::authenticator` gives each connection an `Authenticator` that keeps state between SSPI rounds (an
+  NTLM or SPNEGO acceptor, say); the server ships none, so it stays free of a security library.
 - `ResponseWriter`: turns `Reply` values (result sets, row counts, errors, messages, output parameters,
   ENVCHANGEs, raw tokens) into a token stream, with the DONE/DONEINPROC/DONEPROC flags clients rely on.
 - `Server`: a Tokio server that answers requests with a `Handler`. It handles transactions (transaction manager

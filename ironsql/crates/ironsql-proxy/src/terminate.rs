@@ -69,15 +69,7 @@ impl core::fmt::Debug for TerminateConfig {
 
 /// Decides on a client's login to the proxy: SQL Server credentials it checks, an SSPI exchange it runs (answer
 /// `SspiContinue` until done), or an access token it validates.
-pub trait Authenticator {
-    fn authenticate(&mut self, request: &LoginRequest) -> LoginDecision;
-}
-
-impl<F: FnMut(&LoginRequest) -> LoginDecision> Authenticator for F {
-    fn authenticate(&mut self, request: &LoginRequest) -> LoginDecision {
-        self(request)
-    }
-}
+pub use ironsql_server::Authenticator;
 
 /// Serves one client: authenticates it with `authenticator`, logs in to `config.upstream` (dialed here) with the
 /// configured credentials, then relays its requests through `filter`. Returns the filter.

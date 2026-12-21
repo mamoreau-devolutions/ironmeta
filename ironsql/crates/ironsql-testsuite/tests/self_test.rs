@@ -13,13 +13,14 @@ use ironsql_server::pdu::rpc::{ParamStatus, RpcParam};
 use ironsql_server::pdu::token::{ColumnFlags, EnvChange, ReturnValue, ReturnValueStatus, RoutingInfo};
 use ironsql_server::pdu::types::param_type_info;
 use ironsql_server::{
-    BulkLoad, Handler, LoginCredentials, LoginDecision, LoginRequest, Procedure, Query, QuerySource, Reply, Server,
-    ServerConfig, ServerEncryption, ServerHandle, ServerTlsConfig, Session, message_with,
+    Authenticator, BulkLoad, Handler, LoginCredentials, LoginDecision, LoginRequest, Procedure, Query, QuerySource,
+    Reply, Server, ServerConfig, ServerEncryption, ServerHandle, ServerTlsConfig, Session, message_with,
 };
-use ironsql_tokio::connector::ConnectorError;
+use ironsql_tokio::connector::{ConnectorError, sspi};
 use ironsql_tokio::{
     Client, Config, Credentials, Date, DateTime2, DateTimeOffset, Decimal, EncryptionMode, Error, Guid, IsolationLevel,
-    NegotiatedEncryption, Pool, PoolOptions, ProcId, QueryNotification, RpcCall, RpcProc, SqlValue, Time, ToSql,
+    NegotiatedEncryption, Pool, PoolOptions, ProcId, QueryNotification, RpcCall, RpcProc, SqlValue, SspiBackend,
+    SspiCredentials, SspiPackage, Time, ToSql,
 };
 use picky::hash::HashAlgorithm;
 use picky::key::{EcCurve, PrivateKey};
@@ -40,7 +41,10 @@ struct Mock {
     procedure: Option<Box<ProcedureFn>>,
     login: Option<Box<LoginFn>>,
     bulk: Option<Arc<Mutex<Vec<BulkLoad>>>>,
+    authenticator: Option<AuthenticatorFn>,
 }
+
+type AuthenticatorFn = Box<dyn Fn() -> Box<dyn Authenticator + Send> + Send + Sync>;
 
 impl Mock {
     fn new(query: impl Fn(&mut Session, &Query) -> Vec<Reply> + Send + Sync + 'static) -> Self {
@@ -49,6 +53,7 @@ impl Mock {
             procedure: None,
             login: None,
             bulk: None,
+            authenticator: None,
         }
     }
 
@@ -67,6 +72,10 @@ impl Handler for Mock {
             LoginCredentials::SqlServer { password, .. } if password == PASSWORD => LoginDecision::Accept,
             _ => LoginDecision::Reject(message_with(18456, 14, "Login failed for user.")),
         }
+    }
+
+    fn authenticator(&self) -> Option<Box<dyn Authenticator + Send>> {
+        self.authenticator.as_ref().map(|new| new())
     }
 
     async fn query(&self, session: &mut Session, query: Query) -> Vec<Reply> {
@@ -1637,4 +1646,320 @@ async fn mars_sessions() {
         drop(first);
         assert_eq!(scalar_i32(&mut third, "SPID").await, spid);
     }
+}
+
+/// The server side of NTLM, alone (a token that starts with `NTLMSSP`) or in SPNEGO, on sspi-rs, for one
+/// connection: records the users it authenticates.
+struct NtlmAcceptor {
+    context: Option<Context>,
+    users: Arc<Mutex<Vec<String>>>,
+}
+
+enum Context {
+    Ntlm(Box<(sspi::Ntlm, <sspi::Ntlm as sspi::SspiImpl>::CredentialsHandle)>),
+    Negotiate(Box<(sspi::Negotiate, <sspi::Negotiate as sspi::SspiImpl>::CredentialsHandle)>),
+}
+
+/// The test user, with and without its domain: sspi-rs's SPNEGO server matches both exactly.
+fn identities() -> Vec<sspi::AuthIdentity> {
+    [None, Some("EXAMPLE")]
+        .into_iter()
+        .map(|domain| sspi::AuthIdentity {
+            username: sspi::Username::new("alice", domain).unwrap(),
+            password: String::from(PASSWORD).into(),
+        })
+        .collect()
+}
+
+fn inbound<S: sspi::Sspi>(context: &mut S, auth_data: &S::AuthenticationData) -> S::CredentialsHandle {
+    context
+        .acquire_credentials_handle()
+        .with_credential_use(sspi::CredentialUse::Inbound)
+        .with_auth_data(auth_data)
+        .execute(context)
+        .unwrap()
+        .credentials_handle
+}
+
+/// One `AcceptSecurityContext` round: the status and the token to send.
+fn accept<S>(
+    context: &mut S,
+    handle: &mut S::CredentialsHandle,
+    token: &[u8],
+) -> sspi::Result<(sspi::SecurityStatus, Vec<u8>)>
+where
+    S: sspi::Sspi + sspi::SspiImpl,
+{
+    let mut input = [sspi::SecurityBuffer::new(token.to_vec(), sspi::BufferType::Token)];
+    let mut output = [sspi::SecurityBuffer::new(Vec::new(), sspi::BufferType::Token)];
+    let builder = context
+        .accept_security_context()
+        .with_credentials_handle(handle)
+        .with_context_requirements(sspi::ServerRequestFlags::ALLOCATE_MEMORY)
+        .with_target_data_representation(sspi::DataRepresentation::Native)
+        .with_input(&mut input)
+        .with_output(&mut output);
+    let mut status = context
+        .accept_security_context_impl(builder)?
+        .resolve_to_result()?
+        .status;
+    if matches!(
+        status,
+        sspi::SecurityStatus::CompleteAndContinue | sspi::SecurityStatus::CompleteNeeded
+    ) {
+        let completed = context.complete_auth_token(&mut output)?;
+        status = if status == sspi::SecurityStatus::CompleteAndContinue {
+            sspi::SecurityStatus::ContinueNeeded
+        } else {
+            completed
+        };
+    }
+    Ok((status, core::mem::take(&mut output[0].buffer)))
+}
+
+impl NtlmAcceptor {
+    fn new(users: Arc<Mutex<Vec<String>>>) -> Self {
+        Self { context: None, users }
+    }
+
+    fn step(&mut self, token: &[u8]) -> sspi::Result<(sspi::SecurityStatus, Vec<u8>)> {
+        use sspi::Sspi as _;
+
+        let context = self.context.get_or_insert_with(|| {
+            let ntlm_config = || sspi::ntlm::NtlmConfig::new(String::from("SQLTEST"));
+            if token.starts_with(b"NTLMSSP\0") {
+                let mut ntlm = sspi::Ntlm::with_config(ntlm_config());
+                let handle = inbound(&mut ntlm, &identities().remove(0));
+                Context::Ntlm(Box::new((ntlm, handle)))
+            } else {
+                let config = sspi::NegotiateConfig::new(
+                    Box::new(ntlm_config()),
+                    Some(String::from("ntlm,!kerberos")),
+                    String::from("SQLTEST"),
+                );
+                let mut negotiate = sspi::Negotiate::new_server(config, identities()).unwrap();
+                let handle = inbound(&mut negotiate, &sspi::Credentials::AuthIdentity(identities().remove(0)));
+                Context::Negotiate(Box::new((negotiate, handle)))
+            }
+        });
+        let (status, token) = match context {
+            Context::Ntlm(ntlm) => {
+                let (ntlm, handle) = &mut **ntlm;
+                accept(ntlm, handle, token)?
+            }
+            Context::Negotiate(negotiate) => {
+                let (negotiate, handle) = &mut **negotiate;
+                accept(negotiate, handle, token)?
+            }
+        };
+        if status == sspi::SecurityStatus::Ok {
+            let names = match context {
+                Context::Ntlm(ntlm) => ntlm.0.query_context_names()?,
+                Context::Negotiate(negotiate) => negotiate.0.query_context_names()?,
+            };
+            self.users
+                .lock()
+                .unwrap()
+                .push(names.username.account_name().to_owned());
+        }
+        Ok((status, token))
+    }
+}
+
+impl Authenticator for NtlmAcceptor {
+    fn authenticate(&mut self, request: &LoginRequest) -> LoginDecision {
+        let LoginCredentials::Sspi(token) = &request.credentials else {
+            return LoginDecision::Reject(message_with(18456, 14, "Login failed: Windows logins only."));
+        };
+        match self.step(token) {
+            Ok((sspi::SecurityStatus::ContinueNeeded, token)) => LoginDecision::SspiContinue(token),
+            Ok((sspi::SecurityStatus::Ok, _)) => LoginDecision::Accept,
+            Ok((status, _)) => LoginDecision::Reject(message_with(18452, 14, format!("Login failed: {status:?}."))),
+            Err(error) => LoginDecision::Reject(message_with(18452, 14, format!("Login failed: {error}."))),
+        }
+    }
+}
+
+/// Windows authentication (sspi-rs NTLM, and Negotiate, which picks NTLM) against the server's NTLM acceptor, in
+/// each encryption mode; a wrong password is refused with 18452.
+#[tokio::test]
+async fn integrated_authentication() {
+    let users = Arc::new(Mutex::new(Vec::new()));
+    let mut handler = numbers();
+    let seen = Arc::clone(&users);
+    handler.authenticator = Some(Box::new(move || Box::new(NtlmAcceptor::new(Arc::clone(&seen)))));
+    let server = start(handler).await;
+    let sspi_config = |package: SspiPackage, username: &str, password: &str, encryption: EncryptionMode| {
+        let mut config = config(&server, encryption);
+        config.credentials = Credentials::Sspi(SspiCredentials {
+            package,
+            backend: SspiBackend::Portable,
+            username: username.to_owned(),
+            password: password.to_owned(),
+            ..SspiCredentials::default()
+        });
+        config
+    };
+
+    for encryption in [EncryptionMode::On, EncryptionMode::Off, EncryptionMode::Strict] {
+        for package in [SspiPackage::Ntlm, SspiPackage::Negotiate] {
+            for username in ["EXAMPLE\\alice", "alice"] {
+                let config = sspi_config(package, username, PASSWORD, encryption);
+                let mut client = Client::connect(config)
+                    .await
+                    .unwrap_or_else(|e| panic!("{package:?} {username} {encryption:?}: {e}"));
+                assert_eq!(scalar_i32(&mut client, "SELECT 3").await, 3);
+                client.close().await.unwrap();
+            }
+        }
+    }
+    assert!(users.lock().unwrap().iter().all(|user| user == "alice"), "{users:?}");
+    assert_eq!(users.lock().unwrap().len(), 12);
+
+    let error = Client::connect(sspi_config(
+        SspiPackage::Ntlm,
+        "EXAMPLE\\alice",
+        "wrong",
+        EncryptionMode::On,
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), Some(18452), "{error}");
+}
+
+/// A table-valued parameter reaches the server whole: its type name and schema, column types and flags, rows with
+/// NULLs; to `sp_executesql` and to a stored procedure.
+#[tokio::test]
+async fn table_valued_parameters() {
+    use ironsql_tokio::pdu::types::DataType;
+    use ironsql_tokio::{ParamValue, RpcParam, TableValuedParameter, TvpColumn, TypeInfo, TypeLength};
+
+    fn summary(params: &[RpcParam]) -> Vec<Reply> {
+        let Some(ParamValue::Table(tvp)) = params.iter().find(|p| p.name == "@list").map(|p| &p.value) else {
+            return vec![Reply::error(206, "no table-valued parameter @list")];
+        };
+        let sum: i32 = tvp
+            .rows
+            .iter()
+            .map(|row| match row[0] {
+                SqlValue::Int(n) => n,
+                _ => 0,
+            })
+            .sum();
+        let nulls = tvp.rows.iter().filter(|row| row[1] == SqlValue::Null).count();
+        let shape = format!(
+            "{}.{} {} columns, nullable {:?}, order {}",
+            tvp.schema,
+            tvp.type_name,
+            tvp.columns.len(),
+            tvp.columns.iter().map(|c| c.nullable).collect::<Vec<_>>(),
+            tvp.order.len()
+        );
+        vec![Reply::rows(
+            &["sum", "nulls", "shape"],
+            vec![vec![
+                SqlValue::Int(sum),
+                SqlValue::Int(i32::try_from(nulls).unwrap()),
+                SqlValue::String(shape),
+            ]],
+        )]
+    }
+
+    let mut handler = Mock::new(|_, query| summary(&query.params));
+    handler.procedure = Some(Box::new(|_, call| summary(&call.params)));
+    let server = start(handler).await;
+    let mut client = connect(&server).await;
+
+    let mut tvp = TableValuedParameter::new(
+        "IdList",
+        vec![
+            TvpColumn {
+                type_info: TypeInfo::new(DataType::IntN, TypeLength::Byte(4)),
+                nullable: false,
+                default: false,
+            },
+            TvpColumn {
+                type_info: TypeInfo {
+                    collation: Some(Default::default()),
+                    ..TypeInfo::new(DataType::NVarChar, TypeLength::UShort(40))
+                },
+                nullable: true,
+                default: false,
+            },
+        ],
+    );
+    tvp.schema = String::from("dbo");
+    tvp.rows = (1..=10)
+        .map(|i| {
+            let label = if i % 3 == 0 {
+                SqlValue::Null
+            } else {
+                SqlValue::String(format!("#{i}"))
+            };
+            vec![SqlValue::Int(i), label]
+        })
+        .collect();
+    let list = RpcParam {
+        name: String::from("@list"),
+        status: Default::default(),
+        value: ParamValue::Table(tvp),
+    };
+
+    let mut statement = RpcCall::new(RpcProc::Id(ProcId::SpExecuteSql));
+    statement.params.push(RpcParam::new("", "SELECT SUM(id) FROM @list"));
+    statement.params.push(RpcParam::new("", "@list dbo.IdList READONLY"));
+    statement.params.push(list.clone());
+    let mut procedure = RpcCall::new(RpcProc::Name("dbo.sum_ids".into()));
+    procedure.params.push(list);
+
+    for call in [statement, procedure] {
+        let rows = client.rpc(call).await.unwrap().into_first_result().await.unwrap();
+        assert_eq!(rows[0].get::<i32>(0).unwrap(), 55);
+        assert_eq!(rows[0].get::<i32>(1).unwrap(), 3);
+        assert_eq!(
+            rows[0].get::<&str>(2).unwrap(),
+            "dbo.IdList 2 columns, nullable [false, true], order 0"
+        );
+    }
+}
+
+/// The `json` and `vector` types (SQL Server 2025): columns of both types, and a vector parameter sent back as is.
+#[tokio::test]
+async fn json_and_vector_types() {
+    use ironsql_tokio::Vector;
+    use ironsql_tokio::pdu::types::VectorElementType;
+
+    let server = start(Mock::new(|_, query| {
+        let json = SqlValue::Json(String::from("{\"a\":1}"));
+        let stored = SqlValue::Vector(Vector {
+            element_type: VectorElementType::Float32,
+            values: vec![1.0, 2.5, -3.0],
+        });
+        let param = query.param("@P1").cloned().unwrap_or(SqlValue::Null);
+        vec![Reply::typed_rows(
+            vec![
+                ("doc", param_type_info(&json)),
+                ("embedding", param_type_info(&stored)),
+                ("echo", param_type_info(&param)),
+            ],
+            vec![vec![json, stored, param]],
+        )]
+    }))
+    .await;
+    let mut client = connect(&server).await;
+    let sent = Vector {
+        element_type: VectorElementType::Float32,
+        values: vec![0.25, 4.0],
+    };
+    let row = client
+        .query("SELECT doc, embedding, @P1", &[&sent])
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get::<&str>(0).unwrap(), "{\"a\":1}");
+    assert_eq!(row.get::<Vector>(1).unwrap().values, vec![1.0, 2.5, -3.0]);
+    assert_eq!(row.get::<Vector>(2).unwrap().values, vec![0.25, 4.0]);
 }
