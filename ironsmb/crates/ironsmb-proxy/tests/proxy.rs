@@ -464,3 +464,106 @@ async fn reoriginate_goes_async_and_cancels() {
     finish(task).await;
     backend.handle.shutdown().await;
 }
+
+/// The lab server of the live tests (`IRONSMB_TEST_SERVER`, `IRONSMB_TEST_SHARE`, `IRONSMB_TEST_USER`,
+/// `IRONSMB_TEST_PASSWORD`, as in ironsmb-testsuite), if set.
+fn live_target() -> Option<(String, String, String, Credentials)> {
+    let server = std::env::var("IRONSMB_TEST_SERVER").ok().filter(|s| !s.is_empty())?;
+    let share = std::env::var("IRONSMB_TEST_SHARE").expect("IRONSMB_TEST_SHARE");
+    let user = std::env::var("IRONSMB_TEST_USER").expect("IRONSMB_TEST_USER");
+    let password = std::env::var("IRONSMB_TEST_PASSWORD").expect("IRONSMB_TEST_PASSWORD");
+    let mut credentials = Credentials::new(&user, &password).with_package(SspiPackage::Ntlm);
+    credentials.backend = ironsmb_tokio::connector::SspiBackend::Portable;
+    let address = if server.contains(':') {
+        server.clone()
+    } else {
+        format!("{server}:445")
+    };
+    Some((address, server, share, credentials))
+}
+
+/// Through the proxy to a real server: relayed as is (signed sessions pass, the policy allows the share), then
+/// terminated, the client authenticating as the proxy's user and the proxy as the lab user over encryption, with a
+/// read-only policy.
+#[tokio::test]
+async fn live_relay_and_termination() {
+    let Some((address, host, share, credentials)) = live_target() else {
+        return;
+    };
+    let resolved = tokio::net::lookup_host(address.as_str()).await.unwrap().next().unwrap();
+    let marker = format!("ironsmb-proxy-{}.txt", std::process::id());
+
+    // Relay: byte for byte, the client's own signed session.
+    let (proxy, task) = relay_proxy(resolved, Policy::new().allow_share(&share)).await;
+    let client = Client::connect(proxy, &host, patient(ClientConfig::default()))
+        .await
+        .unwrap();
+    let session = client.authenticate(&credentials).await.unwrap();
+    let tree = session.tree_connect(&share).await.unwrap();
+    tree.write_file(&marker, b"through the relay").await.unwrap();
+    assert_eq!(tree.read_file(&marker).await.unwrap(), b"through the relay");
+    assert!(
+        tree.list_directory("")
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.file_name == marker)
+    );
+    session.logoff().await.unwrap();
+    drop((tree, client));
+    assert!(finish(task).await.is_some());
+
+    // Termination: the proxy's own encrypted session to the server; this one may only read.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let inbound = Arc::new(inbound());
+    let upstream_credentials = credentials.clone();
+    let upstream_host = host.clone();
+    let upstream_share = share.clone();
+    let task = tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let config = ClientConfig {
+            encryption: ironsmb_tokio::EncryptionMode::Required,
+            ..patient(ClientConfig::default())
+        };
+        let outbound = Client::connect(resolved, &upstream_host, config)
+            .await
+            .unwrap()
+            .authenticate(&upstream_credentials)
+            .await
+            .unwrap();
+        reoriginate(
+            client,
+            outbound,
+            inbound,
+            Policy::new().allow_share(&upstream_share).read_only(),
+        )
+        .await
+        .unwrap()
+    });
+    let session = open_session(proxy, patient(ClientConfig::default()), PROXY_USER, PROXY_PASSWORD)
+        .await
+        .unwrap();
+    let tree = session.tree_connect(&share).await.unwrap();
+    assert_eq!(tree.read_file(&marker).await.unwrap(), b"through the relay");
+    let error = tree.write_file(&marker, b"denied").await.unwrap_err();
+    assert_eq!(status(&error), Some(NtStatus::ACCESS_DENIED), "{error}");
+    session.logoff().await.unwrap();
+    drop(tree);
+    finish(task).await;
+
+    // Clean up directly.
+    let session = Client::connect(resolved, &host, patient(ClientConfig::default()))
+        .await
+        .unwrap()
+        .authenticate(&credentials)
+        .await
+        .unwrap();
+    session
+        .tree_connect(&share)
+        .await
+        .unwrap()
+        .remove_file(&marker)
+        .await
+        .unwrap();
+}
