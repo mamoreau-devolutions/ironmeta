@@ -490,3 +490,28 @@ async fn the_relay_flushes_buffered_streams() {
         .expect("exec");
     assert_eq!(output.stdout, b"buffered\n");
 }
+
+/// A user certificate towards the proxy: the filter checks it with `check_user_certificate` against its CA
+/// (the bare key alone is not accepted), and logs in upstream with its own password.
+#[tokio::test]
+async fn a_user_certificate_to_the_proxy() {
+    let key = common::ed25519();
+    let login = |key: ironssh_tokio::UserKey| async move {
+        let mut config = Config::new(Credentials::private_key("alice", key), HostKeyPolicy::AcceptAny);
+        config.auth_methods = vec![AuthMethodKind::PublicKey];
+        common::connect_through_proxy(config, None, None).await
+    };
+    assert!(login(key.clone()).await.0.is_err());
+    let certificate = common::user_certificate(&key, common::proxy_user_ca(), &["alice"]);
+    let (client, log) = login(key.clone().with_certificate(&certificate).expect("certificate")).await;
+    let client = client.expect("certificate login through the proxy");
+    assert_eq!(client.exec("echo hi").await.expect("exec").stdout, b"hi\n");
+    assert_eq!(log.lock().expect("log").logins, [("alice".to_owned(), "publickey")]);
+    let wrong_principal = common::user_certificate(&key, common::proxy_user_ca(), &["mallory"]);
+    assert!(
+        login(key.with_certificate(&wrong_principal).expect("certificate"))
+            .await
+            .0
+            .is_err()
+    );
+}

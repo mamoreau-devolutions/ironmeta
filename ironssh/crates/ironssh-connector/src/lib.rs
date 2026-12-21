@@ -10,6 +10,7 @@ mod negotiate;
 mod packet;
 mod server;
 mod ssh_config;
+mod user_cert;
 
 pub use client::{AUTH_AGENT_CHANNEL, AUTH_AGENT_REQUEST, ChannelId, ClientConnector, Event, bound_port};
 pub use config::{Algorithms, AuthMethodKind, Config, Credentials, HostKeyPolicy};
@@ -26,4 +27,5 @@ pub use server::{AuthAttempt, ServerConfig, ServerConnector, ServerEvent};
 pub use ssh_config::{HostConfig, MatchContext, SshConfig, SshConfigWarning};
 /// sspi-rs, whose network client types ([`KerberosContext::step_with`]) are part of this API.
 pub use sspi;
+pub use user_cert::{UserCertificateError, check_user_certificate};
 pub use zeroize::Zeroizing;

@@ -18,6 +18,36 @@ use ironssh_tokio::{AuthMethodKind, Client, Config, Credentials, HostKeyPolicy, 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, WriteHalf};
 use tokio::sync::mpsc;
 
+/// The CA whose user certificates for `alice` the test proxy accepts.
+pub(crate) fn proxy_user_ca() -> &'static picky::ssh::SshPrivateKey {
+    static CA: std::sync::OnceLock<picky::ssh::SshPrivateKey> = std::sync::OnceLock::new();
+    CA.get_or_init(|| picky::ssh::SshPrivateKey::generate_ed25519(None, None).expect("key"))
+}
+
+/// An OpenSSH user certificate of `key` for `principals`, signed by `ca`, valid from the epoch to the end
+/// of time, as the line `ssh-keygen -s` writes.
+pub(crate) fn user_certificate(key: &UserKey, ca: &picky::ssh::SshPrivateKey, principals: &[&str]) -> String {
+    use picky::ssh::certificate::{SshCertKeyType, SshCertType, SshCertificateBuilder};
+
+    let public_key: picky::ssh::SshPublicKey = key.authorized_key_line().expect("line").parse().expect("key");
+    let builder = SshCertificateBuilder::init();
+    builder.cert_key_type(SshCertKeyType::SshEd25519V01);
+    builder.key(public_key);
+    builder.cert_type(SshCertType::Client);
+    builder.key_id("test".to_owned());
+    builder.principals(principals.iter().map(|p| (*p).to_owned()).collect());
+    builder.valid_after(0u64);
+    builder.valid_before(u64::MAX);
+    builder.signature_key(ca.clone());
+    builder.build().expect("certificate").to_string().expect("line")
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 pub(crate) fn ed25519() -> UserKey {
     UserKey::from_picky(picky::ssh::SshPrivateKey::generate_ed25519(None, None).expect("key")).expect("key")
 }
@@ -94,7 +124,8 @@ pub(crate) struct ProxyLog {
     pub(crate) recordings: Vec<String>,
 }
 
-/// The test proxy's policy: `alice` / `proxy-pass` (or `alice` with `alice_key`) logs in, and the proxy logs
+/// The test proxy's policy: `alice` / `proxy-pass` (or `alice` with `alice_key`, or with a user certificate
+/// from [`proxy_user_ca`]) logs in, and the proxy logs
 /// in upstream as `user` / `secret` (credential injection). It refuses `exec forbidden`, the `nope`
 /// subsystem, SFTP removals under `/protected`, `direct-tcpip` to `blocked`, and `tcpip-forward` on port 7777, and records everything.
 pub(crate) struct TestFilter {
@@ -117,7 +148,20 @@ impl ProxyFilter for TestFilter {
         let accepted = user == "alice"
             && match attempt {
                 AuthAttempt::Password(password) => password.as_str() == "proxy-pass",
-                AuthAttempt::PublicKey { public_key, .. } => Some(public_key) == self.alice_key.as_ref(),
+                AuthAttempt::PublicKey { public_key, .. } => {
+                    Some(public_key) == self.alice_key.as_ref()
+                        || ironssh_connector::check_user_certificate(
+                            public_key,
+                            user,
+                            &[UserKey::from_picky(proxy_user_ca().clone())
+                                .expect("key")
+                                .public_key_blob()
+                                .to_vec()],
+                            &[],
+                            now(),
+                        )
+                        .is_ok()
+                }
                 AuthAttempt::KeyboardInteractive(answers) => answers == &["proxy-pass"],
                 // The proxy's acceptor verified the ticket and the MIC: any principal of the realm may be alice.
                 AuthAttempt::GssapiWithMic { principal } => principal.contains('@'),

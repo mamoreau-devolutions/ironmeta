@@ -60,6 +60,10 @@ pub struct ServerConfig {
     pub auth_methods: Vec<String>,
     /// Accepted user names and public key blobs (plain keys).
     pub authorized_keys: Vec<(String, Vec<u8>)>,
+    /// CA public key blobs whose user certificates log in as their principals (sshd's `TrustedUserCAKeys`),
+    /// checked with [`check_user_certificate`](crate::check_user_certificate); certificates with critical
+    /// options are refused, since this server honours none.
+    pub trusted_user_ca_keys: Vec<Vec<u8>>,
     /// `gssapi-with-mic` with Kerberos: the service key tickets are checked with.
     pub kerberos: Option<KerberosAcceptorSettings>,
     /// Outside delegate mode, the user names and the Kerberos principals (`user@REALM`, compared without regard
@@ -100,6 +104,7 @@ impl ServerConfig {
             host_key,
             passwords: Vec::new(),
             authorized_keys: Vec::new(),
+            trusted_user_ca_keys: Vec::new(),
             kerberos: None,
             kerberos_principals: Vec::new(),
             direct_tcpip_targets: Vec::new(),
@@ -1086,7 +1091,15 @@ impl ServerConnector {
                     .config
                     .authorized_keys
                     .iter()
-                    .any(|(name, key)| *name == user && key == public_key);
+                    .any(|(name, key)| *name == user && key == public_key)
+                    || crate::check_user_certificate(
+                        public_key,
+                        &user,
+                        &self.config.trusted_user_ca_keys,
+                        &[],
+                        crate::user_cert::unix_now(),
+                    )
+                    .is_ok();
                 let session_id = self.session_id.clone().unwrap_or_default();
                 let verified = authorized
                     && request.signed_data(&session_id).is_ok_and(|data| {

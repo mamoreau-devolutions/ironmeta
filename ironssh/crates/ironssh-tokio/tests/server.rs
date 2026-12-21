@@ -258,6 +258,52 @@ async fn host_keys_after_login() {
     assert_eq!(client.host_keys(), Some(keys));
 }
 
+/// `publickey` with a user certificate: a key the server does not list logs in once a trusted CA certifies
+/// it for the user, and is refused with a certificate for another user or from another CA.
+#[tokio::test]
+async fn publickey_with_a_user_certificate() {
+    let ca = picky::ssh::SshPrivateKey::generate_ed25519(None, None).expect("ca");
+    let ca_blob = ironssh_tokio::UserKey::from_picky(ca.clone())
+        .expect("ca")
+        .public_key_blob()
+        .to_vec();
+    let other_ca = picky::ssh::SshPrivateKey::generate_ed25519(None, None).expect("ca");
+    let key = common::ed25519();
+    let login = |certificate: Option<String>| {
+        let key = key.clone();
+        let ca_blob = ca_blob.clone();
+        async move {
+            let key = match certificate {
+                Some(line) => key.with_certificate(&line).expect("certificate"),
+                None => key,
+            };
+            let mut server = common::server_config(&[]);
+            server.trusted_user_ca_keys = vec![ca_blob];
+            let mut config = Config::new(Credentials::private_key("user", key), HostKeyPolicy::AcceptAny);
+            config.auth_methods = vec![AuthMethodKind::PublicKey];
+            common::connect(server, config).await
+        }
+    };
+    assert!(login(None).await.is_err(), "the bare key is not authorized");
+    let client = login(Some(common::user_certificate(&key, &ca, &["user"])))
+        .await
+        .expect("certificate login");
+    assert_eq!(
+        client.exec("echo certified").await.expect("exec").stdout,
+        b"certified\n"
+    );
+    assert!(
+        login(Some(common::user_certificate(&key, &ca, &["someone-else"])))
+            .await
+            .is_err()
+    );
+    assert!(
+        login(Some(common::user_certificate(&key, &other_ca, &["user"])))
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn remote_port_forwarding() {
     let client = common::connect(common::server_config(&[]), password_config())

@@ -100,8 +100,9 @@ pub const HOST_CERT_ALGORITHMS: &[&str] = &[
 
 const SSH_CERT_TYPE_HOST: u32 = 2;
 
-/// An OpenSSH certificate presented as a host key. Its CA signature is checked when it is parsed; whether
-/// the CA is trusted, and the principals and validity, are for the caller (see the connector's `known_hosts`).
+/// An OpenSSH certificate: a host key, or a user key presented for `publickey`. Its CA signature is checked
+/// when it is parsed; whether the CA is trusted, and the principals, validity and critical options, are for
+/// the caller (see the connector's `known_hosts` and `check_user_certificate`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCertificate {
     ca_key: Vec<u8>,
@@ -110,6 +111,8 @@ pub struct HostCertificate {
     principals: Vec<String>,
     valid_after: u64,
     valid_before: u64,
+    critical_options: Vec<(String, Vec<u8>)>,
+    extensions: Vec<String>,
 }
 
 impl HostCertificate {
@@ -136,6 +139,33 @@ impl HostCertificate {
     pub fn is_valid_at(&self, now: u64) -> bool {
         self.valid_after <= now && now < self.valid_before
     }
+
+    /// The critical options of a user certificate (`force-command`, `source-address`, ...), each with its
+    /// data (a `string` for both of those). A server must refuse a certificate with one it cannot honour.
+    /// Host certificates have none (one voids the certificate when it is parsed).
+    pub fn critical_options(&self) -> &[(String, Vec<u8>)] {
+        &self.critical_options
+    }
+
+    /// The extension names of a user certificate (`permit-pty`, `permit-port-forwarding`, ...).
+    pub fn extensions(&self) -> &[String] {
+        &self.extensions
+    }
+}
+
+/// The names of a certificate's critical options or extensions, with their data (`string name`,
+/// `string data` pairs, each name once; ssh-keygen sorts them, other tools may not).
+fn read_options(data: &[u8]) -> CryptoResult<Vec<(String, Vec<u8>)>> {
+    let mut src = ReadCursor::new(data);
+    let mut options: Vec<(String, Vec<u8>)> = Vec::new();
+    while !src.is_empty() {
+        let name = src.read_utf8()?.to_owned();
+        if options.iter().any(|(seen, _)| *seen == name) {
+            return Err(CryptoError::invalid_host_key("certificate option repeated"));
+        }
+        options.push((name, src.read_string()?.to_vec()));
+    }
+    Ok(options)
 }
 
 /// A server host key (`K_S`), parsed from its blob: a plain key or an OpenSSH host certificate.
@@ -188,11 +218,15 @@ impl HostKey {
         }
         let valid_after = src.read_u64()?;
         let valid_before = src.read_u64()?;
+        let critical_options = read_options(src.read_string()?)?;
         // No critical option is defined for host certificates: one the client cannot honour voids it.
-        if !src.read_string()?.is_empty() {
+        if cert_type == SSH_CERT_TYPE_HOST && !critical_options.is_empty() {
             return Err(CryptoError::invalid_host_key("host certificate with critical options"));
         }
-        let _extensions = src.read_string()?;
+        let extensions = read_options(src.read_string()?)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
         let _reserved = src.read_string()?;
         let ca_key = src.read_string()?;
         let signed_len = src.pos();
@@ -217,6 +251,8 @@ impl HostKey {
                 principals,
                 valid_after,
                 valid_before,
+                critical_options,
+                extensions,
             }),
         })
     }

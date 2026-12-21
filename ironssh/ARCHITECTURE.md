@@ -97,6 +97,11 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   ([RFC 4121] section 4.2.6.1) is built from the context's key with picky-krb's `MicToken` and keyed checksum:
   sspi-rs always protects per-message tokens with the acceptor's subkey from the AP-REP, so the token carries
   the `AcceptorSubkey` flag and the sequence number the authenticator announced (`next_seq_number`).
+- User certificates on the server side: `check_user_certificate` does what sshd does with
+  `TrustedUserCAKeys` (CA signature, a trusted CA, validity, the user among the principals, which must not be
+  empty) and refuses critical options the caller does not say it honours. `ServerConnector` uses it with
+  `ServerConfig::trusted_user_ca_keys` and honours none; in delegate mode the certificate blob reaches the
+  application in `AuthAttempt::PublicKey`, for it (a proxy filter) to check the same way.
 - `KerberosAcceptor` is the other side, for the test server and the proxy: sspi-rs's Kerberos server with the
   service key checks the AP-REQ (ticket, authenticator, clock skew, a replay cache shared by the clones of one
   `KerberosAcceptorSettings`) and builds the AP-REP; it needs no KDC, so `ServerConnector` runs it inline and
