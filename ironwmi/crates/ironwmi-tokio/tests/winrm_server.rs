@@ -748,3 +748,36 @@ async fn responses_are_flushed() {
     let mut client = connected.expect("authenticate");
     assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 1);
 }
+
+/// The client flushes each request: over a stream that buffers writes (a gateway's tunnel), an unflushed
+/// request never leaves.
+#[tokio::test]
+async fn requests_are_flushed() {
+    use ironwmi_tokio::{UpstreamStream, WinRmConnector};
+
+    let mut repository = Repository::new();
+    repository.add(NAMESPACE, process("System", "4"));
+    let config = ServerConfig::with_user("alice", "secret");
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    let service = std::sync::Arc::new(ironwmi_server::RepositoryService::new(repository));
+    tokio::spawn(async move {
+        let _ = ironwmi_server::serve_connection(far, &config, service.as_ref(), None).await;
+    });
+    // A large buffer: nothing reaches the server without a flush.
+    let buffered = tokio::io::BufWriter::with_capacity(1 << 20, near);
+    let connector = WinRmConnector::http(
+        "winrm.test",
+        Credentials::new("alice".to_owned(), "secret".to_owned()).with_package(AuthPackage::Ntlm),
+    );
+    let query = async {
+        let mut client = connector
+            .connect_over(UpstreamStream::plain(buffered), NAMESPACE)
+            .await?;
+        client.query("SELECT * FROM Win32_Process").await
+    };
+    let processes = tokio::time::timeout(std::time::Duration::from_secs(10), query)
+        .await
+        .expect("the client's requests reach the server")
+        .expect("query");
+    assert_eq!(processes.len(), 1);
+}

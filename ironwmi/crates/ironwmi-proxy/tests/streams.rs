@@ -286,3 +286,67 @@ async fn gateway_runs_tls() {
     assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 2);
     client.close().await.unwrap();
 }
+
+/// The gateway's path to a Windows server: `serve_dialing` with a dialer that opens the connection (buffering
+/// writes), the target's credentials held by the proxy, all within seconds. Live: needs `IRONWMI_WINRM_SERVER`, `IRONWMI_TEST_USER` and
+/// `IRONWMI_TEST_PASSWORD`.
+#[tokio::test(flavor = "multi_thread")]
+async fn dialing_to_windows() {
+    let (Ok(server), Ok(user), Ok(password)) = (
+        std::env::var("IRONWMI_WINRM_SERVER"),
+        std::env::var("IRONWMI_TEST_USER"),
+        std::env::var("IRONWMI_TEST_PASSWORD"),
+    ) else {
+        return;
+    };
+    let mut credentials = Credentials::new(user, password);
+    credentials.package = ironwmi_tokio::AuthPackage::Ntlm;
+    let target = if server.contains(':') {
+        server.clone()
+    } else {
+        format!("{server}:5985")
+    };
+    let dials = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&dials);
+    let address = gateway(move |tcp| {
+        let connector = WinRmConnector::http(&server, credentials.clone());
+        let target = target.clone();
+        let dials = Arc::clone(&counted);
+        async move {
+            let dial = move || {
+                dials.fetch_add(1, Ordering::SeqCst);
+                let target = target.clone();
+                async move {
+                    // Writes buffered as a gateway's tunnel may: only flushed requests leave.
+                    let tcp = TcpStream::connect(target).await?;
+                    Ok(UpstreamStream::plain(tokio::io::BufWriter::with_capacity(1 << 20, tcp)))
+                }
+            };
+            let _ = handler(connector).serve_dialing(tcp, None, dial).await;
+        }
+    })
+    .await;
+    let start = std::time::Instant::now();
+    // As the gateway's client: the default package (Negotiate), over a stream it opened.
+    let mut client = WinRmConnector::http(
+        "gateway",
+        Credentials::new("alice".to_owned(), "proxy secret".to_owned()),
+    )
+    .connect_over(
+        UpstreamStream::plain(TcpStream::connect(address).await.unwrap()),
+        NAMESPACE,
+    )
+    .await
+    .expect("authenticate to the proxy");
+    let os = client
+        .query("SELECT * FROM Win32_OperatingSystem")
+        .await
+        .expect("query through the proxy");
+    assert!(os[0].text("Caption").unwrap().contains("Windows"));
+    let winrm = client.get("Win32_Service", &[("Name", "WinRM")]).await.expect("get");
+    assert_eq!(winrm.text("State"), Some("Running"));
+    client.close().await.expect("close");
+    let elapsed = start.elapsed();
+    assert_eq!(dials.load(Ordering::SeqCst), 1, "one connection to the target");
+    assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+}

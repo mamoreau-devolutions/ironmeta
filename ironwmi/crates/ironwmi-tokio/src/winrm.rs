@@ -966,6 +966,8 @@ impl WinRmClient {
         let stream = &mut self.stream;
         let result = tokio::time::timeout(self.timeout, async {
             stream.write_all(&message).await.map_err(Error::Io)?;
+            // A stream that buffers writes (a gateway's tunnel, TLS) sends nothing until flushed.
+            stream.flush().await.map_err(Error::Io)?;
             read_reply(stream, &mut received).await
         })
         .await
@@ -1032,6 +1034,7 @@ async fn identify_on(mut stream: Stream, server: &str, port: u16) -> Result<Iden
     let timeout = Duration::from_secs(60);
     let reply = tokio::time::timeout(timeout, async {
         stream.write_all(message.as_bytes()).await.map_err(Error::Io)?;
+        stream.flush().await.map_err(Error::Io)?;
         read_reply(&mut stream, &mut false).await
     })
     .await
