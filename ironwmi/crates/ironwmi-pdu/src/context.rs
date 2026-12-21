@@ -271,6 +271,17 @@ impl WbemContext {
         Ok(Self { guid, properties })
     }
 
+    /// Decodes a custom-marshaled `IWbemContext` reference, as a call carries its context.
+    pub fn from_interface(pointer: &MInterfacePointer) -> DecodeResult<Self> {
+        let ObjRefKind::Custom { object_data, .. } = pointer.objref()?.kind else {
+            return Err(DecodeError::unsupported(
+                CTX,
+                "an IWbemContext that is not custom-marshaled",
+            ));
+        };
+        Self::decode(&object_data)
+    }
+
     /// Custom-marshals the context as an `IWbemContext` reference.
     pub fn to_interface(&self) -> EncodeResult<MInterfacePointer> {
         Ok(MInterfacePointer::from_objref(&ObjRef {

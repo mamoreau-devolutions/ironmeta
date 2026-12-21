@@ -48,6 +48,7 @@ impl core::fmt::Debug for Repository {
 
 /// The data of a [`Repository`] (instances, keys, classes), as a backup holds it; method handlers and pending
 /// events are not part of it.
+#[cfg(feature = "dcom")]
 #[derive(Debug, Clone)]
 pub(crate) struct Snapshot {
     instances: HashMap<String, Vec<Instance>>,
@@ -55,6 +56,7 @@ pub(crate) struct Snapshot {
     classes: HashMap<String, String>,
 }
 
+#[cfg(feature = "dcom")]
 impl Repository {
     pub(crate) fn snapshot(&self) -> Snapshot {
         Snapshot {

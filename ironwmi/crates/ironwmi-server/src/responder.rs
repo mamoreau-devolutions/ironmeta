@@ -647,7 +647,7 @@ impl Responder {
                 .ok_or_else(|| not_found(&class))?;
             Some(target)
         };
-        let output = handler(target, &input, &wmi_context(&header.options))?;
+        let output = handler(target, &input, &ironwmi_wsman::inspect::wmi_context(&header.options))?;
         let output: Vec<(&str, Value)> = output.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
         Ok(properties_xml(
             &format!("{method}_OUTPUT"),
@@ -827,28 +827,6 @@ fn parse_request(request: &str) -> Result<(Header, Element), Fault> {
     ))
 }
 
-/// The WMI context of a request, as the method handlers get it: the options named `wmi:<name>` under
-/// `<name>`, and the values of the options named `wmiarray:<name>` joined by commas, in order ([MS-WSMV]
-/// 3.1.4.1.10). Other options are not part of it.
-fn wmi_context(options: &[(String, String)]) -> Vec<(String, String)> {
-    let mut context: Vec<(String, String)> = Vec::new();
-    for (name, value) in options {
-        if let Some(name) = name.strip_prefix("wmi:") {
-            context.retain(|(n, _)| n != name);
-            context.push((name.to_owned(), value.clone()));
-        } else if let Some(name) = name.strip_prefix("wmiarray:") {
-            match context.iter_mut().find(|(n, _)| n == name) {
-                Some((_, values)) => {
-                    values.push(',');
-                    values.push_str(value);
-                }
-                None => context.push((name.to_owned(), value.clone())),
-            }
-        }
-    }
-    context
-}
-
 fn fault_xml(fault: &Fault) -> String {
     let mut x = format!("<s:Fault><s:Code><s:Value>{}</s:Value>", escape(&fault.code));
     if let Some(subcode) = &fault.subcode {
@@ -918,7 +896,7 @@ mod tests {
             ("wmiarray:Tags", "b"),
         ]
         .map(|(n, v)| (n.to_owned(), v.to_owned()));
-        let context = wmi_context(&options);
+        let context = ironwmi_wsman::inspect::wmi_context(&options);
         assert_eq!(
             context,
             [("Tags", "a,b"), ("__ProviderArchitecture", "32")].map(|(n, v)| (n.to_owned(), v.to_owned()))

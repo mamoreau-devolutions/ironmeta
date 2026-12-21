@@ -688,12 +688,7 @@ fn context_values(pointer: Option<&MInterfacePointer>) -> WbemResult<Vec<(String
     let Some(pointer) = pointer else {
         return Ok(Vec::new());
     };
-    let invalid = wbem(WbemStatus::WBEM_E_INVALID_PARAMETER);
-    let objref = pointer.objref().map_err(|_| invalid)?;
-    let ObjRefKind::Custom { object_data, .. } = objref.kind else {
-        return Err(invalid);
-    };
-    let context = WbemContext::decode(&object_data).map_err(|_| invalid)?;
+    let context = WbemContext::from_interface(pointer).map_err(|_| wbem(WbemStatus::WBEM_E_INVALID_PARAMETER))?;
     Ok(context
         .properties
         .iter()

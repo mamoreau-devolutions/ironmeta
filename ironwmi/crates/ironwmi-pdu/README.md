@@ -33,4 +33,5 @@ This crate performs no I/O.
 
 `inspect::WmiCall::decode` reads what a request asks (login namespace, WQL text, object path and method name,
 class, refresher targets), from its interface, opnum and stub, for a proxy that filters WMI calls over DCOM;
-`WmiCall::classes` lists the classes a call names.
+`WmiCall::classes` lists the classes a call names, and `inspect::call_context` the `IWbemContext` it carries
+(`WbemContext::from_interface` decodes one).

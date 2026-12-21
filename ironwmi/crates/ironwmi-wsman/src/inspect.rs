@@ -68,6 +68,29 @@ pub enum RequestFilter {
     Other { dialect: String, text: String },
 }
 
+/// The WMI context of a request, as Windows makes it of its options ([MS-WSMV] 3.1.4.1.10): an option named
+/// `wmi:<name>` is the property `<name>` (a later one replaces an earlier one), the values of the options
+/// named `wmiarray:<name>` are joined by commas, in order. Other options are not part of it. Values are the
+/// text sent (Windows converts them by their `Type`).
+pub fn wmi_context(options: &[(String, String)]) -> Vec<(String, String)> {
+    let mut context: Vec<(String, String)> = Vec::new();
+    for (name, value) in options {
+        if let Some(name) = name.strip_prefix("wmi:") {
+            context.retain(|(n, _)| n != name);
+            context.push((name.to_owned(), value.clone()));
+        } else if let Some(name) = name.strip_prefix("wmiarray:") {
+            match context.iter_mut().find(|(n, _)| n == name) {
+                Some((_, values)) => {
+                    values.push(',');
+                    values.push_str(value);
+                }
+                None => context.push((name.to_owned(), value.clone())),
+            }
+        }
+    }
+    context
+}
+
 /// What a request asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestInfo {
@@ -86,6 +109,9 @@ pub struct RequestInfo {
     /// The input parameters of a method call, by name, in their text form (an embedded object or a
     /// reference as its XML text content).
     pub arguments: Vec<(String, String)>,
+    /// The options (`w:OptionSet`): name and value, in order. [`RequestInfo::wmi_context`] gives the WMI
+    /// context Windows makes of them.
+    pub options: Vec<(String, String)>,
     /// The `a:MessageID`, which a refusal relates to.
     pub message_id: String,
     /// The `a:To` address.
@@ -174,9 +200,23 @@ impl RequestInfo {
             selectors,
             filter,
             arguments,
+            options: header
+                .child("OptionSet")
+                .map(|set| {
+                    set.children_named("Option")
+                        .map(|o| (o.attribute("Name").unwrap_or_default().to_owned(), o.text.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
             message_id: text("MessageID"),
             to: text("To"),
         })
+    }
+
+    /// The WMI context of the request ([`wmi_context`] of its options): what the provider gets as its
+    /// `IWbemContext`, such as `__ProviderArchitecture`.
+    pub fn wmi_context(&self) -> Vec<(String, String)> {
+        wmi_context(&self.options)
     }
 
     /// The WQL text of a query or event subscription.
@@ -468,6 +508,31 @@ mod tests {
 
         let identify = RequestInfo::parse(&request::identify_envelope()).unwrap();
         assert_eq!(identify.operation, Operation::Identify);
+    }
+
+    /// The options of a request, and the WMI context Windows makes of them.
+    #[test]
+    fn options_and_context() {
+        let mut settings = Settings::new("http://proxy:5985/wsman");
+        settings.options = vec![
+            crate::WsOption::wmi_int("__ProviderArchitecture", 32),
+            crate::WsOption::typed("wmiarray:Tags", "a", "xs:string"),
+            crate::WsOption::typed("wmiarray:Tags", "b", "xs:string"),
+        ];
+        let process = crate::wmi_resource_uri("root\\cimv2", "Win32_Process");
+        let invoke = request::invoke(&process, &[], "Create", &[]);
+        let info = RequestInfo::parse(&invoke.envelope(&settings, "uuid:1")).unwrap();
+        assert_eq!(
+            info.options[0],
+            ("msftwinrm:UsePreciseArrays".to_owned(), "true".to_owned())
+        );
+        assert_eq!(info.options.len(), 4);
+        assert_eq!(
+            info.wmi_context(),
+            [("__ProviderArchitecture", "32"), ("Tags", "a,b")].map(|(n, v)| (n.to_owned(), v.to_owned()))
+        );
+        let get = RequestInfo::parse(&envelope(&request::get(&process, &[]))).unwrap();
+        assert!(get.options.is_empty() && get.wmi_context().is_empty());
     }
 
     #[test]

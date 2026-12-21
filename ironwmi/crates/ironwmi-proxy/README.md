@@ -10,7 +10,8 @@ connection of its own, authenticated with the credentials it holds for that serv
 
 - `ironwmi_wsman::inspect::RequestInfo` reads what a request asks: the operation (`Get`, `Enumerate`, a
   method call by name, `Subscribe`, ...), the resource URI with its namespace and class, the selectors, the
-  WQL text or association filter, and the method arguments. `fault_envelope` and `access_denied` answer a
+  WQL text or association filter, the method arguments, and the options with the WMI context Windows makes of
+  them (`RequestInfo::wmi_context`: `__ProviderArchitecture`, a provider's options). `fault_envelope` and `access_denied` answer a
   refused request; `replace_text` rewrites one at a path of element names (the WQL text, the `a:To` address), the element
   `RequestInfo` read, never a decoy in a comment.
 - `ironwmi_tokio::WinRmClient::forward` sends an envelope as it is and returns the response as it is.
@@ -76,7 +77,9 @@ call (`ironwmi_pdu::inspect::WmiCall`: login namespace, WQL, object path and met
 read-only) and `IWbemObjectSink::Indicate` (the classes of the objects delivered: events raised through the
 sink of `QueryObjectSink`, which is not read-only, or the results of an asynchronous call). It sees parameters only when stubs are
 in the clear: in ironmsrpc-proxy's terminate-and-reoriginate mode, or below packet privacy. Sealed WMI calls
-are denied unless `allow_sealed()` is set.
+are denied unless `allow_sealed()` is set. The filter also reads the call's `IWbemContext`
+(`ironwmi_pdu::inspect::call_context`) and asks `WmiPolicy::call_in_context`, which by default asks `call`:
+a policy that decides on `__ProviderArchitecture` or a provider's options implements it.
 
 `ReadOnly` and `DeniedClasses` are policies for both transports (`Policy` and `WmiPolicy`), and a pair of
 policies is a policy (the first refusal wins): `(ReadOnly, DeniedClasses::new(["Win32_Process"]))` lets only

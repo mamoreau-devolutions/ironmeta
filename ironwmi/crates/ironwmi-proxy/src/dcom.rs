@@ -20,13 +20,21 @@
 //! apart. The client reconnects (a new DCOM login) to go on.
 
 use ironmsrpc_proxy::{Filter, RequestInfo, StubVisibility, Verdict};
-use ironwmi_pdu::inspect::{INSPECTED_INTERFACES, WmiCall};
+use ironwmi_pdu::WbemContext;
+use ironwmi_pdu::inspect::{INSPECTED_INTERFACES, WmiCall, call_context};
 
 /// The decisions on WMI calls.
 pub trait WmiPolicy: Send {
     /// Whether `call` goes through: `Ok(())`, or `Err(status)` for the fault the client gets (such as
     /// `ERROR_ACCESS_DENIED`, 5).
     fn call(&mut self, call: &WmiCall) -> Result<(), u32>;
+
+    /// The same decision knowing the `IWbemContext` of the call (`None` without one), for a policy that
+    /// looks at `__ProviderArchitecture` or a provider's options; by default [`WmiPolicy::call`].
+    fn call_in_context(&mut self, call: &WmiCall, context: Option<&WbemContext>) -> Result<(), u32> {
+        let _ = context;
+        self.call(call)
+    }
 }
 
 impl<F> WmiPolicy for F
@@ -43,6 +51,11 @@ impl<A: WmiPolicy, B: WmiPolicy> WmiPolicy for (A, B) {
     fn call(&mut self, call: &WmiCall) -> Result<(), u32> {
         self.0.call(call)?;
         self.1.call(call)
+    }
+
+    fn call_in_context(&mut self, call: &WmiCall, context: Option<&WbemContext>) -> Result<(), u32> {
+        self.0.call_in_context(call, context)?;
+        self.1.call_in_context(call, context)
     }
 }
 
@@ -127,8 +140,10 @@ impl<P: WmiPolicy> Filter for WmiFilter<P> {
                 return Verdict::deny();
             }
         };
-        match WmiCall::decode(interface.uuid, request.opnum, stub) {
-            Ok(call) => match self.policy.call(&call) {
+        let decoded = WmiCall::decode(interface.uuid, request.opnum, stub)
+            .and_then(|call| Ok((call, call_context(interface.uuid, request.opnum, stub)?)));
+        match decoded {
+            Ok((call, context)) => match self.policy.call_in_context(&call, context.as_ref()) {
                 Ok(()) => Verdict::Allow,
                 Err(status) => {
                     tracing::info!(?call, status, "WMI call denied");
@@ -304,6 +319,50 @@ mod tests {
         assert_eq!(
             open.on_request(&services(ironwmi_pdu::OPNUM_EXEC_METHOD), Some(&method)),
             Verdict::Deny(ACCESS_DENIED)
+        );
+    }
+
+    /// A policy that reads the context: method calls asking for the 32-bit provider are refused. In a pair,
+    /// the context reaches it too.
+    #[test]
+    fn decides_on_the_context() {
+        use ironwmi_pdu::ContextValue;
+
+        struct No32BitMethods;
+        impl WmiPolicy for No32BitMethods {
+            fn call(&mut self, _call: &WmiCall) -> Result<(), u32> {
+                unreachable!("the filter asks call_in_context")
+            }
+            fn call_in_context(&mut self, call: &WmiCall, context: Option<&WbemContext>) -> Result<(), u32> {
+                let wow32 = context.is_some_and(|c| {
+                    c.properties
+                        .iter()
+                        .any(|(n, v)| n == "__ProviderArchitecture" && *v == ContextValue::I4(32))
+                });
+                match call {
+                    WmiCall::ExecMethod { .. } if wow32 => Err(ACCESS_DENIED),
+                    _ => Ok(()),
+                }
+            }
+        }
+        let mut filter = WmiFilter::new((|_: &WmiCall| Ok(()), No32BitMethods));
+        let exec_method = request(IID_IWBEM_SERVICES, ironwmi_pdu::OPNUM_EXEC_METHOD, AuthLevel::CONNECT);
+        let wow32 = WbemContext::new(Uuid::new(5, 5, 5, [5; 8])).with("__ProviderArchitecture", ContextValue::I4(32));
+        let call = |context: Option<&WbemContext>| {
+            ironwmi_pdu::exec_method_request(&this(), "StdRegProv", "CreateKey", 0, None, context).unwrap()
+        };
+        assert_eq!(
+            filter.on_request(&exec_method, Some(&call(Some(&wow32)))),
+            Verdict::Deny(ACCESS_DENIED)
+        );
+        assert_eq!(filter.on_request(&exec_method, Some(&call(None))), Verdict::Allow);
+        let query = ironwmi_pdu::exec_query_request(&this(), "WQL", "SELECT * FROM A", 0, Some(&wow32)).unwrap();
+        assert_eq!(
+            filter.on_request(
+                &request(IID_IWBEM_SERVICES, ironwmi_pdu::OPNUM_EXEC_QUERY, AuthLevel::CONNECT),
+                Some(&query)
+            ),
+            Verdict::Allow
         );
     }
 }

@@ -10,6 +10,9 @@
 //! a restore replaces the repository, a pause stops it, so none is read-only. `IWbemObjectSink::Indicate` gives
 //! the classes of the objects delivered: the events a client raises through the sink of `QueryObjectSink`, or
 //! the results a server delivers to a client's sink.
+//!
+//! [`call_context`] reads the `IWbemContext` a call carries (`__ProviderArchitecture`, a provider's options),
+//! for a filter that decides on it too.
 
 use ironmsrpc_core::{DecodeResult, Uuid};
 use ironmsrpc_dcom::{MInterfacePointer, OrpcThis};
@@ -21,6 +24,7 @@ use crate::constants::{
     IID_IWBEM_REFRESHING_SERVICES, IID_IWBEM_SERVICES, OPNUM_BACKUP, OPNUM_INDICATE, OPNUM_PAUSE, OPNUM_RESTORE,
     OPNUM_RESUME,
 };
+use crate::context::WbemContext;
 use crate::refresher::{RECONNECT_TYPE_ENUM, ReconnectInfo, RefresherId};
 
 /// A WMI call, as far as a filter needs it.
@@ -115,6 +119,70 @@ pub enum WmiCall {
         interface: Uuid,
         opnum: u16,
     },
+}
+
+/// The `IWbemContext` of the call `opnum` on `interface` (request stub `stub`): `None` for a call without
+/// one, or of an operation that takes none. Read for `NTLMLogin`, the `IWbemServices` operations
+/// [`WmiCall::decode`] reads (sync and async; not `QueryObjectSink`, which takes none) and the
+/// `IWbemRefreshingServices` additions; a context that is not a context buffer is an error.
+pub fn call_context(interface: Uuid, opnum: u16, stub: &[u8]) -> DecodeResult<Option<WbemContext>> {
+    use crate::{OPNUM_ADD_ENUM_TO_REFRESHER, OPNUM_ADD_OBJECT_BY_TEMPLATE, OPNUM_ADD_OBJECT_TO_REFRESHER};
+
+    let mut d = NdrDecoder::new(NdrSyntax::Ndr20, stub);
+    // The parameters before lFlags and pCtx.
+    let leading = |d: &mut NdrDecoder<'_>| -> DecodeResult<bool> {
+        if interface == IID_IWBEM_LEVEL1_LOGIN {
+            if opnum != crate::OPNUM_NTLM_LOGIN {
+                return Ok(false);
+            }
+            let _: OrpcThis = d.read_value()?;
+            let _network_resource: Option<WideString> = d.read_value()?;
+            let _locale: Option<WideString> = d.read_value()?;
+            return Ok(true);
+        }
+        if interface == IID_IWBEM_REFRESHING_SERVICES {
+            if ![
+                OPNUM_ADD_OBJECT_TO_REFRESHER,
+                OPNUM_ADD_OBJECT_BY_TEMPLATE,
+                OPNUM_ADD_ENUM_TO_REFRESHER,
+            ]
+            .contains(&opnum)
+            {
+                return Ok(false);
+            }
+            let _: OrpcThis = d.read_value()?;
+            let _: RefresherId = d.read_value()?;
+            if opnum == OPNUM_ADD_OBJECT_BY_TEMPLATE {
+                let _template: Option<MInterfacePointer> = d.read_value()?;
+            } else {
+                let _target: WideString = d.read_value()?;
+            }
+            return Ok(true);
+        }
+        if interface != IID_IWBEM_SERVICES {
+            return Ok(false);
+        }
+        let strings = match opnum {
+            3 | 6 | 7 | 10..=13 | 16..=19 => 1,
+            20..=25 => 2,
+            8 | 9 | 14 | 15 => 0,
+            _ => return Ok(false),
+        };
+        let _: OrpcThis = d.read_value()?;
+        if strings == 0 {
+            let _object: Option<MInterfacePointer> = d.read_value()?;
+        }
+        for _ in 0..strings {
+            Bstr::read(d)?;
+        }
+        Ok(true)
+    };
+    if !leading(&mut d)? {
+        return Ok(None);
+    }
+    let _flags = d.read_i32()?;
+    let context: Option<MInterfacePointer> = d.read_value()?;
+    context.as_ref().map(WbemContext::from_interface).transpose()
 }
 
 /// One target of [`WmiCall::ReconnectRefresher`].
@@ -513,5 +581,59 @@ mod tests {
                 opnum: crate::OPNUM_GET_REMOTE_REFRESHER
             }
         );
+    }
+
+    /// The context of each kind of call that carries one, after the parameters `WmiCall::decode` reads.
+    #[test]
+    fn contexts() {
+        use crate::{ContextValue, IID_IWBEM_REFRESHING_SERVICES, IID_IWBEM_SERVICES};
+
+        let context = WbemContext::new(Uuid::new(9, 9, 9, [9; 8]))
+            .with("__ProviderArchitecture", ContextValue::I4(32))
+            .with("Tags", ContextValue::Array(vec![ContextValue::Bstr("a".into())]));
+        let this = orpc_this();
+        let id = RefresherId::new("CLIENT", 1, Uuid::new(1, 1, 1, [1; 8]));
+        let with = |ctx: Option<&WbemContext>| {
+            [
+                (
+                    IID_IWBEM_SERVICES,
+                    crate::OPNUM_GET_OBJECT,
+                    crate::get_object_request(&this, "A=@", 0, ctx).unwrap(),
+                ),
+                (
+                    IID_IWBEM_SERVICES,
+                    crate::OPNUM_EXEC_QUERY,
+                    crate::exec_query_request(&this, "WQL", "SELECT * FROM A", 0, ctx).unwrap(),
+                ),
+                (
+                    IID_IWBEM_SERVICES,
+                    crate::OPNUM_EXEC_METHOD,
+                    crate::exec_method_request(&this, "A", "M", 0, None, ctx).unwrap(),
+                ),
+                (
+                    IID_IWBEM_REFRESHING_SERVICES,
+                    crate::OPNUM_ADD_ENUM_TO_REFRESHER,
+                    crate::add_enum_to_refresher_request(&this, &id, "A", 0, ctx).unwrap(),
+                ),
+            ]
+        };
+        for (interface, opnum, stub) in with(Some(&context)) {
+            assert_eq!(
+                call_context(interface, opnum, &stub).unwrap().as_ref(),
+                Some(&context),
+                "{opnum}"
+            );
+            assert!(WmiCall::decode(interface, opnum, &stub).is_ok());
+        }
+        for (interface, opnum, stub) in with(None) {
+            assert_eq!(call_context(interface, opnum, &stub).unwrap(), None, "{opnum}");
+        }
+        let login = crate::ntlm_login_request(&this, "//./root/cimv2", Some("en-US")).unwrap();
+        assert_eq!(
+            call_context(IID_IWBEM_LEVEL1_LOGIN, crate::OPNUM_NTLM_LOGIN, &login).unwrap(),
+            None
+        );
+        // QueryObjectSink takes no context: nothing is read.
+        assert_eq!(call_context(IID_IWBEM_SERVICES, 5, &[]).unwrap(), None);
     }
 }
