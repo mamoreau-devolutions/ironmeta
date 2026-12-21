@@ -729,3 +729,46 @@ async fn host_key_rotation() {
     );
     client.disconnect().await.expect("disconnect");
 }
+
+/// Every key exchange method the client implements, each offered alone: the ones the server also offers
+/// must work (`mlkem768x25519-sha256` from OpenSSH 9.9, the classic ones from much earlier); `curve25519-sha256`
+/// must be among them. `IRONSSH_TEST_EXPECT_KEX` (comma-separated) names methods that must not be skipped.
+#[tokio::test]
+async fn every_key_exchange_the_server_offers() {
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let mut negotiated: Vec<String> = Vec::new();
+    for kex in config.algorithms.kex.clone() {
+        let kex = kex.as_str();
+        let mut config = config.clone();
+        config.algorithms.kex = vec![kex.to_owned()];
+        match connect(&server, config).await {
+            Ok(client) => {
+                assert_eq!(client.info().negotiated.kex_name, kex);
+                assert_eq!(
+                    client.exec("echo kex").await.expect("exec").exit_status,
+                    Some(0),
+                    "{kex}"
+                );
+                negotiated.push(kex.to_owned());
+            }
+            // Not offered by the server: refused cleanly, or (OpenSSH for Windows) by resetting the
+            // connection, which on Windows also drops the server's KEXINIT still unread.
+            Err(TokioError::Connector(ironssh_tokio::ConnectorError::NoCommonAlgorithm { .. })) => {}
+            Err(TokioError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(e) => panic!("{kex}: {e}"),
+        }
+    }
+    assert!(
+        negotiated.iter().any(|kex| kex == "curve25519-sha256"),
+        "{negotiated:?}"
+    );
+    let expected = std::env::var("IRONSSH_TEST_EXPECT_KEX").unwrap_or_default();
+    for kex in expected.split(',').filter(|kex| !kex.is_empty()) {
+        assert!(
+            negotiated.iter().any(|done| done == kex),
+            "{kex} not negotiated; the server took {negotiated:?}"
+        );
+    }
+}

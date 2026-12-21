@@ -1,6 +1,6 @@
 //! Key exchange: the shared secret `K`, the exchange hash `H` ([RFC 4253] section 8), the
-//! `curve25519-sha256` method ([RFC 8731]) and the `ecdh-sha2-nistp256` / `-nistp384` / `-nistp521` methods
-//! ([RFC 5656] section 4).
+//! `curve25519-sha256` method ([RFC 8731]), the `ecdh-sha2-nistp256` / `-nistp384` / `-nistp521` methods
+//! ([RFC 5656] section 4) and, through `EcdhExchange`, `mlkem768x25519-sha256`.
 //!
 //! [RFC 5656]: https://www.rfc-editor.org/rfc/rfc5656#section-4
 //!
@@ -29,6 +29,8 @@ pub const ECDH_SHA2_NISTP521: &str = "ecdh-sha2-nistp521";
 pub const DH_GROUP14_SHA256: &str = "diffie-hellman-group14-sha256";
 pub const DH_GROUP16_SHA512: &str = "diffie-hellman-group16-sha512";
 pub const DH_GROUP18_SHA512: &str = "diffie-hellman-group18-sha512";
+/// `mlkem768x25519-sha256`: ML-KEM-768 and X25519 combined (draft-ietf-sshm-mlkem-hybrid-kex, OpenSSH 9.9).
+pub const MLKEM768X25519_SHA256: &str = "mlkem768x25519-sha256";
 
 /// The hash function of a key exchange method, used for the exchange hash and the key derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,6 +75,8 @@ pub enum KexMethod {
     DhGroup14Sha256,
     DhGroup16Sha512,
     DhGroup18Sha512,
+    /// `mlkem768x25519-sha256`, post-quantum hybrid.
+    MlKem768X25519Sha256,
 }
 
 impl KexMethod {
@@ -86,13 +90,16 @@ impl KexMethod {
             DH_GROUP14_SHA256 => Some(Self::DhGroup14Sha256),
             DH_GROUP16_SHA512 => Some(Self::DhGroup16Sha512),
             DH_GROUP18_SHA512 => Some(Self::DhGroup18Sha512),
+            MLKEM768X25519_SHA256 => Some(Self::MlKem768X25519Sha256),
             _ => None,
         }
     }
 
     pub fn hash(self) -> KexHash {
         match self {
-            Self::Curve25519Sha256 | Self::EcdhSha2NistP256 | Self::DhGroup14Sha256 => KexHash::Sha256,
+            Self::Curve25519Sha256 | Self::EcdhSha2NistP256 | Self::DhGroup14Sha256 | Self::MlKem768X25519Sha256 => {
+                KexHash::Sha256
+            }
             Self::EcdhSha2NistP384 => KexHash::Sha384,
             Self::EcdhSha2NistP521 | Self::DhGroup16Sha512 | Self::DhGroup18Sha512 => KexHash::Sha512,
         }
@@ -100,6 +107,7 @@ impl KexMethod {
 
     /// The names of the implemented methods, in order of preference.
     pub const NAMES: &[&str] = &[
+        MLKEM768X25519_SHA256,
         CURVE25519_SHA256,
         CURVE25519_SHA256_LIBSSH,
         ECDH_SHA2_NISTP256,
@@ -135,6 +143,14 @@ impl SharedSecret {
             encoded.push(0);
         }
         encoded.extend_from_slice(magnitude);
+        Self { encoded }
+    }
+
+    /// `K` as a `string` of these bytes, as the hybrid post-quantum methods encode it.
+    pub fn from_string(bytes: &[u8]) -> Self {
+        let mut encoded = Zeroizing::new(Vec::with_capacity(4 + bytes.len()));
+        encoded.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
+        encoded.extend_from_slice(bytes);
         Self { encoded }
     }
 
@@ -247,6 +263,18 @@ impl Curve25519 {
         }
         // RFC 8731 section 3.1: the X25519 output is read as a big-endian unsigned integer.
         Ok(SharedSecret::from_unsigned_be(shared.as_bytes()))
+    }
+
+    /// The raw X25519 output with the peer's key, rejecting a malformed key and the all-zero result.
+    pub(crate) fn raw_shared_secret(&self, peer_public_key: &[u8]) -> CryptoResult<Zeroizing<[u8; 32]>> {
+        let peer: [u8; 32] = peer_public_key.try_into().map_err(|_| CryptoError::InvalidPublicKey {
+            reason: format!("expected 32 bytes, got {}", peer_public_key.len()),
+        })?;
+        let shared = self.secret.diffie_hellman(&PublicKey::from(peer));
+        if !shared.was_contributory() {
+            return Err(CryptoError::NonContributory);
+        }
+        Ok(Zeroizing::new(*shared.as_bytes()))
     }
 
     /// Client side: checks the server's `SSH_MSG_KEX_ECDH_REPLY` and computes `K` and `H`.
@@ -455,6 +483,8 @@ pub enum EcdhExchange {
     Curve25519(Curve25519),
     Nist(NistEcdh),
     FiniteField(crate::kex_dh::FiniteFieldDh),
+    /// Boxed: the ML-KEM decapsulation key is a few kilobytes.
+    MlKem(Box<crate::kex_mlkem::MlKemX25519>),
 }
 
 impl EcdhExchange {
@@ -464,6 +494,7 @@ impl EcdhExchange {
             KexMethod::DhGroup14Sha256 | KexMethod::DhGroup16Sha512 | KexMethod::DhGroup18Sha512 => {
                 Ok(Self::FiniteField(crate::kex_dh::FiniteFieldDh::generate(method)?))
             }
+            KexMethod::MlKem768X25519Sha256 => Ok(Self::MlKem(Box::new(crate::kex_mlkem::MlKemX25519::generate()?))),
             other => Ok(Self::Nist(NistEcdh::generate(other)?)),
         }
     }
@@ -473,6 +504,7 @@ impl EcdhExchange {
             Self::Curve25519(exchange) => exchange.init_message(),
             Self::Nist(exchange) => exchange.init_message(),
             Self::FiniteField(exchange) => exchange.init_message(),
+            Self::MlKem(exchange) => exchange.init_message(),
         }
     }
 
@@ -482,15 +514,18 @@ impl EcdhExchange {
             Self::Curve25519(_) => KexMethod::Curve25519Sha256,
             Self::Nist(exchange) => exchange.method,
             Self::FiniteField(exchange) => exchange.method(),
+            Self::MlKem(_) => KexMethod::MlKem768X25519Sha256,
         }
     }
 
-    /// The public value: `Q_C` / `Q_S` (a curve point), or the content of the `mpint` `e` / `f`.
+    /// The public value: `Q_C` / `Q_S` (a curve point), or the content of the `mpint` `e` / `f`. For
+    /// `mlkem768x25519-sha256` it is the client's `C_INIT` (the server's reply depends on it).
     pub fn public_key(&self) -> &[u8] {
         match self {
             Self::Curve25519(exchange) => exchange.public_key(),
             Self::Nist(exchange) => exchange.public_key(),
             Self::FiniteField(exchange) => exchange.public_key(),
+            Self::MlKem(exchange) => exchange.public_key(),
         }
     }
 
@@ -499,6 +534,7 @@ impl EcdhExchange {
             Self::Curve25519(exchange) => exchange.shared_secret(peer_public_key),
             Self::Nist(exchange) => exchange.shared_secret(peer_public_key),
             Self::FiniteField(exchange) => exchange.shared_secret(peer_public_key),
+            Self::MlKem(exchange) => exchange.client_shared_secret(peer_public_key),
         }
     }
 
@@ -513,19 +549,23 @@ impl EcdhExchange {
         sign: impl FnOnce(&[u8]) -> CryptoResult<Vec<u8>>,
     ) -> CryptoResult<(KexEcdhReply, KexOutput)> {
         let hash = self.method().hash();
-        let shared_secret = self.shared_secret(&init.client_public_key)?;
+        let (server_public_key, shared_secret) = match self {
+            // The server's reply is computed from the client's encapsulation key.
+            Self::MlKem(exchange) => exchange.server_encapsulate(&init.client_public_key)?,
+            _ => (self.public_key().to_vec(), self.shared_secret(&init.client_public_key)?),
+        };
         let exchange_hash = transcript.ecdh_exchange_hash(
             hash,
             host_key,
             &init.client_public_key,
-            self.public_key(),
+            &server_public_key,
             &shared_secret,
         )?;
         let signature = sign(&exchange_hash)?;
         Ok((
             KexEcdhReply {
                 host_key: host_key.to_vec(),
-                server_public_key: self.public_key().to_vec(),
+                server_public_key,
                 signature,
             },
             KexOutput {
@@ -546,6 +586,17 @@ impl EcdhExchange {
             Self::Curve25519(exchange) => exchange.client_finish(transcript, reply, host_key_algorithm),
             Self::Nist(exchange) => exchange.client_finish(transcript, reply, host_key_algorithm),
             Self::FiniteField(exchange) => exchange.client_finish(transcript, reply, host_key_algorithm),
+            Self::MlKem(exchange) => {
+                let shared_secret = exchange.client_shared_secret(&reply.server_public_key)?;
+                ecdh_client_finish(
+                    KexHash::Sha256,
+                    transcript,
+                    reply,
+                    host_key_algorithm,
+                    exchange.public_key(),
+                    shared_secret,
+                )
+            }
         }
     }
 }

@@ -5,6 +5,11 @@ SSH key exchange, host keys and key derivation. Implemented so far:
 - `curve25519-sha256` (and `curve25519-sha256@libssh.org`), [RFC 8731]: `Curve25519` holds the ephemeral
   X25519 key pair, rejects malformed and low-order peer keys, and drives either side
   (`client_finish` checks the server's `SSH_MSG_KEX_ECDH_REPLY`, `server_reply` builds one).
+- `mlkem768x25519-sha256` (draft-ietf-sshm-mlkem-hybrid-kex, OpenSSH 9.9), first in the preference order:
+  ML-KEM-768 from RustCrypto's `ml-kem` (pure Rust) combined with X25519. The client's init is its
+  encapsulation key and X25519 key, the server's reply the ciphertext and its X25519 key, and
+  `K = SHA-256(K_PQ || K_CL)` travels as a `string`. Encapsulation keys with unreduced coefficients are
+  refused; both sides are implemented and checked against OpenSSH 10.6's client.
 - `ecdh-sha2-nistp256`, `-nistp384` and `-nistp521` ([RFC 5656] section 4), client side: `NistEcdh` holds
   the ephemeral key (RustCrypto `p256` / `p384` / `p521`, the versions picky builds on, with their `ecdh`
   feature) and rejects peer points off the curve. `EcdhExchange` picks either family from the negotiated

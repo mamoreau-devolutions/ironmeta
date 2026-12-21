@@ -41,6 +41,8 @@ base64 = "0.23"
 p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdh"] }
 p521 = { version = "0.14", default-features = false, features = ["ecdh"] }
+# ML-KEM-768 for mlkem768x25519-sha256 (approved addition, pure Rust).
+ml-kem = { workspace = true, features = ["hazmat"] }
 
 [dev-dependencies]
 ed25519-dalek = "3"

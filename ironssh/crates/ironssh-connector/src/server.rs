@@ -1232,6 +1232,37 @@ impl ServerConnector {
             return self.delegate_userauth(request);
         }
         let user = request.user_name.clone();
+        let authorized_key = |config: &ServerConfig, public_key: &[u8]| {
+            config
+                .authorized_keys
+                .iter()
+                .any(|(name, key)| *name == user && key == public_key)
+                || crate::check_user_certificate(
+                    public_key,
+                    &user,
+                    &config.trusted_user_ca_keys,
+                    &[],
+                    crate::user_cert::unix_now(),
+                )
+                .is_ok()
+        };
+        // A query (RFC 4252 section 7), as OpenSSH sends before signing: `SSH_MSG_USERAUTH_PK_OK` for a key
+        // that would be accepted.
+        if let AuthMethod::PublicKey {
+            algorithm,
+            public_key,
+            signature: None,
+        } = &request.method
+        {
+            if !authorized_key(&self.config, public_key) {
+                return self.auth_failure();
+            }
+            let pk_ok = UserauthPkOk {
+                algorithm: algorithm.clone(),
+                public_key: public_key.clone(),
+            };
+            return self.send_payload(&encode_vec(&pk_ok)?);
+        }
         let method = match &request.method {
             AuthMethod::Password(password) => self
                 .config
@@ -1244,19 +1275,7 @@ impl ServerConnector {
                 public_key,
                 signature: Some(signature),
             } => {
-                let authorized = self
-                    .config
-                    .authorized_keys
-                    .iter()
-                    .any(|(name, key)| *name == user && key == public_key)
-                    || crate::check_user_certificate(
-                        public_key,
-                        &user,
-                        &self.config.trusted_user_ca_keys,
-                        &[],
-                        crate::user_cert::unix_now(),
-                    )
-                    .is_ok();
+                let authorized = authorized_key(&self.config, public_key);
                 let session_id = self.session_id.clone().unwrap_or_default();
                 let verified = authorized
                     && request.signed_data(&session_id).is_ok_and(|data| {
