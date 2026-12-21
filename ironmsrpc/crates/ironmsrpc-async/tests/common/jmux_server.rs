@@ -30,6 +30,16 @@ pub(crate) async fn start_jmux_server() -> (SocketAddr, Arc<JmuxStats>) {
 
 /// [`start_jmux_server`] that also opens channels to `host` (as a token's `dst_hst` would allow).
 pub(crate) async fn start_jmux_server_allowing(host: Option<String>) -> (SocketAddr, Arc<JmuxStats>) {
+    start_jmux_server_routing(host, None).await
+}
+
+/// [`start_jmux_server_allowing`] that also sends every channel to `alias` (`tcp://<name>:<any port>`) to one
+/// address, as a gateway resolving a name: a DCOM test server answers as both the object resolver (135) and the
+/// object exporter.
+pub(crate) async fn start_jmux_server_routing(
+    host: Option<String>,
+    alias: Option<(String, SocketAddr)>,
+) -> (SocketAddr, Arc<JmuxStats>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let stats = Arc::new(JmuxStats::default());
@@ -39,7 +49,7 @@ pub(crate) async fn start_jmux_server_allowing(host: Option<String>) -> (SocketA
             let Ok((stream, _)) = listener.accept().await else {
                 continue;
             };
-            tokio::spawn(serve_jmux(stream, Arc::clone(&shared), host.clone()));
+            tokio::spawn(serve_jmux(stream, Arc::clone(&shared), host.clone(), alias.clone()));
         }
     });
     (address, stats)
@@ -53,7 +63,12 @@ struct ServerChannel {
     window_changed: Arc<Notify>,
 }
 
-async fn serve_jmux(stream: TcpStream, stats: Arc<JmuxStats>, allowed: Option<String>) {
+async fn serve_jmux(
+    stream: TcpStream,
+    stats: Arc<JmuxStats>,
+    allowed: Option<String>,
+    alias: Option<(String, SocketAddr)>,
+) {
     let (reader, writer) = stream.into_split();
     let mut reader = Compat(reader);
     let writer = Arc::new(Mutex::new(writer));
@@ -74,13 +89,20 @@ async fn serve_jmux(stream: TcpStream, stats: Arc<JmuxStats>, allowed: Option<St
                 let target = url
                     .strip_prefix("tcp://")
                     .and_then(|target| target.rsplit_once(':'))
-                    .and_then(|(host, port)| Some((host.to_owned(), port.parse::<u16>().ok()?)))
-                    .filter(|(host, _)| {
-                        host == "127.0.0.1" || allowed.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(host))
-                    });
-                let connected = match target {
-                    Some((host, port)) => TcpStream::connect((host.as_str(), port)).await.ok(),
-                    None => None,
+                    .and_then(|(host, port)| Some((host.to_owned(), port.parse::<u16>().ok()?)));
+                let routed = target.as_ref().and_then(|(host, _)| {
+                    alias
+                        .as_ref()
+                        .filter(|(name, _)| name.eq_ignore_ascii_case(host))
+                        .map(|(_, address)| *address)
+                });
+                let target = target.filter(|(host, _)| {
+                    host == "127.0.0.1" || allowed.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(host))
+                });
+                let connected = match (routed, target) {
+                    (Some(address), _) => TcpStream::connect(address).await.ok(),
+                    (None, Some((host, port))) => TcpStream::connect((host.as_str(), port)).await.ok(),
+                    (None, None) => None,
                 };
                 let Some(target) = connected else {
                     stats.refused.fetch_add(1, Ordering::SeqCst);

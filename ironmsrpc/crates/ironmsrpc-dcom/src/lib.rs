@@ -7,6 +7,7 @@ mod objref;
 mod orpc;
 pub mod remunknown;
 pub mod serialization;
+pub mod server;
 mod types;
 
 pub use constants::*;

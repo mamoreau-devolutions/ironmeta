@@ -12,6 +12,9 @@
 //! `IRONMSRPC_TEST_SERVICE_ACCOUNT` (`account@REALM`) and `IRONMSRPC_TEST_SERVICE_PASSWORD` it accepts Kerberos
 //! tickets for that SPN too. The JMUX stand-in opens channels to `127.0.0.1`, and to `IRONMSRPC_TEST_SERVER` when
 //! it is set.
+//!
+//! A DCOM test server answers as host `dcomtest` on every port through JMUX (resolver and exporter): class
+//! `add00001-0000-0000-c000-000000000046` has `IAdder` (`add00002-...`, opnum 3: `Add(a, b, [out] sum)`).
 
 #![allow(clippy::unwrap_used, clippy::print_stdout, clippy::indexing_slicing)]
 
@@ -23,10 +26,12 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::jmux_server::start_jmux_server_allowing;
+use common::jmux_server::start_jmux_server_routing;
 use common::start_gateway;
 use ironmsrpc_core::Uuid;
+use ironmsrpc_ndr::{NdrDecoder, NdrEncoder};
 use ironmsrpc_pdu::{SyntaxId, status};
+use ironmsrpc_server::dcom::{ComClass, ComObject, DcomServer};
 use ironmsrpc_server::epm::{Endpoint, EndpointMapper};
 use ironmsrpc_server::{
     CallInfo, ConnectionConfig, KerberosService, Server, Service, Services, SspiAuthenticator, User,
@@ -48,6 +53,34 @@ impl Service for Echo {
             1 => Ok(call.client.unwrap_or_default().as_bytes().to_vec()),
             _ => Err(status::NCA_S_OP_RNG_ERROR),
         }
+    }
+}
+
+const CLSID_ADDER: Uuid = Uuid::new(0xADD0_0001, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_IADDER: Uuid = Uuid::new(0xADD0_0002, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+/// The name the JMUX stand-in routes to the DCOM test server.
+const DCOM_HOST: &str = "dcomtest";
+
+struct Adder;
+
+impl ComObject for Adder {
+    fn call(
+        &self,
+        _call: &CallInfo<'_>,
+        iid: Uuid,
+        opnum: u16,
+        params: &mut NdrDecoder<'_>,
+        results: &mut NdrEncoder,
+    ) -> Result<(), u32> {
+        if (iid, opnum) != (IID_IADDER, 3) {
+            return Err(status::NCA_S_OP_RNG_ERROR);
+        }
+        let a: u32 = params.read_value().map_err(|_| status::RPC_X_BAD_STUB_DATA)?;
+        let b: u32 = params.read_value().map_err(|_| status::RPC_X_BAD_STUB_DATA)?;
+        results
+            .write_value(&a.wrapping_add(b))
+            .map_err(|_| status::RPC_X_BAD_STUB_DATA)?;
+        results.write_value(&0u32).map_err(|_| status::RPC_X_BAD_STUB_DATA)
     }
 }
 
@@ -81,14 +114,24 @@ async fn main() {
         .await
         .unwrap();
     let (fwd, _) = start_gateway(server, 1000).await;
+    let dcom = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
+    let (dcom_server, _task) = Server::new(Services::new(dcom.services()), config())
+        .spawn_local()
+        .await
+        .unwrap();
+    dcom.set_endpoint(DCOM_HOST, dcom_server.port());
     // The JMUX stand-in also reaches IRONMSRPC_TEST_SERVER when it is set, for DCOM against a real server.
-    let (jmux, _) =
-        start_jmux_server_allowing(std::env::var("IRONMSRPC_TEST_SERVER").ok().filter(|v| !v.is_empty())).await;
+    let (jmux, _) = start_jmux_server_routing(
+        std::env::var("IRONMSRPC_TEST_SERVER").ok().filter(|v| !v.is_empty()),
+        Some((DCOM_HOST.to_owned(), dcom_server)),
+    )
+    .await;
     let (jmux_gateway, _) = start_gateway(jmux, 1000).await;
     println!("IRONMSRPC_WEB_TEST_FWD=ws://{fwd}/jet/fwd/tcp/00000000-0000-0000-0000-000000000001?token=test");
     println!("IRONMSRPC_WEB_TEST_JMUX=ws://{jmux_gateway}/jet/jmux?token=test");
     println!("IRONMSRPC_WEB_TEST_SERVER=tcp://127.0.0.1:{}", server.port());
     println!("IRONMSRPC_WEB_TEST_HTTP=tcp://127.0.0.1:{}", http.port());
+    println!("IRONMSRPC_WEB_TEST_DCOM={DCOM_HOST}");
     std::io::stdout().flush().unwrap();
     tokio::time::sleep(Duration::from_secs(seconds)).await;
 }

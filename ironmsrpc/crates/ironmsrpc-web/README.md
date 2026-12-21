@@ -18,7 +18,8 @@ then `RpcSession.connectChannel(jmux, "tcp://server:135", options)` and again fo
 all over one WebSocket (the token's `dst_hst` filter must allow them, `server:0` for any port). Named pipes over
 DCOM: `DcomSession.connect(jmux, "server", options)` opens the object resolver and the exporters as channels of the
 JMUX connection; `activate(clsid, iid)` returns a `ComObject` with `call`, `callOrpc` (adds `ORPCTHIS`, strips
-`ORPCTHAT`), `queryInterface` and `release`. Call `ping()` at least every 6 minutes while objects are alive.
+`ORPCTHAT`), `queryInterface` and `release`. Call `ping()` at least every 6 minutes while objects are alive. The Node.js tests run it against the
+stand-in's DCOM test server (`dcom_against_the_test_server`) and, with the lab variables, against Windows.
 `RpcSession.connectHttp(jmux, "tcp://server:593", options)` runs RPC over HTTP v2 on two channels of the same
 JMUX connection. Named pipes over SMB (445, one connection) are not wired here yet: they need a runtime-agnostic
 SMB client.

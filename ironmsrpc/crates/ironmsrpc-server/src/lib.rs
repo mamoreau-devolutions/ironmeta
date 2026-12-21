@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod connection;
+pub mod dcom;
 #[cfg(feature = "tokio")]
 mod driver;
 pub mod epm;

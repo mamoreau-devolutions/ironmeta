@@ -1,0 +1,475 @@
+//! A DCOM object resolver and object exporter ([MS-DCOM]) on the test server: activation
+//! (`IRemoteSCMActivator::RemoteCreateInstance`), `IObjectExporter` (`ResolveOxid2`, the pings, `ServerAlive`),
+//! `IRemUnknown` / `IRemUnknown2` (`RemQueryInterface`, `RemAddRef`, `RemRelease`) and ORPC calls on the objects
+//! of registered classes.
+//!
+//! One [`Server`](crate::Server) serves both the resolver and the exporter: the activation names its own endpoint
+//! ([`DcomServer::set_endpoint`]) as the exporter's binding. Objects live until their last reference is released;
+//! the pings are recorded but nothing is collected.
+//!
+//! [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use ironmsrpc_core::Uuid;
+use ironmsrpc_dcom::activation::{
+    ActivatedInterface, ActivationRequest, ActivationResult, OPNUM_REMOTE_CREATE_INSTANCE,
+    OPNUM_REMOTE_GET_CLASS_OBJECT,
+};
+use ironmsrpc_dcom::exporter::{
+    ComplexPingRequest, ComplexPingResponse, OPNUM_COMPLEX_PING, OPNUM_RESOLVE_OXID2, OPNUM_SERVER_ALIVE,
+    OPNUM_SIMPLE_PING, ResolveOxid2Request, ResolveOxid2Response,
+};
+use ironmsrpc_dcom::remunknown::{OPNUM_REM_ADD_REF, OPNUM_REM_QUERY_INTERFACE, OPNUM_REM_RELEASE};
+use ironmsrpc_dcom::server::{
+    RemQueryInterfaceRequest, activation_failure_stub, orpc_call, rem_add_ref_response_stub,
+    rem_query_interface_response_stub, rem_refs_from_stub, rem_release_response_stub, simple_ping_set_id, status_stub,
+    std_objref,
+};
+use ironmsrpc_dcom::{
+    ComVersion, DualStringArray, IID_IUNKNOWN, IOBJECT_EXPORTER, IREM_UNKNOWN, IREM_UNKNOWN2, IREMOTE_SCM_ACTIVATOR,
+    ObjRef, ObjRefKind, RemQiResult, StringBinding, hresult, tower_id,
+};
+use ironmsrpc_ndr::{NdrDecoder, NdrEncoder};
+use ironmsrpc_pdu::{SyntaxId, status};
+
+use crate::service::{CallInfo, Service};
+
+/// `REGDB_E_CLASSNOTREG`: the class is not registered.
+pub const REGDB_E_CLASSNOTREG: u32 = 0x8004_0154;
+/// `RPC_E_INVALID_OBJECT`: no object behind the IPID.
+pub const RPC_E_INVALID_OBJECT: u32 = 0x8001_0114;
+/// `E_NOTIMPL`.
+pub const E_NOTIMPL: u32 = 0x8000_4001;
+/// The public references each new interface pointer carries, as Windows gives them.
+const PUBLIC_REFS: u32 = 5;
+
+/// A stub that does not decode, or a response that does not encode.
+fn bad<E>(_: E) -> u32 {
+    status::RPC_X_BAD_STUB_DATA
+}
+
+/// An object of a registered class.
+pub trait ComObject: Send + Sync {
+    /// Runs `opnum` of interface `iid`: `params` is positioned after the `ORPCTHIS`, `results` after the
+    /// `ORPCTHAT`. An error is a fault status.
+    fn call(
+        &self,
+        call: &CallInfo<'_>,
+        iid: Uuid,
+        opnum: u16,
+        params: &mut NdrDecoder<'_>,
+        results: &mut NdrEncoder,
+    ) -> Result<(), u32>;
+}
+
+type Factory = Box<dyn Fn() -> Arc<dyn ComObject> + Send + Sync>;
+
+/// A class clients may activate: its CLSID, the interfaces of its objects (`IUnknown` is implied) and how to
+/// make one.
+pub struct ComClass {
+    clsid: Uuid,
+    iids: Vec<Uuid>,
+    create: Factory,
+}
+
+impl core::fmt::Debug for ComClass {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ComClass")
+            .field("clsid", &self.clsid)
+            .field("iids", &self.iids)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ComClass {
+    pub fn new(clsid: Uuid, iids: Vec<Uuid>, create: impl Fn() -> Arc<dyn ComObject> + Send + Sync + 'static) -> Self {
+        Self {
+            clsid,
+            iids,
+            create: Box::new(create),
+        }
+    }
+
+    fn implements(&self, iid: Uuid) -> bool {
+        iid == IID_IUNKNOWN || self.iids.contains(&iid)
+    }
+}
+
+/// An interface pointer.
+#[derive(Debug, Clone, Copy)]
+struct InterfacePointer {
+    oid: u64,
+    iid: Uuid,
+    refs: u32,
+}
+
+struct Object {
+    clsid: Uuid,
+    object: Arc<dyn ComObject>,
+}
+
+/// What the server holds, and what tests look at.
+#[derive(Default)]
+struct State {
+    objects: HashMap<u64, Object>,
+    ipids: HashMap<Uuid, InterfacePointer>,
+    sets: HashMap<u64, BTreeSet<u64>>,
+    next_id: u64,
+    stats: DcomStats,
+}
+
+impl State {
+    fn next(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// A new IPID: unique, and recognizable in a capture.
+    fn new_ipid(&mut self, oid: u64, iid: Uuid) -> Uuid {
+        let n = self.next();
+        let ipid = Uuid::new(0x1D1D_0000, 0, 0, n.to_be_bytes());
+        self.ipids.insert(
+            ipid,
+            InterfacePointer {
+                oid,
+                iid,
+                refs: PUBLIC_REFS,
+            },
+        );
+        ipid
+    }
+
+    /// Drops the objects no interface pointer refers to.
+    fn collect(&mut self) {
+        let live: BTreeSet<u64> = self.ipids.values().map(|p| p.oid).collect();
+        let before = self.objects.len();
+        self.objects.retain(|oid, _| live.contains(oid));
+        self.stats.destroyed += before - self.objects.len();
+    }
+}
+
+/// Counters of a [`DcomServer`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DcomStats {
+    pub activations: usize,
+    pub simple_pings: usize,
+    pub complex_pings: usize,
+    pub destroyed: usize,
+}
+
+/// The DCOM side of a test server: an object resolver and one object exporter.
+pub struct DcomServer {
+    classes: Vec<ComClass>,
+    oxid: u64,
+    ipid_rem_unknown: Uuid,
+    bindings: Mutex<DualStringArray>,
+    state: Mutex<State>,
+}
+
+impl core::fmt::Debug for DcomServer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DcomServer")
+            .field("classes", &self.classes)
+            .field("oxid", &self.oxid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DcomServer {
+    pub fn new(classes: Vec<ComClass>) -> Arc<Self> {
+        Arc::new(Self {
+            classes,
+            oxid: 0x0E0E_0000_0000_0001,
+            ipid_rem_unknown: Uuid::new(0x1D1D_0000, 0xFFFF, 0, [0; 8]),
+            bindings: Mutex::new(DualStringArray::default()),
+            state: Mutex::default(),
+        })
+    }
+
+    /// The exporter's endpoint, as activation and `ResolveOxid2` return it: `host[port]` over TCP.
+    pub fn set_endpoint(&self, host: &str, port: u16) {
+        *self.bindings.lock().unwrap_or_else(PoisonError::into_inner) = DualStringArray {
+            string_bindings: vec![StringBinding::new(tower_id::NCACN_IP_TCP, format!("{host}[{port}]"))],
+            security_bindings: Vec::new(),
+        };
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn bindings(&self) -> DualStringArray {
+        self.bindings.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub fn stats(&self) -> DcomStats {
+        self.state().stats.clone()
+    }
+
+    /// The objects alive.
+    pub fn live_objects(&self) -> usize {
+        self.state().objects.len()
+    }
+
+    /// The OIDs in ping sets.
+    pub fn pinged_oids(&self) -> BTreeSet<u64> {
+        self.state().sets.values().flatten().copied().collect()
+    }
+
+    /// The services to add to the server: the resolver's, `IRemUnknown` and `IRemUnknown2`, and one per
+    /// interface of the registered classes.
+    pub fn services(self: &Arc<Self>) -> Vec<Arc<dyn Service>> {
+        let mut services: Vec<Arc<dyn Service>> = vec![
+            Arc::new(Part(Arc::clone(self), Role::Activator)),
+            Arc::new(Part(Arc::clone(self), Role::Exporter)),
+            Arc::new(Part(Arc::clone(self), Role::RemUnknown(IREM_UNKNOWN))),
+            Arc::new(Part(Arc::clone(self), Role::RemUnknown(IREM_UNKNOWN2))),
+        ];
+        let iids: BTreeSet<Uuid> = self.classes.iter().flat_map(|c| c.iids.iter().copied()).collect();
+        for iid in iids {
+            services.push(Arc::new(Part(Arc::clone(self), Role::Object(iid))));
+        }
+        services
+    }
+
+    fn activate(&self, stub: &[u8], opnum: u16) -> Result<Vec<u8>, u32> {
+        let encoded = |result: ironmsrpc_core::EncodeResult<Vec<u8>>| result.map_err(bad);
+        if opnum == OPNUM_REMOTE_GET_CLASS_OBJECT {
+            return encoded(activation_failure_stub(E_NOTIMPL));
+        }
+        let (_, request) = ActivationRequest::from_stub(stub, opnum).map_err(bad)?;
+        let Some(class) = self.classes.iter().find(|c| c.clsid == request.clsid) else {
+            return encoded(activation_failure_stub(REGDB_E_CLASSNOTREG));
+        };
+        let mut state = self.state();
+        state.stats.activations += 1;
+        let oid = state.next();
+        state.objects.insert(
+            oid,
+            Object {
+                clsid: class.clsid,
+                object: (class.create)(),
+            },
+        );
+        let interfaces: Vec<ActivatedInterface> = request
+            .iids
+            .iter()
+            .map(|&iid| {
+                if class.implements(iid) {
+                    let ipid = state.new_ipid(oid, iid);
+                    ActivatedInterface {
+                        iid,
+                        hresult: hresult::S_OK,
+                        objref: Some(ObjRef {
+                            iid,
+                            kind: ObjRefKind::Standard {
+                                std: std_objref(self.oxid, oid, ipid, PUBLIC_REFS),
+                                resolver_address: DualStringArray::default(),
+                            },
+                        }),
+                    }
+                } else {
+                    ActivatedInterface {
+                        iid,
+                        hresult: hresult::E_NOINTERFACE,
+                        objref: None,
+                    }
+                }
+            })
+            .collect();
+        let any = interfaces.iter().any(|i| i.hresult == hresult::S_OK);
+        if !any {
+            state.objects.remove(&oid);
+        }
+        drop(state);
+        let result = ActivationResult {
+            oxid: self.oxid,
+            oxid_bindings: self.bindings(),
+            ipid_rem_unknown: self.ipid_rem_unknown,
+            authn_hint: 1,
+            server_version: ComVersion { major: 5, minor: 7 },
+            interfaces,
+        };
+        encoded(result.to_response_stub(if any { hresult::S_OK } else { hresult::E_NOINTERFACE }))
+    }
+
+    fn exporter(&self, call: &CallInfo<'_>, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        let syntax = call.syntax;
+        match opnum {
+            OPNUM_SIMPLE_PING => {
+                let set_id = simple_ping_set_id(syntax, stub).map_err(bad)?;
+                let mut state = self.state();
+                state.stats.simple_pings += 1;
+                // OR_INVALID_SET.
+                let result = if state.sets.contains_key(&set_id) { 0 } else { 1912 };
+                drop(state);
+                status_stub(syntax, result).map_err(bad)
+            }
+            OPNUM_COMPLEX_PING => {
+                let request = ComplexPingRequest::from_stub(syntax, stub).map_err(bad)?;
+                let mut state = self.state();
+                state.stats.complex_pings += 1;
+                let set_id = if request.set_id == 0 {
+                    state.next()
+                } else {
+                    request.set_id
+                };
+                let set = state.sets.entry(set_id).or_default();
+                set.extend(&request.add_to_set);
+                for oid in &request.del_from_set {
+                    set.remove(oid);
+                }
+                drop(state);
+                let response = ComplexPingResponse {
+                    set_id,
+                    ping_backoff_factor: 0,
+                    status: 0,
+                };
+                response.to_stub(syntax).map_err(bad)
+            }
+            OPNUM_SERVER_ALIVE => status_stub(syntax, 0).map_err(bad),
+            OPNUM_RESOLVE_OXID2 => {
+                let request = ResolveOxid2Request::from_stub(syntax, stub).map_err(bad)?;
+                let response = ResolveOxid2Response {
+                    bindings: if request.oxid == self.oxid {
+                        self.bindings()
+                    } else {
+                        DualStringArray::default()
+                    },
+                    ipid_rem_unknown: self.ipid_rem_unknown,
+                    authn_hint: 1,
+                    com_version: ComVersion { major: 5, minor: 7 },
+                    // OR_INVALID_OXID.
+                    status: if request.oxid == self.oxid { 0 } else { 1910 },
+                };
+                response.to_stub(syntax).map_err(bad)
+            }
+            _ => Err(status::NCA_S_OP_RNG_ERROR),
+        }
+    }
+
+    fn rem_unknown(&self, call: &CallInfo<'_>, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        if call.object != Some(self.ipid_rem_unknown) {
+            return Err(RPC_E_INVALID_OBJECT);
+        }
+        match opnum {
+            OPNUM_REM_QUERY_INTERFACE => {
+                let request = RemQueryInterfaceRequest::from_stub(stub).map_err(bad)?;
+                let mut state = self.state();
+                let Some(pointer) = state.ipids.get(&request.ipid).copied() else {
+                    drop(state);
+                    return rem_query_interface_response_stub(&[], RPC_E_INVALID_OBJECT).map_err(bad);
+                };
+                let clsid = state.objects.get(&pointer.oid).map(|o| o.clsid);
+                let class = self.classes.iter().find(|c| Some(c.clsid) == clsid);
+                let mut results = Vec::with_capacity(request.iids.len());
+                for &iid in &request.iids {
+                    if class.is_some_and(|c| c.implements(iid)) {
+                        let ipid = state.new_ipid(pointer.oid, iid);
+                        if let Some(p) = state.ipids.get_mut(&ipid) {
+                            p.refs = request.refs;
+                        }
+                        results.push(RemQiResult {
+                            hresult: hresult::S_OK,
+                            std: std_objref(self.oxid, pointer.oid, ipid, request.refs),
+                        });
+                    } else {
+                        results.push(RemQiResult {
+                            hresult: hresult::E_NOINTERFACE,
+                            std: std_objref(0, 0, Uuid::default(), 0),
+                        });
+                    }
+                }
+                drop(state);
+                rem_query_interface_response_stub(&results, hresult::S_OK).map_err(bad)
+            }
+            OPNUM_REM_ADD_REF => {
+                let (_, refs) = rem_refs_from_stub(stub).map_err(bad)?;
+                let mut state = self.state();
+                let results: Vec<u32> = refs
+                    .iter()
+                    .map(|r| match state.ipids.get_mut(&r.ipid) {
+                        Some(p) => {
+                            p.refs = p.refs.saturating_add(r.public_refs);
+                            hresult::S_OK
+                        }
+                        None => RPC_E_INVALID_OBJECT,
+                    })
+                    .collect();
+                drop(state);
+                rem_add_ref_response_stub(&results, hresult::S_OK).map_err(bad)
+            }
+            OPNUM_REM_RELEASE => {
+                let (_, refs) = rem_refs_from_stub(stub).map_err(bad)?;
+                let mut state = self.state();
+                let mut result = hresult::S_OK;
+                for r in &refs {
+                    match state.ipids.get_mut(&r.ipid) {
+                        Some(p) => {
+                            p.refs = p.refs.saturating_sub(r.public_refs);
+                            if p.refs == 0 {
+                                state.ipids.remove(&r.ipid);
+                            }
+                        }
+                        None => result = RPC_E_INVALID_OBJECT,
+                    }
+                }
+                state.collect();
+                drop(state);
+                rem_release_response_stub(result).map_err(bad)
+            }
+            _ => Err(status::NCA_S_OP_RNG_ERROR),
+        }
+    }
+
+    fn object_call(&self, call: &CallInfo<'_>, iid: Uuid, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        let object = {
+            let state = self.state();
+            let pointer = call
+                .object
+                .and_then(|ipid| state.ipids.get(&ipid))
+                .filter(|p| p.iid == iid)
+                .ok_or(RPC_E_INVALID_OBJECT)?;
+            Arc::clone(&state.objects.get(&pointer.oid).ok_or(RPC_E_INVALID_OBJECT)?.object)
+        };
+        orpc_call(stub, |_, params, results| {
+            object.call(call, iid, opnum, params, results)
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Role {
+    Activator,
+    Exporter,
+    RemUnknown(SyntaxId),
+    Object(Uuid),
+}
+
+/// One interface of the [`DcomServer`].
+struct Part(Arc<DcomServer>, Role);
+
+impl Service for Part {
+    fn interface(&self) -> SyntaxId {
+        match self.1 {
+            Role::Activator => IREMOTE_SCM_ACTIVATOR,
+            Role::Exporter => IOBJECT_EXPORTER,
+            Role::RemUnknown(interface) => interface,
+            Role::Object(iid) => SyntaxId::new(iid, 0, 0),
+        }
+    }
+
+    fn call(&self, call: &CallInfo<'_>, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        match self.1 {
+            Role::Activator if opnum == OPNUM_REMOTE_CREATE_INSTANCE || opnum == OPNUM_REMOTE_GET_CLASS_OBJECT => {
+                self.0.activate(stub, opnum)
+            }
+            Role::Activator => Err(status::NCA_S_OP_RNG_ERROR),
+            Role::Exporter => self.0.exporter(call, opnum, stub),
+            Role::RemUnknown(_) => self.0.rem_unknown(call, opnum, stub),
+            Role::Object(iid) => self.0.object_call(call, iid, opnum, stub),
+        }
+    }
+}

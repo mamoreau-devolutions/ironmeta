@@ -193,3 +193,37 @@ async fn dcom_over_jmux() {
         assert!(!dcom.ping().await.unwrap());
     }
 }
+
+/// DCOM against the stand-in's DCOM test server (`IRONMSRPC_WEB_TEST_DCOM`, a name its JMUX routes to it), with
+/// NTLM: activation, `callOrpc`, `QueryInterface`, pings and release, without a Windows server.
+#[wasm_bindgen_test]
+async fn dcom_against_the_test_server() {
+    let (Some(url), Some(host)) = (env("IRONMSRPC_WEB_TEST_JMUX"), env("IRONMSRPC_WEB_TEST_DCOM")) else {
+        return;
+    };
+    // The interface of ntlm() is not used: DCOM binds its own.
+    let options = ntlm(IID_IUNKNOWN);
+    let jmux = JmuxConnection::connect(url).expect("WebSocket");
+    let dcom = DcomSession::connect(&jmux, host, options).expect("options");
+    let mut adder = dcom
+        .activate(
+            "add00001-0000-0000-c000-000000000046".to_owned(),
+            "add00002-0000-0000-c000-000000000046".to_owned(),
+        )
+        .await
+        .expect("activation");
+    let mut params = 40u32.to_le_bytes().to_vec();
+    params.extend_from_slice(&2u32.to_le_bytes());
+    let results = adder.call_orpc(3, params).await.expect("Add");
+    assert_eq!(results, [42, 0, 0, 0, 0, 0, 0, 0], "the sum, then S_OK");
+    let mut unknown = adder
+        .query_interface(IID_IUNKNOWN.to_owned())
+        .await
+        .expect("QueryInterface");
+    assert_eq!(unknown.oid().unwrap(), adder.oid().unwrap());
+    assert!(dcom.ping().await.expect("ComplexPing"));
+    assert!(dcom.ping().await.expect("SimplePing"));
+    unknown.release().await.unwrap();
+    adder.release().await.unwrap();
+    assert_eq!(dcom.live_objects(), 0);
+}

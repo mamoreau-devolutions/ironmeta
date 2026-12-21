@@ -16,6 +16,11 @@ An MS-RPC server for testing clients without a Windows machine ([C706], [MS-RPCE
 - `Service`: the server side of an interface, one call at a time on the request stub; `Services` dispatches by
   interface;
 - `epm::EndpointMapper`: `ept_map` for the endpoints registered with it;
+- `dcom::DcomServer`: a DCOM object resolver and object exporter on the same server. It activates the
+  `ComClass`es registered with it (`RemoteCreateInstance`), answers `ResolveOxid2`, `SimplePing`, `ComplexPing`
+  and `ServerAlive`, `IRemUnknown` and `IRemUnknown2` (`RemQueryInterface`, `RemAddRef`, `RemRelease`), and
+  dispatches ORPC calls by IPID to the `ComObject`s, past the `ORPCTHIS` and before the `ORPCTHAT`. Objects live
+  until their last reference is released; pings are recorded, nothing is collected;
 - `Server` (feature `tokio`, on by default): serves TCP connections (`spawn_local`, `serve_tcp`), RPC over HTTP v2
   virtual connections (`spawn_local_http`, `serve_http`), any byte stream or any ironmsrpc-tokio transport.
 
