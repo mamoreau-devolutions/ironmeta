@@ -11,7 +11,7 @@ mod tls;
 mod transport;
 
 pub use bulk::BulkInsert;
-pub use client::{Client, ConnectOptions, DetachedStream, QueryItem, QueryStream, ResultSet, Results};
+pub use client::{Client, ConnectOptions, DetachedStream, QueryItem, QueryStream, Reconnector, ResultSet, Results};
 pub use error::{Error, Result};
 pub use framed::PreloginFramed;
 pub use ironsql_connector::bulk::{BulkOptions, SortOrder, quote_name};

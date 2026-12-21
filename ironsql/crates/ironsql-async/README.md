@@ -46,7 +46,10 @@ timeouts. It builds for `wasm32-unknown-unknown`.
   an idle connection (a restart, a failover, a killed session). `Client::recover` then logs in on a stream the
   caller opened and restores the session: database, language, collation, SET options. It applies when
   `Client::is_recoverable` (no open transaction, the server marked the state recoverable, the connection was idle,
-  not MARS). Retries and their delay are the caller's: nothing is sent again by the client.
+  not MARS). With `Client::set_reconnector` (a `Reconnector` opens the stream: TCP, a new gateway WebSocket),
+  this happens by itself before each request, up to `ConnectRetryCount` attempts, as SqlClient's idle connection
+  resiliency does; the reconnector waits between attempts if it wants to. A request that fails once sent is not
+  repeated: its error is returned.
 
 Not here (see `ironsql-tokio`): automatic reconnection inside a request, TLS channel binding, timeouts (wrap calls
 in the caller's, and cancel the stream when one fires).

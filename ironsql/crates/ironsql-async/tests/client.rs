@@ -1131,3 +1131,88 @@ async fn recovers_the_session() {
     client.simple_query("UNSAFE").await.unwrap();
     assert!(!client.is_recoverable());
 }
+
+/// With a reconnector, a request that finds the connection closed while idle recovers the session first, with no
+/// call from the caller; a failed attempt is retried up to `ConnectRetryCount` times.
+#[tokio::test]
+async fn reconnects_before_a_request() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use ironsql_async::{BoxStream, LocalBoxFuture, Reconnector};
+
+    struct Opener {
+        addr: std::net::SocketAddr,
+        /// Attempts to fail before one succeeds, and attempts made.
+        failures: Rc<Cell<u32>>,
+        attempts: Rc<Cell<u32>>,
+    }
+    impl Reconnector for Opener {
+        fn open(&self) -> LocalBoxFuture<'_, std::io::Result<BoxStream>> {
+            Box::pin(async move {
+                self.attempts.set(self.attempts.get() + 1);
+                if self.failures.get() > 0 {
+                    self.failures.set(self.failures.get() - 1);
+                    return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+                }
+                let stream: BoxStream = Box::new(TcpStream::connect(self.addr).await?.compat());
+                Ok(stream)
+            })
+        }
+        fn options(&self) -> ConnectOptions<'_> {
+            ConnectOptions::default()
+        }
+    }
+    async fn state(client: &mut Client) -> (String, i32, bool) {
+        let row = client.simple_query("STATE").await.unwrap().into_row().unwrap();
+        (
+            row.get("db").unwrap(),
+            row.get("x").unwrap(),
+            row.get("recovered").unwrap(),
+        )
+    }
+    async fn outage(server: &ServerHandle) {
+        server.drop_connections();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    let server = Server::bind("127.0.0.1:0", ServerConfig::default(), Stateful)
+        .await
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let mut config = config_for(&server);
+    config.connect_retry_count = 2;
+    let mut client = connect(&server, config, None).await.unwrap();
+    let (failures, attempts) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    client.set_reconnector(Opener {
+        addr: server.local_addr(),
+        failures: Rc::clone(&failures),
+        attempts: Rc::clone(&attempts),
+    });
+    client.simple_query("USE inventory").await.unwrap();
+    client.simple_query("SET X 5").await.unwrap();
+    assert_eq!(state(&mut client).await, (String::from("inventory"), 5, false));
+    assert_eq!(attempts.get(), 0, "a live connection is kept");
+
+    outage(&server).await;
+    assert_eq!(state(&mut client).await, (String::from("inventory"), 5, true));
+    assert_eq!((client.reconnections(), attempts.get()), (1, 1));
+
+    // One failed attempt, then a second that works; prepared statements and transactions go through too.
+    outage(&server).await;
+    failures.set(1);
+    let row = client.query("SELECT @P1", &[&7i32]).await.unwrap().into_row().unwrap();
+    assert_eq!(row.get::<i32>(0).unwrap(), 7);
+    assert_eq!((client.reconnections(), attempts.get()), (2, 3));
+    outage(&server).await;
+    client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    client.rollback().await.unwrap();
+    assert_eq!(client.reconnections(), 3);
+
+    // Every attempt fails: the request gets the last error, and the connection stays closed.
+    outage(&server).await;
+    failures.set(2);
+    assert!(matches!(client.simple_query("STATE").await, Err(Error::Io(_))));
+    assert_eq!(client.reconnections(), 3);
+}

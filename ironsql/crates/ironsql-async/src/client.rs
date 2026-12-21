@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use ironsql_connector::column_encryption::{
     ParameterEncryption, describe_parameter_encryption, executesql_statement, plaintext_columns,
 };
 use ironsql_connector::config::DEFAULT_PORT;
-use ironsql_connector::network::AsyncNetworkClient;
+use ironsql_connector::network::{AsyncNetworkClient, LocalBoxFuture};
 use ironsql_connector::{ClientConnector, Config, ConnectionResult, EncryptionMode, SessionRecovery, Step};
 use ironsql_core::{ReadCursor, encode_vec};
 use ironsql_pdu::headers::{AllHeaders, QueryNotification};
@@ -131,6 +132,19 @@ pub struct Client {
     /// The server closed the connection while it was idle (seen by [`Client::check_alive`]): nothing was lost.
     closed_idle: bool,
     reconnections: u32,
+    /// Opens new connections to recover the session automatically (see [`Client::set_reconnector`]).
+    reconnector: Option<Rc<dyn Reconnector>>,
+}
+
+/// Opens connections for automatic session recovery ([`Client::set_reconnector`]), as `ConnectRetryCount` does in
+/// SqlClient: a request that finds the connection closed while idle gets a new one, with the session restored.
+pub trait Reconnector {
+    /// Opens a stream to the same server, or through the same gateway route (a new WebSocket, say). It may wait
+    /// first: between attempts, [`Config::connect_retry_interval`] is what the connection string asked for.
+    fn open(&self) -> LocalBoxFuture<'_, io::Result<BoxStream>>;
+
+    /// The options of the handshake on that stream.
+    fn options(&self) -> ConnectOptions<'_>;
 }
 
 /// The response being read: received bytes not decoded yet.
@@ -190,6 +204,7 @@ impl Client {
             reset_pending: false,
             closed_idle: false,
             reconnections: 0,
+            reconnector: None,
         })
     }
 }
@@ -384,6 +399,7 @@ impl Client {
             recovery: None,
             closed_idle: false,
             reconnections: 0,
+            reconnector: None,
         })
     }
 
@@ -394,6 +410,7 @@ impl Client {
 
     /// Like [`Client::simple_query`], but the response is read as it arrives: see [`QueryStream`].
     pub async fn simple_query_stream(&mut self, sql: &str) -> Result<QueryStream<'_>> {
+        self.reconnect_if_closed().await?;
         self.finish_response().await?;
         let payload = encode_vec(&SqlBatch {
             headers: self.request_headers(),
@@ -414,6 +431,7 @@ impl Client {
 
     /// Like [`Client::rpc`], but the response is read as it arrives: see [`QueryStream`].
     pub async fn rpc_stream(&mut self, call: RpcCall<'_>) -> Result<QueryStream<'_>> {
+        self.reconnect_if_closed().await?;
         self.finish_response().await?;
         let payload = encode_vec(&RpcRequest {
             headers: self.request_headers(),
@@ -512,6 +530,7 @@ impl Client {
     }
 
     async fn transaction_request(&mut self, request: TmRequest) -> Result<()> {
+        self.reconnect_if_closed().await?;
         self.finish_response().await?;
         let payload = encode_vec(&TransactionManagerRequest {
             headers: self.headers(),
@@ -638,6 +657,38 @@ impl Client {
         self.pending_prepare = None;
         self.reconnections += 1;
         Ok(())
+    }
+
+    /// Recovers the session automatically when a request finds the connection closed while idle: with a
+    /// `reconnector`, each request first checks the connection ([`Client::check_alive`]); when the server closed it
+    /// (a restart, a failover, a killed session, an idle timeout on the way) and the session is recoverable
+    /// ([`Client::is_recoverable`]), the client opens a new one and restores the session ([`Client::recover`]),
+    /// up to [`Config::connect_retry_count`] times, before sending the request. A connection that fails during a
+    /// request is not replaced: the request's error is returned. [`Client::reconnections`] counts recoveries.
+    pub fn set_reconnector(&mut self, reconnector: impl Reconnector + 'static) {
+        self.reconnector = Some(Rc::new(reconnector));
+    }
+
+    /// Before a request: replaces a connection the server closed while idle (see [`Client::set_reconnector`]).
+    pub(crate) async fn reconnect_if_closed(&mut self) -> Result<()> {
+        let Some(reconnector) = self.reconnector.clone() else {
+            return Ok(());
+        };
+        if self.has_pending_response() || self.check_alive() || !self.is_recoverable() {
+            return Ok(());
+        }
+        let mut last = Error::Closed;
+        for attempt in 0..self.config.connect_retry_count {
+            tracing::debug!(attempt, "the connection was closed while idle: recovering the session");
+            match reconnector.open().await {
+                Ok(stream) => match self.recover(stream, reconnector.options()).await {
+                    Ok(()) => return Ok(()),
+                    Err(error) => last = error,
+                },
+                Err(error) => last = Error::Io(error),
+            }
+        }
+        Err(last)
     }
 
     /// Ends what a previous user left: cancels a response not read to its end, abandons an unfinished bulk load.
