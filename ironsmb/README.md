@@ -57,7 +57,9 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   leased directory names that lease as its parent (`ParentLeaseKey`, filled in from the directory leases of the
   tree, or `OpenOptions::parent_lease_key`), so the client's own changes do not break it
 - **Durable handles**: `OpenOptions::durable` asks for one (version 1, or version 2 on SMB 3.x); after a lost
-  connection, `Tree::reconnect` reopens the file on a new connection with its oplock or lease. On continuously
+  connection, the next request on the file connects again to the server (same `ClientConfig`, same
+  credentials), reclaims every durable handle of the tree there and goes again (`Tree::recover`; a LOCK is not
+  resent), so the `File` carries on with a new FileId. `Tree::reconnect` reopens one by hand. On continuously
   available shares, `OpenOptions::persistent` asks for a persistent handle, which needs no oplock or lease; a
   CREATE sent again with `SMB2_FLAGS_REPLAY_OPERATION` and the same `CreateGuid` gets the first open back
 - **Multichannel** (SMB 3.x): `Session::network_interfaces` lists the server's interfaces
@@ -160,8 +162,9 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 - Multichannel: channels are added when the application asks (`add_channel` or `connect_interfaces`), not
   when the server's interfaces change; RDMA is not supported. The test server checks the ChannelSequence of
   each open without counting the outstanding requests of the older sequence ([MS-SMB2] 3.3.5.2.10).
-- Durable handles are not reclaimed by the client on its own: the application calls `Tree::reconnect` on a
-  new connection made with the same `ClientConfig` (a lease is tied to its `ClientGuid`).
+- Durable handles are reclaimed on their own only by a client made with `Client::connect` (or given an
+  address with `Client::with_reconnect_address`), when a request on one of them finds its connection lost;
+  the new session does not send a `PreviousSessionId`, and trees without a durable open are not reconnected.
 - The client caches no data or handles: it holds oplocks and leases for the application to use, and
   acknowledges breaks at once.
 - DFS: domain-based namespaces need the domain and DC referrals of [MS-DFSC], which are not implemented

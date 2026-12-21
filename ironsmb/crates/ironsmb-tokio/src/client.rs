@@ -89,6 +89,30 @@ impl Client {
         Ok(client)
     }
 
+    /// The server's address, when the client connected over TCP.
+    pub fn peer(&self) -> Option<SocketAddr> {
+        self.peer
+    }
+
+    /// Sets the address [`Client::reconnect`] (and so the reclaim of durable handles, [`Tree::recover`]) connects
+    /// to: for a client made over a stream ([`Client::connect_stream`]), which has none.
+    #[must_use]
+    pub fn with_reconnect_address(mut self, addr: SocketAddr) -> Self {
+        self.peer = Some(addr);
+        self
+    }
+
+    /// Connects again to the same server with the same configuration (and so the same `ClientGuid`), to reclaim
+    /// durable handles after this connection was lost.
+    pub async fn reconnect(&self) -> Result<Client> {
+        let peer = self.peer.ok_or_else(|| {
+            Error::InvalidInput(String::from("a client made over a stream cannot reconnect on its own"))
+        })?;
+        let mut client = Client::connect(peer, &self.info.server_name, (*self.config).clone()).await?;
+        client.network = Arc::clone(&self.network);
+        Ok(client)
+    }
+
     /// Negotiates over an established transport (Direct TCP framing).
     pub async fn connect_stream<S>(stream: S, server_name: &str, config: ClientConfig) -> Result<Self>
     where
@@ -1021,6 +1045,18 @@ impl Session {
                 status: response.header.status,
             }),
         }
+    }
+
+    /// Sets up a session on `client` (a new connection, see [`Client::reconnect`]) with this session's
+    /// credentials.
+    pub async fn reestablish(&self, client: &Client) -> Result<Session> {
+        let credentials = self
+            .shared
+            .credentials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        client.authenticate(&credentials).await
     }
 
     /// Logs the session off.

@@ -1,7 +1,7 @@
 //! Open files and directories.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 pub use ironsmb_connector::{DirectoryChanges, Metadata};
 use ironsmb_core::ReadCursor;
@@ -28,28 +28,101 @@ const NOTIFY_BUFFER: u32 = 65536;
 
 /// A handle that can be copied into concurrent tasks.
 #[derive(Debug, Clone)]
-struct Handle {
-    tree: Tree,
-    file_id: FileId,
+struct Handle(Arc<HandleShared>);
+
+/// What a handle is bound to. A durable handle reclaimed on a new connection ([`Tree::recover`]) gets a new
+/// binding, which the [`File`] it belongs to uses from then on.
+#[derive(Debug, Clone)]
+pub(crate) struct Binding {
+    pub(crate) tree: Tree,
+    pub(crate) file_id: FileId,
     /// Oplock or lease state, for opens that hold one.
-    record: Option<Arc<OpenRecord>>,
+    pub(crate) record: Option<Arc<OpenRecord>>,
+    pub(crate) durable: Option<DurableHandle>,
+}
+
+impl Binding {
+    pub(crate) fn caching(&self) -> Caching {
+        self.record.as_ref().map(|r| r.caching()).unwrap_or_default()
+    }
+
+    /// The durable handle with the caching the open holds now.
+    pub(crate) fn durable_handle(&self) -> Option<DurableHandle> {
+        Some(self.durable.clone()?.with_caching(self.caching()))
+    }
+}
+
+/// The state of an open shared by its [`File`] and the tree that may reclaim it.
+#[derive(Debug)]
+pub(crate) struct HandleShared {
+    binding: RwLock<Binding>,
+    pub(crate) closed: AtomicBool,
+}
+
+impl HandleShared {
+    pub(crate) fn binding(&self) -> Binding {
+        self.binding.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn rebind(&self, binding: Binding) {
+        *self.binding.write().unwrap_or_else(PoisonError::into_inner) = binding;
+    }
 }
 
 impl Handle {
+    fn binding(&self) -> Binding {
+        self.0.binding()
+    }
+
+    /// Sends a request on the open (`make` builds it for a FileId). When the connection of a durable handle is
+    /// lost, the tree reclaims its durable handles on a new connection ([`Tree::recover`]) and the request goes
+    /// again, except a LOCK, which may have been granted: its error is returned once the handle is back.
+    async fn send(&self, size: usize, make: impl Fn(FileId) -> RequestBody) -> Result<crate::connection::Response> {
+        let binding = self.binding();
+        let body = make(binding.file_id);
+        let lock = matches!(body, RequestBody::Lock(_));
+        match binding.tree.send(body, size).await {
+            Err(error) if self.reclaims(&binding, &error) => {
+                tracing::debug!(%error, "connection lost: reclaiming durable handles");
+                binding.tree.recover().await?;
+                let binding = self.binding();
+                if lock {
+                    return Err(error);
+                }
+                binding.tree.send(make(binding.file_id), size).await
+            }
+            result => result,
+        }
+    }
+
+    /// `true` when `error` lost the connection of a durable handle still open.
+    fn reclaims(&self, binding: &Binding, error: &Error) -> bool {
+        matches!(error, Error::Closed(_) | Error::Io(_))
+            && binding.durable.is_some()
+            && !self.0.closed.load(Ordering::SeqCst)
+            && binding.tree.session().client().connection().is_closed()
+            && binding.tree.session().client().peer().is_some()
+    }
+
     async fn read_at(&self, offset: u64, len: u32) -> Result<Vec<u8>> {
-        let len = len.min(self.tree.session().client().limits().max_read);
-        let request = ReadRequest {
-            length: len,
-            offset,
-            file_id: self.file_id,
-            flags: if self.tree.compresses_data() {
-                ReadRequest::FLAG_REQUEST_COMPRESSED
-            } else {
-                0
-            },
-            ..ReadRequest::default()
+        let tree = self.binding().tree;
+        let len = len.min(tree.session().client().limits().max_read);
+        let flags = if tree.compresses_data() {
+            ReadRequest::FLAG_REQUEST_COMPRESSED
+        } else {
+            0
         };
-        let response = self.tree.send(RequestBody::Read(request), len as usize).await?;
+        let response = self
+            .send(len as usize, |file_id| {
+                RequestBody::Read(ReadRequest {
+                    length: len,
+                    offset,
+                    file_id,
+                    flags,
+                    ..ReadRequest::default()
+                })
+            })
+            .await?;
         match response.body {
             ResponseBody::Read(body) => Ok(body.data),
             ResponseBody::Error(_) if response.header.status == NtStatus::END_OF_FILE => Ok(Vec::new()),
@@ -61,18 +134,18 @@ impl Handle {
     }
 
     async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
-        let max = self.tree.session().client().limits().max_write as usize;
+        let max = self.binding().tree.session().client().limits().max_write as usize;
         let data = &data[..data.len().min(max)];
-        let request = WriteRequest {
-            offset,
-            file_id: self.file_id,
-            remaining_bytes: 0,
-            flags: WriteFlags::empty(),
-            data: data.to_vec(),
-        };
         let response = self
-            .tree
-            .send(RequestBody::Write(request), data.len())
+            .send(data.len(), |file_id| {
+                RequestBody::Write(WriteRequest {
+                    offset,
+                    file_id,
+                    remaining_bytes: 0,
+                    flags: WriteFlags::empty(),
+                    data: data.to_vec(),
+                })
+            })
             .await?
             .check(Command::Write)?;
         match response.body {
@@ -82,13 +155,19 @@ impl Handle {
     }
 
     async fn close(&self) -> Result<()> {
+        let binding = self.binding();
         let request = CloseRequest {
             flags: CloseFlags::empty(),
-            file_id: self.file_id,
+            file_id: binding.file_id,
         };
-        let response = self.tree.send(RequestBody::Close(request), 0).await;
-        if self.record.is_some() {
-            self.tree.session().client().connection().unregister_open(self.file_id);
+        let response = binding.tree.send(RequestBody::Close(request), 0).await;
+        if binding.record.is_some() {
+            binding
+                .tree
+                .session()
+                .client()
+                .connection()
+                .unregister_open(binding.file_id);
         }
         response?.check(Command::Close)?;
         Ok(())
@@ -102,50 +181,60 @@ impl Handle {
 pub struct File {
     handle: Handle,
     metadata: Metadata,
-    closed: Arc<AtomicBool>,
-    durable: Option<DurableHandle>,
 }
 
 impl File {
-    pub(crate) fn new(tree: Tree, response: CreateResponse) -> Self {
+    pub(crate) fn new(
+        tree: Tree,
+        response: &CreateResponse,
+        record: Option<Arc<OpenRecord>>,
+        durable: Option<DurableHandle>,
+    ) -> Self {
         Self {
-            metadata: Metadata::from(&response),
-            handle: Handle {
-                tree,
-                file_id: response.file_id,
-                record: None,
-            },
-            closed: Arc::new(AtomicBool::new(false)),
-            durable: None,
+            metadata: Metadata::from(response),
+            handle: Handle(Arc::new(HandleShared {
+                binding: RwLock::new(Binding {
+                    tree,
+                    file_id: response.file_id,
+                    record,
+                    durable,
+                }),
+                closed: AtomicBool::new(false),
+            })),
         }
     }
 
-    pub fn file_id(&self) -> FileId {
-        self.handle.file_id
+    /// The state the tree keeps to reclaim the handle ([`Tree::recover`]).
+    pub(crate) fn shared(&self) -> &Arc<HandleShared> {
+        &self.handle.0
     }
 
-    pub(crate) fn set_durable(&mut self, durable: DurableHandle) {
-        self.durable = Some(durable);
+    /// Takes the binding of the file, which is then dropped without closing it (the binding goes to another
+    /// [`File`], see [`Tree::recover`]).
+    pub(crate) fn into_binding(self) -> Binding {
+        self.handle.0.closed.store(true, Ordering::SeqCst);
+        self.handle.binding()
+    }
+
+    /// The FileId of the open (a new one when the handle was reclaimed on a new connection).
+    pub fn file_id(&self) -> FileId {
+        self.handle.binding().file_id
     }
 
     /// What [`Tree::reconnect`](crate::Tree::reconnect) needs to reopen the file after its connection broke,
     /// when the server made the handle durable.
     pub fn durable_handle(&self) -> Option<DurableHandle> {
-        let durable = self.durable.clone()?;
-        Some(durable.with_caching(self.caching()))
-    }
-
-    pub(crate) fn set_record(&mut self, record: Arc<OpenRecord>) {
-        self.handle.record = Some(record);
+        self.handle.binding().durable_handle()
     }
 
     /// The oplock or lease the open holds now: what it was granted, lowered by the breaks since.
     pub fn caching(&self) -> Caching {
-        self.handle.record.as_ref().map(|r| r.caching()).unwrap_or_default()
+        self.handle.binding().caching()
     }
 
-    pub fn tree(&self) -> &Tree {
-        &self.handle.tree
+    /// The tree of the open (a new one when the handle was reclaimed on a new connection).
+    pub fn tree(&self) -> Tree {
+        self.handle.binding().tree
     }
 
     /// Metadata returned when the file was opened.
@@ -161,7 +250,7 @@ impl File {
 
     /// Reads the file from `offset` to its end, with several requests in flight.
     pub async fn read_to_end_from(&self, mut offset: u64) -> Result<Vec<u8>> {
-        let chunk = u64::from(self.handle.tree.session().client().limits().max_read);
+        let chunk = u64::from(self.tree().session().client().limits().max_read);
         let size = self.metadata().await?.end_of_file;
         let mut out = Vec::with_capacity(usize::try_from(size.saturating_sub(offset)).unwrap_or(0));
 
@@ -224,7 +313,7 @@ impl File {
         if data.is_empty() {
             return Ok(());
         }
-        let chunk = self.handle.tree.session().client().limits().max_write as usize;
+        let chunk = self.tree().session().client().limits().max_write as usize;
         let data: Arc<[u8]> = Arc::from(data);
         let mut tasks = JoinSet::new();
         let mut position = 0usize;
@@ -256,12 +345,8 @@ impl File {
 
     /// Flushes cached data to stable storage on the server.
     pub async fn flush(&self) -> Result<()> {
-        let request = FlushRequest {
-            file_id: self.handle.file_id,
-        };
         self.handle
-            .tree
-            .send(RequestBody::Flush(request), 0)
+            .send(0, |file_id| RequestBody::Flush(FlushRequest { file_id }))
             .await?
             .check(Command::Flush)?;
         Ok(())
@@ -311,14 +396,14 @@ impl File {
     /// Sends one LOCK request with these elements: all unlocks, or locks that all have
     /// `FAIL_IMMEDIATELY` when there is more than one (the server takes all of them or none).
     pub async fn lock_ranges(&self, locks: &[LockElement]) -> Result<()> {
-        let request = LockRequest {
-            lock_sequence: 0,
-            file_id: self.handle.file_id,
-            locks: locks.to_vec(),
-        };
         self.handle
-            .tree
-            .send(RequestBody::Lock(request), 0)
+            .send(0, |file_id| {
+                RequestBody::Lock(LockRequest {
+                    lock_sequence: 0,
+                    file_id,
+                    locks: locks.to_vec(),
+                })
+            })
             .await?
             .check(Command::Lock)?;
         Ok(())
@@ -326,19 +411,19 @@ impl File {
 
     /// Sends a QUERY_INFO request and returns the output buffer.
     pub async fn query_info(&self, info_type: InfoType, class: u8, output_buffer_length: u32) -> Result<Vec<u8>> {
-        let request = QueryInfoRequest {
-            info_type,
-            file_info_class: class,
-            output_buffer_length,
-            input: Vec::new(),
-            additional_information: 0,
-            flags: 0,
-            file_id: self.handle.file_id,
-        };
         let response = self
             .handle
-            .tree
-            .send(RequestBody::QueryInfo(request), output_buffer_length as usize)
+            .send(output_buffer_length as usize, |file_id| {
+                RequestBody::QueryInfo(QueryInfoRequest {
+                    info_type,
+                    file_info_class: class,
+                    output_buffer_length,
+                    input: Vec::new(),
+                    additional_information: 0,
+                    flags: 0,
+                    file_id,
+                })
+            })
             .await?;
         match response.body {
             ResponseBody::QueryInfo(body) => Ok(body.buffer),
@@ -352,16 +437,16 @@ impl File {
     /// Sends a SET_INFO request.
     pub async fn set_info(&self, info_type: InfoType, class: u8, buffer: Vec<u8>) -> Result<()> {
         let size = buffer.len();
-        let request = SetInfoRequest {
-            info_type,
-            file_info_class: class,
-            additional_information: 0,
-            file_id: self.handle.file_id,
-            buffer,
-        };
         self.handle
-            .tree
-            .send(RequestBody::SetInfo(request), size)
+            .send(size, |file_id| {
+                RequestBody::SetInfo(SetInfoRequest {
+                    info_type,
+                    file_info_class: class,
+                    additional_information: 0,
+                    file_id,
+                    buffer: buffer.clone(),
+                })
+            })
             .await?
             .check(Command::SetInfo)?;
         Ok(())
@@ -398,15 +483,19 @@ impl File {
     /// Sends an FSCTL and returns its output.
     pub async fn fsctl(&self, ctl_code: u32, input: Vec<u8>, max_output: u32) -> Result<Vec<u8>> {
         let size = input.len().max(max_output as usize);
-        let request = IoctlRequest {
-            ctl_code,
-            file_id: self.handle.file_id,
-            input,
-            max_input_response: 0,
-            max_output_response: max_output,
-            flags: IoctlFlags::IS_FSCTL,
-        };
-        let response = self.handle.tree.send(RequestBody::Ioctl(request), size).await?;
+        let response = self
+            .handle
+            .send(size, |file_id| {
+                RequestBody::Ioctl(IoctlRequest {
+                    ctl_code,
+                    file_id,
+                    input: input.clone(),
+                    max_input_response: 0,
+                    max_output_response: max_output,
+                    flags: IoctlFlags::IS_FSCTL,
+                })
+            })
+            .await?;
         match response.body {
             ResponseBody::Ioctl(body) => Ok(body.output),
             _ => Err(Error::Status {
@@ -420,21 +509,22 @@ impl File {
     /// ([MS-SMB2] 3.2.4.21). The server keeps collecting changes between calls on the same handle, so calling
     /// it again right away misses nothing. Dropping the future cancels the request.
     pub async fn change_notify(&self, filter: CompletionFilter, watch_tree: bool) -> Result<DirectoryChanges> {
-        let output = NOTIFY_BUFFER.min(self.handle.tree.session().client().limits().max_transact);
-        let request = ChangeNotifyRequest {
-            flags: if watch_tree {
-                ChangeNotifyFlags::WATCH_TREE
-            } else {
-                ChangeNotifyFlags::empty()
-            },
-            output_buffer_length: output,
-            file_id: self.handle.file_id,
-            completion_filter: filter,
+        let output = NOTIFY_BUFFER.min(self.tree().session().client().limits().max_transact);
+        let flags = if watch_tree {
+            ChangeNotifyFlags::WATCH_TREE
+        } else {
+            ChangeNotifyFlags::empty()
         };
         let response = self
             .handle
-            .tree
-            .send(RequestBody::ChangeNotify(request), output as usize)
+            .send(output as usize, |file_id| {
+                RequestBody::ChangeNotify(ChangeNotifyRequest {
+                    flags,
+                    output_buffer_length: output,
+                    file_id,
+                    completion_filter: filter,
+                })
+            })
             .await?;
         match (response.header.status, response.body) {
             (NtStatus::NOTIFY_ENUM_DIR, _) => Ok(DirectoryChanges {
@@ -461,22 +551,22 @@ impl File {
     /// Lists the entries of an open directory that match `pattern` (such as `*`), `.` and `..` included.
     pub async fn list(&self, pattern: &str) -> Result<Vec<DirectoryEntry>> {
         let class = FileInformationClass::ID_BOTH_DIRECTORY;
-        let output = DIRECTORY_BUFFER.min(self.handle.tree.session().client().limits().max_transact);
+        let output = DIRECTORY_BUFFER.min(self.tree().session().client().limits().max_transact);
         let mut entries = Vec::new();
         let mut flags = QueryDirectoryFlags::RESTART_SCANS;
         loop {
-            let request = QueryDirectoryRequest {
-                file_information_class: class,
-                flags,
-                file_index: 0,
-                file_id: self.handle.file_id,
-                output_buffer_length: output,
-                pattern: pattern.to_owned(),
-            };
             let response = self
                 .handle
-                .tree
-                .send(RequestBody::QueryDirectory(request), output as usize)
+                .send(output as usize, |file_id| {
+                    RequestBody::QueryDirectory(QueryDirectoryRequest {
+                        file_information_class: class,
+                        flags,
+                        file_index: 0,
+                        file_id,
+                        output_buffer_length: output,
+                        pattern: pattern.to_owned(),
+                    })
+                })
                 .await?;
             match response.body {
                 ResponseBody::QueryDirectory(body) => {
@@ -503,14 +593,14 @@ impl File {
 
     /// Closes the handle.
     pub async fn close(self) -> Result<()> {
-        self.closed.store(true, Ordering::SeqCst);
+        self.handle.0.closed.store(true, Ordering::SeqCst);
         self.handle.close().await
     }
 }
 
 impl Drop for File {
     fn drop(&mut self) {
-        if self.closed.swap(true, Ordering::SeqCst) {
+        if self.handle.0.closed.swap(true, Ordering::SeqCst) {
             return;
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {

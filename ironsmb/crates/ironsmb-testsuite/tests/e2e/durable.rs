@@ -389,3 +389,66 @@ async fn replayed_create_returns_the_same_open() {
         assert_eq!(replayed.file_id, first.file_id, "persistent={persistent}");
     }
 }
+
+/// A durable handle whose connection is lost is reclaimed on its own: the tree connects again, sets up a session
+/// with the same credentials and reopens it, and the request that failed goes again ([MS-SMB2] 3.2.4.4).
+#[tokio::test]
+async fn durable_handles_are_reclaimed_on_their_own() {
+    for dialect in [Dialect::SMB_2_1, Dialect::SMB_3_1_1] {
+        let fixture = Fixture::start().await;
+        let config = ClientConfig::default().with_dialect_range(dialect, dialect);
+        let (client, relay) = fixture.severable_client(config).await;
+        let client = client.with_reconnect_address(fixture.addr());
+        let tree = tree_of(&client, None).await;
+        let leased = tree
+            .open("leased.bin", &rw().create(true).lease(LeaseState::RWH).durable(true))
+            .await
+            .expect("open");
+        let batch = tree
+            .open("batch.bin", &rw().create(true).oplock(OplockLevel::BATCH).durable(true))
+            .await
+            .expect("open");
+        let plain = tree.open("plain.bin", &rw().create(true)).await.expect("open");
+        leased.write_all_at(0, b"before").await.expect("write");
+        batch.write_all_at(0, b"batch").await.expect("write");
+        let old_id = leased.file_id();
+
+        relay.sever();
+        // The next requests find the connection gone and go again on a new one.
+        leased
+            .write_all_at(6, b" and after")
+            .await
+            .expect("write after the loss");
+        assert_eq!(
+            leased.read_to_end().await.expect("read"),
+            b"before and after",
+            "{dialect:?}"
+        );
+        assert_eq!(batch.read_to_end().await.expect("read"), b"batch", "{dialect:?}");
+        assert_ne!(leased.file_id(), old_id, "{dialect:?}");
+        assert!(leased.tree().session().client().peer().is_some());
+        assert!(
+            matches!(leased.caching(), Caching::Lease { .. }),
+            "{dialect:?}: {:?}",
+            leased.caching()
+        );
+        // A handle that was not durable is gone with its connection.
+        assert!(plain.read_to_end().await.is_err(), "{dialect:?}");
+        leased.close().await.expect("close");
+        batch.close().await.expect("close");
+    }
+}
+
+/// A client made over a stream, without an address to connect to again, does not reclaim on its own.
+#[tokio::test]
+async fn no_reclaim_without_an_address() {
+    let fixture = Fixture::start().await;
+    let (tree, relay) = severable_tree(&fixture, ClientConfig::default()).await;
+    let file = tree
+        .open("stranded.bin", &rw().create(true).lease(LeaseState::RWH).durable(true))
+        .await
+        .expect("open");
+    relay.sever();
+    assert!(file.write_all_at(0, b"x").await.is_err());
+    assert!(file.durable_handle().is_some(), "the application can still reclaim it");
+}

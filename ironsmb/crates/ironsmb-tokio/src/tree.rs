@@ -15,14 +15,17 @@ use ironsmb_pdu::fscc::{
 };
 use ironsmb_pdu::oplock::{LeaseContext, LeaseFlags, LeaseKey, LeaseState};
 use ironsmb_pdu::{
-    Command, CompletionFilter, CreateContext, CreateRequest, CreateResponse, FileId, HeaderFlags, RequestBody,
-    ResponseBody, ShareCapabilities, ShareFlags, ShareType, TreeConnectResponse, find_create_context,
+    Command, CompletionFilter, CreateContext, CreateRequest, CreateResponse, FileId, HeaderFlags, NtStatus,
+    RequestBody, ResponseBody, ShareCapabilities, ShareFlags, ShareType, TreeConnectResponse, find_create_context,
 };
 
 use crate::client::Session;
-use crate::file::{DirectoryChanges, DirectoryEntry, File, Metadata};
+use crate::file::{DirectoryChanges, DirectoryEntry, File, HandleShared, Metadata};
 use crate::oplock::{Caching, OpenRecord};
 use crate::{Error, Result};
+
+/// How long [`Tree::recover`] tries to reclaim a handle the server still holds for its lost connection.
+const RECLAIM_PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 struct TreeInner {
@@ -34,6 +37,10 @@ struct TreeInner {
     path: String,
     /// Leases held on directories of the share, by lowercase path: the parent lease key of opens below them.
     directory_leases: Mutex<HashMap<String, (LeaseKey, Weak<OpenRecord>)>>,
+    /// The durable handles opened on the tree, which [`Tree::recover`] reclaims.
+    durable_opens: Mutex<Vec<Weak<HandleShared>>>,
+    /// The tree that replaced this one after its connection was lost.
+    recovered: tokio::sync::Mutex<Option<Tree>>,
 }
 
 /// A connected share.
@@ -65,6 +72,8 @@ impl Tree {
                 response,
                 path,
                 directory_leases: Mutex::new(HashMap::new()),
+                durable_opens: Mutex::new(Vec::new()),
+                recovered: tokio::sync::Mutex::new(None),
             }),
         }
     }
@@ -306,29 +315,112 @@ impl Tree {
     fn finish_open(&self, name: &str, body: CreateResponse, durable: Option<DurableHandle>) -> File {
         let caching = granted_caching(&body);
         let directory = body.file_attributes.contains(FileAttributes::DIRECTORY);
-        let mut file = File::new(self.clone(), body);
+        let mut record = None;
         if caching != Caching::None {
-            let record = OpenRecord::new(
-                file.file_id(),
+            let open = OpenRecord::new(
+                body.file_id,
                 self.session.session_id(),
                 self.inner.tree_id,
                 self.inner.encrypt,
                 caching,
             );
-            self.session.client().connection().register_open(&record);
+            self.session.client().connection().register_open(&open);
             if let (true, Caching::Lease { key, .. }) = (directory, caching) {
                 self.inner
                     .directory_leases
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(name.to_lowercase(), (key, Arc::downgrade(&record)));
+                    .insert(name.to_lowercase(), (key, Arc::downgrade(&open)));
             }
-            file.set_record(record);
+            record = Some(open);
         }
-        if let Some(durable) = durable {
-            file.set_durable(durable);
+        let durable_open = durable.is_some();
+        let file = File::new(self.clone(), &body, record, durable);
+        if durable_open {
+            self.register_durable(file.shared());
         }
         file
+    }
+
+    fn register_durable(&self, shared: &Arc<HandleShared>) {
+        let mut opens = self.inner.durable_opens.lock().unwrap_or_else(PoisonError::into_inner);
+        opens.retain(|open| open.strong_count() > 0);
+        opens.push(Arc::downgrade(shared));
+    }
+
+    /// [`Tree::reconnect`], again for a while when the server still holds the handle for its lost connection
+    /// (it has not noticed the loss yet).
+    async fn reclaim(&self, handle: &DurableHandle) -> Result<File> {
+        let deadline = tokio::time::Instant::now() + RECLAIM_PATIENCE;
+        loop {
+            match self.reconnect(handle).await {
+                Err(error)
+                    if matches!(
+                        error.status(),
+                        Some(NtStatus::OBJECT_NAME_NOT_FOUND | NtStatus::FILE_NOT_AVAILABLE)
+                    ) && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// `true` when both are the same tree connect.
+    fn same_as(&self, other: &Tree) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Replaces a tree whose connection was lost ([MS-SMB2] 3.2.4.4, 3.2.7.1): connects again to the same server
+    /// with the same `ClientConfig` (and so the same `ClientGuid`), sets up a session with the same credentials,
+    /// connects the share, and reclaims there every durable handle still open on this tree. Their [`File`]s
+    /// carry on with the new tree and FileId; a handle the server no longer has stays lost (its requests fail).
+    /// Files call it on their own when a request fails with their connection; concurrent calls share one
+    /// reconnection. Needs a client made with [`Client::connect`](crate::Client::connect).
+    pub async fn recover(&self) -> Result<Tree> {
+        let mut recovered = self.inner.recovered.lock().await;
+        if let Some(tree) = recovered.as_ref() {
+            if !tree.session.client().connection().is_closed() {
+                return Ok(tree.clone());
+            }
+            // The replacement was lost too: it reclaims the handles it holds now.
+            let tree = tree.clone();
+            drop(recovered);
+            return Box::pin(tree.recover()).await;
+        }
+        let client = self.session.client().reconnect().await?;
+        let session = self.session.reestablish(&client).await?;
+        let tree = session.tree_connect(&self.inner.path).await?;
+        let opens: Vec<Arc<HandleShared>> = self
+            .inner
+            .durable_opens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let mut reclaimed = 0usize;
+        for open in opens {
+            let binding = open.binding();
+            if open.closed.load(std::sync::atomic::Ordering::SeqCst) || !binding.tree.same_as(self) {
+                continue;
+            }
+            let Some(handle) = binding.durable_handle() else {
+                continue;
+            };
+            match tree.reclaim(&handle).await {
+                Ok(file) => {
+                    open.rebind(file.into_binding());
+                    tree.register_durable(&open);
+                    reclaimed += 1;
+                }
+                Err(error) => tracing::debug!(%error, path = handle.path(), "durable handle not reclaimed"),
+            }
+        }
+        tracing::debug!(path = %self.inner.path, reclaimed, "tree recovered");
+        *recovered = Some(tree.clone());
+        Ok(tree)
     }
 
     /// Watches a directory for changes (see [`File::change_notify`]).

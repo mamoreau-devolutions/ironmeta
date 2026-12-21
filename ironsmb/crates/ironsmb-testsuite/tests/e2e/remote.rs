@@ -606,6 +606,53 @@ async fn remote_interfaces_and_replay() {
     tree.remove_directory(&dir).await.expect("rmdir");
 }
 
+/// Durable handles reclaimed on their own after the connection is lost, on SMB 2.1 and 3.x.
+#[tokio::test]
+async fn remote_automatic_reclaim() {
+    use ironsmb_tokio::pdu::oplock::LeaseState;
+
+    let Some(target) = target() else { return };
+    let address = tokio::net::lookup_host(target.address.as_str())
+        .await
+        .expect("resolve")
+        .next()
+        .expect("an address");
+    let credentials = credentials_for(&target.user, &target.password);
+    for dialect in [Dialect::SMB_2_1, Dialect::SMB_3_1_1] {
+        let config = ClientConfig::default().with_dialect_range(dialect, dialect);
+        let (client, relay) = severable_client(target.address.as_str(), &target.host, config).await;
+        let client = client.with_reconnect_address(address);
+        let session = client.authenticate(&credentials).await.expect("authenticate");
+        let tree = session.tree_connect(&target.share).await.expect("tree connect");
+        let dir = unique_dir("reclaim");
+        tree.create_directory(&dir).await.expect("mkdir");
+        let path = format!(r"{dir}\durable.bin");
+        let options = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .lease(LeaseState::RWH)
+            .durable(true);
+        let file = tree.open(&path, &options).await.expect("open");
+        assert!(file.durable_handle().is_some(), "{dialect:?}: not durable");
+        file.write_all_at(0, b"before").await.expect("write");
+        let old_id = file.file_id();
+
+        relay.sever();
+        file.write_all_at(6, b" and after").await.expect("write after the loss");
+        assert_eq!(
+            file.read_to_end().await.expect("read"),
+            b"before and after",
+            "{dialect:?}"
+        );
+        assert_ne!(file.file_id(), old_id, "{dialect:?}");
+        let tree = file.tree();
+        file.close().await.expect("close");
+        tree.remove_file(&path).await.expect("rm");
+        tree.remove_directory(&dir).await.expect("rmdir");
+    }
+}
+
 /// Kerberos only (no NTLM fallback), with the KDC reached directly and through a KDC proxy.
 #[tokio::test]
 async fn remote_kerberos() {
