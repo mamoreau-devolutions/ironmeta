@@ -114,7 +114,7 @@ impl ProxyFilter for TestFilter {
     async fn authenticate(&mut self, user: &str, attempt: &AuthAttempt) -> Option<Upstream> {
         let accepted = user == "alice"
             && match attempt {
-                AuthAttempt::Password(password) => password == "proxy-pass",
+                AuthAttempt::Password(password) => password.as_str() == "proxy-pass",
                 AuthAttempt::PublicKey { public_key, .. } => Some(public_key) == self.alice_key.as_ref(),
                 AuthAttempt::KeyboardInteractive(answers) => answers == &["proxy-pass"],
                 // The proxy's acceptor verified the ticket and the MIC: any principal of the realm may be alice.

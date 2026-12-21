@@ -51,7 +51,7 @@ fn log(connection: usize, message: std::fmt::Arguments<'_>) {
 
 impl ProxyFilter for Filter {
     async fn authenticate(&mut self, user: &str, attempt: &AuthAttempt) -> Option<Upstream> {
-        let accepted = matches!(attempt, AuthAttempt::Password(password) if *password == self.settings.proxy_password);
+        let accepted = matches!(attempt, AuthAttempt::Password(password) if **password == self.settings.proxy_password);
         log(
             self.connection,
             format_args!(

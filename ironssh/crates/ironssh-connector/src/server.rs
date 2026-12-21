@@ -9,6 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use zeroize::Zeroizing;
+
 use ironssh_crypto::{Curve25519, HostKey, PacketOpener, PacketSealer, SessionKeys, Transcript, UserKey};
 use ironssh_pdu::kex::{KEX_STRICT_C, KEX_STRICT_S};
 use ironssh_pdu::transport::{SERVICE_CONNECTION, SERVICE_USERAUTH};
@@ -109,18 +111,14 @@ impl ServerConfig {
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AuthAttempt {
-    Password(String),
+    /// Wiped when dropped.
+    Password(Zeroizing<String>),
     /// A public key whose signature already verified (the key itself is for the application to judge).
-    PublicKey {
-        algorithm: String,
-        public_key: Vec<u8>,
-    },
+    PublicKey { algorithm: String, public_key: Vec<u8> },
     /// The answers to [`ServerConfig::keyboard_interactive`]'s prompts, in order.
     KeyboardInteractive(Vec<String>),
     /// `gssapi-with-mic`: the Kerberos principal whose ticket and MIC verified (`user@REALM`).
-    GssapiWithMic {
-        principal: String,
-    },
+    GssapiWithMic { principal: String },
 }
 
 impl AuthAttempt {
@@ -1101,7 +1099,7 @@ impl ServerConnector {
             ));
         }
         let attempt = match &request.method {
-            AuthMethod::Password(password) => Some(AuthAttempt::Password(password.password.clone())),
+            AuthMethod::Password(password) => Some(AuthAttempt::Password(Zeroizing::new(password.password.clone()))),
             // A query: any key may be tried; the signed attempt is what the application judges.
             AuthMethod::PublicKey {
                 algorithm,
