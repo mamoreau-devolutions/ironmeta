@@ -25,14 +25,19 @@ fn setup() -> Option<(String, Config)> {
     Some((server, config))
 }
 
-/// Connects, retrying a connection the server resets before the login: with the default `MaxStartups
-/// 10:30:100`, sshd drops some new connections while more than 10 are unauthenticated, which these tests,
-/// run in parallel, reach.
+/// Connects, retrying a connection the server resets or closes before the login: with the default
+/// `MaxStartups 10:30:100`, sshd drops some new connections while more than 10 are unauthenticated, which
+/// these tests, run in parallel, reach.
 async fn connect(server: &str, config: Config) -> Result<Client, TokioError> {
     let mut attempt = 0;
     loop {
         match Client::connect(server, config.clone()).await {
             Err(TokioError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionReset && attempt < 5 => {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(200 * attempt)).await;
+            }
+            // The same, seen as a close once the identification lines were exchanged.
+            Err(TokioError::Closed { .. }) if attempt < 5 => {
                 attempt += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(200 * attempt)).await;
             }
@@ -164,7 +169,9 @@ async fn stream_write_and_read_concurrently() {
     let mut channel = client.open_session().await.expect("open");
     channel.exec("findstr ironssh").await.expect("exec");
     let (mut reader, mut writer) = tokio::io::split(channel.into_stream());
-    const LINES: usize = 50_000;
+    // About 390 KB. With larger inputs (1 MB), Windows OpenSSH 9.5 running findstr intermittently loses the
+    // output past about 640 KB and never closes the channel, OpenSSH's own client included.
+    const LINES: usize = 20_000;
     let writer = tokio::spawn(async move {
         for i in 0..LINES {
             writer
@@ -175,7 +182,10 @@ async fn stream_write_and_read_concurrently() {
         writer.shutdown().await.expect("shutdown");
     });
     let mut output = Vec::new();
-    reader.read_to_end(&mut output).await.expect("read");
+    tokio::time::timeout(std::time::Duration::from_secs(120), reader.read_to_end(&mut output))
+        .await
+        .unwrap_or_else(|_| panic!("stalled after {} bytes", output.len()))
+        .expect("read");
     writer.await.expect("writer");
     assert_eq!(String::from_utf8_lossy(&output).matches("ironssh").count(), LINES);
 }
