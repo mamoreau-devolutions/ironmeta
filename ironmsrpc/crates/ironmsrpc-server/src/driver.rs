@@ -280,7 +280,34 @@ impl Server {
         // that writes before reading everything never waits on the driver while the driver waits on it.
         let mut backlog: VecDeque<Vec<u8>> = VecDeque::from([call.stub.clone()]);
         let mut request_done = last;
+        // What came of this call while another streaming call ran.
+        let mut others = VecDeque::with_capacity(pending.len());
+        let mut aborted = false;
+        for event in pending.drain(..) {
+            match event {
+                Event::StreamPart {
+                    call_id: id,
+                    stub,
+                    last,
+                } if id == call_id && !request_done => {
+                    backlog.push_back(stub);
+                    request_done = last;
+                }
+                Event::StreamAborted { call_id: id } if id == call_id && !request_done => {
+                    aborted = true;
+                    request_done = true;
+                }
+                other => others.push_back(other),
+            }
+        }
+        *pending = others;
+        let mut waiting: usize = pending.iter().map(waiting_size).sum();
         let mut response = Some(connection.start_response(&call));
+        if aborted {
+            backlog.clear();
+            response = None;
+            output_rx.close();
+        }
         let mut reading = true;
         loop {
             if request_done && backlog.is_empty() {
@@ -314,7 +341,11 @@ impl Server {
                         request_done = true;
                     }
                 },
-                pdu = incoming.recv(), if reading && backlog.len() < STREAM_BUFFER => {
+                pdu = incoming.recv(), if reading
+                    && backlog.len() < STREAM_BUFFER
+                    // Once this call has its whole request, the client can wait for it to end.
+                    && !(request_done && waiting > MAX_WAITING) =>
+                {
                     let pdu = match pdu {
                         Some(Ok(pdu)) => pdu,
                         None | Some(Err(ironmsrpc_tokio::Error::Closed)) => {
@@ -340,8 +371,14 @@ impl Server {
                                 response = None;
                                 output_rx.close();
                             }
-                            other => pending.push_back(other),
+                            other => {
+                                waiting = waiting.saturating_add(waiting_size(&other));
+                                pending.push_back(other);
+                            }
                         }
+                    }
+                    if waiting > MAX_WAITING && !request_done {
+                        return Err(ServerError::protocol("too many calls sent during a streaming call"));
                     }
                 }
             }
@@ -379,6 +416,19 @@ async fn accept(listener: &TcpListener) -> std::io::Result<Option<(tokio::net::T
         }
         Err(error) => Err(error),
     }
+}
+
+/// The most that waits for the end of a streaming call, in bytes.
+pub(crate) const MAX_WAITING: usize = ironmsrpc_connector::MAX_STUB_SIZE;
+
+/// What an event waiting for the end of a streaming call takes.
+pub(crate) fn waiting_size(event: &Event) -> usize {
+    let data = match event {
+        Event::Send(data) | Event::StreamPart { stub: data, .. } => data.len(),
+        Event::Call(call) | Event::StreamStart { call, .. } => call.stub.len(),
+        Event::StreamAborted { .. } | Event::Close => 0,
+    };
+    data + size_of::<Event>()
 }
 
 /// What the streaming calls and the reading task buffer.

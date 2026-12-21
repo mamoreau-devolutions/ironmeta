@@ -27,6 +27,7 @@ use core::pin::Pin;
 use core::time::Duration;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use ironmsrpc_core::Uuid;
@@ -76,6 +77,8 @@ struct InChannel {
     writer: BoxWrite,
     /// What the IN channel request's content length still allows, through a proxy.
     remaining: Option<u64>,
+    /// The latest acknowledgment, kept for the successor while the channel recycles for want of room.
+    deferred_ack: Option<Vec<u8>>,
 }
 
 impl InChannel {
@@ -506,6 +509,7 @@ impl HttpTransport {
         let in_channel = Arc::new(Mutex::new(InChannel {
             writer: Box::new(in_write),
             remaining: Some(u64::from(lifetime) - b1.len() as u64),
+            deferred_ack: None,
         }));
         let recycler = connector.map(|connector| {
             Arc::new(Recycler {
@@ -513,6 +517,15 @@ impl HttpTransport {
                 options: options.clone(),
                 connection,
                 in_a4: StdMutex::new(None),
+            })
+        });
+        let in_recycling = recycler.clone().map(|recycler| {
+            Arc::new(InRecycling {
+                recycler,
+                in_channel: Arc::clone(&in_channel),
+                in_window: Arc::clone(&in_window),
+                in_cookie: Mutex::new(in_cookie),
+                started: AtomicBool::new(false),
             })
         });
         Ok(Self {
@@ -523,14 +536,14 @@ impl HttpTransport {
                 out_cookie,
                 received: 0,
                 unacknowledged: 0,
-                recycler: recycler.clone(),
+                recycler,
+                in_recycling: in_recycling.clone(),
                 successor: None,
             },
             writer: HttpWriter {
                 in_channel,
-                in_cookie,
                 in_window,
-                recycler,
+                in_recycling,
             },
         })
     }
@@ -591,16 +604,17 @@ impl HttpTransport {
                 received: 0,
                 unacknowledged: 0,
                 recycler: None,
+                in_recycling: None,
                 successor: None,
             },
             writer: HttpWriter {
                 in_channel: Arc::new(Mutex::new(InChannel {
                     writer: Box::new(in_write),
                     remaining: None,
+                    deferred_ack: None,
                 })),
-                in_cookie,
                 in_window,
-                recycler: None,
+                in_recycling: None,
             },
         })
     }
@@ -626,6 +640,7 @@ pub struct HttpReader {
     received: u32,
     unacknowledged: u32,
     recycler: Option<Arc<Recycler>>,
+    in_recycling: Option<Arc<InRecycling>>,
     /// The successor OUT channel, during its recycling.
     successor: Option<OutSuccessor>,
 }
@@ -642,9 +657,20 @@ impl core::fmt::Debug for HttpReader {
 /// The IN channel.
 pub struct HttpWriter {
     in_channel: SharedIn,
-    in_cookie: Uuid,
     in_window: Arc<SendWindow>,
-    recycler: Option<Arc<Recycler>>,
+    in_recycling: Option<Arc<InRecycling>>,
+}
+
+/// The recycling of the IN channel, which the writer does before a PDU that would not fit, and the reader starts
+/// when its acknowledgments use the content length up while nothing is sent.
+struct InRecycling {
+    recycler: Arc<Recycler>,
+    in_channel: SharedIn,
+    in_window: Arc<SendWindow>,
+    /// The channel's cookie. Locked for a whole recycling, and while the writer sends an RPC PDU.
+    in_cookie: Mutex<Uuid>,
+    /// The reader asked for a recycling that has not begun.
+    started: AtomicBool,
 }
 
 impl core::fmt::Debug for HttpWriter {
@@ -714,7 +740,17 @@ impl HttpReader {
         match &mut self.acks {
             AckSink::InChannel(in_channel) => {
                 let pdu = RtsPdu::flow_control_ack_to(rts::destination::OUT_PROXY, ack).encode();
-                in_channel.lock().await.write(&pdu).await
+                let mut in_channel = in_channel.lock().await;
+                match &self.in_recycling {
+                    // It counts everything received, so it stands for those before it. The proxy sends no more
+                    // than the window until it comes, however long the successor takes.
+                    Some(recycling) if in_channel.remaining.is_some_and(|r| r < IN_RESERVE / 2) => {
+                        in_channel.deferred_ack = Some(pdu);
+                        recycling.start();
+                        Ok(())
+                    }
+                    _ => in_channel.write(&pdu).await,
+                }
             }
             AckSink::OutConnection(writer) => {
                 writer.write_all(&RtsPdu::flow_control_ack(ack).encode()).await?;
@@ -878,15 +914,45 @@ impl HttpReader {
     }
 }
 
-impl HttpWriter {
+impl InRecycling {
+    /// Whether what the IN channel's content length allows is less than `needed`.
+    async fn is_due(&self, needed: u64) -> bool {
+        self.in_channel
+            .lock()
+            .await
+            .remaining
+            .is_some_and(|remaining| remaining < needed)
+    }
+
+    /// Recycles the IN channel on a task of its own: the caller reads the proxy's answer.
+    fn start(self: &Arc<Self>) {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut in_cookie = this.in_cookie.lock().await;
+            // From here on, another start waits for this one and looks again.
+            this.started.store(false, Ordering::Release);
+            // The writer may have done it meanwhile.
+            if this.is_due(IN_RESERVE).await
+                && let Err(error) = this.recycle(&mut in_cookie).await
+            {
+                tracing::debug!(%error, "the IN channel could not be recycled");
+                this.in_window.close();
+            }
+        });
+    }
+
     /// Recycles the IN channel ([MS-RPCH] 3.2.2.5.12, 3.2.2.5.5): IN_R1/A1 on a new IN channel request, then,
     /// once the proxy answers IN_R1/A4 on the OUT channel, IN_R1/A5 as the last PDU of the predecessor.
-    async fn recycle_in(&mut self, recycler: &Recycler) -> Result<()> {
+    async fn recycle(&self, in_cookie: &mut Uuid) -> Result<()> {
+        let recycler = &self.recycler;
         let successor = new_cid();
         let stream = recycler.open("RPC_IN_DATA").await?;
         let (read, mut write) = tokio::io::split(stream);
         let lifetime = recycler.options.channel_lifetime;
-        let a1 = RtsPdu::in_r1_a1(recycler.connection, self.in_cookie, successor).encode();
+        let a1 = RtsPdu::in_r1_a1(recycler.connection, *in_cookie, successor).encode();
         let mut request = recycler.options.request("RPC_IN_DATA", lifetime);
         request.extend_from_slice(&a1);
         let (answered, answer) = oneshot::channel();
@@ -904,8 +970,11 @@ impl HttpWriter {
         // The predecessor's connection closes once the proxy closes it (its reading half is drained).
         in_channel.writer = Box::new(write);
         in_channel.remaining = Some(u64::from(lifetime) - a1.len() as u64);
+        if let Some(ack) = in_channel.deferred_ack.take() {
+            in_channel.write(&ack).await?;
+        }
         drop(in_channel);
-        self.in_cookie = successor;
+        *in_cookie = successor;
         // A new channel instance, with its own count, and the window IN_R1/A4 gave.
         self.in_window.reset(successor, window);
         tracing::debug!(%successor, "IN channel recycled");
@@ -915,11 +984,14 @@ impl HttpWriter {
 
 impl TransportWriter for HttpWriter {
     async fn send(&mut self, pdu: &[u8]) -> Result<()> {
-        if let Some(recycler) = self.recycler.clone() {
-            let remaining = self.in_channel.lock().await.remaining.unwrap_or(u64::MAX);
-            if (pdu.len() as u64).saturating_add(IN_RESERVE) > remaining {
-                self.recycle_in(&recycler).await?;
-            }
+        let mut in_cookie = match &self.in_recycling {
+            Some(recycling) => Some((recycling, recycling.in_cookie.lock().await)),
+            None => None,
+        };
+        if let Some((recycling, in_cookie)) = &mut in_cookie
+            && recycling.is_due((pdu.len() as u64).saturating_add(IN_RESERVE)).await
+        {
+            recycling.recycle(in_cookie).await?;
         }
         // RPC PDUs only: RTS PDUs are not flow controlled.
         self.in_window.reserve(pdu.len()).await?;

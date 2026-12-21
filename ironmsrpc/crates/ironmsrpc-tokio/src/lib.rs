@@ -11,6 +11,7 @@ mod http_proxy;
 mod http_server;
 #[cfg(feature = "kdc-proxy")]
 pub mod kdc_proxy;
+mod pending;
 mod transport;
 
 pub use client::{RpcClient, StreamingCall, StreamingResponse, default_network_client, sspi_binder, sspi_binder_with};

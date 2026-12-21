@@ -75,6 +75,8 @@ pub struct PipeServer {
     /// Events of other calls, while a call streams.
     #[cfg(feature = "tokio")]
     waiting: VecDeque<Event>,
+    #[cfg(feature = "tokio")]
+    waiting_size: usize,
 }
 
 /// A streaming call of a pipe.
@@ -111,6 +113,8 @@ impl PipeServer {
             stream: None,
             #[cfg(feature = "tokio")]
             waiting: VecDeque::new(),
+            #[cfg(feature = "tokio")]
+            waiting_size: 0,
         }
         .streaming()
     }
@@ -178,35 +182,73 @@ impl PipeServer {
     fn handle(&mut self, pdu: &[u8]) -> crate::ServerResult<()> {
         let events = self.connection.receive(pdu)?;
         #[cfg(feature = "tokio")]
-        let events = {
-            let mut others = Vec::new();
+        {
             for event in events {
-                match event {
-                    Event::StreamStart { call, last } => self.start_stream(call, last)?,
-                    Event::StreamPart { call_id, stub, last }
-                        if self.stream.as_ref().is_some_and(|s| s.call.call_id == call_id) =>
-                    {
-                        self.stream_part(stub, last)?;
-                    }
-                    Event::StreamAborted { call_id }
-                        if self.stream.as_ref().is_some_and(|s| s.call.call_id == call_id) =>
-                    {
-                        self.abort_stream();
-                    }
-                    // Parts of a call that ended.
-                    Event::StreamPart { .. } | Event::StreamAborted { .. } => {}
-                    other if self.stream.is_some() => self.waiting.push_back(other),
-                    other => others.push(other),
-                }
+                self.event(event)?;
+                self.resume()?;
             }
-            if self.stream.is_some() {
-                self.drain_stream()?;
-            } else {
-                others.extend(self.waiting.drain(..));
-            }
-            others
-        };
+            self.drain_stream()
+        }
+        #[cfg(not(feature = "tokio"))]
         self.run(events)
+    }
+
+    #[cfg(feature = "tokio")]
+    fn is_of_stream(&self, event: &Event) -> bool {
+        let (Event::StreamPart { call_id, .. } | Event::StreamAborted { call_id }) = event else {
+            return false;
+        };
+        self.stream.as_ref().is_some_and(|s| s.call.call_id == *call_id)
+    }
+
+    /// Handles an event now, or keeps it for the end of the streaming call.
+    #[cfg(feature = "tokio")]
+    fn event(&mut self, event: Event) -> crate::ServerResult<()> {
+        if self.stream.is_some() && !self.is_of_stream(&event) {
+            self.waiting_size = self.waiting_size.saturating_add(crate::driver::waiting_size(&event));
+            if self.waiting_size > crate::driver::MAX_WAITING {
+                return Err(crate::ServerError::protocol(
+                    "too many calls sent during a streaming call",
+                ));
+            }
+            self.waiting.push_back(event);
+            return Ok(());
+        }
+        match event {
+            Event::StreamStart { call, last } => self.start_stream(call, last),
+            Event::StreamPart { stub, last, .. } if self.stream.is_some() => self.stream_part(stub, last),
+            Event::StreamAborted { .. } if self.stream.is_some() => {
+                self.abort_stream();
+                Ok(())
+            }
+            // Parts of a call that ended.
+            Event::StreamPart { .. } | Event::StreamAborted { .. } => Ok(()),
+            other => self.run(vec![other]),
+        }
+    }
+
+    /// Goes on with what waited for a streaming call that ended, up to the end of the next one that needs more.
+    #[cfg(feature = "tokio")]
+    fn resume(&mut self) -> crate::ServerResult<()> {
+        while self.stream.is_none() && !self.closed {
+            let Some(event) = self.waiting.pop_front() else {
+                self.waiting_size = 0;
+                break;
+            };
+            self.event(event)?;
+            if self.stream.is_some() {
+                // What came of this call meanwhile.
+                for event in core::mem::take(&mut self.waiting) {
+                    if self.is_of_stream(&event) {
+                        self.event(event)?;
+                    } else {
+                        self.waiting.push_back(event);
+                    }
+                }
+                self.waiting_size = self.waiting.iter().map(crate::driver::waiting_size).sum();
+            }
+        }
+        Ok(())
     }
 
     fn run(&mut self, events: Vec<Event>) -> crate::ServerResult<()> {
@@ -328,7 +370,7 @@ impl PipeServer {
     }
 
     /// Waits for the end of the streaming call, after the last fragment of its request, and queues the rest of its
-    /// response, then the calls that waited.
+    /// response. [`resume`](Self::resume) goes on with the calls that waited.
     fn finish_stream(&mut self) -> crate::ServerResult<()> {
         let Some(stream) = self.stream.take() else {
             return Ok(());
@@ -356,8 +398,7 @@ impl PipeServer {
             }
         };
         self.output.extend(fragments);
-        let waiting: Vec<Event> = self.waiting.drain(..).collect();
-        self.run(waiting)
+        Ok(())
     }
 
     /// The client orphaned the streaming call: its thread ends on its own, unanswered.

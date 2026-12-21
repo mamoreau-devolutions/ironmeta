@@ -22,9 +22,9 @@ impl NdrEncoder {
 /// What [`StreamDecoder::read_pipe_chunk`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PipeRead<T> {
-    /// The chunk is not complete yet: [`feed`](StreamDecoder::feed) more stub data.
+    /// No more elements yet: [`feed`](StreamDecoder::feed) more stub data.
     NeedMore,
-    /// A chunk of the pipe.
+    /// Elements of the pipe, never none: a chunk, or the part of one that is there.
     Chunk(Vec<T>),
     /// The empty chunk that ends the pipe.
     End,
@@ -39,6 +39,15 @@ pub struct StreamDecoder {
     buf: Vec<u8>,
     /// What of `buf` is decoded.
     pos: usize,
+    /// The pipe chunk being decoded.
+    chunk: Option<Chunk>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Chunk {
+    count: usize,
+    /// The elements not decoded yet.
+    left: usize,
 }
 
 impl StreamDecoder {
@@ -47,6 +56,7 @@ impl StreamDecoder {
             syntax,
             buf: Vec::new(),
             pos: 0,
+            chunk: None,
         }
     }
 
@@ -88,13 +98,57 @@ impl StreamDecoder {
         self.try_read(|d| d.read_value())
     }
 
-    /// Decodes the next chunk of a pipe of `T`, if it is all there.
+    /// Decodes the next elements of a pipe of `T`: those that are there, without waiting for the end of their
+    /// chunk, whose size is the sender's choice. Each is decoded once, however many pieces the chunk comes in.
     pub fn read_pipe_chunk<T: NdrDecode>(&mut self) -> DecodeResult<PipeRead<T>> {
-        Ok(match self.try_read(|d| d.read_pipe_chunk::<T>())? {
-            None => PipeRead::NeedMore,
-            Some(Some(chunk)) => PipeRead::Chunk(chunk),
-            Some(None) => PipeRead::End,
-        })
+        loop {
+            match self.chunk {
+                None => {
+                    let Some(count) = self.try_read(|d| {
+                        let count = d.read_chunk_count::<T>()?;
+                        if count == 0 {
+                            d.read_chunk_end(0)?;
+                        }
+                        Ok(count)
+                    })?
+                    else {
+                        return Ok(PipeRead::NeedMore);
+                    };
+                    if count == 0 {
+                        return Ok(PipeRead::End);
+                    }
+                    self.chunk = Some(Chunk { count, left: count });
+                }
+                Some(Chunk { count, left: 0 }) => {
+                    if self.try_read(|d| d.read_chunk_end(count))?.is_none() {
+                        return Ok(PipeRead::NeedMore);
+                    }
+                    self.chunk = None;
+                }
+                Some(Chunk { count, left }) => {
+                    let mut d = NdrDecoder::new(self.syntax, &self.buf);
+                    d.read_bytes(self.pos)?;
+                    let mut items = Vec::new();
+                    // An element takes a byte at least.
+                    for _ in 0..left.min(self.buf.len() - self.pos) {
+                        match d.read_chunk_item::<T>() {
+                            Ok(item) => items.push(item),
+                            Err(error) if error.is_incomplete() => break,
+                            Err(error) => return Err(error),
+                        }
+                        self.pos = d.pos();
+                    }
+                    if items.is_empty() {
+                        return Ok(PipeRead::NeedMore);
+                    }
+                    self.chunk = Some(Chunk {
+                        count,
+                        left: left - items.len(),
+                    });
+                    return Ok(PipeRead::Chunk(items));
+                }
+            }
+        }
     }
 
     /// The stub data received and not decoded yet.

@@ -200,6 +200,19 @@ impl NdrEncoder {
 impl NdrDecoder<'_> {
     /// Reads a chunk of a pipe of `T`: `None` for the empty chunk that ends it.
     pub fn read_pipe_chunk<T: NdrDecode>(&mut self) -> DecodeResult<Option<Vec<T>>> {
+        let count = self.read_chunk_count::<T>()?;
+        self.check_count(count)?;
+        // `count` is the sender's: `check_count` bounds it by the bytes left, not by the size of a `T`.
+        let mut items = Vec::new();
+        for _ in 0..count {
+            items.push(self.read_chunk_item()?);
+        }
+        self.read_chunk_end(count)?;
+        Ok((count > 0).then_some(items))
+    }
+
+    /// The element count that starts a chunk.
+    pub(crate) fn read_chunk_count<T: NdrDecode>(&mut self) -> DecodeResult<usize> {
         self.align(chunk_alignment::<T>(self.syntax()))?;
         let count = self.read_count()?;
         if self.is_ndr64() && count > MAX_NDR64_CHUNK {
@@ -209,14 +222,17 @@ impl NdrDecoder<'_> {
                 "more than 2^31 - 1 elements",
             ));
         }
-        self.check_count(count)?;
-        // `count` is the sender's: `check_count` bounds it by the bytes left, not by the size of a `T`.
-        let mut items = Vec::new();
-        for _ in 0..count {
-            let mut item = T::decode_inline(self)?;
-            item.decode_deferred(self)?;
-            items.push(item);
-        }
+        Ok(count)
+    }
+
+    pub(crate) fn read_chunk_item<T: NdrDecode>(&mut self) -> DecodeResult<T> {
+        let mut item = T::decode_inline(self)?;
+        item.decode_deferred(self)?;
+        Ok(item)
+    }
+
+    /// What follows the elements of a chunk: in NDR64, their negated count.
+    pub(crate) fn read_chunk_end(&mut self, count: usize) -> DecodeResult<()> {
         if self.is_ndr64() {
             let negated = self.read_i64()?;
             if negated.checked_neg().and_then(|n| usize::try_from(n).ok()) != Some(count) {
@@ -227,7 +243,7 @@ impl NdrDecoder<'_> {
                 ));
             }
         }
-        Ok((count > 0).then_some(items))
+        Ok(())
     }
 }
 

@@ -216,6 +216,12 @@ only speaks TCP and UDP.
   cookie. `RpcProxyChannels` takes successor channels by connection cookie (of the same user) and hands them
   to the live virtual connection; with `with_out_channel_lifetime` it recycles OUT channels itself, in either
   form (`ChannelRecycling`), which is how OUT recycling is tested.
+- A channel whose other half does not come within 30 s is dropped, on the proxy and on the `ncacn_http` endpoint.
+  The proxy queues at most 1 MiB of a client that sends beyond the IN channel's receive window.
+- The IN channel recycles when a request would not fit, and also when the acknowledgments of a long response use it
+  up: the reader starts that on a task, and keeps its latest acknowledgment for the successor.
+- What waits for the end of a streaming call is bounded (64 MiB), as are the requests a filtering relay holds for
+  inspection on one connection.
 - Every wait on the other side of a virtual connection through a proxy is bounded, so that a channel lost on the
   way (a connection dropped, never answered, or answered by nothing) fails the virtual connection instead of
   leaving its calls waiting: the client's opening (`ProxyOptions::timeout`), each recycling step on both IN and

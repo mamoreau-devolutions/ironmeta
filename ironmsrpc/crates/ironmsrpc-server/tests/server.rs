@@ -31,6 +31,8 @@ const OP_VERIFIED: u16 = 4;
 const OP_SLOW: u16 = 5;
 /// `void Scale([in] long factor, [in] pipe long values, [out] pipe long scaled, [out] long count)`.
 const OP_PIPE: u16 = 6;
+/// Answers with as many bytes as asked for.
+const OP_DOWNLOAD: u16 = 7;
 const FAILURE: u32 = 0x0000_1234;
 
 /// Echoes stubs, names the client, fails on demand.
@@ -53,6 +55,11 @@ impl Service for Echo {
                 std::thread::sleep(Duration::from_millis(300));
                 Ok(stub.to_vec())
             }
+            OP_DOWNLOAD => Ok(vec![
+                7;
+                usize::try_from(u32::from_le_bytes(stub.try_into().unwrap()))
+                    .unwrap()
+            ]),
             _ => Err(status::NCA_S_OP_RNG_ERROR),
         }
     }
@@ -681,6 +688,47 @@ async fn rpc_over_http_through_a_proxy() {
         let error = through_proxy(guarded, auth).await.unwrap_err();
         assert!(error.to_string().contains("RPC proxy"), "{error}");
     }
+}
+
+/// Large responses to small requests: the acknowledgments alone use the IN channel up, which then recycles. The
+/// connection used to fail when one response took more of them than the channel had left.
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_recycle_the_in_channel() {
+    use ironmsrpc_tokio::http::{HttpTransport, ProxyOptions, RpcProxyChannels, TcpProxyConnector};
+
+    let channels = RpcProxyChannels::new();
+    let (proxy, _task) = Server::new(
+        Services::new(vec![Arc::new(Echo(ECHO))]),
+        ConnectionConfig::new(Vec::new()),
+    )
+    .spawn_local_rpc_proxy(channels.clone())
+    .await
+    .unwrap();
+    let mut options = ProxyOptions::new("proxy.example.com", "server.example.com", 593);
+    options.channel_lifetime = 128 * 1024;
+    let connector = Arc::new(TcpProxyConnector::new("127.0.0.1", proxy.port()));
+    let transport = retry_dropped(|| HttpTransport::connect_proxy(Arc::clone(&connector) as _, &options))
+        .await
+        .unwrap();
+    let rpc = RpcClient::bind(transport, Binder::new(BindConfig::new(vec![ECHO])).unwrap())
+        .await
+        .unwrap();
+    // Leaves the IN channel some 7 KB: room for the request, not for the 256 acknowledgments of 8 MiB.
+    rpc.call(&ECHO, OP_ECHO, None, &vec![1; 120_000]).await.unwrap();
+    assert_eq!(channels.recycled_channels().0, 0);
+    let size = 8 * 1024 * 1024_u32;
+    for _ in 0..2 {
+        let downloaded = tokio::time::timeout(
+            Duration::from_secs(60),
+            rpc.call(&ECHO, OP_DOWNLOAD, None, &size.to_le_bytes()),
+        )
+        .await
+        .expect("the download stalled")
+        .unwrap();
+        assert_eq!(downloaded.len(), size as usize);
+    }
+    assert_eq!(channels.recycled_channels().0, 1);
+    rpc.close().await.unwrap();
 }
 
 /// Polls `future` once and drops it: `None` if it was not done (the call was sent and then abandoned).

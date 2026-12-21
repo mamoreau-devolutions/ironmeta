@@ -15,7 +15,7 @@
 //! after [`ChannelRecycling`]).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -27,6 +27,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use crate::flow::{ReceiveWindow, SendWindow, acknowledge_sent, channel_cookie, receive_window};
 use crate::http_auth::{ChannelBinding, HttpAcceptor, HttpAuthenticator, HttpHead, base64, tls_server_end_point};
 use crate::http_server::{BoxRead, BoxWrite, drain};
+use crate::pending::{PENDING_TIMEOUT, Pending};
 use crate::transport::{Transport, TransportReader, TransportWriter, read_pdu};
 use crate::{Error, Result};
 
@@ -40,12 +41,13 @@ const MAX_ECHO_BODY: u64 = 0x10;
 const LINGER: Duration = Duration::from_secs(2);
 /// What a refused connection is read of before it is closed, at most.
 const MAX_LINGER_BYTES: usize = 64 * 1024;
-/// Channels waiting for the other one of their virtual connection, at most.
-const MAX_PENDING: usize = 1024;
 /// The content length of the OUT channel's response, as Windows proxies announce it.
 const OUT_CONTENT_LENGTH: u32 = 0x4000_0000;
 /// The receive window of the IN channel the proxy announces.
 const RECEIVE_WINDOW: u32 = 0x1_0000;
+/// The most bytes of the IN channel queued for a server that does not read them. A client that keeps to the
+/// receive window has 64 KiB on the way at most; the rest is for those that go on without an acknowledgment.
+const MAX_QUEUED: usize = 16 * RECEIVE_WINDOW as usize;
 /// The connection time-out the proxy announces, in milliseconds.
 const CONNECTION_TIMEOUT: u32 = 120_000;
 
@@ -120,7 +122,7 @@ type LiveMap = Arc<Mutex<HashMap<Uuid, Live>>>;
 /// Pairs the channels of the virtual connections clients open through the proxy.
 #[derive(Clone, Default)]
 pub struct RpcProxyChannels {
-    pending: Arc<Mutex<HashMap<Uuid, Half>>>,
+    pending: Pending<Half>,
     live: LiveMap,
     authenticator: Option<Arc<dyn HttpAuthenticator>>,
     recycling: ChannelRecycling,
@@ -143,7 +145,7 @@ struct RecyclingStats {
 
 impl core::fmt::Debug for RpcProxyChannels {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner).len();
+        let pending = self.pending.len();
         f.debug_struct("RpcProxyChannels")
             .field("pending", &pending)
             .field("authenticates", &self.authenticator.is_some())
@@ -484,18 +486,8 @@ impl RpcProxyChannels {
     }
 
     async fn pair(&self, connection: Uuid, half: Half) -> Result<Option<ProxiedConnection>> {
-        let other = {
-            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            match pending.remove(&connection) {
-                Some(other) => other,
-                None => {
-                    if pending.len() >= MAX_PENDING {
-                        return Err(Error::protocol("too many half-open RPC over HTTP virtual connections"));
-                    }
-                    pending.insert(connection, half);
-                    return Ok(None);
-                }
-            }
+        let Some((half, other)) = self.pending.pair(connection, half, PENDING_TIMEOUT)? else {
+            return Ok(None);
         };
         let (out_half, in_half) = match (half.out, other.out) {
             (true, false) => (half, other),
@@ -574,15 +566,21 @@ impl RpcProxyChannels {
                     // Read on a task of its own, so that the client's acknowledgments of the OUT channel are taken
                     // even while the server does not read: it may be waiting for them to send.
                     let (items, incoming) = mpsc::unbounded_channel();
+                    let queued = Arc::new(AtomicUsize::new(0));
                     let task = tokio::spawn(read_in(
                         in_half.reader,
                         in_half.writer,
                         in_receiver,
                         Arc::clone(&out_window),
                         items,
+                        Arc::clone(&queued),
                         self.recycle_timeout.unwrap_or(RECYCLE_TIMEOUT),
                     ));
-                    (incoming, AbortOnDrop(task))
+                    Incoming {
+                        items: incoming,
+                        queued,
+                        _task: AbortOnDrop(task),
+                    }
                 },
                 _registration: Registration {
                     live: Arc::clone(&self.live),
@@ -649,10 +647,16 @@ pub struct ProxyServerReader {
     /// What the proxy acknowledges of the IN channel, on the OUT channel.
     in_window: ReceiveWindow,
     out: Arc<AsyncMutex<OutChannel>>,
-    /// The RPC PDUs of the IN channel, from its reading task (as many as the IN channel's window lets the client
-    /// send unacknowledged).
-    incoming: (mpsc::UnboundedReceiver<Result<InItem>>, AbortOnDrop),
+    incoming: Incoming,
     _registration: Registration,
+}
+
+/// The RPC PDUs of the IN channel, from its reading task.
+struct Incoming {
+    items: mpsc::UnboundedReceiver<Result<InItem>>,
+    /// The bytes of the PDUs in `items`, at most [`MAX_QUEUED`].
+    queued: Arc<AtomicUsize>,
+    _task: AbortOnDrop,
 }
 
 /// What the IN channel's reading task hands the reader.
@@ -684,12 +688,18 @@ async fn read_in(
     mut successors: mpsc::UnboundedReceiver<Successor>,
     out_window: Arc<SendWindow>,
     items: mpsc::UnboundedSender<Result<InItem>>,
+    queued: Arc<AtomicUsize>,
     recycle_timeout: Duration,
 ) {
     let result: Result<()> = async {
         loop {
             let pdu = read_pdu(&mut channel).await?;
             if !RtsPdu::is_rts(&pdu) {
+                if queued.fetch_add(pdu.len(), Ordering::Relaxed) + pdu.len() > MAX_QUEUED {
+                    return Err(Error::protocol(
+                        "the client sends far beyond the IN channel's receive window",
+                    ));
+                }
                 if items.send(Ok(InItem::Pdu(pdu))).is_err() {
                     return Ok(());
                 }
@@ -734,8 +744,9 @@ async fn read_in(
 impl TransportReader for ProxyServerReader {
     async fn receive(&mut self) -> Result<Vec<u8>> {
         loop {
-            match self.incoming.0.recv().await {
+            match self.incoming.items.recv().await {
                 Some(Ok(InItem::Pdu(pdu))) => {
+                    self.incoming.queued.fetch_sub(pdu.len(), Ordering::Relaxed);
                     if let Some(ack) = self.in_window.consumed(pdu.len()) {
                         self.out
                             .lock()
@@ -837,9 +848,53 @@ impl TransportWriter for ProxyServerWriter {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use super::parse_request_line;
+    use super::*;
+
+    /// A client that goes on sending while the server does not read is cut off, instead of growing the queue
+    /// without bound.
+    #[tokio::test]
+    async fn the_queue_of_the_in_channel_is_bounded() {
+        let (mut client, proxy) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(proxy);
+        let (_successors, successors) = mpsc::unbounded_channel();
+        let (items, mut incoming) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let window = Arc::new(SendWindow::new(Uuid::new(1, 2, 3, [4; 8]), RECEIVE_WINDOW));
+        let task = tokio::spawn(read_in(
+            Box::new(reader),
+            Box::new(writer),
+            successors,
+            window,
+            items,
+            queued,
+            Duration::from_secs(1),
+        ));
+        // A request PDU of 4096 bytes.
+        let mut pdu = vec![5, 0, 0, 3, 0x10, 0, 0, 0, 0x00, 0x10, 0, 0, 1, 0, 0, 0];
+        pdu.resize(4096, 0);
+        for _ in 0..2 * MAX_QUEUED / pdu.len() {
+            if client.write_all(&pdu).await.is_err() {
+                break;
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the proxy still queues what the client sends")
+            .unwrap();
+        let mut bytes = 0;
+        let error = loop {
+            match incoming.recv().await {
+                Some(Ok(InItem::Pdu(pdu))) => bytes += pdu.len(),
+                Some(Ok(InItem::Recycled(_))) => {}
+                Some(Err(error)) => break error,
+                None => panic!("the queue ended without an error"),
+            }
+        };
+        assert!(bytes <= MAX_QUEUED, "{bytes} bytes queued");
+        assert!(error.to_string().contains("receive window"), "{error}");
+    }
 
     #[test]
     fn request_lines() {

@@ -1,0 +1,168 @@
+//! Streaming calls whose fragments interleave, as raw PDUs: this workspace's client sends one request at a time.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unused_crate_dependencies)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ironmsrpc_core::{Decode as _, ReadCursor, Uuid, encode_vec};
+use ironmsrpc_pdu::{Bind, ContextElement, NDR20, Pdu, PduBody, PfcFlags, Request, SyntaxId};
+use ironmsrpc_server::{CallInfo, ConnectionConfig, PipeEndpoint, Server, Service, Services, StubInput, StubOutput};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+const INTERFACE: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
+const OP_PLAIN: u16 = 0;
+const OP_STREAM: u16 = 1;
+
+/// Echoes its requests, whole or streamed.
+struct Echo;
+
+impl Service for Echo {
+    fn interface(&self) -> SyntaxId {
+        INTERFACE
+    }
+
+    fn call(&self, _: &CallInfo<'_>, _: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        Ok(stub.to_vec())
+    }
+
+    fn streams(&self, opnum: u16) -> bool {
+        opnum == OP_STREAM
+    }
+
+    fn call_streaming(
+        &self,
+        _: &CallInfo<'_>,
+        _: u16,
+        input: &mut StubInput,
+        output: &mut StubOutput,
+    ) -> Result<(), u32> {
+        let mut stub = Vec::new();
+        for part in input.by_ref() {
+            stub.extend(part);
+        }
+        output.send(stub);
+        Ok(())
+    }
+}
+
+fn bind() -> Vec<u8> {
+    let bind = Bind {
+        contexts: vec![ContextElement::new(0, INTERFACE, vec![NDR20])],
+        ..Bind::default()
+    };
+    encode_vec(&Pdu::new(1, PduBody::Bind(bind))).unwrap()
+}
+
+fn request(call_id: u32, opnum: u16, flags: PfcFlags, stub: &[u8]) -> Vec<u8> {
+    let request = Request {
+        alloc_hint: 0,
+        context_id: 0,
+        opnum,
+        object: None,
+        stub_data: stub.to_vec(),
+    };
+    encode_vec(&Pdu::new(call_id, PduBody::Request(request)).with_flags(flags)).unwrap()
+}
+
+/// Two streaming calls and a plain one, their fragments interleaved, then a third streaming call that the client
+/// orphans while it waits and a last plain one.
+fn interleaved() -> Vec<Vec<u8>> {
+    let middle = PfcFlags::empty();
+    vec![
+        request(2, OP_STREAM, PfcFlags::FIRST_FRAG, b"first..."),
+        request(3, OP_STREAM, PfcFlags::FIRST_FRAG, b"second.."),
+        request(4, OP_PLAIN, PfcFlags::SINGLE_FRAG, b"plain"),
+        request(3, OP_STREAM, middle, b"goes on."),
+        request(2, OP_STREAM, middle, b"goes on."),
+        request(5, OP_STREAM, PfcFlags::FIRST_FRAG, b"orphaned"),
+        request(3, OP_STREAM, PfcFlags::LAST_FRAG, b"and ends"),
+        encode_vec(&Pdu::new(5, PduBody::Orphaned)).unwrap(),
+        request(2, OP_STREAM, PfcFlags::LAST_FRAG, b"and ends"),
+        request(6, OP_PLAIN, PfcFlags::SINGLE_FRAG, b"last"),
+    ]
+}
+
+/// Adds the stub data of a response to its call's.
+fn collect(responses: &mut BTreeMap<u32, Vec<u8>>, pdu: &[u8]) {
+    let pdu = Pdu::decode(&mut ReadCursor::new(pdu)).unwrap();
+    match &pdu.body {
+        PduBody::BindAck(_) => {}
+        PduBody::Response(_) => responses
+            .entry(pdu.call_id)
+            .or_default()
+            .extend_from_slice(pdu.stub_data().unwrap()),
+        other => panic!("unexpected answer: {other:?}"),
+    }
+}
+
+fn expected() -> BTreeMap<u32, Vec<u8>> {
+    BTreeMap::from([
+        (2, b"first...goes on.and ends".to_vec()),
+        (3, b"second..goes on.and ends".to_vec()),
+        (4, b"plain".to_vec()),
+        (6, b"last".to_vec()),
+    ])
+}
+
+/// The fragments of the second call were dropped, and its service waited for them for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn interleaved_streaming_calls_over_tcp() {
+    let services = Services::new(vec![Arc::new(Echo)]);
+    let (address, _task) = Server::new(services, ConnectionConfig::new(Vec::new()))
+        .spawn_local()
+        .await
+        .unwrap();
+    let mut stream = loop {
+        // Some machines drop loopback connections for a while.
+        if let Ok(stream) = tokio::net::TcpStream::connect(address).await {
+            break stream;
+        }
+    };
+    let mut sent = bind();
+    sent.extend(interleaved().concat());
+    stream.write_all(&sent).await.unwrap();
+    let mut responses = BTreeMap::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while responses.len() < expected().len() {
+            let mut pdu = vec![0; 16];
+            stream.read_exact(&mut pdu).await.unwrap();
+            pdu.resize(usize::from(u16::from_le_bytes([pdu[8], pdu[9]])), 0);
+            stream.read_exact(&mut pdu[16..]).await.unwrap();
+            collect(&mut responses, &pdu);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("calls without an answer"));
+    assert_eq!(responses, expected());
+}
+
+/// The second call replaced the first, which was never answered.
+#[test]
+fn interleaved_streaming_calls_over_a_pipe() {
+    let mut pipe = PipeEndpoint::new(Services::new(vec![Arc::new(Echo)]), ConnectionConfig::new(Vec::new())).open();
+    pipe.write(&bind());
+    let mut responses = BTreeMap::new();
+    for pdu in interleaved() {
+        pipe.write(&pdu);
+        assert!(!pipe.is_closed());
+        while let Some(message) = pipe.next_message() {
+            collect(&mut responses, &message);
+        }
+    }
+    assert_eq!(responses, expected());
+}
+
+/// A client that sends calls without end during a streaming call it does not finish is cut off.
+#[test]
+fn what_waits_for_a_streaming_call_is_bounded() {
+    let mut pipe = PipeEndpoint::new(Services::new(vec![Arc::new(Echo)]), ConnectionConfig::new(Vec::new())).open();
+    pipe.write(&bind());
+    pipe.write(&request(2, OP_STREAM, PfcFlags::FIRST_FRAG, b"first..."));
+    let plain = request(3, OP_PLAIN, PfcFlags::SINGLE_FRAG, &[0; 60_000]);
+    for _ in 0..3000 {
+        pipe.write(&plain);
+    }
+    assert!(pipe.is_closed(), "180 MB wait for the streaming call");
+}

@@ -828,3 +828,56 @@ fn pipes_in_pieces() {
         assert_eq!(whole.read_value::<crate::Pipe<u32>>().unwrap().into_items(), expected);
     }
 }
+
+/// Each element of a pipe is decoded once, whatever the pieces its chunk comes in: a large chunk in small
+/// fragments took quadratic time.
+#[test]
+fn a_chunk_in_pieces_is_decoded_once() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::{PipeRead, StreamDecoder};
+
+    static DECODED: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Debug)]
+    struct Counted(u32);
+
+    impl crate::NdrType for Counted {
+        fn alignment(syntax: NdrSyntax) -> usize {
+            u32::alignment(syntax)
+        }
+    }
+
+    impl crate::NdrDecode for Counted {
+        fn decode_inline(d: &mut NdrDecoder<'_>) -> crate::DecodeResult<Self> {
+            DECODED.fetch_add(1, Ordering::Relaxed);
+            u32::decode_inline(d).map(Self)
+        }
+    }
+
+    for syntax in BOTH {
+        DECODED.store(0, Ordering::Relaxed);
+        let expected: Vec<u32> = (0..10_000).collect();
+        let mut e = NdrEncoder::new(syntax);
+        e.write_pipe_chunk(&expected).unwrap();
+        e.write_pipe_end::<u32>().unwrap();
+        let stub = e.into_inner();
+        let mut d = StreamDecoder::new(syntax);
+        let mut pieces = stub.chunks(100);
+        let mut items = Vec::new();
+        loop {
+            match d.read_pipe_chunk::<Counted>().unwrap() {
+                PipeRead::NeedMore => d.feed(pieces.next().expect("more stub")).unwrap(),
+                PipeRead::Chunk(chunk) => items.extend(chunk.into_iter().map(|c| c.0)),
+                PipeRead::End => break,
+            }
+        }
+        assert_eq!(items, expected);
+        // At most one more try for each piece.
+        let decoded = DECODED.load(Ordering::Relaxed);
+        assert!(
+            decoded <= expected.len() + stub.len() / 100 + 1,
+            "{decoded} elements decoded"
+        );
+    }
+}

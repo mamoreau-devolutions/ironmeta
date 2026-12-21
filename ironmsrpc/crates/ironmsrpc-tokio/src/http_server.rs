@@ -9,8 +9,7 @@
 //! The server does not enforce the client's receive window on the OUT channel (the client acknowledges, and
 //! the TCP connection bounds what is in flight), and does not support channel recycling.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ironmsrpc_core::Uuid;
@@ -18,6 +17,7 @@ use ironmsrpc_pdu::rts::{self, RtsCommand, RtsPdu};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::flow::{ReceiveWindow, SendWindow, channel_cookie, read_acks, receive_window};
+use crate::pending::{PENDING_TIMEOUT, Pending};
 use crate::transport::{StreamTransport, Transport, TransportReader, TransportWriter, read_pdu};
 use crate::{Error, Result};
 
@@ -32,8 +32,6 @@ const RECEIVE_WINDOW: u32 = 0x1_0000;
 const CONNECTION_TIMEOUT: u32 = 120_000;
 /// How long the first RTS PDU of a channel may take.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Channels waiting for the other one of their virtual connection, at most.
-const MAX_PENDING: usize = 1024;
 
 /// RPC over HTTP v1: sends the legacy server response, then the connection carries plain RPC.
 pub async fn accept_v1<S>(mut stream: S) -> Result<StreamTransport<S>>
@@ -65,13 +63,14 @@ enum Channel {
 /// Pairs the IN and OUT channels of RPC over HTTP v2 virtual connections by their connection cookie.
 #[derive(Clone, Default)]
 pub struct HttpChannels {
-    pending: Arc<Mutex<HashMap<Uuid, Channel>>>,
+    pending: Pending<Channel>,
 }
 
 impl core::fmt::Debug for HttpChannels {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner).len();
-        f.debug_struct("HttpChannels").field("pending", &pending).finish()
+        f.debug_struct("HttpChannels")
+            .field("pending", &self.pending.len())
+            .finish()
     }
 }
 
@@ -143,18 +142,8 @@ impl HttpChannels {
             ));
         };
 
-        let other = {
-            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            match pending.remove(&connection) {
-                Some(other) => other,
-                None => {
-                    if pending.len() >= MAX_PENDING {
-                        return Err(Error::protocol("too many half-open ncacn_http virtual connections"));
-                    }
-                    pending.insert(connection, channel);
-                    return Ok(None);
-                }
-            }
+        let Some((channel, other)) = self.pending.pair(connection, channel, PENDING_TIMEOUT)? else {
+            return Ok(None);
         };
         let (out_channel, in_channel) = match (channel, other) {
             (out @ Channel::Out { .. }, inn @ Channel::In { .. })
