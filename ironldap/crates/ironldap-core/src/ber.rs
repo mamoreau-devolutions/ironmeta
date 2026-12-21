@@ -157,6 +157,14 @@ impl<'a> ReadCursor<'a> {
                     break;
                 }
             }
+            // X.690 8.1.2.4: the high-tag form only for numbers from 31 on.
+            if number < 0x1F {
+                return Err(DecodeError::invalid_field(
+                    CTX,
+                    "tag",
+                    "high tag form for a low tag number",
+                ));
+            }
         }
         Ok(Tag {
             class,
@@ -414,6 +422,14 @@ impl WriteBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// X.690 8.1.2.4: the high-tag form is for numbers from 31 on; `9F 03` is a second spelling of `[3]`.
+    #[test]
+    fn high_tag_form_only_for_high_numbers() {
+        assert!(ReadCursor::new(&[0x9F, 0x03]).read_tag().is_err());
+        assert!(ReadCursor::new(&[0xBF, 0x1E]).read_tag().is_err());
+        assert_eq!(ReadCursor::new(&[0x9F, 0x1F]).read_tag().unwrap().number, 31);
+    }
 
     fn encode(f: impl FnOnce(&mut WriteBuf)) -> Vec<u8> {
         let mut buf = WriteBuf::new();

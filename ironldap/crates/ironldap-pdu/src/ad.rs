@@ -1182,11 +1182,15 @@ pub fn security_descriptor_with_owner(descriptor: Option<&[u8]>, owner: &[u8]) -
             if start == 0 {
                 continue;
             }
+            // An ACL is at least its 8-byte header (MS-DTYP 2.4.5).
             let length = if is_sid {
-                8 + 4 * usize::from(*descriptor.get(start + 1)?)
+                8 + 4 * usize::from(*descriptor.get(start.checked_add(1)?)?)
             } else {
-                let bytes: [u8; 2] = descriptor.get(start + 2..start + 4)?.try_into().ok()?;
-                usize::from(u16::from_le_bytes(bytes))
+                let bytes: [u8; 2] = descriptor
+                    .get(start.checked_add(2)?..start.checked_add(4)?)?
+                    .try_into()
+                    .ok()?;
+                Some(usize::from(u16::from_le_bytes(bytes))).filter(|length| *length >= 8)?
             };
             parts[index] = Some(descriptor.get(start..start.checked_add(length)?)?);
         }
@@ -1252,10 +1256,14 @@ pub fn filter_security_descriptor(descriptor: &[u8], flags: SecurityInformation)
         usize::try_from(u32::from_le_bytes(bytes)).ok()
     };
     // A SID's length from its SubAuthorityCount; an ACL's from its AclSize.
-    let sid_length = |at: usize| Some(8 + 4 * usize::from(*descriptor.get(at + 1)?));
+    let sid_length = |at: usize| Some(8 + 4 * usize::from(*descriptor.get(at.checked_add(1)?)?));
+    // An ACL is at least its 8-byte header (MS-DTYP 2.4.5).
     let acl_length = |at: usize| {
-        let bytes: [u8; 2] = descriptor.get(at + 2..at + 4)?.try_into().ok()?;
-        Some(usize::from(u16::from_le_bytes(bytes)))
+        let bytes: [u8; 2] = descriptor
+            .get(at.checked_add(2)?..at.checked_add(4)?)?
+            .try_into()
+            .ok()?;
+        Some(usize::from(u16::from_le_bytes(bytes))).filter(|length| *length >= 8)
     };
     let mut control = u16::from_le_bytes([header[2], header[3]]);
     let mut out = header.to_vec();
@@ -1268,8 +1276,11 @@ pub fn filter_security_descriptor(descriptor: &[u8], flags: SecurityInformation)
     ];
     for (at, flag, is_sid, present) in parts {
         let start = offset(at)?;
-        let kept = if start == 0 || !flags.contains(flag) {
+        let kept = if !flags.contains(flag) {
             control &= !present;
+            0
+        } else if start == 0 {
+            // Absent, or with the present bit a NULL DACL (MS-DTYP 2.4.6), which stays as it is.
             0
         } else {
             let length = if is_sid { sid_length(start)? } else { acl_length(start)? };
@@ -1296,6 +1307,37 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(text.get(i..i + 2).unwrap(), 16).unwrap())
             .collect()
+    }
+
+    /// An ACL shorter than its header is refused: kept, it would leave an offset past the end of the result.
+    #[test]
+    fn filter_refuses_an_acl_shorter_than_its_header() {
+        // The same in the owner change.
+        let mut short = vec![1, 0, 0x04, 0x80];
+        short.extend([0; 12]);
+        short.extend(20u32.to_le_bytes());
+        short.extend([2, 0, 0, 0, 0, 0, 0, 0]);
+        let owner = sid_from_string("S-1-5-32-544").unwrap();
+        assert_eq!(security_descriptor_with_owner(Some(&short), &owner), None);
+        // A NULL DACL (present, offset 0) stays one when the DACL is asked for, and goes when it is not.
+        let mut null_dacl = vec![1, 0, 0x04, 0x80];
+        null_dacl.extend([0; 16]);
+        let filtered = filter_security_descriptor(&null_dacl, SecurityInformation::DACL).unwrap();
+        assert_eq!(filtered[2] & 0x04, 0x04);
+        let filtered = filter_security_descriptor(&null_dacl, SecurityInformation::OWNER).unwrap();
+        assert_eq!(filtered[2] & 0x04, 0);
+
+        let mut descriptor = vec![1, 0, 0x04, 0x80];
+        descriptor.extend([0; 12]);
+        descriptor.extend(20u32.to_le_bytes()); // OffsetDacl
+        descriptor.extend([2, 0, 0, 0, 0, 0, 0, 0]); // AclSize 0
+        assert_eq!(filter_security_descriptor(&descriptor, SecurityInformation::DACL), None);
+        descriptor[22] = 8;
+        let filtered = filter_security_descriptor(&descriptor, SecurityInformation::DACL).unwrap();
+        assert_eq!(
+            filter_security_descriptor(&filtered, SecurityInformation::DACL),
+            Some(filtered)
+        );
     }
 
     #[test]

@@ -263,7 +263,11 @@ impl Filter {
             }
             2 => {
                 expect(true)?;
-                Self::Not(Box::new(Self::decode_depth(&mut c, depth + 1)?))
+                let inner = Self::decode_depth(&mut c, depth + 1)?;
+                if !c.is_empty() {
+                    return Err(DecodeError::invalid_field(CTX, "not", "more than one filter"));
+                }
+                Self::Not(Box::new(inner))
             }
             3 | 5 | 6 | 8 => {
                 expect(true)?;
@@ -299,6 +303,21 @@ impl Filter {
                 if substrings.is_empty() {
                     return Err(DecodeError::invalid_field(CTX, "substrings", "empty (SIZE (1..MAX))"));
                 }
+                // RFC 4511 4.5.1.7.2: `initial` at most once and first, `final` at most once and last; and no
+                // empty piece, which the string form (RFC 4515) cannot write.
+                let last = substrings.len() - 1;
+                let misplaced = substrings.iter().enumerate().any(|(i, piece)| match piece {
+                    Substring::Initial(value) => i != 0 || value.is_empty(),
+                    Substring::Final(value) => i != last || value.is_empty(),
+                    Substring::Any(value) => value.is_empty(),
+                });
+                if misplaced {
+                    return Err(DecodeError::invalid_field(
+                        CTX,
+                        "substrings",
+                        "initial first, final last, each at most once, none empty",
+                    ));
+                }
                 Self::Substrings(SubstringFilter { attr_type, substrings })
             }
             7 => {
@@ -318,6 +337,14 @@ impl Filter {
                     None => None,
                 };
                 let match_value = read_bytes(&mut c, Tag::context(3, false))?;
+                // RFC 4511 4.5.1.7.7: without a matching rule, the type must be present.
+                if matching_rule.is_none() && attr_type.is_none() {
+                    return Err(DecodeError::invalid_field(
+                        CTX,
+                        "extensibleMatch",
+                        "neither matchingRule nor type",
+                    ));
+                }
                 let dn_attributes = if c.next_is(Tag::context(4, false)) {
                     c.read_boolean(Tag::context(4, false))?
                 } else {
@@ -584,6 +611,7 @@ fn unescape(bytes: &[u8], offset: usize) -> Result<Vec<u8>, FilterParseError> {
             b'\\' => {
                 let hex = bytes
                     .get(i + 1..i + 3)
+                    .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
                     .and_then(|h| core::str::from_utf8(h).ok())
                     .and_then(|h| u8::from_str_radix(h, 16).ok())
                     .ok_or_else(|| FilterParseError::new(offset + i, "`\\` must be followed by two hex digits"))?;
@@ -717,6 +745,45 @@ mod tests {
     use ironldap_core::{decode_exact, encode_vec};
 
     use super::*;
+
+    /// Filters the grammar forbids, refused rather than decoded into a different filter: `not` with two
+    /// filters (RFC 4511 4.5.1), substrings with `final` before `any` or an empty piece (4.5.1.7.2), an
+    /// extensible match with neither rule nor type (4.5.1.7.7).
+    #[test]
+    fn decode_refuses_what_the_grammar_forbids() {
+        let bad: [&[u8]; 5] = [
+            &[0xA2, 0x06, 0x87, 0x01, 0x61, 0x87, 0x01, 0x62],
+            &[
+                0xA4, 0x0C, 0x04, 0x02, 0x63, 0x6E, 0x30, 0x06, 0x82, 0x01, 0x61, 0x81, 0x01, 0x62,
+            ],
+            &[
+                0xA4, 0x0C, 0x04, 0x02, 0x63, 0x6E, 0x30, 0x06, 0x80, 0x01, 0x61, 0x80, 0x01, 0x62,
+            ],
+            &[0xA4, 0x08, 0x04, 0x02, 0x63, 0x6E, 0x30, 0x02, 0x81, 0x00],
+            &[0xA9, 0x03, 0x83, 0x01, 0x78],
+        ];
+        for bytes in bad {
+            assert!(decode_exact::<Filter>(bytes).is_err(), "{bytes:02X?}");
+        }
+        // The same shapes, valid.
+        let good: [&[u8]; 3] = [
+            &[0xA2, 0x03, 0x87, 0x01, 0x61],
+            &[
+                0xA4, 0x0C, 0x04, 0x02, 0x63, 0x6E, 0x30, 0x06, 0x80, 0x01, 0x61, 0x82, 0x01, 0x62,
+            ],
+            &[0xA9, 0x06, 0x82, 0x01, 0x61, 0x83, 0x01, 0x78],
+        ];
+        for bytes in good {
+            assert!(decode_exact::<Filter>(bytes).is_ok(), "{bytes:02X?}");
+        }
+    }
+
+    /// RFC 4515 3: an escape is exactly two hex digits; `\+f` is not one.
+    #[test]
+    fn escape_needs_two_hex_digits() {
+        assert!(Filter::parse("(cn=\\+f)").is_err());
+        assert!(Filter::parse("(cn=\\0f)").is_ok());
+    }
 
     fn roundtrip_string(s: &str) {
         let filter = Filter::parse(s).unwrap();

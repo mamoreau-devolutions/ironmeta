@@ -161,7 +161,7 @@ pub fn security_descriptor(descriptor: &[u8]) -> Option<String> {
 
 /// A SID's length, from its `SubAuthorityCount`.
 fn sid_length(bytes: &[u8], at: usize) -> Option<usize> {
-    Some(8 + 4 * usize::from(*bytes.get(at + 1)?))
+    Some(8 + 4 * usize::from(*bytes.get(at.checked_add(1)?)?))
 }
 
 /// The ACEs of an ACL, each in parentheses.

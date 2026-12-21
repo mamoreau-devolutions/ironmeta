@@ -196,6 +196,7 @@ fn decode(part: &str) -> Result<String, UrlParseError> {
         if b == b'%' {
             let hex = bytes
                 .get(i + 1..i + 3)
+                .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
                 .and_then(|h| core::str::from_utf8(h).ok())
                 .and_then(|h| u8::from_str_radix(h, 16).ok())
                 .ok_or_else(|| error(format!("bad percent escape in {part:?}")))?;
@@ -213,6 +214,13 @@ fn decode(part: &str) -> Result<String, UrlParseError> {
 mod tests {
 
     use super::*;
+
+    /// RFC 4516 2.1: a percent escape is exactly two hex digits.
+    #[test]
+    fn percent_escape_needs_two_hex_digits() {
+        assert!(LdapUrl::parse("ldap:///CN=%+f").is_err());
+        assert!(LdapUrl::parse("ldap:///CN=%2Cx").is_ok());
+    }
 
     #[test]
     fn active_directory_reference() {
