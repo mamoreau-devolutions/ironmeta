@@ -361,6 +361,8 @@ struct Channel {
     remote_id: u32,
     remote_window: u32,
     remote_max_packet: u32,
+    /// Bytes the client may still send (the window granted to it).
+    local_window: u32,
     /// Bytes received since the last window adjust.
     consumed: u32,
     pending: VecDeque<u8>,
@@ -381,6 +383,8 @@ pub struct ServerConnector {
     packets: PacketLayer,
     kex: Kex,
     strict_kex: bool,
+    /// The sequence number of the client's last `SSH_MSG_KEXINIT` (strict key exchange: 0 the first time).
+    peer_kexinit_seq: u32,
     initial_kex_done: bool,
     session_id: Option<Vec<u8>>,
     /// Non-key-exchange payloads written during a key exchange.
@@ -445,6 +449,7 @@ impl ServerConnector {
             packets: PacketLayer::new(),
             kex: Kex::Idle,
             strict_kex: false,
+            peer_kexinit_seq: 0,
             initial_kex_done: false,
             session_id: None,
             deferred: Vec::new(),
@@ -504,8 +509,8 @@ impl ServerConnector {
         }
         let mut input = core::mem::take(&mut self.input);
         let result = (|| {
-            while let Some((_, payload)) = self.packets.receive(&mut input)? {
-                self.handle_packet(&payload)?;
+            while let Some((seq, payload)) = self.packets.receive(&mut input)? {
+                self.handle_packet(seq, &payload)?;
             }
             Ok(())
         })();
@@ -666,6 +671,7 @@ impl ServerConnector {
                 remote_id: 0,
                 remote_window: 0,
                 remote_max_packet: 1,
+                local_window: LOCAL_WINDOW,
                 consumed: 0,
                 pending: VecDeque::new(),
                 pending_stderr: VecDeque::new(),
@@ -842,14 +848,26 @@ impl ServerConnector {
         }
     }
 
-    fn handle_packet(&mut self, payload: &[u8]) -> ConnectorResult<()> {
+    fn handle_packet(&mut self, seq: u32, payload: &[u8]) -> ConnectorResult<()> {
         let message = Message::decode_payload(payload)?;
         match message {
-            Message::KexInit(_) | Message::KexMethod(_) | Message::NewKeys => self.handle_kex(message, payload),
+            Message::KexInit(_) => {
+                self.peer_kexinit_seq = seq;
+                self.handle_kex(message, payload)
+            }
+            Message::KexMethod(_) | Message::NewKeys => self.handle_kex(message, payload),
             Message::Disconnect(m) => Err(ConnectorError::Disconnected {
                 reason: m.reason_code,
                 description: m.description,
             }),
+            // A strict key exchange tolerates nothing but the expected messages until the first NEWKEYS.
+            Message::Ignore(_) | Message::Debug(_) | Message::Unimplemented(_)
+                if !self.initial_kex_done && self.strict_kex =>
+            {
+                Err(ConnectorError::protocol(
+                    "unexpected message during a strict key exchange",
+                ))
+            }
             Message::Ignore(_) | Message::Debug(_) | Message::Unimplemented(_) => Ok(()),
             _ if !self.initial_kex_done => Err(ConnectorError::protocol("a message before the key exchange")),
             Message::ServiceRequest(request) => {
@@ -1045,6 +1063,7 @@ impl ServerConnector {
                         remote_id: open.sender_channel,
                         remote_window: open.initial_window_size,
                         remote_max_packet: open.maximum_packet_size.max(1),
+                        local_window: LOCAL_WINDOW,
                         consumed: 0,
                         pending: VecDeque::new(),
                         pending_stderr: VecDeque::new(),
@@ -1092,7 +1111,7 @@ impl ServerConnector {
             }
             Message::ChannelExtendedData(data) => {
                 let id = data.recipient_channel;
-                self.channel_mut(id)?;
+                self.take_window(id, data.data.len())?;
                 if self.config.auto_window_adjust {
                     self.credit(id, data.data.len())?;
                 }
@@ -1176,7 +1195,7 @@ impl ServerConnector {
             }
             Message::ChannelData(data) => {
                 let id = data.recipient_channel;
-                self.channel_mut(id)?;
+                self.take_window(id, data.data.len())?;
                 // Keep the client's window open: the application takes the data from the events.
                 if self.config.auto_window_adjust {
                     self.credit(id, data.data.len())?;
@@ -1235,6 +1254,12 @@ impl ServerConnector {
                 let negotiated = negotiate(&client, &server)?;
                 if !self.initial_kex_done {
                     self.strict_kex = client.kex_algorithms.contains(KEX_STRICT_C);
+                    // Strict key exchange: the client's KEXINIT must be its very first packet.
+                    if self.strict_kex && self.peer_kexinit_seq != 0 {
+                        return Err(ConnectorError::protocol(
+                            "strict key exchange: KEXINIT was not the first packet",
+                        ));
+                    }
                 }
                 self.kex = Kex::AwaitInit {
                     ours,
@@ -1696,6 +1721,7 @@ impl ServerConnector {
                 remote_id: open.sender_channel,
                 remote_window: open.initial_window_size,
                 remote_max_packet: open.maximum_packet_size.max(1),
+                local_window: LOCAL_WINDOW,
                 consumed: 0,
                 pending: VecDeque::new(),
                 pending_stderr: VecDeque::new(),
@@ -1800,12 +1826,30 @@ impl ServerConnector {
         Ok(())
     }
 
+    /// Takes `len` bytes of channel data from the window granted to the client: a client that sends more than
+    /// it was granted (or a packet over the maximum) breaks the protocol, and would otherwise make the
+    /// application buffer without bound.
+    fn take_window(&mut self, id: u32, len: usize) -> ConnectorResult<()> {
+        let channel = self.channel_mut(id)?;
+        let len = u32::try_from(len).map_err(|_| ConnectorError::protocol("channel data too long"))?;
+        if len > channel.local_window || len > LOCAL_MAX_PACKET {
+            return Err(ConnectorError::protocol("the client overran the channel window"));
+        }
+        channel.local_window -= len;
+        Ok(())
+    }
+
     /// Counts consumed data and sends a window adjust once half the window is used.
     fn credit(&mut self, id: u32, len: usize) -> ConnectorResult<()> {
         let channel = self.channel_mut(id)?;
-        channel.consumed = channel.consumed.saturating_add(u32::try_from(len).unwrap_or(u32::MAX));
+        // Never more than what was received and not yet credited.
+        let outstanding = LOCAL_WINDOW
+            .saturating_sub(channel.local_window)
+            .saturating_sub(channel.consumed);
+        channel.consumed += u32::try_from(len).unwrap_or(u32::MAX).min(outstanding);
         if channel.consumed >= LOCAL_WINDOW / 2 {
             let bytes_to_add = core::mem::take(&mut channel.consumed);
+            channel.local_window += bytes_to_add;
             let remote_id = channel.remote_id;
             self.send(&Message::ChannelWindowAdjust(ChannelWindowAdjust {
                 recipient_channel: remote_id,

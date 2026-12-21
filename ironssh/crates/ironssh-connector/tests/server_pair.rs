@@ -632,3 +632,91 @@ fn forward_limit() {
     client.tcpip_forward("localhost", 7001).expect("forward");
     assert_eq!(results(pump(&mut client, &mut server)), [true, true]);
 }
+
+/// A packet framed before the first `SSH_MSG_NEWKEYS` (no encryption, no MAC).
+fn plain_packet(payload: &[u8]) -> Vec<u8> {
+    let framing = ironssh_pdu::Framing::INITIAL;
+    let padding = vec![0u8; framing.padding_len(payload.len())];
+    let mut dst = ironssh_pdu::WriteBuf::new();
+    ironssh_pdu::encode_packet(&mut dst, &framing, payload, &padding).expect("packet");
+    dst.into_inner()
+}
+
+/// Strict key exchange (Terrapin, CVE-2023-48795): on both sides, an `SSH_MSG_IGNORE` before the peer's
+/// `KEXINIT` (so the KEXINIT is not packet 0) or between `KEXINIT` and the first `NEWKEYS` ends the connection.
+#[test]
+fn strict_key_exchange_refuses_injected_packets() {
+    let ignore = plain_packet(&[2, 0, 0, 0, 0]);
+    // Splices `ignore` into `stream` (identification line, then KEXINIT) before or after the KEXINIT packet.
+    let splice = |stream: Vec<u8>, before_kexinit: bool| -> Vec<u8> {
+        let line_end = stream.windows(2).position(|w| w == b"\r\n").expect("identification") + 2;
+        let (line, packets) = stream.split_at(line_end);
+        let at = if before_kexinit {
+            0
+        } else {
+            let length = u32::from_be_bytes(packets[..4].try_into().expect("length"));
+            4 + usize::try_from(length).expect("length")
+        };
+        [line, &packets[..at], &ignore, &packets[at..]].concat()
+    };
+    let new_pair = || {
+        let mut server_config = ServerConfig::new(ed25519());
+        server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+        let server = ServerConnector::new(server_config).expect("test harness");
+        let config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+        (ClientConnector::new(config).expect("test harness"), server)
+    };
+    for before_kexinit in [true, false] {
+        // Towards the server.
+        let (mut client, mut server) = new_pair();
+        let error = server
+            .receive(&splice(client.take_output(), before_kexinit))
+            .expect_err("the server must refuse it");
+        assert!(error.to_string().contains("strict key exchange"), "{error}");
+
+        // Towards the client.
+        let (mut client, mut server) = new_pair();
+        let to_server = client.take_output();
+        server.receive(&to_server).expect("server");
+        let error = client
+            .receive(&splice(server.take_output(), before_kexinit))
+            .expect_err("the client must refuse it");
+        assert!(error.to_string().contains("strict key exchange"), "{error}");
+    }
+}
+
+/// A client that sends more channel data than the window it was granted is cut off: the server (and so the
+/// proxy, which credits the window only as the other side takes the data) never buffers past the window.
+#[test]
+fn the_server_enforces_the_channel_window() {
+    // As the proxy runs it: the window is credited only for data the application took.
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.auto_window_adjust = false;
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let mut client = ClientConnector::new(config).expect("test harness");
+    assert!(pump(&mut client, &mut server).contains(&Event::Authenticated));
+    client.open_session().expect("open");
+    pump(&mut client, &mut server);
+    // The server numbers its first channel 0.
+    let chunk = vec![b'x'; 32 * 1024];
+    let mut error = None;
+    // 1 MiB window: the 33rd full packet overruns it.
+    for _ in 0..40 {
+        let data = ironssh_pdu::ChannelData {
+            recipient_channel: 0,
+            data: chunk.clone(),
+        };
+        client
+            .send_raw_payload(&ironssh_pdu::encode_vec(&ironssh_pdu::Message::ChannelData(data)).expect("encode"))
+            .expect("send");
+        if let Err(e) = server.receive(&client.take_output()) {
+            error = Some(e);
+            break;
+        }
+    }
+    let error = error.expect("the server must refuse data past the window");
+    assert!(error.to_string().contains("window"), "{error}");
+}

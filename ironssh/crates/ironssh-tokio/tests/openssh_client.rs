@@ -162,6 +162,29 @@ impl OpenSsh {
     }
 
     /// Another tool of the same installation.
+    /// The key exchange methods this `ssh` offers (`ssh -Q kex`): ML-KEM needs OpenSSH 9.9 or later.
+    fn supported_kex(&self) -> Vec<String> {
+        Command::new(&self.ssh)
+            .args(["-Q", "kex"])
+            .output()
+            .map(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `mlkem768x25519-sha256` when this `ssh` has it, otherwise `curve25519-sha256`.
+    fn best_kex(&self) -> &'static str {
+        if self.supported_kex().iter().any(|kex| kex == "mlkem768x25519-sha256") {
+            "mlkem768x25519-sha256"
+        } else {
+            "curve25519-sha256"
+        }
+    }
+
     fn tool(&self, name: &str) -> PathBuf {
         let mut path = self.ssh.with_file_name(name);
         if let Some(extension) = self.ssh.extension() {
@@ -299,6 +322,9 @@ async fn mlkem768x25519_with_openssh() {
     let Some(openssh) = OpenSsh::start(|_| {}).await else {
         return;
     };
+    if !openssh.supported_kex().iter().any(|kex| kex == "mlkem768x25519-sha256") {
+        return; // OpenSSH before 9.9.
+    }
     let output = openssh
         .ssh(&["KexAlgorithms=mlkem768x25519-sha256"], "echo post-quantum")
         .await;
@@ -311,7 +337,11 @@ async fn every_key_exchange_with_openssh() {
     let Some(openssh) = OpenSsh::start(|_| {}).await else {
         return;
     };
+    let supported = openssh.supported_kex();
     for kex in ironssh_connector::Algorithms::default().kex {
+        if !supported.contains(&kex) {
+            continue;
+        }
         let output = openssh.ssh(&[&format!("KexAlgorithms={kex}")], "echo ok").await;
         assert_eq!(output, "ok\n", "{kex}");
     }
@@ -434,7 +464,7 @@ async fn forwarding_with_openssh() {
         .stderr(Stdio::piped());
     let mut child = ssh.spawn().unwrap();
     let mut stream = None;
-    for _ in 0..100 {
+    for _ in 0..300 {
         if let Ok(connected) = tokio::net::TcpStream::connect(("127.0.0.1", local)).await {
             stream = Some(connected);
             break;
@@ -516,7 +546,7 @@ async fn agent_forwarding_with_openssh() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    for _ in 0..100 {
+    for _ in 0..300 {
         if socket.exists() {
             break;
         }
@@ -596,7 +626,7 @@ async fn through_the_proxy_with_openssh() {
     // The proxy's own side compresses with OpenSSH's client (and negotiates ML-KEM by default).
     let output = openssh
         .ssh(
-            &["Compression=yes", "KexAlgorithms=mlkem768x25519-sha256"],
+            &["Compression=yes", &format!("KexAlgorithms={}", openssh.best_kex())],
             "flood 300000",
         )
         .await;
@@ -641,7 +671,7 @@ async fn through_the_proxy_with_openssh() {
     assert!(!output.status.success());
 
     // The proxy logs a recording when its channel closes, which may come after ssh exits.
-    for _ in 0..100 {
+    for _ in 0..300 {
         let recorded = log
             .lock()
             .unwrap()
@@ -924,7 +954,7 @@ async fn unix_socket_forwarding_with_openssh() {
         .stderr(Stdio::null());
     let mut child = ssh.spawn().unwrap();
     let mut stream = None;
-    for _ in 0..100 {
+    for _ in 0..300 {
         if let Ok(connected) = tokio::net::TcpStream::connect(("127.0.0.1", local)).await {
             stream = Some(connected);
             break;

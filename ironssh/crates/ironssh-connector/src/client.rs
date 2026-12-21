@@ -248,6 +248,8 @@ pub struct ClientConnector {
     /// Whether the first key exchange finished.
     initial_kex_done: bool,
     strict_kex: bool,
+    /// The sequence number of the server's last `SSH_MSG_KEXINIT` (strict key exchange: 0 the first time).
+    peer_kexinit_seq: u32,
     session_id: Option<Vec<u8>>,
     host_key: Option<HostKey>,
     negotiated: Option<NegotiatedAlgorithms>,
@@ -313,6 +315,7 @@ impl ClientConnector {
             kex: KexState::Idle,
             initial_kex_done: false,
             strict_kex: false,
+            peer_kexinit_seq: 0,
             session_id: None,
             host_key: None,
             negotiated: None,
@@ -338,6 +341,12 @@ impl ClientConnector {
         connector.output.extend_from_slice(&line);
         connector.start_kex()?;
         Ok(connector)
+    }
+
+    /// Sends a raw message payload as is, for fuzzing and protocol tests (held during a key exchange, like
+    /// every other message). Nothing checks it: it may break the connection on purpose.
+    pub fn send_raw_payload(&mut self, payload: &[u8]) -> ConnectorResult<()> {
+        self.send_payload(payload.to_vec())
     }
 
     /// Bytes to write to the server.
@@ -612,6 +621,9 @@ impl ClientConnector {
                 return Ok(());
             }
             Message::KexInit(_) | Message::KexMethod(_) | Message::NewKeys => {
+                if matches!(message, Message::KexInit(_)) {
+                    self.peer_kexinit_seq = seq;
+                }
                 return self.handle_kex(message, payload);
             }
             _ => {}
@@ -745,6 +757,12 @@ impl ClientConnector {
                 let negotiated = negotiate(&client, &server)?;
                 if !self.initial_kex_done {
                     self.strict_kex = negotiated.strict_kex && client.kex_algorithms.contains(KEX_STRICT_C);
+                    // Strict key exchange: the server's KEXINIT must be its very first packet.
+                    if self.strict_kex && self.peer_kexinit_seq != 0 {
+                        return Err(ConnectorError::protocol(
+                            "strict key exchange: KEXINIT was not the first packet",
+                        ));
+                    }
                 }
                 // Every implemented method has the ECDH message shape.
                 let exchange = EcdhExchange::generate(negotiated.kex)?;
