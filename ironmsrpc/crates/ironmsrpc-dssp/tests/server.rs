@@ -155,8 +155,6 @@ async fn domain_controller_over_tcp() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "ironsmb-server answers a READ on an empty pipe with STATUS_PIPE_EMPTY where Windows keeps it pending, \
-            and this client reads while it writes"]
 async fn member_server_over_a_named_pipe() {
     // No GUID flag: the client leaves the GUID out.
     let member = DsRole::new(3, 0);
