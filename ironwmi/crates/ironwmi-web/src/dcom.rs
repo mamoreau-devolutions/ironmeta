@@ -1,11 +1,14 @@
 //! The JavaScript API of WMI over DCOM: one JMUX WebSocket to the gateway (`wss://gateway/jet/jmux?token=...`)
 //! carries the connections to the object resolver (135) and to the object exporter's dynamic port.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gloo_net::websocket::futures::WebSocket;
-use ironwmi_async::connector::Login;
+use ironwmi_async::EventSubscription;
+use ironwmi_async::connector::{Login, NotificationQuery, PutInstance};
 use ironwmi_async::ironmsrpc_async::connector::sspi::network_client::NetworkClient;
 use ironwmi_async::ironmsrpc_async::connector::sspi::{self, NetworkProtocol, NetworkRequest};
 use ironwmi_async::ironmsrpc_async::connector::{
@@ -13,7 +16,10 @@ use ironwmi_async::ironmsrpc_async::connector::{
 };
 use ironwmi_async::ironmsrpc_async::jmux;
 use ironwmi_async::ironmsrpc_async::pdu::AuthLevel;
-use ironwmi_async::wmio::{CimValue, InstanceType};
+use ironwmi_async::pdu::flags;
+use ironwmi_async::wmio::{CimValue, ClassType, InstanceType};
+
+use crate::values::{Loose, coerce};
 use ironwmi_async::{DcomClient, JmuxConnect, MakeBinder, WmiClient};
 use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::prelude::*;
@@ -169,6 +175,8 @@ impl DcomConnectOptions {
 #[derive(Clone)]
 pub struct WmiDcomSession {
     client: Rc<WmiClient<JmuxConnect>>,
+    /// Class definitions fetched to type the values of calls, by lowercase name.
+    classes: Rc<RefCell<HashMap<String, ClassType>>>,
 }
 
 #[wasm_bindgen]
@@ -191,9 +199,14 @@ impl WmiDcomSession {
         let client = WmiClient::connect_with(dcom, Login::new(&options.namespace))
             .await
             .map_err(error)?;
-        Ok(Self {
+        Ok(Self::new(client))
+    }
+
+    fn new(client: WmiClient<JmuxConnect>) -> Self {
+        Self {
             client: Rc::new(client),
-        })
+            classes: Rc::default(),
+        }
     }
 
     /// Runs a WQL query; resolves to an array of instances (`{ className, properties }`).
@@ -209,6 +222,82 @@ impl WmiDcomSession {
         Ok(instance_to_js(&instance))
     }
 
+    /// Calls `method` on the class or instance at `path` (`Win32_Process`, `Win32_Service.Name="WinRM"`) with
+    /// `parameters` (an object of input parameter names to values, typed by the method's signature: numbers or
+    /// decimal strings for integers, strings for date-times and references, arrays for arrays, null for none);
+    /// resolves to the output parameters (`{ className, properties }`, `ReturnValue` among them), or null.
+    #[wasm_bindgen(js_name = callMethod)]
+    pub async fn call_method(&self, path: String, method: String, parameters: Object) -> Result<JsValue, JsValue> {
+        let class = self.class(class_of(&path)).await?;
+        let signature = class
+            .method(&method)
+            .ok_or_else(|| error(format!("{} has no method {method}", class_of(&path))))?;
+        let entries = entries(&parameters)?;
+        let input = match signature.input_parameters() {
+            Some(mut input) => {
+                fill(&mut input, entries)?;
+                Some(input)
+            }
+            None if !entries.is_empty() => return Err(error(format!("{method} takes no input parameters"))),
+            None => None,
+        };
+        let output = self.client.exec_method(&path, &method, input).await.map_err(error)?;
+        Ok(output.as_ref().map_or(JsValue::NULL, instance_to_js))
+    }
+
+    /// Creates an instance of `class` with `properties` (typed by the class, as `callMethod` types parameters);
+    /// fails when it exists.
+    #[wasm_bindgen(js_name = createInstance)]
+    pub async fn create_instance(&self, class: String, properties: Object) -> Result<(), JsValue> {
+        let mut instance = self.class(&class).await?.spawn_instance();
+        fill(&mut instance, entries(&properties)?)?;
+        let mut request = PutInstance::new(instance);
+        request.flags = flags::CREATE_ONLY;
+        self.client.put_instance(&request).await.map_err(error)
+    }
+
+    /// Changes `properties` of the instance at `path`; the others keep their values.
+    #[wasm_bindgen(js_name = updateInstance)]
+    pub async fn update_instance(&self, path: String, properties: Object) -> Result<(), JsValue> {
+        let mut instance = self.client.get_instance(&path).await.map_err(error)?;
+        fill(&mut instance, entries(&properties)?)?;
+        let mut request = PutInstance::new(instance);
+        request.flags = flags::UPDATE_ONLY;
+        self.client.put_instance(&request).await.map_err(error)
+    }
+
+    /// Deletes the instance at `path`.
+    #[wasm_bindgen(js_name = deleteInstance)]
+    pub async fn delete_instance(&self, path: String) -> Result<(), JsValue> {
+        self.client.delete_instance(&path).await.map_err(error)
+    }
+
+    /// Subscribes to the events of a WQL event query (`SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE
+    /// TargetInstance ISA 'Win32_Process'`).
+    pub async fn subscribe(&self, wql: String) -> Result<WmiDcomEvents, JsValue> {
+        let subscription = self
+            .client
+            .exec_notification_query(&NotificationQuery::new(wql))
+            .await
+            .map_err(error)?;
+        Ok(WmiDcomEvents {
+            subscription: Rc::new(RefCell::new(Some(subscription))),
+        })
+    }
+
+    /// A session on a child namespace of this one (`Security` from `root\cimv2`), over the same connection.
+    #[wasm_bindgen(js_name = openNamespace)]
+    pub async fn open_namespace(&self, namespace: String) -> Result<WmiDcomSession, JsValue> {
+        let client = self.client.open_namespace(&namespace).await.map_err(error)?;
+        Ok(Self::new(client))
+    }
+
+    /// The namespace of the session.
+    #[wasm_bindgen(getter)]
+    pub fn namespace(&self) -> String {
+        self.client.namespace().to_owned()
+    }
+
     /// Pings the server's objects; call it more often than every 6 minutes to keep the session alive.
     pub async fn ping(&self) -> Result<bool, JsValue> {
         self.client.dcom().ping().await.map_err(error)
@@ -221,6 +310,116 @@ impl WmiDcomSession {
             Err(_) => Err(error("the session is still in use")),
         }
     }
+}
+
+impl WmiDcomSession {
+    /// The definition of `name`, fetched once.
+    async fn class(&self, name: &str) -> Result<ClassType, JsValue> {
+        let key = name.to_lowercase();
+        if let Some(class) = self.classes.borrow().get(&key) {
+            return Ok(class.clone());
+        }
+        let class = self.client.get_class(name).await.map_err(error)?;
+        self.classes.borrow_mut().insert(key, class.clone());
+        Ok(class)
+    }
+}
+
+/// The events of a subscription.
+#[wasm_bindgen]
+pub struct WmiDcomEvents {
+    subscription: Rc<RefCell<Option<EventSubscription<JmuxConnect>>>>,
+}
+
+#[wasm_bindgen]
+impl WmiDcomEvents {
+    /// Waits at most `timeout_ms` milliseconds for up to `max` events; resolves to the events received
+    /// (`{ className, properties }`, `TargetInstance` among them for intrinsic events), possibly none.
+    pub async fn next(&self, max: u32, timeout_ms: i32) -> Result<Array, JsValue> {
+        let Some(mut subscription) = self.subscription.borrow_mut().take() else {
+            return Err(error("the subscription is closed or already waiting"));
+        };
+        let result = subscription.next_events(max.max(1), timeout_ms).await;
+        *self.subscription.borrow_mut() = Some(subscription);
+        let events = result.map_err(error)?;
+        Ok(events
+            .into_iter()
+            .filter_map(|unit| unit.object.into_instance())
+            .map(|instance| instance_to_js(&instance))
+            .collect())
+    }
+
+    /// Ends the subscription.
+    pub async fn close(&self) -> Result<(), JsValue> {
+        let Some(mut subscription) = self.subscription.borrow_mut().take() else {
+            return Ok(());
+        };
+        subscription.close().await.map_err(error)
+    }
+}
+
+/// The class name of an object path (`\\server\root\cimv2:Win32_Service.Name="WinRM"` → `Win32_Service`).
+fn class_of(path: &str) -> &str {
+    let path = path.rsplit_once(':').map_or(path, |(_, rest)| rest);
+    path.split(['.', '=']).next().unwrap_or(path)
+}
+
+/// The own enumerable properties of `object`, as loose values.
+fn entries(object: &Object) -> Result<Vec<(String, Loose)>, JsValue> {
+    Object::entries(object)
+        .iter()
+        .map(|entry| {
+            let entry = Array::from(&entry);
+            let name = entry
+                .get(0)
+                .as_string()
+                .ok_or_else(|| error("property names are strings"))?;
+            Ok((name, loose(&entry.get(1))?))
+        })
+        .collect()
+}
+
+fn loose(value: &JsValue) -> Result<Loose, JsValue> {
+    if value.is_null() || value.is_undefined() {
+        Ok(Loose::Null)
+    } else if let Some(b) = value.as_bool() {
+        Ok(Loose::Bool(b))
+    } else if let Some(n) = value.as_f64() {
+        Ok(Loose::Number(n))
+    } else if let Some(s) = value.as_string() {
+        Ok(Loose::Text(s))
+    } else if value.is_bigint() {
+        let text = js_sys::BigInt::from(value.clone())
+            .to_string(10)
+            .map_err(|_| error("unreadable BigInt"))?;
+        Ok(Loose::Text(String::from(text)))
+    } else if Array::is_array(value) {
+        Array::from(value)
+            .iter()
+            .map(|item| loose(&item))
+            .collect::<Result<_, _>>()
+            .map(Loose::List)
+    } else {
+        Err(error(
+            "values are null, booleans, numbers, BigInts, strings or arrays of those",
+        ))
+    }
+}
+
+/// Sets `entries` on `instance`, typed by its class.
+fn fill(instance: &mut InstanceType, entries: Vec<(String, Loose)>) -> Result<(), JsValue> {
+    for (name, value) in entries {
+        let ty = instance
+            .class
+            .property(&name)
+            .map(|property| property.cim_type)
+            .ok_or_else(|| error(format!("{} has no property {name}", instance.class_name())))?;
+        let value = coerce(value, ty).map_err(|e| error(format!("{name}: {e}")))?;
+        if let Some(value) = value {
+            instance.set(&name, value).map_err(error)?;
+        }
+    }
+    Ok(())
 }
 
 fn set(object: &Object, key: &str, value: &JsValue) {

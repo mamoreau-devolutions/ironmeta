@@ -109,6 +109,87 @@ async fn wmi_over_runtime_agnostic_dcom() {
     client.close().await.expect("close");
 }
 
+/// What the browser session's `createInstance`, `updateInstance`, `deleteInstance` and `openNamespace` do:
+/// `PutInstance` with `WBEM_FLAG_CREATE_ONLY` (refused for an existing instance), then `WBEM_FLAG_UPDATE_ONLY`
+/// on the fetched instance, `DeleteInstance`, and `OpenNamespace`.
+#[tokio::test(flavor = "multi_thread")]
+async fn instances_and_namespaces_over_runtime_agnostic_dcom() {
+    use ironwmi_async::connector::PutInstance;
+    use ironwmi_async::pdu::flags;
+
+    let Some((server, credentials)) = target() else { return };
+    let dcom = DcomClient::new(
+        TcpConnect(server.clone()),
+        make_binder(&server, credentials, AuthLevel::PKT_PRIVACY),
+        None,
+    );
+    let client = WmiClient::connect_with(dcom, Login::new("root\\cimv2"))
+        .await
+        .expect("login");
+    let name = format!("IRONWMI_ASYNC_{}", std::process::id());
+    let path = format!("Win32_Environment.Name=\"{name}\",UserName=\"<SYSTEM>\"");
+    let mut variable = client
+        .get_class("Win32_Environment")
+        .await
+        .expect("class")
+        .spawn_instance();
+    variable.set("Name", CimValue::String(name.clone())).expect("Name");
+    variable
+        .set("UserName", CimValue::String("<SYSTEM>".into()))
+        .expect("UserName");
+    variable
+        .set("VariableValue", CimValue::String("created".into()))
+        .expect("VariableValue");
+    let mut create = PutInstance::new(variable);
+    create.flags = flags::CREATE_ONLY;
+    client.put_instance(&create).await.expect("create");
+    client
+        .put_instance(&create)
+        .await
+        .expect_err("CREATE_ONLY refuses an existing instance");
+
+    let mut stored = client.get_instance(&path).await.expect("stored");
+    stored
+        .set("VariableValue", CimValue::String("updated".into()))
+        .expect("VariableValue");
+    let mut update = PutInstance::new(stored);
+    update.flags = flags::UPDATE_ONLY;
+    client.put_instance(&update).await.expect("update");
+    let stored = client.get_instance(&path).await.expect("updated");
+    assert_eq!(stored.get("VariableValue").and_then(CimValue::as_str), Some("updated"));
+    client.delete_instance(&path).await.expect("delete");
+    client
+        .put_instance(&update)
+        .await
+        .expect_err("UPDATE_ONLY refuses a missing instance");
+
+    // OpenNamespace is relative to the namespace of the client: open a child of root\\cimv2.
+    let children = client
+        .query_instances("SELECT Name FROM __NAMESPACE")
+        .await
+        .expect("child namespaces");
+    let child = children
+        .iter()
+        .find_map(|namespace| namespace.get("Name").and_then(CimValue::as_str))
+        .expect("a child namespace")
+        .to_owned();
+    let standard = client.open_namespace(&child).await.expect("OpenNamespace");
+    assert!(
+        standard
+            .namespace()
+            .to_ascii_lowercase()
+            .ends_with(&child.to_ascii_lowercase()),
+        "{}",
+        standard.namespace()
+    );
+    standard
+        .query_instances("SELECT Name FROM __NAMESPACE")
+        .await
+        .expect("query in the child namespace");
+    standard.close().await.expect("close the namespace");
+    client.close().await.expect("close");
+}
+
 /// Each port through ironmsrpc-proxy's relay with a WMI filter, as a gateway would filter its JMUX channels.
 struct FilteredConnect {
     server: String,

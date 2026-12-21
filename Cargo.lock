@@ -2195,6 +2195,7 @@ dependencies = [
  "gloo-timers",
  "ironwmi-async",
  "ironwmi-winrm",
+ "ironwmi-wmio",
  "js-sys",
  "tracing",
  "wasm-bindgen",

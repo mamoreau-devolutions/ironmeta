@@ -18,6 +18,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ironwmi-winrm = { workspace = true }
+# Typing JavaScript values for DCOM method calls and instances (pure, tested natively).
+ironwmi-wmio = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 

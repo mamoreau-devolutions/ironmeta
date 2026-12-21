@@ -21,8 +21,12 @@ DCOM:
 - authentication: as above, at packet privacy by default (`setAuthLevel(5)` for packet integrity, which lets a
   filtering gateway read the calls);
 - API: `WmiDcomSession.connect(new DcomConnectOptions(jmuxUrl, server, username, password))`, then
-  `query(wql)`, `getObject(path)`, `ping()` (more often than every 6 minutes) and `close()`. The client is
-  `ironwmi-async`'s.
+  `query(wql)`, `getObject(path)`, `callMethod(path, method, parameters)`, `createInstance(class, properties)`,
+  `updateInstance(path, properties)`, `deleteInstance(path)`, `subscribe(wql)` (a `WmiDcomEvents` with
+  `next(max, timeoutMs)` and `close()`), `openNamespace(child)`, `ping()` (more often than every 6 minutes) and
+  `close()`. Parameters and properties are typed by the class: numbers or decimal strings (or BigInts) for
+  integers, strings for date-times and references, arrays for arrays; 64-bit integers come back as strings.
+  The client is `ironwmi-async`'s.
 
 The WinRM client is `ironwmi-winrm`'s, which runs over any `futures` stream; its tests run natively through an
 in-process `/jet/fwd/tcp` stand-in (`ironwmi_server::JetForwarder`).
