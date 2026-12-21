@@ -1911,3 +1911,329 @@ async fn accepted_controls() {
     client.modify(modify, controls).await.unwrap();
     client.unbind().unwrap();
 }
+
+/// `LDAP_SERVER_GET_STATS_OID` ([MS-ADTS] 3.1.1.3.4.1.6), in the positional format of current domain
+/// controllers and in the named one (`SO_EXTENDED_FMT`); `SO_ONLY_OPTIMIZE` returns no entries.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+#[tokio::test]
+async fn get_stats() {
+    use ironldap_pdu::ad::{GetStats, GetStatsFlags, GetStatsResponse, StatName, StatValue};
+    use ironldap_pdu::{Control, find_control};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let search_with = |bits: Option<u32>| {
+        let request = SearchRequest::new(
+            format!("CN=Users,{BASE}"),
+            SearchScope::SingleLevel,
+            Filter::parse("(cn=User*)").unwrap(),
+        )
+        .with_attributes(["1.1"]);
+        let control = GetStats {
+            flags: bits.map(GetStatsFlags::from_bits_retain),
+        };
+        let search = client.search(request, vec![Control::from_value(&control, true).unwrap()]);
+        async move {
+            let (entries, done) = search.await.unwrap().collect().await.unwrap();
+            let stats: GetStatsResponse = find_control(&done.controls).unwrap().unwrap();
+            (entries.len(), stats.stats)
+        }
+    };
+    let value = |stats: &[ironldap_pdu::ad::Stat], name: StatName| {
+        stats.iter().find(|s| s.name == name).map(|s| s.value.clone())
+    };
+
+    for bits in [None, Some(1), Some(0)] {
+        let (entries, stats) = search_with(bits).await;
+        assert_eq!(entries, 7);
+        let tags: Vec<StatName> = stats.iter().map(|s| s.name.clone()).collect();
+        let expected: Vec<StatName> = [1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            .into_iter()
+            .map(StatName::Tag)
+            .collect();
+        assert_eq!(tags, expected);
+        assert_eq!(value(&stats, StatName::Tag(5)), Some(StatValue::Integer(7)));
+        // The Admin and the seven users are in the scope.
+        assert_eq!(value(&stats, StatName::Tag(6)), Some(StatValue::Integer(8)));
+        let filter = if bits == Some(0) {
+            StatValue::Integer(0)
+        } else {
+            StatValue::String(b" (cn=User*) \0".to_vec())
+        };
+        assert_eq!(value(&stats, StatName::Tag(7)), Some(filter));
+    }
+    let (entries, stats) = search_with(Some(2)).await;
+    assert_eq!(entries, 0);
+    assert_eq!(value(&stats, StatName::Tag(5)), Some(StatValue::Integer(0)));
+    let (entries, stats) = search_with(Some(5)).await;
+    assert_eq!(entries, 7);
+    assert_eq!(
+        value(&stats, StatName::Name("Entries Returned".into())),
+        Some(StatValue::Integer(7))
+    );
+    assert_eq!(
+        value(&stats, StatName::Name("Used Filter".into())),
+        Some(StatValue::String(b" (cn=User*) ".to_vec()))
+    );
+    let (_, stats) = search_with(Some(4)).await;
+    assert_eq!(
+        value(&stats, StatName::Name("Used Filter".into())),
+        Some(StatValue::String(Vec::new()))
+    );
+    client.unbind().unwrap();
+}
+
+/// `LDAP_SERVER_UPDATE_STATS_OID` ([MS-ADTS] 3.1.1.3.4.1.30) on any operation: the invocation ID, and the highest
+/// USN the operation allocated (0 for a search); the statistic IDs end with a NUL, as a domain controller sends
+/// them.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+#[tokio::test]
+async fn update_stats() {
+    use ironldap_pdu::ad::{UpdateStats, UpdateStatsResponse};
+    use ironldap_pdu::{AddRequest, Control, find_control};
+
+    let config = ServerConfig {
+        invocation_id: [7; 16],
+        ..ServerConfig::default()
+    };
+    let (server, port) = start(config).await;
+    let client = connect(port, admin()).await.unwrap();
+    let control = || vec![Control::from_value(&UpdateStats, true).unwrap()];
+    let stat = |response: &UpdateStatsResponse, id: &str| {
+        response
+            .stats
+            .iter()
+            .find(|s| s.stat_id == format!("{id}\0"))
+            .map(|s| s.stat_value.clone())
+            .unwrap()
+    };
+
+    let request = SearchRequest::new(BASE, SearchScope::BaseObject, Filter::default()).with_attributes(["1.1"]);
+    let (_, done) = client
+        .search(request, control())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let response: UpdateStatsResponse = find_control(&done.controls).unwrap().unwrap();
+    assert_eq!(stat(&response, "1.2.840.113556.1.4.2209"), [7; 16]);
+    assert_eq!(stat(&response, "1.2.840.113556.1.4.2208"), 0u64.to_le_bytes());
+
+    let add = AddRequest {
+        entry: format!("CN=Stats,{BASE}"),
+        attributes: vec![PartialAttribute::new("objectClass", ["contact"])],
+    };
+    let response = client.add(add, control()).await.unwrap();
+    let response: UpdateStatsResponse = find_control(&response.controls).unwrap().unwrap();
+    let usn = server.with_directory(|d| d.highest_usn());
+    assert_eq!(stat(&response, "1.2.840.113556.1.4.2208"), usn.to_le_bytes());
+    client.unbind().unwrap();
+}
+
+/// The quota of `CN=NTDS Quotas` ([MS-ADTS] 3.1.1.3.4.1.19): `msDS-QuotaUsed` counts the objects a SID owns, the
+/// bound user's or the one `LDAP_SERVER_QUOTA_CONTROL_OID` names; `msDS-QuotaEffective` is -1, no quota.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+#[tokio::test]
+async fn quota() {
+    use ironldap_pdu::ad::{Quota, SetOwner, sid_from_string};
+    use ironldap_pdu::{AddRequest, Control};
+
+    let admin_sid = "S-1-5-21-1-2-3-500";
+    let (server, port) = start(ServerConfig::default()).await;
+    server.with_directory(|d| {
+        let sid = sid_from_string(admin_sid).unwrap();
+        d.modify(
+            ADMIN,
+            &[Change::new(
+                ModifyOperation::Add,
+                PartialAttribute::new("objectSid", [sid]),
+            )],
+        )
+        .unwrap();
+        d.add(
+            &format!("CN=NTDS Quotas,{BASE}"),
+            vec![PartialAttribute::new("objectClass", ["msDS-QuotaContainer"])],
+        )
+        .unwrap();
+    });
+    let client = connect(port, admin()).await.unwrap();
+    let owned = |name: String, owner: &str| {
+        let add = AddRequest {
+            entry: format!("CN={name},{BASE}"),
+            attributes: vec![PartialAttribute::new("objectClass", ["contact"])],
+        };
+        let control = Control::from_value(&SetOwner { sid: owner.to_owned() }, true).unwrap();
+        client.add(add, vec![control])
+    };
+    for i in 0..3 {
+        owned(format!("Mine{i}"), admin_sid).await.unwrap();
+    }
+    owned("Theirs".to_owned(), "S-1-5-32-544").await.unwrap();
+    client.delete(format!("CN=Mine0,{BASE}"), Vec::new()).await.unwrap();
+
+    let read = |sid: Option<&str>| {
+        let request = SearchRequest::new(
+            format!("CN=NTDS Quotas,{BASE}"),
+            SearchScope::BaseObject,
+            Filter::default(),
+        )
+        .with_attributes(["msDS-QuotaEffective", "msDS-QuotaUsed"]);
+        let controls = sid
+            .map(|sid| {
+                let query_sid = sid_from_string(sid).unwrap();
+                Control::from_value(&Quota { query_sid }, true).unwrap()
+            })
+            .into_iter()
+            .collect();
+        let search = client.search(request, controls);
+        async move {
+            let (entries, _) = search.await.unwrap().collect().await.unwrap();
+            let value = |name: &str| {
+                String::from_utf8(entries[0].attribute(name).unwrap().first_value().unwrap().to_vec()).unwrap()
+            };
+            (value("msDS-QuotaEffective"), value("msDS-QuotaUsed"))
+        }
+    };
+    // Deleted objects count too.
+    assert_eq!(read(None).await, ("-1".to_owned(), "3".to_owned()));
+    assert_eq!(read(Some("S-1-5-32-544")).await, ("-1".to_owned(), "1".to_owned()));
+    assert_eq!(read(Some("S-1-5-18")).await.1, "0");
+    client.unbind().unwrap();
+}
+
+/// Batch requests ([MS-ADTS] 3.1.1.3.4.2.5), as a domain controller runs them: in order, the responses keeping
+/// the request's message IDs; at the first failure the batch stops and its changes are undone, and still
+/// succeeds; an operation other than search, modify, add and delete refuses the batch.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+#[tokio::test]
+async fn batch_requests() {
+    use ironldap_pdu::extended::BatchResponse;
+    use ironldap_pdu::{
+        AddRequest, AttributeValueAssertion, CompareRequest, DelRequest, ExtendedRequest, LdapMessage, ProtocolOp,
+    };
+
+    let (server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let add = |id: u32, name: &str| {
+        let add = AddRequest {
+            entry: format!("CN={name},{BASE}"),
+            attributes: vec![PartialAttribute::new("objectClass", ["contact"])],
+        };
+        LdapMessage::new(id, ProtocolOp::AddRequest(add))
+    };
+    let search = LdapMessage::new(
+        3,
+        ProtocolOp::SearchRequest(
+            SearchRequest::new(BASE, SearchScope::SingleLevel, Filter::parse("(cn=Batch*)").unwrap())
+                .with_attributes(["cn"]),
+        ),
+    );
+    let run = |messages: Vec<LdapMessage>| {
+        let request = ExtendedRequest::batch(&messages).unwrap();
+        let exchange = client.extended(request, Vec::new());
+        async move {
+            let (response, _) = exchange.await?;
+            Ok::<_, ironldap_tokio::Error>(BatchResponse::decode(&response).unwrap().messages)
+        }
+    };
+    let summary = |messages: &[LdapMessage]| -> Vec<(u32, &'static str)> {
+        messages.iter().map(|m| (m.message_id, m.protocol_op.name())).collect()
+    };
+
+    let answers = run(vec![add(1, "Batch1"), add(2, "Batch2"), search.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        summary(&answers),
+        [
+            (1, "AddResponse"),
+            (2, "AddResponse"),
+            (3, "SearchResultEntry"),
+            (3, "SearchResultEntry"),
+            (3, "SearchResultDone"),
+        ]
+    );
+
+    // The duplicate add fails: Batch3 is undone, the search after it never runs.
+    let answers = run(vec![add(1, "Batch3"), add(2, "Batch1"), search]).await.unwrap();
+    assert_eq!(summary(&answers), [(1, "AddResponse"), (2, "AddResponse")]);
+    let ProtocolOp::AddResponse(result) = &answers[1].protocol_op else {
+        unreachable!()
+    };
+    assert_eq!(result.result_code, ResultCode::ENTRY_ALREADY_EXISTS);
+    assert!(server.with_directory(|d| d.get(&format!("CN=Batch3,{BASE}")).is_none()));
+    assert!(server.with_directory(|d| d.get(&format!("CN=Batch1,{BASE}")).is_some()));
+
+    let compare = LdapMessage::new(
+        4,
+        ProtocolOp::CompareRequest(CompareRequest {
+            entry: BASE.to_owned(),
+            ava: AttributeValueAssertion::new("objectClass", b"domain".to_vec()),
+        }),
+    );
+    let delete = LdapMessage::new(
+        5,
+        ProtocolOp::DelRequest(DelRequest {
+            entry: format!("CN=Batch1,{BASE}"),
+        }),
+    );
+    let error = run(vec![delete, compare]).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::UNWILLING_TO_PERFORM));
+    assert!(server.with_directory(|d| d.get(&format!("CN=Batch1,{BASE}")).is_some()));
+    assert!(run(Vec::new()).await.unwrap().is_empty());
+    client.unbind().unwrap();
+}
+
+/// `LDAP_SERVER_CROSSDOM_MOVE_TARGET_OID` on a modify DN: the test server has one domain, so it answers as a
+/// domain controller does for a move inside its own domain (unwillingToPerform) and for one to a domain no DC
+/// it reaches holds (noSuchObject). The rootDSE lists the controls it knows and the batch request.
+#[tokio::test]
+async fn cross_domain_move_and_root_dse() {
+    use ironldap_pdu::ad::CrossDomainMoveTarget;
+    use ironldap_pdu::{Control, ModifyDnRequest};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let control = Control::from_value(
+        &CrossDomainMoveTarget {
+            dc_name: "dc.other.example".to_owned(),
+        },
+        true,
+    )
+    .unwrap();
+    let move_to = |superior: Option<&str>| ModifyDnRequest {
+        entry: format!("CN=User1,CN=Users,{BASE}"),
+        new_rdn: "CN=User1".to_owned(),
+        delete_old_rdn: true,
+        new_superior: superior.map(str::to_owned),
+    };
+    let error = client
+        .modify_dn(move_to(None), vec![control.clone()])
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::UNWILLING_TO_PERFORM));
+    let error = client
+        .modify_dn(move_to(Some("CN=Users,DC=other,DC=example")), vec![control])
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::NO_SUCH_OBJECT));
+
+    let root = client.root_dse().await.unwrap();
+    for oid in [
+        "1.2.840.113556.1.4.970",
+        "1.2.840.113556.1.4.1852",
+        "1.2.840.113556.1.4.2205",
+        "1.2.840.113556.1.4.2090",
+        "1.2.840.113556.1.4.2204",
+        "1.2.840.113556.1.4.2255",
+    ] {
+        assert!(root.supported_controls.iter().any(|c| c == oid), "{oid}");
+    }
+    assert!(root.supported_extensions.iter().any(|e| e == "1.2.840.113556.1.4.2212"));
+    client.unbind().unwrap();
+}

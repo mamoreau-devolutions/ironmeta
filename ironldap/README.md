@@ -62,8 +62,9 @@ Live tests run against an Active Directory domain controller:
   set), rebinds and fast binds; a paged search of the domain's users, ranged values, referrals, search scoping and
   the global catalog; and, on objects the tests create and delete, password changes, resets and policy hints,
   DirSync, change notifications, attribute scoped queries, extended DNs, expected entry counts, dynamic objects,
-  permissive modifies, verify name and DN input, tree deletes (and the extended one), DirSync EX, set owner and the
-  restore of deleted objects; and the LDAP proxy
+  permissive modifies, verify name and DN input, tree deletes (and the extended one), DirSync EX, set owner, the
+  restore of deleted objects, search and update statistics, quotas, batch requests (with their rollback) and the
+  controls a remote client is refused; and the LDAP proxy
   in front of the domain controller. These pin down what the domain controller answers, and `ironldap-server` copies
   those answers, with tests of its own.
 - The test server's (`-p ironldap-server --test kerberos --test kdc_proxy`): Kerberos binds to the test server

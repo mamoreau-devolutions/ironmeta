@@ -4,7 +4,8 @@
 //! flags, the global catalog (port 3268), and, on objects the tests create and delete, password resets and
 //! changes, DirSync, change notifications, attribute scoped queries, extended DNs, expected entry counts,
 //! password policy hints, dynamic objects, permissive modifies, tree deletes (and the extended one), DirSync EX,
-//! set owner and the restore of deleted objects;
+//! set owner, the restore of deleted objects, search and update statistics, quotas, batch requests and the
+//! controls a remote client is refused;
 //! and the LDAP proxy in front of the domain controller (filtering, StartTLS, sealed binds passed through,
 //! credential injection with Kerberos).
 //!
@@ -2493,4 +2494,261 @@ async fn dirsync_ex_set_owner_tree_delete_ex() {
     client.unbind().unwrap();
     let refusals = outcome.unwrap();
     assert!(refusals >= 3, "{refusals}");
+}
+
+/// Statistics, quotas, batches and the controls a remote client cannot use, as the domain controller answers them
+/// (the test server copies this): `LDAP_SERVER_GET_STATS_OID` in the positional format by default and named with
+/// `SO_EXTENDED_FMT`, no entries with `SO_ONLY_OPTIMIZE`; `LDAP_SERVER_UPDATE_STATS_OID` with NUL-terminated
+/// statistic IDs, a 16-byte invocation ID and the USN a write allocated (0 for a search); `msDS-QuotaUsed`
+/// following `LDAP_SERVER_QUOTA_CONTROL_OID`; batch requests whose response wraps each message in an `OCTET
+/// STRING`, stop and roll back at a failure, and refuse a compare; a cross-domain move within the domain refused;
+/// `LDAP_SERVER_SHUTDOWN_NOTIFY_OID` unavailable to a remote client.
+#[tokio::test]
+async fn statistics_quotas_and_batches() {
+    use ironldap_pdu::ad::{
+        CrossDomainMoveTarget, GetStats, GetStatsFlags, GetStatsResponse, Quota, ShutdownNotify, StatName, StatValue,
+        UpdateStats, UpdateStatsResponse, sid_from_string,
+    };
+    use ironldap_pdu::extended::BatchResponse;
+    use ironldap_pdu::{
+        AddRequest, AttributeValueAssertion, CompareRequest, Control, ExtendedRequest, LdapMessage, ModifyDnRequest,
+        PartialAttribute, ProtocolOp, ResultCode, find_control,
+    };
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let root = client.root_dse().await.unwrap();
+    let base = root.default_naming_context.clone().unwrap();
+    let users = format!("CN=Users,{base}");
+
+    // GET_STATS.
+    let search_with = |bits: Option<u32>| {
+        let filter = "(objectClass=user)".parse::<Filter>().unwrap();
+        let request = SearchRequest::new(&users, SearchScope::SingleLevel, filter).with_attributes(["1.1"]);
+        let control = GetStats {
+            flags: bits.map(GetStatsFlags::from_bits_retain),
+        };
+        let search = client.search(request, vec![Control::from_value(&control, true).unwrap()]);
+        async move {
+            let (entries, done) = search.await.unwrap().collect().await.unwrap();
+            let stats: GetStatsResponse = find_control(&done.controls).unwrap().unwrap();
+            (entries.len(), stats.stats)
+        }
+    };
+    for bits in [None, Some(0), Some(1)] {
+        let (entries, stats) = search_with(bits).await;
+        assert!(entries > 0);
+        let returned = stats.iter().find(|s| s.name == StatName::Tag(5)).unwrap();
+        assert_eq!(
+            returned.value,
+            StatValue::Integer(i64::try_from(entries).unwrap()),
+            "{bits:?}"
+        );
+        // SO_STATS brings the filter; without it (SO_NORMAL) the filter is 0.
+        let filter = stats.iter().find(|s| s.name == StatName::Tag(7)).unwrap();
+        if bits == Some(0) {
+            assert_eq!(filter.value, StatValue::Integer(0));
+        } else {
+            assert!(
+                matches!(&filter.value, StatValue::String(s) if s.ends_with(b" \0")),
+                "{filter:?}"
+            );
+        }
+    }
+    let (entries, stats) = search_with(Some(2)).await;
+    assert_eq!(entries, 0);
+    assert!(
+        stats
+            .iter()
+            .any(|s| s.name == StatName::Tag(5) && s.value == StatValue::Integer(0))
+    );
+    let (entries, stats) = search_with(Some(5)).await;
+    let returned = stats
+        .iter()
+        .find(|s| s.name == StatName::Name("Entries Returned".into()))
+        .unwrap();
+    assert_eq!(returned.value, StatValue::Integer(i64::try_from(entries).unwrap()));
+    let (_, stats) = search_with(Some(4)).await;
+    let filter = stats
+        .iter()
+        .find(|s| s.name == StatName::Name("Used Filter".into()))
+        .unwrap();
+    assert_eq!(filter.value, StatValue::String(Vec::new()));
+
+    // UPDATE_STATS.
+    let update = || vec![Control::from_value(&UpdateStats, true).unwrap()];
+    let stat = |response: &UpdateStatsResponse, id: &str| {
+        response
+            .stats
+            .iter()
+            .find(|s| s.stat_id == format!("{id}\0"))
+            .map(|s| s.stat_value.clone())
+            .expect("a NUL-terminated statistic ID")
+    };
+    let request = SearchRequest::new(&base, SearchScope::BaseObject, Filter::default()).with_attributes(["1.1"]);
+    let (_, done) = client.search(request, update()).await.unwrap().collect().await.unwrap();
+    let response: UpdateStatsResponse = find_control(&done.controls).unwrap().unwrap();
+    assert_eq!(stat(&response, "1.2.840.113556.1.4.2209").len(), 16);
+    assert_eq!(stat(&response, "1.2.840.113556.1.4.2208"), 0u64.to_le_bytes());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("ildstat{}", stamp % 1_000_000_000);
+    let contact = |suffix: &str| format!("CN={name}{suffix},{users}");
+    let add = |id: u32, suffix: &str| {
+        let add = AddRequest {
+            entry: contact(suffix),
+            attributes: vec![PartialAttribute::new("objectClass", ["contact"])],
+        };
+        LdapMessage::new(id, ProtocolOp::AddRequest(add))
+    };
+    let ProtocolOp::AddRequest(first) = add(0, "").protocol_op else {
+        unreachable!()
+    };
+    let added = client.add(first, update()).await.unwrap();
+    let response: UpdateStatsResponse = find_control(&added.controls).unwrap().unwrap();
+    let usn = u64::from_le_bytes(stat(&response, "1.2.840.113556.1.4.2208").try_into().unwrap());
+    assert!(usn > 0);
+
+    // Quota: the control changes whose usage is read.
+    let quotas = format!("CN=NTDS Quotas,{base}");
+    let read_quota = |sid: Option<&str>| {
+        let request = SearchRequest::new(&quotas, SearchScope::BaseObject, Filter::default())
+            .with_attributes(["msDS-QuotaEffective", "msDS-QuotaUsed"]);
+        let controls = sid
+            .map(|sid| {
+                let query_sid = sid_from_string(sid).unwrap();
+                Control::from_value(&Quota { query_sid }, true).unwrap()
+            })
+            .into_iter()
+            .collect();
+        let search = client.search(request, controls);
+        async move {
+            let (entries, _) = search.await.unwrap().collect().await.unwrap();
+            let value = |name: &str| {
+                entries[0]
+                    .attribute(name)
+                    .and_then(|a| a.first_value())
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+            };
+            (value("msDS-QuotaEffective"), value("msDS-QuotaUsed"))
+        }
+    };
+    let (effective, _) = read_quota(None).await;
+    assert!(effective.is_some());
+    let (_, nobody) = read_quota(Some("S-1-5-21-1-2-3-4")).await;
+    assert_eq!(nobody.as_deref(), Some("0"));
+
+    // Batches.
+    let run = |messages: Vec<LdapMessage>| {
+        let exchange = client.extended(ExtendedRequest::batch(&messages).unwrap(), Vec::new());
+        async move {
+            let (response, _) = exchange.await?;
+            Ok::<_, ironldap_tokio::Error>(BatchResponse::decode(&response).unwrap().messages)
+        }
+    };
+    let summary = |messages: &[LdapMessage]| -> Vec<(u32, &'static str)> {
+        messages.iter().map(|m| (m.message_id, m.protocol_op.name())).collect()
+    };
+    let search = LdapMessage::new(
+        3,
+        ProtocolOp::SearchRequest(
+            SearchRequest::new(
+                &users,
+                SearchScope::SingleLevel,
+                format!("(cn={name}*)").parse::<Filter>().unwrap(),
+            )
+            .with_attributes(["cn"]),
+        ),
+    );
+    let answers = run(vec![add(1, "-a"), add(2, "-b"), search]).await.unwrap();
+    assert_eq!(
+        summary(&answers),
+        [
+            (1, "AddResponse"),
+            (2, "AddResponse"),
+            (3, "SearchResultEntry"),
+            (3, "SearchResultEntry"),
+            (3, "SearchResultEntry"),
+            (3, "SearchResultDone"),
+        ]
+    );
+    let answers = run(vec![add(1, "-c"), add(2, "-a")]).await.unwrap();
+    assert_eq!(summary(&answers), [(1, "AddResponse"), (2, "AddResponse")]);
+    let compare = LdapMessage::new(
+        4,
+        ProtocolOp::CompareRequest(CompareRequest {
+            entry: base.clone(),
+            ava: AttributeValueAssertion::new("objectClass", b"domain".to_vec()),
+        }),
+    );
+    let refused = run(vec![compare]).await.map(|_| ());
+    let request = SearchRequest::new(
+        &users,
+        SearchScope::SingleLevel,
+        format!("(cn={name}*)").parse::<Filter>().unwrap(),
+    )
+    .with_attributes(["1.1"]);
+    let (left, _) = client
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    // A cross-domain move inside the domain; shutdown notifications from afar.
+    let control = Control::from_value(
+        &CrossDomainMoveTarget {
+            dc_name: root.dns_host_name.clone().unwrap_or_default(),
+        },
+        true,
+    )
+    .unwrap();
+    let moved = ModifyDnRequest {
+        entry: contact(""),
+        new_rdn: format!("CN={name}-moved"),
+        delete_old_rdn: true,
+        new_superior: None,
+    };
+    let moved = client.modify_dn(moved, vec![control]).await.map(|_| ());
+    let notify = SearchRequest::new(
+        root.ds_service_name.clone().unwrap_or_default(),
+        SearchScope::BaseObject,
+        Filter::default(),
+    );
+    let notify = client
+        .search(notify, vec![Control::from_value(&ShutdownNotify, true).unwrap()])
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .map(|_| ());
+
+    for entry in &left {
+        let _ = client.delete(entry.object_name.clone(), Vec::new()).await;
+    }
+    client.unbind().unwrap();
+
+    let mut names: Vec<String> = left.iter().map(|e| e.object_name.to_ascii_lowercase()).collect();
+    names.sort();
+    let mut expected: Vec<String> = ["", "-a", "-b"]
+        .iter()
+        .map(|s| contact(s).to_ascii_lowercase())
+        .collect();
+    expected.sort();
+    assert_eq!(names, expected, "the failed batch is rolled back");
+    assert_eq!(
+        refused.unwrap_err().result_code(),
+        Some(ResultCode::UNWILLING_TO_PERFORM)
+    );
+    assert_eq!(moved.unwrap_err().result_code(), Some(ResultCode::UNWILLING_TO_PERFORM));
+    assert_eq!(
+        notify.unwrap_err().result_code(),
+        Some(ResultCode::UNAVAILABLE_CRITICAL_EXTENSION)
+    );
 }

@@ -40,8 +40,25 @@ access control beyond "bind to write" and no persistence.
   references; a subtree search from the empty base fails with `noSuchObject`, as on a domain controller's port
   389, unless the phantom root flag asks for every naming context.
   Lazy commit and correlation ID controls are accepted and ignored, as nothing a client sees depends on them; so
-  are force update, bypass quota, search hints, show deactivated links, range retrieval without error and thread
-  trace override.
+  are force update, bypass quota, search hints, show deactivated links, link TTLs, range retrieval without error
+  and thread trace override. The rootDSE lists every control the server knows as `supportedControl`; another
+  critical control, such as `LDAP_SERVER_SHUTDOWN_NOTIFY_OID` (which a domain controller refuses to a remote
+  client too), is `unavailableCriticalExtension`.
+  Statistics, as a domain controller returns them: `LDAP_SERVER_GET_STATS_OID` ends a search with the positional
+  statistics of Windows Server 2008 and later (thread count, call time, entries returned and visited, and with
+  `SO_STATS` the filter), or their named form with `SO_EXTENDED_FMT`, and returns no entries with
+  `SO_ONLY_OPTIMIZE`; `LDAP_SERVER_UPDATE_STATS_OID` adds to any response the invocation ID
+  (`ServerConfig::invocation_id`) and the highest USN the operation allocated, 0 when it wrote nothing, under
+  NUL-terminated statistic IDs.
+  Quotas: a search of `CN=NTDS Quotas` under a naming context that asks for `msDS-QuotaUsed` gets the number of
+  objects, live or deleted, owned by the bound user's SID or by the SID of `LDAP_SERVER_QUOTA_CONTROL_OID`, and
+  `msDS-QuotaEffective` is -1 (no quota).
+  Batch requests (`LDAP_SERVER_BATCH_REQUEST_OID`, which a domain controller supports without listing it): the
+  searches, adds, modifies and deletes of the batch run in order until one fails, and then the batch's changes
+  are undone; the response holds every message they produced, each in an `OCTET STRING`, and succeeds; another
+  operation refuses the whole batch with `unwillingToPerform`. A modify DN with
+  `LDAP_SERVER_CROSSDOM_MOVE_TARGET_OID` is refused: `unwillingToPerform` for a target in the server's own
+  naming contexts, `noSuchObject` elsewhere, as a domain controller that reaches no DC of the target answers.
   With `LDAP_SERVER_SD_FLAGS_OID`, an `nTSecurityDescriptor` comes back with only the parts the flags name, as a
   domain controller returns it.
   Dynamic objects (RFC 2589): an entry with the `dynamicObject` class keeps its expiry in place of its

@@ -567,6 +567,19 @@ impl Directory {
         Ok(())
     }
 
+    /// The number of objects, live or deleted, whose `nTSecurityDescriptor` the SID `owner` (its bytes) owns:
+    /// their quota usage.
+    pub(crate) fn owned_by(&self, owner: &[u8]) -> usize {
+        let owns = |entry: &Entry| {
+            entry
+                .values("nTSecurityDescriptor")
+                .first()
+                .and_then(|descriptor| descriptor_owner(descriptor))
+                .is_some_and(|sid| sid == owner)
+        };
+        self.entries.values().filter(|e| owns(e)).count() + self.deleted().filter(|e| owns(e)).count()
+    }
+
     /// The number of entries in the subtree of `dn`, itself included: 0 when there is no such entry.
     pub fn subtree_len(&self, dn: &str) -> usize {
         match key_of(dn) {
@@ -914,4 +927,18 @@ fn missing_rdn(entry: &Entry) -> Option<String> {
     let (attr, value) = dn::split_rdn(rdns.first()?)?;
     let held = entry.values(attr).iter().any(|v| values_equal(v, value.as_bytes()));
     (!held).then(|| attr.to_owned())
+}
+
+/// The owner SID of a self-relative security descriptor ([MS-DTYP] 2.4.6): `OffsetOwner`, then the SID's
+/// length from its `SubAuthorityCount`.
+///
+/// [MS-DTYP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/
+fn descriptor_owner(descriptor: &[u8]) -> Option<&[u8]> {
+    let offset: [u8; 4] = descriptor.get(4..8)?.try_into().ok()?;
+    let start = usize::try_from(u32::from_le_bytes(offset)).ok()?;
+    if start == 0 {
+        return None;
+    }
+    let count = usize::from(*descriptor.get(start + 1)?);
+    descriptor.get(start..start + 8 + 4 * count)
 }

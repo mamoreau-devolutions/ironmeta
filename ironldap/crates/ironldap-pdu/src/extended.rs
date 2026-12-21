@@ -4,7 +4,7 @@
 //! [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511#section-4.12
 //! [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
 
-use ironldap_core::{Decode as _, DecodeError, DecodeResult, Encode as _, EncodeResult, ReadCursor, Tag, WriteBuf};
+use ironldap_core::{Decode as _, DecodeError, DecodeResult, EncodeResult, ReadCursor, Tag, WriteBuf};
 
 use crate::common::{complete, read_bytes, read_string};
 use crate::{LdapMessage, LdapResult};
@@ -311,7 +311,13 @@ impl PasswordModifyResponse {
     }
 }
 
-/// The value of a batch response: `BatchRequestResponseValue`, the responses to the batched requests.
+/// The value of a batch response: the responses to the batched requests, in order.
+///
+/// [MS-ADTS] 3.1.1.3.4.2.5 gives `BatchRequestResponseValue ::= SEQUENCE of LDAPMessage`, but a domain controller
+/// wraps each message in an `OCTET STRING`, as in the request: [`encode_value`](Self::encode_value) does the same,
+/// and [`decode`](Self::decode) takes both forms.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BatchResponse {
     pub messages: Vec<LdapMessage>,
@@ -322,17 +328,25 @@ impl BatchResponse {
         sequence_response(response.response_value.as_deref(), "BatchResponse", |c| {
             let mut messages = Vec::new();
             while !c.is_empty() {
-                messages.push(LdapMessage::decode(c)?);
+                if c.next_is(Tag::OCTET_STRING) {
+                    let bytes = read_bytes(c, Tag::OCTET_STRING)?;
+                    messages.push(ironldap_core::decode_exact(&bytes).map_err(DecodeError::into_truncated)?);
+                } else {
+                    messages.push(LdapMessage::decode(c)?);
+                }
             }
             Ok(Self { messages })
         })
     }
 
-    /// Encodes the response value.
+    /// Encodes the response value, as a domain controller does: each message in an `OCTET STRING`.
     pub fn encode_value(&self) -> EncodeResult<Vec<u8>> {
         let mut buf = WriteBuf::new();
         buf.write_constructed(Tag::SEQUENCE, |dst| {
-            self.messages.iter().try_for_each(|m| m.encode(dst))
+            for message in &self.messages {
+                dst.write_octet_string(Tag::OCTET_STRING, &ironldap_core::encode_vec(message)?);
+            }
+            Ok(())
         })?;
         Ok(buf.into_inner())
     }

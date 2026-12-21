@@ -5,26 +5,29 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use ironldap_pdu::ad::{
     Asq, AsqResponse, DirSyncExRequest, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse,
-    ExpectedEntryCount, ExtendedDn, ExtendedDnFormat, LDAP_SERVER_ASQ_OID, LDAP_SERVER_BYPASS_QUOTA_OID,
-    LDAP_SERVER_DIRSYNC_EX_OID, LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_DN_INPUT_OID, LDAP_SERVER_DOMAIN_SCOPE_OID,
+    ExpectedEntryCount, ExtendedDn, ExtendedDnFormat, GetStats, GetStatsFlags, GetStatsResponse, LDAP_SERVER_ASQ_OID,
+    LDAP_SERVER_BYPASS_QUOTA_OID, LDAP_SERVER_CROSSDOM_MOVE_TARGET_OID, LDAP_SERVER_DIRSYNC_EX_OID,
+    LDAP_SERVER_DIRSYNC_OID, LDAP_SERVER_DN_INPUT_OID, LDAP_SERVER_DOMAIN_SCOPE_OID,
     LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID, LDAP_SERVER_EXTENDED_DN_OID, LDAP_SERVER_FORCE_UPDATE_OID,
-    LDAP_SERVER_LAZY_COMMIT_OID, LDAP_SERVER_NOTIFICATION_OID, LDAP_SERVER_PERMISSIVE_MODIFY_OID,
-    LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID, LDAP_SERVER_POLICY_HINTS_OID, LDAP_SERVER_RANGE_OPTION_OID,
-    LDAP_SERVER_RANGE_RETRIEVAL_NOERR_OID, LDAP_SERVER_SD_FLAGS_OID, LDAP_SERVER_SEARCH_HINTS_OID,
-    LDAP_SERVER_SEARCH_OPTIONS_OID, LDAP_SERVER_SET_CORRELATION_ID_OID, LDAP_SERVER_SET_OWNER_OID,
-    LDAP_SERVER_SHOW_DEACTIVATED_LINK_OID, LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID,
-    LDAP_SERVER_THREAD_TRACE_OVERRIDE_OID, LDAP_SERVER_TREE_DELETE_EX_OID, LDAP_SERVER_TREE_DELETE_OID,
-    LDAP_SERVER_VERIFY_NAME_OID, PolicyHints, PolicyHintsDeprecated, SdFlags, SearchOptions, SearchOptionsFlags,
-    SetOwner, TreeDeleteEx, UNICODE_PWD, VerifyName, decode_unicode_pwd, extended_dn, filter_security_descriptor,
-    security_descriptor_with_owner, sid_from_string,
+    LDAP_SERVER_GET_STATS_OID, LDAP_SERVER_LAZY_COMMIT_OID, LDAP_SERVER_LINK_TTL_OID, LDAP_SERVER_NOTIFICATION_OID,
+    LDAP_SERVER_PERMISSIVE_MODIFY_OID, LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID, LDAP_SERVER_POLICY_HINTS_OID,
+    LDAP_SERVER_QUOTA_CONTROL_OID, LDAP_SERVER_RANGE_OPTION_OID, LDAP_SERVER_RANGE_RETRIEVAL_NOERR_OID,
+    LDAP_SERVER_SD_FLAGS_OID, LDAP_SERVER_SEARCH_HINTS_OID, LDAP_SERVER_SEARCH_OPTIONS_OID,
+    LDAP_SERVER_SET_CORRELATION_ID_OID, LDAP_SERVER_SET_OWNER_OID, LDAP_SERVER_SHOW_DEACTIVATED_LINK_OID,
+    LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_THREAD_TRACE_OVERRIDE_OID,
+    LDAP_SERVER_TREE_DELETE_EX_OID, LDAP_SERVER_TREE_DELETE_OID, LDAP_SERVER_UPDATE_STATS_OID,
+    LDAP_SERVER_VERIFY_NAME_OID, PolicyHints, PolicyHintsDeprecated, Quota, SdFlags, SearchOptions, SearchOptionsFlags,
+    SetOwner, Stat, StatName, StatValue, TreeDeleteEx, UNICODE_PWD, UpdateStat, UpdateStatsResponse, VerifyName,
+    decode_unicode_pwd, extended_dn, filter_security_descriptor, security_descriptor_with_owner, sid_from_string,
 };
 use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
     VlvRequest, VlvResponse, VlvTarget,
 };
 use ironldap_pdu::extended::{
-    LDAP_SERVER_FAST_BIND_OID, LDAP_TTL_REFRESH_OID, NOTICE_OF_DISCONNECTION_OID, START_TLS_OID, TtlRefreshResponse,
-    WHO_AM_I_OID, decode_ttl_refresh_request,
+    BatchResponse, LDAP_SERVER_BATCH_REQUEST_OID, LDAP_SERVER_FAST_BIND_OID, LDAP_TTL_REFRESH_OID,
+    NOTICE_OF_DISCONNECTION_OID, START_TLS_OID, TtlRefreshResponse, WHO_AM_I_OID, decode_batch_request,
+    decode_ttl_refresh_request,
 };
 use ironldap_pdu::{
     Authentication, BindRequest, BindResponse, Change, Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage,
@@ -81,6 +84,8 @@ pub struct ServerConfig {
     /// ignored); naming any other fails the operation with `unavailable`, as Active Directory does with a GC it
     /// cannot reach.
     pub global_catalogs: Vec<String>,
+    /// The DC's `invocationId`, which `LDAP_SERVER_UPDATE_STATS_OID` returns (in little-endian GUID order).
+    pub invocation_id: [u8; 16],
 }
 
 impl Default for ServerConfig {
@@ -94,6 +99,7 @@ impl Default for ServerConfig {
             kerberos: None,
             password_history: 0,
             global_catalogs: vec![String::from("dc.example.com")],
+            invocation_id: *b"IronLDAP-invocat",
         }
     }
 }
@@ -406,7 +412,210 @@ impl Connection<'_> {
         stream.flush().await
     }
 
+    /// Answers a message, with the response controls that report on the operation: `LDAP_SERVER_GET_STATS_OID`
+    /// on a search, `LDAP_SERVER_UPDATE_STATS_OID` on anything; and the quota a search of `CN=NTDS Quotas` asks
+    /// for.
     fn handle(&mut self, message: LdapMessage) -> Vec<LdapMessage> {
+        let id = message.message_id;
+        let search = match &message.protocol_op {
+            ProtocolOp::SearchRequest(request) => Some(request.clone()),
+            _ => None,
+        };
+        let get_stats = search
+            .as_ref()
+            .and_then(|_| find_control::<GetStats>(&message.controls).ok().flatten());
+        let quota = search
+            .as_ref()
+            .and_then(|_| find_control::<Quota>(&message.controls).ok().flatten());
+        let update_stats = message
+            .controls
+            .iter()
+            .any(|c| c.control_type == LDAP_SERVER_UPDATE_STATS_OID);
+        let usn = self.server.read(Directory::highest_usn);
+        let started = std::time::Instant::now();
+        let mut messages = self.handle_operation(message);
+        if let Some(request) = &search {
+            self.quota_attributes(&mut messages, request, quota.as_ref());
+        }
+        if let (Some(request), Some(stats)) = (&search, get_stats) {
+            self.search_stats(&mut messages, request, stats.flags, started);
+        }
+        if update_stats && let Some(last) = messages.iter_mut().rev().find(|m| m.message_id == id) {
+            // Highest USN Allocated: 0 when the operation wrote nothing.
+            let after = self.server.read(Directory::highest_usn);
+            let allocated = if after > usn { after } else { 0 };
+            let response = UpdateStatsResponse {
+                stats: vec![
+                    UpdateStat {
+                        stat_id: format!("{INVOCATION_ID_STAT}\0"),
+                        stat_value: self.server.config.invocation_id.to_vec(),
+                    },
+                    UpdateStat {
+                        stat_id: format!("{HIGHEST_USN_STAT}\0"),
+                        stat_value: allocated.to_le_bytes().to_vec(),
+                    },
+                ],
+            };
+            last.controls.extend(Control::from_value(&response, false));
+        }
+        messages
+    }
+
+    /// `LDAP_SERVER_GET_STATS_OID` ([MS-ADTS] 3.1.1.3.4.1.6) on a search: the `StatsResponseValueV3` of Windows
+    /// Server 2008 and later (or, with `SO_EXTENDED_FMT`, its named form), as a domain controller fills it: one
+    /// thread, the time spent, the entries returned and those in the search's scope, the filter; no index, page
+    /// or log figures. With `SO_ONLY_OPTIMIZE` the entries are not returned.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    fn search_stats(
+        &self,
+        messages: &mut Vec<LdapMessage>,
+        request: &SearchRequest,
+        flags: Option<GetStatsFlags>,
+        started: std::time::Instant,
+    ) {
+        let bits = flags.map_or(1, |f| f.bits());
+        let only_optimize = bits & 2 != 0;
+        let extended = bits & 4 != 0;
+        // The filter and indexes come with SO_STATS: without it, a domain controller leaves them empty (0 in the
+        // positional format).
+        let with_filter = bits & 1 != 0;
+        let is_result = |m: &LdapMessage| {
+            matches!(
+                m.protocol_op,
+                ProtocolOp::SearchResultEntry(_) | ProtocolOp::SearchResultReference(_)
+            )
+        };
+        let (returned, visited) = if only_optimize {
+            messages.retain(|m| !is_result(m));
+            (0, 0)
+        } else {
+            let returned = messages
+                .iter()
+                .filter(|m| matches!(m.protocol_op, ProtocolOp::SearchResultEntry(_)))
+                .count();
+            let visited = self.server.read(|d| scope_len(d, request));
+            (returned, visited)
+        };
+        let int = |n: usize| StatValue::Integer(i64::try_from(n).unwrap_or(i64::MAX));
+        let call_time = StatValue::Integer(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX));
+        let filter = request.filter.to_string();
+        let stats = if extended {
+            let filter = if with_filter {
+                format!(" {filter} ")
+            } else {
+                String::new()
+            };
+            let mut stats = vec![
+                ("Thread count", StatValue::Integer(1)),
+                ("Call time (in ms)", call_time),
+                ("Entries Returned", int(returned)),
+                ("Entries Visited", int(visited)),
+                ("Used Filter", StatValue::String(filter.into_bytes())),
+                ("Used Indexes", StatValue::String(Vec::new())),
+            ];
+            for name in [
+                "Pages Referenced",
+                "Pages Read From Disk",
+                "Pages Pre-read From Disk",
+                "Clean Pages Modified",
+                "Dirty Pages Modified",
+                "Log Records Generated",
+                "Log Record Bytes Generated",
+            ] {
+                stats.push((name, StatValue::Integer(0)));
+            }
+            stats
+                .into_iter()
+                .map(|(name, value)| Stat {
+                    name: StatName::Name(name.to_owned()),
+                    value,
+                })
+                .collect()
+        } else {
+            let mut stats = vec![
+                (1, StatValue::Integer(1)),
+                (3, call_time),
+                (5, int(returned)),
+                (6, int(visited)),
+            ];
+            if with_filter {
+                stats.push((7, StatValue::String(format!(" {filter} \0").into_bytes())));
+                stats.push((8, StatValue::String(b"\0".to_vec())));
+            } else {
+                stats.push((7, StatValue::Integer(0)));
+                stats.push((8, StatValue::Integer(0)));
+            }
+            stats.extend((9..=15).map(|tag| (tag, StatValue::Integer(0))));
+            stats
+                .into_iter()
+                .map(|(tag, value)| Stat {
+                    name: StatName::Tag(tag),
+                    value,
+                })
+                .collect()
+        };
+        if let Some(done) = messages
+            .iter_mut()
+            .rev()
+            .find(|m| matches!(m.protocol_op, ProtocolOp::SearchResultDone(_)))
+        {
+            done.controls
+                .extend(Control::from_value(&GetStatsResponse { stats }, false));
+        }
+    }
+
+    /// The constructed quota attributes of `CN=NTDS Quotas` under a naming context ([MS-ADTS] 3.1.1.3.4.1.19),
+    /// when a search asks for them by name: `msDS-QuotaUsed` counts the objects, live or deleted, whose security
+    /// descriptor the SID owns (the bound user's, or the one `LDAP_SERVER_QUOTA_CONTROL_OID` names), and
+    /// `msDS-QuotaEffective` is -1, as with no quota set.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    fn quota_attributes(&self, messages: &mut [LdapMessage], request: &SearchRequest, quota: Option<&Quota>) {
+        const USED: &str = "msDS-QuotaUsed";
+        const EFFECTIVE: &str = "msDS-QuotaEffective";
+        let asked = |name: &str| request.attributes.iter().any(|a| a.eq_ignore_ascii_case(name));
+        if !asked(USED) && !asked(EFFECTIVE) {
+            return;
+        }
+        let bound = self.bound.clone();
+        self.server.read(|directory| {
+            let contexts: Vec<String> = directory
+                .naming_contexts()
+                .iter()
+                .filter_map(|c| dn::normalize(c))
+                .collect();
+            let sid = match quota {
+                Some(quota) => Some(quota.query_sid.clone()),
+                None => bound
+                    .as_deref()
+                    .and_then(|dn| directory.get(dn))
+                    .and_then(|entry| entry.values("objectSid").first().cloned()),
+            };
+            for message in messages.iter_mut() {
+                let ProtocolOp::SearchResultEntry(entry) = &mut message.protocol_op else {
+                    continue;
+                };
+                let Some(key) = dn::normalize(&entry.object_name) else {
+                    continue;
+                };
+                let is_quotas = dn::rdns(&key).first().is_some_and(|rdn| *rdn == "cn=ntds quotas")
+                    && dn::parent(&key).is_some_and(|parent| contexts.iter().any(|c| c == parent));
+                if !is_quotas {
+                    continue;
+                }
+                if asked(EFFECTIVE) {
+                    entry.attributes.push(PartialAttribute::new(EFFECTIVE, ["-1"]));
+                }
+                if asked(USED) {
+                    let used = sid.as_deref().map_or(0, |sid| directory.owned_by(sid));
+                    entry.attributes.push(PartialAttribute::new(USED, [used.to_string()]));
+                }
+            }
+        });
+    }
+
+    fn handle_operation(&mut self, message: LdapMessage) -> Vec<LdapMessage> {
         // Expired dynamic objects go before each operation.
         if self.server.read(Directory::has_expired) {
             self.server.with_directory(Directory::remove_expired);
@@ -506,6 +715,33 @@ impl Connection<'_> {
                     Err(result) => result,
                 };
                 reply(id, ProtocolOp::ModifyResponse(result))
+            }
+            ProtocolOp::ModifyDnRequest(request)
+                if controls
+                    .iter()
+                    .any(|c| c.control_type == LDAP_SERVER_CROSSDOM_MOVE_TARGET_OID) =>
+            {
+                // A move to another domain goes through a DC of that domain, which the test server knows none
+                // of: as on a domain controller, a move within its own naming contexts is unwillingToPerform,
+                // and one elsewhere finds no such object.
+                let inside = self.server.read(|d| match &request.new_superior {
+                    None => true,
+                    Some(superior) => dn::normalize(superior).is_some_and(|key| {
+                        d.naming_contexts()
+                            .iter()
+                            .filter_map(|c| dn::normalize(c))
+                            .any(|context| dn::is_under(&key, &context))
+                    }),
+                });
+                let result = if inside {
+                    LdapResult::new(
+                        ResultCode::UNWILLING_TO_PERFORM,
+                        "a cross-domain move needs a target in another domain",
+                    )
+                } else {
+                    LdapResult::new(ResultCode::NO_SUCH_OBJECT, "no domain controller of the target domain")
+                };
+                reply(id, ProtocolOp::ModifyDnResponse(result))
             }
             ProtocolOp::ModifyDnRequest(request) => {
                 let result = self.write(|d| {
@@ -1011,6 +1247,61 @@ impl Connection<'_> {
         }
     }
 
+    /// A batch request ([MS-ADTS] 3.1.1.3.4.2.5): searches, modifies, adds and deletes, run in order until one
+    /// fails; then the changes of the batch are undone. The response holds every message the requests produced,
+    /// the failed one's included, each in an `OCTET STRING` as a domain controller sends them; the batch itself
+    /// succeeds. Any other operation refuses the whole batch with `unwillingToPerform`, as on a domain controller.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    fn batch(&mut self, request: &ExtendedRequest) -> ExtendedResponse {
+        let response = |result: LdapResult, value: Option<Vec<u8>>| ExtendedResponse {
+            result,
+            response_name: Some(LDAP_SERVER_BATCH_REQUEST_OID.to_owned()),
+            response_value: value,
+        };
+        let requests = match decode_batch_request(request) {
+            Ok(requests) => requests,
+            Err(error) => return response(LdapResult::new(ResultCode::PROTOCOL_ERROR, error.to_string()), None),
+        };
+        let supported = |op: &ProtocolOp| {
+            matches!(
+                op,
+                ProtocolOp::SearchRequest(_)
+                    | ProtocolOp::ModifyRequest(_)
+                    | ProtocolOp::AddRequest(_)
+                    | ProtocolOp::DelRequest(_)
+            )
+        };
+        if !requests.iter().all(|m| supported(&m.protocol_op)) {
+            let result = LdapResult::new(
+                ResultCode::UNWILLING_TO_PERFORM,
+                "The requested batch operation has unsupported operations.",
+            );
+            return response(result, None);
+        }
+        let snapshot = self.server.read(Clone::clone);
+        let mut messages = Vec::new();
+        for request in requests {
+            let answers = self.handle(request);
+            let failed = answers.last().is_some_and(|last| match &last.protocol_op {
+                ProtocolOp::SearchResultDone(result)
+                | ProtocolOp::ModifyResponse(result)
+                | ProtocolOp::AddResponse(result)
+                | ProtocolOp::DelResponse(result) => !result.is_success(),
+                _ => false,
+            });
+            messages.extend(answers);
+            if failed {
+                self.server.with_directory(|d| *d = snapshot);
+                break;
+            }
+        }
+        match (BatchResponse { messages }).encode_value() {
+            Ok(value) => response(LdapResult::success(), Some(value)),
+            Err(error) => response(LdapResult::new(ResultCode::OPERATIONS_ERROR, error.to_string()), None),
+        }
+    }
+
     fn extended(&mut self, request: &ExtendedRequest) -> ExtendedResponse {
         if request.request_name == START_TLS_OID {
             let refused = if self.server.tls.is_none() {
@@ -1034,6 +1325,9 @@ impl Connection<'_> {
                 response_name: Some(START_TLS_OID.to_owned()),
                 response_value: None,
             };
+        }
+        if request.request_name == LDAP_SERVER_BATCH_REQUEST_OID {
+            return self.batch(request);
         }
         if request.request_name == LDAP_SERVER_FAST_BIND_OID {
             let result = if self.bound.is_some() {
@@ -2034,47 +2328,79 @@ fn set_owner(attributes: &mut Vec<PartialAttribute>, controls: &[Control]) -> Re
     Ok(())
 }
 
+/// The controls the test server knows, which the rootDSE lists as `supportedControl`; a critical control not
+/// among them is `unavailableCriticalExtension`, as `LDAP_SERVER_SHUTDOWN_NOTIFY_OID` is from a domain controller
+/// to a remote client.
+const SUPPORTED_CONTROLS: &[&str] = &[
+    PAGED_RESULTS_OID,
+    SORT_REQUEST_OID,
+    VLV_REQUEST_OID,
+    LDAP_SERVER_RANGE_OPTION_OID,
+    LDAP_SERVER_DIRSYNC_OID,
+    LDAP_SERVER_DIRSYNC_EX_OID,
+    LDAP_SERVER_ASQ_OID,
+    LDAP_SERVER_EXTENDED_DN_OID,
+    LDAP_SERVER_TREE_DELETE_OID,
+    LDAP_SERVER_TREE_DELETE_EX_OID,
+    LDAP_SERVER_SET_OWNER_OID,
+    LDAP_SERVER_SHOW_DELETED_OID,
+    LDAP_SERVER_SHOW_RECYCLED_OID,
+    LDAP_SERVER_PERMISSIVE_MODIFY_OID,
+    LDAP_SERVER_NOTIFICATION_OID,
+    LDAP_SERVER_DOMAIN_SCOPE_OID,
+    LDAP_SERVER_SEARCH_OPTIONS_OID,
+    LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID,
+    LDAP_SERVER_POLICY_HINTS_OID,
+    LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID,
+    LDAP_SERVER_SD_FLAGS_OID,
+    LDAP_SERVER_GET_STATS_OID,
+    LDAP_SERVER_UPDATE_STATS_OID,
+    LDAP_SERVER_QUOTA_CONTROL_OID,
+    LDAP_SERVER_CROSSDOM_MOVE_TARGET_OID,
+    LDAP_SERVER_VERIFY_NAME_OID,
+    // Accepted and ignored, as nothing a client sees depends on them (the input DN only matters to the
+    // constructed attributes of read-only domain controllers, which the test server has none of).
+    LDAP_SERVER_DN_INPUT_OID,
+    LDAP_SERVER_LAZY_COMMIT_OID,
+    LDAP_SERVER_SET_CORRELATION_ID_OID,
+    // Also accepted and ignored: the test server keeps no replication stamps (force update), quotas (bypass
+    // quota), search plans (hints), deactivated or expiring link values, traces; its ranged retrieval returns no error
+    // past the last value anyway.
+    LDAP_SERVER_FORCE_UPDATE_OID,
+    LDAP_SERVER_BYPASS_QUOTA_OID,
+    LDAP_SERVER_SEARCH_HINTS_OID,
+    LDAP_SERVER_SHOW_DEACTIVATED_LINK_OID,
+    LDAP_SERVER_RANGE_RETRIEVAL_NOERR_OID,
+    LDAP_SERVER_THREAD_TRACE_OVERRIDE_OID,
+    LDAP_SERVER_LINK_TTL_OID,
+    MANAGE_DSA_IT_OID,
+];
+
 fn is_supported(oid: &str) -> bool {
-    [
-        PAGED_RESULTS_OID,
-        SORT_REQUEST_OID,
-        VLV_REQUEST_OID,
-        LDAP_SERVER_RANGE_OPTION_OID,
-        LDAP_SERVER_DIRSYNC_OID,
-        LDAP_SERVER_DIRSYNC_EX_OID,
-        LDAP_SERVER_ASQ_OID,
-        LDAP_SERVER_EXTENDED_DN_OID,
-        LDAP_SERVER_TREE_DELETE_OID,
-        LDAP_SERVER_TREE_DELETE_EX_OID,
-        LDAP_SERVER_SET_OWNER_OID,
-        LDAP_SERVER_SHOW_DELETED_OID,
-        LDAP_SERVER_SHOW_RECYCLED_OID,
-        LDAP_SERVER_PERMISSIVE_MODIFY_OID,
-        LDAP_SERVER_NOTIFICATION_OID,
-        LDAP_SERVER_DOMAIN_SCOPE_OID,
-        LDAP_SERVER_SEARCH_OPTIONS_OID,
-        LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID,
-        LDAP_SERVER_POLICY_HINTS_OID,
-        LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID,
-        LDAP_SERVER_SD_FLAGS_OID,
-        LDAP_SERVER_VERIFY_NAME_OID,
-        // Accepted and ignored, as nothing a client sees depends on them (the input DN only matters to the
-        // constructed attributes of read-only domain controllers, which the test server has none of).
-        LDAP_SERVER_DN_INPUT_OID,
-        LDAP_SERVER_LAZY_COMMIT_OID,
-        LDAP_SERVER_SET_CORRELATION_ID_OID,
-        // Also accepted and ignored: the test server keeps no replication stamps (force update), quotas (bypass
-        // quota), search plans (hints), deactivated link values, traces; its ranged retrieval returns no error
-        // past the last value anyway.
-        LDAP_SERVER_FORCE_UPDATE_OID,
-        LDAP_SERVER_BYPASS_QUOTA_OID,
-        LDAP_SERVER_SEARCH_HINTS_OID,
-        LDAP_SERVER_SHOW_DEACTIVATED_LINK_OID,
-        LDAP_SERVER_RANGE_RETRIEVAL_NOERR_OID,
-        LDAP_SERVER_THREAD_TRACE_OVERRIDE_OID,
-        MANAGE_DSA_IT_OID,
-    ]
-    .contains(&oid)
+    SUPPORTED_CONTROLS.contains(&oid)
+}
+
+/// `statID`s of `LDAP_SERVER_UPDATE_STATS_OID`; a domain controller ends them with a NUL.
+const HIGHEST_USN_STAT: &str = "1.2.840.113556.1.4.2208";
+const INVOCATION_ID_STAT: &str = "1.2.840.113556.1.4.2209";
+
+/// The number of entries in a search's scope: what a domain controller visits without an index.
+fn scope_len(directory: &Directory, request: &SearchRequest) -> usize {
+    let Some(base) = dn::normalize(&request.base_object) else {
+        return 0;
+    };
+    if base.is_empty() && request.scope == SearchScope::BaseObject {
+        return 1;
+    }
+    let depth = dn::rdns(&base).len();
+    directory
+        .subtree(&base)
+        .filter(|(key, _)| match request.scope {
+            SearchScope::BaseObject => *key == base,
+            SearchScope::SingleLevel => dn::rdns(key).len() == depth + 1,
+            _ => true,
+        })
+        .count()
 }
 
 /// The window of a virtual list view over the sorted `entries` ([draft-ietf-ldapext-ldapv3-vlv]), and the
@@ -2219,34 +2545,7 @@ fn root_dse(directory: &Directory) -> Entry {
     let mut attributes = vec![
         PartialAttribute::new("objectClass", ["top"]),
         PartialAttribute::new("supportedLDAPVersion", ["3"]),
-        PartialAttribute::new(
-            "supportedControl",
-            [
-                PAGED_RESULTS_OID,
-                SORT_REQUEST_OID,
-                VLV_REQUEST_OID,
-                LDAP_SERVER_RANGE_OPTION_OID,
-                LDAP_SERVER_DIRSYNC_OID,
-                LDAP_SERVER_ASQ_OID,
-                LDAP_SERVER_EXTENDED_DN_OID,
-                LDAP_SERVER_TREE_DELETE_OID,
-                LDAP_SERVER_SHOW_DELETED_OID,
-                LDAP_SERVER_SHOW_RECYCLED_OID,
-                LDAP_SERVER_PERMISSIVE_MODIFY_OID,
-                LDAP_SERVER_NOTIFICATION_OID,
-                LDAP_SERVER_DOMAIN_SCOPE_OID,
-                LDAP_SERVER_SEARCH_OPTIONS_OID,
-                LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID,
-                LDAP_SERVER_POLICY_HINTS_OID,
-                LDAP_SERVER_POLICY_HINTS_DEPRECATED_OID,
-                LDAP_SERVER_SD_FLAGS_OID,
-                LDAP_SERVER_VERIFY_NAME_OID,
-                LDAP_SERVER_DN_INPUT_OID,
-                LDAP_SERVER_LAZY_COMMIT_OID,
-                LDAP_SERVER_SET_CORRELATION_ID_OID,
-                MANAGE_DSA_IT_OID,
-            ],
-        ),
+        PartialAttribute::new("supportedControl", SUPPORTED_CONTROLS.iter().copied()),
         PartialAttribute::new("highestCommittedUSN", [directory.highest_usn().to_string()]),
         PartialAttribute::new(
             "supportedExtension",
@@ -2255,6 +2554,7 @@ fn root_dse(directory: &Directory) -> Entry {
                 START_TLS_OID,
                 LDAP_SERVER_FAST_BIND_OID,
                 LDAP_TTL_REFRESH_OID,
+                LDAP_SERVER_BATCH_REQUEST_OID,
             ],
         ),
         PartialAttribute::new("supportedSASLMechanisms", [GSS_SPNEGO, EXTERNAL]),

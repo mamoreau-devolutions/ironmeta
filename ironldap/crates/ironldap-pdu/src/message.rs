@@ -856,5 +856,16 @@ mod tests {
             ..ExtendedResponse::default()
         };
         assert_eq!(BatchResponse::decode(&response).unwrap(), responses);
+        // The messages unwrapped, as [MS-ADTS] writes the structure, decode too.
+        let mut buf = WriteBuf::new();
+        buf.write_constructed(Tag::SEQUENCE, |dst| {
+            responses.messages.iter().try_for_each(|m| m.encode(dst))
+        })
+        .unwrap();
+        let response = ExtendedResponse {
+            response_value: Some(buf.into_inner()),
+            ..ExtendedResponse::default()
+        };
+        assert_eq!(BatchResponse::decode(&response).unwrap(), responses);
     }
 }
