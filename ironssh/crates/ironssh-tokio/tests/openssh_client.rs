@@ -640,6 +640,19 @@ async fn through_the_proxy_with_openssh() {
         .await;
     assert!(!output.status.success());
 
+    // The proxy logs a recording when its channel closes, which may come after ssh exits.
+    for _ in 0..100 {
+        let recorded = log
+            .lock()
+            .unwrap()
+            .recordings
+            .iter()
+            .any(|recording| recording.contains("recorded"));
+        if recorded {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let log = log.lock().unwrap();
     assert!(
         log.logins
@@ -765,4 +778,185 @@ async fn host_certificate_with_openssh() {
         )
         .await;
     assert!(!output.status.success());
+}
+
+impl OpenSsh {
+    /// `ssh` answering password prompts with `secret` through `SSH_ASKPASS`, with `options`.
+    async fn ssh_with_password(&self, options: &[&str], command: &str) -> Output {
+        let askpass = self.file("askpass.sh");
+        std::fs::write(&askpass, "#!/bin/sh\necho secret\n").unwrap();
+        let _ = Command::new("chmod").arg("700").arg(&askpass).status();
+        let mut all = vec!["BatchMode=no", "NumberOfPasswordPrompts=1"];
+        all.extend_from_slice(options);
+        let mut ssh = Command::new(&self.ssh);
+        ssh.args(self.options(&all))
+            .arg("-p")
+            .arg(self.port.to_string())
+            .arg(&self.destination)
+            .arg(command)
+            .env("SSH_ASKPASS", &askpass)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("DISPLAY", "none:0");
+        Self::run(ssh, Vec::new()).await
+    }
+}
+
+/// `password` and `keyboard-interactive` with OpenSSH's client (answers through `SSH_ASKPASS`), and a
+/// wrong password refused.
+#[tokio::test]
+async fn password_and_keyboard_interactive_with_openssh() {
+    let Some(openssh) = OpenSsh::start(|config| {
+        config.keyboard_interactive = vec![("Password: ".to_owned(), false)];
+    })
+    .await
+    else {
+        return;
+    };
+    for method in ["password", "keyboard-interactive"] {
+        let option = format!("PreferredAuthentications={method}");
+        let output = openssh.ssh_with_password(&[&option], "echo in").await;
+        assert!(
+            output.status.success(),
+            "{method}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"in\n", "{method}");
+    }
+    let Some(refusing) = OpenSsh::start(|_| {}).await else {
+        return;
+    };
+    let askpass = refusing.file("askpass.sh");
+    let mut ssh = Command::new(&refusing.ssh);
+    std::fs::write(&askpass, "#!/bin/sh\necho wrong\n").unwrap();
+    let _ = Command::new("chmod").arg("700").arg(&askpass).status();
+    ssh.args(refusing.options(&[
+        "BatchMode=no",
+        "NumberOfPasswordPrompts=1",
+        "PreferredAuthentications=password",
+    ]))
+    .arg("-p")
+    .arg(refusing.port.to_string())
+    .arg(&refusing.destination)
+    .arg("echo in")
+    .env("SSH_ASKPASS", &askpass)
+    .env("SSH_ASKPASS_REQUIRE", "force")
+    .env("DISPLAY", "none:0");
+    let output = OpenSsh::run(ssh, Vec::new()).await;
+    assert!(!output.status.success());
+}
+
+/// A user certificate signed by `ssh-keygen -s`, presented by OpenSSH's client (it loads `<key>-cert.pub`
+/// beside the key) to a server that trusts the CA and not the key itself.
+#[tokio::test]
+async fn user_certificate_with_openssh() {
+    if std::env::var_os("IRONSSH_TEST_OPENSSH").is_none() {
+        return;
+    }
+    let ca = picky::ssh::SshPrivateKey::generate_ed25519(None, Some("user-ca".to_owned())).unwrap();
+    let ca_blob = UserKey::from_picky(ca.clone()).unwrap().public_key_blob().to_vec();
+    let Some(openssh) = OpenSsh::start(move |config| {
+        config.authorized_keys.clear();
+        config.trusted_user_ca_keys = vec![ca_blob];
+    })
+    .await
+    else {
+        return;
+    };
+    // Without the certificate: refused.
+    let refused = openssh.ssh_with(&[], &[], "echo in", b"").await;
+    assert!(!refused.status.success());
+
+    let ca_path = openssh.file("user_ca");
+    std::fs::write(&ca_path, ca.to_string().unwrap()).unwrap();
+    let _ = Command::new("chmod").arg("600").arg(&ca_path).status();
+    let public = Command::new(openssh.tool("ssh-keygen"))
+        .arg("-y")
+        .arg("-f")
+        .arg(&openssh.key_path)
+        .output()
+        .unwrap();
+    assert!(public.status.success());
+    std::fs::write(openssh.file("id_ed25519.pub"), &public.stdout).unwrap();
+    let signed = Command::new(openssh.tool("ssh-keygen"))
+        .args(["-q", "-s"])
+        .arg(&ca_path)
+        .args(["-I", "test-user", "-n", "user", "-V", "-1d:+1d"])
+        .arg(openssh.file("id_ed25519.pub"))
+        .output()
+        .unwrap();
+    assert!(signed.status.success(), "{}", String::from_utf8_lossy(&signed.stderr));
+    assert!(openssh.file("id_ed25519-cert.pub").exists());
+    assert_eq!(openssh.ssh(&[], "echo certified").await, "certified\n");
+
+    // A certificate for another principal: refused.
+    let other = Command::new(openssh.tool("ssh-keygen"))
+        .args(["-q", "-s"])
+        .arg(&ca_path)
+        .args(["-I", "test-user", "-n", "someone-else", "-V", "-1d:+1d"])
+        .arg(openssh.file("id_ed25519.pub"))
+        .output()
+        .unwrap();
+    assert!(other.status.success());
+    let refused = openssh.ssh_with(&[], &[], "echo in", b"").await;
+    assert!(!refused.status.success());
+}
+
+/// Unix socket forwarding with OpenSSH's client: `-L port:/socket` (`direct-streamlocal@openssh.com`) to
+/// the test server's echo socket, and `-R /socket:host:port` (`streamlocal-forward@openssh.com`), which the
+/// test server answers with one connection.
+#[tokio::test]
+async fn unix_socket_forwarding_with_openssh() {
+    let Some(openssh) = OpenSsh::start(|_| {}).await else {
+        return;
+    };
+    let local = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let forward = format!("{local}:/run/echo.sock");
+    let mut ssh = Command::new(&openssh.ssh);
+    ssh.args(openssh.options(&["ExitOnForwardFailure=yes"]))
+        .arg("-p")
+        .arg(openssh.port.to_string())
+        .args(["-N", "-L", &forward, &openssh.destination])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = ssh.spawn().unwrap();
+    let mut stream = None;
+    for _ in 0..100 {
+        if let Ok(connected) = tokio::net::TcpStream::connect(("127.0.0.1", local)).await {
+            stream = Some(connected);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let mut stream = stream.expect("ssh -L listens");
+    stream.write_all(b"to a socket").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    stream.read_to_end(&mut echoed).await.unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(echoed, b"to a socket");
+
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let forward = format!("/run/remote.sock:127.0.0.1:{}", target.local_addr().unwrap().port());
+    let mut ssh = Command::new(&openssh.ssh);
+    ssh.args(openssh.options(&["ExitOnForwardFailure=yes"]))
+        .arg("-p")
+        .arg(openssh.port.to_string())
+        .args(["-N", "-R", &forward, &openssh.destination])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = ssh.spawn().unwrap();
+    let accepted = tokio::time::timeout(std::time::Duration::from_secs(20), target.accept()).await;
+    let mut received = Vec::new();
+    if let Ok(Ok((mut stream, _))) = accepted {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), stream.read_to_end(&mut received)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(String::from_utf8_lossy(&received), "forwarded to /run/remote.sock\n");
 }
