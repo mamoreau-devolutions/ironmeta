@@ -429,6 +429,31 @@ impl Drop for InFlight<'_> {
     }
 }
 
+/// How often Windows clients ask a server for its interfaces again ([MS-SMB2] 3.2.2.3), for
+/// [`Session::watch_interfaces`].
+pub const INTERFACE_QUERY_PERIOD: Duration = Duration::from_secs(600);
+
+/// What [`Session::refresh_channels`] changed.
+#[derive(Debug)]
+pub struct ChannelRefresh {
+    /// The new channels.
+    pub added: Vec<Client>,
+    /// How many channels were dropped: closed, or on an address the server no longer reports.
+    pub removed: usize,
+}
+
+/// Refreshes a session's channels periodically ([`Session::watch_interfaces`]) until dropped.
+#[derive(Debug)]
+pub struct InterfaceWatch {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for InterfaceWatch {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// How long [`Session::connect_interfaces`] waits for a TCP connection to an interface.
 const INTERFACE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -849,7 +874,65 @@ impl Session {
     /// choice of channel for each request. An interface that cannot be reached within five seconds is skipped, and
     /// so are IPv6 link-local addresses, which need a scope the server cannot give. Returns the new channels.
     pub async fn connect_interfaces(&self, max_channels: usize) -> Result<Vec<Client>> {
-        let mut interfaces = self.network_interfaces().await?;
+        let interfaces = self.network_interfaces().await?;
+        self.connect_to_interfaces(interfaces, max_channels).await
+    }
+
+    /// Follows the server's interfaces ([MS-SMB2] 3.2.6.3): asks for them again, drops the channels that are
+    /// closed or whose address the server no longer reports (the first connection stays), updates the link speeds
+    /// of the others, then adds channels as [`Session::connect_interfaces`] does, on new interfaces too.
+    pub async fn refresh_channels(&self, max_channels: usize) -> Result<ChannelRefresh> {
+        let interfaces = self.network_interfaces().await?;
+        let removed = {
+            let mut channels = self.shared.channels.write().unwrap_or_else(PoisonError::into_inner);
+            let before = channels.len();
+            channels.retain(|channel| {
+                let reported = channel
+                    .client
+                    .peer
+                    .is_none_or(|peer| interfaces.iter().any(|i| i.address.ip() == peer.ip()));
+                let keep = reported && !channel.client.connection.is_closed();
+                if !keep {
+                    channel.client.connection.unregister_session(self.info.session_id);
+                }
+                keep
+            });
+            before - channels.len()
+        };
+        if removed > 0 {
+            tracing::debug!(session_id = self.info.session_id, removed, "channels dropped");
+        }
+        let added = self.connect_to_interfaces(interfaces, max_channels).await?;
+        Ok(ChannelRefresh { added, removed })
+    }
+
+    /// Calls [`Session::refresh_channels`] every `period` (Windows does every [`INTERFACE_QUERY_PERIOD`]) until the
+    /// returned guard is dropped. A failed refresh is logged and tried again at the next period.
+    pub fn watch_interfaces(&self, max_channels: usize, period: Duration) -> InterfaceWatch {
+        let session = self.clone();
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                match session.refresh_channels(max_channels).await {
+                    Ok(refresh) => tracing::debug!(
+                        added = refresh.added.len(),
+                        removed = refresh.removed,
+                        "interfaces refreshed"
+                    ),
+                    Err(error) => tracing::debug!(%error, "interface refresh failed"),
+                }
+            }
+        });
+        InterfaceWatch { task }
+    }
+
+    async fn connect_to_interfaces(
+        &self,
+        mut interfaces: Vec<NetworkInterfaceInfo>,
+        max_channels: usize,
+    ) -> Result<Vec<Client>> {
         interfaces.sort_by(|a, b| {
             let rss = |i: &NetworkInterfaceInfo| i.capability.contains(InterfaceCapability::RSS_CAPABLE);
             rss(b).cmp(&rss(a)).then(b.link_speed.cmp(&a.link_speed))
@@ -877,6 +960,9 @@ impl Session {
                 && let Some(peer) = channel.client.peer
             {
                 *connections.entry(peer.ip()).or_default() += 1;
+                if let Some(interface) = interfaces.iter().find(|i| i.address.ip() == peer.ip()) {
+                    channel.state.speed.store(interface.link_speed, Ordering::Relaxed);
+                }
             }
         }
         let mut unreachable = Vec::new();

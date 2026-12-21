@@ -313,3 +313,53 @@ async fn connect_interfaces_picks_reachable_interfaces() {
     tree.write_file("spread.bin", &data).await.expect("write");
     assert!(tree.read_file("spread.bin").await.expect("read") == data);
 }
+
+/// `Session::refresh_channels` and `Session::watch_interfaces` follow the server's interfaces ([MS-SMB2] 3.2.6.3):
+/// channels on an address the server stops reporting go, and come back when it reports it again.
+#[tokio::test]
+async fn channels_follow_the_server_interfaces() {
+    use ironsmb_tokio::pdu::network::{InterfaceCapability, NetworkInterfaceInfo};
+
+    let interface = |address: &str| NetworkInterfaceInfo {
+        if_index: 1,
+        capability: InterfaceCapability::RSS_CAPABLE,
+        link_speed: 10_000_000_000,
+        address: address.parse().expect("address"),
+    };
+    let fixture = Fixture::with_config(|mut config: ServerConfig| {
+        config.network_interfaces = vec![interface("127.0.0.1:0")];
+        config
+    })
+    .await;
+    let session = session(&fixture, ClientConfig::default()).await;
+    assert_eq!(session.connect_interfaces(3).await.expect("connect").len(), 2);
+    assert_eq!(session.channel_count(), 3);
+
+    // The interface the channels use is gone; the new one cannot be reached.
+    fixture.set_network_interfaces(vec![interface("127.0.0.2:0")]);
+    let refresh = session.refresh_channels(3).await.expect("refresh");
+    assert_eq!((refresh.added.len(), refresh.removed), (0, 2));
+    assert_eq!(session.channel_count(), 1);
+
+    // It is back.
+    fixture.set_network_interfaces(vec![interface("127.0.0.1:0")]);
+    let refresh = session.refresh_channels(3).await.expect("refresh");
+    assert_eq!((refresh.added.len(), refresh.removed), (2, 0));
+    assert_eq!(session.channel_count(), 3);
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    let data = pattern(1 << 20, 6);
+    tree.write_file("refreshed.bin", &data).await.expect("write");
+    assert!(tree.read_file("refreshed.bin").await.expect("read") == data);
+
+    // The same, on its own.
+    let watch = session.watch_interfaces(3, Duration::from_millis(50));
+    fixture.set_network_interfaces(vec![interface("127.0.0.2:0")]);
+    wait_for_channels(&session, 1).await;
+    fixture.set_network_interfaces(vec![interface("127.0.0.1:0")]);
+    wait_for_channels(&session, 3).await;
+    drop(watch);
+    fixture.set_network_interfaces(vec![interface("127.0.0.2:0")]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(session.channel_count(), 3, "no refresh once the watch is dropped");
+    assert!(tree.read_file("refreshed.bin").await.expect("read") == data);
+}

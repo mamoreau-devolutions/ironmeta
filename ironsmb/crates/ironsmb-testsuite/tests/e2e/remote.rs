@@ -538,6 +538,13 @@ async fn remote_multichannel() {
         tree.remove_file(&path).await.expect("remove");
     }
     tree.remove_directory(&dir).await.expect("rmdir");
+
+    // Asked again, the server reports the same interfaces: channels on one of them stay.
+    let refresh = session.refresh_channels(3).await.expect("refresh channels");
+    if interfaces.iter().any(|i| i.address.ip() == address.ip()) {
+        assert_eq!(refresh.removed, 0);
+        assert_eq!(session.channel_count(), 3);
+    }
     session.logoff().await.expect("logoff");
 }
 

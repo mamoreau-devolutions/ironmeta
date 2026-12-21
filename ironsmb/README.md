@@ -81,7 +81,10 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 - **Multichannel** (SMB 3.x): `Session::network_interfaces` lists the server's interfaces
   (`FSCTL_QUERY_NETWORK_INTERFACE_INFO`), `Session::add_channel` binds another connection to the session with
   its own signing key, and `Session::connect_interfaces` adds channels on the reachable interfaces (the
-  fastest first, up to four on an RSS-capable one). Each request goes on the channel with the fewest requests
+  fastest first, up to four on an RSS-capable one). `Session::refresh_channels` asks for the interfaces again,
+  drops the channels on addresses the server no longer reports and adds channels on new ones, and
+  `Session::watch_interfaces` does it periodically (Windows asks every `INTERFACE_QUERY_PERIOD`, 600 s; the test
+  server changes its list with `ServerHandle::set_network_interfaces`). Each request goes on the channel with the fewest requests
   in flight for its link speed. When a channel is lost, the session counts it in its `ChannelSequence`, and
   the requests lost with it go again on another channel with `SMB2_FLAGS_REPLAY_OPERATION` (a CREATE only
   with a `CreateGuid`, never a LOCK); a request answered `STATUS_FILE_NOT_AVAILABLE` is replayed too
@@ -176,8 +179,8 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 - A parent lease key travels in a lease request only: an open without a lease of its own breaks the
   directory leases of its client like any other change.
 - Compression: nothing but READ and WRITE data is compressed (as Windows does).
-- Multichannel: channels are added when the application asks (`add_channel` or `connect_interfaces`), not
-  when the server's interfaces change; RDMA is not supported. The test server checks the ChannelSequence of
+- Multichannel: RDMA is not supported, and interface changes are seen when the interfaces are asked for again
+  (`refresh_channels`, `watch_interfaces`), not as they happen. The test server checks the ChannelSequence of
   each open without counting the outstanding requests of the older sequence ([MS-SMB2] 3.3.5.2.10).
 - Durable handles are reclaimed on their own only by a client made with `Client::connect` (or given an
   address with `Client::with_reconnect_address`), when a request on one of them finds its connection lost;

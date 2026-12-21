@@ -70,6 +70,13 @@ impl Fixture {
         self.handle.as_ref().expect("server running").expire_sessions();
     }
 
+    pub(crate) fn set_network_interfaces(&self, interfaces: Vec<ironsmb_tokio::NetworkInterfaceInfo>) {
+        self.handle
+            .as_ref()
+            .expect("server running")
+            .set_network_interfaces(interfaces);
+    }
+
     pub(crate) fn root(&self) -> &Path {
         self.dir.path()
     }

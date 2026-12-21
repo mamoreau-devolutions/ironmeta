@@ -13,6 +13,7 @@ use std::time::Instant;
 use ironsmb_crypto::{Cipher, PreauthHash, SessionKeys, Signer, SigningAlgorithm, transform_session_id};
 use ironsmb_pdu::compression::{CompressionContext, compress_message, decompress_message};
 use ironsmb_pdu::fscc::{AccessMask, DirectoryEntry};
+use ironsmb_pdu::network::NetworkInterfaceInfo;
 use ironsmb_pdu::oplock::OplockBreakResponse;
 use ironsmb_pdu::{
     COMPRESSION_PROTOCOL_ID, Capabilities, Command, CreateRequest, Dialect, ErrorResponse, FLAGS_OFFSET, FileId,
@@ -208,6 +209,8 @@ pub(crate) struct SessionTable {
     next_id: AtomicU64,
     /// Closes a connection from another one (its session was replaced).
     closers: Mutex<HashMap<u64, Arc<Notify>>>,
+    /// Replaces [`ServerConfig::network_interfaces`] once set ([`crate::ServerHandle::set_network_interfaces`]).
+    interfaces: Mutex<Option<Vec<NetworkInterfaceInfo>>>,
 }
 
 impl Default for SessionTable {
@@ -216,11 +219,20 @@ impl Default for SessionTable {
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0x0000_0400_0000_0001),
             closers: Mutex::new(HashMap::new()),
+            interfaces: Mutex::new(None),
         }
     }
 }
 
 impl SessionTable {
+    pub(crate) fn set_network_interfaces(&self, interfaces: Vec<NetworkInterfaceInfo>) {
+        *self.interfaces.lock().unwrap_or_else(PoisonError::into_inner) = Some(interfaces);
+    }
+
+    pub(crate) fn network_interfaces(&self) -> Option<Vec<NetworkInterfaceInfo>> {
+        self.interfaces.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<u64, Session>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -323,7 +335,7 @@ pub(crate) struct Connection {
     /// Every session of the server while the connection handles something (see
     /// [`Connection::with_sessions`]); empty otherwise.
     pub(crate) sessions: HashMap<u64, Session>,
-    shared_sessions: Arc<SessionTable>,
+    pub(crate) shared_sessions: Arc<SessionTable>,
     /// Session bindings in progress, by `SessionId`.
     pub(crate) bindings: HashMap<u64, Binding>,
     /// Local address of the connection, reported as the server's network interface.

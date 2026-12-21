@@ -548,7 +548,11 @@ impl Connection {
         if !self.negotiated()?.dialect.is_smb3() || !self.config.multichannel {
             return Err(NtStatus::INVALID_DEVICE_REQUEST.into());
         }
-        let output = if self.config.network_interfaces.is_empty() {
+        let interfaces = self
+            .shared_sessions
+            .network_interfaces()
+            .unwrap_or_else(|| self.config.network_interfaces.clone());
+        let output = if interfaces.is_empty() {
             let address = self.local_addr.ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
             NetworkInterfaceInfo::encode_list(&[NetworkInterfaceInfo {
                 if_index: 1,
@@ -557,7 +561,7 @@ impl Connection {
                 address,
             }])
         } else {
-            NetworkInterfaceInfo::encode_list(&self.config.network_interfaces)
+            NetworkInterfaceInfo::encode_list(&interfaces)
         };
         if output.len() > request.max_output_response as usize {
             return Err(NtStatus::BUFFER_TOO_SMALL.into());

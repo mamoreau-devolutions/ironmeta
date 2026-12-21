@@ -255,6 +255,12 @@ impl ServerHandle {
         self.sessions.expire_all();
     }
 
+    /// Replaces the interfaces `FSCTL_QUERY_NETWORK_INTERFACE_INFO` reports ([`ServerConfig::network_interfaces`]),
+    /// as when the server's network interfaces change; an empty list reports the address each client reached.
+    pub fn set_network_interfaces(&self, interfaces: Vec<ironsmb_pdu::network::NetworkInterfaceInfo>) {
+        self.sessions.set_network_interfaces(interfaces);
+    }
+
     /// Stops accepting connections and closes the open ones.
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown.take() {
