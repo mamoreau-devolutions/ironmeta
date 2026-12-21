@@ -104,7 +104,8 @@ Options:
       --subtree <dn>       proxy: allow only this entry and its subtree (repeatable); entries elsewhere are
                            removed from search results
       --hide <attribute>   proxy: hide this attribute (repeatable): removed from entries, refused in filters,
-                           compares and writes
+                           compares, writes, sort keys and --asq; with it, attributes named by OID and anr
+                           filters are refused too
       --deny-control <oid> proxy: refuse this control when critical, remove it otherwise (repeatable)
       --inject             proxy: credential injection; clients bind to the proxy with a simple bind whose
                            password is $IRONLDAP_PROXY_TOKEN, and the proxy binds to the server as -u

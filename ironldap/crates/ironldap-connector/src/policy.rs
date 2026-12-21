@@ -13,12 +13,15 @@
 //! unseen. A proxy that enforces rules must refuse that traffic (`RelayOptions::allow_sasl_layer` false), or
 //! terminate the binds itself.
 
+use ironldap_pdu::ad::Asq;
+use ironldap_pdu::controls::SortRequest;
 use ironldap_pdu::extended::{
     BatchResponse, LDAP_SERVER_BATCH_REQUEST_OID, LDAP_TTL_REFRESH_OID, START_TLS_OID, WHO_AM_I_OID,
     decode_batch_request, decode_ttl_refresh_request,
 };
 use ironldap_pdu::{
     Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage, LdapResult, ProtocolOp, ResultCode, SearchScope,
+    find_control,
 };
 
 use crate::relay::{Direction, MessageFilter, Verdict};
@@ -49,7 +52,9 @@ pub struct Policy {
     /// there (or read the rootDSE); entries elsewhere are removed from the results. A DN the proxy cannot place
     /// (`<GUID=…>`, `<SID=…>`) is refused.
     pub subtrees: Vec<String>,
-    /// Attributes hidden from the client: removed from entries, and refused in filters, compares and writes.
+    /// Attributes hidden from the client: removed from entries, and refused in filters, compares, writes, sort
+    /// keys and attribute scoped queries. While attributes are hidden, requests may not name attributes by OID,
+    /// use `anr`, or use an extensible match without an attribute ([`Policy::conceals`]).
     pub hidden_attributes: Vec<String>,
     /// Controls refused, by OID: a request with one of them critical is refused, a non-critical one is removed.
     pub denied_controls: Vec<String>,
@@ -202,7 +207,19 @@ impl Policy {
         if !self.subtrees.is_empty() && !dns.iter().all(|dn| self.in_subtrees(dn)) {
             return refused("the proxy does not allow this part of the directory");
         }
-        if attributes.iter().any(|attribute| self.is_hidden(attribute)) {
+        // Controls that name attributes: a sort (with a virtual list view, a sort on a hidden attribute finds its
+        // values) and an attribute scoped query (which reads the entries a hidden DN-valued attribute names).
+        let sort = find_control::<SortRequest>(&message.controls);
+        let asq = find_control::<Asq>(&message.controls);
+        let (Ok(sort), Ok(asq)) = (sort, asq) else {
+            return refused("the proxy cannot read a control of this request");
+        };
+        attributes.extend(
+            sort.iter()
+                .flat_map(|sort| sort.keys.iter().map(|k| k.attribute_type.as_str())),
+        );
+        attributes.extend(asq.as_ref().map(|asq| asq.source_attribute.as_str()));
+        if attributes.iter().any(|attribute| self.conceals(attribute)) {
             return refused("the proxy hides an attribute this request names");
         }
 
@@ -288,6 +305,26 @@ impl Policy {
         Verdict::Rewrite(rewritten)
     }
 
+    /// `true` when a request may not name `attribute`: a hidden attribute or, while attributes are hidden, one
+    /// the proxy cannot tell apart from them. Active Directory takes an attribute by its OID (`2.5.4.20` or
+    /// `OID.2.5.4.20` for `telephoneNumber`), and `anr` matches the attributes the schema marks for ambiguous name
+    /// resolution, so both are refused; so is an extensible match without an attribute (named `""` here), which
+    /// would match every attribute.
+    pub fn conceals(&self, attribute: &str) -> bool {
+        if self.hidden_attributes.is_empty() {
+            return false;
+        }
+        let name = attribute.split(';').next().unwrap_or_default();
+        let oid = name
+            .get(..4)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("oid."))
+            .map_or(name, |_| name.get(4..).unwrap_or_default());
+        self.is_hidden(name)
+            || name.is_empty()
+            || name.eq_ignore_ascii_case("anr")
+            || oid.starts_with(|c: char| c.is_ascii_digit())
+    }
+
     /// `true` when `attribute` (with or without options such as `;range=0-1499`) is hidden.
     pub fn is_hidden(&self, attribute: &str) -> bool {
         let name = attribute.split(';').next().unwrap_or_default();
@@ -343,11 +380,8 @@ fn filter_attributes<'a>(filter: &'a Filter, out: &mut Vec<&'a str>) {
         | Filter::ApproxMatch(ava) => out.push(&ava.attribute_desc),
         Filter::Substrings(substrings) => out.push(&substrings.attr_type),
         Filter::Present(attribute) => out.push(attribute),
-        Filter::ExtensibleMatch(assertion) => {
-            if let Some(attribute) = &assertion.attr_type {
-                out.push(attribute);
-            }
-        }
+        // Without an attribute, an extensible match tries every attribute.
+        Filter::ExtensibleMatch(assertion) => out.push(assertion.attr_type.as_deref().unwrap_or_default()),
     }
 }
 
@@ -483,6 +517,47 @@ mod tests {
             )],
         };
         assert_eq!(check(&request(ProtocolOp::ModifyRequest(modify))), DENIED);
+
+        // The same attribute by OID, ambiguous name resolution, extensible matches without an attribute.
+        for filter in [
+            "(2.5.4.20=555*)",
+            "(OID.2.5.4.20=555*)",
+            "(anr=555)",
+            "(:caseIgnoreMatch:=555)",
+        ] {
+            assert_eq!(
+                check(&search("DC=example,DC=com", filter.parse().unwrap())),
+                DENIED,
+                "{filter}"
+            );
+        }
+        assert_eq!(check(&search("DC=example,DC=com", "(cn=Bob)".parse().unwrap())), None);
+        assert!(
+            !Policy::default().conceals("2.5.4.20"),
+            "without hidden attributes, nothing is concealed"
+        );
+
+        // Sort keys and attribute scoped queries name attributes too.
+        let sorted = |attribute: &str| {
+            let sort = SortRequest {
+                keys: vec![ironldap_pdu::controls::SortKey::new(attribute)],
+            };
+            search("DC=example,DC=com", Filter::default()).with_controls([Control::from_value(&sort, true).unwrap()])
+        };
+        assert_eq!(check(&sorted("telephoneNumber")), DENIED);
+        assert_eq!(check(&sorted("cn")), None);
+        let asq = Asq {
+            source_attribute: String::from("TELEPHONENUMBER"),
+        };
+        let scoped = search("CN=Group,DC=example,DC=com", Filter::default())
+            .with_controls([Control::from_value(&asq, true).unwrap()]);
+        assert_eq!(check(&scoped), DENIED);
+        let garbled = search("DC=example,DC=com", Filter::default()).with_controls([Control {
+            control_type: String::from(ironldap_pdu::controls::SORT_REQUEST_OID),
+            criticality: true,
+            control_value: Some(vec![0x04]),
+        }]);
+        assert_eq!(check(&garbled), DENIED);
 
         let entry = LdapMessage::new(
             1,

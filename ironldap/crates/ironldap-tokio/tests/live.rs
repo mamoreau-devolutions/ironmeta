@@ -2033,7 +2033,8 @@ async fn proxy() {
 
 /// A proxy with a [`Policy`](ironldap_connector::Policy) in front of the domain controller: the rules hold inside
 /// Active Directory batches. A batched add outside the allowed subtree is refused (and never reaches the domain
-/// controller), and a batched search gets its entries filtered like a plain one.
+/// controller), and a batched search gets its entries filtered like a plain one. The hidden attribute cannot be
+/// reached by its OID, through ambiguous name resolution or as a sort key either.
 #[tokio::test(flavor = "multi_thread")]
 async fn proxy_policy_batches() {
     use ironldap_connector::Policy;
@@ -2106,6 +2107,31 @@ async fn proxy_policy_batches() {
         .unwrap();
     assert!(entry.attribute("cn").is_some());
     assert!(entry.attribute("description").is_none(), "{entry:?}");
+
+    // The hidden attribute by OID (which the domain controller takes), through ambiguous name resolution, or as
+    // a sort key: refused.
+    for filter in ["(2.5.4.13=*)", "(OID.2.5.4.13=Built-in*)", "(anr=Administrator)"] {
+        let request = SearchRequest::new(&users, SearchScope::SingleLevel, filter.parse::<Filter>().unwrap());
+        let error = match client.search(request, Vec::new()).await {
+            Ok(search) => search.collect().await.unwrap_err(),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.result_code(),
+            Some(ResultCode::INSUFFICIENT_ACCESS_RIGHTS),
+            "{filter}"
+        );
+    }
+    let sort = ironldap_pdu::controls::SortRequest {
+        keys: vec![ironldap_pdu::controls::SortKey::new("description")],
+    };
+    let request = SearchRequest::new(&users, SearchScope::SingleLevel, Filter::default()).with_attributes(["1.1"]);
+    let controls = vec![ironldap_pdu::Control::from_value(&sort, true).unwrap()];
+    let error = match client.search(request, controls).await {
+        Ok(search) => search.collect().await.unwrap_err(),
+        Err(error) => error,
+    };
+    assert_eq!(error.result_code(), Some(ResultCode::INSUFFICIENT_ACCESS_RIGHTS));
 
     // A batched add outside CN=Users: refused, and nothing created.
     let stamp = std::time::SystemTime::now()

@@ -662,6 +662,28 @@ async fn proxy() {
     let refused = search(BASE).await;
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("part of the directory"));
+    // Nor can the hidden attribute be reached by its OID, or through an attribute scoped query.
+    let probe = |query: &str, extra: &[&str]| {
+        let mut command = args(&[
+            "search",
+            &format!("ldap://127.0.0.1:{proxy}/{group}?cn?{query}"),
+            "-u",
+            "EXAMPLE\\admin",
+            "--auth",
+            "ntlm",
+            "--plain",
+        ]);
+        command.extend(args(extra));
+        run(command)
+    };
+    for (query, extra) in [
+        ("base?(2.5.4.31=*)", &[][..]),
+        ("base?(objectClass=*)", &["--asq", "member"][..]),
+    ] {
+        let refused = probe(query, extra).await;
+        assert!(!refused.status.success(), "{query} {extra:?}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("hides an attribute"));
+    }
     // A batch cannot carry a write outside the subtree past the proxy.
     let atomic = args(&[
         "modify",
