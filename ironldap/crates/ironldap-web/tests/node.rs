@@ -93,8 +93,25 @@ async fn test_server_through_jet_fwd_tcp() {
         let attributes = Object::new();
         Reflect::set(&attributes, &"objectClass".into(), &Array::of1(&"contact".into())).unwrap();
         session.add(dn.clone(), attributes).await.unwrap();
-        session.delete(dn.clone()).await.unwrap();
+        let renamed = format!("CN=Renamed{mechanism},CN=Users,{BASE}");
+        session
+            .rename(dn.clone(), format!("CN=Renamed{mechanism}"), None)
+            .await
+            .unwrap();
         assert!(session.delete(dn).await.is_err());
+        assert!(
+            session
+                .compare(ADMIN.to_owned(), "description".to_owned(), mechanism.into())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !session
+                .compare(ADMIN.to_owned(), "description".to_owned(), "other".into())
+                .await
+                .unwrap()
+        );
+        session.delete(renamed).await.unwrap();
 
         let root = session.root_dse().await.unwrap();
         assert_eq!(first(&root, "defaultNamingContext").as_deref(), Some(BASE));

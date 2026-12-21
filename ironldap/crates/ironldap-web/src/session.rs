@@ -8,8 +8,8 @@ use ironldap_async::Client;
 use ironldap_async::tls::{TlsOptions, peer_certificate_hash};
 use ironldap_connector::{Bind, Credentials, SaslMechanism, SaslOptions, SecurityLayer, SspiPackage};
 use ironldap_pdu::{
-    AddRequest, Change, Filter, ModifyOperation, ModifyRequest, PartialAttribute, SearchRequest, SearchResultEntry,
-    SearchScope,
+    AddRequest, AttributeValueAssertion, Change, CompareRequest, Filter, ModifyDnRequest, ModifyOperation,
+    ModifyRequest, PartialAttribute, SearchRequest, SearchResultEntry, SearchScope,
 };
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
@@ -363,6 +363,31 @@ impl LdapSession {
     pub async fn delete(&mut self, dn: String) -> Result<(), JsValue> {
         self.client()?.delete(&dn, Vec::new()).await.map_err(js_error)?;
         Ok(())
+    }
+
+    /// Renames `dn` to `newRdn` (such as `CN=New Name`), removing the old RDN value, and moves it under
+    /// `newParent` when given.
+    pub async fn rename(&mut self, dn: String, new_rdn: String, new_parent: Option<String>) -> Result<(), JsValue> {
+        let request = ModifyDnRequest {
+            entry: dn,
+            new_rdn,
+            delete_old_rdn: true,
+            new_superior: new_parent,
+        };
+        self.client()?.modify_dn(request, Vec::new()).await.map_err(js_error)?;
+        Ok(())
+    }
+
+    /// Whether `dn` has `value` (a string or a `Uint8Array`) in `attribute`.
+    pub async fn compare(&mut self, dn: String, attribute: String, value: JsValue) -> Result<bool, JsValue> {
+        let value = values(&value)?
+            .pop()
+            .ok_or_else(|| js_error("compare needs one value"))?;
+        let request = CompareRequest {
+            entry: dn,
+            ava: AttributeValueAssertion::new(attribute, value),
+        };
+        self.client()?.compare(request, Vec::new()).await.map_err(js_error)
     }
 
     /// Unbinds and closes the WebSocket.

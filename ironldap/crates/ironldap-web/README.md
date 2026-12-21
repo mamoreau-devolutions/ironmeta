@@ -30,6 +30,8 @@ bindings, over a WebSocket to [Devolutions Gateway]. It is meant to replace the 
   const users = await session.search(base, "sub", "(objectClass=user)", ["cn", "objectSid"], 500);
   await session.modify(dn, [{ operation: "replace", attribute: "description", values: ["..."] }]);
   await session.add(dn, { objectClass: ["contact"], cn: "..." });
+  await session.rename(dn, "CN=New Name", null);                  // modify DN; a new parent moves it
+  await session.compare(dn, "description", "...");               // true or false
   await session.delete(dn);
   await session.close();
   ```
