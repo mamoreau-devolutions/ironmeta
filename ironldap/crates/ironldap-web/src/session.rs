@@ -10,8 +10,9 @@ use ironldap_connector::{Bind, Credentials, SaslMechanism, SaslOptions, Security
 use ironldap_pdu::ad::{DirSyncFlags, PolicyHints, TreeDelete};
 use ironldap_pdu::controls::VlvResponse;
 use ironldap_pdu::{
-    AddRequest, AttributeValueAssertion, Change, CompareRequest, Control, Filter, ModifyDnRequest, ModifyOperation,
-    ModifyRequest, PartialAttribute, SearchRequest, SearchResultEntry, SearchScope, find_control,
+    AddRequest, AttributeValueAssertion, Change, CompareRequest, Control, DelRequest, Filter, ModifyDnRequest,
+    ModifyOperation, ModifyRequest, PartialAttribute, ProtocolOp, SearchRequest, SearchResultEntry, SearchScope,
+    find_control,
 };
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
@@ -442,31 +443,7 @@ impl LdapSession {
     /// Modifies `dn` with `changes`: `[{ operation: "add" | "delete" | "replace", attribute, values: [...] }]`,
     /// values as strings or `Uint8Array`s.
     pub async fn modify(&mut self, dn: String, changes: Array) -> Result<(), JsValue> {
-        let changes = changes
-            .iter()
-            .map(|change| {
-                let operation = get(&change, "operation")?
-                    .as_string()
-                    .ok_or_else(|| js_error("a change needs an operation"))?;
-                let operation = match operation.to_ascii_lowercase().as_str() {
-                    "add" => ModifyOperation::Add,
-                    "delete" => ModifyOperation::Delete,
-                    "replace" => ModifyOperation::Replace,
-                    other => return Err(js_error(format!("unknown modify operation {other:?}"))),
-                };
-                let attribute = get(&change, "attribute")?
-                    .as_string()
-                    .ok_or_else(|| js_error("a change needs an attribute"))?;
-                let values = values(&get(&change, "values")?)?;
-                Ok(Change::new(
-                    operation,
-                    PartialAttribute {
-                        attr_type: attribute,
-                        values,
-                    },
-                ))
-            })
-            .collect::<Result<Vec<_>, JsValue>>()?;
+        let changes = parse_changes(&changes)?;
         let request = ModifyRequest { object: dn, changes };
         self.client()?.modify(request, Vec::new()).await.map_err(js_error)?;
         Ok(())
@@ -475,19 +452,53 @@ impl LdapSession {
     /// Adds `dn` with `attributes`: `{ name: [value, ...] }` (or a single value), values as strings or
     /// `Uint8Array`s.
     pub async fn add(&mut self, dn: String, attributes: Object) -> Result<(), JsValue> {
-        let attributes = Object::entries(&attributes)
-            .iter()
-            .map(|pair| {
-                let pair = Array::from(&pair);
-                let name = pair.get(0).as_string().ok_or_else(|| js_error("bad attribute name"))?;
-                Ok(PartialAttribute {
-                    attr_type: name,
-                    values: values(&pair.get(1))?,
-                })
-            })
-            .collect::<Result<Vec<_>, JsValue>>()?;
+        let attributes = parse_attributes(&attributes)?;
         let request = AddRequest { entry: dn, attributes };
         self.client()?.add(request, Vec::new()).await.map_err(js_error)?;
+        Ok(())
+    }
+
+    /// Applies `operations` all or nothing, with Active Directory's batch request
+    /// (`LDAP_SERVER_BATCH_REQUEST_OID`): each `{ operation: "add", dn, attributes }`,
+    /// `{ operation: "modify", dn, changes }` or `{ operation: "delete", dn }`, with `attributes` and `changes` as
+    /// `add` and `modify` take them. When one fails the domain controller applies none, and the promise rejects
+    /// with an error naming the operation (its index) and its result. A domain controller takes at most 1100.
+    pub async fn batch(&mut self, operations: Array) -> Result<(), JsValue> {
+        let requests = operations
+            .iter()
+            .enumerate()
+            .map(|(i, operation)| {
+                let field = |name: &str| -> Result<JsValue, JsValue> { get(&operation, name) };
+                let text = |name: &str| -> Result<String, JsValue> {
+                    field(name)?
+                        .as_string()
+                        .ok_or_else(|| js_error(format!("operation {i} needs a {name}")))
+                };
+                let dn = text("dn")?;
+                let op = match text("operation")?.to_ascii_lowercase().as_str() {
+                    "add" => ProtocolOp::AddRequest(AddRequest {
+                        entry: dn,
+                        attributes: parse_attributes(&Object::from(field("attributes")?))?,
+                    }),
+                    "modify" => ProtocolOp::ModifyRequest(ModifyRequest {
+                        object: dn,
+                        changes: parse_changes(&Array::from(&field("changes")?))?,
+                    }),
+                    "delete" => ProtocolOp::DelRequest(DelRequest { entry: dn }),
+                    other => return Err(js_error(format!("operation {i}: unknown operation {other:?}"))),
+                };
+                Ok((op, Vec::new()))
+            })
+            .collect::<Result<Vec<_>, JsValue>>()?;
+        let response = self.client()?.batch(requests).await.map_err(js_error)?;
+        // The requests carry the message IDs 1 to n.
+        if let Some((id, result)) = response.failure() {
+            let index = id.saturating_sub(1);
+            return Err(js_error(format!(
+                "operation {index} failed, none applied: {} {}",
+                result.result_code, result.diagnostic_message
+            )));
+        }
         Ok(())
     }
 
@@ -572,6 +583,50 @@ fn js_value(value: &[u8]) -> JsValue {
         Ok(text) => JsValue::from_str(text),
         Err(_) => Uint8Array::from(value).into(),
     }
+}
+
+/// The changes of a modify: `[{ operation, attribute, values }]`.
+fn parse_changes(changes: &Array) -> Result<Vec<Change>, JsValue> {
+    changes
+        .iter()
+        .map(|change| {
+            let operation = get(&change, "operation")?
+                .as_string()
+                .ok_or_else(|| js_error("a change needs an operation"))?;
+            let operation = match operation.to_ascii_lowercase().as_str() {
+                "add" => ModifyOperation::Add,
+                "delete" => ModifyOperation::Delete,
+                "replace" => ModifyOperation::Replace,
+                other => return Err(js_error(format!("unknown modify operation {other:?}"))),
+            };
+            let attribute = get(&change, "attribute")?
+                .as_string()
+                .ok_or_else(|| js_error("a change needs an attribute"))?;
+            let values = values(&get(&change, "values")?)?;
+            Ok(Change::new(
+                operation,
+                PartialAttribute {
+                    attr_type: attribute,
+                    values,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The attributes of an add: `{ name: [value, ...] }`, or a single value.
+fn parse_attributes(attributes: &Object) -> Result<Vec<PartialAttribute>, JsValue> {
+    Object::entries(attributes)
+        .iter()
+        .map(|pair| {
+            let pair = Array::from(&pair);
+            let name = pair.get(0).as_string().ok_or_else(|| js_error("bad attribute name"))?;
+            Ok(PartialAttribute {
+                attr_type: name,
+                values: values(&pair.get(1))?,
+            })
+        })
+        .collect()
 }
 
 fn get(object: &JsValue, key: &str) -> Result<JsValue, JsValue> {

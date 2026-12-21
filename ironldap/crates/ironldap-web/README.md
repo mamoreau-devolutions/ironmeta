@@ -34,6 +34,11 @@ bindings, over a WebSocket to [Devolutions Gateway]. It is meant to replace the 
   await session.compare(dn, "description", "...");               // true or false
   await session.delete(dn);
   await session.deleteTree(ou);                                   // the whole subtree
+  await session.batch([                                           // all or nothing (at most 1100 on a DC)
+      { operation: "add", dn: ou, attributes: { objectClass: "organizationalUnit" } },
+      { operation: "modify", dn: other, changes: [{ operation: "replace", attribute: "description", values: "..." }] },
+      { operation: "delete", dn: old },
+  ]);                                                             // rejects with "operation <i> failed, none applied: ..."
   const page = await session.searchWith(base, "sub", "(objectClass=user)", ["cn"], new SearchOptions()
       .sort("cn").vlv(0, 49, 1, 0));                              // { entries, references, vlv }
   const sync = await session.dirsync(base, "(objectClass=user)", ["name"], previousCookie, 0);  // { entries, cookie }
@@ -64,8 +69,8 @@ through ironldap-async's stand-in for `/jet/fwd/tcp`:
 
 - against the test server: sealed `GSS-SPNEGO` and Sicily NTLM sessions (who am I, a paged search, a modify read
   back, an add and a delete), a refused password, a simple bind refused over `/jet/fwd/tcp`; search options
-  (sort, virtual list view, extended DN, size limit), DirSync, ranged retrieval, password change and reset, and a
-  tree delete;
+  (sort, virtual list view, extended DN, size limit), DirSync, ranged retrieval, password change and reset, a
+  tree delete, and batches (one applied, one whose failing second operation leaves the first unapplied);
 - through the stand-in's `/jet/fwd/tls` (TLS to the test server's LDAPS port): NTLM with no security layer and a
   simple bind, each with a paged search;
 - StartTLS through `/jet/fwd/tcp` against the stand-in's test CA (`IRONLDAP_WEB_TEST_CA`): NTLM with channel

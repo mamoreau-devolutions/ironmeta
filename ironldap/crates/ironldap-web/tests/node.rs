@@ -372,6 +372,83 @@ async fn search_controls_and_directory_helpers() {
     session.close().await.unwrap();
 }
 
+/// Batches of changes against the test server: applied together, or not at all when one fails.
+#[wasm_bindgen_test]
+async fn batches() {
+    let Some(url) = env("IRONLDAP_WEB_TEST_URL") else {
+        return;
+    };
+    let options = LdapOptions::new()
+        .credentials("EXAMPLE\\admin".to_owned(), "P@ssw0rd".to_owned())
+        .package("ntlm".to_owned());
+    let mut session = LdapSession::connect(url, options).await.expect("bind");
+    let suffix = (js_sys::Math::random() * 1e9) as u64;
+    let container = format!("OU=Batch{suffix},{BASE}");
+    let contact = format!("CN=Contact,{container}");
+    let operation = |pairs: &[(&str, JsValue)]| {
+        let object = Object::new();
+        for (name, value) in pairs {
+            Reflect::set(&object, &JsValue::from_str(name), value).unwrap();
+        }
+        JsValue::from(object)
+    };
+    let add = |dn: &str, class: &str| {
+        let attributes = Object::new();
+        Reflect::set(&attributes, &"objectClass".into(), &class.into()).unwrap();
+        operation(&[
+            ("operation", "add".into()),
+            ("dn", dn.into()),
+            ("attributes", attributes.into()),
+        ])
+    };
+    let describe = |dn: &str, text: &str| {
+        let change = operation(&[
+            ("operation", "replace".into()),
+            ("attribute", "description".into()),
+            ("values", text.into()),
+        ]);
+        let changes: Array = [change].into_iter().collect();
+        operation(&[
+            ("operation", "modify".into()),
+            ("dn", dn.into()),
+            ("changes", changes.into()),
+        ])
+    };
+    let batch: Array = [add(&container, "organizationalUnit"), add(&contact, "contact")]
+        .into_iter()
+        .collect();
+    session.batch(batch).await.unwrap();
+
+    // The second operation fails: the first is not applied either.
+    let batch: Array = [describe(&contact, "changed"), add(&contact, "contact")]
+        .into_iter()
+        .collect();
+    let error = session.batch(batch).await.unwrap_err();
+    let message = error.dyn_into::<js_sys::Error>().unwrap().message();
+    assert!(String::from(message).starts_with("operation 1 failed"));
+    let found = session
+        .search(
+            contact.clone(),
+            "base".to_owned(),
+            "(objectClass=*)".to_owned(),
+            vec!["description".to_owned()],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(get(&get(&found.get(0), "attributes"), "description").is_undefined());
+
+    let batch: Array = [
+        describe(&contact, "changed"),
+        operation(&[("operation", "delete".into()), ("dn", contact.as_str().into())]),
+    ]
+    .into_iter()
+    .collect();
+    session.batch(batch).await.unwrap();
+    session.delete(container).await.unwrap();
+    session.close().await.unwrap();
+}
+
 /// A wrong password is refused; a simple bind is refused over `/jet/fwd/tcp`, before anything is sent.
 #[wasm_bindgen_test]
 async fn refusals() {
