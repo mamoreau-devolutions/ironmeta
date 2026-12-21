@@ -13,8 +13,9 @@ access control beyond "bind to write" and no persistence.
   entry). Sicily NTLM binds ([MS-ADTS] 5.1.1.1.3), with the challenge in the matchedDN and the same sealing
   layer. With `ServerConfig::kerberos` (a service principal and its AES256 key, which
   `KerberosService::aes256_key` derives from the account's password), `GSS-SPNEGO` also accepts Kerberos
-  tickets a real KDC issued for that principal: the client is the entry whose `sAMAccountName` is the ticket's
-  client name. Other SASL mechanisms get `authMethodNotSupported`.
+  tickets a real KDC issued for that principal, and SASL `GSSAPI` (RFC 4752: raw Kerberos, then the security
+  layer negotiation, sealing or none): the client is the entry whose `sAMAccountName` is the ticket's client
+  name. Other SASL mechanisms get `authMethodNotSupported`.
   Anonymous clients may search (`ServerConfig::anonymous_search`); writes need a bind.
 - `KdcProxy`: a KDC proxy (MS-KKDCP) over HTTP or HTTPS that forwards each `KDC-PROXY-MESSAGE` to one KDC
   over TCP, to test a client's KDC proxy path against a real KDC.

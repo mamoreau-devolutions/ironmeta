@@ -8,7 +8,7 @@
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`, who may
 //! create users in `CN=Users`) and `IRONLDAP_TEST_PASSWORD` are set. The KDC is on port 88 of the same host.
 
-use ironldap_connector::{Credentials, Direction, SaslMechanism, SspiPackage, Verdict};
+use ironldap_connector::{Credentials, Direction, SaslMechanism, SecurityLayer, SspiPackage, Verdict};
 use ironldap_pdu::{
     AddRequest, BindRequest, Change, Filter, LdapMessage, LdapResult, ModifyOperation, ModifyRequest, PartialAttribute,
     SearchRequest, SearchScope,
@@ -17,8 +17,12 @@ use ironldap_server::{Directory, KerberosService, Server, ServerConfig};
 use ironldap_tokio::proxy::{self, Authenticator, ProxyConfig};
 use ironldap_tokio::{Auth, Client, ClientConfig};
 
-/// Refuses simple binds; records the accounts Kerberos authenticated.
-struct Accounts(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+/// Refuses simple binds; records the accounts Kerberos authenticated, and their identities.
+#[derive(Clone, Default)]
+struct Accounts(
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    std::sync::Arc<std::sync::Mutex<Vec<proxy::ClientIdentity>>>,
+);
 
 impl Authenticator for Accounts {
     fn authenticate(&mut self, _request: &BindRequest) -> Result<(), LdapResult> {
@@ -34,6 +38,14 @@ impl Authenticator for Accounts {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(account.to_owned());
         Ok(())
+    }
+
+    fn upstream_auth(&mut self, identity: &proxy::ClientIdentity) -> Result<Option<Auth>, LdapResult> {
+        self.1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(identity.clone());
+        Ok(None)
     }
 }
 
@@ -126,7 +138,7 @@ async fn kerberos_bind() {
             tokio::spawn(async move { server.listen(listener).await });
             port
         };
-        let client_config = |port: u16| {
+        let client_with = |port: u16, mechanism: SaslMechanism, layer: SecurityLayer| {
             let kerberos = Credentials::new(format!("{account}@{realm}"), &password)
                 .with_package(SspiPackage::Kerberos)
                 .with_kdc_url(format!("tcp://{host}:88"))
@@ -134,9 +146,11 @@ async fn kerberos_bind() {
             let mut config = ClientConfig::new("127.0.0.1")
                 .with_port(port)
                 .with_auth(Auth::Sasl(kerberos));
-            config.sasl_mechanism = SaslMechanism::GssSpnego;
+            config.sasl_mechanism = mechanism;
+            config.security_layer = layer;
             config
         };
+        let client_config = |port: u16| client_with(port, SaslMechanism::GssSpnego, SecurityLayer::Seal);
 
         // A server without the right key cannot read the ticket.
         let wrong_port = start(directory.clone(), wrong).await;
@@ -157,6 +171,14 @@ async fn kerberos_bind() {
         let (entries, _) = client.search(request, Vec::new()).await?.collect().await?;
         assert_eq!(entries.len(), 1);
         client.unbind()?;
+
+        // GSSAPI (raw Kerberos, RFC 4752): the security layer negotiation picks sealing or no layer.
+        for layer in [SecurityLayer::Seal, SecurityLayer::None] {
+            let client = Client::connect(&client_with(port, SaslMechanism::Gssapi, layer)).await?;
+            assert_eq!(client.has_sasl_layer(), layer == SecurityLayer::Seal);
+            assert_eq!(client.who_am_i().await?, format!("dn:{user_dn}"));
+            client.unbind()?;
+        }
 
         // NTLM still works next to Kerberos.
         let ntlm = Credentials::new(format!("EXAMPLE\\{account}"), "Local-pa55").with_package(SspiPackage::Ntlm);
@@ -180,23 +202,43 @@ async fn kerberos_bind() {
             Some(proxy::ClientSasl::new("PROXY", "PROXY", Vec::new()).with_kerberos(KerberosService::new(&spn, key)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_port = listener.local_addr().unwrap().port();
-        let accounts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = std::sync::Arc::clone(&accounts);
+        let accounts = Accounts::default();
+        let seen = accounts.clone();
+        let proxy_config = std::sync::Arc::new(proxy_config);
         tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let authenticator = Accounts(seen);
-            let filter = |_: Direction, _: &LdapMessage| Verdict::Forward;
-            proxy::terminate(stream, &proxy_config, authenticator, filter).await
+            while let Ok((stream, _)) = listener.accept().await {
+                let (authenticator, config) = (seen.clone(), std::sync::Arc::clone(&proxy_config));
+                let filter = |_: Direction, _: &LdapMessage| Verdict::Forward;
+                tokio::spawn(async move { proxy::terminate(stream, &config, authenticator, filter).await });
+            }
         });
-        let client = Client::connect(&client_config(proxy_port)).await?;
-        assert!(client.has_sasl_layer());
-        let identity = client.who_am_i().await?;
-        assert!(
-            identity.to_ascii_lowercase().ends_with(&account.to_ascii_lowercase()),
-            "{identity}"
+        // GSS-SPNEGO, and GSSAPI with either layer: the client's layer to the proxy is its own, independent of
+        // the proxy's sealed NTLM to the domain controller.
+        let mechanisms = [
+            (SaslMechanism::GssSpnego, SecurityLayer::Seal),
+            (SaslMechanism::Gssapi, SecurityLayer::Seal),
+            (SaslMechanism::Gssapi, SecurityLayer::None),
+        ];
+        for (mechanism, layer) in mechanisms {
+            let client = Client::connect(&client_with(proxy_port, mechanism, layer)).await?;
+            assert_eq!(client.has_sasl_layer(), layer == SecurityLayer::Seal);
+            let identity = client.who_am_i().await?;
+            assert!(
+                identity.to_ascii_lowercase().ends_with(&account.to_ascii_lowercase()),
+                "{identity}"
+            );
+            client.unbind()?;
+        }
+        assert_eq!(
+            accounts.0.lock().unwrap().as_slice(),
+            [account.to_owned(), account.to_owned(), account.to_owned()]
         );
-        client.unbind()?;
-        assert_eq!(accounts.lock().unwrap().as_slice(), [account.to_owned()]);
+        for identity in accounts.1.lock().unwrap().iter() {
+            assert_eq!(identity.method, proxy::ClientAuthMethod::Kerberos);
+            assert_eq!(identity.name, account);
+            assert!(identity.domain.eq_ignore_ascii_case(&realm), "{identity:?}");
+        }
+        assert_eq!(accounts.1.lock().unwrap().len(), 3);
         ironldap_tokio::Result::Ok(())
     }
     .await;

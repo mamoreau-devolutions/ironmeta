@@ -1,5 +1,6 @@
 //! The server side of LDAP binds, on top of sspi-rs: SPNEGO for `GSS-SPNEGO` binds (NTLM against known users,
-//! Kerberos tickets for a service key), raw NTLM for Sicily binds, and the SASL security layer they set up. The
+//! Kerberos tickets for a service key), raw Kerberos for `GSSAPI` binds (with the security layer negotiation of
+//! RFC 4752), raw NTLM for Sicily binds, and the SASL security layer they set up. The
 //! test server (`ironldap-server`) and the credential-injection proxy (`ironldap-tokio`) accept binds with it.
 
 use std::sync::{Arc, Mutex};
@@ -7,12 +8,12 @@ use std::time::Duration;
 
 use sspi::kerberos::ServerProperties;
 use sspi::ntlm::NtlmConfig;
-use sspi::{KdcResolution, KerberosConfig, KerberosServerConfig};
+use sspi::{KdcResolution, Kerberos, KerberosConfig, KerberosServerConfig, NegotiatedProtocol};
 
 use sspi::{
     AuthIdentity, BufferType, CredentialUse, Credentials, DataRepresentation, EncryptionFlags, Negotiate,
     NegotiateConfig, Ntlm, SecurityBuffer, SecurityBufferRef, SecurityStatus, ServerRequestFlags, Sspi as _, SspiImpl,
-    Username,
+    Username, UsernameParts,
 };
 
 /// A user NTLM can authenticate: the account name and its password.
@@ -39,18 +40,54 @@ impl core::fmt::Debug for NtlmUser {
     }
 }
 
+/// The security package that authenticated a client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthPackage {
+    Ntlm,
+    Kerberos,
+}
+
 /// The outcome of one [`Acceptor::step`].
 #[derive(Debug)]
 pub enum AuthStep {
     /// Send the token with `saslBindInProgress`.
     Continue(Vec<u8>),
-    /// The client is authenticated as `account`: send the (possibly empty) token with success.
-    Done { token: Vec<u8>, account: String },
+    /// The client is authenticated as `account` of `domain` (the NTLM domain it sent, or the Kerberos realm of
+    /// its ticket; empty when it sent none) with `package`: send the (possibly empty) token with success.
+    Done {
+        token: Vec<u8>,
+        account: String,
+        domain: String,
+        package: AuthPackage,
+    },
 }
 
-/// The server side of a security context: SPNEGO for `GSS-SPNEGO`, raw NTLM for Sicily.
+/// The security layers a `GSSAPI` acceptor offers ([RFC 4752] 3.3): none (for a connection on TLS) or
+/// confidentiality. Integrity alone is not offered: Active Directory clients seal.
+///
+/// [RFC 4752]: https://www.rfc-editor.org/rfc/rfc4752
+const GSSAPI_LAYERS: u8 = 0x01 | 0x04;
+
+/// The largest SASL buffer a `GSSAPI` acceptor accepts, in its offer (3 bytes).
+const GSSAPI_MAX_BUFFER: u32 = 0x00FF_FFFF;
+
+/// Where a `GSSAPI` acceptance stands after its security context ([RFC 4752] 3.1).
+#[derive(Debug)]
+enum Gssapi {
+    /// The context exchange.
+    Context,
+    /// The context is established and its last token sent: the client's empty response gets the layer offer.
+    Established(String, String),
+    /// The offer is sent: the client's answer picks the layer and ends the bind.
+    Offered(String, String),
+}
+
+/// The server side of a security context: SPNEGO for `GSS-SPNEGO`, raw Kerberos for `GSSAPI`, raw NTLM for
+/// Sicily.
 pub struct Acceptor {
     inner: Inner,
+    /// `GSSAPI` only: the security layer negotiation that follows the context.
+    gssapi: Option<Gssapi>,
     /// The NTLM users of a `GSS-SPNEGO` acceptor, for a client that sends raw NTLM instead of SPNEGO.
     users: Vec<NtlmUser>,
     computer_name: String,
@@ -60,6 +97,7 @@ pub struct Acceptor {
 enum Inner {
     Negotiate(Box<Negotiate>, <Negotiate as SspiImpl>::CredentialsHandle),
     Ntlm(Box<Ntlm>, <Ntlm as SspiImpl>::CredentialsHandle),
+    Kerberos(Box<Kerberos>, <Kerberos as SspiImpl>::CredentialsHandle),
 }
 
 impl core::fmt::Debug for Acceptor {
@@ -67,6 +105,7 @@ impl core::fmt::Debug for Acceptor {
         let kind = match &self.inner {
             Inner::Negotiate(..) => "Negotiate",
             Inner::Ntlm(..) => "Ntlm",
+            Inner::Kerberos(..) => "Kerberos",
         };
         f.debug_tuple("Acceptor").field(&kind).finish()
     }
@@ -78,6 +117,7 @@ macro_rules! with_provider {
         match &mut $acceptor.inner {
             Inner::Negotiate($p, $h) => $body,
             Inner::Ntlm($p, $h) => $body,
+            Inner::Kerberos($p, $h) => $body,
         }
     };
 }
@@ -109,21 +149,11 @@ impl Acceptor {
             }
         }
         let config = match kerberos {
-            Some(service) => {
-                let names: Vec<&str> = service.principal.split('/').collect();
-                let properties = ServerProperties::new(
-                    &names,
-                    None,
-                    Duration::from_secs(5 * 60),
-                    Some(service.key.clone().into()),
-                    Arc::clone(&service.authenticators),
-                )?;
-                let kerberos = KerberosServerConfig {
-                    kerberos_config: KerberosConfig::new(KdcResolution::KdcUrl(None), computer_name.to_owned()),
-                    server_properties: properties,
-                };
-                NegotiateConfig::new(Box::new(kerberos), None, computer_name.to_owned())
-            }
+            Some(service) => NegotiateConfig::new(
+                Box::new(service.server_config(computer_name)?),
+                None,
+                computer_name.to_owned(),
+            ),
             None => NegotiateConfig::new(
                 Box::new(NtlmConfig::new(computer_name.to_owned())),
                 Some("ntlm,!kerberos".to_owned()),
@@ -141,7 +171,24 @@ impl Acceptor {
         let handle = builder.execute(&mut negotiate)?.credentials_handle;
         Ok(Self {
             inner: Inner::Negotiate(Box::new(negotiate), handle),
+            gssapi: None,
             users: users.to_vec(),
+            computer_name: computer_name.to_owned(),
+            started: false,
+        })
+    }
+
+    /// A `GSSAPI` acceptor ([RFC 4752]): raw Kerberos tickets for `kerberos`, then the security layer
+    /// negotiation (the client picks no layer or sealing). The bind ends with an empty token.
+    ///
+    /// [RFC 4752]: https://www.rfc-editor.org/rfc/rfc4752
+    pub fn gssapi(computer_name: &str, kerberos: &KerberosService) -> sspi::Result<Self> {
+        let config = kerberos.server_config(computer_name)?;
+        let kerberos = Kerberos::new_server_from_config(config.kerberos_config, config.server_properties)?;
+        Ok(Self {
+            inner: Inner::Kerberos(Box::new(kerberos), None),
+            gssapi: Some(Gssapi::Context),
+            users: Vec::new(),
             computer_name: computer_name.to_owned(),
             started: false,
         })
@@ -152,6 +199,7 @@ impl Acceptor {
         let ntlm = Ntlm::with_auth_identity(None, NtlmConfig::new(computer_name.to_owned()));
         Self {
             inner: Inner::Ntlm(Box::new(ntlm), None),
+            gssapi: None,
             users: Vec::new(),
             computer_name: computer_name.to_owned(),
             started: false,
@@ -190,6 +238,53 @@ impl Acceptor {
     }
 
     fn step_unguarded(&mut self, token: &[u8]) -> sspi::Result<AuthStep> {
+        match self.gssapi.take() {
+            Some(Gssapi::Established(account, domain)) => {
+                // The client's response to the context's last token is empty; the offer: the layers and the
+                // largest buffer, wrapped.
+                let mut offer = GSSAPI_MAX_BUFFER.to_be_bytes();
+                offer[0] = GSSAPI_LAYERS;
+                let wrapped = self.seal(&offer)?;
+                self.gssapi = Some(Gssapi::Offered(account, domain));
+                return Ok(AuthStep::Continue(wrapped));
+            }
+            Some(Gssapi::Offered(account, domain)) => {
+                // The client's choice: one layer, its largest buffer, and an authorization identity (ignored:
+                // the client acts as itself).
+                let choice = self.unseal(token)?;
+                let layer = choice.first().copied().unwrap_or_default();
+                if choice.len() < 4 || !matches!(layer, 0x01 | 0x04) || layer & GSSAPI_LAYERS == 0 {
+                    return Err(sspi::Error::new(
+                        sspi::ErrorKind::InvalidToken,
+                        format!("GSSAPI security layer choice 0x{layer:02x} of {} bytes", choice.len()),
+                    ));
+                }
+                return Ok(AuthStep::Done {
+                    token: Vec::new(),
+                    account,
+                    domain,
+                    package: AuthPackage::Kerberos,
+                });
+            }
+            Some(Gssapi::Context) => self.gssapi = Some(Gssapi::Context),
+            None => {}
+        }
+        let step = self.context_step(token)?;
+        match (step, self.gssapi.is_some()) {
+            (
+                AuthStep::Done {
+                    token, account, domain, ..
+                },
+                true,
+            ) => {
+                self.gssapi = Some(Gssapi::Established(account, domain));
+                Ok(AuthStep::Continue(token))
+            }
+            (step, _) => Ok(step),
+        }
+    }
+
+    fn context_step(&mut self, token: &[u8]) -> sspi::Result<AuthStep> {
         // Windows' Negotiate restricted to NTLM sends raw NTLM messages in a `GSS-SPNEGO` bind, which Active
         // Directory accepts: the acceptor goes on as raw NTLM, with its users.
         let first = !core::mem::replace(&mut self.started, true);
@@ -235,9 +330,23 @@ impl Acceptor {
             SecurityStatus::ContinueNeeded => Ok(AuthStep::Continue(token)),
             SecurityStatus::Ok => {
                 let names = with_provider!(self, (provider, _h) => provider.query_context_names()?);
+                let package = match &self.inner {
+                    Inner::Kerberos(..) => AuthPackage::Kerberos,
+                    Inner::Negotiate(negotiate, _)
+                        if matches!(negotiate.negotiated_protocol(), NegotiatedProtocol::Kerberos(_)) =>
+                    {
+                        AuthPackage::Kerberos
+                    }
+                    Inner::Negotiate(..) | Inner::Ntlm(..) => AuthPackage::Ntlm,
+                };
                 Ok(AuthStep::Done {
                     token,
                     account: names.username.account_name().to_owned(),
+                    domain: match names.username.parts() {
+                        UsernameParts::UserPrincipalName(upn) => upn.suffix().to_owned(),
+                        UsernameParts::DownLevelLogonName(name) => name.netbios_domain().unwrap_or_default().to_owned(),
+                    },
+                    package,
                 })
             }
             other => Err(sspi::Error::new(
@@ -326,6 +435,22 @@ impl KerberosService {
             key,
             authenticators: Arc::default(),
         }
+    }
+
+    /// The Kerberos acceptor's settings for this service.
+    fn server_config(&self, computer_name: &str) -> sspi::Result<KerberosServerConfig> {
+        let names: Vec<&str> = self.principal.split('/').collect();
+        let properties = ServerProperties::new(
+            &names,
+            None,
+            Duration::from_secs(5 * 60),
+            Some(self.key.clone().into()),
+            Arc::clone(&self.authenticators),
+        )?;
+        Ok(KerberosServerConfig {
+            kerberos_config: KerberosConfig::new(KdcResolution::KdcUrl(None), computer_name.to_owned()),
+            server_properties: properties,
+        })
     }
 
     /// Derives the AES256 key of a password ([RFC 3962]). Active Directory salts a user account's keys with the

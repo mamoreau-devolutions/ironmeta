@@ -56,6 +56,7 @@ pub const ACCOUNT_ATTRIBUTE: &str = "sAMAccountName";
 pub const CERTIFICATE_ATTRIBUTE: &str = "userCertificate";
 /// The SASL mechanism of NTLM through SPNEGO.
 const GSS_SPNEGO: &str = "GSS-SPNEGO";
+const GSSAPI: &str = "GSSAPI";
 /// The SASL mechanism of the TLS client certificate.
 const EXTERNAL: &str = "EXTERNAL";
 
@@ -1095,10 +1096,12 @@ impl Connection<'_> {
             });
         }
         if let Authentication::Sasl(sasl) = &request.authentication
-            && sasl.mechanism.eq_ignore_ascii_case(GSS_SPNEGO)
             && request.version == 3
         {
-            return Some(self.spnego_bind(sasl.credentials.as_deref().unwrap_or_default()));
+            let gssapi = sasl.mechanism.eq_ignore_ascii_case(GSSAPI) && self.server.config.kerberos.is_some();
+            if gssapi || sasl.mechanism.eq_ignore_ascii_case(GSS_SPNEGO) {
+                return Some(self.spnego_bind(sasl.credentials.as_deref().unwrap_or_default(), gssapi));
+            }
         }
         match &request.authentication {
             Authentication::SicilyPackageDiscovery(_) => {
@@ -1190,7 +1193,8 @@ impl Connection<'_> {
         }
     }
 
-    fn spnego_bind(&mut self, token: &[u8]) -> BindResponse {
+    /// A `GSS-SPNEGO` bind, or a `GSSAPI` one (raw Kerberos, then the security layer negotiation).
+    fn spnego_bind(&mut self, token: &[u8], gssapi: bool) -> BindResponse {
         let failed = |message: String| BindResponse {
             result: LdapResult::new(ResultCode::INVALID_CREDENTIALS, message),
             server_sasl_creds: None,
@@ -1200,12 +1204,16 @@ impl Connection<'_> {
             None => {
                 let users = self.server.read(ntlm_users);
                 let config = &self.server.config;
-                match Acceptor::new(
-                    &config.computer_name,
-                    &config.netbios_domain,
-                    &users,
-                    config.kerberos.as_ref(),
-                ) {
+                let acceptor = match config.kerberos.as_ref().filter(|_| gssapi) {
+                    Some(kerberos) => Acceptor::gssapi(&config.computer_name, kerberos),
+                    None => Acceptor::new(
+                        &config.computer_name,
+                        &config.netbios_domain,
+                        &users,
+                        config.kerberos.as_ref(),
+                    ),
+                };
+                match acceptor {
                     Ok(acceptor) => acceptor,
                     Err(error) => return failed(error.to_string()),
                 }
@@ -1221,7 +1229,7 @@ impl Connection<'_> {
                     server_sasl_creds: Some(token),
                 }
             }
-            Ok(AuthStep::Done { token, account }) => {
+            Ok(AuthStep::Done { token, account, .. }) => {
                 self.bound = self.server.read(|d| {
                     d.subtree("")
                         .map(|(_, entry)| entry)
@@ -2661,7 +2669,7 @@ fn root_dse(directory: &Directory) -> Entry {
                 LDAP_SERVER_BATCH_REQUEST_OID,
             ],
         ),
-        PartialAttribute::new("supportedSASLMechanisms", [GSS_SPNEGO, EXTERNAL]),
+        PartialAttribute::new("supportedSASLMechanisms", [GSSAPI, GSS_SPNEGO, EXTERNAL]),
         PartialAttribute::new("vendorName", ["IronLDAP test server"]),
     ];
     let contexts = directory.naming_contexts();

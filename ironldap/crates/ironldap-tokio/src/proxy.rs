@@ -23,20 +23,22 @@
 //! bindings, or go through credential injection.
 //!
 //! [`terminate`] is the other way: credential injection. The proxy authenticates the client itself (a simple
-//! bind checked by an [`Authenticator`], or with [`ProxyConfig::client_sasl`] a `GSS-SPNEGO` or Sicily bind with
-//! the proxy credentials, NTLM or Kerberos for a service key, with the signing and sealing it negotiates) and talks to the server through a [`Client`] that binds with
-//! credentials of its own (`upstream.auth`: NTLM, Kerberos, a certificate...), with whatever protection that
-//! bind brings. The client never learns those credentials, and the filter sees every message, because the
-//! proxy is an end of both connections.
+//! bind checked by an [`Authenticator`], or with [`ProxyConfig::client_sasl`] a `GSS-SPNEGO`, `GSSAPI` or Sicily
+//! bind with the proxy credentials, NTLM or Kerberos for a service key, with the sealing it negotiates) and talks
+//! to the server through a [`Client`] that binds with credentials of its own (`upstream.auth`, or per client
+//! [`Authenticator::upstream_auth`] from its verified [`ClientIdentity`]: NTLM, Kerberos, a certificate...), with
+//! whatever protection that bind brings. The two sides' security layers and TLS are independent. The client never
+//! learns those credentials, and the filter sees every message, because the proxy is an end of both connections.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use std::collections::{HashMap, VecDeque};
 
-use ironldap_connector::acceptor::{Acceptor, AuthStep, KerberosService, NtlmUser, authenticate_user};
+use ironldap_connector::acceptor::{Acceptor, AuthPackage, AuthStep, KerberosService, NtlmUser, authenticate_user};
 use ironldap_connector::{
-    Direction, GSS_SPNEGO, MessageFilter, Output, Relay, RelayOptions, StartTlsMode, Verdict, response_to, result_mut,
+    Direction, GSS_SPNEGO, GSSAPI, MessageFilter, Output, Relay, RelayOptions, StartTlsMode, Verdict, response_to,
+    result_mut,
 };
 use ironldap_pdu::extended::START_TLS_OID;
 use ironldap_pdu::{
@@ -83,7 +85,7 @@ pub struct ProxyConfig {
 }
 
 /// The proxy credentials a client may bind with in [`terminate`], besides simple binds: `GSS-SPNEGO` (NTLM for
-/// `users`, Kerberos tickets for `kerberos`) and Sicily NTLM. The security layer the bind negotiates protects the
+/// `users`, Kerberos tickets for `kerberos`), `GSSAPI` (Kerberos tickets for `kerberos`) and Sicily NTLM. The security layer the bind negotiates protects the
 /// client's connection to the proxy; [`Authenticator::authenticate_account`] has the last word.
 #[derive(Debug, Clone)]
 pub struct ClientSasl {
@@ -279,7 +281,31 @@ async fn run_with<F: MessageFilter>(
     }
 }
 
-/// Decides whether a client that binds to the proxy may use it, in [`terminate`].
+/// How a client authenticated to the proxy in [`terminate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClientAuthMethod {
+    /// A simple bind, which [`Authenticator::authenticate`] checked.
+    Simple,
+    /// NTLM, in a `GSS-SPNEGO` or Sicily bind, for one of [`ClientSasl::users`].
+    Ntlm,
+    /// A Kerberos ticket for [`ClientSasl::kerberos`], in a `GSS-SPNEGO` or `GSSAPI` bind.
+    Kerberos,
+}
+
+/// A client the proxy authenticated in [`terminate`]: given to [`Authenticator::upstream_auth`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientIdentity {
+    pub method: ClientAuthMethod,
+    /// The bind's name for a simple bind (a DN, `DOMAIN\user` or a UPN, as the client wrote it); the account
+    /// name for NTLM and Kerberos.
+    pub name: String,
+    /// The NTLM domain the client sent, or the realm of its Kerberos ticket; empty for a simple bind.
+    pub domain: String,
+}
+
+/// Decides whether a client that binds to the proxy may use it, in [`terminate`], and with which credentials the
+/// proxy binds to the server for it.
 pub trait Authenticator: Send {
     /// Accepts the bind (`Ok`), or refuses it with the result the client gets, such as `invalidCredentials`.
     /// Only simple binds with a password get here: the proxy answers an anonymous bind itself (the client stays
@@ -292,6 +318,15 @@ pub trait Authenticator: Send {
     fn authenticate_account(&mut self, account: &str) -> core::result::Result<(), LdapResult> {
         let _ = account;
         Ok(())
+    }
+
+    /// The credentials the proxy binds to the server with for a client it authenticated (after
+    /// [`authenticate`](Self::authenticate) or [`authenticate_account`](Self::authenticate_account) accepted it):
+    /// `None` for [`ProxyConfig::upstream`]'s `auth` (the default), or an error that refuses the client's bind.
+    /// When a client binds again as someone with other credentials, the proxy binds its server connection again.
+    fn upstream_auth(&mut self, identity: &ClientIdentity) -> core::result::Result<Option<Auth>, LdapResult> {
+        let _ = identity;
+        Ok(None)
     }
 }
 
@@ -418,6 +453,10 @@ struct Terminated<'a, A, F> {
     authenticator: A,
     filter: F,
     upstream: Upstream,
+    /// The credentials [`Authenticator::upstream_auth`] picked for the client, if not `config.upstream.auth`.
+    upstream_auth: Option<Auth>,
+    /// Whether a bound server connection must bind again, with other credentials, before the client's next use.
+    rebind_upstream: bool,
     bound: bool,
     /// Requests in flight, by the client's message id.
     in_flight: HashMap<u32, InFlight>,
@@ -447,6 +486,8 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             authenticator,
             filter,
             upstream,
+            upstream_auth: None,
+            rebind_upstream: false,
             bound: false,
             in_flight: HashMap::new(),
             first_request: true,
@@ -464,14 +505,16 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
 
     /// The connection to the server, opened (and, with `bind`, bound) now if it is not yet.
     async fn upstream(&mut self, bind: bool) -> Result<Client> {
-        let auth = &self.config.upstream.auth;
+        let auth = self
+            .upstream_auth
+            .clone()
+            .unwrap_or_else(|| self.config.upstream.auth.clone());
         let anonymous_server = matches!(auth, Auth::None);
         match core::mem::replace(&mut self.upstream, Upstream::Failed) {
             Upstream::Unconnected(stream) => {
                 let mut config = self.config.upstream.clone();
-                if !bind {
-                    config.auth = Auth::None;
-                }
+                config.auth = if bind { auth } else { Auth::None };
+                self.rebind_upstream = false;
                 let dialed = stream.is_none();
                 let connected = match stream {
                     Some(stream) => Client::connect_over(stream, &config).await,
@@ -495,10 +538,27 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                 Ok(client)
             }
             Upstream::Anonymous(client) if bind && !anonymous_server => {
-                if let Err(error) = client.rebind(auth.clone()).await {
+                if let Err(error) = client.rebind(auth).await {
                     self.upstream = Upstream::Anonymous(client);
                     return Err(error);
                 }
+                self.rebind_upstream = false;
+                self.upstream = Upstream::Bound(client.clone());
+                Ok(client)
+            }
+            // The client is someone else now, with other credentials at the server.
+            Upstream::Bound(client) if bind && self.rebind_upstream => {
+                let rebound = if anonymous_server {
+                    client.rebind(Auth::Anonymous).await
+                } else {
+                    client.rebind(auth).await
+                };
+                if let Err(error) = rebound {
+                    // The server connection is no longer bound as anyone.
+                    self.upstream = Upstream::Anonymous(client);
+                    return Err(error);
+                }
+                self.rebind_upstream = false;
                 self.upstream = Upstream::Bound(client.clone());
                 Ok(client)
             }
@@ -694,6 +754,8 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         let failed = |message: &str| LdapResult::new(ResultCode::INVALID_CREDENTIALS, message);
         let mut raw_reply = None;
         let mut creds = None;
+        // Who the client is, once authenticated.
+        let mut identity = None;
         let sasl = self.config.client_sasl.as_ref();
         let result = match (&request.authentication, sasl) {
             // A simple bind without a password authenticates nobody (RFC 4513 5.1.1 and 5.1.2), whatever an
@@ -711,13 +773,30 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                 }
             }
             (Authentication::Simple(_), _) => match self.authenticator.authenticate(request) {
-                Ok(()) => LdapResult::success(),
+                Ok(()) => {
+                    identity = Some(ClientIdentity {
+                        method: ClientAuthMethod::Simple,
+                        name: request.name.clone(),
+                        domain: String::new(),
+                    });
+                    LdapResult::success()
+                }
                 Err(result) => result,
             },
-            (Authentication::Sasl(bind), Some(sasl)) if bind.mechanism.eq_ignore_ascii_case(GSS_SPNEGO) => {
-                let acceptor = match self.negotiation.take() {
-                    Some(acceptor) => Ok(acceptor),
-                    None => Acceptor::new(&sasl.computer_name, &sasl.domain, &sasl.users, sasl.kerberos.as_ref()),
+            (Authentication::Sasl(bind), Some(sasl))
+                if bind.mechanism.eq_ignore_ascii_case(GSS_SPNEGO)
+                    || (bind.mechanism.eq_ignore_ascii_case(GSSAPI) && sasl.kerberos.is_some()) =>
+            {
+                let gssapi = sasl
+                    .kerberos
+                    .as_ref()
+                    .filter(|_| bind.mechanism.eq_ignore_ascii_case(GSSAPI));
+                let acceptor = match (self.negotiation.take(), gssapi) {
+                    (Some(acceptor), _) => Ok(acceptor),
+                    (None, Some(kerberos)) => Acceptor::gssapi(&sasl.computer_name, kerberos),
+                    (None, None) => {
+                        Acceptor::new(&sasl.computer_name, &sasl.domain, &sasl.users, sasl.kerberos.as_ref())
+                    }
                 };
                 let token = bind.credentials.as_deref().unwrap_or_default();
                 match acceptor.and_then(|mut acceptor| acceptor.step(token).map(|step| (acceptor, step))) {
@@ -727,11 +806,28 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                         creds = Some(token);
                         LdapResult::new(ResultCode::SASL_BIND_IN_PROGRESS, "")
                     }
-                    Ok((acceptor, AuthStep::Done { token, account })) => {
+                    Ok((
+                        acceptor,
+                        AuthStep::Done {
+                            token,
+                            account,
+                            domain,
+                            package,
+                        },
+                    )) => {
                         creds = (!token.is_empty()).then_some(token);
                         match self.authenticator.authenticate_account(&account) {
                             Ok(()) => {
                                 next_layer = Some(Some(acceptor));
+                                let method = match package {
+                                    AuthPackage::Kerberos => ClientAuthMethod::Kerberos,
+                                    AuthPackage::Ntlm => ClientAuthMethod::Ntlm,
+                                };
+                                identity = Some(ClientIdentity {
+                                    method,
+                                    name: account,
+                                    domain,
+                                });
                                 LdapResult::success()
                             }
                             Err(result) => result,
@@ -760,9 +856,14 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             }
             (Authentication::SicilyResponse(token), Some(sasl)) => {
                 match self.sicily_authenticate(sasl.clone(), token) {
-                    Ok((acceptor, account)) => match self.authenticator.authenticate_account(&account) {
+                    Ok((acceptor, account, domain)) => match self.authenticator.authenticate_account(&account) {
                         Ok(()) => {
                             next_layer = Some(Some(acceptor));
+                            identity = Some(ClientIdentity {
+                                method: ClientAuthMethod::Ntlm,
+                                name: account,
+                                domain,
+                            });
                             LdapResult::success()
                         }
                         Err(result) => result,
@@ -773,13 +874,31 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             _ => LdapResult::new(
                 ResultCode::AUTH_METHOD_NOT_SUPPORTED,
                 if sasl.is_some() {
-                    "the proxy accepts simple, GSS-SPNEGO and Sicily binds"
+                    "the proxy accepts simple, GSS-SPNEGO, GSSAPI (with Kerberos) and Sicily binds"
                 } else {
                     "the proxy accepts simple binds only"
                 },
             ),
         };
         let mut result = result;
+        if result.is_success()
+            && next_layer.is_some()
+            && let Some(identity) = identity
+        {
+            // The credentials for the server: a change binds the server connection again before its next use.
+            match self.authenticator.upstream_auth(&identity) {
+                Ok(auth) => {
+                    if matches!(self.upstream, Upstream::Bound(_)) && (auth.is_some() || self.upstream_auth.is_some()) {
+                        self.rebind_upstream = true;
+                    }
+                    self.upstream_auth = auth;
+                }
+                Err(refused) => {
+                    result = refused;
+                    next_layer = Some(None);
+                }
+            }
+        }
         if result.is_success() && next_layer.is_some() && !anonymous {
             // The client is in: the proxy's own bind to the server, if not done yet. Without it, the client is
             // not bound either.
@@ -819,7 +938,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         &mut self,
         sasl: ClientSasl,
         token: &[u8],
-    ) -> core::result::Result<(Acceptor, String), String> {
+    ) -> core::result::Result<(Acceptor, String, String), String> {
         let mut acceptor = self
             .negotiation
             .take()
@@ -835,7 +954,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             .set_ntlm_user(&user, &domain, &known.password)
             .map_err(|e| e.to_string())?;
         match acceptor.step(token) {
-            Ok(AuthStep::Done { .. }) => Ok((acceptor, user)),
+            Ok(AuthStep::Done { .. }) => Ok((acceptor, user, domain)),
             Ok(AuthStep::Continue(_)) => Err(String::from("unexpected NTLM step")),
             Err(error) => Err(error.to_string()),
         }

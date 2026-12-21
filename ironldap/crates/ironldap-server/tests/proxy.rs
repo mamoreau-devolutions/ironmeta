@@ -23,6 +23,8 @@ use tokio::net::TcpListener;
 const BASE: &str = "DC=example,DC=com";
 const ADMIN: &str = "CN=Admin,DC=example,DC=com";
 const PASSWORD: &str = "P@ssw0rd";
+const READER: &str = "CN=Reader,DC=example,DC=com";
+const READER_PASSWORD: &str = "Re@der-pw";
 
 /// A test CA (DER), and a certificate chain for `localhost` with its PKCS#8 key.
 fn certificates() -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
@@ -65,6 +67,14 @@ async fn start_server(tls: Option<(Vec<Vec<u8>>, Vec<u8>)>) -> (u16, u16) {
                 ("sAMAccountName", vec![b"admin".to_vec()]),
                 ("userPassword", vec![PASSWORD.as_bytes().to_vec()]),
                 ("telephoneNumber", vec![b"555-0100".to_vec()]),
+            ],
+        )
+        .with_entry(
+            READER,
+            [
+                ("objectClass", vec![b"user".to_vec()]),
+                ("sAMAccountName", vec![b"reader".to_vec()]),
+                ("userPassword", vec![READER_PASSWORD.as_bytes().to_vec()]),
             ],
         )
         .with_entry(
@@ -819,4 +829,146 @@ async fn credential_injection_idle_after_slow_bind() {
         .await
         .unwrap();
     assert!(client.who_am_i().await.unwrap().contains("Admin"));
+}
+
+/// Picks the server credentials by the client's verified identity, and records the identities.
+#[derive(Clone, Default)]
+struct Mapper(Arc<Mutex<Vec<proxy::ClientIdentity>>>);
+
+impl proxy::Authenticator for Mapper {
+    fn authenticate(&mut self, request: &ironldap_pdu::BindRequest) -> Result<(), LdapResult> {
+        match &request.authentication {
+            ironldap_pdu::Authentication::Simple(password) if request.name == "CN=Gateway" && password == b"token" => {
+                Ok(())
+            }
+            _ => Err(LdapResult::new(ResultCode::INVALID_CREDENTIALS, "wrong gateway token")),
+        }
+    }
+
+    fn upstream_auth(&mut self, identity: &proxy::ClientIdentity) -> Result<Option<Auth>, LdapResult> {
+        self.0.lock().unwrap().push(identity.clone());
+        match identity.name.as_str() {
+            // The default: `ProxyConfig::upstream`'s simple bind as the administrator.
+            "CN=Gateway" => Ok(None),
+            // NTLM, sealed, as the administrator.
+            "operator" => Ok(Some(Auth::Sasl(
+                Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm),
+            ))),
+            "viewer" => Ok(Some(Auth::Simple {
+                name: READER.to_owned(),
+                password: READER_PASSWORD.to_owned(),
+            })),
+            _ => Err(LdapResult::new(
+                ResultCode::INSUFFICIENT_ACCESS_RIGHTS,
+                "no server credentials for this client",
+            )),
+        }
+    }
+}
+
+/// Credential injection by identity: the client binds to the proxy with a proxy credential (simple, or NTLM with
+/// its own sealing), over LDAP, StartTLS or LDAPS; the proxy hands the verified identity to its authenticator,
+/// which picks the credentials of the proxy's own bind to the server (sealed NTLM or a simple bind), and binds the
+/// server connection again when the client binds again as someone else.
+#[tokio::test]
+async fn credential_injection_by_identity() {
+    use proxy::{ClientAuthMethod, ClientIdentity};
+
+    let (ca, chain, key) = certificates();
+    let (server, _) = start_server(None).await;
+    let mut upstream = ClientConfig::new("127.0.0.1")
+        .with_port(server)
+        .with_auth(Auth::Simple {
+            name: ADMIN.to_owned(),
+            password: PASSWORD.to_owned(),
+        });
+    upstream.allow_cleartext_password = true;
+    let mut config = ProxyConfig::new(upstream).with_tls(server_tls_config(&chain, &key).unwrap());
+    config.client_sasl = Some(proxy::ClientSasl::new(
+        "GATEWAY",
+        "GATEWAY",
+        vec![
+            NtlmUser::new("operator", "operator-secret"),
+            NtlmUser::new("viewer", "viewer-secret"),
+            NtlmUser::new("intruder", "intruder-secret"),
+        ],
+    ));
+    let config = Arc::new(config);
+    let mapper = Mapper::default();
+    let mut ports = Vec::new();
+    for ldaps in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        ports.push(listener.local_addr().unwrap().port());
+        let (config, mapper) = (Arc::clone(&config), mapper.clone());
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (config, mapper) = (Arc::clone(&config), mapper.clone());
+                let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+                tokio::spawn(async move {
+                    if ldaps {
+                        proxy::terminate_ldaps(stream, &config, mapper, forward).await
+                    } else {
+                        proxy::terminate(stream, &config, mapper, forward).await
+                    }
+                });
+            }
+        });
+    }
+    let (plain, ldaps) = (ports[0], ports[1]);
+    let ntlm = |user: &str| {
+        Auth::Sasl(
+            Credentials::new(format!("GATEWAY\\{user}"), format!("{user}-secret")).with_package(SspiPackage::Ntlm),
+        )
+    };
+    let admin = format!("dn:{ADMIN}");
+    let reader = format!("dn:{READER}");
+
+    for (port, tls) in [
+        (plain, TlsMode::None),
+        (plain, TlsMode::StartTls),
+        (ldaps, TlsMode::Ldaps),
+    ] {
+        // NTLM to the proxy (sealed without TLS), sealed NTLM from the proxy to the server.
+        let client = Client::connect(&client_config(port, tls, Some(&ca), ntlm("operator")))
+            .await
+            .unwrap();
+        assert_eq!(client.has_sasl_layer(), tls == TlsMode::None, "{tls:?}");
+        assert_eq!(client.who_am_i().await.unwrap(), admin, "{tls:?}");
+        // Another proxy credential on the same connection: the server connection binds again, as the reader.
+        client.rebind(ntlm("viewer")).await.unwrap();
+        assert_eq!(client.who_am_i().await.unwrap(), reader, "{tls:?}");
+        // The default credentials for the simple bind.
+        client.rebind(gateway("token")).await.unwrap();
+        assert!(!client.has_sasl_layer());
+        assert_eq!(client.who_am_i().await.unwrap(), admin, "{tls:?}");
+        client.unbind().unwrap();
+    }
+
+    // A verified client without server credentials is refused, and the server never sees it.
+    let error = Client::connect(&client_config(plain, TlsMode::None, None, ntlm("intruder")))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.result_code(),
+        Some(ResultCode::INSUFFICIENT_ACCESS_RIGHTS),
+        "{error}"
+    );
+
+    let ntlm_identity = |name: &str| ClientIdentity {
+        method: ClientAuthMethod::Ntlm,
+        name: name.to_owned(),
+        domain: String::from("GATEWAY"),
+    };
+    let simple = ClientIdentity {
+        method: ClientAuthMethod::Simple,
+        name: String::from("CN=Gateway"),
+        domain: String::new(),
+    };
+    let mut expected = Vec::new();
+    for _ in 0..3 {
+        expected.extend([ntlm_identity("operator"), ntlm_identity("viewer"), simple.clone()]);
+    }
+    expected.push(ntlm_identity("intruder"));
+    assert_eq!(*mapper.0.lock().unwrap(), expected);
 }
