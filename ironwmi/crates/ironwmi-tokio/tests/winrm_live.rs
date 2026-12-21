@@ -862,10 +862,19 @@ async fn end_point_hash_over_https() {
             .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
             .with_no_client_auth(),
     ));
-    let credentials = Credentials::new(user, password).with_package(AuthPackage::Ntlm);
     let base = Target::https(&server);
-    // The certificate's thumbprint, as a gateway token pins it.
-    let connect = async |hash: Option<Vec<u8>>| {
+
+    /// Connects over TLS that the test runs; `hash`: `None` for no binding, empty for the certificate's
+    /// SHA-256 thumbprint (as a gateway token pins it), or this hash.
+    async fn connect(
+        connector: &tokio_rustls::TlsConnector,
+        base: &Target,
+        credentials: &Credentials,
+        hash: Option<Vec<u8>>,
+        kdc: &mut impl ironwmi_winrm::KdcSender,
+    ) -> ironwmi_winrm::Result<
+        ironwmi_winrm::WinRmClient<TokioIo<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>>,
+    > {
         let tcp = tokio::net::TcpStream::connect((base.server.as_str(), base.port))
             .await
             .expect("TCP");
@@ -875,22 +884,56 @@ async fn end_point_hash_over_https() {
         let thumbprint = picky::hash::HashAlgorithm::SHA2_256.digest(&certificate);
         let mut target = base.clone();
         target.end_point_hash = hash.map(|hash| if hash.is_empty() { thumbprint } else { hash });
-        ironwmi_winrm::WinRmClient::connect(TokioIo(tls), &target, &credentials, "root\\cimv2", &mut NoKdc).await
-    };
-
-    let unbound = Box::pin(connect(None)).await;
-    let wrong = Box::pin(connect(Some(vec![0x55; 32]))).await;
-    if strict {
-        assert!(unbound.is_err(), "a Strict server refuses a client without a binding");
-        assert!(wrong.is_err(), "a Strict server refuses a wrong binding");
+        ironwmi_winrm::WinRmClient::connect(TokioIo(tls), &target, credentials, "root\\cimv2", kdc).await
     }
-    let mut client = Box::pin(connect(Some(Vec::new())))
-        .await
-        .expect("bound with the thumbprint");
-    let os = client
-        .query("SELECT * FROM Win32_OperatingSystem")
-        .await
-        .expect("query");
-    assert!(os[0].text("Caption").expect("Caption").contains("Windows"));
-    client.close().await.expect("close");
+
+    // NTLM, then Kerberos through a KDC proxy when `IRONWMI_TEST_KDC_PROXY` and `IRONWMI_TEST_KDC_PROXY_CA`
+    // give one.
+    let ntlm = Credentials::new(user.clone(), password.clone()).with_package(AuthPackage::Ntlm);
+    let mut packages = vec![(ntlm, None)];
+    if let (Ok(proxy), Ok(ca)) = (
+        std::env::var("IRONWMI_TEST_KDC_PROXY"),
+        std::env::var("IRONWMI_TEST_KDC_PROXY_CA"),
+    ) {
+        let network = ironwmi_tokio::KdcProxyConfig {
+            ca_certificate: Some(std::fs::read(ca).expect("CA certificate")),
+            ..ironwmi_tokio::KdcProxyConfig::default()
+        }
+        .network_client();
+        let kerberos = Credentials::new(user, password)
+            .with_package(AuthPackage::Kerberos)
+            .with_kdc_url(proxy);
+        packages.push((kerberos, Some(network)));
+    }
+    for (credentials, network) in &packages {
+        let package = credentials.package;
+        let attempt = async |hash: Option<Vec<u8>>| match network {
+            Some(network) => {
+                let mut kdc = ironwmi_winrm::Blocking(network.as_ref());
+                Box::pin(connect(&connector, &base, credentials, hash, &mut kdc)).await
+            }
+            None => Box::pin(connect(&connector, &base, credentials, hash, &mut NoKdc)).await,
+        };
+        let unbound = attempt(None).await;
+        let wrong = attempt(Some(vec![0x55; 32])).await;
+        if strict {
+            assert!(
+                unbound.is_err(),
+                "a Strict server refuses {package:?} without a binding"
+            );
+            assert!(
+                wrong.is_err(),
+                "a Strict server refuses {package:?} with a wrong binding"
+            );
+        }
+        let mut client = attempt(Some(Vec::new()))
+            .await
+            .unwrap_or_else(|e| panic!("{package:?} bound with the thumbprint: {e}"));
+        let os = client
+            .query("SELECT * FROM Win32_OperatingSystem")
+            .await
+            .expect("query");
+        assert!(os[0].text("Caption").expect("Caption").contains("Windows"));
+        client.close().await.expect("close");
+    }
 }

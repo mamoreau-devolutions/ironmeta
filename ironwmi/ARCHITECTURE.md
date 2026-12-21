@@ -221,7 +221,7 @@ client never sees the certificate, so `Target::end_point_hash` gives the binding
 `tls-server-end-point` hash, which for a certificate signed with SHA-256, SHA-1 or MD5 is its SHA-256
 thumbprint, the `cert_thumb256` the gateway token pins. A certificate signed with SHA-384 or SHA-512 needs that
 hash, which the thumbprint cannot give. Without it, a server whose `CbtHardeningLevel` is `Strict` refuses the
-authentication; tested live against Windows set to `Strict`.
+authentication; tested live against Windows set to `Strict`, with NTLM and with Kerberos through a KDC proxy.
 
 - `ironwmi-winrm` is a second WinRM client, generic over a `futures` `AsyncRead + AsyncWrite` stream that the
   caller opens. Nothing in it spawns, sleeps or blocks; timeouts and reconnection are the caller's. Its
