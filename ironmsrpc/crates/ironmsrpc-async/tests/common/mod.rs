@@ -282,7 +282,9 @@ pub(crate) async fn start_gateway(
     let shared = Arc::clone(&stats);
     tokio::spawn(async move {
         loop {
-            let (stream, _) = listener.accept().await.unwrap();
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
             let stats = Arc::clone(&shared);
             tokio::spawn(async move {
                 let _ = serve(stream, target, chunk, &stats).await;

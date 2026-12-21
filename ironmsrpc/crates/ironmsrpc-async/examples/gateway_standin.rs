@@ -7,8 +7,10 @@
 //! ```
 //!
 //! The server knows the user `EXAMPLE\alice` (`Passw0rd!`, NTLM) and an echo interface,
-//! `12345678-9abc-def0-0102-030405060708` version 1.0 (opnum 0 returns its stub), whose port its endpoint mapper
-//! names. RPC over HTTP is on a second port.
+//! `12345678-9abc-def0-0102-030405060708` version 1.0 (opnum 0 returns its stub, opnum 1 the client's name), whose
+//! port its endpoint mapper names. RPC over HTTP is on a second port. With `IRONMSRPC_TEST_SERVICE_SPN`,
+//! `IRONMSRPC_TEST_SERVICE_ACCOUNT` (`account@REALM`) and `IRONMSRPC_TEST_SERVICE_PASSWORD` it accepts Kerberos
+//! tickets for that SPN too.
 
 #![allow(clippy::unwrap_used, clippy::print_stdout, clippy::indexing_slicing)]
 
@@ -25,7 +27,9 @@ use common::start_gateway;
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::{SyntaxId, status};
 use ironmsrpc_server::epm::{Endpoint, EndpointMapper};
-use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
+use ironmsrpc_server::{
+    CallInfo, ConnectionConfig, KerberosService, Server, Service, Services, SspiAuthenticator, User,
+};
 use tokio::net::TcpListener;
 
 const ECHO: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
@@ -37,16 +41,29 @@ impl Service for Echo {
         ECHO
     }
 
-    fn call(&self, _call: &CallInfo<'_>, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+    fn call(&self, call: &CallInfo<'_>, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
         match opnum {
             0 => Ok(stub.to_vec()),
+            1 => Ok(call.client.unwrap_or_default().as_bytes().to_vec()),
             _ => Err(status::NCA_S_OP_RNG_ERROR),
         }
     }
 }
 
 fn config() -> ConnectionConfig {
-    let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
+    let mut authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    if let (Some(spn), Some(account), Some(password)) = (
+        var("IRONMSRPC_TEST_SERVICE_SPN"),
+        var("IRONMSRPC_TEST_SERVICE_ACCOUNT"),
+        var("IRONMSRPC_TEST_SERVICE_PASSWORD"),
+    ) {
+        let (account, realm) = account
+            .split_once('@')
+            .expect("IRONMSRPC_TEST_SERVICE_ACCOUNT is account@REALM");
+        let service = KerberosService::with_password(&spn, realm, account, &password).unwrap();
+        authenticator = authenticator.with_kerberos(service);
+    }
     ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator))
 }
 

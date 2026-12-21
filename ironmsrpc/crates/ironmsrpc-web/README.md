@@ -41,4 +41,8 @@ CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
     cargo test -p ironmsrpc-web --target wasm32-unknown-unknown
 ```
 
-Without the variables the tests return at once.
+Without the variables the tests return at once. With a service account for the stand-in (`IRONMSRPC_TEST_SERVICE_*`, see
+`gateway_standin.rs`) and `IRONMSRPC_TEST_KDC_PROXY`, `IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD`, a third test
+binds with Kerberos, raw and through SPNEGO, its tickets fetched from the KDC proxy; `NODE_EXTRA_CA_CERTS` must
+name the proxy's root in PEM if it is not publicly trusted. The tests define `CloseEvent` when Node.js lacks it
+(22 does): gloo-net dispatches one when a WebSocket is dropped.

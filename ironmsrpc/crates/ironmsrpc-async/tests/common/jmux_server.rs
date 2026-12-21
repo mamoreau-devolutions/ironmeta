@@ -31,7 +31,9 @@ pub(crate) async fn start_jmux_server() -> (SocketAddr, Arc<JmuxStats>) {
     let shared = Arc::clone(&stats);
     tokio::spawn(async move {
         loop {
-            let (stream, _) = listener.accept().await.unwrap();
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
             tokio::spawn(serve_jmux(stream, Arc::clone(&shared)));
         }
     });

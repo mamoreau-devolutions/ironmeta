@@ -7,10 +7,13 @@
 //!     cargo test -p ironmsrpc-web --target wasm32-unknown-unknown
 //! ```
 //!
-//! Without the variables the tests return at once.
+//! Without the variables the tests return at once. The Kerberos test also needs the stand-in to hold a service key
+//! (`IRONMSRPC_TEST_SERVICE_*`, see the example), and in Node.js `IRONMSRPC_TEST_KDC_PROXY`, `IRONMSRPC_TEST_USER`,
+//! `IRONMSRPC_TEST_PASSWORD`, `IRONMSRPC_TEST_SERVICE_SPN`, with the KDC proxy's root in `NODE_EXTRA_CA_CERTS`
+//! (PEM) since `fetch` checks its certificate as a browser would.
 
 #![cfg(target_arch = "wasm32")]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ironmsrpc_web::{ConnectOptions, JmuxConnection, RpcSession};
 use wasm_bindgen::JsValue;
@@ -19,8 +22,24 @@ use wasm_bindgen_test::wasm_bindgen_test;
 const ECHO: &str = "12345678-9abc-def0-0102-030405060708:1.0";
 const EPM: &str = "e1af8308-5d1f-11c9-91a4-08002b14a0fa:3.0";
 
+/// Node.js 22 has no global `CloseEvent`, which gloo-net's WebSocket dispatches when it is dropped so that its
+/// close listener goes away before its closure is freed; without it, the socket's real close event later calls
+/// the freed closure and Node.js exits. Browsers have it.
+fn close_event_shim() {
+    let shim = js_sys::Function::new_no_args(
+        "if (typeof globalThis.CloseEvent === 'undefined') { \
+           globalThis.CloseEvent = class CloseEvent extends Event { \
+             constructor(type, init = {}) { super(type, init); \
+               this.code = init.code ?? 0; this.reason = init.reason ?? ''; this.wasClean = init.wasClean ?? false; } \
+           }; \
+         }",
+    );
+    shim.call0(&JsValue::UNDEFINED).unwrap();
+}
+
 /// `process.env[name]`, in Node.js.
 fn env(name: &str) -> Option<String> {
+    close_event_shim();
     let global = js_sys::global();
     let process = js_sys::Reflect::get(&global, &JsValue::from_str("process")).ok()?;
     let env = js_sys::Reflect::get(&process, &JsValue::from_str("env")).ok()?;
@@ -85,4 +104,36 @@ async fn through_jet_jmux() {
     let big = pattern(200_000);
     assert_eq!(http.call(ECHO.to_owned(), 0, big.clone()).await.unwrap(), big);
     http.close().await.unwrap();
+}
+
+/// Kerberos in WebAssembly: sspi's generator suspends at each KDC request, which `fetch` sends to the KDC proxy;
+/// the ticket is for the stand-in server's service. Raw Kerberos and SPNEGO.
+#[wasm_bindgen_test]
+async fn kerberos_through_a_kdc_proxy() {
+    let (Some(url), Some(kdc_proxy), Some(user), Some(password), Some(spn)) = (
+        env("IRONMSRPC_WEB_TEST_FWD"),
+        env("IRONMSRPC_TEST_KDC_PROXY"),
+        env("IRONMSRPC_TEST_USER"),
+        env("IRONMSRPC_TEST_PASSWORD"),
+        env("IRONMSRPC_TEST_SERVICE_SPN"),
+    ) else {
+        return;
+    };
+    for package in ["kerberos", "negotiate"] {
+        let options = ConnectOptions::new()
+            .add_interface(ECHO.to_owned())
+            .credentials(user.clone(), password.clone())
+            .package(package.to_owned())
+            .kdc_proxy_url(kdc_proxy.clone())
+            .spn(spn.clone());
+        let mut session = RpcSession::connect(url.clone(), options)
+            .await
+            .unwrap_or_else(|e| panic!("{package} bind: {e:?}"));
+        let whoami = session.call(ECHO.to_owned(), 1, Vec::new()).await.unwrap();
+        let whoami = String::from_utf8(whoami).unwrap();
+        assert!(whoami.contains('@'), "{package}: a Kerberos principal, not {whoami:?}");
+        let big = pattern(50_000);
+        assert_eq!(session.call(ECHO.to_owned(), 0, big.clone()).await.unwrap(), big);
+        session.close().await.unwrap();
+    }
 }
