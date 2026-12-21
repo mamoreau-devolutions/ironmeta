@@ -40,7 +40,8 @@ ironwmi (meta) ──► ironwmi-tokio ──► ironwmi-connector ──► iro
   returned OBJREF (the objects share the connection of the login). It releases the login object after
   `NTLMLogin`, the enumerator after its last page, and `IWbemServices` in `close`. Enumerations query
 `IWbemFetchSmartEnum` on the enumerator and page through `IWbemWCOSmartEnum` when the server offers it,
-falling back to `IEnumWbemClassObject::Next`. Semisynchronous calls return a `PendingCall` wrapping the
+falling back to `IEnumWbemClassObject::Next`; `QueryResults::{reset, skip, try_clone}` call the enumerator's
+`Reset`, `Skip` and `Clone` (which WMI refuses on forward-only enumerations). Semisynchronous calls return a `PendingCall` wrapping the
 `IWbemCallResult`. `WinRmClient` (feature `winrm`) is the WS-Management
   transport (see WinRM below).
 
@@ -187,7 +188,12 @@ Those interfaces are declared to the `DcomServer`, or clients could not alter th
 are built as WMIO from the repository: typed by the CIM-XML class when there is one (methods carry their
 `__PARAMETERS` signatures, so `call_method` works), strings otherwise; input objects go back through
 `ironwmi_wsman::Value::from_cim_in`. WQL, associations, keys, method handlers and events are the WinRM side's.
-There is no `IWbemFetchSmartEnum`: clients fall back to `IEnumWbemClassObject::Next`.
+Every enumerator also implements `IWbemFetchSmartEnum`: its `IWbemWCOSmartEnum` shares the enumerator's
+position and encodes pages with `ironwmi_pdu::ObjectArrayEncoder` (each class whole once, then instances
+without it). Enumerations keep their objects, so `Skip`, and `Reset` and `Clone` when not forward-only, are
+positions in that list. `PutClass` turns the WMIO class back into CIM-XML (types, keys, `CIMTYPE` classes of
+references and embedded objects, method parameters with `In` / `Out`) for `Repository::add_class`, and
+`DeleteClass` removes the class, its subclasses and their instances.
 
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
 

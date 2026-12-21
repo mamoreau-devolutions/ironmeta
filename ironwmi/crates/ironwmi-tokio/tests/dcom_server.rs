@@ -5,9 +5,9 @@ use ironwmi_tokio::connector::Poll;
 
 use ironwmi_server::wsman::{Instance, Value};
 use ironwmi_server::{Repository, ServerConfig, WmiDcomServer};
-use ironwmi_tokio::connector::{Login, NotificationQuery, PutInstance};
+use ironwmi_tokio::connector::{Login, NotificationQuery, PutClass, PutInstance, Query};
 use ironwmi_tokio::pdu::{WbemStatus, flags};
-use ironwmi_tokio::wmio::CimValue;
+use ironwmi_tokio::wmio::{CimBaseType, CimType, CimValue, ClassType, ObjectBlock};
 use ironwmi_tokio::{AuthPackage, Credentials, DcomClient, WmiClient};
 
 const NAMESPACE: &str = "root\\cimv2";
@@ -24,6 +24,18 @@ const PROCESS_CLASS: &str = r#"<CLASS NAME="Win32_Process" SUPERCLASS="CIM_Proce
 <QUALIFIER NAME="Static" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER>
 <PARAMETER NAME="CommandLine" TYPE="string"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
 <PARAMETER NAME="ProcessId" TYPE="uint32"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+</METHOD>
+</CLASS>"#;
+
+const LINK_CLASS: &str = r#"<CLASS NAME="Test_Link">
+<PROPERTY NAME="Id" TYPE="string"><QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PROPERTY>
+<PROPERTY.REFERENCE NAME="Target" REFERENCECLASS="Win32_Process"></PROPERTY.REFERENCE>
+<PROPERTY NAME="Snapshot" TYPE="string"><QUALIFIER NAME="EmbeddedInstance" TYPE="string"><VALUE>Win32_Process</VALUE></QUALIFIER></PROPERTY>
+<PROPERTY.ARRAY NAME="Tags" TYPE="string"></PROPERTY.ARRAY>
+<METHOD NAME="Run" TYPE="uint32">
+<PARAMETER NAME="Argument" TYPE="string"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+<PARAMETER NAME="Count" TYPE="uint32"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+<PARAMETER NAME="Result" TYPE="string"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
 </METHOD>
 </CLASS>"#;
 
@@ -46,6 +58,7 @@ fn repository() -> Repository {
     repository
         .add_class(NAMESPACE, PROCESS_CLASS)
         .expect("class definition");
+    repository.add_class(NAMESPACE, LINK_CLASS).expect("class definition");
     repository.set_keys(NAMESPACE, "Win32_Environment", &["Name", "UserName"]);
     repository.add(
         "root\\cimv2\\security",
@@ -355,4 +368,202 @@ async fn wrong_password() {
     WmiClient::connect_with(dcom, Login::new(NAMESPACE))
         .await
         .expect_err("refused");
+}
+
+fn names(page: &ironwmi_tokio::connector::Page) -> Vec<String> {
+    page.objects
+        .iter()
+        .filter_map(|o| o.object.as_instance()?.get("Name")?.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The network-optimized enumerator, and the standard one, page the same results.
+#[tokio::test]
+async fn smart_and_standard_enumerators() {
+    let server = server().await;
+    let mut client = connect(&server, NAMESPACE).await.expect("login");
+    let query = Query::new("SELECT Name FROM Win32_Process");
+    let mut smart = client.exec_query(&query, 10).await.expect("query");
+    assert!(smart.is_smart());
+    let mut smart_names = Vec::new();
+    while let Some(page) = smart.next_page().await.expect("page") {
+        smart_names.extend(names(&page));
+    }
+    client.set_smart_enum(false);
+    let mut standard = client.exec_query(&query, 10).await.expect("query");
+    assert!(!standard.is_smart());
+    let mut standard_names = Vec::new();
+    while let Some(page) = standard.next_page().await.expect("page") {
+        standard_names.extend(names(&page));
+    }
+    assert_eq!(smart_names.len(), 25);
+    assert_eq!(smart_names, standard_names);
+    client.close().await.expect("close");
+    assert_eq!(server.live_objects(), 0, "{:?}", server.stats());
+}
+
+/// `Reset`, `Skip` and `Clone`, refused on a forward-only enumerator.
+#[tokio::test]
+async fn reset_skip_and_clone() {
+    let server = server().await;
+    let client = connect(&server, NAMESPACE).await.expect("login");
+    let rewindable = Query {
+        flags: flags::RETURN_IMMEDIATELY,
+        ..Query::new("SELECT Name FROM Win32_Process")
+    };
+    for smart in [true, false] {
+        let mut client = connect(&server, NAMESPACE).await.expect("login");
+        client.set_smart_enum(smart);
+        let mut results = client.exec_query(&rewindable, 5).await.expect("query");
+        assert_eq!(results.is_smart(), smart);
+        let first = results.next_page().await.unwrap().unwrap();
+        assert_eq!(names(&first), ["p0.exe", "p1.exe", "p2.exe", "p3.exe", "p4.exe"]);
+        assert_eq!(results.skip(3, 0).await.expect("skip"), WbemStatus::WBEM_S_NO_ERROR);
+        let mut copy = results.try_clone().await.expect("clone");
+        assert_eq!(names(&results.next_page().await.unwrap().unwrap())[0], "p8.exe");
+        // The copy is at the position of the clone, and pages on its own.
+        assert_eq!(names(&copy.next_page().await.unwrap().unwrap())[0], "p8.exe");
+        copy.close().await.expect("close the copy");
+        results.reset().await.expect("reset");
+        assert_eq!(names(&results.next_page().await.unwrap().unwrap()), names(&first));
+        assert_eq!(results.skip(100, 0).await.expect("skip"), WbemStatus::WBEM_S_FALSE);
+        assert!(results.next_page().await.unwrap().unwrap().objects.is_empty());
+        client.close().await.expect("close");
+    }
+
+    let mut forward = client
+        .exec_query(&Query::new("SELECT Name FROM Win32_Process"), 5)
+        .await
+        .expect("query");
+    let error = forward.reset().await.expect_err("forward-only");
+    assert_eq!(error.status(), Some(WbemStatus::WBEM_E_INVALID_OPERATION));
+    let error = forward.try_clone().await.expect_err("forward-only");
+    assert_eq!(error.status(), Some(WbemStatus::WBEM_E_INVALID_OPERATION));
+    assert_eq!(forward.skip(2, 0).await.expect("skip"), WbemStatus::WBEM_S_NO_ERROR);
+    assert_eq!(names(&forward.next_page().await.unwrap().unwrap())[0], "p2.exe");
+    forward.close().await.expect("close");
+    client.close().await.expect("close");
+    assert_eq!(server.live_objects(), 0, "{:?}", server.stats());
+}
+
+/// A property: name, type and `CIMTYPE` qualifier.
+type PropertyShape = (String, CimType, Option<CimValue>);
+/// A method: name, input and output parameter names.
+type MethodShape = (String, Vec<String>, Vec<String>);
+
+/// The shape of a class: its properties and its methods' parameters.
+fn shape(class: &ClassType) -> (Vec<PropertyShape>, Vec<MethodShape>) {
+    let mut properties: Vec<_> = class
+        .current
+        .class
+        .properties
+        .iter()
+        .map(|p| {
+            let cim_type = p
+                .qualifiers
+                .iter()
+                .find(|q| q.name == "CIMTYPE")
+                .map(|q| q.value.clone());
+            (p.name.clone(), p.cim_type, cim_type)
+        })
+        .collect();
+    properties.sort_by(|a, b| a.0.cmp(&b.0));
+    let names = |block: &Option<ObjectBlock>| -> Vec<String> {
+        let mut names: Vec<String> = block
+            .as_ref()
+            .and_then(ObjectBlock::as_class)
+            .map(|c| c.current.class.properties.iter().map(|p| p.name.clone()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    let methods = class
+        .current
+        .methods
+        .iter()
+        .map(|m| (m.name.clone(), names(&m.input), names(&m.output)))
+        .collect();
+    (properties, methods)
+}
+
+fn renamed(class: &ClassType, name: &str, superclass: Option<&str>) -> ClassType {
+    let mut block = ObjectBlock::class(class.clone());
+    block.clear_encodings();
+    let mut class = block.as_class().expect("a class").clone();
+    class.current.class.name = Some(name.to_owned());
+    class.current.class.derivation = superclass.map(str::to_owned).into_iter().collect();
+    class
+}
+
+/// `PutClass` stores a class that reads back the same, `DeleteClass` removes it with its subclasses and
+/// their instances.
+#[tokio::test]
+async fn put_and_delete_classes() {
+    let server = server().await;
+    let client = connect(&server, NAMESPACE).await.expect("login");
+    let link = client.get_class("Test_Link").await.expect("class");
+    let (properties, methods) = shape(&link);
+    assert!(properties.contains(&(
+        "Target".into(),
+        CimBaseType::Reference.into(),
+        Some(CimValue::String("ref:Win32_Process".into()))
+    )));
+    assert!(properties.contains(&(
+        "Snapshot".into(),
+        CimBaseType::Object.into(),
+        Some(CimValue::String("object:Win32_Process".into()))
+    )));
+    assert_eq!(
+        methods,
+        [(
+            "Run".to_owned(),
+            vec!["Argument".to_owned(), "Count".to_owned()],
+            vec!["Count".to_owned(), "Result".to_owned(), "ReturnValue".to_owned()]
+        )]
+    );
+
+    let put = |class, flags| PutClass {
+        flags,
+        ..PutClass::new(class)
+    };
+    let copy = renamed(&link, "Test_Copy", None);
+    client
+        .put_class(&put(copy.clone(), flags::CREATE_ONLY))
+        .await
+        .expect("create the class");
+    let stored = client.get_class("Test_Copy").await.expect("the new class");
+    assert_eq!(stored.name(), Some("Test_Copy"));
+    assert_eq!(shape(&stored), shape(&link));
+    let error = client
+        .put_class(&put(copy.clone(), flags::CREATE_ONLY))
+        .await
+        .expect_err("exists");
+    assert_eq!(error.status(), Some(WbemStatus::WBEM_E_ALREADY_EXISTS));
+    let error = client
+        .put_class(&put(renamed(&link, "Test_Missing", None), flags::UPDATE_ONLY))
+        .await
+        .expect_err("missing");
+    assert_eq!(error.status(), Some(WbemStatus::WBEM_E_NOT_FOUND));
+
+    // A subclass with an instance, removed with its superclass.
+    client
+        .put_class(&put(
+            renamed(&link, "Test_Child", Some("Test_Copy")),
+            flags::CREATE_OR_UPDATE,
+        ))
+        .await
+        .expect("subclass");
+    let mut child = client.get_class("Test_Child").await.expect("subclass").spawn_instance();
+    child.set("Id", CimValue::String("c1".into())).unwrap();
+    client.put_instance(&PutInstance::new(child)).await.expect("instance");
+    assert_eq!(client.instances("Test_Child").await.expect("instances").len(), 1);
+    client.delete_class("Test_Copy").await.expect("delete");
+    for class in ["Test_Copy", "Test_Child"] {
+        let error = client.get_class(class).await.expect_err("deleted");
+        assert_eq!(error.status(), Some(WbemStatus::WBEM_E_NOT_FOUND));
+    }
+    assert!(client.instances("Test_Child").await.expect("instances").is_empty());
+    let error = client.delete_class("Test_Copy").await.expect_err("deleted");
+    assert_eq!(error.status(), Some(WbemStatus::WBEM_E_NOT_FOUND));
+    assert!(client.get_class("Test_Link").await.is_ok());
 }

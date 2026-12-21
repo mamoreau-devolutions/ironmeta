@@ -5,11 +5,14 @@
 //! - `IWbemServices`: `OpenNamespace` (a child namespace), `GetObject` (an instance by path, or a class),
 //!   `ExecQuery` (the WQL of the WinRM side, `ASSOCIATORS OF` / `REFERENCES OF`, and `__NAMESPACE`),
 //!   `CreateInstanceEnum`, `CreateClassEnum`, `ExecMethod` (the repository's method handlers), `PutInstance`
-//!   (with `WBEM_FLAG_CREATE_ONLY` / `WBEM_FLAG_UPDATE_ONLY`), `DeleteInstance`, and
-//!   `ExecNotificationQuery` (the events of [`Repository::raise_event`]); `WBEM_FLAG_RETURN_IMMEDIATELY` returns
-//!   an `IWbemCallResult`;
-//! - `IEnumWbemClassObject::Next`, which answers at once (`WBEM_S_TIMEDOUT` for an event enumerator with no
-//!   event). There is no `IWbemFetchSmartEnum`: clients fall back to `Next`.
+//!   (with `WBEM_FLAG_CREATE_ONLY` / `WBEM_FLAG_UPDATE_ONLY`), `DeleteInstance`, `PutClass` (stored as
+//!   CIM-XML), `DeleteClass` (with subclasses and instances), and `ExecNotificationQuery` (the events of
+//!   [`Repository::raise_event`]); `WBEM_FLAG_RETURN_IMMEDIATELY` returns an `IWbemCallResult`;
+//! - `IEnumWbemClassObject`: `Next`, which answers at once (`WBEM_S_TIMEDOUT` for an event enumerator with no
+//!   event), `Skip`, and `Reset` and `Clone` unless the enumeration is forward-only; `NextAsync` is not
+//!   supported;
+//! - `IWbemFetchSmartEnum` on every enumerator, whose `IWbemWCOSmartEnum` pages the same results as
+//!   ObjectArrays, each class sent once.
 //!
 //! Objects are typed by the CIM-XML classes of the repository ([`Repository::add_class`]): property types, keys
 //! and method signatures. Without a class, properties are strings (date-times and references keep their type)
@@ -28,8 +31,9 @@ use ironmsrpc_pdu::status;
 use ironmsrpc_server::dcom::{ComClass, ComObject, DcomServer, DcomStats};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, SspiAuthenticator};
 use ironwmi_pdu::{
-    Bstr, CLSID_WBEM_LEVEL1_LOGIN, IID_IENUM_WBEM_CLASS_OBJECT, IID_IWBEM_CALL_RESULT, IID_IWBEM_LEVEL1_LOGIN,
-    IID_IWBEM_SERVICES, WbemStatus, class_object_from_interface, class_object_interface, flags,
+    Bstr, CLSID_WBEM_LEVEL1_LOGIN, IID_IENUM_WBEM_CLASS_OBJECT, IID_IWBEM_CALL_RESULT, IID_IWBEM_FETCH_SMART_ENUM,
+    IID_IWBEM_LEVEL1_LOGIN, IID_IWBEM_SERVICES, IID_IWBEM_WCO_SMART_ENUM, ObjectArrayEncoder, WbemStatus,
+    class_object_from_interface, class_object_interface, flags,
 };
 use ironwmi_wmio::{
     CimBaseType, CimType, CimValue, ClassAndMethods, ClassPart, ClassType, Decoration, Encoding, EncodingUnit,
@@ -48,6 +52,8 @@ const SERVER_NAME: &str = "IRONWMI";
 mod opnum {
     pub(super) const OPEN_NAMESPACE: u16 = 3;
     pub(super) const GET_OBJECT: u16 = 6;
+    pub(super) const PUT_CLASS: u16 = 8;
+    pub(super) const DELETE_CLASS: u16 = 10;
     pub(super) const CREATE_CLASS_ENUM: u16 = 12;
     pub(super) const PUT_INSTANCE: u16 = 14;
     pub(super) const DELETE_INSTANCE: u16 = 16;
@@ -137,7 +143,13 @@ impl Drop for WmiDcomServer {
 /// The DCOM side of a WMI test server, to add to an [`ironmsrpc_server::Server`] of the caller's (its
 /// [`DcomServer::services`]); call [`DcomServer::set_endpoint`] with the server's address.
 pub fn wmi_dcom_server(repository: Arc<Mutex<Repository>>) -> Arc<DcomServer> {
-    let interfaces = vec![IID_IWBEM_SERVICES, IID_IENUM_WBEM_CLASS_OBJECT, IID_IWBEM_CALL_RESULT];
+    let interfaces = vec![
+        IID_IWBEM_SERVICES,
+        IID_IENUM_WBEM_CLASS_OBJECT,
+        IID_IWBEM_FETCH_SMART_ENUM,
+        IID_IWBEM_WCO_SMART_ENUM,
+        IID_IWBEM_CALL_RESULT,
+    ];
     DcomServer::new_cyclic(interfaces, move |dcom| {
         let context = Context {
             dcom: Weak::clone(dcom),
@@ -164,8 +176,13 @@ impl Context {
     }
 
     fn export(&self, object: Arc<dyn ComObject>, iid: Uuid) -> Result<MInterfacePointer, u32> {
+        self.export_as(object, vec![iid], iid)
+    }
+
+    /// Exports `object`, which implements `iids`, as `iid`.
+    fn export_as(&self, object: Arc<dyn ComObject>, iids: Vec<Uuid>, iid: Uuid) -> Result<MInterfacePointer, u32> {
         let dcom = self.dcom.upgrade().ok_or(status::RPC_X_BAD_STUB_DATA)?;
-        let objref: ObjRef = dcom.export(object, vec![iid], iid)?;
+        let objref: ObjRef = dcom.export(object, iids, iid)?;
         Ok(MInterfacePointer::from_objref(&objref))
     }
 
@@ -179,12 +196,15 @@ impl Context {
         )
     }
 
-    fn enumerator(&self, source: Source) -> Result<MInterfacePointer, u32> {
-        self.export(
+    /// An `IEnumWbemClassObject` (and its `IWbemFetchSmartEnum`) over `source`.
+    fn enumerator(&self, source: Source, flags: i32) -> Result<MInterfacePointer, u32> {
+        self.export_as(
             Arc::new(Enumerator {
                 context: self.clone(),
-                source: Mutex::new(source),
+                source: Arc::new(Mutex::new(source)),
+                forward_only: flags & flags::FORWARD_ONLY != 0,
             }),
+            vec![IID_IENUM_WBEM_CLASS_OBJECT, IID_IWBEM_FETCH_SMART_ENUM],
             IID_IENUM_WBEM_CLASS_OBJECT,
         )
     }
@@ -317,15 +337,23 @@ impl ComObject for Services {
                 let result = self.exec_method(&path, &method, input.as_ref());
                 self.object_response(results, flags, wants_object, wants_result, result)?;
             }
-            opnum::PUT_INSTANCE | opnum::DELETE_INSTANCE => {
-                let result = if opnum == opnum::PUT_INSTANCE {
-                    let instance: Option<MInterfacePointer> = params.read_value().map_err(bad)?;
+            opnum::PUT_INSTANCE | opnum::DELETE_INSTANCE | opnum::PUT_CLASS | opnum::DELETE_CLASS => {
+                let result = if matches!(opnum, opnum::PUT_INSTANCE | opnum::PUT_CLASS) {
+                    let object: Option<MInterfacePointer> = params.read_value().map_err(bad)?;
                     let flags = header(params)?;
-                    (self.put_instance(instance.as_ref(), flags), flags)
+                    if opnum == opnum::PUT_INSTANCE {
+                        (self.put_instance(object.as_ref(), flags), flags)
+                    } else {
+                        (self.put_class(object.as_ref(), flags), flags)
+                    }
                 } else {
                     let path = text(params)?;
                     let flags = header(params)?;
-                    (self.delete_instance(&path), flags)
+                    if opnum == opnum::DELETE_INSTANCE {
+                        (self.delete_instance(&path), flags)
+                    } else {
+                        (self.delete_class(&path), flags)
+                    }
                 };
                 let (result, flags) = result;
                 let wants_result = in_out(params)?;
@@ -342,34 +370,31 @@ impl ComObject for Services {
             | opnum::CREATE_CLASS_ENUM
             | opnum::EXEC_QUERY
             | opnum::EXEC_NOTIFICATION_QUERY => {
-                let result = match opnum {
+                let (result, flags) = match opnum {
                     opnum::CREATE_INSTANCE_ENUM => {
                         let class = text(params)?;
-                        header(params)?;
-                        Ok(self.instances(&class))
+                        (Ok(self.instances(&class)), header(params)?)
                     }
                     opnum::CREATE_CLASS_ENUM => {
                         let superclass = text(params)?;
-                        header(params)?;
-                        Ok(self.classes(&superclass))
+                        (Ok(self.classes(&superclass)), header(params)?)
                     }
                     _ => {
                         let language = text(params)?;
                         let query = text(params)?;
-                        header(params)?;
-                        if language.eq_ignore_ascii_case("WQL") {
-                            if opnum == opnum::EXEC_QUERY {
-                                self.query(&query).map(Source::Objects)
-                            } else {
-                                self.notification_query(&query)
-                            }
-                        } else {
+                        let flags = header(params)?;
+                        let result = if !language.eq_ignore_ascii_case("WQL") {
                             Err(wbem(WbemStatus::WBEM_E_INVALID_QUERY_TYPE))
-                        }
+                        } else if opnum == opnum::EXEC_QUERY {
+                            self.query(&query).map(Source::objects)
+                        } else {
+                            self.notification_query(&query)
+                        };
+                        (result, flags)
                     }
                 };
                 let (pointer, hresult) = match result {
-                    Ok(source) => (Some(self.context.enumerator(source)?), 0),
+                    Ok(source) => (Some(self.context.enumerator(source, flags)?), 0),
                     Err(e) => (None, e),
                 };
                 results.write_value(&pointer).map_err(bad)?;
@@ -442,7 +467,7 @@ impl Services {
 
     fn instances(&self, class: &str) -> Source {
         let repository = self.context.repository();
-        Source::Objects(
+        Source::objects::<Vec<_>>(
             repository
                 .instances(&self.namespace, class)
                 .map(|instance| self.instance_unit(&repository, instance))
@@ -460,7 +485,7 @@ impl Services {
                     .as_deref()
                     .is_some_and(|parent| parent.eq_ignore_ascii_case(superclass))
         };
-        Source::Objects(
+        Source::objects::<Vec<_>>(
             repository
                 .classes_in(&self.namespace)
                 .filter_map(schema_of)
@@ -553,6 +578,37 @@ impl Services {
         Ok(output_parameters(schema.as_ref(), &output).map(|o| self.decorate(ObjectBlock::instance(o))))
     }
 
+    /// `PutClass`: stores the class as CIM-XML, as [`Repository::add_class`] takes it.
+    fn put_class(&self, pointer: Option<&MInterfacePointer>, flags: i32) -> WbemResult<()> {
+        let invalid = wbem(WbemStatus::WBEM_E_INVALID_PARAMETER);
+        let unit = class_object_from_interface(pointer.ok_or(invalid)?).map_err(|_| invalid)?;
+        let class = unit.object.as_class().ok_or(invalid)?;
+        let name = class
+            .current
+            .class
+            .name
+            .clone()
+            .ok_or(wbem(WbemStatus::WBEM_E_INVALID_CLASS))?;
+        let mut repository = self.context.repository();
+        match repository.class(&self.namespace, &name) {
+            Some(_) if flags & flags::CREATE_ONLY != 0 => return Err(wbem(WbemStatus::WBEM_E_ALREADY_EXISTS)),
+            None if flags & flags::UPDATE_ONLY != 0 => return Err(wbem(WbemStatus::WBEM_E_NOT_FOUND)),
+            _ => {}
+        }
+        repository
+            .add_class(&self.namespace, &class_to_cim_xml(class))
+            .map_err(|_| wbem(WbemStatus::WBEM_E_INVALID_CLASS))
+    }
+
+    /// `DeleteClass`: the class, its subclasses and their instances.
+    fn delete_class(&self, class: &str) -> WbemResult<()> {
+        if self.context.repository().remove_class(&self.namespace, class) {
+            Ok(())
+        } else {
+            Err(wbem(WbemStatus::WBEM_E_NOT_FOUND))
+        }
+    }
+
     fn put_instance(&self, pointer: Option<&MInterfacePointer>, flags: i32) -> WbemResult<()> {
         let invalid = wbem(WbemStatus::WBEM_E_INVALID_PARAMETER);
         let unit = class_object_from_interface(pointer.ok_or(invalid)?).map_err(|_| invalid)?;
@@ -619,82 +675,56 @@ fn find<'a>(repository: &'a Repository, namespace: &str, path: &str) -> WbemResu
 }
 
 /// What an enumerator returns.
+#[derive(Clone)]
 enum Source {
-    /// The results of a query or enumeration, in order.
-    Objects(VecDeque<EncodingUnit>),
+    /// The results of a query or enumeration, and the position of the next one.
+    Objects {
+        objects: Vec<EncodingUnit>,
+        position: usize,
+    },
     /// The events of the namespace its query selects, as they are raised.
     Events { namespace: String, query: wql::Query },
 }
 
-/// `IEnumWbemClassObject`, forward-only.
-struct Enumerator {
-    context: Context,
-    source: Mutex<Source>,
-}
-
-impl ComObject for Enumerator {
-    fn call(
-        &self,
-        _call: &CallInfo<'_>,
-        iid: Uuid,
-        opnum: u16,
-        params: &mut NdrDecoder<'_>,
-        results: &mut NdrEncoder,
-    ) -> Result<(), u32> {
-        if iid != IID_IENUM_WBEM_CLASS_OBJECT {
-            return Err(status::NCA_S_OP_RNG_ERROR);
-        }
-        match opnum {
-            // Reset: the enumerators are forward-only.
-            ironwmi_pdu::OPNUM_ENUM_RESET => {
-                results.write_u32(wbem(WbemStatus::WBEM_E_INVALID_OPERATION));
-                Ok(())
-            }
-            ironwmi_pdu::OPNUM_ENUM_NEXT => {
-                let _timeout = params.read_i32().map_err(bad)?;
-                let count = params.read_u32().map_err(bad)? as usize;
-                let mut source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
-                let (objects, events) = match &mut *source {
-                    Source::Objects(objects) => {
-                        let n = count.min(objects.len());
-                        (objects.drain(..n).collect::<Vec<_>>(), false)
-                    }
-                    Source::Events { namespace, query } => (self.events(namespace, query, count), true),
-                };
-                drop(source);
-                let items = objects
-                    .iter()
-                    .map(|object| class_object_interface(object).map(Some))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(bad)?;
-                let returned = u32::try_from(items.len()).map_err(bad)?;
-                let status = if items.len() == count {
-                    WbemStatus::WBEM_S_NO_ERROR
-                } else if events {
-                    WbemStatus::WBEM_S_TIMEDOUT
-                } else {
-                    WbemStatus::WBEM_S_FALSE
-                };
-                results
-                    .write_value(&ConformantVaryingArray {
-                        max_count: count,
-                        offset: 0,
-                        items,
-                    })
-                    .map_err(bad)?;
-                results.write_u32(returned);
-                results.write_u32(wbem(status));
-                Ok(())
-            }
-            _ => Err(status::NCA_S_OP_RNG_ERROR),
+impl Source {
+    fn objects<T: Into<Vec<EncodingUnit>>>(objects: T) -> Self {
+        Self::Objects {
+            objects: objects.into(),
+            position: 0,
         }
     }
 }
 
-impl Enumerator {
+/// The objects of a page of `Next` (or of `Skip`), and its status.
+struct Taken {
+    objects: Vec<EncodingUnit>,
+    status: WbemStatus,
+}
+
+impl Context {
+    /// Takes up to `count` objects of `source`: `WBEM_S_FALSE` when its results end first, `WBEM_S_TIMEDOUT`
+    /// when there are not as many events (the enumerator does not wait for more).
+    fn take(&self, source: &mut Source, count: usize) -> Taken {
+        let (objects, short) = match source {
+            Source::Objects { objects, position } => {
+                let end = position.saturating_add(count).min(objects.len());
+                let taken = objects[(*position).min(end)..end].to_vec();
+                *position = end;
+                (taken, WbemStatus::WBEM_S_FALSE)
+            }
+            Source::Events { namespace, query } => (self.events(namespace, query, count), WbemStatus::WBEM_S_TIMEDOUT),
+        };
+        let status = if objects.len() == count {
+            WbemStatus::WBEM_S_NO_ERROR
+        } else {
+            short
+        };
+        Taken { objects, status }
+    }
+
     /// Takes up to `count` pending events of `namespace` that `query` selects.
     fn events(&self, namespace: &str, query: &wql::Query, count: usize) -> Vec<EncodingUnit> {
-        let mut repository = self.context.repository();
+        let mut repository = self.repository();
         let pending = repository.events.entry(normalize(namespace)).or_default();
         let mut selected = Vec::new();
         let mut i = 0;
@@ -715,6 +745,154 @@ impl Enumerator {
                 )))
             })
             .collect()
+    }
+}
+
+/// `IEnumWbemClassObject` and `IWbemFetchSmartEnum`. A forward-only enumerator (`WBEM_FLAG_FORWARD_ONLY`)
+/// refuses `Reset` and `Clone`, as do event enumerators.
+struct Enumerator {
+    context: Context,
+    /// Shared with the `IWbemWCOSmartEnum` of the enumerator, which pages the same results.
+    source: Arc<Mutex<Source>>,
+    forward_only: bool,
+}
+
+fn lock(source: &Mutex<Source>) -> MutexGuard<'_, Source> {
+    source.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Enumerator {
+    /// Whether `Reset` and `Clone` are allowed.
+    fn rewindable(&self) -> bool {
+        !self.forward_only && matches!(*lock(&self.source), Source::Objects { .. })
+    }
+}
+
+impl ComObject for Enumerator {
+    fn call(
+        &self,
+        _call: &CallInfo<'_>,
+        iid: Uuid,
+        opnum: u16,
+        params: &mut NdrDecoder<'_>,
+        results: &mut NdrEncoder,
+    ) -> Result<(), u32> {
+        if iid == IID_IWBEM_FETCH_SMART_ENUM {
+            if opnum != ironwmi_pdu::OPNUM_GET_SMART_ENUM {
+                return Err(status::NCA_S_OP_RNG_ERROR);
+            }
+            let smart = SmartEnum {
+                context: self.context.clone(),
+                source: Arc::clone(&self.source),
+                encoder: Mutex::default(),
+            };
+            let pointer = self.context.export(Arc::new(smart), IID_IWBEM_WCO_SMART_ENUM)?;
+            results.write_value(&Some(pointer)).map_err(bad)?;
+            results.write_u32(0);
+            return Ok(());
+        }
+        if iid != IID_IENUM_WBEM_CLASS_OBJECT {
+            return Err(status::NCA_S_OP_RNG_ERROR);
+        }
+        let invalid = wbem(WbemStatus::WBEM_E_INVALID_OPERATION);
+        match opnum {
+            ironwmi_pdu::OPNUM_ENUM_RESET => {
+                let status = if self.rewindable() {
+                    if let Source::Objects { position, .. } = &mut *lock(&self.source) {
+                        *position = 0;
+                    }
+                    0
+                } else {
+                    invalid
+                };
+                results.write_u32(status);
+            }
+            ironwmi_pdu::OPNUM_ENUM_NEXT => {
+                let _timeout = params.read_i32().map_err(bad)?;
+                let count = params.read_u32().map_err(bad)? as usize;
+                let Taken { objects, status } = self.context.take(&mut lock(&self.source), count);
+                let items = objects
+                    .iter()
+                    .map(|object| class_object_interface(object).map(Some))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(bad)?;
+                let returned = u32::try_from(items.len()).map_err(bad)?;
+                results
+                    .write_value(&ConformantVaryingArray {
+                        max_count: count,
+                        offset: 0,
+                        items,
+                    })
+                    .map_err(bad)?;
+                results.write_u32(returned);
+                results.write_u32(wbem(status));
+            }
+            // NextAsync delivers to an IWbemObjectSink of the client, which this server does not call back.
+            ironwmi_pdu::OPNUM_ENUM_NEXT_ASYNC => results.write_u32(wbem(WbemStatus::WBEM_E_NOT_SUPPORTED)),
+            ironwmi_pdu::OPNUM_ENUM_CLONE => {
+                let (pointer, status) = if self.rewindable() {
+                    let copy = Enumerator {
+                        context: self.context.clone(),
+                        source: Arc::new(Mutex::new(lock(&self.source).clone())),
+                        forward_only: false,
+                    };
+                    let iids = vec![IID_IENUM_WBEM_CLASS_OBJECT, IID_IWBEM_FETCH_SMART_ENUM];
+                    let pointer = self
+                        .context
+                        .export_as(Arc::new(copy), iids, IID_IENUM_WBEM_CLASS_OBJECT)?;
+                    (Some(pointer), 0)
+                } else {
+                    (None, invalid)
+                };
+                results.write_value(&pointer).map_err(bad)?;
+                results.write_u32(status);
+            }
+            ironwmi_pdu::OPNUM_ENUM_SKIP => {
+                let _timeout = params.read_i32().map_err(bad)?;
+                let count = params.read_u32().map_err(bad)? as usize;
+                let Taken { status, .. } = self.context.take(&mut lock(&self.source), count);
+                results.write_u32(wbem(status));
+            }
+            _ => return Err(status::NCA_S_OP_RNG_ERROR),
+        }
+        Ok(())
+    }
+}
+
+/// `IWbemWCOSmartEnum`: the results of its enumerator as ObjectArrays, each class sent once.
+struct SmartEnum {
+    context: Context,
+    source: Arc<Mutex<Source>>,
+    encoder: Mutex<ObjectArrayEncoder>,
+}
+
+impl ComObject for SmartEnum {
+    fn call(
+        &self,
+        _call: &CallInfo<'_>,
+        iid: Uuid,
+        opnum: u16,
+        params: &mut NdrDecoder<'_>,
+        results: &mut NdrEncoder,
+    ) -> Result<(), u32> {
+        if iid != IID_IWBEM_WCO_SMART_ENUM || opnum != ironwmi_pdu::OPNUM_SMART_ENUM_NEXT {
+            return Err(status::NCA_S_OP_RNG_ERROR);
+        }
+        let _proxy_guid: Uuid = params.read_value().map_err(bad)?;
+        let _timeout = params.read_i32().map_err(bad)?;
+        let count = params.read_u32().map_err(bad)? as usize;
+        let Taken { objects, status } = self.context.take(&mut lock(&self.source), count);
+        let buffer = if objects.is_empty() {
+            None
+        } else {
+            let mut encoder = self.encoder.lock().unwrap_or_else(PoisonError::into_inner);
+            Some(encoder.encode(&objects).map_err(bad)?)
+        };
+        results.write_u32(u32::try_from(objects.len()).map_err(bad)?);
+        results.write_u32(u32::try_from(buffer.as_ref().map_or(0, Vec::len)).map_err(bad)?);
+        results.write_value(&buffer).map_err(bad)?;
+        results.write_u32(wbem(status));
+        Ok(())
     }
 }
 
@@ -855,6 +1033,17 @@ fn parameters_class(properties: Vec<(String, CimType, Vec<Qualifier>)>) -> Optio
     }))
 }
 
+/// The `CIMTYPE` qualifier naming the class of a reference (`ref:Class`) or embedded object (`object:Class`).
+fn cim_type_qualifier(property: &PropertySchema) -> Option<Qualifier> {
+    let class = property.class.as_deref()?;
+    let kind = match property_type(property).base {
+        CimBaseType::Reference => "ref",
+        CimBaseType::Object => "object",
+        _ => return None,
+    };
+    Some(qualifier("CIMTYPE", CimValue::String(format!("{kind}:{class}"))))
+}
+
 fn input_signature(method: &ironwmi_wsman::MethodSchema) -> Vec<(String, CimType, Vec<Qualifier>)> {
     method
         .parameters
@@ -866,10 +1055,13 @@ fn input_signature(method: &ironwmi_wsman::MethodSchema) -> Vec<(String, CimType
             (
                 p.name.clone(),
                 property_type(p),
-                vec![
+                [
                     qualifier("ID", CimValue::Sint32(id)),
                     qualifier("In", CimValue::Boolean(true)),
-                ],
+                ]
+                .into_iter()
+                .chain(cim_type_qualifier(p))
+                .collect(),
             )
         })
         .collect()
@@ -882,13 +1074,10 @@ fn output_signature(method: &ironwmi_wsman::MethodSchema) -> Vec<(String, CimTyp
         .map(|ty| ("ReturnValue".to_owned(), ty, out()))
         .into_iter()
         .collect();
-    properties.extend(
-        method
-            .parameters
-            .iter()
-            .filter(|p| p.output)
-            .map(|p| (p.name.clone(), property_type(p), out())),
-    );
+    properties.extend(method.parameters.iter().filter(|p| p.output).map(|p| {
+        let qualifiers = out().into_iter().chain(cim_type_qualifier(p)).collect();
+        (p.name.clone(), property_type(p), qualifiers)
+    }));
     properties
 }
 
@@ -898,11 +1087,8 @@ fn class_from_schema(schema: &ClassSchema) -> ClassType {
         .properties
         .iter()
         .map(|p| {
-            let qualifiers = if p.key {
-                vec![qualifier("key", CimValue::Boolean(true))]
-            } else {
-                Vec::new()
-            };
+            let key = p.key.then(|| qualifier("key", CimValue::Boolean(true)));
+            let qualifiers = key.into_iter().chain(cim_type_qualifier(p)).collect();
             (p.name.clone(), property_type(p), qualifiers)
         })
         .collect();
@@ -1072,6 +1258,138 @@ fn output_parameters(method: Option<&ironwmi_wsman::MethodSchema>, output: &Inst
         }
     }
     Some(parameters)
+}
+
+/// The CIM-XML name of a CIM type.
+fn type_name(base: CimBaseType) -> &'static str {
+    match base {
+        CimBaseType::Sint8 => "sint8",
+        CimBaseType::Uint8 => "uint8",
+        CimBaseType::Sint16 => "sint16",
+        CimBaseType::Uint16 => "uint16",
+        CimBaseType::Sint32 => "sint32",
+        CimBaseType::Uint32 => "uint32",
+        CimBaseType::Sint64 => "sint64",
+        CimBaseType::Uint64 => "uint64",
+        CimBaseType::Real32 => "real32",
+        CimBaseType::Real64 => "real64",
+        CimBaseType::Boolean => "boolean",
+        CimBaseType::Char16 => "char16",
+        CimBaseType::DateTime => "datetime",
+        CimBaseType::Reference => "reference",
+        CimBaseType::String | CimBaseType::Object => "string",
+    }
+}
+
+fn find_qualifier<'a>(qualifiers: &'a [Qualifier], name: &str) -> Option<&'a CimValue> {
+    qualifiers
+        .iter()
+        .find(|q| q.name.eq_ignore_ascii_case(name))
+        .map(|q| &q.value)
+}
+
+fn is_set(qualifiers: &[Qualifier], name: &str) -> bool {
+    !matches!(find_qualifier(qualifiers, name), None | Some(CimValue::Boolean(false)))
+}
+
+fn true_qualifier(name: &str) -> String {
+    format!(r#"<QUALIFIER NAME="{name}" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER>"#)
+}
+
+/// A property or parameter as CIM-XML (`element` is `PROPERTY` or `PARAMETER`), with `extra` qualifiers.
+fn property_xml(element: &str, property: &Property, extra: &[&str]) -> String {
+    let name = ironwmi_wsman::xml::escape(&property.name);
+    // `CIMTYPE` names the class of a reference (`ref:Class`) or of an embedded object (`object:Class`).
+    let class = match find_qualifier(&property.qualifiers, "CIMTYPE") {
+        Some(CimValue::String(cim_type)) => cim_type.split_once(':').map(|(_, class)| class.to_owned()),
+        _ => None,
+    };
+    let mut qualifiers: String = extra.iter().map(|q| true_qualifier(q)).collect();
+    if is_set(&property.qualifiers, "key") {
+        qualifiers.push_str(&true_qualifier("key"));
+    }
+    let ty = property.cim_type;
+    let (tag, attributes) = if ty.base == CimBaseType::Reference {
+        let tag = if ty.array { "REFARRAY" } else { "REFERENCE" };
+        let class = class.map(|c| format!(r#" REFERENCECLASS="{}""#, ironwmi_wsman::xml::escape(&c)));
+        (format!("{element}.{tag}"), class.unwrap_or_default())
+    } else {
+        if ty.base == CimBaseType::Object {
+            qualifiers.push_str(&match &class {
+                Some(class) => format!(
+                    r#"<QUALIFIER NAME="EmbeddedInstance" TYPE="string"><VALUE>{}</VALUE></QUALIFIER>"#,
+                    ironwmi_wsman::xml::escape(class)
+                ),
+                None => true_qualifier("EmbeddedObject"),
+            });
+        }
+        let tag = if ty.array {
+            format!("{element}.ARRAY")
+        } else {
+            element.to_owned()
+        };
+        let attribute = if element == "PARAMETER" { "PARAMTYPE" } else { "TYPE" };
+        (tag, format!(r#" {attribute}="{}""#, type_name(ty.base)))
+    };
+    format!(r#"<{tag} NAME="{name}"{attributes}>{qualifiers}</{tag}>"#)
+}
+
+fn signature(block: Option<&ObjectBlock>) -> Vec<Property> {
+    let mut properties = block
+        .and_then(ObjectBlock::as_class)
+        .map(|class| class.current.class.properties.clone())
+        .unwrap_or_default();
+    properties.sort_by_key(|p| p.declaration_order);
+    properties
+}
+
+/// A WMIO class as the CIM-XML `<CLASS>` element that [`Repository::add_class`] takes.
+fn class_to_cim_xml(class: &ClassType) -> String {
+    let part = &class.current.class;
+    let name = ironwmi_wsman::xml::escape(part.name.as_deref().unwrap_or_default());
+    let superclass = part
+        .derivation
+        .first()
+        .map(|s| format!(r#" SUPERCLASS="{}""#, ironwmi_wsman::xml::escape(s)))
+        .unwrap_or_default();
+    let mut xml = format!(r#"<CLASS NAME="{name}"{superclass}>"#);
+    let mut properties: Vec<&Property> = part.properties.iter().collect();
+    properties.sort_by_key(|p| p.declaration_order);
+    for property in properties {
+        xml.push_str(&property_xml("PROPERTY", property, &[]));
+    }
+    for method in &class.current.methods {
+        let output = signature(method.output.as_ref());
+        let return_type = output
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case("ReturnValue"))
+            .map(|p| format!(r#" TYPE="{}""#, type_name(p.cim_type.base)))
+            .unwrap_or_default();
+        xml.push_str(&format!(
+            r#"<METHOD NAME="{}"{return_type}>"#,
+            ironwmi_wsman::xml::escape(&method.name)
+        ));
+        if is_set(&method.qualifiers, "static") {
+            xml.push_str(&true_qualifier("Static"));
+        }
+        let input = signature(method.input.as_ref());
+        for parameter in &input {
+            let out = output.iter().any(|o| o.name.eq_ignore_ascii_case(&parameter.name));
+            let qualifiers: &[&str] = if out { &["In", "Out"] } else { &["In"] };
+            xml.push_str(&property_xml("PARAMETER", parameter, qualifiers));
+        }
+        for parameter in &output {
+            if parameter.name.eq_ignore_ascii_case("ReturnValue")
+                || input.iter().any(|i| i.name.eq_ignore_ascii_case(&parameter.name))
+            {
+                continue;
+            }
+            xml.push_str(&property_xml("PARAMETER", parameter, &["Out"]));
+        }
+        xml.push_str("</METHOD>");
+    }
+    xml.push_str("</CLASS>");
+    xml
 }
 
 #[cfg(test)]

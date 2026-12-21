@@ -50,6 +50,24 @@ pub fn enum_next_request(orpc_this: &OrpcThis, timeout: i32, count: u32) -> Enco
     })
 }
 
+/// The stub of `IEnumWbemClassObject::Reset` (the enumeration restarts) or `Clone` (a copy of the enumerator
+/// at the same position; the response is an [`InterfaceResponse`]): no parameters.
+pub fn enum_reset_request(orpc_this: &OrpcThis) -> EncodeResult<Vec<u8>> {
+    orpc_request(orpc_this, |_| Ok(()))
+}
+
+/// The stub of `IEnumWbemClassObject::Skip`: passes over `count` objects, waiting at most `timeout`
+/// milliseconds; the response is a status ([`decode_status`]), `WBEM_S_FALSE` when fewer remained.
+pub fn enum_skip_request(orpc_this: &OrpcThis, timeout: i32, count: u32) -> EncodeResult<Vec<u8>> {
+    enum_next_request(orpc_this, timeout, count)
+}
+
+/// The response of a call that returns only an HRESULT (`Reset`, `Skip`).
+pub fn decode_status(stub: &[u8]) -> DecodeResult<WbemStatus> {
+    let mut response = OrpcResponse::decode(stub)?;
+    Ok(WbemStatus(response.decoder.read_u32()?))
+}
+
 /// The response of a call that returns one interface pointer and an HRESULT: `NTLMLogin` (`IWbemServices`)
 /// or `ExecQuery` (`IEnumWbemClassObject`).
 #[derive(Debug, Clone, PartialEq, Eq)]

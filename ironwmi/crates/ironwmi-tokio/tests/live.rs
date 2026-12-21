@@ -212,6 +212,49 @@ async fn smart_enumeration() {
     client.close().await.expect("close");
 }
 
+/// `Reset`, `Skip` and `Clone` on an enumeration that is not forward-only, through both enumerators; refused
+/// on a forward-only one.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_skip_and_clone() {
+    use ironwmi_tokio::connector::{Page, Query};
+    use ironwmi_tokio::pdu::{WbemStatus, flags};
+
+    let Some(mut client) = connect().await else { return };
+    fn names(page: &Page) -> Vec<String> {
+        page.instances()
+            .filter_map(|s| s.get("Name").and_then(CimValue::as_str).map(str::to_owned))
+            .collect()
+    }
+    let rewindable = Query {
+        flags: flags::RETURN_IMMEDIATELY,
+        ..Query::new("SELECT Name FROM Win32_Service")
+    };
+    for smart in [true, false] {
+        client.set_smart_enum(smart);
+        let mut results = client.exec_query(&rewindable, 5).await.expect("query");
+        assert_eq!(results.is_smart(), smart);
+        let first = names(&results.next_page().await.expect("page").expect("a page"));
+        assert_eq!(first.len(), 5);
+        assert_eq!(results.skip(3, -1).await.expect("skip"), WbemStatus::WBEM_S_NO_ERROR);
+        let mut copy = results.try_clone().await.expect("clone");
+        let next = names(&results.next_page().await.expect("page").expect("a page"));
+        assert_eq!(names(&copy.next_page().await.expect("page").expect("a page")), next);
+        copy.close().await.expect("close the copy");
+        results.reset().await.expect("reset");
+        assert_eq!(names(&results.next_page().await.expect("page").expect("a page")), first);
+        results.close().await.expect("close");
+    }
+    let mut forward = client
+        .exec_query(&Query::new("SELECT Name FROM Win32_Service"), 5)
+        .await
+        .expect("query");
+    let error = forward.reset().await.expect_err("forward-only");
+    assert!(error.status().is_some_and(|s| s.is_error()), "{error:?}");
+    assert!(forward.try_clone().await.is_err());
+    forward.close().await.expect("close");
+    client.close().await.expect("close");
+}
+
 const HKEY_LOCAL_MACHINE: u32 = 0x8000_0002;
 
 async fn registry(client: &WmiClient, method: &str, key: &str) -> ironwmi_tokio::wmio::InstanceType {

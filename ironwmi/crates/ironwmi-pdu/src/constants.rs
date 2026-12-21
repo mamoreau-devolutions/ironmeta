@@ -113,6 +113,12 @@ pub const OPNUM_SMART_ENUM_NEXT: u16 = 3;
 pub const OPNUM_ENUM_RESET: u16 = 3;
 /// `IEnumWbemClassObject::Next` ([MS-WMI] 3.1.4.4.2).
 pub const OPNUM_ENUM_NEXT: u16 = 4;
+/// `IEnumWbemClassObject::NextAsync` ([MS-WMI] 3.1.4.4.3).
+pub const OPNUM_ENUM_NEXT_ASYNC: u16 = 5;
+/// `IEnumWbemClassObject::Clone` ([MS-WMI] 3.1.4.4.4).
+pub const OPNUM_ENUM_CLONE: u16 = 6;
+/// `IEnumWbemClassObject::Skip` ([MS-WMI] 3.1.4.4.5).
+pub const OPNUM_ENUM_SKIP: u16 = 7;
 
 /// `WBEM_GENERIC_FLAG_TYPE` and `WBEM_QUERY_FLAG_TYPE` values ([MS-WMI] 2.2.6, 2.2.9).
 pub mod flags {

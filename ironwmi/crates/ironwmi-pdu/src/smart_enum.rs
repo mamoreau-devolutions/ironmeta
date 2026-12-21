@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 
-use ironmsrpc_core::{DecodeError, DecodeResult, EncodeResult, Uuid};
+use ironmsrpc_core::{DecodeError, DecodeResult, EncodeError, EncodeResult, Uuid};
 use ironmsrpc_dcom::{OrpcResponse, OrpcThis, orpc_request};
 use ironwmi_wmio::{
-    ClassPart, Decode as _, Encoding, EncodingUnit, InstanceNoClass, InstanceType, ObjectBlock, ReadCursor,
+    ClassPart, Decode as _, Encoding, EncodingUnit, InstanceNoClass, InstanceType, ObjectBlock, ReadCursor, WriteBuf,
+    encode_vec,
 };
 
 use crate::status::WbemStatus;
@@ -172,6 +173,89 @@ impl ObjectArrayDecoder {
     }
 }
 
+/// Encodes ObjectArrays, the server side of [`ObjectArrayDecoder`]: the first instance of each class travels
+/// whole (`WBEMOBJECT_INSTANCE`, with the class ID it gives the class), later instances of that class without
+/// it (`WBEMOBJECT_INSTANCE_NOCLASS`). Use one encoder per enumeration and client.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectArrayEncoder {
+    classes: Vec<(ClassPart, [u8; 16])>,
+}
+
+fn encode_error(e: impl core::fmt::Display) -> EncodeError {
+    EncodeError::invalid_field(CTX, "object", e.to_string())
+}
+
+fn len32(n: usize) -> EncodeResult<[u8; 4]> {
+    u32::try_from(n)
+        .map(u32::to_le_bytes)
+        .map_err(|_| EncodeError::invalid_field(CTX, "size", "over 4 GiB"))
+}
+
+impl ObjectArrayEncoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// One ObjectArray holding `objects`, in order.
+    pub fn encode(&mut self, objects: &[EncodingUnit]) -> EncodeResult<Vec<u8>> {
+        let mut body = Vec::new();
+        for object in objects {
+            let (kind, class_id, data) = self.encode_object(&object.object)?;
+            // WBEM_DATAPACKET_OBJECT: dwSizeOfHeader, dwSizeOfData, bObjectType.
+            let mut packet = Vec::with_capacity(data.len() + 24);
+            packet.extend_from_slice(&(if class_id.is_some() { 24u32 } else { 8 }).to_le_bytes());
+            packet.extend_from_slice(&len32(data.len())?);
+            if let Some(id) = class_id {
+                packet.extend_from_slice(&id);
+            }
+            packet.extend_from_slice(&data);
+            body.extend_from_slice(&9u32.to_le_bytes());
+            body.extend_from_slice(&len32(packet.len())?);
+            body.push(kind);
+            body.extend_from_slice(&packet);
+        }
+        let mut out = Vec::with_capacity(body.len() + 46);
+        // WBEM_DATAPACKET_HEADER: byte ordering, signature, header and data sizes, flags, version 1, packet
+        // type 1 (ObjectArray).
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(SIGNATURE);
+        out.extend_from_slice(&26u32.to_le_bytes());
+        out.extend_from_slice(&len32(body.len() + 20)?);
+        out.extend_from_slice(&[0, 0, 0, 0, 1, 1]);
+        // WBEMDATA_SMARTENUM_NEXT: header and data sizes.
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&len32(body.len() + 12)?);
+        // WBEM_DATAPACKET_OBJECT_ARRAY: header and data sizes, object count.
+        out.extend_from_slice(&12u32.to_le_bytes());
+        out.extend_from_slice(&len32(body.len())?);
+        out.extend_from_slice(&len32(objects.len())?);
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    fn encode_object(&mut self, object: &ObjectBlock) -> EncodeResult<(u8, Option<[u8; 16]>, Vec<u8>)> {
+        let Encoding::Instance(instance) = &object.encoding else {
+            return Ok((OBJECT_CLASS, None, encode_vec(object).map_err(encode_error)?));
+        };
+        if let Some((_, id)) = self.classes.iter().find(|(class, _)| *class == instance.class) {
+            let mut data = WriteBuf::new();
+            InstanceNoClass {
+                flags: object.flags,
+                decoration: object.decoration.clone(),
+                instance: instance.instance.clone(),
+            }
+            .encode(&instance.class, &mut data)
+            .map_err(encode_error)?;
+            return Ok((OBJECT_INSTANCE_NOCLASS, Some(*id), data.as_slice().to_vec()));
+        }
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&(self.classes.len() as u64 + 1).to_le_bytes());
+        id[8..].copy_from_slice(b"IRONWMI\0");
+        self.classes.push((instance.class.clone(), id));
+        Ok((OBJECT_INSTANCE, Some(id), encode_vec(object).map_err(encode_error)?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,12 +309,28 @@ mod tests {
     }
 
     #[test]
+    fn encoder_round_trip() {
+        let mut encoder = ObjectArrayEncoder::new();
+        let mut decoder = ObjectArrayDecoder::new();
+        let objects = [EncodingUnit::from(instance("one")), EncodingUnit::from(instance("two"))];
+        let first = encoder.encode(&objects).unwrap();
+        assert_eq!(decoder.decode(&first).unwrap(), objects);
+        // The class travels once: the next array holds only instance parts.
+        let third = [EncodingUnit::from(instance("three"))];
+        let second = encoder.encode(&third).unwrap();
+        assert!(second.len() < first.len() / 2, "{} then {}", first.len(), second.len());
+        assert_eq!(decoder.decode(&second).unwrap(), third);
+        assert!(ObjectArrayDecoder::new().decode(&second).is_err());
+        assert_eq!(decoder.decode(&encoder.encode(&[]).unwrap()).unwrap(), []);
+    }
+
+    #[test]
     fn instances_without_class_across_arrays() {
         let id = [7; 16];
         let first = instance("one");
         let second = instance("two");
         let full = encode_vec(&ObjectBlock::instance(first.clone())).unwrap();
-        let mut no_class = ironwmi_wmio::WriteBuf::new();
+        let mut no_class = WriteBuf::new();
         InstanceNoClass {
             flags: ironwmi_wmio::ObjectFlags::INSTANCE,
             decoration: None,

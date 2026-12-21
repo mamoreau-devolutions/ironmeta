@@ -7,7 +7,7 @@ use ironwmi_connector::{
     CallResult, DeleteInstance, ExecMethod, GetObject, InstanceEnum, Login, Page, Poll, PutInstance, Query,
     QueryEnumeration, SmartEnumeration,
 };
-use ironwmi_connector::{ClassEnum, DeleteClass, NotificationQuery, OpenNamespace, PutClass};
+use ironwmi_connector::{ClassEnum, DeleteClass, EnumeratorControl, NotificationQuery, OpenNamespace, PutClass};
 use ironwmi_pdu::{
     CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_FETCH_SMART_ENUM, IID_IWBEM_LEVEL1_LOGIN, WbemContext, WbemStatus,
 };
@@ -543,6 +543,77 @@ impl QueryResults {
             self.close().await?;
         }
         result.map(Some)
+    }
+
+    /// The `IEnumWbemClassObject`, until the results end or are closed.
+    fn enumerator(&self) -> Result<&ComObject> {
+        self.enumerator
+            .as_ref()
+            .ok_or_else(|| Error::Wmi(ironwmi_connector::Error::Protocol("the enumeration is over".into())))
+    }
+
+    /// Restarts the results from the first object (`IEnumWbemClassObject::Reset`), before their end. A
+    /// forward-only enumeration (the default flags) refuses it with `WBEM_E_INVALID_OPERATION`.
+    pub async fn reset(&mut self) -> Result<()> {
+        let response = self
+            .enumerator()?
+            .call(
+                EnumeratorControl::RESET_OPNUM,
+                &EnumeratorControl::reset_request(&orpc_this())?,
+            )
+            .await?;
+        EnumeratorControl::reset_response(&response)?;
+        match &mut self.paging {
+            Paging::Standard(paging) => paging.restart(),
+            Paging::Smart(paging) => paging.restart(),
+        }
+        Ok(())
+    }
+
+    /// Passes over `count` objects (`IEnumWbemClassObject::Skip`), waiting at most `timeout` milliseconds:
+    /// `WBEM_S_FALSE` when fewer remained.
+    pub async fn skip(&mut self, count: u32, timeout: i32) -> Result<WbemStatus> {
+        let response = self
+            .enumerator()?
+            .call(
+                EnumeratorControl::SKIP_OPNUM,
+                &EnumeratorControl::skip_request(&orpc_this(), timeout, count)?,
+            )
+            .await?;
+        Ok(EnumeratorControl::skip_response(&response)?)
+    }
+
+    /// A copy of the results at the same position (`IEnumWbemClassObject::Clone`), paged on its own. A
+    /// forward-only enumeration refuses it.
+    pub async fn try_clone(&self) -> Result<Self> {
+        let enumerator = self.enumerator()?;
+        let response = enumerator
+            .call(
+                EnumeratorControl::CLONE_OPNUM,
+                &EnumeratorControl::clone_request(&orpc_this())?,
+            )
+            .await?;
+        let copy = enumerator
+            .unmarshal(&EnumeratorControl::clone_response(&response)?)
+            .await?;
+        let (smart, paging) = match &self.paging {
+            Paging::Standard(paging) => (None, Paging::Standard(QueryEnumeration::new(paging.batch_size()))),
+            Paging::Smart(paging) => match smart_enum(&copy).await {
+                Ok(smart) => (
+                    Some(smart),
+                    Paging::Smart(SmartEnumeration::new(new_cid(), paging.batch_size())),
+                ),
+                Err(error) => {
+                    tracing::debug!(%error, "no IWbemWCOSmartEnum on the copy, using IEnumWbemClassObject");
+                    (None, Paging::Standard(QueryEnumeration::new(paging.batch_size())))
+                }
+            },
+        };
+        Ok(Self {
+            enumerator: Some(copy),
+            smart,
+            paging,
+        })
     }
 
     /// Releases the enumerator before the end of the results.

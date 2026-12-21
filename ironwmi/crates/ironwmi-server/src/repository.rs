@@ -205,6 +205,38 @@ impl Repository {
         children
     }
 
+    /// Removes the class `class` of `namespace`, its subclasses and their instances; whether it was there.
+    pub(crate) fn remove_class(&mut self, namespace: &str, class: &str) -> bool {
+        if self.class(namespace, class).is_none() {
+            return false;
+        }
+        let mut doomed = vec![class.to_ascii_lowercase()];
+        let mut i = 0;
+        while let Some(parent) = doomed.get(i).cloned() {
+            let children: Vec<String> = self
+                .classes_in(namespace)
+                .filter_map(|xml| ironwmi_wsman::ClassSchema::from_element(&ironwmi_wsman::xml::parse(xml).ok()?).ok())
+                .filter(|schema| {
+                    schema
+                        .superclass
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&parent))
+                })
+                .map(|schema| schema.name.to_ascii_lowercase())
+                .collect();
+            doomed.extend(children.into_iter().filter(|c| !doomed.contains(c)).collect::<Vec<_>>());
+            i += 1;
+        }
+        for class in &doomed {
+            self.classes.remove(&class_key(namespace, class));
+            self.keys.remove(&class_key(namespace, class));
+            if let Some(instances) = self.instances.get_mut(&normalize(namespace)) {
+                instances.retain(|instance| !is_of(instance, class));
+            }
+        }
+        true
+    }
+
     /// The CIM-XML definitions of the classes of `namespace`.
     pub(crate) fn classes_in<'a>(&'a self, namespace: &str) -> impl Iterator<Item = &'a str> + 'a {
         let prefix = format!("{}:", normalize(namespace));

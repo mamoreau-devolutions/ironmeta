@@ -10,8 +10,11 @@ use ironwmi_pdu::{
 use ironwmi_wmio::{Encoding, EncodingUnit, InstanceType};
 
 use crate::error::{Error, Result, check};
-use ironwmi_pdu::OPNUM_EXEC_NOTIFICATION_QUERY;
 use ironwmi_pdu::WbemContext;
+use ironwmi_pdu::{
+    OPNUM_ENUM_CLONE, OPNUM_ENUM_RESET, OPNUM_ENUM_SKIP, OPNUM_EXEC_NOTIFICATION_QUERY, decode_status,
+    enum_reset_request, enum_skip_request,
+};
 
 /// A WQL query, run semisynchronously with a forward-only enumerator.
 #[derive(Debug, Clone, PartialEq)]
@@ -165,6 +168,11 @@ impl QueryEnumeration {
         self.done
     }
 
+    /// Pages again from the start, after `IEnumWbemClassObject::Reset`.
+    pub fn restart(&mut self) {
+        self.done = false;
+    }
+
     /// The stub of the next `Next` request; `None` once the enumeration is done.
     pub fn request(&self, orpc_this: &OrpcThis) -> Result<Option<Vec<u8>>> {
         if self.done {
@@ -186,6 +194,53 @@ impl QueryEnumeration {
             objects: response.objects,
             done,
         })
+    }
+}
+
+/// The other calls of an `IEnumWbemClassObject`: `Reset`, `Skip` and `Clone` ([MS-WMI] 3.1.4.4). A
+/// forward-only enumerator (the default flags of queries and enumerations) refuses `Reset` and `Clone`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnumeratorControl;
+
+impl EnumeratorControl {
+    pub const RESET_OPNUM: u16 = OPNUM_ENUM_RESET;
+    pub const SKIP_OPNUM: u16 = OPNUM_ENUM_SKIP;
+    pub const CLONE_OPNUM: u16 = OPNUM_ENUM_CLONE;
+
+    /// The stub of `Reset`; the response goes to [`EnumeratorControl::reset_response`].
+    pub fn reset_request(orpc_this: &OrpcThis) -> Result<Vec<u8>> {
+        Ok(enum_reset_request(orpc_this)?)
+    }
+
+    pub fn reset_response(stub: &[u8]) -> Result<()> {
+        check("IEnumWbemClassObject::Reset", decode_status(stub)?)
+    }
+
+    /// The stub of `Skip`: passes over `count` objects, waiting at most `timeout` milliseconds.
+    pub fn skip_request(orpc_this: &OrpcThis, timeout: i32, count: u32) -> Result<Vec<u8>> {
+        Ok(enum_skip_request(orpc_this, timeout, count)?)
+    }
+
+    /// The status of `Skip`: `WBEM_S_FALSE` when fewer objects than asked for remained, `WBEM_S_TIMEDOUT` when
+    /// the time ran out first.
+    pub fn skip_response(stub: &[u8]) -> Result<WbemStatus> {
+        let status = decode_status(stub)?;
+        check("IEnumWbemClassObject::Skip", status)?;
+        Ok(status)
+    }
+
+    /// The stub of `Clone`; the response goes to [`EnumeratorControl::clone_response`].
+    pub fn clone_request(orpc_this: &OrpcThis) -> Result<Vec<u8>> {
+        Ok(enum_reset_request(orpc_this)?)
+    }
+
+    /// The copy of the enumerator, at the same position; the caller owns its references.
+    pub fn clone_response(stub: &[u8]) -> Result<ObjRef> {
+        let response = InterfaceResponse::decode(stub)?;
+        check("IEnumWbemClassObject::Clone", response.status)?;
+        response
+            .interface
+            .ok_or_else(|| Error::Protocol("Clone succeeded without IEnumWbemClassObject".into()))
     }
 }
 
@@ -234,8 +289,19 @@ impl SmartEnumeration {
         self
     }
 
+    /// Objects asked for per page.
+    pub fn batch_size(&self) -> u32 {
+        self.batch_size
+    }
+
     pub fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// Pages again from the start, after `IEnumWbemClassObject::Reset`; the classes received so far are kept,
+    /// since the server does not send them again.
+    pub fn restart(&mut self) {
+        self.done = false;
     }
 
     /// The stub of `IWbemFetchSmartEnum::GetSmartEnum`.
