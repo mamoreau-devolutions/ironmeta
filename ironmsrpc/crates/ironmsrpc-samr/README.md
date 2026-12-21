@@ -26,4 +26,8 @@ for name in sam.enumerate_domains(&server).await? {
 }
 ```
 
+`READ_ONLY_OPNUMS` lists the `samr` methods that only read, for a gateway's policy (ironmsrpc-proxy's
+`Policy::allow_operations`): enumerations, lookups, queries and membership reads, without the writes, the
+password changes and `SamrValidatePassword`.
+
 [MS-SAMR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-samr/

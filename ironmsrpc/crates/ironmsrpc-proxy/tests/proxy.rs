@@ -162,7 +162,7 @@ async fn start_server_with(authenticator: Arc<SspiAuthenticator>) -> (SocketAddr
 }
 
 /// A relaying proxy to `server` (`host:port`) with `filter`: one outbound TCP connection per client connection.
-async fn start_relay(server: String, filter: TestFilter) -> SocketAddr {
+async fn start_relay<F: Filter + Clone + Send + 'static>(server: String, filter: F) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -1003,4 +1003,99 @@ async fn reoriginate_streams_outbound_failure() {
         status::ERROR_ACCESS_DENIED
     );
     rpc.close().await.unwrap();
+}
+
+/// A gateway's read-only policy for `samr` and `drsuapi` (the interface crates' `READ_ONLY_OPNUMS`), against
+/// Windows through a transparent relay, sealed end to end: the reads go through, a write and `IDL_DRSGetNCChanges`
+/// are denied by the proxy, the server never seeing them.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_read_only_samr_and_drsuapi() {
+    use ironmsrpc_drsr::{DRSUAPI, DrsClient, OPNUM_GET_NC_CHANGES};
+    use ironmsrpc_proxy::Policy;
+    use ironmsrpc_samr::{SAMR, SamClient, access};
+
+    let Some(server) = env("IRONMSRPC_TEST_SERVER") else {
+        return;
+    };
+    let (Some(user), Some(password)) = (env("IRONMSRPC_TEST_USER"), env("IRONMSRPC_TEST_PASSWORD")) else {
+        return;
+    };
+    let policy = Policy::new()
+        .allow_operations(SAMR, ironmsrpc_samr::READ_ONLY_OPNUMS.iter().copied())
+        .allow_operations(DRSUAPI, ironmsrpc_drsr::READ_ONLY_OPNUMS.iter().copied())
+        .require_auth_level(AuthLevel::PKT_PRIVACY);
+    let connect = async |interface: SyntaxId| {
+        let port = match epm::map_tcp(&server, interface).await {
+            Ok(port) => port,
+            Err(Error::EndpointNotFound) => return None,
+            Err(error) => panic!("ept_map: {error}"),
+        };
+        let proxy = start_relay(format!("{server}:{port}"), policy.clone()).await;
+        let config = BindConfig::new(vec![interface]).with_auth_level(AuthLevel::PKT_PRIVACY);
+        let binder = sspi_binder(config, &ntlm(&user, &password), &format!("host/{server}")).unwrap();
+        Some(
+            RpcClient::connect_tcp("127.0.0.1", proxy.port(), binder)
+                .await
+                .expect("bind through the proxy"),
+        )
+    };
+
+    if let Some(rpc) = connect(SAMR).await {
+        let sam = SamClient::new(rpc);
+        let handle = sam
+            .connect(
+                access::SAM_SERVER_CONNECT | access::SAM_SERVER_ENUMERATE_DOMAINS | access::SAM_SERVER_LOOKUP_DOMAIN,
+            )
+            .await
+            .expect("SamrConnect");
+        let domains = sam
+            .enumerate_domains(&handle)
+            .await
+            .expect("SamrEnumerateDomainsInSamServer");
+        let name = domains.iter().find(|d| *d != "Builtin").expect("the account domain");
+        let sid = sam
+            .lookup_domain(&handle, name)
+            .await
+            .expect("SamrLookupDomainInSamServer");
+        let domain = sam
+            .open_domain(
+                &handle,
+                &sid,
+                access::DOMAIN_LIST_ACCOUNTS | access::DOMAIN_LOOKUP | access::DOMAIN_CREATE_ALIAS,
+            )
+            .await
+            .expect("SamrOpenDomain");
+        assert!(
+            !sam.enumerate_users(&domain, 0)
+                .await
+                .expect("SamrEnumerateUsersInDomain")
+                .is_empty()
+        );
+        // A write: denied by the proxy, before the server could create anything. On a sealed association the
+        // denial ends the connection (the server's sequence numbers no longer match the client's).
+        let created = sam
+            .create_alias(&domain, "ironmsrpc-read-only-test", access::DELETE)
+            .await;
+        assert!(is_denied(&created), "{created:?}");
+        assert!(sam.close(&domain).await.is_err());
+    }
+
+    if let Some(rpc) = connect(DRSUAPI).await {
+        let drs = DrsClient::new(rpc);
+        let binding = drs.bind().await.expect("IDL_DRSBind");
+        let cracked = drs
+            .crack_names(
+                &binding,
+                ironmsrpc_drsr::name_format::NT4_ACCOUNT,
+                ironmsrpc_drsr::name_format::FQDN_1779,
+                &[&user],
+            )
+            .await
+            .expect("IDL_DRSCrackNames");
+        assert_eq!(cracked[0].status, ironmsrpc_drsr::name_error::NO_ERROR, "{cracked:?}");
+        drs.unbind(&binding).await.expect("IDL_DRSUnbind");
+        // Replication: denied whatever the stub (the server would answer a malformed one with a fault of its own).
+        let replicated = drs.rpc().call(&DRSUAPI, OPNUM_GET_NC_CHANGES, None, &[0; 32]).await;
+        assert!(is_denied(&replicated), "{replicated:?}");
+    }
 }

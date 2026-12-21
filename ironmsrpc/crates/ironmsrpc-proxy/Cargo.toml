@@ -31,6 +31,8 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 ironmsrpc-connector = { workspace = true }
+ironmsrpc-drsr = { workspace = true, features = ["tokio"] }
+ironmsrpc-samr = { workspace = true, features = ["tokio"] }
 ironmsrpc-server = { workspace = true, features = ["tokio"] }
 ironmsrpc-tokio = { workspace = true, features = ["kdc-proxy"] }
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "rt-multi-thread", "macros"] }

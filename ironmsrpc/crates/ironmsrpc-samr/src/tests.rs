@@ -278,3 +278,58 @@ fn group_member_requests() {
     let stub = remove_member_from_group_stub(NdrSyntax::Ndr20, &group, 1105).unwrap();
     assert_eq!(&stub[20..], &[0x51, 4, 0, 0]);
 }
+
+#[test]
+fn read_only_opnums() {
+    use crate::*;
+    // What this crate's reading methods call is allowed; what its writing methods call is not.
+    for opnum in [
+        OPNUM_CONNECT,
+        OPNUM_CLOSE_HANDLE,
+        OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER,
+        OPNUM_ENUMERATE_DOMAINS_IN_SAM_SERVER,
+        OPNUM_OPEN_DOMAIN,
+        OPNUM_ENUMERATE_GROUPS_IN_DOMAIN,
+        OPNUM_ENUMERATE_USERS_IN_DOMAIN,
+        OPNUM_ENUMERATE_ALIASES_IN_DOMAIN,
+        OPNUM_LOOKUP_NAMES_IN_DOMAIN,
+        OPNUM_LOOKUP_IDS_IN_DOMAIN,
+        OPNUM_OPEN_USER,
+        OPNUM_GET_GROUPS_FOR_USER,
+        OPNUM_GET_ALIAS_MEMBERSHIP,
+        OPNUM_OPEN_GROUP,
+        OPNUM_GET_MEMBERS_IN_GROUP,
+        OPNUM_OPEN_ALIAS,
+        OPNUM_GET_MEMBERS_IN_ALIAS,
+        OPNUM_QUERY_INFORMATION_USER2,
+        OPNUM_QUERY_INFORMATION_DOMAIN2,
+        OPNUM_QUERY_INFORMATION_GROUP,
+        OPNUM_QUERY_INFORMATION_ALIAS,
+    ] {
+        assert!(READ_ONLY_OPNUMS.contains(&opnum), "{opnum}");
+    }
+    for opnum in [
+        OPNUM_CREATE_USER2_IN_DOMAIN,
+        OPNUM_DELETE_USER,
+        OPNUM_CREATE_ALIAS_IN_DOMAIN,
+        OPNUM_DELETE_ALIAS,
+        OPNUM_ADD_MEMBER_TO_ALIAS,
+        OPNUM_REMOVE_MEMBER_FROM_ALIAS,
+        OPNUM_SET_INFORMATION_USER2,
+        OPNUM_SET_INFORMATION_ALIAS,
+        OPNUM_CREATE_GROUP_IN_DOMAIN,
+        OPNUM_ADD_MEMBER_TO_GROUP,
+        OPNUM_DELETE_GROUP,
+        OPNUM_REMOVE_MEMBER_FROM_GROUP,
+        // The password changes, SamrSetSecurityObject, SamrValidatePassword.
+        38,
+        54,
+        55,
+        73,
+        66,
+        2,
+        67,
+    ] {
+        assert!(!READ_ONLY_OPNUMS.contains(&opnum), "{opnum}");
+    }
+}

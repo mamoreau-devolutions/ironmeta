@@ -87,3 +87,41 @@ fn domain_controller_info() {
         assert!(dcs[0].is_pdc && dcs[0].is_gc);
     }
 }
+
+#[test]
+fn read_only_opnums() {
+    use crate::*;
+    for opnum in [
+        OPNUM_BIND,
+        OPNUM_UNBIND,
+        OPNUM_CRACK_NAMES,
+        OPNUM_DOMAIN_CONTROLLER_INFO,
+    ] {
+        assert!(READ_ONLY_OPNUMS.contains(&opnum), "{opnum}");
+    }
+    // Replication, its consistency check, what starts or changes it, and the writes.
+    for opnum in [
+        OPNUM_GET_NC_CHANGES,
+        23,
+        2,
+        4,
+        5,
+        6,
+        7,
+        10,
+        13,
+        14,
+        15,
+        17,
+        18,
+        20,
+        22,
+        25,
+        26,
+        27,
+        28,
+        29,
+    ] {
+        assert!(!READ_ONLY_OPNUMS.contains(&opnum), "{opnum}");
+    }
+}

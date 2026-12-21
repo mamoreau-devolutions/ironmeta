@@ -55,6 +55,56 @@ pub const OPNUM_ADD_MEMBER_TO_GROUP: u16 = 22;
 pub const OPNUM_DELETE_GROUP: u16 = 23;
 pub const OPNUM_REMOVE_MEMBER_FROM_GROUP: u16 = 24;
 
+/// The `samr` methods that only read ([MS-SAMR] 3.1.5): the connects, opens and `SamrCloseHandle`, the
+/// enumerations, lookups, queries (`SamrQuerySecurityObject` included) and membership reads, the display
+/// information, the password policy reads, `SamrRidToSid`, `SamrValidateComputerAccountReuseAttempt` and
+/// `SamrAccountIsDelegatedManagedServiceAccount`. For a gateway's policy (ironmsrpc-proxy's
+/// `Policy::allow_operations(SAMR, READ_ONLY_OPNUMS)`).
+///
+/// Left out: what creates, sets, adds, removes or deletes, every password change (`SamrChangePasswordUser`,
+/// `SamrOemChangePasswordUser2`, `SamrUnicodeChangePasswordUser2`, `SamrUnicodeChangePasswordUser4`,
+/// `SamrSetDSRMPassword`), and `SamrValidatePassword`, which would let a client test passwords against the
+/// policy.
+pub const READ_ONLY_OPNUMS: &[u16] = &[
+    0,  // SamrConnect
+    1,  // SamrCloseHandle
+    3,  // SamrQuerySecurityObject
+    5,  // SamrLookupDomainInSamServer
+    6,  // SamrEnumerateDomainsInSamServer
+    7,  // SamrOpenDomain
+    8,  // SamrQueryInformationDomain
+    11, // SamrEnumerateGroupsInDomain
+    13, // SamrEnumerateUsersInDomain
+    15, // SamrEnumerateAliasesInDomain
+    16, // SamrGetAliasMembership
+    17, // SamrLookupNamesInDomain
+    18, // SamrLookupIdsInDomain
+    19, // SamrOpenGroup
+    20, // SamrQueryInformationGroup
+    25, // SamrGetMembersInGroup
+    27, // SamrOpenAlias
+    28, // SamrQueryInformationAlias
+    33, // SamrGetMembersInAlias
+    34, // SamrOpenUser
+    36, // SamrQueryInformationUser
+    39, // SamrGetGroupsForUser
+    40, // SamrQueryDisplayInformation
+    41, // SamrGetDisplayEnumerationIndex
+    44, // SamrGetUserDomainPasswordInformation
+    46, // SamrQueryInformationDomain2
+    47, // SamrQueryInformationUser2
+    48, // SamrQueryDisplayInformation2
+    49, // SamrGetDisplayEnumerationIndex2
+    51, // SamrQueryDisplayInformation3
+    56, // SamrGetDomainPasswordInformation
+    57, // SamrConnect2
+    62, // SamrConnect4
+    64, // SamrConnect5
+    65, // SamrRidToSid
+    74, // SamrValidateComputerAccountReuseAttempt
+    77, // SamrAccountIsDelegatedManagedServiceAccount
+];
+
 /// Access rights ([MS-SAMR] 2.2.1).
 pub mod access {
     pub const SAM_SERVER_CONNECT: u32 = 0x0001;

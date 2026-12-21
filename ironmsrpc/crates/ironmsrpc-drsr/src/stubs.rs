@@ -28,6 +28,35 @@ pub const OPNUM_BIND: u16 = 0;
 pub const OPNUM_UNBIND: u16 = 1;
 pub const OPNUM_CRACK_NAMES: u16 = 12;
 pub const OPNUM_DOMAIN_CONTROLLER_INFO: u16 = 16;
+/// `IDL_DRSGetNCChanges`: replication, which hands out every secret of the domain to whoever may replicate
+/// ("DCSync").
+pub const OPNUM_GET_NC_CHANGES: u16 = 3;
+
+/// The `drsuapi` methods that only read and do not replicate ([MS-DRSR] 4.1): `IDL_DRSBind`, `IDL_DRSUnbind`,
+/// `IDL_DRSVerifyNames`, `IDL_DRSGetMemberships`, `IDL_DRSGetNT4ChangeLog`, `IDL_DRSCrackNames`,
+/// `IDL_DRSDomainControllerInfo`, `IDL_DRSGetReplInfo`, `IDL_DRSGetMemberships2`, `IDL_DRSQuerySitesByCost` and
+/// `IDL_DRSReadNgcKey`. For a gateway's policy (ironmsrpc-proxy's
+/// `Policy::allow_operations(DRSUAPI, READ_ONLY_OPNUMS)`).
+///
+/// Left out: replication itself (`IDL_DRSGetNCChanges`, [`OPNUM_GET_NC_CHANGES`], and `IDL_DRSGetObjectExistence`,
+/// its consistency check), what starts or changes replication (`IDL_DRSReplicaSync`, `IDL_DRSUpdateRefs`,
+/// `IDL_DRSReplicaAdd`, `IDL_DRSReplicaDel`, `IDL_DRSReplicaModify`, `IDL_DRSExecuteKCC`,
+/// `IDL_DRSReplicaVerifyObjects`), and every write (`IDL_DRSInterDomainMove`, `IDL_DRSWriteSPN`,
+/// `IDL_DRSRemoveDsServer`, `IDL_DRSRemoveDsDomain`, `IDL_DRSAddEntry`, `IDL_DRSAddSidHistory`, the demotion
+/// methods, `IDL_DRSAddCloneDC`, `IDL_DRSWriteNgcKey`).
+pub const READ_ONLY_OPNUMS: &[u16] = &[
+    0,  // IDL_DRSBind
+    1,  // IDL_DRSUnbind
+    8,  // IDL_DRSVerifyNames
+    9,  // IDL_DRSGetMemberships
+    11, // IDL_DRSGetNT4ChangeLog
+    12, // IDL_DRSCrackNames
+    16, // IDL_DRSDomainControllerInfo
+    19, // IDL_DRSGetReplInfo
+    21, // IDL_DRSGetMemberships2
+    24, // IDL_DRSQuerySitesByCost
+    30, // IDL_DRSReadNgcKey
+];
 
 /// `DRS_EXTENSIONS_INT.dwFlags` bits ([MS-DRSR] 5.39).
 pub mod ext {

@@ -18,4 +18,8 @@ let dcs = drs.domain_controllers(&binding, "contoso.com").await?;
 drs.unbind(&binding).await?;
 ```
 
+`READ_ONLY_OPNUMS` lists the `drsuapi` methods that only read and do not replicate, for a gateway's policy
+(ironmsrpc-proxy's `Policy::allow_operations`): `IDL_DRSGetNCChanges` (`OPNUM_GET_NC_CHANGES`) is left out with
+everything that starts or changes replication and every write.
+
 [MS-DRSR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-drsr/

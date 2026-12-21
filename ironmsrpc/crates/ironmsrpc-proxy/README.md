@@ -32,7 +32,14 @@ another runtime drives it the same way.
 
 `Policy` is a `Filter` from rules, as a gateway configures one, and denies what they do not allow:
 
-- the interfaces (UUID and version) a client may bind, and the operations of each it may call;
+- the interfaces (UUID and version) a client may bind, and the operations of each it may call. The interface
+  crates list their read-only operations for this: `ironmsrpc_samr::READ_ONLY_OPNUMS` (enumerations, lookups,
+  queries; no writes, password changes or `SamrValidatePassword`) and `ironmsrpc_drsr::READ_ONLY_OPNUMS` (name
+  cracking, DC information, memberships, replication state; no `IDL_DRSGetNCChanges`, which would hand out the
+  domain's secrets, and nothing that starts or changes replication), as in
+  `Policy::new().allow_operations(SAMR, READ_ONLY_OPNUMS.iter().copied())`. The opnums are in the clear at every
+  level, so this holds on sealed associations too; there a denied call ends the connection (see below), so a
+  read-only client that strays loses its connection, not just the call;
 - the lowest authentication level of an association (`require_auth_level`); an alter_context without a verifier
   keeps the level of its association's bind, so give each connection its own clone;
 - the DCOM classes a client may activate (`allow_activation`): the relay holds `RemoteCreateInstance`,
