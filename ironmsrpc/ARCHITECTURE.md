@@ -25,6 +25,13 @@ ironmsrpc (meta) ──► ironmsrpc-tokio ──► ironmsrpc-dcom ──► ir
   counting) and pinging. DCOM interface crates (the WMI interfaces of ironwmi, for example) use it.
 - `ironmsrpc-tokio`: transports and the endpoint mapper, and the DCOM client: connections to the object
   exporters that activation returns, and the background pings that keep remote objects alive.
+- `ironmsrpc-async`: the runtime-agnostic client over `futures` I/O, one call at a time, no spawning or timers;
+  `jmux` multiplexes TCP channels over one Devolutions Gateway connection. See [Gateway and browser](#gateway-and-browser).
+- `ironmsrpc-web`: the WebAssembly bindings of `ironmsrpc-async` for browsers.
+- `ironmsrpc-server`: an RPC server for tests (sans-I/O `ServerConnection`, NTLM and SPNEGO acceptance,
+  endpoint mapper, dispatch to `Service`s), with a Tokio driver for TCP and RPC over HTTP.
+- `ironmsrpc-proxy`: the sans-I/O `Relay` and its `Filter`, the Tokio `relay` driver and `reoriginate`
+  (terminate and re-originate with injected credentials).
 
 ## NDR marshaling
 
@@ -131,6 +138,29 @@ only speaks TCP and UDP.
   `ComObject`s of each OID, so that dropping one handle does not stop pinging an object others still use. A `Pinger` task per client, started with the first object, owns a connection to the object
   resolver: on each period it sends a `ComplexPing` when OIDs were added or removed since the last one (which
   also creates the set), a `SimplePing` otherwise; after a failure it reconnects and builds a new set.
+
+## Gateway and browser
+
+The repository's `docs/gateway-and-wasm.md` describes the routes of Devolutions Gateway. For MS-RPC:
+
+- Authentication steps can be asynchronous: `AsyncNetworkClient` sends sspi-rs's network requests (Kerberos to
+  a KDC proxy) without blocking, and `SspiProvider` drives sspi's generator, awaiting each request.
+  `Binder::start_async` / `step_async` use it; the blocking `start` / `step` run the same code with a client
+  whose futures are always ready, polled once.
+- `ironmsrpc-async::AsyncRpcClient` binds and calls over any `futures` `AsyncRead + AsyncWrite`: a gateway
+  WebSocket (`/jet/fwd/tcp`, one TCP connection per token), a JMUX channel, or a Tokio socket through an
+  adapter. ironmsrpc-tokio's `KdcNetworkClient` is the native asynchronous network client.
+- `jmux` is the client side of JMUX: `connect` returns a handle and the driving future (the caller spawns it);
+  each `JmuxChannel` has a window the client widens as the application reads, and sends no more than the
+  gateway's window and packet size. Over one `/jet/jmux` WebSocket the client reaches the endpoint mapper and
+  then the port it returns.
+- `ironmsrpc-web` binds `AsyncRpcClient` to `gloo-net`'s WebSocket and to `fetch` for KDC proxies
+  (`tcp://` / `udp://` KDCs refused), and enables getrandom's WebAssembly backends. It builds for
+  `wasm32-unknown-unknown` without ring, aws-lc-rs or Tokio.
+- The proxy's `relay_streams` takes the two byte streams a gateway holds (the client's WebSocket, the server
+  connection).
+- Not yet in the browser: named pipes over SMB (needs a runtime-agnostic ironsmb client) and RPC over HTTP
+  (two channels, which JMUX could carry).
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/
