@@ -55,6 +55,53 @@ pub fn wmi_resource_uri(namespace: &str, class: &str) -> String {
     format!("{WMI_RESOURCE_PREFIX}{}/{class}", namespace.trim_matches('/'))
 }
 
+/// One `w:Option` of a `w:OptionSet` ([MS-WSMV] 3.1.4.1.10): a name, a value and an optional XML Schema
+/// type (`xs:int`, `xs:boolean`, `xs:string`, ...). For a CIM/WMI resource, Windows adds the options named
+/// `wmi:<name>` to the `IWbemContext` of the call under `<name>`, and groups the values of the options named
+/// `wmiarray:<name>` into an array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsOption {
+    pub name: String,
+    pub value: String,
+    /// The `Type` attribute, such as `xs:int`.
+    pub type_name: Option<String>,
+}
+
+impl WsOption {
+    /// An option without a type.
+    pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+            type_name: None,
+        }
+    }
+
+    /// An option of type `type_name` (`xs:int`, `xs:boolean`, ...).
+    pub fn typed(name: impl Into<String>, value: impl Into<String>, type_name: impl Into<String>) -> Self {
+        Self {
+            type_name: Some(type_name.into()),
+            ..Self::new(name, value)
+        }
+    }
+
+    /// The `wmi:` option for the WMI context property `name` (`__ProviderArchitecture`, say), typed from its
+    /// value.
+    pub fn wmi_int(name: &str, value: i32) -> Self {
+        Self::typed(format!("wmi:{name}"), value.to_string(), "xs:int")
+    }
+
+    /// The `wmi:` option for a boolean WMI context property.
+    pub fn wmi_bool(name: &str, value: bool) -> Self {
+        Self::typed(format!("wmi:{name}"), value.to_string(), "xs:boolean")
+    }
+
+    /// The `wmi:` option for a string WMI context property.
+    pub fn wmi_string(name: &str, value: impl Into<String>) -> Self {
+        Self::typed(format!("wmi:{name}"), value, "xs:string")
+    }
+}
+
 /// Settings shared by every request of a client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -66,6 +113,9 @@ pub struct Settings {
     pub operation_timeout: u32,
     /// `w:Locale` and `p:DataLocale`, such as `en-US`.
     pub locale: String,
+    /// Options sent with every request, after the request's own (an option of the request wins over one
+    /// of the same name here): the WMI context of a session, say.
+    pub options: Vec<WsOption>,
 }
 
 impl Settings {
@@ -75,6 +125,7 @@ impl Settings {
             max_envelope_size: 512_000,
             operation_timeout: 60,
             locale: "en-US".to_owned(),
+            options: Vec::new(),
         }
     }
 }
@@ -88,8 +139,8 @@ pub struct Request {
     pub selectors: Vec<(String, String)>,
     /// The body content (inside `s:Body`), already serialized.
     pub body: String,
-    /// The options (`w:OptionSet`), by name.
-    pub options: Vec<(String, String)>,
+    /// The options (`w:OptionSet`) of this request.
+    pub options: Vec<WsOption>,
     /// More header elements, already serialized (such as the `wse:Identifier` of a subscription).
     pub headers: Vec<String>,
 }
@@ -140,10 +191,19 @@ impl Request {
             }
             x.push_str("</w:SelectorSet>");
         }
-        if !self.options.is_empty() {
+        let shared = settings
+            .options
+            .iter()
+            .filter(|o| !self.options.iter().any(|own| own.name == o.name));
+        let mut options = self.options.iter().chain(shared).peekable();
+        if options.peek().is_some() {
             x.push_str(r#"<w:OptionSet s:mustUnderstand="true">"#);
-            for (name, value) in &self.options {
-                let _ = write!(x, r#"<w:Option Name="{}">{}</w:Option>"#, escape(name), escape(value));
+            for option in options {
+                let _ = write!(x, r#"<w:Option Name="{}""#, escape(&option.name));
+                if let Some(type_name) = &option.type_name {
+                    let _ = write!(x, r#" Type="{}""#, escape(type_name));
+                }
+                let _ = write!(x, ">{}</w:Option>", escape(&option.value));
             }
             x.push_str("</w:OptionSet>");
         }
@@ -190,8 +250,8 @@ pub fn get_class(namespace: &str, class: &str) -> Request {
         String::new(),
     );
     request.options = vec![
-        ("IncludeQualifiers".to_owned(), "true".to_owned()),
-        ("IncludeInheritedElements".to_owned(), "true".to_owned()),
+        WsOption::new("IncludeQualifiers", "true"),
+        WsOption::new("IncludeInheritedElements", "true"),
     ];
     request
 }
@@ -540,7 +600,7 @@ pub fn invoke(
     let mut request = request(resource_uri, &format!("{resource_uri}/{method}"), selectors, body);
     // Without this option (which PowerShell's CIM cmdlets send), WMI rejects embedded instances in input
     // parameters with "invalid parameter".
-    request.options = vec![("msftwinrm:UsePreciseArrays".to_owned(), "true".to_owned())];
+    request.options = vec![WsOption::new("msftwinrm:UsePreciseArrays", "true")];
     request
 }
 
@@ -577,6 +637,37 @@ mod tests {
         assert_eq!(
             (selector.attribute("Name"), selector.text.as_str()),
             (Some("Name"), "Winmgmt")
+        );
+    }
+
+    /// The options of the settings follow the request's, which win over those of the same name.
+    #[test]
+    fn shared_options() {
+        let mut settings = Settings::new("http://server:5985/wsman");
+        settings.options = vec![
+            WsOption::wmi_int("__ProviderArchitecture", 32),
+            WsOption::new("msftwinrm:UsePreciseArrays", "false"),
+        ];
+        let request = invoke(&wmi_resource_uri("root/cimv2", "Win32_Process"), &[], "Create", &[]);
+        let envelope = parse(&request.envelope(&settings, "uuid:1")).unwrap();
+        let options: Vec<_> = envelope
+            .path(&["Header", "OptionSet"])
+            .unwrap()
+            .children_named("Option")
+            .map(|o| (o.attribute("Name"), o.attribute("Type"), o.text.as_str()))
+            .collect();
+        assert_eq!(
+            options,
+            [
+                (Some("msftwinrm:UsePreciseArrays"), None, "true"),
+                (Some("wmi:__ProviderArchitecture"), Some("xs:int"), "32"),
+            ]
+        );
+        let plain = get(&wmi_resource_uri("root/cimv2", "Win32_Service"), &[]);
+        assert!(
+            !plain
+                .envelope(&Settings::new("http://s/wsman"), "uuid:2")
+                .contains("OptionSet")
         );
     }
 

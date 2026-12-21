@@ -60,6 +60,8 @@ pub struct ConnectOptions {
     namespace: String,
     port: Option<u16>,
     end_point_hash: Option<Vec<u8>>,
+    /// The WMI context of every call, sent as `wmi:` options.
+    context: Vec<(String, ironwmi_async::pdu::ContextValue)>,
 }
 
 #[wasm_bindgen]
@@ -80,6 +82,7 @@ impl ConnectOptions {
             namespace: "root\\cimv2".to_owned(),
             port: None,
             end_point_hash: None,
+            context: Vec::new(),
         }
     }
 
@@ -93,6 +96,15 @@ impl ConnectOptions {
     #[wasm_bindgen(js_name = setKdcProxyUrl)]
     pub fn set_kdc_proxy_url(&mut self, url: String) {
         self.kdc_proxy_url = Some(url);
+    }
+
+    /// The WMI context of every call (`{ __ProviderArchitecture: 32, __RequiredArchitecture: true }` for the
+    /// 32-bit registry view), as `DcomConnectOptions.setContext` takes it: sent as typed `wmi:` options, which
+    /// Windows hands to the provider as an `IWbemContext` (an array as `wmiarray:` options).
+    #[wasm_bindgen(js_name = setContext)]
+    pub fn set_context(&mut self, properties: Object) -> Result<(), JsValue> {
+        self.context = crate::context::properties(&properties)?;
+        Ok(())
     }
 
     /// The WMI namespace (`root\cimv2` by default).
@@ -196,9 +208,10 @@ impl WinRmSession {
         }
         target.end_point_hash = options.end_point_hash.clone();
         let ws = open(&options.gateway_url).await?;
-        let client = WinRmClient::connect(ws, &target, &credentials, &options.namespace, &mut FetchKdc)
+        let mut client = WinRmClient::connect(ws, &target, &credentials, &options.namespace, &mut FetchKdc)
             .await
             .map_err(error)?;
+        client.set_options(crate::context::options(&options.context));
         Ok(Self {
             client: Rc::new(RefCell::new(Some(client))),
         })

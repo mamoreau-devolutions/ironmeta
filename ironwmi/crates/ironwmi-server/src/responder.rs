@@ -94,6 +94,8 @@ struct Header {
     selectors: Vec<(String, String)>,
     /// The `wse:Identifier` of an `Unsubscribe`.
     identifier: Option<String>,
+    /// The options (`w:OptionSet`): name and value.
+    options: Vec<(String, String)>,
 }
 
 fn fault(code: &str, subcode: &str, reason: &str, wsman_code: Option<u32>) -> Fault {
@@ -645,8 +647,7 @@ impl Responder {
                 .ok_or_else(|| not_found(&class))?;
             Some(target)
         };
-        // WinRM requests carry no IWbemContext.
-        let output = handler(target, &input, &[])?;
+        let output = handler(target, &input, &wmi_context(&header.options))?;
         let output: Vec<(&str, Value)> = output.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
         Ok(properties_xml(
             &format!("{method}_OUTPUT"),
@@ -813,9 +814,39 @@ fn parse_request(request: &str) -> Result<(Header, Element), Fault> {
                 })
                 .unwrap_or_default(),
             identifier: text("Identifier"),
+            options: header
+                .child("OptionSet")
+                .map(|set| {
+                    set.children_named("Option")
+                        .map(|o| (o.attribute("Name").unwrap_or_default().to_owned(), o.text.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
         },
         body,
     ))
+}
+
+/// The WMI context of a request, as the method handlers get it: the options named `wmi:<name>` under
+/// `<name>`, and the values of the options named `wmiarray:<name>` joined by commas, in order ([MS-WSMV]
+/// 3.1.4.1.10). Other options are not part of it.
+fn wmi_context(options: &[(String, String)]) -> Vec<(String, String)> {
+    let mut context: Vec<(String, String)> = Vec::new();
+    for (name, value) in options {
+        if let Some(name) = name.strip_prefix("wmi:") {
+            context.retain(|(n, _)| n != name);
+            context.push((name.to_owned(), value.clone()));
+        } else if let Some(name) = name.strip_prefix("wmiarray:") {
+            match context.iter_mut().find(|(n, _)| n == name) {
+                Some((_, values)) => {
+                    values.push(',');
+                    values.push_str(value);
+                }
+                None => context.push((name.to_owned(), value.clone())),
+            }
+        }
+    }
+    context
 }
 
 fn fault_xml(fault: &Fault) -> String {
@@ -874,6 +905,24 @@ mod tests {
 
     fn send(responder: &mut Responder, request: &request::Request) -> String {
         responder.respond(&request.envelope(&settings(), "uuid:1"))
+    }
+
+    /// `wmi:` options become context properties, `wmiarray:` ones arrays (joined by commas); others do not.
+    #[test]
+    fn options_as_wmi_context() {
+        let options = [
+            ("wmi:__ProviderArchitecture", "64"),
+            ("msftwinrm:UsePreciseArrays", "true"),
+            ("wmiarray:Tags", "a"),
+            ("wmi:__ProviderArchitecture", "32"),
+            ("wmiarray:Tags", "b"),
+        ]
+        .map(|(n, v)| (n.to_owned(), v.to_owned()));
+        let context = wmi_context(&options);
+        assert_eq!(
+            context,
+            [("Tags", "a,b"), ("__ProviderArchitecture", "32")].map(|(n, v)| (n.to_owned(), v.to_owned()))
+        );
     }
 
     #[test]

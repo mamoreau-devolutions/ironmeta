@@ -22,7 +22,9 @@ WinRM:
   securityProfiles }`),
   `associators(class, selectors, filter)` and `references(class, selectors, filter)` (`filter` may name
   `associationClass`, `role`, `resultClass`, `resultRole`), `getClass(class)` and `close()`. Instances
-  come back as `{ className, properties }` objects.
+  come back as `{ className, properties }` objects. `ConnectOptions.setContext(object)` takes the same context
+  object as `DcomConnectOptions.setContext` and sends it with every call as typed `wmi:` options (arrays as
+  `wmiarray:` ones), which Windows gives the provider as an `IWbemContext`.
 - classes: `getClass(class)` on either session resolves to the same shape, inherited members included:
   `{ name, superclass, properties: [{ name, type, className, key, embedded }], methods: [{ name, returnType,
   isStatic, parameters: [{ name, type, className, key, embedded, in, out }] }] }`, `type` being the CIM-XML
@@ -65,7 +67,8 @@ missing `CloseEvent`) through ironwmi-server's stand-ins for the gateway, `/jet/
 test server and `/jet/jmux` in front of the DCOM one. Both sessions query, get, call methods, read
 `Win32_Process`'s definition (which must be the same JavaScript object over both transports), create, change and
 delete an instance, and receive the creation event the stand-in's `Win32_Process.Create` raises; WinRM also
-follows associations, DCOM lists classes and runs the semisynchronous calls and a refresher.
+follows associations, DCOM lists classes and runs the semisynchronous calls and a refresher; both send a
+context, which the stand-in's `Test_Context.Read` echoes.
 
 ```sh
 cargo run -p ironwmi-server --features dcom --example gateway_standin   # prints IRONWMI_WEB_TEST_...=...
@@ -73,5 +76,7 @@ CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
     cargo test -p ironwmi-web --target wasm32-unknown-unknown
 ```
 
-Put the printed variables in the environment first; without them the tests return at once. A panic aborts the
+Put the printed variables in the environment first (the stand-in takes a few seconds to print them); without
+them the tests return at once, unless `IRONWMI_WEB_TEST_REQUIRE=1` is set, which makes missing variables a
+failure (one variable of a pair without the other always is). A panic aborts the
 WebAssembly module, so one failing test can fail the others running with it: read the first panic.

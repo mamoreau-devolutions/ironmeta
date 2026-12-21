@@ -17,7 +17,8 @@ use ironwmi_wsman::encryption;
 use ironwmi_wsman::response::{self, Identity};
 use ironwmi_wsman::schema::{self, ClassSchema, TypedInstance};
 use ironwmi_wsman::{
-    AssociationFilter, AssociationKind, EnumerationPage, Instance, Reference, Request, Settings, Value, request,
+    AssociationFilter, AssociationKind, EnumerationPage, Instance, Reference, Request, Settings, Value, WsOption,
+    request,
 };
 
 use crate::error::{Error, Result, http_error};
@@ -226,6 +227,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WinRmClient<S> {
     /// Sets the `w:OperationTimeout` of requests, in seconds (60 by default).
     pub fn set_operation_timeout(&mut self, seconds: u32) {
         self.settings.operation_timeout = seconds.max(1);
+    }
+
+    /// Sets the options (`w:OptionSet`) sent with every request, after a request's own: the WMI context of
+    /// the calls, as `wmi:` options ([`WsOption::wmi_int`]`("__ProviderArchitecture", 32)` and
+    /// [`WsOption::wmi_bool`]`("__RequiredArchitecture", true)` for the 32-bit registry view). Empty to send
+    /// none.
+    pub fn set_options(&mut self, options: Vec<WsOption>) {
+        self.settings.options = options;
     }
 
     /// Sets the `w:MaxEnvelopeSize` of requests (512,000 octets by default).

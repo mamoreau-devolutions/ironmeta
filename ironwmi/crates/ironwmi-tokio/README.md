@@ -70,7 +70,9 @@ authenticated with NTLM, Kerberos or Negotiate (the package of the `Credentials`
 FQDN). `connect_https` (feature `winrm-tls`) uses port 5986 with a `rustls::ClientConfig` you supply, and
 `connect_credssp` (feature `winrm-credssp`) authenticates with CredSSP, delegating the credentials. Besides
 `query`, the client does `get`, `put`, `create`, `delete` and `invoke`, `subscribe` / `next_events` / `unsubscribe` receive events, and `query_typed` / `invoke_typed`
-type values with the class definition (`class_schema`):
+type values with the class definition (`class_schema`). `set_options` sends options with every request, such as
+the WMI context as `wmi:` options (`WsOption::wmi_int("__ProviderArchitecture", 32)` selects the 32-bit
+provider, as an `IWbemContext` does over DCOM):
 
 ```rust,ignore
 let mut client = WinRmClient::connect("server", Credentials::new(user, password), "root\\cimv2").await?;

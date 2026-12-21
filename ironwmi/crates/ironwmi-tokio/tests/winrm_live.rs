@@ -937,3 +937,54 @@ async fn end_point_hash_over_https() {
         client.close().await.expect("close");
     }
 }
+
+/// The WMI context as `wmi:` options, as over DCOM: with `__ProviderArchitecture` 32 (and
+/// `__RequiredArchitecture`), a key the registry provider creates under `SOFTWARE` lands in the 32-bit view
+/// (`SOFTWARE\WOW6432Node`) of a 64-bit server.
+#[tokio::test(flavor = "multi_thread")]
+async fn options_select_provider_architecture_over_winrm() {
+    use ironwmi_tokio::wsman::WsOption;
+
+    const HKEY_LOCAL_MACHINE: u32 = 0x8000_0002;
+    let Some(mut client) = connect().await else { return };
+    let name = format!("IronWmiWinRm{}", std::process::id());
+    let wow32 = vec![
+        WsOption::wmi_int("__ProviderArchitecture", 32),
+        WsOption::wmi_bool("__RequiredArchitecture", true),
+    ];
+    let registry = async |client: &mut WinRmClient, method: &str, key: &str| {
+        let output = client
+            .invoke_typed(
+                "StdRegProv",
+                &[],
+                method,
+                &[
+                    ("hDefKey", CimValue::Uint32(HKEY_LOCAL_MACHINE)),
+                    ("sSubKeyName", CimValue::String(key.into())),
+                ],
+            )
+            .await
+            .expect("StdRegProv");
+        output.into_iter().collect::<std::collections::HashMap<_, _>>()
+    };
+    let return_value = |output: &std::collections::HashMap<String, Option<CimValue>>| {
+        output.get("ReturnValue").cloned().flatten().and_then(|v| v.as_u64())
+    };
+
+    client.set_options(wow32.clone());
+    let created = registry(&mut client, "CreateKey", &format!("SOFTWARE\\{name}")).await;
+    assert_eq!(return_value(&created), Some(0));
+
+    client.set_options(Vec::new());
+    let listed = registry(&mut client, "EnumKey", "SOFTWARE\\WOW6432Node").await;
+    let found = matches!(
+        listed.get("sNames"),
+        Some(Some(CimValue::Array(names))) if names.iter().any(|n| n.as_str() == Some(name.as_str()))
+    );
+
+    client.set_options(wow32);
+    let deleted = registry(&mut client, "DeleteKey", &format!("SOFTWARE\\{name}")).await;
+    assert_eq!(return_value(&deleted), Some(0));
+    assert!(found, "{name} not in WOW6432Node");
+    client.close().await.expect("close");
+}

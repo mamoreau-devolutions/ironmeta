@@ -53,7 +53,8 @@ With the `dcom` feature, `WmiDcomServer` serves the same repository over DCOM ([
 `GetObject` (instances by path, classes from `add_class` with their method signatures), `ExecQuery` (the same
 WQL, associations, `__NAMESPACE`), `CreateInstanceEnum`, `CreateClassEnum`, `ExecMethod` (the `on_method`
 handlers, output typed by the class; `on_method_with_context` handlers also get the properties of the call's
-`IWbemContext` as text, as a provider reads `__ProviderArchitecture`), `PutInstance` (`WBEM_FLAG_CREATE_ONLY` / `UPDATE_ONLY`),
+`IWbemContext` as text, as a provider reads `__ProviderArchitecture`; over WinRM, the `wmi:` and `wmiarray:`
+options of the request, as Windows makes its context of them), `PutInstance` (`WBEM_FLAG_CREATE_ONLY` / `UPDATE_ONLY`),
 `DeleteInstance`, `PutClass`, `DeleteClass`, `OpenNamespace` and `ExecNotificationQuery` (the `raise_event`
 events of the namespace; `Next` answers `WBEM_S_TIMEDOUT` at once when there is none), synchronously or with
 `IWbemCallResult` (whose `GetResultString` gives the path of the instance a `PutInstance` wrote, and

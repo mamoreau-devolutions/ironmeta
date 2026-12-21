@@ -12,7 +12,8 @@ pub type MethodHandler =
 
 /// A method implementation that also receives the context of the call: over DCOM the properties of its
 /// `IWbemContext`, as text (`__ProviderArchitecture` → `32`, a boolean `true` or `false`, an array its items
-/// joined by commas); empty over WinRM and when the call has none.
+/// joined by commas), over WinRM its `wmi:` and `wmiarray:` options ([MS-WSMV] 3.1.4.1.10, values as sent);
+/// empty when the call has none.
 pub type ContextMethodHandler = Box<
     dyn Fn(Option<&Instance>, &Instance, &[(String, String)]) -> Result<Vec<(String, Value)>, Fault>
         + Send

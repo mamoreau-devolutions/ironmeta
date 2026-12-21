@@ -6,6 +6,11 @@ request envelopes and parses responses; the HTTP transport and authentication li
 - `request`: SOAP envelopes for WS-Transfer `Get` / `Put` / `Create` / `Delete`, WS-Enumeration `Enumerate`
   (WQL filter dialect, optimized enumeration), `Pull` and `Release`, and method calls (custom actions with a
   `Method_INPUT` body). `wmi_resource_uri` builds CIM resource URIs from a namespace and a class.
+- `WsOption`: a `w:Option`, with an optional `Type` (`xs:int`, `xs:boolean`, ...). `Settings::options` are
+  sent with every request after its own. `WsOption::wmi_int` / `wmi_bool` / `wmi_string` make the `wmi:`
+  options Windows puts in the call's `IWbemContext` ([MS-WSMV] 3.1.4.1.10); they must be typed: an untyped
+  `wmi:__ProviderArchitecture` reaches the provider as a string, and the registry provider answers "invalid
+  parameter".
 - `request::enumerate_wql_with_references`: `EnumerateObjectAndEPR` mode, each `w:Item` decoded into an
   `Instance` whose `reference` is its endpoint reference (reference-valued keys, nested endpoint
   references, kept as object paths); `Reference::to_path` gives `Class.Key="v"` or `Class=@`.

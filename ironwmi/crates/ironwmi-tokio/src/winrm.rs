@@ -4,8 +4,8 @@
 use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
 use ironwmi_wsman::encryption;
 use ironwmi_wsman::{
-    AssociationFilter, AssociationKind, EnumerationPage, Instance, Reference, Request, Settings, Value, request,
-    response,
+    AssociationFilter, AssociationKind, EnumerationPage, Instance, Reference, Request, Settings, Value, WsOption,
+    request, response,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -513,6 +513,14 @@ impl WinRmClient {
     pub fn set_operation_timeout(&mut self, timeout: Duration) {
         self.settings.operation_timeout = u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX).max(1);
         self.timeout = Duration::from_secs(u64::from(self.settings.operation_timeout)) + TIMEOUT_MARGIN;
+    }
+
+    /// Sets the options (`w:OptionSet`) sent with every request, after a request's own: the WMI context of
+    /// the calls, as `wmi:` options ([`WsOption::wmi_int`]`("__ProviderArchitecture", 32)` and
+    /// [`WsOption::wmi_bool`]`("__RequiredArchitecture", true)` for the 32-bit registry view). Empty to send
+    /// none.
+    pub fn set_options(&mut self, options: Vec<WsOption>) {
+        self.settings.options = options;
     }
 
     /// Sets `w:MaxEnvelopeSize`, the largest response envelope the server may send, in octets (512 000 by

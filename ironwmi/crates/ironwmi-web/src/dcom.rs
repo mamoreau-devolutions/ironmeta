@@ -135,22 +135,7 @@ impl DcomConnectOptions {
     /// `VT_R8`, strings `VT_BSTR`, and non-empty arrays of one of those `VT_ARRAY`.
     #[wasm_bindgen(js_name = setContext)]
     pub fn set_context(&mut self, properties: Object) -> Result<(), JsValue> {
-        let mut context = Vec::new();
-        for entry in Object::entries(&properties).iter() {
-            let entry = Array::from(&entry);
-            let name = entry
-                .get(0)
-                .as_string()
-                .ok_or_else(|| error("a context property name"))?;
-            let value = context_value(&entry.get(1), true).map_err(|e| {
-                error(format!(
-                    "context property {name}: {}",
-                    e.as_string().unwrap_or_default()
-                ))
-            })?;
-            context.push((name, value));
-        }
-        self.context = context;
+        self.context = crate::context::properties(&properties)?;
         Ok(())
     }
 
@@ -746,38 +731,6 @@ impl WmiDcomRefresher {
     }
 }
 
-/// The class name of an object path (`\\server\root\cimv2:Win32_Service.Name="WinRM"` → `Win32_Service`).
-/// A JavaScript value as an `IWbemContext` property value (`array`: whether an array is allowed here).
-fn context_value(value: &JsValue, array: bool) -> Result<ContextValue, JsValue> {
-    if let Some(flag) = value.as_bool() {
-        return Ok(ContextValue::Bool(flag));
-    }
-    if let Some(number) = value.as_f64() {
-        return Ok(
-            if number.fract() == 0.0 && number >= f64::from(i32::MIN) && number <= f64::from(i32::MAX) {
-                #[expect(clippy::cast_possible_truncation, reason = "an integer checked to fit in 32 bits")]
-                ContextValue::I4(number as i32)
-            } else {
-                ContextValue::R8(number)
-            },
-        );
-    }
-    if let Some(text) = value.as_string() {
-        return Ok(ContextValue::Bstr(text));
-    }
-    if array && Array::is_array(value) {
-        let items = Array::from(value)
-            .iter()
-            .map(|item| context_value(&item, false))
-            .collect::<Result<Vec<_>, _>>()?;
-        if items.is_empty() {
-            return Err(error("an empty array"));
-        }
-        return Ok(ContextValue::Array(items));
-    }
-    Err(error("not a boolean, number, string or array of them"))
-}
-
 /// A random GUID for a context buffer.
 fn random_guid() -> Result<ironwmi_async::pdu::Uuid, JsValue> {
     let mut bytes = [0u8; 16];
@@ -791,6 +744,7 @@ fn random_guid() -> Result<ironwmi_async::pdu::Uuid, JsValue> {
     ))
 }
 
+/// The class name of an object path (`\\server\root\cimv2:Win32_Service.Name="WinRM"` → `Win32_Service`).
 fn class_of(path: &str) -> &str {
     let path = path.rsplit_once(':').map_or(path, |(_, rest)| rest);
     path.split(['.', '=']).next().unwrap_or(path)

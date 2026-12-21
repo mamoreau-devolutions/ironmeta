@@ -43,6 +43,29 @@ fn env(name: &str) -> Option<String> {
     Reflect::get(&env, &JsValue::from_str(name)).ok()?.as_string()
 }
 
+/// The gateway URL and server name of a test, from the stand-in's variables: `None` (the test is skipped)
+/// when neither is set, unless `IRONWMI_WEB_TEST_REQUIRE` is `1`; a panic when only one is.
+fn targets(url: &str, server: &str) -> Option<(String, String)> {
+    match (env(url), env(server)) {
+        (Some(url), Some(server)) => Some((url, server)),
+        (None, None) if env("IRONWMI_WEB_TEST_REQUIRE").as_deref() != Some("1") => None,
+        (url_value, server_value) => {
+            panic!("{url} is {url_value:?} and {server} is {server_value:?}: start the gateway stand-in and set both")
+        }
+    }
+}
+
+/// The context object of the context tests: `__ProviderArchitecture` 32, `__RequiredArchitecture` and an
+/// array.
+fn wow32_context() -> Object {
+    let context = Object::new();
+    Reflect::set(&context, &"__ProviderArchitecture".into(), &JsValue::from(32)).unwrap();
+    Reflect::set(&context, &"__RequiredArchitecture".into(), &JsValue::TRUE).unwrap();
+    let tags: Array = ["a", "b"].iter().map(|t| JsValue::from_str(t)).collect();
+    Reflect::set(&context, &"Tags".into(), &tags).unwrap();
+    context
+}
+
 fn get(object: &JsValue, key: &str) -> JsValue {
     Reflect::get(object, &JsValue::from_str(key)).unwrap()
 }
@@ -239,12 +262,7 @@ async fn dcom_context(session: &WmiDcomSession) {
     let bad = Object::new();
     Reflect::set(&bad, &"x".into(), &Object::new()).unwrap();
     assert!(options.set_context(bad).is_err(), "an object is not a context value");
-    let context = Object::new();
-    Reflect::set(&context, &"__ProviderArchitecture".into(), &JsValue::from(32)).unwrap();
-    Reflect::set(&context, &"__RequiredArchitecture".into(), &JsValue::TRUE).unwrap();
-    let tags: Array = ["a", "b"].iter().map(|t| JsValue::from_str(t)).collect();
-    Reflect::set(&context, &"Tags".into(), &tags).unwrap();
-    options.set_context(context).unwrap();
+    options.set_context(wow32_context()).unwrap();
     let wow32 = WmiDcomSession::connect(options).await.expect("connect with a context");
     assert_eq!(read_context(&wow32).await, ["32", "true", "a,b"]);
     wow32.close().await.unwrap();
@@ -352,6 +370,39 @@ async fn dcom_events(session: &WmiDcomSession) {
     events.close().await.unwrap();
 }
 
+/// The `Test_Context.Read` output over WinRM: the context the server made of the session's options.
+async fn read_winrm_context(session: &WinRmSession) -> [String; 3] {
+    let output = session
+        .invoke(
+            "Test_Context".to_owned(),
+            Object::new(),
+            "Read".to_owned(),
+            Object::new(),
+        )
+        .await
+        .unwrap();
+    let properties = get(&output, "properties");
+    ["Architecture", "Required", "Tags"].map(|name| text(&properties, name).unwrap_or_default())
+}
+
+/// WinRM: `setContext` sends the context as `wmi:` and `wmiarray:` options; a session without one sends
+/// none.
+async fn winrm_context(session: &WinRmSession, url: &str, server: &str) {
+    assert_eq!(read_winrm_context(session).await, ["", "", ""]);
+    let mut options = ConnectOptions::new(url.to_owned(), server.to_owned(), USER.to_owned(), PASSWORD.to_owned());
+    options.set_package("ntlm".to_owned());
+    let bad = Object::new();
+    Reflect::set(&bad, &"x".into(), &Array::new()).unwrap();
+    assert!(
+        options.set_context(bad).is_err(),
+        "an empty array is not a context value"
+    );
+    options.set_context(wow32_context()).unwrap();
+    let wow32 = WinRmSession::connect(options).await.expect("connect with a context");
+    assert_eq!(read_winrm_context(&wow32).await, ["32", "true", "a,b"]);
+    wow32.close().await.unwrap();
+}
+
 async fn winrm_class(url: &str, server: &str) -> Option<String> {
     let session = WinRmSession::connect(ConnectOptions::new(
         url.to_owned(),
@@ -370,7 +421,7 @@ async fn winrm_class(url: &str, server: &str) -> Option<String> {
 /// created, changed and deleted, and events.
 #[wasm_bindgen_test]
 async fn winrm_through_jet_fwd_tcp() {
-    let (Some(url), Some(server)) = (env("IRONWMI_WEB_TEST_FWD"), env("IRONWMI_WEB_TEST_WINRM")) else {
+    let Some((url, server)) = targets("IRONWMI_WEB_TEST_FWD", "IRONWMI_WEB_TEST_WINRM") else {
         return;
     };
     let mut options = ConnectOptions::new(url.clone(), server.clone(), USER.to_owned(), PASSWORD.to_owned());
@@ -438,6 +489,7 @@ async fn winrm_through_jet_fwd_tcp() {
     assert!(Array::from(&get(&identity, "protocolVersions")).length() > 0);
     winrm_instances(&session).await;
     winrm_events(&session).await;
+    winrm_context(&session, &url, &server).await;
     session.close().await.unwrap();
 }
 
@@ -445,7 +497,7 @@ async fn winrm_through_jet_fwd_tcp() {
 /// instances created, changed and deleted, semisynchronous calls, a refresher and events.
 #[wasm_bindgen_test]
 async fn dcom_through_jet_jmux() {
-    let (Some(url), Some(server)) = (env("IRONWMI_WEB_TEST_JMUX"), env("IRONWMI_WEB_TEST_DCOM")) else {
+    let Some((url, server)) = targets("IRONWMI_WEB_TEST_JMUX", "IRONWMI_WEB_TEST_DCOM") else {
         return;
     };
     let mut options = DcomConnectOptions::new(url, server, format!("TEST\\{USER}"), PASSWORD.to_owned());
@@ -493,7 +545,7 @@ async fn dcom_through_jet_jmux() {
     assert!(all.iter().any(|c| c.as_string().as_deref() == Some("Win32_Service")));
 
     // The same JavaScript object as over WinRM, when both stand-ins run.
-    if let (Some(fwd), Some(winrm)) = (env("IRONWMI_WEB_TEST_FWD"), env("IRONWMI_WEB_TEST_WINRM")) {
+    if let Some((fwd, winrm)) = targets("IRONWMI_WEB_TEST_FWD", "IRONWMI_WEB_TEST_WINRM") {
         let over_winrm = winrm_class(&fwd, &winrm).await.expect("the class over WinRM");
         assert_eq!(JSON::stringify(&class).unwrap().as_string().unwrap(), over_winrm);
     }
