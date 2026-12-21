@@ -186,12 +186,21 @@ only speaks TCP and UDP.
   authenticate the connection, not the request, so the token exchange runs on echo requests (`RPC_IN_DATA` or
   `RPC_OUT_DATA` with the 4-byte body of Windows clients; IIS answers an empty one with 500), each answered by
   `401` and the proxy's next token until the echo response, which may carry the last SPNEGO token. The
-  contexts are `SspiProvider::for_http`: without the DCE style of binds, which HTTP servers reject.
+  contexts are `SspiProvider::for_http`: without the DCE style of binds, which HTTP servers reject. On a TLS
+  connection (a `ProxyConnection` with the proxy's certificate) the contexts of `ProxyAuth::with_credentials`
+  and `ProxyAuth::bound` get its `SEC_CHANNEL_BINDINGS` (`tls_server_end_point`: the certificate hashed with
+  its signature's hash, SHA-256 for MD5, SHA-1 or an unknown one, RFC 5929 4.1), as a `ChannelBindings`
+  buffer on every step: NTLM puts its MD5 in `MsvAvChannelBindings`, Kerberos in the authenticator checksum's
+  `Bnd`.
 - `http::RpcProxyChannels` is the proxy's side: it reads each connection's requests, authenticates it with an
   `HttpAuthenticator` (`ironmsrpc-server`'s `SspiAuthenticator` offers `Negotiate` and `NTLM`), answers echo
   requests, and pairs CONN/A1 and CONN/B1 by connection cookie, answering CONN/A3 and CONN/C2 on the OUT
   channel. The pair is a `ProxiedConnection`: an `HttpServerTransport` over the client's channels, the server
-  and port of the URL, and the user, which both channels must share. A refused connection is answered, then
+  and port of the URL, and the user, which both channels must share. With `with_channel_binding(policy,
+  certificate)` each context gets the endpoint's `SEC_CHANNEL_BINDINGS` (`HttpAcceptor::bind_channel`), and
+  sspi-rs fails a client bound to another channel. `Required` also refuses a context that cannot check
+  bindings, and a completed one whose client sent none (`HttpAuthStep::channel_bound`: the server reads
+  `MsvAvChannelBindings` in the NTLM AUTHENTICATE message, raw or in SPNEGO; it is unknown for Kerberos). A refused connection is answered, then
   read for a moment before it is closed, so that the unread request body does not reset the response away.
   The test server serves these connections itself (`Server::spawn_local_rpc_proxy`); a real proxy relays them
   (`ironmsrpc-proxy`) to the server's `ncacn_http` endpoint, after checking the server the client asked for.

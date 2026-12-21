@@ -53,7 +53,9 @@ controller, without authentication and with NTLM, Kerberos and SPNEGO at each au
 administrator). Those of `ironmsrpc-tokio` map an endpoint over TCP and over the `epmapper` named pipe, and run
 concurrent calls on one sealed connection, RPC over HTTP v2 and v1 to the endpoint mapper's port 593 (sealed,
 past the flow control window), RPC over HTTP v2 through an IIS RPC proxy (`IRONMSRPC_TEST_RPC_PROXY`: plain
-HTTP, NTLM, SPNEGO or Kerberos to the proxy, then a sealed bind to the server, recycling IN channels of 128 KiB), and the DCOM client: activation (also through `IActivation`), concurrent
+HTTP, NTLM, SPNEGO or Kerberos to the proxy, then a sealed bind to the server, recycling IN channels of 128 KiB;
+with `IRONMSRPC_TEST_RPC_PROXY_HTTPS`, a port, over HTTPS with channel binding, which IIS with Extended
+Protection set to Require accepts while it refuses an unbound client), and the DCOM client: activation (also through `IActivation`), concurrent
 `QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. Those of `ironmsrpc-scmr` create, change,
 query and delete a demand-start service that never runs, and read its DACL and write it back, and enumerate the
 services and query `RpcSs` over the `svcctl` named pipe, and over TCP when `IRONMSRPC_TEST_SCMR_TCP=1` (Windows
@@ -109,13 +111,19 @@ one. They pass without doing anything unless configured:
   adding presentation contexts with alter_context.
 - RPC over HTTP ([MS-RPCH]): channels are recycled only through a proxy reached with
   `HttpTransport::connect_proxy` (a virtual connection opened on two given streams, or direct to the server,
-  ends when its IN channel's content length is used up or its OUT channel is recycled), TLS is left to the
-  caller (its `ProxyConnector` opens the connections). Flow control holds both ways: senders stay within the
+  ends when its IN channel's content length is used up or its OUT channel is recycled). `TlsProxyConnector`
+  opens TLS connections (rustls, feature `kdc-proxy`); any `ProxyConnector` may, giving the proxy's
+  certificate, to which the HTTP authentication of each channel is then bound (`tls-server-end-point`, for
+  Extended Protection). `HttpTransport::through_proxy` takes streams without a certificate, hence unbound, and
+  ironmsrpc-async (browsers do not expose the certificate) does not bind either. Flow control holds both ways: senders stay within the
   peer's receive window, and a sender left without an acknowledgment for 30 s (a peer that never sends one)
   goes on anyway, with a warning (not in ironmsrpc-async, which has no timer).
   OUT channel recycling is tested against the in-process proxy only: IIS recycles after 1 GiB of responses. The proxy path is
   tested against the in-process RPC proxy (`http::RpcProxyChannels`) and live against IIS. HTTP authentication
-  to the proxy: Basic, NTLM, SPNEGO and Kerberos (`http::ProxyAuth`).
+  to the proxy: Basic, NTLM, SPNEGO and Kerberos (`http::ProxyAuth`). The in-process proxy checks channel
+  binding after `ChannelBinding` (none, when the client sends one, required); "required" knows whether an NTLM
+  client sent one, but not a Kerberos one, which sspi-rs does not tell: a Kerberos client bound to another
+  channel is refused, one with no binding is let in.
 
 ## Crates
 

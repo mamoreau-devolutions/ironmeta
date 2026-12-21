@@ -15,6 +15,7 @@ pub use config::{AuthPackage, BindConfig, Credentials};
 pub use error::{ConnectorError, ConnectorResult};
 pub use security::{
     AsyncNetworkClient, KdcClient, LocalBoxFuture, ProtectedPdu, SecurityProvider, SecurityToken, SspiProvider,
+    tls_server_end_point_bindings,
 };
 pub use {ironmsrpc_ndr as ndr, ironmsrpc_pdu as pdu, sspi};
 

@@ -19,8 +19,26 @@ use crate::{Error, Result};
 /// The longest HTTP header the client and the proxy read.
 const MAX_HEAD: usize = 16 * 1024;
 
-/// Makes the client's security context of one HTTP connection to the proxy (each channel has its own).
-pub type ProxyAuthFactory = dyn Fn() -> ConnectorResult<Box<dyn SecurityProvider>> + Send + Sync;
+/// Makes the client's security context of one HTTP connection to the proxy (each channel has its own), bound to
+/// the connection's `SEC_CHANNEL_BINDINGS` when it is TLS.
+pub type ProxyAuthFactory = dyn Fn(Option<&[u8]>) -> ConnectorResult<Box<dyn SecurityProvider>> + Send + Sync;
+
+/// The `SEC_CHANNEL_BINDINGS` of a TLS connection whose server certificate is `certificate` (DER):
+/// `tls-server-end-point` (RFC 5929), the certificate hashed with the hash of its signature algorithm, or
+/// SHA-256 when that is MD5 or SHA-1 or unknown.
+pub fn tls_server_end_point(certificate: &[u8]) -> Vec<u8> {
+    use picky::hash::HashAlgorithm;
+    use picky::signature::SignatureAlgorithm;
+
+    let signature = picky::x509::Cert::from_der(certificate)
+        .ok()
+        .and_then(|cert| SignatureAlgorithm::from_algorithm_identifier(cert.signature_algorithm()).ok());
+    let hash = match signature.map(|signature| signature.hash_algorithm()) {
+        None | Some(HashAlgorithm::MD5 | HashAlgorithm::SHA1) => HashAlgorithm::SHA2_256,
+        Some(hash) => hash,
+    };
+    ironmsrpc_connector::tls_server_end_point_bindings(&hash.digest(certificate))
+}
 
 /// NTLM or Negotiate authentication of the client to the RPC proxy.
 #[derive(Clone)]
@@ -39,10 +57,19 @@ impl core::fmt::Debug for ProxyAuth {
 
 impl ProxyAuth {
     /// Authentication with the `scheme` of the `Authorization` header (`NTLM` or `Negotiate`), with a new context
-    /// from `make` for each connection.
+    /// from `make` for each connection. Its contexts are not bound to TLS connections: see [`bound`](Self::bound).
     pub fn new(
         scheme: impl Into<String>,
         make: impl Fn() -> ConnectorResult<Box<dyn SecurityProvider>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::bound(scheme, move |_| make())
+    }
+
+    /// Authentication with contexts from `make`, which binds them to the `SEC_CHANNEL_BINDINGS` it is given (the
+    /// TLS connection's, see [`SspiProvider::with_channel_bindings`]).
+    pub fn bound(
+        scheme: impl Into<String>,
+        make: impl Fn(Option<&[u8]>) -> ConnectorResult<Box<dyn SecurityProvider>> + Send + Sync + 'static,
     ) -> Self {
         Self {
             scheme: scheme.into(),
@@ -79,8 +106,11 @@ impl ProxyAuth {
             "Negotiate"
         };
         let spn = spn.into();
-        Self::new(scheme, move || {
-            let provider = SspiProvider::new(&credentials, spn.clone(), Arc::clone(&network))?.for_http();
+        Self::bound(scheme, move |bindings| {
+            let mut provider = SspiProvider::new(&credentials, spn.clone(), Arc::clone(&network))?.for_http();
+            if let Some(bindings) = bindings {
+                provider = provider.with_channel_bindings(bindings.to_vec());
+            }
             Ok(Box::new(provider) as Box<dyn SecurityProvider>)
         })
     }
@@ -91,12 +121,18 @@ impl ProxyAuth {
     }
 
     /// Authenticates the connection `stream` with echo requests built by `echo` (the request line and headers,
-    /// to which the `Authorization` header and the blank line are added).
-    pub(crate) async fn authenticate<S>(&self, stream: &mut S, echo: impl Fn(&str) -> Vec<u8>) -> Result<()>
+    /// to which the `Authorization` header and the blank line are added), bound to the connection's
+    /// `SEC_CHANNEL_BINDINGS` if it has some.
+    pub(crate) async fn authenticate<S>(
+        &self,
+        stream: &mut S,
+        bindings: Option<&[u8]>,
+        echo: impl Fn(&str) -> Vec<u8>,
+    ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let mut provider = (self.make)()?;
+        let mut provider = (self.make)(bindings)?;
         let mut server_token: Option<Vec<u8>> = None;
         // Bounds the exchange: NTLM takes two legs, SPNEGO a few more.
         for _ in 0..8 {
@@ -161,12 +197,38 @@ pub struct HttpAuthStep {
     pub complete: bool,
     /// The authenticated user, once complete.
     pub user: Option<String>,
+    /// Once complete, with channel bindings ([`HttpAcceptor::bind_channel`]): whether the client bound its
+    /// authentication to the channel (`None`: the context cannot tell). A client bound to another channel fails
+    /// the step instead.
+    pub channel_bound: Option<bool>,
 }
 
 /// The proxy's side of the authentication of one connection.
 pub trait HttpAcceptor: Send {
     /// Runs a step with the client's token.
     fn accept(&mut self, token: &[u8]) -> Result<HttpAuthStep>;
+
+    /// Gives the context the connection's `SEC_CHANNEL_BINDINGS` before the first step, to check the client's
+    /// channel binding against. Returns whether it can; by default it cannot.
+    fn bind_channel(&mut self, sec_channel_bindings: &[u8]) -> bool {
+        let _ = sec_channel_bindings;
+        false
+    }
+}
+
+/// What an RPC proxy requires of its clients' channel binding (Extended Protection for Authentication), on a
+/// TLS endpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ChannelBinding {
+    /// Not checked.
+    #[default]
+    None,
+    /// A client that sends a binding must be bound to this channel; one that sends none is let in (IIS
+    /// "Accept").
+    WhenSupported,
+    /// The client must be bound to this channel (IIS "Require"). Contexts that cannot tell whether a client
+    /// sent a binding (sspi-rs Kerberos) are held to `WhenSupported`.
+    Required,
 }
 
 /// Authenticates the clients of an RPC proxy ([`RpcProxyChannels`](crate::http::RpcProxyChannels)).

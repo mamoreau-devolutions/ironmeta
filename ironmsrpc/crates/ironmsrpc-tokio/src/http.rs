@@ -38,7 +38,9 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, oneshot};
 
 use crate::dcom::new_cid;
-pub use crate::http_auth::{HttpAcceptor, HttpAuthStep, HttpAuthenticator, ProxyAuth, ProxyAuthFactory};
+pub use crate::http_auth::{
+    ChannelBinding, HttpAcceptor, HttpAuthStep, HttpAuthenticator, ProxyAuth, ProxyAuthFactory, tls_server_end_point,
+};
 pub use crate::http_proxy::{
     ChannelRecycling, ProxiedConnection, ProxyServerReader, ProxyServerTransport, ProxyServerWriter, RpcProxyChannels,
 };
@@ -106,8 +108,47 @@ pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> ProxyStream for T {}
 
+/// A connection to the RPC proxy, with the certificate of a TLS proxy.
+pub struct ProxyConnection {
+    pub stream: Box<dyn ProxyStream>,
+    /// The proxy's TLS certificate (DER), to which the authentication of the connection is bound
+    /// (`tls-server-end-point` channel binding, as an RPC proxy with Extended Protection requires).
+    pub server_certificate: Option<Vec<u8>>,
+}
+
+impl ProxyConnection {
+    /// A connection without TLS, or whose authentication is not bound to it.
+    pub fn new(stream: impl ProxyStream + 'static) -> Self {
+        Self {
+            stream: Box::new(stream),
+            server_certificate: None,
+        }
+    }
+
+    /// A TLS connection to the proxy, whose certificate is `server_certificate` (DER).
+    pub fn tls(stream: impl ProxyStream + 'static, server_certificate: Vec<u8>) -> Self {
+        Self {
+            stream: Box::new(stream),
+            server_certificate: Some(server_certificate),
+        }
+    }
+
+    /// The `SEC_CHANNEL_BINDINGS` of the connection, if it is TLS.
+    fn channel_bindings(&self) -> Option<Vec<u8>> {
+        self.server_certificate.as_deref().map(tls_server_end_point)
+    }
+}
+
+impl core::fmt::Debug for ProxyConnection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProxyConnection")
+            .field("tls", &self.server_certificate.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// The future of [`ProxyConnector::connect`].
-pub type ProxyConnecting<'a> = Pin<Box<dyn Future<Output = io::Result<Box<dyn ProxyStream>>> + Send + 'a>>;
+pub type ProxyConnecting<'a> = Pin<Box<dyn Future<Output = io::Result<ProxyConnection>> + Send + 'a>>;
 
 /// Opens connections to the RPC proxy (TCP, or TLS for `https`): the two channels of the virtual connection,
 /// then one for each recycled channel.
@@ -136,7 +177,65 @@ impl ProxyConnector for TcpProxyConnector {
         Box::pin(async move {
             let stream = TcpStream::connect((self.host.as_str(), self.port)).await?;
             stream.set_nodelay(true)?;
-            Ok(Box::new(stream) as Box<dyn ProxyStream>)
+            Ok(ProxyConnection::new(stream))
+        })
+    }
+}
+
+/// TLS connections to the proxy (`https`), with rustls; their authentication is bound to the proxy's
+/// certificate.
+#[cfg(feature = "kdc-proxy")]
+#[derive(Debug, Clone)]
+pub struct TlsProxyConnector {
+    pub host: String,
+    pub port: u16,
+    /// An extra trusted certificate (DER, or PEM with one or more certificates), on top of the system's roots.
+    pub ca_certificate: Option<Vec<u8>>,
+    /// Trust only `ca_certificate`, not the system's roots.
+    pub exclude_system_roots: bool,
+}
+
+#[cfg(feature = "kdc-proxy")]
+impl TlsProxyConnector {
+    /// Connections to `host:port` (443 for IIS), verified against the system's roots.
+    pub fn new(host: impl Into<String>, port: u16) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            ca_certificate: None,
+            exclude_system_roots: false,
+        }
+    }
+
+    /// Trusts `ca_certificate` (DER or PEM) too, or only it with `exclusive`.
+    #[must_use]
+    pub fn with_ca_certificate(mut self, ca_certificate: Vec<u8>, exclusive: bool) -> Self {
+        self.ca_certificate = Some(ca_certificate);
+        self.exclude_system_roots = exclusive;
+        self
+    }
+}
+
+#[cfg(feature = "kdc-proxy")]
+impl ProxyConnector for TlsProxyConnector {
+    fn connect(&self) -> ProxyConnecting<'_> {
+        Box::pin(async move {
+            let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+            tcp.set_nodelay(true)?;
+            let options = crate::kdc_proxy::KdcProxyOptions {
+                ca_certificate: self.ca_certificate.clone(),
+                exclude_system_roots: self.exclude_system_roots,
+                ..Default::default()
+            };
+            let tls = crate::kdc_proxy::tls::connect(tcp, &self.host, &options).await?;
+            let certificate = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .map(|leaf| leaf.to_vec())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the RPC proxy sent no certificate"))?;
+            Ok(ProxyConnection::tls(tls, certificate))
         })
     }
 }
@@ -154,9 +253,12 @@ struct Recycler {
 impl Recycler {
     /// Opens a connection to the proxy and authenticates it.
     async fn open(&self, method: &str) -> Result<Box<dyn ProxyStream>> {
-        let mut stream = self.connector.connect().await?;
+        let connection = self.connector.connect().await?;
+        let bindings = connection.channel_bindings();
+        let mut stream = connection.stream;
         if let Some(auth) = &self.options.auth {
-            auth.authenticate(&mut stream, |a| self.options.echo(method, a)).await?;
+            auth.authenticate(&mut stream, bindings.as_deref(), |a| self.options.echo(method, a))
+                .await?;
         }
         Ok(stream)
     }
@@ -318,7 +420,12 @@ impl HttpTransport {
     {
         tokio::time::timeout(
             options.timeout,
-            Self::open_through_proxy(Box::new(in_channel), Box::new(out_channel), options, None),
+            Self::open_through_proxy(
+                ProxyConnection::new(in_channel),
+                ProxyConnection::new(out_channel),
+                options,
+                None,
+            ),
         )
         .await
         .map_err(|_| Error::protocol("the RPC proxy did not open the virtual connection in time"))?
@@ -338,20 +445,26 @@ impl HttpTransport {
     }
 
     async fn open_through_proxy(
-        mut in_channel: Box<dyn ProxyStream>,
-        mut out_channel: Box<dyn ProxyStream>,
+        in_channel: ProxyConnection,
+        out_channel: ProxyConnection,
         options: &ProxyOptions,
         connector: Option<Arc<dyn ProxyConnector>>,
     ) -> Result<Self> {
+        let (in_bindings, out_bindings) = (in_channel.channel_bindings(), out_channel.channel_bindings());
+        let (mut in_channel, mut out_channel) = (in_channel.stream, out_channel.stream);
         let lifetime = options.channel_lifetime;
         if lifetime < MIN_CHANNEL_LIFETIME {
             return Err(Error::protocol("the IN channel lifetime is below 128 KiB"));
         }
         if let Some(auth) = &options.auth {
-            auth.authenticate(&mut out_channel, |a| options.echo("RPC_OUT_DATA", a))
-                .await?;
-            auth.authenticate(&mut in_channel, |a| options.echo("RPC_IN_DATA", a))
-                .await?;
+            auth.authenticate(&mut out_channel, out_bindings.as_deref(), |a| {
+                options.echo("RPC_OUT_DATA", a)
+            })
+            .await?;
+            auth.authenticate(&mut in_channel, in_bindings.as_deref(), |a| {
+                options.echo("RPC_IN_DATA", a)
+            })
+            .await?;
         }
         let connection = new_cid();
         let in_cookie = new_cid();

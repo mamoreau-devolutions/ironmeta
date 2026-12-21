@@ -33,9 +33,13 @@ tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-ironmsrpc-tokio = { workspace = true }
+ironmsrpc-tokio = { workspace = true, features = ["kdc-proxy"] }
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "rt-multi-thread", "macros"] }
 tracing-subscriber = { workspace = true }
+# The TLS endpoint of the RPC proxy in `tests/channel_binding.rs`, and its test certificates.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 
 [lints]
 workspace = true

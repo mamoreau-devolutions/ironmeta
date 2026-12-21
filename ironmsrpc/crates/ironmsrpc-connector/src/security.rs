@@ -110,6 +110,8 @@ pub struct SspiProvider {
     network: Arc<dyn NetworkClient + Send + Sync>,
     /// DCE style (three legs for Kerberos), as RPC binds use; off for HTTP.
     dce_style: bool,
+    /// The `SEC_CHANNEL_BINDINGS` of the connection under the authentication, given to every step.
+    channel_bindings: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for SspiProvider {
@@ -176,6 +178,7 @@ impl SspiProvider {
             target: target.into(),
             network,
             dce_style: true,
+            channel_bindings: None,
         })
     }
 
@@ -184,6 +187,16 @@ impl SspiProvider {
     #[must_use]
     pub fn for_http(mut self) -> Self {
         self.dce_style = false;
+        self
+    }
+
+    /// Binds the authentication to its channel: `sec_channel_bindings` is a `SEC_CHANNEL_BINDINGS` structure,
+    /// such as [`tls_server_end_point_bindings`] for a TLS connection. NTLM puts its MD5 in the
+    /// `MsvAvChannelBindings` of the AUTHENTICATE message, Kerberos in the `Bnd` field of its authenticator
+    /// checksum; a server with Extended Protection compares them with its own.
+    #[must_use]
+    pub fn with_channel_bindings(mut self, sec_channel_bindings: Vec<u8>) -> Self {
+        self.channel_bindings = Some(sec_channel_bindings);
         self
     }
 
@@ -217,9 +230,12 @@ impl SspiProvider {
         server_token: Option<&[u8]>,
         network: &dyn AsyncNetworkClient,
     ) -> ConnectorResult<SecurityToken> {
-        let mut input = Vec::with_capacity(1);
+        let mut input = Vec::with_capacity(2);
         if let Some(token) = server_token {
             input.push(SecurityBuffer::new(token.to_vec(), BufferType::Token));
+        }
+        if let Some(bindings) = &self.channel_bindings {
+            input.push(SecurityBuffer::new(bindings.clone(), BufferType::ChannelBindings));
         }
         let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
         // As the sspi-rs DPAPI client does: DCE style, mutual authentication, signing and sealing.
@@ -415,4 +431,21 @@ impl NetworkClient for KdcClient {
             )),
         }
     }
+}
+
+/// The `SEC_CHANNEL_BINDINGS` structure of a TLS connection: no addresses, and `tls-server-end-point:` followed
+/// by `certificate_hash`, the hash of the server's certificate (RFC 5929 section 4).
+pub fn tls_server_end_point_bindings(certificate_hash: &[u8]) -> Vec<u8> {
+    const PREFIX: &[u8] = b"tls-server-end-point:";
+    /// The size of the structure's fixed part, where the application data starts.
+    const HEADER_SIZE: u32 = 32;
+    let application_data = u32::try_from(PREFIX.len() + certificate_hash.len()).unwrap_or(u32::MAX);
+    let mut bindings = Vec::with_capacity(32 + PREFIX.len() + certificate_hash.len());
+    // The initiator and acceptor address types, lengths and offsets: all zero.
+    bindings.extend_from_slice(&[0; 24]);
+    bindings.extend_from_slice(&application_data.to_le_bytes());
+    bindings.extend_from_slice(&HEADER_SIZE.to_le_bytes());
+    bindings.extend_from_slice(PREFIX);
+    bindings.extend_from_slice(certificate_hash);
+    bindings
 }

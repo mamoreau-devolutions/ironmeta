@@ -25,7 +25,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::flow::{ReceiveWindow, SendWindow, acknowledge_sent, channel_cookie, receive_window};
-use crate::http_auth::{HttpAcceptor, HttpAuthenticator, HttpHead, base64};
+use crate::http_auth::{ChannelBinding, HttpAcceptor, HttpAuthenticator, HttpHead, base64, tls_server_end_point};
 use crate::http_server::{BoxRead, BoxWrite, drain};
 use crate::transport::{Transport, TransportReader, TransportWriter, read_pdu};
 use crate::{Error, Result};
@@ -128,6 +128,8 @@ pub struct RpcProxyChannels {
     /// How long a recycling step waits for the client; 30 s by default.
     recycle_timeout: Option<Duration>,
     stats: Arc<RecyclingStats>,
+    /// The channel binding required of clients, with the `SEC_CHANNEL_BINDINGS` of the proxy's TLS endpoint.
+    channel_binding: Option<(ChannelBinding, Arc<Vec<u8>>)>,
 }
 
 /// Channels recycled through a proxy.
@@ -265,6 +267,16 @@ impl RpcProxyChannels {
         self
     }
 
+    /// Checks the channel binding of clients authenticated on the proxy's TLS endpoint, whose certificate is
+    /// `server_certificate` (DER): their `tls-server-end-point` binding ([MS-RPCH] over HTTPS, as IIS checks it
+    /// with Extended Protection), after `policy`.
+    #[must_use]
+    pub fn with_channel_binding(mut self, policy: ChannelBinding, server_certificate: &[u8]) -> Self {
+        self.channel_binding =
+            (policy != ChannelBinding::None).then(|| (policy, Arc::new(tls_server_end_point(server_certificate))));
+        self
+    }
+
     /// How channels are recycled.
     #[must_use]
     pub fn with_recycling(mut self, recycling: ChannelRecycling) -> Self {
@@ -315,11 +327,18 @@ impl RpcProxyChannels {
                 let context = match &mut acceptor {
                     Some((current, context)) if current.eq_ignore_ascii_case(&scheme) => context,
                     _ => {
-                        let Some(context) = authenticator.acceptor(&scheme) else {
+                        let Some(mut context) = authenticator.acceptor(&scheme) else {
                             let response = unauthorized(&authenticator.schemes());
                             let error = Error::protocol(format!("the client authenticates with {scheme}"));
                             return refuse(reader, writer, &response, error).await;
                         };
+                        if let Some((policy, bindings)) = &self.channel_binding
+                            && !context.bind_channel(bindings)
+                            && *policy == ChannelBinding::Required
+                        {
+                            let error = Error::protocol(format!("{scheme} cannot check the channel binding"));
+                            return refuse(reader, writer, &unauthorized(&[]), error).await;
+                        }
                         &mut acceptor.insert((scheme.clone(), context)).1
                     }
                 };
@@ -338,6 +357,16 @@ impl RpcProxyChannels {
                     writer.write_all(&response).await?;
                     writer.flush().await?;
                     continue;
+                }
+                if let Some((ChannelBinding::Required, _)) = &self.channel_binding {
+                    match step.channel_bound {
+                        Some(true) => {}
+                        Some(false) => {
+                            let error = Error::protocol("the client did not bind its authentication to the channel");
+                            return refuse(reader, writer, &unauthorized(&[]), error).await;
+                        }
+                        None => tracing::debug!(%scheme, "the channel binding of the client is unknown"),
+                    }
                 }
                 tracing::debug!(user = ?step.user, %scheme, "RPC proxy connection authenticated");
                 authenticated = true;

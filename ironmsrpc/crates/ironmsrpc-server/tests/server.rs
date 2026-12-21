@@ -822,7 +822,7 @@ async fn rpc_over_http_recycling_with_a_failed_connection() {
             if let Failure::Stalled = how {
                 let (stream, other) = tokio::io::duplex(1 << 20);
                 self.stalled.lock().unwrap().push(other);
-                return Box::pin(async move { Ok(Box::new(stream) as Box<dyn ironmsrpc_tokio::http::ProxyStream>) });
+                return Box::pin(async move { Ok(ironmsrpc_tokio::http::ProxyConnection::new(stream)) });
             }
             let real = self.inner.connect();
             Box::pin(async move {
@@ -835,7 +835,7 @@ async fn rpc_over_http_recycling_with_a_failed_connection() {
                     Failure::Closed => {
                         let (stream, other) = tokio::io::duplex(1024);
                         drop(other);
-                        Ok(Box::new(stream) as Box<dyn ironmsrpc_tokio::http::ProxyStream>)
+                        Ok(ironmsrpc_tokio::http::ProxyConnection::new(stream))
                     }
                     Failure::Abandoned => {
                         drop(real.await?);

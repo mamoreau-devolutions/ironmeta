@@ -3,7 +3,8 @@
 //! `IRONMSRPC_TEST_PASSWORD`, of an administrator for DCOM. `IRONMSRPC_TEST_RPC_PROXY` names an RPC over HTTP
 //! proxy (IIS `/rpc/rpcproxy.dll` over plain HTTP, with Windows authentication) that lets clients reach the
 //! server's port 593; with `IRONMSRPC_TEST_KDC` (`tcp://dc:88`) and a `user@REALM` user, the test authenticates
-//! to it with Kerberos.
+//! to it with Kerberos. `IRONMSRPC_TEST_RPC_PROXY_HTTPS` (a port) tests it over HTTPS, with channel binding (and
+//! with Kerberos too, given the KDC).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -411,6 +412,87 @@ async fn through_an_rpc_proxy() {
         // IN channels.
         let port = epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map");
         for i in 0..if recycling { 2000 } else { 300 } {
+            let mapped = epm::map_tcp_with(&rpc, DRSUAPI)
+                .await
+                .unwrap_or_else(|e| panic!("ept_map {i} ({package:?}): {e}"));
+            assert_eq!(mapped, port);
+        }
+        rpc.close().await.unwrap();
+    }
+}
+
+/// RPC over HTTPS through an RPC proxy (IIS) on `IRONMSRPC_TEST_RPC_PROXY_HTTPS` (its port), trusting the
+/// certificate (or CA) in the file `IRONMSRPC_TEST_RPC_PROXY_CA`: the HTTP authentication of each channel is bound to
+/// the proxy's certificate, as Extended Protection checks it. With `IRONMSRPC_TEST_RPC_PROXY_EPA_REQUIRED` set (IIS
+/// `tokenChecking="Require"`), a client that does not bind its authentication must be refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn through_an_rpc_proxy_over_https() {
+    use ironmsrpc_connector::{AuthPackage, SecurityProvider, SspiProvider};
+    use std::sync::Arc;
+
+    use ironmsrpc_tokio::http::{HttpTransport, ProxyAuth, ProxyOptions, TlsProxyConnector};
+
+    let Some(server) = server() else { return };
+    let Some((user, password)) = user() else { return };
+    let (Some(proxy), Some(port)) = (env("IRONMSRPC_TEST_RPC_PROXY"), env("IRONMSRPC_TEST_RPC_PROXY_HTTPS")) else {
+        return;
+    };
+    let port: u16 = port.parse().expect("IRONMSRPC_TEST_RPC_PROXY_HTTPS is a port");
+    let mut connector = TlsProxyConnector::new(proxy.clone(), port);
+    if let Some(ca) = env("IRONMSRPC_TEST_RPC_PROXY_CA") {
+        connector = connector.with_ca_certificate(std::fs::read(ca).expect("IRONMSRPC_TEST_RPC_PROXY_CA"), false);
+    }
+    let connector = Arc::new(connector);
+    let required = env("IRONMSRPC_TEST_RPC_PROXY_EPA_REQUIRED").is_some();
+    // Kerberos too when a KDC is given (the user is then `user@REALM`).
+    let kdc = env("IRONMSRPC_TEST_KDC");
+    let mut cases = vec![
+        (AuthPackage::Ntlm, true),
+        (AuthPackage::Negotiate, true),
+        (AuthPackage::Ntlm, false),
+    ];
+    if kdc.is_some() {
+        cases = vec![(AuthPackage::Kerberos, true), (AuthPackage::Negotiate, true)];
+    }
+    for (package, bound) in cases {
+        let mut credentials = Credentials::new(user.clone(), password.clone());
+        credentials.package = package;
+        if let Some(kdc) = &kdc {
+            credentials = credentials.with_kdc_url(kdc.clone());
+        }
+        let mut options = ProxyOptions::new(proxy.clone(), server.clone(), 593);
+        options.channel_lifetime = 128 * 1024;
+        options.auth = Some(if bound {
+            ProxyAuth::with_credentials(
+                credentials.clone(),
+                format!("HTTP/{proxy}"),
+                ironmsrpc_tokio::default_network_client(),
+            )
+        } else {
+            let (credentials, spn) = (credentials.clone(), format!("HTTP/{proxy}"));
+            ProxyAuth::new("NTLM", move || {
+                let network = ironmsrpc_tokio::default_network_client();
+                let provider = SspiProvider::new(&credentials, spn.clone(), network)?.for_http();
+                Ok(Box::new(provider) as Box<dyn SecurityProvider>)
+            })
+        });
+        let transport = HttpTransport::connect_proxy(Arc::clone(&connector) as _, &options).await;
+        if !bound && required {
+            let Err(error) = transport else {
+                panic!("an unbound client admitted despite Extended Protection");
+            };
+            assert!(error.to_string().contains("refused"), "{error}");
+            continue;
+        }
+        let transport =
+            transport.unwrap_or_else(|e| panic!("virtual connection over HTTPS ({package:?}, bound {bound}): {e}"));
+        let mut config = BindConfig::new(vec![epm::EPM]);
+        config.auth_level = ironmsrpc_pdu::AuthLevel::PKT_PRIVACY;
+        let binder = ironmsrpc_tokio::sspi_binder(config, &credentials, &format!("host/{server}")).unwrap();
+        let rpc = RpcClient::bind(transport, binder).await.expect("bind over HTTPS");
+        // Enough calls to recycle the IN channel, on a connection bound like the first ones.
+        let port = epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map");
+        for i in 0..1000 {
             let mapped = epm::map_tcp_with(&rpc, DRSUAPI)
                 .await
                 .unwrap_or_else(|e| panic!("ept_map {i} ({package:?}): {e}"));

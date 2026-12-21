@@ -42,6 +42,21 @@ pub trait ServerSecurityProvider: fmt::Debug + Send {
 
     /// Verifies (and unseals) an incoming PDU in place.
     fn unprotect(&mut self, pdu: ProtectedPdu<'_>) -> ServerResult<()>;
+
+    /// Checks the client's channel binding against `sec_channel_bindings`, the `SEC_CHANNEL_BINDINGS` of the
+    /// connection (such as its TLS `tls-server-end-point`): a client bound to another channel fails. Returns
+    /// whether the context can check it; by default it cannot.
+    fn set_channel_bindings(&mut self, sec_channel_bindings: Vec<u8>) -> bool {
+        let _ = sec_channel_bindings;
+        false
+    }
+
+    /// Whether the client bound the authentication to the channel, once it completed: `Some(true)` when it
+    /// did (to the channel's bindings, or it would have failed), `Some(false)` when it did not, `None` when the
+    /// context cannot tell.
+    fn channel_bound(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// Makes the security context of an association.
@@ -191,6 +206,10 @@ pub struct SspiAcceptor {
     /// SPNEGO before its first token: if the client prefers Kerberos, the context becomes SPNEGO with Kerberos.
     kerberos: Option<(KerberosService, String)>,
     client: Option<String>,
+    /// The `SEC_CHANNEL_BINDINGS` of the connection, given to every step.
+    channel_bindings: Option<Vec<u8>>,
+    /// Whether the client's NTLM AUTHENTICATE message carried a channel binding.
+    ntlm_bound: Option<bool>,
 }
 
 impl fmt::Debug for SspiAcceptor {
@@ -223,6 +242,8 @@ impl SspiAcceptor {
             ntlm_users: Some(users),
             kerberos: None,
             client: None,
+            channel_bindings: None,
+            ntlm_bound: None,
         })
     }
 
@@ -236,6 +257,8 @@ impl SspiAcceptor {
             ntlm_users: None,
             kerberos: None,
             client: None,
+            channel_bindings: None,
+            ntlm_bound: None,
         })
     }
 
@@ -281,6 +304,8 @@ impl SspiAcceptor {
             ntlm_users: None,
             kerberos: None,
             client: None,
+            channel_bindings: None,
+            ntlm_bound: None,
         })
     }
 
@@ -349,7 +374,13 @@ impl SspiAcceptor {
             self.negotiate_kerberos(&service, &computer_name)?;
         }
         self.select_ntlm_user(client_token)?;
-        let mut input = [SecurityBuffer::new(client_token.to_vec(), BufferType::Token)];
+        if let Some(bound) = ntlm_channel_bound(client_token) {
+            self.ntlm_bound = Some(bound);
+        }
+        let mut input = vec![SecurityBuffer::new(client_token.to_vec(), BufferType::Token)];
+        if let Some(bindings) = &self.channel_bindings {
+            input.push(SecurityBuffer::new(bindings.clone(), BufferType::ChannelBindings));
+        }
         let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
         let status = {
             let builder = self
@@ -441,6 +472,17 @@ impl ServerSecurityProvider for SspiAcceptor {
         self.client.clone()
     }
 
+    fn set_channel_bindings(&mut self, sec_channel_bindings: Vec<u8>) -> bool {
+        self.channel_bindings = Some(sec_channel_bindings);
+        true
+    }
+
+    /// Known for NTLM, raw or in SPNEGO, from its AUTHENTICATE message. A Kerberos client bound to another
+    /// channel fails in sspi-rs, but whether one that sent no binding did is not exposed: `None`.
+    fn channel_bound(&self) -> Option<bool> {
+        self.ntlm_bound
+    }
+
     fn token_size(&mut self) -> ServerResult<usize> {
         let sizes = self.context.query_context_sizes()?;
         usize::try_from(sizes.security_trailer).map_err(|_| ServerError::protocol("token size too large"))
@@ -467,6 +509,37 @@ impl ServerSecurityProvider for SspiAcceptor {
         }
         Ok(())
     }
+}
+
+/// Whether the NTLM AUTHENTICATE message in `token` (raw, or in a SPNEGO token) carries a channel binding: a
+/// non-zero `MsvAvChannelBindings` in the AV pairs of its NTLMv2 response ([MS-NLMP] 2.2.1.3, 2.2.2.7, 2.2.2.1).
+/// `None` if `token` holds no AUTHENTICATE message.
+fn ntlm_channel_bound(token: &[u8]) -> Option<bool> {
+    /// `MsvAvEOL` and `MsvAvChannelBindings`.
+    const AV_EOL: u16 = 0;
+    const AV_CHANNEL_BINDINGS: u16 = 0x000A;
+    let start = token.windows(12).position(|window| window == b"NTLMSSP\0\x03\0\0\0")?;
+    let message = &token[start..];
+    let u16_at = |data: &[u8], at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?));
+    let length = usize::from(u16_at(message, 20)?);
+    let offset = usize::try_from(u32::from_le_bytes(message.get(24..28)?.try_into().ok()?)).ok()?;
+    // The NTLMv2 response: NTProofStr (16), then the client challenge structure, whose AV pairs start at 28.
+    let Some(mut pairs) = message
+        .get(offset..offset.checked_add(length)?)
+        .and_then(|response| response.get(16 + 28..))
+    else {
+        // An NTLMv1 response has no AV pairs, hence no channel binding.
+        return Some(false);
+    };
+    while let (Some(id), Some(len)) = (u16_at(pairs, 0), u16_at(pairs, 2)) {
+        let value = pairs.get(4..4 + usize::from(len))?;
+        match id {
+            AV_EOL => break,
+            AV_CHANNEL_BINDINGS => return Some(value.iter().any(|byte| *byte != 0)),
+            _ => pairs = &pairs[4 + value.len()..],
+        }
+    }
+    Some(false)
 }
 
 /// The user and domain names of an NTLM AUTHENTICATE message ([MS-NLMP] 2.2.1.3), if `token` is one.
@@ -531,7 +604,16 @@ impl ironmsrpc_tokio::http::HttpAcceptor for HttpSspiAcceptor {
             } else {
                 None
             },
+            channel_bound: if step.complete {
+                self.context.channel_bound()
+            } else {
+                None
+            },
         })
+    }
+
+    fn bind_channel(&mut self, sec_channel_bindings: &[u8]) -> bool {
+        self.context.set_channel_bindings(sec_channel_bindings.to_vec())
     }
 }
 
