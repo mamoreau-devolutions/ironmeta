@@ -4,6 +4,8 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 
 use ironldap_connector::acceptor::NtlmUser;
@@ -131,7 +133,10 @@ async fn start_proxy(config: ProxyConfig, ldaps: bool) -> (u16, Seen) {
     let shared = Arc::clone(&seen);
     tokio::spawn(async move {
         loop {
-            let (stream, _) = listener.accept().await.unwrap();
+            // A loaded machine fails some connections before they are accepted: the next one is served.
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
             let config = Arc::clone(&config);
             let filter = filter(Arc::clone(&shared));
             tokio::spawn(async move {
@@ -223,19 +228,19 @@ async fn filters_messages() {
     let (server, _) = start_server(None).await;
     let upstream = ClientConfig::new("127.0.0.1").with_port(server);
     let (port, seen) = start_proxy(ProxyConfig::new(upstream), false).await;
-    let client = Client::connect(&client_config(port, TlsMode::None, None, simple()))
+    let client = common::connect(&client_config(port, TlsMode::None, None, simple()))
         .await
         .unwrap();
     check_filtered(&client, &seen).await;
     // The delete never reached the server.
-    let direct = Client::connect(&client_config(server, TlsMode::None, None, simple()))
+    let direct = common::connect(&client_config(server, TlsMode::None, None, simple()))
         .await
         .unwrap();
     assert!(entries(&direct).await.iter().any(|(dn, _)| dn.starts_with("CN=Public")));
     client.unbind().unwrap();
 
     // Without the proxy's own TLS, StartTLS is unavailable.
-    let error = Client::connect(&client_config(port, TlsMode::StartTls, None, simple()))
+    let error = common::connect(&client_config(port, TlsMode::StartTls, None, simple()))
         .await
         .unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::UNAVAILABLE), "{error}");
@@ -267,7 +272,7 @@ async fn tls_at_the_proxy() {
     ] {
         let config = ProxyConfig::new(upstream).with_tls(Arc::clone(&proxy_tls));
         let (port, seen) = start_proxy(config, ldaps).await;
-        let client = Client::connect(&client_config(port, tls, Some(&ca), simple()))
+        let client = common::connect(&client_config(port, tls, Some(&ca), simple()))
             .await
             .unwrap();
         assert!(client.is_tls());
@@ -285,7 +290,7 @@ async fn sasl_layer_hides_the_messages() {
     let sicily = || Auth::Sicily(Credentials::new("EXAMPLE\\admin", PASSWORD));
     for auth in [ntlm(), sicily()] {
         let (port, seen) = start_proxy(ProxyConfig::new(upstream.clone()), false).await;
-        let client = Client::connect(&client_config(port, TlsMode::None, None, auth))
+        let client = common::connect(&client_config(port, TlsMode::None, None, auth))
             .await
             .unwrap();
         assert!(client.has_sasl_layer());
@@ -300,7 +305,7 @@ async fn sasl_layer_hides_the_messages() {
     let mut config = ProxyConfig::new(upstream);
     config.allow_sasl_layer = false;
     let (port, _) = start_proxy(config, false).await;
-    let client = Client::connect(&client_config(port, TlsMode::None, None, ntlm()))
+    let client = common::connect(&client_config(port, TlsMode::None, None, ntlm()))
         .await
         .unwrap();
     assert!(client.who_am_i().await.is_err());
@@ -316,7 +321,10 @@ async fn start_terminating_proxy(config: ProxyConfig) -> (u16, Seen) {
     let shared = Arc::clone(&seen);
     tokio::spawn(async move {
         loop {
-            let (stream, _) = listener.accept().await.unwrap();
+            // A loaded machine fails some connections before they are accepted: the next one is served.
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
             let config = Arc::clone(&config);
             let filter = filter(Arc::clone(&shared));
             let authenticator = |request: &ironldap_pdu::BindRequest| match &request.authentication {
@@ -352,7 +360,7 @@ async fn credential_injection() {
     let (port, seen) = start_terminating_proxy(config).await;
 
     for tls in [TlsMode::None, TlsMode::StartTls] {
-        let client = Client::connect(&client_config(port, tls, Some(&ca), gateway("token")))
+        let client = common::connect(&client_config(port, tls, Some(&ca), gateway("token")))
             .await
             .unwrap();
         assert!(!client.has_sasl_layer());
@@ -361,14 +369,14 @@ async fn credential_injection() {
         client.unbind().unwrap();
     }
 
-    let error = Client::connect(&client_config(port, TlsMode::None, None, gateway("wrong")))
+    let error = common::connect(&client_config(port, TlsMode::None, None, gateway("wrong")))
         .await
         .unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
 
     // Other bind methods are refused; before a bind, only the rootDSE is readable.
     let ntlm = Auth::Sasl(Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm));
-    let error = Client::connect(&client_config(port, TlsMode::None, None, ntlm))
+    let error = common::connect(&client_config(port, TlsMode::None, None, ntlm))
         .await
         .unwrap_err();
     assert_eq!(
@@ -376,7 +384,7 @@ async fn credential_injection() {
         Some(ResultCode::AUTH_METHOD_NOT_SUPPORTED),
         "{error}"
     );
-    let anonymous = Client::connect(&client_config(port, TlsMode::None, None, Auth::None))
+    let anonymous = common::connect(&client_config(port, TlsMode::None, None, Auth::None))
         .await
         .unwrap();
     assert!(anonymous.root_dse().await.is_ok());
@@ -473,7 +481,7 @@ async fn credential_injection_with_client_ntlm() {
         Auth::Sasl(credentials("proxy-secret")),
         Auth::Sicily(credentials("proxy-secret")),
     ] {
-        let client = Client::connect(&client_config(port, TlsMode::None, None, auth))
+        let client = common::connect(&client_config(port, TlsMode::None, None, auth))
             .await
             .unwrap();
         assert!(client.has_sasl_layer());
@@ -488,7 +496,7 @@ async fn credential_injection_with_client_ntlm() {
             ("Sicily", Auth::Sicily(system.clone())),
             ("GSS-SPNEGO", Auth::Sasl(system)),
         ] {
-            let client = Client::connect(&client_config(port, TlsMode::None, None, auth))
+            let client = common::connect(&client_config(port, TlsMode::None, None, auth))
                 .await
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(client.has_sasl_layer());
@@ -498,7 +506,7 @@ async fn credential_injection_with_client_ntlm() {
     }
 
     for auth in [Auth::Sasl(credentials("wrong")), Auth::Sicily(credentials("wrong"))] {
-        let error = Client::connect(&client_config(port, TlsMode::None, None, auth))
+        let error = common::connect(&client_config(port, TlsMode::None, None, auth))
             .await
             .unwrap_err();
         assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
@@ -524,7 +532,10 @@ async fn credential_injection_ignores_binds_without_password() {
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         loop {
-            let (stream, _) = listener.accept().await.unwrap();
+            // A loaded machine fails some connections before they are accepted: the next one is served.
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
             let config = Arc::clone(&config);
             let everyone = |_: &BindRequest| Ok(());
             let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
@@ -532,7 +543,7 @@ async fn credential_injection_ignores_binds_without_password() {
         }
     });
 
-    let client = Client::connect(&client_config(port, TlsMode::None, None, Auth::None))
+    let client = common::connect(&client_config(port, TlsMode::None, None, Auth::None))
         .await
         .unwrap();
     let bind = |name: &str| ProtocolOp::BindRequest(BindRequest::simple(name, ""));
@@ -608,7 +619,7 @@ async fn credential_injection_timeouts() {
     assert!(start.elapsed() >= init, "closed after {:?}", start.elapsed());
 
     // Busy: a request every 200 ms keeps the connection past both limits.
-    let client = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+    let client = common::connect(&client_config(port, TlsMode::None, None, gateway("token")))
         .await
         .unwrap();
     let busy = Instant::now();
@@ -677,7 +688,9 @@ async fn credential_injection_connects_on_first_need() {
     let counted = Arc::clone(&connections);
     tokio::spawn(async move {
         loop {
-            let (mut inbound, _) = forwarder.accept().await.unwrap();
+            let Ok((mut inbound, _)) = forwarder.accept().await else {
+                continue;
+            };
             counted.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 let mut outbound = tokio::net::TcpStream::connect(("127.0.0.1", server)).await.unwrap();
@@ -698,7 +711,7 @@ async fn credential_injection_connects_on_first_need() {
 
     // Connected, then a wrong token: no connection to the server.
     let _idle = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let error = Client::connect(&client_config(port, TlsMode::None, None, gateway("wrong")))
+    let error = common::connect(&client_config(port, TlsMode::None, None, gateway("wrong")))
         .await
         .unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
@@ -706,7 +719,7 @@ async fn credential_injection_connects_on_first_need() {
     assert_eq!(count(), 0);
 
     // The rootDSE before the bind: one connection, bound on the client's bind.
-    let client = Client::connect(&client_config(port, TlsMode::None, None, Auth::None))
+    let client = common::connect(&client_config(port, TlsMode::None, None, Auth::None))
         .await
         .unwrap();
     assert!(client.root_dse().await.is_ok());
@@ -716,7 +729,7 @@ async fn credential_injection_connects_on_first_need() {
     assert_eq!(count(), 1);
 
     // A bind first: bound from the start.
-    let client = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+    let client = common::connect(&client_config(port, TlsMode::None, None, gateway("token")))
         .await
         .unwrap();
     assert_eq!(count(), 2);
@@ -729,7 +742,7 @@ async fn credential_injection_connects_on_first_need() {
     let mut config = upstream(unreachable);
     config.connect_timeout = Duration::from_secs(2);
     let (port, _) = start_terminating_proxy(ProxyConfig::new(config)).await;
-    let error = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+    let error = common::connect(&client_config(port, TlsMode::None, None, gateway("token")))
         .await
         .unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::UNAVAILABLE), "{error}");
@@ -755,7 +768,7 @@ async fn credential_injection_requests_in_flight() {
     let mut config = ProxyConfig::new(upstream);
     config.max_requests_in_flight = 2;
     let (port, _) = start_terminating_proxy(config).await;
-    let client = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+    let client = common::connect(&client_config(port, TlsMode::None, None, gateway("token")))
         .await
         .unwrap();
 
@@ -807,7 +820,9 @@ async fn credential_injection_idle_after_slow_bind() {
     let forwarded = forwarder.local_addr().unwrap().port();
     tokio::spawn(async move {
         loop {
-            let (mut inbound, _) = forwarder.accept().await.unwrap();
+            let Ok((mut inbound, _)) = forwarder.accept().await else {
+                continue;
+            };
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 let mut outbound = tokio::net::TcpStream::connect(("127.0.0.1", server)).await.unwrap();
@@ -825,7 +840,7 @@ async fn credential_injection_idle_after_slow_bind() {
     let mut config = ProxyConfig::new(upstream);
     config.max_idle_time = Some(Duration::from_millis(1500));
     let (port, _) = start_terminating_proxy(config).await;
-    let client = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+    let client = common::connect(&client_config(port, TlsMode::None, None, gateway("token")))
         .await
         .unwrap();
     assert!(client.who_am_i().await.unwrap().contains("Admin"));
@@ -902,7 +917,10 @@ async fn credential_injection_by_identity() {
         let (config, mapper) = (Arc::clone(&config), mapper.clone());
         tokio::spawn(async move {
             loop {
-                let (stream, _) = listener.accept().await.unwrap();
+                // A loaded machine fails some connections before they are accepted: the next one is served.
+                let Ok((stream, _)) = listener.accept().await else {
+                    continue;
+                };
                 let (config, mapper) = (Arc::clone(&config), mapper.clone());
                 let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
                 tokio::spawn(async move {
@@ -930,7 +948,7 @@ async fn credential_injection_by_identity() {
         (ldaps, TlsMode::Ldaps),
     ] {
         // NTLM to the proxy (sealed without TLS), sealed NTLM from the proxy to the server.
-        let client = Client::connect(&client_config(port, tls, Some(&ca), ntlm("operator")))
+        let client = common::connect(&client_config(port, tls, Some(&ca), ntlm("operator")))
             .await
             .unwrap();
         assert_eq!(client.has_sasl_layer(), tls == TlsMode::None, "{tls:?}");
@@ -946,7 +964,7 @@ async fn credential_injection_by_identity() {
     }
 
     // A verified client without server credentials is refused, and the server never sees it.
-    let error = Client::connect(&client_config(plain, TlsMode::None, None, ntlm("intruder")))
+    let error = common::connect(&client_config(plain, TlsMode::None, None, ntlm("intruder")))
         .await
         .unwrap_err();
     assert_eq!(
@@ -1022,7 +1040,7 @@ async fn credential_injection_checks_channel_binding() {
     let bind = |port: u16, tls: TlsMode, auth: &Auth, binding: bool| {
         let mut config = client_config(port, tls, Some(&ca), auth.clone());
         config.channel_binding = binding;
-        async move { Client::connect(&config).await.map(|client| client.unbind().unwrap()) }
+        async move { common::connect(&config).await.map(|client| client.unbind().unwrap()) }
     };
     let refused = |result: ironldap_tokio::Result<()>| {
         let error = result.unwrap_err();
@@ -1130,12 +1148,12 @@ async fn credential_injection_behind_the_callers_tls() {
     let credentials = Credentials::new("GATEWAY\\operator", "proxy-secret").with_package(SspiPackage::Ntlm);
     for auth in [Auth::Sasl(credentials.clone()), Auth::Sicily(credentials)] {
         let mut bound = client_config(port, TlsMode::Ldaps, Some(&ca), auth.clone());
-        let client = Client::connect(&bound).await.unwrap();
+        let client = common::connect(&bound).await.unwrap();
         assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
         client.unbind().unwrap();
         // Bindings are required here.
         bound.channel_binding = false;
-        let error = Client::connect(&bound).await.unwrap_err();
+        let error = common::connect(&bound).await.unwrap_err();
         assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
     }
 }
@@ -1181,7 +1199,7 @@ async fn server_checks_channel_binding() {
     let connect = |port: u16, tls: TlsMode, ca: &[u8], auth: &Auth, binding: bool| {
         let mut config = client_config(port, tls, Some(ca), auth.clone());
         config.channel_binding = binding;
-        async move { Client::connect(&config).await.map(|client| client.unbind().unwrap()) }
+        async move { common::connect(&config).await.map(|client| client.unbind().unwrap()) }
     };
     let bad_bindings = |result: ironldap_tokio::Result<()>| {
         let error = result.unwrap_err();

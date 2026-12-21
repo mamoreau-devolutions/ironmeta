@@ -8,6 +8,8 @@
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`, who may
 //! create users in `CN=Users`) and `IRONLDAP_TEST_PASSWORD` are set. The KDC is on port 88 of the same host.
 
+mod common;
+
 use ironldap_connector::acceptor::ChannelBindingCheck;
 use ironldap_connector::{Credentials, Direction, SaslMechanism, SecurityLayer, SspiPackage, Verdict};
 use ironldap_pdu::{
@@ -16,7 +18,7 @@ use ironldap_pdu::{
 };
 use ironldap_server::{Directory, KerberosService, Server, ServerConfig};
 use ironldap_tokio::proxy::{self, Authenticator, ProxyConfig};
-use ironldap_tokio::{Auth, Client, ClientConfig, TlsMode};
+use ironldap_tokio::{Auth, ClientConfig, TlsMode};
 
 /// Refuses simple binds; records the accounts Kerberos authenticated, and their identities.
 #[derive(Clone, Default)]
@@ -110,7 +112,7 @@ async fn kerberos_bind() {
 
     // The service account, over a sealed NTLM connection (unicodePwd needs one).
     let ntlm = Credentials::new(&user, &password).with_package(SspiPackage::Ntlm);
-    let dc = Client::connect(&ClientConfig::new(&host).with_port(port).with_auth(Auth::Sasl(ntlm)))
+    let dc = common::connect(&ClientConfig::new(&host).with_port(port).with_auth(Auth::Sasl(ntlm)))
         .await
         .unwrap();
     let root = dc.root_dse().await.unwrap();
@@ -194,12 +196,12 @@ async fn kerberos_bind() {
         // A server without the right key cannot read the ticket.
         let wrong_port = start(directory.clone(), wrong).await;
         assert!(
-            Client::connect(&client_config(wrong_port)).await.is_err(),
+            common::connect(&client_config(wrong_port)).await.is_err(),
             "a wrong key accepted the ticket"
         );
 
         let port = start(directory, config).await;
-        let client = Client::connect(&client_config(port)).await?;
+        let client = common::connect(&client_config(port)).await?;
         assert!(client.has_sasl_layer());
         assert_eq!(client.who_am_i().await?, format!("dn:{user_dn}"));
         let request = SearchRequest::new(
@@ -213,7 +215,7 @@ async fn kerberos_bind() {
 
         // GSSAPI (raw Kerberos, RFC 4752): the security layer negotiation picks sealing or no layer.
         for layer in [SecurityLayer::Seal, SecurityLayer::None] {
-            let client = Client::connect(&client_with(port, SaslMechanism::Gssapi, layer)).await?;
+            let client = common::connect(&client_with(port, SaslMechanism::Gssapi, layer)).await?;
             assert_eq!(client.has_sasl_layer(), layer == SecurityLayer::Seal);
             assert_eq!(client.who_am_i().await?, format!("dn:{user_dn}"));
             client.unbind()?;
@@ -221,7 +223,7 @@ async fn kerberos_bind() {
 
         // NTLM still works next to Kerberos.
         let ntlm = Credentials::new(format!("EXAMPLE\\{account}"), "Local-pa55").with_package(SspiPackage::Ntlm);
-        let client = Client::connect(
+        let client = common::connect(
             &ClientConfig::new("127.0.0.1")
                 .with_port(port)
                 .with_auth(Auth::Sasl(ntlm)),
@@ -276,7 +278,7 @@ async fn kerberos_bind() {
             (SaslMechanism::Gssapi, SecurityLayer::None),
         ];
         for (mechanism, layer) in mechanisms {
-            let client = Client::connect(&client_with(proxy_port, mechanism, layer)).await?;
+            let client = common::connect(&client_with(proxy_port, mechanism, layer)).await?;
             assert_eq!(client.has_sasl_layer(), layer == SecurityLayer::Seal);
             let identity = client.who_am_i().await?;
             assert!(
@@ -295,7 +297,7 @@ async fn kerberos_bind() {
             config
         };
         for mechanism in [SaslMechanism::GssSpnego, SaslMechanism::Gssapi] {
-            let client = Client::connect(&on_tls(proxy_port, mechanism, true)).await?;
+            let client = common::connect(&on_tls(proxy_port, mechanism, true)).await?;
             assert!(
                 client
                     .who_am_i()
@@ -305,7 +307,7 @@ async fn kerberos_bind() {
             );
             client.unbind()?;
             for (port, binding) in [(proxy_port, false), (elsewhere_port, true)] {
-                let error = Client::connect(&on_tls(port, mechanism, binding)).await.unwrap_err();
+                let error = common::connect(&on_tls(port, mechanism, binding)).await.unwrap_err();
                 assert_eq!(
                     error.result_code(),
                     Some(ironldap_pdu::ResultCode::INVALID_CREDENTIALS),

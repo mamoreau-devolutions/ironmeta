@@ -3,6 +3,8 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+mod common;
+
 use ironldap_connector::{Credentials, SspiPackage};
 use ironldap_pdu::{
     AttributeValueAssertion, Change, CompareRequest, Filter, ModifyDnRequest, ModifyOperation, ModifyRequest,
@@ -63,7 +65,7 @@ async fn start(config: ServerConfig) -> (Server, u16) {
 async fn connect(port: u16, auth: Auth) -> ironldap_tokio::Result<Client> {
     let mut config = ClientConfig::new("127.0.0.1").with_port(port).with_auth(auth);
     config.allow_cleartext_password = true;
-    Client::connect(&config).await
+    common::connect(&config).await
 }
 
 fn admin() -> Auth {

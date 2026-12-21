@@ -3,10 +3,12 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+mod common;
+
 use ironldap_connector::{Credentials, SspiPackage};
 use ironldap_pdu::{BindRequest, ProtocolOp, ResultCode};
 use ironldap_server::{Directory, Server, ServerConfig};
-use ironldap_tokio::{Auth, Client, ClientCertificate, ClientConfig, TlsMode};
+use ironldap_tokio::{Auth, ClientCertificate, ClientConfig, TlsMode};
 use picky::hash::HashAlgorithm;
 use picky::key::{EcCurve, PrivateKey};
 use picky::signature::SignatureAlgorithm;
@@ -101,29 +103,6 @@ fn config(ca: &[u8], port: u16, tls: TlsMode, auth: Auth) -> ClientConfig {
     config
 }
 
-/// Connects, trying again when the TCP connection itself fails (a loaded machine times out or resets loopback
-/// connections); LDAP and TLS errors are returned at once.
-async fn connect(config: &ClientConfig) -> ironldap_tokio::Result<Client> {
-    let mut attempts = 0;
-    loop {
-        match Client::connect(config).await {
-            Err(ironldap_tokio::Error::Io(error))
-                if attempts < 3
-                    && matches!(
-                        error.kind(),
-                        std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::ConnectionAborted
-                            | std::io::ErrorKind::ConnectionRefused
-                    ) =>
-            {
-                attempts += 1;
-            }
-            result => return result,
-        }
-    }
-}
-
 fn simple() -> Auth {
     Auth::Simple {
         name: ADMIN.to_owned(),
@@ -147,7 +126,7 @@ async fn tls() {
     for (port, mode) in [(plain, TlsMode::StartTls), (ldaps, TlsMode::Ldaps)] {
         let sicily = Auth::Sicily(Credentials::new("EXAMPLE\\admin", PASSWORD));
         for auth in [simple(), ntlm(), sicily] {
-            let client = connect(&config(&pki.ca, port, mode, auth)).await.unwrap();
+            let client = common::connect(&config(&pki.ca, port, mode, auth)).await.unwrap();
             assert!(client.is_tls());
             assert!(!client.has_sasl_layer(), "TLS protects the connection");
             assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"), "{mode:?}");
@@ -157,7 +136,7 @@ async fn tls() {
 
     // The server's certificate must chain to a trusted CA.
     let other = certificates();
-    let error = connect(&config(&other.ca, ldaps, TlsMode::Ldaps, simple())).await;
+    let error = common::connect(&config(&other.ca, ldaps, TlsMode::Ldaps, simple())).await;
     assert!(error.is_err());
 }
 
@@ -174,17 +153,19 @@ async fn external_bind() {
         config
     };
     for (port, mode) in [(plain, TlsMode::StartTls), (ldaps, TlsMode::Ldaps)] {
-        let client = connect(&with_certificate(port, mode, external(None))).await.unwrap();
+        let client = common::connect(&with_certificate(port, mode, external(None)))
+            .await
+            .unwrap();
         assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"), "{mode:?}");
         client.unbind().unwrap();
     }
 
     let authorized = format!("dn:{ADMIN}");
-    let client = connect(&with_certificate(ldaps, TlsMode::Ldaps, external(Some(&authorized))))
+    let client = common::connect(&with_certificate(ldaps, TlsMode::Ldaps, external(Some(&authorized))))
         .await
         .unwrap();
     client.unbind().unwrap();
-    let error = connect(&with_certificate(ldaps, TlsMode::Ldaps, external(Some("dn:CN=Other"))))
+    let error = common::connect(&with_certificate(ldaps, TlsMode::Ldaps, external(Some("dn:CN=Other"))))
         .await
         .unwrap_err();
     assert_eq!(
@@ -194,7 +175,7 @@ async fn external_bind() {
     );
 
     // Without a certificate (the client refuses this itself, so the bind goes out as a plain request).
-    let client = connect(&config(&pki.ca, ldaps, TlsMode::Ldaps, Auth::Anonymous))
+    let client = common::connect(&config(&pki.ca, ldaps, TlsMode::Ldaps, Auth::Anonymous))
         .await
         .unwrap();
     let bind = ProtocolOp::BindRequest(BindRequest::sasl("EXTERNAL", None));

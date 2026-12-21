@@ -6,6 +6,8 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+mod common;
+
 use std::sync::Arc;
 
 use ironldap_pdu::controls::ManageDsaIt;
@@ -99,7 +101,7 @@ async fn search(
 #[tokio::test]
 async fn referral_objects() {
     let port = start(local()).await;
-    let client = Client::connect(&config(port)).await.unwrap();
+    let client = common::connect(&config(port)).await.unwrap();
 
     // The referral object is a reference, with the search's scope; what lies below it is not searched.
     let (entries, references) = search(&client, BASE, SearchScope::WholeSubtree, Vec::new())
@@ -152,7 +154,7 @@ async fn referral_objects() {
 async fn follower_across_servers() {
     let local_port = start(local()).await;
     let remote_port = start(remote()).await;
-    let client = Client::connect(&config(local_port)).await.unwrap();
+    let client = common::connect(&config(local_port)).await.unwrap();
     let follower = ReferralFollower::new(config(local_port)).with_address_map(Arc::new(move |host: &str, port| {
         if host == "remote.example.com" {
             (String::from("127.0.0.1"), remote_port)
@@ -203,7 +205,7 @@ async fn search_scoping() {
     use ironldap_pdu::ad::{DomainScope, SearchOptions, SearchOptionsFlags};
 
     let port = start(local()).await;
-    let client = Client::connect(&config(port)).await.unwrap();
+    let client = common::connect(&config(port)).await.unwrap();
     let options = |flags| vec![Control::from_value(&SearchOptions { flags }, true).unwrap()];
 
     let (all, references) = search(&client, BASE, SearchScope::WholeSubtree, Vec::new())

@@ -9,9 +9,11 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+mod common;
+
 use ironldap_connector::{Credentials, SaslMechanism, SspiPackage};
 use ironldap_server::KdcProxy;
-use ironldap_tokio::{Auth, Client, ClientConfig, KdcProxyOptions};
+use ironldap_tokio::{Auth, ClientConfig, KdcProxyOptions};
 use picky::hash::HashAlgorithm;
 use picky::key::{EcCurve, PrivateKey};
 use picky::signature::SignatureAlgorithm;
@@ -132,7 +134,7 @@ async fn kerberos_through_kdc_proxy() {
         None => (server, 389),
     };
     let (_, account) = user.split_once('\\').expect("IRONLDAP_TEST_USER is DOMAIN\\user");
-    let anonymous = Client::connect(&ClientConfig::new(&host).with_port(port))
+    let anonymous = common::connect(&ClientConfig::new(&host).with_port(port))
         .await
         .unwrap();
     let realm = anonymous.root_dse().await.unwrap().kerberos_realm().unwrap();
@@ -159,7 +161,7 @@ async fn kerberos_through_kdc_proxy() {
         config
     };
     let bind = |config: ClientConfig| async move {
-        let client = Client::connect(&config).await?;
+        let client = common::connect(&config).await?;
         let identity = client.who_am_i().await?;
         client.unbind()?;
         Ok::<_, ironldap_tokio::Error>(identity)
