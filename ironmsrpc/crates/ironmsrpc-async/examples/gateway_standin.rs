@@ -15,6 +15,9 @@
 //!
 //! A DCOM test server answers as host `dcomtest` on every port through JMUX (resolver and exporter): class
 //! `add00001-0000-0000-c000-000000000046` has `IAdder` (`add00002-...`, opnum 3: `Add(a, b, [out] sum)`).
+//!
+//! An SMB server (ironsmb-server, user `EXAMPLE\alice`, `Passw0rd!`) serves the echo interface behind its named pipe
+//! `echorpc`, through `/jet/fwd/tcp` and through JMUX at `127.0.0.1`.
 
 #![allow(clippy::unwrap_used, clippy::print_stdout, clippy::indexing_slicing)]
 
@@ -34,8 +37,10 @@ use ironmsrpc_pdu::{SyntaxId, status};
 use ironmsrpc_server::dcom::{ComClass, ComObject, DcomServer};
 use ironmsrpc_server::epm::{Endpoint, EndpointMapper};
 use ironmsrpc_server::{
-    CallInfo, ConnectionConfig, KerberosService, Server, Service, Services, SspiAuthenticator, User,
+    CallInfo, ConnectionConfig, KerberosService, PipeEndpoint, PipeServer, Server, Service, Services,
+    SspiAuthenticator, User,
 };
+use ironsmb_server::{PipeFactory, PipeHandler};
 use tokio::net::TcpListener;
 
 const ECHO: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
@@ -84,6 +89,19 @@ impl ComObject for Adder {
     }
 }
 
+/// ironmsrpc-server's pipe endpoint as ironsmb-server's pipe handler.
+struct RpcPipe(PipeServer);
+
+impl PipeHandler for RpcPipe {
+    fn write(&mut self, data: &[u8]) {
+        self.0.write(data);
+    }
+
+    fn next_message(&mut self) -> Option<Vec<u8>> {
+        self.0.next_message()
+    }
+}
+
 fn config() -> ConnectionConfig {
     let mut authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
@@ -127,11 +145,23 @@ async fn main() {
     )
     .await;
     let (jmux_gateway, _) = start_gateway(jmux, 1000).await;
+    let endpoint = PipeEndpoint::new(Services::new(vec![Arc::new(Echo)]), config());
+    let factory: PipeFactory = Arc::new(move || Box::new(RpcPipe(endpoint.open())));
+    let smb_config = ironsmb_server::ServerConfig::default()
+        .with_user(ironsmb_server::User::new("alice", "Passw0rd!").with_domain("EXAMPLE"))
+        .with_pipe("echorpc", factory);
+    let smb = ironsmb_server::Server::bind("127.0.0.1:0", smb_config)
+        .await
+        .unwrap()
+        .spawn();
+    let (smb_fwd, _) = start_gateway(smb.local_addr(), 1000).await;
     println!("IRONMSRPC_WEB_TEST_FWD=ws://{fwd}/jet/fwd/tcp/00000000-0000-0000-0000-000000000001?token=test");
     println!("IRONMSRPC_WEB_TEST_JMUX=ws://{jmux_gateway}/jet/jmux?token=test");
     println!("IRONMSRPC_WEB_TEST_SERVER=tcp://127.0.0.1:{}", server.port());
     println!("IRONMSRPC_WEB_TEST_HTTP=tcp://127.0.0.1:{}", http.port());
     println!("IRONMSRPC_WEB_TEST_DCOM={DCOM_HOST}");
+    println!("IRONMSRPC_WEB_TEST_SMB_FWD=ws://{smb_fwd}/jet/fwd/tcp/00000000-0000-0000-0000-000000000445?token=test");
+    println!("IRONMSRPC_WEB_TEST_SMB=tcp://{}", smb.local_addr());
     std::io::stdout().flush().unwrap();
     tokio::time::sleep(Duration::from_secs(seconds)).await;
 }

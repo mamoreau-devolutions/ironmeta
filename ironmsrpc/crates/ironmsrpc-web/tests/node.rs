@@ -15,7 +15,7 @@
 #![cfg(target_arch = "wasm32")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use ironmsrpc_web::{ConnectOptions, DcomSession, JmuxConnection, RpcSession};
+use ironmsrpc_web::{ConnectOptions, DcomSession, JmuxConnection, RpcSession, SmbConnection};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -226,4 +226,97 @@ async fn dcom_against_the_test_server() {
     unknown.release().await.unwrap();
     adder.release().await.unwrap();
     assert_eq!(dcom.live_objects(), 0);
+}
+
+async fn check_pipe(smb: &SmbConnection) {
+    // No RPC security: the SMB session authenticated the client.
+    let mut rpc = RpcSession::connect_pipe(smb, "echorpc".to_owned(), ntlm(ECHO).auth_level(1))
+        .await
+        .expect("bind over the pipe");
+    assert_eq!(rpc.auth_level().unwrap(), 1);
+    for len in [0, 100, 70_000] {
+        let stub = pattern(len);
+        assert_eq!(
+            rpc.call(ECHO.to_owned(), 0, stub.clone()).await.unwrap(),
+            stub,
+            "{len} bytes"
+        );
+    }
+    rpc.close().await.unwrap();
+    // NTLM at packet privacy on a second open of the pipe.
+    let mut rpc = RpcSession::connect_pipe(smb, "echorpc".to_owned(), ntlm(ECHO))
+        .await
+        .expect("authenticated bind over the pipe");
+    assert_eq!(rpc.auth_level().unwrap(), 6);
+    let whoami = rpc.call(ECHO.to_owned(), 1, Vec::new()).await.unwrap();
+    assert_eq!(String::from_utf8(whoami).unwrap(), "EXAMPLE\\alice");
+    rpc.close().await.unwrap();
+}
+
+/// Named pipes from the browser: SMB to the stand-in's SMB server (`IRONMSRPC_WEB_TEST_SMB_FWD` over
+/// `/jet/fwd/tcp`, `IRONMSRPC_WEB_TEST_SMB` through JMUX), its pipe `echorpc` served by ironmsrpc-server.
+#[wasm_bindgen_test]
+async fn named_pipe_against_the_test_server() {
+    let (Some(fwd), Some(jmux_url), Some(destination)) = (
+        env("IRONMSRPC_WEB_TEST_SMB_FWD"),
+        env("IRONMSRPC_WEB_TEST_JMUX"),
+        env("IRONMSRPC_WEB_TEST_SMB"),
+    ) else {
+        return;
+    };
+    let smb = SmbConnection::connect(fwd, "localhost".to_owned(), ntlm(ECHO))
+        .await
+        .expect("SMB over /jet/fwd/tcp");
+    check_pipe(&smb).await;
+    let missing = RpcSession::connect_pipe(&smb, "missing".to_owned(), ntlm(ECHO).auth_level(1)).await;
+    assert!(missing.is_err(), "a pipe the server does not have");
+
+    let jmux = JmuxConnection::connect(jmux_url).expect("WebSocket");
+    let smb = SmbConnection::connect_channel(&jmux, destination, "localhost".to_owned(), ntlm(ECHO))
+        .await
+        .expect("SMB through JMUX");
+    check_pipe(&smb).await;
+}
+
+/// Named pipes to a real server (`IRONMSRPC_TEST_SERVER`, port 445 through the stand-in's JMUX): `NetrRemoteTOD`
+/// on `srvsvc` with the SMB session's security only, with NTLM and with Kerberos through the KDC proxy.
+#[wasm_bindgen_test]
+async fn named_pipe_over_jmux() {
+    let (Some(url), Some(server), Some(user), Some(password)) = (
+        env("IRONMSRPC_WEB_TEST_JMUX"),
+        env("IRONMSRPC_TEST_SERVER"),
+        env("IRONMSRPC_TEST_USER"),
+        env("IRONMSRPC_TEST_PASSWORD"),
+    ) else {
+        return;
+    };
+    let mut variants = vec![("ntlm", None)];
+    if let Some(proxy) = env("IRONMSRPC_TEST_KDC_PROXY") {
+        variants.push(("kerberos", Some(proxy)));
+    }
+    for (package, proxy) in variants {
+        let mut options = ConnectOptions::new()
+            .add_interface("4b324fc8-1670-01d3-1278-5a47bf6ee188:3.0".to_owned())
+            .credentials(user.clone(), password.clone())
+            .package(package.to_owned())
+            .auth_level(1);
+        if let Some(proxy) = proxy {
+            options = options.kdc_proxy_url(proxy);
+        }
+        let jmux = JmuxConnection::connect(url.clone()).expect("WebSocket");
+        let smb = SmbConnection::connect_channel(&jmux, format!("tcp://{server}:445"), server.clone(), options.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{package} SMB session: {e:?}"));
+        let mut rpc = RpcSession::connect_pipe(&smb, "srvsvc".to_owned(), options)
+            .await
+            .unwrap_or_else(|e| panic!("{package} srvsvc: {e:?}"));
+        // NetrRemoteTOD(ServerName = NULL): a pointer to TIME_OF_DAY_INFO, then NERR_Success.
+        let tod = rpc
+            .call("4b324fc8-1670-01d3-1278-5a47bf6ee188:3.0".to_owned(), 28, vec![0; 4])
+            .await
+            .expect("NetrRemoteTOD");
+        assert_eq!(tod.len(), 56);
+        assert_eq!(tod[52..], [0, 0, 0, 0]);
+        rpc.close().await.unwrap();
+    }
 }

@@ -15,14 +15,23 @@ Which route to use: `/jet/fwd/tcp` is one TCP connection per association token. 
 endpoint mapper on 135, a service configured with a static port) takes one token. Dynamic endpoints need a second
 token for the port the endpoint mapper returns, or JMUX: `JmuxConnection.connect("wss://gateway/jet/jmux?token=...")`
 then `RpcSession.connectChannel(jmux, "tcp://server:135", options)` and again for the port `mapTcpPort` returns,
-all over one WebSocket (the token's `dst_hst` filter must allow them, `server:0` for any port). Named pipes over
+all over one WebSocket (the token's `dst_hst` filter must allow them, `server:0` for any port).
+
 DCOM: `DcomSession.connect(jmux, "server", options)` opens the object resolver and the exporters as channels of the
 JMUX connection; `activate(clsid, iid)` returns a `ComObject` with `call`, `callOrpc` (adds `ORPCTHIS`, strips
 `ORPCTHAT`), `queryInterface` and `release`. Call `ping()` at least every 6 minutes while objects are alive. The Node.js tests run it against the
 stand-in's DCOM test server (`dcom_against_the_test_server`) and, with the lab variables, against Windows.
 `RpcSession.connectHttp(jmux, "tcp://server:593", options)` runs RPC over HTTP v2 on two channels of the same
-JMUX connection. Named pipes over SMB (445, one connection) are not wired here yet: they need a runtime-agnostic
-SMB client.
+JMUX connection.
+
+Named pipes (`ncacn_np`): `SmbConnection.connect("wss://gateway/jet/fwd/tcp/...", "server", options)` (or
+`SmbConnection.connectChannel(jmux, "tcp://server:445", "server", options)`) authenticates an SMB session with the
+options' credentials (NTLM, or Kerberos through their KDC proxy) and connects `IPC$`; then
+`RpcSession.connectPipe(smb, "lsarpc", options)` opens a pipe and binds over it, one association per call, all over
+the one SMB connection. `authLevel(1)` binds without RPC security, as Windows clients do over pipes: the SMB session
+already authenticated the user (srvsvc, for one, refuses RPC-level authentication over its pipe). The Node.js tests
+run it against the stand-in's SMB server, whose pipe `echorpc` is served by ironmsrpc-server, and, with the lab
+variables, against `srvsvc` on Windows.
 
 Build: `cargo build -p ironmsrpc-web --target wasm32-unknown-unknown`, then `wasm-bindgen` or `wasm-pack`. The
 getrandom WebAssembly backends sspi and picky need are enabled here, not in the libraries. The native test of the

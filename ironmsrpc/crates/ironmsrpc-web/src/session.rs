@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use gloo_net::websocket::futures::WebSocket;
 use ironmsrpc_async::http::HttpStream;
-use ironmsrpc_async::{AsyncRpcClient, epm, jmux};
+use ironmsrpc_async::{AsyncRpcClient, epm, jmux, np};
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, ConnectorError, Credentials, SspiProvider};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::{AuthLevel, SyntaxId};
 use wasm_bindgen::prelude::*;
 
 use crate::network::{FetchNetworkClient, NoBlockingNetwork};
+use crate::smb::SmbConnection;
 
 pub(crate) fn js_error(e: impl core::fmt::Display) -> JsValue {
     JsError::new(&e.to_string()).into()
@@ -121,12 +122,26 @@ impl ConnectOptions {
 
     /// The binder of an association for `interfaces`, with these credentials.
     pub(crate) fn binder_for(&self, interfaces: Vec<SyntaxId>, ndr64: bool) -> Result<Binder, ConnectorError> {
-        let config_error = |reason: String| ConnectorError::Config(reason);
         let mut config = BindConfig::new(interfaces).with_ndr64(ndr64);
-        let (Some(username), Some(password)) = (&self.username, &self.password) else {
+        // Level NONE: no RPC security, as over a named pipe whose SMB session authenticated the client.
+        if self.auth_level == Some(AuthLevel::NONE.0) {
+            return Binder::new(config);
+        }
+        let Some(credentials) = self.to_credentials()? else {
             return Binder::new(config);
         };
         config = config.with_auth_level(AuthLevel(self.auth_level.unwrap_or(AuthLevel::PKT_PRIVACY.0)));
+        let spn = self.spn.clone().unwrap_or_default();
+        let provider = SspiProvider::new(&credentials, spn, Arc::new(NoBlockingNetwork))?;
+        Binder::with_security(config, Box::new(provider))
+    }
+
+    /// The credentials, if the options have a user.
+    pub(crate) fn to_credentials(&self) -> Result<Option<Credentials>, ConnectorError> {
+        let config_error = |reason: String| ConnectorError::Config(reason);
+        let (Some(username), Some(password)) = (&self.username, &self.password) else {
+            return Ok(None);
+        };
         let mut credentials = Credentials::new(username.clone(), password.clone());
         credentials.domain.clone_from(&self.domain);
         credentials.kdc_url.clone_from(&self.kdc_proxy_url);
@@ -141,9 +156,7 @@ impl ConnectOptions {
                 "Kerberos in a browser needs a KDC proxy URL",
             )));
         }
-        let spn = self.spn.clone().unwrap_or_default();
-        let provider = SspiProvider::new(&credentials, spn, Arc::new(NoBlockingNetwork))?;
-        Binder::with_security(config, Box::new(provider))
+        Ok(Some(credentials))
     }
 }
 
@@ -175,6 +188,7 @@ enum Stream {
     WebSocket(WebSocket),
     Jmux(jmux::JmuxChannel),
     Http(Box<HttpStream<jmux::JmuxChannel, jmux::JmuxChannel>>),
+    Pipe(np::smb::Pipe),
 }
 
 impl futures_util::io::AsyncRead for Stream {
@@ -187,6 +201,7 @@ impl futures_util::io::AsyncRead for Stream {
             Self::WebSocket(s) => core::pin::Pin::new(s).poll_read(cx, buf),
             Self::Jmux(s) => core::pin::Pin::new(s).poll_read(cx, buf),
             Self::Http(s) => core::pin::Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Pipe(s) => core::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -201,6 +216,7 @@ impl futures_util::io::AsyncWrite for Stream {
             Self::WebSocket(s) => core::pin::Pin::new(s).poll_write(cx, buf),
             Self::Jmux(s) => core::pin::Pin::new(s).poll_write(cx, buf),
             Self::Http(s) => core::pin::Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Pipe(s) => core::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -212,6 +228,7 @@ impl futures_util::io::AsyncWrite for Stream {
             Self::WebSocket(s) => core::pin::Pin::new(s).poll_flush(cx),
             Self::Jmux(s) => core::pin::Pin::new(s).poll_flush(cx),
             Self::Http(s) => core::pin::Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Pipe(s) => core::pin::Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -223,6 +240,7 @@ impl futures_util::io::AsyncWrite for Stream {
             Self::WebSocket(s) => core::pin::Pin::new(s).poll_close(cx),
             Self::Jmux(s) => core::pin::Pin::new(s).poll_close(cx),
             Self::Http(s) => core::pin::Pin::new(s.as_mut()).poll_close(cx),
+            Self::Pipe(s) => core::pin::Pin::new(s).poll_close(cx),
         }
     }
 }
@@ -256,6 +274,22 @@ impl RpcSession {
         let binder = options.binder()?;
         let channel = jmux.mux.open(&destination).await.map_err(js_error)?;
         let client = AsyncRpcClient::bind(Stream::Jmux(channel), binder, Some(&FetchNetworkClient))
+            .await
+            .map_err(js_error)?;
+        Ok(Self { client: Some(client) })
+    }
+
+    /// Opens the named pipe `pipe` (such as `lsarpc`) on an SMB connection and binds over it. With
+    /// `authLevel(1)` the association has no RPC security: the SMB session authenticated the client.
+    #[wasm_bindgen(js_name = connectPipe)]
+    pub async fn connect_pipe(
+        smb: &SmbConnection,
+        pipe: String,
+        options: ConnectOptions,
+    ) -> Result<RpcSession, JsValue> {
+        let binder = options.binder()?;
+        let pipe = smb.ipc.open_pipe(&pipe).await.map_err(js_error)?;
+        let client = AsyncRpcClient::bind(Stream::Pipe(pipe), binder, Some(&FetchNetworkClient))
             .await
             .map_err(js_error)?;
         Ok(Self { client: Some(client) })

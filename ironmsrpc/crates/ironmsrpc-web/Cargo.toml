@@ -17,7 +17,7 @@ crate-type = ["cdylib", "rlib"]
 doctest = false
 
 [dependencies]
-ironmsrpc-async = { workspace = true }
+ironmsrpc-async = { workspace = true, features = ["smb"] }
 ironmsrpc-connector = { workspace = true }
 ironmsrpc-core = { workspace = true }
 ironmsrpc-pdu = { workspace = true }
