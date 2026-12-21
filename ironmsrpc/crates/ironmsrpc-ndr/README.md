@@ -27,6 +27,10 @@ and non-encapsulated unions.
 | `[size_is(a, b), length_is(c, d)] T a[][]` | `MultiConformantVaryingArray<T, 2>` |
 | `[range(lo, hi)] T` (an integer, or the maximum count of an array) | `Ranged<T, LO, HI>` |
 | `pipe T` | `Pipe<T>`, or `NdrEncoder::write_pipe_chunk` / `NdrDecoder::read_pipe_chunk` |
+
+A pipe streams across PDUs when its stub data is cut where alignment allows: `NdrEncoder::take_written` returns
+what was written up to a multiple of 8 bytes, and `StreamDecoder` decodes values and pipe chunks
+(`PipeRead::Chunk`, `NeedMore`, `End`) from stub data fed in pieces.
 | `[string] wchar_t*`, `[string] char*` | `WideString`, `AnsiString` |
 | `RPC_UNICODE_STRING` | `RpcUnicodeString` |
 | top-level `[ref] T*` | `T` |
@@ -61,8 +65,7 @@ a forged count cannot make it allocate more than the stub.
 ## Limitations
 
 - Little-endian data representation only, which is what every Windows and Samba peer sends.
-- No interface pointers (those are DCOM's). Pipes are plain NDR here: streaming them across PDUs is up to the
-  caller.
+- No interface pointers (those are DCOM's).
 - Full pointers are decoded with aliasing, but encoded without it: every non-null pointer gets its own referent.
 - NDR64 alignment of conformant structures follows [MS-RPCE] 2.2.5.3.4: the maximum count is aligned to 8 in
   front of the structure, the structure to its largest member, and the padding to that alignment goes before

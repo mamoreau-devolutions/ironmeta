@@ -58,6 +58,14 @@ impl NdrEncoder {
         self.buf.as_slice()
     }
 
+    /// Takes what was written, up to a multiple of `multiple` bytes, keeping the rest and the referent IDs.
+    pub(crate) fn take_prefix(&mut self, multiple: usize) -> Vec<u8> {
+        let mut bytes = core::mem::replace(&mut self.buf, WriteBuf::new()).into_inner();
+        let tail = bytes.split_off(bytes.len() - bytes.len() % multiple);
+        self.buf.write_slice(&tail);
+        bytes
+    }
+
     pub fn into_inner(self) -> Vec<u8> {
         self.buf.into_inner()
     }

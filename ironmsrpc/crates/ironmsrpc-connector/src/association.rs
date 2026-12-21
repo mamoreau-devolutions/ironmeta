@@ -56,6 +56,33 @@ pub struct Call {
     pub fragments: Vec<Vec<u8>>,
 }
 
+/// A request whose stub data is sent as it is produced ([`Association::start_request`]), for `[in]` pipes.
+#[derive(Debug)]
+pub struct RequestStream {
+    call_id: u32,
+    context_id: u16,
+    opnum: u16,
+    object: Option<Uuid>,
+    /// Stub data not sent yet: at least the last fragment's.
+    pending: Vec<u8>,
+    first: bool,
+}
+
+impl RequestStream {
+    pub fn call_id(&self) -> u32 {
+        self.call_id
+    }
+}
+
+/// How a request on this association is cut into fragments.
+struct RequestLayout {
+    header_len: usize,
+    protected: bool,
+    token_size: usize,
+    /// The stub data of a fragment but the last one.
+    chunk_size: usize,
+}
+
 /// What a received PDU amounts to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Received {
@@ -67,6 +94,13 @@ pub enum Received {
         call_id: u32,
         context_id: u16,
         stub_data: Vec<u8>,
+    },
+    /// A fragment of the response of a call whose response streams ([`Association::stream_response`]): its stub
+    /// data, unprotected, and whether it is the last.
+    ResponsePart {
+        call_id: u32,
+        stub_data: Vec<u8>,
+        last: bool,
     },
     /// The call failed.
     Fault { call_id: u32, status: u32 },
@@ -81,6 +115,8 @@ struct Outstanding {
     context_id: u16,
     stub: Vec<u8>,
     started: bool,
+    /// Response fragments are handed over one by one, not reassembled.
+    streaming: bool,
 }
 
 #[derive(Debug)]
@@ -259,10 +295,8 @@ impl Association {
         (!trailer.is_empty()).then_some(trailer)
     }
 
-    /// Splits a request into fragments and protects them.
-    pub fn request(&mut self, context_id: u16, opnum: u16, object: Option<Uuid>, stub: &[u8]) -> ConnectorResult<Call> {
-        self.context_syntax(context_id)?;
-        let header_len = REQUEST_HEADER_SIZE + if object.is_some() { OBJECT_SIZE } else { 0 };
+    fn request_layout(&self, object: bool) -> ConnectorResult<RequestLayout> {
+        let header_len = REQUEST_HEADER_SIZE + if object { OBJECT_SIZE } else { 0 };
         let (protected, token_size) = match &self.security {
             Some(security) if security.protects_packets() => (true, security.token_size),
             _ => (false, 0),
@@ -276,56 +310,137 @@ impl Association {
             // Only the last fragment is padded: the others hold a multiple of the padding alignment.
             chunk_size -= chunk_size % ironmsrpc_pdu::AUTH_PAD_ALIGNMENT;
         }
+        Ok(RequestLayout {
+            header_len,
+            protected,
+            token_size,
+            chunk_size,
+        })
+    }
 
+    /// Splits a request into fragments and protects them.
+    pub fn request(&mut self, context_id: u16, opnum: u16, object: Option<Uuid>, stub: &[u8]) -> ConnectorResult<Call> {
+        let stream = self.start_request(context_id, opnum, object)?;
+        let call_id = stream.call_id;
+        let fragments = self.finish_request(stream, stub)?;
+        Ok(Call { call_id, fragments })
+    }
+
+    /// Starts a request whose stub data is sent in parts ([`request_part`](Self::request_part), then
+    /// [`finish_request`](Self::finish_request)), as `[in]` pipes are: the fragments of the call must go out in
+    /// order, and no other request's fragment between them.
+    pub fn start_request(
+        &mut self,
+        context_id: u16,
+        opnum: u16,
+        object: Option<Uuid>,
+    ) -> ConnectorResult<RequestStream> {
+        self.context_syntax(context_id)?;
+        self.request_layout(object.is_some())?;
         let call_id = self.allocate_call_id();
-        let with_trailer;
-        let (stub, trailer_start) = match self.verification_trailer(context_id, call_id, opnum) {
-            Some(trailer) => {
-                let mut extended = stub.to_vec();
-                trailer.append_to(&mut extended);
-                with_trailer = extended;
-                (&with_trailer[..], Some(stub.len()))
-            }
-            None => (stub, None),
-        };
-        let chunks = split_stub(stub, chunk_size, trailer_start);
-        let mut remaining = stub.len();
-        let mut fragments = Vec::with_capacity(chunks.len());
-        for (index, chunk) in chunks.iter().enumerate() {
-            let mut flags = PfcFlags::empty();
-            flags.set(PfcFlags::FIRST_FRAG, index == 0);
-            flags.set(PfcFlags::LAST_FRAG, index + 1 == chunks.len());
-            let mut stub_data = chunk.to_vec();
-            let auth = protected.then(|| {
-                let pad_length = AuthVerifier::pad_length_for(chunk.len());
-                stub_data.resize(chunk.len() + usize::from(pad_length), 0);
-                self.verifier(pad_length, token_size)
-            });
-            let request = Request {
-                alloc_hint: u32::try_from(remaining).unwrap_or(u32::MAX),
-                context_id,
-                opnum,
-                object,
-                stub_data,
-            };
-            remaining -= chunk.len();
-            let mut pdu = Pdu::new(call_id, PduBody::Request(request)).with_flags(flags);
-            pdu.auth = auth;
-            let mut bytes = encode_vec(&pdu)?;
-            if let Some(security) = self.security.as_mut().filter(|s| s.protects_packets()) {
-                protect(security, &mut bytes, header_len, true)?;
-            }
-            fragments.push(bytes);
-        }
         self.outstanding.insert(
             call_id,
             Outstanding {
                 context_id,
                 stub: Vec::new(),
                 started: false,
+                streaming: false,
             },
         );
-        Ok(Call { call_id, fragments })
+        Ok(RequestStream {
+            call_id,
+            context_id,
+            opnum,
+            object,
+            pending: Vec::new(),
+            first: true,
+        })
+    }
+
+    /// Adds stub data to a request: returns the fragments it completes (possibly none), protected. The last
+    /// fragment is held back until [`finish_request`](Self::finish_request).
+    pub fn request_part(&mut self, stream: &mut RequestStream, stub: &[u8]) -> ConnectorResult<Vec<Vec<u8>>> {
+        let layout = self.request_layout(stream.object.is_some())?;
+        stream.pending.extend_from_slice(stub);
+        // Whole fragments, as long as more than a fragment's worth remains (the verification trailer goes in the
+        // last one, with what is left).
+        let whole = (stream.pending.len().saturating_sub(1) / layout.chunk_size) * layout.chunk_size;
+        let ready: Vec<u8> = stream.pending.drain(..whole).collect();
+        let mut fragments = Vec::new();
+        for chunk in ready.chunks(layout.chunk_size) {
+            // The size of the request is not known yet: an allocation hint of 0.
+            fragments.push(self.request_fragment(stream, &layout, chunk, false, 0)?);
+        }
+        Ok(fragments)
+    }
+
+    /// Ends a request with its last stub data: returns its remaining fragments, the last one flagged.
+    pub fn finish_request(&mut self, mut stream: RequestStream, stub: &[u8]) -> ConnectorResult<Vec<Vec<u8>>> {
+        let layout = self.request_layout(stream.object.is_some())?;
+        let mut pending = core::mem::take(&mut stream.pending);
+        pending.extend_from_slice(stub);
+        let trailer_start = match self.verification_trailer(stream.context_id, stream.call_id, stream.opnum) {
+            Some(trailer) => {
+                let start = pending.len();
+                trailer.append_to(&mut pending);
+                Some(start)
+            }
+            None => None,
+        };
+        let chunks = split_stub(&pending, layout.chunk_size, trailer_start);
+        let mut remaining = pending.len();
+        let mut fragments = Vec::with_capacity(chunks.len());
+        for (index, chunk) in chunks.iter().enumerate() {
+            let last = index + 1 == chunks.len();
+            fragments.push(self.request_fragment(&mut stream, &layout, chunk, last, remaining)?);
+            remaining -= chunk.len();
+        }
+        Ok(fragments)
+    }
+
+    fn request_fragment(
+        &mut self,
+        stream: &mut RequestStream,
+        layout: &RequestLayout,
+        chunk: &[u8],
+        last: bool,
+        alloc_hint: usize,
+    ) -> ConnectorResult<Vec<u8>> {
+        let mut flags = PfcFlags::empty();
+        flags.set(PfcFlags::FIRST_FRAG, stream.first);
+        flags.set(PfcFlags::LAST_FRAG, last);
+        stream.first = false;
+        let mut stub_data = chunk.to_vec();
+        let auth = layout.protected.then(|| {
+            let pad_length = AuthVerifier::pad_length_for(chunk.len());
+            stub_data.resize(chunk.len() + usize::from(pad_length), 0);
+            self.verifier(pad_length, layout.token_size)
+        });
+        let request = Request {
+            alloc_hint: u32::try_from(alloc_hint).unwrap_or(u32::MAX),
+            context_id: stream.context_id,
+            opnum: stream.opnum,
+            object: stream.object,
+            stub_data,
+        };
+        let mut pdu = Pdu::new(stream.call_id, PduBody::Request(request)).with_flags(flags);
+        pdu.auth = auth;
+        let mut bytes = encode_vec(&pdu)?;
+        if let Some(security) = self.security.as_mut().filter(|s| s.protects_packets()) {
+            protect(security, &mut bytes, layout.header_len, true)?;
+        }
+        Ok(bytes)
+    }
+
+    /// Hands the response of `call_id` over fragment by fragment ([`Received::ResponsePart`]) instead of
+    /// reassembled, as `[out]` pipes are read: its size is then not limited to [`MAX_STUB_SIZE`].
+    pub fn stream_response(&mut self, call_id: u32) -> ConnectorResult<()> {
+        let outstanding = self
+            .outstanding
+            .get_mut(&call_id)
+            .ok_or_else(|| ConnectorError::protocol(format!("no outstanding call {call_id}")))?;
+        outstanding.streaming = true;
+        Ok(())
     }
 
     fn verifier(&self, pad_length: u8, token_size: usize) -> AuthVerifier {
@@ -455,6 +570,17 @@ impl Association {
                     return Err(ConnectorError::protocol("response fragment without its first fragment"));
                 }
                 let stub = pdu.stub_data().unwrap_or_default();
+                if outstanding.streaming {
+                    let last = pdu.is_last_frag();
+                    if last {
+                        self.outstanding.remove(&call_id);
+                    }
+                    return Ok(Received::ResponsePart {
+                        call_id,
+                        stub_data: stub.to_vec(),
+                        last,
+                    });
+                }
                 if outstanding.stub.len() + stub.len() > MAX_STUB_SIZE {
                     self.outstanding.remove(&call_id);
                     return Err(ConnectorError::protocol("response too large"));

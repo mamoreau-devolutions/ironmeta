@@ -157,6 +157,44 @@ async fn abandoned_calls() {
     rpc.close().await.unwrap();
 }
 
+/// A streaming call (as pipes are sent), sealed: the request sent in small pieces, the response read fragment by
+/// fragment; a streaming call dropped halfway leaves the connection usable. The endpoint mapper takes requests of
+/// one fragment only (it resets the connection on larger ones, whole or streamed): ironmsrpc-lsa's live test
+/// streams a request of many fragments.
+#[tokio::test(flavor = "multi_thread")]
+async fn streaming_calls() {
+    use ironmsrpc_connector::epm::{EptMapRequest, EptMapResponse, OPNUM_EPT_MAP};
+
+    let Some(server) = server() else { return };
+    let Some((user, password)) = user() else { return };
+    let mut config = BindConfig::new(vec![epm::EPM]);
+    config.auth_level = ironmsrpc_pdu::AuthLevel::PKT_PRIVACY;
+    let binder =
+        ironmsrpc_tokio::sspi_binder(config, &Credentials::new(user, password), &format!("host/{server}")).unwrap();
+    let rpc = RpcClient::connect_tcp(&server, epm::EPM_PORT, binder)
+        .await
+        .expect("bind");
+    let port = epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map");
+    let syntax = rpc.context(&epm::EPM).unwrap().syntax;
+    let stub = EptMapRequest::tcp(DRSUAPI).to_stub(syntax).unwrap();
+    for _ in 0..3 {
+        let mut call = rpc.start_call(&epm::EPM, OPNUM_EPT_MAP, None).await.unwrap();
+        for piece in stub.chunks(16) {
+            call.send(piece).unwrap();
+        }
+        let streamed = call.finish(&[]).unwrap().collect().await.expect("streamed ept_map");
+        let response = EptMapResponse::from_stub(syntax, &streamed).unwrap();
+        assert!(response.towers.iter().any(|t| t.tcp_port() == Some(port)));
+
+        let mut abandoned = rpc.start_call(&epm::EPM, OPNUM_EPT_MAP, None).await.unwrap();
+        abandoned.send(&stub[..20]).unwrap();
+        drop(abandoned);
+        assert_eq!(epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map after"), port);
+    }
+    assert_eq!(rpc.association().outstanding_calls(), 0);
+    rpc.close().await.unwrap();
+}
+
 /// Windows checks the verification trailer ([MS-RPCE] 2.2.2.13): a sealed endpoint mapper call whose trailer
 /// states another presentation context, or a header signing offer the bind did not carry, fails; the trailer of
 /// the right context passes. The client adds none of its own; the test writes them.

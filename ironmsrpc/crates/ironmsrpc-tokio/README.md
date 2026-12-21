@@ -10,7 +10,8 @@ The Tokio driver of IronMSRPC, on top of `ironmsrpc-connector` and `ironmsrpc-dc
   (with HTTP authentication through an `http::HttpAuthenticator`); `http::ProxyAuth` authenticates the client to
   a proxy with NTLM, SPNEGO or Kerberos, and `HttpTransport::connect_proxy` recycles the channels of
   long-lived virtual connections;
-- `RpcClient`: bind (with sspi-rs authentication, Kerberos steps on a blocking thread), alter_context, calls;
+- `RpcClient`: bind (with sspi-rs authentication, Kerberos steps on a blocking thread), alter_context, calls,
+  and streaming calls (`start_call`) whose request and response go fragment by fragment, for pipes;
 - `epm`: endpoint resolution through the endpoint mapper;
 - `dcom::DcomClient`: activation, ORPC calls, `QueryInterface`, `RemRelease`, and a background task that pings
   the live objects; `DcomClient::unauthenticated` (or `with_auth_level(AuthLevel::NONE)`) binds without

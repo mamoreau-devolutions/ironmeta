@@ -669,3 +669,75 @@ fn multidimensional_arrays() {
     e.write_u64(u64::MAX);
     assert!(decode::<MultiConformantArray<u8, 2>>(NdrSyntax::Ndr64, &e.into_inner()).is_err());
 }
+
+/// Bytes of MIDL-generated stubs (procedure serialization, NDR 2.0) of
+/// `[in, size_is(n, m)] short cells[][]` and `[in, size_is(n, m), length_is(ln, lm)] short cells[][]`, after
+/// the `long` parameters that size them.
+#[test]
+fn multidimensional_arrays_as_midl_marshals_them() {
+    use crate::{MultiConformantArray, MultiConformantVaryingArray};
+    let cells = MultiConformantArray::new([2, 3], vec![1_i16, 2, 3, 4, 5, 6]).unwrap();
+    assert_eq!(
+        encode(NdrSyntax::Ndr20, &cells).unwrap(),
+        [2, 0, 0, 0, 3, 0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]
+    );
+    // n = 3, m = 4, ln = lm = 2: the elements [0][0], [0][1], [1][0], [1][1] of a 3 x 4 array.
+    let midl = [
+        3, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0x10, 0, 0x11, 0, 0x14, 0, 0x15, 0,
+    ];
+    let varying: MultiConformantVaryingArray<i16, 2> = decode(NdrSyntax::Ndr20, &midl).unwrap();
+    assert_eq!(varying.max_counts, [3, 4]);
+    assert_eq!(varying.lengths, [2, 2]);
+    assert_eq!(varying.items, [0x10, 0x11, 0x14, 0x15]);
+    assert_eq!(encode(NdrSyntax::Ndr20, &varying).unwrap(), midl);
+}
+
+/// A pipe marshaled in pieces cut anywhere, after another parameter, decodes as the whole stub does.
+#[test]
+fn pipes_in_pieces() {
+    use crate::{PipeRead, StreamDecoder};
+    for syntax in BOTH {
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&5_u16).unwrap();
+        let mut pieces = vec![e.take_written()];
+        for chunk in 0..20_u32 {
+            let items: Vec<u32> = (0..chunk * 3).map(|i| i * chunk).collect();
+            if !items.is_empty() {
+                e.write_pipe_chunk(&items).unwrap();
+            }
+            pieces.push(e.take_written());
+        }
+        e.write_pipe_end::<u32>().unwrap();
+        e.write_value(&7_u8).unwrap();
+        pieces.push(e.into_inner());
+        assert!(pieces.iter().rev().skip(1).all(|p| p.len() % 8 == 0));
+        let stub: Vec<u8> = pieces.concat();
+
+        // Fed 5 bytes at a time.
+        let mut d = StreamDecoder::new(syntax);
+        let mut fed = stub.chunks(5);
+        let mut first = None;
+        while first.is_none() {
+            d.feed(fed.next().unwrap()).unwrap();
+            first = d.read_value::<u16>().unwrap();
+        }
+        assert_eq!(first, Some(5));
+        let mut items = Vec::new();
+        loop {
+            match d.read_pipe_chunk::<u32>().unwrap() {
+                PipeRead::NeedMore => d.feed(fed.next().expect("more stub")).unwrap(),
+                PipeRead::Chunk(chunk) => items.extend(chunk),
+                PipeRead::End => break,
+            }
+        }
+        for piece in fed {
+            d.feed(piece).unwrap();
+        }
+        assert_eq!(d.read_value::<u8>().unwrap(), Some(7));
+        let expected: Vec<u32> = (0..20_u32).flat_map(|c| (0..c * 3).map(move |i| i * c)).collect();
+        assert_eq!(items, expected);
+        let mut whole = NdrDecoder::new(syntax, &stub);
+        assert_eq!(whole.read_value::<u16>().unwrap(), 5);
+        assert_eq!(whole.read_value::<crate::Pipe<u32>>().unwrap().into_items(), expected);
+    }
+}

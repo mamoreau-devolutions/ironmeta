@@ -29,6 +29,8 @@ const OP_FAIL: u16 = 2;
 const OP_SYNTAX: u16 = 3;
 const OP_VERIFIED: u16 = 4;
 const OP_SLOW: u16 = 5;
+/// `void Scale([in] long factor, [in] pipe long values, [out] pipe long scaled, [out] long count)`.
+const OP_PIPE: u16 = 6;
 const FAILURE: u32 = 0x0000_1234;
 
 /// Echoes stubs, names the client, fails on demand.
@@ -46,6 +48,7 @@ impl Service for Echo {
             OP_FAIL => Err(FAILURE),
             OP_SYNTAX => Ok(vec![u8::from(call.syntax == NdrSyntax::Ndr64), call.auth_level.0]),
             OP_VERIFIED => Ok(vec![u8::from(call.verified)]),
+            OP_PIPE => scale(call.syntax, stub).map_err(|_| status::NCA_S_FAULT_INVALID_BOUND),
             OP_SLOW => {
                 std::thread::sleep(Duration::from_millis(300));
                 Ok(stub.to_vec())
@@ -72,6 +75,21 @@ async fn start(config: ConnectionConfig) -> SocketAddr {
     let services = Services::new(vec![Arc::new(mapper), Arc::new(Echo(ECHO)), Arc::new(Echo(OTHER))]);
     let (address, _task) = Server::new(services, config).spawn_local().await.unwrap();
     address
+}
+
+/// `Scale`: multiplies the elements of the `[in]` pipe, sent back in chunks of 1000.
+fn scale(syntax: NdrSyntax, stub: &[u8]) -> Result<Vec<u8>, ironmsrpc_ndr::DecodeError> {
+    let mut d = ironmsrpc_ndr::NdrDecoder::new(syntax, stub);
+    let factor: u32 = d.read_value()?;
+    let values: ironmsrpc_ndr::Pipe<u32> = d.read_value()?;
+    let scaled: Vec<u32> = values.into_items().iter().map(|v| v.wrapping_mul(factor)).collect();
+    let mut e = ironmsrpc_ndr::NdrEncoder::new(syntax);
+    for chunk in scaled.chunks(1000) {
+        e.write_pipe_chunk(chunk).unwrap();
+    }
+    e.write_pipe_end::<u32>().unwrap();
+    e.write_value(&u32::try_from(scaled.len()).unwrap()).unwrap();
+    Ok(e.into_inner())
 }
 
 fn authenticator() -> Arc<SspiAuthenticator> {
@@ -583,4 +601,78 @@ async fn poll_once<F: Future>(future: F) -> Option<F::Output> {
         })
     })
     .await
+}
+
+/// `[in]` and `[out]` pipes streamed across fragments, sealed: the request goes out as it is marshaled, other calls
+/// wait for its end, and the response is decoded chunk by chunk as its fragments come.
+#[tokio::test(flavor = "multi_thread")]
+async fn streaming_pipes() {
+    use ironmsrpc_ndr::{NdrEncoder, PipeRead, StreamDecoder};
+
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
+    let address = start(config).await;
+    for ndr64 in [false, true] {
+        let config = BindConfig::new(vec![ECHO])
+            .with_ndr64(ndr64)
+            .with_auth_level(AuthLevel::PKT_PRIVACY);
+        let rpc = Arc::new(
+            connect(address, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
+                .await
+                .unwrap(),
+        );
+        let syntax = rpc.context(&ECHO).unwrap().syntax;
+
+        let mut call = rpc.start_call(&ECHO, OP_PIPE, None).await.unwrap();
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&3_u32).unwrap();
+        // Another call meanwhile: it goes out after this request.
+        let other = tokio::spawn({
+            let rpc = Arc::clone(&rpc);
+            async move { rpc.call(&ECHO, OP_ECHO, None, b"between").await.unwrap() }
+        });
+        for chunk in 0..50_u32 {
+            let values: Vec<u32> = (0..1000).map(|i| chunk * 1000 + i).collect();
+            e.write_pipe_chunk(&values).unwrap();
+            call.send(&e.take_written()).unwrap();
+            tokio::task::yield_now().await;
+        }
+        e.write_pipe_end::<u32>().unwrap();
+        let mut response = call.finish(&e.into_inner()).unwrap();
+
+        let mut d = StreamDecoder::new(syntax);
+        let mut scaled = Vec::new();
+        let mut parts = 0;
+        loop {
+            match d.read_pipe_chunk::<u32>().unwrap() {
+                PipeRead::NeedMore => {
+                    d.feed(&response.next().await.unwrap().expect("more response")).unwrap();
+                    parts += 1;
+                }
+                PipeRead::Chunk(chunk) => scaled.extend(chunk),
+                PipeRead::End => break,
+            }
+        }
+        while let Some(part) = response.next().await.unwrap() {
+            d.feed(&part).unwrap();
+        }
+        assert_eq!(d.read_value::<u32>().unwrap(), Some(50_000));
+        assert!(parts > 10, "{parts} response fragments");
+        assert_eq!(scaled, (0..50_000_u32).map(|v| v * 3).collect::<Vec<_>>());
+        assert_eq!(other.await.unwrap(), b"between");
+
+        // A whole response, and a request abandoned halfway: the connection goes on.
+        let mut call = rpc.start_call(&ECHO, OP_ECHO, None).await.unwrap();
+        call.send(&[7; 10_000]).unwrap();
+        let echoed = call.finish(&[8; 10_000]).unwrap().collect().await.unwrap();
+        assert_eq!(echoed.len(), 20_000);
+        let mut call = rpc.start_call(&ECHO, OP_PIPE, None).await.unwrap();
+        call.send(&[0; 20_000]).unwrap();
+        drop(call);
+        assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"after").await.unwrap(), b"after");
+        let fault = rpc.start_call(&ECHO, OP_FAIL, None).await.unwrap().finish(b"").unwrap();
+        assert!(matches!(
+            fault.collect().await,
+            Err(Error::Fault { status: FAILURE, .. })
+        ));
+    }
 }

@@ -133,6 +133,13 @@ only speaks TCP and UDP.
   `PFC_CONC_MPX`, as Windows clients do: without it Windows answers a second outstanding request with
   `nca_s_proto_error`. When the connection fails, every waiting call gets the error. `epm::map_tcp` resolves a
   dynamic port with an unauthenticated `ept_map`.
+  Streaming calls (`start_call`, for pipes) hold a sending lock from their first fragment to their last, which
+  other calls take to queue theirs, so that no other request's fragment comes between; the association cuts
+  the stub data it gets (`request_part`) into whole fragments with an allocation hint of 0 and keeps the last
+  one for `finish_request`, which adds the verification trailer. Their responses are not reassembled:
+  `Received::ResponsePart` goes to the call fragment by fragment, through an unbounded channel. A streaming
+  call dropped before its end finishes its request with what it has (the server fails to unmarshal it) and is
+  abandoned.
 - `http::HttpTransport` is RPC over HTTP v2: the OUT channel is the reading half, the IN channel the writing
   half. Through a proxy it sends `RPC_OUT_DATA` with CONN/A1 and `RPC_IN_DATA` with CONN/B1, then reads the
   HTTP 200, CONN/A3 and CONN/C2; `direct` plays the proxies' part toward the server's `ncacn_http` endpoint

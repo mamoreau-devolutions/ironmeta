@@ -12,7 +12,7 @@ mod http_server;
 pub mod kdc_proxy;
 mod transport;
 
-pub use client::{RpcClient, default_network_client, sspi_binder, sspi_binder_with};
+pub use client::{RpcClient, StreamingCall, StreamingResponse, default_network_client, sspi_binder, sspi_binder_with};
 pub use error::{Error, Result};
 #[cfg(feature = "smb")]
 pub use ironsmb_tokio as smb;

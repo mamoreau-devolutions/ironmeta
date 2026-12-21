@@ -5,8 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ironmsrpc_lsa::{
-    LSARPC, LsaClient, PIPE, PolicyInformation, RpcSid, access, information_class, lookup_level, sid_type, status,
-    system_access,
+    LSARPC, LsaClient, OPNUM_LOOKUP_NAMES, PIPE, PolicyInformation, RpcSid, access, information_class, lookup_level,
+    lookup_names_response, lookup_names_stub, sid_type, status, system_access,
 };
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{Error, RpcClient, smb};
@@ -54,6 +54,35 @@ async fn policy_and_lookups() {
     };
     let domain_sid = account_domain.sid.expect("the account domain's SID");
     assert!(domain_sid.to_string().starts_with("S-1-5-21-"));
+
+    // A request of many fragments streamed as it is marshaled (as an `[in]` pipe would be), and its response
+    // read fragment by fragment: the same as the whole call.
+    let many: Vec<&str> = std::iter::repeat_n(account.as_str(), 500).collect();
+    let syntax = lsa.rpc().context(&LSARPC).unwrap().syntax;
+    let stub = lookup_names_stub(syntax, &policy, &many, 1).unwrap();
+    assert!(stub.len() > 3 * usize::from(lsa.rpc().association().max_xmit_frag()));
+    let whole = lsa
+        .rpc()
+        .call(&LSARPC, OPNUM_LOOKUP_NAMES, None, &stub)
+        .await
+        .expect("whole");
+    let mut call = lsa.rpc().start_call(&LSARPC, OPNUM_LOOKUP_NAMES, None).await.unwrap();
+    let (head, tail) = stub.split_at(stub.len() / 8 * 4);
+    for piece in head.chunks(1000) {
+        call.send(piece).unwrap();
+    }
+    let mut response = call.finish(tail).unwrap();
+    let mut streamed = Vec::new();
+    let mut parts = 0;
+    while let Some(part) = response.next().await.expect("streamed LsarLookupNames") {
+        streamed.extend_from_slice(&part);
+        parts += 1;
+    }
+    drop(response);
+    assert!(parts > 1, "{parts} response fragments");
+    assert_eq!(streamed, whole);
+    let (translations, _) = lookup_names_response(syntax, &streamed, &many).unwrap();
+    assert_eq!(translations.len(), 500);
     let primary = lsa
         .query_information(&policy, information_class::PRIMARY_DOMAIN)
         .await
