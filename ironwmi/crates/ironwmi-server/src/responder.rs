@@ -3,9 +3,12 @@
 use core::fmt::Write as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use ironwmi_wsman::cim::properties_xml;
-use ironwmi_wsman::request::{ASSOCIATION_DIALECT, CIM_XML_SCHEMA_URI, WMI_RESOURCE_PREFIX, WQL_DIALECT, action, ns};
+use ironwmi_wsman::request::{
+    ASSOCIATION_DIALECT, CIM_XML_SCHEMA_URI, WMI_RESOURCE_PREFIX, WQL_DIALECT, action, duration, ns, parse_duration,
+};
 use ironwmi_wsman::xml::{Element, escape, parse};
 use ironwmi_wsman::{Fault, Instance, Reference, Value, wmi_resource_uri};
 
@@ -24,10 +27,45 @@ struct Enumeration {
     items: Vec<String>,
 }
 
-/// An event subscription: its namespace and query.
+/// An event subscription: its namespace, query and end, from the `e:Expires` of the `Subscribe`.
 struct Subscription {
     namespace: String,
     query: wql::Query,
+    expires: Instant,
+}
+
+/// The lifetime of a subscription whose `Subscribe` asks for none, as WinRM answers.
+const DEFAULT_SUBSCRIPTION_MS: u32 = 600_000;
+/// The longest lifetime granted to a subscription: one day.
+const MAX_LIFETIME_MS: u64 = 86_400_000;
+
+/// The lifetime asked for by the `Expires` child of `element`, capped; `Err` for an invalid duration.
+fn requested_lifetime(element: &Element) -> Result<Option<u32>, Fault> {
+    let Some(expires) = element.child("Expires") else {
+        return Ok(None);
+    };
+    let ms = parse_duration(&expires.text).ok_or_else(|| {
+        fault(
+            "s:Sender",
+            "e:InvalidExpirationTime",
+            "The expiration time is not valid.",
+            None,
+        )
+    })?;
+    Ok(Some(u32::try_from(ms.min(MAX_LIFETIME_MS)).unwrap_or(u32::MAX)))
+}
+
+fn deadline(ms: u32) -> Instant {
+    Instant::now() + Duration::from_millis(u64::from(ms))
+}
+
+fn invalid_context() -> Fault {
+    fault(
+        "s:Sender",
+        "n:InvalidEnumerationContext",
+        "The enumeration context supplied in the message is not valid.",
+        None,
+    )
 }
 
 /// Answers request envelopes from a shared [`Repository`]; keeps the enumerations and subscriptions of its
@@ -301,6 +339,13 @@ impl Responder {
                 Ok(String::new())
             }
             action::SUBSCRIBE => self.subscribe(header, body),
+            // As WinRM, which keeps a subscription for its `e:Expires` but cannot extend it.
+            action::RENEW => Err(fault(
+                "s:Receiver",
+                "e:UnableToRenew",
+                "The WS-Management service cannot renew the event subscription. Create a new subscription.",
+                Some(0x8033_8024),
+            )),
             action::UNSUBSCRIBE => {
                 let identifier = header.identifier.clone().unwrap_or_default();
                 if self.subscriptions.remove(&identifier).is_some() {
@@ -332,7 +377,7 @@ impl Responder {
         let query = match enumerate.child("Filter") {
             Some(filter) if filter.attribute("Dialect") == Some(ASSOCIATION_DIALECT) => {
                 let items = self.associations(&namespace, filter)?;
-                return Ok(self.start_enumeration(enumerate, items));
+                return self.start_enumeration(enumerate, items);
             }
             Some(filter) if filter.attribute("Dialect") == Some(WQL_DIALECT) && is_association_query(&filter.text) => {
                 let query = wql::parse_association(&filter.text).ok_or_else(|| {
@@ -344,7 +389,7 @@ impl Responder {
                     )
                 })?;
                 let items = self.evaluate_associations(&namespace, &query);
-                return Ok(self.start_enumeration(enumerate, items));
+                return self.start_enumeration(enumerate, items);
             }
             Some(filter) => {
                 if filter.attribute("Dialect") != Some(WQL_DIALECT) {
@@ -394,20 +439,31 @@ impl Responder {
             })
             .collect();
         drop(repository);
-        Ok(self.start_enumeration(enumerate, items))
+        self.start_enumeration(enumerate, items)
     }
 
     /// Keeps `items` as a new enumeration and answers the `Enumerate` with its first page (optimized
     /// enumeration) or its context.
-    fn start_enumeration(&mut self, enumerate: &Element, items: Vec<String>) -> String {
+    fn start_enumeration(&mut self, enumerate: &Element, items: Vec<String>) -> Result<String, Fault> {
+        // As WinRM, which does not let enumeration contexts expire.
+        if enumerate.child("Expires").is_some() {
+            return Err(fault(
+                "s:Sender",
+                "w:UnsupportedFeature",
+                "The WS-Management service does not support the expiration time.",
+                Some(0x8033_8068),
+            ));
+        }
         let context = self.new_id();
         self.enumerations.insert(context.clone(), Enumeration { items });
         if enumerate.child("OptimizeEnumeration").is_some() {
             let max = max_elements(enumerate);
             let page = self.page(&context, max);
-            format!("<n:EnumerateResponse>{page}</n:EnumerateResponse>")
+            Ok(format!("<n:EnumerateResponse>{page}</n:EnumerateResponse>"))
         } else {
-            format!("<n:EnumerateResponse><n:EnumerationContext>{context}</n:EnumerationContext></n:EnumerateResponse>")
+            Ok(format!(
+                "<n:EnumerateResponse><n:EnumerationContext>{context}</n:EnumerationContext></n:EnumerateResponse>"
+            ))
         }
     }
 
@@ -546,6 +602,12 @@ impl Responder {
         x
     }
 
+    /// Ends the subscriptions whose lifetime is over.
+    fn drop_expired(&mut self) {
+        let now = Instant::now();
+        self.subscriptions.retain(|_, s| s.expires > now);
+    }
+
     fn pull(&mut self, body: &Element) -> Result<String, Fault> {
         let pull = body
             .child("Pull")
@@ -555,6 +617,7 @@ impl Responder {
             .map(|c| c.text.trim().to_owned())
             .unwrap_or_default();
         let max = max_elements(pull);
+        self.drop_expired();
         if let Some(subscription) = self.subscriptions.get(&context) {
             let namespace = normalize(&subscription.namespace);
             let query = subscription.query.clone();
@@ -582,12 +645,7 @@ impl Responder {
             return Ok(x);
         }
         if !self.enumerations.contains_key(&context) {
-            return Err(fault(
-                "s:Sender",
-                "n:InvalidEnumerationContext",
-                "The enumeration context supplied in the message is not valid.",
-                None,
-            ));
+            return Err(invalid_context());
         }
         let page = self.page(&context, max);
         Ok(format!("<n:PullResponse>{page}</n:PullResponse>"))
@@ -617,19 +675,27 @@ impl Responder {
                 Some(WBEM_E_INVALID_QUERY),
             )
         })?;
+        let ms = requested_lifetime(subscribe)?.unwrap_or(DEFAULT_SUBSCRIPTION_MS);
         let identifier = self.new_id();
-        self.subscriptions
-            .insert(identifier.clone(), Subscription { namespace, query });
+        self.subscriptions.insert(
+            identifier.clone(),
+            Subscription {
+                namespace,
+                query,
+                expires: deadline(ms),
+            },
+        );
         // As WinRM: the identifier in reference properties, used both for Unsubscribe and as the context.
         Ok(format!(
             concat!(
                 "<e:SubscribeResponse><e:SubscriptionManager><a:Address>{anonymous}</a:Address>",
                 "<a:ReferenceProperties><e:Identifier>{id}</e:Identifier></a:ReferenceProperties>",
-                "</e:SubscriptionManager><e:Expires>PT600S</e:Expires>",
+                "</e:SubscriptionManager><e:Expires>{expires}</e:Expires>",
                 "<n:EnumerationContext>{id}</n:EnumerationContext></e:SubscribeResponse>"
             ),
             anonymous = ns::ANONYMOUS,
-            id = identifier
+            id = identifier,
+            expires = duration(ms)
         ))
     }
 

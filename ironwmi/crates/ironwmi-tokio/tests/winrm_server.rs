@@ -269,6 +269,93 @@ async fn events() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn subscription_lifetime() {
+    let server = server().await;
+    let mut client = connect(&server).await;
+    let query = "SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'";
+    let mut long = client.subscribe_expiring(query, Some(60_000)).await.expect("Subscribe");
+    assert_eq!(long.expires_ms(), Some(60_000));
+    // As WinRM: no renewal.
+    let refused = client.renew(&mut long, 120_000).await.expect_err("Renew");
+    assert!(refused.to_string().contains("UnableToRenew"), "{refused}");
+    let mut lapsing = client.subscribe_expiring(query, Some(200)).await.expect("Subscribe");
+    assert_eq!(
+        client.subscribe(query).await.expect("Subscribe").expires_ms(),
+        Some(600_000)
+    );
+    tokio::time::sleep(core::time::Duration::from_millis(400)).await;
+    // The long subscription lives on; the short one ended.
+    assert!(
+        client
+            .next_events(&mut long, 1, 50)
+            .await
+            .expect("pull within the lifetime")
+            .is_empty()
+    );
+    assert!(client.next_events(&mut lapsing, 1, 50).await.is_err());
+    client.unsubscribe(long).await.expect("Unsubscribe");
+    client.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enumerate_options() {
+    use ironwmi_tokio::wsman::request::{EnumerateOptions, EnumerationMode};
+    let server = server().await;
+    let mut client = connect(&server).await;
+    // Not optimized, 100 at a time: a context first, then three pulls.
+    let references = client
+        .enumerate(
+            "Win32_Process",
+            &EnumerateOptions {
+                max_elements: 100,
+                optimize: false,
+                mode: EnumerationMode::References,
+                ..EnumerateOptions::default()
+            },
+        )
+        .await
+        .expect("EnumerateEPR");
+    assert_eq!(references.len(), 250);
+    assert!(
+        references
+            .iter()
+            .all(|i| i.properties.is_empty() && i.class_name.as_deref() == Some("Win32_Process"))
+    );
+    assert_eq!(
+        references[0].reference.as_ref().map(|r| r.to_path()).as_deref(),
+        Some(r#"Win32_Process.Handle="1000""#)
+    );
+    let both = client
+        .enumerate(
+            "ignored",
+            &EnumerateOptions {
+                mode: EnumerationMode::ObjectsAndReferences,
+                wql: Some("SELECT * FROM Win32_Process WHERE Name = 'p7.exe'".into()),
+                ..EnumerateOptions::default()
+            },
+        )
+        .await
+        .expect("EnumerateObjectAndEPR");
+    assert_eq!(both.len(), 1);
+    assert_eq!(both[0].text("ProcessId"), Some("1007"));
+    assert!(both[0].reference.is_some());
+
+    // As WinRM: enumeration contexts do not expire.
+    let refused = client
+        .enumerate(
+            "Win32_Process",
+            &EnumerateOptions {
+                expires_ms: Some(100),
+                ..EnumerateOptions::default()
+            },
+        )
+        .await
+        .expect_err("n:Expires");
+    assert!(refused.to_string().contains("UnsupportedFeature"), "{refused}");
+    client.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn spnego_and_domain_user() {
     let server = server().await;
     for (user, package) in [("alice", AuthPackage::Negotiate), ("TEST\\alice", AuthPackage::Ntlm)] {

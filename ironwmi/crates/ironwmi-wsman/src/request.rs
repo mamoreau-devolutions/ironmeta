@@ -39,6 +39,7 @@ pub mod action {
     pub const RELEASE: &str = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Release";
     pub const SUBSCRIBE: &str = "http://schemas.xmlsoap.org/ws/2004/08/eventing/Subscribe";
     pub const UNSUBSCRIBE: &str = "http://schemas.xmlsoap.org/ws/2004/08/eventing/Unsubscribe";
+    pub const RENEW: &str = "http://schemas.xmlsoap.org/ws/2004/08/eventing/Renew";
 }
 
 /// The filter dialect of WQL queries ([MS-WSMV] 2.2.4.15).
@@ -308,6 +309,116 @@ pub fn enumerate_wql_with_references(namespace: &str, query: &str, max_elements:
     )
 }
 
+/// What each item of an enumeration holds (DSP0226 8.7, `w:EnumerationMode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EnumerationMode {
+    /// The objects.
+    #[default]
+    Objects,
+    /// The objects with their endpoint references (`EnumerateObjectAndEPR`).
+    ObjectsAndReferences,
+    /// Only the endpoint references (`EnumerateEPR`).
+    References,
+}
+
+/// The options of an `Enumerate` ([`enumerate_with`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumerateOptions {
+    /// The most items per response.
+    pub max_elements: u32,
+    /// Whether the `EnumerateResponse` already holds the first items (`w:OptimizeEnumeration`), saving a
+    /// round trip.
+    pub optimize: bool,
+    pub mode: EnumerationMode,
+    /// A WQL filter; `None` enumerates the class of the resource URI.
+    pub wql: Option<String>,
+    /// How long the server keeps the enumeration context between pulls (`n:Expires`), in milliseconds. WinRM
+    /// refuses it (`w:UnsupportedFeature`).
+    pub expires_ms: Option<u32>,
+}
+
+impl Default for EnumerateOptions {
+    fn default() -> Self {
+        Self {
+            max_elements: 32,
+            optimize: true,
+            mode: EnumerationMode::Objects,
+            wql: None,
+            expires_ms: None,
+        }
+    }
+}
+
+/// An `xs:duration` of `ms` milliseconds: `PT12.345S`.
+pub fn duration(ms: u32) -> String {
+    format!("PT{}.{:03}S", ms / 1000, ms % 1000)
+}
+
+/// Reads an `xs:duration` of days, hours, minutes and seconds (`PT600S`, `P1DT2H`, `PT0.5S`) in
+/// milliseconds; `None` for years or months, a negative duration, or invalid text.
+pub fn parse_duration(text: &str) -> Option<u64> {
+    let text = text.trim().strip_prefix('P')?;
+    let (days, time) = match text.split_once('T') {
+        Some((days, time)) => (days, time),
+        None => (text, ""),
+    };
+    let mut ms: u64 = 0;
+    if !days.is_empty() {
+        let days: u64 = days.strip_suffix('D')?.parse().ok()?;
+        ms = days.checked_mul(86_400_000)?;
+    }
+    let mut number = String::new();
+    for c in time.chars() {
+        let unit: f64 = match c {
+            'H' => 3_600_000.0,
+            'M' => 60_000.0,
+            'S' => 1000.0,
+            c if c.is_ascii_digit() || c == '.' => {
+                number.push(c);
+                continue;
+            }
+            _ => return None,
+        };
+        let value: f64 = core::mem::take(&mut number).parse().ok()?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a non-negative duration, rounded to milliseconds"
+        )]
+        let part = (value * unit).round() as u64;
+        ms = ms.checked_add(part)?;
+    }
+    (number.is_empty() && (text != "T")).then_some(ms)
+}
+
+/// WS-Enumeration `Enumerate` at `resource_uri` with `options`; for a WQL filter, the resource URI is the
+/// all-classes one of the namespace (`wmi_resource_uri(namespace, "*")`).
+pub fn enumerate_with(resource_uri: &str, options: &EnumerateOptions) -> Request {
+    let mut body = String::from("<n:Enumerate>");
+    if let Some(ms) = options.expires_ms {
+        let _ = write!(body, "<n:Expires>{}</n:Expires>", duration(ms));
+    }
+    if options.optimize {
+        let _ = write!(
+            body,
+            "<w:OptimizeEnumeration/><w:MaxElements>{}</w:MaxElements>",
+            options.max_elements
+        );
+    }
+    match options.mode {
+        EnumerationMode::Objects => {}
+        EnumerationMode::ObjectsAndReferences => {
+            body.push_str("<w:EnumerationMode>EnumerateObjectAndEPR</w:EnumerationMode>");
+        }
+        EnumerationMode::References => body.push_str("<w:EnumerationMode>EnumerateEPR</w:EnumerationMode>"),
+    }
+    if let Some(wql) = &options.wql {
+        let _ = write!(body, r#"<w:Filter Dialect="{WQL_DIALECT}">{}</w:Filter>"#, escape(wql));
+    }
+    body.push_str("</n:Enumerate>");
+    request(resource_uri, action::ENUMERATE, &[], body)
+}
+
 /// WS-Enumeration `Enumerate` of all the instances of the class at `resource_uri`.
 pub fn enumerate(resource_uri: &str, max_elements: u32) -> Request {
     request(
@@ -337,16 +448,36 @@ pub const PULL_DELIVERY: &str = "http://schemas.dmtf.org/wbem/wsman/1/wsman/Pull
 /// WS-Eventing `Subscribe` to the WQL event query `query` in `namespace` (the all-classes resource URI,
 /// DSP0227 10.2.1.1), with pull delivery: read the events with [`pull_events`], end with [`unsubscribe`].
 pub fn subscribe_wql(namespace: &str, query: &str) -> Request {
+    subscribe_wql_expiring(namespace, query, None)
+}
+
+/// [`subscribe_wql`] for a subscription that ends after `expires_ms` milliseconds unless renewed
+/// ([`renew`]); `None` lets the server choose.
+pub fn subscribe_wql_expiring(namespace: &str, query: &str, expires_ms: Option<u32>) -> Request {
+    let expires = expires_ms.map_or_else(String::new, |ms| format!("<e:Expires>{}</e:Expires>", duration(ms)));
     request(
         &wmi_resource_uri(namespace, "*"),
         action::SUBSCRIBE,
         &[],
         format!(
-            r#"<e:Subscribe xmlns:e="{}"><e:Delivery Mode="{PULL_DELIVERY}"></e:Delivery><w:Filter Dialect="{WQL_DIALECT}">{}</w:Filter></e:Subscribe>"#,
+            r#"<e:Subscribe xmlns:e="{}"><e:Delivery Mode="{PULL_DELIVERY}"></e:Delivery>{expires}<w:Filter Dialect="{WQL_DIALECT}">{}</w:Filter></e:Subscribe>"#,
             ns::EVENTING,
             escape(query)
         ),
     )
+}
+
+/// WS-Eventing `Renew` of a subscription for `expires_ms` more milliseconds, addressed to its subscription
+/// manager.
+pub fn renew(manager: &crate::response::SubscriptionManager, expires_ms: u32) -> Request {
+    let mut request = unsubscribe(manager);
+    request.action = action::RENEW.to_owned();
+    request.body = format!(
+        r#"<e:Renew xmlns:e="{}"><e:Expires>{}</e:Expires></e:Renew>"#,
+        ns::EVENTING,
+        duration(expires_ms)
+    );
+    request
 }
 
 /// WS-Enumeration `Pull` of the events of a pull-mode subscription: waits at most `max_time_ms`
@@ -446,6 +577,33 @@ mod tests {
         assert_eq!(
             (selector.attribute("Name"), selector.text.as_str()),
             (Some("Name"), "Winmgmt")
+        );
+    }
+
+    #[test]
+    fn durations_and_enumerate_options() {
+        assert_eq!(duration(1500), "PT1.500S");
+        assert_eq!(parse_duration("PT600S"), Some(600_000));
+        assert_eq!(parse_duration("PT1.5S"), Some(1500));
+        assert_eq!(parse_duration("P1DT2H3M"), Some(86_400_000 + 7_200_000 + 180_000));
+        assert_eq!(parse_duration("P1D"), Some(86_400_000));
+        for bad in ["600", "P1Y", "PT", "PT5", "-PT1S"] {
+            assert_eq!(parse_duration(bad), None, "{bad}");
+        }
+        let options = EnumerateOptions {
+            optimize: false,
+            mode: EnumerationMode::References,
+            wql: Some("SELECT * FROM A WHERE B < 1".into()),
+            expires_ms: Some(30_000),
+            ..EnumerateOptions::default()
+        };
+        let body = enumerate_with(&wmi_resource_uri("root/cimv2", "*"), &options).body;
+        assert_eq!(
+            body,
+            format!(
+                "<n:Enumerate><n:Expires>PT30.000S</n:Expires><w:EnumerationMode>EnumerateEPR</w:EnumerationMode>\
+                 <w:Filter Dialect=\"{WQL_DIALECT}\">SELECT * FROM A WHERE B &lt; 1</w:Filter></n:Enumerate>"
+            )
         );
     }
 }

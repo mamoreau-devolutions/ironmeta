@@ -644,12 +644,25 @@ impl WinRmClient {
     }
 
     /// Sends an `Enumerate`, then `Pull`s until the end.
+    /// Enumerates with explicit options: the instances of `class`, or with `options.wql` the results of the
+    /// query (`class` is then ignored); every page is read, pulling `options.max_elements` at a time.
+    pub async fn enumerate(&mut self, class: &str, options: &request::EnumerateOptions) -> Result<Vec<Instance>> {
+        let class = if options.wql.is_some() { "*" } else { class };
+        let uri = ironwmi_wsman::wmi_resource_uri(&self.namespace, class);
+        let enumerate = request::enumerate_with(&uri, options);
+        self.enumerate_pages(&enumerate, options.max_elements).await
+    }
+
     async fn enumerate_all(&mut self, enumerate: &Request) -> Result<Vec<Instance>> {
+        self.enumerate_pages(enumerate, self.batch_size).await
+    }
+
+    async fn enumerate_pages(&mut self, enumerate: &Request, batch_size: u32) -> Result<Vec<Instance>> {
         let resource_uri = enumerate.resource_uri.clone();
         let mut page = EnumerationPage::decode(&self.send(enumerate).await?).map_err(Error::WsMan)?;
         let mut instances = core::mem::take(&mut page.items);
         while let Some(context) = page.context.take() {
-            let pull = request::pull(&resource_uri, &context, self.batch_size);
+            let pull = request::pull(&resource_uri, &context, batch_size);
             page = EnumerationPage::decode(&self.send(&pull).await?).map_err(Error::WsMan)?;
             instances.append(&mut page.items);
         }
@@ -733,14 +746,31 @@ impl WinRmClient {
     /// `SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'`. Read the
     /// events with [`WinRmClient::next_events`] and end with [`WinRmClient::unsubscribe`].
     pub async fn subscribe(&mut self, wql: &str) -> Result<WinRmSubscription> {
-        let request = request::subscribe_wql(&self.namespace, wql);
+        self.subscribe_expiring(wql, None).await
+    }
+
+    /// [`WinRmClient::subscribe`] for a subscription that ends after `expires_ms` milliseconds unless
+    /// renewed ([`WinRmClient::renew`]); `None` lets the server choose (WinRM: 10 minutes).
+    pub async fn subscribe_expiring(&mut self, wql: &str, expires_ms: Option<u32>) -> Result<WinRmSubscription> {
+        let request = request::subscribe_wql_expiring(&self.namespace, wql, expires_ms);
         let resource_uri = request.resource_uri.clone();
         let subscription = response::Subscription::decode(&self.send(&request).await?).map_err(Error::WsMan)?;
         Ok(WinRmSubscription {
             resource_uri,
             context: subscription.context,
             manager: subscription.manager,
+            expires_ms: subscription.expires_ms,
         })
+    }
+
+    /// Extends `subscription` by `expires_ms` milliseconds (WS-Eventing `Renew`); returns the lifetime the
+    /// server granted, when it says. WinRM refuses to renew (`e:UnableToRenew`): subscribe again before
+    /// [`WinRmSubscription::expires_ms`] is over.
+    pub async fn renew(&mut self, subscription: &mut WinRmSubscription, expires_ms: u32) -> Result<Option<u64>> {
+        let request = request::renew(&subscription.manager_for_requests(), expires_ms);
+        let granted = response::renewed(&self.send(&request).await?).map_err(Error::WsMan)?;
+        subscription.expires_ms = granted;
+        Ok(granted)
     }
 
     /// Waits at most `timeout_ms` milliseconds (less than the operation timeout, 60 s) for up to `max` events
@@ -761,10 +791,7 @@ impl WinRmClient {
 
     /// Ends `subscription`.
     pub async fn unsubscribe(&mut self, subscription: WinRmSubscription) -> Result<()> {
-        let mut manager = subscription.manager;
-        if manager.resource_uri.is_empty() {
-            manager.resource_uri = subscription.resource_uri;
-        }
+        let manager = subscription.manager_for_requests();
         response::body(&self.send(&request::unsubscribe(&manager)).await?).map_err(Error::WsMan)?;
         Ok(())
     }
@@ -941,6 +968,23 @@ pub struct WinRmSubscription {
     resource_uri: String,
     context: String,
     manager: response::SubscriptionManager,
+    expires_ms: Option<u64>,
+}
+
+impl WinRmSubscription {
+    /// The lifetime the server last granted, in milliseconds from its `Subscribe` or `Renew` response.
+    pub fn expires_ms(&self) -> Option<u64> {
+        self.expires_ms
+    }
+
+    /// The subscription manager, addressed to the subscription's resource URI when it names none.
+    fn manager_for_requests(&self) -> response::SubscriptionManager {
+        let mut manager = self.manager.clone();
+        if manager.resource_uri.is_empty() {
+            manager.resource_uri.clone_from(&self.resource_uri);
+        }
+        manager
+    }
 }
 
 /// An HTTP response.

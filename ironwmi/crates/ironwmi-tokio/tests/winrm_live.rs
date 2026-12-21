@@ -513,6 +513,71 @@ async fn queries_with_references_over_winrm() {
     client.close().await.expect("close");
 }
 
+/// Enumerate options (`EnumerateEPR`, no optimization) and lifetimes as WinRM implements them: `e:Expires`
+/// granted on `Subscribe`, `Renew` and `n:Expires` on `Enumerate` refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn enumerate_options_and_renew_over_winrm() {
+    use ironwmi_tokio::wsman::request::{EnumerateOptions, EnumerationMode};
+    let Some(mut client) = connect().await else { return };
+    let services = client
+        .enumerate(
+            "Win32_Service",
+            &EnumerateOptions {
+                max_elements: 50,
+                optimize: false,
+                mode: EnumerationMode::References,
+                ..EnumerateOptions::default()
+            },
+        )
+        .await
+        .expect("EnumerateEPR");
+    assert!(services.len() > 50, "{}", services.len());
+    assert!(
+        services
+            .iter()
+            .any(|s| s.reference.as_ref().map(|r| r.to_path()).as_deref() == Some(r#"Win32_Service.Name="WinRM""#)),
+        "{:?}",
+        services.first()
+    );
+    let winrm = client
+        .enumerate(
+            "",
+            &EnumerateOptions {
+                mode: EnumerationMode::ObjectsAndReferences,
+                wql: Some("SELECT Name FROM Win32_Service WHERE Name = 'WinRM'".into()),
+                ..EnumerateOptions::default()
+            },
+        )
+        .await
+        .expect("EnumerateObjectAndEPR with WQL");
+    assert_eq!(winrm.len(), 1);
+
+    let mut subscription = client
+        .subscribe_expiring(
+            "SELECT * FROM __InstanceCreationEvent WITHIN 5 WHERE TargetInstance ISA 'Win32_Process'",
+            Some(120_000),
+        )
+        .await
+        .expect("Subscribe");
+    assert_eq!(subscription.expires_ms(), Some(120_000));
+    let renewed = client.renew(&mut subscription, 300_000).await;
+    client.unsubscribe(subscription).await.expect("Unsubscribe");
+    let refused = renewed.expect_err("WinRM does not renew");
+    assert!(refused.to_string().contains("UnableToRenew"), "{refused}");
+    let refused = client
+        .enumerate(
+            "Win32_Service",
+            &EnumerateOptions {
+                expires_ms: Some(60_000),
+                ..EnumerateOptions::default()
+            },
+        )
+        .await
+        .expect_err("WinRM has no enumeration expiry");
+    assert!(refused.to_string().contains("UnsupportedFeature"), "{refused}");
+    client.close().await.expect("close");
+}
+
 /// A small envelope size makes smaller pages, not fewer results; WinRM refuses sizes below 8192.
 #[tokio::test(flavor = "multi_thread")]
 async fn envelope_size_and_operation_timeout() {

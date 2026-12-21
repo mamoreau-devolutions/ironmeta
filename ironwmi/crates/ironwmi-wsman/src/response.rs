@@ -151,13 +151,27 @@ impl EnumerationPage {
     }
 }
 
-/// One enumeration item: an instance, or with `EnumerateObjectAndEPR` a `w:Item` holding the instance and its
-/// `a:EndpointReference` (an item with only a reference has no instance and is skipped).
+/// One enumeration item: an instance; with `EnumerateObjectAndEPR` a `w:Item` holding the instance and its
+/// `a:EndpointReference`; with `EnumerateEPR` a bare `a:EndpointReference` (or a `w:Item` holding only one),
+/// read as an instance without properties whose class comes from the reference.
 fn item(element: &Element) -> Option<Instance> {
-    if element.name != "Item" {
-        return Some(Instance::from_element(element));
+    let reference_only = |element: &Element| {
+        let reference = Reference::from_element(element)?;
+        Some(Instance {
+            class_name: Some(reference.class_name().to_owned()),
+            properties: Vec::new(),
+            resource_uri: None,
+            reference: Some(reference),
+        })
+    };
+    match element.name.as_str() {
+        "EndpointReference" => return reference_only(element),
+        "Item" => {}
+        _ => return Some(Instance::from_element(element)),
     }
-    let object = element.children.iter().find(|c| c.name != "EndpointReference")?;
+    let Some(object) = element.children.iter().find(|c| c.name != "EndpointReference") else {
+        return element.child("EndpointReference").and_then(reference_only);
+    };
     let mut instance = Instance::from_element(object);
     instance.reference = element.child("EndpointReference").and_then(Reference::from_element);
     Some(instance)
@@ -179,6 +193,8 @@ pub struct Subscription {
     pub manager: SubscriptionManager,
     /// The enumeration context to pull the events with.
     pub context: String,
+    /// When the subscription ends unless renewed, in milliseconds from now (`e:Expires`), if the server says.
+    pub expires_ms: Option<u64>,
 }
 
 impl Subscription {
@@ -226,8 +242,22 @@ impl Subscription {
                 .map(|i| i.text.trim().to_owned()),
             },
             context,
+            expires_ms: expires(response),
         })
     }
+}
+
+fn expires(response: &Element) -> Option<u64> {
+    crate::request::parse_duration(&response.child("Expires")?.text)
+}
+
+/// The `RenewResponse` of a `Renew`: the new lifetime of the subscription in milliseconds, if the server says.
+pub fn renewed(document: &str) -> Result<Option<u64>> {
+    let body = body(document)?;
+    let response = body
+        .child("RenewResponse")
+        .ok_or_else(|| Error::Protocol("expected RenewResponse".into()))?;
+    Ok(expires(response))
 }
 
 /// The events of a `Pull` on a subscription; a `w:TimedOut` fault gives no event. The enumeration context
@@ -253,8 +283,10 @@ mod tests {
             r#"{ENVELOPE}<n:EnumerateResponse><w:Items><w:Item><p:Win32_DependentService xmlns:p="p"><p:TypeOfDependency xsi:nil="true"/></p:Win32_DependentService><a:EndpointReference><a:Address>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address><a:ReferenceParameters><w:ResourceURI>http://schemas.microsoft.com/wbem/wsman/1/wmi/root/cimv2/Win32_DependentService</w:ResourceURI><w:SelectorSet><w:Selector Name="Antecedent"><a:EndpointReference><a:Address>x</a:Address><a:ReferenceParameters><w:ResourceURI>http://schemas.microsoft.com/wbem/wsman/1/wmi/root/cimv2/Win32_Service</w:ResourceURI><w:SelectorSet><w:Selector Name="Name">RpcSs</w:Selector></w:SelectorSet></a:ReferenceParameters></a:EndpointReference></w:Selector></w:SelectorSet></a:ReferenceParameters></a:EndpointReference></w:Item><w:Item><a:EndpointReference><a:Address>x</a:Address><a:ReferenceParameters><w:ResourceURI>http://r/Win32_OperatingSystem</w:ResourceURI></a:ReferenceParameters></a:EndpointReference></w:Item></w:Items><w:EndOfSequence/></n:EnumerateResponse></s:Body></s:Envelope>"#
         ))
         .unwrap();
-        // The item with only a reference has no instance.
-        assert_eq!(page.items.len(), 1);
+        // The item with only a reference is an instance without properties.
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[1].class_name.as_deref(), Some("Win32_OperatingSystem"));
+        assert!(page.items[1].properties.is_empty() && page.items[1].reference.is_some());
         let item = &page.items[0];
         assert_eq!(item.class_name.as_deref(), Some("Win32_DependentService"));
         assert_eq!(
