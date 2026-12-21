@@ -20,4 +20,5 @@ The oracles are used by:
 | `message` | An LDAP message: decoding it, then a round trip through the encoder, must give it back |
 | `controls` | A control value (the first byte picks one of 30 controls): same round trip |
 | `text` | A filter (printed and parsed back, and through BER), an LDAP URL, a ranged attribute description |
+| `policy` | A message (the first byte picks the direction) through a proxy `Policy` with every kind of rule: a rewrite keeps the message ID, encodes, and passes the policy when checked again |
 | `server` | A client's bytes to the in-memory test server, which must answer or close without hanging |

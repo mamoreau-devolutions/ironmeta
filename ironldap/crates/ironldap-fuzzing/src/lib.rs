@@ -139,6 +139,46 @@ pub fn text(data: &[u8]) {
     round_trip(&LdapMessage::new(1, ProtocolOp::SearchRequest(search)));
 }
 
+/// Runs a proxy [`Policy`](ironldap_connector::Policy) with every kind of rule on a message: the first byte picks
+/// the direction, the rest is the message. The policy must not panic; a message it rewrites must keep its
+/// message ID, encode, and pass the policy unchanged when checked again.
+pub fn policy(data: &[u8]) {
+    use ironldap_connector::{Direction, Operation, Policy, Verdict};
+
+    let Some((&direction, data)) = data.split_first() else {
+        return;
+    };
+    let Ok(message) = decode_exact::<LdapMessage>(data) else {
+        return;
+    };
+    let policy = Policy {
+        read_only: false,
+        denied_operations: vec![Operation::Compare],
+        subtrees: vec![String::from("OU=Sales,DC=example,DC=com")],
+        hidden_attributes: vec![String::from("member"), String::from("telephoneNumber")],
+        denied_controls: vec![String::from("1.2.840.113556.1.4.417")],
+    };
+    let direction = if direction % 2 == 0 {
+        Direction::ClientToServer
+    } else {
+        Direction::ServerToClient
+    };
+    if let Verdict::Rewrite(rewritten) = policy.check(direction, &message) {
+        assert_eq!(
+            rewritten.message_id, message.message_id,
+            "a rewrite changed the message ID"
+        );
+        let bytes = encode_vec(&rewritten).unwrap_or_else(|e| panic!("a rewritten message does not encode: {e}"));
+        let again: LdapMessage =
+            decode_exact(&bytes).unwrap_or_else(|e| panic!("a rewritten message does not decode: {e}"));
+        assert_eq!(
+            policy.check(direction, &again),
+            Verdict::Forward,
+            "a rewritten message does not pass the policy: {again:?}"
+        );
+    }
+}
+
 /// Feeds bytes to the test server as a client would: it must neither panic nor hang.
 pub fn server(data: &[u8]) {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_time().build() else {

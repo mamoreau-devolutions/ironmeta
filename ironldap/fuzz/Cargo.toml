@@ -42,6 +42,12 @@ doc = false
 bench = false
 
 [[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "server"
 path = "fuzz_targets/server.rs"
 test = false

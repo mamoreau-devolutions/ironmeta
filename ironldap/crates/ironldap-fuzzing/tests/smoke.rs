@@ -529,6 +529,285 @@ fn text() {
     run("text", &seeds, iterations(), ironldap_fuzzing::text);
 }
 
+/// Messages a proxy policy treats specially: batches of requests and their responses, results naming DNs,
+/// references, entries with hidden attributes.
+fn policy_messages() -> Vec<(u8, LdapMessage)> {
+    use ironldap_pdu::extended::{BatchResponse, LDAP_SERVER_BATCH_REQUEST_OID};
+    use ironldap_pdu::{DelRequest, ExtendedResponse, SearchResultReference};
+
+    let sales = "CN=Bob,OU=Sales,DC=example,DC=com";
+    let add = |id, dn: &str, attribute: &str| {
+        let add = AddRequest {
+            entry: dn.to_owned(),
+            attributes: vec![PartialAttribute::new(attribute, ["x"])],
+        };
+        LdapMessage::new(id, ProtocolOp::AddRequest(add))
+    };
+    let tree = Control::from_value(&TreeDelete, false).unwrap();
+    let delete = LdapMessage::new(
+        3,
+        ProtocolOp::DelRequest(DelRequest {
+            entry: sales.to_owned(),
+        }),
+    )
+    .with_controls([tree]);
+    let batch = |messages: &[LdapMessage]| {
+        LdapMessage::new(
+            9,
+            ProtocolOp::ExtendedRequest(ExtendedRequest::batch(messages).unwrap()),
+        )
+    };
+    let entry = |dn: &str| {
+        LdapMessage::new(
+            2,
+            ProtocolOp::SearchResultEntry(SearchResultEntry {
+                object_name: dn.to_owned(),
+                attributes: vec![
+                    PartialAttribute::new("cn", ["Bob"]),
+                    PartialAttribute::new("memberOf", ["CN=Group,DC=example,DC=com"]),
+                    PartialAttribute::new("2.5.4.20", ["555"]),
+                ],
+            }),
+        )
+    };
+    let batch_response = LdapMessage::new(
+        9,
+        ProtocolOp::ExtendedResponse(ExtendedResponse {
+            result: LdapResult::success(),
+            response_name: Some(LDAP_SERVER_BATCH_REQUEST_OID.to_owned()),
+            response_value: Some(
+                BatchResponse {
+                    messages: vec![
+                        entry(sales),
+                        entry("CN=Admin,DC=example,DC=com"),
+                        LdapMessage::new(2, ProtocolOp::SearchResultDone(LdapResult::success())),
+                    ],
+                }
+                .encode_value()
+                .unwrap(),
+            ),
+        }),
+    );
+    let missing = LdapResult {
+        matched_dn: String::from("DC=example,DC=com"),
+        referral: Some(vec![
+            String::from("ldap://a/OU=Sales,DC=example,DC=com"),
+            String::from("ldap://b/DC=other,DC=com"),
+        ]),
+        ..LdapResult::new(
+            ResultCode::NO_SUCH_OBJECT,
+            "problem 2001 (NO_OBJECT), best match of:\n\t'DC=example,DC=com'\n",
+        )
+    };
+    let reference = SearchResultReference {
+        uris: vec![
+            String::from("ldap://a/OU=West,OU=Sales,DC=example,DC=com"),
+            String::from("ldap://b/CN=Configuration,DC=example,DC=com"),
+        ],
+    };
+    vec![
+        (
+            0,
+            batch(&[add(1, sales, "cn"), add(2, "CN=Out,DC=example,DC=com", "cn")]),
+        ),
+        (0, batch(&[add(1, sales, "2.5.4.20"), delete])),
+        (0, add(1, sales, "cn")),
+        (1, batch_response),
+        (1, entry(sales)),
+        (1, LdapMessage::new(4, ProtocolOp::DelResponse(missing))),
+        (1, LdapMessage::new(2, ProtocolOp::SearchResultReference(reference))),
+    ]
+}
+
+#[test]
+fn policy() {
+    let mut seeds: Vec<Vec<u8>> = policy_messages()
+        .iter()
+        .map(|(direction, m)| [vec![*direction], encode_vec(m).unwrap()].concat())
+        .collect();
+    for (i, message) in message_seeds().into_iter().enumerate() {
+        seeds.push([vec![u8::try_from(i % 2).unwrap()], message].concat());
+    }
+    run("policy", &seeds, iterations(), ironldap_fuzzing::policy);
+}
+
+/// Generates requests and responses from the values a policy decides on (DNs in and out of its subtrees, hidden
+/// and linked attributes, OIDs, controls naming attributes, nested batches, referrals), since byte mutations
+/// rarely keep a message decodable.
+struct PolicyGenerator(Rng);
+
+impl PolicyGenerator {
+    const DNS: &'static [&'static str] = &[
+        "",
+        "OU=Sales,DC=example,DC=com",
+        "cn=bob, ou=sales,dc=Example,dc=com",
+        "DC=example,DC=com",
+        "CN=Out,DC=other,DC=com",
+        "<GUID=1>;CN=Bob,OU=Sales,DC=example,DC=com",
+        "<SID=S-1-5>",
+        "not a dn",
+    ];
+    const ATTRIBUTES: &'static [&'static str] = &[
+        "cn",
+        "member",
+        "memberOf;range=0-*",
+        "2.5.4.20",
+        "OID.2.5.4.31",
+        "anr",
+        "TokenGroups",
+        "telephonenumber",
+        "description",
+        "",
+    ];
+    const URLS: &'static [&'static str] = &[
+        "ldap://a/OU=Sales,DC=example,DC=com",
+        "ldap://b/CN=Out,DC=other,DC=com??base",
+        "ldap:///OU=West,OU=Sales,DC=example,DC=com",
+        "garbage",
+    ];
+
+    fn pick(&mut self, pool: &[&str]) -> String {
+        pool[self.0.below(pool.len())].to_owned()
+    }
+
+    fn filter(&mut self, depth: usize) -> Filter {
+        let attribute = self.pick(Self::ATTRIBUTES);
+        match self.0.below(if depth > 2 { 3 } else { 5 }) {
+            0 => Filter::eq(attribute, "x"),
+            1 => Filter::present(attribute),
+            2 => Filter::parse(&format!("({attribute}:1.2.840.113556.1.4.1941:=x)"))
+                .unwrap_or_else(|_| Filter::parse("(:caseIgnoreMatch:=x)").unwrap()),
+            3 => Filter::And((0..self.0.below(3)).map(|_| self.filter(depth + 1)).collect()),
+            _ => Filter::Not(Box::new(self.filter(depth + 1))),
+        }
+    }
+
+    fn controls(&mut self) -> Vec<Control> {
+        let mut controls = Vec::new();
+        for _ in 0..self.0.below(3) {
+            let critical = self.0.below(2) == 0;
+            let control = match self.0.below(4) {
+                0 => Control::from_value(
+                    &SortRequest {
+                        keys: vec![SortKey::new(self.pick(Self::ATTRIBUTES))],
+                    },
+                    critical,
+                ),
+                1 => Control::from_value(
+                    &Asq {
+                        source_attribute: self.pick(Self::ATTRIBUTES),
+                    },
+                    critical,
+                ),
+                2 => Control::from_value(&TreeDelete, critical),
+                _ => Ok(Control::new("1.2.840.113556.1.4.473", critical, Some(vec![0x04]))),
+            };
+            controls.push(control.unwrap());
+        }
+        controls
+    }
+
+    fn request(&mut self, id: u32, depth: usize) -> LdapMessage {
+        let dn = self.pick(Self::DNS);
+        let attribute = self.pick(Self::ATTRIBUTES);
+        let op = match self.0.below(if depth > 1 { 7 } else { 9 }) {
+            0 => ProtocolOp::SearchRequest(
+                SearchRequest::new(dn, SearchScope::WholeSubtree, self.filter(0)).with_attributes([attribute]),
+            ),
+            1 => ProtocolOp::AddRequest(AddRequest {
+                entry: dn,
+                attributes: vec![PartialAttribute::new(attribute, ["x"])],
+            }),
+            2 => ProtocolOp::ModifyRequest(ModifyRequest {
+                object: dn,
+                changes: vec![Change::new(
+                    ModifyOperation::Replace,
+                    PartialAttribute::new(attribute, ["x"]),
+                )],
+            }),
+            3 => ProtocolOp::DelRequest(ironldap_pdu::DelRequest { entry: dn }),
+            4 => ProtocolOp::ModifyDnRequest(ModifyDnRequest {
+                entry: dn,
+                new_rdn: String::from("CN=New"),
+                delete_old_rdn: true,
+                new_superior: (self.0.below(2) == 0).then(|| self.pick(Self::DNS)),
+            }),
+            5 => ProtocolOp::CompareRequest(CompareRequest {
+                entry: dn,
+                ava: AttributeValueAssertion::new(attribute, "x"),
+            }),
+            6 => ProtocolOp::ExtendedRequest(ExtendedRequest::ttl_refresh(&dn, 900)),
+            _ => {
+                let inner: Vec<LdapMessage> = (1..=u32::try_from(self.0.below(4)).unwrap())
+                    .map(|id| self.request(id, depth + 1))
+                    .collect();
+                ProtocolOp::ExtendedRequest(ExtendedRequest::batch(&inner).unwrap())
+            }
+        };
+        LdapMessage::new(id, op).with_controls(self.controls())
+    }
+
+    fn result(&mut self) -> LdapResult {
+        LdapResult {
+            matched_dn: self.pick(Self::DNS),
+            referral: (self.0.below(2) == 0).then(|| (0..=self.0.below(3)).map(|_| self.pick(Self::URLS)).collect()),
+            ..LdapResult::new(
+                ResultCode::NO_SUCH_OBJECT,
+                format!("problem 2001, best match of:\n\t'{}'\n", self.pick(Self::DNS)),
+            )
+        }
+    }
+
+    fn response(&mut self, id: u32, depth: usize) -> LdapMessage {
+        use ironldap_pdu::extended::{BatchResponse, LDAP_SERVER_BATCH_REQUEST_OID};
+        use ironldap_pdu::{ExtendedResponse, SearchResultReference};
+
+        let op = match self.0.below(if depth > 1 { 4 } else { 5 }) {
+            0 => ProtocolOp::SearchResultEntry(SearchResultEntry {
+                object_name: self.pick(Self::DNS),
+                attributes: (0..self.0.below(4))
+                    .map(|_| PartialAttribute::new(self.pick(Self::ATTRIBUTES), ["v"]))
+                    .collect(),
+            }),
+            1 => ProtocolOp::SearchResultReference(SearchResultReference {
+                uris: (0..=self.0.below(3)).map(|_| self.pick(Self::URLS)).collect(),
+            }),
+            2 => ProtocolOp::SearchResultDone(self.result()),
+            3 => ProtocolOp::DelResponse(self.result()),
+            _ => {
+                let messages = (0..self.0.below(4))
+                    .map(|i| self.response(i.try_into().unwrap(), depth + 1))
+                    .collect();
+                ProtocolOp::ExtendedResponse(ExtendedResponse {
+                    result: LdapResult::success(),
+                    response_name: Some(LDAP_SERVER_BATCH_REQUEST_OID.to_owned()),
+                    response_value: Some(BatchResponse { messages }.encode_value().unwrap()),
+                })
+            }
+        };
+        LdapMessage::new(id, op)
+    }
+}
+
+#[test]
+fn policy_generated() {
+    let mut generator = PolicyGenerator(Rng(std::env::var("IRONLDAP_FUZZ_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0x9e37_79b9_7f4a_7c15)));
+    for _ in 0..iterations() {
+        let (direction, message) = if generator.0.below(2) == 0 {
+            (0u8, generator.request(7, 0))
+        } else {
+            (1u8, generator.response(7, 0))
+        };
+        let input = [vec![direction], encode_vec(&message).unwrap()].concat();
+        if catch_unwind(AssertUnwindSafe(|| ironldap_fuzzing::policy(&input))).is_err() {
+            panic!("policy failed on {message:?}");
+        }
+    }
+}
+
 #[test]
 fn server() {
     // Conversations: whole messages back to back.

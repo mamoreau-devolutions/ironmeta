@@ -272,12 +272,13 @@ impl Policy {
         if !self.subtrees.is_empty() && !entry.object_name.is_empty() && !self.in_subtrees(&entry.object_name) {
             return Verdict::Drop;
         }
-        if !entry.attributes.iter().any(|a| self.is_hidden(&a.attr_type)) {
+        // A server may name an attribute as the request did, by OID: `conceals` drops those too.
+        if !entry.attributes.iter().any(|a| self.conceals(&a.attr_type)) {
             return Verdict::Forward;
         }
         let mut rewritten = message.clone();
         if let ProtocolOp::SearchResultEntry(entry) = &mut rewritten.protocol_op {
-            entry.attributes.retain(|a| !self.is_hidden(&a.attr_type));
+            entry.attributes.retain(|a| !self.conceals(&a.attr_type));
         }
         Verdict::Rewrite(rewritten)
     }
@@ -659,6 +660,7 @@ mod tests {
                 attributes: vec![
                     PartialAttribute::new("cn", ["x"]),
                     PartialAttribute::new("telephonenumber", ["555"]),
+                    PartialAttribute::new("2.5.4.20", ["555"]),
                 ],
             }),
         );
