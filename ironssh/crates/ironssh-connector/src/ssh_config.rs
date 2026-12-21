@@ -455,7 +455,7 @@ impl SshConfig {
                 .map(|paths| paths.iter().map(|path| expand_path(path)).collect())
                 .unwrap_or_default(),
             strict_host_key_checking: word(Keyword::StrictHostKeyChecking),
-            server_alive_interval: number(Keyword::ServerAliveInterval),
+            server_alive_interval: word(Keyword::ServerAliveInterval).and_then(|value| parse_time(&value)),
             server_alive_count_max: number(Keyword::ServerAliveCountMax).and_then(|n| u32::try_from(n).ok()),
             ciphers: word(Keyword::Ciphers),
             macs: word(Keyword::Macs),
@@ -467,7 +467,7 @@ impl SshConfig {
             gssapi_authentication: flag(Keyword::GssapiAuthentication),
             compression: flag(Keyword::Compression),
             rekey_limit: word(Keyword::RekeyLimit).and_then(|limit| parse_size(&limit)),
-            connect_timeout: number(Keyword::ConnectTimeout),
+            connect_timeout: word(Keyword::ConnectTimeout).and_then(|value| parse_time(&value)),
             host_name,
             port,
             user,
@@ -561,8 +561,9 @@ impl HostConfig {
     }
 }
 
-/// OpenSSH's algorithm list syntax: `+a,b` appends to the current list, `-a,b` removes (wildcards allowed),
-/// `^a,b` puts first, anything else replaces. Unsupported names are dropped.
+/// OpenSSH's algorithm list syntax: `+a,b` appends to the current list, `-a,b` removes, `^a,b` puts first,
+/// anything else replaces. Names may have wildcards, standing for the supported names they match; unsupported
+/// names are dropped.
 fn apply_algorithm_list(current: &[String], value: &str, supported: &[&str]) -> Vec<String> {
     let (modifier, list) = match value.chars().next() {
         Some(c @ ('+' | '-' | '^')) => (Some(c), value.get(1..).unwrap_or_default()),
@@ -570,11 +571,15 @@ fn apply_algorithm_list(current: &[String], value: &str, supported: &[&str]) -> 
     };
     let names: Vec<&str> = list.split(',').filter(|name| !name.is_empty()).collect();
     let supported_names = |names: &[&str]| -> Vec<String> {
-        names
-            .iter()
-            .filter(|name| supported.contains(name))
-            .map(|&name| name.to_owned())
-            .collect()
+        let mut found: Vec<String> = Vec::new();
+        for pattern in names {
+            for name in supported.iter().filter(|name| wildcard_match(pattern, name)) {
+                if !found.iter().any(|known| known == name) {
+                    found.push((*name).to_owned());
+                }
+            }
+        }
+        found
     };
     match modifier {
         Some('+') => {
@@ -713,7 +718,31 @@ fn parse_flag(value: &str) -> Option<bool> {
     }
 }
 
-/// `RekeyLimit`'s first argument: bytes with an optional `K`, `M` or `G` suffix; `default` is `None`.
+/// A time in seconds: a number, or numbers with a unit each (`1h30m`), as in the time formats of `sshd_config(5)`.
+fn parse_time(value: &str) -> Option<u64> {
+    let mut total = 0u64;
+    let mut rest = value;
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let number: u64 = rest.get(..digits)?.parse().ok()?;
+        rest = rest.get(digits..)?;
+        let mut chars = rest.chars();
+        let unit = match chars.next().map(|c| c.to_ascii_lowercase()) {
+            None | Some('s') => 1,
+            Some('m') => 60,
+            Some('h') => 3600,
+            Some('d') => 24 * 3600,
+            Some('w') => 7 * 24 * 3600,
+            Some(_) => return None,
+        };
+        rest = chars.as_str();
+        total = total.checked_add(number.checked_mul(unit)?)?;
+    }
+    (!value.is_empty()).then_some(total)
+}
+
+/// `RekeyLimit`'s first argument: bytes with an optional `K`, `M` or `G` suffix; `default`, and 0 as OpenSSH
+/// reads it, are `None`.
 fn parse_size(value: &str) -> Option<u64> {
     let multiplier = match value.chars().last()?.to_ascii_uppercase() {
         'K' => 1 << 10,
@@ -727,7 +756,11 @@ fn parse_size(value: &str) -> Option<u64> {
     } else {
         value.get(..value.len() - 1)?
     };
-    digits.parse::<u64>().ok()?.checked_mul(multiplier)
+    digits
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(multiplier)
+        .filter(|&size| size > 0)
 }
 
 #[cfg(test)]
@@ -895,6 +928,50 @@ Host *
         assert_eq!(parse_size("1G"), Some(1 << 30));
         assert_eq!(parse_size("default"), None);
         assert_eq!(parse_size("100"), Some(100));
+    }
+
+    #[test]
+    fn times_have_units() {
+        let text = "ServerAliveInterval 1m\nConnectTimeout 1h30m5\n";
+        let host = SshConfig::parse(text).0.resolve("any");
+        assert_eq!(
+            (host.server_alive_interval, host.connect_timeout),
+            (Some(60), Some(5405))
+        );
+        for bad in ["", "m", "5x", "none", "99999999999999999w"] {
+            let text = format!("ConnectTimeout \"{bad}\"\n");
+            assert_eq!(SshConfig::parse(&text).0.resolve("any").connect_timeout, None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn algorithm_wildcards_name_supported_algorithms() {
+        let mut config = Config::new(Credentials::password("u", "p"), HostKeyPolicy::AcceptAny);
+        let host = HostConfig {
+            ciphers: Some("aes*-gcm@openssh.com".to_owned()),
+            macs: Some("^hmac-sha2-512*".to_owned()),
+            ..HostConfig::default()
+        };
+        host.apply(&mut config).unwrap();
+        assert_eq!(config.algorithms.ciphers.len(), 2);
+        assert!(
+            config
+                .algorithms
+                .ciphers
+                .iter()
+                .all(|name| name.ends_with("-gcm@openssh.com"))
+        );
+        assert!(config.algorithms.macs[0].starts_with("hmac-sha2-512"));
+        assert!(config.algorithms.macs[1].starts_with("hmac-sha2-512"));
+    }
+
+    #[test]
+    fn a_rekey_limit_of_zero_is_the_default() {
+        let mut config = Config::new(Credentials::password("u", "p"), HostKeyPolicy::AcceptAny);
+        let default = config.rekey_after_bytes;
+        let host = SshConfig::parse("RekeyLimit 0\n").0.resolve("any");
+        host.apply(&mut config).unwrap();
+        assert_eq!(config.rekey_after_bytes, default);
     }
 
     #[test]

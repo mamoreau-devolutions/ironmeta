@@ -95,6 +95,13 @@ impl<W: Write> AsciicastRecorder<W> {
     /// Writes the header if no event did, flushes, and gives the writer back.
     pub fn finish(mut self) -> io::Result<W> {
         self.header()?;
+        // What was held back for a next chunk that never came.
+        let partial = core::mem::take(&mut self.partial);
+        for (kind, bytes) in ["o", "i"].into_iter().zip(partial) {
+            if !bytes.is_empty() {
+                self.event(kind, &String::from_utf8_lossy(&bytes))?;
+            }
+        }
         self.out.flush()?;
         Ok(self.out)
     }
@@ -106,12 +113,20 @@ impl<W: Write> AsciicastRecorder<W> {
             return String::new();
         };
         partial.extend_from_slice(data);
-        let complete = match core::str::from_utf8(partial) {
-            Ok(_) => partial.len(),
-            // A sequence cut at the end (no error length) waits for the next chunk.
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            Err(_) => partial.len(),
-        };
+        let mut complete = 0;
+        while let Some(rest) = partial.get(complete..).filter(|rest| !rest.is_empty()) {
+            match core::str::from_utf8(rest) {
+                Ok(_) => complete = partial.len(),
+                Err(error) => {
+                    complete += error.valid_up_to();
+                    match error.error_len() {
+                        Some(invalid) => complete += invalid,
+                        // A sequence cut at the end waits for the next chunk.
+                        None => break,
+                    }
+                }
+            }
+        }
         let bytes: Vec<u8> = partial.drain(..complete).collect();
         String::from_utf8_lossy(&bytes).into_owned()
     }
@@ -249,6 +264,25 @@ mod tests {
         assert_eq!(
             events,
             [r#""o","é"]"#, r#""o","€"]"#, r#""i","q"]"#, "\"o\",\"\u{fffd}!\"]"]
+        );
+    }
+
+    #[test]
+    fn a_character_split_after_an_invalid_byte_is_kept() {
+        let mut recorder = AsciicastRecorder::new(Vec::new());
+        for chunk in [&b"\xff\xe2\x82"[..], &b"\xac"[..], &b"x\xe2"[..]] {
+            recorder.data(Direction::ToClient, DataStream::Data, chunk).unwrap();
+        }
+        let lines = lines(&recorder.finish().unwrap());
+        let events: Vec<&str> = lines[1..].iter().map(|line| event(line)).collect();
+        assert_eq!(
+            events,
+            [
+                "\"o\",\"\u{fffd}\"]",
+                r#""o","€"]"#,
+                r#""o","x"]"#,
+                "\"o\",\"\u{fffd}\"]"
+            ]
         );
     }
 

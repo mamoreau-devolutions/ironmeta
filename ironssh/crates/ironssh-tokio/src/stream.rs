@@ -24,7 +24,8 @@ fn io_error(e: TokioError) -> io::Error {
 /// sends EOF.
 ///
 /// Standard error (extended data) is discarded, though still credited to the server's window; the exit status
-/// is kept for [`exit_status`](Self::exit_status). Reads end (return 0 bytes) at the server's EOF.
+/// is kept for [`exit_status`](Self::exit_status). Reads end (return 0 bytes) at the server's EOF, and fail if
+/// the connection ends before it.
 #[derive(Debug)]
 pub struct ChannelStream {
     channel: Channel,
@@ -62,6 +63,9 @@ impl ChannelStream {
             if let ChannelEvent::ExitStatus(status) = event {
                 self.exit_status = Some(status);
             }
+        }
+        if self.channel.lost {
+            return Err(TokioError::closed());
         }
         Ok(self.exit_status)
     }
@@ -108,6 +112,7 @@ impl AsyncRead for ChannelStream {
                     this.read_pos = 0;
                 }
                 Some(ChannelEvent::ExitStatus(status)) => this.exit_status = Some(status),
+                None if this.channel.lost => return Poll::Ready(Err(io_error(TokioError::closed()))),
                 Some(ChannelEvent::Eof | ChannelEvent::Closed) | None => this.read_done = true,
                 Some(_) => {}
             }

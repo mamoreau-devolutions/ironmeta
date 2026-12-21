@@ -4,6 +4,7 @@ mod client;
 pub mod compression;
 mod config;
 mod error;
+mod forwards;
 mod hostkeys;
 mod kerberos;
 mod known_hosts;
@@ -17,6 +18,7 @@ mod x11;
 pub use client::{AUTH_AGENT_CHANNEL, AUTH_AGENT_REQUEST, ChannelId, ClientConnector, Event, bound_port};
 pub use config::{Algorithms, AuthMethodKind, Config, Credentials, HostKeyPolicy};
 pub use error::{ConnectorError, ConnectorResult};
+pub use forwards::RemoteForwards;
 pub use hostkeys::{HOSTKEYS, HOSTKEYS_PROVE};
 pub use ironssh_crypto::{HostKey, UserCertificateOptions, UserKey};
 pub use kerberos::{

@@ -382,8 +382,15 @@ where
                     return Ok(());
                 }
                 match relay.server.receive(down_buf.get(..n).unwrap_or_default()) {
-                    // The client said goodbye.
-                    Err(ConnectorError::Disconnected { .. }) => return Ok(()),
+                    // The client said goodbye; what it sent before still goes through.
+                    Err(ConnectorError::Disconnected { .. }) => {
+                        relay.step().await?;
+                        if let Some(up) = &mut relay.up {
+                            up.writer.write_all(&up.connector.take_output()).await?;
+                            up.writer.flush().await?;
+                        }
+                        return Ok(());
+                    }
                     result => result?,
                 }
             }
@@ -409,6 +416,10 @@ where
                     Err(TokioError::Closed { .. } | TokioError::Connector(ConnectorError::Disconnected { .. }))
                 );
                 if gone && relay.up.as_ref().is_some_and(|up| up.authenticated) {
+                    // What the server sent before still goes through.
+                    relay.step().await?;
+                    down_writer.write_all(&relay.server.take_output()).await?;
+                    down_writer.flush().await?;
                     return Ok(());
                 }
                 relay.upstream_failure(received)?;

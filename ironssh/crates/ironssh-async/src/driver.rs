@@ -11,6 +11,7 @@ use futures_util::StreamExt as _;
 use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use ironssh_connector::{
     AsyncNetworkClient, ChannelId, ClientConnector, Config, ConnectorError, Event, KerberosContext, KerberosSettings,
+    RemoteForwards,
 };
 use ironssh_pdu::{ChannelRequestKind, ChannelType};
 
@@ -141,8 +142,8 @@ struct Driver<S> {
     sign_request: bool,
     /// Global requests sent and not answered yet, in order: `None` for a keepalive.
     globals: VecDeque<Option<PendingForward>>,
-    /// Where the channels for each forwarded port go.
-    remote_listeners: HashMap<u32, mpsc::UnboundedSender<Incoming>>,
+    /// Where the channels for each forwarded address and port go.
+    remote_listeners: RemoteForwards<mpsc::UnboundedSender<Incoming>>,
     /// Where the channels for each forwarded socket go.
     remote_socket_listeners: HashMap<String, mpsc::UnboundedSender<Incoming>>,
 }
@@ -235,7 +236,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 Event::ChannelOpened(id) => {
                     if let Some((reply, sender, events)) = self.opening.remove(&id) {
                         self.channels.insert(id, sender);
-                        let _ = reply.send(Ok((id, events)));
+                        if reply.send(Ok((id, events))).is_err() {
+                            self.abandon(id);
+                        }
                     }
                     continue;
                 }
@@ -255,17 +258,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 Event::GlobalRequestResult { success, data } => {
                     if let Some(Some(forward)) = self.globals.pop_front() {
                         if success {
-                            let port = match forward.target {
-                                RemoteTarget::Port { port: 0, .. } => ironssh_connector::bound_port(&data).unwrap_or(0),
-                                RemoteTarget::Port { port, .. } => port,
+                            let (target, port) = match forward.target {
+                                RemoteTarget::Port { address, port } => {
+                                    let port = match port {
+                                        0 => ironssh_connector::bound_port(&data).unwrap_or(0),
+                                        port => port,
+                                    };
+                                    self.remote_listeners.insert(address.clone(), port, forward.incoming);
+                                    (RemoteTarget::Port { address, port }, port)
+                                }
                                 RemoteTarget::Socket(path) => {
-                                    self.remote_socket_listeners.insert(path, forward.incoming);
-                                    let _ = forward.reply.send(Ok(0));
-                                    continue;
+                                    self.remote_socket_listeners.insert(path.clone(), forward.incoming);
+                                    (RemoteTarget::Socket(path), 0)
                                 }
                             };
-                            self.remote_listeners.insert(port, forward.incoming);
-                            let _ = forward.reply.send(Ok(port));
+                            if forward.reply.send(Ok(port)).is_err() {
+                                // The caller gave up: stop the forwarding.
+                                self.command(Command::CancelForwardRemote { target });
+                            }
                         } else {
                             let _ = forward.reply.send(Err(Error::RequestRefused));
                         }
@@ -274,12 +284,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 }
                 Event::ForwardedChannelOpened {
                     channel,
+                    connected_address,
                     connected_port,
                     originator_address,
                     originator_port,
-                    ..
                 } => {
-                    let listener = self.remote_listeners.get(&connected_port).cloned();
+                    let listener = self.remote_listeners.get(&connected_address, connected_port).cloned();
                     self.deliver(listener, channel, (originator_address, originator_port));
                     continue;
                 }
@@ -325,15 +335,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 }
                 _ => continue,
             };
-            if let Some(sender) = self.channels.get(&id) {
-                // A dropped `Channel` closes itself; its late events are discarded.
-                let _ = sender.unbounded_send(channel_event);
+            if let Some(sender) = self.channels.get(&id)
+                && sender.unbounded_send(channel_event).is_err()
+            {
+                self.abandon(id);
             }
         }
         authenticated
     }
 
-    /// Runs one command. Returns `false` when the connection must end.
+    /// Closes a channel nobody is left to use (the call that opened it was dropped, say).
+    fn abandon(&mut self, id: ChannelId) {
+        self.channels.remove(&id);
+        match self.connector.close_channel(id) {
+            // Closed already.
+            Ok(()) | Err(ConnectorError::InvalidState { .. }) => {}
+            Err(e) => self.failure = Some(e.into()),
+        }
+    }
+
     /// Hands a channel the server opened to its listener, or closes it.
     fn deliver(
         &mut self,
@@ -358,6 +378,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         }
     }
 
+    /// Runs one command. Returns `false` when the connection must end.
     fn command(&mut self, command: Command) -> bool {
         match command {
             Command::ForwardRemote {
@@ -383,7 +404,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             Command::CancelForwardRemote { target } => {
                 let request = match target {
                     RemoteTarget::Port { address, port } => {
-                        self.remote_listeners.remove(&port);
+                        self.remote_listeners.remove(&address, port);
                         ironssh_pdu::GlobalRequestKind::CancelTcpipForward {
                             address_to_bind: address,
                             port_to_bind: port,
@@ -589,7 +610,7 @@ where
         gssapi_request: None,
         sign_request: false,
         globals: VecDeque::new(),
-        remote_listeners: HashMap::new(),
+        remote_listeners: RemoteForwards::default(),
         remote_socket_listeners: HashMap::new(),
     };
     let mut buf = vec![0u8; 64 * 1024];
@@ -706,6 +727,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 Err(e) => break Err(e),
             }
         };
+        // What arrived before the end, such as the last output with a disconnect right behind it.
+        driver.dispatch(&mut ignored_banners);
         let reason = match &result {
             Ok(()) => "disconnected by the client".to_owned(),
             Err(e) => e.to_string(),

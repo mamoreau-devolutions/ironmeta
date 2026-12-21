@@ -431,24 +431,25 @@ impl SftpPolicy {
         if self.roots.is_none() {
             return true;
         }
-        let Some(link) = self.resolve(link) else {
-            return false;
-        };
-        let parent = link
-            .rsplit_once('/')
-            .map_or("/", |(parent, _)| if parent.is_empty() { "/" } else { parent });
-        normalize(target, Some(parent)).is_some_and(|target| self.under_roots(&target))
+        let links = readings(link, self.home.as_deref());
+        !links.is_empty()
+            && links.iter().all(|link| {
+                let parent = link
+                    .rsplit_once('/')
+                    .map_or("/", |(parent, _)| if parent.is_empty() { "/" } else { parent });
+                self.all_under_roots(&readings(target, Some(parent)))
+            })
     }
 
-    fn resolve(&self, path: &str) -> Option<String> {
-        normalize(path, self.home.as_deref())
+    fn all_under_roots(&self, paths: &[String]) -> bool {
+        !paths.is_empty() && paths.iter().all(|path| self.under_roots(path))
     }
 
     fn allows_path(&self, path: &str) -> bool {
         if self.roots.is_none() {
             return true;
         }
-        self.resolve(path).is_some_and(|path| self.under_roots(&path))
+        self.all_under_roots(&readings(path, self.home.as_deref()))
     }
 
     fn under_roots(&self, path: &str) -> bool {
@@ -475,22 +476,45 @@ impl Default for SftpPolicy {
     }
 }
 
+/// Every path a server may take `path` for, normalized; none when it is relative without a `base`. A backslash
+/// separates names on Windows and is part of one elsewhere (`/etc/x\..\..\srv\f` is a file of `/etc` on Unix),
+/// so a path with backslashes has both readings unless it leads to a Windows drive.
+fn readings(path: &str, base: Option<&str>) -> Vec<String> {
+    let Some(windows) = normalize(path, base) else {
+        return Vec::new();
+    };
+    let on_drive = matches!(windows.as_bytes(), [b'/', letter, b':', ..] if letter.is_ascii_alphabetic());
+    let unix = (path.contains('\\') && !on_drive)
+        .then(|| absolute(path, base))
+        .flatten()
+        .map(|full| collapse(&full));
+    core::iter::once(windows).chain(unix).collect()
+}
+
 /// `path` as an absolute path without `.`, `..`, repeated or trailing separators; a relative path is resolved
 /// from `base` (`None` when there is none). Backslashes count as separators, and a Windows drive (`C:/x`)
 /// gets the leading slash Windows servers write (`/C:/x`).
 fn normalize(path: &str, base: Option<&str>) -> Option<String> {
-    let path = path.replace('\\', "/");
+    absolute(&path.replace('\\', "/"), base).map(|full| collapse(&full))
+}
+
+/// `path` from `base` when it is relative.
+fn absolute(path: &str, base: Option<&str>) -> Option<String> {
     let drive = {
         let bytes = path.as_bytes();
         bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
     };
-    let full = if path.starts_with('/') {
-        path
+    Some(if path.starts_with('/') {
+        path.to_owned()
     } else if drive {
         format!("/{path}")
     } else {
         format!("{}/{path}", base?)
-    };
+    })
+}
+
+/// Without `.`, `..`, repeated or trailing slashes.
+fn collapse(full: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in full.split('/') {
         match part {
@@ -501,7 +525,7 @@ fn normalize(path: &str, base: Option<&str>) -> Option<String> {
             part => parts.push(part),
         }
     }
-    Some(format!("/{}", parts.join("/")))
+    format!("/{}", parts.join("/"))
 }
 
 /// A [`ProxyFilter`] that applies a [`ProxyPolicy`] first and asks `inner` only about what the policy lets
@@ -702,6 +726,24 @@ mod tests {
             name: "x@vendor".to_owned(),
             data: Vec::new()
         }));
+    }
+
+    #[test]
+    fn backslashes_do_not_hide_a_unix_path() {
+        let policy = SftpPolicy::allow_all()
+            .with_roots(["/srv/share"])
+            .with_home("/srv/share");
+        // On a Unix server, these name files of `/etc/profile.d` and `/srv`.
+        assert!(!policy.allows(&open(
+            "/etc/profile.d/x\\..\\..\\..\\srv\\share\\f.sh",
+            OpenFlags::WRITE
+        )));
+        assert!(policy.allows(&open("/srv/share/a\\b", OpenFlags::READ)));
+        assert!(!policy.allows(&Request::Symlink {
+            link: "/srv/share/a\\b".to_owned(),
+            target: "../x".to_owned(),
+        }));
+        assert!(!policy.allows(&open("/srv/share/a\\..\\..\\x", OpenFlags::READ)));
     }
 
     #[test]

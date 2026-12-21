@@ -1449,7 +1449,10 @@ impl ClientConnector {
         }
         match &request {
             GlobalRequestKind::CancelTcpipForward { port_to_bind, .. } => {
-                self.remote_forwards.retain(|port| port != port_to_bind);
+                // One of them: another address may be forwarded on the same port.
+                if let Some(index) = self.remote_forwards.iter().position(|port| port == port_to_bind) {
+                    self.remote_forwards.remove(index);
+                }
             }
             GlobalRequestKind::CancelStreamlocalForward { socket_path } => {
                 self.remote_socket_forwards.retain(|path| path != socket_path);

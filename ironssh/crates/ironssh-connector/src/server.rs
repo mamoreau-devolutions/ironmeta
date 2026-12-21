@@ -975,7 +975,9 @@ impl ServerConnector {
                         }
                     }
                     GlobalRequestKind::StreamlocalForward { socket_path }
-                        if self.config.allow_streamlocal_forward && self.forward_count() < self.config.max_forwards =>
+                        if self.config.allow_streamlocal_forward
+                            && self.forward_count() < self.config.max_forwards
+                            && !self.socket_forwards.contains(&socket_path) =>
                     {
                         self.socket_forwards.push(socket_path.clone());
                         (

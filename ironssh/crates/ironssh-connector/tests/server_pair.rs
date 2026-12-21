@@ -813,6 +813,29 @@ fn forwarded_ports_stay_valid_and_unique() {
     }
 }
 
+/// Round 4 bug: the same Unix socket could be forwarded twice, so cancelling it once left it forwarded.
+#[test]
+fn a_socket_is_forwarded_once() {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.allow_streamlocal_forward = true;
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let mut client = ClientConnector::new(config).expect("test harness");
+    pump(&mut client, &mut server);
+    client.streamlocal_forward("/run/a.sock").expect("forward");
+    client.streamlocal_forward("/run/a.sock").expect("forward");
+    let answers: Vec<bool> = pump(&mut client, &mut server)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::GlobalRequestResult { success, .. } => Some(success),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, [true, false]);
+}
+
 /// Round 1 bug: a server confirming a channel with a maximum packet size of 0 stalled every write of the
 /// client for good (each chunk came out empty); the client now sends at least one byte at a time.
 #[test]

@@ -389,6 +389,7 @@ impl Client {
                     events: incoming.events,
                     buffered: VecDeque::new(),
                     closed: false,
+                    lost: false,
                 };
                 let connect = std::sync::Arc::clone(&connect);
                 tokio::spawn(async move {
@@ -426,6 +427,7 @@ impl Client {
                     events: incoming.events,
                     buffered: VecDeque::new(),
                     closed: false,
+                    lost: false,
                 };
                 let shared = std::sync::Arc::clone(&shared);
                 tokio::spawn(async move {
@@ -474,6 +476,7 @@ impl Client {
             events,
             buffered: VecDeque::new(),
             closed: false,
+            lost: false,
         })
     }
 
@@ -513,6 +516,8 @@ pub struct Channel {
     /// Events read while waiting for a request result.
     pub(crate) buffered: VecDeque<ChannelEvent>,
     pub(crate) closed: bool,
+    /// The connection ended before the channel did.
+    pub(crate) lost: bool,
 }
 
 impl Channel {
@@ -541,6 +546,7 @@ impl Channel {
             let event = core::task::ready!(self.events.poll_recv(cx));
             if matches!(event, Some(ChannelEvent::Closed) | None) {
                 self.closed = true;
+                self.lost = event.is_none();
             }
             event
         };
@@ -586,6 +592,7 @@ impl Channel {
                 }
                 None => {
                     self.closed = true;
+                    self.lost = true;
                     return Err(TokioError::closed());
                 }
             }
@@ -780,6 +787,7 @@ impl RemoteListener {
                 events: incoming.events,
                 buffered: VecDeque::new(),
                 closed: false,
+                lost: false,
             },
             (incoming.originator_address, incoming.originator_port),
         ))
