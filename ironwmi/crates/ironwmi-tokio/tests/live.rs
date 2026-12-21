@@ -342,14 +342,22 @@ async fn semisynchronous_calls() {
         .put_instance_semisync(&ironwmi_tokio::connector::PutInstance::new(variable))
         .await
         .expect("PutInstance");
+    // MS-WMI 3.1.4.5.2: the path of the instance written, as the test server gives it.
     let written = ready(put.string(WBEM_INFINITE).await.expect("GetResultString"));
-    assert!(written.contains(&name), "{written}");
+    assert_eq!(written, path);
     put.release().await.expect("release");
 
     let get = client.get_object_semisync(&path).await.expect("GetObject");
     let object = ready(get.object(WBEM_INFINITE).await.expect("GetResultObject")).expect("object");
     let stored = object.object.as_instance().expect("instance");
     assert_eq!(stored.get("VariableValue").and_then(CimValue::as_str), Some("semisync"));
+    // No result string after GetObject.
+    let error = get.string(WBEM_INFINITE).await.expect_err("no result string");
+    assert_eq!(
+        error.status(),
+        Some(ironwmi_tokio::pdu::WbemStatus::WBEM_E_INVALID_OPERATION),
+        "{error}"
+    );
     get.release().await.expect("release");
 
     let delete = client.delete_instance_semisync(&path).await.expect("DeleteInstance");
