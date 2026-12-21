@@ -19,9 +19,9 @@ use ironssh_pdu::userauth::KRB5_MECHANISM_OID;
 use ironssh_pdu::{
     AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelExtendedData, ChannelFailure, ChannelOpen,
     ChannelOpenConfirmation, ChannelOpenFailure, ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind,
-    ChannelSuccess, ChannelType, ChannelWindowAdjust, DecodeErrorKind, GlobalRequestKind, Identification, KexEcdhInit,
-    KexInit, Message, NameList, Prompt, RequestSuccess, ServiceAccept, UserauthFailure, UserauthInfoRequest,
-    UserauthInfoResponse, UserauthPkOk, VersionLine, encode_vec, read_version_line,
+    ChannelSuccess, ChannelType, ChannelWindowAdjust, DecodeErrorKind, Disconnect, DisconnectReason, GlobalRequestKind,
+    Identification, KexEcdhInit, KexInit, Message, NameList, Prompt, RequestSuccess, ServiceAccept, UserauthFailure,
+    UserauthInfoRequest, UserauthInfoResponse, UserauthPkOk, VersionLine, encode_vec, read_version_line,
 };
 use ironssh_pdu::{
     GlobalRequest, RawMessage, UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken, gssapi_mic_data, msg,
@@ -140,6 +140,13 @@ pub struct ServerConfig {
     /// application's answer, and those the server opened); past it, the client's `SSH_MSG_CHANNEL_OPEN` is
     /// refused with `SSH_OPEN_RESOURCE_SHORTAGE`. Default: 256.
     pub max_channels: usize,
+    /// The most failed authentication requests (OpenSSH's `MaxAuthTries`; `none` requests do not count, and
+    /// a public key the server does not accept counts even when only queried). On reaching it the server
+    /// sends `SSH_MSG_DISCONNECT` (`SSH_DISCONNECT_NO_MORE_AUTH_METHODS_AVAILABLE`) and fails. Default: 6.
+    pub max_auth_tries: u32,
+    /// The most `tcpip-forward` and `streamlocal-forward@openssh.com` forwards held at once; requests past
+    /// it fail. Default: 64.
+    pub max_forwards: usize,
 }
 
 impl ServerConfig {
@@ -169,6 +176,8 @@ impl ServerConfig {
             announce_host_keys: true,
             host_certificates: Vec::new(),
             max_channels: 256,
+            max_auth_tries: 6,
+            max_forwards: 64,
         }
     }
 }
@@ -388,6 +397,9 @@ pub struct ServerConnector {
     gssapi: Option<(String, Box<KerberosAcceptor>)>,
     /// Delegate mode: channel opens being decided, by the local number reserved for them.
     pending_opens: BTreeMap<u32, ChannelOpen>,
+    /// Failed authentication requests so far, and whether a failure of the current one counts.
+    auth_failures: u32,
+    auth_failure_counts: bool,
     /// Sessions that asked for agent forwarding.
     agent_sessions: BTreeSet<u32>,
     /// Sessions that asked for X11 forwarding.
@@ -442,6 +454,8 @@ impl ServerConnector {
             keyboard_interactive_user: None,
             gssapi: None,
             pending_opens: BTreeMap::new(),
+            auth_failures: 0,
+            auth_failure_counts: false,
             next_forward_port: 40000,
             events: VecDeque::new(),
         };
@@ -850,7 +864,7 @@ impl ServerConnector {
                     GlobalRequestKind::TcpipForward {
                         address_to_bind,
                         port_to_bind,
-                    } if self.config.allow_tcpip_forward => {
+                    } if self.config.allow_tcpip_forward && self.forward_count() < self.config.max_forwards => {
                         let port = if port_to_bind == 0 {
                             self.next_forward_port += 1;
                             self.next_forward_port
@@ -891,7 +905,9 @@ impl ServerConnector {
                             (Message::RequestFailure, None)
                         }
                     }
-                    GlobalRequestKind::StreamlocalForward { socket_path } if self.config.allow_streamlocal_forward => {
+                    GlobalRequestKind::StreamlocalForward { socket_path }
+                        if self.config.allow_streamlocal_forward && self.forward_count() < self.config.max_forwards =>
+                    {
                         self.socket_forwards.push(socket_path.clone());
                         (
                             Message::RequestSuccess(RequestSuccess { data: Vec::new() }),
@@ -1280,6 +1296,7 @@ impl ServerConnector {
             return Err(ConnectorError::protocol("unexpected authentication request"));
         }
         self.keyboard_interactive_user = None;
+        self.auth_failure_counts = !matches!(request.method, AuthMethod::None);
         // A new request abandons a `gssapi-with-mic` exchange under way.
         self.gssapi = None;
         if !self.offered_methods().contains(&request.method.name()) {
@@ -1569,7 +1586,22 @@ impl ServerConnector {
             .collect()
     }
 
+    fn forward_count(&self) -> usize {
+        self.forwards.len() + self.socket_forwards.len()
+    }
+
     fn auth_failure(&mut self) -> ConnectorResult<()> {
+        if core::mem::take(&mut self.auth_failure_counts) {
+            self.auth_failures += 1;
+            if self.auth_failures >= self.config.max_auth_tries {
+                self.send(&Message::Disconnect(Disconnect {
+                    reason_code: DisconnectReason::NO_MORE_AUTH_METHODS_AVAILABLE,
+                    description: "too many authentication failures".to_owned(),
+                    language_tag: String::new(),
+                }))?;
+                return Err(ConnectorError::protocol("too many authentication failures"));
+            }
+        }
         let methods: NameList = self.offered_methods().into_iter().collect();
         self.send(&Message::UserauthFailure(UserauthFailure {
             authentications_that_can_continue: methods,

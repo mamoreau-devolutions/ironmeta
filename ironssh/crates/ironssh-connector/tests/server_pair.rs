@@ -565,3 +565,70 @@ fn channel_limits() {
     assert_eq!(confirmed, [first]);
     assert_eq!(refused, [second]);
 }
+
+/// After [`ServerConfig::max_auth_tries`] failed requests (the client's `none` probe not counted), the server
+/// disconnects with `SSH_DISCONNECT_NO_MORE_AUTH_METHODS_AVAILABLE`.
+#[test]
+fn too_many_authentication_failures() {
+    use ironssh_pdu::DisconnectReason;
+
+    for (max_auth_tries, disconnected) in [(1, true), (2, false)] {
+        let mut server_config = ServerConfig::new(ed25519());
+        server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+        server_config.max_auth_tries = max_auth_tries;
+        let mut server = ServerConnector::new(server_config).expect("test harness");
+        let mut config = Config::new(Credentials::password("user", "wrong"), HostKeyPolicy::AcceptAny);
+        config.auth_methods = vec![AuthMethodKind::Password];
+        let mut client = ClientConnector::new(config).expect("test harness");
+        let mut server_error = None;
+        let error = loop {
+            let to_server = client.take_output();
+            if let Err(e) = server.receive(&to_server) {
+                server_error = Some(e);
+            }
+            if let Err(e) = client.receive(&server.take_output()) {
+                break e;
+            }
+        };
+        assert_eq!(server_error.is_some(), disconnected, "{server_error:?}");
+        let by_server = matches!(
+            error,
+            ironssh_connector::ConnectorError::Disconnected { reason, .. }
+                if reason == DisconnectReason::NO_MORE_AUTH_METHODS_AVAILABLE
+        );
+        assert_eq!(by_server, disconnected, "{error}");
+    }
+}
+
+/// Forwards past [`ServerConfig::max_forwards`] are refused; cancelling one makes room.
+#[test]
+fn forward_limit() {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.allow_tcpip_forward = true;
+    server_config.max_forwards = 1;
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let mut client = ClientConnector::new(config).expect("test harness");
+    pump(&mut client, &mut server);
+    let results = |events: Vec<Event>| -> Vec<bool> {
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::GlobalRequestResult { success, .. } => Some(success),
+                _ => None,
+            })
+            .collect()
+    };
+    client.tcpip_forward("localhost", 7000).expect("forward");
+    client.tcpip_forward("localhost", 7001).expect("forward");
+    assert_eq!(results(pump(&mut client, &mut server)), [true, false]);
+    let cancel = ironssh_pdu::GlobalRequestKind::CancelTcpipForward {
+        address_to_bind: "localhost".to_owned(),
+        port_to_bind: 7000,
+    };
+    client.global_request(cancel, true).expect("cancel");
+    client.tcpip_forward("localhost", 7001).expect("forward");
+    assert_eq!(results(pump(&mut client, &mut server)), [true, true]);
+}

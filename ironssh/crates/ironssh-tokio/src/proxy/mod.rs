@@ -183,7 +183,8 @@ pub trait ProxyFilter: Send {
         let _ = (channel, id, response);
     }
 
-    /// A channel is closed on both sides.
+    /// A channel is closed on both sides, or was still open when the connection ended (however it ended):
+    /// called once for every channel the filter heard of, so a recording can be finished.
     fn channel_closed(&mut self, channel: ChannelId) {
         let _ = channel;
     }
@@ -287,6 +288,7 @@ where
     let (mut down_reader, mut down_writer) = tokio::io::split(downstream);
     let mut down_buf = vec![0u8; 64 * 1024];
     let mut up_buf = vec![0u8; 64 * 1024];
+    let result: TokioResult<()> = async {
     loop {
         relay.step().await?;
         let output = relay.server.take_output();
@@ -344,6 +346,10 @@ where
             }
         }
     }
+    }
+    .await;
+    relay.close_remaining();
+    result
 }
 
 /// Reads from the upstream side, or waits forever when there is none yet.
@@ -928,6 +934,13 @@ impl<F: ProxyFilter> Relay<F> {
                     return;
                 }
             }
+        }
+    }
+
+    /// The connection ended: the channels still open are closed for the filter.
+    fn close_remaining(&mut self) {
+        for link in self.links.drain(..) {
+            self.filter.channel_closed(link.down);
         }
     }
 

@@ -66,6 +66,8 @@ The sans-I/O SSH client sequence. Implemented so far:
 - Automatic rekeying after `Config::rekey_after_bytes` (1 GiB by default).
 - At most 256 channels open at once on each side (`Config::max_channels`, `ServerConfig::max_channels`); a
   channel the peer opens past that is refused with `SSH_OPEN_RESOURCE_SHORTAGE`.
+- The test server disconnects after `ServerConfig::max_auth_tries` failed authentication requests (6, like
+  OpenSSH's `MaxAuthTries`) and holds at most `max_forwards` remote forwards (64).
 - `keepalive()` sends a `keepalive@openssh.com` global request; `Config::keepalive_interval` and
   `keepalive_count_max` tell the I/O layer when to send them and when to give up (the connector keeps no
   time).

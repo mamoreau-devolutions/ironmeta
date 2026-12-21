@@ -308,6 +308,40 @@ async fn interactive_shell_through_the_proxy() {
 
 /// A server that stops reading a channel holds the client back through the proxy, instead of the proxy
 /// buffering everything the client writes.
+/// A client that goes away with a recorded session still open: the proxy still closes the channel for the
+/// filter, which finishes the recording.
+#[tokio::test]
+async fn a_session_open_when_the_client_leaves_is_still_recorded() {
+    let (client, log) = common::connect_through_proxy(alice("proxy-pass"), None, None).await;
+    let client = client.expect("login");
+    let mut channel = client.open_session().await.expect("session");
+    channel.request_pty("vt100", 80, 24).await.expect("pty");
+    channel.shell().await.expect("shell");
+    channel.write(b"pty\n").await.expect("write");
+    let mut seen = Vec::new();
+    while !String::from_utf8_lossy(&seen).contains("vt100") {
+        match channel.next_event().await {
+            Some(ironssh_tokio::ChannelEvent::Data(data)) => seen.extend(data),
+            Some(_) => {}
+            None => panic!("the channel ended"),
+        }
+    }
+    drop(channel);
+    drop(client);
+    let recordings = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let recordings = log.lock().expect("log").recordings.clone();
+            if !recordings.is_empty() {
+                return recordings;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a recording");
+    assert!(recordings[0].contains("vt100"), "{}", recordings[0]);
+}
+
 #[tokio::test]
 async fn a_stalled_server_holds_the_client_back() {
     let upstream = || {
