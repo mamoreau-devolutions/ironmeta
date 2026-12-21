@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gloo_net::websocket::futures::WebSocket;
-use ironmsrpc_async::{AsyncRpcClient, epm};
+use ironmsrpc_async::{AsyncRpcClient, epm, jmux};
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials, SspiProvider};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::{AuthLevel, SyntaxId};
@@ -18,10 +18,19 @@ fn js_error(e: impl core::fmt::Display) -> JsValue {
 /// An interface as `"uuid"` (version 1.0) or `"uuid:major.minor"`.
 fn parse_interface(text: &str) -> Result<SyntaxId, JsValue> {
     let (uuid, version) = text.split_once(':').unwrap_or((text, "1.0"));
-    let uuid: Uuid = uuid.trim().parse().map_err(|_| js_error(format!("bad interface UUID {uuid:?}")))?;
+    let uuid: Uuid = uuid
+        .trim()
+        .parse()
+        .map_err(|_| js_error(format!("bad interface UUID {uuid:?}")))?;
     let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
-    let major = major.trim().parse().map_err(|_| js_error(format!("bad interface version {version:?}")))?;
-    let minor = minor.trim().parse().map_err(|_| js_error(format!("bad interface version {version:?}")))?;
+    let major = major
+        .trim()
+        .parse()
+        .map_err(|_| js_error(format!("bad interface version {version:?}")))?;
+    let minor = minor
+        .trim()
+        .parse()
+        .map_err(|_| js_error(format!("bad interface version {version:?}")))?;
     Ok(SyntaxId::new(uuid, major, minor))
 }
 
@@ -129,11 +138,86 @@ impl ConnectOptions {
     }
 }
 
+/// A JMUX connection to Devolutions Gateway (`wss://gateway/jet/jmux?token=...`): many TCP channels over one
+/// WebSocket, such as the endpoint mapper and then the port it names.
+#[wasm_bindgen]
+#[derive(Clone)]
+pub struct JmuxConnection {
+    mux: jmux::Jmux,
+}
+
+#[wasm_bindgen]
+impl JmuxConnection {
+    /// Opens the WebSocket at `url` and runs JMUX on it, in the background of the page.
+    pub fn connect(url: String) -> Result<JmuxConnection, JsValue> {
+        let socket = WebSocket::open(&url).map_err(js_error)?;
+        let (mux, driver) = jmux::connect(socket);
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Err(error) = driver.await {
+                tracing::debug!(%error, "JMUX connection ended");
+            }
+        });
+        Ok(Self { mux })
+    }
+}
+
+/// The stream under a session: a WebSocket that carries one TCP connection, or a JMUX channel.
+enum Stream {
+    WebSocket(WebSocket),
+    Jmux(jmux::JmuxChannel),
+}
+
+impl futures_util::io::AsyncRead for Stream {
+    fn poll_read(
+        self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> core::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::WebSocket(s) => core::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Jmux(s) => core::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl futures_util::io::AsyncWrite for Stream {
+    fn poll_write(
+        self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+        buf: &[u8],
+    ) -> core::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::WebSocket(s) => core::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Jmux(s) => core::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::WebSocket(s) => core::pin::Pin::new(s).poll_flush(cx),
+            Self::Jmux(s) => core::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_close(
+        self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::WebSocket(s) => core::pin::Pin::new(s).poll_close(cx),
+            Self::Jmux(s) => core::pin::Pin::new(s).poll_close(cx),
+        }
+    }
+}
+
 /// An RPC association over a WebSocket to Devolutions Gateway (`wss://gateway/jet/fwd/tcp/{id}?token=...`), or
 /// any WebSocket that carries the TCP byte stream.
 #[wasm_bindgen]
 pub struct RpcSession {
-    client: Option<AsyncRpcClient<WebSocket>>,
+    client: Option<AsyncRpcClient<Stream>>,
 }
 
 #[wasm_bindgen]
@@ -142,20 +226,38 @@ impl RpcSession {
     pub async fn connect(url: String, options: ConnectOptions) -> Result<RpcSession, JsValue> {
         let binder = options.binder()?;
         let socket = WebSocket::open(&url).map_err(js_error)?;
-        let client = AsyncRpcClient::bind(socket, binder, Some(&FetchNetworkClient))
+        let client = AsyncRpcClient::bind(Stream::WebSocket(socket), binder, Some(&FetchNetworkClient))
             .await
             .map_err(js_error)?;
         Ok(Self { client: Some(client) })
     }
 
-    fn client(&mut self) -> Result<&mut AsyncRpcClient<WebSocket>, JsValue> {
+    /// Opens a channel to `destination` (`tcp://host:port`) on a JMUX connection and binds.
+    #[wasm_bindgen(js_name = connectChannel)]
+    pub async fn connect_channel(
+        jmux: &JmuxConnection,
+        destination: String,
+        options: ConnectOptions,
+    ) -> Result<RpcSession, JsValue> {
+        let binder = options.binder()?;
+        let channel = jmux.mux.open(&destination).await.map_err(js_error)?;
+        let client = AsyncRpcClient::bind(Stream::Jmux(channel), binder, Some(&FetchNetworkClient))
+            .await
+            .map_err(js_error)?;
+        Ok(Self { client: Some(client) })
+    }
+
+    fn client(&mut self) -> Result<&mut AsyncRpcClient<Stream>, JsValue> {
         self.client.as_mut().ok_or_else(|| js_error("the session is closed"))
     }
 
     /// Calls `opnum` of `interface` with a marshaled stub; returns the response stub.
     pub async fn call(&mut self, interface: String, opnum: u16, stub: Vec<u8>) -> Result<Vec<u8>, JsValue> {
         let interface = parse_interface(&interface)?;
-        self.client()?.call(&interface, opnum, None, &stub).await.map_err(js_error)
+        self.client()?
+            .call(&interface, opnum, None, &stub)
+            .await
+            .map_err(js_error)
     }
 
     /// Whether the interface is bound with NDR64 (else NDR20), for marshaling stubs.
@@ -206,6 +308,9 @@ mod tests {
     fn interfaces() {
         let epm = parse_interface("e1af8308-5d1f-11c9-91a4-08002b14a0fa:3.0").unwrap();
         assert_eq!(epm, epm::EPM);
-        assert_eq!(parse_interface("e1af8308-5d1f-11c9-91a4-08002b14a0fa").unwrap().version, 1);
+        assert_eq!(
+            parse_interface("e1af8308-5d1f-11c9-91a4-08002b14a0fa").unwrap().version,
+            1
+        );
     }
 }

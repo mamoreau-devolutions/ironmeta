@@ -3,6 +3,7 @@
 mod client;
 pub mod epm;
 mod error;
+pub mod jmux;
 
 pub use client::{AsyncRpcClient, read_pdu};
 pub use error::{Error, Result};

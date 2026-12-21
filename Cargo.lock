@@ -1208,6 +1208,7 @@ name = "ironmsrpc-async"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "futures-channel",
  "futures-util",
  "ironmsrpc-connector",
  "ironmsrpc-core",

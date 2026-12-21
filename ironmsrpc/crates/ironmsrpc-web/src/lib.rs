@@ -4,4 +4,4 @@ mod network;
 mod session;
 
 pub use network::FetchNetworkClient;
-pub use session::{ConnectOptions, RpcSession};
+pub use session::{ConnectOptions, JmuxConnection, RpcSession};

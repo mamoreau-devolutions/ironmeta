@@ -13,8 +13,10 @@ wasm-bindgen bindings, over a WebSocket to [Devolutions Gateway].
 
 Which route to use: `/jet/fwd/tcp` is one TCP connection per association token. A service on a fixed port (the
 endpoint mapper on 135, a service configured with a static port) takes one token. Dynamic endpoints need a second
-token for the port the endpoint mapper returns, or a JMUX client (one WebSocket, many channels). Named pipes over
-SMB (445, one connection) and RPC over HTTP are the single-connection alternatives, not wired here yet.
+token for the port the endpoint mapper returns, or JMUX: `JmuxConnection.connect("wss://gateway/jet/jmux?token=...")`
+then `RpcSession.connectChannel(jmux, "tcp://server:135", options)` and again for the port `mapTcpPort` returns,
+all over one WebSocket (the token's `dst_hst` filter must allow them, `server:0` for any port). Named pipes over
+SMB (445, one connection) and RPC over HTTP are the other single-connection paths, not wired here yet.
 
 Build: `cargo build -p ironmsrpc-web --target wasm32-unknown-unknown`, then `wasm-bindgen` or `wasm-pack`. The
 getrandom WebAssembly backends sspi and picky need are enabled here, not in the libraries. The native test of the

@@ -7,6 +7,11 @@ executor's streams, or a browser WebSocket to [Devolutions Gateway] (see `ironms
 - `AsyncRpcClient`: bind (NTLM, Kerberos, SPNEGO; Kerberos sends its requests through an
   `AsyncNetworkClient`, a KDC proxy reached with `fetch` in a browser), alter_context, calls, `call_ndr`;
 - `epm::map_tcp`: the TCP port of an interface, from the endpoint mapper.
+- `jmux`: a JMUX client (Devolutions Gateway's `/jet/jmux`): many TCP channels over one connection, each an
+  `AsyncRead + AsyncWrite` the client binds over, so the endpoint mapper and the port it names share one
+  WebSocket. `jmux::connect` returns the handle and the future driving the connection, which the caller runs
+  (`spawn_local` in a browser). `tests/jmux.rs` runs it through the WebSocket stand-in to a JMUX stand-in with
+  small windows.
 
 Nothing is spawned and no timer is used: calls are made one at a time (`&mut self`), and timeouts are the
 caller's. For concurrent calls on one association and DCOM pinging, use `ironmsrpc-tokio`.

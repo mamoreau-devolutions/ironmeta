@@ -62,6 +62,8 @@ pub(crate) struct NoBlockingNetwork;
 
 impl NetworkClient for NoBlockingNetwork {
     fn send(&self, _request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
-        Err(error("the browser reaches the KDC only asynchronously, through a KDC proxy"))
+        Err(error(
+            "the browser reaches the KDC only asynchronously, through a KDC proxy",
+        ))
     }
 }
