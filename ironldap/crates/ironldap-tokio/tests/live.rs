@@ -2947,3 +2947,39 @@ async fn statistics_quotas_and_batches() {
         Some(ResultCode::UNAVAILABLE_CRITICAL_EXTENSION)
     );
 }
+
+/// Active Directory keeps at most `MaxNotificationPerConn` (5) change notification searches on a connection: the
+/// next one ends at once with `adminLimitExceeded`, and abandoning one makes room.
+#[tokio::test]
+async fn notification_limit() {
+    use std::time::Duration;
+
+    use ironldap_pdu::ad::Notification;
+    use ironldap_pdu::{Control, ResultCode};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let watch = || {
+        let request = SearchRequest::new(&base, SearchScope::BaseObject, Filter::present("objectClass"));
+        client.search(request, vec![Control::from_value(&Notification, true).unwrap()])
+    };
+    let mut watches = Vec::new();
+    for _ in 0..5 {
+        let mut search = watch().await.unwrap();
+        // Running: nothing comes while the domain object does not change.
+        let next = tokio::time::timeout(Duration::from_millis(300), search.next()).await;
+        assert!(next.is_err(), "{next:?}");
+        watches.push(search);
+    }
+    let error = watch().await.unwrap().collect().await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::ADMIN_LIMIT_EXCEEDED), "{error}");
+    drop(watches.pop());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut search = watch().await.unwrap();
+    let next = tokio::time::timeout(Duration::from_millis(300), search.next()).await;
+    assert!(next.is_err(), "an abandoned notification still counts: {next:?}");
+}

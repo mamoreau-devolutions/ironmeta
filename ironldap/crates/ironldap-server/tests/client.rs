@@ -2294,3 +2294,31 @@ async fn receive_buffer_limits() {
         .unwrap_or(0);
     assert_eq!(n, 0);
 }
+
+/// A connection has at most five change notification searches, as on a domain controller
+/// (`MaxNotificationPerConn`): the sixth ends with `adminLimitExceeded`, and abandoning one makes room.
+#[tokio::test]
+async fn notification_limit() {
+    use std::time::Duration;
+
+    use ironldap_pdu::Control;
+    use ironldap_pdu::ad::Notification;
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let watch = || {
+        let request = SearchRequest::new(BASE, SearchScope::BaseObject, Filter::present("objectClass"));
+        client.search(request, vec![Control::from_value(&Notification, true).unwrap()])
+    };
+    let mut watches = Vec::new();
+    for _ in 0..5 {
+        watches.push(watch().await.unwrap());
+    }
+    let error = watch().await.unwrap().collect().await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::ADMIN_LIMIT_EXCEEDED), "{error}");
+    drop(watches.pop());
+    // The abandon is handled before the next search, which runs.
+    let mut search = watch().await.unwrap();
+    let next = tokio::time::timeout(Duration::from_millis(300), search.next()).await;
+    assert!(next.is_err(), "{next:?}");
+}

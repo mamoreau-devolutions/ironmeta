@@ -93,6 +93,9 @@ pub struct ServerConfig {
     pub max_receive_buffer: usize,
     /// The largest request, in bytes, before a bind (`MaxPreAuthReceiveBuffer`).
     pub max_pre_auth_receive_buffer: usize,
+    /// The most change notification searches a connection may have running (`MaxNotificationPerConn`): the next
+    /// one ends at once with `adminLimitExceeded`.
+    pub max_notifications_per_connection: usize,
 }
 
 impl Default for ServerConfig {
@@ -109,6 +112,7 @@ impl Default for ServerConfig {
             invocation_id: *b"IronLDAP-invocat",
             max_receive_buffer: 10_485_760,
             max_pre_auth_receive_buffer: 262_144,
+            max_notifications_per_connection: 5,
         }
     }
 }
@@ -967,7 +971,8 @@ impl Connection<'_> {
     }
 
     /// Registers a change notification search ([MS-ADTS] 3.1.1.3.4.1.9): nothing is sent until an entry in its
-    /// scope changes. As on a domain controller, the filter must be `(objectClass=*)`.
+    /// scope changes. As on a domain controller, the filter must be `(objectClass=*)`, and a connection has at most
+    /// `max_notifications_per_connection` of them.
     ///
     /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
     fn watch(&mut self, id: u32, request: &SearchRequest) -> Vec<LdapMessage> {
@@ -976,6 +981,13 @@ impl Connection<'_> {
             return done(LdapResult::new(
                 ResultCode::UNWILLING_TO_PERFORM,
                 "change notifications need the filter (objectClass=*)",
+            ));
+        }
+        if self.watches.len() >= self.server.config.max_notifications_per_connection {
+            // As the lab's domain controller answers the sixth.
+            return done(LdapResult::new(
+                ResultCode::ADMIN_LIMIT_EXCEEDED,
+                "00002024: LdapErr: DSID-0C090B2A, comment: Error processing notification request, data 0, v65f4",
             ));
         }
         let Some(base) = dn::normalize(&request.base_object) else {
