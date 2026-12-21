@@ -327,6 +327,89 @@ async fn through_the_proxy() {
     assert_eq!(log.sftp_responses, log.sftp.len());
 }
 
+/// A read-only SFTP policy confined to `/share` through the proxy: reads and listings under it work, writes,
+/// removals and paths outside it are refused by the proxy, and the server's files stay as they were.
+#[tokio::test]
+async fn a_read_only_policy_through_the_proxy() {
+    use ironssh_tokio::proxy::{Allow, ProxyPolicy, SftpPolicy};
+
+    let handler: common::SubsystemHandler = Box::new(|name, stream| {
+        if name != "sftp" {
+            return false;
+        }
+        let mut fs = MemoryFs::new();
+        ironssh_sftp::server::FileSystem::mkdir(&mut fs, "/share", &FileAttributes::default()).expect("dir");
+        fs.insert_file("/share/report.txt", b"quarterly".to_vec())
+            .expect("file");
+        fs.insert_file("/secret.txt", b"keys".to_vec()).expect("file");
+        tokio::spawn(serve(
+            stream,
+            SftpServer::new(fs).with_extensions(&[extensions::POSIX_RENAME]),
+        ));
+        true
+    });
+    let policy = ProxyPolicy::deny_all()
+        .with_sessions(true)
+        .with_subsystems(Allow::only(["sftp"]))
+        .with_sftp(SftpPolicy::allow_all().read_only().with_roots(["/share"]));
+    let mut config = ironssh_tokio::Config::new(
+        ironssh_tokio::Credentials::password("alice", "proxy-pass"),
+        ironssh_tokio::HostKeyPolicy::AcceptAny,
+    );
+    config.auth_methods = vec![ironssh_tokio::AuthMethodKind::Password];
+    let (client, log) = common::connect_through_proxy_with_policy(config, Some(handler), policy).await;
+    let client = client.expect("login through the proxy");
+    let sftp = client.sftp().await.expect("sftp");
+
+    assert_eq!(sftp.read_file("/share/report.txt").await.expect("read"), b"quarterly");
+    assert_eq!(
+        sftp.read_file("/share/../share/report.txt").await.expect("read"),
+        b"quarterly"
+    );
+    let names: Vec<String> = sftp
+        .read_dir("/share")
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|e| e.filename)
+        .collect();
+    assert!(names.contains(&"report.txt".to_owned()), "{names:?}");
+    let denied = StatusCode::PERMISSION_DENIED;
+    assert_eq!(code(sftp.read_file("/secret.txt").await), denied);
+    assert_eq!(code(sftp.read_file("/share/../secret.txt").await), denied);
+    assert_eq!(code(sftp.write_file("/share/new.txt", b"x").await), denied);
+    assert_eq!(code(sftp.remove("/share/report.txt").await), denied);
+    assert_eq!(code(sftp.posix_rename("/share/report.txt", "/share/r").await), denied);
+    assert_eq!(code(sftp.mkdir("/share/d").await), denied);
+
+    // The session allows nothing but SFTP: no command, no shell, no forwarding.
+    let mut channel = client.open_session().await.expect("session");
+    assert!(matches!(channel.exec("echo hi").await, Err(TokioError::RequestRefused)));
+    drop(channel);
+    assert!(
+        client
+            .open_direct_tcpip("echo", 7, "127.0.0.1:1".parse().expect("address"))
+            .await
+            .is_err()
+    );
+
+    let log = log.lock().expect("log");
+    for refusal in [
+        "policy: sftp open /secret.txt",
+        "policy: sftp remove /share/report.txt",
+        "policy: exec echo hi",
+        "policy: channel direct-tcpip",
+    ] {
+        assert!(
+            log.refused.iter().any(|r| r == refusal),
+            "{refusal} in {:?}",
+            log.refused
+        );
+    }
+    // Refused requests never reached the inner filter.
+    assert!(!log.sftp.iter().any(|r| r.contains("secret")), "{:?}", log.sftp);
+}
+
 /// With every extension it serves announced, the server answers OpenSSH's extensions: a hard link,
 /// `fsync`, `limits` and `expand-path`.
 #[tokio::test]

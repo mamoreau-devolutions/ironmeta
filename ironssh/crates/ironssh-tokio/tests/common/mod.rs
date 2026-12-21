@@ -11,7 +11,9 @@ use std::collections::{HashMap, HashSet};
 
 use ironssh_connector::{AuthAttempt, ChannelId, ServerConfig, ServerConnector, ServerEvent};
 use ironssh_pdu::{ChannelRequestKind, ChannelType, GlobalRequestKind};
-use ironssh_tokio::proxy::{AsciicastRecorder, ChannelExit, DataStream, Direction, ProxyFilter, Upstream, relay};
+use ironssh_tokio::proxy::{
+    AsciicastRecorder, ChannelExit, DataStream, Direction, PolicyFilter, ProxyFilter, ProxyPolicy, Upstream, relay,
+};
 use ironssh_tokio::{AuthMethodKind, Client, Config, Credentials, HostKeyPolicy, UserKey};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, WriteHalf};
 use tokio::sync::mpsc;
@@ -209,6 +211,10 @@ impl ProxyFilter for TestFilter {
         self.log().exits.push(format!("{exit:?}"));
     }
 
+    fn policy_refused(&mut self, what: &str) {
+        self.log().refused.push(format!("policy: {what}"));
+    }
+
     fn channel_closed(&mut self, channel: ChannelId) {
         let recording = self
             .recorders
@@ -288,6 +294,34 @@ pub(crate) async fn connect_through_proxy_with(
     let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
     // The proxy's own host key; the client's policy accepts any.
     tokio::spawn(relay(proxy_end, proxy, filter));
+    (Client::connect_stream(client_end, client).await, log)
+}
+
+/// [`connect_through_proxy`] with `policy` applied in front of the test filter ([`PolicyFilter`]).
+pub(crate) async fn connect_through_proxy_with_policy(
+    client: Config,
+    subsystems: Option<SubsystemHandler>,
+    policy: ProxyPolicy,
+) -> (
+    ironssh_tokio::TokioResult<Client>,
+    std::sync::Arc<std::sync::Mutex<ProxyLog>>,
+) {
+    let subsystems = std::sync::Mutex::new(subsystems);
+    let log = std::sync::Arc::new(std::sync::Mutex::new(ProxyLog::default()));
+    let filter = TestFilter {
+        log: std::sync::Arc::clone(&log),
+        alice_key: None,
+        upstream: Box::new(move || {
+            let handler = subsystems.lock().expect("handler").take();
+            Some(Upstream::new(
+                Box::new(spawn_server_with(server_config(&[]), handler)),
+                injected_config(),
+            ))
+        }),
+        recorders: HashMap::new(),
+    };
+    let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(relay(proxy_end, proxy_config(), PolicyFilter::new(policy, filter)));
     (Client::connect_stream(client_end, client).await, log)
 }
 

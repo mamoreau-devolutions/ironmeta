@@ -146,6 +146,14 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   bytes are re-framed packet by packet, so a refused request can be answered by the proxy and removed from
   the stream; a client stream that does not parse closes the channel (fail closed). Responses are parsed
   for the filter but passed on byte for byte, and inspection stops (not the data) if they do not parse.
+- `PolicyFilter` puts a declarative `ProxyPolicy` in front of any filter, so the common rules need no code:
+  channel types, `exec` commands, subsystems, `env` names, `direct-tcpip` destinations and `tcpip-forward`
+  binds as wildcard allow lists, and `SftpPolicy` (read-only, roots). It fails closed where it can: unknown
+  channel types and requests are refused under `deny_all` (window changes, signals and keepalives always
+  pass), commands with line breaks never match, and SFTP extensions it cannot decode are refused once any
+  SFTP restriction is set. SFTP paths are checked lexically after resolving `.` and `..` (relative ones
+  only against a configured home); the server's symbolic links are not followed, so roots confine names,
+  not what a link under them points to. Handle operations (read, write, readdir) are judged at the open.
 - Agent channels from the server have no session in the protocol; they go back through the client
   session that last asked for agent forwarding.
 

@@ -19,6 +19,9 @@
 //! - SFTP: on a channel where the `sftp` subsystem was let through, each request goes to
 //!   [`ProxyFilter::sftp_request`] (a refused one gets `SSH_FX_PERMISSION_DENIED` from the proxy) and each
 //!   response to [`ProxyFilter::sftp_response`]; a client stream that does not parse closes the channel;
+//! - policy: [`PolicyFilter`] applies a declarative [`ProxyPolicy`] (allowed channel types, commands,
+//!   subsystems, environment variables, forwarding destinations, and with [`SftpPolicy`] read-only SFTP or
+//!   SFTP confined to some directories) in front of any filter;
 //! - agent forwarding: `auth-agent-req@openssh.com` goes to the server like any request, and the agent
 //!   channels the server opens back go to the client (through the session that last asked), each a
 //!   [`ProxyFilter::channel_open`] of type `auth-agent@openssh.com`.
@@ -44,10 +47,12 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use crate::{Agent, KerberosSettings, TokioError, TokioResult};
 
 mod asciicast;
+mod policy;
 
 pub use asciicast::AsciicastRecorder;
 /// The connector types of this API.
 pub use ironssh_connector::{AuthAttempt, ServerConfig};
+pub use policy::{Allow, PolicyFilter, ProxyPolicy, SftpPolicy};
 
 /// Data queued towards one side above which the other side's data is no longer credited.
 const MAX_QUEUED: usize = 1 << 20;
@@ -180,6 +185,12 @@ pub trait ProxyFilter: Send {
     /// A channel is closed on both sides.
     fn channel_closed(&mut self, channel: ChannelId) {
         let _ = channel;
+    }
+
+    /// A [`PolicyFilter`] in front of this filter refused something (`what` names it, such as
+    /// `exec rm -rf /` or `sftp remove /srv/a`); this filter was not asked.
+    fn policy_refused(&mut self, what: &str) {
+        let _ = what;
     }
 }
 

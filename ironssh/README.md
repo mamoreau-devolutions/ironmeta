@@ -15,7 +15,10 @@ keys held by an SSH agent), `password`, `keyboard-interactive` and Kerberos
 channels, and `tcpip-forward` with the `forwarded-tcpip` channels the server opens.
 `ironssh-tokio` is the async client on top: `Client::connect`, `exec` with standard output, standard error
 and exit status, any number of concurrent channels on one connection, local and remote port forwarding, shells on pseudo-terminals, and an SFTP client (`ironssh-sftp` holds the
-protocol).
+protocol). `ironssh_tokio::proxy` holds the building blocks of a filtering proxy: a relay that terminates both
+sides with credential injection, a filter trait over logins, channels, requests, data and SFTP operations,
+a declarative policy (`ProxyPolicy`: allow lists of channel types, commands, subsystems and forwarding
+targets; read-only SFTP confined to some directories), and asciicast recording.
 
 ## Planned scope
 
