@@ -7,7 +7,7 @@
 //! set owner, the restore of deleted objects, search and update statistics, quotas, batch requests and the
 //! controls a remote client is refused;
 //! and the LDAP proxy in front of the domain controller (filtering, StartTLS, sealed binds passed through,
-//! credential injection with Kerberos).
+//! credential injection with Kerberos, a policy's rules inside batches).
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -2029,6 +2029,122 @@ async fn proxy() {
         !names.contains(&"ExtendedRequest"),
         "the filter saw a sealed request: {names:?}"
     );
+}
+
+/// A proxy with a [`Policy`](ironldap_connector::Policy) in front of the domain controller: the rules hold inside
+/// Active Directory batches. A batched add outside the allowed subtree is refused (and never reaches the domain
+/// controller), and a batched search gets its entries filtered like a plain one.
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_policy_batches() {
+    use ironldap_connector::Policy;
+    use ironldap_pdu::{AddRequest, PartialAttribute, ProtocolOp, ResultCode};
+    use ironldap_tokio::proxy::ProxyConfig;
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let direct = Client::connect(&ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab)))
+        .await
+        .unwrap();
+    let base = direct.root_dse().await.unwrap().default_naming_context.unwrap();
+    let users = format!("CN=Users,{base}");
+    let policy = Policy {
+        subtrees: vec![users.clone()],
+        hidden_attributes: vec![String::from("description")],
+        ..Policy::default()
+    };
+    let upstream = ClientConfig::new(&lab.host)
+        .with_port(ldaps_port())
+        .with_tls(TlsMode::Ldaps)
+        .trust_server_certificate();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = Arc::new(ProxyConfig::new(upstream));
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (config, policy) = (Arc::clone(&config), policy.clone());
+            tokio::spawn(async move { ironldap_tokio::proxy::relay(stream, &config, policy).await });
+        }
+    });
+    let mut to_proxy = ClientConfig::new("127.0.0.1").with_port(port).with_auth(Auth::Simple {
+        name: lab.user.clone(),
+        password: lab.password.clone(),
+    });
+    to_proxy.allow_cleartext_password = true;
+    let client = Client::connect(&to_proxy).await.unwrap();
+
+    // A batched search of the built-in administrator, whose description the proxy hides.
+    let administrator = SearchRequest::new(
+        format!("CN=Administrator,{users}"),
+        SearchScope::BaseObject,
+        Filter::default(),
+    )
+    .with_attributes(["cn", "description"]);
+    let (entries, _) = direct
+        .search(administrator.clone(), Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert!(
+        entries[0].attribute("description").is_some(),
+        "the domain controller returns it"
+    );
+    let response = client
+        .batch(vec![(ProtocolOp::SearchRequest(administrator), Vec::new())])
+        .await
+        .unwrap();
+    let entry = response
+        .messages
+        .iter()
+        .find_map(|m| match &m.protocol_op {
+            ProtocolOp::SearchResultEntry(entry) => Some(entry),
+            _ => None,
+        })
+        .unwrap();
+    assert!(entry.attribute("cn").is_some());
+    assert!(entry.attribute("description").is_none(), "{entry:?}");
+
+    // A batched add outside CN=Users: refused, and nothing created.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("ildsmuggle{}", stamp % 1_000_000_000);
+    let outside = format!("CN={name},{base}");
+    let add = AddRequest {
+        entry: outside.clone(),
+        attributes: vec![PartialAttribute::new("objectClass", ["contact"])],
+    };
+    let refused = client
+        .batch(vec![(ProtocolOp::AddRequest(add), Vec::new())])
+        .await
+        .map(drop);
+    client.unbind().unwrap();
+    let request = SearchRequest::new(
+        &base,
+        SearchScope::SingleLevel,
+        format!("(cn={name})").parse::<Filter>().unwrap(),
+    )
+    .with_attributes(["1.1"]);
+    let (found, _) = direct
+        .search(request, Vec::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    for entry in &found {
+        let _ = direct.delete(entry.object_name.clone(), Vec::new()).await;
+    }
+    direct.unbind().unwrap();
+    assert_eq!(
+        refused.unwrap_err().result_code(),
+        Some(ResultCode::INSUFFICIENT_ACCESS_RIGHTS)
+    );
+    assert!(found.is_empty(), "the batch reached the domain controller");
 }
 
 /// Credential injection in front of the domain controller: the client binds to the proxy with a token, and the

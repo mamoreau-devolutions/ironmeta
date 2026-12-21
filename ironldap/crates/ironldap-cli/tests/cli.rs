@@ -636,6 +636,25 @@ async fn proxy() {
     let refused = search(BASE).await;
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("part of the directory"));
+    // A batch cannot carry a write outside the subtree past the proxy.
+    let atomic = args(&[
+        "modify",
+        &format!("ldap://127.0.0.1:{proxy}/"),
+        "-",
+        "--atomic",
+        "-u",
+        "EXAMPLE\\admin",
+        "--auth",
+        "ntlm",
+        "--plain",
+    ]);
+    let outside = format!("dn: CN=Smuggled,{BASE}\nchangetype: add\nobjectClass: contact\n");
+    let refused = run_with_input(atomic, outside).await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("part of the directory"));
+    let direct = format!("ldap://127.0.0.1:{port}/{BASE}?1.1?one?(cn=Smuggled)");
+    let found = run(args(&["search", &direct, "-u", "EXAMPLE\\admin", "--auth", "ntlm"])).await;
+    assert_eq!(stdout(&found), "");
     child.kill().unwrap();
     let _ = child.wait();
 

@@ -3,9 +3,18 @@
 //! A [`Policy`] answers each request it refuses with `insufficientAccessRights` (or `unavailableCriticalExtension`
 //! for a critical control it refuses), removes what it hides from the responses, and forwards the rest
 //! unchanged. Wrap it in a closure to log or to add rules of your own: [`Policy::check`] gives its verdict.
+//!
+//! The rules reach inside Active Directory's batch requests (`LDAP_SERVER_BATCH_REQUEST_OID`): every batched
+//! request must pass them, as if sent alone, or the whole batch is refused, and the entries of a batch response
+//! are filtered like those of a search. The DN of a TTL refresh must lie in the allowed subtrees too.
 
-use ironldap_pdu::extended::{START_TLS_OID, WHO_AM_I_OID};
-use ironldap_pdu::{Control, Filter, LdapMessage, LdapResult, ProtocolOp, ResultCode, SearchScope};
+use ironldap_pdu::extended::{
+    BatchResponse, LDAP_SERVER_BATCH_REQUEST_OID, LDAP_TTL_REFRESH_OID, START_TLS_OID, WHO_AM_I_OID,
+    decode_batch_request, decode_ttl_refresh_request,
+};
+use ironldap_pdu::{
+    Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage, LdapResult, ProtocolOp, ResultCode, SearchScope,
+};
 
 use crate::relay::{Direction, MessageFilter, Verdict};
 
@@ -61,6 +70,50 @@ impl Policy {
     }
 
     fn request(&self, message: &LdapMessage) -> Verdict {
+        let verdict = self.single_request(message);
+        let ProtocolOp::ExtendedRequest(request) = &message.protocol_op else {
+            return verdict;
+        };
+        if request.request_name != LDAP_SERVER_BATCH_REQUEST_OID {
+            return verdict;
+        }
+        let (outer, mut changed) = match verdict {
+            Verdict::Forward => (message.clone(), false),
+            Verdict::Rewrite(rewritten) => (rewritten, true),
+            other => return other,
+        };
+        let Ok(batched) = decode_batch_request(request) else {
+            return refused("the proxy cannot read this batch");
+        };
+        let mut messages = Vec::with_capacity(batched.len());
+        for inner in batched {
+            // A batch in a batch could hide its requests from the checks below.
+            if let ProtocolOp::ExtendedRequest(_) = inner.protocol_op {
+                return refused("the proxy does not allow extended operations in a batch");
+            }
+            match self.single_request(&inner) {
+                Verdict::Forward => messages.push(inner),
+                Verdict::Rewrite(rewritten) => {
+                    changed = true;
+                    messages.push(rewritten);
+                }
+                Verdict::Deny(result) => return Verdict::Deny(result),
+                Verdict::Drop | Verdict::Disconnect => return refused("the proxy does not allow this batch"),
+            }
+        }
+        if !changed {
+            return Verdict::Forward;
+        }
+        let Ok(batch) = ExtendedRequest::batch(&messages) else {
+            return refused("the proxy cannot rewrite this batch");
+        };
+        let mut rewritten = outer;
+        rewritten.protocol_op = ProtocolOp::ExtendedRequest(batch);
+        Verdict::Rewrite(rewritten)
+    }
+
+    /// The verdict on one request, without looking into the requests a batch holds.
+    fn single_request(&self, message: &LdapMessage) -> Verdict {
         let op = &message.protocol_op;
         let operation = match op {
             ProtocolOp::BindRequest(_) => Some(Operation::Bind),
@@ -92,7 +145,16 @@ impl Policy {
         }
 
         // The DNs the request names, and the attributes it reads or writes.
-        let mut dns: Vec<&str> = Vec::new();
+        let ttl_refresh = match op {
+            ProtocolOp::ExtendedRequest(request) if request.request_name == LDAP_TTL_REFRESH_OID => {
+                match decode_ttl_refresh_request(request) {
+                    Ok((name, _)) => Some(name),
+                    Err(_) => return refused("the proxy cannot read this request"),
+                }
+            }
+            _ => None,
+        };
+        let mut dns: Vec<&str> = ttl_refresh.as_deref().into_iter().collect();
         let mut attributes: Vec<&str> = Vec::new();
         match op {
             ProtocolOp::SearchRequest(search) => {
@@ -146,8 +208,14 @@ impl Policy {
     }
 
     fn response(&self, message: &LdapMessage) -> Verdict {
-        let ProtocolOp::SearchResultEntry(entry) = &message.protocol_op else {
-            return Verdict::Forward;
+        let entry = match &message.protocol_op {
+            ProtocolOp::SearchResultEntry(entry) => entry,
+            ProtocolOp::ExtendedResponse(response)
+                if response.response_name.as_deref() == Some(LDAP_SERVER_BATCH_REQUEST_OID) =>
+            {
+                return self.batch_response(message, response);
+            }
+            _ => return Verdict::Forward,
         };
         if !self.subtrees.is_empty() && !entry.object_name.is_empty() && !self.in_subtrees(&entry.object_name) {
             return Verdict::Drop;
@@ -158,6 +226,50 @@ impl Policy {
         let mut rewritten = message.clone();
         if let ProtocolOp::SearchResultEntry(entry) = &mut rewritten.protocol_op {
             entry.attributes.retain(|a| !self.is_hidden(&a.attr_type));
+        }
+        Verdict::Rewrite(rewritten)
+    }
+
+    /// Filters the entries of a batch response as those of a search; a response the proxy cannot read is
+    /// replaced by an error, so that nothing passes unfiltered.
+    fn batch_response(&self, message: &LdapMessage, response: &ExtendedResponse) -> Verdict {
+        if response.response_value.is_none() {
+            return Verdict::Forward;
+        }
+        let unreadable = || {
+            Verdict::Deny(LdapResult::new(
+                ResultCode::OPERATIONS_ERROR,
+                "the proxy cannot read this batch response",
+            ))
+        };
+        let Ok(batch) = BatchResponse::decode(response) else {
+            return unreadable();
+        };
+        let mut changed = false;
+        let mut messages = Vec::with_capacity(batch.messages.len());
+        for inner in batch.messages {
+            // A batch response holds no batch response: only search entries are filtered.
+            if let ProtocolOp::ExtendedResponse(_) = inner.protocol_op {
+                return unreadable();
+            }
+            match self.response(&inner) {
+                Verdict::Forward => messages.push(inner),
+                Verdict::Rewrite(rewritten) => {
+                    changed = true;
+                    messages.push(rewritten);
+                }
+                Verdict::Drop | Verdict::Deny(_) | Verdict::Disconnect => changed = true,
+            }
+        }
+        if !changed {
+            return Verdict::Forward;
+        }
+        let Ok(value) = (BatchResponse { messages }).encode_value() else {
+            return unreadable();
+        };
+        let mut rewritten = message.clone();
+        if let ProtocolOp::ExtendedResponse(response) = &mut rewritten.protocol_op {
+            response.response_value = Some(value);
         }
         Verdict::Rewrite(rewritten)
     }
@@ -403,5 +515,115 @@ mod tests {
             panic!()
         };
         assert_eq!(rewritten.controls, [other]);
+    }
+
+    /// The rules apply to every request of a batch, and to the entries of its response: a batch cannot slip a
+    /// write, a hidden attribute or a DN past them.
+    #[test]
+    fn batches() {
+        use ironldap_pdu::AddRequest;
+
+        let policy = Policy {
+            subtrees: vec![String::from("OU=Sales,DC=example,DC=com")],
+            hidden_attributes: vec![String::from("telephoneNumber")],
+            denied_operations: vec![Operation::Delete],
+            denied_controls: vec![String::from("1.2.840.113556.1.4.417")],
+            ..Policy::default()
+        };
+        let batch = |ops: Vec<LdapMessage>| request(ProtocolOp::ExtendedRequest(ExtendedRequest::batch(&ops).unwrap()));
+        let check = |message: &LdapMessage| policy.check(Direction::ClientToServer, message);
+        let add = |dn: &str, attribute: &str| {
+            request(ProtocolOp::AddRequest(AddRequest {
+                entry: dn.to_owned(),
+                attributes: vec![PartialAttribute::new(attribute, ["x"])],
+            }))
+        };
+        let inside = "CN=Bob,OU=Sales,DC=example,DC=com";
+
+        let allowed = batch(vec![add(inside, "cn"), search(inside, Filter::default())]);
+        assert_eq!(check(&allowed), Verdict::Forward);
+        assert_eq!(
+            code(&check(&batch(vec![add("CN=Bob,DC=example,DC=com", "cn")]))),
+            DENIED
+        );
+        assert_eq!(code(&check(&batch(vec![add(inside, "telephoneNumber")]))), DENIED);
+        let delete = request(ProtocolOp::DelRequest(DelRequest {
+            entry: inside.to_owned(),
+        }));
+        assert_eq!(code(&check(&batch(vec![add(inside, "cn"), delete]))), DENIED);
+        assert_eq!(code(&check(&batch(vec![allowed]))), DENIED, "a batch in a batch");
+        let garbled = request(ProtocolOp::ExtendedRequest(ExtendedRequest::new(
+            LDAP_SERVER_BATCH_REQUEST_OID,
+            Some(vec![0x04, 0x01]),
+        )));
+        assert_eq!(code(&check(&garbled)), DENIED);
+
+        // A denied control that is not critical goes from the batched request.
+        let control = Control {
+            control_type: String::from("1.2.840.113556.1.4.417"),
+            criticality: false,
+            control_value: None,
+        };
+        let Verdict::Rewrite(rewritten) = check(&batch(vec![add(inside, "cn").with_controls([control])])) else {
+            panic!()
+        };
+        let ProtocolOp::ExtendedRequest(rewritten) = rewritten.protocol_op else {
+            panic!()
+        };
+        assert_eq!(decode_batch_request(&rewritten).unwrap(), [add(inside, "cn")]);
+
+        // TTL refreshes name a DN too.
+        let refresh = |dn: &str| request(ProtocolOp::ExtendedRequest(ExtendedRequest::ttl_refresh(dn, 900)));
+        assert_eq!(check(&refresh(inside)), Verdict::Forward);
+        assert_eq!(code(&check(&refresh("CN=Admin,DC=example,DC=com"))), DENIED);
+
+        // The entries of a batch response: those elsewhere go, hidden attributes too.
+        let entry = |dn: &str| {
+            LdapMessage::new(
+                2,
+                ProtocolOp::SearchResultEntry(SearchResultEntry {
+                    object_name: dn.to_owned(),
+                    attributes: vec![
+                        PartialAttribute::new("cn", ["x"]),
+                        PartialAttribute::new("telephoneNumber", ["555"]),
+                    ],
+                }),
+            )
+        };
+        let done = LdapMessage::new(2, ProtocolOp::SearchResultDone(LdapResult::success()));
+        let response = |messages: Vec<LdapMessage>| {
+            LdapMessage::new(
+                1,
+                ProtocolOp::ExtendedResponse(ExtendedResponse {
+                    result: LdapResult::success(),
+                    response_name: Some(LDAP_SERVER_BATCH_REQUEST_OID.to_owned()),
+                    response_value: Some((BatchResponse { messages }).encode_value().unwrap()),
+                }),
+            )
+        };
+        let answer = response(vec![entry(inside), entry("CN=Admin,DC=example,DC=com"), done.clone()]);
+        let Verdict::Rewrite(filtered) = policy.check(Direction::ServerToClient, &answer) else {
+            panic!()
+        };
+        let ProtocolOp::ExtendedResponse(filtered) = filtered.protocol_op else {
+            panic!()
+        };
+        let mut kept = entry(inside);
+        if let ProtocolOp::SearchResultEntry(entry) = &mut kept.protocol_op {
+            entry.attributes.truncate(1);
+        }
+        assert_eq!(BatchResponse::decode(&filtered).unwrap().messages, [kept, done.clone()]);
+        assert_eq!(
+            policy.check(Direction::ServerToClient, &response(vec![done])),
+            Verdict::Forward
+        );
+        let mut unreadable = response(Vec::new());
+        if let ProtocolOp::ExtendedResponse(response) = &mut unreadable.protocol_op {
+            response.response_value = Some(vec![0x04, 0x01]);
+        }
+        assert_eq!(
+            code(&policy.check(Direction::ServerToClient, &unreadable)),
+            Some(ResultCode::OPERATIONS_ERROR)
+        );
     }
 }
