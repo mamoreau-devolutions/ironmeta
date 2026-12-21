@@ -19,7 +19,7 @@ ironsql-server = { workspace = true }
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 # Same version as sspi: the KDC proxy messages of the KDC proxy test.
 picky-krb = "0.13"
-tokio = { workspace = true, features = ["rt", "macros", "time", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "net", "io-util", "sync"] }
 tracing-subscriber.workspace = true
 
 [lints]

@@ -16,6 +16,10 @@
 
 use ironsql_tokio::{Client, Config, Credentials, QueryNotification, SspiBackend, SspiCredentials, SspiPackage};
 
+/// Tests that create and drop databases run one at a time: concurrent `ALTER DATABASE` statements fail with error
+/// 952 ("database is in transition").
+static DATABASES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
@@ -190,6 +194,7 @@ async fn query_notification_is_delivered() {
     let Some(lab) = Lab::get("query_notification_is_delivered") else {
         return;
     };
+    let _databases = DATABASES.lock().await;
     const DB: &str = "ironsql_qn_test";
     let mut client = Client::connect(lab.config(lab.sspi(SspiPackage::Ntlm))).await.unwrap();
     client
@@ -287,6 +292,7 @@ async fn always_encrypted_round_trip() {
     let Some(lab) = Lab::get("always_encrypted_round_trip") else {
         return;
     };
+    let _databases = DATABASES.lock().await;
     const DB: &str = "ironsql_ae_test";
     const PATH: &str = "CurrentUser/My/0123456789ABCDEF0123456789ABCDEF01234567";
     let master = PrivateKey::generate_rsa(2048).unwrap();
