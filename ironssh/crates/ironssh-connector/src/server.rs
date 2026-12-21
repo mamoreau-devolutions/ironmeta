@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use zeroize::Zeroizing;
 
-use ironssh_crypto::{Curve25519, HostKey, PacketOpener, PacketSealer, SessionKeys, Transcript, UserKey};
+use ironssh_crypto::kex::KexMethod;
+use ironssh_crypto::{EcdhExchange, HostKey, PacketOpener, PacketSealer, SessionKeys, Transcript, UserKey};
 use ironssh_pdu::kex::{KEX_STRICT_C, KEX_STRICT_S};
 use ironssh_pdu::transport::{SERVICE_CONNECTION, SERVICE_USERAUTH};
 use ironssh_pdu::userauth::KRB5_MECHANISM_OID;
@@ -34,8 +35,13 @@ use crate::{
     KerberosAcceptorSettings,
 };
 
-const KEX_METHOD: &str = "curve25519-sha256";
-const HOST_KEY_ALGORITHM: &str = "ssh-ed25519";
+/// The host key algorithms a key signs with: both SHA-2 ones for RSA, its own type otherwise.
+fn key_algorithms(key: &UserKey) -> Vec<&'static str> {
+    match key.key_type() {
+        "ssh-rsa" => vec!["rsa-sha2-512", "rsa-sha2-256"],
+        key_type => vec![key_type],
+    }
+}
 const LOCAL_WINDOW: u32 = 1 << 20;
 const LOCAL_MAX_PACKET: u32 = 32 * 1024;
 const MAX_PREAMBLE: usize = 64 * 1024;
@@ -46,7 +52,7 @@ const EXTENDED_DATA_STDERR: u32 = 1;
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub software_version: String,
-    /// An Ed25519 key.
+    /// The host key (Ed25519, ECDSA or RSA); [`Self::extra_host_keys`] are offered for key exchange too.
     pub host_key: UserKey,
     /// Accepted user names and passwords.
     pub passwords: Vec<(String, String)>,
@@ -86,11 +92,12 @@ pub struct ServerConfig {
     /// Whether the client's window is reopened as data arrives (the default). When `false`, only
     /// [`ServerConnector::consume`] reopens it: a proxy credits data once it passed it on.
     pub auto_window_adjust: bool,
-    /// Ciphers and MACs offered (the key exchange and host key algorithms are fixed).
+    /// The algorithms offered: key exchange methods (those implemented), host key algorithms (those the
+    /// host keys sign with), ciphers and MACs, each in order of preference.
     pub algorithms: Algorithms,
-    /// More host keys of any type, not used for key exchange: listed with [`Self::host_key`] in
-    /// `hostkeys-00@openssh.com` after authentication and signed for on `hostkeys-prove-00@openssh.com`
-    /// (host key rotation).
+    /// More host keys, offered for key exchange after [`Self::host_key`] (by algorithm: the first key that
+    /// signs with the negotiated one is used), listed with it in `hostkeys-00@openssh.com` after
+    /// authentication and signed for on `hostkeys-prove-00@openssh.com` (host key rotation).
     pub extra_host_keys: Vec<UserKey>,
     /// Whether the host keys are listed to the client after authentication (the default, as OpenSSH does).
     /// Not in delegate mode, where global requests are the application's.
@@ -319,9 +326,9 @@ pub struct ServerConnector {
 impl ServerConnector {
     /// Starts a connection: the identification line and the first KEXINIT are queued.
     pub fn new(config: ServerConfig) -> ConnectorResult<Self> {
-        if config.host_key.key_type() != HOST_KEY_ALGORITHM {
+        if Self::offered_kex(&config).is_empty() || Self::offered_host_key_algorithms(&config).is_empty() {
             return Err(ConnectorError::InvalidState {
-                reason: "the test server needs an Ed25519 host key",
+                reason: "no key exchange method or host key algorithm to offer",
             });
         }
         let identification = Identification::new(config.software_version.clone());
@@ -558,21 +565,46 @@ impl ServerConnector {
         }
     }
 
+    /// The configured key exchange methods that are implemented.
+    fn offered_kex(config: &ServerConfig) -> Vec<&str> {
+        config
+            .algorithms
+            .kex
+            .iter()
+            .map(String::as_str)
+            .filter(|name| KexMethod::from_name(name).is_some())
+            .collect()
+    }
+
+    /// The host key algorithms the host keys sign with, in the configured order of preference.
+    fn offered_host_key_algorithms(config: &ServerConfig) -> Vec<&str> {
+        let signed: Vec<&'static str> = core::iter::once(&config.host_key)
+            .chain(&config.extra_host_keys)
+            .flat_map(key_algorithms)
+            .collect();
+        config
+            .algorithms
+            .host_key
+            .iter()
+            .map(String::as_str)
+            .filter(|name| signed.contains(name))
+            .collect()
+    }
+
     fn kexinit(&self) -> ConnectorResult<KexInit> {
         let mut cookie = [0u8; 16];
         getrandom::fill(&mut cookie)
             .map_err(|e| ConnectorError::Crypto(ironssh_crypto::CryptoError::Random { reason: e.to_string() }))?;
         let list = |names: &[String]| names.iter().map(String::as_str).collect::<NameList>();
-        let kex = if self.initial_kex_done {
-            NameList::from([KEX_METHOD])
-        } else {
-            NameList::from([KEX_METHOD, KEX_STRICT_S])
-        };
+        let mut kex = Self::offered_kex(&self.config);
+        if !self.initial_kex_done {
+            kex.push(KEX_STRICT_S);
+        }
         let algorithms = &self.config.algorithms;
         Ok(KexInit {
             cookie,
-            kex_algorithms: kex,
-            server_host_key_algorithms: NameList::from([HOST_KEY_ALGORITHM]),
+            kex_algorithms: kex.into_iter().collect(),
+            server_host_key_algorithms: Self::offered_host_key_algorithms(&self.config).into_iter().collect(),
             encryption_algorithms_client_to_server: list(&algorithms.ciphers),
             encryption_algorithms_server_to_client: list(&algorithms.ciphers),
             mac_algorithms_client_to_server: list(&algorithms.macs),
@@ -969,12 +1001,15 @@ impl ServerConnector {
                     client_kexinit: &theirs,
                     server_kexinit: &ours,
                 };
-                let host_key = self.config.host_key.public_key_blob().to_vec();
-                let ephemeral = Curve25519::generate()?;
-                let signer = &self.config.host_key;
-                let (reply, output) = ephemeral.server_reply(&transcript, &init, &host_key, |hash| {
-                    signer.sign(HOST_KEY_ALGORITHM, hash)
-                })?;
+                let algorithm = negotiated.host_key.as_str();
+                let signer = self
+                    .host_keys()
+                    .find(|key| key_algorithms(key).contains(&algorithm))
+                    .ok_or_else(|| ConnectorError::protocol("no host key for the negotiated algorithm"))?;
+                let host_key = signer.public_key_blob().to_vec();
+                let ephemeral = EcdhExchange::generate(negotiated.kex)?;
+                let (reply, output) =
+                    ephemeral.server_reply(&transcript, &init, &host_key, |hash| signer.sign(algorithm, hash))?;
                 let session_id = self
                     .session_id
                     .get_or_insert_with(|| output.exchange_hash.clone())

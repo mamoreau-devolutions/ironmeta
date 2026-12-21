@@ -132,6 +132,11 @@ impl FiniteFieldDh {
         })
     }
 
+    /// The method (the group and hash).
+    pub fn method(&self) -> KexMethod {
+        self.method
+    }
+
     /// The content of the `mpint` `e`.
     pub fn public_key(&self) -> &[u8] {
         &self.public

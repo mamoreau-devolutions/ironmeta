@@ -131,8 +131,8 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   `KnownHosts`). The connector parses `known_hosts` text it is given and never reads files: loading the
   file, and asking the user about an unknown or changed key, belong to a higher layer.
 - `ServerConnector` (`server.rs`) is the server side of the same machinery, kept to what tests need: it
-  reuses `negotiate`, `PacketLayer` and the crypto crate (`Curve25519::server_reply`, an Ed25519 host key
-  signing the exchange hash), so a client bug and a server bug in shared code would cancel out only there;
+  reuses `negotiate`, `PacketLayer` and the crypto crate (`EcdhExchange::server_reply` for every method,
+  and the first host key that signs with the negotiated algorithm), so a client bug and a server bug in shared code would cancel out only there;
   the live tests guard against that. Messages written during a key exchange wait in a queue, channel data
   waits for the client's window, and `close` sends EOF and CLOSE only once queued data is out. Exec,
   subsystem and `direct-tcpip` channels and `tcpip-forward` requests are reported as events, and channels it

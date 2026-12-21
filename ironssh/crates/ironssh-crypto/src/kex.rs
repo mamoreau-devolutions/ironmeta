@@ -476,6 +476,66 @@ impl EcdhExchange {
         }
     }
 
+    /// The method this key pair is for.
+    pub fn method(&self) -> KexMethod {
+        match self {
+            Self::Curve25519(_) => KexMethod::Curve25519Sha256,
+            Self::Nist(exchange) => exchange.method,
+            Self::FiniteField(exchange) => exchange.method(),
+        }
+    }
+
+    /// The public value: `Q_C` / `Q_S` (a curve point), or the content of the `mpint` `e` / `f`.
+    pub fn public_key(&self) -> &[u8] {
+        match self {
+            Self::Curve25519(exchange) => exchange.public_key(),
+            Self::Nist(exchange) => exchange.public_key(),
+            Self::FiniteField(exchange) => exchange.public_key(),
+        }
+    }
+
+    fn shared_secret(&self, peer_public_key: &[u8]) -> CryptoResult<SharedSecret> {
+        match self {
+            Self::Curve25519(exchange) => exchange.shared_secret(peer_public_key),
+            Self::Nist(exchange) => exchange.shared_secret(peer_public_key),
+            Self::FiniteField(exchange) => exchange.shared_secret(peer_public_key),
+        }
+    }
+
+    /// Server side, for any method: computes `K` and `H` from the client's init message and builds the reply.
+    /// `host_key` is the server's public host key blob (`K_S`); `sign` signs the exchange hash and returns the
+    /// signature blob.
+    pub fn server_reply(
+        &self,
+        transcript: &Transcript<'_>,
+        init: &KexEcdhInit,
+        host_key: &[u8],
+        sign: impl FnOnce(&[u8]) -> CryptoResult<Vec<u8>>,
+    ) -> CryptoResult<(KexEcdhReply, KexOutput)> {
+        let hash = self.method().hash();
+        let shared_secret = self.shared_secret(&init.client_public_key)?;
+        let exchange_hash = transcript.ecdh_exchange_hash(
+            hash,
+            host_key,
+            &init.client_public_key,
+            self.public_key(),
+            &shared_secret,
+        )?;
+        let signature = sign(&exchange_hash)?;
+        Ok((
+            KexEcdhReply {
+                host_key: host_key.to_vec(),
+                server_public_key: self.public_key().to_vec(),
+                signature,
+            },
+            KexOutput {
+                shared_secret,
+                exchange_hash,
+                hash,
+            },
+        ))
+    }
+
     pub fn client_finish(
         &self,
         transcript: &Transcript<'_>,

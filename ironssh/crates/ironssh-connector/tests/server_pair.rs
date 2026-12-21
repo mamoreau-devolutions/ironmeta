@@ -267,3 +267,56 @@ fn host_key_rotation() {
         assert!(events.iter().any(|event| matches!(event, Event::Authenticated)));
     }
 }
+
+/// The test server negotiates every key exchange method and every host key algorithm the client implements:
+/// one login (and a command) per method, then one per host key algorithm, each the only one the client offers.
+#[test]
+fn every_key_exchange_and_host_key_algorithm() {
+    use picky::key::EcCurve;
+
+    let generate_ec =
+        |curve| UserKey::from_picky(SshPrivateKey::generate_ec(curve, None, None).expect("key")).expect("key");
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.extra_host_keys = vec![
+        UserKey::from_picky(SshPrivateKey::generate_rsa(2048, None, None).expect("key")).expect("key"),
+        generate_ec(EcCurve::NistP256),
+        // P-521 user keys are not supported, so neither are such host keys on this server.
+        generate_ec(EcCurve::NistP384),
+    ];
+    let login = |kex: &str, host_key: &str| {
+        let mut server = ServerConnector::new(server_config.clone()).expect("server");
+        let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+        config.auth_methods = vec![AuthMethodKind::Password];
+        config.algorithms.kex = vec![kex.to_owned()];
+        config.algorithms.host_key = vec![host_key.to_owned()];
+        let mut client = ClientConnector::new(config).expect("client");
+        let events = pump(&mut client, &mut server);
+        assert!(
+            events.iter().any(|event| matches!(event, Event::Authenticated)),
+            "{kex} / {host_key}"
+        );
+        let negotiated = client.negotiated().expect("negotiated");
+        assert_eq!(
+            (negotiated.kex_name.as_str(), negotiated.host_key.as_str()),
+            (kex, host_key)
+        );
+        let (output, status) = exec(&mut client, &mut server, "echo ok", &[]);
+        assert_eq!((output, status), (b"ok\n".to_vec(), Some(0)), "{kex} / {host_key}");
+    };
+    let methods = Config::new(Credentials::password("u", "p"), HostKeyPolicy::AcceptAny)
+        .algorithms
+        .kex;
+    for kex in &methods {
+        login(kex, "ssh-ed25519");
+    }
+    for host_key in [
+        "ssh-ed25519",
+        "rsa-sha2-512",
+        "rsa-sha2-256",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+    ] {
+        login("curve25519-sha256", host_key);
+    }
+}
