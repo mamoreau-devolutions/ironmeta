@@ -10,6 +10,11 @@ executor's streams, or a browser WebSocket to [Devolutions Gateway] (see `ironms
 - `http::HttpStream`: RPC over HTTP v2 straight to the server's `ncacn_http` endpoint (593) on two streams, the
   OUT and IN connections, which may be two JMUX channels of one WebSocket; RTS PDUs are handled inside, so the
   client sees a plain byte stream.
+- `dcom::DcomClient`: DCOM activation (`RemoteCreateInstance`, `RemoteActivation`), ORPC calls,
+  `QueryInterface`, unmarshaling (on the exporter connection, or through `ResolveOxid2`) and release, over
+  connections a `Connect` opens: `JmuxConnect` makes each port a JMUX channel, so the object resolver and the
+  exporters share one gateway WebSocket. There is no background task: the caller calls `ping()` at least every
+  6 minutes to keep its objects alive.
 - `jmux`: a JMUX client (Devolutions Gateway's `/jet/jmux`): many TCP channels over one connection, each an
   `AsyncRead + AsyncWrite` the client binds over, so the endpoint mapper and the port it names share one
   WebSocket. `jmux::connect` returns the handle and the future driving the connection, which the caller runs

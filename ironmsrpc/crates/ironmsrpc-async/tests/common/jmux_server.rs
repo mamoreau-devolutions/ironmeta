@@ -1,7 +1,7 @@
 //! A JMUX server, as Devolutions Gateway's `/jet/jmux`, for tests.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -25,6 +25,11 @@ pub(crate) struct JmuxStats {
 /// A JMUX server, as the gateway: opens `tcp://127.0.0.1:port` channels only, respects the client's window and
 /// packet size, grants its own as it writes to the target.
 pub(crate) async fn start_jmux_server() -> (SocketAddr, Arc<JmuxStats>) {
+    start_jmux_server_allowing(None).await
+}
+
+/// [`start_jmux_server`] that also opens channels to `host` (as a token's `dst_hst` would allow).
+pub(crate) async fn start_jmux_server_allowing(host: Option<String>) -> (SocketAddr, Arc<JmuxStats>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let stats = Arc::new(JmuxStats::default());
@@ -34,7 +39,7 @@ pub(crate) async fn start_jmux_server() -> (SocketAddr, Arc<JmuxStats>) {
             let Ok((stream, _)) = listener.accept().await else {
                 continue;
             };
-            tokio::spawn(serve_jmux(stream, Arc::clone(&shared)));
+            tokio::spawn(serve_jmux(stream, Arc::clone(&shared), host.clone()));
         }
     });
     (address, stats)
@@ -48,7 +53,7 @@ struct ServerChannel {
     window_changed: Arc<Notify>,
 }
 
-async fn serve_jmux(stream: TcpStream, stats: Arc<JmuxStats>) {
+async fn serve_jmux(stream: TcpStream, stats: Arc<JmuxStats>, allowed: Option<String>) {
     let (reader, writer) = stream.into_split();
     let mut reader = Compat(reader);
     let writer = Arc::new(Mutex::new(writer));
@@ -67,10 +72,14 @@ async fn serve_jmux(stream: TcpStream, stats: Arc<JmuxStats>) {
                 url,
             } => {
                 let target = url
-                    .strip_prefix("tcp://127.0.0.1:")
-                    .and_then(|port| port.parse::<u16>().ok());
+                    .strip_prefix("tcp://")
+                    .and_then(|target| target.rsplit_once(':'))
+                    .and_then(|(host, port)| Some((host.to_owned(), port.parse::<u16>().ok()?)))
+                    .filter(|(host, _)| {
+                        host == "127.0.0.1" || allowed.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(host))
+                    });
                 let connected = match target {
-                    Some(port) => TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok(),
+                    Some((host, port)) => TcpStream::connect((host.as_str(), port)).await.ok(),
                     None => None,
                 };
                 let Some(target) = connected else {

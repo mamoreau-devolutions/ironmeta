@@ -17,6 +17,7 @@ doctest = false
 [dependencies]
 ironmsrpc-connector = { workspace = true } # public
 ironmsrpc-core = { workspace = true } # public
+ironmsrpc-dcom = { workspace = true } # public
 ironmsrpc-ndr = { workspace = true } # public
 ironmsrpc-pdu = { workspace = true } # public
 futures-util = { version = "0.3", default-features = false, features = ["std", "io"] } # public
