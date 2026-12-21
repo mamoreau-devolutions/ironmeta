@@ -1,0 +1,35 @@
+[package]
+name = "ironwmi-web"
+version = "0.1.0"
+readme = "README.md"
+description = "WMI over WinRM from a browser (WebAssembly), through Devolutions Gateway"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["wmi", "winrm", "wasm", "gateway"]
+categories = ["wasm", "network-programming"]
+publish = false
+
+[lib]
+doctest = false
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ironwmi-winrm = { workspace = true }
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+gloo-net = { version = "0.7", default-features = false, features = ["websocket", "http", "io-util"] }
+gloo-timers = { version = "0.4", default-features = false, features = ["futures"] }
+# WebAssembly backends for the random sources of sspi-rs and picky (as ironrdp-web enables them).
+getrandom3 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom4 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[lints]
+workspace = true

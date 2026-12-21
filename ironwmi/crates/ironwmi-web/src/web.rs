@@ -1,0 +1,313 @@
+//! The JavaScript API: a WinRM session over a gateway WebSocket.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gloo_net::websocket::State;
+use gloo_net::websocket::futures::WebSocket;
+use ironwmi_winrm::sspi::generator::NetworkRequest;
+use ironwmi_winrm::wsman::{Instance, Reference, Value};
+use ironwmi_winrm::{Credentials, KdcSender, Target, WinRmClient};
+use js_sys::{Array, Object, Reflect};
+use wasm_bindgen::prelude::*;
+
+type Client = WinRmClient<WebSocket>;
+
+fn error(message: impl core::fmt::Display) -> JsValue {
+    JsValue::from(js_sys::Error::new(&message.to_string()))
+}
+
+/// sspi-rs's KDC requests POSTed to a KDC proxy with `fetch`.
+struct FetchKdc;
+
+impl KdcSender for FetchKdc {
+    async fn send(&mut self, request: &NetworkRequest) -> ironwmi_winrm::Result<Vec<u8>> {
+        let url = request.url.as_str();
+        crate::check_kdc_url(url).map_err(ironwmi_winrm::Error::Http)?;
+        let body = js_sys::Uint8Array::from(request.data.as_slice());
+        let response = gloo_net::http::Request::post(url)
+            .header("Content-Type", "application/kerberos")
+            .body(body)
+            .map_err(|e| ironwmi_winrm::Error::Http(format!("KDC proxy {url}: {e}")))?
+            .send()
+            .await
+            .map_err(|e| ironwmi_winrm::Error::Http(format!("KDC proxy {url}: {e}")))?;
+        if !response.ok() {
+            return Err(ironwmi_winrm::Error::Http(format!(
+                "KDC proxy {url}: HTTP {} {}",
+                response.status(),
+                response.status_text()
+            )));
+        }
+        response
+            .binary()
+            .await
+            .map_err(|e| ironwmi_winrm::Error::Http(format!("KDC proxy {url}: {e}")))
+    }
+}
+
+/// How to reach and authenticate to a WinRM server through the gateway.
+#[wasm_bindgen]
+#[derive(Debug, Clone, Default)]
+pub struct ConnectOptions {
+    gateway_url: String,
+    server: String,
+    username: String,
+    password: String,
+    package: String,
+    kdc_proxy_url: Option<String>,
+    namespace: String,
+    port: Option<u16>,
+}
+
+#[wasm_bindgen]
+impl ConnectOptions {
+    /// `gateway_url`: the gateway WebSocket URL with its association token,
+    /// `wss://gateway/jet/fwd/tcp/{id}?token=...` (HTTP, port 5985) or `wss://gateway/jet/fwd/tls/{id}?token=...`
+    /// (HTTPS, port 5986, TLS done by the gateway). `server`: the server's name for the SPN (its FQDN for
+    /// Kerberos).
+    #[wasm_bindgen(constructor)]
+    pub fn new(gateway_url: String, server: String, username: String, password: String) -> Self {
+        Self {
+            gateway_url,
+            server,
+            username,
+            password,
+            package: "negotiate".to_owned(),
+            kdc_proxy_url: None,
+            namespace: "root\\cimv2".to_owned(),
+            port: None,
+        }
+    }
+
+    /// `negotiate` (default), `kerberos` or `ntlm`.
+    #[wasm_bindgen(js_name = setPackage)]
+    pub fn set_package(&mut self, package: String) {
+        self.package = package;
+    }
+
+    /// The KDC proxy for Kerberos: the gateway's `https://gateway/jet/KdcProxy/{token}`.
+    #[wasm_bindgen(js_name = setKdcProxyUrl)]
+    pub fn set_kdc_proxy_url(&mut self, url: String) {
+        self.kdc_proxy_url = Some(url);
+    }
+
+    /// The WMI namespace (`root\cimv2` by default).
+    #[wasm_bindgen(js_name = setNamespace)]
+    pub fn set_namespace(&mut self, namespace: String) {
+        self.namespace = namespace;
+    }
+
+    /// The server port the gateway dials, for the `Host` header (5985 or 5986 by default).
+    #[wasm_bindgen(js_name = setPort)]
+    pub fn set_port(&mut self, port: u16) {
+        self.port = Some(port);
+    }
+}
+
+/// A WinRM session in the browser.
+#[wasm_bindgen]
+#[derive(Clone)]
+pub struct WinRmSession {
+    client: Rc<RefCell<Option<Client>>>,
+}
+
+impl WinRmSession {
+    fn take(&self) -> Result<Client, JsValue> {
+        self.client
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| error("the session is busy or closed"))
+    }
+
+    fn put(&self, client: Client) {
+        if client.is_usable() {
+            *self.client.borrow_mut() = Some(client);
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl WinRmSession {
+    /// Opens the WebSocket and authenticates.
+    pub async fn connect(options: ConnectOptions) -> Result<WinRmSession, JsValue> {
+        let https = crate::gateway_route(&options.gateway_url).map_err(error)?;
+        let package = crate::auth_package(&options.package)
+            .ok_or_else(|| error(format!("unknown package {}", options.package)))?;
+        let mut credentials =
+            Credentials::new(options.username.clone(), options.password.clone()).with_package(package);
+        if let Some(url) = &options.kdc_proxy_url {
+            crate::check_kdc_url(url).map_err(error)?;
+            credentials = credentials.with_kdc_url(url.clone());
+        }
+        let mut target = if https {
+            Target::https(&options.server)
+        } else {
+            Target::http(&options.server)
+        };
+        if let Some(port) = options.port {
+            target.port = port;
+        }
+        let ws = open(&options.gateway_url).await?;
+        let client = WinRmClient::connect(ws, &target, &credentials, &options.namespace, &mut FetchKdc)
+            .await
+            .map_err(error)?;
+        Ok(Self {
+            client: Rc::new(RefCell::new(Some(client))),
+        })
+    }
+
+    /// Runs a WQL query; resolves to an array of instances (`{ className, properties }`).
+    pub async fn query(&self, wql: String) -> Result<Array, JsValue> {
+        let mut client = self.take()?;
+        let result = client.query(&wql).await;
+        self.put(client);
+        let instances = result.map_err(error)?;
+        Ok(instances.iter().map(instance_to_js).collect())
+    }
+
+    /// Gets the instance of `class` with `selectors` (an object of key property names to values).
+    pub async fn get(&self, class: String, selectors: Object) -> Result<JsValue, JsValue> {
+        let selectors = string_pairs(&selectors)?;
+        let selectors: Vec<(&str, &str)> = selectors.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mut client = self.take()?;
+        let result = client.get(&class, &selectors).await;
+        self.put(client);
+        Ok(instance_to_js(&result.map_err(error)?))
+    }
+
+    /// Calls `method` on `class` (empty `selectors`: a static method) or on the instance with `selectors`,
+    /// with `parameters` (an object of names to strings, arrays of strings or null); resolves to the output
+    /// parameters.
+    pub async fn invoke(
+        &self,
+        class: String,
+        selectors: Object,
+        method: String,
+        parameters: Object,
+    ) -> Result<JsValue, JsValue> {
+        let selectors = string_pairs(&selectors)?;
+        let selectors: Vec<(&str, &str)> = selectors.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let parameters = values(&parameters)?;
+        let parameters: Vec<(&str, Value)> = parameters.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let mut client = self.take()?;
+        let result = client.invoke(&class, &selectors, &method, &parameters).await;
+        self.put(client);
+        Ok(instance_to_js(&result.map_err(error)?))
+    }
+
+    /// Closes the session.
+    pub async fn close(&self) -> Result<(), JsValue> {
+        let Some(client) = self.client.borrow_mut().take() else {
+            return Ok(());
+        };
+        client.close().await.map_err(error)
+    }
+}
+
+/// Opens a WebSocket and waits until it is open (gloo reports no error when the handshake fails, only the
+/// state).
+async fn open(url: &str) -> Result<WebSocket, JsValue> {
+    let ws = WebSocket::open(url).map_err(error)?;
+    loop {
+        match ws.state() {
+            State::Open => return Ok(ws),
+            State::Connecting => gloo_timers::future::sleep(Duration::from_millis(20)).await,
+            State::Closing | State::Closed => return Err(error(format!("could not open {url}"))),
+        }
+    }
+}
+
+fn set(object: &Object, key: &str, value: &JsValue) {
+    let _ = Reflect::set(object, &JsValue::from_str(key), value);
+}
+
+fn instance_to_js(instance: &Instance) -> JsValue {
+    let object = Object::new();
+    set(
+        &object,
+        "className",
+        &instance.class_name.as_deref().map_or(JsValue::NULL, JsValue::from_str),
+    );
+    let properties = Object::new();
+    for (name, value) in &instance.properties {
+        set(&properties, name, &value_to_js(value));
+    }
+    set(&object, "properties", &properties);
+    if let Some(reference) = &instance.reference {
+        set(&object, "reference", &reference_to_js(reference));
+    }
+    object.into()
+}
+
+fn reference_to_js(reference: &Reference) -> JsValue {
+    let object = Object::new();
+    set(&object, "resourceUri", &JsValue::from_str(&reference.resource_uri));
+    let selectors = Object::new();
+    for (name, value) in &reference.selectors {
+        set(&selectors, name, &JsValue::from_str(value));
+    }
+    set(&object, "selectors", &selectors);
+    object.into()
+}
+
+fn value_to_js(value: &Value) -> JsValue {
+    match value {
+        Value::Null => JsValue::NULL,
+        Value::Text(text) | Value::DateTime(text) | Value::Interval(text) => JsValue::from_str(text),
+        Value::Instance(instance) => instance_to_js(instance),
+        Value::Reference(reference) => reference_to_js(reference),
+        Value::Array(items) => items.iter().map(value_to_js).collect::<Array>().into(),
+    }
+}
+
+fn string_pairs(object: &Object) -> Result<Vec<(String, String)>, JsValue> {
+    Object::entries(object)
+        .iter()
+        .map(|entry| {
+            let entry = Array::from(&entry);
+            let key = entry.get(0).as_string().unwrap_or_default();
+            let value = entry.get(1);
+            let text = value
+                .as_string()
+                .or_else(|| value.as_f64().map(|n| n.to_string()))
+                .or_else(|| value.as_bool().map(|b| b.to_string()))
+                .ok_or_else(|| error(format!("selector {key} must be a string")))?;
+            Ok((key, text))
+        })
+        .collect()
+}
+
+fn values(object: &Object) -> Result<Vec<(String, Value)>, JsValue> {
+    fn value(key: &str, js: &JsValue) -> Result<Value, JsValue> {
+        if js.is_null() || js.is_undefined() {
+            Ok(Value::Null)
+        } else if let Some(text) = js.as_string() {
+            Ok(Value::Text(text))
+        } else if let Some(n) = js.as_f64() {
+            Ok(Value::Text(n.to_string()))
+        } else if let Some(b) = js.as_bool() {
+            Ok(Value::Text(b.to_string()))
+        } else if Array::is_array(js) {
+            Array::from(js)
+                .iter()
+                .map(|item| value(key, &item))
+                .collect::<Result<_, _>>()
+                .map(Value::Array)
+        } else {
+            Err(error(format!(
+                "parameter {key}: strings, numbers, booleans, arrays or null"
+            )))
+        }
+    }
+    Object::entries(object)
+        .iter()
+        .map(|entry| {
+            let entry = Array::from(&entry);
+            let key = entry.get(0).as_string().unwrap_or_default();
+            let v = value(&key, &entry.get(1))?;
+            Ok((key, v))
+        })
+        .collect()
+}
