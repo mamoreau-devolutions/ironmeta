@@ -8,10 +8,10 @@
 //! below packet privacy. A sealed WMI call is denied by default ([`WmiFilter::allow_sealed`] changes that),
 //! since a filter that cannot read a call cannot vouch for it.
 //!
-//! The filter reads the calls of `IWbemLevel1Login`, `IWbemServices` and `IWbemRefreshingServices`
-//! ([`INSPECTED_INTERFACES`]). Calls on other interfaces (activation, `IRemUnknown`,
-//! `IEnumWbemClassObject::Next`, `IWbemRemoteRefresher::RemoteRefresh`, ...) name no new target and go
-//! through.
+//! The filter reads the calls of `IWbemLevel1Login`, `IWbemServices`, `IWbemRefreshingServices` and
+//! `IWbemBackupRestore(Ex)` ([`INSPECTED_INTERFACES`]). Calls on other interfaces (activation, `IRemUnknown`,
+//! `IEnumWbemClassObject::Next`, `IWbemRemoteRefresher::RemoteRefresh`, `IWbemObjectSink`, ...) name no new
+//! target and go through.
 //!
 //! On a signed association, a denied call also ends its connection: the client gets the fault, then the relay
 //! closes the connection, since the dropped request leaves the client's and the server's sequence numbers

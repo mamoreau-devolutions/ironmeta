@@ -63,10 +63,17 @@ impl WmiClient {
         Self::connect_with(dcom, Login::new(namespace)).await
     }
 
-    /// Logs in with `login` through `dcom`: activates `WbemLevel1Login`, calls `NTLMLogin`, and releases the
-    /// login object.
+    /// Logs in with `login` through `dcom`: activates `WbemLevel1Login`, calls `SetClientInfo` when the login
+    /// has client information (its failure is only logged), `NTLMLogin`, and releases the login object.
     pub async fn connect_with(dcom: DcomClient, login: Login) -> Result<Self> {
         let level1 = dcom.activate(CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN).await?;
+        if let Some(stub) = login.client_info_request(&orpc_this()) {
+            match set_client_info(&level1, stub?).await {
+                Ok(status) if !status.is_error() => {}
+                Ok(status) => tracing::debug!(%status, "IWbemLoginClientID::SetClientInfo"),
+                Err(error) => tracing::debug!(%error, "IWbemLoginClientID::SetClientInfo"),
+            }
+        }
         let result = async {
             let response = level1.call(Login::OPNUM, &login.request(&orpc_this())?).await?;
             let objref = Login::response(&response)?;
@@ -763,4 +770,14 @@ impl EventSubscription {
         }
         Ok(())
     }
+}
+
+/// `IWbemLoginClientID::SetClientInfo` on the login object: its status.
+async fn set_client_info(level1: &ComObject, stub: Vec<u8>) -> Result<WbemStatus> {
+    let client_id = level1.query_interface(ironwmi_pdu::IID_IWBEM_LOGIN_CLIENT_ID).await?;
+    let response = client_id.call(ironwmi_pdu::OPNUM_SET_CLIENT_INFO, &stub).await;
+    if let Err(error) = client_id.release().await {
+        tracing::debug!(%error, "releasing IWbemLoginClientID");
+    }
+    Ok(ironwmi_pdu::decode_status(&response?).map_err(ironwmi_connector::Error::from)?)
 }

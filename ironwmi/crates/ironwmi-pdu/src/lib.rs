@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod backup;
 mod bstr;
 mod calls;
 mod constants;
@@ -11,6 +12,10 @@ mod sink;
 mod smart_enum;
 mod status;
 
+pub use backup::{
+    backup_request, pause_resume_request, read_file_request, read_set_client_info, restore_request,
+    set_client_info_request,
+};
 pub use bstr::Bstr;
 pub use calls::{
     EnumNextResponse, InterfaceResponse, class_object_from_interface, decode_status, enum_next_request,

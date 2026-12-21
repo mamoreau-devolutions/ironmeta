@@ -34,6 +34,33 @@ impl core::fmt::Debug for Repository {
     }
 }
 
+/// The data of a [`Repository`] (instances, keys, classes), as a backup holds it; method handlers and pending
+/// events are not part of it.
+#[derive(Debug, Clone)]
+pub(crate) struct Snapshot {
+    instances: HashMap<String, Vec<Instance>>,
+    keys: HashMap<String, Vec<String>>,
+    classes: HashMap<String, String>,
+}
+
+impl Repository {
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            instances: self.instances.clone(),
+            keys: self.keys.clone(),
+            classes: self.classes.clone(),
+        }
+    }
+
+    /// Replaces the data with `snapshot`'s, and drops the pending events.
+    pub(crate) fn restore(&mut self, snapshot: Snapshot) {
+        self.instances = snapshot.instances;
+        self.keys = snapshot.keys;
+        self.classes = snapshot.classes;
+        self.events.clear();
+    }
+}
+
 /// `root\cimv2`, `root/cimv2` and `ROOT/CIMV2` are the same namespace.
 pub(crate) fn normalize(namespace: &str) -> String {
     namespace.replace('\\', "/").trim_matches('/').to_ascii_lowercase()

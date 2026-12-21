@@ -1,7 +1,7 @@
 //! Logging in to a namespace: `IWbemLevel1Login::NTLMLogin` on the activated `WbemLevel1Login` object.
 
 use ironmsrpc_dcom::{ObjRef, OrpcThis};
-use ironwmi_pdu::{InterfaceResponse, OPNUM_NTLM_LOGIN, ntlm_login_request};
+use ironwmi_pdu::{InterfaceResponse, OPNUM_NTLM_LOGIN, ntlm_login_request, set_client_info_request};
 
 use crate::error::{Error, Result, check};
 
@@ -13,6 +13,9 @@ pub struct Login {
     pub namespace: String,
     /// The preferred locale, such as `MS_409`; `None` lets the server choose.
     pub locale: Option<String>,
+    /// The client's NetBIOS name and a number of its choice (Windows clients send their process id), which
+    /// `IWbemLoginClientID::SetClientInfo` gives the server before the login, for its logs. `None` skips it.
+    pub client_info: Option<(String, i32)>,
 }
 
 impl Login {
@@ -22,7 +25,23 @@ impl Login {
         Self {
             namespace: namespace.into(),
             locale: None,
+            client_info: None,
         }
+    }
+
+    /// Sends `machine` and `process_id` with `SetClientInfo` before the login.
+    #[must_use]
+    pub fn with_client_info(mut self, machine: impl Into<String>, process_id: i32) -> Self {
+        self.client_info = Some((machine.into(), process_id));
+        self
+    }
+
+    /// The stub of the `SetClientInfo` request, on the `IWbemLoginClientID` interface of the login object,
+    /// when the login has client information. A server may not implement the interface: its failure does
+    /// not stop the login.
+    pub fn client_info_request(&self, orpc_this: &OrpcThis) -> Option<Result<Vec<u8>>> {
+        let (machine, process_id) = self.client_info.as_ref()?;
+        Some(set_client_info_request(orpc_this, machine, *process_id).map_err(Into::into))
     }
 
     /// The namespace as `NTLMLogin` expects it: `//./root/cimv2` for `root\cimv2`.

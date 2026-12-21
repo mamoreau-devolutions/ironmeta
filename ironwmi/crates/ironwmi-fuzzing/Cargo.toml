@@ -14,6 +14,7 @@ publish = false
 doctest = false
 
 [dependencies]
+ironmsrpc-ndr.workspace = true
 ironwmi-connector.workspace = true
 ironwmi-pdu.workspace = true
 ironwmi-server.workspace = true

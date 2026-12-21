@@ -715,3 +715,33 @@ async fn asynchronous_calls() {
     assert!(not_found(&error), "{error}");
     client.close().await.expect("close");
 }
+
+/// `SetClientInfo` at the login, then `IWbemBackupRestore::Backup` to `IRONWMI_TEST_BACKUP_FILE` (a path on
+/// the server, which the test leaves there) and `IWbemBackupRestoreEx::Pause` / `Resume`. `Restore` is not
+/// tried: it would replace the server's repository. Skipped unless `IRONWMI_TEST_BACKUP_FILE` is set.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_info_and_backup() {
+    let Some(file) = env("IRONWMI_TEST_BACKUP_FILE") else {
+        return;
+    };
+    let Some((server, credentials)) = target() else { return };
+    let login = ironwmi_tokio::connector::Login::new("root\\cimv2").with_client_info("IRONWMI", 4242);
+    let client = WmiClient::connect_with(ironwmi_tokio::DcomClient::new(&server, credentials.clone()), login)
+        .await
+        .expect("login with SetClientInfo");
+    let admin = ironwmi_tokio::WmiBackupRestore::connect(&server, credentials)
+        .await
+        .expect("WbemBackupRestore");
+    admin.backup(&file).await.expect("backup");
+    if admin.is_extended() {
+        admin.pause().await.expect("pause");
+        let twice = admin.pause().await.expect_err("already paused");
+        assert_eq!(
+            twice.status(),
+            Some(ironwmi_tokio::pdu::WbemStatus::WBEM_E_INVALID_OPERATION)
+        );
+        admin.resume().await.expect("resume");
+    }
+    admin.close().await.expect("close");
+    client.close().await.expect("close");
+}

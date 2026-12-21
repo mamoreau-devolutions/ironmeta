@@ -211,3 +211,31 @@ async fn refresher() {
     refresher.close().await.expect("close");
     client.close().await.expect("close");
 }
+
+/// `SetClientInfo` at the login, and `IWbemBackupRestore(Ex)` through the runtime-agnostic client.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_info_and_backup() {
+    let server = server().await;
+    let dcom = || {
+        DcomClient::new(
+            LocalConnect(server.address().port()),
+            make_binder(AuthLevel::PKT_PRIVACY),
+            None,
+        )
+    };
+    let client = WmiClient::connect_with(dcom(), Login::new(NAMESPACE).with_client_info("BROWSER", 7))
+        .await
+        .expect("login");
+    assert_eq!(server.client_infos(), [("BROWSER".to_owned(), 7)]);
+    let admin = ironwmi_async::WmiBackupRestore::connect_with(dcom())
+        .await
+        .expect("WbemBackupRestore");
+    admin.backup("C:\\wmi.rec").await.expect("backup");
+    admin.pause().await.expect("pause");
+    admin.resume().await.expect("resume");
+    admin.restore("C:\\wmi.rec").await.expect("restore");
+    assert_eq!(server.backups(), ["c:\\wmi.rec"]);
+    admin.close().await.expect("close");
+    // The restore ended the connection of the login: closing it may fail.
+    drop(client.close().await);
+}

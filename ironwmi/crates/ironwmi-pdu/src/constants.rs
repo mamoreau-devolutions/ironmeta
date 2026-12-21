@@ -105,6 +105,54 @@ pub const OPNUM_STOP_REFRESHING: u16 = 4;
 
 /// `IWbemLevel1Login::NTLMLogin` ([MS-WMI] 3.1.4.1.4).
 pub const OPNUM_NTLM_LOGIN: u16 = 6;
+/// `IWbemLoginClientID`, on the `WbemLevel1Login` object: the client's name before the login ([MS-WMI]
+/// 3.1.4.8).
+pub const IID_IWBEM_LOGIN_CLIENT_ID: Uuid = Uuid::new(
+    0xD478_1CD6,
+    0xE5D3,
+    0x44DF,
+    [0xAD, 0x94, 0x93, 0x0E, 0xFE, 0x48, 0xA8, 0x87],
+);
+/// `IWbemLoginClientID::SetClientInfo`.
+pub const OPNUM_SET_CLIENT_INFO: u16 = 3;
+/// `IWbemLoginHelper`, on the `WbemLevel1Login` object ([MS-WMI] 3.1.4.9).
+pub const IID_IWBEM_LOGIN_HELPER: Uuid = Uuid::new(
+    0x5416_79AB,
+    0x2E5F,
+    0x11D3,
+    [0xB3, 0x4E, 0x00, 0x10, 0x4B, 0xCC, 0x4B, 0x4A],
+);
+/// `IWbemLoginHelper::SetEvent`.
+pub const OPNUM_SET_EVENT: u16 = 3;
+/// `WbemBackupRestore`, the class whose activation gives `IWbemBackupRestore` ([MS-WMI] 3.1.4.10).
+pub const CLSID_WBEM_BACKUP_RESTORE: Uuid = Uuid::new(
+    0xC49E_32C6,
+    0xBC8B,
+    0x11D2,
+    [0x85, 0xD4, 0x00, 0x10, 0x5A, 0x1F, 0x83, 0x04],
+);
+/// `IWbemBackupRestore`: backs up and restores the CIM database ([MS-WMI] 3.1.4.10).
+pub const IID_IWBEM_BACKUP_RESTORE: Uuid = Uuid::new(
+    0xC49E_32C7,
+    0xBC8B,
+    0x11D2,
+    [0x85, 0xD4, 0x00, 0x10, 0x5A, 0x1F, 0x83, 0x04],
+);
+/// `IWbemBackupRestoreEx`: `IWbemBackupRestore`, plus `Pause` and `Resume` ([MS-WMI] 3.1.4.11).
+pub const IID_IWBEM_BACKUP_RESTORE_EX: Uuid = Uuid::new(
+    0xA359_DEC5,
+    0xE813,
+    0x4834,
+    [0x8A, 0x2A, 0xBA, 0x7F, 0x1D, 0x77, 0x7D, 0x76],
+);
+/// `IWbemBackupRestore::Backup`.
+pub const OPNUM_BACKUP: u16 = 3;
+/// `IWbemBackupRestore::Restore`.
+pub const OPNUM_RESTORE: u16 = 4;
+/// `IWbemBackupRestoreEx::Pause`.
+pub const OPNUM_PAUSE: u16 = 5;
+/// `IWbemBackupRestoreEx::Resume`.
+pub const OPNUM_RESUME: u16 = 6;
 /// `IWbemObjectSink`: the client's response handler of asynchronous calls ([MS-WMI] 3.1.4.2).
 pub const IID_IWBEM_OBJECT_SINK: Uuid = Uuid::new(
     0x7C85_7801,
@@ -203,6 +251,9 @@ pub mod flags {
     pub const SEND_STATUS: i32 = 0x80;
     /// `PutInstance`: create a new instance only.
     pub const CREATE_ONLY: i32 = 0x2;
+    /// `IWbemBackupRestore::Restore`: shut the active clients down first; a server refuses a restore
+    /// without it.
+    pub const BACKUP_RESTORE_FORCE_SHUTDOWN: i32 = 0x1;
 }
 
 /// `WBEM_INFINITE`: no timeout for `IEnumWbemClassObject::Next` ([MS-WMI] 2.2.8).

@@ -36,11 +36,12 @@ use ironmsrpc_pdu::status;
 use ironmsrpc_server::dcom::{ComClass, ComObject, DcomServer, DcomStats};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, SspiAuthenticator};
 use ironwmi_pdu::{
-    Bstr, CLSID_WBEM_LEVEL1_LOGIN, IID_IENUM_WBEM_CLASS_OBJECT, IID_IWBEM_CALL_RESULT, IID_IWBEM_FETCH_SMART_ENUM,
-    IID_IWBEM_LEVEL1_LOGIN, IID_IWBEM_REFRESHING_SERVICES, IID_IWBEM_REMOTE_REFRESHER, IID_IWBEM_SERVICES,
-    IID_IWBEM_WCO_SMART_ENUM, ObjectArrayEncoder, RECONNECT_TYPE_ENUM, ReconnectInfo, ReconnectResult, RefreshInfo,
-    RefreshedObject, RefresherId, RemoteRefreshResponse, SERVER_REFRESHER_VERSION, WbemStatus,
-    class_object_from_interface, class_object_interface, flags,
+    Bstr, CLSID_WBEM_BACKUP_RESTORE, CLSID_WBEM_LEVEL1_LOGIN, IID_IENUM_WBEM_CLASS_OBJECT, IID_IWBEM_BACKUP_RESTORE,
+    IID_IWBEM_BACKUP_RESTORE_EX, IID_IWBEM_CALL_RESULT, IID_IWBEM_FETCH_SMART_ENUM, IID_IWBEM_LEVEL1_LOGIN,
+    IID_IWBEM_LOGIN_CLIENT_ID, IID_IWBEM_LOGIN_HELPER, IID_IWBEM_REFRESHING_SERVICES, IID_IWBEM_REMOTE_REFRESHER,
+    IID_IWBEM_SERVICES, IID_IWBEM_WCO_SMART_ENUM, ObjectArrayEncoder, RECONNECT_TYPE_ENUM, ReconnectInfo,
+    ReconnectResult, RefreshInfo, RefreshedObject, RefresherId, RemoteRefreshResponse, SERVER_REFRESHER_VERSION,
+    WbemStatus, class_object_from_interface, class_object_interface, flags,
 };
 use ironwmi_wmio::{
     CimBaseType, CimType, CimValue, ClassAndMethods, ClassPart, ClassType, Decoration, Encoding, EncodingUnit,
@@ -81,6 +82,7 @@ pub struct WmiDcomServer {
     address: SocketAddr,
     dcom: Arc<DcomServer>,
     repository: Arc<Mutex<Repository>>,
+    admin: Arc<Mutex<Admin>>,
     task: JoinHandle<()>,
 }
 
@@ -100,7 +102,8 @@ impl WmiDcomServer {
 
     /// As [`WmiDcomServer::start`], over a repository shared with the caller (or with a [`crate::WinRmServer`]).
     pub async fn start_shared(config: ServerConfig, repository: Arc<Mutex<Repository>>) -> std::io::Result<Self> {
-        let dcom = wmi_dcom_server(Arc::clone(&repository));
+        let admin = Arc::<Mutex<Admin>>::default();
+        let dcom = dcom_server(Arc::clone(&repository), Arc::clone(&admin));
         let users = config
             .users
             .iter()
@@ -116,6 +119,7 @@ impl WmiDcomServer {
             address,
             dcom,
             repository,
+            admin,
             task,
         })
     }
@@ -139,6 +143,39 @@ impl WmiDcomServer {
     pub fn live_objects(&self) -> usize {
         self.dcom.live_objects()
     }
+
+    /// What clients sent with `IWbemLoginClientID::SetClientInfo`: machine names and numbers, in order.
+    pub fn client_infos(&self) -> Vec<(String, i32)> {
+        lock_admin(&self.admin).clients.clone()
+    }
+
+    /// Whether a client paused the server (`IWbemBackupRestoreEx::Pause`) and did not resume it.
+    pub fn is_paused(&self) -> bool {
+        lock_admin(&self.admin).paused
+    }
+
+    /// The files clients backed the repository up to (`IWbemBackupRestore::Backup`), which this server keeps
+    /// in memory.
+    pub fn backups(&self) -> Vec<String> {
+        let mut files: Vec<String> = lock_admin(&self.admin).backups.keys().cloned().collect();
+        files.sort();
+        files
+    }
+}
+
+/// The state of the administrative interfaces: client information, backups, pause, and the generation of the
+/// repository, which a restore increments so that the `IWbemServices` of earlier logins fail with
+/// `WBEM_E_INVALID_NAMESPACE` ([MS-WMI] 3.1.4.10.2: the namespace connections are deleted).
+#[derive(Debug, Default)]
+struct Admin {
+    clients: Vec<(String, i32)>,
+    backups: HashMap<String, crate::repository::Snapshot>,
+    paused: bool,
+    generation: u64,
+}
+
+fn lock_admin(admin: &Mutex<Admin>) -> MutexGuard<'_, Admin> {
+    admin.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Drop for WmiDcomServer {
@@ -150,7 +187,15 @@ impl Drop for WmiDcomServer {
 /// The DCOM side of a WMI test server, to add to an [`ironmsrpc_server::Server`] of the caller's (its
 /// [`DcomServer::services`]); call [`DcomServer::set_endpoint`] with the server's address.
 pub fn wmi_dcom_server(repository: Arc<Mutex<Repository>>) -> Arc<DcomServer> {
+    dcom_server(repository, Arc::default())
+}
+
+fn dcom_server(repository: Arc<Mutex<Repository>>, admin: Arc<Mutex<Admin>>) -> Arc<DcomServer> {
     let interfaces = vec![
+        IID_IWBEM_LOGIN_CLIENT_ID,
+        IID_IWBEM_LOGIN_HELPER,
+        IID_IWBEM_BACKUP_RESTORE,
+        IID_IWBEM_BACKUP_RESTORE_EX,
         IID_IWBEM_SERVICES,
         IID_IENUM_WBEM_CLASS_OBJECT,
         IID_IWBEM_FETCH_SMART_ENUM,
@@ -165,12 +210,25 @@ pub fn wmi_dcom_server(repository: Arc<Mutex<Repository>>) -> Arc<DcomServer> {
             repository,
             refreshers: Arc::default(),
             operations: Arc::default(),
+            admin,
         };
-        vec![ComClass::new(
-            CLSID_WBEM_LEVEL1_LOGIN,
-            vec![IID_IWBEM_LEVEL1_LOGIN],
-            move || Arc::new(Login(context.clone())),
-        )]
+        let backup_context = context.clone();
+        vec![
+            ComClass::new(
+                CLSID_WBEM_LEVEL1_LOGIN,
+                vec![
+                    IID_IWBEM_LEVEL1_LOGIN,
+                    IID_IWBEM_LOGIN_CLIENT_ID,
+                    IID_IWBEM_LOGIN_HELPER,
+                ],
+                move || Arc::new(Login(context.clone())),
+            ),
+            ComClass::new(
+                CLSID_WBEM_BACKUP_RESTORE,
+                vec![IID_IWBEM_BACKUP_RESTORE, IID_IWBEM_BACKUP_RESTORE_EX],
+                move || Arc::new(BackupRestore(backup_context.clone())),
+            ),
+        ]
     })
 }
 
@@ -183,6 +241,7 @@ struct Context {
     refreshers: Arc<Mutex<HashMap<Uuid, Arc<RemoteRefresher>>>>,
     /// The asynchronous operations in progress, by the IPID of their sink: whether they were cancelled.
     operations: Arc<Mutex<HashMap<Uuid, bool>>>,
+    admin: Arc<Mutex<Admin>>,
 }
 
 impl Context {
@@ -201,11 +260,16 @@ impl Context {
         Ok(MInterfacePointer::from_objref(&objref))
     }
 
+    fn admin(&self) -> MutexGuard<'_, Admin> {
+        lock_admin(&self.admin)
+    }
+
     fn services(&self, namespace: String) -> Result<MInterfacePointer, u32> {
         self.export_as(
             Arc::new(Services {
                 context: self.clone(),
                 namespace,
+                generation: self.admin().generation,
             }),
             vec![IID_IWBEM_SERVICES, IID_IWBEM_REFRESHING_SERVICES],
             IID_IWBEM_SERVICES,
@@ -255,8 +319,24 @@ impl ComObject for Login {
         params: &mut NdrDecoder<'_>,
         results: &mut NdrEncoder,
     ) -> Result<(), u32> {
-        if iid != IID_IWBEM_LEVEL1_LOGIN || opnum != ironwmi_pdu::OPNUM_NTLM_LOGIN {
-            return Err(status::NCA_S_OP_RNG_ERROR);
+        match (iid, opnum) {
+            (IID_IWBEM_LEVEL1_LOGIN, ironwmi_pdu::OPNUM_NTLM_LOGIN) => {}
+            (IID_IWBEM_LOGIN_CLIENT_ID, ironwmi_pdu::OPNUM_SET_CLIENT_INFO) => {
+                let (machine, process_id) = ironwmi_pdu::read_set_client_info(params).map_err(bad)?;
+                let Some(machine) = machine else {
+                    results.write_u32(wbem(WbemStatus::WBEM_E_INVALID_PARAMETER));
+                    return Ok(());
+                };
+                self.0.admin().clients.push((machine, process_id));
+                results.write_u32(0);
+                return Ok(());
+            }
+            // `SetEvent` does nothing ([MS-WMI] 3.1.4.9.1).
+            (IID_IWBEM_LOGIN_HELPER, ironwmi_pdu::OPNUM_SET_EVENT) => {
+                results.write_u32(0);
+                return Ok(());
+            }
+            _ => return Err(status::NCA_S_OP_RNG_ERROR),
         }
         let namespace: Option<WideString> = params.read_value().map_err(bad)?;
         let _locale: Option<WideString> = params.read_value().map_err(bad)?;
@@ -287,6 +367,64 @@ fn write_in_out(results: &mut NdrEncoder, requested: bool, value: Option<MInterf
 struct Services {
     context: Context,
     namespace: String,
+    /// The generation of the repository at the login: a restore since ends this connection.
+    generation: u64,
+}
+
+/// `WbemBackupRestore`: `IWbemBackupRestore` and `IWbemBackupRestoreEx`. Backups are snapshots of the
+/// repository kept in memory by file name.
+struct BackupRestore(Context);
+
+impl ComObject for BackupRestore {
+    fn call(
+        &self,
+        _call: &CallInfo<'_>,
+        iid: Uuid,
+        opnum: u16,
+        params: &mut NdrDecoder<'_>,
+        results: &mut NdrEncoder,
+    ) -> Result<(), u32> {
+        use ironwmi_pdu::{OPNUM_BACKUP, OPNUM_PAUSE, OPNUM_RESTORE, OPNUM_RESUME};
+
+        let ex = iid == IID_IWBEM_BACKUP_RESTORE_EX;
+        if !ex && iid != IID_IWBEM_BACKUP_RESTORE {
+            return Err(status::NCA_S_OP_RNG_ERROR);
+        }
+        let hresult = match opnum {
+            OPNUM_BACKUP => {
+                let (file, _flags) = ironwmi_pdu::read_file_request(params).map_err(bad)?;
+                let snapshot = self.0.repository().snapshot();
+                self.0.admin().backups.insert(file.to_ascii_lowercase(), snapshot);
+                WbemStatus::WBEM_S_NO_ERROR
+            }
+            OPNUM_RESTORE => {
+                let (file, flags) = ironwmi_pdu::read_file_request(params).map_err(bad)?;
+                let mut admin = self.0.admin();
+                match admin.backups.get(&file.to_ascii_lowercase()) {
+                    _ if flags & flags::BACKUP_RESTORE_FORCE_SHUTDOWN == 0 => WbemStatus::WBEM_E_INVALID_PARAMETER,
+                    None => WbemStatus::WBEM_E_NOT_FOUND,
+                    Some(snapshot) => {
+                        self.0.repository().restore(snapshot.clone());
+                        admin.generation = admin.generation.wrapping_add(1);
+                        WbemStatus::WBEM_S_NO_ERROR
+                    }
+                }
+            }
+            OPNUM_PAUSE | OPNUM_RESUME if ex => {
+                let pause = opnum == OPNUM_PAUSE;
+                let mut admin = self.0.admin();
+                if admin.paused == pause {
+                    WbemStatus::WBEM_E_INVALID_OPERATION
+                } else {
+                    admin.paused = pause;
+                    WbemStatus::WBEM_S_NO_ERROR
+                }
+            }
+            _ => return Err(status::NCA_S_OP_RNG_ERROR),
+        };
+        results.write_u32(wbem(hresult));
+        Ok(())
+    }
 }
 
 impl ComObject for Services {
@@ -298,6 +436,11 @@ impl ComObject for Services {
         params: &mut NdrDecoder<'_>,
         results: &mut NdrEncoder,
     ) -> Result<(), u32> {
+        if self.generation != self.context.admin().generation {
+            // The repository was restored since the login: the connection is gone (as a fault, whatever the
+            // response of the call would carry).
+            return Err(wbem(WbemStatus::WBEM_E_INVALID_NAMESPACE));
+        }
         if iid == IID_IWBEM_REFRESHING_SERVICES {
             return self.refreshing(opnum, params, results);
         }

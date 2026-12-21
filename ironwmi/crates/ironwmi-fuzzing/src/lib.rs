@@ -62,10 +62,18 @@ pub fn dcom_response(data: &[u8]) {
     };
     // The same bytes as a request stub, as a DCOM proxy reads it.
     let opnum = u16::from(selector % 32);
-    let _ = ironwmi_pdu::inspect::WmiCall::decode(ironwmi_pdu::IID_IWBEM_SERVICES, opnum, stub);
-    let _ = ironwmi_pdu::inspect::WmiCall::decode(ironwmi_pdu::IID_IWBEM_LEVEL1_LOGIN, opnum, stub);
-    if let Ok(call) = ironwmi_pdu::inspect::WmiCall::decode(ironwmi_pdu::IID_IWBEM_REFRESHING_SERVICES, opnum, stub) {
-        drop(call.classes());
+    for interface in ironwmi_pdu::inspect::INSPECTED_INTERFACES {
+        if let Ok(call) = ironwmi_pdu::inspect::WmiCall::decode(interface, opnum, stub) {
+            drop(call.classes());
+        }
+    }
+    // The calls a client-hosted sink and the test server read.
+    let mut d = ironmsrpc_ndr::NdrDecoder::new(ironmsrpc_ndr::NdrSyntax::Ndr20, stub);
+    match selector % 4 {
+        0 => drop(ironwmi_pdu::Indicate::decode(&mut d)),
+        1 => drop(ironwmi_pdu::SetStatus::decode(&mut d)),
+        2 => drop(ironwmi_pdu::read_set_client_info(&mut d)),
+        _ => drop(ironwmi_pdu::read_sink(&mut d)),
     }
     match selector % 15 {
         0 => {

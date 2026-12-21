@@ -38,6 +38,12 @@ Semisynchronous calls (`get_object_semisync`, `exec_method_semisync`, `put_insta
 `delete_instance_semisync`) return a `PendingCall` (an `IWbemCallResult`) whose `object`, `string` and
 `status` wait up to a timeout for the result.
 
+`Login::with_client_info(machine, process_id)` sends `IWbemLoginClientID::SetClientInfo` before the login, as
+Windows clients do (the server only logs it; a failure is ignored). `WmiBackupRestore` activates
+`WbemBackupRestore`: `backup` and `restore` (with `WBEM_FLAG_BACKUP_RESTORE_FORCE_SHUTDOWN`, which ends every
+client's connection) take a path on the server, and `pause` / `resume` (`IWbemBackupRestoreEx`, when
+`is_extended`) hold the repository in a consistent state while it is copied. They need an administrator.
+
 Asynchronous calls (feature `async-calls`): `call_async` starts any `*Async` method of `IWbemServices`
 (`ironwmi_pdu::AsyncCall`), `exec_query_async` a query, with an `IWbemObjectSink` the client hosts. The server
 calls the sink back with the results (`Indicate`) and the final status (`SetStatus`); the `AsyncOperation`

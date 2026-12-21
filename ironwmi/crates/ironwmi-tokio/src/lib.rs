@@ -1,11 +1,13 @@
 #![doc = include_str!("../README.md")]
 
+mod backup;
 #[cfg(feature = "async-calls")]
 mod callback;
 mod client;
 mod error;
 mod refresher;
 
+pub use backup::WmiBackupRestore;
 #[cfg(feature = "async-calls")]
 pub use callback::{AsyncOperation, SinkEvent};
 pub use client::{EventSubscription, PendingCall, QueryResults, WmiClient};

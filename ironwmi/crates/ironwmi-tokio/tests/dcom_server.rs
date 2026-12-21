@@ -857,3 +857,51 @@ async fn asynchronous_calls() {
 
     client.close().await.expect("close");
 }
+
+/// `SetClientInfo` at the login, and `IWbemBackupRestore(Ex)`: a restore brings the backed-up repository back
+/// and ends the connections of earlier logins.
+#[tokio::test]
+async fn client_info_backup_and_restore() {
+    use ironwmi_tokio::WmiBackupRestore;
+
+    let server = server().await;
+    let dcom = || {
+        DcomClient::new("127.0.0.1", credentials("s3cret!"))
+            .with_spn("host/testserver")
+            .with_resolver_port(server.address().port())
+    };
+    let client = WmiClient::connect_with(dcom(), Login::new(NAMESPACE).with_client_info("WORKSTATION", 4242))
+        .await
+        .expect("login");
+    assert_eq!(server.client_infos(), [("WORKSTATION".to_owned(), 4242)]);
+
+    let admin = WmiBackupRestore::connect_with(dcom()).await.expect("WbemBackupRestore");
+    assert!(admin.is_extended());
+    admin.backup("C:\\Windows\\Temp\\wmi.rec").await.expect("backup");
+    assert_eq!(server.backups(), ["c:\\windows\\temp\\wmi.rec"]);
+    client
+        .delete_instance("Win32_Process.Handle=\"1000\"")
+        .await
+        .expect("delete");
+    assert_eq!(client.instances("Win32_Process").await.unwrap().len(), 24);
+
+    let missing = admin.restore("C:\\nothing.rec").await.expect_err("no such backup");
+    assert_eq!(missing.status(), Some(WbemStatus::WBEM_E_NOT_FOUND));
+    admin.restore("C:\\Windows\\Temp\\wmi.rec").await.expect("restore");
+    // The connection of the earlier login is gone.
+    assert!(client.instances("Win32_Process").await.is_err());
+    let client = connect(&server, NAMESPACE).await.expect("login again");
+    assert_eq!(client.instances("Win32_Process").await.unwrap().len(), 25);
+
+    admin.pause().await.expect("pause");
+    assert!(server.is_paused());
+    let twice = admin.pause().await.expect_err("already paused");
+    assert_eq!(twice.status(), Some(WbemStatus::WBEM_E_INVALID_OPERATION));
+    admin.resume().await.expect("resume");
+    assert!(!server.is_paused());
+    let twice = admin.resume().await.expect_err("not paused");
+    assert_eq!(twice.status(), Some(WbemStatus::WBEM_E_INVALID_OPERATION));
+
+    admin.close().await.expect("close");
+    client.close().await.expect("close");
+}

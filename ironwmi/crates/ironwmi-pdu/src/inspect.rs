@@ -6,14 +6,18 @@
 //! [`WmiCall::decode`] reads the parameters that matter for a decision: the namespace of a login, the WQL text
 //! of a query, the object path of a get, delete or method call, the class of an enumeration or of the object
 //! put, and what a refresher adds (`IWbemRefreshingServices`): an object path, the class of a template, the
-//! class of an enumeration.
+//! class of an enumeration. `IWbemBackupRestore(Ex)` calls are read too: a backup writes a file on the server,
+//! a restore replaces the repository, a pause stops it, so none is read-only.
 
 use ironmsrpc_core::{DecodeResult, Uuid};
 use ironmsrpc_dcom::{MInterfacePointer, OrpcThis};
 use ironmsrpc_ndr::{NdrDecoder, NdrSyntax, WideString};
 
 use crate::bstr::Bstr;
-use crate::constants::{IID_IWBEM_LEVEL1_LOGIN, IID_IWBEM_REFRESHING_SERVICES, IID_IWBEM_SERVICES};
+use crate::constants::{
+    IID_IWBEM_BACKUP_RESTORE, IID_IWBEM_BACKUP_RESTORE_EX, IID_IWBEM_LEVEL1_LOGIN, IID_IWBEM_REFRESHING_SERVICES,
+    IID_IWBEM_SERVICES, OPNUM_BACKUP, OPNUM_PAUSE, OPNUM_RESTORE, OPNUM_RESUME,
+};
 use crate::refresher::{RECONNECT_TYPE_ENUM, ReconnectInfo, RefresherId};
 
 /// A WMI call, as far as a filter needs it.
@@ -82,6 +86,18 @@ pub enum WmiCall {
     ReconnectRefresher {
         targets: Vec<RefreshTarget>,
     },
+    /// `IWbemBackupRestore::Backup`: the CIM database to `file` on the server.
+    Backup {
+        file: String,
+    },
+    /// `IWbemBackupRestore::Restore`: the CIM database replaced from `file`.
+    Restore {
+        file: String,
+    },
+    /// `IWbemBackupRestoreEx::Pause` (`true`) or `Resume` (`false`).
+    PauseServer {
+        pause: bool,
+    },
     /// Any other call (`IEnumWbemClassObject::Next`, `IWbemCallResult`, `CancelAsyncCall`,
     /// `IWbemRemoteRefresher::RemoteRefresh`, ...), which does not name a new target.
     Other {
@@ -99,10 +115,12 @@ pub struct RefreshTarget {
 }
 
 /// The interfaces whose calls name targets: those [`WmiCall::decode`] reads.
-pub const INSPECTED_INTERFACES: [Uuid; 3] = [
+pub const INSPECTED_INTERFACES: [Uuid; 5] = [
     IID_IWBEM_LEVEL1_LOGIN,
     IID_IWBEM_SERVICES,
     IID_IWBEM_REFRESHING_SERVICES,
+    IID_IWBEM_BACKUP_RESTORE,
+    IID_IWBEM_BACKUP_RESTORE_EX,
 ];
 
 impl WmiCall {
@@ -112,6 +130,24 @@ impl WmiCall {
         let mut d = NdrDecoder::new(NdrSyntax::Ndr20, stub);
         if interface == IID_IWBEM_REFRESHING_SERVICES {
             return Self::refreshing(opnum, &mut d).map(|call| call.unwrap_or(other));
+        }
+        if interface == IID_IWBEM_BACKUP_RESTORE || interface == IID_IWBEM_BACKUP_RESTORE_EX {
+            let ex = interface == IID_IWBEM_BACKUP_RESTORE_EX;
+            return Ok(match opnum {
+                OPNUM_BACKUP | OPNUM_RESTORE => {
+                    let _: OrpcThis = d.read_value()?;
+                    let (file, _flags) = crate::backup::read_file_request(&mut d)?;
+                    if opnum == OPNUM_BACKUP {
+                        Self::Backup { file }
+                    } else {
+                        Self::Restore { file }
+                    }
+                }
+                OPNUM_PAUSE | OPNUM_RESUME if ex => Self::PauseServer {
+                    pause: opnum == OPNUM_PAUSE,
+                },
+                _ => other,
+            });
         }
         if interface == IID_IWBEM_LEVEL1_LOGIN {
             if opnum != crate::OPNUM_NTLM_LOGIN {
@@ -190,7 +226,12 @@ impl WmiCall {
                 }
                 classes
             }
-            Self::Login { .. } | Self::OpenNamespace { .. } | Self::Other { .. } => Vec::new(),
+            Self::Login { .. }
+            | Self::OpenNamespace { .. }
+            | Self::Backup { .. }
+            | Self::Restore { .. }
+            | Self::PauseServer { .. }
+            | Self::Other { .. } => Vec::new(),
         }
     }
 
@@ -257,7 +298,10 @@ impl WmiCall {
             | Self::DeleteClass { .. }
             | Self::PutInstance { .. }
             | Self::DeleteInstance { .. }
-            | Self::ExecMethod { .. } => false,
+            | Self::ExecMethod { .. }
+            | Self::Backup { .. }
+            | Self::Restore { .. }
+            | Self::PauseServer { .. } => false,
         }
     }
 }
@@ -355,6 +399,27 @@ mod tests {
             }
         );
         assert!(WmiCall::decode(IID_IWBEM_SERVICES, crate::OPNUM_EXEC_QUERY, &query[..20]).is_err());
+
+        let backup = crate::backup_request(&this, "C:\\backup.rec").unwrap();
+        let call = WmiCall::decode(IID_IWBEM_BACKUP_RESTORE, OPNUM_BACKUP, &backup).unwrap();
+        assert_eq!(
+            call,
+            WmiCall::Backup {
+                file: "C:\\backup.rec".into()
+            }
+        );
+        assert!(!call.is_read_only());
+        let restore = crate::restore_request(&this, "C:\\backup.rec", 1).unwrap();
+        assert!(
+            !WmiCall::decode(IID_IWBEM_BACKUP_RESTORE_EX, OPNUM_RESTORE, &restore)
+                .unwrap()
+                .is_read_only()
+        );
+        let pause = crate::pause_resume_request(&this).unwrap();
+        assert_eq!(
+            WmiCall::decode(IID_IWBEM_BACKUP_RESTORE_EX, OPNUM_PAUSE, &pause).unwrap(),
+            WmiCall::PauseServer { pause: true }
+        );
     }
 
     #[test]
