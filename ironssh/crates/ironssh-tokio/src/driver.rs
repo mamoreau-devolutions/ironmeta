@@ -53,6 +53,15 @@ pub(crate) enum Command {
         address: String,
         port: u32,
     },
+    /// `streamlocal-forward@openssh.com`: `incoming` gets the channels the server opens for the socket.
+    ForwardRemoteSocket {
+        socket_path: String,
+        incoming: mpsc::UnboundedSender<Incoming>,
+        reply: Reply<u32>,
+    },
+    CancelForwardRemoteSocket {
+        socket_path: String,
+    },
     /// Agent channels the server opens go to `incoming` (`None` refuses them again).
     ForwardAgent {
         incoming: Option<mpsc::UnboundedSender<Incoming>>,
@@ -100,10 +109,14 @@ struct Driver<S> {
     /// Where forwarded agent channels go.
     agent_listener: Option<mpsc::UnboundedSender<Incoming>>,
     x11_listener: Option<mpsc::UnboundedSender<Incoming>>,
+    /// Where the channels for each socket forwarded with `streamlocal-forward@openssh.com` go.
+    remote_socket_listeners: HashMap<String, mpsc::UnboundedSender<Incoming>>,
 }
 
 struct PendingForward {
-    port: u32,
+    /// The port asked for, or `None` for a socket.
+    port: Option<u32>,
+    socket_path: String,
     incoming: mpsc::UnboundedSender<Incoming>,
     reply: Reply<u32>,
 }
@@ -230,10 +243,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 Event::GlobalRequestResult { success, data } => {
                     if let Some(Some(forward)) = self.globals.pop_front() {
                         if success {
-                            let port = if forward.port == 0 {
-                                ironssh_connector::bound_port(&data).unwrap_or(0)
-                            } else {
-                                forward.port
+                            let port = match forward.port {
+                                Some(0) => ironssh_connector::bound_port(&data).unwrap_or(0),
+                                Some(port) => port,
+                                None => {
+                                    self.remote_socket_listeners
+                                        .insert(forward.socket_path, forward.incoming);
+                                    let _ = forward.reply.send(Ok(0));
+                                    continue;
+                                }
                             };
                             self.remote_listeners.insert(port, forward.incoming);
                             let _ = forward.reply.send(Ok(port));
@@ -300,6 +318,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                                 events,
                                 originator_address,
                                 originator_port,
+                            })
+                            .is_ok()
+                    });
+                    if delivered {
+                        self.channels.insert(channel, sender);
+                    } else if let Err(e) = self.connector.close_channel(channel) {
+                        self.failure = Some(e.into());
+                    }
+                    continue;
+                }
+                Event::ForwardedStreamlocalOpened { channel, socket_path } => {
+                    let (sender, events) = mpsc::unbounded_channel();
+                    let delivered = self.remote_socket_listeners.get(&socket_path).is_some_and(|listener| {
+                        listener
+                            .send(Incoming {
+                                id: channel,
+                                events,
+                                originator_address: String::new(),
+                                originator_port: 0,
                             })
                             .is_ok()
                     });
@@ -401,11 +438,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 incoming,
                 reply,
             } => match self.connector.tcpip_forward(&address, port) {
-                Ok(()) => self.globals.push_back(Some(PendingForward { port, incoming, reply })),
+                Ok(()) => self.globals.push_back(Some(PendingForward {
+                    port: Some(port),
+                    socket_path: String::new(),
+                    incoming,
+                    reply,
+                })),
                 Err(e) => {
                     let _ = reply.send(Err(e.into()));
                 }
             },
+            Command::ForwardRemoteSocket {
+                socket_path,
+                incoming,
+                reply,
+            } => match self.connector.streamlocal_forward(&socket_path) {
+                Ok(()) => self.globals.push_back(Some(PendingForward {
+                    port: None,
+                    socket_path,
+                    incoming,
+                    reply,
+                })),
+                Err(e) => {
+                    let _ = reply.send(Err(e.into()));
+                }
+            },
+            Command::CancelForwardRemoteSocket { socket_path } => {
+                self.remote_socket_listeners.remove(&socket_path);
+                let request = ironssh_pdu::GlobalRequestKind::CancelStreamlocalForward { socket_path };
+                if let Err(e) = self.connector.global_request(request, false) {
+                    self.failure = Some(e.into());
+                }
+            }
             Command::ForwardAgent { incoming } => self.agent_listener = incoming,
             Command::ForwardX11 { incoming } => self.x11_listener = incoming,
             Command::CancelForwardRemote { address, port } => {
@@ -530,6 +594,7 @@ pub(crate) async fn run<S>(
         globals: std::collections::VecDeque::new(),
         keepalives_unanswered: 0,
         remote_listeners: HashMap::new(),
+        remote_socket_listeners: HashMap::new(),
         agent_listener: None,
         x11_listener: None,
         host_keys,

@@ -336,6 +336,28 @@ impl Client {
         Ok(RemoteListener {
             address: address.to_owned(),
             port: bound,
+            socket_path: None,
+            incoming: receiver,
+            commands: self.commands.clone(),
+        })
+    }
+
+    /// Remote forwarding of a Unix socket (`streamlocal-forward@openssh.com`, as `ssh -R /path/on/server:...`):
+    /// the server listens on its socket `socket_path`, and each connection to it comes from
+    /// [`RemoteListener::accept`] (with no peer address). Fails with [`TokioError::RequestRefused`] if the
+    /// server refuses; dropping the listener cancels the forwarding.
+    pub async fn forward_remote_socket(&self, socket_path: &str) -> TokioResult<RemoteListener> {
+        let (incoming, receiver) = mpsc::unbounded_channel();
+        self.call(|reply| Command::ForwardRemoteSocket {
+            socket_path: socket_path.to_owned(),
+            incoming,
+            reply,
+        })
+        .await?;
+        Ok(RemoteListener {
+            address: String::new(),
+            port: 0,
+            socket_path: Some(socket_path.to_owned()),
             incoming: receiver,
             commands: self.commands.clone(),
         })
@@ -730,14 +752,21 @@ impl Drop for Channel {
 pub struct RemoteListener {
     address: String,
     port: u32,
+    /// For a socket forwarded with [`Client::forward_remote_socket`]: its path.
+    socket_path: Option<String>,
     incoming: mpsc::UnboundedReceiver<driver::Incoming>,
     commands: mpsc::UnboundedSender<Command>,
 }
 
 impl RemoteListener {
-    /// The port the server listens on.
+    /// The port the server listens on (0 for a socket).
     pub fn port(&self) -> u32 {
         self.port
+    }
+
+    /// The Unix socket the server listens on, for [`Client::forward_remote_socket`].
+    pub fn socket_path(&self) -> Option<&str> {
+        self.socket_path.as_deref()
     }
 
     /// The next forwarded connection, as an open channel and the address and port of the peer that connected
@@ -759,9 +788,13 @@ impl RemoteListener {
 
 impl Drop for RemoteListener {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::CancelForwardRemote {
-            address: core::mem::take(&mut self.address),
-            port: self.port,
-        });
+        let command = match self.socket_path.take() {
+            Some(socket_path) => Command::CancelForwardRemoteSocket { socket_path },
+            None => Command::CancelForwardRemote {
+                address: core::mem::take(&mut self.address),
+                port: self.port,
+            },
+        };
+        let _ = self.commands.send(command);
     }
 }

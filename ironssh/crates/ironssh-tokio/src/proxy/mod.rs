@@ -502,7 +502,10 @@ impl<F: ProxyFilter> Relay<F> {
                     if want_reply {
                         let forward = matches!(
                             request,
-                            GlobalRequestKind::TcpipForward { .. } | GlobalRequestKind::CancelTcpipForward { .. }
+                            GlobalRequestKind::TcpipForward { .. }
+                                | GlobalRequestKind::CancelTcpipForward { .. }
+                                | GlobalRequestKind::StreamlocalForward { .. }
+                                | GlobalRequestKind::CancelStreamlocalForward { .. }
                         );
                         self.globals.push_back(forward.then(|| request.clone()));
                     }
@@ -624,6 +627,29 @@ impl<F: ProxyFilter> Relay<F> {
                         sftp: None,
                     }),
                     Err(_) => lenient(self.up()?.close_channel(channel))?,
+                }
+            }
+            Event::ForwardedStreamlocalOpened { channel, socket_path } => {
+                let channel_type = ChannelType::ForwardedStreamlocal {
+                    socket_path: socket_path.clone(),
+                };
+                let down = if self.filter.channel_open(&channel_type) {
+                    self.server.open_forwarded_streamlocal(&socket_path).ok()
+                } else {
+                    None
+                };
+                match down {
+                    Some(down) => self.links.push(Link {
+                        down,
+                        up: channel,
+                        channel_type,
+                        down_closed: false,
+                        up_closed: false,
+                        owed: 0,
+                        owed_down: 0,
+                        sftp: None,
+                    }),
+                    None => lenient(self.up()?.close_channel(channel))?,
                 }
             }
             Event::X11ChannelOpened {
@@ -750,6 +776,12 @@ impl<F: ProxyFilter> Relay<F> {
                             address_to_bind,
                             port_to_bind,
                         } if success => self.server.remove_forward(&address_to_bind, port_to_bind),
+                        GlobalRequestKind::StreamlocalForward { socket_path } if success => {
+                            self.server.add_socket_forward(&socket_path);
+                        }
+                        GlobalRequestKind::CancelStreamlocalForward { socket_path } if success => {
+                            self.server.remove_socket_forward(&socket_path);
+                        }
                         _ => {}
                     }
                 }

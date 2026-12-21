@@ -398,6 +398,19 @@ async fn remote_port_forwarding() {
     forwarding.abort();
     drop(listener);
     assert_eq!(client.exec("echo still").await.expect("exec").stdout, b"still\n");
+
+    // A Unix socket on the server (`streamlocal-forward@openssh.com`).
+    let mut listener = client
+        .forward_remote_socket("/tmp/app.sock")
+        .await
+        .expect("streamlocal-forward");
+    assert_eq!(listener.socket_path(), Some("/tmp/app.sock"));
+    let (channel, _) = listener.accept().await.expect("forwarded channel");
+    let mut received = Vec::new();
+    channel.into_stream().read_to_end(&mut received).await.expect("read");
+    assert_eq!(received, b"forwarded to /tmp/app.sock\n");
+    drop(listener);
+    assert_eq!(client.exec("echo still").await.expect("exec").stdout, b"still\n");
 }
 
 #[tokio::test]

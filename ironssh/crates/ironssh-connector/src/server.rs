@@ -84,6 +84,10 @@ pub struct ServerConfig {
     /// Whether `tcpip-forward` is accepted (port 0 binds a made-up port from 40000 up). The application opens
     /// the forwarded channels with [`ServerConnector::open_forwarded`].
     pub allow_tcpip_forward: bool,
+    /// Whether `streamlocal-forward@openssh.com` is accepted (any socket path). The application listens on
+    /// the socket ([`ServerEvent::StreamlocalForward`]) and opens the forwarded channels with
+    /// [`ServerConnector::open_forwarded_streamlocal`].
+    pub allow_streamlocal_forward: bool,
     /// Whether `auth-agent-req@openssh.com` is accepted; the application then opens agent channels with
     /// [`ServerConnector::open_agent`].
     pub allow_agent_forwarding: bool,
@@ -123,6 +127,7 @@ impl ServerConfig {
             direct_tcpip_targets: Vec::new(),
             direct_streamlocal_targets: Vec::new(),
             allow_tcpip_forward: false,
+            allow_streamlocal_forward: false,
             allow_agent_forwarding: false,
             allow_x11_forwarding: false,
             delegate: false,
@@ -216,6 +221,13 @@ pub enum ServerEvent {
     CancelTcpipForward {
         address: String,
         port: u32,
+    },
+    /// A `streamlocal-forward@openssh.com` the server accepted, or its cancellation.
+    StreamlocalForward {
+        socket_path: String,
+    },
+    CancelStreamlocalForward {
+        socket_path: String,
     },
     /// Delegate mode: answer with [`ServerConnector::accept_auth`] or [`ServerConnector::reject_auth`].
     AuthRequest {
@@ -332,6 +344,8 @@ pub struct ServerConnector {
     channels: BTreeMap<u32, Channel>,
     /// Bound `tcpip-forward` addresses and ports.
     forwards: Vec<(String, u32)>,
+    /// Unix sockets forwarded with `streamlocal-forward@openssh.com`.
+    socket_forwards: Vec<String>,
     /// Delegate mode: the login being decided (user and method).
     pending_auth: Option<(String, &'static str)>,
     /// The user whose `keyboard-interactive` prompts were sent, until the answers come.
@@ -372,6 +386,7 @@ impl ServerConnector {
             authenticated: false,
             channels: BTreeMap::new(),
             forwards: Vec::new(),
+            socket_forwards: Vec::new(),
             agent_sessions: BTreeSet::new(),
             x11_sessions: BTreeSet::new(),
             pending_auth: None,
@@ -505,6 +520,20 @@ impl ServerConnector {
             connected_port: port,
             originator_address: originator_address.to_owned(),
             originator_port,
+        })
+    }
+
+    /// Opens a `forwarded-streamlocal@openssh.com` channel for a connection to a Unix socket forwarded with
+    /// `streamlocal-forward@openssh.com`. The client answers with [`ServerEvent::ChannelConfirmed`] or
+    /// [`ServerEvent::ChannelRefused`].
+    pub fn open_forwarded_streamlocal(&mut self, socket_path: &str) -> ConnectorResult<ChannelId> {
+        if !self.socket_forwards.iter().any(|path| path == socket_path) {
+            return Err(ConnectorError::InvalidState {
+                reason: "no streamlocal-forward for that socket",
+            });
+        }
+        self.open_channel(ChannelType::ForwardedStreamlocal {
+            socket_path: socket_path.to_owned(),
         })
     }
 
@@ -768,6 +797,25 @@ impl ServerConnector {
                             )
                         } else {
                             (Message::RequestFailure, None)
+                        }
+                    }
+                    GlobalRequestKind::StreamlocalForward { socket_path } if self.config.allow_streamlocal_forward => {
+                        self.socket_forwards.push(socket_path.clone());
+                        (
+                            Message::RequestSuccess(RequestSuccess { data: Vec::new() }),
+                            Some(ServerEvent::StreamlocalForward { socket_path }),
+                        )
+                    }
+                    GlobalRequestKind::CancelStreamlocalForward { socket_path } => {
+                        match self.socket_forwards.iter().position(|path| *path == socket_path) {
+                            Some(index) => {
+                                self.socket_forwards.remove(index);
+                                (
+                                    Message::RequestSuccess(RequestSuccess { data: Vec::new() }),
+                                    Some(ServerEvent::CancelStreamlocalForward { socket_path }),
+                                )
+                            }
+                            None => (Message::RequestFailure, None),
                         }
                     }
                     GlobalRequestKind::Other { name, data } if name == hostkeys::HOSTKEYS_PROVE => {
@@ -1530,6 +1578,17 @@ impl ServerConnector {
     /// Delegate mode: forgets a `tcpip-forward` (after `cancel-tcpip-forward`).
     pub fn remove_forward(&mut self, address: &str, port: u32) {
         self.forwards.retain(|(a, p)| a != address || *p != port);
+    }
+
+    /// Delegate mode: records a `streamlocal-forward@openssh.com` the application set up, so that
+    /// [`open_forwarded_streamlocal`](Self::open_forwarded_streamlocal) accepts its socket.
+    pub fn add_socket_forward(&mut self, socket_path: &str) {
+        self.socket_forwards.push(socket_path.to_owned());
+    }
+
+    /// Delegate mode: forgets a `streamlocal-forward@openssh.com`.
+    pub fn remove_socket_forward(&mut self, socket_path: &str) {
+        self.socket_forwards.retain(|path| path != socket_path);
     }
 
     /// Sends a channel request (such as `exit-signal`, or one relayed from elsewhere).

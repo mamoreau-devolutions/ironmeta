@@ -60,6 +60,7 @@ pub(crate) fn server_config(authorized_keys: &[&UserKey]) -> ServerConfig {
     config.direct_tcpip_targets.push(("echo".to_owned(), 7));
     config.direct_streamlocal_targets.push("/run/echo.sock".to_owned());
     config.allow_tcpip_forward = true;
+    config.allow_streamlocal_forward = true;
     config.allow_agent_forwarding = true;
     config.allow_x11_forwarding = true;
     for key in authorized_keys {
@@ -657,6 +658,12 @@ fn handle(
         ServerEvent::TcpipForward { address, port } => {
             let channel = server.open_forwarded(&address, port, "198.51.100.7", 5555)?;
             server.send_data(channel, format!("forwarded to {address}:{port}\n").as_bytes())?;
+            server.close(channel)
+        }
+        // Likewise each `streamlocal-forward@openssh.com`.
+        ServerEvent::StreamlocalForward { socket_path } => {
+            let channel = server.open_forwarded_streamlocal(&socket_path)?;
+            server.send_data(channel, format!("forwarded to {socket_path}\n").as_bytes())?;
             server.close(channel)
         }
         // `direct-tcpip` to `echo:7` echoes like `cat`.

@@ -9,9 +9,12 @@ use crate::wire::expect_number;
 
 pub const TCPIP_FORWARD: &str = "tcpip-forward";
 pub const CANCEL_TCPIP_FORWARD: &str = "cancel-tcpip-forward";
+pub const STREAMLOCAL_FORWARD: &str = "streamlocal-forward@openssh.com";
+pub const CANCEL_STREAMLOCAL_FORWARD: &str = "cancel-streamlocal-forward@openssh.com";
 
 /// The request of `SSH_MSG_GLOBAL_REQUEST` and its request specific fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GlobalRequestKind {
     /// `tcpip-forward`: asks the server to listen and forward connections (remote port forwarding).
     TcpipForward {
@@ -21,6 +24,11 @@ pub enum GlobalRequestKind {
     },
     /// `cancel-tcpip-forward`.
     CancelTcpipForward { address_to_bind: String, port_to_bind: u32 },
+    /// `streamlocal-forward@openssh.com`: asks the server to listen on its Unix socket `socket_path` and
+    /// forward connections as `forwarded-streamlocal@openssh.com` channels (OpenSSH `PROTOCOL` section 2.4).
+    StreamlocalForward { socket_path: String },
+    /// `cancel-streamlocal-forward@openssh.com`.
+    CancelStreamlocalForward { socket_path: String },
     /// Any other request, such as `keepalive@openssh.com` or `hostkeys-00@openssh.com`, undecoded.
     Other { name: String, data: Vec<u8> },
 }
@@ -30,6 +38,8 @@ impl GlobalRequestKind {
         match self {
             Self::TcpipForward { .. } => TCPIP_FORWARD,
             Self::CancelTcpipForward { .. } => CANCEL_TCPIP_FORWARD,
+            Self::StreamlocalForward { .. } => STREAMLOCAL_FORWARD,
+            Self::CancelStreamlocalForward { .. } => CANCEL_STREAMLOCAL_FORWARD,
             Self::Other { name, .. } => name,
         }
     }
@@ -64,6 +74,8 @@ impl Encode for GlobalRequest {
                 dst.write_utf8(address_to_bind)?;
                 dst.write_u32(*port_to_bind);
             }
+            GlobalRequestKind::StreamlocalForward { socket_path }
+            | GlobalRequestKind::CancelStreamlocalForward { socket_path } => dst.write_utf8(socket_path)?,
             GlobalRequestKind::Other { data, .. } => dst.write_slice(data),
         }
         Ok(())
@@ -87,6 +99,12 @@ impl Decode<'_> for GlobalRequest {
             CANCEL_TCPIP_FORWARD => GlobalRequestKind::CancelTcpipForward {
                 address_to_bind: src.read_utf8()?.to_owned(),
                 port_to_bind: src.read_u32()?,
+            },
+            STREAMLOCAL_FORWARD => GlobalRequestKind::StreamlocalForward {
+                socket_path: src.read_utf8()?.to_owned(),
+            },
+            CANCEL_STREAMLOCAL_FORWARD => GlobalRequestKind::CancelStreamlocalForward {
+                socket_path: src.read_utf8()?.to_owned(),
             },
             other => GlobalRequestKind::Other {
                 name: other.to_owned(),
@@ -171,6 +189,26 @@ mod tests {
             },
             None,
         );
+    }
+
+    #[test]
+    fn streamlocal_forward() {
+        for request in [
+            GlobalRequestKind::StreamlocalForward {
+                socket_path: "/tmp/s".to_owned(),
+            },
+            GlobalRequestKind::CancelStreamlocalForward {
+                socket_path: "/tmp/s".to_owned(),
+            },
+        ] {
+            roundtrip(
+                &GlobalRequest {
+                    want_reply: true,
+                    request,
+                },
+                None,
+            );
+        }
     }
 
     #[test]

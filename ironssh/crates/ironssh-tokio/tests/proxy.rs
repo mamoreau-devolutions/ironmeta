@@ -162,12 +162,26 @@ async fn port_forwarding_through_the_proxy() {
     assert_eq!(received, format!("forwarded to 127.0.0.1:{port}\n").into_bytes());
     // Port 7777 is the proxy's to refuse.
     assert!(client.forward_remote("127.0.0.1", 7777).await.is_err());
+    // A Unix socket on the server, forwarded back through the proxy.
+    let mut listener = client
+        .forward_remote_socket("/tmp/app.sock")
+        .await
+        .expect("streamlocal-forward");
+    let (channel, _) = listener.accept().await.expect("forwarded channel");
+    let mut received = Vec::new();
+    channel.into_stream().read_to_end(&mut received).await.expect("read");
+    assert_eq!(received, b"forwarded to /tmp/app.sock\n");
 
     let log = log.lock().expect("log");
     assert!(log.refused.iter().any(|r| r.contains("blocked")));
     assert!(log.refused.iter().any(|r| r.contains("7777")));
     assert!(
         log.opened.iter().any(|o| o.contains("ForwardedTcpip")),
+        "{:?}",
+        log.opened
+    );
+    assert!(
+        log.opened.iter().any(|o| o.contains("ForwardedStreamlocal")),
         "{:?}",
         log.opened
     );

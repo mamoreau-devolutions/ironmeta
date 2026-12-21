@@ -119,6 +119,12 @@ pub enum Event {
         originator_address: String,
         originator_port: u32,
     },
+    /// The server opened a `forwarded-streamlocal@openssh.com` channel for a connection to a Unix socket it
+    /// listens on for us ([`ClientConnector::streamlocal_forward`]). The channel is open.
+    ForwardedStreamlocalOpened {
+        channel: ChannelId,
+        socket_path: String,
+    },
     /// With [`Config::update_host_keys`]: every host key the server holds, as plain key blobs, each proven
     /// (the key exchange's by the exchange, the others by `hostkeys-prove-00@openssh.com`). Keys of types this
     /// crate does not support are left out. Record them as the server's keys (replacing the ones known for it),
@@ -128,11 +134,20 @@ pub enum Event {
     },
 }
 
+/// What a forwarding request asked the server to listen on.
+#[derive(Debug)]
+enum Forward {
+    /// `tcpip-forward`: the port (0 for one the server picks).
+    Port(u32),
+    /// `streamlocal-forward@openssh.com`: the socket path.
+    Socket(String),
+}
+
 /// A global request sent with `want_reply`, waiting for its answer.
 #[derive(Debug)]
 enum PendingGlobal {
-    /// The application's; `Some` with the port a `tcpip-forward` asked for.
-    Application(Option<u32>),
+    /// The application's; `Some` with what a forwarding request asked for.
+    Application(Option<Forward>),
     /// Our `hostkeys-prove-00@openssh.com` for these keys (the key exchange's is first in `known`).
     HostKeysProve {
         known: Vec<Vec<u8>>,
@@ -255,6 +270,8 @@ pub struct ClientConnector {
     host_keys_seen: bool,
     /// Ports the server listens on for us: `forwarded-tcpip` channels to other ports are refused.
     remote_forwards: Vec<u32>,
+    /// Unix sockets the server listens on for us (`streamlocal-forward@openssh.com` accepted).
+    remote_socket_forwards: Vec<String>,
     /// An `auth-agent-req@openssh.com` was sent: the server may open agent channels.
     agent_forwarding: bool,
     /// An `x11-req` was sent: the server may open `x11` channels.
@@ -310,6 +327,7 @@ impl ClientConnector {
             pending_global: VecDeque::new(),
             host_keys_seen: false,
             remote_forwards: Vec::new(),
+            remote_socket_forwards: Vec::new(),
             agent_forwarding: false,
             x11_forwarding: false,
             can_continue: NameList::new(),
@@ -1386,14 +1404,21 @@ impl ClientConnector {
             });
         }
         if want_reply {
-            let port = match &request {
-                GlobalRequestKind::TcpipForward { port_to_bind, .. } => Some(*port_to_bind),
+            let forward = match &request {
+                GlobalRequestKind::TcpipForward { port_to_bind, .. } => Some(Forward::Port(*port_to_bind)),
+                GlobalRequestKind::StreamlocalForward { socket_path } => Some(Forward::Socket(socket_path.clone())),
                 _ => None,
             };
-            self.pending_global.push_back(PendingGlobal::Application(port));
+            self.pending_global.push_back(PendingGlobal::Application(forward));
         }
-        if let GlobalRequestKind::CancelTcpipForward { port_to_bind, .. } = &request {
-            self.remote_forwards.retain(|port| port != port_to_bind);
+        match &request {
+            GlobalRequestKind::CancelTcpipForward { port_to_bind, .. } => {
+                self.remote_forwards.retain(|port| port != port_to_bind);
+            }
+            GlobalRequestKind::CancelStreamlocalForward { socket_path } => {
+                self.remote_socket_forwards.retain(|path| path != socket_path);
+            }
+            _ => {}
         }
         self.send(&Message::GlobalRequest(GlobalRequest { want_reply, request }))
     }
@@ -1413,9 +1438,22 @@ impl ClientConnector {
         )
     }
 
+    /// Asks the server to listen on its Unix socket `socket_path` and open a
+    /// `forwarded-streamlocal@openssh.com` channel for each connection (remote forwarding of a socket, as
+    /// `ssh -R /path/on/server:...`). [`Event::GlobalRequestResult`] follows, then an
+    /// [`Event::ForwardedStreamlocalOpened`] per connection.
+    pub fn streamlocal_forward(&mut self, socket_path: &str) -> ConnectorResult<()> {
+        self.global_request(
+            GlobalRequestKind::StreamlocalForward {
+                socket_path: socket_path.to_owned(),
+            },
+            true,
+        )
+    }
+
     fn handle_global_result(&mut self, success: bool, data: Vec<u8>) -> ConnectorResult<()> {
-        let port = match self.pending_global.pop_front() {
-            Some(PendingGlobal::Application(port)) => port,
+        let forward = match self.pending_global.pop_front() {
+            Some(PendingGlobal::Application(forward)) => forward,
             Some(PendingGlobal::HostKeysProve { known, to_prove }) => {
                 if success {
                     self.check_host_key_proofs(known, &to_prove, &data);
@@ -1424,13 +1462,17 @@ impl ClientConnector {
             }
             None => return Err(ConnectorError::protocol("global request answer without a request")),
         };
-        if success && let Some(port) = port {
-            let port = if port == 0 {
-                bound_port(&data).unwrap_or(0)
-            } else {
-                port
-            };
-            self.remote_forwards.push(port);
+        match forward {
+            Some(Forward::Port(port)) if success => {
+                let port = if port == 0 {
+                    bound_port(&data).unwrap_or(0)
+                } else {
+                    port
+                };
+                self.remote_forwards.push(port);
+            }
+            Some(Forward::Socket(path)) if success => self.remote_socket_forwards.push(path),
+            _ => {}
         }
         self.events.push_back(Event::GlobalRequestResult { success, data });
         Ok(())
@@ -1524,6 +1566,15 @@ impl ClientConnector {
                     originator_address,
                     originator_port,
                 })
+            }
+            ChannelType::ForwardedStreamlocal { socket_path } => {
+                if !self.remote_socket_forwards.contains(&socket_path) {
+                    return self.send(&refuse(
+                        ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
+                        "no forwarding was requested for this socket",
+                    ));
+                }
+                Box::new(move |channel| Event::ForwardedStreamlocalOpened { channel, socket_path })
             }
             ChannelType::X11 {
                 originator_address,

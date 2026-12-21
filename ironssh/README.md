@@ -15,7 +15,7 @@ keys held by an SSH agent), `password`, `keyboard-interactive` and Kerberos
 channels, `tcpip-forward` with the `forwarded-tcpip` channels the server opens, and host key rotation
 (`hostkeys-00@openssh.com`, keys proven before they are reported).
 `ironssh-tokio` is the async client on top: `Client::connect`, `exec` with standard output, standard error
-and exit status, any number of concurrent channels on one connection, local, remote and dynamic (SOCKS4/4a/5) port forwarding, local forwarding to a Unix socket on the server (`direct-streamlocal@openssh.com`), X11 forwarding (the real cookie kept local), shells on pseudo-terminals, and an SFTP client (`ironssh-sftp` holds the
+and exit status, any number of concurrent channels on one connection, local, remote and dynamic (SOCKS4/4a/5) port forwarding, forwarding to and from Unix sockets on the server (`direct-streamlocal` and `streamlocal-forward@openssh.com`), X11 forwarding (the real cookie kept local), shells on pseudo-terminals, and an SFTP client (`ironssh-sftp` holds the
 protocol). `ironssh_tokio::proxy` holds the building blocks of a filtering proxy: a relay that terminates both
 sides with credential injection, a filter trait over logins, channels, requests, data and SFTP operations,
 a declarative policy (`ProxyPolicy`: allow lists of channel types, commands, subsystems and forwarding

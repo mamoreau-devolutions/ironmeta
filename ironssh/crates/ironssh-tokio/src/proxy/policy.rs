@@ -20,9 +20,6 @@ const STEERING_REQUESTS: &[&str] = &[
     "eow@openssh.com",
 ];
 
-const STREAMLOCAL_FORWARD: &str = "streamlocal-forward@openssh.com";
-const CANCEL_STREAMLOCAL_FORWARD: &str = "cancel-streamlocal-forward@openssh.com";
-
 /// Global requests with no effect on the server; a policy never refuses them.
 const HARMLESS_GLOBAL_REQUESTS: &[&str] = &["keepalive@openssh.com", "no-more-sessions@openssh.com"];
 
@@ -299,13 +296,10 @@ impl ProxyPolicy {
                 .remote_forwarding
                 .allows(&format!("{address_to_bind}:{port_to_bind}")),
             GlobalRequestKind::CancelTcpipForward { .. } => true,
-            GlobalRequestKind::Other { name, data } if name == STREAMLOCAL_FORWARD => {
-                ironssh_pdu::ReadCursor::new(data)
-                    .read_utf8()
-                    .is_ok_and(|path| self.streamlocal.allows(path))
-            }
-            GlobalRequestKind::Other { name, .. } if name == CANCEL_STREAMLOCAL_FORWARD => true,
+            GlobalRequestKind::StreamlocalForward { socket_path } => self.streamlocal.allows(socket_path),
+            GlobalRequestKind::CancelStreamlocalForward { .. } => true,
             GlobalRequestKind::Other { name, .. } => self.other || HARMLESS_GLOBAL_REQUESTS.contains(&name.as_str()),
+            _ => self.other,
         }
     }
 }
@@ -764,9 +758,8 @@ mod tests {
         assert!(docker.allows_channel_open(&socket("/var/run/docker.sock")));
         assert!(!docker.allows_channel_open(&socket("/run/other.sock")));
         assert!(!policy.allows_channel_open(&socket("/var/run/docker.sock")));
-        let bind = |path: &str| GlobalRequestKind::Other {
-            name: STREAMLOCAL_FORWARD.to_owned(),
-            data: [&(path.len() as u32).to_be_bytes()[..], path.as_bytes()].concat(),
+        let bind = |path: &str| GlobalRequestKind::StreamlocalForward {
+            socket_path: path.to_owned(),
         };
         assert!(docker.allows_global_request(&bind("/var/run/docker.sock")));
         assert!(!docker.allows_global_request(&bind("/tmp/x")));
