@@ -24,7 +24,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-ironwmi-server = { workspace = true }
+ironwmi-server = { workspace = true, features = ["dcom"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 
 [lints]

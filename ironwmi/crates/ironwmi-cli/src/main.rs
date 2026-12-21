@@ -5,11 +5,11 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use ironwmi::connector::{NotificationQuery, PutInstance};
+use ironwmi::connector::{Login, NotificationQuery, PutInstance};
 use ironwmi::pdu::flags;
 use ironwmi::wmio::{CimValue, InstanceType};
-use ironwmi::wsman::{AssociationFilter, Instance, Value};
-use ironwmi::{AuthPackage, Credentials, KdcProxyConfig, WinRmClient, WinRmConnector, WmiClient};
+use ironwmi::wsman::{AssociationFilter, ClassSchema, Instance, MethodSchema, PropertySchema, Value};
+use ironwmi::{AuthPackage, Credentials, DcomClient, KdcProxyConfig, WinRmClient, WinRmConnector, WmiClient};
 
 const USAGE: &str = "\
 Usage: ironwmi <command> <host> [arguments] [options]
@@ -25,6 +25,8 @@ Commands:
   delete <path>                     delete the instance at a path
   associators <path>                print the instances associated with the instance at a path
   references <path>                 print the association instances that refer to the instance at a path
+  classes [superclass]              list the classes of the namespace (the subclasses of superclass); DCOM
+  class <name>                      print the properties and methods of a class
   identify                          ask a WinRM server what it is (WS-Management Identify); without -u,
                                     unauthenticated, which tells only the stack version
 
@@ -41,6 +43,7 @@ Options:
       --ca <file>            HTTPS: trust this CA certificate (PEM or DER)
       --insecure             HTTPS: accept any server certificate
       --count <n>            watch: stop after n events
+      --shallow              classes: only the immediate subclasses
       --timeout <seconds>    WinRM: the operation timeout the server applies (default 60)
       --assoc-class <class>  associators: only through this association class
       --result-class <class> associators, references: only results of this class
@@ -48,7 +51,7 @@ Options:
       --result-role <role>   associators: only results that play this role
   -v, --verbose              log protocol details (RUST_LOG also works)
 
-The host may carry a port (host:port) for the WinRM transports.
+The host may carry a port (host:port): the WinRM port, or over DCOM the endpoint mapper's (default 135).
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +79,8 @@ struct Args {
     /// identify without credentials.
     anonymous: bool,
     association: AssociationFilter,
+    /// classes: only the immediate subclasses.
+    shallow: bool,
     verbose: bool,
 }
 
@@ -94,6 +99,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut timeout = None;
     let mut association = AssociationFilter::default();
     let mut verbose = false;
+    let mut shallow = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -143,6 +149,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 );
             }
             "-v" | "--verbose" => verbose = true,
+            "--shallow" => shallow = true,
             "-h" | "--help" => return Err(String::new()),
             flag if flag.starts_with('-') && flag.len() > 1 => return Err(format!("unknown option {flag}")),
             _ => positional.push(arg),
@@ -184,6 +191,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         timeout,
         anonymous,
         association,
+        shallow,
         verbose,
     })
 }
@@ -304,6 +312,128 @@ fn print_instance(instance: &InstanceType) {
     );
     for (name, value) in instance.properties() {
         println!("  {name} = {}", show_cim(value));
+    }
+}
+
+/// The definition of a class read over DCOM, in the form WinRM gives it.
+fn class_schema(class: &ironwmi::wmio::ClassType) -> ClassSchema {
+    use ironwmi::wmio::{Property, find_qualifier};
+
+    let has = |qualifiers: &[ironwmi::wmio::Qualifier], name| {
+        find_qualifier(qualifiers, name).is_some_and(|q| q.value != CimValue::Boolean(false))
+    };
+    let schema = |property: &Property, input: bool, output: bool| {
+        // CIMTYPE is `ref:Class` for a typed reference, `object:Class` for an embedded instance.
+        let cim_type = find_qualifier(&property.qualifiers, "CIMTYPE").and_then(|q| match &q.value {
+            CimValue::String(text) => Some(text.clone()),
+            _ => None,
+        });
+        let class = cim_type
+            .as_deref()
+            .and_then(|t| t.split_once(':'))
+            .map(|(_, class)| class.to_owned());
+        PropertySchema {
+            name: property.name.clone(),
+            ty: property.cim_type,
+            embedded: cim_type.as_deref().is_some_and(|t| t.starts_with("object:")),
+            class,
+            key: has(&property.qualifiers, "key"),
+            input,
+            output,
+        }
+    };
+    /// The parameters of a method signature, in declaration order.
+    fn signature(block: Option<&ironwmi::wmio::ObjectBlock>) -> Vec<&Property> {
+        let mut properties: Vec<&Property> = block
+            .and_then(ironwmi::wmio::ObjectBlock::as_class)
+            .map(|c| c.current.class.properties.iter().collect())
+            .unwrap_or_default();
+        properties.sort_by_key(|p| p.declaration_order);
+        properties
+    }
+    let current = &class.current;
+    let methods = current
+        .methods
+        .iter()
+        .map(|method| {
+            let mut parameters: Vec<PropertySchema> = signature(method.input.as_ref())
+                .into_iter()
+                .map(|p| schema(p, true, false))
+                .collect();
+            let mut return_type = None;
+            for property in signature(method.output.as_ref()) {
+                if property.name.eq_ignore_ascii_case("ReturnValue") {
+                    return_type = Some(property.cim_type);
+                } else if let Some(both) = parameters
+                    .iter_mut()
+                    .find(|p| p.name.eq_ignore_ascii_case(&property.name))
+                {
+                    both.output = true;
+                } else {
+                    parameters.push(schema(property, false, true));
+                }
+            }
+            MethodSchema {
+                name: method.name.clone(),
+                return_type,
+                parameters,
+                is_static: has(&method.qualifiers, "static"),
+            }
+        })
+        .collect();
+    let mut properties: Vec<&Property> = current.class.properties.iter().collect();
+    properties.sort_by_key(|p| p.name.to_ascii_lowercase());
+    ClassSchema {
+        name: class.name().unwrap_or_default().to_owned(),
+        superclass: current.class.derivation.first().cloned(),
+        properties: properties.into_iter().map(|p| schema(p, false, false)).collect(),
+        methods,
+    }
+}
+
+/// The type of a property or parameter as MOF writes it: `uint32`, `string[]`, `Win32_Process ref`, or the
+/// class of an embedded instance (an `object` over DCOM, a `string` with `EmbeddedInstance` over WinRM).
+fn type_text(property: &PropertySchema) -> String {
+    use ironwmi::wmio::CimBaseType;
+
+    let ty = property.ty;
+    let base = match (ty.base, property.class.as_deref()) {
+        (CimBaseType::Reference, Some(class)) => format!("{class} ref"),
+        (CimBaseType::Object, Some(class)) => class.to_owned(),
+        (_, Some(class)) if property.embedded => class.to_owned(),
+        (base, _) => format!("{base:?}").to_ascii_lowercase(),
+    };
+    if ty.array { format!("{base}[]") } else { base }
+}
+
+fn print_schema(schema: &ClassSchema) {
+    match &schema.superclass {
+        Some(superclass) => println!("class {} : {superclass}", schema.name),
+        None => println!("class {}", schema.name),
+    }
+    for property in &schema.properties {
+        let key = if property.key { "[key] " } else { "" };
+        println!("  {key}{} {}", type_text(property), property.name);
+    }
+    for method in &schema.methods {
+        let parameters: Vec<String> = method
+            .parameters
+            .iter()
+            .map(|p| {
+                let direction = match (p.input, p.output) {
+                    (true, true) => "[in, out] ",
+                    (false, true) => "[out] ",
+                    _ => "[in] ",
+                };
+                format!("{direction}{} {}", type_text(p), p.name)
+            })
+            .collect();
+        let returns = method.return_type.map_or_else(
+            || "void".to_owned(),
+            |ty| format!("{:?}{}", ty.base, if ty.array { "[]" } else { "" }).to_ascii_lowercase(),
+        );
+        let modifier = if method.is_static { "static " } else { "" };
+        println!("  {modifier}{returns} {}({})", method.name, parameters.join(", "));
     }
 }
 
@@ -481,9 +611,23 @@ async fn connect(args: &Args) -> Result<Client, Box<dyn std::error::Error>> {
         ..KdcProxyConfig::default()
     };
     let mut client = match args.transport {
-        Transport::Dcom => Client::Dcom(Box::new(
-            WmiClient::connect_with_kdc_proxy(&args.host, credentials, &args.namespace, kdc_proxy).await?,
-        )),
+        Transport::Dcom => {
+            // host:port names the endpoint mapper's port (default 135).
+            let (host, port) = match args.host.rsplit_once(':') {
+                Some((host, port)) if !host.contains(':') => (
+                    host,
+                    Some(port.parse::<u16>().map_err(|_| format!("bad port in {}", args.host))?),
+                ),
+                _ => (args.host.as_str(), None),
+            };
+            let mut dcom = DcomClient::new(host, credentials).with_network_client(kdc_proxy.network_client());
+            if let Some(port) = port {
+                dcom = dcom.with_resolver_port(port);
+            }
+            Client::Dcom(Box::new(
+                WmiClient::connect_with(dcom, Login::new(&args.namespace)).await?,
+            ))
+        }
         Transport::WinRm | Transport::Https | Transport::CredSsp => {
             let connector = match args.transport {
                 Transport::Https => {
@@ -513,7 +657,18 @@ fn argument<'a>(args: &'a Args, index: usize, what: &str) -> Result<&'a str, Str
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if !matches!(
         args.command.as_str(),
-        "query" | "get" | "call" | "watch" | "associators" | "references" | "identify" | "create" | "set" | "delete"
+        "query"
+            | "get"
+            | "call"
+            | "watch"
+            | "associators"
+            | "references"
+            | "identify"
+            | "create"
+            | "set"
+            | "delete"
+            | "classes"
+            | "class"
     ) {
         return Err(format!("unknown command {}", args.command).into());
     }
@@ -704,6 +859,32 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             }
             println!("deleted");
         }
+        ("classes", Client::Dcom(client)) => {
+            let mut request = ironwmi::connector::ClassEnum::new(args.rest.first().map_or("", String::as_str));
+            if args.shallow {
+                request.flags |= flags::SHALLOW;
+            }
+            let mut results = client.class_enum(&request, 64).await?;
+            let mut names = Vec::new();
+            while let Some(page) = results.next_page().await? {
+                names.extend(
+                    page.objects
+                        .iter()
+                        .filter_map(|unit| unit.object.as_class()?.name().map(str::to_owned)),
+                );
+            }
+            names.sort_by_key(|name| name.to_ascii_lowercase());
+            for name in names {
+                println!("{name}");
+            }
+        }
+        ("classes", Client::WinRm(_)) => {
+            return Err("classes needs DCOM: WS-Management does not enumerate WMI classes".into());
+        }
+        ("class", Client::Dcom(client)) => {
+            print_schema(&class_schema(&client.get_class(argument(&args, 0, "a class")?).await?));
+        }
+        ("class", Client::WinRm(client)) => print_schema(&client.class_schema(argument(&args, 0, "a class")?).await?),
         ("identify", Client::WinRm(client)) => print_identity(&client.identify().await?),
         ("identify", Client::Dcom(_)) => unreachable!("identify uses WinRM"),
         _ => unreachable!("checked above"),

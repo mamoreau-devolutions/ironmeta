@@ -14,6 +14,8 @@ ironwmi create server.example.com Win32_Environment Name=Example "UserName=<SYST
 ironwmi set server.example.com 'Win32_Environment.Name="Example",UserName="<SYSTEM>"' VariableValue=2 -u 'EXAMPLE\alice'
 ironwmi delete server.example.com 'Win32_Environment.Name="Example",UserName="<SYSTEM>"' -u 'EXAMPLE\alice'
 ironwmi identify server.example.com
+ironwmi classes server.example.com CIM_LogicalDisk --shallow -u 'EXAMPLE\alice'
+ironwmi class server.example.com Win32_Process -u 'EXAMPLE\alice' -t winrm
 ironwmi query server.example.com "SELECT * FROM Win32_Bios" -u alice@EXAMPLE.COM --auth kerberos -t winrm --kdc https://gateway.example.com/KdcProxy --kdc-ca ca.pem
 ironwmi associators server.example.com 'Win32_Service.Name="Winmgmt"' --assoc-class Win32_DependentService --role Dependent -u 'EXAMPLE\alice' -t winrm
 ```
@@ -27,9 +29,15 @@ instances are headed by the object path built from the key properties of their c
 as `winrm set` does. `associators` and `references` run `ASSOCIATORS OF` / `REFERENCES OF` over DCOM and the WS-Management
 association filter over WinRM.
 
+`class` prints the properties (keys marked) and method signatures of a class, the same over DCOM and WinRM;
+`classes` lists the classes of the namespace, or the subclasses of one (`--shallow`: only the immediate
+ones), over DCOM only, as WS-Management does not enumerate WMI classes. Over DCOM, `host:port` names the
+endpoint mapper's port.
+
 `--kdc` takes a KDC proxy URL ([MS-KKDCP]) as well as `tcp://` / `udp://`, over DCOM and WinRM;
 `--kdc-ca` is the CA its certificate is trusted through (over `-t https`, `--ca` serves when it is not given).
 
 [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
 
-The tests run the binary against [ironwmi-server](../ironwmi-server), without Windows.
+The tests run the binary against [ironwmi-server](../ironwmi-server) (WinRM, and DCOM for the class
+commands), without Windows.

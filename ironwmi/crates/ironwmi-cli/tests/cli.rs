@@ -14,6 +14,12 @@ const PROCESS_CLASS: &str = r#"<CLASS NAME="Win32_Process">
 </CLASS>"#;
 
 async fn server() -> WinRmServer {
+    WinRmServer::start(ServerConfig::with_user("alice", "s3cret!"), repository())
+        .await
+        .unwrap()
+}
+
+fn repository() -> Repository {
     let mut repository = Repository::new();
     repository.add_class("root\\cimv2", PROCESS_CLASS).unwrap();
     for (name, handle) in [("System", "4"), ("cmd.exe", "100")] {
@@ -57,21 +63,24 @@ async fn server() -> WinRmServer {
             )])
         }),
     );
-    WinRmServer::start(ServerConfig::with_user("alice", "s3cret!"), repository)
-        .await
-        .unwrap()
+    repository
 }
 
 /// Runs `ironwmi` with `args` against `server`; returns the exit status success and the standard output.
 async fn ironwmi(server: &WinRmServer, args: &[&str]) -> (bool, String) {
-    let host = server.address().to_string();
+    run(server.address(), &["-t", "winrm"], args).await
+}
+
+/// Runs `ironwmi` with `args` and `options` against `address`, as alice.
+async fn run(address: std::net::SocketAddr, options: &[&str], args: &[&str]) -> (bool, String) {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ironwmi"));
     // <command> <host> [arguments]
     command
         .args(args.first())
-        .arg(&host)
+        .arg(address.to_string())
         .args(args.iter().skip(1))
-        .args(["-t", "winrm", "-u", "alice"])
+        .args(options)
+        .args(["-u", "alice"])
         .env("IRONWMI_PASSWORD", "s3cret!");
     let output = tokio::task::spawn_blocking(move || command.output())
         .await
@@ -214,4 +223,46 @@ async fn wrong_password_fails() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("401"));
+}
+
+/// `class` over WinRM and DCOM, `classes` over DCOM (`host:port` is the endpoint mapper's port).
+#[tokio::test(flavor = "multi_thread")]
+async fn classes() {
+    let server = server().await;
+    let (ok, out) = ironwmi(&server, &["class", "Win32_Process"]).await;
+    assert!(ok, "{out}");
+    assert!(out.starts_with("class Win32_Process\n"), "{out}");
+    assert!(out.contains("  [key] string Handle\n"), "{out}");
+    assert!(out.contains("  uint32 SetPriority([in] sint32 Priority)\n"), "{out}");
+    let (ok, _) = ironwmi(&server, &["classes"]).await;
+    assert!(!ok, "WS-Management does not enumerate classes");
+
+    let mut repository = repository();
+    repository
+        .add_class(
+            "root\\cimv2",
+            r#"<CLASS NAME="Test_Process" SUPERCLASS="Win32_Process"><PROPERTY NAME="Extra" TYPE="uint32"></PROPERTY></CLASS>"#,
+        )
+        .unwrap();
+    let dcom = ironwmi_server::dcom::WmiDcomServer::start(ServerConfig::with_user("alice", "s3cret!"), repository)
+        .await
+        .unwrap();
+    let options = ["-t", "dcom", "--auth", "ntlm"];
+    let (ok, out) = run(dcom.address(), &options, &["classes"]).await;
+    assert!(ok, "{out}");
+    let names: Vec<&str> = out.lines().collect();
+    assert!(
+        names.contains(&"Win32_Process") && names.contains(&"Test_Process"),
+        "{out}"
+    );
+    let (ok, out) = run(dcom.address(), &options, &["classes", "Win32_Process", "--shallow"]).await;
+    assert!(ok && out == "Test_Process\n", "{out}");
+    let (ok, out) = run(dcom.address(), &options, &["class", "Test_Process"]).await;
+    assert!(ok, "{out}");
+    assert!(out.starts_with("class Test_Process : Win32_Process\n"), "{out}");
+    assert!(
+        out.contains("  uint32 Extra\n") && out.contains("  [key] string Handle\n"),
+        "{out}"
+    );
+    assert!(out.contains("  uint32 SetPriority([in] sint32 Priority)\n"), "{out}");
 }

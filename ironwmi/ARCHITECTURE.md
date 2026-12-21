@@ -207,7 +207,8 @@ positions in that list. `PutClass` turns the WMIO class back into CIM-XML (types
 references and embedded objects, method parameters with `In` / `Out`) for `Repository::add_class`, and
 `DeleteClass` removes the class, its subclasses and their instances. `CreateClassEnum` and `CreateInstanceEnum`
 are deep unless `WBEM_FLAG_SHALLOW`, and queries select the instances of subclasses, as WMI does; classes carry
-their `__DERIVATION`. Every `IWbemServices` also implements `IWbemRefreshingServices`: the classes the
+their `__DERIVATION` and, over DCOM, the properties and methods they inherit (flagged inherited, with their
+class of origin, the parent part holding the superclass), as Windows encodes them. Every `IWbemServices` also implements `IWbemRefreshingServices`: the classes the
 repository defines are refreshed by one `IWbemRemoteRefresher` per refresher id (exported again for each answer,
 so that releasing one reference keeps the others), and the others are `WBEM_REFRESH_TYPE_NON_HIPERF`.
 

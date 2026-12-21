@@ -1689,13 +1689,84 @@ fn ancestors(repository: &Repository, namespace: &str, schema: &ClassSchema) -> 
     chain
 }
 
-/// [`class_from_schema`] with the derivation of the class in `namespace`: the superclasses it defines, then
-/// the declared superclass if it defines none.
+/// [`class_from_schema`] with the derivation of the class in `namespace` (the superclasses it defines, then
+/// the declared superclass if it defines none) and, as [MS-WMIO] encodes a class, the properties and methods
+/// it inherits from them, root class first; the parent part is the superclass.
 fn class_with_ancestors(repository: &Repository, namespace: &str, schema: &ClassSchema) -> ClassType {
     let mut class = class_from_schema(schema);
     let chain = ancestors(repository, namespace, schema);
-    if !chain.is_empty() {
-        class.current.class.derivation = chain;
+    if chain.is_empty() {
+        return class;
+    }
+    let depth = u32::try_from(chain.len()).unwrap_or(u32::MAX);
+    let own = std::mem::take(&mut class.current.class.properties);
+    let mut own_methods = std::mem::take(&mut class.current.methods);
+    let mut properties: Vec<Property> = Vec::new();
+    let mut methods: Vec<Method> = Vec::new();
+    // ClassOfOrigin counts from the root class (0); the class itself is the length of the derivation.
+    for (origin, name) in (0..depth).zip(chain.iter().rev()) {
+        let Some(ancestor) = repository.class(namespace, name).and_then(schema_of) else {
+            continue;
+        };
+        let ancestor = class_from_schema(&ancestor);
+        for mut property in ancestor.current.class.properties {
+            if !properties.iter().any(|p| p.name.eq_ignore_ascii_case(&property.name)) {
+                property.inherited = true;
+                property.class_of_origin = origin;
+                properties.push(property);
+            }
+        }
+        for mut method in ancestor.current.methods {
+            if let Some(existing) = methods.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&method.name)) {
+                method.origin = existing.origin;
+                *existing = method;
+            } else {
+                method.origin = origin;
+                methods.push(method);
+            }
+        }
+    }
+    let mut own: Vec<Property> = own;
+    own.sort_by_key(|p| p.declaration_order);
+    for mut property in own {
+        property.class_of_origin = depth;
+        match properties
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&property.name))
+        {
+            // A redeclared property keeps its origin and stays inherited.
+            Some(existing) => {
+                property.inherited = existing.inherited;
+                property.class_of_origin = existing.class_of_origin;
+                *existing = property;
+            }
+            None => properties.push(property),
+        }
+    }
+    for method in &mut own_methods {
+        method.origin = depth;
+    }
+    for method in own_methods {
+        match methods.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&method.name)) {
+            Some(existing) => {
+                let origin = existing.origin;
+                *existing = Method { origin, ..method };
+            }
+            None => methods.push(method),
+        }
+    }
+    // Declaration order follows the derivation: the root class's properties first.
+    properties.sort_by_key(|p| p.class_of_origin);
+    for (order, property) in properties.iter_mut().enumerate() {
+        property.declaration_order = u16::try_from(order).unwrap_or(u16::MAX);
+    }
+    class.current.class.properties = properties;
+    class.current.class.sort_properties();
+    class.current.class.derivation = chain;
+    class.current.methods = methods;
+    let superclass = class.current.class.derivation[0].clone();
+    if let Some(parent) = repository.class(namespace, &superclass).and_then(schema_of) {
+        class.parent = class_with_ancestors(repository, namespace, &parent).current;
     }
     class
 }
