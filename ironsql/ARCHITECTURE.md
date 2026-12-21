@@ -139,7 +139,7 @@ parameters carry no key in their crypto metadata, and `decrypt_return_value` tak
   the handles, which the server releases.
 - MARS: after the login, the transport (TLS or not) moves under `mars::Mux`. A reader task dispatches received
   SMP packets to per-session queues; sessions queue their packets to a writer task, which flushes the transport
-  once its queue is empty. Each session is an `SmpStream` (`AsyncRead`/`AsyncWrite`) under its own `PacketIo`, so
+  after each one, so that each SMP packet is one TLS record. Each session is an `SmpStream` (`AsyncRead`/`AsyncWrite`) under its own `PacketIo`, so
   each `Client` session keeps the ordinary TDS framing; a full send window parks the writer until an ACK or DATA
   widens it. Sessions share the transaction descriptor. The connection lives while any session or handle does.
 - SPNs: for SSPI logins without an explicit SPN, the driver resolves the canonical host name
@@ -181,9 +181,9 @@ parameters carry no key in their crypto metadata, and `decrypt_return_value` tak
 - MARS without tasks: `mars::Mux` keeps the transport, the sessions' receive queues and the bytes queued to send
   in an `Rc<RefCell<..>>`. Polling any session writes what is queued, reads what has arrived and dispatches it,
   waking the sessions it concerns; the transport's waker is the last poller's. A session that gets its bytes,
-  or ends, wakes the others so that one of them keeps watching the transport. Writers wait on the send window
-  and on 128 KiB queued. A session's FIN goes out with the next bytes any session moves; the last session to
-  close closes the transport.
+  or ends, wakes the others so that one of them keeps watching the transport. Packets go out one per write,
+  each flushed before the next (one per TLS record). Writers wait on the send window and on 128 KiB queued. A
+  session's FIN goes out with the next bytes any session moves; the last session to close closes the transport.
 
 ## ironsql-web
 

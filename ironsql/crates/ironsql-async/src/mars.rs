@@ -43,8 +43,8 @@ struct State {
     next_id: u16,
     /// The packet being received: its header, then its data.
     incoming: Vec<u8>,
-    /// Packets queued for the transport, and how much of them was written.
-    outgoing: Vec<u8>,
+    /// Packets queued for the transport, and how much of the front one was written.
+    outgoing: VecDeque<Vec<u8>>,
     written: usize,
     /// The transport has bytes written but not flushed.
     unflushed: bool,
@@ -79,31 +79,41 @@ impl State {
     fn queue(&mut self, header: &SmpHeader, data: &[u8]) {
         let mut buf = WriteBuf::with_capacity(HEADER_SIZE + data.len());
         header.encode_with_data(&mut buf, data);
-        self.outgoing.extend_from_slice(buf.as_slice());
+        self.outgoing.push_back(buf.into_inner());
     }
 
-    /// Writes what is queued and flushes; `Ready` once all of it went out.
+    /// Bytes queued and not written yet.
+    fn queued(&self) -> usize {
+        self.outgoing.iter().map(Vec::len).sum::<usize>() - self.written
+    }
+
+    /// Writes what is queued, one packet at a time, each flushed before the next: SQL Server reads one packet
+    /// per TLS record, and a flushed TLS stream takes the next packet whole. `Ready` once all of it went out.
     fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.written < self.outgoing.len() {
-            match Pin::new(&mut self.transport).poll_write(cx, &self.outgoing[self.written..]) {
+        loop {
+            if self.unflushed {
+                match Pin::new(&mut self.transport).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => self.unflushed = false,
+                    other => return other,
+                }
+            }
+            let Some(packet) = self.outgoing.front() else {
+                return Poll::Ready(Ok(()));
+            };
+            match Pin::new(&mut self.transport).poll_write(cx, &packet[self.written..]) {
                 Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Poll::Ready(Ok(n)) => {
                     self.written += n;
                     self.unflushed = true;
+                    if self.written == packet.len() {
+                        self.outgoing.pop_front();
+                        self.written = 0;
+                    }
                 }
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending => return Poll::Pending,
             }
         }
-        self.outgoing.clear();
-        self.written = 0;
-        if self.unflushed {
-            match Pin::new(&mut self.transport).poll_flush(cx) {
-                Poll::Ready(Ok(())) => self.unflushed = false,
-                other => return other,
-            }
-        }
-        Poll::Ready(Ok(()))
     }
 
     /// Reads the packets that arrived and queues them for their sessions, until the transport has no more.
@@ -207,7 +217,7 @@ impl Mux {
             endpoints: HashMap::new(),
             next_id: 0,
             incoming: Vec::with_capacity(HEADER_SIZE),
-            outgoing: Vec::new(),
+            outgoing: VecDeque::new(),
             written: 0,
             unflushed: false,
             error: None,
@@ -344,7 +354,7 @@ impl AsyncWrite for SmpStream {
         if let Some(error) = state.pump(cx) {
             return Poll::Ready(Err(error));
         }
-        let queued = state.outgoing.len() - state.written;
+        let queued = state.queued();
         let Some(endpoint) = state.endpoints.get_mut(&this.id) else {
             return Poll::Ready(Err(io::Error::new(io::ErrorKind::NotConnected, "MARS session closed")));
         };

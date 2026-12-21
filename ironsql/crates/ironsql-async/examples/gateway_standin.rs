@@ -26,6 +26,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ironsql_server::pdu::types::SqlValue;
@@ -235,16 +236,19 @@ where
     U: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut up_reader, mut up_writer) = tokio::io::split(upstream);
+    // Bytes relayed each way, for the log line that says how the connection ended.
+    let (to_page, to_server) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let downstream = async {
         let mut buffer = vec![0; 16 * 1024];
         loop {
             let n = up_reader.read(&mut buffer).await.map_err(side("server read"))?;
+            to_page.fetch_add(n, Ordering::Relaxed);
             if n == 0 {
                 writer
                     .write_all(&frame(OP_CLOSE, &1000u16.to_be_bytes()))
                     .await
                     .map_err(side("WebSocket write"))?;
-                return io::Result::Ok(());
+                return io::Result::Ok("the server closed");
             }
             for piece in buffer[..n].chunks(CHUNK) {
                 writer
@@ -258,18 +262,36 @@ where
         loop {
             let (opcode, payload) = read_frame(&mut reader).await.map_err(side("WebSocket read"))?;
             match opcode {
-                OP_BINARY | OP_CONTINUATION => up_writer.write_all(&payload).await.map_err(side("server write"))?,
+                OP_BINARY | OP_CONTINUATION => {
+                    to_server.fetch_add(payload.len(), Ordering::Relaxed);
+                    // SQL Server reads one TDS packet per TLS record (on /jet/fwd/tls the TLS is ours): a page
+                    // sends one packet per message, written whole and flushed before the next, so that TLS
+                    // under backpressure never takes part of one and puts the rest in the next record.
+                    up_writer.write_all(&payload).await.map_err(side("server write"))?;
+                    up_writer.flush().await.map_err(side("server write"))?;
+                }
                 OP_CLOSE => {
                     up_writer.shutdown().await.map_err(side("server write"))?;
-                    return io::Result::Ok(());
+                    return io::Result::Ok("the page closed");
                 }
                 _ => {}
             }
         }
     };
-    tokio::select! {
+    let ended = tokio::select! {
         result = downstream => result,
         result = upstream => result,
+    };
+    let (to_page, to_server) = (to_page.into_inner(), to_server.into_inner());
+    match ended {
+        Ok(how) => {
+            eprintln!("gateway: {how} ({to_server} bytes to the server, {to_page} to the page)");
+            Ok(())
+        }
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("{error} ({to_server} bytes to the server, {to_page} to the page)"),
+        )),
     }
 }
 

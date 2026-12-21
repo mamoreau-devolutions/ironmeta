@@ -205,8 +205,9 @@ async fn write_loop(
     shared: Arc<Shared>,
 ) {
     while let Some(packet) = queued.recv().await {
+        // One SMP packet per TLS record, as SQL Server reads them: flushed before the next one is written.
         let mut result = write.write_all(&packet).await;
-        if result.is_ok() && queued.is_empty() {
+        if result.is_ok() {
             result = write.flush().await;
         }
         if let Err(error) = result {
@@ -316,7 +317,7 @@ impl AsyncWrite for SmpStream {
         Poll::Ready(Ok(buf.len()))
     }
 
-    /// Packets are handed to the writer task, which flushes the transport once it has sent them all.
+    /// Packets are handed to the writer task, which flushes the transport after each one (one packet per TLS record).
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }

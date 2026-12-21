@@ -250,15 +250,16 @@ impl PacketWriter {
     }
 }
 
-/// Writes packets one at a time (a TLS record never spans two packets), then flushes.
+/// Writes packets one at a time, each flushed before the next: a TLS record holds exactly one packet (SQL Server
+/// ends a session whose records split or join packets, and under backpressure TLS may take only part of a write).
 async fn write_packets<W: AsyncWrite + Unpin>(writer: &mut W, mut packets: &[u8]) -> Result<()> {
     while packets.len() >= HEADER_SIZE {
         let len = usize::from(u16::from_be_bytes([packets[2], packets[3]])).clamp(HEADER_SIZE, packets.len());
         let (packet, rest) = packets.split_at(len);
         writer.write_all(packet).await?;
+        writer.flush().await?;
         packets = rest;
     }
-    writer.flush().await?;
     Ok(())
 }
 

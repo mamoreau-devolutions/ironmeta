@@ -133,18 +133,27 @@ impl PacketIo {
             buf.write_slice(chunk);
             self.packet_id = self.packet_id.wrapping_add(1);
         }
-        let mut packets = buf.as_slice();
+        self.write_packets(buf.as_slice()).await
+    }
+
+    /// Writes framed packets, each flushed before the next.
+    ///
+    /// SQL Server reads one TDS packet per TLS record: a record that holds part of a packet, or two packets, ends
+    /// the session (error 4014, input error 50). TLS cuts a record per write, but under backpressure it may take
+    /// only part of a write, and the rest of the packet would go in the next record. Flushing after each packet
+    /// empties its buffer, so that the next packet (at most 16 KiB under TLS) is taken whole.
+    async fn write_packets(&mut self, mut packets: &[u8]) -> Result<()> {
         while packets.len() >= HEADER_SIZE {
             let len = usize::from(u16::from_be_bytes([packets[2], packets[3]])).clamp(HEADER_SIZE, packets.len());
             let (packet, rest) = packets.split_at(len);
             self.transport.write_all(packet).await?;
+            self.transport.flush().await?;
             packets = rest;
         }
-        self.transport.flush().await?;
         Ok(())
     }
 
-    /// Sends a whole message, each packet written on its own (SQL Server decrypts TLS records packet by packet).
+    /// Sends a whole message, one packet per write ([`Self::write_packets`]).
     pub(crate) async fn send(&mut self, ty: PacketType, payload: &[u8], first_status: PacketStatus) -> Result<()> {
         let mut buf = WriteBuf::with_capacity(payload.len() + HEADER_SIZE * (payload.len() / 512 + 1));
         write_message(
@@ -155,15 +164,7 @@ impl PacketIo {
             first_status,
             &mut self.packet_id,
         );
-        let mut packets = buf.as_slice();
-        while packets.len() >= HEADER_SIZE {
-            let len = usize::from(u16::from_be_bytes([packets[2], packets[3]])).clamp(HEADER_SIZE, packets.len());
-            let (packet, rest) = packets.split_at(len);
-            self.transport.write_all(packet).await?;
-            packets = rest;
-        }
-        self.transport.flush().await?;
-        Ok(())
+        self.write_packets(buf.as_slice()).await
     }
 
     /// Reads one packet, appends its payload to `dst` and returns its header.

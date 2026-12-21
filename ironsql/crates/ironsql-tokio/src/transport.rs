@@ -196,10 +196,12 @@ impl PacketIo {
         self.write_packets(buf.as_slice()).await
     }
 
-    /// Writes framed packets one at a time.
+    /// Writes framed packets, each flushed before the next.
     ///
-    /// SQL Server decrypts TLS records packet by packet: each TDS packet must be its own TLS record, so packets
-    /// are never written together.
+    /// SQL Server reads one TDS packet per TLS record: a record that holds part of a packet, or two packets, ends
+    /// the session (error 4014, input error 50). TLS cuts a record per write, but under backpressure it may take
+    /// only part of a write, and the rest of the packet would go in the next record. Flushing after each packet
+    /// empties its buffer, so that the next packet (at most 16 KiB under TLS) is taken whole.
     async fn write_packets(&mut self, mut packets: &[u8]) -> Result<()> {
         while !packets.is_empty() {
             let len = packets
@@ -209,9 +211,9 @@ impl PacketIo {
                 .ok_or_else(|| Error::Protocol(String::from("malformed outgoing packet")))?;
             let (packet, rest) = packets.split_at(len);
             self.transport.write_all(packet).await?;
+            self.transport.flush().await?;
             packets = rest;
         }
-        self.transport.flush().await?;
         Ok(())
     }
 
