@@ -133,6 +133,43 @@ impl WinRmProxy {
     }
 }
 
+/// The proxy without a listener: it serves connections the caller accepted, on any Tokio byte stream, such
+/// as the WebSocket of a client that Devolutions Gateway hands over (see [`ironwmi_server::compat`] to adapt
+/// a `futures` stream).
+#[derive(Clone)]
+pub struct ProxyHandler {
+    config: Arc<ServerConfig>,
+    service: Arc<ProxyService>,
+}
+
+impl core::fmt::Debug for ProxyHandler {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProxyHandler").finish_non_exhaustive()
+    }
+}
+
+impl ProxyHandler {
+    /// A proxy accepting the accounts of `config`, forwarding to `upstream` what `policy` allows.
+    pub fn new(config: ServerConfig, upstream: impl Upstream, policy: impl Policy) -> Self {
+        Self {
+            config: Arc::new(config),
+            service: Arc::new(ProxyService {
+                upstream: Arc::new(upstream),
+                policy: Arc::new(policy),
+            }),
+        }
+    }
+
+    /// Serves one client connection on `stream` until the client closes it. `channel_bindings`: as
+    /// [`ironwmi_server::serve_connection`] says (None over plain HTTP, the gateway's case).
+    pub async fn serve<S>(&self, stream: S, channel_bindings: Option<&[u8]>) -> io::Result<()>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    {
+        ironwmi_server::serve_connection(stream, &self.config, self.service.as_ref(), channel_bindings).await
+    }
+}
+
 struct ProxyService {
     upstream: Arc<dyn Upstream>,
     policy: Arc<dyn Policy>,

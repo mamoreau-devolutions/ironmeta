@@ -223,6 +223,32 @@ impl Drop for WinRmServer {
     }
 }
 
+/// Serves one WinRM connection on `stream`, any Tokio byte stream: a WebSocket that Devolutions Gateway
+/// hands over, a TLS stream the caller accepted, an in-memory pipe. Returns when the client closes the
+/// connection (or stays idle past [`ServerConfig::idle_timeout`]).
+///
+/// `channel_bindings`: the `SEC_CHANNEL_BINDINGS` of the certificate when `stream` is TLS that the client
+/// sees (see [`tls_channel_bindings`]); messages are then not encrypted. `None` over plain HTTP, where
+/// messages are, and over a gateway's `/jet/fwd/tls`, where TLS ends at the gateway (so there is no
+/// HTTPS on this side: the client must use HTTP and message encryption, which `/jet/fwd/tcp` gives).
+pub async fn serve_connection<S>(
+    mut stream: S,
+    config: &ServerConfig,
+    service: &dyn Service,
+    channel_bindings: Option<&[u8]>,
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    http::connection(&mut stream, config, service, channel_bindings).await
+}
+
+/// The `SEC_CHANNEL_BINDINGS` that clients send for the certificate `der` over TLS, for
+/// [`serve_connection`] on a TLS stream.
+pub fn tls_channel_bindings(der: &[u8]) -> Vec<u8> {
+    channel_bindings(der)
+}
+
 /// The `SEC_CHANNEL_BINDINGS` of `tls-server-end-point` ([RFC 5929] 4) for the certificate `der`: the hash of
 /// its signature algorithm, SHA-256 for MD5, SHA-1 and SHA-256.
 ///

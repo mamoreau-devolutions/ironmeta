@@ -175,6 +175,30 @@ server certificate, so the NTLM check of the client's channel binding hash is te
 The HTTP and authentication layer answers through a `Service` / `Session` pair: the repository's `Responder` is
 one session per connection, and `WinRmServer::bind_service` puts anything else behind the same layer.
 
+## Gateway and browser
+
+WinRM is the browser path ([docs/gateway-and-wasm.md](../docs/gateway-and-wasm.md)): a WebSocket to the
+gateway's `/jet/fwd/tcp/{id}` (port 5985: HTTP with WinRM message encryption) or `/jet/fwd/tls/{id}` (port
+5986: the gateway does TLS, so the client speaks plain HTTP without message encryption and without channel
+bindings).
+
+- `ironwmi-winrm` is a second WinRM client, generic over a `futures` `AsyncRead + AsyncWrite` stream that the
+  caller opens. Nothing in it spawns, sleeps or blocks; timeouts and reconnection are the caller's. Its
+  authentication drives sspi-rs's generator itself and sends each KDC request through a `KdcSender` that may
+  await (`fetch` in a browser; `Blocking` wraps a native `NetworkClient`). Its `websocket` module frames a
+  byte stream in binary WebSocket messages as the gateway does (pings answered, Close as EOF), with client
+  and server handshakes, for native clients and for a gateway stand-in.
+- `ironwmi-web` (wasm-bindgen) opens the WebSocket with `gloo-net`, whose stream implements the `futures`
+  traits, and runs `ironwmi-winrm` over it. Kerberos goes only through a KDC proxy (the gateway's
+  `/jet/KdcProxy/{token}`); `tcp://`/`udp://` KDC URLs are refused. It enables getrandom's `wasm_js`
+  backends for sspi-rs and picky; the wasm tree has no aws-lc-rs, ring or Tokio (ironwmi-tokio stays out).
+- `ironwmi_server::JetForwarder` stands in for `/jet/fwd/tcp` in tests: it checks the token before the
+  upgrade, dials the target and copies bytes both ways.
+
+`ironwmi-tokio`'s `WinRmClient` keeps TLS, CredSSP, timeouts and reconnection on Tokio; moving its HTTP and
+authentication onto `ironwmi-winrm` is the next step, so that both share one implementation. DCOM from the
+browser follows ironmsrpc (`ironmsrpc-async`, `ironmsrpc-web`).
+
 ## Proxy
 
 WinRM protects its messages (message encryption over HTTP, TLS over HTTPS), so a proxy that inspects requests
@@ -197,6 +221,10 @@ sees the stubs in the clear (ironmsrpc-proxy's terminate-and-reoriginate mode): 
 opnum and the request stub it reads the login namespace, the WQL text, the object path and method name, or the
 class of an enumeration or of the object put. A DCOM proxy also has to follow activation and OXID resolution
 across connections, which belongs to ironmsrpc.
+
+`ProxyHandler` is the proxy without a listener: `serve(stream)` takes any Tokio byte stream, such as the
+WebSocket of a client that Devolutions Gateway accepted (`ironwmi_server::compat::FuturesIo` adapts a
+`futures` stream), as `ironwmi_server::serve_connection` does for any `Service`.
 
 Client-side authentication is ironwmi-server's NTLM acceptor; Kerberos and HTTPS on the client side would come
 with a production acceptor.

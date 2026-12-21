@@ -28,7 +28,7 @@ impl HttpRequest {
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 16 * 1024 * 1024;
 
-trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for S {}
 
 async fn read_request(stream: &mut impl Stream, buffer: &mut Vec<u8>) -> std::io::Result<Option<HttpRequest>> {
@@ -127,7 +127,7 @@ pub(crate) async fn serve(
 }
 
 /// `bindings`: over HTTPS, the channel bindings of the certificate; messages are then not encrypted.
-async fn connection(
+pub(crate) async fn connection(
     stream: &mut impl Stream,
     config: &ServerConfig,
     service: &dyn crate::Service,

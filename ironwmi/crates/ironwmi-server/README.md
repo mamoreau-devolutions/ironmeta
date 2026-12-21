@@ -42,3 +42,8 @@ HTTPS (`start_tls` with a certificate chain), relays the Kerberos message inside
 what it relayed, so a test can check that a client went through it.
 
 [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
+
+`serve_connection` serves one connection on any Tokio byte stream, for a server or proxy fed by something else
+than its own listener (a WebSocket that a gateway accepted, say); `compat::{TokioIo, FuturesIo}` adapt
+streams between Tokio and `futures`. `JetForwarder` stands in for Devolutions Gateway's `/jet/fwd/tcp` route:
+a WebSocket server that checks the association token, dials the target and copies bytes both ways.

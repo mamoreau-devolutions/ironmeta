@@ -49,6 +49,8 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 | `ironwmi-fuzzing` | fuzzing oracles (objects, DCOM and WS-Man responses, the test server), run on stable in CI; cargo-fuzz targets in `fuzz/` |
 | `ironwmi-server` | in-memory WinRM server for tests: NTLM with message encryption, transfer, enumeration with WQL, methods, events (implemented) |
 | `ironwmi-proxy` | WinRM proxy building blocks: terminate, inspect and filter each request (`Policy`), forward with injected credentials (implemented, NTLM on the client side) |
+| `ironwmi-winrm` | runtime-agnostic WinRM client over any `futures` stream (no spawning, timers or blocking), a WebSocket transport as Devolutions Gateway's `/jet/fwd` routes carry it (implemented; builds for wasm32) |
+| `ironwmi-web` | WinRM from the browser (wasm-bindgen) through the gateway's `/jet/fwd/tcp` or `/jet/fwd/tls`, Kerberos through a KDC proxy with `fetch` (implemented) |
 | `ironwmi-tokio` | Tokio client over DCOM (implemented) and over WinRM (feature `winrm`: NTLM, Kerberos, Negotiate or CredSSP with `winrm-credssp`; HTTP with message encryption or HTTPS with `winrm-tls`;
 queries, `Get` / `Put` / `Create` / `Delete`, methods) |
 | `ironwmi` | meta crate: re-exports `ironwmi-tokio` |

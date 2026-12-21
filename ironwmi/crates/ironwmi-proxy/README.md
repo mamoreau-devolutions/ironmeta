@@ -44,3 +44,8 @@ CredSSP (feature `credssp`).
 The tests run a client through the proxy to [ironwmi-server](../ironwmi-server), and, when
 `IRONWMI_WINRM_SERVER`, `IRONWMI_TEST_USER` and `IRONWMI_TEST_PASSWORD` are set, through the proxy to a
 Windows server.
+
+`ProxyHandler` is the same proxy without a listener: `handler.serve(stream, None)` serves a connection on any
+Tokio byte stream, such as a client WebSocket that Devolutions Gateway accepted (adapt a `futures` stream with
+`ironwmi_server::compat::FuturesIo`). The `gateway` test runs `ironwmi-winrm`'s client over a WebSocket into
+a `ProxyHandler` and on to ironwmi-server.

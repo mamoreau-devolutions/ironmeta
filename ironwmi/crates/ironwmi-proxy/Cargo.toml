@@ -24,6 +24,8 @@ tokio = { workspace = true, features = ["sync"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+# The client and WebSocket of the gateway test.
+ironwmi-winrm = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 ironwmi-tokio = { workspace = true, features = ["winrm-tls"] }
 # A test certificate for the HTTPS proxy; same version as sspi uses.
