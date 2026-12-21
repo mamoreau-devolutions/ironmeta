@@ -507,3 +507,290 @@ fn subject_public_key(certificate: &[u8]) -> Option<Vec<u8>> {
     let (tag, bits, _) = der(spki)?;
     (tag == 0x03).then(|| bits.get(1..).map(<[u8]>::to_vec))?
 }
+
+#[cfg(test)]
+mod tests {
+    //! A client that does what the Windows CredSSP client does, against a server over TCP: raw NTLM inside
+    //! CredSSP, its first message (in UTF-16) in the request that delegates the credentials, and a record
+    //! sequence number skipped before it.
+
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use std::sync::Arc;
+
+    use ironwmi_wsman::encryption::{self, Protocol};
+    use ironwmi_wsman::{Instance, Settings, Value, request};
+    use sspi::credssp::{ClientMode, ClientState, CredSspClient, CredSspMode, TsRequest};
+    use sspi::ntlm::NtlmConfig;
+    use sspi::{AuthIdentity, Username};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+
+    use super::{CredSspService, Sealing, subject_public_key};
+    use crate::{Repository, ServerConfig, WinRmServer};
+
+    fn service() -> CredSspService {
+        use picky::hash::HashAlgorithm;
+        use picky::key::{EcCurve, PrivateKey};
+        use picky::signature::SignatureAlgorithm;
+        use picky::x509::certificate::CertificateBuilder;
+        use picky::x509::date::UtcDate;
+        use picky::x509::name::DirectoryName;
+
+        let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+        let certificate = CertificateBuilder::new()
+            .validity(UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2090, 1, 1).unwrap())
+            .self_signed(DirectoryName::new_common_name("WSMan"), &key)
+            .signature_hash_type(SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256))
+            .build()
+            .unwrap();
+        CredSspService::new(vec![certificate.to_der().unwrap()], key.to_pkcs8().unwrap()).unwrap()
+    }
+
+    /// Accepts any certificate, as CredSSP clients do (the session is bound to the key by `pubKeyAuth`).
+    #[derive(Debug)]
+    struct AnyCertificate(Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            certificate: &rustls::pki_types::CertificateDer<'_>,
+            signature: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            let algorithms = &self.0.signature_verification_algorithms;
+            rustls::crypto::verify_tls12_signature(message, certificate, signature, algorithms)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            certificate: &rustls::pki_types::CertificateDer<'_>,
+            signature: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            let algorithms = &self.0.signature_verification_algorithms;
+            rustls::crypto::verify_tls13_signature(message, certificate, signature, algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    struct Reply {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl Reply {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+
+        fn credssp_token(&self) -> Option<Vec<u8>> {
+            self.header("www-authenticate")
+                .and_then(|v| v.strip_prefix("CredSSP "))
+                .and_then(crate::base64::decode)
+        }
+    }
+
+    async fn post(tcp: &mut TcpStream, records: Option<&[u8]>, content_type: &str, body: &[u8]) -> Reply {
+        let mut head = format!(
+            "POST /wsman HTTP/1.1\r\nHost: localhost:5985\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        if let Some(records) = records {
+            head.push_str(&format!(
+                "Authorization: CredSSP {}\r\n",
+                crate::base64::encode(records)
+            ));
+        }
+        head.push_str("\r\n");
+        tcp.write_all(head.as_bytes()).await.unwrap();
+        tcp.write_all(body).await.unwrap();
+
+        let mut buffer = Vec::new();
+        let end = loop {
+            if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end;
+            }
+            let mut chunk = [0u8; 4096];
+            let n = tcp.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "connection closed");
+            buffer.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8(buffer[..end].to_vec()).unwrap();
+        let mut lines = head.split("\r\n");
+        let status = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
+            .collect();
+        let length: usize = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+            .map_or(0, |(_, v)| v.parse().unwrap());
+        let mut body = buffer[end + 4..].to_vec();
+        while body.len() < length {
+            let mut chunk = vec![0u8; length - body.len()];
+            let n = tcp.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "connection closed");
+            body.extend_from_slice(&chunk[..n]);
+        }
+        Reply { status, headers, body }
+    }
+
+    fn outgoing(tls: &mut rustls::ClientConnection) -> Vec<u8> {
+        let mut records = Vec::new();
+        while tls.wants_write() {
+            tls.write_tls(&mut records).unwrap();
+        }
+        records
+    }
+
+    fn incoming(tls: &mut rustls::ClientConnection, mut records: &[u8]) -> Vec<u8> {
+        use std::io::Read as _;
+        let mut plain = Vec::new();
+        while !records.is_empty() {
+            tls.read_tls(&mut records).unwrap();
+            tls.process_new_packets().unwrap();
+            let _ = tls.reader().read_to_end(&mut plain);
+        }
+        plain
+    }
+
+    fn utf16(text: &str) -> Vec<u8> {
+        [0xFF, 0xFE]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect()
+    }
+
+    /// The sealed body of `plain`, as the Windows client frames it, at the client's next sequence number.
+    fn seal(sealing: &mut Sealing, plain: &[u8]) -> Vec<u8> {
+        let records = sealing.seal(plain).unwrap();
+        let (signature, sealed) = records.split_at(16);
+        encryption::encode(Protocol::CredSsp, plain.len(), signature, sealed)
+    }
+
+    fn open(sealing: &mut Sealing, body: &[u8]) -> String {
+        let mut plain = Vec::new();
+        for part in encryption::decode_all(body).unwrap() {
+            let mut records = part.signature.to_vec();
+            records.extend_from_slice(part.sealed);
+            let mut text = sealing.open(&records).unwrap();
+            text.truncate(part.plain_length);
+            plain.extend_from_slice(&text);
+        }
+        String::from_utf8(plain).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_windows_style_credssp_client() {
+        let mut repository = Repository::new();
+        repository.add(
+            "root\\cimv2",
+            Instance::new("Win32_Process", "")
+                .with("Name", Value::Text("System".into()))
+                .with("Handle", Value::Text("4".into())),
+        );
+        let config = ServerConfig::with_user("alice", "secret").with_credssp(service());
+        let server = WinRmServer::start(config, repository).await.unwrap();
+        let mut tcp = TcpStream::connect(server.address()).await.unwrap();
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+            .with_no_client_auth();
+        tls_config.enable_secret_extraction = true;
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls = rustls::ClientConnection::new(Arc::new(tls_config), name).unwrap();
+        let content_type = "application/soap+xml;charset=UTF-8";
+
+        // The TLS handshake, in CredSSP headers.
+        while tls.is_handshaking() {
+            let records = outgoing(&mut tls);
+            if records.is_empty() {
+                break;
+            }
+            let reply = post(&mut tcp, Some(&records), content_type, &[]).await;
+            assert_eq!(reply.status, 401);
+            incoming(&mut tls, &reply.credssp_token().expect("a handshake token"));
+        }
+        assert!(!tls.is_handshaking());
+
+        // Raw NTLM inside CredSSP, as the Windows client sends it.
+        let certificate = tls.peer_certificates().unwrap()[0].clone();
+        let public_key = subject_public_key(certificate.as_ref()).unwrap();
+        let identity = AuthIdentity {
+            username: Username::new_down_level_logon_name("alice", "TEST").unwrap(),
+            password: "secret".to_owned().into(),
+        };
+        let mut client = CredSspClient::new(
+            public_key,
+            sspi::Credentials::AuthIdentity(identity),
+            CredSspMode::WithCredentials,
+            ClientMode::Ntlm(NtlmConfig::new("CLIENT".to_owned())),
+            "HTTP/localhost".to_owned(),
+        )
+        .unwrap();
+        let mut server_request = TsRequest::default();
+        let auth_info = loop {
+            let state = client.process(server_request).resolve_to_result().unwrap();
+            let (reply, last) = match state {
+                ClientState::ReplyNeeded(reply) => (reply, false),
+                ClientState::FinalMessage(reply) => (reply, true),
+            };
+            let mut encoded = Vec::new();
+            reply.encode_ts_request(&mut encoded).unwrap();
+            std::io::Write::write_all(&mut tls.writer(), &encoded).unwrap();
+            let records = outgoing(&mut tls);
+            if last {
+                break records;
+            }
+            let reply = post(&mut tcp, Some(&records), content_type, &[]).await;
+            assert_eq!(reply.status, 401);
+            let plain = incoming(&mut tls, &reply.credssp_token().expect("a CredSSP token"));
+            server_request = TsRequest::from_buffer(&plain).unwrap();
+        };
+
+        // The first message, in UTF-16, sealed one sequence number further than the next, in the request that
+        // delegates the credentials.
+        let mut sealing = Sealing::new(tls.dangerous_extract_secrets().unwrap()).unwrap();
+        sealing.tx_sequence += 1;
+        let settings = Settings::new("http://localhost:5985/wsman");
+        let enumerate = request::enumerate_wql("root\\cimv2", "SELECT * FROM Win32_Process", 10);
+        let envelope = utf16(&enumerate.envelope(&settings, "uuid:00000000-0000-0000-0000-000000000001"));
+        let body = seal(&mut sealing, &envelope);
+        let encrypted = Protocol::CredSsp.content_type();
+        let reply = post(&mut tcp, Some(&auth_info), &encrypted, &body).await;
+        assert_eq!(reply.status, 200);
+        let response = open(&mut sealing, &reply.body);
+        assert!(response.contains("System"), "{response}");
+
+        // The next message follows on from that sequence number.
+        let envelope = utf16(&enumerate.envelope(&settings, "uuid:00000000-0000-0000-0000-000000000002"));
+        let body = seal(&mut sealing, &envelope);
+        let reply = post(&mut tcp, None, &encrypted, &body).await;
+        assert_eq!(reply.status, 200);
+        assert!(open(&mut sealing, &reply.body).contains("System"));
+    }
+}

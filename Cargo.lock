@@ -2219,6 +2219,7 @@ dependencies = [
  "ironwmi-winrm",
  "ironwmi-wmio",
  "ironwmi-wsman",
+ "picky",
  "picky-krb",
  "rustls",
  "secrecy",
