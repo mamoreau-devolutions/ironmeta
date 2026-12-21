@@ -551,7 +551,7 @@ impl ServerConnector {
 
     /// Sends `exit-status`.
     pub fn exit_status(&mut self, channel: ChannelId, status: u32) -> ConnectorResult<()> {
-        let remote_id = self.channel_mut(channel.0)?.remote_id;
+        let remote_id = self.peer_channel(channel)?;
         self.send(&Message::ChannelRequest(ChannelRequest {
             recipient_channel: remote_id,
             want_reply: false,
@@ -694,6 +694,18 @@ impl ServerConnector {
         (0..=u32::MAX)
             .find(|id| !self.channels.contains_key(id))
             .ok_or_else(|| ConnectorError::protocol("no channel number left"))
+    }
+
+    /// The client's number for `channel`, to send a message on it: only once the client confirmed it (before
+    /// that the number is unknown, and 0 may be another channel of the client's) and until our CLOSE went out.
+    fn peer_channel(&mut self, channel: ChannelId) -> ConnectorResult<u32> {
+        match self.channels.get(&channel.0) {
+            Some(open) if open.confirmed && !open.close_sent => Ok(open.remote_id),
+            Some(_) => Err(ConnectorError::InvalidState {
+                reason: "the channel is not confirmed, or already closed",
+            }),
+            None => Err(ConnectorError::protocol(format!("unknown channel {}", channel.0))),
+        }
     }
 
     fn channel_mut(&mut self, id: u32) -> ConnectorResult<&mut Channel> {
@@ -901,13 +913,15 @@ impl ServerConnector {
                     GlobalRequestKind::TcpipForward {
                         address_to_bind,
                         port_to_bind,
-                    } if self.config.allow_tcpip_forward && self.forward_count() < self.config.max_forwards => {
-                        let port = if port_to_bind == 0 {
-                            self.next_forward_port += 1;
-                            self.next_forward_port
-                        } else {
-                            port_to_bind
-                        };
+                    } if self.config.allow_tcpip_forward
+                        && self.forward_count() < self.config.max_forwards
+                        && u16::try_from(port_to_bind).is_ok()
+                        && !self
+                            .forwards
+                            .iter()
+                            .any(|(a, p)| *a == address_to_bind && *p == port_to_bind)
+                        && let Some(port) = self.allocate_port(&address_to_bind, port_to_bind) =>
+                    {
                         self.forwards.push((address_to_bind.clone(), port));
                         // The bound port is returned only when the client asked for port 0.
                         let data = if port_to_bind == 0 {
@@ -1630,6 +1644,25 @@ impl ServerConnector {
             .collect()
     }
 
+    /// `requested`, or for 0 a free port of 40000..=65535 for `address`, taken in turn.
+    fn allocate_port(&mut self, address: &str, requested: u32) -> Option<u32> {
+        if requested != 0 {
+            return Some(requested);
+        }
+        for _ in 40000..=65535u32 {
+            self.next_forward_port = if self.next_forward_port >= 65535 {
+                40000
+            } else {
+                self.next_forward_port + 1
+            };
+            let port = self.next_forward_port;
+            if !self.forwards.iter().any(|(a, p)| a == address && *p == port) {
+                return Some(port);
+            }
+        }
+        None
+    }
+
     fn forward_count(&self) -> usize {
         self.forwards.len() + self.socket_forwards.len()
     }
@@ -1763,7 +1796,7 @@ impl ServerConnector {
 
     /// Delegate mode: answers a [`ServerEvent::ChannelRequest`] that wants a reply (in order, per channel).
     pub fn request_reply(&mut self, channel: ChannelId, success: bool) -> ConnectorResult<()> {
-        let recipient_channel = self.channel_mut(channel.0)?.remote_id;
+        let recipient_channel = self.peer_channel(channel)?;
         if success {
             self.send(&Message::ChannelSuccess(ChannelSuccess { recipient_channel }))
         } else {
@@ -1809,7 +1842,7 @@ impl ServerConnector {
         request: ChannelRequestKind,
         want_reply: bool,
     ) -> ConnectorResult<()> {
-        let recipient_channel = self.channel_mut(channel.0)?.remote_id;
+        let recipient_channel = self.peer_channel(channel)?;
         self.send(&Message::ChannelRequest(ChannelRequest {
             recipient_channel,
             want_reply,
@@ -1899,8 +1932,15 @@ impl ServerConnector {
             } else {
                 channel.pending.len()
             };
-            let len =
-                queued.min(usize::try_from(channel.remote_window.min(channel.remote_max_packet)).unwrap_or(usize::MAX));
+            let len = queued.min(
+                usize::try_from(
+                    channel
+                        .remote_window
+                        .min(channel.remote_max_packet)
+                        .min(LOCAL_MAX_PACKET),
+                )
+                .unwrap_or(usize::MAX),
+            );
             if len == 0 {
                 if queued != 0 {
                     return Ok(());

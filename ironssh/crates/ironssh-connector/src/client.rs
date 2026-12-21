@@ -1325,7 +1325,13 @@ impl ClientConnector {
                 }
                 return Ok(());
             }
-            let chunk = (channel.remote_window.min(channel.remote_max_packet) as usize).min(channel.pending.len());
+            // Never more than the peer's maximum packet (0 read as 1, or the channel would stall) nor our own,
+            // whatever window and maximum the peer advertises.
+            let chunk = (channel
+                .remote_window
+                .min(channel.remote_max_packet.max(1))
+                .min(LOCAL_MAX_PACKET) as usize)
+                .min(channel.pending.len());
             if chunk == 0 {
                 return Ok(());
             }

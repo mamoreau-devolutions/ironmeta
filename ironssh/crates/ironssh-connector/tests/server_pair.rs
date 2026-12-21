@@ -720,3 +720,148 @@ fn the_server_enforces_the_channel_window() {
     let error = error.expect("the server must refuse data past the window");
     assert!(error.to_string().contains("window"), "{error}");
 }
+
+/// Round 1 bug: a peer that advertises a huge window and maximum packet got everything queued in one
+/// `SSH_MSG_CHANNEL_DATA`, past the receiver's maximum packet (and possibly the 256 KiB packet limit). The
+/// server now never sends more than 32 KiB of data at once, whatever the peer advertises.
+#[test]
+fn channel_data_is_cut_to_a_sane_packet_size() {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.allow_tcpip_forward = true;
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let mut client = ClientConnector::new(config).expect("test harness");
+    pump(&mut client, &mut server);
+    let session = client.open_session().expect("open");
+    client.tcpip_forward("localhost", 7000).expect("forward");
+    pump(&mut client, &mut server);
+    // The server opens a channel; before the client sees it, a confirmation claiming a 4 GiB maximum packet
+    // maps it onto the client's session channel.
+    let opened = server.open_forwarded("localhost", 7000, "127.0.0.1", 1).expect("open");
+    let confirmation = ironssh_pdu::Message::ChannelOpenConfirmation(ironssh_pdu::ChannelOpenConfirmation {
+        recipient_channel: opened.0,
+        sender_channel: session.0,
+        initial_window_size: 2 * 1024 * 1024,
+        maximum_packet_size: u32::MAX,
+        data: Vec::new(),
+    });
+    client
+        .send_raw_payload(&ironssh_pdu::encode_vec(&confirmation).expect("encode"))
+        .expect("send");
+    server.receive(&client.take_output()).expect("server");
+    server.send_data(opened, &vec![b'x'; 200_000]).expect("data");
+    // The client takes data on its session channel only in pieces within its own 32 KiB maximum.
+    client
+        .receive(&server.take_output())
+        .expect("no oversized channel data");
+    let received: usize = core::iter::from_fn(|| client.poll_event())
+        .filter_map(|event| match event {
+            Event::ChannelData { channel, data } if channel == session => Some(data.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(received, 200_000);
+}
+
+/// Round 1 bugs: `tcpip-forward` for port 0 counted up past 65535, an explicit port above 65535 was
+/// accepted, and the same address and port could be bound twice.
+#[test]
+fn forwarded_ports_stay_valid_and_unique() {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.allow_tcpip_forward = true;
+    server_config.max_forwards = 2;
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let mut client = ClientConnector::new(config).expect("test harness");
+    pump(&mut client, &mut server);
+    let results = |events: Vec<Event>| -> Vec<(bool, Vec<u8>)> {
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::GlobalRequestResult { success, data } => Some((success, data)),
+                _ => None,
+            })
+            .collect()
+    };
+    client.tcpip_forward("localhost", 70_000).expect("forward");
+    client.tcpip_forward("localhost", 7000).expect("forward");
+    client.tcpip_forward("localhost", 7000).expect("forward");
+    let answers = results(pump(&mut client, &mut server));
+    assert_eq!(
+        answers.iter().map(|(success, _)| *success).collect::<Vec<_>>(),
+        [false, true, false]
+    );
+    // Port 0, bound and cancelled many times over: every port given is a valid port.
+    for _ in 0..30_000 {
+        client.tcpip_forward("any", 0).expect("forward");
+        let answers = results(pump(&mut client, &mut server));
+        let [(true, data)] = answers.as_slice() else {
+            panic!("{answers:?}");
+        };
+        let port = u32::from_be_bytes(data.as_slice().try_into().expect("port"));
+        assert!((40000..=65535).contains(&port), "{port}");
+        let cancel = ironssh_pdu::GlobalRequestKind::CancelTcpipForward {
+            address_to_bind: "any".to_owned(),
+            port_to_bind: port,
+        };
+        client.global_request(cancel, true).expect("cancel");
+        pump(&mut client, &mut server);
+    }
+}
+
+/// Round 1 bug: a server confirming a channel with a maximum packet size of 0 stalled every write of the
+/// client for good (each chunk came out empty); the client now sends at least one byte at a time.
+#[test]
+fn a_zero_maximum_packet_does_not_stall_the_client() {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let mut client = ClientConnector::new(config).expect("test harness");
+    pump(&mut client, &mut server);
+    // The open never reaches the server, which confirms it by hand with a 0 maximum packet.
+    let channel = client.open_direct_tcpip("example", 80, "127.0.0.1", 1).expect("open");
+    drop(client.take_output());
+    let confirmation = ironssh_pdu::Message::ChannelOpenConfirmation(ironssh_pdu::ChannelOpenConfirmation {
+        recipient_channel: channel.0,
+        sender_channel: 99,
+        initial_window_size: 1024,
+        maximum_packet_size: 0,
+        data: Vec::new(),
+    });
+    server
+        .send_payload(&ironssh_pdu::encode_vec(&confirmation).expect("encode"))
+        .expect("send");
+    client.receive(&server.take_output()).expect("client");
+    client.send_data(channel, b"hello").expect("data");
+    assert!(!client.take_output().is_empty(), "the data must go out");
+}
+
+/// Round 1 bug: a channel request (`exit-status`, a relayed request, a reply) on a channel the server opened
+/// and the client had not confirmed yet went to recipient 0, another channel of the client's; and after the
+/// server's CLOSE it still went out. Both are now refused.
+#[test]
+fn channel_requests_need_a_confirmed_open_channel() {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.allow_tcpip_forward = true;
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let mut client = ClientConnector::new(config).expect("test harness");
+    pump(&mut client, &mut server);
+    client.open_session().expect("open");
+    client.tcpip_forward("localhost", 7000).expect("forward");
+    pump(&mut client, &mut server);
+    let opened = server.open_forwarded("localhost", 7000, "127.0.0.1", 1).expect("open");
+    assert!(server.exit_status(opened, 0).is_err(), "not confirmed yet");
+    pump(&mut client, &mut server);
+    server.exit_status(opened, 0).expect("confirmed");
+    server.close(opened).expect("close");
+    assert!(server.exit_status(opened, 0).is_err(), "already closed");
+}

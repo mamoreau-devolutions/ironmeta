@@ -109,14 +109,28 @@ impl MemoryFs {
     }
 
     /// The bytes all files hold together.
+    /// Bytes held: file contents, but also every path name and link target, or a client could fill memory
+    /// with empty files or links under long names.
     fn used(&self) -> usize {
         self.nodes
-            .values()
-            .map(|node| match node {
-                Node::File(data) => data.len(),
-                _ => 0,
+            .iter()
+            .map(|(path, node)| {
+                path.len()
+                    + match node {
+                        Node::File(data) => data.len(),
+                        Node::Symlink(target) => target.len(),
+                        Node::Dir => 0,
+                    }
             })
             .sum()
+    }
+
+    /// Room for a new node costing `cost` bytes (its name, its contents or target).
+    fn check_new(&self, cost: usize) -> SftpResult<()> {
+        if self.used().saturating_add(cost) > self.capacity {
+            return Err(StatusCode::FAILURE);
+        }
+        Ok(())
     }
 
     /// Fails unless a file of `current` bytes may grow to `new` bytes.
@@ -209,6 +223,7 @@ impl FileSystem for MemoryFs {
             }
             None if flags.contains(OpenFlags::CREATE) => {
                 self.require_dir(parent(&path))?;
+                self.check_new(path.len())?;
                 self.nodes.insert(path.clone(), Node::File(Vec::new()));
             }
             None => return Err(StatusCode::NO_SUCH_FILE),
@@ -340,6 +355,7 @@ impl FileSystem for MemoryFs {
             return Err(StatusCode::FAILURE);
         }
         self.require_dir(parent(&path))?;
+        self.check_new(path.len())?;
         self.nodes.insert(path, Node::Dir);
         Ok(())
     }
@@ -369,9 +385,16 @@ impl FileSystem for MemoryFs {
         if from == to {
             return Ok(());
         }
+        // The root cannot move (it would take every node with it, and leave none).
+        if from == "/" || to == "/" {
+            return Err(StatusCode::FAILURE);
+        }
+        let from_is_dir = matches!(self.nodes.get(&from), Some(Node::Dir));
         match self.nodes.get(&to) {
             Some(_) if !overwrite => return Err(StatusCode::FAILURE),
             Some(Node::Dir) if self.has_children(&to) => return Err(StatusCode::FAILURE),
+            // Like rename(2): a directory replaces only a directory, and anything else only a non-directory.
+            Some(node) if matches!(node, Node::Dir) != from_is_dir => return Err(StatusCode::FAILURE),
             _ => {}
         }
         self.require_dir(parent(&to))?;
@@ -409,6 +432,7 @@ impl FileSystem for MemoryFs {
             return Err(StatusCode::FAILURE);
         }
         self.require_dir(parent(&link))?;
+        self.check_new(link.len().saturating_add(target.len()))?;
         self.nodes.insert(link, Node::Symlink(target.to_owned()));
         Ok(())
     }
@@ -424,6 +448,8 @@ impl FileSystem for MemoryFs {
             return Err(StatusCode::FAILURE);
         }
         self.require_dir(parent(&new))?;
+        // The copy counts against the capacity like any other file.
+        self.check_new(new.len().saturating_add(data.len()))?;
         self.nodes.insert(new, Node::File(data));
         Ok(())
     }
@@ -714,7 +740,8 @@ mod tests {
         use crate::server::FileSystem as _;
 
         let mut fs = MemoryFs::new();
-        fs.set_capacity(1000);
+        // 1000 bytes of contents, and the names "/", "/f" and "/g".
+        fs.set_capacity(1005);
         let flags = OpenFlags::WRITE | OpenFlags::CREATE;
         let mut file = fs.open("/f", flags, &FileAttributes::default()).unwrap();
         assert_eq!(
@@ -738,5 +765,44 @@ mod tests {
         };
         fs.setstat("/f", &shrink).unwrap();
         fs.write(&mut other, 400, &[2; 500]).unwrap();
+    }
+
+    /// Round 1 bugs: `hardlink` copied a file without counting it, and empty files, directories and links
+    /// under long names were not counted at all, so either could fill memory past the capacity.
+    #[test]
+    fn capacity_counts_links_and_names() {
+        use crate::server::FileSystem as _;
+
+        let mut fs = MemoryFs::new();
+        fs.set_capacity(1000);
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE;
+        let mut file = fs.open("/f", flags, &FileAttributes::default()).unwrap();
+        fs.write(&mut file, 0, &[1; 600]).unwrap();
+        assert_eq!(fs.hardlink("/f", "/copy"), Err(StatusCode::FAILURE));
+        let long = format!("/{}", "n".repeat(500));
+        assert_eq!(fs.mkdir(&long, &FileAttributes::default()), Err(StatusCode::FAILURE));
+        assert!(fs.open(&long, flags, &FileAttributes::default()).is_err());
+        assert_eq!(fs.symlink("/l", &"t".repeat(500)), Err(StatusCode::FAILURE));
+        fs.symlink("/l", "/f").unwrap();
+    }
+
+    /// Round 1 bugs: renaming `/` removed the root (and the file system with it), and a rename with
+    /// overwrite replaced a directory by a file or a file by a directory.
+    #[test]
+    fn rename_keeps_the_root_and_node_kinds() {
+        use crate::server::FileSystem as _;
+
+        let mut fs = MemoryFs::new();
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE;
+        fs.open("/file", flags, &FileAttributes::default()).unwrap();
+        fs.mkdir("/dir", &FileAttributes::default()).unwrap();
+        assert_eq!(fs.rename("/", "/moved", true), Err(StatusCode::FAILURE));
+        assert!(matches!(fs.get("/"), Some(Node::Dir)));
+        assert_eq!(fs.rename("/file", "/dir", true), Err(StatusCode::FAILURE));
+        assert_eq!(fs.rename("/dir", "/file", true), Err(StatusCode::FAILURE));
+        assert!(matches!(fs.get("/dir"), Some(Node::Dir)));
+        assert!(matches!(fs.get("/file"), Some(Node::File(_))));
+        fs.mkdir("/empty", &FileAttributes::default()).unwrap();
+        fs.rename("/dir", "/empty", true).unwrap();
     }
 }
