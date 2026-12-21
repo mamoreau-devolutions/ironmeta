@@ -118,27 +118,38 @@ pub struct RequestInfo {
     pub to: String,
 }
 
+/// The prefix of the DMTF CIM resource URIs of classes (`.../cim-schema/2/Win32_Process`), which WinRM maps to
+/// WMI classes.
+pub const CIM_RESOURCE_PREFIX: &str = "http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/";
+
+/// The header blocks [`RequestInfo`] reads.
+const HEADERS_READ: [&str; 6] = ["Action", "ResourceURI", "SelectorSet", "OptionSet", "MessageID", "To"];
+
+/// The child of `parent` with local name `name`, refusing two. Names are compared without their namespace, so
+/// a policy reading the first of two (`x:Action` and `a:Action`) could judge another request than the one the
+/// server, which reads the right namespace, performs.
+fn single<'e>(parent: &'e Element, name: &'e str) -> Result<Option<&'e Element>> {
+    let mut found = parent.children_named(name);
+    let first = found.next();
+    if found.next().is_some() {
+        return Err(Error::Xml(format!("two {name} elements")));
+    }
+    Ok(first)
+}
+
 impl RequestInfo {
     /// Reads the request envelope `envelope`.
     pub fn parse(envelope: &str) -> Result<Self> {
         let envelope = parse(envelope)?;
-        let header = envelope
-            .child("Header")
-            .ok_or_else(|| Error::Xml("no s:Header".to_owned()))?;
-        let body = envelope
-            .child("Body")
-            .ok_or_else(|| Error::Xml("no s:Body".to_owned()))?;
+        let header = single(&envelope, "Header")?.ok_or_else(|| Error::Xml("no s:Header".to_owned()))?;
+        let body = single(&envelope, "Body")?.ok_or_else(|| Error::Xml("no s:Body".to_owned()))?;
+        for name in HEADERS_READ {
+            single(header, name)?;
+        }
         let text = |name: &str| header.child(name).map(|e| e.text.trim().to_owned()).unwrap_or_default();
         let action = text("Action");
         let resource_uri = text("ResourceURI");
-        let (namespace, class) = match resource_uri
-            .strip_prefix(WMI_RESOURCE_PREFIX)
-            .and_then(|path| path.rsplit_once('/'))
-        {
-            Some((namespace, class)) => (Some(namespace.to_owned()), Some(class.to_owned())),
-            None => (None, None),
-        };
-        let selectors = header
+        let selectors: Vec<(String, String)> = header
             .child("SelectorSet")
             .map(|set| {
                 set.children_named("Selector")
@@ -152,6 +163,24 @@ impl RequestInfo {
                     .collect()
             })
             .unwrap_or_default();
+        let (namespace, class) = if let Some((namespace, class)) = resource_uri
+            .strip_prefix(WMI_RESOURCE_PREFIX)
+            .and_then(|path| path.rsplit_once('/'))
+        {
+            (Some(namespace.to_owned()), Some(class.to_owned()))
+        } else if let Some(class) = resource_uri
+            .strip_prefix(CIM_RESOURCE_PREFIX)
+            .filter(|class| !class.is_empty() && !class.contains('/'))
+        {
+            // WinRM serves the DMTF CIM URI of a class from the `__cimnamespace` selector, root/cimv2 without.
+            let namespace = selectors
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("__cimnamespace"))
+                .map_or_else(|| "root/cimv2".to_owned(), |(_, value)| value.clone());
+            (Some(namespace), Some(class.to_owned()))
+        } else {
+            (None, None)
+        };
         let operation = match action.as_str() {
             "" if body.child("Identify").is_some() => Operation::Identify,
             action::GET => Operation::Get,
@@ -461,6 +490,34 @@ mod tests {
         request.envelope(&Settings::new("http://proxy:5985/wsman"), "uuid:42")
     }
 
+    // A policy reading the first of two same-named blocks would judge another request than the server runs.
+    #[test]
+    fn duplicate_blocks_are_refused() {
+        let service = crate::wmi_resource_uri("root\\cimv2", "Win32_Service");
+        let get = envelope(&request::get(&service, &[("Name", "WinRM")]));
+        let foreign = "<x:Action xmlns:x=\"urn:x\">http://schemas.xmlsoap.org/ws/2004/09/transfer/Get</x:Action>";
+        let smuggled = get.replacen("<a:Action", &format!("{foreign}<a:Action"), 1);
+        assert!(RequestInfo::parse(&smuggled).is_err());
+        let two_headers = get.replacen("<s:Body", "<s:Header/><s:Body", 1);
+        assert!(RequestInfo::parse(&two_headers).is_err());
+        assert!(RequestInfo::parse(&get).is_ok());
+    }
+
+    // WinRM runs a DMTF CIM URI as the WMI class of the same name: a class policy must see it.
+    #[test]
+    fn a_dmtf_cim_uri_names_its_class() {
+        let uri = format!("{CIM_RESOURCE_PREFIX}Win32_Process");
+        let create = RequestInfo::parse(&envelope(&request::invoke(&uri, &[], "Create", &[]))).unwrap();
+        assert_eq!(create.classes(), ["Win32_Process"]);
+        assert_eq!(create.namespace.as_deref(), Some("root/cimv2"));
+        let other = RequestInfo::parse(&envelope(&request::get(
+            &uri,
+            &[("__cimnamespace", "root/StandardCimv2")],
+        )))
+        .unwrap();
+        assert_eq!(other.namespace.as_deref(), Some("root/StandardCimv2"));
+    }
+
     #[test]
     fn operations() {
         let service = crate::wmi_resource_uri("root\\cimv2", "Win32_Service");
@@ -587,7 +644,8 @@ mod tests {
             rewritten,
             "<s:E><!-- <s:Header><a:To>decoy</a:To></s:Header> --><s:Header><x/><a:To>new</a:To></s:Header><s:Header><a:To>second</a:To></s:Header><s:Body/></s:E>"
         );
-        assert_eq!(RequestInfo::parse(&rewritten).unwrap().to, "new");
+        // Two Headers: refused, as a server could read the other one.
+        assert!(RequestInfo::parse(&rewritten).is_err());
         // Only in a later Header: parse reads the first one, which has none.
         assert_eq!(
             replace_text("<E><Header/><Header><To>x</To></Header></E>", &["Header", "To"], "y"),

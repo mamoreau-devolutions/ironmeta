@@ -418,7 +418,15 @@ pub fn datetime_to_dmtf(s: &str) -> Option<String> {
         let at = time.rfind(['+', '-']).filter(|&i| i >= 8)?;
         let (clock, zone) = time.split_at(at);
         let (h, m) = zone.get(1..)?.split_once(':')?;
-        let minutes = digits(h)?.parse::<i32>().ok()? * 60 + digits(m)?.parse::<i32>().ok()?;
+        let minutes = digits(h)?
+            .parse::<i32>()
+            .ok()?
+            .checked_mul(60)?
+            .checked_add(digits(m)?.parse::<i32>().ok()?)?;
+        // The DMTF UTC offset is three digits of minutes.
+        if minutes > 999 {
+            return None;
+        }
         (clock, if zone.starts_with('-') { -minutes } else { minutes })
     };
     let (hms, fraction) = clock.split_once('.').unwrap_or((clock, ""));
@@ -473,6 +481,16 @@ pub fn dmtf_to_datetime(s: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::xml::parse;
+
+    #[test]
+    fn an_out_of_range_utc_offset_is_refused() {
+        assert_eq!(datetime_to_dmtf("2026-01-01T00:00:00+99999999:00"), None);
+        assert_eq!(datetime_to_dmtf("2026-01-01T00:00:00+17:00"), None);
+        assert_eq!(
+            datetime_to_dmtf("2026-01-01T00:00:00-05:00").as_deref(),
+            Some("20260101000000.000000-300")
+        );
+    }
 
     #[test]
     fn datetimes() {

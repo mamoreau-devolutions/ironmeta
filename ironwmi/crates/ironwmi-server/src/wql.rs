@@ -177,6 +177,7 @@ pub(crate) fn parse(text: &str) -> Option<Query> {
             let mut parser = Parser {
                 tokens: &tokens,
                 position,
+                depth: 0,
             };
             filter = Some(parser.or()?);
             position = parser.position;
@@ -195,7 +196,12 @@ pub(crate) fn parse(text: &str) -> Option<Query> {
 struct Parser<'a> {
     tokens: &'a [String],
     position: usize,
+    /// `NOT` and parentheses entered: bounded by [`MAX_NESTING`], as each one recurses.
+    depth: usize,
 }
+
+/// The deepest nesting of `NOT` and parentheses a condition may have.
+const MAX_NESTING: usize = 64;
 
 impl Parser<'_> {
     fn peek(&self) -> Option<&str> {
@@ -241,15 +247,24 @@ impl Parser<'_> {
     }
 
     fn not(&mut self) -> Option<Condition> {
-        if self.eat("NOT") {
-            return Some(Condition::Not(Box::new(self.not()?)));
+        let nested = self
+            .peek()
+            .is_some_and(|token| token == "(" || is_keyword(token, "NOT"));
+        if !nested {
+            return self.predicate();
         }
-        if self.peek() == Some("(") {
+        if self.depth >= MAX_NESTING {
+            return None;
+        }
+        self.depth += 1;
+        let condition = if self.eat("NOT") {
+            self.not().map(|inner| Condition::Not(Box::new(inner)))
+        } else {
             self.position += 1;
-            let inner = self.or()?;
-            return (self.next()? == ")").then_some(inner);
-        }
-        self.predicate()
+            self.or().and_then(|inner| (self.next()? == ")").then_some(inner))
+        };
+        self.depth -= 1;
+        condition
     }
 
     fn predicate(&mut self) -> Option<Condition> {
@@ -579,45 +594,90 @@ fn like(text: &str, pattern: &str) -> bool {
     like_from(&text, &pattern)
 }
 
-fn like_from(text: &[char], pattern: &[char]) -> bool {
-    let Some((&first, rest)) = pattern.split_first() else {
-        return text.is_empty();
-    };
-    match first {
-        '%' => (0..=text.len()).any(|skip| text.get(skip..).is_some_and(|t| like_from(t, rest))),
-        '_' => text.split_first().is_some_and(|(_, t)| like_from(t, rest)),
-        '[' => {
-            let Some(close) = rest.iter().position(|&c| c == ']') else {
-                return text.split_first().is_some_and(|(&c, t)| c == '[' && like_from(t, rest));
-            };
-            let (set, after) = rest.split_at(close);
-            let after = after.get(1..).unwrap_or_default();
-            let Some((&c, t)) = text.split_first() else {
-                return false;
-            };
-            let (negated, set) = match set.split_first() {
-                Some(('^', set)) => (true, set),
-                _ => (false, set),
-            };
-            let mut found = false;
-            let mut i = 0;
-            while let Some(&low) = set.get(i) {
-                if set.get(i + 1) == Some(&'-')
-                    && let Some(&high) = set.get(i + 2)
-                {
-                    found |= (low..=high).contains(&c);
-                    i += 3;
-                } else {
-                    found |= low == c;
-                    i += 1;
-                }
-            }
-            found != negated && like_from(t, after)
+/// One element of a `LIKE` pattern.
+enum LikeToken {
+    /// `%`
+    Any,
+    /// `_`
+    One,
+    /// `[...]`: ranges and single characters, negated with `^`.
+    Set {
+        negated: bool,
+        items: Vec<(char, char)>,
+    },
+    Literal(char),
+}
+
+impl LikeToken {
+    fn matches(&self, c: char) -> bool {
+        match self {
+            Self::Any | Self::One => true,
+            Self::Set { negated, items } => items.iter().any(|(low, high)| (*low..=*high).contains(&c)) != *negated,
+            Self::Literal(literal) => *literal == c,
         }
-        literal => text
-            .split_first()
-            .is_some_and(|(&c, t)| c == literal && like_from(t, rest)),
     }
+}
+
+fn like_tokens(pattern: &[char]) -> Vec<LikeToken> {
+    let mut tokens = Vec::new();
+    let mut rest = pattern;
+    while let Some((&first, after)) = rest.split_first() {
+        rest = after;
+        tokens.push(match first {
+            '%' => LikeToken::Any,
+            '_' => LikeToken::One,
+            '[' => match after.iter().position(|&c| c == ']') {
+                // Without `]`, the bracket is a character of its own.
+                None => LikeToken::Literal('['),
+                Some(close) => {
+                    let (negated, set) = match &after[..close] {
+                        ['^', set @ ..] => (true, set),
+                        set => (false, set),
+                    };
+                    let mut items = Vec::new();
+                    let mut i = 0;
+                    while let Some(&low) = set.get(i) {
+                        if set.get(i + 1) == Some(&'-')
+                            && let Some(&high) = set.get(i + 2)
+                        {
+                            items.push((low, high));
+                            i += 3;
+                        } else {
+                            items.push((low, low));
+                            i += 1;
+                        }
+                    }
+                    rest = &after[close + 1..];
+                    LikeToken::Set { negated, items }
+                }
+            },
+            literal => LikeToken::Literal(literal),
+        });
+    }
+    tokens
+}
+
+/// Whether `pattern` matches all of `text`, in time proportional to their product: `matched[j]` says
+/// whether the tokens so far match the first `j` characters.
+fn like_from(text: &[char], pattern: &[char]) -> bool {
+    let mut matched = vec![false; text.len() + 1];
+    matched[0] = true;
+    for token in like_tokens(pattern) {
+        let mut next = vec![false; text.len() + 1];
+        if let LikeToken::Any = token {
+            let mut any = false;
+            for (slot, was) in next.iter_mut().zip(&matched) {
+                any |= *was;
+                *slot = any;
+            }
+        } else {
+            for (j, c) in text.iter().enumerate() {
+                next[j + 1] = matched[j] && token.matches(*c);
+            }
+        }
+        matched = next;
+    }
+    matched[text.len()]
 }
 
 #[cfg(test)]
@@ -632,6 +692,45 @@ mod tests {
             .with("Handle", Value::Text(handle.into()))
             .with("Priority", Value::Text(priority.into()))
             .with("ExecutablePath", Value::Null)
+    }
+
+    #[test]
+    fn like_does_not_backtrack_exponentially() {
+        let name = "a".repeat(200);
+        let pattern = format!("{}b", "%".repeat(100));
+        let started = std::time::Instant::now();
+        assert!(!like(&name, &pattern));
+        assert!(like(&name, &format!("{}a", "%".repeat(100))));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // A million `%` used to recurse once each.
+        assert!(like("", &"%".repeat(1_000_000)));
+    }
+
+    #[test]
+    fn like_keeps_its_semantics() {
+        assert!(like("Notepad.exe", "note%.EXE"));
+        assert!(like("abc", "a_c"));
+        assert!(!like("ac", "a_c"));
+        assert!(like("b1", "[a-c][0-9]"));
+        assert!(!like("d1", "[a-c]1"));
+        assert!(like("d1", "[^a-c]1"));
+        assert!(like("[x", "[x"));
+        assert!(like("", "%"));
+        assert!(!like("x", ""));
+    }
+
+    #[test]
+    fn deep_nesting_is_refused() {
+        let nots = format!("SELECT * FROM X WHERE {}a=1", "NOT ".repeat(100_000));
+        assert!(parse(&nots).is_none());
+        let parens = format!(
+            "SELECT * FROM X WHERE {}a=1{}",
+            "(".repeat(100_000),
+            ")".repeat(100_000)
+        );
+        assert!(parse(&parens).is_none());
+        let shallow = format!("SELECT * FROM X WHERE {}a=1{}", "(".repeat(10), ")".repeat(10));
+        assert!(parse(&shallow).is_some());
     }
 
     fn selects(query: &str, instance: &Instance) -> bool {

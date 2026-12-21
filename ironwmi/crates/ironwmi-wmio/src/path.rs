@@ -117,12 +117,33 @@ fn wql_tokens(query: &str) -> Vec<String> {
     let mut chars = query.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '{' | '\'' | '"' => {
-                let close = if c == '{' { '}' } else { c };
+            // A path is a token of its own, even against a word (`OF{...}WHERE`), as WMI reads it.
+            '{' => {
+                if !current.is_empty() {
+                    tokens.push(core::mem::take(&mut current));
+                }
                 current.push(c);
-                for inner in chars.by_ref() {
+                let mut quote = None;
+                while let Some(inner) = chars.next() {
                     current.push(inner);
-                    if inner == close {
+                    match (quote, inner) {
+                        (Some(_), '\\') => current.extend(chars.next()),
+                        (Some(q), inner) if inner == q => quote = None,
+                        (None, '\'' | '"') => quote = Some(inner),
+                        (None, '}') => break,
+                        _ => {}
+                    }
+                }
+                tokens.push(core::mem::take(&mut current));
+            }
+            // A string, in which `\` escapes the next character (`"a\""`).
+            '\'' | '"' => {
+                current.push(c);
+                while let Some(inner) = chars.next() {
+                    current.push(inner);
+                    if inner == '\\' {
+                        current.extend(chars.next());
+                    } else if inner == c {
                         break;
                     }
                 }
@@ -199,6 +220,25 @@ impl InstanceType {
 mod tests {
     use super::*;
     use crate::{CimBaseType, ClassPart, InstancePart, InstanceProperty, Property, Qualifier, QualifierFlavor};
+
+    // Tokenized otherwise than WMI reads them, these hid a class from a filter.
+    #[test]
+    fn classes_behind_tokenizer_tricks() {
+        assert_eq!(
+            query_classes(r#"ASSOCIATORS OF{Win32_Process.Handle="4"}"#),
+            ["Win32_Process"]
+        );
+        assert_eq!(
+            query_classes(r#"ASSOCIATORS OF {Win32_Process.Name="a}b"}WHERE ResultClass=Win32_Service"#),
+            ["Win32_Process", "Win32_Service"]
+        );
+        assert_eq!(
+            query_classes(
+                r#"SELECT * FROM __InstanceCreationEvent WHERE TargetInstance.Name="a\"" OR TargetInstance ISA "Win32_Process""#
+            ),
+            ["__InstanceCreationEvent", "Win32_Process"]
+        );
+    }
 
     #[test]
     fn classes_of_paths_and_queries() {

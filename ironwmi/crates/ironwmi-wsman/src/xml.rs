@@ -88,6 +88,11 @@ fn entity(name: &str) -> Option<char> {
     })
 }
 
+/// The deepest element nesting [`parse`] accepts. WS-Management envelopes, embedded instances included, stay
+/// far below it; a deeper document would make the recursive handling of the tree (dropping it included)
+/// overflow the stack.
+pub const MAX_DEPTH: usize = 256;
+
 /// Parses a document into its root element.
 pub fn parse(document: &str) -> Result<Element> {
     let mut reader = Reader::from_str(document);
@@ -95,7 +100,12 @@ pub fn parse(document: &str) -> Result<Element> {
     loop {
         let event = reader.read_event().map_err(|err| Error::Xml(err.to_string()))?;
         match event {
-            Event::Start(e) => stack.push(start(&e)?),
+            Event::Start(e) => {
+                if stack.len() >= MAX_DEPTH {
+                    return Err(Error::Xml(format!("elements nested deeper than {MAX_DEPTH}")));
+                }
+                stack.push(start(&e)?);
+            }
             Event::Empty(e) => {
                 let element = start(&e)?;
                 match stack.last_mut() {
@@ -147,6 +157,11 @@ pub fn escape(text: &str) -> String {
             '&' => escaped.push_str("&amp;"),
             '"' => escaped.push_str("&quot;"),
             '\'' => escaped.push_str("&apos;"),
+            // As character references: a parser normalizes literal CR (and CR LF) to LF, and tab and LF
+            // to spaces in attribute values (XML 1.0 2.11, 3.3.3).
+            '\r' => escaped.push_str("&#13;"),
+            '\n' => escaped.push_str("&#10;"),
+            '\t' => escaped.push_str("&#9;"),
             c => escaped.push(c),
         }
     }
@@ -156,6 +171,22 @@ pub fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_nesting_is_refused() {
+        let ok = format!("{}{}", "<a>".repeat(MAX_DEPTH), "</a>".repeat(MAX_DEPTH));
+        assert!(parse(&ok).is_ok());
+        let deep = format!("{}{}", "<a>".repeat(200_000), "</a>".repeat(200_000));
+        assert!(parse(&deep).is_err());
+    }
+
+    #[test]
+    fn control_characters_survive_a_round_trip() {
+        let text = "a\r\nb\tc\rd";
+        let element = parse(&format!("<e x=\"{0}\">{0}</e>", escape(text))).unwrap();
+        assert_eq!(element.text, text);
+        assert_eq!(element.attribute("x"), Some(text));
+    }
 
     #[test]
     fn parses_tree() {

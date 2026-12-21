@@ -72,37 +72,45 @@ pub async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
 /// Reads one HTTP response; `received` tells whether any octet of it came.
 pub async fn read_reply<S: AsyncRead + Unpin>(stream: &mut S, received: &mut bool) -> Result<Reply> {
     let mut buffer = Vec::with_capacity(8192);
-    let head_end = loop {
-        if let Some(i) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i;
+    let (status, headers, mut rest) = loop {
+        let head_end = loop {
+            if let Some(i) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i;
+            }
+            if buffer.len() > MAX_HEAD {
+                return Err(http_error("response head too large"));
+            }
+            let mut chunk = [0; 8192];
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(http_error(if buffer.is_empty() {
+                    CLOSED_BEFORE_REPLY
+                } else {
+                    "connection closed in the response head"
+                }));
+            }
+            *received = true;
+            buffer.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
+        let rest = buffer.split_off(head_end + 4);
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| http_error("malformed status line"))?;
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
+            .collect();
+        // An interim response (`100 Continue`) comes before the final one (RFC 9110 15.2).
+        if (100..200).contains(&status) {
+            buffer = rest;
+            continue;
         }
-        if buffer.len() > MAX_HEAD {
-            return Err(http_error("response head too large"));
-        }
-        let mut chunk = [0; 8192];
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            return Err(http_error(if buffer.is_empty() {
-                CLOSED_BEFORE_REPLY
-            } else {
-                "connection closed in the response head"
-            }));
-        }
-        *received = true;
-        buffer.extend_from_slice(&chunk[..n]);
+        break (status, headers, rest);
     };
-    let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
-    let mut rest = buffer.split_off(head_end + 4);
-    let mut lines = head.split("\r\n");
-    let status = lines
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| http_error("malformed status line"))?;
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|line| line.split_once(':'))
-        .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
-        .collect();
     let mut reply = Reply {
         status,
         headers,
@@ -114,7 +122,31 @@ pub async fn read_reply<S: AsyncRead + Unpin>(stream: &mut S, received: &mut boo
     {
         read_chunked(stream, rest).await?
     } else {
-        let length: usize = reply.header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let length = match reply.header("content-length") {
+            Some(value) => value
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| value.parse::<usize>().ok())
+                .flatten()
+                .ok_or_else(|| http_error("invalid Content-Length"))?,
+            // No body by definition (RFC 9112 6.3).
+            None if status == 204 || status == 304 => 0,
+            // Otherwise the body runs to the end of the connection.
+            None => {
+                loop {
+                    if rest.len() > MAX_BODY {
+                        return Err(http_error("response body too large"));
+                    }
+                    let mut chunk = [0; 8192];
+                    let n = stream.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    rest.extend_from_slice(&chunk[..n]);
+                }
+                rest.len()
+            }
+        };
         if length > MAX_BODY {
             return Err(http_error("response body too large"));
         }
@@ -222,6 +254,29 @@ mod tests {
     fn read(bytes: &[u8]) -> Result<Reply> {
         futures_util::FutureExt::now_or_never(read_reply(&mut Cursor::new(bytes.to_vec()), &mut false))
             .expect("in memory")
+    }
+
+    // A body without Content-Length runs to the end of the connection; it used to read as empty.
+    #[test]
+    fn a_close_delimited_body_is_read() {
+        let reply = read(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<s:Envelope/>").unwrap();
+        assert_eq!(reply.body, b"<s:Envelope/>");
+        let empty = read(b"HTTP/1.1 204 No Content\r\n\r\nleft").unwrap();
+        assert!(empty.body.is_empty());
+    }
+
+    #[test]
+    fn an_invalid_content_length_is_refused() {
+        assert!(read(b"HTTP/1.1 200 OK\r\nContent-Length: 12x\r\n\r\n0123456789abcdef").is_err());
+        assert!(read(b"HTTP/1.1 200 OK\r\nContent-Length: +3\r\n\r\nabc").is_err());
+    }
+
+    // `100 Continue` is not the reply.
+    #[test]
+    fn interim_responses_are_skipped() {
+        let reply = read(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, b"ok");
     }
 
     #[test]

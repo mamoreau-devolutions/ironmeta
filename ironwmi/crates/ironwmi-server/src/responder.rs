@@ -273,6 +273,15 @@ impl Responder {
             }
             action::DELETE => {
                 let (namespace, class) = split_resource_uri(&header.resource_uri)?;
+                // Without selectors every instance of the class would match: name the instance to delete.
+                if header.selectors.is_empty() {
+                    return Err(fault(
+                        "s:Sender",
+                        "w:InvalidSelectors",
+                        "the instance to delete has no selectors",
+                        None,
+                    ));
+                }
                 if self.repository().remove(&namespace, &class, &header.selectors) {
                     Ok(String::new())
                 } else {
@@ -946,6 +955,21 @@ mod tests {
             context,
             [("Tags", "a,b"), ("__ProviderArchitecture", "32")].map(|(n, v)| (n.to_owned(), v.to_owned()))
         );
+    }
+
+    // Without selectors every instance of the class matched, and all were deleted.
+    #[test]
+    fn a_delete_without_selectors_is_refused() {
+        let mut r = responder();
+        let uri = wmi_resource_uri("root\\cimv2", "Win32_Process");
+        let answer = send(&mut r, &request::delete(&uri, &[]));
+        assert!(answer.contains("InvalidSelectors"), "{answer}");
+        let page = EnumerationPage::decode(&send(
+            &mut r,
+            &request::enumerate_wql("root\\cimv2", "SELECT * FROM Win32_Process", 10),
+        ))
+        .unwrap();
+        assert_eq!(page.items.len(), 3);
     }
 
     #[test]
