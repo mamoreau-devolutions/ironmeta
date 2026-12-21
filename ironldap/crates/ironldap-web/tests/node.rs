@@ -449,6 +449,38 @@ async fn batches() {
     session.close().await.unwrap();
 }
 
+/// Binding again on a sealed session: a refused rebind leaves it anonymous and without security layer, and a
+/// rebind with another mechanism seals it again.
+#[wasm_bindgen_test]
+async fn rebind() {
+    let Some(url) = env("IRONLDAP_WEB_TEST_URL") else {
+        return;
+    };
+    let ntlm = |password: &str, mechanism: &str| {
+        LdapOptions::new()
+            .credentials("EXAMPLE\\admin".to_owned(), password.to_owned())
+            .mechanism(mechanism.to_owned())
+            .package("ntlm".to_owned())
+    };
+    let mut session = LdapSession::connect(url, ntlm("P@ssw0rd", "gss-spnego"))
+        .await
+        .expect("bind");
+    assert!(session.has_security_layer());
+
+    assert!(session.rebind(ntlm("wrong", "gss-spnego")).await.is_err());
+    assert!(!session.has_security_layer());
+    assert_eq!(session.who_am_i().await.unwrap(), "");
+
+    session.rebind(ntlm("P@ssw0rd", "sicily")).await.unwrap();
+    assert!(session.has_security_layer());
+    assert_eq!(session.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+    // Over /jet/fwd/tcp, a simple rebind is refused before anything is sent: the session goes on.
+    let simple = ntlm("P@ssw0rd", "simple");
+    assert!(session.rebind(simple).await.is_err());
+    assert_eq!(session.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+    session.close().await.unwrap();
+}
+
 /// A wrong password is refused; a simple bind is refused over `/jet/fwd/tcp`, before anything is sent.
 #[wasm_bindgen_test]
 async fn refusals() {

@@ -384,6 +384,8 @@ impl Bind {
             // Without integrity (no security layer, over TLS), Windows ends SPNEGO with accept-completed and no
             // mechListMIC, which is optional when the client's preferred mechanism was chosen ([RFC 4178] 5).
             // sspi-rs then waits for a MIC that never comes; that only matters when the context protects messages.
+            // Fixed in sspi-rs (the ironmeta branch completes the context then); keep this until the workspace
+            // uses a release with that fix.
             //
             // [RFC 4178]: https://www.rfc-editor.org/rfc/rfc4178
             if security_layer == SecurityLayer::Seal || !had_final_token {

@@ -84,7 +84,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
 
     /// Runs a bind to its end: SASL (`GSS-SPNEGO`, `GSSAPI`), Sicily, simple or anonymous. Kerberos reaches the KDC
     /// through `network` (a KDC proxy client in a browser; [`NoNetwork`] when none is needed). A security layer
-    /// the bind negotiates protects every message after it.
+    /// the bind negotiates protects every message after it. A bind on a bound connection (a rebind) replaces its
+    /// identity and layer; when the server refuses it, the connection is anonymous and, as Active Directory does,
+    /// without security layer.
     pub async fn bind(&mut self, mut bind: Bind, network: &dyn AsyncNetworkClient) -> Result<LdapResult> {
         let mut request = bind.start_async(network).await?;
         loop {
@@ -98,7 +100,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
                     "a bind request answered without a BindResponse",
                 )));
             };
-            match bind.handle_response_async(response, network).await? {
+            let ended = response.result.result_code != ResultCode::SASL_BIND_IN_PROGRESS;
+            let step = match bind.handle_response_async(response, network).await {
+                Ok(step) => step,
+                Err(error) => {
+                    if ended {
+                        // The server ended the bind: the old security layer is gone with the old identity.
+                        self.replace_layer(None);
+                    }
+                    return Err(error.into());
+                }
+            };
+            match step {
                 BindStep::Send(next) => request = next,
                 BindStep::Done(bound) => {
                     self.replace_layer(bound.security_layer);

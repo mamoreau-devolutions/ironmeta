@@ -199,6 +199,10 @@ impl LdapOptions {
 #[wasm_bindgen]
 pub struct LdapSession {
     client: Option<Client<Transport>>,
+    /// Whether the connection is TLS (from the gateway, or StartTLS), for the binds on it.
+    tls: bool,
+    /// The `tls-server-end-point` channel bindings of a StartTLS connection.
+    certificate_hash: Option<Vec<u8>>,
 }
 
 #[wasm_bindgen]
@@ -242,7 +246,8 @@ impl LdapSession {
             Transport::Tls(stream) => peer_certificate_hash(stream),
             Transport::Plain(_) => None,
         };
-        let bound = match options.bind(gateway_tls || options.start_tls, hash.as_deref()) {
+        let tls = gateway_tls || options.start_tls;
+        let bound = match options.bind(tls, hash.as_deref()) {
             Ok(bind) => client.bind(bind, &FetchNetworkClient).await.map_err(js_error),
             Err(error) => Err(error),
         };
@@ -250,7 +255,22 @@ impl LdapSession {
             close(client.into_inner()).await;
             return Err(error);
         }
-        Ok(Self { client: Some(client) })
+        Ok(Self {
+            client: Some(client),
+            tls,
+            certificate_hash: hash,
+        })
+    }
+
+    /// Binds again on this connection, with the credentials and mechanism of `options` (its connection settings,
+    /// such as `startTls`, do not apply): a SASL bind replaces the security layer. When the server refuses the
+    /// bind, the promise rejects and the connection is anonymous and without security layer, as Active Directory
+    /// leaves it. Active Directory takes a new SASL bind on a connection with a security layer only when its
+    /// rootDSE lists `LDAP_CAP_ACTIVE_DIRECTORY_LDAP_INTEG_OID`.
+    pub async fn rebind(&mut self, options: LdapOptions) -> Result<(), JsValue> {
+        let bind = options.bind(self.tls, self.certificate_hash.as_deref())?;
+        self.client()?.bind(bind, &FetchNetworkClient).await.map_err(js_error)?;
+        Ok(())
     }
 
     fn client(&mut self) -> Result<&mut Client<Transport>, JsValue> {
