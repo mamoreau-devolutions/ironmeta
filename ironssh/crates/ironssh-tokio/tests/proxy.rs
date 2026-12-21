@@ -515,3 +515,64 @@ async fn a_user_certificate_to_the_proxy() {
             .is_err()
     );
 }
+
+/// X11 forwarding through the proxy: the client's `x11-req` reaches the server, the `x11` channel the server
+/// opens comes back through the proxy, and the local X server sees the real cookie. A policy without X11
+/// refuses the request.
+#[tokio::test]
+async fn x11_forwarding_through_the_proxy() {
+    let real = ironssh_tokio::X11Cookie {
+        protocol: ironssh_tokio::MIT_MAGIC_COOKIE.to_owned(),
+        data: vec![0x33; 16],
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let display = ironssh_tokio::X11Display {
+        address: listener.local_addr().expect("address").to_string(),
+        unix_socket: None,
+        screen: 0,
+    };
+    let expected_setup = ironssh_connector::x11_setup_with(&real);
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut received = Vec::new();
+        socket.read_to_end(&mut received).await.expect("read");
+        let ok = received.starts_with(&expected_setup) && received.ends_with(b"hello X");
+        socket
+            .write_all(if ok { b"welcome\n" } else { b"refused\n" })
+            .await
+            .expect("write");
+    });
+
+    let (client, log) = common::connect_through_proxy(alice("proxy-pass"), None, None).await;
+    let client = client.expect("login through the proxy");
+    let forwarding = client
+        .forward_x11(display.clone(), Some(real.clone()))
+        .expect("forward");
+    let mut channel = client.open_session().await.expect("session");
+    channel.request_x11_forwarding(&forwarding).await.expect("x11-req");
+    channel.exec("xclient").await.expect("exec");
+    let output = channel.collect().await.expect("collect");
+    assert_eq!((output.stdout, output.exit_status), (b"welcome\n".to_vec(), Some(0)));
+    assert!(
+        log.lock().expect("log").opened.iter().any(|o| o.starts_with("X11")),
+        "{:?}",
+        log.lock().expect("log").opened
+    );
+
+    let policy = ironssh_tokio::proxy::ProxyPolicy::allow_all().with_x11(false);
+    let (client, log) = common::connect_through_proxy_with_policy(alice("proxy-pass"), None, policy).await;
+    let client = client.expect("login through the proxy");
+    let forwarding = client.forward_x11(display, Some(real)).expect("forward");
+    let mut channel = client.open_session().await.expect("session");
+    assert!(matches!(
+        channel.request_x11_forwarding(&forwarding).await,
+        Err(TokioError::RequestRefused)
+    ));
+    assert!(
+        log.lock()
+            .expect("log")
+            .refused
+            .iter()
+            .any(|r| r == "policy: request x11-req")
+    );
+}

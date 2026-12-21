@@ -188,6 +188,11 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   accepts on a `TcpListener` and joins each connection to its own channel with `copy_bidirectional` over a
   `ChannelStream`, so EOF passes both ways and the window follows what the socket takes. A channel the server
   refuses only drops that connection. (Windows OpenSSH confirms a channel to a closed port, then closes it.)
+- X11 forwarding: `forward_x11` makes a random fake cookie for `x11-req` and joins each `x11` channel the
+  server opens to the local display (the Unix socket of `:N`, else TCP port 6000 + N). The X client's
+  connection setup is read first and its cookie, which must be the fake one, is replaced with the real one
+  (`rewrite_x11_setup`, sans-I/O in the connector), so the real cookie never leaves the client. The client
+  connector accepts `x11` channels only after an `x11-req`; `ServerConnector::open_x11` is the server side.
 - Dynamic port forwarding: `forward_dynamic` reads a SOCKS5 (`CONNECT`, no authentication) or SOCKS4/4a
   handshake on each accepted socket (`socks.rs`), opens a `direct-tcpip` channel to the named destination
   (host names go to the server unresolved), answers the handshake with the outcome, then joins the two like

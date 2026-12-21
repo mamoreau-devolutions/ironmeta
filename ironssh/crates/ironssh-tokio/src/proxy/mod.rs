@@ -24,7 +24,8 @@
 //!   SFTP confined to some directories) in front of any filter;
 //! - agent forwarding: `auth-agent-req@openssh.com` goes to the server like any request, and the agent
 //!   channels the server opens back go to the client (through the session that last asked), each a
-//!   [`ProxyFilter::channel_open`] of type `auth-agent@openssh.com`.
+//!   [`ProxyFilter::channel_open`] of type `auth-agent@openssh.com`; X11 forwarding likewise (`x11-req`, then
+//!   `x11` channels; the client's fake cookie passes through, and the client puts the real one back).
 //!
 //! The upstream login uses what [`Upstream`] gives: passwords, private keys, an agent's keys, or Kerberos
 //! with [`Config::kerberos`] (KDC proxies included). If it fails, the client's attempt is refused as a plain
@@ -260,6 +261,8 @@ struct Relay<F> {
     /// The client's session that last asked for agent forwarding: agent channels from the server go to the
     /// client through it.
     agent_session: Option<ChannelId>,
+    /// The same for X11 forwarding: `x11` channels from the server go through the session that last asked.
+    x11_session: Option<ChannelId>,
 }
 
 /// Runs a proxy session on `downstream` (a client's connection) until either side ends. `config.delegate` is
@@ -279,6 +282,7 @@ where
         links: Vec::new(),
         globals: VecDeque::new(),
         agent_session: None,
+        x11_session: None,
     };
     let (mut down_reader, mut down_writer) = tokio::io::split(downstream);
     let mut down_buf = vec![0u8; 64 * 1024];
@@ -479,6 +483,9 @@ impl<F: ProxyFilter> Relay<F> {
                         if matches!(&request, ChannelRequestKind::Other { name, .. } if name == AGENT_REQUEST) {
                             self.agent_session = Some(channel);
                         }
+                        if matches!(&request, ChannelRequestKind::X11 { .. }) {
+                            self.x11_session = Some(channel);
+                        }
                         if matches!(&request, ChannelRequestKind::Subsystem { name } if name == "sftp")
                             && let Some(link) = self.link_by_down(channel)
                         {
@@ -617,6 +624,35 @@ impl<F: ProxyFilter> Relay<F> {
                         sftp: None,
                     }),
                     Err(_) => lenient(self.up()?.close_channel(channel))?,
+                }
+            }
+            Event::X11ChannelOpened {
+                channel,
+                originator_address,
+                originator_port,
+            } => {
+                let channel_type = ChannelType::X11 {
+                    originator_address: originator_address.clone(),
+                    originator_port,
+                };
+                let down = match self.x11_session {
+                    Some(session) if self.filter.channel_open(&channel_type) => {
+                        self.server.open_x11(session, &originator_address, originator_port).ok()
+                    }
+                    _ => None,
+                };
+                match down {
+                    Some(down) => self.links.push(Link {
+                        down,
+                        up: channel,
+                        channel_type,
+                        down_closed: false,
+                        up_closed: false,
+                        owed: 0,
+                        owed_down: 0,
+                        sftp: None,
+                    }),
+                    None => lenient(self.up()?.close_channel(channel))?,
                 }
             }
             Event::AgentChannelOpened(channel) => {

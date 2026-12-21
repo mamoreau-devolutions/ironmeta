@@ -304,6 +304,48 @@ async fn publickey_with_a_user_certificate() {
     );
 }
 
+/// X11 forwarding: an X client on the server reaches a local "X server" (a TCP listener here) through an
+/// `x11` channel, and the X server sees the real cookie in place of the fake one the server was given.
+#[tokio::test]
+async fn x11_forwarding() {
+    let real = ironssh_tokio::X11Cookie {
+        protocol: ironssh_tokio::MIT_MAGIC_COOKIE.to_owned(),
+        data: vec![0x5a; 16],
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let display = ironssh_tokio::X11Display {
+        address: listener.local_addr().expect("address").to_string(),
+        unix_socket: None,
+        screen: 0,
+    };
+    let expected_setup = ironssh_connector::x11_setup_with(&real);
+    let x_server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut received = Vec::new();
+        socket.read_to_end(&mut received).await.expect("read");
+        let ok = received.starts_with(&expected_setup) && received.ends_with(b"hello X");
+        socket
+            .write_all(if ok { b"welcome\n" } else { b"refused\n" })
+            .await
+            .expect("write");
+    });
+
+    let client = common::connect(common::server_config(&[]), password_config())
+        .await
+        .expect("connect");
+    // Without a session's request, `xclient` has no display.
+    assert_eq!(client.exec("xclient").await.expect("exec").stdout, b"no display\n");
+
+    let forwarding = client.forward_x11(display, Some(real)).expect("forward");
+    let mut channel = client.open_session().await.expect("session");
+    channel.request_x11_forwarding(&forwarding).await.expect("x11-req");
+    channel.exec("xclient").await.expect("exec");
+    let output = channel.collect().await.expect("collect");
+    assert_eq!((output.stdout, output.exit_status), (b"welcome\n".to_vec(), Some(0)));
+    x_server.await.expect("X server");
+    forwarding.abort();
+}
+
 #[tokio::test]
 async fn remote_port_forwarding() {
     let client = common::connect(common::server_config(&[]), password_config())

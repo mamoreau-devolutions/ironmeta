@@ -84,6 +84,9 @@ pub struct ServerConfig {
     /// Whether `auth-agent-req@openssh.com` is accepted; the application then opens agent channels with
     /// [`ServerConnector::open_agent`].
     pub allow_agent_forwarding: bool,
+    /// Whether `x11-req` is accepted; the application then opens `x11` channels with
+    /// [`ServerConnector::open_x11`].
+    pub allow_x11_forwarding: bool,
     /// Proxy mode: authentication, channel opens, channel requests and global requests become events
     /// ([`ServerEvent::AuthRequest`], [`ServerEvent::ChannelOpenRequest`], [`ServerEvent::ChannelRequest`],
     /// [`ServerEvent::GlobalRequest`]) for the application to answer, instead of the fixed lists and
@@ -117,6 +120,7 @@ impl ServerConfig {
             direct_tcpip_targets: Vec::new(),
             allow_tcpip_forward: false,
             allow_agent_forwarding: false,
+            allow_x11_forwarding: false,
             delegate: false,
             keyboard_interactive: Vec::new(),
             auth_methods: ["gssapi-with-mic", "publickey", "password", "keyboard-interactive"]
@@ -238,7 +242,16 @@ pub enum ServerEvent {
     },
     /// A session asked for agent forwarding (accepted).
     AgentForwardingRequested(ChannelId),
-    /// A channel from [`ServerConnector::open_forwarded`] or [`ServerConnector::open_agent`] was confirmed by the client.
+    /// A session asked for X11 forwarding (accepted), with the client's (fake) authorization.
+    X11ForwardingRequested {
+        channel: ChannelId,
+        single_connection: bool,
+        auth_protocol: String,
+        auth_cookie: String,
+        screen_number: u32,
+    },
+    /// A channel from [`ServerConnector::open_forwarded`], [`ServerConnector::open_agent`] or
+    /// [`ServerConnector::open_x11`] was confirmed by the client.
     ChannelConfirmed(ChannelId),
     /// ... or refused.
     ChannelRefused(ChannelId),
@@ -319,6 +332,8 @@ pub struct ServerConnector {
     pending_opens: BTreeMap<u32, ChannelOpen>,
     /// Sessions that asked for agent forwarding.
     agent_sessions: BTreeSet<u32>,
+    /// Sessions that asked for X11 forwarding.
+    x11_sessions: BTreeSet<u32>,
     next_forward_port: u32,
     events: VecDeque<ServerEvent>,
 }
@@ -348,6 +363,7 @@ impl ServerConnector {
             channels: BTreeMap::new(),
             forwards: Vec::new(),
             agent_sessions: BTreeSet::new(),
+            x11_sessions: BTreeSet::new(),
             pending_auth: None,
             keyboard_interactive_user: None,
             gssapi: None,
@@ -477,6 +493,28 @@ impl ServerConnector {
         self.open_channel(ChannelType::ForwardedTcpip {
             connected_address: address.to_owned(),
             connected_port: port,
+            originator_address: originator_address.to_owned(),
+            originator_port,
+        })
+    }
+
+    /// Opens an `x11` channel for a session that asked for X11 forwarding
+    /// ([`ServerEvent::X11ForwardingRequested`]), as the server does for each X client connecting to the
+    /// forwarded display (`originator_address:originator_port` is that client). The client answers with
+    /// [`ServerEvent::ChannelConfirmed`] or [`ServerEvent::ChannelRefused`]. In delegate mode `session` is not
+    /// checked.
+    pub fn open_x11(
+        &mut self,
+        session: ChannelId,
+        originator_address: &str,
+        originator_port: u32,
+    ) -> ConnectorResult<ChannelId> {
+        if !self.config.delegate && !self.x11_sessions.contains(&session.0) {
+            return Err(ConnectorError::InvalidState {
+                reason: "the session did not ask for X11 forwarding",
+            });
+        }
+        self.open_channel(ChannelType::X11 {
             originator_address: originator_address.to_owned(),
             originator_port,
         })
@@ -884,6 +922,22 @@ impl ServerConnector {
                         self.agent_sessions.insert(id);
                         self.events
                             .push_back(ServerEvent::AgentForwardingRequested(ChannelId(id)));
+                        true
+                    }
+                    ChannelRequestKind::X11 {
+                        single_connection,
+                        auth_protocol,
+                        auth_cookie,
+                        screen_number,
+                    } if self.config.allow_x11_forwarding => {
+                        self.x11_sessions.insert(id);
+                        self.events.push_back(ServerEvent::X11ForwardingRequested {
+                            channel: ChannelId(id),
+                            single_connection,
+                            auth_protocol,
+                            auth_cookie,
+                            screen_number,
+                        });
                         true
                     }
                     ChannelRequestKind::Shell => {

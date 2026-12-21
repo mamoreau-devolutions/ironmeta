@@ -9,6 +9,7 @@ pub mod proxy;
 mod sftp;
 mod socks;
 mod stream;
+mod x11;
 
 use std::collections::VecDeque;
 
@@ -24,6 +25,7 @@ pub use ironssh_connector::{
 };
 use std::net::SocketAddr;
 
+pub use ironssh_connector::{MIT_MAGIC_COOKIE, X11Cookie};
 use ironssh_pdu::{ChannelRequestKind, ChannelType, PtyRequest, TerminalModes};
 pub use ironssh_sftp::extensions::{Limits, StatVfs};
 pub use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, StatusCode};
@@ -31,6 +33,7 @@ pub use sftp::{SftpClient, SftpFile};
 pub use stream::ChannelStream;
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{mpsc, oneshot, watch};
+pub use x11::X11Display;
 
 use crate::driver::Command;
 
@@ -77,6 +80,22 @@ pub struct ConnectionInfo {
     pub host_key_type: &'static str,
     pub host_key_fingerprint_sha256: Vec<u8>,
     pub negotiated: NegotiatedAlgorithms,
+}
+
+/// X11 forwarding set up by [`Client::forward_x11`]: the fake cookie sessions send to the server, and the
+/// task joining X11 channels to the display.
+#[derive(Debug)]
+pub struct X11Forwarding {
+    fake: X11Cookie,
+    screen: u32,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl X11Forwarding {
+    /// Stops joining new X11 channels to the display (those open stay).
+    pub fn abort(&self) {
+        self.task.abort();
+    }
 }
 
 /// An authenticated SSH connection. Cloning gives another handle to the same connection; it closes when the
@@ -325,6 +344,43 @@ impl Client {
         })
     }
 
+    /// X11 forwarding to the local X server at `display`: each X client on the server, on a session where
+    /// [`Channel::request_x11_forwarding`] was sent with the returned [`X11Forwarding`], is joined to a new
+    /// connection to the display, its fake cookie replaced with `cookie` (the display's real one, from
+    /// `xauth list`; `None` for a server without access control). The real cookie never reaches the server.
+    /// Until this is called, X11 channels are refused; abort the task to refuse them again.
+    pub fn forward_x11(&self, display: X11Display, cookie: Option<X11Cookie>) -> TokioResult<X11Forwarding> {
+        let fake = X11Cookie::random()?;
+        let (incoming, mut receiver) = mpsc::unbounded_channel();
+        let _ = self.commands.send(Command::ForwardX11 {
+            incoming: Some(incoming),
+        });
+        let commands = self.commands.clone();
+        let screen = display.screen;
+        let task_fake = fake.clone();
+        let task = tokio::spawn(async move {
+            let shared = std::sync::Arc::new((display, task_fake, cookie));
+            while let Some(incoming) = receiver.recv().await {
+                let channel = Channel {
+                    id: incoming.id,
+                    commands: commands.clone(),
+                    events: incoming.events,
+                    buffered: VecDeque::new(),
+                    closed: false,
+                };
+                let shared = std::sync::Arc::clone(&shared);
+                tokio::spawn(async move {
+                    let (display, fake, real) = &*shared;
+                    // A display that cannot be reached, or a client with another cookie, closes the channel.
+                    if let Ok(server) = display.connect().await {
+                        let _ = x11::join(channel.into_stream(), server, fake, real.as_ref()).await;
+                    }
+                });
+            }
+        });
+        Ok(X11Forwarding { fake, screen, task })
+    }
+
     /// Remote port forwarding to a local service: the server listens on `address:port`, and each connection
     /// to it is joined to a new TCP connection to `target` from this machine. Returns the bound port and the
     /// task, which runs until the connection to the server ends or it is aborted.
@@ -481,6 +537,19 @@ impl Channel {
     pub async fn exec(&mut self, command: &str) -> TokioResult<()> {
         self.require(ChannelRequestKind::Exec {
             command: command.to_owned(),
+        })
+        .await
+    }
+
+    /// Asks the server to forward X11 connections from this session (`x11-req`) to the display of
+    /// `forwarding` (from [`Client::forward_x11`]): its programs see a `DISPLAY` leading there. Call before
+    /// [`shell`](Self::shell) or [`exec`](Self::exec); fails if the server refuses.
+    pub async fn request_x11_forwarding(&mut self, forwarding: &X11Forwarding) -> TokioResult<()> {
+        self.require(ChannelRequestKind::X11 {
+            single_connection: false,
+            auth_protocol: forwarding.fake.protocol.clone(),
+            auth_cookie: forwarding.fake.hex(),
+            screen_number: forwarding.screen,
         })
         .await
     }

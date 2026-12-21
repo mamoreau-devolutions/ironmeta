@@ -102,6 +102,14 @@ pub enum Event {
     /// program on the server wants the client's SSH agent. The channel is open; relay its data to and from an
     /// agent connection, and close it when done.
     AgentChannelOpened(ChannelId),
+    /// The server opened an `x11` channel after an `x11-req` on a session: an X client on the server connected
+    /// to the forwarded display. The channel is open; relay it to the local X server, replacing the fake
+    /// authorization cookie sent in `x11-req` with the real one in the connection setup.
+    X11ChannelOpened {
+        channel: ChannelId,
+        originator_address: String,
+        originator_port: u32,
+    },
     /// The server opened a `forwarded-tcpip` channel for a connection to a port it listens on for us (remote
     /// forwarding). The channel is open and its data comes as [`Event::ChannelData`].
     ForwardedChannelOpened {
@@ -249,6 +257,8 @@ pub struct ClientConnector {
     remote_forwards: Vec<u32>,
     /// An `auth-agent-req@openssh.com` was sent: the server may open agent channels.
     agent_forwarding: bool,
+    /// An `x11-req` was sent: the server may open `x11` channels.
+    x11_forwarding: bool,
     /// The methods the server last said can continue.
     can_continue: NameList,
     channels: BTreeMap<u32, Channel>,
@@ -301,6 +311,7 @@ impl ClientConnector {
             host_keys_seen: false,
             remote_forwards: Vec::new(),
             agent_forwarding: false,
+            x11_forwarding: false,
             can_continue: NameList::new(),
             channels: BTreeMap::new(),
             events: VecDeque::new(),
@@ -1505,6 +1516,22 @@ impl ClientConnector {
                     originator_port,
                 })
             }
+            ChannelType::X11 {
+                originator_address,
+                originator_port,
+            } => {
+                if !self.x11_forwarding {
+                    return self.send(&refuse(
+                        ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
+                        "X11 forwarding was not requested",
+                    ));
+                }
+                Box::new(move |channel| Event::X11ChannelOpened {
+                    channel,
+                    originator_address,
+                    originator_port,
+                })
+            }
             ChannelType::Other { name, .. } if name == AUTH_AGENT_CHANNEL => {
                 if !self.agent_forwarding {
                     return self.send(&refuse(
@@ -1605,6 +1632,9 @@ impl ClientConnector {
             channel.outstanding_requests += 1;
         }
         let remote_id = channel.remote_id;
+        if matches!(request, ChannelRequestKind::X11 { .. }) {
+            self.x11_forwarding = true;
+        }
         if request.name() == AUTH_AGENT_REQUEST {
             self.agent_forwarding = true;
         }

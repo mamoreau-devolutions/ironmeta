@@ -2,7 +2,8 @@
 //! `echo X` prints X, `cat` echoes its input until EOF, `flood N` sends N bytes, `exit N` exits with N;
 //! anything else exits with 127. `direct-tcpip` to `echo:7` echoes like `cat`;
 //! other targets are refused. Each `tcpip-forward` gets one connection back that says where it went.
-//! `ssh-add -l` lists the forwarded agent's keys by comment. `shell` runs a line-based test shell (`echo`,
+//! `ssh-add -l` lists the forwarded agent's keys by comment. `xclient` connects to the forwarded X display
+//! with the session's cookie, sends `hello X` and prints what the X server answers. `shell` runs a line-based test shell (`echo`,
 //! `env NAME`, `pty`, `exit N`) that a signal ends with status 130. `connect_with_subsystems` also serves `subsystem` requests.
 
 #![allow(dead_code, reason = "each test file uses part of it")]
@@ -59,6 +60,7 @@ pub(crate) fn server_config(authorized_keys: &[&UserKey]) -> ServerConfig {
     config.direct_tcpip_targets.push(("echo".to_owned(), 7));
     config.allow_tcpip_forward = true;
     config.allow_agent_forwarding = true;
+    config.allow_x11_forwarding = true;
     for key in authorized_keys {
         config
             .authorized_keys
@@ -464,6 +466,10 @@ struct Harness {
     session_setup: HashMap<ChannelId, Shell>,
     /// Agent channels opened for `ssh-add -l`: the exec channel to answer and the agent's reply so far.
     agents: HashMap<ChannelId, (ChannelId, Vec<u8>)>,
+    /// The X11 cookie (protocol, hex data) of each session that asked for X11 forwarding.
+    x11_cookies: HashMap<ChannelId, (String, String)>,
+    /// X11 channels opened for `xclient`, with their session.
+    x11_channels: HashMap<ChannelId, ChannelId>,
 }
 
 /// A test shell's state.
@@ -570,6 +576,26 @@ fn handle(
                         finish(server, channel, 2)
                     }
                 },
+                // An X client on the forwarded display: the connection setup with the session's (fake) cookie.
+                "xclient" => match state.x11_cookies.get(&channel).cloned() {
+                    Some((protocol, cookie)) => {
+                        let data = (0..cookie.len())
+                            .step_by(2)
+                            .filter_map(|i| u8::from_str_radix(cookie.get(i..i + 2)?, 16).ok())
+                            .collect();
+                        let setup = ironssh_connector::x11_setup_with(&ironssh_connector::X11Cookie { protocol, data });
+                        let x11 = server.open_x11(channel, "127.0.0.1", 6100)?;
+                        server.send_data(x11, &setup)?;
+                        server.send_data(x11, b"hello X")?;
+                        server.send_eof(x11)?;
+                        state.x11_channels.insert(x11, channel);
+                        Ok(())
+                    }
+                    None => {
+                        server.send_data(channel, b"no display\n")?;
+                        finish(server, channel, 2)
+                    }
+                },
                 "exit" => finish(server, channel, argument.parse().unwrap_or(1)),
                 _ => finish(server, channel, 127),
             }
@@ -637,6 +663,24 @@ fn handle(
             state.cats.insert(channel);
             Ok(())
         }
+        ServerEvent::X11ForwardingRequested {
+            channel,
+            auth_protocol,
+            auth_cookie,
+            ..
+        } => {
+            state.x11_cookies.insert(channel, (auth_protocol, auth_cookie));
+            Ok(())
+        }
+        // The X server's answers go to the session's output; its end of the connection ends the session.
+        ServerEvent::Data { channel, data } if state.x11_channels.contains_key(&channel) => {
+            server.send_data(state.x11_channels[&channel], &data)
+        }
+        ServerEvent::Eof(channel) if state.x11_channels.contains_key(&channel) => {
+            let session = state.x11_channels[&channel];
+            server.close(channel)?;
+            finish(server, session, 0)
+        }
         ServerEvent::Data { channel, data } if state.cats.contains(&channel) => server.send_data(channel, &data),
         ServerEvent::Eof(channel) if state.cats.remove(&channel) => finish(server, channel, 0),
         ServerEvent::Data { channel, data } if state.agents.contains_key(&channel) => {
@@ -656,6 +700,13 @@ fn handle(
             Ok(())
         }
         // An agent channel refused, or accepted and closed before the agent answered.
+        ServerEvent::ChannelRefused(channel) | ServerEvent::Closed(channel)
+            if state.x11_channels.contains_key(&channel) =>
+        {
+            let session = state.x11_channels.remove(&channel).unwrap_or(channel);
+            server.send_data(session, b"display unavailable\n")?;
+            finish(server, session, 2)
+        }
         ServerEvent::ChannelRefused(channel) | ServerEvent::Closed(channel) => match state.agents.remove(&channel) {
             Some((session, _)) => {
                 server.send_data(session, b"agent unavailable\n")?;
