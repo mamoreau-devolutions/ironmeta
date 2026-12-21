@@ -381,7 +381,7 @@ impl DfsResolver {
 
 impl DfsResolver {
     /// The domain controllers of `name` when it is a domain: a DC referral ([MS-DFSC] 3.1.4.2, 3.1.5.4.2) sent
-    /// to the host the name resolves to. Cached, whatever the answer.
+    /// to the host the name resolves to. An answer is cached, a failure to get one is not.
     async fn domain_controllers(&self, name: &str) -> Option<Vec<String>> {
         let key = name.to_ascii_lowercase();
         if let Some(cached) = self.domains.lock().await.get(&key) {
@@ -401,14 +401,18 @@ impl DfsResolver {
                             .collect::<Vec<_>>()
                     })
                     .filter(|dcs| !dcs.is_empty()),
-                Err(error) => {
+                Err(error) if error.status().is_some() => {
                     tracing::debug!(%error, name, "no DC referral: not a domain");
                     None
+                }
+                Err(error) => {
+                    tracing::debug!(%error, name, "no answer to the DC referral request");
+                    return None;
                 }
             },
             Err(error) => {
                 tracing::debug!(%error, name, "no DC referral: unreachable");
-                None
+                return None;
             }
         };
         self.domains.lock().await.insert(key, controllers.clone());

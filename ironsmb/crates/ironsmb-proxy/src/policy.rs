@@ -113,6 +113,20 @@ impl Policy {
                 .any(|p| path == *p || path.strip_prefix(p.as_str()).is_some_and(|rest| rest.starts_with('\\')))
     }
 
+    /// The name of a CREATE. In a DFS operation a DFS share takes the first two components (`server\share`) off, and
+    /// any other share takes the name as it is: without that prefix, both readings must be allowed.
+    fn create_allowed(&self, name: &str, request: &RequestInfo) -> bool {
+        if !request.dfs {
+            return self.path_allowed(name);
+        }
+        let name = normalize(name);
+        let mut parts = name.split('\\').filter(|part| !part.is_empty());
+        let (_, share) = (parts.next(), parts.next());
+        let rest = parts.collect::<Vec<_>>().join("\\");
+        let prefixed = share.is_some() && share == request.share_name().as_deref();
+        self.path_allowed(&rest) && (prefixed || self.path_allowed(&name))
+    }
+
     fn decide(&self, request: &RequestInfo) -> Result<(), &'static str> {
         // CANCEL is never denied: it carries the MessageId of the request it cancels, and an error answered in its
         // place would be taken for that request's response.
@@ -152,7 +166,7 @@ impl Policy {
                 }
             }
             RequestBody::Create(create) => {
-                if !self.path_allowed(&create.name) {
+                if !self.create_allowed(&create.name, request) {
                     return Err("path not allowed");
                 }
                 if self.read_only && writes(create.desired_access, create.create_disposition, create.create_options) {

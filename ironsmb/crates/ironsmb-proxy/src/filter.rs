@@ -27,6 +27,9 @@ pub struct RequestInfo {
     /// The path in the share: the name of a CREATE, or the name of the open a handle-based request uses
     /// (`None` when the relay did not see it opened). Empty for the share root.
     pub path: Option<String>,
+    /// The request carries `SMB2_FLAGS_DFS_OPERATIONS`: the name of a CREATE starts with the server and the share,
+    /// which a DFS share takes off ([MS-SMB2] 3.3.5.9).
+    pub dfs: bool,
     /// The handle the request uses, if any.
     pub file_id: Option<FileId>,
     pub visibility: Visibility,

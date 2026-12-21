@@ -297,6 +297,7 @@ impl<F: Filter> Relay<F> {
             tree_id: header.tree_id,
             share,
             path,
+            dfs: header.flags.contains(HeaderFlags::DFS_OPERATIONS),
             file_id,
             visibility,
             body,

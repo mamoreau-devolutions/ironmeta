@@ -311,7 +311,7 @@ impl File {
             max_output_response: max_output,
             flags: IoctlFlags::IS_FSCTL,
         });
-        let response = self.tree.send(&request, size).await?;
+        let response = self.tree.send(&request, size).await?.check(Command::Ioctl)?;
         match response.body {
             ResponseBody::Ioctl(body) => Ok(ReadResult {
                 data: body.output,

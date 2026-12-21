@@ -270,6 +270,7 @@ impl<F: Filter> CallContext<F> {
             tree_id: call.header.tree_id,
             share,
             path,
+            dfs: call.header.flags.contains(HeaderFlags::DFS_OPERATIONS),
             file_id,
             visibility: Visibility::Terminated,
             body: Some(call.body.clone()),

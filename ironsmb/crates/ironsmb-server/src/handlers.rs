@@ -735,6 +735,9 @@ impl Connection {
         if wants_dir && wants_file {
             return Err(NtStatus::INVALID_PARAMETER.into());
         }
+        if disposition.0 > CreateDisposition::OVERWRITE_IF.0 {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
         let overwrite = matches!(
             disposition,
             CreateDisposition::SUPERSEDE | CreateDisposition::OVERWRITE | CreateDisposition::OVERWRITE_IF
@@ -756,6 +759,14 @@ impl Connection {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(status_from_io(&e).into()),
         };
+
+        // OPEN_IF creates the file too.
+        if share.read_only && existing.is_none() && disposition == CreateDisposition::OPEN_IF {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        if self.oplocks.is_delete_pending(&path) {
+            return Err(NtStatus::DELETE_PENDING.into());
+        }
 
         // Oplocks and leases of other opens break before this open goes ahead ([MS-SMB2] 3.3.5.9).
         let requested = self.requested_caching(request);
@@ -2102,7 +2113,15 @@ impl Connection {
                         return Err(NtStatus::ACCESS_DENIED.into());
                     }
                     let file = open.file.as_mut().ok_or(NtStatus::INVALID_PARAMETER)?;
-                    if class == FileInformationClass::END_OF_FILE {
+                    // An allocation smaller than the file truncates it ([MS-FSA] 2.1.5.15.1), at a cluster boundary.
+                    let size = if class == FileInformationClass::ALLOCATION {
+                        size.checked_next_multiple_of(CLUSTER_SIZE)
+                            .ok_or(NtStatus::INVALID_PARAMETER)?
+                    } else {
+                        size
+                    };
+                    let current = file.metadata().map_err(|e| status_from_io(&e))?.len();
+                    if class == FileInformationClass::END_OF_FILE || size < current {
                         file.set_len(size).map_err(|e| status_from_io(&e))?;
                         let owner = Owner {
                             connection: open.owner,
@@ -2361,16 +2380,10 @@ pub(crate) fn finish_open(locks: &LockTable, changes: &ChangeHub, oplocks: &Oplo
         file: id,
     };
     let actor = oplocks.actor(&open.path, owner);
-    oplocks.close(&open.path, owner);
-    let Open {
-        path,
-        file,
-        is_dir,
-        delete_on_close,
-        ..
-    } = open;
+    let delete = oplocks.close(&open.path, owner, open.delete_on_close);
+    let Open { path, file, is_dir, .. } = open;
     drop(file);
-    if delete_on_close {
+    if delete {
         let result = if is_dir {
             fs::remove_dir(&path)
         } else {

@@ -114,6 +114,8 @@ struct Lease {
 struct FileEntry {
     opens: Vec<OpenEntry>,
     leases: Vec<Lease>,
+    /// An open that deletes the file closed: the file goes with the last open, and gets no new one.
+    delete_pending: bool,
 }
 
 /// Oplock and lease grants of every file.
@@ -650,15 +652,25 @@ impl OplockTable {
         }
     }
 
-    /// Forgets a closed open.
-    pub(crate) fn close(&self, path: &Path, owner: Owner) {
+    /// Whether the file is only waiting for its last open to close to be deleted.
+    pub(crate) fn is_delete_pending(&self, path: &Path) -> bool {
+        self.lock_files().get(path).is_some_and(|entry| entry.delete_pending)
+    }
+
+    /// Forgets a closed open, which `delete`s the file or not. Returns `true` when the file is to be deleted now:
+    /// this was its last open, and this one or one closed before deletes it ([MS-FSA] 2.1.5.5).
+    pub(crate) fn close(&self, path: &Path, owner: Owner, delete: bool) -> bool {
         let mut files = self.lock_files();
+        let mut delete_now = delete;
         if let Some(entry) = files.get_mut(path) {
             entry.opens.retain(|o| o.info.owner != owner);
+            entry.delete_pending |= delete;
+            delete_now = entry.delete_pending && entry.opens.is_empty();
         }
         Self::prune(&mut files);
         drop(files);
         self.changed.notify_waiters();
+        delete_now
     }
 
     /// Oplock Break Acknowledgment ([MS-SMB2] 3.3.5.22.1).
@@ -877,8 +889,8 @@ mod tests {
             Ok(LeaseState::empty())
         );
 
-        table.close(path, Owner { connection: 1, file: 1 });
-        table.close(path, Owner { connection: 1, file: 2 });
+        table.close(path, Owner { connection: 1, file: 1 }, false);
+        table.close(path, Owner { connection: 1, file: 2 }, false);
         assert_eq!(
             table.lease_state(path, [1; 16]),
             None,

@@ -12,10 +12,11 @@ use ironsmb_pdu::compression::CompressionContext;
 use ironsmb_pdu::fscc::OplockLevel;
 use ironsmb_pdu::oplock::{LeaseBreakAck, OplockBreak, OplockBreakRequest, OplockBreakResponse};
 use ironsmb_pdu::{
-    Command, FileId, Header, HeaderFlags, Message, NtStatus, RequestBody, ResponseBody, UNSOLICITED_MESSAGE_ID,
+    Command, FileId, Header, HeaderFlags, MAX_TRANSPORT_FRAME, Message, NtStatus, RequestBody, ResponseBody,
+    UNSOLICITED_MESSAGE_ID,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
-use tokio::sync::{Notify, broadcast, oneshot};
+use tokio::sync::{Notify, OwnedMutexGuard, broadcast, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::oplock::{Break, Caching, OpenRecord};
@@ -50,7 +51,8 @@ pub(crate) struct Response {
 impl Response {
     /// Fails with the status of an error response.
     pub(crate) fn check(self, command: Command) -> Result<Self> {
-        if matches!(self.body, ResponseBody::Error(_)) {
+        // Some failures carry the regular body (IOCTL, [MS-SMB2] 3.3.4.4).
+        if matches!(self.body, ResponseBody::Error(_)) || self.header.status.is_error() {
             return Err(Error::Status {
                 command,
                 status: self.header.status,
@@ -93,6 +95,8 @@ impl Request<'_> {
         }
     }
 }
+
+type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
 struct Pending {
     tx: oneshot::Sender<Result<Response>>,
@@ -150,7 +154,7 @@ struct QueuedCancel {
 }
 
 pub(crate) struct Inner {
-    writer: tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
+    writer: Arc<tokio::sync::Mutex<Writer>>,
     state: Mutex<State>,
     credits_available: Notify,
     reader: Mutex<Option<JoinHandle<()>>>,
@@ -189,7 +193,7 @@ impl Connection {
     {
         let (reader, writer): (ReadHalf<S>, WriteHalf<S>) = tokio::io::split(stream);
         let inner = Arc::new(Inner {
-            writer: tokio::sync::Mutex::new(Box::new(writer)),
+            writer: Arc::new(tokio::sync::Mutex::new(Box::new(writer))),
             state: Mutex::new(State {
                 next_message_id: 0,
                 credits: 1,
@@ -469,8 +473,8 @@ impl Connection {
         };
 
         // The writer lock keeps requests in message id order; tokio's mutex is fair.
-        let mut writer = self.inner.writer.lock().await;
-        self.write_cancels(&mut **writer).await?;
+        let writer = Arc::clone(&self.inner.writer).lock_owned().await;
+        let writer = self.write_frames(writer, self.cancel_frames()?).await?;
         let (message_id, rx, credit_request) = loop {
             let notified = self.inner.credits_available.notified();
             {
@@ -509,14 +513,46 @@ impl Connection {
             notified.await;
         };
 
-        let result = self
-            .encode_and_write(&mut **writer, request, message_id, charge, credit_request, sent)
-            .await;
-        if let Err(e) = result {
-            self.inner.lock_state().pending.remove(&message_id);
-            return Err(e);
-        }
+        let frame = match self.encode(request, message_id, charge, credit_request, sent) {
+            Ok(frame) => frame,
+            Err(e) => {
+                // Nothing left: the credits and the message ids are still there to use. The writer lock kept other
+                // requests from taking the ids after these.
+                let mut state = self.inner.lock_state();
+                state.pending.remove(&message_id);
+                state.credits += u32::from(charge);
+                state.next_message_id = message_id;
+                drop(state);
+                self.inner.credits_available.notify_waiters();
+                return Err(e);
+            }
+        };
+        self.write_frames(writer, vec![frame]).await?;
         Ok((message_id, rx))
+    }
+
+    /// Writes whole frames, on a task of its own: a caller dropped meanwhile must not leave half a frame on the
+    /// stream, which would garble everything after it.
+    async fn write_frames(
+        &self,
+        mut writer: OwnedMutexGuard<Writer>,
+        frames: Vec<Vec<u8>>,
+    ) -> Result<OwnedMutexGuard<Writer>> {
+        if frames.is_empty() {
+            return Ok(writer);
+        }
+        let connection = self.clone();
+        let task = tokio::spawn(async move {
+            for frame in frames {
+                if let Err(e) = write_frame(&mut **writer, &frame).await {
+                    connection.inner.close(format!("write failed: {e}"));
+                    return Err(Error::Io(e));
+                }
+            }
+            Ok(writer)
+        });
+        task.await
+            .unwrap_or_else(|_| Err(Error::Closed(self.inner.closed_reason())))
     }
 
     /// Sends SMB2 CANCEL for an outstanding request ([MS-SMB2] 3.2.4.24): with the `AsyncId` of its interim
@@ -530,26 +566,24 @@ impl Connection {
         };
         let connection = self.clone();
         runtime.spawn(async move {
-            let mut writer = connection.inner.writer.lock().await;
-            if let Err(error) = connection.write_cancels(&mut **writer).await {
+            let writer = Arc::clone(&connection.inner.writer).lock_owned().await;
+            let written = match connection.cancel_frames() {
+                Ok(frames) => connection.write_frames(writer, frames).await.map(drop),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = written {
                 tracing::debug!(%error, "cancel failed");
             }
         });
     }
 
-    /// Writes the queued CANCELs; the caller holds the writer lock.
-    async fn write_cancels(&self, writer: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
+    /// The queued CANCELs, to write now; the caller holds the writer lock.
+    fn cancel_frames(&self) -> Result<Vec<Vec<u8>>> {
         let cancels = std::mem::take(&mut self.inner.lock_state().cancels);
-        for cancel in cancels {
-            let Some(frame) = self.cancel_frame(cancel)? else {
-                continue;
-            };
-            write_frame(writer, &frame).await.map_err(|e| {
-                self.inner.close(format!("write failed: {e}"));
-                Error::Io(e)
-            })?;
-        }
-        Ok(())
+        cancels
+            .into_iter()
+            .filter_map(|cancel| self.cancel_frame(cancel).transpose())
+            .collect()
     }
 
     /// The CANCEL of a request, unless it was answered.
@@ -585,15 +619,15 @@ impl Connection {
         Ok(Some(sealed.into_frame()))
     }
 
-    async fn encode_and_write(
+    /// The frame of a request.
+    fn encode(
         &self,
-        writer: &mut (dyn AsyncWrite + Send + Unpin),
         request: Request<'_>,
         message_id: u64,
         charge: u16,
         credit_request: u16,
         sent: impl FnOnce(&[u8]),
-    ) -> Result<()> {
+    ) -> Result<Vec<u8>> {
         let command = request.body.command();
         let mut header = Header::new(command);
         header.message_id = message_id;
@@ -632,10 +666,10 @@ impl Connection {
             "send"
         );
         let frame = sealed.into_frame();
-        write_frame(writer, &frame).await.map_err(|e| {
-            self.inner.close(format!("write failed: {e}"));
-            Error::Io(e)
-        })
+        if frame.len() > MAX_TRANSPORT_FRAME {
+            return Err(Error::InvalidInput(String::from("SMB frame larger than 16 MiB")));
+        }
+        Ok(frame)
     }
 }
 
@@ -791,5 +825,37 @@ impl Inner {
                 .map_err(Error::from),
         };
         let _ = pending.tx.send(result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironsmb_pdu::{IoctlResponse, Message};
+
+    use super::*;
+
+    /// Some failures of an IOCTL carry an IOCTL body ([MS-SMB2] 3.3.4.4), such as a refused server-side copy.
+    #[test]
+    fn an_error_status_is_an_error_whatever_the_body() {
+        let mut header = Header::new(Command::Ioctl);
+        header.status = NtStatus::INVALID_PARAMETER;
+        header.flags |= HeaderFlags::SERVER_TO_REDIR;
+        let body = ResponseBody::Ioctl(IoctlResponse::default());
+        let raw = Message::response(header, body).encode().expect("encode");
+        let message = Message::decode_response(&raw).expect("decode");
+        let response = Response {
+            header: message.header,
+            body: message.body,
+            raw,
+            encrypted: false,
+        };
+        assert!(matches!(response.body, ResponseBody::Ioctl(_)));
+        assert!(matches!(
+            response.check(Command::Ioctl),
+            Err(Error::Status {
+                status: NtStatus::INVALID_PARAMETER,
+                ..
+            })
+        ));
     }
 }

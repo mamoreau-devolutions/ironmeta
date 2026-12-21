@@ -611,6 +611,7 @@ async fn path_prefixes_hold_for_renames_and_dot_dot() {
             tree_id: 1,
             share: Some(r"\\server\data".to_owned()),
             path: Some(name.to_owned()),
+            dfs: false,
             file_id: None,
             visibility: Visibility::Clear,
             body: Some(RequestBody::Create(CreateRequest {
@@ -638,6 +639,7 @@ fn cancel_is_never_denied() {
         tree_id: 1,
         share: None,
         path: None,
+        dfs: false,
         file_id: None,
         visibility: Visibility::Clear,
         body: Some(RequestBody::Cancel),
@@ -876,4 +878,33 @@ async fn reoriginate_ends_clients_that_mix_sessions() {
     );
     finish(task).await;
     backend.handle.shutdown().await;
+}
+
+/// In a DFS operation, a DFS share takes `server\share` off the name: the path prefixes apply to what is left.
+#[test]
+fn path_prefixes_hold_for_dfs_names() {
+    let mut policy = Policy::new().allow_share("data").allow_path_prefix("docs");
+    let mut decide = |name: &str, dfs: bool| {
+        let request = RequestInfo {
+            command: Command::Create,
+            message_id: 1,
+            session_id: 1,
+            tree_id: 1,
+            share: Some(r"\\files\data".to_owned()),
+            path: Some(name.to_owned()),
+            dfs,
+            file_id: None,
+            visibility: Visibility::Clear,
+            body: Some(create(name)),
+        };
+        policy.on_request(&request) == Verdict::Allow
+    };
+    assert!(decide(r"docs\real.txt", false));
+    assert!(decide(r"files\data\docs\real.txt", true));
+    assert!(!decide(r"docs\data\secret.txt", true), "secret.txt for a DFS share");
+    assert!(!decide(r"files\data\secret.txt", true));
+    assert!(
+        !decide(r"elsewhere\folder\docs\real.txt", true),
+        "as it is for another share"
+    );
 }

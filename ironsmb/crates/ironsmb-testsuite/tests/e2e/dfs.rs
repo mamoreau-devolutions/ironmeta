@@ -389,3 +389,36 @@ async fn refreshed_referrals_keep_their_hint_or_fail_back() {
         "back to the first set"
     );
 }
+
+/// A domain controller that could not be reached is tried again the next time.
+#[tokio::test]
+async fn an_unreachable_domain_is_not_remembered() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let root_path = root.path().to_path_buf();
+    let fixture = Fixture::with_config(move |config| {
+        config
+            .with_share(Share::new("nsroot", root_path).with_dfs_link("docs", ["\\\\files\\data\\docs"]))
+            .with_dfs_domain(
+                ironsmb_server::DfsDomain::new("corp.example", ["dc1.corp.example"])
+                    .with_namespace("ns", ["\\\\nsserver\\nsroot"]),
+            )
+    })
+    .await;
+    std::fs::create_dir(fixture.path("docs")).expect("mkdir");
+    let (up, down) = (fixture.addr(), crate::common::refusing_addr().await);
+    let reachable = Arc::new(AtomicBool::new(false));
+    let switch = Arc::clone(&reachable);
+    let resolver = DfsResolver::new(credentials(), crate::common::patient(ClientConfig::default()))
+        .with_address_resolver(move |_| {
+            let addr = if switch.load(Ordering::SeqCst) { up } else { down };
+            addr.to_string()
+        });
+    let path = "\\\\corp.example\\ns\\docs";
+    resolver.resolve(path).await.expect_err("nothing answers");
+    reachable.store(true, Ordering::SeqCst);
+    let resolved = resolver.resolve(path).await.expect("the domain answers now");
+    assert_eq!(resolved.unc, "\\\\files\\data\\docs");
+}

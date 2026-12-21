@@ -504,7 +504,8 @@ impl File {
                     flags: IoctlFlags::IS_FSCTL,
                 })
             })
-            .await?;
+            .await?
+            .check(Command::Ioctl)?;
         match response.body {
             ResponseBody::Ioctl(body) => Ok(body.output),
             _ => Err(Error::Status {

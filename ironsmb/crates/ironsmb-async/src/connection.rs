@@ -41,7 +41,8 @@ pub(crate) struct Response {
 impl Response {
     /// Fails with the status of an error response.
     pub(crate) fn check(self, command: Command) -> Result<Self> {
-        if matches!(self.body, ResponseBody::Error(_)) {
+        // Some failures carry the regular body (IOCTL, [MS-SMB2] 3.3.4.4).
+        if matches!(self.body, ResponseBody::Error(_)) || self.header.status.is_error() {
             return Err(Error::Status {
                 command,
                 status: self.header.status,
@@ -627,5 +628,37 @@ impl Drop for CancelOnDrop<'_> {
         if self.armed {
             self.connection.cancel(self.message_id, self.session_id, self.encrypt);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironsmb_pdu::{IoctlResponse, Message};
+
+    use super::*;
+
+    /// Some failures of an IOCTL carry an IOCTL body ([MS-SMB2] 3.3.4.4), such as a refused server-side copy.
+    #[test]
+    fn an_error_status_is_an_error_whatever_the_body() {
+        let mut header = Header::new(Command::Ioctl);
+        header.status = NtStatus::INVALID_PARAMETER;
+        header.flags |= HeaderFlags::SERVER_TO_REDIR;
+        let body = ResponseBody::Ioctl(IoctlResponse::default());
+        let raw = Message::response(header, body).encode().expect("encode");
+        let message = Message::decode_response(&raw).expect("decode");
+        let response = Response {
+            header: message.header,
+            body: message.body,
+            raw,
+            encrypted: false,
+        };
+        assert!(matches!(response.body, ResponseBody::Ioctl(_)));
+        assert!(matches!(
+            response.check(Command::Ioctl),
+            Err(Error::Status {
+                status: NtStatus::INVALID_PARAMETER,
+                ..
+            })
+        ));
     }
 }

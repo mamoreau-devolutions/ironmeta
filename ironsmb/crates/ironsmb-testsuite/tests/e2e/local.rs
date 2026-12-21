@@ -1,9 +1,13 @@
 //! The client against the in-process test server.
 
+use std::time::Duration;
+
 use ironsmb_server::{Cipher, Dialect, Share, SigningAlgorithm, User};
-use ironsmb_tokio::pdu::fscc::{FileAllInformation, FileInformationClass, InfoType};
+use ironsmb_tokio::pdu::fscc::{CreateDisposition, FileAllInformation, FileInformationClass, InfoType};
 use ironsmb_tokio::pdu::{NtStatus, ReadCursor};
 use ironsmb_tokio::{Client, ClientConfig, EncryptionMode, OpenOptions, Tree};
+
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::common::{Fixture, PASSWORD, SHARE, USER, credentials, credentials_for, pattern};
 
@@ -517,4 +521,142 @@ async fn negotiate_package_uses_ntlm() {
     credentials.package = ironsmb_tokio::connector::SspiPackage::Negotiate;
     let session = client.authenticate(&credentials).await.expect("SPNEGO");
     session.tree_connect(SHARE).await.expect("tree");
+}
+
+/// OPEN_IF opens a file of a read-only share, and does not create one.
+#[tokio::test]
+async fn open_if_creates_nothing_on_a_read_only_share() {
+    let fixture = Fixture::with_config(|mut c| {
+        c.shares[0].read_only = true;
+        c
+    })
+    .await;
+    std::fs::write(fixture.path("old.txt"), b"old").expect("write");
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let options = OpenOptions {
+        disposition: CreateDisposition::OPEN_IF,
+        ..OpenOptions::new().read(true)
+    };
+    let error = tree.open("new.txt", &options).await.expect_err("must fail");
+    assert_eq!(error.status(), Some(NtStatus::ACCESS_DENIED), "{error}");
+    assert!(!fixture.path("new.txt").exists());
+    let file = tree.open("old.txt", &options).await.expect("open");
+    assert_eq!(file.read_to_end().await.expect("read"), b"old");
+}
+
+/// [MS-SMB2] 2.2.13 defines dispositions 0 to 5; any other is refused, and creates nothing.
+#[tokio::test]
+async fn unknown_dispositions_are_refused() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let options = OpenOptions {
+        disposition: CreateDisposition(6),
+        ..OpenOptions::new().read(true)
+    };
+    let error = tree.open("new.txt", &options).await.expect_err("must fail");
+    assert_eq!(error.status(), Some(NtStatus::INVALID_PARAMETER), "{error}");
+    assert!(!fixture.path("new.txt").exists());
+}
+
+/// [MS-FSA] 2.1.5.15.1: an allocation size smaller than the file truncates it, a larger one leaves it.
+#[tokio::test]
+async fn a_smaller_allocation_truncates() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let file = tree
+        .open("file.bin", &OpenOptions::new().read(true).write(true).create(true))
+        .await
+        .expect("open");
+    file.write_all_at(0, &[7; 10_000]).await.expect("write");
+    for (allocation, size) in [(1u64 << 20, 10_000), (4096, 4096), (0, 0)] {
+        file.set_info(
+            InfoType::FILE,
+            FileInformationClass::ALLOCATION.0,
+            allocation.to_le_bytes().to_vec(),
+        )
+        .await
+        .expect("set allocation");
+        assert_eq!(
+            file.metadata().await.expect("metadata").end_of_file,
+            size,
+            "{allocation}"
+        );
+    }
+}
+
+/// [MS-FSA] 2.1.5.5: a deleted file goes with its last open; until then it cannot be opened again.
+#[tokio::test]
+async fn a_deleted_file_goes_with_its_last_open() {
+    let fixture = Fixture::start().await;
+    let first = fixture.tree(ClientConfig::default()).await;
+    let second = fixture.tree(ClientConfig::default()).await;
+    first.write_file("doomed.txt", b"doomed").await.expect("write");
+    let reader = second
+        .open("doomed.txt", &OpenOptions::new().read(true))
+        .await
+        .expect("open");
+    first.remove_file("doomed.txt").await.expect("remove");
+    let error = first.read_file("doomed.txt").await.expect_err("being deleted");
+    assert_eq!(error.status(), Some(NtStatus::DELETE_PENDING), "{error}");
+    assert_eq!(reader.read_to_end().await.expect("read"), b"doomed");
+    reader.close().await.expect("close");
+    assert!(!fixture.path("doomed.txt").exists());
+    first
+        .write_file("doomed.txt", b"again")
+        .await
+        .expect("the name is free");
+}
+
+/// A request that cannot be encoded gives its credits back.
+#[tokio::test]
+async fn requests_that_cannot_be_encoded_cost_no_credit() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let name = "x".repeat(40_000);
+    for _ in 0..1000 {
+        let error = tree
+            .open(&name, &OpenOptions::new().read(true))
+            .await
+            .expect_err("a name over 64 KiB");
+        assert_eq!(error.status(), None, "refused by the client: {error}");
+    }
+    tree.write_file("after.txt", b"after").await.expect("credits are left");
+}
+
+/// A request dropped while its frame is being written does not leave half a frame on the stream.
+#[tokio::test]
+async fn a_dropped_write_leaves_whole_frames() {
+    let fixture = Fixture::start().await;
+    let server = tokio::net::TcpStream::connect(fixture.addr()).await.expect("connect");
+    let (client_end, relay_end) = tokio::io::duplex(4096);
+    let (mut from_client, mut to_client) = tokio::io::split(relay_end);
+    let (mut from_server, mut to_server) = server.into_split();
+    // Taken by the test, it stops what the client sends.
+    let gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let passage = std::sync::Arc::clone(&gate);
+    tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 4096];
+        while let Ok(n @ 1..) = from_client.read(&mut buffer).await {
+            drop(passage.lock().await);
+            to_server.write_all(&buffer[..n]).await.expect("relay");
+        }
+    });
+    let client = Client::connect_stream(client_end, "localhost", crate::common::patient(ClientConfig::default()))
+        .await
+        .expect("connect");
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    let file = tree
+        .open("big.bin", &OpenOptions::new().write(true).create(true))
+        .await
+        .expect("open");
+
+    let closed = gate.lock().await;
+    let write = file.write_at(0, &[7; 60_000]);
+    let dropped = tokio::time::timeout(Duration::from_millis(200), write).await;
+    assert!(dropped.is_err(), "the frame cannot have left whole");
+    drop(closed);
+    client.echo().await.expect("the stream is still in step");
+    file.close().await.expect("close");
 }
