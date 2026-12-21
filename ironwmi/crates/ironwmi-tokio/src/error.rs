@@ -76,3 +76,14 @@ impl From<ironwmi_connector::Error> for Error {
         Self::Wmi(e)
     }
 }
+
+#[cfg(feature = "winrm")]
+impl From<ironwmi_winrm::Error> for Error {
+    fn from(e: ironwmi_winrm::Error) -> Self {
+        match e {
+            ironwmi_winrm::Error::Io(e) => Self::Io(e),
+            ironwmi_winrm::Error::WsMan(e) => Self::WsMan(e),
+            other => Self::Http(other.to_string().trim_start_matches("HTTP: ").to_owned()),
+        }
+    }
+}

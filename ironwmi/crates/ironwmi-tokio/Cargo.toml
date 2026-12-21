@@ -18,9 +18,9 @@ doctest = false
 
 [features]
 # WMI over WinRM (WS-Management over HTTP, NTLM with message encryption).
-winrm = ["dep:ironwmi-wsman"]
+winrm = ["dep:ironwmi-wsman", "dep:ironwmi-winrm"]
 # WinRM over HTTPS (port 5986) with rustls and aws-lc-rs.
-winrm-tls = ["winrm", "dep:rustls", "dep:tokio-rustls", "dep:sha2"]
+winrm-tls = ["winrm", "dep:rustls", "dep:tokio-rustls"]
 # CredSSP authentication for WinRM (credential delegation), over a rustls TLS session.
 winrm-credssp = ["winrm", "dep:rustls", "dep:aws-lc-rs"]
 
@@ -31,10 +31,11 @@ ironwmi-wmio = { workspace = true } # public
 ironmsrpc-tokio = { workspace = true } # public
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 ironwmi-wsman = { workspace = true, optional = true } # public
+# The HTTP security context shared with the runtime-agnostic client.
+ironwmi-winrm = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt"] }
 rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"], optional = true } # public
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"], optional = true }
-sha2 = { version = "0.11", optional = true }
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"], optional = true }
 
 [dev-dependencies]

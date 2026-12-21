@@ -18,7 +18,7 @@ use ironwmi_wsman::response::Identity;
 use ironwmi_wsman::schema::{self, ClassSchema, TypedInstance};
 
 use crate::error::{Error, Result};
-use crate::http_auth::HttpSecurity;
+use ironwmi_winrm::HttpSecurity;
 use crate::kdc::{KdcNetwork, KdcProxyConfig};
 use ironmsrpc_tokio::connector::sspi::network_client::NetworkClient;
 
@@ -242,7 +242,7 @@ impl WinRmClient {
             Transport::CredSsp => {
                 let stream = tcp_connect(server, port).await?;
                 let security =
-                    HttpSecurity::new(&connector.credentials, format!("HTTP/{server}"), connector.network())?;
+                    HttpSecurity::new(&connector.credentials, format!("HTTP/{server}"))?;
                 let credssp = crate::credssp::CredSspSession::new(server)?;
                 let mut client = Self::new(Box::new(stream), security, "http", connector, namespace);
                 client.credssp = Some(Box::new(credssp));
@@ -286,11 +286,7 @@ impl WinRmClient {
             not(feature = "winrm-tls"),
             expect(unused_mut, reason = "bound to a certificate only with TLS")
         )]
-        let mut security = HttpSecurity::new(
-            &connector.credentials,
-            format!("HTTP/{}", connector.server),
-            connector.network(),
-        )?;
+        let mut security = HttpSecurity::new(&connector.credentials, format!("HTTP/{}", connector.server))?;
         #[cfg(feature = "winrm-tls")]
         if let Some(certificate) = &tls_certificate {
             security.bind_to_certificate(certificate);
@@ -437,11 +433,12 @@ impl WinRmClient {
 
     /// The token exchange in `Authorization` / `WWW-Authenticate` headers, on empty POSTs.
     async fn authenticate(&mut self) -> Result<()> {
-        let scheme = self.security.scheme;
+        let scheme = self.security.scheme();
+        let network = self.connector.network();
         let prefix = format!("{scheme} ");
         let mut server_token: Option<Vec<u8>> = None;
         for _ in 0..8 {
-            let token = self.security.step(server_token.as_deref())?;
+            let token = self.security.step(server_token.as_deref(), network.as_ref())?;
             if token.is_empty() && self.security.is_complete() {
                 return Ok(());
             }
@@ -464,7 +461,7 @@ impl WinRmClient {
             if let Some(token) = reply_token
                 && !self.security.is_complete()
             {
-                self.security.step(Some(&token))?;
+                self.security.step(Some(&token), network.as_ref())?;
             }
             return Ok(());
         }
@@ -533,7 +530,7 @@ impl WinRmClient {
         }
         let plain_length = plain.len();
         let signature = self.security.seal(&mut plain)?;
-        let protocol = self.security.protocol;
+        let protocol = self.security.protocol();
         let body = encryption::encode(protocol, plain_length, &signature, &plain);
         let reply = self.exchange(None, Some(&protocol.content_type()), &body).await?;
         if !reply
