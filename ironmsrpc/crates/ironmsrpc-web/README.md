@@ -6,7 +6,9 @@ wasm-bindgen bindings, over a WebSocket to [Devolutions Gateway].
 - Transport: `gloo-net`'s WebSocket as `AsyncRead + AsyncWrite`, on a URL the caller gets from its gateway:
   `wss://gateway/jet/fwd/tcp/{id}?token=...` (the gateway opens TCP to the token's `dst_hst` and copies bytes).
 - Kerberos: only through a KDC proxy, `https://gateway/jet/KdcProxy/{token}`, posted with `fetch`
-  (`FetchNetworkClient`); `tcp://` and `udp://` KDCs are refused. NTLM needs nothing more.
+  (`FetchNetworkClient`); `tcp://` and `udp://` KDCs are refused. NTLM needs nothing more. Every package works at
+  `authLevel(6)` (packet privacy, the default) and `authLevel(5)` (packet integrity: signed, not sealed);
+  `headerSigning(false)` stops offering header signing, and `isHeaderSigned()` tells what the server accepted.
 - API: `RpcSession.connect(url, new ConnectOptions().addInterface(uuid).credentials(user, password)...)`, then
   `call(interface, opnum, stub)` with stubs marshaled by the caller (`isNdr64` tells the transfer syntax),
   `alterContext`, `mapTcpPort` on an endpoint mapper association, `close`.

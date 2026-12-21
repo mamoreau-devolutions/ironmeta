@@ -200,6 +200,46 @@ async fn kerberos_to_an_rpc_proxy_through_a_kdc_proxy() {
     }
 }
 
+/// Kerberos and SPNEGO at packet integrity (signed, not sealed: RFC 4121 MIC tokens) from WebAssembly, over a JMUX
+/// channel to the endpoint mapper of `IRONMSRPC_TEST_SERVER`, the tickets fetched from the KDC proxy; with and
+/// without header signing, which Windows accepts as offered.
+#[wasm_bindgen_test]
+async fn kerberos_integrity_over_jmux() {
+    let (Some(url), Some(server), Some(kdc_proxy), Some(user), Some(password)) = (
+        env("IRONMSRPC_WEB_TEST_JMUX"),
+        env("IRONMSRPC_TEST_SERVER"),
+        env("IRONMSRPC_TEST_KDC_PROXY"),
+        env("IRONMSRPC_TEST_USER"),
+        env("IRONMSRPC_TEST_PASSWORD"),
+    ) else {
+        return;
+    };
+    let jmux = JmuxConnection::connect(url).expect("WebSocket");
+    for package in ["kerberos", "negotiate"] {
+        for header_signing in [true, false] {
+            let what = format!("{package}, header signing {header_signing}");
+            let options = ConnectOptions::new()
+                .add_interface(EPM.to_owned())
+                .credentials(user.clone(), password.clone())
+                .package(package.to_owned())
+                .kdc_proxy_url(kdc_proxy.clone())
+                .spn(format!("host/{server}"))
+                .auth_level(5)
+                .header_signing(header_signing);
+            let mut rpc = RpcSession::connect_channel(&jmux, format!("tcp://{server}:135"), options)
+                .await
+                .unwrap_or_else(|e| panic!("{what}: bind: {e:?}"));
+            assert_eq!(rpc.auth_level().unwrap(), 5, "{what}");
+            assert_eq!(rpc.is_header_signed().unwrap(), header_signing, "{what}");
+            let port = rpc.map_tcp_port(DRSUAPI.to_owned()).await.expect("ept_map");
+            for _ in 0..20 {
+                assert_eq!(rpc.map_tcp_port(DRSUAPI.to_owned()).await.unwrap(), port, "{what}");
+            }
+            rpc.close().await.unwrap();
+        }
+    }
+}
+
 const CLSID_WBEM_LEVEL1_LOGIN: &str = "8bc3f05e-d86b-11d0-a075-00c04fb68820";
 const IID_IWBEM_LEVEL1_LOGIN: &str = "f309ad18-d86a-11d0-a075-00c04fb68820";
 const IID_IUNKNOWN: &str = "00000000-0000-0000-c000-000000000046";

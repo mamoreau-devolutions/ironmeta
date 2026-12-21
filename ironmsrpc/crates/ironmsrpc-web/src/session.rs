@@ -49,6 +49,8 @@ pub struct ConnectOptions {
     spn: Option<String>,
     auth_level: Option<u8>,
     ndr64: bool,
+    /// `None`: offer header signing (the default).
+    header_signing: Option<bool>,
 }
 
 #[wasm_bindgen]
@@ -108,6 +110,14 @@ impl ConnectOptions {
         self.ndr64 = ndr64;
         self
     }
+
+    /// Whether to offer header signing (`PFC_SUPPORT_HEADER_SIGN`, by default yes): the PDU header and
+    /// `sec_trailer` are then in each packet's signature.
+    #[wasm_bindgen(js_name = headerSigning)]
+    pub fn header_signing(mut self, header_signing: bool) -> Self {
+        self.header_signing = Some(header_signing);
+        self
+    }
 }
 
 impl ConnectOptions {
@@ -123,6 +133,9 @@ impl ConnectOptions {
     /// The binder of an association for `interfaces`, with these credentials.
     pub(crate) fn binder_for(&self, interfaces: Vec<SyntaxId>, ndr64: bool) -> Result<Binder, ConnectorError> {
         let mut config = BindConfig::new(interfaces).with_ndr64(ndr64);
+        if let Some(header_signing) = self.header_signing {
+            config.header_signing = header_signing;
+        }
         // Level NONE: no RPC security, as over a named pipe whose SMB session authenticated the client.
         if self.auth_level == Some(AuthLevel::NONE.0) {
             return Binder::new(config);
@@ -451,6 +464,12 @@ impl RpcSession {
     #[wasm_bindgen(js_name = authLevel)]
     pub fn auth_level(&mut self) -> Result<u8, JsValue> {
         Ok(self.client()?.association().auth_level().0)
+    }
+
+    /// Whether the server accepted header signing.
+    #[wasm_bindgen(js_name = isHeaderSigned)]
+    pub fn is_header_signed(&mut self) -> Result<bool, JsValue> {
+        Ok(self.client()?.association().is_header_signed())
     }
 
     /// Closes the WebSocket.
