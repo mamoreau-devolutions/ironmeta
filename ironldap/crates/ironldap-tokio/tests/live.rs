@@ -3121,3 +3121,50 @@ async fn paged_cookies() {
     assert!(entries > 2, "{entries}");
     assert!(cookie.is_empty());
 }
+
+/// A search that reaches its size limit, or `MaxPageSize` (1000) without paging, returns that many entries and
+/// its continuation references all the same, then `sizeLimitExceeded` without a diagnostic message.
+#[tokio::test]
+async fn size_limits() {
+    use ironldap_pdu::{ProtocolOp, ResultCode};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let root = client.root_dse().await.unwrap();
+    let base = root.default_naming_context.clone().unwrap();
+    let configuration = root.configuration_naming_context.clone().unwrap();
+    // Entries, references, result code and diagnostic message.
+    let run = |base: &str, limit: u32| {
+        let mut request = SearchRequest::new(base, SearchScope::WholeSubtree, Filter::present("objectClass"))
+            .with_attributes(["1.1"]);
+        request.size_limit = limit;
+        let mut exchange = client.send(ProtocolOp::SearchRequest(request), Vec::new()).unwrap();
+        async move {
+            let (mut entries, mut references) = (0, 0);
+            loop {
+                match exchange.next().await.unwrap().unwrap().protocol_op {
+                    ProtocolOp::SearchResultDone(result) => {
+                        return (entries, references, result.result_code, result.diagnostic_message);
+                    }
+                    ProtocolOp::SearchResultEntry(_) => entries += 1,
+                    _ => references += 1,
+                }
+            }
+        }
+    };
+    let (entries, references, code, message) = run(&base, 3).await;
+    assert_eq!(
+        (entries, code, message.as_str()),
+        (3, ResultCode::SIZE_LIMIT_EXCEEDED, "")
+    );
+    assert!(references > 0);
+    // The configuration partition holds more than 1000 objects.
+    let (entries, _, code, message) = run(&configuration, 1500).await;
+    assert_eq!(
+        (entries, code, message.as_str()),
+        (1000, ResultCode::SIZE_LIMIT_EXCEEDED, "")
+    );
+}

@@ -259,6 +259,18 @@ async fn paging_and_limits() {
         .await
         .unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::SIZE_LIMIT_EXCEEDED), "{error}");
+    // As a domain controller: no diagnostic message.
+    let mut exchange = client
+        .send(ironldap_pdu::ProtocolOp::SearchRequest(request.clone()), Vec::new())
+        .unwrap();
+    let done = loop {
+        if let ironldap_pdu::ProtocolOp::SearchResultDone(result) = exchange.next().await.unwrap().unwrap().protocol_op
+        {
+            break result;
+        }
+    };
+    assert_eq!(done.result_code, ResultCode::SIZE_LIMIT_EXCEEDED);
+    assert_eq!(done.diagnostic_message, "");
 
     let mut paged = client.search_paged(request, 3, Vec::new());
     let mut count = 0;

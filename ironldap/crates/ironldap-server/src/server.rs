@@ -1683,7 +1683,8 @@ impl Connection<'_> {
             // its range into a constraint violation; the entries are sent all the same.
             let expected = find_control::<ExpectedEntryCount>(controls).ok().flatten();
             let result = if exceeded {
-                LdapResult::new(ResultCode::SIZE_LIMIT_EXCEEDED, "size limit exceeded")
+                // A domain controller sends no diagnostic message, and the references all the same.
+                LdapResult::new(ResultCode::SIZE_LIMIT_EXCEEDED, "")
             } else if let Some(expected) = expected
                 && !(expected.min..=expected.max).contains(&returned)
             {
