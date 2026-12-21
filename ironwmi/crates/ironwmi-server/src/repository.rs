@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use ironwmi_wsman::xml::Element;
 use ironwmi_wsman::{Fault, Instance, Value};
 
 /// A method implementation: receives the target instance (`None` for a static call) and the input
@@ -66,6 +67,46 @@ pub(crate) fn normalize(namespace: &str) -> String {
     namespace.replace('\\', "/").trim_matches('/').to_ascii_lowercase()
 }
 
+/// A property or method of a CIM-XML class.
+fn is_member(element: &Element) -> bool {
+    matches!(
+        element.name.as_str(),
+        "PROPERTY" | "PROPERTY.ARRAY" | "PROPERTY.REFERENCE" | "METHOD"
+    )
+}
+
+fn set_attribute(element: &mut Element, name: &str, value: &str) {
+    match element.attributes.iter_mut().find(|(n, _)| n == name) {
+        Some((_, current)) => value.clone_into(current),
+        None => element.attributes.push((name.to_owned(), value.to_owned())),
+    }
+}
+
+/// Writes `element` as XML (CIM-XML has no mixed content: text, then children).
+fn write_element(element: &Element, out: &mut String) {
+    use ironwmi_wsman::xml::escape;
+
+    let name = match &element.prefix {
+        Some(prefix) => format!("{prefix}:{}", element.name),
+        None => element.name.clone(),
+    };
+    out.push('<');
+    out.push_str(&name);
+    for (attribute, value) in &element.attributes {
+        out.push_str(&format!(" {attribute}=\"{}\"", escape(value)));
+    }
+    if element.text.is_empty() && element.children.is_empty() {
+        out.push_str("/>");
+        return;
+    }
+    out.push('>');
+    out.push_str(&escape(&element.text));
+    for child in &element.children {
+        write_element(child, out);
+    }
+    out.push_str(&format!("</{name}>"));
+}
+
 fn class_key(namespace: &str, class: &str) -> String {
     format!("{}:{}", normalize(namespace), class.to_ascii_lowercase())
 }
@@ -126,6 +167,78 @@ impl Repository {
     /// The CIM-XML definition of `class`.
     pub fn class(&self, namespace: &str, class: &str) -> Option<&str> {
         self.classes.get(&class_key(namespace, class)).map(String::as_str)
+    }
+
+    /// The CIM-XML definition of `class` as WinRM gives it: with the properties and methods it inherits from
+    /// the superclasses `namespace` defines (`PROPAGATED="true"`), each member naming its `CLASSORIGIN`
+    /// (DSP0201).
+    pub fn class_definition(&self, namespace: &str, class: &str) -> Option<String> {
+        let xml = self.class(namespace, class)?;
+        let Ok(mut definition) = ironwmi_wsman::xml::parse(xml) else {
+            return Some(xml.to_owned());
+        };
+        let name = definition.attribute("NAME").unwrap_or(class).to_owned();
+        for member in definition.children.iter_mut().filter(|e| is_member(e)) {
+            set_attribute(member, "CLASSORIGIN", &name);
+        }
+        let mut inherited: Vec<Element> = Vec::new();
+        let mut seen = vec![name.to_ascii_lowercase()];
+        let mut superclass = definition.attribute("SUPERCLASS").map(str::to_owned);
+        while let Some(parent_name) = superclass.take() {
+            if seen.len() > 64 || seen.contains(&parent_name.to_ascii_lowercase()) {
+                break;
+            }
+            seen.push(parent_name.to_ascii_lowercase());
+            let Some(parent) = self
+                .class(namespace, &parent_name)
+                .and_then(|xml| ironwmi_wsman::xml::parse(xml).ok())
+            else {
+                break;
+            };
+            let parent_name = parent.attribute("NAME").unwrap_or(&parent_name).to_owned();
+            for member in parent.children.iter().filter(|e| is_member(e)) {
+                let declared = |e: &Element| {
+                    is_member(e)
+                        && (e.name == "METHOD") == (member.name == "METHOD")
+                        && e.attribute("NAME")
+                            .zip(member.attribute("NAME"))
+                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                };
+                if let Some(redeclared) = definition.children.iter_mut().find(|e| declared(e)) {
+                    // An override keeps the origin of the declaration.
+                    set_attribute(redeclared, "PROPAGATED", "true");
+                    let origin = member.attribute("CLASSORIGIN").unwrap_or(&parent_name).to_owned();
+                    set_attribute(redeclared, "CLASSORIGIN", &origin);
+                } else if !inherited.iter().any(declared) {
+                    let mut member = member.clone();
+                    set_attribute(&mut member, "PROPAGATED", "true");
+                    if member.attribute("CLASSORIGIN").is_none() {
+                        set_attribute(&mut member, "CLASSORIGIN", &parent_name);
+                    }
+                    inherited.push(member);
+                }
+            }
+            superclass = parent.attribute("SUPERCLASS").map(str::to_owned);
+        }
+        if inherited.is_empty() {
+            return Some(xml.to_owned());
+        }
+        // Qualifiers, then the properties (inherited first), then the methods.
+        let own = std::mem::take(&mut definition.children);
+        let (methods, rest): (Vec<Element>, Vec<Element>) = own.into_iter().partition(|e| e.name == "METHOD");
+        let (properties, qualifiers): (Vec<Element>, Vec<Element>) = rest.into_iter().partition(is_member);
+        let (inherited_methods, inherited_properties): (Vec<Element>, Vec<Element>) =
+            inherited.into_iter().partition(|e| e.name == "METHOD");
+        definition.children = qualifiers
+            .into_iter()
+            .chain(inherited_properties)
+            .chain(properties)
+            .chain(inherited_methods)
+            .chain(methods)
+            .collect();
+        let mut out = String::new();
+        write_element(&definition, &mut out);
+        Some(out)
     }
 
     /// Implements `method` of `class`.

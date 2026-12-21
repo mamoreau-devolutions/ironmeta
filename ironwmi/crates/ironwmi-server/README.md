@@ -21,7 +21,9 @@ machine. It is not a WMI implementation: it serves the instances, methods and ev
   number, `TRUE`, `FALSE` and `NULL` literals; an invalid query is `WBEM_E_INVALID_QUERY`. The server does not
   know property types: a numeric-looking string property compares as a number, where WMI compares strings.
 - Class definitions: `Get` on the `cim-xml` schema resource returns the CIM-XML `<CLASS>` given to
-  `Repository::add_class`, so that clients can type values (and its key qualifiers declare the keys).
+  `Repository::add_class`, so that clients can type values (and its key qualifiers declare the keys), with
+  the properties and methods it inherits from the superclasses the repository defines (`PROPAGATED="true"`,
+  each member naming its `CLASSORIGIN`), as WinRM gives them (`Repository::class_definition`).
 - Association queries (DSP0227 8.2 filter): instances with reference properties are associations; the
   server answers associators (filtered by association class, role, result class and result role) and
   references (by result class and role) of the object in the filter.

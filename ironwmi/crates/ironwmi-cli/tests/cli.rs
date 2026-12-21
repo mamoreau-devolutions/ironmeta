@@ -225,44 +225,65 @@ async fn wrong_password_fails() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("401"));
 }
 
-/// `class` over WinRM and DCOM, `classes` over DCOM (`host:port` is the endpoint mapper's port).
+/// `class` over WinRM and DCOM, the same for both, inherited members included; `classes` over DCOM
+/// (`host:port` is the endpoint mapper's port).
 #[tokio::test(flavor = "multi_thread")]
 async fn classes() {
-    let server = server().await;
-    let (ok, out) = ironwmi(&server, &["class", "Win32_Process"]).await;
+    let with_subclass = || {
+        let mut repository = repository();
+        repository
+            .add_class(
+                "root\\cimv2",
+                r#"<CLASS NAME="Test_Process" SUPERCLASS="Win32_Process"><PROPERTY NAME="Extra" TYPE="uint32"></PROPERTY></CLASS>"#,
+            )
+            .unwrap();
+        repository
+    };
+    let config = || ServerConfig::with_user("alice", "s3cret!");
+    let winrm = WinRmServer::start(config(), with_subclass()).await.unwrap();
+    let dcom = ironwmi_server::dcom::WmiDcomServer::start(config(), with_subclass())
+        .await
+        .unwrap();
+    let dcom_options = ["-t", "dcom", "--auth", "ntlm"];
+
+    let (ok, out) = ironwmi(&winrm, &["class", "Win32_Process"]).await;
     assert!(ok, "{out}");
     assert!(out.starts_with("class Win32_Process\n"), "{out}");
     assert!(out.contains("  [key] string Handle\n"), "{out}");
     assert!(out.contains("  uint32 SetPriority([in] sint32 Priority)\n"), "{out}");
-    let (ok, _) = ironwmi(&server, &["classes"]).await;
+    let (ok, _) = ironwmi(&winrm, &["classes"]).await;
     assert!(!ok, "WS-Management does not enumerate classes");
 
-    let mut repository = repository();
-    repository
-        .add_class(
-            "root\\cimv2",
-            r#"<CLASS NAME="Test_Process" SUPERCLASS="Win32_Process"><PROPERTY NAME="Extra" TYPE="uint32"></PROPERTY></CLASS>"#,
-        )
-        .unwrap();
-    let dcom = ironwmi_server::dcom::WmiDcomServer::start(ServerConfig::with_user("alice", "s3cret!"), repository)
-        .await
-        .unwrap();
-    let options = ["-t", "dcom", "--auth", "ntlm"];
-    let (ok, out) = run(dcom.address(), &options, &["classes"]).await;
+    let (ok, out) = run(dcom.address(), &dcom_options, &["classes"]).await;
     assert!(ok, "{out}");
     let names: Vec<&str> = out.lines().collect();
     assert!(
         names.contains(&"Win32_Process") && names.contains(&"Test_Process"),
         "{out}"
     );
-    let (ok, out) = run(dcom.address(), &options, &["classes", "Win32_Process", "--shallow"]).await;
+    let (ok, out) = run(
+        dcom.address(),
+        &dcom_options,
+        &["classes", "Win32_Process", "--shallow"],
+    )
+    .await;
     assert!(ok && out == "Test_Process\n", "{out}");
-    let (ok, out) = run(dcom.address(), &options, &["class", "Test_Process"]).await;
-    assert!(ok, "{out}");
-    assert!(out.starts_with("class Test_Process : Win32_Process\n"), "{out}");
+
+    let (ok, over_dcom) = run(dcom.address(), &dcom_options, &["class", "Test_Process"]).await;
+    assert!(ok, "{over_dcom}");
     assert!(
-        out.contains("  uint32 Extra\n") && out.contains("  [key] string Handle\n"),
-        "{out}"
+        over_dcom.starts_with("class Test_Process : Win32_Process\n"),
+        "{over_dcom}"
     );
-    assert!(out.contains("  uint32 SetPriority([in] sint32 Priority)\n"), "{out}");
+    assert!(
+        over_dcom.contains("  uint32 Extra\n") && over_dcom.contains("  [key] string Handle\n"),
+        "{over_dcom}"
+    );
+    assert!(
+        over_dcom.contains("  uint32 SetPriority([in] sint32 Priority)\n"),
+        "{over_dcom}"
+    );
+    let (ok, over_winrm) = ironwmi(&winrm, &["class", "Test_Process"]).await;
+    assert!(ok, "{over_winrm}");
+    assert_eq!(over_winrm, over_dcom, "WinRM gives the inherited members too");
 }

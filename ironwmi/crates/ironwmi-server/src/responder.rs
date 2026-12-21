@@ -258,8 +258,7 @@ impl Responder {
                 };
                 let (namespace, class) = (selector("__cimnamespace"), selector("ClassName"));
                 self.repository()
-                    .class(namespace, class)
-                    .map(str::to_owned)
+                    .class_definition(namespace, class)
                     .ok_or_else(|| not_found(&format!("class {class}")))
             }
             action::GET => {

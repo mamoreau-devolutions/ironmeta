@@ -411,7 +411,10 @@ fn print_schema(schema: &ClassSchema) {
         Some(superclass) => println!("class {} : {superclass}", schema.name),
         None => println!("class {}", schema.name),
     }
-    for property in &schema.properties {
+    // By name, as Windows lists them, whatever order the server gave.
+    let mut properties: Vec<&PropertySchema> = schema.properties.iter().collect();
+    properties.sort_by_key(|p| p.name.to_ascii_lowercase());
+    for property in properties {
         let key = if property.key { "[key] " } else { "" };
         println!("  {key}{} {}", type_text(property), property.name);
     }
