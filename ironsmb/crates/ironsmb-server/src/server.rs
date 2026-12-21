@@ -51,18 +51,45 @@ impl Server {
     /// presenting `certificate_chain` (DER, the server's first) and its PKCS #8 `private_key` (DER).
     #[cfg(all(feature = "quic", not(target_family = "wasm")))]
     pub fn with_quic(
-        mut self,
+        self,
         addr: SocketAddr,
         certificate_chain: Vec<Vec<u8>>,
         private_key: Vec<u8>,
     ) -> io::Result<Self> {
+        self.with_quic_client_auth(addr, certificate_chain, private_key, Vec::new())
+    }
+
+    /// [`Server::with_quic`], and with client access control when `client_roots` (DER) is not empty: a client
+    /// must present a certificate that chains to one of them, or its QUIC connection fails.
+    #[cfg(all(feature = "quic", not(target_family = "wasm")))]
+    pub fn with_quic_client_auth(
+        mut self,
+        addr: SocketAddr,
+        certificate_chain: Vec<Vec<u8>>,
+        private_key: Vec<u8>,
+        client_roots: Vec<Vec<u8>>,
+    ) -> io::Result<Self> {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(io::Error::other)?
-            .with_no_client_auth()
+            .map_err(io::Error::other)?;
+        let builder = if client_roots.is_empty() {
+            builder.with_no_client_auth()
+        } else {
+            let mut roots = rustls::RootCertStore::empty();
+            for root in client_roots {
+                roots
+                    .add(CertificateDer::from(root))
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            builder.with_client_cert_verifier(verifier)
+        };
+        let mut tls = builder
             .with_single_cert(
                 certificate_chain.into_iter().map(CertificateDer::from).collect(),
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(private_key)),

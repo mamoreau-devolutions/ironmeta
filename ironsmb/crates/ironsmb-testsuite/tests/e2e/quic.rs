@@ -162,3 +162,46 @@ async fn quic_security_replaces_smb_encryption() {
         assert!(session.is_encrypted());
     }
 }
+
+/// Client access control: a server that asks for a client certificate lets in only the clients whose certificate
+/// chains to its roots.
+#[tokio::test]
+async fn client_certificates() {
+    init_tracing();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let config = ServerConfig::default()
+        .with_user(User::new(USER, PASSWORD))
+        .with_share(Share::new(SHARE, dir.path()));
+    let (server_certificate, key) = certificate("localhost");
+    let (client_certificate, client_key) = certificate("client");
+    let (stranger, stranger_key) = certificate("stranger");
+    let server = Server::bind("127.0.0.1:0", config)
+        .await
+        .expect("bind")
+        .with_quic_client_auth(
+            "127.0.0.1:0".parse().expect("address"),
+            vec![server_certificate.clone()],
+            key,
+            vec![client_certificate.clone()],
+        )
+        .expect("QUIC endpoint")
+        .spawn();
+    let addr = server.quic_addr().expect("QUIC address");
+
+    let connect = |options: QuicOptions| async move {
+        let client = Client::connect_quic(addr, "localhost", ClientConfig::default(), &options).await?;
+        let session = client.authenticate(&credentials()).await?;
+        session.tree_connect(SHARE).await
+    };
+    let refused = connect(trusting(&server_certificate)).await;
+    assert!(refused.is_err(), "no client certificate");
+    let refused = connect(trusting(&server_certificate).with_client_certificate(vec![stranger], stranger_key)).await;
+    assert!(refused.is_err(), "a certificate the server does not trust");
+
+    let tree = connect(trusting(&server_certificate).with_client_certificate(vec![client_certificate], client_key))
+        .await
+        .expect("a trusted client certificate");
+    let data = pattern(100_000, 8);
+    tree.write_file("authenticated.bin", &data).await.expect("write");
+    assert!(tree.read_file("authenticated.bin").await.expect("read") == data);
+}

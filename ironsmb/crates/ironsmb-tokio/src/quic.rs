@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -36,6 +36,9 @@ pub struct QuicOptions {
     /// [MS-SMB2] 2.2.3.1.5): when it accepts, sessions and shares are not SMB-encrypted on this connection.
     /// Not offered when the configuration requires encryption.
     pub accept_transport_security: bool,
+    /// A certificate chain (DER, the client's first) and its private key (DER: PKCS #8, PKCS #1 or SEC1) to
+    /// present when the server asks for one (SMB over QUIC client access control).
+    pub client_certificate: Option<(Vec<Vec<u8>>, Vec<u8>)>,
 }
 
 impl Default for QuicOptions {
@@ -45,6 +48,7 @@ impl Default for QuicOptions {
             exclude_system_roots: false,
             timeout: Duration::from_secs(15),
             accept_transport_security: false,
+            client_certificate: None,
         }
     }
 }
@@ -56,6 +60,10 @@ impl fmt::Debug for QuicOptions {
             .field("exclude_system_roots", &self.exclude_system_roots)
             .field("timeout", &self.timeout)
             .field("accept_transport_security", &self.accept_transport_security)
+            .field(
+                "client_certificate",
+                &self.client_certificate.as_ref().map(|(chain, _)| chain.len()),
+            )
             .finish()
     }
 }
@@ -72,6 +80,14 @@ impl QuicOptions {
     #[must_use]
     pub fn with_ca_certificate(mut self, certificate: impl Into<Vec<u8>>) -> Self {
         self.ca_certificate = Some(certificate.into());
+        self
+    }
+
+    /// Presents `chain` (DER, the client's first), whose key is `private_key` (DER), when the server asks for a
+    /// client certificate.
+    #[must_use]
+    pub fn with_client_certificate(mut self, chain: Vec<Vec<u8>>, private_key: Vec<u8>) -> Self {
+        self.client_certificate = Some((chain, private_key));
         self
     }
 
@@ -113,7 +129,7 @@ impl AsyncWrite for QuicStream {
 
 /// Connects to `addr`, authenticates it as `server_name` and opens the stream SMB runs on.
 pub(crate) async fn connect(addr: SocketAddr, server_name: &str, options: &QuicOptions) -> io::Result<QuicStream> {
-    let mut tls = client_config(options.ca_certificate.as_deref(), options.exclude_system_roots)?;
+    let mut tls = client_config(options)?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
@@ -146,14 +162,15 @@ pub(crate) async fn connect(addr: SocketAddr, server_name: &str, options: &QuicO
     })
 }
 
-fn client_config(ca: Option<&[u8]>, exclude_system_roots: bool) -> io::Result<ClientConfig> {
+fn client_config(options: &QuicOptions) -> io::Result<ClientConfig> {
+    let ca = options.ca_certificate.as_deref();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     // QUIC needs TLS 1.3.
     let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?;
     let mut roots = RootCertStore::empty();
-    if !exclude_system_roots {
+    if !options.exclude_system_roots {
         let native = rustls_native_certs::load_native_certs();
         for error in &native.errors {
             tracing::debug!(%error, "failed to load a native root certificate");
@@ -174,5 +191,16 @@ fn client_config(ca: Option<&[u8]>, exclude_system_roots: bool) -> io::Result<Cl
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         }
     }
-    Ok(builder.with_root_certificates(roots).with_no_client_auth())
+    let builder = builder.with_root_certificates(roots);
+    match &options.client_certificate {
+        None => Ok(builder.with_no_client_auth()),
+        Some((chain, key)) => {
+            let key =
+                PrivateKeyDer::try_from(key.clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let chain = chain.iter().cloned().map(CertificateDer::from).collect();
+            builder
+                .with_client_auth_cert(chain, key)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+        }
+    }
 }
