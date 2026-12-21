@@ -245,19 +245,7 @@ impl WmiDcomSession {
     /// resolves to the output parameters (`{ className, properties }`, `ReturnValue` among them), or null.
     #[wasm_bindgen(js_name = callMethod)]
     pub async fn call_method(&self, path: String, method: String, parameters: Object) -> Result<JsValue, JsValue> {
-        let class = self.class(class_of(&path)).await?;
-        let signature = class
-            .method(&method)
-            .ok_or_else(|| error(format!("{} has no method {method}", class_of(&path))))?;
-        let entries = entries(&parameters)?;
-        let input = match signature.input_parameters() {
-            Some(mut input) => {
-                fill(&mut input, entries)?;
-                Some(input)
-            }
-            None if !entries.is_empty() => return Err(error(format!("{method} takes no input parameters"))),
-            None => None,
-        };
+        let input = self.method_input(&path, &method, &parameters).await?;
         let output = self.client.exec_method(&path, &method, input).await.map_err(error)?;
         Ok(output.as_ref().map_or(JsValue::NULL, instance_to_js))
     }
@@ -340,7 +328,65 @@ impl WmiDcomSession {
     }
 }
 
+#[wasm_bindgen]
 impl WmiDcomSession {
+    /// Starts `GetObject` without waiting for it (semisynchronous, `WBEM_FLAG_RETURN_IMMEDIATELY`): the
+    /// browser's stand-in for asynchronous calls, whose callbacks a page cannot receive. `poll` gives the
+    /// object.
+    #[wasm_bindgen(js_name = startGetObject)]
+    pub async fn start_get_object(&self, path: String) -> Result<WmiDcomPendingCall, JsValue> {
+        let call = self.client.get_object_semisync(&path).await.map_err(error)?;
+        Ok(WmiDcomPendingCall::new(call, true))
+    }
+
+    /// Starts `callMethod` without waiting for it; `poll` gives the output parameters.
+    #[wasm_bindgen(js_name = startMethod)]
+    pub async fn start_method(
+        &self,
+        path: String,
+        method: String,
+        parameters: Object,
+    ) -> Result<WmiDcomPendingCall, JsValue> {
+        let input = self.method_input(&path, &method, &parameters).await?;
+        let call = self
+            .client
+            .exec_method_semisync(&path, &method, input)
+            .await
+            .map_err(error)?;
+        Ok(WmiDcomPendingCall::new(call, true))
+    }
+
+    /// Starts `deleteInstance` without waiting for it; `poll` gives null once it is done.
+    #[wasm_bindgen(js_name = startDeleteInstance)]
+    pub async fn start_delete_instance(&self, path: String) -> Result<WmiDcomPendingCall, JsValue> {
+        let call = self.client.delete_instance_semisync(&path).await.map_err(error)?;
+        Ok(WmiDcomPendingCall::new(call, false))
+    }
+}
+
+impl WmiDcomSession {
+    /// The input parameters of `method` on the class of `path`, filled from `parameters`.
+    async fn method_input(
+        &self,
+        path: &str,
+        method: &str,
+        parameters: &Object,
+    ) -> Result<Option<InstanceType>, JsValue> {
+        let class = self.class(class_of(path)).await?;
+        let signature = class
+            .method(method)
+            .ok_or_else(|| error(format!("{} has no method {method}", class_of(path))))?;
+        let entries = entries(parameters)?;
+        match signature.input_parameters() {
+            Some(mut input) => {
+                fill(&mut input, entries)?;
+                Ok(Some(input))
+            }
+            None if !entries.is_empty() => Err(error(format!("{method} takes no input parameters"))),
+            None => Ok(None),
+        }
+    }
+
     /// The definition of `name`, fetched once.
     async fn class(&self, name: &str) -> Result<ClassType, JsValue> {
         let key = name.to_lowercase();
@@ -402,6 +448,72 @@ impl WmiDcomBackupRestore {
     /// Releases the object.
     pub async fn close(self) -> Result<(), JsValue> {
         self.inner.close().await.map_err(error)
+    }
+}
+
+/// A call started without waiting (`IWbemCallResult`).
+#[wasm_bindgen]
+pub struct WmiDcomPendingCall {
+    call: RefCell<Option<ironwmi_async::PendingCall<JmuxConnect>>>,
+    /// Whether the call gives an object (`GetObject`, `ExecMethod`) rather than only a status.
+    object: bool,
+}
+
+impl WmiDcomPendingCall {
+    fn new(call: ironwmi_async::PendingCall<JmuxConnect>, object: bool) -> Self {
+        Self {
+            call: RefCell::new(Some(call)),
+            object,
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl WmiDcomPendingCall {
+    /// Waits at most `timeoutMs` (-1: no limit) for the call; resolves to `{ done: false }` if it is still
+    /// running, else `{ done: true, value }` (the object, or the output parameters, as `{ className,
+    /// properties }`, or null). A failed call rejects with its error.
+    pub async fn poll(&self, timeout_ms: i32) -> Result<JsValue, JsValue> {
+        use ironwmi_async::connector::Poll;
+
+        let call = self
+            .call
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| error("the call is closed or already being polled"))?;
+        let result = if self.object {
+            call.object(timeout_ms).await.map(|poll| match poll {
+                Poll::Pending => None,
+                Poll::Ready(object) => Some(
+                    object
+                        .as_ref()
+                        .and_then(|unit| unit.object.as_instance())
+                        .map_or(JsValue::NULL, instance_to_js),
+                ),
+            })
+        } else {
+            call.status(timeout_ms).await.map(|poll| match poll {
+                Poll::Pending => None,
+                Poll::Ready(_) => Some(JsValue::NULL),
+            })
+        };
+        *self.call.borrow_mut() = Some(call);
+        let value = result.map_err(error)?;
+        let answer = Object::new();
+        set(&answer, "done", &JsValue::from_bool(value.is_some()));
+        if let Some(value) = value {
+            set(&answer, "value", &value);
+        }
+        Ok(answer.into())
+    }
+
+    /// Releases the `IWbemCallResult`.
+    pub async fn close(&self) -> Result<(), JsValue> {
+        let call = self.call.borrow_mut().take();
+        match call {
+            Some(call) => call.release().await.map_err(error),
+            None => Ok(()),
+        }
     }
 }
 
