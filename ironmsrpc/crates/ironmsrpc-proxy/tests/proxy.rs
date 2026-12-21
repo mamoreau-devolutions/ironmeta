@@ -1,7 +1,8 @@
 //! Client -> proxy -> server: the relay (allow, deny, rewrite, held stubs, bind filtering) at each
 //! authentication level, and terminate-and-reoriginate with injected credentials, against the test server of
 //! ironmsrpc-server. The live tests run the same through the proxy to a Windows server: they need
-//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` and `IRONMSRPC_TEST_PASSWORD`.
+//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` and `IRONMSRPC_TEST_PASSWORD`, and for the proxy's Kerberos
+//! through a KDC proxy `IRONMSRPC_TEST_KDC_PROXY` and `IRONMSRPC_TEST_KDC_PROXY_CA`.
 
 #![cfg(feature = "tokio")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -10,12 +11,16 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use ironmsrpc_connector::sspi::network_client::NetworkClient;
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::{AuthLevel, MIN_MAX_FRAG, SyntaxId, status};
 use ironmsrpc_proxy::{BindInfo, Filter, Relay, RequestInfo, StubVisibility, Verdict, relay, reoriginate};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
-use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, TcpTransport, epm, sspi_binder};
+use ironmsrpc_tokio::kdc_proxy::{KdcNetworkClient, KdcProxyOptions};
+use ironmsrpc_tokio::{
+    Error, RpcClient, StreamTransport, TcpTransport, default_network_client, epm, sspi_binder, sspi_binder_with,
+};
 use tokio::net::TcpListener;
 
 const ECHO: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
@@ -275,12 +280,15 @@ async fn bind_filtering() {
     assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"ok").await.unwrap(), b"ok");
 }
 
-/// A proxy that terminates unauthenticated clients and calls `server` with `credentials` at `PKT_PRIVACY`.
+/// A proxy that terminates clients (unauthenticated, or authenticated as the test server's users with
+/// `authenticate_clients`) and calls `server` with `credentials` at `PKT_PRIVACY`, reaching the KDC with `network`.
 async fn start_reoriginating(
     server: String,
     spn: String,
     credentials: Credentials,
     interfaces: Vec<SyntaxId>,
+    network: Arc<dyn NetworkClient + Send + Sync>,
+    authenticate_clients: bool,
 ) -> (SocketAddr, TestFilter) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -289,23 +297,27 @@ async fn start_reoriginating(
     tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
-            let (server, spn, credentials, interfaces, mut filter) = (
+            let (server, spn, credentials, interfaces, mut filter, network) = (
                 server.clone(),
                 spn.clone(),
                 credentials.clone(),
                 interfaces.clone(),
                 shared.clone(),
+                Arc::clone(&network),
             );
             tokio::spawn(async move {
                 let (host, port) = server.rsplit_once(':').unwrap();
                 let config = BindConfig::new(interfaces.clone())
                     .with_ndr64(false)
                     .with_auth_level(AuthLevel::PKT_PRIVACY);
-                let binder = sspi_binder(config, &credentials, &spn).unwrap();
+                let binder = sspi_binder_with(config, &credentials, &spn, network).unwrap();
                 let outbound = RpcClient::connect_tcp(host, port.parse().unwrap(), binder)
                     .await
                     .unwrap();
-                let inbound = ConnectionConfig::new(interfaces);
+                let mut inbound = ConnectionConfig::new(interfaces);
+                if authenticate_clients {
+                    inbound = inbound.with_authenticator(authenticator());
+                }
                 let result = reoriginate(StreamTransport::new(tcp), &outbound, inbound, &mut filter).await;
                 if let Err(error) = result {
                     tracing::debug!(%error, "reoriginating proxy ended");
@@ -325,6 +337,8 @@ async fn reoriginate_with_injected_credentials() {
         String::from("host/testserver"),
         ntlm("EXAMPLE\\alice", "Passw0rd!"),
         vec![ECHO],
+        default_network_client(),
+        false,
     )
     .await;
     // The client does not authenticate; the server sees the proxy's identity.
@@ -382,8 +396,15 @@ async fn live_through_the_proxy() {
     }
 
     // Terminate and reoriginate: an unauthenticated client, the proxy's credentials towards the server.
-    let (proxy, filter) =
-        start_reoriginating(target, format!("host/{server}"), ntlm(&user, &password), vec![epm::EPM]).await;
+    let (proxy, filter) = start_reoriginating(
+        target.clone(),
+        format!("host/{server}"),
+        ntlm(&user, &password),
+        vec![epm::EPM],
+        default_network_client(),
+        false,
+    )
+    .await;
     let rpc = RpcClient::connect_tcp(
         "127.0.0.1",
         proxy.port(),
@@ -394,10 +415,60 @@ async fn live_through_the_proxy() {
     let mapped = epm::map_tcp_with(&rpc, epm::EPM).await;
     assert!(matches!(mapped, Ok(_) | Err(Error::EndpointNotFound)), "{mapped:?}");
     rpc.close().await.unwrap();
+    {
+        let seen = filter.0.lock().unwrap();
+        let (request, stub) = seen.requests.last().expect("the filter saw the call");
+        assert_eq!(request.opnum, 3);
+        assert!(stub.as_ref().is_some_and(|s| !s.is_empty()), "the stub is in the clear");
+    }
+
+    // Credential injection as a gateway does it: the client authenticates to the proxy as one of the proxy's own
+    // users, with NTLM; the proxy authenticates to the server with Kerberos through the KDC proxy, trusting only
+    // its CA. The client never holds the server's credentials.
+    let (Some(kdc_proxy), Some(ca)) = (env("IRONMSRPC_TEST_KDC_PROXY"), env("IRONMSRPC_TEST_KDC_PROXY_CA")) else {
+        return;
+    };
+    let ca = std::fs::read(ca).expect("the KDC proxy's CA certificate");
+    let options = KdcProxyOptions::default()
+        .with_exclude_system_roots(true)
+        .with_ca_certificate(ca);
+    let mut kerberos = Credentials::new(user, password).with_kdc_url(kdc_proxy);
+    kerberos.package = AuthPackage::Kerberos;
+    let spn = env("IRONMSRPC_TEST_SPN").unwrap_or_else(|| format!("host/{server}"));
+    let (proxy, filter) = start_reoriginating(
+        target,
+        spn,
+        kerberos,
+        vec![epm::EPM],
+        Arc::new(KdcNetworkClient::new(options)),
+        true,
+    )
+    .await;
+    // A wrong password for the proxy's user: NTLM's third leg has no answer, so the proxy refuses the first call,
+    // which never reaches the filter or the server.
+    let config = BindConfig::new(vec![epm::EPM])
+        .with_ndr64(false)
+        .with_auth_level(AuthLevel::PKT_PRIVACY);
+    let binder = sspi_binder(config.clone(), &ntlm("EXAMPLE\\alice", "wrong"), "host/testserver").unwrap();
+    let refused = match RpcClient::connect_tcp("127.0.0.1", proxy.port(), binder).await {
+        Err(_) => true,
+        Ok(rpc) => !matches!(
+            epm::map_tcp_with(&rpc, epm::EPM).await,
+            Ok(_) | Err(Error::EndpointNotFound)
+        ),
+    };
+    assert!(refused, "a bad password for the proxy's user");
+    assert!(filter.0.lock().unwrap().requests.is_empty());
+    let binder = sspi_binder(config, &ntlm("EXAMPLE\\alice", "Passw0rd!"), "host/testserver").unwrap();
+    let rpc = RpcClient::connect_tcp("127.0.0.1", proxy.port(), binder).await.unwrap();
+    for _ in 0..5 {
+        let mapped = epm::map_tcp_with(&rpc, epm::EPM).await;
+        assert!(matches!(mapped, Ok(_) | Err(Error::EndpointNotFound)), "{mapped:?}");
+    }
+    rpc.close().await.unwrap();
     let seen = filter.0.lock().unwrap();
-    let (request, stub) = seen.requests.last().expect("the filter saw the call");
-    assert_eq!(request.opnum, 3);
-    assert!(stub.as_ref().is_some_and(|s| !s.is_empty()), "the stub is in the clear");
+    assert_eq!(seen.requests.len(), 5);
+    assert!(seen.requests.iter().all(|(r, stub)| r.opnum == 3 && stub.is_some()));
 }
 
 /// RPC over HTTP on both sides: the proxy accepts virtual connections and opens one to the server's

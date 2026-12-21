@@ -54,7 +54,10 @@ When the stubs are sealed, or the proxy should authenticate to the server itself
 client with an `Authenticator`, or not at all) and makes each allowed call again on an association the proxy
 opened with its own credentials. The filter sees every stub in the clear and may rewrite any of them. The stubs
 are forwarded as they are, so both associations use the same transfer syntax (NDR20 by default); context handles
-stay valid because each client connection gets its own outbound association.
+stay valid because each client connection gets its own outbound association. The outbound side takes any sspi network
+client, so a gateway can reach the KDC through a KDC proxy: the live test has the client authenticate to the
+proxy with NTLM as one of the proxy's own users while the proxy authenticates to Windows with Kerberos through
+`IRONMSRPC_TEST_KDC_PROXY`.
 
 [C706]: https://pubs.opengroup.org/onlinepubs/9629399/
 [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
