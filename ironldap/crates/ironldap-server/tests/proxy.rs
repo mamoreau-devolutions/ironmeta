@@ -566,9 +566,12 @@ async fn credential_injection_ignores_binds_without_password() {
 
 /// Credential injection closes a client that sends no first request within `init_recv_timeout`, and one idle
 /// (nothing in progress) for `max_idle_time`; a client that keeps working stays.
+///
+/// Load-tolerant: the limits leave room for a stalled machine, a close is awaited with a generous bound, and
+/// what is checked strictly is that it does not come early (a stall only makes it later).
 #[tokio::test]
 async fn credential_injection_timeouts() {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use tokio::io::AsyncReadExt as _;
 
@@ -581,27 +584,38 @@ async fn credential_injection_timeouts() {
         });
     upstream.allow_cleartext_password = true;
     let mut config = ProxyConfig::new(upstream);
-    config.init_recv_timeout = Some(Duration::from_millis(300));
-    config.max_idle_time = Some(Duration::from_secs(2));
+    let (init, idle) = (Duration::from_secs(1), Duration::from_millis(2500));
+    config.init_recv_timeout = Some(init);
+    config.max_idle_time = Some(idle);
     let (port, _) = start_terminating_proxy(config).await;
 
-    // Silent: closed once the first request is overdue.
+    // Silent: closed once the first request is overdue, not before.
+    let start = Instant::now();
     let mut silent = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let mut byte = [0];
-    let read = tokio::time::timeout(Duration::from_secs(5), silent.read(&mut byte)).await;
+    let read = tokio::time::timeout(Duration::from_secs(30), silent.read(&mut byte)).await;
     assert_eq!(read.expect("a silent client stays connected").unwrap_or(0), 0);
+    assert!(start.elapsed() >= init, "closed after {:?}", start.elapsed());
 
-    // Busy: a request every 200 ms keeps the connection well past both limits.
+    // Busy: a request every 200 ms keeps the connection past both limits.
     let client = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
         .await
         .unwrap();
-    for _ in 0..10 {
+    let busy = Instant::now();
+    while busy.elapsed() < idle + Duration::from_secs(1) {
         tokio::time::sleep(Duration::from_millis(200)).await;
         client.who_am_i().await.unwrap();
     }
-    // Idle: closed after max_idle_time.
-    tokio::time::sleep(Duration::from_millis(4500)).await;
-    assert!(client.who_am_i().await.is_err());
+    // Idle: closed after max_idle_time, not before.
+    let start = Instant::now();
+    while !client.is_closed() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "an idle client stays connected"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(start.elapsed() >= idle, "closed after {:?} idle", start.elapsed());
 }
 
 /// An LDAPS client that does not finish its TLS handshake within `init_recv_timeout` is closed.
@@ -624,10 +638,17 @@ async fn ldaps_handshake_timeout() {
         let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
         proxy::relay_ldaps(stream, &config, forward).await
     });
+    let start = std::time::Instant::now();
     let mut stalled = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let mut byte = [0];
-    let read = tokio::time::timeout(Duration::from_secs(5), stalled.read(&mut byte)).await;
+    // A generous bound, for a loaded machine; what is checked strictly is that the close does not come early.
+    let read = tokio::time::timeout(Duration::from_secs(30), stalled.read(&mut byte)).await;
     assert_eq!(read.expect("a stalled handshake stays connected").unwrap_or(0), 0);
+    assert!(
+        start.elapsed() >= Duration::from_millis(300),
+        "closed after {:?}",
+        start.elapsed()
+    );
 }
 
 /// Credential injection reaches the server only when it needs to: not for a client that connects and does
@@ -748,7 +769,7 @@ async fn credential_injection_requests_in_flight() {
     let dropped = client.send(who_am_i(), Vec::new()).unwrap();
     client.abandon(dropped.message_id().unwrap()).unwrap();
     drop(first);
-    let answer = tokio::time::timeout(Duration::from_secs(5), waiting.next())
+    let answer = tokio::time::timeout(Duration::from_secs(30), waiting.next())
         .await
         .expect("the waiting request never ran")
         .unwrap()
@@ -764,20 +785,21 @@ async fn credential_injection_requests_in_flight() {
 }
 
 /// The idle time of a client counts from the end of its last request: a bind that waits for the proxy's own
-/// connection to the server, longer than `max_idle_time`, leaves the client connected.
+/// connection to the server, longer than `max_idle_time`, leaves the client connected. (The limit leaves room
+/// for a stall between the bind and the next request on a loaded machine.)
 #[tokio::test]
 async fn credential_injection_idle_after_slow_bind() {
     use std::time::Duration;
 
     let (server, _) = start_server(None).await;
-    // The proxy's connection to the server takes 600 ms.
+    // The proxy's connection to the server takes 3 s.
     let forwarder = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let forwarded = forwarder.local_addr().unwrap().port();
     tokio::spawn(async move {
         loop {
             let (mut inbound, _) = forwarder.accept().await.unwrap();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
                 let mut outbound = tokio::net::TcpStream::connect(("127.0.0.1", server)).await.unwrap();
                 let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
             });
@@ -791,7 +813,7 @@ async fn credential_injection_idle_after_slow_bind() {
         });
     upstream.allow_cleartext_password = true;
     let mut config = ProxyConfig::new(upstream);
-    config.max_idle_time = Some(Duration::from_millis(300));
+    config.max_idle_time = Some(Duration::from_millis(1500));
     let (port, _) = start_terminating_proxy(config).await;
     let client = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
         .await
