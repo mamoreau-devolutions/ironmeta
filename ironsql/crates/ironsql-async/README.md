@@ -17,7 +17,9 @@ timeouts. It builds for `wasm32-unknown-unknown`.
   return status, transactions. Responses are read to their end into [`Results`] (result sets of [`Row`]s, row
   counts, messages), or as they arrive through a [`QueryStream`] (`simple_query_stream`, `query_stream`,
   `rpc_stream`): large results are not held in memory, a stream dropped before its end is read to its end before
-  the next request, and `QueryStream::cancel` sends an attention so the server stops.
+  the next request, and `QueryStream::cancel` sends an attention so the server stops. `QueryStream::next` is cancel
+  safe: time it out, then cancel. A [`DetachedStream`] keeps a stream across calls where a borrow cannot be held
+  (the JavaScript bindings).
 
 Not here (see `ironsql-tokio`): MARS, connection pooling and resiliency, bulk load, prepared statement handles,
 routing, TLS channel binding, timeouts (wrap calls in the caller's, and cancel the stream when one fires).

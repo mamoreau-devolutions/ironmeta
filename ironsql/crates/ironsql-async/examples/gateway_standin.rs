@@ -69,6 +69,13 @@ impl Handler for Echo {
         match query.sql.as_str() {
             "TRAN" => vec![Reply::scalar("transaction", i64::from(session.transaction().is_some()))],
             "FAIL" => vec![Reply::error(50000, "it failed")],
+            "BIG" => vec![Reply::rows(
+                &["n"],
+                (0..20_000i32)
+                    .map(|n| vec![ironsql_server::pdu::types::SqlValue::Int(n)])
+                    .collect(),
+            )],
+            "SLOW" => vec![Reply::Delay(Duration::from_secs(60)), Reply::scalar("late", 1i32)],
             sql => vec![Reply::scalar("sql", sql.to_owned())],
         }
     }

@@ -12,8 +12,21 @@ const session = await SqlSession.connect(
   new SqlOptions().caCertificate(pem),
 );
 const { resultSets } = await session.query("SELECT name FROM sys.databases WHERE database_id > @P1", [4]);
+
+// Large results, read as they arrive; a page's timeout cancels the request.
+const stream = await session.queryStream("SELECT * FROM big_table");
+for (let row; (row = await stream.nextRow()) !== null; ) {
+  render(row);
+}
+await stream.cancel(); // when the user stops it: the server stops, and the session is ready again
 await session.close();
 ```
+
+`stream.next()` returns every part of the response (`metadata`, `row`, `done`, `message`, `returnStatus`, `output`)
+and `null` at its end; a server error rejects after what came before it. One call at a time per session: a call
+made while another is pending rejects as busy. A call on the session while a stream is open reads the rest of the
+stream's response first, and the stream ends. SQL Server may hold rows in its output buffer while a statement runs,
+so cancel on a timer, not on the first row.
 
 ## Routes
 

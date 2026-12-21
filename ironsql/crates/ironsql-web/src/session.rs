@@ -1,12 +1,14 @@
 //! The JavaScript-facing API.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures_util::io::AsyncReadExt as _;
 use gloo_net::websocket::futures::WebSocket;
 use ironsql_async::{
-    Client, Config, ConnectOptions, Credentials, EncryptionMode, IsolationLevel, NegotiatedEncryption, Results,
-    RustlsConnector, SqlValue, SspiPackage, ToSql,
+    Client, Config, ConnectOptions, Credentials, DetachedStream, EncryptionMode, IsolationLevel, NegotiatedEncryption,
+    QueryItem, Results, RustlsConnector, SqlValue, SspiPackage, ToSql,
 };
 use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::prelude::*;
@@ -56,7 +58,68 @@ impl SqlOptions {
 /// `wss://gateway/jet/fwd/tls/{id}?token=...` for TDS 8.0 with the gateway running TLS.
 #[wasm_bindgen]
 pub struct SqlSession {
+    shared: Rc<Shared>,
+}
+
+/// The client, shared by a session and its streams; each call holds it while it runs.
+#[derive(Default)]
+struct Shared {
+    client: RefCell<Option<Client>>,
+    closed: Cell<bool>,
+}
+
+impl Shared {
+    fn lease(&self) -> Result<Lease<'_>, JsValue> {
+        if self.closed.get() {
+            return Err(js_error("the session is closed"));
+        }
+        match self.client.borrow_mut().take() {
+            Some(client) => Ok(Lease {
+                shared: self,
+                client: Some(client),
+            }),
+            None => Err(js_error(
+                "the session is busy: wait for its pending call before the next one",
+            )),
+        }
+    }
+
+    fn info<T>(&self, f: impl FnOnce(&Client) -> T) -> Option<T> {
+        self.client.borrow().as_ref().map(f)
+    }
+}
+
+/// The client taken from the session for one call, and given back when the call ends.
+struct Lease<'a> {
+    shared: &'a Shared,
     client: Option<Client>,
+}
+
+impl Lease<'_> {
+    fn client(&mut self) -> &mut Client {
+        self.client.as_mut().expect("present until dropped")
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            *self.shared.client.borrow_mut() = Some(client);
+        }
+    }
+}
+
+fn params(params: Option<Array>) -> Result<Vec<SqlValue>, JsValue> {
+    params
+        .map(|params| {
+            params
+                .iter()
+                .map(|param| value::from_js(&param))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(js_error)
 }
 
 #[wasm_bindgen]
@@ -86,18 +149,18 @@ impl SqlSession {
         let client = Client::connect(socket, config, connect_options)
             .await
             .map_err(js_error)?;
-        Ok(Self { client: Some(client) })
-    }
-
-    fn client(&mut self) -> Result<&mut Client, JsValue> {
-        self.client.as_mut().ok_or_else(|| js_error("the session is closed"))
+        let shared = Shared::default();
+        *shared.client.borrow_mut() = Some(client);
+        Ok(Self {
+            shared: Rc::new(shared),
+        })
     }
 
     /// The encryption in effect: `"strict"`, `"full"`, `"login-only"` or `"none"`. Over `/jet/fwd/tls`,
     /// `"strict"` means the gateway's TLS.
     #[wasm_bindgen(getter)]
     pub fn encryption(&self) -> String {
-        let encryption = self.client.as_ref().map(|client| client.connection_info().encryption);
+        let encryption = self.shared.info(|client| client.connection_info().encryption);
         String::from(match encryption {
             Some(NegotiatedEncryption::Strict) => "strict",
             Some(NegotiatedEncryption::Full) => "full",
@@ -109,14 +172,16 @@ impl SqlSession {
     /// The server's version, `major.minor.build`.
     #[wasm_bindgen(getter, js_name = serverVersion)]
     pub fn server_version(&self) -> Option<String> {
-        let version = self.client.as_ref()?.connection_info().server_version;
+        let version = self.shared.info(|client| client.connection_info().server_version)?;
         Some(format!("{}.{}.{}", version.major, version.minor, version.build))
     }
 
     /// The current database.
     #[wasm_bindgen(getter)]
     pub fn database(&self) -> Option<String> {
-        self.client.as_ref()?.database().map(str::to_owned)
+        self.shared
+            .info(|client| client.database().map(str::to_owned))
+            .flatten()
     }
 
     /// Runs `sql`; with `params` (an array), as `sp_executesql` with `@P1`, `@P2`, ... Parameters are `null`,
@@ -124,21 +189,31 @@ impl SqlSession {
     /// rowCounts, returnStatus, messages }`: rows are arrays of values (`null`, boolean, number, `BigInt`,
     /// string or `Uint8Array`), `messages` the informational ones (`PRINT`). A server error rejects.
     pub async fn query(&mut self, sql: String, params: Option<Array>) -> Result<JsValue, JsValue> {
-        let client = self.client()?;
-        let results = match params {
-            Some(params) if params.length() > 0 => {
-                let values = params
-                    .iter()
-                    .map(|param| value::from_js(&param))
-                    .collect::<Result<Vec<SqlValue>, String>>()
-                    .map_err(js_error)?;
-                let params: Vec<&dyn ToSql> = values.iter().map(|value| value as &dyn ToSql).collect();
-                client.query(&sql, &params).await
-            }
-            _ => client.simple_query(&sql).await,
-        }
-        .map_err(js_error)?;
+        let values = self::params(params)?;
+        let params: Vec<&dyn ToSql> = values.iter().map(|value| value as &dyn ToSql).collect();
+        let mut lease = self.shared.lease()?;
+        let results = lease.client().query(&sql, &params).await.map_err(js_error)?;
         Ok(results_object(&results))
+    }
+
+    /// Runs `sql` (with `params`, as [`query`](Self::query)) and returns an [`SqlStream`] that reads the response as
+    /// it arrives. While it is open, a call on the session reads the rest of its response first, and the stream
+    /// ends.
+    #[wasm_bindgen(js_name = queryStream)]
+    pub async fn query_stream(&mut self, sql: String, params: Option<Array>) -> Result<SqlStream, JsValue> {
+        let values = self::params(params)?;
+        let params: Vec<&dyn ToSql> = values.iter().map(|value| value as &dyn ToSql).collect();
+        let mut lease = self.shared.lease()?;
+        let state = lease
+            .client()
+            .query_stream(&sql, &params)
+            .await
+            .map_err(js_error)?
+            .detach();
+        Ok(SqlStream {
+            shared: Rc::clone(&self.shared),
+            state: Some(state),
+        })
     }
 
     /// Runs `sql` (with `params`, as [`query`](Self::query)) and returns the number of rows affected.
@@ -151,27 +226,140 @@ impl SqlSession {
     /// Begins a transaction (read committed).
     #[wasm_bindgen(js_name = beginTransaction)]
     pub async fn begin_transaction(&mut self) -> Result<(), JsValue> {
-        self.client()?
+        self.shared
+            .lease()?
+            .client()
             .begin_transaction(IsolationLevel::ReadCommitted)
             .await
             .map_err(js_error)
     }
 
     pub async fn commit(&mut self) -> Result<(), JsValue> {
-        self.client()?.commit().await.map_err(js_error)
+        self.shared.lease()?.client().commit().await.map_err(js_error)
     }
 
     pub async fn rollback(&mut self) -> Result<(), JsValue> {
-        self.client()?.rollback().await.map_err(js_error)
+        self.shared.lease()?.client().rollback().await.map_err(js_error)
     }
 
     /// Closes the session and its WebSocket.
     pub async fn close(&mut self) -> Result<(), JsValue> {
-        match self.client.take() {
-            Some(client) => client.close().await.map_err(js_error),
-            None => Ok(()),
+        if self.shared.closed.get() {
+            return Ok(());
         }
+        let mut lease = self.shared.lease()?;
+        self.shared.closed.set(true);
+        let client = lease.client.take().expect("present until dropped");
+        client.close().await.map_err(js_error)
     }
+}
+
+/// A response read as it arrives, from [`SqlSession::query_stream`]: large results need not be held in memory, and
+/// the request can be cancelled.
+#[wasm_bindgen]
+pub struct SqlStream {
+    shared: Rc<Shared>,
+    /// `None` once the response ended.
+    state: Option<DetachedStream>,
+}
+
+#[wasm_bindgen]
+impl SqlStream {
+    /// The next part of the response, or `null` at its end: `{ type: "metadata", columns }` when a result set
+    /// starts (column names), `{ type: "row", values }`, `{ type: "done", rowCount }` (a number, or `null`) at the
+    /// end of each statement, `{ type: "message", number, message }` (`PRINT`), `{ type: "returnStatus", value }`,
+    /// `{ type: "output", name, value }`. A server error rejects, after what came before it. Rejects too when
+    /// another call on the session read the rest of the response.
+    pub async fn next(&mut self) -> Result<JsValue, JsValue> {
+        Ok(self.advance(false).await?.map_or(JsValue::NULL, item_object))
+    }
+
+    /// The values of the next row, skipping the other parts of the response; `null` at its end.
+    #[wasm_bindgen(js_name = nextRow)]
+    pub async fn next_row(&mut self) -> Result<JsValue, JsValue> {
+        Ok(match self.advance(true).await? {
+            Some(QueryItem::Row(row)) => row.values().iter().map(value::to_js).collect::<Array>().into(),
+            _ => JsValue::NULL,
+        })
+    }
+
+    /// Stops the request (an attention): the server stops sending, and the session is ready for the next call. Use
+    /// it when a timeout of the page's fires.
+    pub async fn cancel(&mut self) -> Result<(), JsValue> {
+        let Some(state) = self.state.take() else {
+            return Ok(());
+        };
+        let mut lease = self.shared.lease()?;
+        state
+            .attach(lease.client())
+            .map_err(js_error)?
+            .cancel()
+            .await
+            .map_err(js_error)
+    }
+}
+
+impl SqlStream {
+    /// The next item (row), with the stream attached to the session's client for the call. The stream ends with
+    /// the response, or with an error.
+    async fn advance(&mut self, rows_only: bool) -> Result<Option<QueryItem>, JsValue> {
+        let Some(state) = self.state.take() else {
+            return Ok(None);
+        };
+        let mut lease = self.shared.lease()?;
+        let mut stream = state.attach(lease.client()).map_err(js_error)?;
+        let item = if rows_only {
+            stream.next_row().await.map(|row| row.map(QueryItem::Row))
+        } else {
+            stream.next().await
+        }
+        .map_err(js_error)?;
+        if item.is_some() {
+            self.state = Some(stream.detach());
+        }
+        Ok(item)
+    }
+}
+
+fn item_object(item: QueryItem) -> JsValue {
+    let object = Object::new();
+    let kind = match item {
+        QueryItem::Metadata(columns) => {
+            let names: Array = columns.iter().map(|column| JsValue::from_str(&column.name)).collect();
+            set(&object, "columns", &names);
+            "metadata"
+        }
+        QueryItem::Row(row) => {
+            set(
+                &object,
+                "values",
+                &row.values().iter().map(value::to_js).collect::<Array>(),
+            );
+            "row"
+        }
+        QueryItem::Done(count) => {
+            #[expect(clippy::cast_precision_loss, reason = "row counts fit a JavaScript number")]
+            let count = count.map_or(JsValue::NULL, |count| JsValue::from_f64(count as f64));
+            set(&object, "rowCount", &count);
+            "done"
+        }
+        QueryItem::Message(message) => {
+            set(&object, "number", &JsValue::from(message.number));
+            set(&object, "message", &JsValue::from_str(&message.message));
+            "message"
+        }
+        QueryItem::ReturnStatus(status) => {
+            set(&object, "value", &JsValue::from(status));
+            "returnStatus"
+        }
+        QueryItem::Output(output) => {
+            set(&object, "name", &JsValue::from_str(&output.name));
+            set(&object, "value", &value::to_js(&output.value));
+            "output"
+        }
+    };
+    set(&object, "type", &JsValue::from_str(kind));
+    object.into()
 }
 
 /// Refuses what a browser cannot do, before anything is sent.

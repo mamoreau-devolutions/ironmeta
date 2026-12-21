@@ -554,6 +554,16 @@ async fn streaming_and_cancellation() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     assert_eq!(scalar(&mut client, "after").await, "after");
 
+    // Detached and attached again, as JavaScript bindings do; a later request makes it stale.
+    let stream = client.simple_query_stream("BIG").await.unwrap();
+    let detached = stream.detach();
+    let mut stream = detached.attach(&mut client).unwrap();
+    assert!(matches!(stream.next().await.unwrap(), Some(QueryItem::Metadata(_))));
+    assert_eq!(stream.next_row().await.unwrap().unwrap().get::<i32>(0).unwrap(), 0);
+    let detached = stream.detach();
+    assert_eq!(scalar(&mut client, "between").await, "between");
+    assert!(matches!(detached.attach(&mut client), Err(Error::Usage(_))));
+
     // Cancelling a stream that already ended needs no attention.
     let mut stream = client.simple_query_stream("done").await.unwrap();
     while stream.next().await.unwrap().is_some() {}

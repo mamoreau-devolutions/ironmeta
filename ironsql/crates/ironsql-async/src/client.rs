@@ -106,6 +106,8 @@ pub struct Client {
     parameter_encryption: Option<ParameterEncryption>,
     /// The response being read.
     reader: Reader,
+    /// Counts requests, so that a [`DetachedStream`] attaches only to its own response.
+    requests: u64,
 }
 
 /// The response being read: received bytes not decoded yet.
@@ -224,6 +226,7 @@ impl Client {
             notification: None,
             parameter_encryption: None,
             reader: Reader::default(),
+            requests: 0,
         })
     }
 
@@ -406,11 +409,16 @@ impl Client {
             active: true,
             ..Reader::default()
         };
+        self.requests += 1;
+        let request = self.requests;
         Ok(QueryStream {
             client: self,
-            plan,
-            columns: None,
-            error: None,
+            state: DetachedStream {
+                request,
+                plan,
+                columns: None,
+                error: None,
+            },
         })
     }
 
@@ -521,6 +529,16 @@ pub enum QueryItem {
 #[derive(Debug)]
 pub struct QueryStream<'a> {
     client: &'a mut Client,
+    state: DetachedStream,
+}
+
+/// A [`QueryStream`] apart from its client, for bindings that cannot hold a borrow across calls (JavaScript): its
+/// response keeps being read through the client by [`DetachedStream::attach`]. A request made in between reads the
+/// rest of the response, as for a dropped stream, and the stream no longer attaches.
+#[derive(Debug)]
+pub struct DetachedStream {
+    /// The request whose response this is.
+    request: u64,
     /// What `sp_describe_parameter_encryption` said, to decrypt output parameters.
     plan: Option<ParameterEncryption>,
     /// The columns of the current result set, decrypted when they are encrypted (Always Encrypted).
@@ -528,7 +546,24 @@ pub struct QueryStream<'a> {
     error: Option<ServerMessage>,
 }
 
+impl DetachedStream {
+    /// The stream again, on the client it came from; an error when another request was made since.
+    pub fn attach(self, client: &mut Client) -> Result<QueryStream<'_>> {
+        if client.requests != self.request {
+            return Err(Error::Usage(String::from(
+                "the stream's response was discarded by a later request",
+            )));
+        }
+        Ok(QueryStream { client, state: self })
+    }
+}
+
 impl QueryStream<'_> {
+    /// The stream's state, to attach again later: see [`DetachedStream`].
+    pub fn detach(self) -> DetachedStream {
+        self.state
+    }
+
     /// The next item; `None` at the end of the response, or the first server error then.
     ///
     /// Cancel safe: a timeout may drop the returned future (what was read is kept for the next call), and then
@@ -539,11 +574,11 @@ impl QueryStream<'_> {
             let item = match token {
                 Token::ColMetaData(columns) => {
                     let columns = plaintext_columns(&columns);
-                    self.columns = Some(Arc::clone(&columns));
+                    self.state.columns = Some(Arc::clone(&columns));
                     QueryItem::Metadata(columns)
                 }
                 Token::Row(mut values) => {
-                    let Some(columns) = &self.columns else { continue };
+                    let Some(columns) = &self.state.columns else { continue };
                     if let Some(encryption) = &self.client.config.column_encryption {
                         encryption.decrypt_row(columns, &mut values)?;
                     }
@@ -553,8 +588,8 @@ impl QueryStream<'_> {
                     QueryItem::Done(done.status.contains(DoneStatus::COUNT).then_some(done.row_count))
                 }
                 Token::Error(message) => {
-                    if self.error.is_none() {
-                        self.error = Some(message);
+                    if self.state.error.is_none() {
+                        self.state.error = Some(message);
                     }
                     continue;
                 }
@@ -562,7 +597,7 @@ impl QueryStream<'_> {
                 Token::ReturnStatus(status) => QueryItem::ReturnStatus(status),
                 Token::ReturnValue(mut value) => {
                     if let Some(encryption) = &self.client.config.column_encryption {
-                        encryption.decrypt_return_value(&mut value, self.plan.as_ref())?;
+                        encryption.decrypt_return_value(&mut value, self.state.plan.as_ref())?;
                     }
                     QueryItem::Output(value)
                 }
@@ -570,7 +605,7 @@ impl QueryStream<'_> {
             };
             return Ok(Some(item));
         }
-        match self.error.take() {
+        match self.state.error.take() {
             Some(error) => Err(Error::Server(error)),
             None => Ok(None),
         }
