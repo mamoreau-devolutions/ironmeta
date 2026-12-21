@@ -21,6 +21,7 @@ tokio = ["dep:tokio", "dep:ironmsrpc-tokio", "dep:ironmsrpc-server"]
 
 [dependencies]
 ironmsrpc-core = { workspace = true }
+ironmsrpc-dcom = { workspace = true }
 ironmsrpc-ndr = { workspace = true } # public
 ironmsrpc-pdu = { workspace = true } # public
 ironmsrpc-tokio = { workspace = true, optional = true } # public

@@ -268,11 +268,18 @@ fn activation_properties_in() {
     let objref_len = request.objref().unwrap().to_bytes().len();
     assert_eq!(&stub[40..44], &u32::try_from(objref_len).unwrap().to_le_bytes());
     assert_eq!(&stub[48..52], b"MEOW");
+    let decoded = ActivationRequest::from_stub(&stub, OPNUM_REMOTE_CREATE_INSTANCE).unwrap();
+    assert_eq!(decoded, (OrpcThis::new(CID), request.clone()));
     // RemoteGetClassObject has no pUnkOuter.
     let stub = request
         .to_stub(&OrpcThis::new(CID), OPNUM_REMOTE_GET_CLASS_OBJECT)
         .unwrap();
     assert_eq!(&stub[32..36], &0x0002_0000u32.to_le_bytes());
+    let decoded = ActivationRequest::from_stub(&stub, OPNUM_REMOTE_GET_CLASS_OBJECT).unwrap();
+    assert_eq!(decoded.1, request);
+    // Cut short, or with the opnum of the other layout, it does not decode.
+    assert!(ActivationRequest::from_stub(&stub[..stub.len() - 8], OPNUM_REMOTE_GET_CLASS_OBJECT).is_err());
+    assert!(ActivationRequest::from_stub(&stub, OPNUM_REMOTE_CREATE_INSTANCE).is_err());
 }
 
 fn activation_response_stub(hresult: u32, interfaces: Vec<(Uuid, u32, Option<ObjRef>)>) -> Vec<u8> {
@@ -460,6 +467,9 @@ fn remote_activation() {
     assert_eq!(&stub[72..76], &1u32.to_le_bytes());
     assert_eq!(&stub[76..92], &IID.to_le_bytes());
     assert_eq!(&stub[92..], &[1, 0, 0, 0, 1, 0, 0, 0, 7, 0]);
+    let (orpc_this, decoded, mode) = ActivationRequest::from_remote_activation_stub(&stub).unwrap();
+    assert_eq!((orpc_this.cid, mode), (CID, 0));
+    assert_eq!(decoded, request);
 
     let interface = ObjRef {
         iid: IID,

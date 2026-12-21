@@ -213,6 +213,53 @@ impl ActivationRequest {
         e.write_value(&Some(MInterfacePointer::from_objref(&self.objref()?)))?;
         Ok(e.into_inner())
     }
+
+    /// Reads the stub of `RemoteCreateInstance` or `RemoteGetClassObject` (`opnum`), as a server or a proxy
+    /// sees it: the `ORPCTHIS` and the request.
+    pub fn from_stub(stub: &[u8], opnum: u16) -> DecodeResult<(OrpcThis, Self)> {
+        let mut d = NdrDecoder::new(NdrSyntax::Ndr20, stub);
+        let orpc_this = d.read_value()?;
+        if opnum == OPNUM_REMOTE_CREATE_INSTANCE {
+            let _outer: Option<MInterfacePointer> = d.read_value()?;
+        }
+        let properties: Option<MInterfacePointer> = d.read_value()?;
+        let properties =
+            properties.ok_or_else(|| DecodeError::invalid_field("RemoteCreateInstance", "pActProperties", "null"))?;
+        Ok((orpc_this, Self::from_objref(&properties.objref()?)?))
+    }
+
+    /// Reads the activation properties in (`IActivationPropertiesIn`, an `OBJREF_CUSTOM`).
+    pub fn from_objref(objref: &ObjRef) -> DecodeResult<Self> {
+        const CTX: &str = "ActivationPropertiesIn";
+        let ObjRefKind::Custom { object_data, .. } = &objref.kind else {
+            return Err(DecodeError::invalid_field(CTX, "flags", "not a custom OBJREF"));
+        };
+        let mut instantiation = None;
+        let mut scm_request = None;
+        for (clsid, data) in parse_blob(object_data)? {
+            if clsid == CLSID_INSTANTIATION_INFO {
+                instantiation = Some(deserialize::<InstantiationInfoData>(data)?.0);
+            } else if clsid == CLSID_SCM_REQUEST_INFO {
+                scm_request = Some(deserialize::<ScmRequestInfoData>(data)?.0);
+            }
+        }
+        let instantiation =
+            instantiation.ok_or_else(|| DecodeError::invalid_field(CTX, "InstantiationInfoData", "missing"))?;
+        let iids = instantiation.iids.unwrap_or_default();
+        if iids.is_empty() {
+            return Err(DecodeError::invalid_field(CTX, "cIID", "no interface requested"));
+        }
+        let protseqs = scm_request
+            .and_then(|s| s.remote_request)
+            .and_then(|r| r.requested_protseqs)
+            .unwrap_or_default();
+        Ok(Self {
+            clsid: instantiation.class_id,
+            iids,
+            client_version: instantiation.client_version,
+            protseqs,
+        })
+    }
 }
 
 /// Builds a BLOB from serialized properties.
@@ -410,6 +457,37 @@ impl ActivationRequest {
         e.write_value(&u16::try_from(self.protseqs.len()).unwrap_or(u16::MAX))?;
         e.write_value(&self.protseqs)?;
         Ok(e.into_inner())
+    }
+
+    /// Reads the stub of `IActivation::RemoteActivation`: the `ORPCTHIS`, the request (whose client version is
+    /// the `ORPCTHIS` one) and the mode.
+    pub fn from_remote_activation_stub(stub: &[u8]) -> DecodeResult<(OrpcThis, Self, u32)> {
+        let mut d = NdrDecoder::new(NdrSyntax::Ndr20, stub);
+        let orpc_this: OrpcThis = d.read_value()?;
+        let clsid = d.read_value()?;
+        let _object_name: Option<WideString> = d.read_value()?;
+        let _object_storage: Option<MInterfacePointer> = d.read_value()?;
+        let _imp_level: u32 = d.read_value()?;
+        let mode = d.read_value()?;
+        let _count: u32 = d.read_value()?;
+        let iids: Option<Vec<Uuid>> = d.read_value()?;
+        let _protseq_count: u16 = d.read_value()?;
+        let protseqs = d.read_value()?;
+        let iids = iids.unwrap_or_default();
+        if iids.is_empty() {
+            return Err(DecodeError::invalid_field(
+                "RemoteActivation",
+                "Interfaces",
+                "no interface requested",
+            ));
+        }
+        let request = Self {
+            clsid,
+            iids,
+            client_version: orpc_this.version,
+            protseqs,
+        };
+        Ok((orpc_this, request, mode))
     }
 }
 

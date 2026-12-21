@@ -164,6 +164,7 @@ async fn live_dcom_over_jmux() {
         packages.push((kerberos, Some(Arc::new(network))));
     }
 
+    let clients = packages.len();
     for (credentials, network) in packages {
         let package = credentials.package;
         let socket = WsClient::connect(gateway, "/jet/jmux?token=dcom").await.unwrap();
@@ -220,7 +221,115 @@ async fn live_dcom_over_jmux() {
     assert!(stats.opened.load(std::sync::atomic::Ordering::SeqCst) >= 4);
     assert_eq!(
         gateway_stats.sessions.load(std::sync::atomic::Ordering::SeqCst),
-        2,
+        clients,
         "one WebSocket per client"
+    );
+}
+
+/// Opens each port through a policy relay, as a gateway that filters the DCOM traffic of its JMUX channels would:
+/// the relay of `ironmsrpc-proxy` between the client's stream and a TCP connection to the server.
+struct PolicyConnect {
+    server: String,
+    policy: ironmsrpc_proxy::Policy,
+    denied: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ironmsrpc_async::dcom::Connect for PolicyConnect {
+    type Stream = common::Compat<tokio::io::DuplexStream>;
+
+    fn connect(&self, port: u16) -> ironmsrpc_async::connector::LocalBoxFuture<'_, std::io::Result<Self::Stream>> {
+        Box::pin(async move {
+            let server = tokio::net::TcpStream::connect((self.server.as_str(), port)).await?;
+            let (client, gateway) = tokio::io::duplex(64 * 1024);
+            let relay = ironmsrpc_proxy::Relay::new(self.policy.clone());
+            let denied = Arc::clone(&self.denied);
+            tokio::spawn(async move {
+                if let Ok(relay) = ironmsrpc_proxy::relay_streams(gateway, server, relay).await {
+                    denied.fetch_add(relay.filter().denied(), std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            Ok(common::Compat(client))
+        })
+    }
+}
+
+/// A gateway's DCOM policy on live traffic: only `IWbemLevel1Login` may be activated, at packet integrity or
+/// above. Signed, the activation's class is visible and checked; sealed, it cannot be, and is denied.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_dcom_through_a_policy() {
+    use ironmsrpc_async::dcom::DcomClient;
+    use ironmsrpc_async::dcom_pdu::IID_IUNKNOWN;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Some(server) = env("IRONMSRPC_TEST_SERVER") else {
+        return;
+    };
+    let (Some(user), Some(password)) = (env("IRONMSRPC_TEST_USER"), env("IRONMSRPC_TEST_PASSWORD")) else {
+        return;
+    };
+    let spn = env("IRONMSRPC_TEST_SPN").unwrap_or_else(|| format!("host/{server}"));
+    let policy = ironmsrpc_proxy::Policy::new()
+        .allow_dcom_runtime()
+        .allow_interface(ironmsrpc_pdu::SyntaxId::new(IID_IWBEM_LEVEL1_LOGIN, 0, 0))
+        .allow_activation(CLSID_WBEM_LEVEL1_LOGIN)
+        .require_auth_level(AuthLevel::PKT_INTEGRITY);
+    let client = |level: AuthLevel, denied: &Arc<AtomicUsize>| {
+        let mut credentials = Credentials::new(user.clone(), password.clone());
+        credentials.package = AuthPackage::Ntlm;
+        let spn = spn.clone();
+        let make_binder = Box::new(move |interfaces| {
+            let config = BindConfig::new(interfaces).with_ndr64(false).with_auth_level(level);
+            let provider = SspiProvider::new(&credentials, &spn, Arc::new(KdcClient))?;
+            Binder::with_security(config, Box::new(provider))
+        });
+        let connect = PolicyConnect {
+            server: server.clone(),
+            policy: policy.clone(),
+            denied: Arc::clone(denied),
+        };
+        DcomClient::new(connect, make_binder, None)
+    };
+
+    let denied = Arc::new(AtomicUsize::new(0));
+    let dcom = client(AuthLevel::PKT_INTEGRITY, &denied);
+    let login = dcom
+        .activate(CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN)
+        .await
+        .expect("an allowed class, signed");
+    let unknown = login
+        .query_interface(IID_IUNKNOWN)
+        .await
+        .expect("IRemUnknown2 is allowed");
+    assert!(dcom.ping().await.expect("IObjectExporter is allowed"));
+    unknown.release().await.unwrap();
+    login.release().await.unwrap();
+    // Another class: the policy denies it, and the server never sees the activation.
+    let other = ironmsrpc_core::Uuid::new(0x4590_F811, 0x1D3A, 0x11D0, [0x89, 0x1F, 0, 0xAA, 0, 0x4B, 0x2E, 0x24]);
+    match dcom.activate(other, IID_IUNKNOWN).await {
+        Err(Error::Fault { status, .. }) => assert_eq!(status, ironmsrpc_pdu::status::ERROR_ACCESS_DENIED),
+        other => panic!("WbemLocator activation: {other:?}"),
+    }
+
+    // Sealed: the class is not visible, so even IWbemLevel1Login is denied.
+    let sealed = client(AuthLevel::PKT_PRIVACY, &denied);
+    assert!(
+        sealed
+            .activate(CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN)
+            .await
+            .is_err()
+    );
+    // Below packet integrity, the bind itself is refused.
+    let weak = client(AuthLevel::CONNECT, &denied);
+    assert!(
+        weak.activate(CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN)
+            .await
+            .is_err()
+    );
+    drop((dcom, sealed, weak));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        denied.load(Ordering::SeqCst) >= 3,
+        "denials: {}",
+        denied.load(Ordering::SeqCst)
     );
 }

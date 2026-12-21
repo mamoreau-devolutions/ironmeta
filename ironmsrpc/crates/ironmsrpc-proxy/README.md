@@ -26,6 +26,23 @@ pipe's byte stream to the proxy; ironsmb's test server serves only `srvsvc` itse
 once it accepted a client's WebSocket and opened the connection to the server. The relay itself is sans I/O, so
 another runtime drives it the same way.
 
+## Policies
+
+`Policy` is a `Filter` from rules, as a gateway configures one, and denies what they do not allow:
+
+- the interfaces (UUID and version) a client may bind, and the operations of each it may call;
+- the lowest authentication level of an association (`require_auth_level`); an alter_context without a verifier
+  keeps the level of its association's bind, so give each connection its own clone;
+- the DCOM classes a client may activate (`allow_activation`): the relay holds `RemoteCreateInstance`,
+  `RemoteGetClassObject` and `RemoteActivation` requests and reads the CLSID from their stub. That works in the
+  clear, signed, and on a re-originated association; a sealed activation cannot be read and is denied.
+  `allow_dcom_runtime` allows the rest of what DCOM needs (pings, `ResolveOxid2`, `IRemUnknown`).
+
+A gateway runs one relay per connection, so DCOM through JMUX is one relay for the object resolver (port 135) and
+one per object exporter. ironmsrpc-async's `live_dcom_through_a_policy` does that against Windows: activation of
+an allowed class at packet integrity goes through, another class is denied before the server sees it, and so are
+a sealed activation and a bind below packet integrity.
+
 ## What a relay sees
 
 The PDU headers are never encrypted: the interface of each presentation context (in the bind or

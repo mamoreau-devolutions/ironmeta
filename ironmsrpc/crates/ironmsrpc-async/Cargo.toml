@@ -26,6 +26,7 @@ getrandom = { version = "0.3", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+ironmsrpc-proxy = { workspace = true, features = ["tokio"] }
 ironmsrpc-server = { workspace = true, features = ["tokio"] }
 ironmsrpc-tokio = { workspace = true, features = ["kdc-proxy"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
