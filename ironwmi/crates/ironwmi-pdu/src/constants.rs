@@ -73,6 +73,36 @@ pub const IID_IWBEM_WCO_SMART_ENUM: Uuid = Uuid::new(
     [0xB6, 0x04, 0x00, 0x10, 0x4B, 0x70, 0x3E, 0xFD],
 );
 
+pub const IID_IWBEM_REFRESHING_SERVICES: Uuid = Uuid::new(
+    0x2C92_73E0,
+    0x1DC3,
+    0x11D3,
+    [0xB3, 0x64, 0x00, 0x10, 0x5A, 0x1F, 0x81, 0x77],
+);
+pub const IID_IWBEM_REMOTE_REFRESHER: Uuid = Uuid::new(
+    0xF1E9_C5B2,
+    0xF59B,
+    0x11D2,
+    [0xB3, 0x62, 0x00, 0x10, 0x5A, 0x1F, 0x81, 0x77],
+);
+
+/// `IWbemRefreshingServices::AddObjectToRefresher` ([MS-WMI] 3.1.4.12.1).
+pub const OPNUM_ADD_OBJECT_TO_REFRESHER: u16 = 3;
+/// `IWbemRefreshingServices::AddObjectToRefresherByTemplate` ([MS-WMI] 3.1.4.12.2).
+pub const OPNUM_ADD_OBJECT_BY_TEMPLATE: u16 = 4;
+/// `IWbemRefreshingServices::AddEnumToRefresher` ([MS-WMI] 3.1.4.12.3).
+pub const OPNUM_ADD_ENUM_TO_REFRESHER: u16 = 5;
+/// `IWbemRefreshingServices::RemoveObjectFromRefresher` ([MS-WMI] 3.1.4.12.4).
+pub const OPNUM_REMOVE_OBJECT_FROM_REFRESHER: u16 = 6;
+/// `IWbemRefreshingServices::GetRemoteRefresher` ([MS-WMI] 3.1.4.12.5).
+pub const OPNUM_GET_REMOTE_REFRESHER: u16 = 7;
+/// `IWbemRefreshingServices::ReconnectRemoteRefresher` ([MS-WMI] 3.1.4.12.6).
+pub const OPNUM_RECONNECT_REMOTE_REFRESHER: u16 = 8;
+/// `IWbemRemoteRefresher::RemoteRefresh` ([MS-WMI] 3.1.4.13.1).
+pub const OPNUM_REMOTE_REFRESH: u16 = 3;
+/// `IWbemRemoteRefresher::StopRefreshing` ([MS-WMI] 3.1.4.13.2).
+pub const OPNUM_STOP_REFRESHING: u16 = 4;
+
 /// `IWbemLevel1Login::NTLMLogin` ([MS-WMI] 3.1.4.1.4).
 pub const OPNUM_NTLM_LOGIN: u16 = 6;
 /// `IWbemServices::OpenNamespace` ([MS-WMI] 3.1.4.3.1).

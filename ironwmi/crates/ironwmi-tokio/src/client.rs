@@ -101,6 +101,11 @@ impl WmiClient {
         &self.namespace
     }
 
+    /// The `IWbemServices` object.
+    pub(crate) fn services(&self) -> &ComObject {
+        &self.services
+    }
+
     pub fn dcom(&self) -> &DcomClient {
         &self.dcom
     }

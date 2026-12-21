@@ -52,7 +52,10 @@ handlers, output typed by the class), `PutInstance` (`WBEM_FLAG_CREATE_ONLY` / `
 `DeleteInstance`, `PutClass`, `DeleteClass`, `OpenNamespace` and `ExecNotificationQuery` (the `raise_event`
 events of the namespace; `Next` answers `WBEM_S_TIMEDOUT` at once when there is none), synchronously or with
 `IWbemCallResult`. Enumerators page through `Next` or the network-optimized `IWbemWCOSmartEnum`, and support
-`Skip`, `Reset` and `Clone` (not on forward-only enumerations, as WMI). Clients
+`Skip`, `Reset` and `Clone` (not on forward-only enumerations, as WMI). Class and instance enumerations are
+deep unless `WBEM_FLAG_SHALLOW`. `IWbemRefreshingServices` adds objects and enumerations to a refresher:
+the classes `add_class` defines are refreshed by `IWbemRemoteRefresher::RemoteRefresh`, the others are left
+to the client (`WBEM_REFRESH_TYPE_NON_HIPERF`). Clients
 reach the object resolver on the server's port rather than 135. `wmi_dcom_server` gives the `DcomServer` alone,
 for a caller's own RPC server.
 

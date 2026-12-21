@@ -57,6 +57,82 @@ impl Policy for AllowAll {
     }
 }
 
+/// Both policies in turn: the first refusal wins; a rewrite by the first is what the second sees. Responses
+/// go through the first, then the second.
+impl<A: Policy, B: Policy> Policy for (A, B) {
+    fn request(&self, user: &str, request: &RequestInfo, envelope: &str) -> Decision {
+        match self.0.request(user, request, envelope) {
+            Decision::Allow => self.1.request(user, request, envelope),
+            Decision::Rewrite(rewritten) => match self.1.request(user, request, &rewritten) {
+                Decision::Allow => Decision::Rewrite(rewritten),
+                other => other,
+            },
+            deny @ Decision::Deny(_) => deny,
+        }
+    }
+
+    fn response(&self, user: &str, request: &RequestInfo, response: &mut String) {
+        self.0.response(user, request, response);
+        self.1.response(user, request, response);
+    }
+}
+
+/// A policy that lets only reads through, on either transport: gets, enumerations and data queries
+/// (`Identify`, logins and refreshers too); no writes, method calls or event subscriptions. A
+/// [`Policy`] for WinRM and, with feature `dcom`, a [`dcom::WmiPolicy`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadOnly;
+
+impl Policy for ReadOnly {
+    fn request(&self, user: &str, request: &RequestInfo, _envelope: &str) -> Decision {
+        if request.operation.is_read_only() {
+            Decision::Allow
+        } else {
+            Decision::Deny(format!("{user} may only read"))
+        }
+    }
+}
+
+/// A policy that refuses the requests naming one of its classes (compared without case), on either
+/// transport: as the class of the resource, of an object path, in a WQL query (`FROM`, `ISA`, `ASSOCIATORS OF`)
+/// or of a refresher's target. A [`Policy`] for WinRM and, with feature `dcom`, a [`dcom::WmiPolicy`].
+///
+/// A request whose class cannot be read (an object put whose encoding is not understood) goes through: pair it
+/// with [`ReadOnly`] to keep writes out.
+#[derive(Debug, Clone, Default)]
+pub struct DeniedClasses {
+    classes: Vec<String>,
+}
+
+impl DeniedClasses {
+    pub fn new<I, S>(classes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            classes: classes.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// The first of `named` that is denied.
+    pub fn denied<'a>(&self, named: &'a [String]) -> Option<&'a str> {
+        named
+            .iter()
+            .find(|class| self.classes.iter().any(|denied| denied.eq_ignore_ascii_case(class)))
+            .map(String::as_str)
+    }
+}
+
+impl Policy for DeniedClasses {
+    fn request(&self, _user: &str, request: &RequestInfo, _envelope: &str) -> Decision {
+        match self.denied(&request.classes()) {
+            Some(class) => Decision::Deny(format!("access to {class} is denied")),
+            None => Decision::Allow,
+        }
+    }
+}
+
 /// Where the requests of a user go, and with which credentials: the proxy authenticates to the server on the
 /// user's behalf (credential injection), so the user never holds the server's credentials.
 pub trait Upstream: Send + Sync + 'static {

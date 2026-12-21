@@ -5,7 +5,7 @@ use ironwmi_tokio::connector::Poll;
 
 use ironwmi_server::wsman::{Instance, Value};
 use ironwmi_server::{Repository, ServerConfig, WmiDcomServer};
-use ironwmi_tokio::connector::{Login, NotificationQuery, PutClass, PutInstance, Query};
+use ironwmi_tokio::connector::{ClassEnum, InstanceEnum, Login, NotificationQuery, PutClass, PutInstance, Query};
 use ironwmi_tokio::pdu::{WbemStatus, flags};
 use ironwmi_tokio::wmio::{CimBaseType, CimType, CimValue, ClassType, ObjectBlock};
 use ironwmi_tokio::{AuthPackage, Credentials, DcomClient, WmiClient};
@@ -566,4 +566,179 @@ async fn put_and_delete_classes() {
     let error = client.delete_class("Test_Copy").await.expect_err("deleted");
     assert_eq!(error.status(), Some(WbemStatus::WBEM_E_NOT_FOUND));
     assert!(client.get_class("Test_Link").await.is_ok());
+}
+
+/// Class and instance enumerations over a class hierarchy, deep by default and shallow with
+/// `WBEM_FLAG_SHALLOW`; queries select the instances of subclasses.
+#[tokio::test]
+async fn class_hierarchy() {
+    let mut repository = Repository::new();
+    for (class, superclass) in [
+        ("Test_Base", None),
+        ("Test_Mid", Some("Test_Base")),
+        ("Test_Leaf", Some("Test_Mid")),
+    ] {
+        let superclass = superclass.map(|s| format!(r#" SUPERCLASS="{s}""#)).unwrap_or_default();
+        repository
+            .add_class(
+                NAMESPACE,
+                &format!(
+                    r#"<CLASS NAME="{class}"{superclass}><PROPERTY NAME="Name" TYPE="string"></PROPERTY></CLASS>"#
+                ),
+            )
+            .expect("class");
+        repository.add(
+            NAMESPACE,
+            Instance::new(class, "").with("Name", Value::Text(class.to_lowercase())),
+        );
+    }
+    let server = WmiDcomServer::start(ServerConfig::with_user("alice", "s3cret!"), repository)
+        .await
+        .expect("server");
+    let client = connect(&server, NAMESPACE).await.expect("login");
+
+    async fn class_names(client: &WmiClient, superclass: &str, shallow: bool) -> ironwmi_tokio::Result<Vec<String>> {
+        let mut request = ClassEnum::new(superclass);
+        if shallow {
+            request.flags |= flags::SHALLOW;
+        }
+        let mut results = client.class_enum(&request, 10).await?;
+        let mut names = Vec::new();
+        while let Some(page) = results.next_page().await? {
+            names.extend(
+                page.objects
+                    .iter()
+                    .filter_map(|o| o.object.as_class()?.name().map(str::to_owned)),
+            );
+        }
+        names.sort();
+        Ok(names)
+    }
+    assert_eq!(
+        class_names(&client, "", false).await.unwrap(),
+        ["Test_Base", "Test_Leaf", "Test_Mid"]
+    );
+    assert_eq!(class_names(&client, "", true).await.unwrap(), ["Test_Base"]);
+    assert_eq!(
+        class_names(&client, "Test_Base", false).await.unwrap(),
+        ["Test_Leaf", "Test_Mid"]
+    );
+    assert_eq!(class_names(&client, "Test_Base", true).await.unwrap(), ["Test_Mid"]);
+    let error = class_names(&client, "Test_None", false).await.expect_err("unknown");
+    assert_eq!(error.status(), Some(WbemStatus::WBEM_E_INVALID_CLASS));
+
+    let leaf = client.get_class("Test_Leaf").await.expect("class");
+    assert_eq!(leaf.current.class.derivation, ["Test_Mid", "Test_Base"]);
+
+    assert_eq!(client.instances("Test_Base").await.expect("deep").len(), 3);
+    let shallow = InstanceEnum {
+        flags: flags::RETURN_IMMEDIATELY | flags::FORWARD_ONLY | flags::SHALLOW,
+        ..InstanceEnum::new("Test_Base")
+    };
+    let mut results = client.instance_enum(&shallow, 10).await.expect("shallow");
+    let mut count = 0;
+    while let Some(page) = results.next_page().await.expect("page") {
+        count += page.objects.len();
+    }
+    assert_eq!(count, 1);
+    let mid = client.query_instances("SELECT * FROM Test_Mid").await.expect("query");
+    let mut names: Vec<_> = mid.iter().map(|i| i.class_name().to_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["Test_Leaf", "Test_Mid"]);
+}
+
+/// A refresher: classes the repository defines are refreshed remotely (one `RemoteRefresh`), the others
+/// are read by the client; values and instances added since show up, stopped entries do not.
+#[tokio::test]
+async fn refresher() {
+    const COUNTER_CLASS: &str = r#"<CLASS NAME="Test_Counter">
+<PROPERTY NAME="Name" TYPE="string"><QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PROPERTY>
+<PROPERTY NAME="Value" TYPE="uint64"></PROPERTY>
+</CLASS>"#;
+    let counter = |name: &str, value: u64| {
+        Instance::new("Test_Counter", "")
+            .with("Name", Value::Text(name.into()))
+            .with("Value", Value::Text(value.to_string()))
+    };
+    let mut repository = Repository::new();
+    repository.add_class(NAMESPACE, COUNTER_CLASS).expect("class");
+    repository.add(NAMESPACE, counter("a", 1));
+    repository.add(NAMESPACE, counter("b", 2));
+    repository.add(
+        NAMESPACE,
+        Instance::new("Test_Loose", "").with("Name", Value::Text("x".into())),
+    );
+    let server = WmiDcomServer::start(ServerConfig::with_user("alice", "s3cret!"), repository)
+        .await
+        .expect("server");
+    let client = connect(&server, NAMESPACE).await.expect("login");
+
+    let mut refresher = client.refresher().await.expect("IWbemRefreshingServices");
+    let all = refresher.add_enum("Test_Counter").await.expect("enum");
+    let one = refresher.add_object(r#"Test_Counter.Name="a""#).await.expect("object");
+    let template = client.get_object(r#"Test_Counter.Name="b""#).await.expect("b");
+    let by_template = refresher.add_template(template).await.expect("template");
+    let loose = refresher.add_enum("Test_Loose").await.expect("loose");
+    assert_eq!(refresher.is_remote(all), Some(true));
+    assert_eq!(refresher.is_remote(one), Some(true));
+    assert_eq!(refresher.is_remote(by_template), Some(true));
+    assert_eq!(refresher.is_remote(loose), Some(false));
+    let error = refresher.add_enum("Test_None").await.expect_err("unknown class");
+    assert_eq!(error.status(), Some(WbemStatus::WBEM_E_INVALID_CLASS));
+
+    let values = |refreshed: &[ironwmi_tokio::connector::Refreshed], id: u32| -> Vec<(String, u64)> {
+        let entry = refreshed.iter().find(|r| r.id == id).expect("entry");
+        let mut values: Vec<_> = entry
+            .instances
+            .iter()
+            .map(|i| {
+                let name = match i.get("Name") {
+                    Some(CimValue::String(name)) => name.clone(),
+                    other => panic!("Name: {other:?}"),
+                };
+                let value = match i.get("Value") {
+                    Some(CimValue::Uint64(value)) => *value,
+                    _ => 0,
+                };
+                (name, value)
+            })
+            .collect();
+        values.sort();
+        values
+    };
+    let refreshed = refresher.refresh().await.expect("refresh");
+    assert_eq!(refreshed.len(), 4);
+    assert_eq!(values(&refreshed, all), [("a".into(), 1), ("b".into(), 2)]);
+    assert_eq!(values(&refreshed, one), [("a".into(), 1)]);
+    assert_eq!(values(&refreshed, by_template), [("b".into(), 2)]);
+    assert_eq!(values(&refreshed, loose), [("x".into(), 0)]);
+
+    // Changes since the last refresh.
+    let mut a = client.get_instance(r#"Test_Counter.Name="a""#).await.expect("a");
+    a.set("Value", CimValue::Uint64(10)).expect("Value");
+    client
+        .put_instance(&PutInstance {
+            flags: flags::UPDATE_ONLY,
+            ..PutInstance::new(a)
+        })
+        .await
+        .expect("update");
+    server.repository().lock().unwrap().add(NAMESPACE, counter("c", 3));
+    let refreshed = refresher.refresh().await.expect("refresh");
+    assert_eq!(
+        values(&refreshed, all),
+        [("a".into(), 10), ("b".into(), 2), ("c".into(), 3)]
+    );
+    assert_eq!(values(&refreshed, one), [("a".into(), 10)]);
+
+    refresher.remove(all).await.expect("stop");
+    refresher.remove(loose).await.expect("forget");
+    let refreshed = refresher.refresh().await.expect("refresh");
+    let ids: Vec<u32> = refreshed.iter().map(|r| r.id).collect();
+    assert_eq!(ids, [one, by_template]);
+
+    // The same remote refresher is found again: nothing to reconnect.
+    assert!(refresher.reconnect().await.expect("reconnect").is_empty());
+    assert_eq!(refresher.refresh().await.expect("refresh").len(), 2);
+    refresher.close().await.expect("close");
 }

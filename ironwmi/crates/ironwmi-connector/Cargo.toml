@@ -21,8 +21,6 @@ ironwmi-pdu = { workspace = true } # public
 ironwmi-wmio = { workspace = true } # public
 ironmsrpc-core = { workspace = true } # public
 ironmsrpc-dcom = { workspace = true } # public
-
-[dev-dependencies]
 ironmsrpc-ndr = { workspace = true }
 
 [lints]

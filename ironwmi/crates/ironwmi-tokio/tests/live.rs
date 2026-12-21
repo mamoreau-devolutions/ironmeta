@@ -614,3 +614,59 @@ async fn kerberos_through_a_kdc_proxy() {
         );
     }
 }
+
+/// A refresher on Windows: a high-performance enumeration and object (`Win32_PerfRawData_*`, refreshed by
+/// the server) and a plain class (read by the client); the counters move between refreshes.
+#[tokio::test(flavor = "multi_thread")]
+async fn refresher() {
+    let Some(client) = connect().await else { return };
+    let mut refresher = client.refresher().await.expect("IWbemRefreshingServices");
+    let processors = refresher
+        .add_enum("Win32_PerfRawData_PerfOS_Processor")
+        .await
+        .expect("processors");
+    let memory = refresher
+        .add_object("Win32_PerfRawData_PerfOS_Memory=@")
+        .await
+        .expect("memory");
+    let os = refresher.add_enum("Win32_OperatingSystem").await.expect("os");
+    assert_eq!(refresher.is_remote(processors), Some(true));
+    assert_eq!(refresher.is_remote(memory), Some(true));
+    assert_eq!(refresher.is_remote(os), Some(false));
+
+    let total = |refreshed: &[ironwmi_tokio::connector::Refreshed]| -> u64 {
+        let entry = refreshed.iter().find(|r| r.id == processors).expect("processors");
+        let total = entry
+            .instances
+            .iter()
+            .find(|i| i.get("Name").and_then(CimValue::as_str) == Some("_Total"))
+            .expect("_Total");
+        match total.get("PercentProcessorTime") {
+            Some(CimValue::Uint64(value)) => *value,
+            other => panic!("PercentProcessorTime: {other:?}"),
+        }
+    };
+    let first = refresher.refresh().await.expect("refresh");
+    assert_eq!(first.len(), 3);
+    let memory_entry = first.iter().find(|r| r.id == memory).expect("memory");
+    assert_eq!(memory_entry.instances.len(), 1);
+    assert!(matches!(
+        memory_entry.instances[0].get("AvailableBytes"),
+        Some(CimValue::Uint64(bytes)) if *bytes > 0
+    ));
+    let os_entry = first.iter().find(|r| r.id == os).expect("os");
+    assert!(
+        os_entry.instances[0]
+            .get("Caption")
+            .and_then(CimValue::as_str)
+            .is_some()
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let second = refresher.refresh().await.expect("refresh");
+    assert!(total(&second) > total(&first), "the processor time moves");
+
+    refresher.remove(processors).await.expect("stop");
+    let third = refresher.refresh().await.expect("refresh");
+    assert!(third.iter().all(|r| r.id != processors));
+    refresher.close().await.expect("close");
+}

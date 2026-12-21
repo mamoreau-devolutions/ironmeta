@@ -5,17 +5,20 @@
 //! The interface comes from the presentation context of the request, the operation number from its header;
 //! [`WmiCall::decode`] reads the parameters that matter for a decision: the namespace of a login, the WQL text
 //! of a query, the object path of a get, delete or method call, the class of an enumeration or of the object
-//! put.
+//! put, and what a refresher adds (`IWbemRefreshingServices`): an object path, the class of a template, the
+//! class of an enumeration.
 
 use ironmsrpc_core::{DecodeResult, Uuid};
 use ironmsrpc_dcom::{MInterfacePointer, OrpcThis};
 use ironmsrpc_ndr::{NdrDecoder, NdrSyntax, WideString};
 
 use crate::bstr::Bstr;
-use crate::constants::{IID_IWBEM_LEVEL1_LOGIN, IID_IWBEM_SERVICES};
+use crate::constants::{IID_IWBEM_LEVEL1_LOGIN, IID_IWBEM_REFRESHING_SERVICES, IID_IWBEM_SERVICES};
+use crate::refresher::{RECONNECT_TYPE_ENUM, ReconnectInfo, RefresherId};
 
 /// A WMI call, as far as a filter needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WmiCall {
     /// `IWbemLevel1Login::NTLMLogin`: the namespace logged in to (`//./root/cimv2`).
     Login {
@@ -61,19 +64,55 @@ pub enum WmiCall {
         path: String,
         method: String,
     },
-    /// Any other call (`IEnumWbemClassObject::Next`, `IWbemCallResult`, `CancelAsyncCall`, ...), which does
-    /// not name a new target.
+    /// `IWbemRefreshingServices::AddObjectToRefresher`: the instance at `path`.
+    AddObjectToRefresher {
+        path: String,
+    },
+    /// `IWbemRefreshingServices::AddObjectToRefresherByTemplate`: the class of the template, when it could be
+    /// read.
+    AddTemplateToRefresher {
+        class: Option<String>,
+    },
+    /// `IWbemRefreshingServices::AddEnumToRefresher`: all the instances of `class`.
+    AddEnumToRefresher {
+        class: String,
+    },
+    /// `IWbemRefreshingServices::ReconnectRemoteRefresher`: object paths (`enumeration` false) and classes
+    /// (`enumeration` true) added back.
+    ReconnectRefresher {
+        targets: Vec<RefreshTarget>,
+    },
+    /// Any other call (`IEnumWbemClassObject::Next`, `IWbemCallResult`, `CancelAsyncCall`,
+    /// `IWbemRemoteRefresher::RemoteRefresh`, ...), which does not name a new target.
     Other {
         interface: Uuid,
         opnum: u16,
     },
 }
 
+/// One target of [`WmiCall::ReconnectRefresher`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshTarget {
+    /// The class of an enumeration (`true`), the path of an object (`false`).
+    pub enumeration: bool,
+    pub path: String,
+}
+
+/// The interfaces whose calls name targets: those [`WmiCall::decode`] reads.
+pub const INSPECTED_INTERFACES: [Uuid; 3] = [
+    IID_IWBEM_LEVEL1_LOGIN,
+    IID_IWBEM_SERVICES,
+    IID_IWBEM_REFRESHING_SERVICES,
+];
+
 impl WmiCall {
     /// Reads the request stub `stub` of the call `opnum` on `interface`.
     pub fn decode(interface: Uuid, opnum: u16, stub: &[u8]) -> DecodeResult<Self> {
         let other = Self::Other { interface, opnum };
         let mut d = NdrDecoder::new(NdrSyntax::Ndr20, stub);
+        if interface == IID_IWBEM_REFRESHING_SERVICES {
+            return Self::refreshing(opnum, &mut d).map(|call| call.unwrap_or(other));
+        }
         if interface == IID_IWBEM_LEVEL1_LOGIN {
             if opnum != crate::OPNUM_NTLM_LOGIN {
                 return Ok(other);
@@ -121,8 +160,86 @@ impl WmiCall {
         })
     }
 
-    /// Whether the call only reads: logins, gets, enumerations, data queries (event subscriptions, writes and
-    /// method calls do not).
+    /// The classes the call names, for a filter to decide on: the class of an object path
+    /// ([`ironwmi_wmio::path_class`]), of an object written, of an enumeration (the superclass of a class
+    /// enumeration; nothing when it lists every class), of a refresher target, and those of a WQL query
+    /// ([`ironwmi_wmio::query_classes`]). Logins and calls that name no target name none.
+    pub fn classes(&self) -> Vec<String> {
+        let class = |path: &str| ironwmi_wmio::path_class(path).map(str::to_owned);
+        match self {
+            Self::GetObject { path }
+            | Self::DeleteInstance { path }
+            | Self::ExecMethod { path, .. }
+            | Self::AddObjectToRefresher { path } => class(path).into_iter().collect(),
+            Self::PutClass { class } | Self::PutInstance { class } | Self::AddTemplateToRefresher { class } => {
+                class.iter().cloned().collect()
+            }
+            Self::DeleteClass { class } | Self::CreateInstanceEnum { class } | Self::AddEnumToRefresher { class } => {
+                vec![class.clone()]
+            }
+            Self::CreateClassEnum { superclass } => class(superclass).into_iter().collect(),
+            Self::ExecQuery { query, .. } => ironwmi_wmio::query_classes(query),
+            Self::ReconnectRefresher { targets } => {
+                let mut classes: Vec<String> = Vec::new();
+                for target in targets {
+                    if let Some(name) = class(&target.path)
+                        && !classes.iter().any(|c| c.eq_ignore_ascii_case(&name))
+                    {
+                        classes.push(name);
+                    }
+                }
+                classes
+            }
+            Self::Login { .. } | Self::OpenNamespace { .. } | Self::Other { .. } => Vec::new(),
+        }
+    }
+
+    /// An `IWbemRefreshingServices` call that names targets; `None` for the others.
+    fn refreshing(opnum: u16, d: &mut NdrDecoder<'_>) -> DecodeResult<Option<Self>> {
+        use crate::{
+            OPNUM_ADD_ENUM_TO_REFRESHER, OPNUM_ADD_OBJECT_BY_TEMPLATE, OPNUM_ADD_OBJECT_TO_REFRESHER,
+            OPNUM_RECONNECT_REMOTE_REFRESHER,
+        };
+        if ![
+            OPNUM_ADD_OBJECT_TO_REFRESHER,
+            OPNUM_ADD_OBJECT_BY_TEMPLATE,
+            OPNUM_ADD_ENUM_TO_REFRESHER,
+            OPNUM_RECONNECT_REMOTE_REFRESHER,
+        ]
+        .contains(&opnum)
+        {
+            return Ok(None);
+        }
+        let _: OrpcThis = d.read_value()?;
+        let _: RefresherId = d.read_value()?;
+        Ok(Some(match opnum {
+            OPNUM_ADD_OBJECT_TO_REFRESHER => Self::AddObjectToRefresher {
+                path: d.read_value::<WideString>()?.0,
+            },
+            OPNUM_ADD_ENUM_TO_REFRESHER => Self::AddEnumToRefresher {
+                class: d.read_value::<WideString>()?.0,
+            },
+            OPNUM_ADD_OBJECT_BY_TEMPLATE => Self::AddTemplateToRefresher { class: object_class(d) },
+            _ => {
+                let _flags = d.read_i32()?;
+                let _count = d.read_i32()?;
+                let _version = d.read_u32()?;
+                let objects: Vec<ReconnectInfo> = d.read_value()?;
+                Self::ReconnectRefresher {
+                    targets: objects
+                        .into_iter()
+                        .map(|object| RefreshTarget {
+                            enumeration: object.kind == RECONNECT_TYPE_ENUM,
+                            path: object.path.map(|p| p.0).unwrap_or_default(),
+                        })
+                        .collect(),
+                }
+            }
+        }))
+    }
+
+    /// Whether the call only reads: logins, gets, enumerations, data queries, refreshers (event
+    /// subscriptions, writes and method calls do not).
     pub fn is_read_only(&self) -> bool {
         match self {
             Self::Login { .. }
@@ -130,6 +247,10 @@ impl WmiCall {
             | Self::GetObject { .. }
             | Self::CreateClassEnum { .. }
             | Self::CreateInstanceEnum { .. }
+            | Self::AddObjectToRefresher { .. }
+            | Self::AddTemplateToRefresher { .. }
+            | Self::AddEnumToRefresher { .. }
+            | Self::ReconnectRefresher { .. }
             | Self::Other { .. } => true,
             Self::ExecQuery { notification, .. } => !notification,
             Self::PutClass { .. }
@@ -195,6 +316,7 @@ mod tests {
         let events = WmiCall::decode(IID_IWBEM_SERVICES, crate::OPNUM_EXEC_NOTIFICATION_QUERY, &query).unwrap();
         assert!(!events.is_read_only());
 
+        assert_eq!(call.classes(), ["Win32_Process"]);
         let method = crate::exec_method_request(&this, "Win32_Process", "Create", 0, None, None).unwrap();
         let call = WmiCall::decode(IID_IWBEM_SERVICES, crate::OPNUM_EXEC_METHOD, &method).unwrap();
         assert_eq!(
@@ -233,5 +355,56 @@ mod tests {
             }
         );
         assert!(WmiCall::decode(IID_IWBEM_SERVICES, crate::OPNUM_EXEC_QUERY, &query[..20]).is_err());
+    }
+
+    #[test]
+    fn refresher_calls() {
+        let this = orpc_this();
+        let id = RefresherId::new("CLIENT", 1, Uuid::new(2, 3, 4, [5; 8]));
+        let refreshing = IID_IWBEM_REFRESHING_SERVICES;
+        let add = crate::add_enum_to_refresher_request(&this, &id, "Win32_Process", 0, None).unwrap();
+        let call = WmiCall::decode(refreshing, crate::OPNUM_ADD_ENUM_TO_REFRESHER, &add).unwrap();
+        assert_eq!(
+            call,
+            WmiCall::AddEnumToRefresher {
+                class: "Win32_Process".into()
+            }
+        );
+        assert!(call.is_read_only());
+        assert_eq!(call.classes(), ["Win32_Process"]);
+        let add = crate::add_object_to_refresher_request(&this, &id, "Win32_Process.Handle=\"4\"", 0, None).unwrap();
+        assert_eq!(
+            WmiCall::decode(refreshing, crate::OPNUM_ADD_OBJECT_TO_REFRESHER, &add).unwrap(),
+            WmiCall::AddObjectToRefresher {
+                path: "Win32_Process.Handle=\"4\"".into()
+            }
+        );
+        let reconnect = crate::reconnect_remote_refresher_request(
+            &this,
+            &id,
+            0,
+            &[ReconnectInfo {
+                kind: RECONNECT_TYPE_ENUM,
+                path: Some(WideString::from("Win32_Service")),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            WmiCall::decode(refreshing, crate::OPNUM_RECONNECT_REMOTE_REFRESHER, &reconnect).unwrap(),
+            WmiCall::ReconnectRefresher {
+                targets: vec![RefreshTarget {
+                    enumeration: true,
+                    path: "Win32_Service".into()
+                }]
+            }
+        );
+        let get = crate::get_remote_refresher_request(&this, &id, 0).unwrap();
+        assert_eq!(
+            WmiCall::decode(refreshing, crate::OPNUM_GET_REMOTE_REFRESHER, &get).unwrap(),
+            WmiCall::Other {
+                interface: refreshing,
+                opnum: crate::OPNUM_GET_REMOTE_REFRESHER
+            }
+        );
     }
 }

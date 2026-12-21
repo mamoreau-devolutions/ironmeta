@@ -5,6 +5,7 @@ mod calls;
 mod constants;
 mod context;
 pub mod inspect;
+mod refresher;
 mod services;
 mod smart_enum;
 mod status;
@@ -17,6 +18,16 @@ pub use calls::{
 pub use constants::*;
 pub use context::{ContextValue, WbemContext};
 pub use ironmsrpc_core::Uuid;
+pub use refresher::{
+    BLOB_TYPE_ALL, BLOB_TYPE_ENUM, BLOB_TYPE_ERROR, CLIENT_REFRESHER_VERSION, RECONNECT_TYPE_ENUM,
+    RECONNECT_TYPE_OBJECT, REFRESH_TYPE_INVALID, REFRESH_TYPE_NON_HIPERF, REFRESH_TYPE_REMOTE, ReconnectInfo,
+    ReconnectResponse, ReconnectResult, RefreshInfo, RefreshInfoKind, RefreshInfoNonHiperf, RefreshInfoRemote,
+    RefreshInfoResponse, RefreshInfoUnion, RefreshedObject, RefresherId, RemoteRefreshResponse,
+    RemoteRefresherResponse, SERVER_REFRESHER_VERSION, VersionResponse, add_enum_to_refresher_request,
+    add_object_by_template_request, add_object_to_refresher_request, get_remote_refresher_request,
+    reconnect_remote_refresher_request, remote_refresh_request, remove_object_from_refresher_request,
+    stop_refreshing_request,
+};
 pub use services::{NamespaceResponse, open_namespace_request};
 pub use services::{
     ObjectResponse, StatusResponse, call_result_request, class_object_interface, create_class_enum_request,

@@ -8,16 +8,17 @@
 //! below packet privacy. A sealed WMI call is denied by default ([`WmiFilter::allow_sealed`] changes that),
 //! since a filter that cannot read a call cannot vouch for it.
 //!
-//! Calls on other interfaces (activation, `IRemUnknown`, `IEnumWbemClassObject::Next`, ...) name no new
-//! target and go through.
+//! The filter reads the calls of `IWbemLevel1Login`, `IWbemServices` and `IWbemRefreshingServices`
+//! ([`INSPECTED_INTERFACES`]). Calls on other interfaces (activation, `IRemUnknown`,
+//! `IEnumWbemClassObject::Next`, `IWbemRemoteRefresher::RemoteRefresh`, ...) name no new target and go
+//! through.
 //!
 //! On a signed association, a denied call also ends its connection: the client gets the fault, then the relay
 //! closes the connection, since the dropped request leaves the client's and the server's sequence numbers
 //! apart. The client reconnects (a new DCOM login) to go on.
 
 use ironmsrpc_proxy::{Filter, RequestInfo, StubVisibility, Verdict};
-use ironwmi_pdu::inspect::WmiCall;
-use ironwmi_pdu::{IID_IWBEM_LEVEL1_LOGIN, IID_IWBEM_SERVICES};
+use ironwmi_pdu::inspect::{INSPECTED_INTERFACES, WmiCall};
 
 /// The decisions on WMI calls.
 pub trait WmiPolicy: Send {
@@ -35,13 +36,30 @@ where
     }
 }
 
+/// Both policies in turn: the first refusal wins.
+impl<A: WmiPolicy, B: WmiPolicy> WmiPolicy for (A, B) {
+    fn call(&mut self, call: &WmiCall) -> Result<(), u32> {
+        self.0.call(call)?;
+        self.1.call(call)
+    }
+}
+
 /// `ERROR_ACCESS_DENIED`.
 pub const ACCESS_DENIED: u32 = 5;
 
-/// A policy that lets only reads through: logins, gets, enumerations and data queries; no writes, method
-/// calls or event subscriptions.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ReadOnly;
+pub use crate::{DeniedClasses, ReadOnly};
+
+impl WmiPolicy for DeniedClasses {
+    fn call(&mut self, call: &WmiCall) -> Result<(), u32> {
+        match self.denied(&call.classes()) {
+            Some(class) => {
+                tracing::debug!(class, "WMI call on a denied class");
+                Err(ACCESS_DENIED)
+            }
+            None => Ok(()),
+        }
+    }
+}
 
 impl WmiPolicy for ReadOnly {
     fn call(&mut self, call: &WmiCall) -> Result<(), u32> {
@@ -84,7 +102,7 @@ impl<P: WmiPolicy> WmiFilter<P> {
 fn is_wmi(request: &RequestInfo) -> bool {
     request
         .interface
-        .is_some_and(|i| i.uuid == IID_IWBEM_SERVICES || i.uuid == IID_IWBEM_LEVEL1_LOGIN)
+        .is_some_and(|i| INSPECTED_INTERFACES.contains(&i.uuid))
 }
 
 impl<P: WmiPolicy> Filter for WmiFilter<P> {
@@ -127,7 +145,7 @@ impl<P: WmiPolicy> Filter for WmiFilter<P> {
 mod tests {
     use ironmsrpc_dcom::{ComVersion, OrpcThis};
     use ironmsrpc_pdu::{AuthLevel, SyntaxId};
-    use ironwmi_pdu::Uuid;
+    use ironwmi_pdu::{IID_IWBEM_LEVEL1_LOGIN, IID_IWBEM_REFRESHING_SERVICES, IID_IWBEM_SERVICES, Uuid};
 
     use super::*;
 
@@ -161,6 +179,7 @@ mod tests {
     fn decides_wmi_calls() {
         let mut filter = WmiFilter::new(|call: &WmiCall| match call {
             WmiCall::ExecQuery { query, .. } if query.contains("Win32_Process") => Err(ACCESS_DENIED),
+            WmiCall::AddEnumToRefresher { class } if class == "Win32_Process" => Err(ACCESS_DENIED),
             call if call.is_read_only() => Ok(()),
             _ => Err(ACCESS_DENIED),
         });
@@ -187,6 +206,49 @@ mod tests {
         let login = ironwmi_pdu::ntlm_login_request(&this(), "//./root/cimv2", None).unwrap();
         let login_request = request(IID_IWBEM_LEVEL1_LOGIN, ironwmi_pdu::OPNUM_NTLM_LOGIN, clear);
         assert_eq!(filter.on_request(&login_request, Some(&login)), Verdict::Allow);
+
+        // A refresher names its targets too: the same policy applies.
+        let id = ironwmi_pdu::RefresherId::new("CLIENT", 1, Uuid::new(1, 1, 1, [1; 8]));
+        let refreshing = request(
+            IID_IWBEM_REFRESHING_SERVICES,
+            ironwmi_pdu::OPNUM_ADD_ENUM_TO_REFRESHER,
+            clear,
+        );
+        assert!(filter.wants_stub(&refreshing));
+        let add = |class| ironwmi_pdu::add_enum_to_refresher_request(&this(), &id, class, 0, None).unwrap();
+        assert_eq!(
+            filter.on_request(&refreshing, Some(&add("Win32_Process"))),
+            Verdict::Deny(ACCESS_DENIED)
+        );
+        assert_eq!(
+            filter.on_request(&refreshing, Some(&add("Win32_Service"))),
+            Verdict::Allow
+        );
+
+        // The shared policies: denied classes in any call naming them, and reads only.
+        let mut shared = WmiFilter::new((ReadOnly, DeniedClasses::new(["win32_process"])));
+        assert_eq!(
+            shared.on_request(&refreshing, Some(&add("Win32_Process"))),
+            Verdict::Deny(ACCESS_DENIED)
+        );
+        assert_eq!(
+            shared.on_request(&services(ironwmi_pdu::OPNUM_EXEC_QUERY), Some(&denied)),
+            Verdict::Deny(ACCESS_DENIED)
+        );
+        let get = ironwmi_pdu::get_object_request(&this(), r#"Win32_Process.Handle="4""#, 0, None).unwrap();
+        assert_eq!(
+            shared.on_request(&services(ironwmi_pdu::OPNUM_GET_OBJECT), Some(&get)),
+            Verdict::Deny(ACCESS_DENIED)
+        );
+        assert_eq!(
+            shared.on_request(&services(ironwmi_pdu::OPNUM_EXEC_QUERY), Some(&allowed)),
+            Verdict::Allow
+        );
+        let method = ironwmi_pdu::exec_method_request(&this(), "Win32_Service", "StopService", 0, None, None).unwrap();
+        assert_eq!(
+            shared.on_request(&services(ironwmi_pdu::OPNUM_EXEC_METHOD), Some(&method)),
+            Verdict::Deny(ACCESS_DENIED)
+        );
 
         // Garbage is denied; other interfaces go through unread.
         assert_eq!(

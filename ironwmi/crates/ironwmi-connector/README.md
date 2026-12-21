@@ -24,6 +24,11 @@ Object calls, each a request builder and a response parser: `GetObject` (a class
 
 Each call step has a `context: Option<WbemContext>` field, sent as `pCtx`.
 
+`RefresherState` is the client side of a refresher: the requests that add objects and enumerations, the
+entries with the class of their template and whether the server refreshes them, the decoding of
+`RemoteRefresh`, `StopRefreshing`, and `GetRemoteRefresher` / `ReconnectRemoteRefresher` after a lost
+connection.
+
 Failure HRESULTs become `Error::Wbem` with their `WBEMSTATUS` name.
 
 This crate performs no I/O.

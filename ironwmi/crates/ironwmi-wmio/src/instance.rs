@@ -205,6 +205,141 @@ impl InstancePart {
     }
 }
 
+impl InstancePart {
+    const REFRESHED: &'static str = "RefreshedSingleInstance";
+
+    /// Decodes a `RefreshedSingleInstance` of `class` ([MS-WMI] 2.2.19): the size of the instance heap,
+    /// the NdTable, the ValueTable, the instance qualifier set, then (as Windows sends it, beyond the list
+    /// of [MS-WMI]) the `InstPropQualSetFlag` with its property qualifier sets and the instance heap with
+    /// its `HeapLength`. There is no class name: it is that of `class`.
+    pub fn decode_refreshed(bytes: &[u8], class: &ClassPart) -> DecodeResult<Self> {
+        let ctx = Self::REFRESHED;
+        let count = class.properties.len();
+        let layout = class
+            .layout(ctx)
+            .map_err(|e| DecodeError::invalid_field(ctx, "class", e.to_string()))?;
+        let mut src = ReadCursor::new(bytes);
+        let heap_len = (src.read_u32()? & !crate::heap::HIGH_BIT) as usize;
+        let nd_table = src.read_slice(nd_table_len(count))?;
+        let value_table = src.read_slice(layout.value_table_len)?;
+        let mut qualifier_set = split_qualifier_set(&mut src)?;
+        let property_sets = match src.read_u8()? {
+            INST_PROP_QUAL_SET_NONE => None,
+            INST_PROP_QUAL_SET_PRESENT => Some(
+                (0..count)
+                    .map(|_| split_qualifier_set(&mut src))
+                    .collect::<DecodeResult<Vec<_>>>()?,
+            ),
+            flag => {
+                return Err(DecodeError::invalid_field(
+                    ctx,
+                    "InstPropQualSetFlag",
+                    format!("unknown flag {flag}"),
+                ));
+            }
+        };
+        let heap_bytes = read_heap(ctx, &mut src)?;
+        if heap_bytes.len() != heap_len {
+            return Err(DecodeError::invalid_field(
+                ctx,
+                "InstanceHeap",
+                format!("{heap_len} octets announced, {} in the heap", heap_bytes.len()),
+            ));
+        }
+        let heap = HeapReader::new(heap_bytes);
+        let mut values = Vec::with_capacity(count);
+        for (property, offset) in class.properties.iter().zip(&layout.offsets) {
+            let nd = read_nd(nd_table, nd_index_decode(ctx, property, count)?);
+            let value = if nd.is_empty() {
+                let mut slot = value_at(ctx, value_table, *offset, property.cim_type)?;
+                decode_value(property.cim_type, &mut slot, &heap, 0)?
+            } else {
+                None
+            };
+            values.push(InstanceProperty { nd, value });
+        }
+        let qualifiers = decode_qualifier_set(&mut qualifier_set, &heap, 0)?;
+        let property_qualifiers = property_sets
+            .map(|sets| {
+                sets.into_iter()
+                    .map(|mut set| decode_qualifier_set(&mut set, &heap, 0))
+                    .collect::<DecodeResult<Vec<_>>>()
+            })
+            .transpose()?;
+        Ok(Self {
+            flags: 0,
+            class_name: class.name.clone().unwrap_or_default(),
+            values,
+            qualifiers,
+            property_qualifiers,
+        })
+    }
+
+    /// Encodes the instance of `class` as a `RefreshedSingleInstance`, the mirror of
+    /// [`InstancePart::decode_refreshed`].
+    pub fn encode_refreshed(&self, class: &ClassPart) -> EncodeResult<Vec<u8>> {
+        let ctx = Self::REFRESHED;
+        let count = class.properties.len();
+        if self.values.len() != count {
+            return Err(EncodeError::invalid_field(
+                ctx,
+                "values",
+                format!("{} values for {count} properties", self.values.len()),
+            ));
+        }
+        let layout = class.layout(ctx)?;
+        let mut heap = HeapBuilder::new();
+        let mut nd_table = vec![0u8; nd_table_len(count)];
+        let mut value_table = vec![0u8; layout.value_table_len];
+        for ((property, offset), slot) in class.properties.iter().zip(&layout.offsets).zip(&self.values) {
+            write_nd(&mut nd_table, nd_index(ctx, property, count)?, slot.nd);
+            let mut value = WriteBuf::new();
+            match (&slot.value, slot.nd.is_empty()) {
+                (Some(v), true) => encode_value(property.cim_type, v, &mut heap, &mut value)?,
+                (_, false) => encode_absent(property.cim_type, 0, &mut value),
+                (None, true) => encode_absent(property.cim_type, 0xFF, &mut value),
+            }
+            let start = *offset as usize;
+            value_table[start..start + value.len()].copy_from_slice(value.as_slice());
+        }
+        let mut qualifiers = WriteBuf::new();
+        encode_qualifier_set(&self.qualifiers, &mut heap, &mut qualifiers)?;
+        match &self.property_qualifiers {
+            None => qualifiers.write_u8(INST_PROP_QUAL_SET_NONE),
+            Some(sets) => {
+                if sets.len() != count {
+                    return Err(EncodeError::invalid_field(
+                        ctx,
+                        "property_qualifiers",
+                        format!("{} qualifier sets for {count} properties", sets.len()),
+                    ));
+                }
+                qualifiers.write_u8(INST_PROP_QUAL_SET_PRESENT);
+                for set in sets {
+                    encode_qualifier_set(set, &mut heap, &mut qualifiers)?;
+                }
+            }
+        }
+        let heap = heap.into_inner();
+        let mut dst = WriteBuf::new();
+        dst.write_u32(u32_field(ctx, "InstanceHeap", heap.len())?);
+        dst.write_slice(&nd_table);
+        dst.write_slice(&value_table);
+        dst.write_slice(qualifiers.as_slice());
+        write_heap(&mut dst, &heap);
+        Ok(dst.into_inner())
+    }
+}
+
+/// The NdTable index of `property` in a class of `count` properties.
+fn nd_index_decode(ctx: &'static str, property: &crate::class::Property, count: usize) -> DecodeResult<usize> {
+    let index = usize::from(property.declaration_order);
+    if index >= count {
+        return Err(DecodeError::invalid_field(ctx, "DeclarationOrder", format!("{index}")));
+    }
+    Ok(index)
+}
+
 /// Splits off a QualifierSet, its EncodingLength included, for decoding once the heap is known.
 fn split_qualifier_set<'a>(src: &mut ReadCursor<'a>) -> DecodeResult<ReadCursor<'a>> {
     let length = src.peek_u32()? as usize;

@@ -2,12 +2,14 @@
 
 mod client;
 mod error;
+mod refresher;
 
 pub use client::{EventSubscription, PendingCall, QueryResults, WmiClient};
 pub use error::{Error, Result};
 pub use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
 pub use ironmsrpc_tokio::dcom::DcomClient;
 pub use ironwmi_pdu::{ContextValue, WbemContext};
+pub use refresher::Refresher;
 pub use {ironwmi_connector as connector, ironwmi_pdu as pdu, ironwmi_wmio as wmio};
 
 #[cfg(feature = "winrm-credssp")]

@@ -187,6 +187,38 @@ impl RequestInfo {
         }
     }
 
+    /// The classes the request names, for a filter to decide on: the class of its resource URI (not `*`), the
+    /// classes of its WQL query ([`ironwmi_wmio::query_classes`]), and for an association filter the class of
+    /// the object and the association and result classes. Without duplicates (compared without case).
+    pub fn classes(&self) -> Vec<String> {
+        let mut classes: Vec<String> = Vec::new();
+        let mut push = |class: &str| {
+            if !class.is_empty() && class != "*" && !classes.iter().any(|c| c.eq_ignore_ascii_case(class)) {
+                classes.push(class.to_owned());
+            }
+        };
+        if let Some(class) = &self.class {
+            push(class);
+        }
+        match &self.filter {
+            Some(RequestFilter::Wql(query)) => {
+                for class in ironwmi_wmio::query_classes(query) {
+                    push(&class);
+                }
+            }
+            Some(RequestFilter::Association { object, filter, .. }) => {
+                if let Some((_, class)) = object.resource_uri.rsplit_once('/') {
+                    push(class);
+                }
+                for class in [&filter.association_class, &filter.result_class].into_iter().flatten() {
+                    push(class);
+                }
+            }
+            Some(RequestFilter::Other { .. }) | None => {}
+        }
+        classes
+    }
+
     /// The value of the selector `name` (ASCII case-insensitive, as WMI key names are).
     pub fn selector(&self, name: &str) -> Option<&str> {
         self.selectors
@@ -410,6 +442,7 @@ mod tests {
         .unwrap();
         assert_eq!(invoke.operation, Operation::Invoke("Create".into()));
         assert_eq!(invoke.arguments, [("CommandLine".to_owned(), "notepad.exe".to_owned())]);
+        assert_eq!(invoke.classes(), ["Win32_Process"]);
         assert!(!invoke.operation.is_read_only());
 
         let environment = crate::wmi_resource_uri("root\\cimv2", "Win32_Environment");
@@ -427,6 +460,7 @@ mod tests {
         )))
         .unwrap();
         assert_eq!(subscribe.operation, Operation::Subscribe);
+        assert_eq!(subscribe.classes(), ["__InstanceCreationEvent"]);
         assert_eq!(
             subscribe.query(),
             Some("SELECT * FROM __InstanceCreationEvent WITHIN 1")
@@ -446,6 +480,7 @@ mod tests {
         };
         let request = request::enumerate_associated("root\\cimv2", &object, AssociationKind::Associators, &filter, 10);
         let info = RequestInfo::parse(&envelope(&request)).unwrap();
+        assert_eq!(info.classes(), ["Win32_Service", "Win32_DependentService"]);
         let Some(RequestFilter::Association {
             kind,
             object: read,

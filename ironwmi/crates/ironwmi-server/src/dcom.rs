@@ -12,7 +12,12 @@
 //!   event), `Skip`, and `Reset` and `Clone` unless the enumeration is forward-only; `NextAsync` is not
 //!   supported;
 //! - `IWbemFetchSmartEnum` on every enumerator, whose `IWbemWCOSmartEnum` pages the same results as
-//!   ObjectArrays, each class sent once.
+//!   ObjectArrays, each class sent once;
+//! - `IWbemRefreshingServices` on every `IWbemServices`: `AddObjectToRefresher`,
+//!   `AddObjectToRefresherByTemplate`, `AddEnumToRefresher` (deep), `GetRemoteRefresher` and
+//!   `ReconnectRemoteRefresher`; `RemoveObjectFromRefresher` answers `WBEM_E_NOT_AVAILABLE` as Windows. The
+//!   classes the repository defines are refreshed by an `IWbemRemoteRefresher` (`RemoteRefresh`,
+//!   `StopRefreshing`), one per refresher id; the others are `WBEM_REFRESH_TYPE_NON_HIPERF`.
 //!
 //! Objects are typed by the CIM-XML classes of the repository ([`Repository::add_class`]): property types, keys
 //! and method signatures. Without a class, properties are strings (date-times and references keep their type)
@@ -20,7 +25,7 @@
 //!
 //! [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -32,7 +37,9 @@ use ironmsrpc_server::dcom::{ComClass, ComObject, DcomServer, DcomStats};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, SspiAuthenticator};
 use ironwmi_pdu::{
     Bstr, CLSID_WBEM_LEVEL1_LOGIN, IID_IENUM_WBEM_CLASS_OBJECT, IID_IWBEM_CALL_RESULT, IID_IWBEM_FETCH_SMART_ENUM,
-    IID_IWBEM_LEVEL1_LOGIN, IID_IWBEM_SERVICES, IID_IWBEM_WCO_SMART_ENUM, ObjectArrayEncoder, WbemStatus,
+    IID_IWBEM_LEVEL1_LOGIN, IID_IWBEM_REFRESHING_SERVICES, IID_IWBEM_REMOTE_REFRESHER, IID_IWBEM_SERVICES,
+    IID_IWBEM_WCO_SMART_ENUM, ObjectArrayEncoder, RECONNECT_TYPE_ENUM, ReconnectInfo, ReconnectResult, RefreshInfo,
+    RefreshedObject, RefresherId, RemoteRefreshResponse, SERVER_REFRESHER_VERSION, WbemStatus,
     class_object_from_interface, class_object_interface, flags,
 };
 use ironwmi_wmio::{
@@ -149,11 +156,14 @@ pub fn wmi_dcom_server(repository: Arc<Mutex<Repository>>) -> Arc<DcomServer> {
         IID_IWBEM_FETCH_SMART_ENUM,
         IID_IWBEM_WCO_SMART_ENUM,
         IID_IWBEM_CALL_RESULT,
+        IID_IWBEM_REFRESHING_SERVICES,
+        IID_IWBEM_REMOTE_REFRESHER,
     ];
     DcomServer::new_cyclic(interfaces, move |dcom| {
         let context = Context {
             dcom: Weak::clone(dcom),
             repository,
+            refreshers: Arc::default(),
         };
         vec![ComClass::new(
             CLSID_WBEM_LEVEL1_LOGIN,
@@ -168,6 +178,8 @@ pub fn wmi_dcom_server(repository: Arc<Mutex<Repository>>) -> Arc<DcomServer> {
 struct Context {
     dcom: Weak<DcomServer>,
     repository: Arc<Mutex<Repository>>,
+    /// The remote refreshers, by refresher id (`m_guidRefresherId`).
+    refreshers: Arc<Mutex<HashMap<Uuid, Arc<RemoteRefresher>>>>,
 }
 
 impl Context {
@@ -187,11 +199,12 @@ impl Context {
     }
 
     fn services(&self, namespace: String) -> Result<MInterfacePointer, u32> {
-        self.export(
+        self.export_as(
             Arc::new(Services {
                 context: self.clone(),
                 namespace,
             }),
+            vec![IID_IWBEM_SERVICES, IID_IWBEM_REFRESHING_SERVICES],
             IID_IWBEM_SERVICES,
         )
     }
@@ -282,6 +295,9 @@ impl ComObject for Services {
         params: &mut NdrDecoder<'_>,
         results: &mut NdrEncoder,
     ) -> Result<(), u32> {
+        if iid == IID_IWBEM_REFRESHING_SERVICES {
+            return self.refreshing(opnum, params, results);
+        }
         if iid != IID_IWBEM_SERVICES {
             return Err(status::NCA_S_OP_RNG_ERROR);
         }
@@ -373,11 +389,13 @@ impl ComObject for Services {
                 let (result, flags) = match opnum {
                     opnum::CREATE_INSTANCE_ENUM => {
                         let class = text(params)?;
-                        (Ok(self.instances(&class)), header(params)?)
+                        let flags = header(params)?;
+                        (Ok(self.instances(&class, flags)), flags)
                     }
                     opnum::CREATE_CLASS_ENUM => {
                         let superclass = text(params)?;
-                        (Ok(self.classes(&superclass)), header(params)?)
+                        let flags = header(params)?;
+                        (self.classes(&superclass, flags), flags)
                     }
                     _ => {
                         let language = text(params)?;
@@ -465,34 +483,52 @@ impl Services {
         Ok(Some(self.instance_unit(&repository, instance)))
     }
 
-    fn instances(&self, class: &str) -> Source {
+    /// `CreateInstanceEnum`: the instances of `class` and, unless `WBEM_FLAG_SHALLOW`, of its subclasses.
+    fn instances(&self, class: &str, flags: i32) -> Source {
         let repository = self.context.repository();
+        let deep = flags & flags::SHALLOW == 0;
         Source::objects::<Vec<_>>(
             repository
-                .instances(&self.namespace, class)
+                .instances_of(&self.namespace, class, deep)
                 .map(|instance| self.instance_unit(&repository, instance))
                 .collect(),
         )
     }
 
-    /// `CreateClassEnum`: every class when `superclass` is empty, otherwise its direct subclasses.
-    fn classes(&self, superclass: &str) -> Source {
+    /// `CreateClassEnum`: the subclasses of `superclass` (of the classes without known superclass when it is
+    /// empty), all their descendants unless `WBEM_FLAG_SHALLOW`, as WMI. An unknown superclass is
+    /// `WBEM_E_INVALID_CLASS`.
+    fn classes(&self, superclass: &str, flags: i32) -> WbemResult<Source> {
         let repository = self.context.repository();
-        let derives = |schema: &ClassSchema| {
-            superclass.is_empty()
-                || schema
-                    .superclass
-                    .as_deref()
+        let schemas: Vec<ClassSchema> = repository.classes_in(&self.namespace).filter_map(schema_of).collect();
+        if !superclass.is_empty() && !schemas.iter().any(|s| s.name.eq_ignore_ascii_case(superclass)) {
+            return Err(wbem(WbemStatus::WBEM_E_INVALID_CLASS));
+        }
+        let shallow = flags & flags::SHALLOW != 0;
+        let selected = schemas.iter().filter(|schema| {
+            let chain = ancestors(&repository, &self.namespace, schema);
+            if superclass.is_empty() {
+                // A known superclass makes a class a subclass rather than a root.
+                !shallow || chain.is_empty()
+            } else if shallow {
+                chain
+                    .first()
                     .is_some_and(|parent| parent.eq_ignore_ascii_case(superclass))
-        };
-        Source::objects::<Vec<_>>(
-            repository
-                .classes_in(&self.namespace)
-                .filter_map(schema_of)
-                .filter(derives)
-                .map(|schema| self.decorate(ObjectBlock::class(class_from_schema(&schema))))
+            } else {
+                chain.iter().any(|ancestor| ancestor.eq_ignore_ascii_case(superclass))
+            }
+        });
+        Ok(Source::objects::<Vec<_>>(
+            selected
+                .map(|schema| {
+                    self.decorate(ObjectBlock::class(class_with_ancestors(
+                        &repository,
+                        &self.namespace,
+                        schema,
+                    )))
+                })
                 .collect(),
-        )
+        ))
     }
 
     /// `ExecQuery`: `SELECT`, `ASSOCIATORS OF`, `REFERENCES OF`, and the child namespaces (`__NAMESPACE`).
@@ -516,7 +552,8 @@ impl Services {
                 .collect();
             Box::new(namespaces.iter())
         } else {
-            Box::new(repository.instances(&self.namespace, &query.class))
+            // As WMI, a query on a class also selects the instances of its subclasses.
+            Box::new(repository.instances_of(&self.namespace, &query.class, true))
         };
         Ok(instances
             .filter(|instance| query.selects(instance))
@@ -657,6 +694,307 @@ impl Services {
 }
 
 /// The class and selectors of an instance path; an unnamed key (`Class="value"`) names the class's only key.
+/// What an `IWbemRefreshingServices` call adds to a refresher.
+enum Target {
+    Object(String),
+    Template(Option<MInterfacePointer>),
+    Enum(String),
+}
+
+impl Services {
+    /// `IWbemRefreshingServices`.
+    fn refreshing(&self, opnum: u16, params: &mut NdrDecoder<'_>, results: &mut NdrEncoder) -> Result<(), u32> {
+        use ironwmi_pdu::{
+            OPNUM_ADD_ENUM_TO_REFRESHER, OPNUM_ADD_OBJECT_BY_TEMPLATE, OPNUM_ADD_OBJECT_TO_REFRESHER,
+            OPNUM_GET_REMOTE_REFRESHER, OPNUM_RECONNECT_REMOTE_REFRESHER, OPNUM_REMOVE_OBJECT_FROM_REFRESHER,
+        };
+        let id: RefresherId = params.read_value().map_err(bad)?;
+        match opnum {
+            OPNUM_ADD_OBJECT_TO_REFRESHER | OPNUM_ADD_OBJECT_BY_TEMPLATE | OPNUM_ADD_ENUM_TO_REFRESHER => {
+                let target = match opnum {
+                    OPNUM_ADD_OBJECT_BY_TEMPLATE => Target::Template(params.read_value().map_err(bad)?),
+                    OPNUM_ADD_OBJECT_TO_REFRESHER => Target::Object(params.read_value::<WideString>().map_err(bad)?.0),
+                    _ => Target::Enum(params.read_value::<WideString>().map_err(bad)?.0),
+                };
+                let _flags = params.read_i32().map_err(bad)?;
+                let _context: Option<MInterfacePointer> = params.read_value().map_err(bad)?;
+                let _version = params.read_u32().map_err(bad)?;
+                let (info, result) = match self.add_to_refresher(&id, target) {
+                    Ok(info) => (info, 0),
+                    Err(error) => (RefreshInfo::invalid(WbemStatus(error)), error),
+                };
+                results.write_value(&info).map_err(bad)?;
+                results.write_u32(SERVER_REFRESHER_VERSION);
+                results.write_u32(result);
+            }
+            OPNUM_REMOVE_OBJECT_FROM_REFRESHER => {
+                let _id = params.read_i32().map_err(bad)?;
+                results.write_u32(SERVER_REFRESHER_VERSION);
+                results.write_u32(wbem(WbemStatus::WBEM_E_NOT_AVAILABLE));
+            }
+            OPNUM_GET_REMOTE_REFRESHER => {
+                let refresher = self.remote_refresher(&id);
+                let pointer = refresher.export(&self.context)?;
+                results.write_value(&Some(pointer)).map_err(bad)?;
+                results.write_value(&refresher.guid).map_err(bad)?;
+                results.write_u32(SERVER_REFRESHER_VERSION);
+                results.write_u32(0);
+            }
+            OPNUM_RECONNECT_REMOTE_REFRESHER => {
+                let _flags = params.read_i32().map_err(bad)?;
+                let _count = params.read_i32().map_err(bad)?;
+                let _version = params.read_u32().map_err(bad)?;
+                let objects: Vec<ReconnectInfo> = params.read_value().map_err(bad)?;
+                let _results: Vec<ReconnectResult> = params.read_value().map_err(bad)?;
+                let reconnected: Vec<ReconnectResult> = objects
+                    .iter()
+                    .map(|object| {
+                        let path = object.path.as_ref().map(|p| p.0.clone()).unwrap_or_default();
+                        let target = if object.kind == RECONNECT_TYPE_ENUM {
+                            Target::Enum(path)
+                        } else {
+                            Target::Object(path)
+                        };
+                        match self.add_to_refresher(&id, target) {
+                            Ok(info) => ReconnectResult {
+                                id: info.cancel_id,
+                                status: 0,
+                            },
+                            Err(error) => ReconnectResult { id: 0, status: error },
+                        }
+                    })
+                    .collect();
+                results.write_value(&reconnected).map_err(bad)?;
+                results.write_u32(SERVER_REFRESHER_VERSION);
+                results.write_u32(0);
+            }
+            _ => return Err(status::NCA_S_OP_RNG_ERROR),
+        }
+        Ok(())
+    }
+
+    /// The remote refresher of `id`, created on first use.
+    fn remote_refresher(&self, id: &RefresherId) -> Arc<RemoteRefresher> {
+        let mut refreshers = self.context.refreshers.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = refreshers.len();
+        Arc::clone(refreshers.entry(id.refresher_id).or_insert_with(|| {
+            Arc::new(RemoteRefresher {
+                context: self.context.clone(),
+                namespace: self.namespace.clone(),
+                guid: generated_guid(count),
+                entries: Mutex::default(),
+            })
+        }))
+    }
+
+    /// Adds `target` to the refresher of `id`: refreshed remotely when the repository defines its class,
+    /// `WBEM_REFRESH_TYPE_NON_HIPERF` otherwise.
+    fn add_to_refresher(&self, id: &RefresherId, target: Target) -> WbemResult<RefreshInfo> {
+        let (target, class) = {
+            let repository = self.context.repository();
+            match target {
+                Target::Enum(class) => {
+                    let defined = repository.class(&self.namespace, &class).is_some();
+                    if !defined && repository.instances(&self.namespace, &class).next().is_none() {
+                        return Err(wbem(WbemStatus::WBEM_E_INVALID_CLASS));
+                    }
+                    (Refreshed::Enum(class.clone()), class)
+                }
+                Target::Object(path) => {
+                    let instance = find(&repository, &self.namespace, &path)?;
+                    let class = instance.class_name.clone().unwrap_or_default();
+                    (Refreshed::Object(path), class)
+                }
+                Target::Template(pointer) => {
+                    let unit = pointer
+                        .as_ref()
+                        .and_then(|p| class_object_from_interface(p).ok())
+                        .ok_or(wbem(WbemStatus::WBEM_E_INVALID_PARAMETER))?;
+                    let instance =
+                        from_wmio(&unit, &self.namespace).ok_or(wbem(WbemStatus::WBEM_E_INVALID_PARAMETER))?;
+                    let class = instance.class_name.clone().unwrap_or_default();
+                    let path = path_of(&repository, &self.namespace, &instance)?;
+                    find(&repository, &self.namespace, &path)?;
+                    (Refreshed::Object(path), class)
+                }
+            }
+        };
+        let repository = self.context.repository();
+        let hiperf = repository.class(&self.namespace, &class).is_some();
+        let template = class_type(&repository, &self.namespace, &class)
+            .ok_or(wbem(WbemStatus::WBEM_E_INVALID_CLASS))?
+            .spawn_instance();
+        let unit = self.decorate(ObjectBlock::instance(template.clone()));
+        drop(repository);
+        let refresher = self.remote_refresher(id);
+        let cancel_id = refresher.add(target, template.class, hiperf);
+        if hiperf {
+            let pointer = refresher.export(&self.context)?;
+            let objref = pointer.objref().map_err(bad)?;
+            RefreshInfo::remote(&objref, &unit, refresher.guid, cancel_id).map_err(bad)
+        } else {
+            RefreshInfo::non_hiperf(&self.namespace.replace('/', "\\"), &unit, cancel_id).map_err(bad)
+        }
+    }
+}
+
+/// A refresher id the server makes: `count`, then `IRONWMI` and a NUL.
+fn generated_guid(count: usize) -> Uuid {
+    let low = u32::try_from(count).unwrap_or(u32::MAX);
+    Uuid::new(low, 0x1F00, 0x4E1D, *b"IRONWMI\0")
+}
+
+/// The path of a repository instance, from the keys of its class (or all its properties).
+fn path_of(repository: &Repository, namespace: &str, instance: &Instance) -> WbemResult<String> {
+    let class = instance.class_name.clone().unwrap_or_default();
+    let keys: Vec<String> = repository
+        .class(namespace, &class)
+        .and_then(schema_of)
+        .map(|schema| {
+            schema
+                .properties
+                .iter()
+                .filter(|p| p.key)
+                .map(|p| p.name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let selected: Vec<String> = instance
+        .properties
+        .iter()
+        .filter(|(name, _)| keys.is_empty() || keys.iter().any(|k| k.eq_ignore_ascii_case(name)))
+        .filter_map(|(name, value)| {
+            Some(format!(
+                "{name}=\"{}\"",
+                match value {
+                    Value::Text(text) | Value::DateTime(text) => Some(text.as_str()),
+                    _ => None,
+                }?
+            ))
+        })
+        .collect();
+    if selected.is_empty() {
+        return Err(wbem(WbemStatus::WBEM_E_INVALID_OBJECT_PATH));
+    }
+    Ok(format!("{class}.{}", selected.join(",")))
+}
+
+/// What one entry of a refresher reads.
+#[derive(Clone)]
+enum Refreshed {
+    Object(String),
+    Enum(String),
+}
+
+#[derive(Clone)]
+struct RefresherEntry {
+    id: i32,
+    target: Refreshed,
+    /// The class of the template the client received, which decodes the refreshed instances.
+    class: ClassPart,
+    /// Refreshed by `RemoteRefresh` (the others are read by the client with `GetObject` or
+    /// `CreateInstanceEnum`).
+    remote: bool,
+}
+
+/// `IWbemRemoteRefresher` of one refresher id.
+struct RemoteRefresher {
+    context: Context,
+    namespace: String,
+    guid: Uuid,
+    entries: Mutex<(i32, Vec<RefresherEntry>)>,
+}
+
+impl RemoteRefresher {
+    /// A new reference to the refresher. Each answer exports it again (a new OID with its own references),
+    /// so that a client releasing the reference of an earlier answer keeps the later ones.
+    fn export(self: &Arc<Self>, context: &Context) -> Result<MInterfacePointer, u32> {
+        context.export(Arc::clone(self) as Arc<dyn ComObject>, IID_IWBEM_REMOTE_REFRESHER)
+    }
+
+    fn add(&self, target: Refreshed, class: ClassPart, remote: bool) -> i32 {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.0 += 1;
+        let id = entries.0;
+        entries.1.push(RefresherEntry {
+            id,
+            target,
+            class,
+            remote,
+        });
+        id
+    }
+
+    /// The current value of one entry.
+    fn refresh(&self, entry: &RefresherEntry) -> RefreshedObject {
+        let repository = self.context.repository();
+        let project = |instance: &Instance| {
+            let source = to_wmio(&repository, &self.namespace, instance);
+            let mut projected = InstanceType::of_class(entry.class.clone());
+            for property in &entry.class.properties {
+                if let Some(value) = source.get(&property.name) {
+                    let _ = projected.set(&property.name, value.clone());
+                }
+            }
+            projected.instance
+        };
+        let encoded = match &entry.target {
+            Refreshed::Object(path) => match find(&repository, &self.namespace, path) {
+                Ok(instance) => RefreshedObject::single(entry.id, &project(instance), &entry.class),
+                Err(_) => return RefreshedObject::error(entry.id),
+            },
+            Refreshed::Enum(class) => {
+                let instances: Vec<_> = repository
+                    .instances_of(&self.namespace, class, true)
+                    .map(project)
+                    .collect();
+                RefreshedObject::enumeration(entry.id, &instances, &entry.class)
+            }
+        };
+        encoded.unwrap_or_else(|_| RefreshedObject::error(entry.id))
+    }
+}
+
+impl ComObject for RemoteRefresher {
+    fn call(
+        &self,
+        _call: &CallInfo<'_>,
+        iid: Uuid,
+        opnum: u16,
+        params: &mut NdrDecoder<'_>,
+        results: &mut NdrEncoder,
+    ) -> Result<(), u32> {
+        if iid != IID_IWBEM_REMOTE_REFRESHER {
+            return Err(status::NCA_S_OP_RNG_ERROR);
+        }
+        match opnum {
+            ironwmi_pdu::OPNUM_REMOTE_REFRESH => {
+                let _flags = params.read_i32().map_err(bad)?;
+                let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner).1.clone();
+                let objects = entries.iter().filter(|e| e.remote).map(|e| self.refresh(e)).collect();
+                RemoteRefreshResponse {
+                    objects,
+                    status: WbemStatus::WBEM_S_NO_ERROR,
+                }
+                .encode(results)
+                .map_err(bad)
+            }
+            ironwmi_pdu::OPNUM_STOP_REFRESHING => {
+                let _count = params.read_i32().map_err(bad)?;
+                let ids: Vec<i32> = params.read_value().map_err(bad)?;
+                let _flags = params.read_i32().map_err(bad)?;
+                let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                let before = entries.1.len();
+                entries.1.retain(|e| !ids.contains(&e.id));
+                let all = before - entries.1.len() == ids.len();
+                results.write_u32(if all { 0 } else { wbem(WbemStatus::WBEM_E_NOT_FOUND) });
+                Ok(())
+            }
+            _ => Err(status::NCA_S_OP_RNG_ERROR),
+        }
+    }
+}
+
 fn resolve_path(repository: &Repository, namespace: &str, path: &str) -> WbemResult<(String, Vec<(String, String)>)> {
     let (class, mut selectors) = wql::parse_object_path(path).ok_or(wbem(WbemStatus::WBEM_E_INVALID_OBJECT_PATH))?;
     if let ([(name, _)], [key]) = (selectors.as_mut_slice(), repository.keys(namespace, &class))
@@ -1081,6 +1419,34 @@ fn output_signature(method: &ironwmi_wsman::MethodSchema) -> Vec<(String, CimTyp
     properties
 }
 
+/// The superclasses of `schema` that `namespace` defines, nearest first (`__SUPERCLASS` and `__DERIVATION`).
+fn ancestors(repository: &Repository, namespace: &str, schema: &ClassSchema) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut parent = schema.superclass.clone();
+    while let Some(name) = parent.take() {
+        if chain.len() > 64 || chain.iter().any(|c: &String| c.eq_ignore_ascii_case(&name)) {
+            break;
+        }
+        let Some(definition) = repository.class(namespace, &name).and_then(schema_of) else {
+            break;
+        };
+        parent = definition.superclass.clone();
+        chain.push(definition.name);
+    }
+    chain
+}
+
+/// [`class_from_schema`] with the derivation of the class in `namespace`: the superclasses it defines, then
+/// the declared superclass if it defines none.
+fn class_with_ancestors(repository: &Repository, namespace: &str, schema: &ClassSchema) -> ClassType {
+    let mut class = class_from_schema(schema);
+    let chain = ancestors(repository, namespace, schema);
+    if !chain.is_empty() {
+        class.current.class.derivation = chain;
+    }
+    class
+}
+
 /// A class with its methods, from its CIM-XML definition.
 fn class_from_schema(schema: &ClassSchema) -> ClassType {
     let properties = schema
@@ -1138,7 +1504,7 @@ fn untyped(value: &Value) -> CimType {
 /// The class of `class` in `namespace`: its definition, or one made from its first instance.
 fn class_type(repository: &Repository, namespace: &str, class: &str) -> Option<ClassType> {
     if let Some(schema) = repository.class(namespace, class).and_then(schema_of) {
-        return Some(class_from_schema(&schema));
+        return Some(class_with_ancestors(repository, namespace, &schema));
     }
     let instance = repository.instances(namespace, class).next()?;
     let name = instance.class_name.as_deref().unwrap_or(class);

@@ -41,7 +41,15 @@ ironwmi (meta) ──► ironwmi-tokio ──► ironwmi-connector ──► iro
   `NTLMLogin`, the enumerator after its last page, and `IWbemServices` in `close`. Enumerations query
 `IWbemFetchSmartEnum` on the enumerator and page through `IWbemWCOSmartEnum` when the server offers it,
 falling back to `IEnumWbemClassObject::Next`; `QueryResults::{reset, skip, try_clone}` call the enumerator's
-`Reset`, `Skip` and `Clone` (which WMI refuses on forward-only enumerations). Semisynchronous calls return a `PendingCall` wrapping the
+`Reset`, `Skip` and `Clone` (which WMI refuses on forward-only enumerations). `WmiClient::refresher` queries
+`IWbemRefreshingServices` on `IWbemServices`: a `Refresher` adds objects (by path or template) and
+enumerations, keeps the class of each template (`ironwmi_connector::RefresherState`), and reads the entries the
+server refreshes with one `IWbemRemoteRefresher::RemoteRefresh`, decoding each `RefreshedSingleInstance` with
+that class (`InstancePart::decode_refreshed`). Windows sends it as an instance part without its length, flags
+and class name, but with the `InstPropQualSetFlag` and a heap with its `HeapLength`, which the list of [MS-WMI]
+2.2.19 leaves out. Entries the server cannot refresh (`WBEM_REFRESH_TYPE_NON_HIPERF`) are read with `GetObject`
+and `CreateInstanceEnum`. Windows serves the remote refresher from `WmiPrvSE.exe`, on a dynamic port of its own:
+a firewall must let it in, as it lets `winmgmt` in. Semisynchronous calls return a `PendingCall` wrapping the
 `IWbemCallResult`. `WinRmClient` (feature `winrm`) is the WS-Management
   transport (see WinRM below).
 
@@ -193,7 +201,11 @@ position and encodes pages with `ironwmi_pdu::ObjectArrayEncoder` (each class wh
 without it). Enumerations keep their objects, so `Skip`, and `Reset` and `Clone` when not forward-only, are
 positions in that list. `PutClass` turns the WMIO class back into CIM-XML (types, keys, `CIMTYPE` classes of
 references and embedded objects, method parameters with `In` / `Out`) for `Repository::add_class`, and
-`DeleteClass` removes the class, its subclasses and their instances.
+`DeleteClass` removes the class, its subclasses and their instances. `CreateClassEnum` and `CreateInstanceEnum`
+are deep unless `WBEM_FLAG_SHALLOW`, and queries select the instances of subclasses, as WMI does; classes carry
+their `__DERIVATION`. Every `IWbemServices` also implements `IWbemRefreshingServices`: the classes the
+repository defines are refreshed by one `IWbemRemoteRefresher` per refresher id (exported again for each answer,
+so that releasing one reference keeps the others), and the others are `WBEM_REFRESH_TYPE_NON_HIPERF`.
 
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
 

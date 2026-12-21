@@ -77,6 +77,11 @@ impl<C: Connect> WmiClient<C> {
         &self.namespace
     }
 
+    /// The `IWbemServices` object.
+    pub(crate) fn services(&self) -> &ComObject<C> {
+        &self.services
+    }
+
     pub fn dcom(&self) -> &DcomClient<C> {
         &self.dcom
     }

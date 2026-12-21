@@ -303,3 +303,48 @@ async fn https_front() {
     .expect("connect to the HTTPS proxy");
     assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 2);
 }
+
+/// The policies shared with the DCOM filter: reads only, and no access to the denied classes, whether a
+/// request names them as its resource or in its WQL.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_policies() {
+    use ironwmi_proxy::{DeniedClasses, ReadOnly};
+
+    let mut repository = Repository::new();
+    repository.add(
+        NAMESPACE,
+        Instance::new("Win32_Process", "").with("Handle", Value::Text("4".into())),
+    );
+    repository.add(
+        NAMESPACE,
+        Instance::new("Win32_Service", "").with("Name", Value::Text("WinRM".into())),
+    );
+    let server = WinRmServer::start(ServerConfig::with_user("service", "server secret"), repository)
+        .await
+        .unwrap();
+    let proxy = WinRmProxy::start(
+        ServerConfig::with_user("alice", "proxy secret"),
+        upstream(&server),
+        (ReadOnly, DeniedClasses::new(["win32_process"])),
+    )
+    .await
+    .unwrap();
+    let mut client = connect(&proxy, "alice", "proxy secret").await.unwrap();
+    assert_eq!(client.query("SELECT * FROM Win32_Service").await.unwrap().len(), 1);
+    let reason = |result: Result<_, Error>| match result {
+        Err(Error::WsMan(ironwmi_tokio::wsman::Error::Fault(fault))) => fault.reason,
+        other => panic!("{:?}", other.map(|_| ())),
+    };
+    assert_eq!(
+        reason(client.query("SELECT * FROM Win32_Process").await.map(|_| ())),
+        "access to Win32_Process is denied"
+    );
+    assert_eq!(
+        reason(client.get("Win32_Process", &[("Handle", "4")]).await.map(|_| ())),
+        "access to Win32_Process is denied"
+    );
+    assert_eq!(
+        reason(client.delete("Win32_Service", &[("Name", "WinRM")]).await),
+        "alice may only read"
+    );
+}

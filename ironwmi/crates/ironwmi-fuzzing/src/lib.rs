@@ -64,7 +64,10 @@ pub fn dcom_response(data: &[u8]) {
     let opnum = u16::from(selector % 32);
     let _ = ironwmi_pdu::inspect::WmiCall::decode(ironwmi_pdu::IID_IWBEM_SERVICES, opnum, stub);
     let _ = ironwmi_pdu::inspect::WmiCall::decode(ironwmi_pdu::IID_IWBEM_LEVEL1_LOGIN, opnum, stub);
-    match selector % 12 {
+    if let Ok(call) = ironwmi_pdu::inspect::WmiCall::decode(ironwmi_pdu::IID_IWBEM_REFRESHING_SERVICES, opnum, stub) {
+        drop(call.classes());
+    }
+    match selector % 15 {
         0 => {
             if let Ok(response) = ObjectResponse::decode(stub)
                 && let Some(object) = &response.object
@@ -96,6 +99,23 @@ pub fn dcom_response(data: &[u8]) {
         8 => drop(decode_call_status(stub)),
         9 => drop(ironwmi_connector::GetObject::response(stub)),
         10 => drop(ironwmi_connector::ExecMethod::response(stub)),
+        11 => {
+            if let Ok(response) = ironwmi_pdu::RefreshInfoResponse::decode(stub)
+                && let Ok(ironwmi_pdu::RefreshInfoKind::Remote { template, .. }) = response.info.kind()
+            {
+                walk(&template);
+            }
+        }
+        12 => {
+            // Refreshed objects, decoded with an empty class.
+            if let Ok(response) = ironwmi_pdu::RemoteRefreshResponse::decode(stub) {
+                let class = ironwmi_wmio::ClassPart::default();
+                for object in &response.objects {
+                    drop(object.instances(&class));
+                }
+            }
+        }
+        13 => drop(ironwmi_pdu::ReconnectResponse::decode(stub)),
         _ => drop(ironwmi_connector::Login::response(stub)),
     }
 }

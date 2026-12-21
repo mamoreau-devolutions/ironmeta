@@ -57,6 +57,91 @@ impl ObjectPath {
     }
 }
 
+/// The class of an object path: `Win32_Process` for `Win32_Process.Handle="4"`, `Win32_OS=@`,
+/// `\\server\root\cimv2:Win32_Process.Handle="4"` or the class path `Win32_Process`; `None` for an empty path.
+pub fn path_class(path: &str) -> Option<&str> {
+    let path = path.trim();
+    // Key values follow the first `=`; a namespace path (whose server may be `.`) ends at the last colon
+    // before them.
+    let (head, _keys) = path.split_once('=').unwrap_or((path, ""));
+    let head = head.rsplit_once(':').map_or(head, |(_, class)| class);
+    let class = head.split('.').next().unwrap_or_default().trim();
+    (!class.is_empty()).then_some(class)
+}
+
+/// The classes a WQL query names, for a filter to decide on: the class after `FROM`, the class of the object of
+/// `ASSOCIATORS OF {path}` / `REFERENCES OF {path}` with its `AssocClass` and `ResultClass`, and the classes
+/// after `ISA` (as in `TargetInstance ISA 'Win32_Process'`). In the order of the query, without duplicates
+/// (compared without case).
+pub fn query_classes(query: &str) -> Vec<String> {
+    let tokens = wql_tokens(query);
+    let mut classes: Vec<String> = Vec::new();
+    let mut push = |class: &str| {
+        let class = class.trim_matches(|c| c == '\'' || c == '"' || c == ',' || c == '(' || c == ')');
+        if !class.is_empty() && !classes.iter().any(|c| c.eq_ignore_ascii_case(class)) {
+            classes.push(class.to_owned());
+        }
+    };
+    for (i, token) in tokens.iter().enumerate() {
+        let next = tokens.get(i + 1).map(String::as_str);
+        if token.eq_ignore_ascii_case("FROM") || token.eq_ignore_ascii_case("ISA") {
+            if let Some(next) = next {
+                push(next);
+            }
+        } else if token.eq_ignore_ascii_case("OF") {
+            if let Some(object) = next.and_then(|n| n.strip_prefix('{')).and_then(|n| n.strip_suffix('}'))
+                && let Some(class) = path_class(object)
+            {
+                push(class);
+            }
+        } else if token.eq_ignore_ascii_case("AssocClass") || token.eq_ignore_ascii_case("ResultClass") {
+            if next == Some("=")
+                && let Some(class) = tokens.get(i + 2)
+            {
+                push(class);
+            }
+        } else if let Some((name, class)) = token.split_once('=')
+            && (name.eq_ignore_ascii_case("AssocClass") || name.eq_ignore_ascii_case("ResultClass"))
+        {
+            push(class);
+        }
+    }
+    classes
+}
+
+/// Words of a WQL query, with `{...}` paths and quoted strings kept whole, and `=` on its own unless inside a
+/// word.
+fn wql_tokens(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut chars = query.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' | '\'' | '"' => {
+                let close = if c == '{' { '}' } else { c };
+                current.push(c);
+                for inner in chars.by_ref() {
+                    current.push(inner);
+                    if inner == close {
+                        break;
+                    }
+                }
+            }
+            c if c.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(core::mem::take(&mut current));
+                }
+            }
+            '=' if current.is_empty() && chars.peek().is_some_and(|n| n.is_whitespace()) => tokens.push("=".to_owned()),
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
 impl fmt::Display for ObjectPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_path().ok_or(fmt::Error)?)
@@ -114,6 +199,37 @@ impl InstanceType {
 mod tests {
     use super::*;
     use crate::{CimBaseType, ClassPart, InstancePart, InstanceProperty, Property, Qualifier, QualifierFlavor};
+
+    #[test]
+    fn classes_of_paths_and_queries() {
+        assert_eq!(path_class(r#"Win32_Process.Handle="4""#), Some("Win32_Process"));
+        assert_eq!(path_class("Win32_OperatingSystem=@"), Some("Win32_OperatingSystem"));
+        assert_eq!(
+            path_class(r#"\\.\root\cimv2:Win32_Service.Name="a.b""#),
+            Some("Win32_Service")
+        );
+        assert_eq!(path_class("Win32_Share"), Some("Win32_Share"));
+        assert_eq!(path_class("  "), None);
+
+        assert_eq!(
+            query_classes("SELECT Name FROM Win32_Process WHERE Name = 'x'"),
+            ["Win32_Process"]
+        );
+        assert_eq!(
+            query_classes("select * from __InstanceCreationEvent within 5 where TargetInstance isa 'Win32_Process'"),
+            ["__InstanceCreationEvent", "Win32_Process"]
+        );
+        assert_eq!(
+            query_classes(
+                r#"ASSOCIATORS OF {Win32_Service.Name="WinRM"} WHERE AssocClass = Win32_DependentService ResultClass=Win32_Service"#
+            ),
+            ["Win32_Service", "Win32_DependentService"]
+        );
+        assert_eq!(
+            query_classes("REFERENCES OF {Win32_Process.Handle='4 OF x'}"),
+            ["Win32_Process"]
+        );
+    }
 
     #[test]
     fn paths() {

@@ -12,8 +12,9 @@ results through the network-optimized enumerator (`IWbemWCOSmartEnum`, falling b
 (`GetObject`), enumerates classes (`CreateClassEnum`), opens child namespaces (`OpenNamespace`), receives
 events (`ExecNotificationQuery`), creates and deletes classes (`PutClass`, `DeleteClass`), calls methods (`ExecMethod`, such as `Win32_Process.Create`), creates, updates and deletes
 instances (`PutInstance`, `DeleteInstance`) and enumerates instances (`CreateInstanceEnum`), with an optional
-`IWbemContext` on every call, synchronously or semisynchronously (`IWbemCallResult`). Asynchronous calls
-(`IWbemObjectSink`) are not done yet.
+`IWbemContext` on every call, synchronously or semisynchronously (`IWbemCallResult`). A `Refresher`
+(`IWbemRefreshingServices`, `IWbemRemoteRefresher`) reads objects and enumerations again with one call, as
+`Win32_PerfRawData_*` counters are read on Windows. Asynchronous calls (`IWbemObjectSink`) are not done yet.
 
 ```rust,ignore
 let client = ironwmi::WmiClient::connect("server", ironwmi::Credentials::new("DOMAIN\\user", "password"), "root\\cimv2").await?;

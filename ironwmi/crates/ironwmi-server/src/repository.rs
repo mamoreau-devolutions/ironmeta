@@ -210,23 +210,8 @@ impl Repository {
         if self.class(namespace, class).is_none() {
             return false;
         }
-        let mut doomed = vec![class.to_ascii_lowercase()];
-        let mut i = 0;
-        while let Some(parent) = doomed.get(i).cloned() {
-            let children: Vec<String> = self
-                .classes_in(namespace)
-                .filter_map(|xml| ironwmi_wsman::ClassSchema::from_element(&ironwmi_wsman::xml::parse(xml).ok()?).ok())
-                .filter(|schema| {
-                    schema
-                        .superclass
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&parent))
-                })
-                .map(|schema| schema.name.to_ascii_lowercase())
-                .collect();
-            doomed.extend(children.into_iter().filter(|c| !doomed.contains(c)).collect::<Vec<_>>());
-            i += 1;
-        }
+        let mut doomed = self.descendants(namespace, class);
+        doomed.push(class.to_ascii_lowercase());
         for class in &doomed {
             self.classes.remove(&class_key(namespace, class));
             self.keys.remove(&class_key(namespace, class));
@@ -235,6 +220,49 @@ impl Repository {
             }
         }
         true
+    }
+
+    /// The classes of `namespace` that derive from `class`, directly or not (lower case).
+    pub(crate) fn descendants(&self, namespace: &str, class: &str) -> Vec<String> {
+        let parents: Vec<(String, String)> = self
+            .classes_in(namespace)
+            .filter_map(|xml| ironwmi_wsman::ClassSchema::from_element(&ironwmi_wsman::xml::parse(xml).ok()?).ok())
+            .filter_map(|schema| {
+                Some((
+                    schema.name.to_ascii_lowercase(),
+                    schema.superclass?.to_ascii_lowercase(),
+                ))
+            })
+            .collect();
+        let mut found = vec![class.to_ascii_lowercase()];
+        let mut i = 0;
+        while let Some(parent) = found.get(i).cloned() {
+            for (child, p) in &parents {
+                if *p == parent && !found.contains(child) {
+                    found.push(child.clone());
+                }
+            }
+            i += 1;
+        }
+        found.remove(0);
+        found
+    }
+
+    /// The instances of `class` in `namespace`, and with `deep` those of the classes that derive from it.
+    pub(crate) fn instances_of<'a>(
+        &'a self,
+        namespace: &str,
+        class: &'a str,
+        deep: bool,
+    ) -> impl Iterator<Item = &'a Instance> + 'a {
+        let subclasses = if deep {
+            self.descendants(namespace, class)
+        } else {
+            Vec::new()
+        };
+        self.instances_in(namespace).filter(move |instance| {
+            is_of(instance, class) || subclasses.iter().any(|subclass| is_of(instance, subclass))
+        })
     }
 
     /// The CIM-XML definitions of the classes of `namespace`.

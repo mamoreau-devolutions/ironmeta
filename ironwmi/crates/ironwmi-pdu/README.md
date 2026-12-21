@@ -20,11 +20,17 @@ and opnums, `BSTR`, the `WBEMSTATUS` codes, and the calls of a WQL query:
   as an IWbemContextBuffer ([MS-WMI] 2.2.13), such as `__ProviderArchitecture`;
 - the network-optimized enumerator: `IWbemFetchSmartEnum::GetSmartEnum` → `IWbemWCOSmartEnum`, whose `Next`
   returns an ObjectArray ([MS-WMI] 2.2.14), decoded by `ObjectArrayDecoder`, which keeps the classes of an
-  enumeration to complete the instances sent without their class.
+  enumeration to complete the instances sent without their class;
+- the refresher: `IWbemRefreshingServices` (`AddObjectToRefresher`, `AddObjectToRefresherByTemplate`,
+  `AddEnumToRefresher`, `RemoveObjectFromRefresher`, `GetRemoteRefresher`, `ReconnectRemoteRefresher`) and
+  `IWbemRemoteRefresher` (`RemoteRefresh`, `StopRefreshing`), with `RefresherId`, `RefreshInfo` and
+  `RefreshedObject`, whose instances (`RefreshedSingleInstance`, one or an enumeration's
+  `WBEM_INSTANCE_BLOB`) decode with the class of the template.
 
 This crate performs no I/O.
 
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
 
 `inspect::WmiCall::decode` reads what a request asks (login namespace, WQL text, object path and method name,
-class), from its interface, opnum and stub, for a proxy that filters WMI calls over DCOM.
+class, refresher targets), from its interface, opnum and stub, for a proxy that filters WMI calls over DCOM;
+`WmiCall::classes` lists the classes a call names.

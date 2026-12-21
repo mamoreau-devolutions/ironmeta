@@ -160,3 +160,54 @@ async fn wmi_filter_on_a_relay() {
         "{calls:?}"
     );
 }
+
+/// A refresher through the runtime-agnostic client: an enumeration of a class the repository defines is
+/// refreshed remotely, an object without a class is read by the client.
+#[tokio::test(flavor = "multi_thread")]
+async fn refresher() {
+    let mut repository = Repository::new();
+    repository
+        .add_class(
+            NAMESPACE,
+            r#"<CLASS NAME="Test_Counter"><PROPERTY NAME="Name" TYPE="string"><QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PROPERTY><PROPERTY NAME="Value" TYPE="uint32"></PROPERTY></CLASS>"#,
+        )
+        .expect("class");
+    repository.add(
+        NAMESPACE,
+        Instance::new("Test_Counter", "")
+            .with("Name", Value::Text("a".into()))
+            .with("Value", Value::Text("7".into())),
+    );
+    repository.add(
+        NAMESPACE,
+        Instance::new("Win32_OperatingSystem", "").with("Caption", Value::Text("ironwmi test OS".into())),
+    );
+    let server = WmiDcomServer::start(ServerConfig::with_user("alice", "s3cret!"), repository)
+        .await
+        .expect("server");
+    let dcom = DcomClient::new(
+        LocalConnect(server.address().port()),
+        make_binder(AuthLevel::PKT_PRIVACY),
+        None,
+    );
+    let client = WmiClient::connect_with(dcom, Login::new(NAMESPACE))
+        .await
+        .expect("login");
+    let mut refresher = client.refresher().await.expect("refresher");
+    let counters = refresher.add_enum("Test_Counter").await.expect("enum");
+    let os = refresher
+        .add_object("Win32_OperatingSystem.Caption=\"ironwmi test OS\"")
+        .await
+        .expect("object");
+    assert_eq!(refresher.is_remote(counters), Some(true));
+    assert_eq!(refresher.is_remote(os), Some(false));
+    let refreshed = refresher.refresh().await.expect("refresh");
+    assert_eq!(refreshed.len(), 2);
+    assert_eq!(refreshed[0].instances[0].get("Value"), Some(&CimValue::Uint32(7)));
+    assert_eq!(
+        refreshed[1].instances[0].get("Caption").and_then(CimValue::as_str),
+        Some("ironwmi test OS")
+    );
+    refresher.close().await.expect("close");
+    client.close().await.expect("close");
+}
