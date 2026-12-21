@@ -17,7 +17,7 @@ use ironsql_core::{ReadCursor, encode_vec};
 use ironsql_pdu::headers::{AllHeaders, QueryNotification};
 use ironsql_pdu::login7::feature_id;
 use ironsql_pdu::packet::{PacketStatus, PacketType};
-use ironsql_pdu::rpc::{RpcCall, RpcRequest};
+use ironsql_pdu::rpc::{ProcId, RpcCall, RpcParam, RpcProc, RpcRequest};
 use ironsql_pdu::sql_batch::SqlBatch;
 use ironsql_pdu::tm::{IsolationLevel, TmRequest, TransactionManagerRequest};
 use ironsql_pdu::token::{DoneStatus, EnvChange, FedAuthInfo, Token, TokenDecoder};
@@ -428,6 +428,29 @@ impl Client {
         self.notification = notification;
         encryption.encrypt_parameters(call, &described?)?;
         Ok(())
+    }
+
+    /// Encrypts the parameters of a prepared statement that target encrypted columns, as
+    /// [`Client::encrypt_parameters`] does for `sp_executesql`.
+    pub(crate) async fn encrypt_statement_parameters(
+        &mut self,
+        sql: &str,
+        declarations: &str,
+        params: Vec<RpcParam>,
+    ) -> Result<Vec<RpcParam>> {
+        let Some(encryption) = self.config.column_encryption.clone() else {
+            return Ok(params);
+        };
+        if self.info.column_encryption_version() == 0 || params.is_empty() {
+            return Ok(params);
+        }
+        let notification = self.notification.take();
+        let described = self.describe_parameter_encryption(sql, declarations).await;
+        self.notification = notification;
+        let mut call = RpcCall::new(RpcProc::Id(ProcId::SpExecute));
+        call.params = params;
+        encryption.encrypt_parameters(&mut call, &described?)?;
+        Ok(call.params)
     }
 
     async fn describe_parameter_encryption(&mut self, sql: &str, declarations: &str) -> Result<ParameterEncryption> {

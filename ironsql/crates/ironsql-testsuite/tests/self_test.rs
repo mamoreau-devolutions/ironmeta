@@ -1368,13 +1368,21 @@ async fn always_encrypted() {
         config
     };
     let mut client = Client::connect(with_key(master.clone())).await.unwrap();
-    for (id, ssn) in [(1, "123-45-6789"), (2, "987-65-4321"), (3, "123-45-6789")] {
+    for (id, ssn) in [(1, "123-45-6789"), (2, "987-65-4321")] {
         let count = client
             .execute("INSERT INTO people (ssn, id) VALUES (@P1, @P2)", &[&ssn, &id])
             .await
             .unwrap();
         assert_eq!(count.total(), 1);
     }
+    // A prepared statement encrypts its parameters too, when it is prepared and when it runs again.
+    let insert = client.prepare("INSERT INTO people (ssn, id) VALUES (@P1, @P2)");
+    for (id, ssn) in [(3, "123-45-6789"), (4, "555-55-5555")] {
+        let count = client.execute_prepared(&insert, &[&ssn, &id]).await.unwrap();
+        assert_eq!(count.total(), 1);
+    }
+    assert!(client.is_prepared(&insert));
+    stored.lock().unwrap().pop();
     {
         let rows = stored.lock().unwrap();
         assert_eq!(rows[0].1, "123-45-6789");

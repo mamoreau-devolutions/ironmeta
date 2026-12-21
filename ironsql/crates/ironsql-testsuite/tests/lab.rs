@@ -452,6 +452,37 @@ async fn always_encrypted_round_trip() {
         .unwrap();
     assert_eq!(found.get::<i32>(0).unwrap(), 2);
 
+    // A prepared statement: prepared with its first parameters (sp_prepexec), then run with others (sp_execute).
+    let lookup = client.prepare("SELECT id FROM dbo.People WHERE ssn = @P1");
+    for (ssn, id) in [("123-45-6789", 1), ("987-65-4321", 2)] {
+        let ssn = Typed::sql(ssn, "nvarchar(11)").unwrap();
+        let row = client
+            .query_prepared(&lookup, &[&ssn])
+            .await
+            .unwrap()
+            .into_row()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.get::<i32>(0).unwrap(), id);
+    }
+    assert!(client.is_prepared(&lookup));
+    let insert = client.prepare("INSERT INTO dbo.People (id, ssn, note) VALUES (@P1, @P2, @P3)");
+    for id in [4, 5] {
+        let ssn = Typed::sql(format!("000-00-000{id}"), "nvarchar(11)").unwrap();
+        let note = Typed::sql(format!("prepared {id}"), "nvarchar(max)").unwrap();
+        client.execute_prepared(&insert, &[&id, &ssn, &note]).await.unwrap();
+    }
+    let note = client
+        .query("SELECT note FROM dbo.People WHERE id = 5", &[])
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(note.get::<String>(0).unwrap(), "prepared 5");
+
     drop(client);
     drop(plain);
     admin

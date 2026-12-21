@@ -69,6 +69,9 @@ impl Client {
         self.finish_response().await?;
         // A recovered connection has none of the old handles.
         self.ensure_connected().await?;
+        let values = self
+            .encrypt_statement_parameters(&statement.sql, &declarations, values)
+            .await?;
 
         let mut calls = Vec::with_capacity(2);
         let prepared = self.prepared_handle(statement.id).cloned();

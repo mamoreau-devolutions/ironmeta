@@ -36,8 +36,9 @@ sans-I/O, and the I/O layer is a thin driver on top.
   `sp_execute` by handle), multiple result sets, streaming rows,
   info/error messages, stored procedures with output parameters and return status, table-valued parameters
 - **Always Encrypted** (`Column Encryption Setting=Enabled`): encrypted columns are decrypted as they are read,
-  and the parameters of `query`/`execute` that target encrypted columns are encrypted after asking the server
-  which ones (`sp_describe_parameter_encryption`); deterministic and randomized encryption
+  and the parameters of `query`/`execute` (and, with `ironsql-tokio`, of prepared statements) that target
+  encrypted columns are encrypted after asking the server which ones (`sp_describe_parameter_encryption`, once per
+  execution: the answer is not cached); deterministic and randomized encryption
   (AEAD_AES_256_CBC_HMAC_SHA256), checked byte for byte against Microsoft's SqlClient. Column encryption keys are
   decrypted by key store providers: `RsaKeyStoreProvider` holds RSA column master keys by key path (exported
   certificate store keys, for instance), and `KeyStoreProvider` plugs in others (Azure Key Vault, an HSM).
