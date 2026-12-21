@@ -11,8 +11,11 @@ use ironsql_connector::column_encryption::{
     ParameterEncryption, describe_parameter_encryption, executesql_statement, plaintext_columns,
 };
 use ironsql_connector::config::DEFAULT_PORT;
+use ironsql_connector::entra::AuthenticationParameters;
 use ironsql_connector::network::{AsyncNetworkClient, LocalBoxFuture};
-use ironsql_connector::{ClientConnector, Config, ConnectionResult, EncryptionMode, SessionRecovery, Step};
+use ironsql_connector::{
+    ClientConnector, Config, ConnectionResult, Credentials, EncryptionMode, SessionRecovery, Step,
+};
 use ironsql_core::{ReadCursor, encode_vec};
 use ironsql_pdu::headers::{AllHeaders, QueryNotification};
 use ironsql_pdu::packet::{PacketStatus, PacketType};
@@ -43,6 +46,14 @@ pub struct ConnectOptions<'a> {
     pub transport_is_tls: bool,
     /// A trusted certificate (PEM or DER) for the server: its CA, or its own certificate.
     pub ca_certificate: Option<&'a [u8]>,
+    /// Acquires the Microsoft Entra ID token of a `Credentials::Entra` login (`Authentication=ActiveDirectory...`)
+    /// once the server named its authority and resource.
+    pub token_source: Option<&'a dyn TokenSource>,
+}
+
+/// Acquires Microsoft Entra ID tokens, such as a page's MSAL.js: SqlClient's `SqlAuthenticationProvider`.
+pub trait TokenSource {
+    fn token(&self, parameters: AuthenticationParameters) -> LocalBoxFuture<'_, Result<String>>;
 }
 
 impl core::fmt::Debug for ConnectOptions<'_> {
@@ -52,6 +63,7 @@ impl core::fmt::Debug for ConnectOptions<'_> {
             .field("network", &self.network.is_some())
             .field("transport_is_tls", &self.transport_is_tls)
             .field("ca_certificate", &self.ca_certificate.is_some())
+            .field("token_source", &self.token_source.is_some())
             .finish()
     }
 }
@@ -287,10 +299,17 @@ async fn handshake(
                     io.transport = Transport::Tls(tls);
                     connector.tls_established(None)?;
                 }
-                Step::FedAuthTokenRequired(_) => {
-                    return Err(Error::Usage(String::from(
-                        "the server asks for a federated authentication token: use an access token",
-                    )));
+                Step::FedAuthTokenRequired(info) => {
+                    let (Credentials::Entra(credentials), Some(source)) = (&config.credentials, options.token_source)
+                    else {
+                        return Err(Error::Usage(String::from(
+                            "the server asks for a Microsoft Entra ID token: use an access token, or \
+                             Authentication=ActiveDirectory... with a token source",
+                        )));
+                    };
+                    let parameters = AuthenticationParameters::new(credentials, &info, config);
+                    let token = source.token(parameters).await?;
+                    connector.provide_fed_auth_token(&token)?;
                 }
                 Step::Connected(mut result) => {
                     result.server_certificate = server_certificate.take();

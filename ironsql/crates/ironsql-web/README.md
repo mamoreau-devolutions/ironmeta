@@ -80,6 +80,11 @@ certificates: give the server's CA with `SqlOptions.caCertificate`, or set `Trus
 ## Authentication
 
 - SQL Server logins, and Microsoft Entra ID access tokens (`Access Token=...`) acquired by the page.
+- Microsoft Entra ID as SqlClient (`Authentication=ActiveDirectoryInteractive`, `ActiveDirectoryPassword`, ...):
+  the login carries SqlClient's FEDAUTH workflow for the method, and `SqlOptions.tokenProvider(fn)` acquires the token
+  once the server named its authority and resource: `fn({ method, authority, resource, scope, userId, server,
+  database })` returns the token or a promise of it, such as MSAL.js's `acquireTokenSilent({ scopes: [scope] })`.
+  It is called again for session recovery. Not tested against Entra ID or Azure SQL.
 - Windows authentication (`Authentication=Ntlm`, `Kerberos` or `Negotiate` with `User Id=DOMAIN\user;Password=...`):
   NTLM, or Kerberos with the KDC reached only through a KDC proxy
   (`KDC Proxy=https://gateway/jet/KdcProxy/{token}`, MS-KKDCP), posted with `fetch`. The browser checks the proxy's

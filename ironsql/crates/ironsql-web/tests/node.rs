@@ -516,3 +516,56 @@ async fn real_server_recovers_a_killed_session() {
         session.close().await.unwrap();
     }
 }
+
+/// `Authentication=ActiveDirectory...` in a page: `SqlOptions.tokenProvider` gets the authority, resource and scope
+/// the server named and returns a promise of the token (MSAL.js would acquire it); without one, the connection is
+/// refused before anything is sent.
+#[wasm_bindgen_test]
+async fn logs_in_with_a_page_token_provider() {
+    let (Some(tcp), Some(tls)) = (env("IRONSQL_WEB_TEST_TCP"), env("IRONSQL_WEB_TEST_TLS")) else {
+        return;
+    };
+    let entra = "Authentication=ActiveDirectoryInteractive;User ID=user@contoso.com;TrustServerCertificate=true";
+    let error = SqlSession::connect(
+        tcp.clone(),
+        format!("Server=localhost;{entra};Encrypt=true"),
+        SqlOptions::new(),
+    )
+    .await
+    .err()
+    .expect("refused without a token provider");
+    assert!(format!("{error:?}").contains("tokenProvider"), "{error:?}");
+
+    for (url, encrypt) in [(&tcp, "true"), (&tls, "Strict")] {
+        let calls = Array::new();
+        let record = calls.clone();
+        let provider =
+            wasm_bindgen::closure::Closure::<dyn FnMut(JsValue) -> js_sys::Promise>::new(move |parameters: JsValue| {
+                record.push(&parameters);
+                js_sys::Promise::resolve(&JsValue::from_str("eyJ.page-token"))
+            });
+        let options = SqlOptions::new().token_provider(provider.into_js_value().into());
+        let mut session = SqlSession::connect(
+            url.clone(),
+            format!("Server=localhost;{entra};Encrypt={encrypt}"),
+            options,
+        )
+        .await
+        .expect("login");
+        assert!(scalar(&session.query("SELECT 1".to_owned(), None).await.unwrap()).is_string());
+        assert_eq!(calls.length(), 1, "{url}");
+        let parameters = calls.get(0);
+        let field = |name: &str| {
+            Reflect::get(&parameters, &JsValue::from_str(name))
+                .unwrap()
+                .as_string()
+                .unwrap_or_default()
+        };
+        assert_eq!(field("method"), "ActiveDirectoryInteractive");
+        assert_eq!(field("authority"), "https://login.example.com/tenant");
+        assert_eq!(field("scope"), "https://database.example.com/.default");
+        assert_eq!(field("userId"), "user@contoso.com");
+        assert_eq!(field("server"), "localhost");
+        session.close().await.unwrap();
+    }
+}

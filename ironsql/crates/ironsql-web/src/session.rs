@@ -11,9 +11,9 @@ use futures_util::future::{Either, select};
 use futures_util::io::AsyncReadExt as _;
 use gloo_net::websocket::futures::WebSocket;
 use ironsql_async::{
-    BoxStream, BulkOptions, Client, Config, ConnectOptions, Credentials, DetachedStream, EncryptionMode,
-    IsolationLevel, LocalBoxFuture, NegotiatedEncryption, QueryItem, Reconnector, Results, RustlsConnector, SqlValue,
-    SspiPackage, Statement, ToSql,
+    AuthenticationParameters, BoxStream, BulkOptions, Client, Config, ConnectOptions, Credentials, DetachedStream,
+    EncryptionMode, IsolationLevel, LocalBoxFuture, NegotiatedEncryption, QueryItem, Reconnector, Results,
+    RustlsConnector, SqlValue, SspiPackage, Statement, ToSql, TokenSource,
 };
 use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::JsCast as _;
@@ -33,6 +33,7 @@ pub struct SqlOptions {
     ca_certificate: Option<String>,
     tls: Option<bool>,
     reconnect_url: Option<js_sys::Function>,
+    token_provider: Option<js_sys::Function>,
 }
 
 #[wasm_bindgen]
@@ -71,6 +72,65 @@ impl SqlOptions {
         self.reconnect_url = Some(url);
         self
     }
+
+    /// For `Authentication=ActiveDirectory...` (Microsoft Entra ID): a function that returns an access token (or a
+    /// promise of one), such as one from MSAL.js. It gets `{ method, authority, resource, scope, userId, server,
+    /// database }`: the method as in the connection string (`ActiveDirectoryInteractive`, ...), the authority and
+    /// resource the server named, and `scope`, `<resource>/.default`. It is called for each login, session
+    /// recovery included; MSAL.js caches and refreshes the token. A token acquired beforehand can go in the
+    /// connection string instead (`Access Token=...`).
+    #[wasm_bindgen(js_name = tokenProvider)]
+    pub fn token_provider(mut self, provider: js_sys::Function) -> Self {
+        self.token_provider = Some(provider);
+        self
+    }
+}
+
+/// The page's token provider ([`SqlOptions::token_provider`]).
+#[derive(Debug, Clone)]
+struct PageTokenSource(js_sys::Function);
+
+impl PageTokenSource {
+    async fn call(&self, parameters: &AuthenticationParameters) -> Result<String, JsValue> {
+        let object = Object::new();
+        let set = |name: &str, value: JsValue| Reflect::set(&object, &JsValue::from_str(name), &value);
+        set(
+            "method",
+            JsValue::from_str(&format!("ActiveDirectory{:?}", parameters.method)),
+        )?;
+        set("authority", JsValue::from_str(&parameters.authority))?;
+        set("resource", JsValue::from_str(&parameters.resource))?;
+        set("scope", JsValue::from_str(&parameters.scope()))?;
+        set(
+            "userId",
+            parameters.user_id.as_deref().map_or(JsValue::NULL, JsValue::from_str),
+        )?;
+        set("server", JsValue::from_str(&parameters.server))?;
+        set(
+            "database",
+            parameters.database.as_deref().map_or(JsValue::NULL, JsValue::from_str),
+        )?;
+        let mut token = self.0.call1(&JsValue::NULL, &object)?;
+        if let Some(promise) = token.dyn_ref::<js_sys::Promise>() {
+            token = wasm_bindgen_futures::JsFuture::from(promise.clone()).await?;
+        }
+        token
+            .as_string()
+            .ok_or_else(|| js_error("tokenProvider must return an access token string"))
+    }
+}
+
+impl TokenSource for PageTokenSource {
+    fn token(&self, parameters: AuthenticationParameters) -> LocalBoxFuture<'_, ironsql_async::Result<String>> {
+        Box::pin(async move {
+            self.call(&parameters).await.map_err(|error| {
+                ironsql_async::Error::Usage(format!(
+                    "tokenProvider failed: {}",
+                    error.as_string().unwrap_or_else(|| format!("{error:?}"))
+                ))
+            })
+        })
+    }
 }
 
 /// Opens a new WebSocket for session recovery ([`Client::set_reconnector`]).
@@ -80,6 +140,7 @@ struct WebReconnector {
     tls: RustlsConnector,
     transport_is_tls: bool,
     ca_certificate: Option<String>,
+    token_source: Option<PageTokenSource>,
 }
 
 impl WebReconnector {
@@ -117,6 +178,7 @@ impl Reconnector for WebReconnector {
             network: Some(&FetchNetworkClient),
             transport_is_tls: self.transport_is_tls,
             ca_certificate: self.ca_certificate.as_deref().map(str::as_bytes),
+            token_source: self.token_source.as_ref().map(|source| source as &dyn TokenSource),
         }
     }
 }
@@ -232,7 +294,7 @@ impl SqlSession {
     /// with `Server=host,port` (and `Database`, when set).
     pub async fn connect(url: String, connection_string: String, options: SqlOptions) -> Result<SqlSession, JsValue> {
         let config = Config::from_connection_string(&connection_string).map_err(js_error)?;
-        check(&config)?;
+        check(&config, options.token_provider.is_some())?;
         let transport_is_tls = options.tls.unwrap_or_else(|| url.contains("/jet/fwd/tls/"));
         if transport_is_tls && config.encryption != EncryptionMode::Strict {
             return Err(js_error(
@@ -240,11 +302,13 @@ impl SqlSession {
             ));
         }
         let tls = RustlsConnector::new(Arc::new(rustls_rustcrypto::provider()));
+        let token_source = options.token_provider.map(PageTokenSource);
         let connect_options = ConnectOptions {
             tls: Some(&tls),
             network: Some(&FetchNetworkClient),
             transport_is_tls,
             ca_certificate: options.ca_certificate.as_deref().map(str::as_bytes),
+            token_source: token_source.as_ref().map(|source| source as &dyn TokenSource),
         };
         let socket = Socket(Some(WebSocket::open(&url).map_err(js_error)?));
         let mut client = Client::connect(socket, config, connect_options)
@@ -256,6 +320,7 @@ impl SqlSession {
             tls,
             transport_is_tls,
             ca_certificate: options.ca_certificate,
+            token_source,
         });
         let shared = Shared::default();
         *shared.client.borrow_mut() = Some(client);
@@ -674,9 +739,14 @@ impl SqlStatement {
 }
 
 /// Refuses what a browser cannot do, before anything is sent.
-fn check(config: &Config) -> Result<(), JsValue> {
+fn check(config: &Config, token_provider: bool) -> Result<(), JsValue> {
     match &config.credentials {
         Credentials::SqlServer { .. } | Credentials::AccessToken(_) => Ok(()),
+        Credentials::Entra(_) if token_provider => Ok(()),
+        Credentials::Entra(_) => Err(js_error(
+            "Authentication=ActiveDirectory... in a browser needs SqlOptions.tokenProvider (MSAL.js, say), or an \
+             Access Token in the connection string",
+        )),
         Credentials::Sspi(sspi) => {
             let kerberos = matches!(sspi.package, SspiPackage::Kerberos | SspiPackage::Negotiate);
             match &sspi.kdc_url {

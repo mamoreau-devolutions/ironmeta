@@ -1216,3 +1216,45 @@ async fn reconnects_before_a_request() {
     assert!(matches!(client.simple_query("STATE").await, Err(Error::Io(_))));
     assert_eq!(client.reconnections(), 3);
 }
+
+/// `Authentication=ActiveDirectory...` with a token source (a page's MSAL.js in a browser): it gets the
+/// authority and resource the server named, and the login carries its token.
+#[tokio::test]
+async fn entra_login_with_a_token_source() {
+    use std::sync::Mutex;
+
+    use ironsql_async::{AuthenticationParameters, LocalBoxFuture, TokenSource};
+
+    struct Source(Mutex<Vec<AuthenticationParameters>>);
+    impl TokenSource for Source {
+        fn token(&self, parameters: AuthenticationParameters) -> LocalBoxFuture<'_, ironsql_async::Result<String>> {
+            self.0.lock().unwrap().push(parameters);
+            Box::pin(async { Ok(String::from("eyJ.page")) })
+        }
+    }
+
+    let handle = server(ServerEncryption::NotSupported, None).await;
+    let config = Config::from_connection_string(&format!(
+        "Server={};Authentication=ActiveDirectoryInteractive;User ID=user@contoso.com;Encrypt=NotSupported",
+        address(&handle)
+    ))
+    .unwrap();
+
+    // Without a token source, the login stops with a usage error.
+    let error = connect(&handle, config.clone(), None).await.unwrap_err();
+    assert!(error.to_string().contains("token source"), "{error}");
+
+    let source = Source(Mutex::default());
+    let stream = TcpStream::connect(handle.local_addr()).await.unwrap().compat();
+    let options = ConnectOptions {
+        token_source: Some(&source),
+        ..ConnectOptions::default()
+    };
+    let mut client = Client::connect(stream, config, options).await.unwrap();
+    assert_eq!(scalar(&mut client, "SELECT 1").await, "SELECT 1");
+    let seen = source.0.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].authority, "https://login.example.com/tenant");
+    assert_eq!(seen[0].scope(), "https://database.example.com/.default");
+    assert_eq!(seen[0].user_id.as_deref(), Some("user@contoso.com"));
+}

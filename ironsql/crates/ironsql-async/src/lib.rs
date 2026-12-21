@@ -11,10 +11,13 @@ mod tls;
 mod transport;
 
 pub use bulk::BulkInsert;
-pub use client::{Client, ConnectOptions, DetachedStream, QueryItem, QueryStream, Reconnector, ResultSet, Results};
+pub use client::{
+    Client, ConnectOptions, DetachedStream, QueryItem, QueryStream, Reconnector, ResultSet, Results, TokenSource,
+};
 pub use error::{Error, Result};
 pub use framed::PreloginFramed;
 pub use ironsql_connector::bulk::{BulkOptions, SortOrder, quote_name};
+pub use ironsql_connector::entra::{AuthenticationParameters, EntraCredentials, EntraMethod};
 pub use ironsql_connector::network::{AsyncNetworkClient, LocalBoxFuture};
 pub use ironsql_connector::{
     Config, ConnectionResult, Credentials, EncryptionMode, NegotiatedEncryption, SspiCredentials, SspiPackage,

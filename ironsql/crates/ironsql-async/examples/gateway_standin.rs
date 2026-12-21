@@ -7,7 +7,8 @@
 //! cargo run -p ironsql-async --example gateway_standin -- sql.example.com:1433   # and a real server
 //! ```
 //!
-//! The test server takes the SQL login `sa` / `Passw0rd`, offers TLS (a self-signed certificate) inside PRELOGIN
+//! The test server takes the SQL login `sa` / `Passw0rd` (or the Microsoft Entra ID access token `eyJ.page-token`,
+//! asked for with FEDAUTHINFO for `Authentication=ActiveDirectory...`), offers TLS (a self-signed certificate) inside PRELOGIN
 //! and TDS 8.0, MARS, and answers every batch with its text, `SELECT @P1` with its parameter.
 //!
 //! A third route (`IRONSQL_WEB_TEST_ROUTED`) leads to a server that routes every login to the test server, with
@@ -67,6 +68,7 @@ impl Handler for Echo {
             {
                 LoginDecision::Accept
             }
+            ironsql_server::LoginCredentials::AccessToken(token) if token == "eyJ.page-token" => LoginDecision::Accept,
             _ => LoginDecision::Reject(message_with(18456, 14, "Login failed.")),
         }
     }
