@@ -737,16 +737,29 @@ async fn remote_quic() {
         options = options.with_ca_certificate(ca);
     }
     let credentials = credentials_for(&target.user, &target.password);
-    for encryption in [EncryptionMode::Disabled, EncryptionMode::Required] {
+    // Offering QUIC's security in place of SMB encryption (SMB2_TRANSPORT_CAPABILITIES) too: whether the server
+    // accepts depends on its configuration, and an accepted offer leaves the session unencrypted.
+    let cases = [
+        (EncryptionMode::Disabled, false),
+        (EncryptionMode::Required, false),
+        (EncryptionMode::Auto, true),
+    ];
+    for (encryption, offer) in cases {
         let config = ClientConfig {
             encryption,
             ..ClientConfig::default()
         };
+        let options = options.clone().with_accept_transport_security(offer);
         let client = Client::connect_quic(address.as_str(), &host, config, &options)
             .await
             .expect("connect over QUIC");
         assert_eq!(client.connection_info().dialect, Dialect::SMB_3_1_1);
+        let accepted = client.connection_info().accept_transport_security;
+        assert!(offer || !accepted);
         let session = client.authenticate(&credentials).await.expect("authenticate");
+        if accepted {
+            assert!(!session.is_encrypted());
+        }
         let tree = session.tree_connect(&target.share).await.expect("tree connect");
         let dir = unique_dir("quic");
         tree.create_directory(&dir).await.expect("mkdir");

@@ -171,6 +171,30 @@ impl NegotiateContext {
     pub const TRANSPORT_CAPABILITIES: u16 = 0x0006;
     pub const RDMA_TRANSFORM_CAPABILITIES: u16 = 0x0007;
     pub const SIGNING_CAPABILITIES: u16 = 0x0008;
+    /// `SMB2_ACCEPT_TRANSPORT_LEVEL_SECURITY` in the flags of SMB2_TRANSPORT_CAPABILITIES ([MS-SMB2] 2.2.3.1.5).
+    pub const ACCEPT_TRANSPORT_LEVEL_SECURITY: u32 = 0x0000_0001;
+
+    /// SMB2_TRANSPORT_CAPABILITIES with these flags ([MS-SMB2] 2.2.3.1.5).
+    pub fn transport_capabilities(flags: u32) -> Self {
+        Self::Other {
+            context_type: Self::TRANSPORT_CAPABILITIES,
+            data: flags.to_le_bytes().to_vec(),
+        }
+    }
+
+    /// The flags of an SMB2_TRANSPORT_CAPABILITIES context; `None` for another context, `Some(Err)` when its
+    /// data is too short.
+    pub fn transport_flags(&self) -> Option<Result<u32, ()>> {
+        match self {
+            Self::Other { context_type, data } if *context_type == Self::TRANSPORT_CAPABILITIES => Some(
+                data.get(..4)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u32::from_le_bytes)
+                    .ok_or(()),
+            ),
+            _ => None,
+        }
+    }
 
     pub fn context_type(&self) -> u16 {
         match self {

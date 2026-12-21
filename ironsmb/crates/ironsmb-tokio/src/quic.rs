@@ -32,6 +32,10 @@ pub struct QuicOptions {
     pub exclude_system_roots: bool,
     /// Longest the QUIC handshake may take.
     pub timeout: Duration,
+    /// Offers the server to rely on QUIC's TLS instead of SMB encryption (SMB2_TRANSPORT_CAPABILITIES,
+    /// [MS-SMB2] 2.2.3.1.5): when it accepts, sessions and shares are not SMB-encrypted on this connection.
+    /// Not offered when the configuration requires encryption.
+    pub accept_transport_security: bool,
 }
 
 impl Default for QuicOptions {
@@ -40,6 +44,7 @@ impl Default for QuicOptions {
             ca_certificate: None,
             exclude_system_roots: false,
             timeout: Duration::from_secs(15),
+            accept_transport_security: false,
         }
     }
 }
@@ -50,11 +55,19 @@ impl fmt::Debug for QuicOptions {
             .field("ca_certificate", &self.ca_certificate.as_ref().map(Vec::len))
             .field("exclude_system_roots", &self.exclude_system_roots)
             .field("timeout", &self.timeout)
+            .field("accept_transport_security", &self.accept_transport_security)
             .finish()
     }
 }
 
 impl QuicOptions {
+    /// Offers QUIC's security in place of SMB encryption (see [`QuicOptions::accept_transport_security`]).
+    #[must_use]
+    pub fn with_accept_transport_security(mut self, accept: bool) -> Self {
+        self.accept_transport_security = accept;
+        self
+    }
+
     /// Trusts `certificate` (DER or PEM) too.
     #[must_use]
     pub fn with_ca_certificate(mut self, certificate: impl Into<Vec<u8>>) -> Self {

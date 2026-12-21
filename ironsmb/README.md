@@ -72,8 +72,12 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   CREATE sent again with `SMB2_FLAGS_REPLAY_OPERATION` and the same `CreateGuid` gets the first open back
 - **SMB over QUIC** (`quic` feature of `ironsmb-tokio` and `ironsmb`): `Client::connect_quic` runs SMB 3.1.1 on
   a QUIC stream (ALPN `smb`, UDP 443) with quinn and rustls (aws-lc-rs), the server authenticated by its
-  certificate (`QuicOptions`: extra root, system roots or not). The test server listens on QUIC too
-  (`Server::with_quic`, `quic` feature)
+  certificate (`QuicOptions`: extra root, system roots or not). `QuicOptions::with_accept_transport_security`
+  offers QUIC's TLS in place of SMB encryption (`SMB2_TRANSPORT_CAPABILITIES`): when the server accepts,
+  sessions and shares are not SMB-encrypted (`ConnectionInfo::accept_transport_security`; not offered when
+  encryption is required). The test server listens on QUIC too
+  (`Server::with_quic`, `quic` feature) and accepts the offer with
+  `ServerConfig::disable_encryption_over_secure_transport`
 - **Multichannel** (SMB 3.x): `Session::network_interfaces` lists the server's interfaces
   (`FSCTL_QUERY_NETWORK_INTERFACE_INFO`), `Session::add_channel` binds another connection to the session with
   its own signing key, and `Session::connect_interfaces` adds channels on the reachable interfaces (the
@@ -167,8 +171,7 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 ## Known limitations
 
 - SMB Direct (RDMA) is not implemented. Over QUIC, the client presents no certificate (no mutual
-  authentication), does not offer `SMB2_TRANSPORT_CAPABILITIES` (SMB encryption is not skipped for QUIC's),
-  and does not reconnect on its own; the test server allows named pipes over QUIC.
+  authentication) and does not reconnect on its own; the test server allows named pipes over QUIC.
 - Persistent handles live in the test server's memory: they survive lost connections, not a restart.
 - A parent lease key travels in a lease request only: an open without a lease of its own breaks the
   directory leases of its client like any other change.

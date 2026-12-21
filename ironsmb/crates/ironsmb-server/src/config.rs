@@ -253,6 +253,9 @@ pub struct ServerConfig {
     /// Interfaces `FSCTL_QUERY_NETWORK_INTERFACE_INFO` reports; empty (the default) reports the address the client
     /// reached, RSS-capable at 10 Gbit/s. A port of 0 means the port of the connection.
     pub network_interfaces: Vec<ironsmb_pdu::network::NetworkInterfaceInfo>,
+    /// Over QUIC, accepts a client's offer to rely on QUIC's TLS instead of SMB encryption
+    /// (`DisableEncryptionOverSecureTransport`, [MS-SMB2] 3.3.5.4): its sessions and shares are not encrypted.
+    pub disable_encryption_over_secure_transport: bool,
     /// Compression algorithms (3.1.1) and chaining the server supports; `None` disables compression. The server
     /// decompresses requests and compresses the READ responses that ask for it
     /// (`SMB2_READFLAG_REQUEST_COMPRESSED`).
@@ -307,6 +310,7 @@ impl Default for ServerConfig {
             multichannel: true,
             dfs_domain: None,
             network_interfaces: Vec::new(),
+            disable_encryption_over_secure_transport: false,
             compression: Some(ironsmb_pdu::compression::CompressionContext::supported()),
             users: Vec::new(),
             shares: Vec::new(),

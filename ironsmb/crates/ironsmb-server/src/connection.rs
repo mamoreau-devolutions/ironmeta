@@ -153,6 +153,8 @@ pub(crate) struct Negotiated {
     pub(crate) max_io: u32,
     /// `Connection.CompressionIds` and `Connection.SupportsChainedCompression`.
     pub(crate) compression: Option<CompressionContext>,
+    /// `Connection.AcceptTransportSecurity`: QUIC's security replaces SMB encryption on this connection.
+    pub(crate) accept_transport_security: bool,
 }
 
 pub(crate) struct Session {
@@ -342,11 +344,19 @@ pub(crate) struct Connection {
     next_async_id: u64,
     /// The frame being handled holds more than one request.
     pub(crate) in_compound: bool,
+    /// The connection runs over QUIC.
+    pub(crate) over_quic: bool,
 }
 
 /// Serves one connection: a TCP stream, or the bidirectional stream of a QUIC connection. `local_addr` is the
 /// address the client reached (reported as the server's interface).
-pub(crate) async fn serve<S>(stream: S, local_addr: Option<SocketAddr>, shared: Shared, id: u64) -> io::Result<()>
+pub(crate) async fn serve<S>(
+    stream: S,
+    local_addr: Option<SocketAddr>,
+    over_quic: bool,
+    shared: Shared,
+    id: u64,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -354,6 +364,7 @@ where
     let locks = Arc::clone(&shared.locks);
     let mut connection = Connection::new(shared, id);
     connection.local_addr = local_addr;
+    connection.over_quic = over_quic;
     let closer = Arc::new(Notify::new());
     connection.shared_sessions.closers().insert(id, Arc::clone(&closer));
     let result = run(stream, &mut connection, &locks, notices, &closer).await;
@@ -508,6 +519,7 @@ impl Connection {
             pending_pipe_reads: Vec::new(),
             next_async_id: 1,
             in_compound: false,
+            over_quic: false,
             config,
             negotiated: None,
             preauth: PreauthHash::default(),

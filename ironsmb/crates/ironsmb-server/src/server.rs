@@ -179,7 +179,7 @@ impl Server {
                     let id = next_connection;
                     let local_addr = stream.local_addr().ok();
                     connections.spawn(async move {
-                        if let Err(error) = serve(stream, local_addr, shared, id).await {
+                        if let Err(error) = serve(stream, local_addr, false, shared, id).await {
                             debug!(%peer, %error, "connection ended");
                         }
                     });
@@ -219,7 +219,7 @@ async fn serve_quic(incoming: QuicIncoming, shared: Shared, id: u64) {
         .local_ip()
         .map(|ip| SocketAddr::new(ip, 0))
         .or_else(|| Some(SocketAddr::from(([127, 0, 0, 1], 0))));
-    if let Err(error) = serve(tokio::io::join(recv, send), local_addr, shared, id).await {
+    if let Err(error) = serve(tokio::io::join(recv, send), local_addr, true, shared, id).await {
         debug!(%peer, %error, "connection ended");
     }
     connection.close(0u32.into(), b"");

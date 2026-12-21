@@ -47,6 +47,9 @@ pub struct ConnectionInfo {
     pub compression: Option<CompressionContext>,
     /// [`ClientConfig::compress_data`].
     pub compress_data: bool,
+    /// The server accepted the transport's security in place of SMB encryption (SMB over QUIC, [MS-SMB2]
+    /// 3.2.5.2: `Connection.AcceptTransportSecurity`): sessions and shares are not encrypted.
+    pub accept_transport_security: bool,
 }
 
 impl ConnectionInfo {
@@ -84,10 +87,30 @@ pub struct Negotiator {
     request: NegotiateRequest,
     preauth: PreauthHash,
     sent: bool,
+    /// SMB2_TRANSPORT_CAPABILITIES with `SMB2_ACCEPT_TRANSPORT_LEVEL_SECURITY` was offered.
+    transport_security: bool,
 }
 
 impl Negotiator {
     /// `server_name` is the host name the client connects to (sent in the 3.1.1 net name context).
+    /// Offers to rely on the transport's security instead of SMB encryption (SMB2_TRANSPORT_CAPABILITIES with
+    /// `SMB2_ACCEPT_TRANSPORT_LEVEL_SECURITY`, [MS-SMB2] 3.2.4.2.2.2): only over QUIC, with SMB 3.1.1 offered,
+    /// and not when encryption is [`EncryptionMode::Required`].
+    #[must_use]
+    pub fn with_transport_security(mut self) -> Self {
+        if !self.sent
+            && !self.transport_security
+            && self.config.dialects.contains(&Dialect::SMB_3_1_1)
+            && self.config.encryption != EncryptionMode::Required
+        {
+            self.request.contexts.push(NegotiateContext::transport_capabilities(
+                NegotiateContext::ACCEPT_TRANSPORT_LEVEL_SECURITY,
+            ));
+            self.transport_security = true;
+        }
+        self
+    }
+
     pub fn new(config: ClientConfig, server_name: &str) -> ConnectorResult<Self> {
         config.validate()?;
         let mut security_mode = SecurityMode::SIGNING_ENABLED;
@@ -146,6 +169,7 @@ impl Negotiator {
             request,
             preauth: PreauthHash::default(),
             sent: false,
+            transport_security: false,
         })
     }
 
@@ -205,6 +229,7 @@ impl Negotiator {
         let mut cipher = None;
         let mut signing_id = None;
         let mut compression = None;
+        let mut accept_transport_security = false;
         if dialect == Dialect::SMB_3_1_1 {
             self.preauth.update(message);
             let mut has_preauth = false;
@@ -240,8 +265,22 @@ impl Negotiator {
                     NegotiateContext::Compression(selected) => {
                         compression = self.compression_selected(selected)?;
                     }
-                    _ => {}
+                    other => match other.transport_flags() {
+                        Some(Ok(flags)) => {
+                            accept_transport_security = self.transport_security
+                                && flags & NegotiateContext::ACCEPT_TRANSPORT_LEVEL_SECURITY != 0;
+                        }
+                        Some(Err(())) => {
+                            return Err(ConnectorError::protocol("short SMB2_TRANSPORT_CAPABILITIES context"));
+                        }
+                        None => {}
+                    },
                 }
+            }
+            if contexts.iter().filter(|c| c.transport_flags().is_some()).count() > 1 {
+                return Err(ConnectorError::protocol(
+                    "more than one SMB2_TRANSPORT_CAPABILITIES context",
+                ));
             }
             if !has_preauth {
                 return Err(ConnectorError::protocol("missing preauthentication integrity context"));
@@ -286,6 +325,7 @@ impl Negotiator {
             client_name: self.config.client_name,
             compression,
             compress_data: self.config.compress_data,
+            accept_transport_security,
         })
     }
 

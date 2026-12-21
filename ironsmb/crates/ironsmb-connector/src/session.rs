@@ -343,6 +343,7 @@ impl SessionSetup {
         }
 
         let encrypt_data = keys.is_some()
+            && !self.info.accept_transport_security
             && (flags.contains(SessionFlags::ENCRYPT_DATA) || self.info.encryption == EncryptionMode::Required);
         if encrypt_data {
             if self.info.encryption == EncryptionMode::Disabled {

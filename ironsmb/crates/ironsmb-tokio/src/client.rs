@@ -104,7 +104,7 @@ impl Client {
             .next()
             .ok_or_else(|| Error::InvalidInput(String::from("the address resolves to nothing")))?;
         let stream = crate::quic::connect(addr, server_name, options).await?;
-        let client = Self::connect_stream(stream, server_name, config).await?;
+        let client = Self::connect_stream_with(stream, server_name, config, options.accept_transport_security).await?;
         if client.info.dialect != Dialect::SMB_3_1_1 {
             return Err(Error::InvalidInput(format!(
                 "SMB over QUIC needs SMB 3.1.1, not {:?}",
@@ -143,9 +143,26 @@ impl Client {
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
+        Self::connect_stream_with(stream, server_name, config, false).await
+    }
+
+    /// [`Client::connect_stream`], offering the transport's security in place of SMB encryption when
+    /// `transport_security` (a QUIC stream).
+    async fn connect_stream_with<S>(
+        stream: S,
+        server_name: &str,
+        config: ClientConfig,
+        transport_security: bool,
+    ) -> Result<Self>
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
         let connection = Connection::start(stream);
         let kept = Arc::new(config.clone());
         let mut negotiator = Negotiator::new(config, server_name)?;
+        if transport_security {
+            negotiator = negotiator.with_transport_security();
+        }
         let request = Request::new(RequestBody::Negotiate(negotiator.request().clone()));
         let mut sent_bytes = Vec::new();
         let response = connection
@@ -1010,7 +1027,10 @@ impl Session {
             return Err(Error::protocol("unexpected TREE_CONNECT response"));
         };
         let tree_id = response.header.tree_id;
-        let encrypt = body.share_flags.contains(ShareFlags::ENCRYPT_DATA) && self.client.info.dialect.is_smb3();
+        // A connection whose transport security replaces SMB encryption does not encrypt the share either.
+        let encrypt = body.share_flags.contains(ShareFlags::ENCRYPT_DATA)
+            && self.client.info.dialect.is_smb3()
+            && !self.client.info.accept_transport_security;
         if encrypt && self.crypto.encryption.is_none() {
             return Err(Error::protocol("the share requires encryption, which is not available"));
         }

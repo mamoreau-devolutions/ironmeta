@@ -33,11 +33,17 @@ fn certificate(name: &str) -> (Vec<u8>, Vec<u8>) {
 
 /// A server listening on TCP and QUIC, with its certificate (for `localhost`).
 async fn server() -> (ServerHandle, Vec<u8>, TempDir) {
+    server_with(|config| config).await
+}
+
+async fn server_with(configure: impl FnOnce(ServerConfig) -> ServerConfig) -> (ServerHandle, Vec<u8>, TempDir) {
     init_tracing();
     let dir = tempfile::tempdir().expect("temporary directory");
-    let config = ServerConfig::default()
-        .with_user(User::new(USER, PASSWORD))
-        .with_share(Share::new(SHARE, dir.path()));
+    let config = configure(
+        ServerConfig::default()
+            .with_user(User::new(USER, PASSWORD))
+            .with_share(Share::new(SHARE, dir.path())),
+    );
     let (certificate, key) = certificate("localhost");
     let server = Server::bind("127.0.0.1:0", config)
         .await
@@ -103,4 +109,56 @@ async fn quic_needs_smb_3_1_1() {
         .await
         .expect_err("SMB 3.0.2 over QUIC");
     assert!(error.to_string().contains("3.1.1"), "{error}");
+}
+
+/// SMB2_TRANSPORT_CAPABILITIES ([MS-SMB2] 2.2.3.1.5): over QUIC, a server that accepts the client's offer leaves
+/// sessions and shares unencrypted, even those configured to be; one that does not, or a client that does not
+/// offer, keeps SMB encryption.
+#[tokio::test]
+async fn quic_security_replaces_smb_encryption() {
+    for accepting in [true, false] {
+        let (server, certificate, dir) = server_with(|mut config| {
+            config.encrypt_sessions = true;
+            config.disable_encryption_over_secure_transport = accepting;
+            config.with_share(Share::new("secret", std::env::temp_dir()).encrypted())
+        })
+        .await;
+        let addr = server.quic_addr().expect("QUIC address");
+        for offering in [true, false] {
+            let options = trusting(&certificate).with_accept_transport_security(offering);
+            let client = Client::connect_quic(addr, "localhost", ClientConfig::default(), &options)
+                .await
+                .expect("connect over QUIC");
+            let skipped = accepting && offering;
+            assert_eq!(
+                client.connection_info().accept_transport_security,
+                skipped,
+                "accepting {accepting}, offering {offering}"
+            );
+            let session = client.authenticate(&credentials()).await.expect("authenticate");
+            assert_eq!(
+                session.is_encrypted(),
+                !skipped,
+                "accepting {accepting}, offering {offering}"
+            );
+            let tree = session.tree_connect(SHARE).await.expect("tree connect");
+            let name = format!("transport-{accepting}-{offering}.bin");
+            tree.write_file(&name, b"over QUIC").await.expect("write");
+            assert_eq!(std::fs::read(dir.path().join(&name)).expect("local read"), b"over QUIC");
+            let secret = session.tree_connect("secret").await.expect("tree connect");
+            assert_eq!(
+                secret.is_encrypted(),
+                !skipped,
+                "accepting {accepting}, offering {offering}"
+            );
+            session.logoff().await.expect("logoff");
+        }
+        // Not offered over TCP, whatever the server accepts.
+        let client = Client::connect(server.local_addr(), "localhost", ClientConfig::default())
+            .await
+            .expect("connect over TCP");
+        assert!(!client.connection_info().accept_transport_security);
+        let session = client.authenticate(&credentials()).await.expect("authenticate");
+        assert!(session.is_encrypted());
+    }
 }

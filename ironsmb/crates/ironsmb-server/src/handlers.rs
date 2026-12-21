@@ -143,6 +143,7 @@ impl Connection {
         let mut cipher = None;
         let mut signing_id = None;
         let mut compression = None;
+        let mut accept_transport_security = false;
         let mut contexts = Vec::new();
         if dialect == Dialect::SMB_3_1_1 {
             let mut has_preauth = false;
@@ -185,7 +186,21 @@ impl Connection {
                             chained: compression.as_ref().is_some_and(|c| c.chained),
                         }));
                     }
-                    _ => {}
+                    // [MS-SMB2] 3.3.5.4: SMB2_TRANSPORT_CAPABILITIES.
+                    other => match other.transport_flags() {
+                        Some(Ok(flags)) => {
+                            accept_transport_security = self.over_quic
+                                && config.disable_encryption_over_secure_transport
+                                && flags & NegotiateContext::ACCEPT_TRANSPORT_LEVEL_SECURITY != 0;
+                            contexts.push(NegotiateContext::transport_capabilities(if accept_transport_security {
+                                NegotiateContext::ACCEPT_TRANSPORT_LEVEL_SECURITY
+                            } else {
+                                0
+                            }));
+                        }
+                        Some(Err(())) => return Err(NtStatus::INVALID_PARAMETER.into()),
+                        None => {}
+                    },
                 }
             }
             if !has_preauth {
@@ -221,6 +236,7 @@ impl Connection {
             server_security_mode: security_mode,
             max_io,
             compression,
+            accept_transport_security,
         });
         debug!(?dialect, ?cipher, "negotiated");
 
@@ -251,6 +267,7 @@ impl Connection {
         let cipher = negotiated.cipher;
         let signing = negotiated.signing;
         let client_guid = negotiated.client_guid;
+        let transport_security = negotiated.accept_transport_security;
         if request.flags.contains(SessionSetupFlags::BINDING) {
             return self.bind_session(raw, header, request);
         }
@@ -354,7 +371,7 @@ impl Connection {
                 session_key,
             }) => {
                 let known = config.find_user(&user).is_some();
-                let encrypt = config.encrypt_sessions;
+                let encrypt = config.encrypt_sessions && !transport_security;
                 if !known || (encrypt && cipher.is_none()) {
                     debug!(user, known, "session rejected");
                     self.sessions.remove(&session_id);
@@ -604,11 +621,13 @@ impl Connection {
                 .find_share(name)
                 .cloned()
                 .ok_or(NtStatus::BAD_NETWORK_NAME)?;
-            if share.encrypt && !can_encrypt {
+            // QUIC's security in place of SMB encryption: the share is not encrypted on this connection.
+            let share_encrypt = share.encrypt && !self.negotiated()?.accept_transport_security;
+            if share_encrypt && !can_encrypt {
                 return Err(NtStatus::ACCESS_DENIED.into());
             }
             let mut flags = ShareFlags::MANUAL_CACHING;
-            if share.encrypt {
+            if share_encrypt {
                 flags |= ShareFlags::ENCRYPT_DATA;
             }
             if share.compress_data && self.negotiated.as_ref().is_some_and(|n| n.compression.is_some()) {
@@ -627,7 +646,7 @@ impl Connection {
             } else {
                 AccessMask::FILE_ALL_ACCESS
             };
-            let encrypt = share.encrypt;
+            let encrypt = share_encrypt;
             (
                 TreeConnect {
                     share: Some(share),
