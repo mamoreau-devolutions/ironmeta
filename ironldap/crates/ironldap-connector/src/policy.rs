@@ -472,26 +472,88 @@ impl Policy {
         if dn.starts_with('<') {
             return false;
         }
-        let dn = normalize(dn);
-        self.subtrees.iter().any(|subtree| {
-            let subtree = normalize(subtree);
-            dn == subtree || dn.ends_with(&format!(",{subtree}"))
-        })
+        // RDN by RDN: a comma inside a value (`CN=a\\,OU=Sales`) does not start a new RDN.
+        let Some(dn) = rdns(dn) else {
+            return false;
+        };
+        self.subtrees
+            .iter()
+            .any(|subtree| rdns(subtree).is_some_and(|subtree| !subtree.is_empty() && dn.ends_with(&subtree)))
     }
 }
 
-/// A DN in lowercase, without the spaces around its separators, for comparisons.
-fn normalize(dn: &str) -> String {
-    dn.split(',')
-        .map(|rdn| {
-            rdn.split('=')
-                .map(str::trim)
-                .collect::<Vec<_>>()
-                .join("=")
-                .to_lowercase()
-        })
-        .collect::<Vec<_>>()
-        .join(",")
+/// The RDNs of a DN (RFC 4514), each in lowercase with the spaces around its separators removed, for comparisons:
+/// an escaped separator is written `\\xx` (so `\\,` and `\\2C` compare equal), any other escape as its byte.
+/// `None` for a malformed DN (a dangling or bad escape, or not UTF-8 once unescaped).
+fn rdns(dn: &str) -> Option<Vec<String>> {
+    let bytes = dn.as_bytes();
+    let mut rdns = Vec::new();
+    let mut rdn: Vec<u8> = Vec::new();
+    // Unescaped spaces not yet known to be inside a value, and whether the last byte was a separator.
+    let mut spaces = 0;
+    let mut after_separator = true;
+    let mut i = 0;
+    let literal = |rdn: &mut Vec<u8>, spaces: &mut usize, after_separator: &mut bool, bytes: &[u8]| {
+        if !*after_separator {
+            rdn.extend(core::iter::repeat_n(b' ', *spaces));
+        }
+        *spaces = 0;
+        *after_separator = false;
+        rdn.extend_from_slice(bytes);
+    };
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
+            b'\\' => {
+                let next = *bytes.get(i + 1)?;
+                let (value, used) = if next.is_ascii_hexdigit() {
+                    let pair = bytes.get(i + 1..i + 3)?;
+                    if !pair.iter().all(u8::is_ascii_hexdigit) {
+                        return None;
+                    }
+                    (u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?, 3)
+                } else if b" \"#+,;<=>\\".contains(&next) {
+                    (next, 2)
+                } else {
+                    return None;
+                };
+                if matches!(value, b',' | b'=' | b'+' | b';' | b'\\') {
+                    literal(
+                        &mut rdn,
+                        &mut spaces,
+                        &mut after_separator,
+                        format!("\\{value:02x}").as_bytes(),
+                    );
+                } else {
+                    literal(&mut rdn, &mut spaces, &mut after_separator, &[value]);
+                }
+                i += used;
+            }
+            b' ' => {
+                spaces += 1;
+                i += 1;
+            }
+            b'=' | b'+' => {
+                spaces = 0;
+                after_separator = true;
+                rdn.push(byte);
+                i += 1;
+            }
+            b',' => {
+                spaces = 0;
+                after_separator = true;
+                rdns.push(String::from_utf8(core::mem::take(&mut rdn)).ok()?.to_lowercase());
+                i += 1;
+            }
+            _ => {
+                literal(&mut rdn, &mut spaces, &mut after_separator, &[byte]);
+                i += 1;
+            }
+        }
+    }
+    if !rdn.is_empty() || !rdns.is_empty() {
+        rdns.push(String::from_utf8(rdn).ok()?.to_lowercase());
+    }
+    Some(rdns)
 }
 
 /// The attributes a filter tests.
@@ -523,6 +585,36 @@ mod tests {
     };
 
     use super::*;
+
+    /// A comma escaped inside a value does not start an RDN: `CN=evil\\,OU=Sales,DC=example,DC=com` is a child
+    /// of the domain, not of `OU=Sales`.
+    #[test]
+    fn subtrees_compare_rdn_by_rdn() {
+        let policy = Policy {
+            subtrees: vec![String::from("OU=Sales,DC=example,DC=com")],
+            ..Policy::default()
+        };
+        for outside in [
+            "CN=evil\\,OU=Sales,DC=example,DC=com",
+            "CN=evil\\2COU=Sales,DC=example,DC=com",
+            "CN=evil\\2cOU=Sales,DC=example,DC=com",
+            "OU=Sales\\,DC=example,DC=com",
+            "DC=example,DC=com",
+            "CN=x,OU=Sales,DC=example,DC=com\\",
+            "CN=x\\zz,OU=Sales,DC=example,DC=com",
+        ] {
+            assert!(!policy.in_subtrees(outside), "{outside}");
+        }
+        for inside in [
+            "OU=Sales,DC=example,DC=com",
+            "cn=Bob , ou = sales,dc=EXAMPLE, dc=com",
+            "CN=Smith\\, Bob,OU=Sales,DC=example,DC=com",
+            "CN=a\\20b,OU=Sales,DC=example,DC=com",
+            "<GUID=1234>;CN=a,OU=Sales,DC=example,DC=com",
+        ] {
+            assert!(policy.in_subtrees(inside), "{inside}");
+        }
+    }
 
     fn request(op: ProtocolOp) -> LdapMessage {
         LdapMessage::new(1, op)

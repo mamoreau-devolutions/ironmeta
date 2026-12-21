@@ -1428,3 +1428,73 @@ async fn proxy_bind_steps_stay_in_their_mechanism() {
         client.unbind().unwrap();
     }
 }
+
+/// Raw requests that a well-behaved client never sends: a request in clear queued behind StartTLS (it must not run
+/// as if TLS had carried it), and a message id used again while its request is outstanding (it must not get past
+/// the limit on requests in flight, nor mix up the responses). Both close the connection.
+#[tokio::test]
+async fn proxy_closes_on_clear_requests_after_start_tls_and_reused_ids() {
+    use ironldap_pdu::{AbandonRequest, BindRequest, Control, ExtendedRequest};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (_, chain, key) = certificates();
+    let (server, _) = start_server(None).await;
+    let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+    upstream.allow_cleartext_password = true;
+    let mut config = ProxyConfig::new(upstream).with_tls_certificate(&chain, &key).unwrap();
+    config.max_requests_in_flight = 1;
+    let limited = config.clone();
+    config.max_requests_in_flight = 20;
+
+    // A change notification stays in flight until it is abandoned.
+    let watch = |id: u32| {
+        let search = SearchRequest::new(
+            BASE,
+            SearchScope::BaseObject,
+            Filter::Present(String::from("objectClass")),
+        );
+        let mut message = LdapMessage::new(id, ProtocolOp::SearchRequest(search));
+        message.controls = vec![Control::new(ironldap_pdu::ad::LDAP_SERVER_NOTIFICATION_OID, true, None)];
+        message
+    };
+    let start_tls = LdapMessage::new(3, ProtocolOp::ExtendedRequest(ExtendedRequest::start_tls()));
+    let abandon = LdapMessage::new(4, ProtocolOp::AbandonRequest(AbandonRequest { message_id: 2 }));
+    for (name, config, requests) in [
+        ("clear request", limited, vec![watch(2), start_tls, watch(5), abandon]),
+        ("reused id", config, vec![watch(2), watch(2)]),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let proxy = tokio::spawn(async move {
+            let everyone = |_: &BindRequest| Ok(());
+            let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+            proxy::terminate(stream, &config, everyone, forward).await
+        });
+        let bind = LdapMessage::new(1, ProtocolOp::BindRequest(BindRequest::simple("CN=Gateway", "token")));
+        client
+            .write_all(&ironldap_pdu::encode_vec(&bind).unwrap())
+            .await
+            .unwrap();
+        let mut answer = vec![0u8; 256];
+        let len = client.read(&mut answer).await.unwrap();
+        let message: LdapMessage = ironldap_pdu::decode_exact(&answer[..len]).unwrap();
+        assert!(
+            matches!(&message.protocol_op, ProtocolOp::BindResponse(r) if r.result.is_success()),
+            "{message:?}"
+        );
+        let bytes: Vec<u8> = requests
+            .iter()
+            .flat_map(|request| ironldap_pdu::encode_vec(request).unwrap())
+            .collect();
+        client.write_all(&bytes).await.unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), proxy).await;
+        let result = result.unwrap_or_else(|_| panic!("{name}: the proxy kept the connection"));
+        assert!(
+            matches!(result.unwrap(), Err(ironldap_tokio::Error::Protocol(_))),
+            "{name}"
+        );
+    }
+}

@@ -525,8 +525,9 @@ where
     finish(terminated).await
 }
 
-/// A response for the client: its message id there, the message from the server, and whether it is the last.
-type Upward = (u32, LdapMessage, bool);
+/// A response for the client: its message id there, the [`InFlight::serial`] of its request, the message from the
+/// server, and whether it is the last.
+type Upward = (u32, u64, LdapMessage, bool);
 
 /// How many bytes of requests may wait for room in [`terminate`] (see [`ProxyConfig::max_requests_in_flight`])
 /// before the proxy stops reading the client.
@@ -534,6 +535,8 @@ pub const MAX_QUEUED_BYTES: usize = 1024 * 1024;
 
 /// A request of the client in progress at the server.
 struct InFlight {
+    /// Tells this request from an earlier, abandoned one with the same message id.
+    serial: u64,
     /// Its message id on the server connection.
     upstream: Option<u32>,
     /// The task that relays its responses.
@@ -557,6 +560,8 @@ struct Terminated<'a, A, F> {
     bound: bool,
     /// Requests in flight, by the client's message id.
     in_flight: HashMap<u32, InFlight>,
+    /// The [`InFlight::serial`] of the next request.
+    next_serial: u64,
     /// Whether the client has yet to send its first request, and when it or the server last did something.
     first_request: bool,
     active: tokio::time::Instant,
@@ -591,6 +596,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             client_certificate: None,
             bound: false,
             in_flight: HashMap::new(),
+            next_serial: 0,
             first_request: true,
             active: tokio::time::Instant::now(),
             queued: VecDeque::new(),
@@ -701,9 +707,9 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                         return Ok(());
                     }
                 }
-                Some((id, message, last)) = self.responses.1.recv() => {
+                Some((id, serial, message, last)) = self.responses.1.recv() => {
                     // An abandoned request is no longer in flight: what the server still sends for it is dropped.
-                    if self.in_flight.contains_key(&id) {
+                    if self.in_flight.get(&id).is_some_and(|request| request.serial == serial) {
                         if last {
                             self.in_flight.remove(&id);
                         }
@@ -1175,7 +1181,8 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                 };
                 self.reply(id, ProtocolOp::ExtendedResponse(response)).await?;
                 if let (true, Some(tls)) = (start, &self.config.tls) {
-                    if !self.buffer.is_empty() || !self.raw.is_empty() {
+                    // Requests already queued came in clear too: they must not run as if TLS had carried them.
+                    if !self.buffer.is_empty() || !self.raw.is_empty() || !self.queued.is_empty() {
                         return Err(Error::Protocol(String::from("the client sent data before TLS started")));
                     }
                     self.client.flush().await?;
@@ -1195,6 +1202,10 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                         self.reply(id, op).await?;
                     }
                     return Ok(true);
+                }
+                // RFC 4511 4.1.1.1: a message id may not be reused while its request is outstanding.
+                if self.in_flight.contains_key(&id) {
+                    return Err(Error::Protocol(format!("message id {id} is already in use")));
                 }
                 let fallback = response_to(
                     &op,
@@ -1216,12 +1227,14 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                 };
                 let upstream = exchange.message_id();
                 let sender = self.responses.0.clone();
+                let serial = self.next_serial;
+                self.next_serial += 1;
                 let task = tokio::spawn(async move {
                     loop {
                         match exchange.next().await {
                             Ok(Some(message)) => {
                                 let last = is_last(&message.protocol_op);
-                                if sender.send((id, message, last)).is_err() || last {
+                                if sender.send((id, serial, message, last)).is_err() || last {
                                     return;
                                 }
                             }
@@ -1229,7 +1242,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                             Err(error) => {
                                 tracing::debug!(%error, "the server connection failed");
                                 if let Some(op) = fallback {
-                                    let _ = sender.send((id, LdapMessage::new(id, op), true));
+                                    let _ = sender.send((id, serial, LdapMessage::new(id, op), true));
                                 }
                                 return;
                             }
@@ -1237,7 +1250,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     }
                 });
                 let task = task.abort_handle();
-                self.in_flight.insert(id, InFlight { upstream, task });
+                self.in_flight.insert(id, InFlight { serial, upstream, task });
             }
         }
         Ok(true)
