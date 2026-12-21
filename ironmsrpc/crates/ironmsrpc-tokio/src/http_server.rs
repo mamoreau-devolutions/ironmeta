@@ -221,19 +221,6 @@ pub struct HttpServerTransport {
     writer: HttpServerWriter,
 }
 
-impl HttpServerTransport {
-    /// A virtual connection that reads `in_channel` and writes `out_channel`; `in_writer` is kept open.
-    pub(crate) fn new(in_channel: BoxRead, out_channel: BoxWrite, in_writer: BoxWrite) -> Self {
-        Self {
-            reader: HttpServerReader { in_channel },
-            writer: HttpServerWriter {
-                out_channel,
-                _in_channel: in_writer,
-            },
-        }
-    }
-}
-
 impl core::fmt::Debug for HttpServerTransport {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("HttpServerTransport").finish_non_exhaustive()

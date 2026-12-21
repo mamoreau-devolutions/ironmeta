@@ -544,6 +544,49 @@ fn rts_pdus() {
     assert!(RtsPdu::decode(&bytes[..30]).is_err());
 }
 
+#[test]
+fn recycling_pdus() {
+    use crate::rts::{self, RtsPdu};
+
+    let (connection, a, b) = (
+        Uuid::new(1, 2, 3, [4; 8]),
+        Uuid::new(5, 6, 7, [8; 8]),
+        Uuid::new(9, 9, 9, [9; 8]),
+    );
+    // Sizes from [MS-RPCH] 2.2.4: the header (20 bytes) and the commands.
+    let cases = [
+        (
+            RtsPdu::in_r1_a1(connection, a, b),
+            rts::flags::RECYCLE_CHANNEL,
+            20 + 8 + 3 * 20,
+        ),
+        (RtsPdu::in_r1_a4(1, 0x1_0000, 120_000), rts::flags::NONE, 20 + 4 * 8),
+        (RtsPdu::in_r2_a4(), rts::flags::NONE, 20 + 8),
+        (RtsPdu::in_r1_a5(b), rts::flags::NONE, 20 + 20),
+        (RtsPdu::out_r1_a2(), rts::flags::RECYCLE_CHANNEL, 20 + 8),
+        (
+            RtsPdu::out_r1_a3(connection, a, b, 0x1_0000),
+            rts::flags::RECYCLE_CHANNEL,
+            20 + 8 + 3 * 20 + 8,
+        ),
+        (RtsPdu::out_r1_a6(1, 120_000), rts::flags::OUT_CHANNEL, 20 + 3 * 8),
+        (RtsPdu::out_r1_a7(b), rts::flags::OUT_CHANNEL, 20 + 8 + 20),
+        (RtsPdu::out_r1_a10(), rts::flags::NONE, 20 + 4),
+        (RtsPdu::out_r2_a6(), rts::flags::NONE, 20 + 8 + 4),
+        (RtsPdu::out_r2_a7(b), rts::flags::OUT_CHANNEL, 20 + 8 + 20 + 8),
+        (RtsPdu::out_r2_b3(), rts::flags::EOF, 20 + 4),
+        (RtsPdu::out_r2_c1(), rts::flags::PING, 20 + 4),
+    ];
+    for (pdu, flags, len) in cases {
+        let bytes = pdu.encode();
+        assert_eq!(bytes.len(), len, "{pdu:?}");
+        assert_eq!(&bytes[16..18], &flags.to_le_bytes(), "{pdu:?}");
+        assert_eq!(RtsPdu::decode(&bytes).unwrap(), pdu);
+    }
+    // OUT_R2/C1 fills the OUT channel request exactly as OUT_R1/A11 would.
+    assert_eq!(RtsPdu::out_r2_c1().encode().len(), RtsPdu::out_r1_a10().encode().len());
+}
+
 mod verification_trailer {
     use crate::verification::{
         CLIENT_SUPPORT_HEADER_SIGNING, COMMAND_END, COMMAND_MUST_PROCESS, Header2, SIGNATURE, VerificationTrailer,

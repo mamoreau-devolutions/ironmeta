@@ -481,18 +481,18 @@ fn proxy_auth(package: AuthPackage, password: &str) -> ironmsrpc_tokio::http::Pr
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_over_http_through_a_proxy() {
+    use ironmsrpc_tokio::http::{ChannelRecycling, HttpTransport, ProxyOptions, RpcProxyChannels, TcpProxyConnector};
+
     let services = Services::new(vec![Arc::new(Echo(ECHO))]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
     let server = Server::new(services, config);
     let (open, _open_task) = server
         .clone()
-        .spawn_local_rpc_proxy(ironmsrpc_tokio::http::RpcProxyChannels::new())
+        .spawn_local_rpc_proxy(RpcProxyChannels::new())
         .await
         .unwrap();
     let (guarded, _guarded_task) = server
-        .spawn_local_rpc_proxy(ironmsrpc_tokio::http::RpcProxyChannels::with_authenticator(
-            authenticator(),
-        ))
+        .spawn_local_rpc_proxy(RpcProxyChannels::with_authenticator(authenticator()))
         .await
         .unwrap();
     let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
@@ -521,6 +521,49 @@ async fn rpc_over_http_through_a_proxy() {
         // Enough for the client to acknowledge the OUT channel through the proxy several times.
         assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big, "{level:?}");
         rpc.close().await.unwrap();
+    }
+
+    // Channel recycling, in both forms: IN channels of 128 KiB, OUT channels recycled after 100 KB.
+    for recycling in [ChannelRecycling::SameProxy, ChannelRecycling::OtherProxy] {
+        let channels = RpcProxyChannels::with_authenticator(authenticator())
+            .with_out_channel_lifetime(100_000)
+            .with_recycling(recycling);
+        let services = Services::new(vec![Arc::new(Echo(ECHO))]);
+        let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
+        let (proxy, _task) = Server::new(services, config)
+            .spawn_local_rpc_proxy(channels.clone())
+            .await
+            .unwrap();
+        let mut options = ProxyOptions::new("proxy.example.com", "server.example.com", 593);
+        options.auth = Some(proxy_auth(AuthPackage::Ntlm, "Passw0rd!"));
+        options.channel_lifetime = 128 * 1024;
+        let connector = Arc::new(TcpProxyConnector::new("127.0.0.1", proxy.port()));
+        let transport = HttpTransport::connect_proxy(connector, &options).await.unwrap();
+        let config = BindConfig::new(vec![ECHO]).with_auth_level(AuthLevel::PKT_PRIVACY);
+        let rpc = RpcClient::bind(transport, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
+            .await
+            .unwrap();
+        // About 1.2 MB each way: nine IN channels and a dozen OUT channels.
+        for round in 0..4 {
+            assert_eq!(
+                rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(),
+                big,
+                "{recycling:?} {round}"
+            );
+        }
+        // Concurrent calls across recycling.
+        let calls = (0..8).map(|i| {
+            let rpc = &rpc;
+            let stub = vec![i; 50_000];
+            async move { assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &stub).await.unwrap(), stub) }
+        });
+        futures_join_all(calls).await;
+        rpc.close().await.unwrap();
+        let (in_channels, out_channels) = channels.recycled_channels();
+        assert!(
+            in_channels >= 8 && out_channels >= 10,
+            "{recycling:?}: {in_channels} {out_channels}"
+        );
     }
 
     // Without authentication, or with a wrong password, the proxy refuses the channels.

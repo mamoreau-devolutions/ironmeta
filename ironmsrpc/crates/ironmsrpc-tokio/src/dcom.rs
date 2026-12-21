@@ -65,7 +65,8 @@ pub fn orpc_this() -> OrpcThis {
 
 struct Settings {
     host: String,
-    credentials: Credentials,
+    /// `None` for unauthenticated connections.
+    credentials: Option<Credentials>,
     spn: String,
     auth_level: AuthLevel,
     network: Arc<dyn NetworkClient + Send + Sync>,
@@ -79,7 +80,12 @@ impl Settings {
         let config = BindConfig::new(interfaces)
             .with_ndr64(false)
             .with_auth_level(self.auth_level);
-        sspi_binder_with(config, &self.credentials, &self.spn, Arc::clone(&self.network))
+        match &self.credentials {
+            Some(credentials) if self.auth_level != AuthLevel::NONE => {
+                sspi_binder_with(config, credentials, &self.spn, Arc::clone(&self.network))
+            }
+            _ => Ok(Binder::new(config)?),
+        }
     }
 }
 
@@ -105,8 +111,23 @@ impl DcomClient {
         Self::with_settings(Settings {
             spn: format!("host/{host}"),
             host,
-            credentials,
+            credentials: Some(credentials),
             auth_level: AuthLevel::PKT_PRIVACY,
+            network: default_network_client(),
+            resolver_port: OBJECT_RESOLVER_PORT,
+        })
+    }
+
+    /// A client of `host` whose connections are not authenticated (`RPC_C_AUTHN_LEVEL_NONE`), for servers that
+    /// allow it, such as a callback to a client's object sink when the client lowered its security. A client
+    /// made with [`new`](Self::new) does the same at [`with_auth_level`](Self::with_auth_level)`(AuthLevel::NONE)`.
+    pub fn unauthenticated(host: impl Into<String>) -> Self {
+        let host = host.into();
+        Self::with_settings(Settings {
+            spn: format!("host/{host}"),
+            host,
+            credentials: None,
+            auth_level: AuthLevel::NONE,
             network: default_network_client(),
             resolver_port: OBJECT_RESOLVER_PORT,
         })
@@ -143,7 +164,8 @@ impl DcomClient {
         self.rebuild(|s| s.spn = spn)
     }
 
-    /// The authentication level of every connection (by default `PKT_PRIVACY`). Call before activating.
+    /// The authentication level of every connection (by default `PKT_PRIVACY`; `NONE` binds without
+    /// authentication). Call before activating.
     #[must_use]
     pub fn with_auth_level(self, level: AuthLevel) -> Self {
         self.rebuild(|s| s.auth_level = level)

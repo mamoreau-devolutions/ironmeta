@@ -536,3 +536,136 @@ fn transfer_syntax_ids() {
     }
     assert_eq!(NdrSyntax::from_id(NdrSyntax::NDR64_UUID, 2), None);
 }
+
+ndr_struct! {
+    /// `[range(1, 4)] DWORD count; [size_is(count)] ...` with the array's maximum count also bounded.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct RangedRequest {
+        count: crate::Ranged<u32, 1, 4>,
+        names: Option<crate::Ranged<Vec<u16>, 0, 3>>,
+    }
+}
+
+#[test]
+fn range_checks() {
+    use crate::Ranged;
+    for syntax in BOTH {
+        let value = RangedRequest {
+            count: Ranged::new(2).unwrap(),
+            names: Some(Ranged::new(vec![1, 2, 3]).unwrap()),
+        };
+        let bytes = round_trip(syntax, &value);
+        // Out of range on the wire: count 9, then an array of 4.
+        let mut forged = bytes;
+        forged[0] = 9;
+        assert!(decode::<RangedRequest>(syntax, &forged).is_err());
+        let four = RangedRequest {
+            count: Ranged::new(2).unwrap(),
+            names: Some(Ranged(vec![1, 2, 3, 4])),
+        };
+        assert!(encode(syntax, &four).is_err(), "encoding checks the range too");
+        let unchecked: Vec<u8> = {
+            let mut e = NdrEncoder::new(syntax);
+            e.write_value(&2_u32).unwrap();
+            e.write_value(&Some(vec![1_u16, 2, 3, 4])).unwrap();
+            e.into_inner()
+        };
+        assert!(decode::<RangedRequest>(syntax, &unchecked).is_err());
+    }
+    assert!(Ranged::<i16, -5, 5>::new(-6).is_err());
+    assert_eq!(*Ranged::<i16, -5, 5>::new(-5).unwrap(), -5);
+}
+
+#[test]
+fn pipes() {
+    use crate::Pipe;
+    let pipe = Pipe::new(vec![vec![1_u16, 2, 3], vec![4]]);
+    // NDR: each chunk is its count (4 bytes) and elements; an empty chunk ends the pipe.
+    assert_eq!(
+        round_trip(NdrSyntax::Ndr20, &pipe),
+        [3, 0, 0, 0, 1, 0, 2, 0, 3, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]
+    );
+    // NDR64: 64-bit count, elements, negated count; the last chunk is two zeros.
+    let bytes = round_trip(NdrSyntax::Ndr64, &pipe);
+    let mut expected = vec![3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 3, 0, 0, 0];
+    expected.extend_from_slice(&(-3_i64).to_le_bytes());
+    expected.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
+    expected.extend_from_slice(&(-1_i64).to_le_bytes());
+    expected.extend_from_slice(&[0; 16]);
+    assert_eq!(bytes, expected);
+    // Chunk by chunk, after another parameter.
+    for syntax in BOTH {
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&7_u8).unwrap();
+        e.write_pipe_chunk(&[10_u32, 11]).unwrap();
+        e.write_pipe_end::<u32>().unwrap();
+        let bytes = e.into_inner();
+        let mut d = NdrDecoder::new(syntax, &bytes);
+        assert_eq!(d.read_value::<u8>().unwrap(), 7);
+        assert_eq!(d.read_pipe_chunk::<u32>().unwrap(), Some(vec![10, 11]));
+        assert_eq!(d.read_pipe_chunk::<u32>().unwrap(), None);
+        // A forged count: more elements than the input.
+        let mut forged = bytes;
+        forged[syntax.pointer_size()] = 0xFF;
+        let mut d = NdrDecoder::new(syntax, &forged);
+        d.read_value::<u8>().unwrap();
+        assert!(d.read_pipe_chunk::<u32>().is_err());
+    }
+    // NDR64: the trailing count must negate the leading one.
+    let mut forged = bytes;
+    forged[16] = 0xFE;
+    assert!(decode::<Pipe<u16>>(NdrSyntax::Ndr64, &forged).is_err());
+}
+
+ndr_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct Matrix {
+        tag: u8,
+        cells: crate::MultiConformantArray<u16, 2>,
+    }
+}
+
+#[test]
+fn multidimensional_arrays() {
+    use crate::{MultiConformantArray, MultiConformantVaryingArray};
+    let cells = MultiConformantArray::new([2, 3], vec![1, 2, 3, 4, 5, 6]).unwrap();
+    assert_eq!(cells.get([1, 0]), Some(&4));
+    assert_eq!(cells.get([0, 3]), None);
+    assert!(MultiConformantArray::new([2, 3], vec![1_u16]).is_none());
+    let matrix = Matrix { tag: 9, cells };
+    // Both maximum counts are hoisted in front of the structure.
+    assert_eq!(
+        round_trip(NdrSyntax::Ndr20, &matrix),
+        [2, 0, 0, 0, 3, 0, 0, 0, 9, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]
+    );
+    round_trip(NdrSyntax::Ndr64, &matrix);
+
+    let varying = MultiConformantVaryingArray {
+        max_counts: [3, 4],
+        offsets: [1, 0],
+        lengths: [2, 2],
+        items: vec![7_u32, 8, 9, 10],
+    };
+    assert_eq!(
+        round_trip(NdrSyntax::Ndr20, &varying),
+        [
+            3, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0, 9, 0, 0, 0,
+            10, 0, 0, 0
+        ]
+    );
+    round_trip(NdrSyntax::Ndr64, &varying);
+    let all: MultiConformantVaryingArray<u16, 2> = MultiConformantArray::new([1, 2], vec![5, 6]).unwrap().into();
+    round_trip(NdrSyntax::Ndr20, &all);
+    // A variance beyond its maximum count.
+    let too_long = MultiConformantVaryingArray {
+        lengths: [3, 2],
+        items: vec![0_u32; 6],
+        ..varying
+    };
+    assert!(encode(NdrSyntax::Ndr20, &too_long).is_err());
+    // A forged dimension that overflows the element count.
+    let mut e = NdrEncoder::new(NdrSyntax::Ndr64);
+    e.write_u64(u64::MAX);
+    e.write_u64(u64::MAX);
+    assert!(decode::<MultiConformantArray<u8, 2>>(NdrSyntax::Ndr64, &e.into_inner()).is_err());
+}

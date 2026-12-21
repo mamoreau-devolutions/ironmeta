@@ -3,6 +3,7 @@
 mod array;
 mod decoder;
 mod encoder;
+mod extra;
 mod macros;
 mod pointer;
 mod primitive;
@@ -12,6 +13,7 @@ mod types;
 pub use array::{ConformantVaryingArray, VaryingArray};
 pub use decoder::NdrDecoder;
 pub use encoder::NdrEncoder;
+pub use extra::{MultiConformantArray, MultiConformantVaryingArray, Pipe, RangeValue, Ranged};
 use ironmsrpc_core::Uuid;
 pub use ironmsrpc_core::{DecodeError, DecodeResult, EncodeError, EncodeResult};
 pub use pointer::{Full, Ref};

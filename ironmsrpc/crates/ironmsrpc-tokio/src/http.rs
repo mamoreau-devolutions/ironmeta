@@ -16,22 +16,30 @@
 //! - HTTP authentication to the proxy: Basic ([`ProxyOptions::authorization`]), NTLM or Negotiate
 //!   ([`ProxyOptions::auth`], a [`ProxyAuth`]).
 //!
-//! The transport acknowledges what it receives on the OUT channel (flow control). It does not recycle channels:
-//! a virtual connection lasts as long as the IN channel's content length (1 GiB) and the OUT channel's
-//! lifetime.
+//! The transport acknowledges what it receives on the OUT channel (flow control). Through a proxy reached with
+//! [`HttpTransport::connect_proxy`], it recycles channels ([MS-RPCH] 3.2.2.5.5 to 3.2.2.5.12): the IN channel
+//! when its content length is nearly used up, the OUT channel when the proxy asks. Opened on two given streams
+//! ([`HttpTransport::through_proxy`]) or straight to the server ([`HttpTransport::direct`]), it cannot open new
+//! connections, and a virtual connection lasts as long as its channels.
 
+use core::future::Future;
+use core::pin::Pin;
+use core::time::Duration;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use ironmsrpc_core::Uuid;
-use ironmsrpc_pdu::rts::{self, FlowControlAck, RtsPdu};
+use ironmsrpc_pdu::rts::{self, FlowControlAck, RtsCommand, RtsPdu};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 
 use crate::dcom::new_cid;
 pub use crate::http_auth::{HttpAcceptor, HttpAuthStep, HttpAuthenticator, ProxyAuth, ProxyAuthFactory};
-pub use crate::http_proxy::{ProxiedConnection, RpcProxyChannels};
+pub use crate::http_proxy::{
+    ChannelRecycling, ProxiedConnection, ProxyServerReader, ProxyServerTransport, ProxyServerWriter, RpcProxyChannels,
+};
 pub use crate::http_server::{HttpChannels, HttpServerReader, HttpServerTransport, HttpServerWriter, accept_v1};
 use crate::transport::{StreamTransport, TcpTransport, Transport, TransportReader, TransportWriter, read_pdu};
 use crate::{Error, Result};
@@ -52,12 +60,122 @@ const ECHO_BODY: [u8; 4] = [0xF8, 0xE8, 0x18, 0x08];
 /// Keep-alive interval asked of the inbound proxy, in milliseconds.
 const KEEPALIVE: u32 = 300_000;
 
+/// The smallest content length of an IN channel request ([MS-RPCH] 2.1.2.1.1).
+const MIN_CHANNEL_LIFETIME: u32 = 128 * 1024;
+/// What the IN channel keeps for the PDUs that close it (IN_R1/A5) and the acknowledgments sent meanwhile.
+const IN_RESERVE: u64 = 4096;
+/// How long a recycling step may wait for the proxy.
+const RECYCLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The IN channel, shared by the writer and the acknowledgments of the OUT channel.
+struct InChannel {
+    writer: BoxWrite,
+    /// What the IN channel request's content length still allows, through a proxy.
+    remaining: Option<u64>,
+}
+
+impl InChannel {
+    async fn write(&mut self, pdu: &[u8]) -> Result<()> {
+        if let Some(remaining) = &mut self.remaining {
+            let len = pdu.len() as u64;
+            if len > *remaining {
+                return Err(Error::protocol("the IN channel's content length is used up"));
+            }
+            *remaining -= len;
+        }
+        self.writer.write_all(pdu).await?;
+        self.writer.flush().await?;
+        Ok(())
+    }
+}
+
+type SharedIn = Arc<Mutex<InChannel>>;
+
 /// Where flow control acknowledgments of the OUT channel go.
-#[derive(Clone)]
-struct AckSink {
-    writer: Arc<Mutex<BoxWrite>>,
-    /// Through the IN channel to the outbound proxy, or straight to the server on the OUT connection.
-    through_in_channel: bool,
+enum AckSink {
+    /// Through the IN channel, to the outbound proxy.
+    InChannel(SharedIn),
+    /// Straight to the server, on the OUT connection.
+    OutConnection(BoxWrite),
+}
+
+/// A connection to the RPC proxy.
+pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> ProxyStream for T {}
+
+/// The future of [`ProxyConnector::connect`].
+pub type ProxyConnecting<'a> = Pin<Box<dyn Future<Output = io::Result<Box<dyn ProxyStream>>> + Send + 'a>>;
+
+/// Opens connections to the RPC proxy (TCP, or TLS for `https`): the two channels of the virtual connection,
+/// then one for each recycled channel.
+pub trait ProxyConnector: Send + Sync {
+    fn connect(&self) -> ProxyConnecting<'_>;
+}
+
+/// Plain TCP connections to the proxy (`http`).
+#[derive(Debug, Clone)]
+pub struct TcpProxyConnector {
+    pub host: String,
+    pub port: u16,
+}
+
+impl TcpProxyConnector {
+    pub fn new(host: impl Into<String>, port: u16) -> Self {
+        Self {
+            host: host.into(),
+            port,
+        }
+    }
+}
+
+impl ProxyConnector for TcpProxyConnector {
+    fn connect(&self) -> ProxyConnecting<'_> {
+        Box::pin(async move {
+            let stream = TcpStream::connect((self.host.as_str(), self.port)).await?;
+            stream.set_nodelay(true)?;
+            Ok(Box::new(stream) as Box<dyn ProxyStream>)
+        })
+    }
+}
+
+/// What the two halves of a virtual connection through a proxy share to recycle its channels.
+struct Recycler {
+    connector: Arc<dyn ProxyConnector>,
+    options: ProxyOptions,
+    connection: Uuid,
+    /// The writer's IN channel recycling, waiting for IN_R1/A4 or IN_R2/A4 on the OUT channel.
+    in_a4: StdMutex<Option<oneshot::Sender<()>>>,
+}
+
+impl Recycler {
+    /// Opens a connection to the proxy and authenticates it.
+    async fn open(&self, method: &str) -> Result<Box<dyn ProxyStream>> {
+        let mut stream = self.connector.connect().await?;
+        if let Some(auth) = &self.options.auth {
+            auth.authenticate(&mut stream, |a| self.options.echo(method, a)).await?;
+        }
+        Ok(stream)
+    }
+}
+
+/// Where the reader is in the recycling of the OUT channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutState {
+    /// Waiting for OUT_R1/A6 or OUT_R2/A6.
+    A6,
+    /// Waiting for OUT_R1/A10.
+    A10,
+    /// Waiting for OUT_R2/B3.
+    B3,
+}
+
+/// The successor OUT channel, while it is being set up.
+struct OutSuccessor {
+    cookie: Uuid,
+    read: BoxRead,
+    write: BoxWrite,
+    state: OutState,
 }
 
 /// RPC over HTTP v2: a virtual connection made of an IN and an OUT channel.
@@ -86,6 +204,9 @@ pub struct ProxyOptions {
     pub authorization: Option<String>,
     /// NTLM or Negotiate authentication of each connection to the proxy, before its channel request.
     pub auth: Option<ProxyAuth>,
+    /// The content length of IN channel requests: the IN channel is recycled when it is used up. 1 GiB by default,
+    /// as Windows clients; at least 128 KiB.
+    pub channel_lifetime: u32,
 }
 
 impl ProxyOptions {
@@ -97,6 +218,7 @@ impl ProxyOptions {
             path: String::from("/rpc/rpcproxy.dll"),
             authorization: None,
             auth: None,
+            channel_lifetime: CHANNEL_LIFETIME,
         }
     }
 
@@ -175,13 +297,36 @@ async fn read_http_response<R: AsyncRead + Unpin>(stream: &mut R) -> Result<()> 
 }
 
 impl HttpTransport {
-    /// RPC over HTTP v2 through an RPC proxy, on two connections to it (`in_channel` and `out_channel`).
+    /// RPC over HTTP v2 through an RPC proxy, on two connections to it (`in_channel` and `out_channel`). The
+    /// channels are not recycled: use [`connect_proxy`](Self::connect_proxy) for virtual connections that outlive
+    /// them.
     pub async fn through_proxy<I, O>(in_channel: I, out_channel: O, options: &ProxyOptions) -> Result<Self>
     where
         I: AsyncRead + AsyncWrite + Send + Unpin + 'static,
         O: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        let (mut in_channel, mut out_channel) = (in_channel, out_channel);
+        Self::open_through_proxy(Box::new(in_channel), Box::new(out_channel), options, None).await
+    }
+
+    /// RPC over HTTP v2 through an RPC proxy, on connections from `connector`: two for the virtual connection,
+    /// and one for each channel it recycles. Reading must go on while writing (as [`RpcClient`](crate::RpcClient)
+    /// does): the recycling of the IN channel waits for the proxy's answer on the OUT channel.
+    pub async fn connect_proxy(connector: Arc<dyn ProxyConnector>, options: &ProxyOptions) -> Result<Self> {
+        let out_channel = connector.connect().await?;
+        let in_channel = connector.connect().await?;
+        Self::open_through_proxy(in_channel, out_channel, options, Some(connector)).await
+    }
+
+    async fn open_through_proxy(
+        mut in_channel: Box<dyn ProxyStream>,
+        mut out_channel: Box<dyn ProxyStream>,
+        options: &ProxyOptions,
+        connector: Option<Arc<dyn ProxyConnector>>,
+    ) -> Result<Self> {
+        let lifetime = options.channel_lifetime;
+        if lifetime < MIN_CHANNEL_LIFETIME {
+            return Err(Error::protocol("the IN channel lifetime is below 128 KiB"));
+        }
         if let Some(auth) = &options.auth {
             auth.authenticate(&mut out_channel, |a| options.echo("RPC_OUT_DATA", a))
                 .await?;
@@ -198,10 +343,9 @@ impl HttpTransport {
         out_request.extend_from_slice(&RtsPdu::conn_a1(connection, out_cookie, RECEIVE_WINDOW).encode());
         out_write.write_all(&out_request).await?;
         out_write.flush().await?;
-        let mut in_request = options.request("RPC_IN_DATA", CHANNEL_LIFETIME);
-        in_request.extend_from_slice(
-            &RtsPdu::conn_b1(connection, in_cookie, CHANNEL_LIFETIME, KEEPALIVE, new_cid()).encode(),
-        );
+        let b1 = RtsPdu::conn_b1(connection, in_cookie, lifetime, KEEPALIVE, new_cid()).encode();
+        let mut in_request = options.request("RPC_IN_DATA", lifetime);
+        in_request.extend_from_slice(&b1);
         in_write.write_all(&in_request).await?;
         in_write.flush().await?;
 
@@ -213,19 +357,36 @@ impl HttpTransport {
         }
         // The proxy answers the IN channel only on errors: drain it so that it does not fill up.
         tokio::spawn(drain(Box::new(in_read)));
-        let in_writer: Arc<Mutex<BoxWrite>> = Arc::new(Mutex::new(Box::new(in_write)));
         // The OUT channel's request body is complete: nothing else is written on it.
         drop(out_write);
-        Ok(Self::assemble(
-            Box::new(out_read),
-            Arc::clone(&in_writer),
-            AckSink {
-                writer: in_writer,
-                through_in_channel: true,
+        let in_channel = Arc::new(Mutex::new(InChannel {
+            writer: Box::new(in_write),
+            remaining: Some(u64::from(lifetime) - b1.len() as u64),
+        }));
+        let recycler = connector.map(|connector| {
+            Arc::new(Recycler {
+                connector,
+                options: options.clone(),
+                connection,
+                in_a4: StdMutex::new(None),
+            })
+        });
+        Ok(Self {
+            reader: HttpReader {
+                out: Box::new(out_read),
+                acks: AckSink::InChannel(Arc::clone(&in_channel)),
+                out_cookie,
+                received: 0,
+                unacknowledged: 0,
+                recycler: recycler.clone(),
+                successor: None,
             },
-            out_cookie,
-            Some(u64::from(CHANNEL_LIFETIME) - 128),
-        ))
+            writer: HttpWriter {
+                in_channel,
+                in_cookie,
+                recycler,
+            },
+        })
     }
 
     /// RPC over HTTP v2 directly to the server's `ncacn_http` endpoint, such as port 593.
@@ -269,38 +430,25 @@ impl HttpTransport {
         }
         // The server answers CONN/B2 with CONN/B3 on the IN connection, then acknowledges what it receives.
         tokio::spawn(drain(Box::new(in_read)));
-        Ok(Self::assemble(
-            Box::new(out_read),
-            Arc::new(Mutex::new(Box::new(in_write))),
-            AckSink {
-                writer: Arc::new(Mutex::new(Box::new(out_write))),
-                through_in_channel: false,
-            },
-            out_cookie,
-            None,
-        ))
-    }
-
-    fn assemble(
-        out: BoxRead,
-        in_writer: Arc<Mutex<BoxWrite>>,
-        acks: AckSink,
-        out_cookie: Uuid,
-        in_budget: Option<u64>,
-    ) -> Self {
-        Self {
+        Ok(Self {
             reader: HttpReader {
-                out,
-                acks,
+                out: Box::new(out_read),
+                acks: AckSink::OutConnection(Box::new(out_write)),
                 out_cookie,
                 received: 0,
                 unacknowledged: 0,
+                recycler: None,
+                successor: None,
             },
             writer: HttpWriter {
-                in_channel: in_writer,
-                remaining: in_budget,
+                in_channel: Arc::new(Mutex::new(InChannel {
+                    writer: Box::new(in_write),
+                    remaining: None,
+                })),
+                in_cookie,
+                recycler: None,
             },
-        }
+        })
     }
 }
 
@@ -321,21 +469,25 @@ pub struct HttpReader {
     out_cookie: Uuid,
     received: u32,
     unacknowledged: u32,
+    recycler: Option<Arc<Recycler>>,
+    /// The successor OUT channel, during its recycling.
+    successor: Option<OutSuccessor>,
 }
 
 impl core::fmt::Debug for HttpReader {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("HttpReader")
             .field("received", &self.received)
+            .field("recycling", &self.successor.as_ref().map(|s| s.state))
             .finish_non_exhaustive()
     }
 }
 
 /// The IN channel.
 pub struct HttpWriter {
-    in_channel: Arc<Mutex<BoxWrite>>,
-    /// What the IN channel request's content length still allows, through a proxy.
-    remaining: Option<u64>,
+    in_channel: SharedIn,
+    in_cookie: Uuid,
+    recycler: Option<Arc<Recycler>>,
 }
 
 impl core::fmt::Debug for HttpWriter {
@@ -353,6 +505,37 @@ impl Transport for HttpTransport {
     }
 }
 
+/// The RTS PDUs of channel recycling the client receives on the OUT channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recycling {
+    /// OUT_R1/A2 or OUT_R2/A2: the proxy recycles the OUT channel.
+    OutA2,
+    OutR1A6,
+    OutR1A10,
+    OutR2A6,
+    OutR2B3,
+    /// IN_R1/A4 or IN_R2/A4: the proxy took the successor IN channel.
+    InA4,
+}
+
+impl Recycling {
+    fn of(rts: &RtsPdu) -> Option<Self> {
+        let to_client =
+            matches!(rts.commands.first(), Some(RtsCommand::Destination(d)) if *d == rts::destination::CLIENT);
+        let ance = rts.commands.contains(&RtsCommand::Ance);
+        let count = rts.commands.len();
+        Some(match rts.flags {
+            rts::flags::RECYCLE_CHANNEL if to_client => Self::OutA2,
+            rts::flags::OUT_CHANNEL if to_client => Self::OutR1A6,
+            rts::flags::NONE if to_client && ance => Self::OutR2A6,
+            rts::flags::NONE if to_client && (count == 1 || count == 4) => Self::InA4,
+            rts::flags::NONE if ance && count == 1 => Self::OutR1A10,
+            rts::flags::EOF if ance && count == 1 => Self::OutR2B3,
+            _ => return None,
+        })
+    }
+}
+
 impl HttpReader {
     /// Acknowledges the data received once half of the window is used ([MS-RPCH] 3.2.1.1.5.1.2).
     async fn acknowledge(&mut self, len: u32) -> Result<()> {
@@ -367,18 +550,120 @@ impl HttpReader {
             available_window: RECEIVE_WINDOW,
             channel_cookie: self.out_cookie,
         };
-        let pdu = if self.acks.through_in_channel {
-            RtsPdu::flow_control_ack_to(rts::destination::OUT_PROXY, ack)
-        } else {
-            RtsPdu::flow_control_ack(ack)
-        };
         tracing::debug!(
             bytes_received = self.received,
             "flow control acknowledgment of the OUT channel"
         );
-        let mut writer = self.acks.writer.lock().await;
-        writer.write_all(&pdu.encode()).await?;
-        writer.flush().await?;
+        match &mut self.acks {
+            AckSink::InChannel(in_channel) => {
+                let pdu = RtsPdu::flow_control_ack_to(rts::destination::OUT_PROXY, ack).encode();
+                in_channel.lock().await.write(&pdu).await
+            }
+            AckSink::OutConnection(writer) => {
+                writer.write_all(&RtsPdu::flow_control_ack(ack).encode()).await?;
+                writer.flush().await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Sends an RTS PDU to the server through the IN channel.
+    async fn send_in(&mut self, pdu: &RtsPdu) -> Result<()> {
+        match &mut self.acks {
+            AckSink::InChannel(in_channel) => in_channel.lock().await.write(&pdu.encode()).await,
+            AckSink::OutConnection(_) => Err(Error::protocol("channel recycling on a direct virtual connection")),
+        }
+    }
+
+    fn successor(&mut self, expected: OutState, what: &str) -> Result<&mut OutSuccessor> {
+        match &mut self.successor {
+            Some(successor) if successor.state == expected => Ok(successor),
+            _ => Err(Error::protocol(format!(
+                "{what} out of the OUT channel recycling sequence"
+            ))),
+        }
+    }
+
+    async fn recycle(&mut self, step: Recycling) -> Result<()> {
+        match step {
+            Recycling::InA4 => {
+                let waiting = self
+                    .recycler
+                    .as_ref()
+                    .and_then(|r| r.in_a4.lock().unwrap_or_else(PoisonError::into_inner).take());
+                let Some(waiting) = waiting else {
+                    return Err(Error::protocol("IN_R1/A4 without an IN channel recycling"));
+                };
+                let _ = waiting.send(());
+            }
+            Recycling::OutA2 => {
+                let Some(recycler) = self.recycler.clone() else {
+                    return Err(Error::protocol(
+                        "the proxy recycles the OUT channel, which takes a virtual connection opened with connect_proxy",
+                    ));
+                };
+                if self.successor.is_some() {
+                    return Err(Error::protocol("OUT_R1/A2 during an OUT channel recycling"));
+                }
+                // OUT_R1/A3 on a new OUT channel request, whose body is OUT_R1/A3 then OUT_R1/A11 (or OUT_R2/C1).
+                let cookie = new_cid();
+                let stream = recycler.open("RPC_OUT_DATA").await?;
+                let (read, mut write) = tokio::io::split(stream);
+                let a3 = RtsPdu::out_r1_a3(recycler.connection, self.out_cookie, cookie, RECEIVE_WINDOW).encode();
+                let length = a3.len() + RtsPdu::out_r1_a10().encode().len();
+                let mut request = recycler
+                    .options
+                    .request("RPC_OUT_DATA", u32::try_from(length).unwrap_or(u32::MAX));
+                request.extend_from_slice(&a3);
+                write.write_all(&request).await?;
+                write.flush().await?;
+                tracing::debug!(%cookie, "recycling the OUT channel");
+                self.successor = Some(OutSuccessor {
+                    cookie,
+                    read: Box::new(read),
+                    write: Box::new(write),
+                    state: OutState::A6,
+                });
+            }
+            Recycling::OutR1A6 => {
+                let cookie = self.successor(OutState::A6, "OUT_R1/A6")?.cookie;
+                self.send_in(&RtsPdu::out_r1_a7(cookie)).await?;
+                self.successor(OutState::A6, "OUT_R1/A6")?.state = OutState::A10;
+            }
+            Recycling::OutR2A6 => {
+                let cookie = self.successor(OutState::A6, "OUT_R2/A6")?.cookie;
+                self.send_in(&RtsPdu::out_r2_a7(cookie)).await?;
+                let successor = self.successor(OutState::A6, "OUT_R2/A6")?;
+                successor.write.write_all(&RtsPdu::out_r2_c1().encode()).await?;
+                successor.write.flush().await?;
+                successor.state = OutState::B3;
+            }
+            Recycling::OutR1A10 => {
+                let successor = self.successor(OutState::A10, "OUT_R1/A10")?;
+                successor.write.write_all(&RtsPdu::out_r1_a10().encode()).await?;
+                successor.write.flush().await?;
+                self.switch_out().await?;
+            }
+            Recycling::OutR2B3 => {
+                self.successor(OutState::B3, "OUT_R2/B3")?;
+                self.switch_out().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the successor OUT channel the OUT channel, and closes the predecessor.
+    async fn switch_out(&mut self) -> Result<()> {
+        let Some(mut successor) = self.successor.take() else {
+            return Err(Error::protocol("no successor OUT channel"));
+        };
+        read_http_response(&mut successor.read).await?;
+        // Both halves of the predecessor are dropped: its connection closes.
+        self.out = successor.read;
+        self.out_cookie = successor.cookie;
+        self.received = 0;
+        self.unacknowledged = 0;
+        tracing::debug!(cookie = %self.out_cookie, "OUT channel recycled");
         Ok(())
     }
 }
@@ -392,36 +677,66 @@ impl TransportReader for HttpReader {
                 return Ok(pdu);
             }
             let rts = RtsPdu::decode(&pdu)?;
-            // OUT channel recycling (OUT_R1/A2 and the rest) is not implemented.
-            if rts.flags & rts::flags::RECYCLE_CHANNEL != 0 {
-                return Err(Error::protocol(
-                    "the server recycles the OUT channel, which is not supported",
-                ));
+            match Recycling::of(&rts) {
+                Some(step) => {
+                    tracing::trace!(?step, "channel recycling");
+                    self.recycle(step).await?;
+                }
+                None if rts.flags & rts::flags::RECYCLE_CHANNEL != 0 => {
+                    return Err(Error::protocol(format!("an unexpected recycling RTS PDU: {rts:?}")));
+                }
+                None => tracing::trace!(?rts, "RTS PDU on the OUT channel"),
             }
-            tracing::trace!(?rts, "RTS PDU on the OUT channel");
         }
+    }
+}
+
+impl HttpWriter {
+    /// Recycles the IN channel ([MS-RPCH] 3.2.2.5.12, 3.2.2.5.5): IN_R1/A1 on a new IN channel request, then,
+    /// once the proxy answers IN_R1/A4 on the OUT channel, IN_R1/A5 as the last PDU of the predecessor.
+    async fn recycle_in(&mut self, recycler: &Recycler) -> Result<()> {
+        let successor = new_cid();
+        let stream = recycler.open("RPC_IN_DATA").await?;
+        let (read, mut write) = tokio::io::split(stream);
+        let lifetime = recycler.options.channel_lifetime;
+        let a1 = RtsPdu::in_r1_a1(recycler.connection, self.in_cookie, successor).encode();
+        let mut request = recycler.options.request("RPC_IN_DATA", lifetime);
+        request.extend_from_slice(&a1);
+        let (answered, answer) = oneshot::channel();
+        *recycler.in_a4.lock().unwrap_or_else(PoisonError::into_inner) = Some(answered);
+        tracing::debug!(%successor, "recycling the IN channel");
+        write.write_all(&request).await?;
+        write.flush().await?;
+        tokio::spawn(drain(Box::new(read)));
+        tokio::time::timeout(RECYCLE_TIMEOUT, answer)
+            .await
+            .map_err(|_| Error::protocol("the proxy did not answer the IN channel recycling"))?
+            .map_err(|_| Error::protocol("the OUT channel ended during the IN channel recycling"))?;
+        let mut in_channel = self.in_channel.lock().await;
+        in_channel.write(&RtsPdu::in_r1_a5(successor).encode()).await?;
+        // The predecessor's connection closes once the proxy closes it (its reading half is drained).
+        in_channel.writer = Box::new(write);
+        in_channel.remaining = Some(u64::from(lifetime) - a1.len() as u64);
+        drop(in_channel);
+        self.in_cookie = successor;
+        tracing::debug!(%successor, "IN channel recycled");
+        Ok(())
     }
 }
 
 impl TransportWriter for HttpWriter {
     async fn send(&mut self, pdu: &[u8]) -> Result<()> {
-        if let Some(remaining) = &mut self.remaining {
-            let len = pdu.len() as u64;
-            if len > *remaining {
-                return Err(Error::protocol(
-                    "the IN channel is used up (channel recycling is not supported)",
-                ));
+        if let Some(recycler) = self.recycler.clone() {
+            let remaining = self.in_channel.lock().await.remaining.unwrap_or(u64::MAX);
+            if (pdu.len() as u64).saturating_add(IN_RESERVE) > remaining {
+                self.recycle_in(&recycler).await?;
             }
-            *remaining -= len;
         }
-        let mut in_channel = self.in_channel.lock().await;
-        in_channel.write_all(pdu).await?;
-        in_channel.flush().await?;
-        Ok(())
+        self.in_channel.lock().await.write(pdu).await
     }
 
     async fn close(self) -> Result<()> {
-        Ok(self.in_channel.lock().await.shutdown().await?)
+        Ok(self.in_channel.lock().await.writer.shutdown().await?)
     }
 }
 

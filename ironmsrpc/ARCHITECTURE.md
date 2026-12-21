@@ -153,6 +153,18 @@ only speaks TCP and UDP.
   read for a moment before it is closed, so that the unread request body does not reset the response away.
   The test server serves these connections itself (`Server::spawn_local_rpc_proxy`); a real proxy relays them
   (`ironmsrpc-proxy`) to the server's `ncacn_http` endpoint, after checking the server the client asked for.
+- Channel recycling ([MS-RPCH] 3.2.2.5.5 to 3.2.2.5.12), through a proxy reached with `connect_proxy`, whose
+  `ProxyConnector` opens the successor connections (authenticated as the first ones). The IN channel and its
+  remaining content length sit behind one lock, shared by the writer and the reader's acknowledgments; the
+  writer recycles it when a PDU would leave less than 4 KiB: IN_R1/A1 on a new `RPC_IN_DATA` request, then it
+  waits for IN_R1/A4 or IN_R2/A4, which the reader receives on the OUT channel and passes on, sends IN_R1/A5
+  as the predecessor's last PDU and swaps the successor in. The reader recycles the OUT channel when the proxy
+  sends OUT_R1/A2: OUT_R1/A3 on a new `RPC_OUT_DATA` request (content length 120: A3, then A11 or C1), then
+  OUT_R1/A6 (A7 through the IN channel), A10 (A11 on the successor) and the switch, or OUT_R2/A6 (A7, C1) and
+  B3. On the switch it reads the successor's HTTP response and restarts its flow control count under the new
+  cookie. `RpcProxyChannels` takes successor channels by connection cookie (of the same user) and hands them
+  to the live virtual connection; with `with_out_channel_lifetime` it recycles OUT channels itself, in either
+  form (`ChannelRecycling`), which is how OUT recycling is tested.
 - `dcom::DcomClient` activates on the object resolver (`RemoteCreateInstance`, or `RemoteActivation` with
   `activate_legacy`), connects to the exporter that the activation names and
   binds `IRemUnknown2` with the object's interface (NDR20). `ComObject` makes ORPC calls on its IPID,

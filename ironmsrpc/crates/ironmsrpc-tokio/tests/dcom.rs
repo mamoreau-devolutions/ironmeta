@@ -278,3 +278,43 @@ async fn objects_that_return_objects() {
     login.release().await.unwrap();
     assert_eq!(server.live_objects(), 0);
 }
+
+/// A server that does not authenticate: the client activates, calls and releases without authentication, both
+/// as `DcomClient::unauthenticated` and with credentials at `AuthLevel::NONE`.
+#[tokio::test(flavor = "multi_thread")]
+async fn unauthenticated_client() {
+    let server = DcomServer::new_cyclic(vec![IID_ICOUNTER, IID_IADDER], |server| {
+        let server = std::sync::Weak::clone(server);
+        vec![ComClass::new(CLSID_LOGIN, vec![IID_ILOGIN], move || {
+            Arc::new(Login(std::sync::Weak::clone(&server)))
+        })]
+    });
+    let (address, _task) = Server::new(Services::new(server.services()), ConnectionConfig::new(Vec::new()))
+        .spawn_local()
+        .await
+        .unwrap();
+    server.set_endpoint("testserver", address.port());
+    let clients = [
+        DcomClient::unauthenticated("127.0.0.1"),
+        DcomClient::new("127.0.0.1", Credentials::new("EXAMPLE\\alice", "unused"))
+            .with_auth_level(ironmsrpc_pdu::AuthLevel::NONE),
+    ];
+    for dcom in clients {
+        let dcom = dcom.with_resolver_port(address.port());
+        let login = dcom.activate(CLSID_LOGIN, IID_ILOGIN).await.expect("activation");
+        let stub = login.call(OPNUM_LOGIN, &login_stub(7)).await.unwrap();
+        let mut response = OrpcResponse::decode(&stub).unwrap();
+        let pointer: Option<MInterfacePointer> = response.decoder.read_value().unwrap();
+        assert_eq!(response.decoder.read_value::<u32>().unwrap(), 0);
+        let counter = login
+            .unmarshal(&pointer.unwrap().objref().unwrap())
+            .await
+            .expect("the new object");
+        let no_params = orpc_request(&orpc_this(), |_| Ok(())).unwrap();
+        let next = counter.call(OPNUM_NEXT, &no_params).await.unwrap();
+        let mut response = OrpcResponse::decode(&next).unwrap();
+        assert_eq!(response.decoder.read_value::<u32>().unwrap(), 7);
+        drop(counter);
+        drop(login);
+    }
+}

@@ -320,11 +320,15 @@ async fn rpc_over_http() {
 }
 
 /// RPC over HTTP v2 through an RPC proxy (IIS): the proxy authenticates each channel's connection with NTLM or
-/// Negotiate over HTTP, then the bind authenticates to the server, sealed.
+/// Negotiate over HTTP, then the bind authenticates to the server, sealed. The first virtual connection opens on
+/// two given connections; the others, with IN channels of the smallest content length (128 KiB), recycle their
+/// IN channel several times.
 #[tokio::test(flavor = "multi_thread")]
 async fn through_an_rpc_proxy() {
     use ironmsrpc_connector::AuthPackage;
-    use ironmsrpc_tokio::http::{HttpTransport, ProxyAuth, ProxyOptions};
+    use std::sync::Arc;
+
+    use ironmsrpc_tokio::http::{HttpTransport, ProxyAuth, ProxyOptions, TcpProxyConnector};
 
     let Some(server) = server() else { return };
     let Some((user, password)) = user() else { return };
@@ -337,7 +341,7 @@ async fn through_an_rpc_proxy() {
     if kdc.is_some() {
         cases = vec![AuthPackage::Kerberos];
     }
-    for package in cases {
+    for (round, package) in cases.into_iter().enumerate() {
         let mut credentials = Credentials::new(user.clone(), password.clone());
         credentials.package = package;
         if let Some(kdc) = &kdc {
@@ -349,21 +353,30 @@ async fn through_an_rpc_proxy() {
             format!("HTTP/{proxy}"),
             ironmsrpc_tokio::default_network_client(),
         ));
-        let in_channel = tokio::net::TcpStream::connect((proxy.as_str(), 80)).await.unwrap();
-        let out_channel = tokio::net::TcpStream::connect((proxy.as_str(), 80)).await.unwrap();
-        let transport = HttpTransport::through_proxy(in_channel, out_channel, &options)
-            .await
-            .unwrap_or_else(|e| panic!("virtual connection through the proxy ({package:?}): {e}"));
+        let recycling = round > 0 || kdc.is_some();
+        let transport = if recycling {
+            options.channel_lifetime = 128 * 1024;
+            HttpTransport::connect_proxy(Arc::new(TcpProxyConnector::new(proxy.clone(), 80)), &options).await
+        } else {
+            let in_channel = tokio::net::TcpStream::connect((proxy.as_str(), 80)).await.unwrap();
+            let out_channel = tokio::net::TcpStream::connect((proxy.as_str(), 80)).await.unwrap();
+            HttpTransport::through_proxy(in_channel, out_channel, &options).await
+        }
+        .unwrap_or_else(|e| panic!("virtual connection through the proxy ({package:?}): {e}"));
         let mut config = BindConfig::new(vec![epm::EPM]);
         config.auth_level = ironmsrpc_pdu::AuthLevel::PKT_PRIVACY;
         let binder = ironmsrpc_tokio::sspi_binder(config, &credentials, &format!("host/{server}")).unwrap();
         let rpc = RpcClient::bind(transport, binder)
             .await
             .expect("authenticated bind through the proxy");
-        // Enough calls for flow control acknowledgments to the outbound proxy.
+        // Enough calls for flow control acknowledgments to the outbound proxy and, with recycling, for several
+        // IN channels.
         let port = epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map");
-        for _ in 0..300 {
-            assert_eq!(epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map"), port);
+        for i in 0..if recycling { 2000 } else { 300 } {
+            let mapped = epm::map_tcp_with(&rpc, DRSUAPI)
+                .await
+                .unwrap_or_else(|e| panic!("ept_map {i} ({package:?}): {e}"));
+            assert_eq!(mapped, port);
         }
         rpc.close().await.unwrap();
     }

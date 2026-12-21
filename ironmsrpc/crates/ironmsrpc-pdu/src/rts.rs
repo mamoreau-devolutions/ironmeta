@@ -340,6 +340,125 @@ impl RtsPdu {
         )
     }
 
+    /// IN_R1/A1 (identical to IN_R2/A1): client to inbound proxy, on the successor IN channel.
+    pub fn in_r1_a1(connection: Uuid, predecessor: Uuid, successor: Uuid) -> Self {
+        Self::new(
+            flags::RECYCLE_CHANNEL,
+            vec![
+                RtsCommand::Version(RTS_VERSION),
+                RtsCommand::Cookie(connection),
+                RtsCommand::Cookie(predecessor),
+                RtsCommand::Cookie(successor),
+            ],
+        )
+    }
+
+    /// IN_R1/A4: outbound proxy to client, on the OUT channel, when a new inbound proxy took the IN channel.
+    pub fn in_r1_a4(version: u32, receive_window: u32, connection_timeout: u32) -> Self {
+        Self::new(
+            flags::NONE,
+            vec![
+                RtsCommand::Destination(destination::CLIENT),
+                RtsCommand::Version(version),
+                RtsCommand::ReceiveWindowSize(receive_window),
+                RtsCommand::ConnectionTimeout(connection_timeout),
+            ],
+        )
+    }
+
+    /// IN_R2/A4: outbound proxy to client, on the OUT channel, when the same inbound proxy took the IN channel.
+    pub fn in_r2_a4() -> Self {
+        Self::new(flags::NONE, vec![RtsCommand::Destination(destination::CLIENT)])
+    }
+
+    /// IN_R1/A5 (identical to IN_R2/A5): client to inbound proxy, on the predecessor IN channel, its last PDU.
+    pub fn in_r1_a5(successor: Uuid) -> Self {
+        Self::new(flags::NONE, vec![RtsCommand::Cookie(successor)])
+    }
+
+    /// OUT_R1/A2 (identical to OUT_R2/A2): outbound proxy to client, on the OUT channel, to recycle it.
+    pub fn out_r1_a2() -> Self {
+        Self::new(
+            flags::RECYCLE_CHANNEL,
+            vec![RtsCommand::Destination(destination::CLIENT)],
+        )
+    }
+
+    /// OUT_R1/A3 (identical to OUT_R2/A3): client to outbound proxy, on the successor OUT channel.
+    pub fn out_r1_a3(connection: Uuid, predecessor: Uuid, successor: Uuid, receive_window: u32) -> Self {
+        Self::new(
+            flags::RECYCLE_CHANNEL,
+            vec![
+                RtsCommand::Version(RTS_VERSION),
+                RtsCommand::Cookie(connection),
+                RtsCommand::Cookie(predecessor),
+                RtsCommand::Cookie(successor),
+                RtsCommand::ReceiveWindowSize(receive_window),
+            ],
+        )
+    }
+
+    /// OUT_R1/A6: predecessor outbound proxy to client, when a new outbound proxy took the OUT channel.
+    pub fn out_r1_a6(version: u32, connection_timeout: u32) -> Self {
+        Self::new(
+            flags::OUT_CHANNEL,
+            vec![
+                RtsCommand::Destination(destination::CLIENT),
+                RtsCommand::Version(version),
+                RtsCommand::ConnectionTimeout(connection_timeout),
+            ],
+        )
+    }
+
+    /// OUT_R1/A7: client to server, on the IN channel.
+    pub fn out_r1_a7(successor: Uuid) -> Self {
+        Self::new(
+            flags::OUT_CHANNEL,
+            vec![
+                RtsCommand::Destination(destination::SERVER),
+                RtsCommand::Cookie(successor),
+            ],
+        )
+    }
+
+    /// OUT_R1/A10: predecessor outbound proxy to client; OUT_R1/A11: client to successor outbound proxy. The
+    /// successor OUT channel is established.
+    pub fn out_r1_a10() -> Self {
+        Self::new(flags::NONE, vec![RtsCommand::Ance])
+    }
+
+    /// OUT_R2/A6: outbound proxy to client, on the predecessor OUT channel, when the same proxy took the OUT
+    /// channel.
+    pub fn out_r2_a6() -> Self {
+        Self::new(
+            flags::NONE,
+            vec![RtsCommand::Destination(destination::CLIENT), RtsCommand::Ance],
+        )
+    }
+
+    /// OUT_R2/A7: client to server, on the IN channel.
+    pub fn out_r2_a7(successor: Uuid) -> Self {
+        Self::new(
+            flags::OUT_CHANNEL,
+            vec![
+                RtsCommand::Destination(destination::SERVER),
+                RtsCommand::Cookie(successor),
+                RtsCommand::Version(RTS_VERSION),
+            ],
+        )
+    }
+
+    /// OUT_R2/B3: outbound proxy to client, the last PDU of the predecessor OUT channel.
+    pub fn out_r2_b3() -> Self {
+        Self::new(flags::EOF, vec![RtsCommand::Ance])
+    }
+
+    /// OUT_R2/C1: client to outbound proxy, on the successor OUT channel, filling its request body (as long as
+    /// OUT_R1/A11).
+    pub fn out_r2_c1() -> Self {
+        Self::new(flags::PING, vec![RtsCommand::Empty])
+    }
+
     /// FlowControlAck: to the sender of the acknowledged traffic.
     pub fn flow_control_ack(ack: FlowControlAck) -> Self {
         Self::new(flags::OTHER_CMD, vec![RtsCommand::FlowControlAck(ack)])

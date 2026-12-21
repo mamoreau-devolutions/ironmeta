@@ -8,7 +8,7 @@
 //! - A varying array `[length_is(n)] T a[N]` is a [`VaryingArray<T, N>`]: offset, actual count, elements.
 //!
 //! Elements are marshaled inline one after the other; the referents of their embedded pointers follow the last
-//! element. Multidimensional conformant arrays are not supported.
+//! element. Multidimensional arrays are in `extra`.
 
 use crate::{
     DecodeError, DecodeResult, EncodeError, EncodeResult, NdrDecode, NdrDecoder, NdrEncode, NdrEncoder, NdrSyntax,

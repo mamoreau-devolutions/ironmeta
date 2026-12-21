@@ -8,20 +8,25 @@
 //! [`HttpTransport::direct`](crate::http::HttpTransport::direct) and the relay of ironmsrpc-proxy, filtering
 //! them on the way.
 //!
-//! The proxy does not recycle channels; a virtual connection lasts as long as the client's IN channel
-//! (its content length) and OUT channel.
+//! Channels are recycled ([MS-RPCH] 3.2.3.5.5 to 3.2.4.5.12, the proxy and the server in one): the client's
+//! successor IN channels are taken (IN_R1/A1, answered with IN_R1/A4 or IN_R2/A4 on the OUT channel, and read
+//! after the predecessor's IN_R1/A5), and, with [`RpcProxyChannels::with_out_channel_lifetime`], the OUT channel
+//! is recycled after a number of bytes, as a proxy whose response content length is used up (OUT_R1 or OUT_R2,
+//! after [`ChannelRecycling`]).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::rts::{self, RtsCommand, RtsPdu};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::http_auth::{HttpAcceptor, HttpAuthenticator, HttpHead, base64};
-use crate::http_server::{BoxRead, BoxWrite, HttpServerTransport, drain};
-use crate::transport::read_pdu;
+use crate::http_server::{BoxRead, BoxWrite, drain};
+use crate::transport::{Transport, TransportReader, TransportWriter, read_pdu};
 use crate::{Error, Result};
 
 /// How long a request (its header and first RTS PDU) may take.
@@ -43,11 +48,23 @@ const RECEIVE_WINDOW: u32 = 0x1_0000;
 /// The connection time-out the proxy announces, in milliseconds.
 const CONNECTION_TIMEOUT: u32 = 120_000;
 
+/// How long a recycling step may wait for the client.
+const RECYCLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How the proxy recycles channels: as the same proxy (IN_R2, OUT_R2), or as if the successor channel had gone
+/// to another proxy (IN_R1, OUT_R1). Clients handle both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ChannelRecycling {
+    #[default]
+    SameProxy,
+    OtherProxy,
+}
+
 /// A virtual connection a client opened through the proxy.
 #[derive(Debug)]
 pub struct ProxiedConnection {
     /// The client's PDUs: read from the IN channel, written to the OUT channel.
-    pub transport: HttpServerTransport,
+    pub transport: ProxyServerTransport,
     /// The server and port of the request URL (`/rpc/rpcproxy.dll?server:593`).
     pub server: String,
     pub port: u16,
@@ -64,11 +81,54 @@ struct Half {
     user: Option<String>,
 }
 
+/// A successor channel of a virtual connection, handed to its transport.
+struct Successor {
+    reader: BoxRead,
+    writer: BoxWrite,
+    cookie: Uuid,
+}
+
+/// The OUT channel as the proxy writes it.
+struct OutChannel {
+    writer: BoxWrite,
+    sent: u64,
+}
+
+impl OutChannel {
+    async fn write(&mut self, pdu: &[u8]) -> Result<()> {
+        self.writer.write_all(pdu).await?;
+        self.writer.flush().await?;
+        self.sent += pdu.len() as u64;
+        Ok(())
+    }
+}
+
+/// An open virtual connection, for its successor channels.
+struct Live {
+    user: Option<String>,
+    out: Arc<AsyncMutex<OutChannel>>,
+    in_successors: mpsc::UnboundedSender<Successor>,
+    out_successors: mpsc::UnboundedSender<Successor>,
+}
+
+type LiveMap = Arc<Mutex<HashMap<Uuid, Live>>>;
+
 /// Pairs the channels of the virtual connections clients open through the proxy.
 #[derive(Clone, Default)]
 pub struct RpcProxyChannels {
     pending: Arc<Mutex<HashMap<Uuid, Half>>>,
+    live: LiveMap,
     authenticator: Option<Arc<dyn HttpAuthenticator>>,
+    recycling: ChannelRecycling,
+    out_lifetime: Option<u64>,
+    stats: Arc<RecyclingStats>,
+}
+
+/// Channels recycled through a proxy.
+#[derive(Debug, Default)]
+struct RecyclingStats {
+    in_channels: AtomicU64,
+    out_channels: AtomicU64,
 }
 
 impl core::fmt::Debug for RpcProxyChannels {
@@ -170,9 +230,32 @@ impl RpcProxyChannels {
     /// A proxy that authenticates each connection with `authenticator`.
     pub fn with_authenticator(authenticator: Arc<dyn HttpAuthenticator>) -> Self {
         Self {
-            pending: Arc::default(),
             authenticator: Some(authenticator),
+            ..Self::default()
         }
+    }
+
+    /// Recycles each OUT channel once `bytes` were written on it (a real proxy does it when its response's content
+    /// length, 1 GiB, is used up).
+    #[must_use]
+    pub fn with_out_channel_lifetime(mut self, bytes: u64) -> Self {
+        self.out_lifetime = Some(bytes);
+        self
+    }
+
+    /// The IN and OUT channels recycled so far, by all the virtual connections.
+    pub fn recycled_channels(&self) -> (u64, u64) {
+        (
+            self.stats.in_channels.load(Ordering::Relaxed),
+            self.stats.out_channels.load(Ordering::Relaxed),
+        )
+    }
+
+    /// How channels are recycled.
+    #[must_use]
+    pub fn with_recycling(mut self, recycling: ChannelRecycling) -> Self {
+        self.recycling = recycling;
+        self
     }
 
     /// Takes a connection accepted on the proxy's HTTP endpoint (after TLS, for `https`): authenticates it,
@@ -270,6 +353,9 @@ impl RpcProxyChannels {
                 return Err(Error::protocol("an RTS PDU without a connection cookie"));
             };
             tracing::debug!(%connection, out, %server, port, "RPC proxy channel");
+            if rts.flags & rts::flags::RECYCLE_CHANNEL != 0 {
+                return self.successor(&rts, out, reader, writer, user).await;
+            }
             let half = Half {
                 reader,
                 writer,
@@ -281,6 +367,58 @@ impl RpcProxyChannels {
             return self.pair(connection, half).await;
         }
         Err(Error::protocol("too many requests on the RPC proxy connection"))
+    }
+
+    /// A successor channel: IN_R1/A1 on an IN channel request, OUT_R1/A3 on an OUT channel request.
+    async fn successor(
+        &self,
+        rts: &RtsPdu,
+        out: bool,
+        reader: BoxRead,
+        writer: BoxWrite,
+        user: Option<String>,
+    ) -> Result<Option<ProxiedConnection>> {
+        let cookies: Vec<Uuid> = rts
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                RtsCommand::Cookie(cookie) => Some(*cookie),
+                _ => None,
+            })
+            .collect();
+        let [connection, _predecessor, cookie] = cookies[..] else {
+            return Err(Error::protocol("a recycling RTS PDU without its three cookies"));
+        };
+        let (out_channel, sender) = {
+            let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(live) = live.get(&connection) else {
+                return Err(Error::protocol("a successor channel for an unknown virtual connection"));
+            };
+            if live.user != user {
+                return Err(Error::protocol("a successor channel of another user"));
+            }
+            let sender = if out { &live.out_successors } else { &live.in_successors };
+            (Arc::clone(&live.out), sender.clone())
+        };
+        tracing::debug!(%connection, %cookie, out, "successor channel");
+        let counter = if out {
+            &self.stats.out_channels
+        } else {
+            &self.stats.in_channels
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        sender
+            .send(Successor { reader, writer, cookie })
+            .map_err(|_| Error::protocol("the virtual connection of the successor channel ended"))?;
+        if !out {
+            // The client then ends the predecessor with IN_R1/A5 and goes on with the successor.
+            let a4 = match self.recycling {
+                ChannelRecycling::SameProxy => RtsPdu::in_r2_a4(),
+                ChannelRecycling::OtherProxy => RtsPdu::in_r1_a4(rts::RTS_VERSION, RECEIVE_WINDOW, CONNECTION_TIMEOUT),
+            };
+            out_channel.lock().await.write(&a4.encode()).await?;
+        }
+        Ok(None)
     }
 
     async fn pair(&self, connection: Uuid, half: Half) -> Result<Option<ProxiedConnection>> {
@@ -347,12 +485,200 @@ impl RpcProxyChannels {
         // The OUT channel's request body is complete: the client sends nothing more on it.
         tokio::spawn(drain(out_reader));
         tracing::debug!(%connection, %server, port, "RPC over HTTP virtual connection through the proxy");
+        let out = Arc::new(AsyncMutex::new(OutChannel {
+            writer: out_writer,
+            sent: 0,
+        }));
+        let (in_successors, in_receiver) = mpsc::unbounded_channel();
+        let (out_successors, out_receiver) = mpsc::unbounded_channel();
+        self.live.lock().unwrap_or_else(PoisonError::into_inner).insert(
+            connection,
+            Live {
+                user: user.clone(),
+                out: Arc::clone(&out),
+                in_successors,
+                out_successors,
+            },
+        );
+        let transport = ProxyServerTransport {
+            reader: ProxyServerReader {
+                in_channel: in_half.reader,
+                _in_response: in_half.writer,
+                successors: in_receiver,
+                _registration: Registration {
+                    live: Arc::clone(&self.live),
+                    connection,
+                },
+            },
+            writer: ProxyServerWriter {
+                out,
+                successors: out_receiver,
+                lifetime: self.out_lifetime,
+                recycling: self.recycling,
+            },
+        };
         Ok(Some(ProxiedConnection {
-            transport: HttpServerTransport::new(in_half.reader, out_writer, in_half.writer),
+            transport,
             server,
             port,
             user,
         }))
+    }
+}
+
+/// Removes a virtual connection from the live ones when its transport's reader ends.
+struct Registration {
+    live: LiveMap,
+    connection: Uuid,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.connection);
+    }
+}
+
+/// The proxy's end of a client's virtual connection: it reads the IN channel and writes the OUT channel, and
+/// follows their recycling.
+pub struct ProxyServerTransport {
+    reader: ProxyServerReader,
+    writer: ProxyServerWriter,
+}
+
+impl core::fmt::Debug for ProxyServerTransport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProxyServerTransport").finish_non_exhaustive()
+    }
+}
+
+impl Transport for ProxyServerTransport {
+    type Reader = ProxyServerReader;
+    type Writer = ProxyServerWriter;
+
+    fn split(self) -> (Self::Reader, Self::Writer) {
+        (self.reader, self.writer)
+    }
+}
+
+/// The client's IN channel.
+pub struct ProxyServerReader {
+    in_channel: BoxRead,
+    /// The response side of the IN channel request, kept open.
+    _in_response: BoxWrite,
+    successors: mpsc::UnboundedReceiver<Successor>,
+    _registration: Registration,
+}
+
+impl core::fmt::Debug for ProxyServerReader {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProxyServerReader").finish_non_exhaustive()
+    }
+}
+
+impl TransportReader for ProxyServerReader {
+    async fn receive(&mut self) -> Result<Vec<u8>> {
+        loop {
+            let pdu = read_pdu(&mut self.in_channel).await?;
+            if !RtsPdu::is_rts(&pdu) {
+                return Ok(pdu);
+            }
+            let rts = RtsPdu::decode(&pdu)?;
+            // IN_R1/A5: the last PDU of the predecessor IN channel, naming its successor.
+            if let (rts::flags::NONE, [RtsCommand::Cookie(cookie)]) = (rts.flags, &rts.commands[..]) {
+                let successor = tokio::time::timeout(RECYCLE_TIMEOUT, self.successors.recv())
+                    .await
+                    .map_err(|_| Error::protocol("no successor IN channel after IN_R1/A5"))?
+                    .ok_or_else(|| Error::protocol("no successor IN channel after IN_R1/A5"))?;
+                if successor.cookie != *cookie {
+                    return Err(Error::protocol("IN_R1/A5 names another successor IN channel"));
+                }
+                self.in_channel = successor.reader;
+                self._in_response = successor.writer;
+                tracing::debug!(%cookie, "IN channel recycled");
+                continue;
+            }
+            if rts.flags & rts::flags::RECYCLE_CHANNEL != 0 {
+                return Err(Error::protocol(format!("an unexpected recycling RTS PDU: {rts:?}")));
+            }
+            // Flow control acknowledgments, OUT_R1/A7 or OUT_R2/A7, pings.
+            tracing::trace!(?rts, "RTS PDU on the IN channel");
+        }
+    }
+}
+
+/// The client's OUT channel.
+pub struct ProxyServerWriter {
+    out: Arc<AsyncMutex<OutChannel>>,
+    successors: mpsc::UnboundedReceiver<Successor>,
+    lifetime: Option<u64>,
+    recycling: ChannelRecycling,
+}
+
+impl core::fmt::Debug for ProxyServerWriter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProxyServerWriter").finish_non_exhaustive()
+    }
+}
+
+impl ProxyServerWriter {
+    /// Recycles the OUT channel: OUT_R1/A2 to the client, which opens the successor (OUT_R1/A3), then OUT_R1/A6
+    /// and OUT_R1/A10 (A11 back on the successor), or OUT_R2/A6 (C1 back) and OUT_R2/B3.
+    async fn recycle(&mut self) -> Result<()> {
+        self.out.lock().await.write(&RtsPdu::out_r1_a2().encode()).await?;
+        let mut successor = tokio::time::timeout(RECYCLE_TIMEOUT, self.successors.recv())
+            .await
+            .map_err(|_| Error::protocol("the client did not open the successor OUT channel"))?
+            .ok_or_else(|| Error::protocol("the client did not open the successor OUT channel"))?;
+        let mut out = self.out.lock().await;
+        match self.recycling {
+            ChannelRecycling::OtherProxy => {
+                out.write(&RtsPdu::out_r1_a6(rts::RTS_VERSION, CONNECTION_TIMEOUT).encode())
+                    .await?;
+                out.write(&RtsPdu::out_r1_a10().encode()).await?;
+            }
+            ChannelRecycling::SameProxy => out.write(&RtsPdu::out_r2_a6().encode()).await?,
+        }
+        // OUT_R1/A11 or OUT_R2/C1 completes the successor's request body.
+        let last = tokio::time::timeout(RECYCLE_TIMEOUT, read_pdu(&mut successor.reader))
+            .await
+            .map_err(|_| Error::protocol("the client did not complete the successor OUT channel"))??;
+        if !RtsPdu::is_rts(&last) {
+            return Err(Error::protocol("a data PDU on the successor OUT channel request"));
+        }
+        if self.recycling == ChannelRecycling::SameProxy {
+            out.write(&RtsPdu::out_r2_b3().encode()).await?;
+        }
+        let response = format!(
+            "HTTP/1.1 200 Success\r\nContent-Type: application/rpc\r\nContent-Length: {OUT_CONTENT_LENGTH}\r\n\r\n"
+        );
+        successor.writer.write_all(response.as_bytes()).await?;
+        successor.writer.flush().await?;
+        let mut predecessor = core::mem::replace(&mut out.writer, successor.writer);
+        out.sent = 0;
+        drop(out);
+        let _ = predecessor.shutdown().await;
+        tokio::spawn(drain(successor.reader));
+        tracing::debug!(cookie = %successor.cookie, "OUT channel recycled");
+        Ok(())
+    }
+}
+
+impl TransportWriter for ProxyServerWriter {
+    async fn send(&mut self, pdu: &[u8]) -> Result<()> {
+        if let Some(lifetime) = self.lifetime {
+            let sent = self.out.lock().await.sent;
+            if sent + pdu.len() as u64 > lifetime {
+                self.recycle().await?;
+            }
+        }
+        self.out.lock().await.write(pdu).await
+    }
+
+    async fn close(self) -> Result<()> {
+        Ok(self.out.lock().await.writer.shutdown().await?)
     }
 }
 
