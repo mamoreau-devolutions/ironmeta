@@ -178,6 +178,13 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
   IRONSMB_TEST_PASSWORD=Wonderland-2026 cargo test -p ironsmb-testsuite remote
 ```
 
+With the same variables, `cargo test -p ironsmb-proxy --test proxy live_` goes to that server through the relay
+and the terminating proxy.
+
+`hostile.rs` in the end-to-end tests plays clients that break the rules (credits they were not granted, frames
+announced and never sent). [`fuzz/`](fuzz/README.md) holds cargo-fuzz targets (nightly) for every decoder of peer
+data, decompression and the relay proxy.
+
 ## Known limitations
 
 - SMB Direct (RDMA) is not implemented. Over QUIC, client certificates were tested against the test server only;

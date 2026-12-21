@@ -1,0 +1,43 @@
+[package]
+name = "ironsmb-fuzz"
+version = "0.0.0"
+description = "cargo-fuzz targets for ironsmb"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of the main workspace: built with the nightly toolchain by cargo-fuzz.
+[workspace]
+members = ["."]
+
+[dependencies]
+ironsmb-pdu = { path = "../crates/ironsmb-pdu" }
+ironsmb-proxy = { path = "../crates/ironsmb-proxy" }
+libfuzzer-sys = "0.4"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "messages"
+path = "fuzz_targets/messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decompress"
+path = "fuzz_targets/decompress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay"
+path = "fuzz_targets/relay.rs"
+test = false
+doc = false
+bench = false
