@@ -42,7 +42,11 @@ struct Mock {
     login: Option<Box<LoginFn>>,
     bulk: Option<Arc<Mutex<Vec<BulkLoad>>>>,
     authenticator: Option<AuthenticatorFn>,
+    /// Answers a bulk load instead of the row count, when it returns replies.
+    bulk_reply: Option<BulkReplyFn>,
 }
+
+type BulkReplyFn = Box<dyn Fn(&BulkLoad) -> Option<Vec<Reply>> + Send + Sync>;
 
 type AuthenticatorFn = Box<dyn Fn() -> Box<dyn Authenticator + Send> + Send + Sync>;
 
@@ -54,6 +58,7 @@ impl Mock {
             login: None,
             bulk: None,
             authenticator: None,
+            bulk_reply: None,
         }
     }
 
@@ -93,6 +98,9 @@ impl Handler for Mock {
     }
 
     async fn bulk_load(&self, _session: &mut Session, load: BulkLoad) -> Vec<Reply> {
+        if let Some(replies) = self.bulk_reply.as_ref().and_then(|reply| reply(&load)) {
+            return replies;
+        }
         let count = load.rows.len() as u64;
         if let Some(bulk) = &self.bulk {
             bulk.lock().unwrap().push(load);
@@ -1962,4 +1970,245 @@ async fn json_and_vector_types() {
     assert_eq!(row.get::<&str>(0).unwrap(), "{\"a\":1}");
     assert_eq!(row.get::<Vector>(1).unwrap().values, vec![1.0, 2.5, -3.0]);
     assert_eq!(row.get::<Vector>(2).unwrap().values, vec![0.25, 4.0]);
+}
+
+/// The current database follows `USE` (alone, or before a query in the same batch); a connection string sets the
+/// database, packet size and application name; the login acknowledgement and UTF-8 support are reported; and a
+/// large result dropped after one row is read to its end before the next request.
+#[tokio::test]
+async fn database_connection_string_and_server_info() {
+    let server = start(Mock::new(|session, query| {
+        let sql = query.sql.as_str();
+        let database_change = |new: &str| {
+            Reply::EnvChange(EnvChange::Database {
+                old: session.database().to_owned(),
+                new: new.to_owned(),
+            })
+        };
+        if let Some(name) = sql.strip_prefix("USE ") {
+            let (name, rest) = name.split_once(';').unwrap_or((name, ""));
+            let mut replies = vec![database_change(name), Reply::Done];
+            if rest.trim() == "SELECT DB_NAME()" {
+                replies.push(Reply::scalar("", name));
+            }
+            return replies;
+        }
+        match sql {
+            "SELECT DB_NAME()" => vec![Reply::scalar("", session.database().to_owned())],
+            "SELECT APP_NAME()" => vec![Reply::scalar("", session.login().app_name.clone())],
+            "BIG" => vec![Reply::rows(
+                &["name"],
+                (0..10_000)
+                    .map(|n| vec![SqlValue::String(format!("object {n}"))])
+                    .collect(),
+            )],
+            "SELECT 42" => vec![Reply::scalar("", 42)],
+            other => vec![Reply::error(102, format!("Incorrect syntax near '{other}'."))],
+        }
+    }))
+    .await;
+
+    let mut client = Client::connect_str(&format!(
+        "Server=tcp:{};Database=appdb;User Id=app;Password={PASSWORD};Encrypt=Optional;\
+         TrustServerCertificate=true;Packet Size=8000;Application Name=cs-test",
+        server.server()
+    ))
+    .await
+    .unwrap();
+    assert_eq!(client.database(), Some("appdb"));
+    let info = client.connection_info();
+    assert_eq!(info.packet_size, 8000);
+    assert_eq!(info.login_ack.major, 16);
+    assert!(info.tds_version().is_7_4_or_later());
+    assert!(info.utf8_enabled());
+    let app: String = client
+        .query("SELECT APP_NAME()", &[])
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(app, "cs-test");
+
+    client.execute("USE tempdb", &[]).await.unwrap();
+    assert_eq!(client.database(), Some("tempdb"));
+    let mut stream = client.simple_query("USE master; SELECT DB_NAME()").await.unwrap();
+    let mut name = None;
+    while let Some(item) = stream.try_next().await.unwrap() {
+        if let ironsql_tokio::QueryItem::Row(row) = item {
+            name = Some(row.get::<String>(0).unwrap());
+        }
+    }
+    assert_eq!(name.as_deref(), Some("master"));
+    assert_eq!(client.database(), Some("master"));
+
+    let mut stream = client.simple_query("BIG").await.unwrap();
+    stream.next_row().await.unwrap().unwrap();
+    drop(stream);
+    assert_eq!(scalar_i32(&mut client, "SELECT 42").await, 42);
+}
+
+/// Bulk insert options, as the server receives them: the columns chosen (identity kept or skipped, computed never,
+/// names in any case and order), the `INSERT BULK` hints, the rows; refused columns; a bulk load the server
+/// rejects.
+#[tokio::test]
+async fn bulk_insert_options() {
+    use ironsql_server::pdu::token::ColumnMetadata;
+    use ironsql_tokio::{BulkOptions, SortOrder};
+
+    let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+    let loads = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&statements);
+    let mut handler = Mock::new(move |_, query| {
+        let sql = query.sql.as_str();
+        if sql == "SELECT TOP 0 * FROM #opts" {
+            let column = |name: &str, value: SqlValue, flags: ColumnFlags| {
+                let mut type_info = param_type_info(&value);
+                if let SqlValue::String(text) = &value {
+                    // nvarchar(n): n UTF-16 code units.
+                    type_info.length = ironsql_tokio::TypeLength::UShort(u16::try_from(text.len() * 2).unwrap());
+                }
+                let mut column = ColumnMetadata::new(name, type_info);
+                column.flags = flags;
+                column
+            };
+            return vec![Reply::Rows {
+                columns: vec![
+                    column("id", SqlValue::Int(0), ColumnFlags::IDENTITY),
+                    column("a", SqlValue::String("x".repeat(10)), ColumnFlags::NULLABLE),
+                    column("b", SqlValue::Int(0), ColumnFlags::empty()),
+                    column("c", SqlValue::Int(0), ColumnFlags::NULLABLE),
+                    column("d", SqlValue::Int(0), ColumnFlags::COMPUTED | ColumnFlags::NULLABLE),
+                ],
+                rows: Vec::new(),
+            }];
+        }
+        if sql.starts_with("INSERT BULK") {
+            seen.lock().unwrap().push(sql.to_owned());
+            return vec![Reply::Done];
+        }
+        vec![Reply::scalar("", 1)]
+    });
+    handler.bulk = Some(Arc::clone(&loads));
+    // The server enforces the CHECK constraint `b >= 0` when asked to.
+    let last = Arc::clone(&statements);
+    handler.bulk_reply = Some(Box::new(move |load| {
+        let checked = last
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|sql| sql.contains("CHECK_CONSTRAINTS"));
+        let negative = load
+            .rows
+            .iter()
+            .any(|row| row.iter().any(|v| matches!(v, SqlValue::Int(n) if *n < 0)));
+        (checked && negative).then(|| {
+            vec![Reply::error(
+                547,
+                "The INSERT statement conflicted with the CHECK constraint \"CK_b\".",
+            )]
+        })
+    }));
+    let server = start(handler).await;
+    let mut client = connect(&server).await;
+
+    // Identity values kept, NULLs kept over defaults, hints.
+    let options = BulkOptions {
+        keep_identity: true,
+        keep_nulls: true,
+        table_lock: true,
+        check_constraints: true,
+        fire_triggers: true,
+        order: vec![(String::from("id"), SortOrder::Ascending)],
+        rows_per_batch: Some(2),
+        kilobytes_per_batch: Some(64),
+        ..BulkOptions::default()
+    };
+    let mut bulk = client.bulk_insert_with("#opts", &options).await.unwrap();
+    assert_eq!(bulk.columns().len(), 4);
+    bulk.send(&[SqlValue::Int(10), SqlValue::Null, SqlValue::Int(1), SqlValue::Int(7)])
+        .await
+        .unwrap();
+    bulk.send(&[SqlValue::Int(20), SqlValue::from("x"), SqlValue::Int(2), SqlValue::Null])
+        .await
+        .unwrap();
+    assert_eq!(bulk.finalize().await.unwrap(), 2);
+
+    // A subset of columns in another order, named in another case.
+    let options = BulkOptions {
+        columns: Some(vec![String::from("B"), String::from("a")]),
+        ..BulkOptions::default()
+    };
+    let mut bulk = client.bulk_insert_with("#opts", &options).await.unwrap();
+    bulk.send(&[SqlValue::Int(3), SqlValue::Null]).await.unwrap();
+    assert_eq!(bulk.finalize().await.unwrap(), 1);
+
+    // By default, identity and computed columns are skipped.
+    let mut bulk = client.bulk_insert("#opts").await.unwrap();
+    assert_eq!(bulk.columns().len(), 3);
+    bulk.send(&[SqlValue::from("y"), SqlValue::Int(4), SqlValue::Int(5)])
+        .await
+        .unwrap();
+    assert_eq!(bulk.finalize().await.unwrap(), 1);
+
+    let statements = statements.lock().unwrap().clone();
+    assert_eq!(statements.len(), 3, "{statements:?}");
+    assert!(
+        statements[0].starts_with("INSERT BULK #opts ([id] int, [a] nvarchar(10), [b] int, [c] int) WITH ("),
+        "{}",
+        statements[0]
+    );
+    for hint in [
+        "KEEP_NULLS",
+        "TABLOCK",
+        "CHECK_CONSTRAINTS",
+        "FIRE_TRIGGERS",
+        "ROWS_PER_BATCH = 2",
+        "KILOBYTES_PER_BATCH = 64",
+        "ORDER([id] ASC)",
+    ] {
+        assert!(statements[0].contains(hint), "{hint} in {}", statements[0]);
+    }
+    assert_eq!(statements[1], "INSERT BULK #opts ([b] int, [a] nvarchar(10))");
+    assert_eq!(statements[2], "INSERT BULK #opts ([a] nvarchar(10), [b] int, [c] int)");
+    let loads = loads.lock().unwrap().drain(..).collect::<Vec<_>>();
+    let names = |load: &BulkLoad| load.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&loads[0]), ["id", "a", "b", "c"]);
+    assert_eq!(
+        loads[0].rows,
+        [
+            vec![SqlValue::Int(10), SqlValue::Null, SqlValue::Int(1), SqlValue::Int(7)],
+            vec![SqlValue::Int(20), SqlValue::from("x"), SqlValue::Int(2), SqlValue::Null],
+        ]
+    );
+    assert_eq!(names(&loads[1]), ["b", "a"]);
+    assert_eq!(loads[1].rows, [vec![SqlValue::Int(3), SqlValue::Null]]);
+    assert_eq!(names(&loads[2]), ["a", "b", "c"]);
+
+    // A row the server rejects fails the bulk insert; the connection goes on.
+    let options = BulkOptions {
+        columns: Some(vec![String::from("b")]),
+        check_constraints: true,
+        ..BulkOptions::default()
+    };
+    let mut bulk = client.bulk_insert_with("#opts", &options).await.unwrap();
+    bulk.send(&[SqlValue::Int(-1)]).await.unwrap();
+    let error = bulk.finalize().await.unwrap_err();
+    assert_eq!(error.code(), Some(547), "{error}");
+
+    // Unknown, computed and (without keep_identity) identity columns are refused before anything is sent.
+    for column in ["missing", "d", "id"] {
+        let options = BulkOptions {
+            columns: Some(vec![String::from(column)]),
+            ..BulkOptions::default()
+        };
+        assert!(
+            matches!(client.bulk_insert_with("#opts", &options).await, Err(Error::Usage(_))),
+            "{column}"
+        );
+    }
+    assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
 }
