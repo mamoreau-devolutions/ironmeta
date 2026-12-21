@@ -2397,7 +2397,9 @@ fn proxy_certificate() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
 /// passes it through). On TLS to the proxy, the channel binding the client computes names the proxy's
 /// certificate, not the domain controller's, so a domain controller that checks bindings refuses the bind
 /// (`SEC_E_BAD_BINDINGS`, 0x80090346); without a channel binding, a domain controller that only checks the
-/// bindings it is given accepts it, and the proxy sees every message (no layer on TLS).
+/// bindings it is given accepts it, and the proxy sees every message (no layer on TLS). A domain controller that
+/// requires bindings (`LdapEnforceChannelBinding` 2) refuses that bind too: a relay cannot satisfy it, the
+/// credential-injection proxy (`terminate`), which binds to the server itself, can.
 #[tokio::test(flavor = "multi_thread")]
 async fn proxy_sasl_binds() {
     use ironldap_pdu::ResultCode;
@@ -2437,9 +2439,14 @@ async fn proxy_sasl_binds() {
     }
 
     seen.lock().unwrap().clear();
-    let client = Client::connect(&config(TlsMode::StartTls, ntlm(&lab), false))
-        .await
-        .unwrap();
+    let client = match Client::connect(&config(TlsMode::StartTls, ntlm(&lab), false)).await {
+        Ok(client) => client,
+        Err(error) if error.to_string().contains("80090346") => {
+            // The domain controller requires channel binding: a bind through the relay cannot succeed.
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
     assert!(!client.has_sasl_layer());
     assert_identity(&client.who_am_i().await.unwrap(), &lab);
     client.unbind().unwrap();
