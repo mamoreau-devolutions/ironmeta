@@ -7,12 +7,12 @@ use gloo_net::websocket::futures::WebSocket;
 use ironldap_async::Client;
 use ironldap_async::tls::{TlsOptions, peer_certificate_hash};
 use ironldap_connector::{Bind, Credentials, SaslMechanism, SaslOptions, SecurityLayer, SspiPackage};
-use ironldap_pdu::ad::{DirSyncFlags, PolicyHints, TreeDelete};
+use ironldap_pdu::ad::{DirSyncFlags, Notification, PolicyHints, TreeDelete};
 use ironldap_pdu::controls::VlvResponse;
 use ironldap_pdu::{
-    AddRequest, AttributeValueAssertion, Change, CompareRequest, Control, DelRequest, Filter, ModifyDnRequest,
-    ModifyOperation, ModifyRequest, PartialAttribute, ProtocolOp, SearchRequest, SearchResultEntry, SearchScope,
-    find_control,
+    AddRequest, AttributeValueAssertion, Change, CompareRequest, Control, DelRequest, ExtendedRequest, Filter,
+    ModifyDnRequest, ModifyOperation, ModifyRequest, PartialAttribute, ProtocolOp, ResultCode, SearchRequest,
+    SearchResultEntry, SearchScope, find_control,
 };
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
@@ -553,9 +553,101 @@ impl LdapSession {
     }
 
     /// Unbinds and closes the WebSocket.
+    /// An extended operation: `oid` and its value (a `Uint8Array`, or none); returns the response's
+    /// `{ name, value }` (a string and a `Uint8Array`, each `null` when absent). Rejects unless it succeeded.
+    pub async fn extended(&mut self, oid: String, value: Option<Uint8Array>) -> Result<JsValue, JsValue> {
+        let request = ExtendedRequest {
+            request_name: oid,
+            request_value: value.map(|value| value.to_vec()),
+        };
+        let response = self.client()?.extended(request, Vec::new()).await.map_err(js_error)?;
+        let object = Object::new();
+        let name = response
+            .response_name
+            .map_or(JsValue::NULL, |name| JsValue::from_str(&name));
+        let value = response
+            .response_value
+            .map_or(JsValue::NULL, |value| Uint8Array::from(value.as_slice()).into());
+        Reflect::set(&object, &JsValue::from_str("name"), &name)?;
+        Reflect::set(&object, &JsValue::from_str("value"), &value)?;
+        Ok(object.into())
+    }
+
+    /// Turns the session into a change notification search (`LDAP_SERVER_NOTIFICATION_OID`): `next()` on the
+    /// returned watch gives each entry under `base` as it changes. The session is closed afterwards: open another
+    /// for other operations. Active Directory takes the scopes `"base"` and `"one"` only, the filter
+    /// `(objectClass=*)` only, and at most 5 notification searches per connection.
+    pub async fn watch(
+        &mut self,
+        base: String,
+        scope: String,
+        filter: String,
+        attributes: Vec<String>,
+    ) -> Result<LdapWatch, JsValue> {
+        let request = search_request(base, &scope, &filter, attributes)?;
+        let control = Control::from_value(&Notification, true).map_err(js_error)?;
+        let mut client = self.client.take().ok_or_else(|| js_error("the session is closed"))?;
+        match client.start_search(request, vec![control]).await {
+            Ok(id) => Ok(LdapWatch {
+                client: Some(client),
+                id,
+            }),
+            Err(error) => {
+                close(client.into_inner()).await;
+                Err(js_error(error))
+            }
+        }
+    }
+
     pub async fn close(&mut self) -> Result<(), JsValue> {
         match self.client.take() {
             Some(client) => {
+                let transport = client.unbind().await.map_err(js_error)?;
+                wasm_bindgen_futures::spawn_local(finish(transport.into_socket()));
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+/// A change notification search, from [`LdapSession::watch`].
+#[wasm_bindgen]
+pub struct LdapWatch {
+    client: Option<Client<Transport>>,
+    id: u32,
+}
+
+#[wasm_bindgen]
+impl LdapWatch {
+    /// The next entry that changed, as `{ dn, attributes }`; `null` once the search ended. Rejects when the server
+    /// ends it with an error (such as `adminLimitExceeded` past 5 notification searches on a connection).
+    pub async fn next(&mut self) -> Result<JsValue, JsValue> {
+        let id = self.id;
+        let client = self.client.as_mut().ok_or_else(|| js_error("the watch is closed"))?;
+        loop {
+            let message = client.next_response(id).await.map_err(js_error)?;
+            match message.protocol_op {
+                ProtocolOp::SearchResultEntry(entry) => return Ok(entry_object(&entry)),
+                ProtocolOp::SearchResultDone(result) if result.result_code == ResultCode::SUCCESS => {
+                    return Ok(JsValue::NULL);
+                }
+                ProtocolOp::SearchResultDone(result) => {
+                    return Err(js_error(format!(
+                        "the notification search ended: {} {}",
+                        result.result_code, result.diagnostic_message
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Abandons the search, unbinds and closes the connection.
+    pub async fn close(&mut self) -> Result<(), JsValue> {
+        match self.client.take() {
+            Some(mut client) => {
+                client.abandon(self.id).await.map_err(js_error)?;
                 let transport = client.unbind().await.map_err(js_error)?;
                 wasm_bindgen_futures::spawn_local(finish(transport.into_socket()));
                 Ok(())

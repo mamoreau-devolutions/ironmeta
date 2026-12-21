@@ -9,9 +9,9 @@ use ironldap_pdu::ad::{
 use ironldap_pdu::controls::PagedResults;
 use ironldap_pdu::extended::{BatchResponse, NOTICE_OF_DISCONNECTION_OID, TtlRefreshResponse};
 use ironldap_pdu::{
-    AddRequest, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, Filter, LdapMessage,
-    LdapResult, ModifyDnRequest, ModifyRequest, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope,
-    ValueRange, decode_exact, encode_vec, find_control, message_len,
+    AbandonRequest, AddRequest, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, Filter,
+    LdapMessage, LdapResult, ModifyDnRequest, ModifyRequest, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry,
+    SearchScope, ValueRange, decode_exact, encode_vec, find_control, message_len,
 };
 
 use crate::{Error, Result};
@@ -504,12 +504,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         Ok(())
     }
 
-    /// Sends a request and reads messages until the final response to it.
-    async fn exchange(&mut self, op: ProtocolOp, controls: Vec<Control>) -> Result<Vec<LdapMessage>> {
+    /// Sends a search and returns its message ID, without reading its results: read them with
+    /// [`next_response`](Self::next_response), and end it early with [`abandon`](Self::abandon). For a search that
+    /// does not end by itself, such as a change notification search (`LDAP_SERVER_NOTIFICATION_OID`), on a
+    /// connection that runs nothing else meanwhile.
+    pub async fn start_search(&mut self, request: SearchRequest, controls: Vec<Control>) -> Result<u32> {
         let id = self.take_id();
-        let searching = matches!(op, ProtocolOp::SearchRequest(_));
-        self.send(&LdapMessage::new(id, op).with_controls(controls)).await?;
-        let mut messages = Vec::new();
+        let message = LdapMessage::new(id, ProtocolOp::SearchRequest(request)).with_controls(controls);
+        self.send(&message).await?;
+        Ok(id)
+    }
+
+    /// The next message answering the request `id`; those for other requests are dropped. A notice of
+    /// disconnection closes the client.
+    pub async fn next_response(&mut self, id: u32) -> Result<LdapMessage> {
         loop {
             let message = self.read_message().await?;
             if message.is_unsolicited() {
@@ -517,10 +525,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
                 self.closed = Some(reason.clone());
                 return Err(Error::Closed(reason));
             }
-            if message.message_id != id {
-                tracing::debug!(id = message.message_id, "dropping a message for another request");
-                continue;
+            if message.message_id == id {
+                return Ok(message);
             }
+            tracing::debug!(id = message.message_id, "dropping a message for another request");
+        }
+    }
+
+    /// Asks the server to stop the request `id` (it sends no response to the abandon, and may send none more to
+    /// the request).
+    pub async fn abandon(&mut self, id: u32) -> Result<()> {
+        let own = self.take_id();
+        self.send(&LdapMessage::new(
+            own,
+            ProtocolOp::AbandonRequest(AbandonRequest { message_id: id }),
+        ))
+        .await
+    }
+
+    /// Sends a request and reads messages until the final response to it.
+    async fn exchange(&mut self, op: ProtocolOp, controls: Vec<Control>) -> Result<Vec<LdapMessage>> {
+        let id = self.take_id();
+        let searching = matches!(op, ProtocolOp::SearchRequest(_));
+        self.send(&LdapMessage::new(id, op).with_controls(controls)).await?;
+        let mut messages = Vec::new();
+        loop {
+            let message = self.next_response(id).await?;
             let last = match &message.protocol_op {
                 ProtocolOp::SearchResultEntry(_)
                 | ProtocolOp::SearchResultReference(_)

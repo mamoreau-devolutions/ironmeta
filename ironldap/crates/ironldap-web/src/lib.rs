@@ -7,4 +7,4 @@ mod transport;
 
 pub use network::FetchNetworkClient;
 pub use search::SearchOptions;
-pub use session::{LdapOptions, LdapSession};
+pub use session::{LdapOptions, LdapSession, LdapWatch};

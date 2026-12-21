@@ -481,6 +481,78 @@ async fn rebind() {
     session.close().await.unwrap();
 }
 
+/// Waits `ms` milliseconds (`setTimeout`).
+async fn sleep(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        let set_timeout: js_sys::Function = get(&js_sys::global(), "setTimeout").dyn_into().unwrap();
+        set_timeout.call2(&JsValue::NULL, &resolve, &ms.into()).unwrap();
+    });
+    wasm_bindgen_futures::JsFuture::from(promise).await.unwrap();
+}
+
+/// A generic extended operation (who am I), one the server does not know, and a change notification search
+/// that sees an entry added and changed under its base.
+#[wasm_bindgen_test]
+async fn extended_operations_and_change_notifications() {
+    let Some(url) = env("IRONLDAP_WEB_TEST_URL") else {
+        return;
+    };
+    let options = || {
+        LdapOptions::new()
+            .credentials("EXAMPLE\\admin".to_owned(), "P@ssw0rd".to_owned())
+            .package("ntlm".to_owned())
+    };
+    let mut session = LdapSession::connect(url.clone(), options()).await.expect("bind");
+    let response = session
+        .extended("1.3.6.1.4.1.4203.1.11.3".to_owned(), None)
+        .await
+        .unwrap();
+    let value = js_sys::Uint8Array::new(&get(&response, "value")).to_vec();
+    assert_eq!(String::from_utf8(value).unwrap(), format!("dn:{ADMIN}"));
+    assert!(session.extended("1.2.3.4".to_owned(), None).await.is_err());
+
+    let suffix = (js_sys::Math::random() * 1e9) as u64;
+    let container = format!("OU=Watch{suffix},{BASE}");
+    let attributes = Object::new();
+    Reflect::set(&attributes, &"objectClass".into(), &"organizationalUnit".into()).unwrap();
+    session.add(container.clone(), attributes).await.unwrap();
+
+    let mut watcher = LdapSession::connect(url, options()).await.expect("bind");
+    let mut watch = watcher
+        .watch(
+            container.clone(),
+            "one".to_owned(),
+            "(objectClass=*)".to_owned(),
+            vec!["description".to_owned()],
+        )
+        .await
+        .unwrap();
+    assert!(watcher.who_am_i().await.is_err(), "the session went to the watch");
+    // The server registers the search once it reads it.
+    sleep(300).await;
+
+    let contact = format!("CN=Contact,{container}");
+    let attributes = Object::new();
+    Reflect::set(&attributes, &"objectClass".into(), &"contact".into()).unwrap();
+    session.add(contact.clone(), attributes).await.unwrap();
+    let entry = watch.next().await.unwrap();
+    assert_eq!(get(&entry, "dn").as_string().unwrap(), contact);
+
+    let change = Object::new();
+    Reflect::set(&change, &"operation".into(), &"replace".into()).unwrap();
+    Reflect::set(&change, &"attribute".into(), &"description".into()).unwrap();
+    Reflect::set(&change, &"values".into(), &"watched".into()).unwrap();
+    let changes: Array = [JsValue::from(change)].into_iter().collect();
+    session.modify(contact.clone(), changes).await.unwrap();
+    let entry = watch.next().await.unwrap();
+    assert_eq!(first(&entry, "description").as_deref(), Some("watched"));
+
+    watch.close().await.unwrap();
+    assert!(watch.next().await.is_err());
+    session.delete_tree(container).await.unwrap();
+    session.close().await.unwrap();
+}
+
 /// A wrong password is refused; a simple bind is refused over `/jet/fwd/tcp`, before anything is sent.
 #[wasm_bindgen_test]
 async fn refusals() {
