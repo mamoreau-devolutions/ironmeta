@@ -31,6 +31,8 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::rts::{self, FlowControlAck, RtsCommand, RtsPdu};
+
+use crate::flow::{SendWindow, acknowledge_sent, read_acks, receive_window};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, oneshot};
@@ -145,7 +147,8 @@ struct Recycler {
     options: ProxyOptions,
     connection: Uuid,
     /// The writer's IN channel recycling, waiting for IN_R1/A4 or IN_R2/A4 on the OUT channel.
-    in_a4: StdMutex<Option<oneshot::Sender<()>>>,
+    /// The IN channel's new receive window goes with it.
+    in_a4: StdMutex<Option<oneshot::Sender<Option<u32>>>>,
 }
 
 impl Recycler {
@@ -355,6 +358,11 @@ impl HttpTransport {
         if c2.commands.len() != 3 {
             return Err(Error::protocol("unexpected RTS PDU instead of CONN/C2"));
         }
+        // The inbound proxy's receive window, for the IN channel ([MS-RPCH] 3.2.2.5.6).
+        let in_window = Arc::new(SendWindow::new(
+            in_cookie,
+            receive_window(&c2).unwrap_or(RECEIVE_WINDOW),
+        ));
         // The proxy answers the IN channel only on errors: drain it so that it does not fill up.
         tokio::spawn(drain(Box::new(in_read)));
         // The OUT channel's request body is complete: nothing else is written on it.
@@ -375,6 +383,7 @@ impl HttpTransport {
             reader: HttpReader {
                 out: Box::new(out_read),
                 acks: AckSink::InChannel(Arc::clone(&in_channel)),
+                in_window: Arc::clone(&in_window),
                 out_cookie,
                 received: 0,
                 unacknowledged: 0,
@@ -384,6 +393,7 @@ impl HttpTransport {
             writer: HttpWriter {
                 in_channel,
                 in_cookie,
+                in_window,
                 recycler,
             },
         })
@@ -428,12 +438,19 @@ impl HttpTransport {
         if c1.commands.len() != 3 {
             return Err(Error::protocol("unexpected RTS PDU instead of CONN/C1"));
         }
-        // The server answers CONN/B2 with CONN/B3 on the IN connection, then acknowledges what it receives.
-        tokio::spawn(drain(Box::new(in_read)));
+        // The server answers CONN/B2 with CONN/B3 on the IN connection, with its receive window, then acknowledges
+        // what it receives there.
+        let b3 = read_rts(&mut in_read, "CONN/B3").await?;
+        let in_window = Arc::new(SendWindow::new(
+            in_cookie,
+            receive_window(&b3).unwrap_or(RECEIVE_WINDOW),
+        ));
+        tokio::spawn(read_acks(Box::new(in_read), Arc::clone(&in_window)));
         Ok(Self {
             reader: HttpReader {
                 out: Box::new(out_read),
                 acks: AckSink::OutConnection(Box::new(out_write)),
+                in_window: Arc::clone(&in_window),
                 out_cookie,
                 received: 0,
                 unacknowledged: 0,
@@ -446,6 +463,7 @@ impl HttpTransport {
                     remaining: None,
                 })),
                 in_cookie,
+                in_window,
                 recycler: None,
             },
         })
@@ -466,6 +484,8 @@ async fn drain(mut stream: BoxRead) {
 pub struct HttpReader {
     out: BoxRead,
     acks: AckSink,
+    /// The IN channel's window, which the acknowledgments on the OUT channel open.
+    in_window: Arc<SendWindow>,
     out_cookie: Uuid,
     received: u32,
     unacknowledged: u32,
@@ -487,6 +507,7 @@ impl core::fmt::Debug for HttpReader {
 pub struct HttpWriter {
     in_channel: SharedIn,
     in_cookie: Uuid,
+    in_window: Arc<SendWindow>,
     recycler: Option<Arc<Recycler>>,
 }
 
@@ -584,7 +605,7 @@ impl HttpReader {
         }
     }
 
-    async fn recycle(&mut self, step: Recycling) -> Result<()> {
+    async fn recycle(&mut self, step: Recycling, rts: &RtsPdu) -> Result<()> {
         match step {
             Recycling::InA4 => {
                 let waiting = self
@@ -594,7 +615,7 @@ impl HttpReader {
                 let Some(waiting) = waiting else {
                     return Err(Error::protocol("IN_R1/A4 without an IN channel recycling"));
                 };
-                let _ = waiting.send(());
+                let _ = waiting.send(receive_window(rts));
             }
             Recycling::OutA2 => {
                 let Some(recycler) = self.recycler.clone() else {
@@ -677,10 +698,13 @@ impl TransportReader for HttpReader {
                 return Ok(pdu);
             }
             let rts = RtsPdu::decode(&pdu)?;
+            if acknowledge_sent(&rts, &self.in_window) {
+                continue;
+            }
             match Recycling::of(&rts) {
                 Some(step) => {
                     tracing::trace!(?step, "channel recycling");
-                    self.recycle(step).await?;
+                    self.recycle(step, &rts).await?;
                 }
                 None if rts.flags & rts::flags::RECYCLE_CHANNEL != 0 => {
                     return Err(Error::protocol(format!("an unexpected recycling RTS PDU: {rts:?}")));
@@ -708,7 +732,7 @@ impl HttpWriter {
         write.write_all(&request).await?;
         write.flush().await?;
         tokio::spawn(drain(Box::new(read)));
-        tokio::time::timeout(RECYCLE_TIMEOUT, answer)
+        let window = tokio::time::timeout(RECYCLE_TIMEOUT, answer)
             .await
             .map_err(|_| Error::protocol("the proxy did not answer the IN channel recycling"))?
             .map_err(|_| Error::protocol("the OUT channel ended during the IN channel recycling"))?;
@@ -719,6 +743,8 @@ impl HttpWriter {
         in_channel.remaining = Some(u64::from(lifetime) - a1.len() as u64);
         drop(in_channel);
         self.in_cookie = successor;
+        // A new channel instance, with its own count, and the window IN_R1/A4 gave.
+        self.in_window.reset(successor, window);
         tracing::debug!(%successor, "IN channel recycled");
         Ok(())
     }
@@ -732,6 +758,8 @@ impl TransportWriter for HttpWriter {
                 self.recycle_in(&recycler).await?;
             }
         }
+        // RPC PDUs only: RTS PDUs are not flow controlled.
+        self.in_window.reserve(pdu.len()).await;
         self.in_channel.lock().await.write(pdu).await
     }
 

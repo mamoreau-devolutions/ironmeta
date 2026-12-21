@@ -6,8 +6,10 @@
 //! server response on both connections, CONN/A2 on the OUT connection, CONN/B2 on the IN connection, then
 //! CONN/C1. The result is one `AsyncRead + AsyncWrite` byte stream for [`AsyncRpcClient`](crate::AsyncRpcClient):
 //! writes go to the IN channel; reads come from the OUT channel, without its RTS PDUs, which it acknowledges
-//! every half window. What the server sends back on the IN connection (CONN/B3) is read and dropped. Channel
-//! recycling is not supported: a virtual connection lasts the channels' lifetime (1 GiB).
+//! every half window. Writes stay within the server's receive window for the IN channel (CONN/B3), which the
+//! server's flow control acknowledgments on the IN connection open again ([MS-RPCH] 3.2.1.5.1); a write that finds
+//! the window full waits for one. Channel recycling is not supported: a virtual connection lasts the channels'
+//! lifetime (1 GiB).
 
 use core::pin::Pin;
 use core::task::{Context, Poll};
@@ -15,7 +17,7 @@ use std::io;
 
 use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use ironmsrpc_core::Uuid;
-use ironmsrpc_pdu::rts::{self, FlowControlAck, RtsPdu};
+use ironmsrpc_pdu::rts::{self, FlowControlAck, RtsCommand, RtsPdu};
 use ironmsrpc_pdu::{HEADER_SIZE, frame_len};
 
 /// The legacy server response ([MS-RPCH] 2.1.1.2.1, 2.1.2.2.1).
@@ -78,6 +80,12 @@ pub struct HttpStream<O, I> {
     received: u32,
     unacknowledged: u32,
     in_closed: bool,
+    /// Bytes read from the IN connection (the server's acknowledgments), not yet cut into PDUs.
+    in_raw: Vec<u8>,
+    in_cookie: Uuid,
+    /// What was sent on the IN channel, and what the server's receive window has left of it.
+    sent: u32,
+    available: i64,
 }
 
 impl<O, I> HttpStream<O, I>
@@ -122,7 +130,22 @@ where
             }
             break;
         }
+        // CONN/B3 on the IN connection: the server's receive window.
+        let b3 = read_pdu(&mut in_channel).await?;
+        let in_window = RtsPdu::decode(&b3)
+            .ok()
+            .and_then(|rts| {
+                rts.find(|c| match c {
+                    RtsCommand::ReceiveWindowSize(size) => Some(*size),
+                    _ => None,
+                })
+            })
+            .unwrap_or(RECEIVE_WINDOW);
         Ok(Self {
+            in_raw: Vec::new(),
+            in_cookie,
+            sent: 0,
+            available: i64::from(in_window),
             out_channel,
             in_channel,
             out_cookie,
@@ -190,13 +213,41 @@ where
                 Poll::Pending => break,
             }
         }
-        let mut sink = [0; 256];
+        let mut chunk = [0; 512];
         while !self.in_closed {
-            match Pin::new(&mut self.in_channel).poll_read(cx, &mut sink) {
+            match Pin::new(&mut self.in_channel).poll_read(cx, &mut chunk) {
                 Poll::Ready(Ok(0)) => self.in_closed = true,
-                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Ok(n)) => {
+                    self.in_raw.extend_from_slice(&chunk[..n]);
+                    self.process_in()?;
+                }
                 Poll::Ready(Err(_)) => self.in_closed = true,
                 Poll::Pending => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the server's acknowledgments of the IN channel.
+    fn process_in(&mut self) -> io::Result<()> {
+        while let Some(len) = frame_len(&self.in_raw) {
+            if !(HEADER_SIZE..=MAX_PDU).contains(&len) {
+                return Err(invalid("bad frag_length on the IN connection"));
+            }
+            if self.in_raw.len() < len {
+                break;
+            }
+            let pdu: Vec<u8> = self.in_raw.drain(..len).collect();
+            let Ok(rts) = RtsPdu::decode(&pdu) else {
+                continue;
+            };
+            for command in &rts.commands {
+                if let RtsCommand::FlowControlAck(ack) = command
+                    && ack.channel_cookie == self.in_cookie
+                {
+                    let unacknowledged = self.sent.wrapping_sub(ack.bytes_received);
+                    self.available = i64::from(ack.available_window) - i64::from(unacknowledged);
+                }
             }
         }
         Ok(())
@@ -238,7 +289,29 @@ where
     I: AsyncRead + AsyncWrite + Unpin,
 {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().in_channel).poll_write(cx, buf)
+        let this = self.get_mut();
+        // Takes the acknowledgments that came; when the window is full, the IN connection's read wakes the writer.
+        this.poll_side_work(cx)?;
+        let room = if this.in_closed {
+            // Nothing more can open the window: the server is gone, the write will tell.
+            buf.len()
+        } else {
+            usize::try_from(this.available.max(0))
+                .unwrap_or(usize::MAX)
+                .min(buf.len())
+        };
+        if room == 0 && !buf.is_empty() {
+            return Poll::Pending;
+        }
+        match Pin::new(&mut this.in_channel).poll_write(cx, &buf[..room]) {
+            Poll::Ready(Ok(n)) => {
+                let counted = u32::try_from(n).unwrap_or(u32::MAX);
+                this.sent = this.sent.wrapping_add(counted);
+                this.available -= i64::from(counted);
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -249,5 +322,85 @@ where
         let this = self.get_mut();
         let _ = Pin::new(&mut this.out_channel).poll_close(cx)?;
         Pin::new(&mut this.in_channel).poll_close(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    /// A connection whose reads give what the test put in, pending otherwise, and whose writes are kept.
+    #[derive(Clone, Default)]
+    struct Mock(Arc<Mutex<(Vec<u8>, Vec<u8>)>>);
+
+    impl AsyncRead for Mock {
+        fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            let mut state = self.0.lock().unwrap();
+            if state.0.is_empty() {
+                return Poll::Pending;
+            }
+            let n = buf.len().min(state.0.len());
+            buf[..n].copy_from_slice(&state.0[..n]);
+            state.0.drain(..n);
+            Poll::Ready(Ok(n))
+        }
+    }
+
+    impl AsyncWrite for Mock {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            self.0.lock().unwrap().1.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn writes_stay_within_the_in_channel_window() {
+        let in_cookie = Uuid::new(1, 2, 3, [4; 8]);
+        let in_channel = Mock::default();
+        let mut stream = HttpStream {
+            out_channel: Mock::default(),
+            in_channel: in_channel.clone(),
+            out_cookie: Uuid::new(5, 6, 7, [8; 8]),
+            raw: Vec::new(),
+            ready: Vec::new(),
+            position: 0,
+            ack: Vec::new(),
+            received: 0,
+            unacknowledged: 0,
+            in_closed: false,
+            in_raw: Vec::new(),
+            in_cookie,
+            sent: 0,
+            available: 1000,
+        };
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let data = vec![0xAB; 1500];
+        let mut write = |stream: &mut HttpStream<Mock, Mock>, buf: &[u8]| Pin::new(stream).poll_write(&mut cx, buf);
+        assert!(matches!(write(&mut stream, &data), Poll::Ready(Ok(1000))));
+        // The window is full: nothing more until the server acknowledges.
+        assert!(write(&mut stream, &data[1000..]).is_pending());
+        let ack = FlowControlAck {
+            bytes_received: 600,
+            available_window: 1000,
+            channel_cookie: in_cookie,
+        };
+        in_channel.0.lock().unwrap().0 = RtsPdu::flow_control_ack(ack).encode();
+        // 400 bytes still in flight: 600 of room.
+        assert!(matches!(write(&mut stream, &data[1000..]), Poll::Ready(Ok(500))));
+        assert_eq!(stream.available, 100);
+        assert_eq!(in_channel.0.lock().unwrap().1.len(), 1500);
     }
 }

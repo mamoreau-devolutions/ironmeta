@@ -614,14 +614,19 @@ async fn rpc_over_http_through_a_proxy() {
         let rpc = RpcClient::bind(transport, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
             .await
             .unwrap();
-        // About 1.2 MB each way: nine IN channels and a dozen OUT channels.
-        for round in 0..4 {
-            assert_eq!(
-                rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(),
-                big,
-                "{recycling:?} {round}"
-            );
-        }
+        // About 1.2 MB each way: nine IN channels and a dozen OUT channels, within the receive windows of both
+        // (a sender left waiting for an acknowledgment would take 30 s).
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for round in 0..4 {
+                assert_eq!(
+                    rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(),
+                    big,
+                    "{recycling:?} {round}"
+                );
+            }
+        })
+        .await
+        .expect("flow control stalled");
         // Concurrent calls across recycling.
         let calls = (0..8).map(|i| {
             let rpc = &rpc;

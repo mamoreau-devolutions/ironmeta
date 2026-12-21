@@ -8,8 +8,8 @@ executor's streams, or a browser WebSocket to [Devolutions Gateway] (see `ironms
   `AsyncNetworkClient`, a KDC proxy reached with `fetch` in a browser), alter_context, calls, `call_ndr`;
 - `epm::map_tcp`: the TCP port of an interface, from the endpoint mapper.
 - `http::HttpStream`: RPC over HTTP v2 straight to the server's `ncacn_http` endpoint (593) on two streams, the
-  OUT and IN connections, which may be two JMUX channels of one WebSocket; RTS PDUs are handled inside, so the
-  client sees a plain byte stream.
+  OUT and IN connections, which may be two JMUX channels of one WebSocket; RTS PDUs and flow control (both
+  ways) are handled inside, so the client sees a plain byte stream.
 - `dcom::DcomClient`: DCOM activation (`RemoteCreateInstance`, `RemoteActivation`), ORPC calls,
   `QueryInterface`, unmarshaling (on the exporter connection, or through `ResolveOxid2`) and release, over
   connections a `Connect` opens: `JmuxConnect` makes each port a JMUX channel, so the object resolver and the

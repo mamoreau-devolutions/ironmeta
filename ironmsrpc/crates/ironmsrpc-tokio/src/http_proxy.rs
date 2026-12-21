@@ -24,6 +24,7 @@ use ironmsrpc_pdu::rts::{self, RtsCommand, RtsPdu};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
+use crate::flow::{ReceiveWindow, SendWindow, acknowledge_sent, channel_cookie, receive_window};
 use crate::http_auth::{HttpAcceptor, HttpAuthenticator, HttpHead, base64};
 use crate::http_server::{BoxRead, BoxWrite, drain};
 use crate::transport::{Transport, TransportReader, TransportWriter, read_pdu};
@@ -76,6 +77,9 @@ struct Half {
     reader: BoxRead,
     writer: BoxWrite,
     out: bool,
+    /// The channel's cookie and, for an OUT channel, the client's receive window (CONN/A1, CONN/B1).
+    cookie: Uuid,
+    window: Option<u32>,
     server: String,
     port: u16,
     user: Option<String>,
@@ -357,6 +361,8 @@ impl RpcProxyChannels {
                 return self.successor(&rts, out, reader, writer, user).await;
             }
             let half = Half {
+                cookie: channel_cookie(&rts).unwrap_or(connection),
+                window: receive_window(&rts),
                 reader,
                 writer,
                 out,
@@ -455,6 +461,8 @@ impl RpcProxyChannels {
             server,
             port,
             user,
+            cookie: out_cookie,
+            window: out_window,
             ..
         } = out_half;
         let mut response = format!(
@@ -489,6 +497,8 @@ impl RpcProxyChannels {
             writer: out_writer,
             sent: 0,
         }));
+        // The client acknowledges the OUT channel through the IN channel.
+        let out_window = Arc::new(SendWindow::new(out_cookie, out_window.unwrap_or(RECEIVE_WINDOW)));
         let (in_successors, in_receiver) = mpsc::unbounded_channel();
         let (out_successors, out_receiver) = mpsc::unbounded_channel();
         self.live.lock().unwrap_or_else(PoisonError::into_inner).insert(
@@ -502,9 +512,21 @@ impl RpcProxyChannels {
         );
         let transport = ProxyServerTransport {
             reader: ProxyServerReader {
-                in_channel: in_half.reader,
-                _in_response: in_half.writer,
-                successors: in_receiver,
+                in_window: ReceiveWindow::new(in_half.cookie, RECEIVE_WINDOW),
+                out: Arc::clone(&out),
+                incoming: {
+                    // Read on a task of its own, so that the client's acknowledgments of the OUT channel are taken
+                    // even while the server does not read: it may be waiting for them to send.
+                    let (items, incoming) = mpsc::unbounded_channel();
+                    let task = tokio::spawn(read_in(
+                        in_half.reader,
+                        in_half.writer,
+                        in_receiver,
+                        Arc::clone(&out_window),
+                        items,
+                    ));
+                    (incoming, AbortOnDrop(task))
+                },
                 _registration: Registration {
                     live: Arc::clone(&self.live),
                     connection,
@@ -512,6 +534,7 @@ impl RpcProxyChannels {
             },
             writer: ProxyServerWriter {
                 out,
+                out_window,
                 successors: out_receiver,
                 lifetime: self.out_lifetime,
                 recycling: self.recycling,
@@ -565,11 +588,28 @@ impl Transport for ProxyServerTransport {
 
 /// The client's IN channel.
 pub struct ProxyServerReader {
-    in_channel: BoxRead,
-    /// The response side of the IN channel request, kept open.
-    _in_response: BoxWrite,
-    successors: mpsc::UnboundedReceiver<Successor>,
+    /// What the proxy acknowledges of the IN channel, on the OUT channel.
+    in_window: ReceiveWindow,
+    out: Arc<AsyncMutex<OutChannel>>,
+    /// The RPC PDUs of the IN channel, from its reading task (as many as the IN channel's window lets the client
+    /// send unacknowledged).
+    incoming: (mpsc::UnboundedReceiver<Result<InItem>>, AbortOnDrop),
     _registration: Registration,
+}
+
+/// What the IN channel's reading task hands the reader.
+enum InItem {
+    Pdu(Vec<u8>),
+    /// The IN channel was recycled: what follows comes on the channel of this cookie.
+    Recycled(Uuid),
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl core::fmt::Debug for ProxyServerReader {
@@ -578,33 +618,76 @@ impl core::fmt::Debug for ProxyServerReader {
     }
 }
 
-impl TransportReader for ProxyServerReader {
-    async fn receive(&mut self) -> Result<Vec<u8>> {
+/// Reads the IN channel: RPC PDUs go to the reader, the client's acknowledgments of the OUT channel open
+/// `out_window`, IN_R1/A5 switches to the successor channel.
+async fn read_in(
+    mut channel: BoxRead,
+    mut response: BoxWrite,
+    mut successors: mpsc::UnboundedReceiver<Successor>,
+    out_window: Arc<SendWindow>,
+    items: mpsc::UnboundedSender<Result<InItem>>,
+) {
+    let result: Result<()> = async {
         loop {
-            let pdu = read_pdu(&mut self.in_channel).await?;
+            let pdu = read_pdu(&mut channel).await?;
             if !RtsPdu::is_rts(&pdu) {
-                return Ok(pdu);
+                if items.send(Ok(InItem::Pdu(pdu))).is_err() {
+                    return Ok(());
+                }
+                continue;
             }
             let rts = RtsPdu::decode(&pdu)?;
+            if acknowledge_sent(&rts, &out_window) {
+                continue;
+            }
             // IN_R1/A5: the last PDU of the predecessor IN channel, naming its successor.
             if let (rts::flags::NONE, [RtsCommand::Cookie(cookie)]) = (rts.flags, &rts.commands[..]) {
-                let successor = tokio::time::timeout(RECYCLE_TIMEOUT, self.successors.recv())
+                let successor = tokio::time::timeout(RECYCLE_TIMEOUT, successors.recv())
                     .await
                     .map_err(|_| Error::protocol("no successor IN channel after IN_R1/A5"))?
                     .ok_or_else(|| Error::protocol("no successor IN channel after IN_R1/A5"))?;
                 if successor.cookie != *cookie {
                     return Err(Error::protocol("IN_R1/A5 names another successor IN channel"));
                 }
-                self.in_channel = successor.reader;
-                self._in_response = successor.writer;
+                channel = successor.reader;
+                // The predecessor's response side closes with it.
+                response = successor.writer;
+                let _ = items.send(Ok(InItem::Recycled(*cookie)));
                 tracing::debug!(%cookie, "IN channel recycled");
                 continue;
             }
             if rts.flags & rts::flags::RECYCLE_CHANNEL != 0 {
                 return Err(Error::protocol(format!("an unexpected recycling RTS PDU: {rts:?}")));
             }
-            // Flow control acknowledgments, OUT_R1/A7 or OUT_R2/A7, pings.
+            // OUT_R1/A7 or OUT_R2/A7, pings.
             tracing::trace!(?rts, "RTS PDU on the IN channel");
+        }
+    }
+    .await;
+    drop(response);
+    if let Err(error) = result {
+        let _ = items.send(Err(error));
+    }
+}
+
+impl TransportReader for ProxyServerReader {
+    async fn receive(&mut self) -> Result<Vec<u8>> {
+        loop {
+            match self.incoming.0.recv().await {
+                Some(Ok(InItem::Pdu(pdu))) => {
+                    if let Some(ack) = self.in_window.consumed(pdu.len()) {
+                        self.out
+                            .lock()
+                            .await
+                            .write(&RtsPdu::flow_control_ack(ack).encode())
+                            .await?;
+                    }
+                    return Ok(pdu);
+                }
+                Some(Ok(InItem::Recycled(cookie))) => self.in_window = ReceiveWindow::new(cookie, RECEIVE_WINDOW),
+                Some(Err(error)) => return Err(error),
+                None => return Err(Error::Closed),
+            }
         }
     }
 }
@@ -612,6 +695,7 @@ impl TransportReader for ProxyServerReader {
 /// The client's OUT channel.
 pub struct ProxyServerWriter {
     out: Arc<AsyncMutex<OutChannel>>,
+    out_window: Arc<SendWindow>,
     successors: mpsc::UnboundedReceiver<Successor>,
     lifetime: Option<u64>,
     recycling: ChannelRecycling,
@@ -658,6 +742,7 @@ impl ProxyServerWriter {
         successor.writer.flush().await?;
         let mut predecessor = core::mem::replace(&mut out.writer, successor.writer);
         out.sent = 0;
+        self.out_window.reset(successor.cookie, None);
         drop(out);
         let _ = predecessor.shutdown().await;
         tokio::spawn(drain(successor.reader));
@@ -674,6 +759,7 @@ impl TransportWriter for ProxyServerWriter {
                 self.recycle().await?;
             }
         }
+        self.out_window.reserve(pdu.len()).await;
         self.out.lock().await.write(pdu).await
     }
 

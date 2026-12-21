@@ -109,7 +109,9 @@ one. They pass without doing anything unless configured:
 - RPC over HTTP ([MS-RPCH]): channels are recycled only through a proxy reached with
   `HttpTransport::connect_proxy` (a virtual connection opened on two given streams, or direct to the server,
   ends when its IN channel's content length is used up or its OUT channel is recycled), TLS is left to the
-  caller (its `ProxyConnector` opens the connections), and the IN channel ignores the server's receive window.
+  caller (its `ProxyConnector` opens the connections). Flow control holds both ways: senders stay within the
+  peer's receive window, and a sender left without an acknowledgment for 30 s (a peer that never sends one)
+  goes on anyway, with a warning (not in ironmsrpc-async, which has no timer).
   OUT channel recycling is tested against the in-process proxy only: IIS recycles after 1 GiB of responses. The proxy path is
   tested against the in-process RPC proxy (`http::RpcProxyChannels`) and live against IIS. HTTP authentication
   to the proxy: Basic, NTLM, SPNEGO and Kerberos (`http::ProxyAuth`).

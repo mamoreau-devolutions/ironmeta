@@ -17,6 +17,7 @@ use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::rts::{self, RtsCommand, RtsPdu};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
+use crate::flow::{ReceiveWindow, SendWindow, channel_cookie, read_acks, receive_window};
 use crate::transport::{StreamTransport, Transport, TransportReader, TransportWriter, read_pdu};
 use crate::{Error, Result};
 
@@ -49,11 +50,15 @@ enum Channel {
         reader: BoxRead,
         writer: BoxWrite,
         version: u32,
+        /// The cookie and receive window of the client's OUT channel (CONN/A2).
+        cookie: Uuid,
+        window: u32,
     },
     In {
         reader: BoxRead,
         writer: BoxWrite,
         version: u32,
+        cookie: Uuid,
     },
 }
 
@@ -121,6 +126,8 @@ impl HttpChannels {
                 reader,
                 writer,
                 version,
+                cookie: channel_cookie(&rts).unwrap_or(connection),
+                window: receive_window(&rts).unwrap_or(RECEIVE_WINDOW),
             }
         } else if rts.flags & rts::flags::IN_CHANNEL != 0 {
             tracing::debug!(%connection, "ncacn_http IN channel (CONN/B2)");
@@ -128,6 +135,7 @@ impl HttpChannels {
                 reader,
                 writer,
                 version,
+                cookie: channel_cookie(&rts).unwrap_or(connection),
             }
         } else {
             return Err(Error::protocol(
@@ -162,11 +170,14 @@ impl HttpChannels {
                 reader: out_reader,
                 writer: mut out_writer,
                 version: out_version,
+                cookie: out_cookie,
+                window: out_window,
             },
             Channel::In {
                 reader: in_reader,
                 writer: mut in_writer,
                 version: in_version,
+                cookie: in_cookie,
             },
         ) = (out_channel, in_channel)
         else {
@@ -193,14 +204,19 @@ impl HttpChannels {
         );
         in_writer.write_all(&b3.encode()).await?;
         in_writer.flush().await?;
-        // The client sends only flow control acknowledgments on the OUT connection.
-        tokio::spawn(drain(out_reader));
+        // The client sends only flow control acknowledgments on the OUT connection: they open its window.
+        let out_window = Arc::new(SendWindow::new(out_cookie, out_window));
+        tokio::spawn(read_acks(out_reader, Arc::clone(&out_window)));
         tracing::debug!(%connection, "ncacn_http virtual connection established");
         Ok(Some(HttpServerTransport {
-            reader: HttpServerReader { in_channel: in_reader },
+            reader: HttpServerReader {
+                in_channel: in_reader,
+                acks: in_writer,
+                window: ReceiveWindow::new(in_cookie, RECEIVE_WINDOW),
+            },
             writer: HttpServerWriter {
                 out_channel: out_writer,
-                _in_channel: in_writer,
+                window: out_window,
             },
         }))
     }
@@ -239,6 +255,9 @@ impl Transport for HttpServerTransport {
 /// The IN channel, as the server reads it.
 pub struct HttpServerReader {
     in_channel: BoxRead,
+    /// The IN connection's other direction: the acknowledgments of what the server received.
+    acks: BoxWrite,
+    window: ReceiveWindow,
 }
 
 impl core::fmt::Debug for HttpServerReader {
@@ -252,6 +271,10 @@ impl TransportReader for HttpServerReader {
         loop {
             let pdu = read_pdu(&mut self.in_channel).await?;
             if !RtsPdu::is_rts(&pdu) {
+                if let Some(ack) = self.window.consumed(pdu.len()) {
+                    self.acks.write_all(&RtsPdu::flow_control_ack(ack).encode()).await?;
+                    self.acks.flush().await?;
+                }
                 return Ok(pdu);
             }
             let rts = RtsPdu::decode(&pdu)?;
@@ -268,8 +291,8 @@ impl TransportReader for HttpServerReader {
 /// The OUT channel, as the server writes it.
 pub struct HttpServerWriter {
     out_channel: BoxWrite,
-    /// Kept open until the virtual connection ends.
-    _in_channel: BoxWrite,
+    /// The client's receive window for the OUT channel.
+    window: Arc<SendWindow>,
 }
 
 impl core::fmt::Debug for HttpServerWriter {
@@ -280,13 +303,13 @@ impl core::fmt::Debug for HttpServerWriter {
 
 impl TransportWriter for HttpServerWriter {
     async fn send(&mut self, pdu: &[u8]) -> Result<()> {
+        self.window.reserve(pdu.len()).await;
         self.out_channel.write_all(pdu).await?;
         self.out_channel.flush().await?;
         Ok(())
     }
 
     async fn close(mut self) -> Result<()> {
-        let _ = self._in_channel.shutdown().await;
         Ok(self.out_channel.shutdown().await?)
     }
 }

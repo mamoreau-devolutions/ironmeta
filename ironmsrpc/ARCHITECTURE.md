@@ -162,7 +162,15 @@ only speaks TCP and UDP.
   HTTP 200, CONN/A3 and CONN/C2; `direct` plays the proxies' part toward the server's `ncacn_http` endpoint
   (legacy server response, CONN/A2, CONN/B2, CONN/C1). The reader skips RTS PDUs and acknowledges the OUT
   channel's data every half window (FlowControlAckWithDestination through the IN channel to the outbound
-  proxy, FlowControlAck on the OUT connection when direct). The RTS PDUs are in `ironmsrpc-pdu` (`rts`).
+  proxy, FlowControlAck on the OUT connection when direct). The writer keeps the IN channel within the
+  receiver's window (`flow::SendWindow`: from CONN/C2 through a proxy, CONN/B3 when direct, IN_R1/A4 after a
+  recycling): each RPC PDU waits until it fits, or until nothing is unacknowledged for one larger than the
+  window, and the acknowledgments open it again (on the OUT channel through a proxy, on the IN connection,
+  read by a task of their own, when direct). The server sides do the same in reverse: `HttpServerTransport`
+  and the proxy's transport acknowledge the IN channel every half window (`flow::ReceiveWindow`) and keep the
+  OUT channel within the client's window. The proxy reads the IN channel on a task of its own, which takes
+  the client's acknowledgments of the OUT channel at once and queues the RPC PDUs: a server waiting to send
+  would otherwise never read the acknowledgment it waits for. The RTS PDUs are in `ironmsrpc-pdu` (`rts`).
   `http::connect_v1` is RPC over HTTP v1 to the endpoint: plain RPC after the legacy server response.
 - `http::ProxyAuth` authenticates each connection to an RPC proxy before its channel request: NTLM and Negotiate
   authenticate the connection, not the request, so the token exchange runs on echo requests (`RPC_IN_DATA` or
