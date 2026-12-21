@@ -1346,3 +1346,85 @@ async fn credential_injection_by_certificate() {
             .is_err()
     );
 }
+
+/// A bind's steps stay in their mechanism: an NTLM exchange started with a Sicily NEGOTIATE cannot be finished
+/// by a `GSS-SPNEGO` (or `GSSAPI`) bind, whose acceptor would check the AUTHENTICATE message against no password.
+/// A wrong password is refused however the last step is sent, and the client stays anonymous.
+#[tokio::test]
+async fn proxy_bind_steps_stay_in_their_mechanism() {
+    use ironldap_connector::{Bind, BindStep, KdcClient, SaslOptions, SecurityLayer};
+    use ironldap_pdu::{Authentication, BindRequest};
+
+    let (server, _) = start_server(None).await;
+    let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+    upstream.allow_cleartext_password = true;
+    let mut config = ProxyConfig::new(upstream);
+    config.client_sasl = Some(proxy::ClientSasl::new(
+        "GATEWAY",
+        "GATEWAY",
+        vec![NtlmUser::new("operator", "proxy-secret")],
+    ));
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let config = Arc::clone(&config);
+            let everyone = |_: &BindRequest| Ok(());
+            let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+            tokio::spawn(async move { proxy::terminate(stream, &config, everyone, forward).await });
+        }
+    });
+
+    // Before a bind, a message larger than 256 KiB closes the connection (its header is enough).
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        raw.write_all(&[0x30, 0x83, 0x04, 0x93, 0xE0, 0x02, 0x01, 0x01])
+            .await
+            .unwrap();
+        let mut buffer = [0u8; 64];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(30), raw.read(&mut buffer)).await;
+        assert!(matches!(read, Ok(Ok(0) | Err(_))), "{read:?}");
+    }
+
+    for mechanism in ["GSS-SPNEGO", "GSSAPI"] {
+        let client = common::connect(&client_config(port, TlsMode::None, None, Auth::Anonymous))
+            .await
+            .unwrap();
+        let credentials = Credentials::new("GATEWAY\\operator", "wrong-password").with_package(SspiPackage::Ntlm);
+        let options = SaslOptions {
+            security_layer: SecurityLayer::None,
+            ..SaslOptions::default()
+        };
+        let mut bind = Bind::sicily(&credentials, "localhost", &options, Arc::new(KdcClient)).unwrap();
+        let negotiate = bind.start().unwrap();
+        let ProtocolOp::BindResponse(challenge) = client
+            .request(ProtocolOp::BindRequest(negotiate), Vec::new())
+            .await
+            .unwrap()
+            .protocol_op
+        else {
+            panic!("expected a bind response");
+        };
+        let BindStep::Send(BindRequest {
+            authentication: Authentication::SicilyResponse(token),
+            ..
+        }) = bind.handle_response(challenge).unwrap()
+        else {
+            panic!("expected the AUTHENTICATE step");
+        };
+        let spnego = ProtocolOp::BindRequest(BindRequest::sasl(mechanism, Some(token)));
+        let ProtocolOp::BindResponse(response) = client.request(spnego, Vec::new()).await.unwrap().protocol_op else {
+            panic!("expected a bind response");
+        };
+        assert!(!response.result.is_success(), "{mechanism}: {:?}", response.result);
+        // Still not bound: the proxy answers only the rootDSE.
+        let error = client.who_am_i().await.unwrap_err();
+        assert!(
+            error.to_string().contains("bind to the proxy first"),
+            "{mechanism}: {error}"
+        );
+        client.unbind().unwrap();
+    }
+}

@@ -70,6 +70,9 @@ pub struct ProxyConfig {
     pub allow_sasl_layer: bool,
     /// The largest message accepted from either side.
     pub max_message_len: usize,
+    /// In [`terminate`], the largest message (or SASL buffer) accepted from a client that has not bound yet:
+    /// 256 KiB by default, as Active Directory's limit before authentication. Larger ones close the connection.
+    pub max_pre_auth_message_len: usize,
     /// In [`terminate`], the SASL and Sicily binds the proxy accepts from clients; without it, simple binds only.
     pub client_sasl: Option<ClientSasl>,
     /// How long a new client has to finish its TLS handshake (LDAPS) and, in [`terminate`], to send its first
@@ -136,6 +139,7 @@ impl ProxyConfig {
             tls: None,
             allow_sasl_layer: true,
             max_message_len: MAX_MESSAGE_LEN,
+            max_pre_auth_message_len: 256 * 1024,
             client_sasl: None,
             init_recv_timeout: Some(Duration::from_secs(120)),
             max_idle_time: Some(Duration::from_secs(900)),
@@ -215,6 +219,9 @@ where
 }
 
 /// The TLS handshake of an LDAPS client, within `config.init_recv_timeout`.
+/// The mechanism name of a Sicily NTLM exchange in progress (not a SASL mechanism, so no SASL bind continues it).
+const SICILY: &str = "(Sicily)";
+
 /// The certificate a client presented in the TLS handshake (DER).
 fn client_certificate<S>(stream: &tokio_rustls::server::TlsStream<S>) -> Option<Vec<u8>> {
     let (_, connection) = stream.get_ref();
@@ -561,7 +568,9 @@ struct Terminated<'a, A, F> {
     raw: Vec<u8>,
     buffer: Vec<u8>,
     /// A client `GSS-SPNEGO` or Sicily bind in progress.
-    negotiation: Option<Acceptor>,
+    /// A bind in progress, with its mechanism (`GSS-SPNEGO`, `GSSAPI` or Sicily's package name): a step of
+    /// another mechanism starts a new exchange instead of continuing this one.
+    negotiation: Option<(String, Acceptor)>,
     /// The security layer of the client's bind to the proxy.
     layer: Option<Acceptor>,
     /// Whether the client wraps its messages in the layer, known from its first bytes after the bind.
@@ -767,13 +776,22 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         }
     }
 
+    /// The largest message the client may send now: less before it binds.
+    fn max_receive(&self) -> usize {
+        if self.bound {
+            self.config.max_message_len
+        } else {
+            self.config.max_pre_auth_message_len.min(self.config.max_message_len)
+        }
+    }
+
     fn next_message(&mut self) -> Result<Option<LdapMessage>> {
         let len = match message_len(&self.buffer) {
             Ok(len) => len,
             Err(e) if e.is_incomplete() => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        if len > self.config.max_message_len {
+        if len > self.max_receive() {
             return Err(Error::Protocol(format!("message of {len} bytes")));
         }
         if self.buffer.len() < len {
@@ -786,6 +804,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
 
     /// Moves the client's LDAP bytes to `buffer`, unwrapping SASL buffers when its security layer is in use.
     fn unwrap_layer(&mut self) -> Result<()> {
+        let max = self.max_receive();
         let Some(layer) = self.layer.as_mut() else {
             self.buffer.append(&mut self.raw);
             return Ok(());
@@ -802,7 +821,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         while let Some(header) = self.raw.get(..4) {
             let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
             let len = usize::try_from(len).map_err(|e| Error::Protocol(e.to_string()))?;
-            if len > self.config.max_message_len {
+            if len > max {
                 return Err(Error::Protocol(format!("SASL buffer of {len} bytes")));
             }
             let Some(token) = self.raw.get(4..4 + len) else {
@@ -907,7 +926,9 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     .as_ref()
                     .filter(|_| bind.mechanism.eq_ignore_ascii_case(GSSAPI));
                 let binding = self.channel_binding();
-                let acceptor = match (self.negotiation.take(), gssapi) {
+                let mechanism = bind.mechanism.to_ascii_uppercase();
+                let ongoing = self.negotiation.take().filter(|(m, _)| *m == mechanism).map(|(_, a)| a);
+                let acceptor = match (ongoing, gssapi) {
                     (Some(acceptor), _) => Ok(acceptor),
                     (None, Some(kerberos)) => Acceptor::gssapi(&sasl.computer_name, kerberos),
                     (None, None) => {
@@ -924,7 +945,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                 match acceptor.and_then(|mut acceptor| acceptor.step(token).map(|step| (acceptor, step))) {
                     Ok((acceptor, AuthStep::Continue(token))) => {
                         next_layer = None;
-                        self.negotiation = Some(acceptor);
+                        self.negotiation = Some((mechanism, acceptor));
                         creds = Some(token);
                         LdapResult::new(ResultCode::SASL_BIND_IN_PROGRESS, "")
                     }
@@ -971,7 +992,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                 match acceptor.step(token) {
                     Ok(AuthStep::Continue(challenge)) => {
                         next_layer = None;
-                        self.negotiation = Some(acceptor);
+                        self.negotiation = Some((String::from(SICILY), acceptor));
                         raw_reply = Some(challenge);
                         LdapResult::success()
                     }
@@ -1085,6 +1106,8 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         let mut acceptor = self
             .negotiation
             .take()
+            .filter(|(mechanism, _)| mechanism == SICILY)
+            .map(|(_, acceptor)| acceptor)
             .ok_or_else(|| String::from("no Sicily negotiation in progress"))?;
         let (user, domain) =
             authenticate_user(token).ok_or_else(|| String::from("not an NTLM AUTHENTICATE message"))?;

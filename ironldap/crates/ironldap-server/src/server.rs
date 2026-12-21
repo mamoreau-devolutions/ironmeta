@@ -384,8 +384,8 @@ struct Connection<'a> {
     client_certificate: Option<Vec<u8>>,
     /// The DN of the bound user; `None` when anonymous.
     bound: Option<String>,
-    /// The security context of a `GSS-SPNEGO` bind in progress.
-    negotiation: Option<Acceptor>,
+    /// The security context of a bind in progress, with its mechanism: a step of another mechanism starts over.
+    negotiation: Option<(Mechanism, Acceptor)>,
     /// The security context of the SASL security layer.
     layer: Option<Acceptor>,
     /// Whether the client wraps its messages in the layer: known from its first bytes after the bind (a SASL
@@ -1129,7 +1129,7 @@ impl Connection<'_> {
                     Ok(AuthStep::Continue(challenge)) => {
                         // The layer in effect stays until the bind ends.
                         self.next_layer = None;
-                        self.negotiation = Some(acceptor);
+                        self.negotiation = Some((Mechanism::Sicily, acceptor));
                         self.sicily_reply(id, ResultCode::SUCCESS, &challenge)
                     }
                     Ok(AuthStep::Done { .. }) => Some(failed_bind("unexpected end of the NTLM exchange")),
@@ -1171,7 +1171,7 @@ impl Connection<'_> {
 
     /// The AUTHENTICATE step of a Sicily bind: the user it names must have an account name and a password.
     fn sicily_authenticate(&mut self, token: &[u8]) -> BindResponse {
-        let Some(mut acceptor) = self.negotiation.take() else {
+        let Some((Mechanism::Sicily, mut acceptor)) = self.negotiation.take() else {
             return failed_bind("no Sicily negotiation in progress");
         };
         let Some((user, domain)) = authenticate_user(token) else {
@@ -1220,9 +1220,14 @@ impl Connection<'_> {
             result: LdapResult::new(ResultCode::INVALID_CREDENTIALS, message),
             server_sasl_creds: None,
         };
+        let mechanism = if gssapi {
+            Mechanism::Gssapi
+        } else {
+            Mechanism::GssSpnego
+        };
         let mut acceptor = match self.negotiation.take() {
-            Some(acceptor) => acceptor,
-            None => {
+            Some((ongoing, acceptor)) if ongoing == mechanism => acceptor,
+            _ => {
                 let users = self.server.read(ntlm_users);
                 let config = &self.server.config;
                 let acceptor = match config.kerberos.as_ref().filter(|_| gssapi) {
@@ -1247,7 +1252,7 @@ impl Connection<'_> {
             Ok(AuthStep::Continue(token)) => {
                 // The layer in effect stays until the bind ends.
                 self.next_layer = None;
-                self.negotiation = Some(acceptor);
+                self.negotiation = Some((mechanism, acceptor));
                 BindResponse {
                     result: LdapResult::new(ResultCode::SASL_BIND_IN_PROGRESS, ""),
                     server_sasl_creds: Some(token),
@@ -2472,6 +2477,14 @@ fn percent_encode(text: &str) -> String {
         }
     }
     out
+}
+
+/// The mechanism of a bind in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mechanism {
+    Sicily,
+    GssSpnego,
+    Gssapi,
 }
 
 /// The diagnostic of a failed security context step; a wrong or missing channel binding as Active Directory
