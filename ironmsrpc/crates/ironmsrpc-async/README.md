@@ -11,6 +11,12 @@ executor's streams, or a browser WebSocket to [Devolutions Gateway] (see `ironms
 Nothing is spawned and no timer is used: calls are made one at a time (`&mut self`), and timeouts are the
 caller's. For concurrent calls on one association and DCOM pinging, use `ironmsrpc-tokio`.
 
+Tests: `tests/client.rs` runs the client against ironmsrpc-server over TCP and through an in-process stand-in for
+the gateway's `/jet/fwd/tcp` (a WebSocket, messages cut at random places, pings, Close as end of stream).
+`tests/live.rs` takes the browser's path to a Windows server through that stand-in: NTLM, then Kerberos and
+SPNEGO with the KDC reached only through a KDC proxy (`IRONMSRPC_TEST_KDC_PROXY`, `IRONMSRPC_TEST_KDC_PROXY_CA`),
+with ironmsrpc-tokio's `KdcNetworkClient` as the asynchronous network client.
+
 The interface crates' stubs (`ironmsrpc-srvs`, `ironmsrpc-samr`, ...) are plain functions that marshal a request
 and decode a response, so they work with this client through `AsyncRpcClient::call`.
 

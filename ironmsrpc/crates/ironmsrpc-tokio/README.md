@@ -20,6 +20,9 @@ The Tokio driver of IronMSRPC, on top of `ironmsrpc-connector` and `ironmsrpc-dc
   KDC. With `smb`, the feature also turns on ironsmb's KDC proxy support for the SMB session of named pipes
   (ironsmb's own client, with the system's roots).
 
+`KdcNetworkClient` is also an `AsyncNetworkClient`, for the asynchronous binds of `ironmsrpc-async` on a Tokio
+runtime: KDC proxy requests are awaited, direct KDC requests run on a blocking thread.
+
 `tests/kdc_proxy.rs` runs an MS-KKDCP proxy in the test that forwards to a KDC over TCP: an HTTPS round trip
 with a test CA everywhere, and against a Windows server a Kerberos bind with the KDC reached only through the
 proxy, over HTTP and HTTPS (`IRONMSRPC_TEST_KDC` names the KDC, by default the server). With `IRONMSRPC_TEST_KDC_PROXY` and

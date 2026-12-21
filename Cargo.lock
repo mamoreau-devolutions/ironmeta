@@ -1214,6 +1214,7 @@ dependencies = [
  "ironmsrpc-ndr",
  "ironmsrpc-pdu",
  "ironmsrpc-server",
+ "ironmsrpc-tokio",
  "sha1",
  "tokio",
  "tracing",

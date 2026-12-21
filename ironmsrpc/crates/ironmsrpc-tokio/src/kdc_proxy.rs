@@ -15,9 +15,9 @@ use std::io;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use ironmsrpc_connector::KdcClient;
 use ironmsrpc_connector::sspi::network_client::NetworkClient;
 use ironmsrpc_connector::sspi::{self, ErrorKind, NetworkProtocol, NetworkRequest};
+use ironmsrpc_connector::{AsyncNetworkClient, KdcClient, LocalBoxFuture};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
@@ -118,15 +118,9 @@ fn kdc_error(message: impl Into<String>) -> sspi::Error {
     sspi::Error::new(ErrorKind::NoAuthenticatingAuthority, message.into())
 }
 
-impl NetworkClient for KdcNetworkClient {
-    fn send(&self, request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
-        if !matches!(request.protocol, NetworkProtocol::Http | NetworkProtocol::Https) {
-            return KdcClient.send(request);
-        }
-        let runtime = self
-            .runtime
-            .clone()
-            .ok_or_else(|| kdc_error("a KDC proxy needs a Tokio runtime: create the client on one"))?;
+impl KdcNetworkClient {
+    /// The POST of a request to a KDC proxy.
+    fn post(&self, request: &NetworkRequest) -> sspi::Result<Post> {
         let url = &request.url;
         let host = url
             .host_str()
@@ -141,14 +135,47 @@ impl NetworkClient for KdcNetworkClient {
             Some(query) => format!("{}?{query}", url.path()),
             None => url.path().to_owned(),
         };
-        let post = Post {
+        Ok(Post {
             tls: request.protocol == NetworkProtocol::Https,
             host,
             port,
             target,
             body: request.data.clone(),
             options: Arc::clone(&self.options),
-        };
+        })
+    }
+}
+
+/// On a runtime: KDC proxy requests are awaited, direct KDC requests run on a blocking thread.
+impl AsyncNetworkClient for KdcNetworkClient {
+    fn send<'a>(&'a self, request: &'a NetworkRequest) -> LocalBoxFuture<'a, sspi::Result<Vec<u8>>> {
+        Box::pin(async move {
+            if !matches!(request.protocol, NetworkProtocol::Http | NetworkProtocol::Https) {
+                let request = request.clone();
+                return tokio::task::spawn_blocking(move || KdcClient.send(&request))
+                    .await
+                    .map_err(|e| kdc_error(format!("the KDC request task failed: {e}")))?;
+            }
+            let post = self.post(request)?;
+            tokio::time::timeout(self.options.timeout, post.send())
+                .await
+                .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "KDC proxy timed out")))
+                .map_err(|e| kdc_error(format!("KDC proxy {}: {e}", request.url)))
+        })
+    }
+}
+
+impl NetworkClient for KdcNetworkClient {
+    fn send(&self, request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
+        if !matches!(request.protocol, NetworkProtocol::Http | NetworkProtocol::Https) {
+            return KdcClient.send(request);
+        }
+        let runtime = self
+            .runtime
+            .clone()
+            .ok_or_else(|| kdc_error("a KDC proxy needs a Tokio runtime: create the client on one"))?;
+        let url = &request.url;
+        let post = self.post(request)?;
         let timeout = self.options.timeout;
         let (tx, rx) = mpsc::channel();
         runtime.spawn(async move {
@@ -494,7 +521,7 @@ mod tests {
             url: format!("http://127.0.0.1:{port}/KdcProxy").parse().unwrap(),
             data: b"hello".to_vec(),
         };
-        let error = tokio::task::spawn_blocking(move || client.send(&request))
+        let error = tokio::task::spawn_blocking(move || NetworkClient::send(&client, &request))
             .await
             .unwrap()
             .unwrap_err();
@@ -509,6 +536,11 @@ mod tests {
             url: "https://127.0.0.1/KdcProxy".parse().unwrap(),
             data: Vec::new(),
         };
-        assert!(client.send(&request).unwrap_err().to_string().contains("runtime"));
+        assert!(
+            NetworkClient::send(&client, &request)
+                .unwrap_err()
+                .to_string()
+                .contains("runtime")
+        );
     }
 }
