@@ -817,3 +817,87 @@ fn server() {
     // Fewer iterations: each runs a server.
     run("server", &seeds, iterations() / 10, ironldap_fuzzing::server);
 }
+
+/// A server's answers to the client oracle's requests (message IDs 1 to 4), in several orders, with a notice of
+/// disconnection, a notification search that exceeds the unread limit, and messages for no request.
+#[test]
+fn client() {
+    use ironldap_pdu::extended::{ExtendedResponse, NOTICE_OF_DISCONNECTION_OID};
+    use ironldap_pdu::{SearchResultReference, encode_vec};
+
+    let entry = |id, dn: &str, size: usize| {
+        let entry = SearchResultEntry {
+            object_name: dn.to_owned(),
+            attributes: vec![PartialAttribute::new("cn", ["x".repeat(size)])],
+        };
+        encode_vec(&LdapMessage::new(id, ProtocolOp::SearchResultEntry(entry))).unwrap()
+    };
+    let done = |id| {
+        encode_vec(&LdapMessage::new(
+            id,
+            ProtocolOp::SearchResultDone(LdapResult::success()),
+        ))
+        .unwrap()
+    };
+    let reference = |id| {
+        let reference = SearchResultReference {
+            uris: vec![String::from("ldap://other.example.com/DC=example,DC=com")],
+        };
+        encode_vec(&LdapMessage::new(id, ProtocolOp::SearchResultReference(reference))).unwrap()
+    };
+    let who = encode_vec(&LdapMessage::new(
+        2,
+        ProtocolOp::ExtendedResponse(ExtendedResponse {
+            result: LdapResult::success(),
+            response_name: None,
+            response_value: Some(b"u:EXAMPLE\\admin".to_vec()),
+        }),
+    ))
+    .unwrap();
+    let modified = encode_vec(&LdapMessage::new(4, ProtocolOp::ModifyResponse(LdapResult::success()))).unwrap();
+    let notice = encode_vec(&LdapMessage::new(
+        0,
+        ProtocolOp::ExtendedResponse(ExtendedResponse {
+            result: LdapResult::new(ResultCode::UNAVAILABLE, "shutting down"),
+            response_name: Some(NOTICE_OF_DISCONNECTION_OID.to_owned()),
+            response_value: None,
+        }),
+    ))
+    .unwrap();
+    let in_order = [
+        entry(1, "CN=a", 8),
+        reference(1),
+        done(1),
+        who.clone(),
+        entry(3, "CN=b", 8),
+        done(3),
+        modified.clone(),
+    ]
+    .concat();
+    let interleaved = [
+        entry(3, "CN=b", 8),
+        modified.clone(),
+        entry(1, "CN=a", 8),
+        entry(9, "CN=nobody", 8),
+        who.clone(),
+        entry(3, "CN=c", 8),
+        done(1),
+        done(3),
+    ]
+    .concat();
+    // The notification search receives more than the oracle's 512 unread bytes while the others are read.
+    let overflow = [
+        entry(3, "CN=big", 300),
+        entry(3, "CN=big", 300),
+        entry(3, "CN=big", 300),
+        entry(3, "CN=big", 300),
+        entry(1, "CN=a", 8),
+        done(1),
+        who,
+        modified,
+    ]
+    .concat();
+    let disconnected = [entry(1, "CN=a", 8), notice, done(1)].concat();
+    let seeds = vec![in_order, interleaved, overflow, disconnected];
+    run("client", &seeds, iterations() / 10, ironldap_fuzzing::client);
+}

@@ -228,3 +228,137 @@ pub fn server(data: &[u8]) {
         assert!(done.is_ok(), "the server hangs on {} bytes", data.len());
     });
 }
+
+/// The server's side of a connection, scripted: once the client wrote `requests` messages (a server answers only
+/// what it received), its reads return the fuzzed bytes in pieces (every other one after a `Pending`, so that the
+/// requests hand the transport over), then the end; its writes go nowhere.
+struct Scripted {
+    data: Vec<u8>,
+    position: usize,
+    pending: bool,
+    requests: usize,
+    written: usize,
+}
+
+impl futures_util::io::AsyncRead for Scripted {
+    fn poll_read(
+        mut self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> core::task::Poll<std::io::Result<usize>> {
+        self.pending = !self.pending;
+        if self.pending || self.written < self.requests {
+            cx.waker().wake_by_ref();
+            return core::task::Poll::Pending;
+        }
+        // Pieces of 1 to 64 bytes, sized by the data itself.
+        let rest = self.data.get(self.position..).unwrap_or_default();
+        let piece = usize::from(rest.first().copied().unwrap_or(0) % 64) + 1;
+        let n = piece.min(rest.len()).min(buf.len());
+        if let (Some(target), Some(source)) = (buf.get_mut(..n), rest.get(..n)) {
+            target.copy_from_slice(source);
+        }
+        self.position += n;
+        core::task::Poll::Ready(Ok(n))
+    }
+}
+
+impl futures_util::io::AsyncWrite for Scripted {
+    fn poll_write(
+        mut self: core::pin::Pin<&mut Self>,
+        _cx: &mut core::task::Context<'_>,
+        buf: &[u8],
+    ) -> core::task::Poll<std::io::Result<usize>> {
+        // Each message goes in one write.
+        self.written += 1;
+        core::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: core::pin::Pin<&mut Self>,
+        _cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<std::io::Result<()>> {
+        core::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(
+        self: core::pin::Pin<&mut Self>,
+        _cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<std::io::Result<()>> {
+        core::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Feeds bytes to the async client as a server's responses, while four handles on its connection run requests at
+/// once (message IDs 1 to 4: a search, who am I, a notification search read message by message, a modify), with a
+/// small limit of unread bytes: it must neither panic nor hang, and every request must end.
+pub fn client(data: &[u8]) {
+    use ironldap_async::Client;
+    use ironldap_pdu::{Change, ModifyOperation, ModifyRequest, PartialAttribute};
+
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_time().build() else {
+        return;
+    };
+    runtime.block_on(async {
+        let stream = Scripted {
+            data: data.to_vec(),
+            position: 0,
+            pending: false,
+            requests: 4,
+            written: 0,
+        };
+        let mut search = Client::new(stream);
+        search.set_max_unread(512);
+        let (mut who, mut watch, mut modify) = (search.new_handle(), search.new_handle(), search.new_handle());
+        // Reads the notification search later (any handle reads a request by its message ID).
+        let mut later = search.new_handle();
+        let request = || SearchRequest::new("DC=example,DC=com", SearchScope::WholeSubtree, Filter::present("cn"));
+        // The notification search reads one message, then nothing until the others ended: what comes for it
+        // meanwhile waits, up to the limit.
+        let watching = async {
+            let id = watch.start_search(request(), Vec::new()).await?;
+            let first = watch.next_response(id).await?;
+            Ok::<_, ironldap_async::Error>((id, first))
+        };
+        let change = ModifyRequest {
+            object: String::from("CN=Admin,DC=example,DC=com"),
+            changes: vec![Change::new(
+                ModifyOperation::Replace,
+                PartialAttribute::new("description", ["x"]),
+            )],
+        };
+        let all = async {
+            futures_util::future::join4(
+                search.search(request(), Vec::new()),
+                who.who_am_i(),
+                watching,
+                modify.modify(change, Vec::new()),
+            )
+            .await
+        };
+        let rest = async {
+            let (searched, identity, watched, modified) = all.await;
+            let mut read = Vec::new();
+            if let Ok((id, first)) = &watched {
+                let mut ended = matches!(first.protocol_op, ProtocolOp::SearchResultDone(_));
+                for _ in 0..16 {
+                    if ended {
+                        break;
+                    }
+                    let message = later.next_response(*id).await;
+                    ended = !matches!(&message, Ok(m) if !matches!(m.protocol_op, ProtocolOp::SearchResultDone(_)));
+                    read.push(message);
+                }
+                if !ended {
+                    let _ = later.abandon(*id).await;
+                }
+            }
+            (searched, identity, watched.map(|_| read), modified)
+        };
+        let done = tokio::time::timeout(Duration::from_secs(10), rest).await;
+        assert!(done.is_ok(), "the client hangs on {} bytes", data.len());
+        // The connection is still usable, or fails cleanly, afterwards.
+        drop((who, watch, modify, later));
+        let _ = search.who_am_i().await;
+    });
+}

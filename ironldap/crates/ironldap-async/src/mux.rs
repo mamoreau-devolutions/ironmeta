@@ -95,6 +95,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
     }
 
     /// `true` when bytes were received and not decoded.
+    #[cfg(feature = "rustls")]
     pub(crate) fn has_buffered(&self) -> bool {
         !self.raw.is_empty() || !self.plain.is_empty()
     }
