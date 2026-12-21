@@ -90,7 +90,7 @@ async fn exercise(session: &mut SqlSession) {
 
 /// Responses read as they arrive, a stream a later call ends, and a cancelled request.
 async fn stream(session: &mut SqlSession) {
-    let mut stream = session.query_stream("BIG".to_owned(), None).await.unwrap();
+    let stream = session.query_stream("BIG".to_owned(), None).await.unwrap();
     let mut kinds = Vec::new();
     let mut rows = 0;
     loop {
@@ -114,14 +114,14 @@ async fn stream(session: &mut SqlSession) {
     assert!(stream.next().await.unwrap().is_null());
 
     // A call on the session reads the rest of the stream's response, and the stream ends.
-    let mut stream = session.query_stream("BIG".to_owned(), None).await.unwrap();
+    let stream = session.query_stream("BIG".to_owned(), None).await.unwrap();
     let row = stream.next_row().await.unwrap();
     assert_eq!(Array::from(&row).get(0).as_f64(), Some(0.0));
     let results = session.query("after".to_owned(), None).await.unwrap();
     assert_eq!(scalar(&results).as_string().as_deref(), Some("after"));
     assert!(stream.next().await.is_err());
 
-    let mut stream = session
+    let stream = session
         .query_stream("SELECT @P1".to_owned(), Some(Array::of1(&JsValue::from(7))))
         .await
         .unwrap();
@@ -131,7 +131,7 @@ async fn stream(session: &mut SqlSession) {
     );
 
     // A server error rejects, after the items that came before it.
-    let mut stream = session.query_stream("FAIL".to_owned(), None).await.unwrap();
+    let stream = session.query_stream("FAIL".to_owned(), None).await.unwrap();
     let mut items = 0;
     while let Ok(item) = stream.next().await {
         assert!(!item.is_null(), "no error");
@@ -163,11 +163,22 @@ async fn stream(session: &mut SqlSession) {
 
     // Cancelled before the server's one-minute wait ends.
     let started = js_sys::Date::now();
-    let mut stream = session.query_stream("SLOW".to_owned(), None).await.unwrap();
+    let stream = session.query_stream("SLOW".to_owned(), None).await.unwrap();
     stream.cancel().await.unwrap();
     assert!(js_sys::Date::now() - started < 10_000.0);
     let results = session.query("again".to_owned(), None).await.unwrap();
     assert_eq!(scalar(&results).as_string().as_deref(), Some("again"));
+
+    // Cancelled while a `next()` waits on it: that call resolves to `null`, and the session goes on.
+    let started = js_sys::Date::now();
+    let stream = session.query_stream("SLOW".to_owned(), None).await.unwrap();
+    let (item, cancelled) = futures_util::future::join(stream.next(), stream.cancel()).await;
+    assert!(item.unwrap().is_null());
+    cancelled.unwrap();
+    assert!(stream.next().await.unwrap().is_null());
+    assert!(js_sys::Date::now() - started < 10_000.0);
+    let results = session.query("after".to_owned(), None).await.unwrap();
+    assert_eq!(scalar(&results).as_string().as_deref(), Some("after"));
 }
 
 /// `/jet/fwd/tcp`, TDS 7.x: no encryption, login-only, and full TLS inside PRELOGIN with pure-Rust cryptography;
@@ -209,9 +220,9 @@ async fn mars_sessions() {
 
     // The first session's request is outstanding on the server while the second runs and reads a large result;
     // then the first cancels it.
-    let mut slow = first.query_stream("SLOW".to_owned(), None).await.unwrap();
+    let slow = first.query_stream("SLOW".to_owned(), None).await.unwrap();
     let started = js_sys::Date::now();
-    let mut stream = second.query_stream("BIG".to_owned(), None).await.unwrap();
+    let stream = second.query_stream("BIG".to_owned(), None).await.unwrap();
     let mut rows = 0;
     while !stream.next_row().await.unwrap().is_null() {
         rows += 1;
@@ -354,7 +365,7 @@ async fn real_server_with_kerberos_through_a_kdc_proxy() {
 async fn live_stream(session: &mut SqlSession) {
     let sql = "SELECT TOP 100000 CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS int) \
                FROM sys.all_columns a CROSS JOIN sys.all_columns b";
-    let mut stream = session.query_stream(sql.to_owned(), None).await.unwrap();
+    let stream = session.query_stream(sql.to_owned(), None).await.unwrap();
     let mut rows = 0;
     loop {
         let row = stream.next_row().await.unwrap();
@@ -367,7 +378,7 @@ async fn live_stream(session: &mut SqlSession) {
     assert_eq!(rows, 100_000);
 
     let started = js_sys::Date::now();
-    let mut stream = session
+    let stream = session
         .query_stream("WAITFOR DELAY '00:01:00'; SELECT 1".to_owned(), None)
         .await
         .unwrap();

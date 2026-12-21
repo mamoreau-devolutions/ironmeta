@@ -1,9 +1,13 @@
 //! The JavaScript-facing API.
 
+use core::future::poll_fn;
+use core::pin::pin;
+use core::task::{Poll, Waker};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use futures_util::future::{Either, select};
 use futures_util::io::AsyncReadExt as _;
 use gloo_net::websocket::futures::WebSocket;
 use ironsql_async::{
@@ -269,7 +273,8 @@ impl SqlSession {
             .detach();
         Ok(SqlStream {
             shared: Rc::clone(&self.shared),
-            state: Some(state),
+            state: RefCell::new(Some(state)),
+            read: ReadState::default(),
         })
     }
 
@@ -398,12 +403,26 @@ impl SqlSession {
 }
 
 /// A response read as it arrives, from [`SqlSession::query_stream`]: large results need not be held in memory, and
-/// the request can be cancelled.
+/// the request can be cancelled, also while a `next()` is pending.
 #[wasm_bindgen]
 pub struct SqlStream {
     shared: Rc<Shared>,
-    /// `None` once the response ended.
-    state: Option<DetachedStream>,
+    /// `None` once the response ended, or while a read holds it.
+    state: RefCell<Option<DetachedStream>>,
+    read: ReadState,
+}
+
+/// A read in progress, and a cancel waiting for it.
+#[derive(Default)]
+struct ReadState {
+    /// A `next()` holds the stream.
+    pending: Cell<bool>,
+    /// `cancel()` was called while it did: the read sends the attention.
+    cancel: Cell<bool>,
+    /// Wakes the pending read when a cancel comes.
+    read_waker: RefCell<Option<Waker>>,
+    /// Wakes the cancels waiting for the read to end.
+    done_wakers: RefCell<Vec<Waker>>,
 }
 
 #[wasm_bindgen]
@@ -412,14 +431,14 @@ impl SqlStream {
     /// starts (column names), `{ type: "row", values }`, `{ type: "done", rowCount }` (a number, or `null`) at the
     /// end of each statement, `{ type: "message", number, message }` (`PRINT`), `{ type: "returnStatus", value }`,
     /// `{ type: "output", name, value }`. A server error rejects, after what came before it. Rejects too when
-    /// another call on the session read the rest of the response.
-    pub async fn next(&mut self) -> Result<JsValue, JsValue> {
+    /// another call on the session read the rest of the response. Resolves to `null` when `cancel()` stops it.
+    pub async fn next(&self) -> Result<JsValue, JsValue> {
         Ok(self.advance(false).await?.map_or(JsValue::NULL, item_object))
     }
 
     /// The values of the next row, skipping the other parts of the response; `null` at its end.
     #[wasm_bindgen(js_name = nextRow)]
-    pub async fn next_row(&mut self) -> Result<JsValue, JsValue> {
+    pub async fn next_row(&self) -> Result<JsValue, JsValue> {
         Ok(match self.advance(true).await? {
             Some(QueryItem::Row(row)) => row.values().iter().map(value::to_js).collect::<Array>().into(),
             _ => JsValue::NULL,
@@ -427,9 +446,26 @@ impl SqlStream {
     }
 
     /// Stops the request (an attention): the server stops sending, and the session is ready for the next call. Use
-    /// it when a timeout of the page's fires.
-    pub async fn cancel(&mut self) -> Result<(), JsValue> {
-        let Some(state) = self.state.take() else {
+    /// it when a timeout of the page's fires, also while a `next()` is pending: that call then resolves to
+    /// `null`, and this one once the server confirmed.
+    pub async fn cancel(&self) -> Result<(), JsValue> {
+        if self.read.pending.get() {
+            self.read.cancel.set(true);
+            if let Some(waker) = self.read.read_waker.borrow_mut().take() {
+                waker.wake();
+            }
+            poll_fn(|cx| {
+                if self.read.pending.get() {
+                    self.read.done_wakers.borrow_mut().push(cx.waker().clone());
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+            return Ok(());
+        }
+        let Some(state) = self.state.borrow_mut().take() else {
             return Ok(());
         };
         let mut lease = self.shared.lease()?;
@@ -442,23 +478,65 @@ impl SqlStream {
     }
 }
 
+/// Ends a read: wakes the cancels waiting for it.
+struct ReadGuard<'a>(&'a ReadState);
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.pending.set(false);
+        self.0.cancel.set(false);
+        self.0.read_waker.borrow_mut().take();
+        for waker in self.0.done_wakers.borrow_mut().drain(..) {
+            waker.wake();
+        }
+    }
+}
+
 impl SqlStream {
     /// The next item (row), with the stream attached to the session's client for the call. The stream ends with
-    /// the response, or with an error.
-    async fn advance(&mut self, rows_only: bool) -> Result<Option<QueryItem>, JsValue> {
-        let Some(state) = self.state.take() else {
+    /// the response, with an error, or with a cancel, which this read then sends.
+    async fn advance(&self, rows_only: bool) -> Result<Option<QueryItem>, JsValue> {
+        if self.read.pending.get() {
+            return Err(js_error(
+                "the stream is busy: wait for its pending next() before the next one",
+            ));
+        }
+        let Some(state) = self.state.borrow_mut().take() else {
             return Ok(None);
         };
         let mut lease = self.shared.lease()?;
+        self.read.pending.set(true);
+        let _guard = ReadGuard(&self.read);
         let mut stream = state.attach(lease.client()).map_err(js_error)?;
-        let item = if rows_only {
-            stream.next_row().await.map(|row| row.map(QueryItem::Row))
-        } else {
-            stream.next().await
-        }
-        .map_err(js_error)?;
+        let cancelled = poll_fn(|cx| {
+            if self.read.cancel.get() {
+                Poll::Ready(())
+            } else {
+                *self.read.read_waker.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        });
+        let item = {
+            // Reading is resumable: a read cut short by the cancel leaves the stream where it was.
+            let read = async {
+                if rows_only {
+                    stream.next_row().await.map(|row| row.map(QueryItem::Row))
+                } else {
+                    stream.next().await
+                }
+            };
+            match select(Box::pin(read), pin!(cancelled)).await {
+                Either::Left((item, _)) => Some(item),
+                Either::Right(((), _)) => None,
+            }
+        };
+        let Some(item) = item else {
+            Box::pin(stream.cancel()).await.map_err(js_error)?;
+            return Ok(None);
+        };
+        let item = item.map_err(js_error)?;
         if item.is_some() {
-            self.state = Some(stream.detach());
+            *self.state.borrow_mut() = Some(stream.detach());
         }
         Ok(item)
     }
@@ -565,7 +643,7 @@ impl futures_util::io::AsyncRead for Socket {
         mut self: core::pin::Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
         buf: &mut [u8],
-    ) -> core::task::Poll<std::io::Result<usize>> {
+    ) -> Poll<std::io::Result<usize>> {
         core::pin::Pin::new(self.get()).poll_read(cx, buf)
     }
 }
@@ -575,21 +653,15 @@ impl futures_util::io::AsyncWrite for Socket {
         mut self: core::pin::Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
         buf: &[u8],
-    ) -> core::task::Poll<std::io::Result<usize>> {
+    ) -> Poll<std::io::Result<usize>> {
         core::pin::Pin::new(self.get()).poll_write(cx, buf)
     }
 
-    fn poll_flush(
-        mut self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<std::io::Result<()>> {
+    fn poll_flush(mut self: core::pin::Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> Poll<std::io::Result<()>> {
         core::pin::Pin::new(self.get()).poll_flush(cx)
     }
 
-    fn poll_close(
-        mut self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<std::io::Result<()>> {
+    fn poll_close(mut self: core::pin::Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> Poll<std::io::Result<()>> {
         core::pin::Pin::new(self.get()).poll_close(cx)
     }
 }

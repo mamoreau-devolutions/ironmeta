@@ -40,8 +40,10 @@ server agreed). The WebSocket closes with the last session.
 `stream.next()` returns every part of the response (`metadata`, `row`, `done`, `message`, `returnStatus`, `output`)
 and `null` at its end; a server error rejects after what came before it. One call at a time per session: a call
 made while another is pending rejects as busy. A call on the session while a stream is open reads the rest of the
-stream's response first, and the stream ends. SQL Server may hold rows in its output buffer while a statement runs,
-so cancel on a timer, not on the first row.
+stream's response first, and the stream ends. `stream.cancel()` also works while a `next()` is pending (a
+`WAITFOR`, a long query before its first row): that `next()` resolves to `null`, and `cancel()` once the server has
+confirmed. SQL Server may hold rows in its output buffer while a statement runs, so cancel on a timer, not on the
+first row.
 
 ## Routes
 
