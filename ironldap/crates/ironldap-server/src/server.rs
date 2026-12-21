@@ -208,7 +208,7 @@ impl Server {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "TLS is not configured"));
         };
         loop {
-            let (stream, peer) = listener.accept().await?;
+            let (stream, peer) = accept(&listener).await?;
             let server = self.clone();
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
@@ -234,7 +234,7 @@ impl Server {
     /// Accepts connections until the listener fails, each served by its own task.
     pub async fn listen(&self, listener: TcpListener) -> io::Result<()> {
         loop {
-            let (stream, peer) = listener.accept().await?;
+            let (stream, peer) = accept(&listener).await?;
             let server = self.clone();
             tokio::spawn(async move {
                 if let Err(error) = server.serve(stream).await {
@@ -2213,6 +2213,35 @@ fn cut(attribute: &PartialAttribute, range: ValueRange, max: u32, types_only: bo
 }
 
 /// The certificate the client sent in the TLS handshake, if any.
+/// The next connection of `listener`. Errors that concern one connection (aborted or reset before it was
+/// accepted, which a loaded Windows machine reports) or a passing shortage (no socket or file handle left, retried
+/// after a pause) do not end the listener; others do.
+async fn accept(listener: &TcpListener) -> io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    // EMFILE and ENFILE, and Windows' WSAEMFILE and WSAENOBUFS.
+    const SHORTAGES: [i32; 4] = [24, 23, 10024, 10055];
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return Ok(accepted),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                tracing::debug!(%error, "a connection failed before it was accepted");
+            }
+            Err(error) if error.raw_os_error().is_some_and(|code| SHORTAGES.contains(&code)) => {
+                tracing::debug!(%error, "accepting again shortly");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// The hash of a certificate for `tls-server-end-point` ([RFC 5929] 4.1): with the hash of its signature
 /// algorithm, and SHA-256 when that is MD5 or SHA-1 or cannot be determined.
 ///
