@@ -141,7 +141,9 @@ fn wrong_password_is_refused() {
 
 #[test]
 fn publickey_login() {
-    let key = ed25519();
+    // A P-521 key, the largest ECDSA one, and another key the server does not know tried first.
+    let key = UserKey::from_picky(SshPrivateKey::generate_ec(picky::key::EcCurve::NistP521, None, None).expect("key"))
+        .expect("key");
     let other = ed25519();
     let mut server_config = ServerConfig::new(ed25519());
     server_config
@@ -281,8 +283,8 @@ fn every_key_exchange_and_host_key_algorithm() {
     server_config.extra_host_keys = vec![
         UserKey::from_picky(SshPrivateKey::generate_rsa(2048, None, None).expect("key")).expect("key"),
         generate_ec(EcCurve::NistP256),
-        // P-521 user keys are not supported, so neither are such host keys on this server.
         generate_ec(EcCurve::NistP384),
+        generate_ec(EcCurve::NistP521),
     ];
     let login = |kex: &str, host_key: &str| {
         let mut server = ServerConnector::new(server_config.clone()).expect("server");
@@ -316,6 +318,7 @@ fn every_key_exchange_and_host_key_algorithm() {
         "rsa-sha2-256",
         "ecdsa-sha2-nistp256",
         "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
     ] {
         login("curve25519-sha256", host_key);
     }

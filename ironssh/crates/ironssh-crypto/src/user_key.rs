@@ -18,6 +18,7 @@ use crate::{CryptoError, CryptoResult};
 
 pub const ECDSA_SHA2_NISTP256: &str = "ecdsa-sha2-nistp256";
 pub const ECDSA_SHA2_NISTP384: &str = "ecdsa-sha2-nistp384";
+pub const ECDSA_SHA2_NISTP521: &str = "ecdsa-sha2-nistp521";
 
 /// An OpenSSH user certificate (`PROTOCOL.certkeys`) attached to a [`UserKey`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +82,7 @@ impl UserKey {
             SSH_RSA => SSH_RSA,
             ECDSA_SHA2_NISTP256 => ECDSA_SHA2_NISTP256,
             ECDSA_SHA2_NISTP384 => ECDSA_SHA2_NISTP384,
+            ECDSA_SHA2_NISTP521 => ECDSA_SHA2_NISTP521,
             other => return Err(CryptoError::unsupported(format!("user key type {other}"))),
         };
         Ok(Self {
@@ -196,6 +198,9 @@ impl UserKey {
             (SshBasePrivateKey::Ec(key), ECDSA_SHA2_NISTP384) if self.key_type == algorithm => {
                 (SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_384), key)
             }
+            (SshBasePrivateKey::Ec(key), ECDSA_SHA2_NISTP521) if self.key_type == algorithm => {
+                (SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_512), key)
+            }
             _ => {
                 return Err(CryptoError::unsupported(format!(
                     "signature algorithm {algorithm} with a {} key",
@@ -287,6 +292,7 @@ mod tests {
             "ed25519" => SshPrivateKey::generate_ed25519(None, Some("test".to_owned())).unwrap(),
             "rsa" => SshPrivateKey::generate_rsa(2048, None, Some("test".to_owned())).unwrap(),
             "p256" => SshPrivateKey::generate_ec(EcCurve::NistP256, None, Some("test".to_owned())).unwrap(),
+            "p521" => SshPrivateKey::generate_ec(EcCurve::NistP521, None, Some("test".to_owned())).unwrap(),
             _ => SshPrivateKey::generate_ec(EcCurve::NistP384, None, Some("test".to_owned())).unwrap(),
         };
         // Through the PEM form, as a key file would be read.
@@ -301,6 +307,7 @@ mod tests {
             ("rsa", &[RSA_SHA2_256, RSA_SHA2_512][..]),
             ("p256", &[ECDSA_SHA2_NISTP256][..]),
             ("p384", &[ECDSA_SHA2_NISTP384][..]),
+            ("p521", &[ECDSA_SHA2_NISTP521][..]),
         ] {
             let key = generated(kind);
             let host_key = crate::HostKey::parse(key.public_key_blob()).unwrap();
@@ -315,7 +322,11 @@ mod tests {
 
     #[test]
     fn ecdsa_signature_shape() {
-        for (kind, key_type) in [("p256", ECDSA_SHA2_NISTP256), ("p384", ECDSA_SHA2_NISTP384)] {
+        for (kind, key_type) in [
+            ("p256", ECDSA_SHA2_NISTP256),
+            ("p384", ECDSA_SHA2_NISTP384),
+            ("p521", ECDSA_SHA2_NISTP521),
+        ] {
             let key = generated(kind);
             assert_eq!(key.key_type(), key_type);
             assert_eq!(key.signature_algorithm(None), key_type);

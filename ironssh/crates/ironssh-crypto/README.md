@@ -29,8 +29,8 @@ SSH key exchange, host keys and key derivation. Implemented so far:
   the CA is trusted is the caller's decision.
 
 - User keys (`UserKey`): OpenSSH private key files (encrypted or not) through picky, signing for `publickey`
-  authentication with `ssh-ed25519`, `rsa-sha2-256` / `rsa-sha2-512`, `ecdsa-sha2-nistp256` and
-  `ecdsa-sha2-nistp384`. `UserKey::with_certificate` attaches an OpenSSH user certificate (a `-cert.pub`
+  authentication with `ssh-ed25519`, `rsa-sha2-256` / `rsa-sha2-512` and `ecdsa-sha2-nistp256` /
+  `-nistp384` / `-nistp521` (also the test server's host keys). `UserKey::with_certificate` attaches an OpenSSH user certificate (a `-cert.pub`
   line, parsed by picky and checked to certify this key): the request then names the `*-cert-v01@openssh.com`
   algorithm and carries the certificate, while the signature keeps the plain algorithm.
 
