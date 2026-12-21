@@ -1,6 +1,6 @@
 //! An established association: calls, their fragments and their protection ([C706] 12.4, [MS-RPCE] 3.3.1.5).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ironmsrpc_core::{Decode as _, ReadCursor, Uuid, encode_vec};
 use ironmsrpc_ndr::{NdrDecode, NdrEncode, NdrSyntax};
@@ -59,7 +59,8 @@ pub struct Call {
 /// What a received PDU amounts to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Received {
-    /// A fragment of a response: more follow.
+    /// A fragment of a response: more follow. Also the answer, or part of it, to a call abandoned with
+    /// [`Association::orphan`], which is discarded.
     Fragment { call_id: u32 },
     /// The whole response of a call, reassembled and unprotected.
     Response {
@@ -107,6 +108,8 @@ pub struct Association {
     sent_bitmask: bool,
     /// The contexts a verification trailer stated (on the first request of each, as Windows does).
     sent_pcontexts: Vec<u16>,
+    /// Calls abandoned before their answer, whose answer is discarded.
+    orphaned: HashSet<u32>,
 }
 
 impl Association {
@@ -134,6 +137,7 @@ impl Association {
             next_context_id,
             sent_bitmask: false,
             sent_pcontexts: Vec::new(),
+            orphaned: HashSet::new(),
         }
     }
 
@@ -335,6 +339,23 @@ impl Association {
         }
     }
 
+    /// Abandons a call sent and not answered yet (its caller gave up, after a timeout): its answer will be
+    /// discarded. Returns the orphaned PDU to send when the server keeps the connection open after one
+    /// (`KEEP_CONNECTION_ON_ORPHAN`, [MS-RPCE] 3.3.1.5.10), so that it can stop the call; `None` otherwise, or when
+    /// the call is not outstanding.
+    ///
+    /// Without that bind time feature, a client that sends an orphaned PDU must close the connection; this one sends
+    /// none and keeps the connection, whose server still answers the call.
+    pub fn orphan(&mut self, call_id: u32) -> Option<Vec<u8>> {
+        self.outstanding.remove(&call_id)?;
+        self.orphaned.insert(call_id);
+        if !self.features.contains(BindTimeFeatures::KEEP_CONNECTION_ON_ORPHAN) {
+            return None;
+        }
+        let pdu = Pdu::new(call_id, PduBody::Orphaned).with_flags(PfcFlags::FIRST_FRAG | PfcFlags::LAST_FRAG);
+        encode_vec(&pdu).ok()
+    }
+
     /// Adds a presentation context for `interface` with an alter_context PDU, offering NDR20 and, with `ndr64`,
     /// NDR64; the answer comes back through [`Association::receive`] as [`Received::ContextsAltered`], empty when
     /// the server rejected the interface.
@@ -411,6 +432,13 @@ impl Association {
             }
         }
         let call_id = pdu.call_id;
+        if self.orphaned.contains(&call_id) && matches!(pdu.body, PduBody::Response(_) | PduBody::Fault(_)) {
+            // The answer to an abandoned call (unprotected above, which keeps the sequence numbers in step).
+            if pdu.is_last_frag() || matches!(pdu.body, PduBody::Fault(_)) {
+                self.orphaned.remove(&call_id);
+            }
+            return Ok(Received::Fragment { call_id });
+        }
         match &pdu.body {
             PduBody::Response(response) => {
                 let outstanding = self

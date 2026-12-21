@@ -33,11 +33,36 @@ async fn write_pdus<S: AsyncWrite + Unpin>(stream: &mut S, pdus: &[Vec<u8>]) -> 
 /// stream, a browser WebSocket to Devolutions Gateway (`/jet/fwd/tcp`), an SMB named pipe.
 ///
 /// Calls are made one at a time (`&mut self`); nothing is spawned and no timer is used, so the client runs on
-/// any executor, the browser's included. Wrap a call in the caller's own timeout where one is needed.
+/// any executor, the browser's included. Wrap a call in the caller's own timeout where one is needed: calls are
+/// cancel-safe. The client keeps what it read and what it has yet to write, so a call dropped part-way (a timeout)
+/// leaves the stream in step: the next operation writes the rest of its request and abandons it
+/// ([`Association::orphan`]: its answer is discarded, and an orphaned PDU tells the server when the bind
+/// negotiated `KEEP_CONNECTION_ON_ORPHAN`).
 #[derive(Debug)]
 pub struct AsyncRpcClient<S> {
     stream: S,
     association: Association,
+    /// Bytes read and not yet cut into PDUs.
+    inbound: Vec<u8>,
+    /// What each read fills, before it goes to `inbound` (on the heap, to keep the futures small).
+    chunk: Vec<u8>,
+    /// Bytes to write, from `written` on.
+    outbound: Vec<u8>,
+    written: usize,
+    /// The call whose answer is awaited: still set when its future was dropped.
+    in_flight: Option<u32>,
+    /// The alter_context whose answer is awaited: still set when its future was dropped.
+    pending_alter: Option<u32>,
+}
+
+/// The size of each read.
+const READ_CHUNK: usize = 8192;
+
+/// The call ID of a PDU.
+fn call_id_of(pdu: &[u8]) -> u32 {
+    pdu.get(12..16)
+        .and_then(|id| id.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRpcClient<S> {
@@ -64,6 +89,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRpcClient<S> {
                     return Ok(Self {
                         stream,
                         association: *association,
+                        inbound: Vec::new(),
+                        chunk: vec![0; READ_CHUNK],
+                        outbound: Vec::new(),
+                        written: 0,
+                        in_flight: None,
+                        pending_alter: None,
                     });
                 }
             }
@@ -83,10 +114,72 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRpcClient<S> {
             .ok_or(Error::InterfaceNotBound)
     }
 
+    /// Reads the next PDU. Cancel-safe: the bytes read stay in `inbound` until a whole PDU is there.
+    async fn receive(&mut self) -> Result<Vec<u8>> {
+        loop {
+            if let Some(len) = frame_len(&self.inbound) {
+                if len < HEADER_SIZE {
+                    return Err(Error::protocol("frag_length shorter than the PDU header"));
+                }
+                if self.inbound.len() >= len {
+                    return Ok(self.inbound.drain(..len).collect());
+                }
+            }
+            let read = self.stream.read(&mut self.chunk).await?;
+            if read == 0 {
+                return Err(Error::Closed);
+            }
+            self.inbound.extend_from_slice(&self.chunk[..read]);
+        }
+    }
+
+    /// Writes PDUs. Cancel-safe: what is not written yet stays in `outbound`.
+    async fn send(&mut self, pdus: Vec<Vec<u8>>) -> Result<()> {
+        for pdu in pdus {
+            self.outbound.extend_from_slice(&pdu);
+        }
+        self.flush_outbound().await
+    }
+
+    async fn flush_outbound(&mut self) -> Result<()> {
+        while self.written < self.outbound.len() {
+            let written = self.stream.write(&self.outbound[self.written..]).await?;
+            if written == 0 {
+                return Err(Error::Closed);
+            }
+            self.written += written;
+        }
+        self.outbound.clear();
+        self.written = 0;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    /// Before an operation, finishes what a dropped one left: the rest of its request, then abandons its call, or
+    /// reads its alter_context's answer.
+    async fn settle(&mut self) -> Result<()> {
+        self.flush_outbound().await?;
+        if let Some(call_id) = self.in_flight.take()
+            && let Some(orphaned) = self.association.orphan(call_id)
+        {
+            self.send(vec![orphaned]).await?;
+        }
+        while let Some(alter) = self.pending_alter {
+            let pdu = self.receive().await?;
+            match self.association.receive(&pdu)? {
+                Received::ContextsAltered(_) => self.pending_alter = None,
+                Received::Fault { call_id, .. } if call_id == alter => self.pending_alter = None,
+                Received::Shutdown => return Err(Error::Closed),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Reads PDUs until the answer to `call_id`.
     async fn answer(&mut self, call_id: u32) -> Result<Received> {
         loop {
-            let pdu = read_pdu(&mut self.stream).await?;
+            let pdu = self.receive().await?;
             match self.association.receive(&pdu)? {
                 Received::Fragment { .. } => {}
                 Received::Shutdown => return Err(Error::Closed),
@@ -100,10 +193,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRpcClient<S> {
 
     /// Adds `interface` to the association; fails with [`Error::InterfaceNotBound`] if the server rejects it.
     pub async fn alter_context(&mut self, interface: SyntaxId, ndr64: bool) -> Result<PresentationContext> {
+        self.settle().await?;
         let pdu = self.association.alter_context(interface, ndr64)?;
-        write_pdus(&mut self.stream, core::slice::from_ref(&pdu)).await?;
-        let reply = read_pdu(&mut self.stream).await?;
-        match self.association.receive(&reply)? {
+        self.pending_alter = Some(call_id_of(&pdu));
+        self.send(vec![pdu]).await?;
+        let reply = loop {
+            let pdu = self.receive().await?;
+            match self.association.receive(&pdu)? {
+                // The answer to an abandoned call.
+                Received::Fragment { .. } => {}
+                reply => break reply,
+            }
+        };
+        self.pending_alter = None;
+        match reply {
             Received::ContextsAltered(added) => added.into_iter().next().ok_or(Error::InterfaceNotBound),
             Received::Fault { status, .. } => Err(Error::Fault { opnum: 0, status }),
             Received::Shutdown => Err(Error::Closed),
@@ -120,10 +223,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRpcClient<S> {
         object: Option<Uuid>,
         stub: &[u8],
     ) -> Result<Vec<u8>> {
+        self.settle().await?;
         let context = self.context(interface)?;
         let call = self.association.request(context.context_id, opnum, object, stub)?;
-        write_pdus(&mut self.stream, &call.fragments).await?;
-        match self.answer(call.call_id).await? {
+        self.in_flight = Some(call.call_id);
+        self.send(call.fragments).await?;
+        let answer = self.answer(call.call_id).await;
+        self.in_flight = None;
+        match answer? {
             Received::Response { stub_data, .. } => Ok(stub_data),
             Received::Fault { status, .. } => Err(Error::Fault { opnum, status }),
             other => Err(Error::protocol(format!("unexpected {other:?} in a call"))),
@@ -143,13 +250,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRpcClient<S> {
         Ok(ironmsrpc_ndr::decode(syntax, &response)?)
     }
 
-    /// Closes the stream.
+    /// Writes what a dropped call left, then closes the stream.
     pub async fn close(mut self) -> Result<()> {
+        self.flush_outbound().await?;
         self.stream.close().await?;
         Ok(())
     }
 
-    /// The stream, to reuse it after the association.
+    /// The stream, to reuse it after the association (bytes read past the last PDU are lost).
     pub fn into_inner(self) -> S {
         self.stream
     }

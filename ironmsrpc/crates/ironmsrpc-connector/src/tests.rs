@@ -911,3 +911,84 @@ fn ept_map_response() {
         assert_eq!(response.towers[0].ipv4(), Some(std::net::Ipv4Addr::new(10, 10, 0, 3)));
     }
 }
+
+#[test]
+fn abandoned_calls() {
+    // Sealed, with KEEP_CONNECTION_ON_ORPHAN negotiated: an orphaned PDU, and the late answer is discarded while
+    // the next one goes through (unsealed in order).
+    let (mut association, mut server) = bind_protected(AuthLevel::PKT_PRIVACY, true, 5840);
+    assert!(
+        association
+            .bind_time_features()
+            .contains(BindTimeFeatures::KEEP_CONNECTION_ON_ORPHAN)
+    );
+    let first = association.request(1, 3, None, b"first").unwrap();
+    let second = association.request(1, 3, None, b"second").unwrap();
+    for fragment in first.fragments.iter().chain(&second.fragments) {
+        server_receive(&mut server, fragment.clone());
+    }
+    let orphaned = decode(&association.orphan(first.call_id).unwrap());
+    assert_eq!(orphaned.call_id, first.call_id);
+    assert_eq!(orphaned.body, PduBody::Orphaned);
+    assert!(orphaned.auth.is_none());
+    assert_eq!(association.outstanding_calls(), 1);
+    // Abandoning it again, or an unknown call, does nothing.
+    assert_eq!(association.orphan(first.call_id), None);
+    assert_eq!(association.orphan(999), None);
+
+    let late = server_response(&mut server, first.call_id, PfcFlags::FIRST_FRAG, b"late, first part");
+    assert_eq!(
+        association.receive(&late).unwrap(),
+        Received::Fragment { call_id: first.call_id }
+    );
+    let late = server_response(&mut server, first.call_id, PfcFlags::LAST_FRAG, b"late, end");
+    assert!(matches!(association.receive(&late).unwrap(), Received::Fragment { .. }));
+    let answer = server_response(&mut server, second.call_id, PfcFlags::SINGLE_FRAG, b"answer");
+    assert_eq!(
+        association.receive(&answer).unwrap(),
+        Received::Response {
+            call_id: second.call_id,
+            context_id: 1,
+            stub_data: b"answer".to_vec()
+        }
+    );
+    // A fault for an abandoned call is discarded too.
+    let third = association.request(1, 3, None, b"third").unwrap();
+    association.orphan(third.call_id).unwrap();
+    let fault = Pdu::new(
+        third.call_id,
+        PduBody::Fault(Fault {
+            context_id: 1,
+            status: 5,
+            ..Fault::default()
+        }),
+    )
+    .with_flags(PfcFlags::SINGLE_FRAG);
+    assert!(matches!(
+        association.receive(&server_pdu(fault)).unwrap(),
+        Received::Fragment { .. }
+    ));
+    assert_eq!(association.outstanding_calls(), 0);
+
+    // Without the feature, no orphaned PDU: the server answers, and the answer is discarded.
+    let config = BindConfig {
+        bind_time_features: BindTimeFeatures::SECURITY_CONTEXT_MULTIPLEXING,
+        ..BindConfig::new(vec![IFACE_A])
+    };
+    let mut association = bind_windows_like(config);
+    let call = association.request(1, 3, None, b"x").unwrap();
+    assert_eq!(association.orphan(call.call_id), None);
+    let late = Pdu::new(
+        call.call_id,
+        PduBody::Response(Response {
+            context_id: 1,
+            stub_data: b"late".to_vec(),
+            ..Response::default()
+        }),
+    )
+    .with_flags(PfcFlags::SINGLE_FRAG);
+    assert!(matches!(
+        association.receive(&server_pdu(late)).unwrap(),
+        Received::Fragment { .. }
+    ));
+}

@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use core::future::Future;
 use std::time::Duration;
 
 use ironmsrpc_connector::{BindConfig, Binder, Credentials};
@@ -119,6 +120,36 @@ async fn concurrent_calls_on_one_connection() {
     }
     assert!(matches!(b, Err(Error::EndpointNotFound)));
     assert!(matches!(d, Err(Error::EndpointNotFound)));
+    assert_eq!(rpc.association().outstanding_calls(), 0);
+    rpc.close().await.unwrap();
+}
+
+/// Calls abandoned before their answer (a timeout): Windows keeps the connection open after their orphaned PDUs
+/// (negotiated at bind time), the late answers are discarded, and the next calls get theirs. Sealed, so that the
+/// sequence numbers must stay in step.
+#[tokio::test(flavor = "multi_thread")]
+async fn abandoned_calls() {
+    let Some(server) = server() else { return };
+    let Some((user, password)) = user() else { return };
+    let binder = ironmsrpc_tokio::sspi_binder(
+        BindConfig::new(vec![epm::EPM]),
+        &Credentials::new(user, password),
+        &format!("host/{server}"),
+    )
+    .unwrap();
+    let rpc = RpcClient::connect_tcp(&server, epm::EPM_PORT, binder)
+        .await
+        .expect("bind");
+    assert!(
+        rpc.association()
+            .bind_time_features()
+            .contains(ironmsrpc_pdu::BindTimeFeatures::KEEP_CONNECTION_ON_ORPHAN)
+    );
+    let port = epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map");
+    for _ in 0..5 {
+        assert!(poll_once(epm::map_tcp_with(&rpc, DRSUAPI)).await.is_none());
+        assert_eq!(epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map"), port);
+    }
     assert_eq!(rpc.association().outstanding_calls(), 0);
     rpc.close().await.unwrap();
 }
@@ -299,4 +330,16 @@ async fn legacy_activation() {
     assert_eq!(unknown.oid(), login.oid());
     unknown.release().await.expect("release");
     login.release().await.expect("release");
+}
+
+/// Polls `future` once and drops it: `None` if it was not done (the call was sent and then abandoned).
+async fn poll_once<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = core::pin::pin!(future);
+    core::future::poll_fn(|cx| {
+        core::task::Poll::Ready(match future.as_mut().poll(cx) {
+            core::task::Poll::Ready(output) => Some(output),
+            core::task::Poll::Pending => None,
+        })
+    })
+    .await
 }

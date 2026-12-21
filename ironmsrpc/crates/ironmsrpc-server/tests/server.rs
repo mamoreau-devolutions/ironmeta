@@ -8,6 +8,7 @@
 use core::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::Uuid;
@@ -27,6 +28,7 @@ const OP_WHOAMI: u16 = 1;
 const OP_FAIL: u16 = 2;
 const OP_SYNTAX: u16 = 3;
 const OP_VERIFIED: u16 = 4;
+const OP_SLOW: u16 = 5;
 const FAILURE: u32 = 0x0000_1234;
 
 /// Echoes stubs, names the client, fails on demand.
@@ -44,6 +46,10 @@ impl Service for Echo {
             OP_FAIL => Err(FAILURE),
             OP_SYNTAX => Ok(vec![u8::from(call.syntax == NdrSyntax::Ndr64), call.auth_level.0]),
             OP_VERIFIED => Ok(vec![u8::from(call.verified)]),
+            OP_SLOW => {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(stub.to_vec())
+            }
             _ => Err(status::NCA_S_OP_RNG_ERROR),
         }
     }
@@ -356,6 +362,27 @@ async fn verification_trailer_mismatches() {
     assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"after").await.unwrap(), b"after");
 }
 
+/// A call given up on (a timeout) is abandoned: the connection stays in step, its late answer is discarded, and the
+/// next calls get their own answers. Sealed, so that a lost or extra PDU would break the sequence numbers.
+#[tokio::test(flavor = "multi_thread")]
+async fn abandoned_calls() {
+    let address = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator())).await;
+    let config = BindConfig::new(vec![ECHO]).with_auth_level(AuthLevel::PKT_PRIVACY);
+    let rpc = connect(address, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
+        .await
+        .unwrap();
+    let big: Vec<u8> = (0..50_000u32).map(|i| (i % 241) as u8).collect();
+    for _ in 0..3 {
+        let slow = tokio::time::timeout(Duration::from_millis(50), rpc.call(&ECHO, OP_SLOW, None, &big)).await;
+        assert!(slow.is_err(), "the slow call answered in time");
+        assert_eq!(rpc.association().outstanding_calls(), 0);
+        // Dropped before its first poll ended: written whole all the same.
+        assert!(poll_once(rpc.call(&ECHO, OP_ECHO, None, &big)).await.is_none());
+        assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"next").await.unwrap(), b"next");
+    }
+    rpc.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_password() {
     let address = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator())).await;
@@ -430,4 +457,16 @@ async fn rpc_over_http() {
         }
         rpc.close().await.unwrap();
     }
+}
+
+/// Polls `future` once and drops it: `None` if it was not done (the call was sent and then abandoned).
+async fn poll_once<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = core::pin::pin!(future);
+    core::future::poll_fn(|cx| {
+        core::task::Poll::Ready(match future.as_mut().poll(cx) {
+            core::task::Poll::Ready(output) => Some(output),
+            core::task::Poll::Pending => None,
+        })
+    })
+    .await
 }

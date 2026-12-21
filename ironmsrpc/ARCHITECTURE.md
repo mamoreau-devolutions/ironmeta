@@ -25,7 +25,8 @@ ironmsrpc (meta) ──► ironmsrpc-tokio ──► ironmsrpc-dcom ──► ir
   counting) and pinging. DCOM interface crates (the WMI interfaces of ironwmi, for example) use it.
 - `ironmsrpc-tokio`: transports and the endpoint mapper, and the DCOM client: connections to the object
   exporters that activation returns, and the background pings that keep remote objects alive.
-- `ironmsrpc-async`: the runtime-agnostic client over `futures` I/O, one call at a time, no spawning or timers;
+- `ironmsrpc-async`: the runtime-agnostic client over `futures` I/O, one call at a time, no spawning or timers,
+  cancel-safe (it buffers what it reads and writes, and abandons a dropped call at the next operation);
   `jmux` multiplexes TCP channels over one Devolutions Gateway connection. See [Gateway and browser](#gateway-and-browser).
 - `ironmsrpc-web`: the WebAssembly bindings of `ironmsrpc-async` for browsers.
 - `ironmsrpc-server`: an RPC server for tests (sans-I/O `ServerConnection`, NTLM and SPNEGO acceptance,
@@ -124,10 +125,14 @@ only speaks TCP and UDP.
 - `Transport::split` gives a reading and a writing half. `RpcClient<T>` runs the `Binder` on them
   (authenticated steps on `spawn_blocking`), then hands the reading half to a task that feeds every PDU to the
   `Association` and routes each response or fault to the call waiting for its call ID. Calls run
-  concurrently: a call protects its request and writes its fragments under the writer's lock, so that the
-  fragments of two calls never interleave and the NTLM sequence numbers go out in order. The bind sets
+  concurrently: a call protects its request and queues its fragments under one lock, and a writer task writes
+  the queue, so that the fragments of two calls never interleave and the NTLM sequence numbers go out in order.
+  Calls are cancel-safe: a call whose future is dropped (a timeout) is written whole all the same, and then
+  abandoned (`Association::orphan`): its answer is discarded and, when the bind negotiated
+  `KEEP_CONNECTION_ON_ORPHAN` ([MS-RPCE] 3.3.1.5.10), an orphaned PDU tells the server. The bind sets
   `PFC_CONC_MPX`, as Windows clients do: without it Windows answers a second outstanding request with
-  `nca_s_proto_error`. When the connection fails, every waiting call gets the error. `epm::map_tcp` resolves a dynamic port with an unauthenticated `ept_map`.
+  `nca_s_proto_error`. When the connection fails, every waiting call gets the error. `epm::map_tcp` resolves a
+  dynamic port with an unauthenticated `ept_map`.
 - `http::HttpTransport` is RPC over HTTP v2: the OUT channel is the reading half, the IN channel the writing
   half. Through a proxy it sends `RPC_OUT_DATA` with CONN/A1 and `RPC_IN_DATA` with CONN/B1, then reads the
   HTTP 200, CONN/A3 and CONN/C2; `direct` plays the proxies' part toward the server's `ncacn_http` endpoint

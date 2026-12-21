@@ -12,7 +12,7 @@ use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{NdrDecode, NdrEncode};
 use ironmsrpc_pdu::SyntaxId;
 
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::transport::{TcpTransport, Transport, TransportReader, TransportWriter};
 use crate::{Error, Result};
@@ -53,10 +53,18 @@ pub fn default_network_client() -> Arc<dyn NetworkClient + Send + Sync> {
 }
 
 /// An RPC client: an association bound on a transport. Calls may run concurrently: a reader task routes each
-/// response to its call by call ID, and the requests' fragments are written one call at a time.
+/// response to its call by call ID, and a writer task writes the requests' fragments one call at a time.
+///
+/// Calls are cancel-safe: a call whose future is dropped (a timeout) is still written whole, so the connection
+/// stays in step, and is then abandoned: its answer is discarded and, when the server keeps connections open after
+/// an orphaned PDU ([MS-RPCE] 3.3.1.5.10, negotiated at bind time), an orphaned PDU tells it to stop the call.
+///
+/// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
 pub struct RpcClient<T: Transport> {
     shared: Arc<Shared>,
-    writer: Mutex<Option<T::Writer>>,
+    /// The writer task's queue, one entry per call (its fragments), in the order the PDUs were protected.
+    outgoing: StdMutex<Option<mpsc::UnboundedSender<Vec<Vec<u8>>>>>,
+    writer: Option<tokio::task::JoinHandle<T::Writer>>,
     /// One alter_context at a time.
     altering: Mutex<()>,
     reader: Option<tokio::task::JoinHandle<()>>,
@@ -177,6 +185,39 @@ async fn read_loop<R: TransportReader>(mut reader: R, shared: Arc<Shared>) {
     shared.fail(failure);
 }
 
+/// Writes what the calls queue, whole, until the queue closes; returns the writing half.
+async fn write_loop<W: TransportWriter>(
+    mut writer: W,
+    mut queue: mpsc::UnboundedReceiver<Vec<Vec<u8>>>,
+    shared: Arc<Shared>,
+) -> W {
+    while let Some(pdus) = queue.recv().await {
+        for pdu in &pdus {
+            if let Err(error) = writer.send(pdu).await {
+                tracing::debug!(%error, "RPC connection failed while writing");
+                shared.fail(Failure::Other(error.to_string()));
+                return writer;
+            }
+        }
+    }
+    writer
+}
+
+/// A call sent and not answered yet: dropped before its answer, it abandons the call.
+struct Pending<'a, T: Transport> {
+    client: &'a RpcClient<T>,
+    call_id: u32,
+    answered: bool,
+}
+
+impl<T: Transport> Drop for Pending<'_, T> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.client.abandon(self.call_id);
+        }
+    }
+}
+
 impl RpcClient<TcpTransport> {
     /// Connects to `host:port` over TCP and binds.
     pub async fn connect_tcp(host: &str, port: u16, binder: Binder) -> Result<Self> {
@@ -247,9 +288,12 @@ impl<T: Transport> RpcClient<T> {
             waiters: StdMutex::new(Waiters::default()),
         });
         let reader = tokio::spawn(read_loop(reader, Arc::clone(&shared)));
+        let (queue, outgoing) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(write_loop(writer, outgoing, Arc::clone(&shared)));
         Ok(Self {
             shared,
-            writer: Mutex::new(Some(writer)),
+            outgoing: StdMutex::new(Some(queue)),
+            writer: Some(writer),
             altering: Mutex::new(()),
             reader: Some(reader),
         })
@@ -268,30 +312,35 @@ impl<T: Transport> RpcClient<T> {
             .ok_or(Error::InterfaceNotBound)
     }
 
-    /// Sends PDUs built under the writer's lock, so that they go out in the order they were protected.
-    async fn send_with<R>(&self, build: impl FnOnce(&Shared) -> Result<(Vec<Vec<u8>>, R)>) -> Result<R> {
-        let mut writer = self.writer.lock().await;
-        let writer = writer.as_mut().ok_or(Error::Closed)?;
+    /// Queues PDUs built under the queue's lock, so that they go out in the order they were protected.
+    fn send_with<R>(&self, build: impl FnOnce(&Shared) -> Result<(Vec<Vec<u8>>, R)>) -> Result<R> {
+        let outgoing = lock(&self.outgoing);
+        let queue = outgoing.as_ref().ok_or(Error::Closed)?;
         let (pdus, result) = build(&self.shared)?;
-        for pdu in &pdus {
-            if let Err(error) = writer.send(pdu).await {
-                self.shared.fail(Failure::Other(error.to_string()));
-                return Err(error);
-            }
-        }
+        queue.send(pdus).map_err(|_| Error::Closed)?;
         Ok(result)
+    }
+
+    /// Gives up on a call: its answer is discarded and, when the server keeps the connection open after an
+    /// orphaned PDU, an orphaned PDU tells it so.
+    fn abandon(&self, call_id: u32) {
+        lock(&self.shared.waiters).calls.remove(&call_id);
+        let outgoing = lock(&self.outgoing);
+        let orphaned = lock(&self.shared.association).orphan(call_id);
+        tracing::debug!(call_id, orphaned = orphaned.is_some(), "call abandoned");
+        if let (Some(pdu), Some(queue)) = (orphaned, outgoing.as_ref()) {
+            let _ = queue.send(vec![pdu]);
+        }
     }
 
     /// Adds `interface` to the association; fails with [`Error::InterfaceNotBound`] if the server rejects it.
     pub async fn alter_context(&self, interface: SyntaxId, ndr64: bool) -> Result<PresentationContext> {
         let _altering = self.altering.lock().await;
-        let answer = self
-            .send_with(|shared| {
-                let pdu = lock(&shared.association).alter_context(interface, ndr64)?;
-                let answer = shared.wait(call_id_of(&pdu), true)?;
-                Ok((vec![pdu], answer))
-            })
-            .await?;
+        let answer = self.send_with(|shared| {
+            let pdu = lock(&shared.association).alter_context(interface, ndr64)?;
+            let answer = shared.wait(call_id_of(&pdu), true)?;
+            Ok((vec![pdu], answer))
+        })?;
         match answer.await.map_err(|_| Error::Closed)?? {
             Received::ContextsAltered(added) => added.into_iter().next().ok_or(Error::InterfaceNotBound),
             Received::Fault { status, .. } => Err(Error::Fault { opnum: 0, status }),
@@ -303,14 +352,19 @@ impl<T: Transport> RpcClient<T> {
     /// stub.
     pub async fn call(&self, interface: &SyntaxId, opnum: u16, object: Option<Uuid>, stub: &[u8]) -> Result<Vec<u8>> {
         let context = self.context(interface)?;
-        let answer = self
-            .send_with(|shared| {
-                let call = lock(&shared.association).request(context.context_id, opnum, object, stub)?;
-                let answer = shared.wait(call.call_id, false)?;
-                Ok((call.fragments, answer))
-            })
-            .await?;
-        match answer.await.map_err(|_| Error::Closed)?? {
+        let (call_id, answer) = self.send_with(|shared| {
+            let call = lock(&shared.association).request(context.context_id, opnum, object, stub)?;
+            let answer = shared.wait(call.call_id, false)?;
+            Ok((call.fragments, (call.call_id, answer)))
+        })?;
+        let mut pending = Pending {
+            client: self,
+            call_id,
+            answered: false,
+        };
+        let answer = answer.await;
+        pending.answered = true;
+        match answer.map_err(|_| Error::Closed)?? {
             Received::Response { stub_data, .. } => Ok(stub_data),
             Received::Fault { status, .. } => Err(Error::Fault { opnum, status }),
             other => Err(Error::protocol(format!("unexpected {other:?} in a call"))),
@@ -330,9 +384,14 @@ impl<T: Transport> RpcClient<T> {
         Ok(ironmsrpc_ndr::decode(syntax, &response)?)
     }
 
-    /// Stops reading and closes the transport (for a named pipe, the SMB handle).
+    /// Writes what is queued, stops reading and closes the transport (for a named pipe, the SMB handle).
     pub async fn close(mut self) -> Result<()> {
-        let writer = self.writer.lock().await.take();
+        // The writer task ends once its queue is empty and closed.
+        lock(&self.outgoing).take();
+        let writer = match self.writer.take() {
+            Some(task) => task.await.ok(),
+            None => None,
+        };
         if let Some(reader) = self.reader.take() {
             reader.abort();
             // The reader task holds the reading half until it ends.

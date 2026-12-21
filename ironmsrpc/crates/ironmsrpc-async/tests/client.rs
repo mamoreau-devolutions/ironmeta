@@ -5,6 +5,7 @@
 
 mod common;
 
+use core::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -95,6 +96,20 @@ where
             Err(Error::Fault { status: FAILURE, .. })
         ));
         assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"after").await.unwrap(), b"after");
+
+        // Abandoned calls leave the stream in step: dropped at their first poll (before their answer, maybe
+        // before the end of their request), or after a millisecond (maybe in the middle of a PDU of the answer).
+        for _ in 0..3 {
+            assert!(poll_once(rpc.call(&ECHO, OP_ECHO, None, &big)).await.is_none());
+            assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"next").await.unwrap(), b"next");
+            let _ = tokio::time::timeout(
+                core::time::Duration::from_millis(1),
+                rpc.call(&ECHO, OP_ECHO, None, &big),
+            )
+            .await;
+            assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"then").await.unwrap(), b"then");
+        }
+        assert_eq!(rpc.association().outstanding_calls(), 0);
         rpc.close().await.unwrap();
     }
     let mut rpc = AsyncRpcClient::bind(connect().await, binder(AuthLevel::NONE, vec![epm::EPM]), None)
@@ -128,4 +143,16 @@ async fn through_a_gateway_websocket() {
     assert!(stats.messages_in.load(Ordering::SeqCst) > 20);
     // Without a token, the upgrade is refused.
     assert!(WsClient::connect(gateway, "/jet/fwd/tcp/1").await.is_err());
+}
+
+/// Polls `future` once and drops it: `None` if it was not done.
+async fn poll_once<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = core::pin::pin!(future);
+    core::future::poll_fn(|cx| {
+        core::task::Poll::Ready(match future.as_mut().poll(cx) {
+            core::task::Poll::Ready(output) => Some(output),
+            core::task::Poll::Pending => None,
+        })
+    })
+    .await
 }
