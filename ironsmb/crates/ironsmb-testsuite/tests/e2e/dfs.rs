@@ -246,3 +246,78 @@ async fn resolver_follows_domain_namespaces() {
         Some(NtStatus::NOT_FOUND)
     );
 }
+
+/// A link with two targets, the first unreachable: the resolver goes on to the second ([MS-DFSC] 3.1.5.1), and
+/// tries it first next time (the target hint).
+#[tokio::test]
+async fn resolver_fails_over_to_the_next_target() {
+    let other = Fixture::start().await;
+    let other_addr = other.addr();
+    // A port nobody listens on.
+    let down = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("free port");
+    let root = tempfile::tempdir().expect("temporary directory");
+    let root_path = root.path().to_path_buf();
+    let fixture = Fixture::with_config(move |config| {
+        config.with_share(Share::new("dfs", root_path).with_dfs_link("pair", ["\\\\down\\data", "\\\\elsewhere\\data"]))
+    })
+    .await;
+    let addr = fixture.addr();
+    let resolver =
+        DfsResolver::new(credentials(), ClientConfig::default()).with_address_resolver(move |host| {
+            match host.to_ascii_lowercase().as_str() {
+                "down" => down.to_string(),
+                "elsewhere" => other_addr.to_string(),
+                _ => addr.to_string(),
+            }
+        });
+    for _ in 0..2 {
+        let resolved = resolver
+            .resolve("\\\\localhost\\dfs\\pair\\file.bin")
+            .await
+            .expect("resolve");
+        assert_eq!(resolved.unc, "\\\\elsewhere\\data\\file.bin");
+        resolved
+            .tree
+            .write_file(&resolved.path, b"second")
+            .await
+            .expect("write");
+    }
+    assert_eq!(std::fs::read(other.path("file.bin")).expect("local read"), b"second");
+}
+
+/// Referrals are cached for their time to live ([MS-DFSC] 3.1.1 ReferralCache): with the namespace server gone,
+/// paths under a link it referred still resolve, until the cache is cleared.
+#[tokio::test]
+async fn resolver_caches_referrals() {
+    let other = Fixture::start().await;
+    let other_addr = other.addr();
+    let (fixture, _root) = namespace(Some(other_addr)).await;
+    let addr = fixture.addr();
+    let resolver = DfsResolver::new(credentials(), ClientConfig::default()).with_address_resolver(move |host| {
+        if host.eq_ignore_ascii_case("elsewhere") {
+            other_addr.to_string()
+        } else {
+            addr.to_string()
+        }
+    });
+    let first = resolver
+        .resolve("\\\\localhost\\dfs\\away\\deep\\one.bin")
+        .await
+        .expect("resolve");
+    assert_eq!(first.unc, "\\\\elsewhere\\data\\one.bin");
+
+    fixture.shutdown().await;
+    let cached = resolver
+        .resolve("\\\\LOCALHOST\\dfs\\Away\\deep\\sub\\two.bin")
+        .await
+        .expect("resolve from the cache");
+    assert_eq!(cached.unc, "\\\\elsewhere\\data\\sub\\two.bin");
+
+    resolver.clear_cache().await;
+    resolver
+        .resolve("\\\\localhost\\dfs\\away\\deep\\one.bin")
+        .await
+        .expect_err("the namespace server is gone");
+}

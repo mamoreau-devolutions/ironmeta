@@ -50,7 +50,9 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 - **DFS**: DFS shares (`SMB2_FLAGS_DFS_OPERATIONS` paths), referrals (`FSCTL_DFS_GET_REFERRALS`, versions 1
   to 4) and a resolver that follows links across shares and servers, and domain-based namespaces
   (`\\domain\namespace`: a DC referral to the domain, then a root referral from one of its DCs; `SYSVOL` and
-  `NETLOGON` of a domain go to a DC). The test server answers domain, DC and root referrals as a DC
+  `NETLOGON` of a domain go to a DC). Referrals are cached for their time to live (`clear_cache` forgets
+  them), and when a target does not answer the next one is tried, the one that worked first next time. The
+  test server answers domain, DC and root referrals as a DC
   (`ServerConfig::with_dfs_domain`)
 - **Share enumeration**: srvsvc `NetrShareEnum` over DCE/RPC on the `\PIPE\srvsvc` named pipe
 - **Change notifications**: `Tree::watch` reports what changes in a directory (and its subdirectories); a
@@ -178,9 +180,9 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
   the new session does not send a `PreviousSessionId`, and trees without a durable open are not reconnected.
 - The client caches no data or handles: it holds oplocks and leases for the application to use, and
   acknowledges breaks at once.
-- DFS: only the DomainCache is kept (which names are domains, and their DCs); referrals are not cached, the
-  first target is used, and the DC referral goes to the host the domain name resolves to (no bootstrap DC
-  or domain referral).
+- DFS: referrals are cached for their time to live and a failed target makes way for the next one, but
+  target sets (priority classes, `TARGET_SET_BOUNDARY`) and site costing are not used; the DC referral goes
+  to the host the domain name resolves to (no bootstrap DC or domain referral).
 - DCE/RPC is limited to share enumeration, without RPC-level authentication.
 - Logging in as the current user needs the system security library, which is Windows SSPI only: GSSAPI is not
   supported yet, so elsewhere sspi-rs with explicit credentials is used.

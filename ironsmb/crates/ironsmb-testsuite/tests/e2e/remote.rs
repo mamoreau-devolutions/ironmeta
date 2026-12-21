@@ -701,6 +701,16 @@ async fn remote_domain_dfs() {
         tree.read_file(&name).await.expect("read through the share"),
         b"via domain dfs"
     );
+    // Again, from the referral cache: the same share.
+    let again = resolver
+        .resolve(&format!("\\\\{dfs_path}\\{name}"))
+        .await
+        .expect("resolve the link again");
+    assert_eq!(again.unc, resolved.unc);
+    assert_eq!(
+        again.tree.read_file(&again.path).await.expect("read through the link"),
+        b"via domain dfs"
+    );
     tree.remove_file(&name).await.expect("rm");
 }
 

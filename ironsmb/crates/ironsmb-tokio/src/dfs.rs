@@ -4,7 +4,8 @@
 use ironsmb_connector::sspi::network_client::NetworkClient;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use ironsmb_connector::{ClientConfig, Credentials, UncPath};
 use ironsmb_pdu::NtStatus;
@@ -28,7 +29,32 @@ pub struct DfsResolver {
     /// DomainCache ([MS-DFSC] 3.1.1): the domain controllers of a first path component that is a domain name,
     /// `None` for a component that is not one.
     domains: tokio::sync::Mutex<HashMap<String, Option<Vec<String>>>>,
+    /// ReferralCache ([MS-DFSC] 3.1.1): the targets of each DFS path prefix referred so far, by lower-case
+    /// prefix (`\server\share\link`).
+    referrals: Mutex<HashMap<String, CachedReferral>>,
     network: Option<Arc<dyn NetworkClient + Send + Sync>>,
+}
+
+/// A referral kept until its time to live runs out.
+#[derive(Debug)]
+struct CachedReferral {
+    /// `server\share[\path]` of each target, in the order of the referral.
+    targets: Vec<String>,
+    /// The target that worked last ([MS-DFSC] 3.1.5.1: TargetHint), tried first.
+    hint: usize,
+    expires: Instant,
+}
+
+/// A target to try: its path, and the cache entry and index it comes from.
+struct Candidate {
+    unc: UncPath,
+    from: Option<(String, usize)>,
+}
+
+impl Candidate {
+    fn plain(unc: UncPath) -> Self {
+        Self { unc, from: None }
+    }
 }
 
 impl fmt::Debug for DfsResolver {
@@ -62,6 +88,7 @@ impl DfsResolver {
             }),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             domains: tokio::sync::Mutex::new(HashMap::new()),
+            referrals: Mutex::new(HashMap::new()),
             network: None,
         }
     }
@@ -121,17 +148,26 @@ impl DfsResolver {
     /// root referral from one of them names the servers of the namespace root ([MS-DFSC] 3.1.4.1). `SYSVOL` and
     /// `NETLOGON` of a domain resolve to a DC's share.
     pub async fn resolve(&self, unc: &str) -> Result<ResolvedPath> {
-        let mut current: UncPath = unc.parse()?;
-        if let Some(root) = self.domain_root(&current).await? {
-            current = root;
-        }
+        let start: UncPath = unc.parse()?;
+        let mut candidates = match self.domain_root(&start).await? {
+            Some(roots) => roots,
+            None => vec![Candidate::plain(start)],
+        };
         for _ in 0..MAX_HOPS {
-            let session = self.session(&current).await?;
-            let tree = session.tree_connect(&current.share_path()).await?;
-            let request = request_path(&current);
+            // A referral in the cache saves a round trip to the namespace server.
+            if let Some(first) = candidates.first()
+                && let Some(cached) = self.cached(&request_path(&first.unc))?
+                && !cached.iter().any(|c| same_path(&c.unc, &first.unc))
+            {
+                tracing::debug!(from = %request_path(&first.unc), "cached DFS referral");
+                candidates = cached;
+                continue;
+            }
+            let (session, tree, current) = self.connect_any(candidates).await?;
             if !tree.is_dfs() {
                 return Ok(resolved(tree, current));
             }
+            let request = request_path(&current);
             let referral = match session.dfs_referral(&request).await {
                 Ok(referral) => referral,
                 // Not a DFS path after all: the share holds it.
@@ -145,26 +181,128 @@ impl DfsResolver {
                 }
                 Err(error) => return Err(error),
             };
-            let Some(target) = referral.referrals.first() else {
+            let targets: Vec<String> = referral
+                .referrals
+                .iter()
+                .filter(|r| !r.flags.contains(ReferralEntryFlags::NAME_LIST_REFERRAL))
+                .map(|r| target_name(&r.network_address))
+                .filter(|t| !t.is_empty())
+                .collect();
+            let Some(ttl) = referral.referrals.first().map(|r| r.time_to_live) else {
                 return Ok(resolved(tree, current));
             };
+            if targets.is_empty() {
+                return Ok(resolved(tree, current));
+            }
             let remaining = referral.remaining_path(&request);
-            let next: UncPath = format!(
-                "\\\\{}{remaining}",
-                target.network_address.trim_start_matches('\\').trim_end_matches('\\')
-            )
-            .parse()?;
-            tracing::debug!(from = %request, to = %request_path(&next), "DFS referral");
-            if same_path(&next, &current) {
+            let prefix = request.get(..request.len() - remaining.len()).unwrap_or(&request);
+            let key = self.remember(prefix, targets, ttl);
+            let next = self.cached(&request)?.unwrap_or_default();
+            tracing::debug!(from = %request, prefix = %key, targets = next.len(), "DFS referral");
+            if next.is_empty() || next.iter().any(|c| same_path(&c.unc, &current)) {
                 // A root referral to the share itself: the root holds the path.
                 return Ok(resolved(tree, current));
             }
             if let Err(error) = tree.disconnect().await {
                 tracing::debug!(%error, "tree disconnect failed");
             }
-            current = next;
+            candidates = next;
         }
         Err(Error::protocol("too many DFS referrals"))
+    }
+
+    /// Forgets the referrals and domains learned so far.
+    pub async fn clear_cache(&self) {
+        self.referrals.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.domains.lock().await.clear();
+    }
+
+    /// Connects to the share of the first candidate that answers ([MS-DFSC] 3.1.5.1: target failover); the
+    /// one that did becomes its referral's hint.
+    async fn connect_any(&self, candidates: Vec<Candidate>) -> Result<(Session, Tree, UncPath)> {
+        let mut last_error = None;
+        for candidate in candidates {
+            let attempt = async {
+                let session = self.session(&candidate.unc).await?;
+                let tree = session.tree_connect(&candidate.unc.share_path()).await?;
+                Ok::<_, Error>((session, tree))
+            }
+            .await;
+            match attempt {
+                Ok((session, tree)) => {
+                    if let Some((key, index)) = &candidate.from {
+                        self.set_hint(key, *index);
+                    }
+                    return Ok((session, tree, candidate.unc));
+                }
+                Err(error) => {
+                    tracing::debug!(%error, target = %request_path(&candidate.unc), "DFS target failed");
+                    // A session to a server that went away is not reused.
+                    self.sessions
+                        .lock()
+                        .await
+                        .remove(&candidate.unc.server.to_ascii_lowercase());
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Error::protocol("a DFS referral without targets")))
+    }
+
+    /// Caches the targets of `prefix` for `ttl` seconds; returns its key.
+    fn remember(&self, prefix: &str, targets: Vec<String>, ttl: u32) -> String {
+        let key = prefix.trim_end_matches('\\').to_ascii_lowercase();
+        let mut referrals = self.referrals.lock().unwrap_or_else(PoisonError::into_inner);
+        referrals.insert(
+            key.clone(),
+            CachedReferral {
+                targets,
+                hint: 0,
+                expires: Instant::now() + Duration::from_secs(u64::from(ttl)),
+            },
+        );
+        key
+    }
+
+    fn set_hint(&self, key: &str, index: usize) {
+        if let Some(entry) = self
+            .referrals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(key)
+        {
+            entry.hint = index;
+        }
+    }
+
+    /// The targets of the longest cached prefix of `request` (`\server\share\path`), hint first, each with the
+    /// rest of the path; `None` when no live entry covers it.
+    fn cached(&self, request: &str) -> Result<Option<Vec<Candidate>>> {
+        let lower = request.to_ascii_lowercase();
+        let mut referrals = self.referrals.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        referrals.retain(|_, entry| entry.expires > now);
+        let Some((key, entry)) = referrals
+            .iter()
+            .filter(|(key, _)| {
+                lower.starts_with(key.as_str()) && matches!(lower.as_bytes().get(key.len()), None | Some(b'\\'))
+            })
+            .max_by_key(|(key, _)| key.len())
+        else {
+            return Ok(None);
+        };
+        let remaining = request.get(key.len()..).unwrap_or_default();
+        let count = entry.targets.len();
+        let mut candidates = Vec::with_capacity(count);
+        for offset in 0..count {
+            let index = (entry.hint + offset) % count;
+            let unc = format!("\\\\{}{remaining}", entry.targets[index]).parse()?;
+            candidates.push(Candidate {
+                unc,
+                from: Some((key.clone(), index)),
+            });
+        }
+        Ok(Some(candidates))
     }
 }
 
@@ -206,7 +344,7 @@ impl DfsResolver {
 
     /// For a path in a domain-based namespace (or `SYSVOL` / `NETLOGON` of a domain), the path on a root target
     /// of the namespace (or on a DC); `None` when the first component is not a domain.
-    async fn domain_root(&self, unc: &UncPath) -> Result<Option<UncPath>> {
+    async fn domain_root(&self, unc: &UncPath) -> Result<Option<Vec<Candidate>>> {
         if unc.share.is_empty() || unc.port.is_some() || unc.share.eq_ignore_ascii_case("IPC$") {
             return Ok(None);
         }
@@ -218,29 +356,41 @@ impl DfsResolver {
         } else {
             format!("\\{}", unc.path)
         };
-        let special = unc.share.eq_ignore_ascii_case("SYSVOL") || unc.share.eq_ignore_ascii_case("NETLOGON");
+        if unc.share.eq_ignore_ascii_case("SYSVOL") || unc.share.eq_ignore_ascii_case("NETLOGON") {
+            let mut candidates = Vec::with_capacity(controllers.len());
+            for dc in &controllers {
+                candidates.push(Candidate::plain(format!("\\\\{dc}\\{}{rest}", unc.share).parse()?));
+            }
+            return Ok(Some(candidates));
+        }
+        if let Some(cached) = self.cached(&request_path(unc))? {
+            return Ok(Some(cached));
+        }
         let root = format!("\\{}\\{}", unc.server, unc.share);
         let mut last_error = None;
         for dc in &controllers {
-            if special {
-                return Ok(Some(format!("\\\\{dc}\\{}{rest}", unc.share).parse()?));
-            }
             let referral = match self.session_at(dc, &(self.address)(dc)).await {
                 Ok(session) => session.dfs_referral(&root).await,
                 Err(error) => Err(error),
             };
             match referral {
                 Ok(response) => {
-                    let Some(target) = response
+                    let targets: Vec<String> = response
                         .referrals
                         .iter()
-                        .find(|r| !r.flags.contains(ReferralEntryFlags::NAME_LIST_REFERRAL))
-                    else {
+                        .filter(|r| !r.flags.contains(ReferralEntryFlags::NAME_LIST_REFERRAL))
+                        .map(|r| target_name(&r.network_address))
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    let Some(ttl) = response.referrals.first().map(|r| r.time_to_live) else {
                         return Err(Error::protocol("a domain root referral without targets"));
                     };
-                    let target = target.network_address.trim_start_matches('\\').trim_end_matches('\\');
-                    tracing::debug!(root = %root, dc = %dc, target = %target, "domain root referral");
-                    return Ok(Some(format!("\\\\{target}{rest}").parse()?));
+                    if targets.is_empty() {
+                        return Err(Error::protocol("a domain root referral without targets"));
+                    }
+                    tracing::debug!(root = %root, dc = %dc, targets = ?targets, "domain root referral");
+                    self.remember(&root, targets, ttl);
+                    return self.cached(&request_path(unc));
                 }
                 Err(error) => {
                     tracing::debug!(%error, dc = %dc, "domain root referral failed");
@@ -259,6 +409,11 @@ fn request_path(unc: &UncPath) -> String {
     } else {
         format!("\\{}\\{}\\{}", unc.server, unc.share, unc.path)
     }
+}
+
+/// `server\share[\path]` of a referral's network address.
+fn target_name(address: &str) -> String {
+    address.trim_start_matches('\\').trim_end_matches('\\').to_owned()
 }
 
 fn same_path(a: &UncPath, b: &UncPath) -> bool {
