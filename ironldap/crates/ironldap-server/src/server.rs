@@ -86,6 +86,13 @@ pub struct ServerConfig {
     pub global_catalogs: Vec<String>,
     /// The DC's `invocationId`, which `LDAP_SERVER_UPDATE_STATS_OID` returns (in little-endian GUID order).
     pub invocation_id: [u8; 16],
+    /// The largest request, in bytes, of a bound client (`MaxReceiveBuffer`, [MS-ADTS] 3.1.1.3.4.6): a larger
+    /// one drops the connection, as does a SASL buffer that large.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub max_receive_buffer: usize,
+    /// The largest request, in bytes, before a bind (`MaxPreAuthReceiveBuffer`).
+    pub max_pre_auth_receive_buffer: usize,
 }
 
 impl Default for ServerConfig {
@@ -100,6 +107,8 @@ impl Default for ServerConfig {
             password_history: 0,
             global_catalogs: vec![String::from("dc.example.com")],
             invocation_id: *b"IronLDAP-invocat",
+            max_receive_buffer: 10_485_760,
+            max_pre_auth_receive_buffer: 262_144,
         }
     }
 }
@@ -243,7 +252,13 @@ impl Server {
         let mut plain = Vec::new();
         loop {
             connection.unwrap_layer(&mut raw, &mut plain)?;
+            // Active Directory drops a connection whose request is larger than it accepts, or unreadable, without
+            // an answer.
             let len = match message_len(&plain) {
+                Ok(len) if len > connection.max_receive() => {
+                    return Err(invalid_data(format!("a request of {len} bytes")));
+                }
+                Err(error) if !error.is_incomplete() => return Err(invalid_data(error)),
                 Ok(len) if plain.len() >= len => len,
                 _ => {
                     // While change notifications are in progress, a change of the directory wakes the
@@ -364,7 +379,18 @@ fn outcome(result: Result<(), LdapResult>) -> LdapResult {
 
 impl Connection<'_> {
     /// Moves the LDAP bytes of `raw` to `plain`, unwrapping complete SASL buffers when the layer is in use.
+    /// The largest request the client may send now: more once it is bound.
+    fn max_receive(&self) -> usize {
+        let config = &self.server.config;
+        if self.bound.is_some() {
+            config.max_receive_buffer
+        } else {
+            config.max_pre_auth_receive_buffer
+        }
+    }
+
     fn unwrap_layer(&mut self, raw: &mut Vec<u8>, plain: &mut Vec<u8>) -> io::Result<()> {
+        let max = self.max_receive();
         let Some(layer) = self.layer.as_mut() else {
             plain.append(raw);
             return Ok(());
@@ -381,6 +407,9 @@ impl Connection<'_> {
         while let Some(header) = raw.get(..4) {
             let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
             let len = usize::try_from(len).map_err(invalid_data)?;
+            if len > max {
+                return Err(invalid_data(format!("a SASL buffer of {len} bytes")));
+            }
             let Some(token) = raw.get(4..4 + len) else {
                 break;
             };

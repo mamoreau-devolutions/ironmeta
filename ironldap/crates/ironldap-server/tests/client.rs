@@ -2251,3 +2251,46 @@ async fn cross_domain_move_and_root_dse() {
     assert!(root.supported_extensions.iter().any(|e| e == "1.2.840.113556.1.4.2212"));
     client.unbind().unwrap();
 }
+
+/// Requests larger than the server accepts drop the connection without an answer, as Active Directory does: 256
+/// KiB before a bind (`MaxPreAuthReceiveBuffer`), 10 MiB after (`MaxReceiveBuffer`). So does an unreadable one.
+#[tokio::test]
+async fn receive_buffer_limits() {
+    use ironldap_pdu::{LdapMessage, ProtocolOp};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let compare = |len: usize| {
+        ProtocolOp::CompareRequest(CompareRequest {
+            entry: ADMIN.to_owned(),
+            ava: AttributeValueAssertion::new("cn", vec![b'a'; len]),
+        })
+    };
+    let code = |message: LdapMessage| match message.protocol_op {
+        ProtocolOp::CompareResponse(result) => result.result_code,
+        other => panic!("{other:?}"),
+    };
+
+    let anonymous = connect(port, Auth::None).await.unwrap();
+    assert_eq!(
+        code(anonymous.request(compare(200 * 1024), Vec::new()).await.unwrap()),
+        ResultCode::COMPARE_FALSE
+    );
+    assert!(anonymous.request(compare(300 * 1024), Vec::new()).await.is_err());
+
+    let bound = connect(port, admin()).await.unwrap();
+    assert_eq!(
+        code(bound.request(compare(300 * 1024), Vec::new()).await.unwrap()),
+        ResultCode::COMPARE_FALSE
+    );
+    assert!(bound.request(compare(11 * 1024 * 1024), Vec::new()).await.is_err());
+
+    let mut garbage = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    garbage.write_all(&[0; 64]).await.unwrap();
+    let mut read = [0; 16];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(10), garbage.read(&mut read))
+        .await
+        .expect("the server keeps an unreadable connection open")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+}
