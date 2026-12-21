@@ -10,7 +10,8 @@
 //! Against a domain controller: start the stand-in with `-- dc.example.com:389` (it prints
 //! `IRONLDAP_WEB_TEST_LIVE_URL`), and set `IRONLDAP_WEB_TEST_USER` (`user@REALM`), `IRONLDAP_WEB_TEST_PASSWORD`,
 //! `IRONLDAP_WEB_TEST_SERVER` (the DC's DNS name) and `IRONLDAP_WEB_TEST_KDC_PROXY` (a KDC proxy URL; Node.js
-//! trusts its CA through `NODE_EXTRA_CA_CERTS`).
+//! trusts its CA through `NODE_EXTRA_CA_CERTS`). With `IRONLDAP_WEB_TEST_LIVE_CA` (base64 of the DER of the CA
+//! that issued the domain controller's certificate), StartTLS to it too.
 //!
 //! Without the variables the tests return at once.
 
@@ -244,6 +245,33 @@ async fn domain_controller_with_kerberos_through_a_kdc_proxy() {
             .await
             .unwrap();
         assert!(users.length() > 5, "{}", users.length());
+        session.close().await.unwrap();
+    }
+
+    // StartTLS from the page to the domain controller, with `IRONLDAP_WEB_TEST_LIVE_CA` (base64 of the DER of the
+    // CA that issued its certificate): Kerberos with the TLS channel bindings, then a simple bind.
+    let Some(ca) = env("IRONLDAP_WEB_TEST_LIVE_CA") else {
+        return;
+    };
+    let kerberos = LdapOptions::new()
+        .credentials(user.clone(), password.clone())
+        .package("kerberos".to_owned())
+        .kdc_proxy_url(kdc_proxy);
+    let simple = LdapOptions::new()
+        .credentials(user, password)
+        .mechanism("simple".to_owned());
+    for options in [kerberos, simple] {
+        let options = options
+            .server_name(server.clone())
+            .start_tls(true)
+            .ca_certificate(pem(&ca))
+            .unwrap();
+        let mut session = LdapSession::connect(url.clone(), options)
+            .await
+            .expect("StartTLS and bind");
+        assert!(!session.has_security_layer());
+        let identity = session.who_am_i().await.unwrap();
+        assert!(identity.starts_with("u:"), "{identity}");
         session.close().await.unwrap();
     }
 }

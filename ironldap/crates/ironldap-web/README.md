@@ -55,7 +55,8 @@ through ironldap-async's stand-in for `/jet/fwd/tcp`:
 - StartTLS through `/jet/fwd/tcp` against the stand-in's test CA (`IRONLDAP_WEB_TEST_CA`): NTLM with channel
   bindings and a simple bind; a CA that issued nothing here fails the handshake;
 - against a domain controller: `GSS-SPNEGO` and `GSSAPI` with Kerberos through a KDC proxy (`fetch`), sealed, and
-  a paged search of the users.
+  a paged search of the users; with `IRONLDAP_WEB_TEST_LIVE_CA` (base64 of the DER of the CA that issued its
+  certificate), StartTLS from the page to it, then Kerberos with channel bindings and a simple bind.
 
 ```sh
 cargo run -p ironldap-async --example ldap_gateway_standin > standin.env &             # the test server
@@ -63,7 +64,7 @@ cargo run -p ironldap-async --example ldap_gateway_standin -- dc.example.com:389
 set -a; . ./standin.env; set +a
 export IRONLDAP_WEB_TEST_USER=user@REALM IRONLDAP_WEB_TEST_PASSWORD=... \
     IRONLDAP_WEB_TEST_SERVER=dc.example.com IRONLDAP_WEB_TEST_KDC_PROXY=https://.../KdcProxy \
-    NODE_EXTRA_CA_CERTS=kdc-proxy-ca.pem
+    NODE_EXTRA_CA_CERTS=kdc-proxy-ca.pem IRONLDAP_WEB_TEST_LIVE_CA=$(base64 -w0 dc-ca.cer)
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
     cargo test -p ironldap-web --target wasm32-unknown-unknown --test node
 ```
