@@ -1,13 +1,34 @@
-//! The NTLM / SPNEGO acceptor of a connection, through sspi-rs, and the sealing of messages.
+//! The NTLM / SPNEGO / Kerberos acceptor of a connection, through sspi-rs, and the sealing of messages.
 
+use sspi::kerberos::ServerProperties;
 use sspi::ntlm::NtlmConfig;
 use sspi::{
     AuthIdentity, BufferType, CredentialUse, Credentials, CredentialsBuffers, DataRepresentation, EncryptionFlags,
-    Negotiate, NegotiateConfig, Ntlm, SecurityBuffer, SecurityBufferRef, SecurityStatus, ServerRequestFlags, Sspi,
-    SspiImpl, Username,
+    Kerberos, KerberosConfig, KerberosServerConfig, Negotiate, NegotiateConfig, Ntlm, SecurityBuffer,
+    SecurityBufferRef, SecurityStatus, ServerRequestFlags, Sspi, SspiImpl, Username,
 };
 
-use crate::User;
+use crate::{KerberosService, User};
+
+/// DER of the Kerberos V5 mechanism OIDs: 1.2.840.113554.1.2.2 and Microsoft's 1.2.840.48018.1.2.2.
+const KERBEROS_OIDS: [&[u8]; 2] = [
+    &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02],
+    &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x82, 0xF7, 0x12, 0x01, 0x02, 0x02],
+];
+/// DER of the SPNEGO OID, 1.3.6.1.5.5.2.
+const SPNEGO_OID: &[u8] = &[0x06, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02];
+
+/// Whether a first token is an SPNEGO `NegTokenInit` (GSS-API framing with the SPNEGO OID).
+fn is_spnego(token: &[u8]) -> bool {
+    token.first() == Some(&0x60) && token.windows(SPNEGO_OID.len()).take(8).any(|w| w == SPNEGO_OID)
+}
+
+/// Whether a first token offers or carries Kerberos.
+fn offers_kerberos(token: &[u8]) -> bool {
+    KERBEROS_OIDS
+        .iter()
+        .any(|oid| token.windows(oid.len()).take(64).any(|w| w == *oid))
+}
 
 pub(crate) enum AuthStep {
     /// The exchange continues: answer 401 with the token.
@@ -29,6 +50,10 @@ pub(crate) struct Acceptor {
 enum Context {
     Ntlm(Box<Ntlm>, <Ntlm as SspiImpl>::CredentialsHandle),
     Negotiate(Box<Negotiate>, <Negotiate as SspiImpl>::CredentialsHandle),
+    /// SPNEGO choosing Kerberos, authorized from the ticket's client principal.
+    NegotiateKerberos(Box<Negotiate>, <Negotiate as SspiImpl>::CredentialsHandle),
+    /// A raw Kerberos GSS-API token (the `Kerberos` HTTP scheme).
+    Kerberos(Box<Kerberos>, <Kerberos as SspiImpl>::CredentialsHandle),
 }
 
 fn sspi_error(error: impl ToString) -> sspi::Error {
@@ -144,8 +169,56 @@ fn authenticate_names(token: &[u8]) -> Option<(String, String)> {
 }
 
 impl Acceptor {
-    /// The acceptor for a first token: raw NTLM when it is an NTLM message, SPNEGO otherwise.
-    pub(crate) fn new(first_token: &[u8], computer_name: &str, domain: &str, users: &[User]) -> sspi::Result<Self> {
+    /// The acceptor for a first token: raw NTLM when it is an NTLM message; with `kerberos`, Kerberos for a raw
+    /// Kerberos token or an SPNEGO token that offers Kerberos; SPNEGO with NTLM otherwise.
+    pub(crate) fn new(
+        first_token: &[u8],
+        computer_name: &str,
+        domain: &str,
+        users: &[User],
+        kerberos: Option<&KerberosService>,
+    ) -> sspi::Result<Self> {
+        if let Some(service) = kerberos.filter(|_| offers_kerberos(first_token)) {
+            let properties = ServerProperties::new(
+                &service.service.iter().map(String::as_str).collect::<Vec<_>>(),
+                None,
+                service.max_time_skew,
+                Some(service.key.clone().into()),
+                std::sync::Arc::clone(&service.cache),
+            )?;
+            let kerberos_config = KerberosConfig::new(sspi::KdcResolution::KdcUrl(None), computer_name.to_owned());
+            let context = if is_spnego(first_token) {
+                let config = NegotiateConfig::new(
+                    Box::new(KerberosServerConfig {
+                        kerberos_config,
+                        server_properties: properties,
+                    }),
+                    Some("kerberos,!ntlm".to_owned()),
+                    computer_name.to_owned(),
+                );
+                let mut negotiate = Negotiate::new_server_authorizing_externally(config)?;
+                let handle = negotiate
+                    .acquire_credentials_handle()
+                    .with_credential_use(CredentialUse::Inbound)
+                    .execute(&mut negotiate)?
+                    .credentials_handle;
+                Context::NegotiateKerberos(Box::new(negotiate), handle)
+            } else {
+                let mut kerberos = Kerberos::new_server_from_config(kerberos_config, properties)?;
+                let handle = kerberos
+                    .acquire_credentials_handle()
+                    .with_credential_use(CredentialUse::Inbound)
+                    .execute(&mut kerberos)?
+                    .credentials_handle;
+                Context::Kerberos(Box::new(kerberos), handle)
+            };
+            return Ok(Self {
+                context,
+                users: users.to_vec(),
+                domain: domain.to_owned(),
+                user: String::new(),
+            });
+        }
         let identities = identities(domain, users)?;
         let first = identities.first().cloned().map(Credentials::AuthIdentity);
         if first_token.starts_with(b"NTLMSSP\0") {
@@ -215,6 +288,31 @@ impl Acceptor {
     }
 
     pub(crate) fn step(&mut self, token: &[u8], bindings: Option<&[u8]>) -> sspi::Result<AuthStep> {
+        match &mut self.context {
+            Context::NegotiateKerberos(context, handle) => {
+                let step = accept(&mut **context, handle, token, bindings)?;
+                if let AuthStep::Done(_) = step {
+                    let principal = context
+                        .client_principal()
+                        .ok_or_else(|| sspi::Error::new(sspi::ErrorKind::LogonDenied, "no client principal"))?;
+                    let principal = (principal.components().to_vec(), principal.realm().to_owned());
+                    self.authorize(&principal.0, &principal.1)?;
+                }
+                return Ok(step);
+            }
+            Context::Kerberos(context, handle) => {
+                let step = accept(&mut **context, handle, token, bindings)?;
+                if let AuthStep::Done(_) = step {
+                    let principal = context
+                        .client_principal()
+                        .ok_or_else(|| sspi::Error::new(sspi::ErrorKind::LogonDenied, "no client principal"))?;
+                    let principal = (principal.components().to_vec(), principal.realm().to_owned());
+                    self.authorize(&principal.0, &principal.1)?;
+                }
+                return Ok(step);
+            }
+            _ => {}
+        }
         let identity = self.wire_identity(token)?;
         match &mut self.context {
             Context::Ntlm(context, handle) => {
@@ -229,7 +327,37 @@ impl Acceptor {
                 }
                 accept(&mut **context, handle, token, bindings)
             }
+            Context::NegotiateKerberos(..) | Context::Kerberos(..) => unreachable!("handled above"),
         }
+    }
+
+    /// Authorizes the Kerberos client `components@realm`: one of the users, named `user`, `user@REALM` or
+    /// `DOMAIN\user` (the domain or the realm's first label).
+    fn authorize(&mut self, components: &[String], realm: &str) -> sspi::Result<()> {
+        let name = components.join("/");
+        let label = realm.split('.').next().unwrap_or(realm);
+        let known = self.users.iter().any(|u| {
+            let user = u.username.as_str();
+            user.eq_ignore_ascii_case(&name)
+                || user.eq_ignore_ascii_case(&format!("{name}@{realm}"))
+                || user.split_once('\\').is_some_and(|(d, n)| {
+                    n.eq_ignore_ascii_case(&name)
+                        && (d.eq_ignore_ascii_case(label) || d.eq_ignore_ascii_case(&self.domain))
+                })
+        });
+        if !known {
+            return Err(sspi::Error::new(
+                sspi::ErrorKind::LogonDenied,
+                format!("{name}@{realm} is not a user"),
+            ));
+        }
+        self.user = format!("{name}@{realm}");
+        Ok(())
+    }
+
+    /// Whether messages are sealed with Kerberos itself (`HTTP-Kerberos-session-encrypted`) rather than SPNEGO.
+    pub(crate) fn is_raw_kerberos(&self) -> bool {
+        matches!(self.context, Context::Kerberos(..))
     }
 
     /// The authenticated user, `DOMAIN\user` or `user` as the client gave it.
@@ -241,7 +369,8 @@ impl Acceptor {
     pub(crate) fn seal(&mut self, plain: &[u8]) -> sspi::Result<(Vec<u8>, Vec<u8>)> {
         match &mut self.context {
             Context::Ntlm(context, _) => seal(&mut **context, plain),
-            Context::Negotiate(context, _) => seal(&mut **context, plain),
+            Context::Negotiate(context, _) | Context::NegotiateKerberos(context, _) => seal(&mut **context, plain),
+            Context::Kerberos(context, _) => seal(&mut **context, plain),
         }
     }
 
@@ -249,7 +378,10 @@ impl Acceptor {
     pub(crate) fn unseal(&mut self, signature: &[u8], sealed: &[u8]) -> sspi::Result<Vec<u8>> {
         match &mut self.context {
             Context::Ntlm(context, _) => unseal(&mut **context, signature, sealed),
-            Context::Negotiate(context, _) => unseal(&mut **context, signature, sealed),
+            Context::Negotiate(context, _) | Context::NegotiateKerberos(context, _) => {
+                unseal(&mut **context, signature, sealed)
+            }
+            Context::Kerberos(context, _) => unseal(&mut **context, signature, sealed),
         }
     }
 }

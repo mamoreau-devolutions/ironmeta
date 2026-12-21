@@ -226,5 +226,11 @@ across connections, which belongs to ironmsrpc.
 WebSocket of a client that Devolutions Gateway accepted (`ironwmi_server::compat::FuturesIo` adapts a
 `futures` stream), as `ironwmi_server::serve_connection` does for any `Service`.
 
-Client-side authentication is ironwmi-server's NTLM acceptor; Kerberos and HTTPS on the client side would come
-with a production acceptor.
+Client-side authentication is ironwmi-server's acceptor: NTLM against the accounts of the `ServerConfig`, and
+Kerberos with a `KerberosService` (the service principal's name and long-term key, the way the gateway's
+synthetic KDC or a domain account with the SPN issues tickets): a raw Kerberos token (`Kerberos` scheme,
+`HTTP-Kerberos-session-encrypted` bodies) or SPNEGO offering Kerberos, authorized from the ticket's client
+principal against the configured users, with one replay cache for all connections. The `kdc` crate of sspi-rs
+issues only `TERMSRV/<host>` tickets, so a synthetic KDC for WinRM's `HTTP/<host>` needs a change there; the
+tests use a domain account with the SPN.
+

@@ -74,6 +74,61 @@ pub struct ServerConfig {
     /// Answers this many WS-Management requests per connection, the last one with `Connection: close`, then
     /// closes it; no limit when `None`.
     pub requests_per_connection: Option<usize>,
+    /// Accepts Kerberos tickets for this service (SPNEGO offering Kerberos, or the `Kerberos` scheme); the
+    /// client principal must be one of `users` (by name; passwords are not used). NTLM only when `None`.
+    pub kerberos: Option<KerberosService>,
+}
+
+/// A Kerberos service principal and its long-term key, with which the server decrypts the service tickets
+/// that clients present: what a domain account with the SPN, or a synthetic KDC, issues tickets with.
+#[derive(Clone)]
+pub struct KerberosService {
+    /// The name components of the principal, without the realm: `["HTTP", "proxy.example.com"]`.
+    pub(crate) service: Vec<String>,
+    /// The long-term key of the principal for the ticket's encryption type.
+    pub(crate) key: Vec<u8>,
+    /// The largest clock difference accepted.
+    pub(crate) max_time_skew: std::time::Duration,
+    /// Authenticators already seen, shared by every connection, so that a replayed one is refused.
+    pub(crate) cache: Arc<Mutex<sspi::kerberos::AuthenticatorsCache>>,
+}
+
+impl core::fmt::Debug for KerberosService {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KerberosService")
+            .field("service", &self.service)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KerberosService {
+    /// The service `service` (`["HTTP", "host.example.com"]`) with the long-term key `key`.
+    pub fn new(service: &[&str], key: Vec<u8>) -> Self {
+        Self {
+            service: service.iter().map(|s| (*s).to_owned()).collect(),
+            key,
+            max_time_skew: std::time::Duration::from_secs(300),
+            cache: Arc::default(),
+        }
+    }
+
+    /// Accepts clocks that differ by up to `skew` (5 minutes by default).
+    #[must_use]
+    pub fn with_max_time_skew(mut self, skew: std::time::Duration) -> Self {
+        self.max_time_skew = skew;
+        self
+    }
+
+    /// The AES256-CTS-HMAC-SHA1-96 key of `password` with `salt` ([RFC 3962] 4): for an Active Directory user
+    /// account, the salt is the realm in upper case followed by the account name (`EXAMPLE.COMsvc-proxy`).
+    ///
+    /// [RFC 3962]: https://www.rfc-editor.org/rfc/rfc3962
+    pub fn aes256_key(password: &str, salt: &str) -> std::io::Result<Vec<u8>> {
+        picky_krb::crypto::CipherSuite::Aes256CtsHmacSha196
+            .cipher()
+            .generate_key_from_password(password.as_bytes(), salt.as_bytes())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))
+    }
 }
 
 impl ServerConfig {
@@ -88,7 +143,15 @@ impl ServerConfig {
             }],
             idle_timeout: None,
             requests_per_connection: None,
+            kerberos: None,
         }
+    }
+
+    /// Also accepts Kerberos tickets for `service`.
+    #[must_use]
+    pub fn with_kerberos(mut self, service: KerberosService) -> Self {
+        self.kerberos = Some(service);
+        self
     }
 }
 

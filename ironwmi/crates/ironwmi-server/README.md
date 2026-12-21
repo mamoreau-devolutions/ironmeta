@@ -4,7 +4,9 @@ A minimal in-memory WinRM (WS-Management) server for WMI, to test WMI clients en
 machine. It is not a WMI implementation: it serves the instances, methods and events a test puts in its
 `Repository`.
 
-- HTTP with NTLM (`Negotiate` scheme, through sspi-rs) and WinRM message encryption
+- HTTP with NTLM (`Negotiate` scheme, through sspi-rs) and WinRM message encryption; Kerberos with `ServerConfig::with_kerberos(KerberosService::new(&["HTTP", host], key))`: the server
+  decrypts service tickets with the principal's long-term key (`KerberosService::aes256_key(password, salt)`),
+  over SPNEGO or the `Kerberos` scheme, and authorizes the client principal against `users`
   (`HTTP-SPNEGO-session-encrypted`); unencrypted messages are refused.
 - HTTPS (`WinRmServer::start_tls`, rustls with aws-lc-rs): NTLM bound to the certificate (the server checks the
   client's `tls-server-end-point` channel binding hash), messages in clear inside TLS.

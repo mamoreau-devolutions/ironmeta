@@ -28,6 +28,8 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] } # public
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 sha2 = "0.11"
+# Kerberos keys from passwords (the version sspi uses).
+picky-krb = "0.13"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "macros"] }

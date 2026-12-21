@@ -137,7 +137,14 @@ pub(crate) async fn connection(
     let mut acceptor: Option<Acceptor> = None;
     let mut authenticated = false;
     let mut session: Option<Box<dyn Session>> = None;
-    let challenge = || vec![("WWW-Authenticate", "Negotiate".to_owned())];
+    let challenge = || {
+        let mut headers = vec![("WWW-Authenticate", "Negotiate".to_owned())];
+        if config.kerberos.is_some() {
+            headers.push(("WWW-Authenticate", "Kerberos".to_owned()));
+        }
+        headers
+    };
+    let mut scheme = "Negotiate";
     let mut served = 0usize;
     loop {
         let request = match config.idle_timeout {
@@ -161,13 +168,20 @@ pub(crate) async fn connection(
             write_response(stream, "200 OK", &[content_type], response.as_bytes()).await?;
             continue;
         }
-        if let Some(token) = request
-            .header("authorization")
-            .and_then(|v| v.strip_prefix("Negotiate "))
-            .and_then(crate::base64::decode)
+        let authorization = request.header("authorization").and_then(|v| {
+            v.strip_prefix("Negotiate ")
+                .map(|t| ("Negotiate", t))
+                .or_else(|| v.strip_prefix("Kerberos ").map(|t| ("Kerberos", t)))
+        });
+        if let Some((given_scheme, token)) = authorization
+            && let Some(token) = crate::base64::decode(token)
         {
             if acceptor.is_none() {
-                acceptor = Acceptor::new(&token, &config.computer_name, &config.domain, &config.users).ok();
+                scheme = given_scheme;
+                let kerberos = config.kerberos.as_ref();
+                acceptor = Acceptor::new(&token, &config.computer_name, &config.domain, &config.users, kerberos)
+                    .inspect_err(|error| tracing::debug!(%error, "no security context"))
+                    .ok();
             }
             let Some(context) = acceptor.as_mut() else {
                 write_response(stream, "500 Internal Server Error", &[], &[]).await?;
@@ -175,7 +189,7 @@ pub(crate) async fn connection(
             };
             match context.step(&token, bindings) {
                 Ok(AuthStep::Continue(token)) => {
-                    let header = format!("Negotiate {}", crate::base64::encode(&token));
+                    let header = format!("{scheme} {}", crate::base64::encode(&token));
                     write_response(stream, "401 Unauthorized", &[("WWW-Authenticate", header)], &[]).await?;
                 }
                 Ok(AuthStep::Done(token)) => {
@@ -186,7 +200,7 @@ pub(crate) async fn connection(
                     } else {
                         vec![(
                             "WWW-Authenticate",
-                            format!("Negotiate {}", crate::base64::encode(&token)),
+                            format!("{scheme} {}", crate::base64::encode(&token)),
                         )]
                     };
                     write_response(stream, "200 OK", &headers, &[]).await?;
@@ -254,8 +268,13 @@ pub(crate) async fn connection(
             write_response(stream, "500 Internal Server Error", &[], &[]).await?;
             continue;
         };
-        let body = encryption::encode(Protocol::Spnego, response.len(), &signature, &sealed);
-        let mut headers = vec![("Content-Type", Protocol::Spnego.content_type())];
+        let protocol = if context.is_raw_kerberos() {
+            Protocol::Kerberos
+        } else {
+            Protocol::Spnego
+        };
+        let body = encryption::encode(protocol, response.len(), &signature, &sealed);
+        let mut headers = vec![("Content-Type", protocol.content_type())];
         served += 1;
         let last = config.requests_per_connection.is_some_and(|max| served >= max);
         if last {
