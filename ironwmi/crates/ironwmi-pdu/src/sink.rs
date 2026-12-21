@@ -162,6 +162,17 @@ pub fn cancel_async_call_request(orpc_this: &OrpcThis, sink: &ObjRef) -> EncodeR
     })
 }
 
+/// The stub of `IEnumWbemClassObject::NextAsync`: the next `count` objects of the enumerator, delivered to
+/// `sink` ([MS-WMI] 3.1.4.4.3); the final status is `WBEM_S_FALSE` when the enumeration ends first.
+///
+/// [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
+pub fn next_async_request(orpc_this: &OrpcThis, count: u32, sink: &ObjRef) -> EncodeResult<Vec<u8>> {
+    orpc_request(orpc_this, |e| {
+        e.write_u32(count);
+        e.write_value(&Some(MInterfacePointer::from_objref(sink)))
+    })
+}
+
 /// The sink parameter of a `*Async` request or of `CancelAsyncCall`, read after the other parameters.
 pub fn read_sink(d: &mut NdrDecoder<'_>) -> DecodeResult<ObjRef> {
     let pointer: Option<MInterfacePointer> = d.read_value()?;

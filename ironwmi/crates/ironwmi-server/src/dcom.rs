@@ -1314,8 +1314,24 @@ impl ComObject for Enumerator {
                 results.write_u32(returned);
                 results.write_u32(wbem(status));
             }
-            // NextAsync delivers to an IWbemObjectSink of the client, which this server does not call back.
-            ironwmi_pdu::OPNUM_ENUM_NEXT_ASYNC => results.write_u32(wbem(WbemStatus::WBEM_E_NOT_SUPPORTED)),
+            // NextAsync: the page goes to the client's IWbemObjectSink (an event enumerator waits for `count`
+            // events); a count of zero is `WBEM_S_FALSE`.
+            ironwmi_pdu::OPNUM_ENUM_NEXT_ASYNC => {
+                let count = params.read_u32().map_err(bad)? as usize;
+                let sink = ironwmi_pdu::read_sink(params).map_err(bad)?;
+                if count == 0 {
+                    results.write_u32(wbem(WbemStatus::WBEM_S_FALSE));
+                } else {
+                    let events = matches!(*lock(&self.source), Source::Events { .. });
+                    let delivery = if events {
+                        Delivery::EventPage(Arc::clone(&self.source), count)
+                    } else {
+                        let Taken { objects, status } = self.context.take(&mut lock(&self.source), count);
+                        Delivery::Page(objects, status)
+                    };
+                    results.write_u32(start_delivery(&self.context, sink, Ok(delivery)));
+                }
+            }
             ironwmi_pdu::OPNUM_ENUM_CLONE => {
                 let (pointer, status) = if self.rewindable() {
                     let copy = Enumerator {
@@ -1913,6 +1929,11 @@ enum Delivery {
     Objects(Vec<EncodingUnit>),
     /// The events of a notification query, as they are raised, until the operation is cancelled.
     Events(Source),
+    /// A page of `IEnumWbemClassObject::NextAsync`: these objects, then this status (`WBEM_S_FALSE` when the
+    /// enumeration ended first).
+    Page(Vec<EncodingUnit>, WbemStatus),
+    /// A page of `NextAsync` on an event enumerator: `count` events of the source, as they are raised.
+    EventPage(Arc<Mutex<Source>>, usize),
 }
 
 impl Services {
@@ -2020,22 +2041,7 @@ impl Services {
             };
             let sink = ironwmi_pdu::read_sink(params).map_err(bad)?;
             // The operation starts: the call succeeds and the outcome, a failure too, goes to the sink.
-            let std = *sink.std().ok_or(wbem(WbemStatus::WBEM_E_INVALID_PARAMETER))?;
-            let Some(resolver) = callback_resolver(&sink) else {
-                results.write_u32(wbem(WbemStatus::WBEM_E_INVALID_PARAMETER));
-                return Ok(());
-            };
-            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-                results.write_u32(wbem(WbemStatus::WBEM_E_FAILED));
-                return Ok(());
-            };
-            self.context
-                .operations
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(std.ipid, false);
-            runtime.spawn(deliver(self.context.clone(), sink, std.ipid, resolver, delivery));
-            results.write_u32(0);
+            results.write_u32(start_delivery(&self.context, sink, delivery));
             Ok(())
         })())
     }
@@ -2055,6 +2061,23 @@ impl Services {
         }
         Ok(())
     }
+}
+
+/// Starts delivering `delivery` to `sink` in a task: the HRESULT of the call that starts it.
+fn start_delivery(context: &Context, sink: ObjRef, delivery: WbemResult<Delivery>) -> u32 {
+    let (Some(std), Some(resolver)) = (sink.std().copied(), callback_resolver(&sink)) else {
+        return wbem(WbemStatus::WBEM_E_INVALID_PARAMETER);
+    };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return wbem(WbemStatus::WBEM_E_FAILED);
+    };
+    context
+        .operations
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(std.ipid, false);
+    runtime.spawn(deliver(context.clone(), sink, std.ipid, resolver, delivery));
+    0
 }
 
 /// The object resolver a sink's OBJREF names (`saResAddr`, `host[port]` over TCP).
@@ -2168,6 +2191,29 @@ async fn deliver_to(
                     break;
                 }
                 indicate(batch.to_vec()).await?;
+            }
+            if cancelled() {
+                WbemStatus::WBEM_E_CALL_CANCELLED
+            } else {
+                WbemStatus::WBEM_S_NO_ERROR
+            }
+        }
+        Ok(Delivery::Page(objects, status)) => {
+            if !objects.is_empty() {
+                indicate(objects).await?;
+            }
+            status
+        }
+        Ok(Delivery::EventPage(source, count)) => {
+            let mut delivered = 0;
+            while delivered < count && !cancelled() {
+                let taken = context.take(&mut lock(&source), count - delivered);
+                if taken.objects.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                } else {
+                    delivered += taken.objects.len();
+                    indicate(taken.objects).await?;
+                }
             }
             if cancelled() {
                 WbemStatus::WBEM_E_CALL_CANCELLED

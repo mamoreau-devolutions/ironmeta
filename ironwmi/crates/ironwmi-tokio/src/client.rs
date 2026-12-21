@@ -539,7 +539,7 @@ impl WmiClient {
 /// The results of a query: an `IEnumWbemClassObject`, released once the last page is read.
 #[derive(Debug)]
 pub struct QueryResults {
-    enumerator: Option<ComObject>,
+    pub(crate) enumerator: Option<ComObject>,
     /// The `IWbemWCOSmartEnum` of the enumerator, when used.
     smart: Option<ComObject>,
     paging: Paging,
@@ -745,7 +745,7 @@ impl PendingCall {
 /// until [`EventSubscription::close`].
 #[derive(Debug)]
 pub struct EventSubscription {
-    enumerator: Option<ComObject>,
+    pub(crate) enumerator: Option<ComObject>,
 }
 
 impl EventSubscription {

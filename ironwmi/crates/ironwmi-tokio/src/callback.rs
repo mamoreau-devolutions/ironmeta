@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use ironmsrpc_server::dcom::{ComObject as HostedObject, DcomServer};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Services};
-use ironmsrpc_tokio::dcom::orpc_this;
+use ironmsrpc_tokio::dcom::{ComObject, orpc_this};
 use ironmsrpc_tokio::dcom_pdu::{DualStringArray, ObjRef, ObjRefKind, StringBinding, tower_id};
 use ironmsrpc_tokio::ndr::{NdrDecoder, NdrEncoder};
 use ironmsrpc_tokio::pdu::status;
@@ -262,5 +262,53 @@ impl WmiClient {
     /// The address of the callback server, once started.
     pub fn callback_address(&self) -> Option<SocketAddr> {
         self.callback_server().map(CallbackServer::address)
+    }
+}
+
+impl crate::QueryResults {
+    /// `IEnumWbemClassObject::NextAsync`: the next `count` objects of the enumeration (of `client`'s
+    /// connection), delivered to a sink `client` hosts. The final status is `WBEM_S_FALSE` when the
+    /// enumeration ended first.
+    pub async fn next_async<'a>(&self, client: &'a WmiClient, count: u32) -> Result<AsyncOperation<'a>> {
+        next_async(self.enumerator.as_ref(), client, count).await
+    }
+}
+
+impl crate::EventSubscription {
+    /// `IEnumWbemClassObject::NextAsync`: the next `count` events, delivered to a sink `client` hosts as they
+    /// come (stop waiting with [`AsyncOperation::cancel`]).
+    pub async fn next_async<'a>(&self, client: &'a WmiClient, count: u32) -> Result<AsyncOperation<'a>> {
+        next_async(self.enumerator.as_ref(), client, count).await
+    }
+}
+
+async fn next_async<'a>(
+    enumerator: Option<&ComObject>,
+    client: &'a WmiClient,
+    count: u32,
+) -> Result<AsyncOperation<'a>> {
+    {
+        let enumerator =
+            enumerator.ok_or_else(|| wmi(ironwmi_connector::Error::Protocol("the enumeration is closed".into())))?;
+        let callbacks = client.callbacks().await?;
+        let (sink, events) = callbacks.sink()?;
+        let stub = ironwmi_pdu::next_async_request(&orpc_this(), count, &sink).map_err(wmi)?;
+        let response = enumerator.call(ironwmi_pdu::OPNUM_ENUM_NEXT_ASYNC, &stub).await?;
+        let status = decode_status(&response).map_err(wmi)?;
+        check("IEnumWbemClassObject::NextAsync", status)?;
+        let events = if status == WbemStatus::WBEM_S_FALSE {
+            // A count of zero: nothing comes back, so the final status is the call's.
+            let (sender, events) = mpsc::unbounded_channel();
+            let _ = sender.send(SinkEvent::Done(SetStatus::complete(status)));
+            events
+        } else {
+            events
+        };
+        Ok(AsyncOperation {
+            client,
+            sink,
+            events,
+            done: false,
+        })
     }
 }

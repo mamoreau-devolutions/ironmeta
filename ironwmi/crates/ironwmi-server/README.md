@@ -60,7 +60,9 @@ the classes `add_class` defines are refreshed by `IWbemRemoteRefresher::RemoteRe
 to the client (`WBEM_REFRESH_TYPE_NON_HIPERF`). The asynchronous forms of the calls (`ExecQueryAsync`,
 `GetObjectAsync`, ...) run at once and a task delivers their results to the client's `IWbemObjectSink`
 (`Indicate` in batches of 16, then `SetStatus`), calling it back without authentication at the resolver
-address and port its OBJREF names; `ExecNotificationQueryAsync` delivers events until `CancelAsyncCall`. The
+address and port its OBJREF names; `ExecNotificationQueryAsync` delivers events until `CancelAsyncCall`. `IEnumWbemClassObject::NextAsync`
+delivers the next page to the sink (`WBEM_S_FALSE` when the enumeration ends first; an event enumerator waits
+for the count). The
 login object records `IWbemLoginClientID::SetClientInfo` (`WmiDcomServer::client_infos`) and answers
 `IWbemLoginHelper::SetEvent`; `WbemBackupRestore` keeps backups in memory by file name (`backups`), restores
 them (only with `WBEM_FLAG_BACKUP_RESTORE_FORCE_SHUTDOWN`; the `IWbemServices` of earlier logins then fault

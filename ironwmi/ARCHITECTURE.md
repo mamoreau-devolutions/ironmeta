@@ -214,7 +214,8 @@ Asynchronous calls ([MS-WMI] 3.1.1.1.3) turn the roles around: the client hosts 
 server calls it. `ironwmi-tokio`'s `async-calls` feature runs an ironmsrpc-server `DcomServer` on the client (an
 object resolver and exporter on one port, no authenticator) and exports each sink there, its OBJREF's
 `saResAddr` naming that address and port; the `*Async` request carries the OBJREF, and the sink forwards
-`Indicate` and `SetStatus` to the `AsyncOperation` through a channel. The test server's `*Async` methods compute
+`Indicate` and `SetStatus` to the `AsyncOperation` through a channel; `IEnumWbemClassObject::NextAsync`
+pages an enumeration to a sink the same way. The test server's `*Async` methods compute
 their result as the synchronous ones and a spawned task calls the sink back with ironmsrpc-tokio's `RpcClient`
 (`ResolveOxid2` on the named resolver, then the sink's IPID on the exporter, unauthenticated, and
 `RemRelease`). Windows calls back as its machine account first, which the client cannot accept, and without

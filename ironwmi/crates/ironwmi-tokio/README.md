@@ -48,7 +48,8 @@ Asynchronous calls (feature `async-calls`): `call_async` starts any `*Async` met
 (`ironwmi_pdu::AsyncCall`), `exec_query_async` a query, with an `IWbemObjectSink` the client hosts. The server
 calls the sink back with the results (`Indicate`) and the final status (`SetStatus`); the `AsyncOperation`
 returns them as `SinkEvent`s (`next`), all at once (`finish`, an error status as an error), or stops the call
-(`cancel`, `CancelAsyncCall`). The sinks live on a callback server of the client (ironmsrpc-server, object
+(`cancel`, `CancelAsyncCall`). `QueryResults::next_async` and `EventSubscription::next_async`
+(`IEnumWbemClassObject::NextAsync`) deliver the next page of an enumeration to a sink the same way. The sinks live on a callback server of the client (ironmsrpc-server, object
 resolver and exporter) that accepts unauthenticated calls only, on the local address that reaches the server
 (`set_callback_address`) and a free port (`set_callback_port`). Windows resolves the sinks on port 135 whatever
 the OBJREF says ([MS-DCOM] 3.2.4.1.2.2), so against Windows the callback server needs port 135 of an address

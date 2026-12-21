@@ -765,6 +765,19 @@ async fn asynchronous_calls() {
     assert_eq!(status.status, WbemStatus::WBEM_S_NO_ERROR);
     assert!(client.callback_address().is_some());
 
+    // NextAsync pages an enumeration to a sink: WBEM_S_FALSE once it ends first.
+    let mut results = client
+        .exec_query(&Query::new("SELECT * FROM Win32_Process"), 10)
+        .await
+        .expect("ExecQuery");
+    let (page, status) = results.next_async(&client, 10).await.unwrap().finish().await.unwrap();
+    assert_eq!((page.len(), status.status), (10, WbemStatus::WBEM_S_NO_ERROR));
+    let (page, status) = results.next_async(&client, 20).await.unwrap().finish().await.unwrap();
+    assert_eq!((page.len(), status.status), (15, WbemStatus::WBEM_S_FALSE));
+    let (page, status) = results.next_async(&client, 0).await.unwrap().finish().await.unwrap();
+    assert_eq!((page.len(), status.status), (0, WbemStatus::WBEM_S_FALSE));
+    results.close().await.expect("close");
+
     // A failure comes as the final status, not as the call's result.
     let error = client
         .call_async(
@@ -854,6 +867,31 @@ async fn asynchronous_calls() {
     assert!(events.next().await.is_none());
     // A sink that is not in use: nothing to cancel.
     assert!(events.cancel().await.is_err());
+
+    // NextAsync on an event subscription waits for the events.
+    let mut subscription = client
+        .exec_notification_query(&NotificationQuery::new(
+            "SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'",
+        ))
+        .await
+        .expect("subscribe");
+    let mut page = subscription.next_async(&client, 2).await.expect("NextAsync");
+    for id in [6000, 6001] {
+        server.repository().lock().unwrap().raise_event(
+            NAMESPACE,
+            Instance::new("__InstanceCreationEvent", "").with("TargetInstance", Value::Instance(process("e.exe", id))),
+        );
+    }
+    let mut delivered = 0;
+    while let Some(event) = page.next().await {
+        match event {
+            SinkEvent::Objects(objects) => delivered += objects.len(),
+            SinkEvent::Done(status) => assert_eq!(status.status, WbemStatus::WBEM_S_NO_ERROR),
+            SinkEvent::Progress(_) => {}
+        }
+    }
+    assert_eq!(delivered, 2);
+    subscription.close().await.expect("close");
 
     client.close().await.expect("close");
 }

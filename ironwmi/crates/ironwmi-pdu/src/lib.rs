@@ -41,7 +41,8 @@ pub use services::{
     delete_instance_request, exec_method_request, get_object_request, put_class_request, put_instance_request,
 };
 pub use sink::{
-    AsyncCall, Indicate, SetStatus, WBEM_STATUS_COMPLETE, WBEM_STATUS_PROGRESS, cancel_async_call_request, read_sink,
+    AsyncCall, Indicate, SetStatus, WBEM_STATUS_COMPLETE, WBEM_STATUS_PROGRESS, cancel_async_call_request,
+    next_async_request, read_sink,
 };
 pub use smart_enum::{
     ObjectArrayDecoder, ObjectArrayEncoder, SmartNextResponse, get_smart_enum_request, smart_next_request,
