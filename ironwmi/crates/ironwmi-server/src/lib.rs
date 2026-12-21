@@ -2,7 +2,9 @@
 
 mod auth;
 mod base64;
+pub mod compat;
 mod http;
+pub mod jet;
 pub mod kdc_proxy;
 pub mod repository;
 pub mod responder;
@@ -13,6 +15,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+pub use jet::JetForwarder;
 pub use kdc_proxy::KdcProxyServer;
 pub use repository::{MethodHandler, Repository};
 pub use responder::Responder;

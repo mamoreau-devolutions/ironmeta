@@ -1,0 +1,38 @@
+[package]
+name = "ironwmi-winrm"
+version = "0.1.0"
+readme = "README.md"
+description = "Runtime-agnostic WinRM (WS-Management) client for WMI over any async byte stream, WebAssembly included"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["wmi", "winrm", "wsman", "async", "wasm"]
+categories = ["network-programming", "wasm"]
+# Not published until the transport is complete.
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ironwmi-wsman = { workspace = true } # public
+ironwmi-wmio = { workspace = true } # public
+# Credentials and sspi-rs (re-exported), without any runtime.
+ironmsrpc-connector = { workspace = true } # public
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] } # public
+# tls-server-end-point channel bindings; pure Rust, so it builds for wasm32.
+sha2 = "0.11"
+# WebSocket handshake (Sec-WebSocket-Accept).
+sha1 = "0.11"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+ironwmi-server = { workspace = true }
+# The live test's KDC proxy client.
+ironwmi-tokio = { workspace = true, features = ["winrm-tls"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util"] }
+
+[lints]
+workspace = true
