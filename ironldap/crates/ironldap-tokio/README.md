@@ -38,8 +38,10 @@ The Tokio LDAP client on top of `ironldap-connector`:
   at the proxy, which offers LDAPS and StartTLS with its own certificate (`server_tls_config`); a SASL
   security layer runs end to end, so after such a bind the proxy passes the traffic through unseen, or closes
   it (`ProxyConfig::allow_sasl_layer`). `proxy::terminate` injects credentials instead: the client binds to
-  the proxy (a simple bind an `Authenticator` checks), and the proxy sends its requests on a `Client` bound
-  with credentials of its own, under the client's message ids, so the filter sees everything. The client stream
+  the proxy (a simple bind an `Authenticator` checks or, with `ProxyConfig::client_sasl`, a `GSS-SPNEGO` or
+  Sicily bind with a proxy credential: NTLM, or Kerberos for a service key, sealed as the client asks), and the
+  proxy sends its requests on a `Client` bound with credentials of its own, under the client's message ids, so
+  the filter sees everything. Windows' own SSPI binds to it with NTLM, `GSS-SPNEGO` and Sicily. The client stream
   can be anything (a gateway's WebSocket); `proxy::relay_streams` and `proxy::terminate_streams` also take the
   server stream from the caller (a gateway's outbound connection), so nothing is dialed: the proxy runs StartTLS
   or the LDAPS handshake over it as configured, and `Client::connect_over` does the same for a client.

@@ -49,7 +49,13 @@ pub enum AuthStep {
 }
 
 /// The server side of a security context: SPNEGO for `GSS-SPNEGO`, raw NTLM for Sicily.
-pub struct Acceptor(Inner);
+pub struct Acceptor {
+    inner: Inner,
+    /// The NTLM users of a `GSS-SPNEGO` acceptor, for a client that sends raw NTLM instead of SPNEGO.
+    users: Vec<NtlmUser>,
+    computer_name: String,
+    started: bool,
+}
 
 enum Inner {
     Negotiate(Box<Negotiate>, <Negotiate as SspiImpl>::CredentialsHandle),
@@ -58,7 +64,7 @@ enum Inner {
 
 impl core::fmt::Debug for Acceptor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let kind = match &self.0 {
+        let kind = match &self.inner {
             Inner::Negotiate(..) => "Negotiate",
             Inner::Ntlm(..) => "Ntlm",
         };
@@ -69,12 +75,15 @@ impl core::fmt::Debug for Acceptor {
 /// Runs `$body` with `$p` bound to the provider and `$h` to its credentials handle.
 macro_rules! with_provider {
     ($acceptor:expr, ($p:ident, $h:ident) => $body:expr) => {
-        match &mut $acceptor.0 {
+        match &mut $acceptor.inner {
             Inner::Negotiate($p, $h) => $body,
             Inner::Ntlm($p, $h) => $body,
         }
     };
 }
+
+/// The signature that starts every NTLM message.
+const NTLMSSP: &[u8] = b"NTLMSSP\0";
 
 fn sspi_error(error: impl ToString) -> sspi::Error {
     sspi::Error::new(sspi::ErrorKind::InvalidParameter, error.to_string())
@@ -130,19 +139,29 @@ impl Acceptor {
             builder = builder.with_auth_data(auth_data);
         }
         let handle = builder.execute(&mut negotiate)?.credentials_handle;
-        Ok(Self(Inner::Negotiate(Box::new(negotiate), handle)))
+        Ok(Self {
+            inner: Inner::Negotiate(Box::new(negotiate), handle),
+            users: users.to_vec(),
+            computer_name: computer_name.to_owned(),
+            started: false,
+        })
     }
 
     /// A raw NTLM acceptor, for Sicily: its NEGOTIATE step needs no user.
     pub fn ntlm(computer_name: &str) -> Self {
         let ntlm = Ntlm::with_auth_identity(None, NtlmConfig::new(computer_name.to_owned()));
-        Self(Inner::Ntlm(Box::new(ntlm), None))
+        Self {
+            inner: Inner::Ntlm(Box::new(ntlm), None),
+            users: Vec::new(),
+            computer_name: computer_name.to_owned(),
+            started: false,
+        }
     }
 
     /// Sets the one user a raw NTLM acceptor accepts, before its AUTHENTICATE step (sspi-rs's NTLM acceptor
     /// checks the credentials handle; the client's user name and domain must match it exactly).
     pub fn set_ntlm_user(&mut self, user: &str, domain: &str, password: &str) -> sspi::Result<()> {
-        let Inner::Ntlm(ntlm, handle) = &mut self.0 else {
+        let Inner::Ntlm(ntlm, handle) = &mut self.inner else {
             return Ok(());
         };
         let domain = (!domain.is_empty()).then_some(domain);
@@ -171,6 +190,24 @@ impl Acceptor {
     }
 
     fn step_unguarded(&mut self, token: &[u8]) -> sspi::Result<AuthStep> {
+        // Windows' Negotiate restricted to NTLM sends raw NTLM messages in a `GSS-SPNEGO` bind, which Active
+        // Directory accepts: the acceptor goes on as raw NTLM, with its users.
+        let first = !core::mem::replace(&mut self.started, true);
+        if first && matches!(self.inner, Inner::Negotiate(..)) && token.starts_with(NTLMSSP) {
+            let ntlm = Ntlm::with_auth_identity(None, NtlmConfig::new(self.computer_name.clone()));
+            self.inner = Inner::Ntlm(Box::new(ntlm), None);
+        }
+        if !self.users.is_empty()
+            && let Some((user, domain)) = authenticate_user(token)
+        {
+            let password = self
+                .users
+                .iter()
+                .find(|known| known.account.eq_ignore_ascii_case(&user))
+                .map(|known| known.password.clone())
+                .ok_or_else(|| sspi::Error::new(sspi::ErrorKind::LogonDenied, "unknown user"))?;
+            self.set_ntlm_user(&user, &domain, &password)?;
+        }
         let mut input = [SecurityBuffer::new(token.to_vec(), BufferType::Token)];
         let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
         let status = with_provider!(self, (provider, handle) => {

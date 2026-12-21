@@ -6,6 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use ironldap_connector::acceptor::NtlmUser;
 use ironldap_connector::{Credentials, Direction, SspiPackage, Verdict};
 use ironldap_pdu::{Filter, LdapMessage, LdapResult, ProtocolOp, ResultCode, SearchRequest, SearchScope};
 use ironldap_server::{Directory, Server, ServerConfig};
@@ -438,4 +439,58 @@ async fn credential_injection_over_given_streams() {
         .await
         .unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
+}
+
+/// Credential injection for clients that bind to the proxy with NTLM (`GSS-SPNEGO` and Sicily) as a proxy
+/// credential, and seal their connection to it: the proxy unseals, filters and seals again, and binds to the server
+/// with its own credentials.
+#[tokio::test]
+async fn credential_injection_with_client_ntlm() {
+    let (server, _) = start_server(None).await;
+    let upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(Auth::Sasl(
+        Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm),
+    ));
+    let mut config = ProxyConfig::new(upstream);
+    config.client_sasl = Some(proxy::ClientSasl::new(
+        "GATEWAY",
+        "GATEWAY",
+        vec![NtlmUser::new("operator", "proxy-secret")],
+    ));
+    let (port, seen) = start_terminating_proxy(config).await;
+
+    let credentials = |password: &str| Credentials::new("GATEWAY\\operator", password).with_package(SspiPackage::Ntlm);
+    for auth in [
+        Auth::Sasl(credentials("proxy-secret")),
+        Auth::Sicily(credentials("proxy-secret")),
+    ] {
+        let client = Client::connect(&client_config(port, TlsMode::None, None, auth))
+            .await
+            .unwrap();
+        assert!(client.has_sasl_layer());
+        check_filtered(&client, &seen).await;
+        client.unbind().unwrap();
+    }
+
+    // Windows' own NTLM (secur32.dll) against the proxy's sspi-rs acceptor, sealed.
+    if ironldap_connector::SspiBackend::system_available() {
+        let system = credentials("proxy-secret").with_backend(ironldap_connector::SspiBackend::System);
+        for (name, auth) in [
+            ("Sicily", Auth::Sicily(system.clone())),
+            ("GSS-SPNEGO", Auth::Sasl(system)),
+        ] {
+            let client = Client::connect(&client_config(port, TlsMode::None, None, auth))
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(client.has_sasl_layer());
+            check_filtered(&client, &seen).await;
+            client.unbind().unwrap();
+        }
+    }
+
+    for auth in [Auth::Sasl(credentials("wrong")), Auth::Sicily(credentials("wrong"))] {
+        let error = Client::connect(&client_config(port, TlsMode::None, None, auth))
+            .await
+            .unwrap_err();
+        assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
+    }
 }

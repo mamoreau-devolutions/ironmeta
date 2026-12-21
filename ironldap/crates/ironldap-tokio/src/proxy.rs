@@ -23,7 +23,8 @@
 //! bindings, or go through credential injection.
 //!
 //! [`terminate`] is the other way: credential injection. The proxy authenticates the client itself (a simple
-//! bind, checked by an [`Authenticator`]) and talks to the server through a [`Client`] that binds with
+//! bind checked by an [`Authenticator`], or with [`ProxyConfig::client_sasl`] a `GSS-SPNEGO` or Sicily bind with
+//! the proxy credentials, NTLM or Kerberos for a service key, with the signing and sealing it negotiates) and talks to the server through a [`Client`] that binds with
 //! credentials of its own (`upstream.auth`: NTLM, Kerberos, a certificate...), with whatever protection that
 //! bind brings. The client never learns those credentials, and the filter sees every message, because the
 //! proxy is an end of both connections.
@@ -32,13 +33,14 @@ use std::sync::Arc;
 
 use std::collections::HashMap;
 
+use ironldap_connector::acceptor::{Acceptor, AuthStep, KerberosService, NtlmUser, authenticate_user};
 use ironldap_connector::{
-    Direction, MessageFilter, Output, Relay, RelayOptions, StartTlsMode, Verdict, response_to, result_mut,
+    Direction, GSS_SPNEGO, MessageFilter, Output, Relay, RelayOptions, StartTlsMode, Verdict, response_to, result_mut,
 };
 use ironldap_pdu::extended::START_TLS_OID;
 use ironldap_pdu::{
     Authentication, BindRequest, BindResponse, ExtendedResponse, LdapMessage, LdapResult, ProtocolOp, ResultCode,
-    SearchScope, decode_exact, encode_vec, message_len,
+    SearchScope, decode_exact, encode_sicily_response, encode_vec, message_len,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -62,6 +64,37 @@ pub struct ProxyConfig {
     pub allow_sasl_layer: bool,
     /// The largest message accepted from either side.
     pub max_message_len: usize,
+    /// In [`terminate`], the SASL and Sicily binds the proxy accepts from clients; without it, simple binds only.
+    pub client_sasl: Option<ClientSasl>,
+}
+
+/// The proxy credentials a client may bind with in [`terminate`], besides simple binds: `GSS-SPNEGO` (NTLM for
+/// `users`, Kerberos tickets for `kerberos`) and Sicily NTLM. The security layer the bind negotiates protects the
+/// client's connection to the proxy; [`Authenticator::authenticate_account`] has the last word.
+#[derive(Debug, Clone)]
+pub struct ClientSasl {
+    /// The proxy's NetBIOS name, in NTLM challenges.
+    pub computer_name: String,
+    /// The NetBIOS domain of `users` (`DOMAIN\user`; a bare `user` matches too).
+    pub domain: String,
+    pub users: Vec<NtlmUser>,
+    pub kerberos: Option<KerberosService>,
+}
+
+impl ClientSasl {
+    pub fn new(computer_name: impl Into<String>, domain: impl Into<String>, users: Vec<NtlmUser>) -> Self {
+        Self {
+            computer_name: computer_name.into(),
+            domain: domain.into(),
+            users,
+            kerberos: None,
+        }
+    }
+
+    pub fn with_kerberos(mut self, service: KerberosService) -> Self {
+        self.kerberos = Some(service);
+        self
+    }
 }
 
 impl ProxyConfig {
@@ -71,6 +104,7 @@ impl ProxyConfig {
             tls: None,
             allow_sasl_layer: true,
             max_message_len: MAX_MESSAGE_LEN,
+            client_sasl: None,
         }
     }
 
@@ -218,6 +252,13 @@ pub trait Authenticator: Send {
     /// Accepts the bind (`Ok`), or refuses it with the result the client gets, such as `invalidCredentials`.
     /// Only simple binds get here: the proxy answers other methods with `authMethodNotSupported`.
     fn authenticate(&mut self, request: &BindRequest) -> core::result::Result<(), LdapResult>;
+
+    /// Accepts a client that a `GSS-SPNEGO` or Sicily bind authenticated as `account` (with
+    /// [`ProxyConfig::client_sasl`]); every account is accepted by default.
+    fn authenticate_account(&mut self, account: &str) -> core::result::Result<(), LdapResult> {
+        let _ = account;
+        Ok(())
+    }
 }
 
 impl<F: FnMut(&BindRequest) -> core::result::Result<(), LdapResult> + Send> Authenticator for F {
@@ -303,7 +344,15 @@ struct Terminated<'a, A, F> {
     /// Requests in flight: the client's message id, and the id on the server connection.
     in_flight: HashMap<u32, Option<u32>>,
     responses: (mpsc::UnboundedSender<Upward>, mpsc::UnboundedReceiver<Upward>),
+    /// Bytes from the client as received, and LDAP bytes once the client's security layer unwrapped them.
+    raw: Vec<u8>,
     buffer: Vec<u8>,
+    /// A client `GSS-SPNEGO` or Sicily bind in progress.
+    negotiation: Option<Acceptor>,
+    /// The security layer of the client's bind to the proxy.
+    layer: Option<Acceptor>,
+    /// Whether the client wraps its messages in the layer, known from its first bytes after the bind.
+    sealed: Option<bool>,
 }
 
 impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
@@ -317,7 +366,11 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             bound: false,
             in_flight: HashMap::new(),
             responses: mpsc::unbounded_channel(),
+            raw: Vec::new(),
             buffer: Vec::new(),
+            negotiation: None,
+            layer: None,
+            sealed: None,
         }
     }
 
@@ -330,7 +383,8 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     if n == 0 {
                         return Ok(());
                     }
-                    self.buffer.extend_from_slice(&read[..n]);
+                    self.raw.extend_from_slice(&read[..n]);
+                    self.unwrap_layer()?;
                     while let Some(message) = self.next_message()? {
                         if !self.request(message).await? {
                             let _ = self.client.shutdown().await;
@@ -366,9 +420,188 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         Ok(Some(message))
     }
 
+    /// Moves the client's LDAP bytes to `buffer`, unwrapping SASL buffers when its security layer is in use.
+    fn unwrap_layer(&mut self) -> Result<()> {
+        let Some(layer) = self.layer.as_mut() else {
+            self.buffer.append(&mut self.raw);
+            return Ok(());
+        };
+        if self.sealed.is_none()
+            && let Some(&first) = self.raw.first()
+        {
+            self.sealed = Some(first != 0x30);
+        }
+        if self.sealed != Some(true) {
+            self.buffer.append(&mut self.raw);
+            return Ok(());
+        }
+        while let Some(header) = self.raw.get(..4) {
+            let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+            let len = usize::try_from(len).map_err(|e| Error::Protocol(e.to_string()))?;
+            if len > self.config.max_message_len {
+                return Err(Error::Protocol(format!("SASL buffer of {len} bytes")));
+            }
+            let Some(token) = self.raw.get(4..4 + len) else {
+                break;
+            };
+            let plain = layer
+                .unseal(token)
+                .map_err(|e| Error::Protocol(format!("the client's SASL buffer: {e}")))?;
+            self.buffer.extend(plain);
+            self.raw.drain(..4 + len);
+        }
+        Ok(())
+    }
+
+    /// Sends LDAP bytes to the client, in its security layer when it uses one.
+    async fn send(&mut self, mut bytes: Vec<u8>) -> Result<()> {
+        if self.sealed == Some(true)
+            && let Some(layer) = self.layer.as_mut()
+        {
+            let token = layer
+                .seal(&bytes)
+                .map_err(|e| Error::Protocol(format!("sealing for the client: {e}")))?;
+            let len = u32::try_from(token.len()).map_err(|e| Error::Protocol(e.to_string()))?;
+            bytes = len.to_be_bytes().to_vec();
+            bytes.extend(token);
+        }
+        Ok(self.client.write_all(&bytes).await?)
+    }
+
     async fn reply(&mut self, id: u32, op: ProtocolOp) -> Result<()> {
         let bytes = encode_vec(&LdapMessage::new(id, op))?;
-        Ok(self.client.write_all(&bytes).await?)
+        self.send(bytes).await
+    }
+
+    /// Answers a client bind. Any bind makes the client anonymous and ends its security layer once answered,
+    /// unless a `GSS-SPNEGO` or Sicily bind is in progress (the layer stays) or succeeds (its layer replaces it).
+    async fn bind(&mut self, id: u32, request: &BindRequest) -> Result<()> {
+        self.bound = false;
+        let mut next_layer = Some(None);
+        let failed = |message: &str| LdapResult::new(ResultCode::INVALID_CREDENTIALS, message);
+        let mut raw_reply = None;
+        let mut creds = None;
+        let sasl = self.config.client_sasl.as_ref();
+        let result = match (&request.authentication, sasl) {
+            (Authentication::Simple(_), _) => match self.authenticator.authenticate(request) {
+                Ok(()) => LdapResult::success(),
+                Err(result) => result,
+            },
+            (Authentication::Sasl(bind), Some(sasl)) if bind.mechanism.eq_ignore_ascii_case(GSS_SPNEGO) => {
+                let acceptor = match self.negotiation.take() {
+                    Some(acceptor) => Ok(acceptor),
+                    None => Acceptor::new(&sasl.computer_name, &sasl.domain, &sasl.users, sasl.kerberos.as_ref()),
+                };
+                let token = bind.credentials.as_deref().unwrap_or_default();
+                match acceptor.and_then(|mut acceptor| acceptor.step(token).map(|step| (acceptor, step))) {
+                    Ok((acceptor, AuthStep::Continue(token))) => {
+                        next_layer = None;
+                        self.negotiation = Some(acceptor);
+                        creds = Some(token);
+                        LdapResult::new(ResultCode::SASL_BIND_IN_PROGRESS, "")
+                    }
+                    Ok((acceptor, AuthStep::Done { token, account })) => {
+                        creds = (!token.is_empty()).then_some(token);
+                        match self.authenticator.authenticate_account(&account) {
+                            Ok(()) => {
+                                next_layer = Some(Some(acceptor));
+                                LdapResult::success()
+                            }
+                            Err(result) => result,
+                        }
+                    }
+                    Err(error) => failed(&error.to_string()),
+                }
+            }
+            (Authentication::SicilyPackageDiscovery(_), Some(_)) => {
+                next_layer = None;
+                raw_reply = Some(b"NTLM".to_vec());
+                LdapResult::success()
+            }
+            (Authentication::SicilyNegotiate(token), Some(sasl)) => {
+                let mut acceptor = Acceptor::ntlm(&sasl.computer_name);
+                match acceptor.step(token) {
+                    Ok(AuthStep::Continue(challenge)) => {
+                        next_layer = None;
+                        self.negotiation = Some(acceptor);
+                        raw_reply = Some(challenge);
+                        LdapResult::success()
+                    }
+                    Ok(AuthStep::Done { .. }) => failed("unexpected end of the NTLM exchange"),
+                    Err(error) => failed(&error.to_string()),
+                }
+            }
+            (Authentication::SicilyResponse(token), Some(sasl)) => {
+                match self.sicily_authenticate(sasl.clone(), token) {
+                    Ok((acceptor, account)) => match self.authenticator.authenticate_account(&account) {
+                        Ok(()) => {
+                            next_layer = Some(Some(acceptor));
+                            LdapResult::success()
+                        }
+                        Err(result) => result,
+                    },
+                    Err(message) => failed(&message),
+                }
+            }
+            _ => LdapResult::new(
+                ResultCode::AUTH_METHOD_NOT_SUPPORTED,
+                if sasl.is_some() {
+                    "the proxy accepts simple, GSS-SPNEGO and Sicily binds"
+                } else {
+                    "the proxy accepts simple binds only"
+                },
+            ),
+        };
+        if next_layer.is_some() {
+            self.negotiation = None;
+        }
+        self.bound = result.is_success() && next_layer.is_some();
+        match raw_reply {
+            Some(server_creds) => {
+                let bytes = encode_sicily_response(id, result.result_code, "", &server_creds)?;
+                self.send(bytes).await?;
+            }
+            None => {
+                let response = BindResponse {
+                    result,
+                    server_sasl_creds: creds,
+                };
+                self.reply(id, ProtocolOp::BindResponse(response)).await?;
+            }
+        }
+        if let Some(layer) = next_layer {
+            self.client.flush().await?;
+            self.layer = layer;
+            self.sealed = None;
+        }
+        Ok(())
+    }
+
+    /// The AUTHENTICATE step of a Sicily bind: the user it names must be one of the proxy credentials.
+    fn sicily_authenticate(
+        &mut self,
+        sasl: ClientSasl,
+        token: &[u8],
+    ) -> core::result::Result<(Acceptor, String), String> {
+        let mut acceptor = self
+            .negotiation
+            .take()
+            .ok_or_else(|| String::from("no Sicily negotiation in progress"))?;
+        let (user, domain) =
+            authenticate_user(token).ok_or_else(|| String::from("not an NTLM AUTHENTICATE message"))?;
+        let known = sasl
+            .users
+            .iter()
+            .find(|known| known.account.eq_ignore_ascii_case(&user))
+            .ok_or_else(|| String::from("unknown user"))?;
+        acceptor
+            .set_ntlm_user(&user, &domain, &known.password)
+            .map_err(|e| e.to_string())?;
+        match acceptor.step(token) {
+            Ok(AuthStep::Done { .. }) => Ok((acceptor, user)),
+            Ok(AuthStep::Continue(_)) => Err(String::from("unexpected NTLM step")),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     /// Handles a request from the client; `false` to close the connection.
@@ -391,24 +624,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         };
         match message.protocol_op {
             ProtocolOp::UnbindRequest => return Ok(false),
-            ProtocolOp::BindRequest(request) => {
-                let result = match &request.authentication {
-                    Authentication::Simple(_) => match self.authenticator.authenticate(&request) {
-                        Ok(()) => LdapResult::success(),
-                        Err(result) => result,
-                    },
-                    _ => LdapResult::new(
-                        ResultCode::AUTH_METHOD_NOT_SUPPORTED,
-                        "the proxy accepts simple binds only",
-                    ),
-                };
-                self.bound = result.is_success();
-                let response = BindResponse {
-                    result,
-                    server_sasl_creds: None,
-                };
-                self.reply(id, ProtocolOp::BindResponse(response)).await?;
-            }
+            ProtocolOp::BindRequest(request) => self.bind(id, &request).await?,
             ProtocolOp::AbandonRequest(request) => {
                 if let Some(Some(upstream)) = self.in_flight.get(&request.message_id) {
                     self.upstream.abandon(*upstream)?;
@@ -416,6 +632,9 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             }
             ProtocolOp::ExtendedRequest(request) if request.request_name == START_TLS_OID => {
                 let result = match (&self.config.tls, self.in_flight.is_empty()) {
+                    _ if self.layer.is_some() => {
+                        LdapResult::new(ResultCode::OPERATIONS_ERROR, "a SASL security layer is in effect")
+                    }
                     (None, _) => LdapResult::new(ResultCode::UNAVAILABLE, "StartTLS is not available"),
                     (Some(_), false) => LdapResult::new(ResultCode::OPERATIONS_ERROR, "requests are in progress"),
                     (Some(_), true) => LdapResult::success(),
@@ -428,7 +647,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                 };
                 self.reply(id, ProtocolOp::ExtendedResponse(response)).await?;
                 if let (true, Some(tls)) = (start, &self.config.tls) {
-                    if !self.buffer.is_empty() {
+                    if !self.buffer.is_empty() || !self.raw.is_empty() {
                         return Err(Error::Protocol(String::from("the client sent data before TLS started")));
                     }
                     self.client.flush().await?;
@@ -507,7 +726,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             message_id: id,
             ..message
         })?;
-        Ok(self.client.write_all(&bytes).await?)
+        self.send(bytes).await
     }
 }
 
