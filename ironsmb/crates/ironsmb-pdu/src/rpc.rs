@@ -460,10 +460,11 @@ impl<'a> NdrReader<'a> {
     }
 
     fn take(&mut self, n: usize) -> DecodeResult<&'a [u8]> {
-        let slice = self
-            .bytes
-            .get(self.position..self.position + n)
-            .ok_or_else(|| DecodeError::not_enough_bytes(Self::CTX, self.bytes.len(), self.position + n))?;
+        // Checked: `n` comes from the peer, and usize is 32 bits on wasm.
+        let end = self.position.checked_add(n);
+        let slice = end
+            .and_then(|end| self.bytes.get(self.position..end))
+            .ok_or_else(|| DecodeError::not_enough_bytes(Self::CTX, self.bytes.len(), end.unwrap_or(usize::MAX)))?;
         self.position += n;
         Ok(slice)
     }
@@ -631,7 +632,8 @@ impl NetShareEnumResponse {
                         "does not match the array size",
                     ));
                 }
-                let mut fixed = Vec::with_capacity(count as usize);
+                // Each entry takes 12 bytes: the count, from the server, cannot reserve more than the reply holds.
+                let mut fixed = Vec::with_capacity((count as usize).min(stub.len() / 12));
                 for _ in 0..count {
                     let name = ndr.u32()?;
                     let share_type = ndr.u32()?;
@@ -663,6 +665,16 @@ impl NetShareEnumResponse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn share_enum_counts_beyond_the_reply_are_errors() {
+        // Level 1, a container whose array claims u32::MAX entries, then nothing.
+        let mut stub = Vec::new();
+        for value in [1u32, 1, 1, u32::MAX, 1, u32::MAX] {
+            stub.extend_from_slice(&value.to_le_bytes());
+        }
+        assert!(NetShareEnumResponse::decode(&stub).is_err());
+    }
+
     use super::*;
 
     #[test]
