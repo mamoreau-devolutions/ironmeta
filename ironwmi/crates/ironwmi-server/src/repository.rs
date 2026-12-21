@@ -169,6 +169,52 @@ impl Repository {
     }
 }
 
+/// The namespaces and classes the DCOM side lists.
+#[cfg(feature = "dcom")]
+impl Repository {
+    /// The namespaces holding instances, classes or events, normalized (`root/cimv2`).
+    fn namespaces(&self) -> impl Iterator<Item = String> + '_ {
+        let from_classes = self
+            .classes
+            .keys()
+            .filter_map(|key| key.rsplit_once(':').map(|(namespace, _)| namespace.to_owned()));
+        self.instances.keys().cloned().chain(from_classes)
+    }
+
+    /// Whether `namespace` exists: it, or one of its descendants, holds instances or classes.
+    pub(crate) fn has_namespace(&self, namespace: &str) -> bool {
+        let namespace = normalize(namespace);
+        self.namespaces()
+            .any(|known| known == namespace || known.starts_with(&format!("{namespace}/")))
+    }
+
+    /// The names of the child namespaces of `namespace` (`cimv2` for `root`), sorted.
+    pub(crate) fn child_namespaces(&self, namespace: &str) -> Vec<String> {
+        let prefix = format!("{}/", normalize(namespace));
+        let mut children: Vec<String> = self
+            .namespaces()
+            .filter_map(|known| {
+                known
+                    .strip_prefix(&prefix)
+                    .map(|rest| rest.split('/').next().unwrap_or(rest).to_owned())
+            })
+            .filter(|child| !child.is_empty())
+            .collect();
+        children.sort();
+        children.dedup();
+        children
+    }
+
+    /// The CIM-XML definitions of the classes of `namespace`.
+    pub(crate) fn classes_in<'a>(&'a self, namespace: &str) -> impl Iterator<Item = &'a str> + 'a {
+        let prefix = format!("{}:", normalize(namespace));
+        self.classes
+            .iter()
+            .filter(move |(key, _)| key.starts_with(&prefix))
+            .map(|(_, xml)| xml.as_str())
+    }
+}
+
 pub(crate) fn matches(instance: &Instance, selectors: &[(String, String)]) -> bool {
     selectors.iter().all(|(name, expected)| {
         instance

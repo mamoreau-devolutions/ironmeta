@@ -2161,7 +2161,14 @@ name = "ironwmi-server"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "ironmsrpc-core",
+ "ironmsrpc-dcom",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-server",
+ "ironwmi-pdu",
  "ironwmi-winrm",
+ "ironwmi-wmio",
  "ironwmi-wsman",
  "picky-krb",
  "rustls",

@@ -13,8 +13,7 @@ results through the network-optimized enumerator (`IWbemWCOSmartEnum`, falling b
 events (`ExecNotificationQuery`), creates and deletes classes (`PutClass`, `DeleteClass`), calls methods (`ExecMethod`, such as `Win32_Process.Create`), creates, updates and deletes
 instances (`PutInstance`, `DeleteInstance`) and enumerates instances (`CreateInstanceEnum`), with an optional
 `IWbemContext` on every call, synchronously or semisynchronously (`IWbemCallResult`). Asynchronous calls
-(`IWbemObjectSink`), the WS-Management transport and a test server are not
-done yet.
+(`IWbemObjectSink`) are not done yet.
 
 ```rust,ignore
 let client = ironwmi::WmiClient::connect("server", ironwmi::Credentials::new("DOMAIN\\user", "password"), "root\\cimv2").await?;
@@ -47,7 +46,7 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 | `ironwmi-wsman` | sans-I/O [MS-WSMV] messages: envelopes, enumeration, faults, CIM instance XML (implemented) |
 | `ironwmi-cli` | `ironwmi` command-line client: query, get, call and watch over DCOM, WinRM, HTTPS or CredSSP (implemented) |
 | `ironwmi-fuzzing` | fuzzing oracles (objects, DCOM and WS-Man responses, the test server), run on stable in CI; cargo-fuzz targets in `fuzz/` |
-| `ironwmi-server` | in-memory WinRM server for tests: NTLM with message encryption, transfer, enumeration with WQL, methods, events (implemented) |
+| `ironwmi-server` | in-memory WMI server for tests, over WinRM (NTLM with message encryption, transfer, enumeration with WQL, methods, events) and, with `dcom`, over DCOM (implemented) |
 | `ironwmi-proxy` | WinRM proxy building blocks: terminate, inspect and filter each request (`Policy`), forward with injected credentials (implemented, NTLM on the client side) |
 | `ironwmi-winrm` | runtime-agnostic WinRM client over any `futures` stream (no spawning, timers or blocking), a WebSocket transport as Devolutions Gateway's `/jet/fwd` routes carry it (implemented; builds for wasm32) |
 | `ironwmi-async` | runtime-agnostic WMI client over DCOM on `ironmsrpc-async` (JMUX through the gateway, or any `Connect`); the same API as `ironwmi-tokio`'s `WmiClient` (implemented; builds for wasm32) |

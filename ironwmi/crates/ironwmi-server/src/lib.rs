@@ -3,6 +3,8 @@
 mod auth;
 mod base64;
 pub mod compat;
+#[cfg(feature = "dcom")]
+pub mod dcom;
 mod http;
 pub mod jet;
 pub mod kdc_proxy;
@@ -15,6 +17,9 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "dcom")]
+pub use dcom::{WmiDcomServer, wmi_dcom_server};
+pub use ironwmi_wsman as wsman;
 pub use jet::JetForwarder;
 pub use kdc_proxy::KdcProxyServer;
 pub use repository::{MethodHandler, Repository};

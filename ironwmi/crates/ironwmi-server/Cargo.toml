@@ -16,6 +16,18 @@ publish = false
 [lib]
 doctest = false
 
+[features]
+# WMI over DCOM ([MS-WMI]) on the same repository (`dcom::WmiDcomServer`).
+dcom = [
+    "dep:ironmsrpc-core",
+    "dep:ironmsrpc-dcom",
+    "dep:ironmsrpc-ndr",
+    "dep:ironmsrpc-pdu",
+    "dep:ironmsrpc-server",
+    "dep:ironwmi-pdu",
+    "dep:ironwmi-wmio",
+]
+
 [dependencies]
 ironwmi-wsman = { workspace = true } # public
 # The WebSocket framing of the /jet/fwd stand-in.
@@ -30,6 +42,14 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_
 sha2 = "0.11"
 # Kerberos keys from passwords (the version sspi uses).
 picky-krb = "0.13"
+# The DCOM side (feature `dcom`).
+ironmsrpc-core = { workspace = true, optional = true }
+ironmsrpc-dcom = { workspace = true, optional = true }
+ironmsrpc-ndr = { workspace = true, optional = true }
+ironmsrpc-pdu = { workspace = true, optional = true }
+ironmsrpc-server = { workspace = true, optional = true, features = ["tokio"] } # public
+ironwmi-pdu = { workspace = true, optional = true }
+ironwmi-wmio = { workspace = true, optional = true } # public
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "macros"] }

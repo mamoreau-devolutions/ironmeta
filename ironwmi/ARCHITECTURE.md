@@ -175,6 +175,22 @@ server certificate, so the NTLM check of the client's channel binding hash is te
 The HTTP and authentication layer answers through a `Service` / `Session` pair: the repository's `Responder` is
 one session per connection, and `WinRmServer::bind_service` puts anything else behind the same layer.
 
+With the `dcom` feature the same repository is served over DCOM ([MS-WMI]), so that the DCOM clients
+(`ironwmi-tokio/tests/dcom_server.rs`, `ironwmi-async/tests/dcom_server.rs`) and the WMI filter of
+ironwmi-proxy on ironmsrpc-proxy's relay are tested without Windows too. `WmiDcomServer` is an ironmsrpc-server
+`Server` (object resolver, NTLM through `SspiAuthenticator`) whose `DcomServer` has one class,
+`WbemLevel1Login`; every other object is exported by the call that returns it (`DcomServer::export` from inside
+`ComObject::call`): `NTLMLogin` and `OpenNamespace` export an `IWbemServices` of the namespace, queries and
+enumerations an `IEnumWbemClassObject` holding their results (or, for `ExecNotificationQuery`, taking the
+namespace's events as `Next` is called), semisynchronous calls an `IWbemCallResult` holding the finished result.
+Those interfaces are declared to the `DcomServer`, or clients could not alter their context to them. Objects
+are built as WMIO from the repository: typed by the CIM-XML class when there is one (methods carry their
+`__PARAMETERS` signatures, so `call_method` works), strings otherwise; input objects go back through
+`ironwmi_wsman::Value::from_cim_in`. WQL, associations, keys, method handlers and events are the WinRM side's.
+There is no `IWbemFetchSmartEnum`: clients fall back to `IEnumWbemClassObject::Next`.
+
+[MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
+
 ## Gateway and browser
 
 WinRM is the browser path ([docs/gateway-and-wasm.md](../docs/gateway-and-wasm.md)): a WebSocket to the

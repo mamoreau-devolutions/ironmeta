@@ -498,87 +498,13 @@ impl Responder {
 
     /// The instances an association query returns, as `w:Items` content.
     fn evaluate_associations(&mut self, namespace: &str, query: &wql::AssociationQuery) -> Vec<String> {
-        let wql::AssociationQuery {
-            associators,
-            association_class,
-            result_class,
-            role,
-            result_role,
-            ..
-        } = query;
-        let associators = *associators;
-        let repository = self.repository();
-        // A single unnamed key (`Class="value"`) is the class's only key.
-        let mut selectors = query.selectors.clone();
-        if let ([(name, _)], [key]) = (selectors.as_mut_slice(), repository.keys(namespace, &query.class))
-            && name.is_empty()
-        {
-            name.clone_from(key);
-        }
-        let object = Reference {
-            address: String::new(),
-            resource_uri: wmi_resource_uri(namespace, &query.class),
-            selectors,
-        };
-        let same = |a: &Option<String>, b: &str| a.as_ref().is_none_or(|a| a.eq_ignore_ascii_case(b));
-        let refers_to_object = |reference: &Reference| {
-            reference.class_name().eq_ignore_ascii_case(object.class_name())
-                && reference.selectors.len() == object.selectors.len()
-                && object.selectors.iter().all(|(name, value)| {
-                    reference
-                        .selectors
-                        .iter()
-                        .any(|(n, v)| n.eq_ignore_ascii_case(name) && v.eq_ignore_ascii_case(value))
-                })
-        };
-        let mut items = Vec::new();
-        let mut seen = Vec::new();
-        for association in repository.instances_in(namespace) {
-            let Some(association_name) = association.class_name.as_deref() else {
-                continue;
-            };
-            // The role through which the association refers to the object.
-            let Some((object_role, _)) = association
-                .properties
-                .iter()
-                .find(|(name, value)| matches!(value, Value::Reference(r) if refers_to_object(r)) && same(role, name))
-            else {
-                continue;
-            };
-            if !associators {
-                if same(result_class, association_name) {
-                    items.push(instance_body(
-                        association,
-                        &wmi_resource_uri(namespace, association_name),
-                    ));
-                }
-                continue;
-            }
-            if !same(association_class, association_name) {
-                continue;
-            }
-            for (name, value) in &association.properties {
-                let Value::Reference(other) = value else { continue };
-                if name.eq_ignore_ascii_case(object_role)
-                    || !same(result_role, name)
-                    || !same(result_class, other.class_name())
-                {
-                    continue;
-                }
-                let Some(instance) = repository.find(namespace, other.class_name(), &other.selectors) else {
-                    continue;
-                };
-                let path = other.to_path().to_ascii_lowercase();
-                if !seen.contains(&path) {
-                    seen.push(path);
-                    items.push(instance_body(
-                        instance,
-                        &wmi_resource_uri(namespace, other.class_name()),
-                    ));
-                }
-            }
-        }
-        items
+        association_results(&self.repository(), namespace, query)
+            .iter()
+            .map(|instance| {
+                let class = instance.class_name.as_deref().unwrap_or_default();
+                instance_body(instance, &wmi_resource_uri(namespace, class))
+            })
+            .collect()
     }
 
     /// The next `max` items of the enumeration `context`, with the context or the end of sequence.
@@ -730,8 +656,91 @@ impl Responder {
     }
 }
 
+/// The instances an `ASSOCIATORS OF` (the associated instances) or `REFERENCES OF` (the associations) query
+/// selects in `namespace`.
+pub(crate) fn association_results(
+    repository: &Repository,
+    namespace: &str,
+    query: &wql::AssociationQuery,
+) -> Vec<Instance> {
+    let wql::AssociationQuery {
+        associators,
+        association_class,
+        result_class,
+        role,
+        result_role,
+        ..
+    } = query;
+    let associators = *associators;
+    // A single unnamed key (`Class="value"`) is the class's only key.
+    let mut selectors = query.selectors.clone();
+    if let ([(name, _)], [key]) = (selectors.as_mut_slice(), repository.keys(namespace, &query.class))
+        && name.is_empty()
+    {
+        name.clone_from(key);
+    }
+    let object = Reference {
+        address: String::new(),
+        resource_uri: wmi_resource_uri(namespace, &query.class),
+        selectors,
+    };
+    let same = |a: &Option<String>, b: &str| a.as_ref().is_none_or(|a| a.eq_ignore_ascii_case(b));
+    let refers_to_object = |reference: &Reference| {
+        reference.class_name().eq_ignore_ascii_case(object.class_name())
+            && reference.selectors.len() == object.selectors.len()
+            && object.selectors.iter().all(|(name, value)| {
+                reference
+                    .selectors
+                    .iter()
+                    .any(|(n, v)| n.eq_ignore_ascii_case(name) && v.eq_ignore_ascii_case(value))
+            })
+    };
+    let mut items = Vec::new();
+    let mut seen = Vec::new();
+    for association in repository.instances_in(namespace) {
+        let Some(association_name) = association.class_name.as_deref() else {
+            continue;
+        };
+        // The role through which the association refers to the object.
+        let Some((object_role, _)) = association
+            .properties
+            .iter()
+            .find(|(name, value)| matches!(value, Value::Reference(r) if refers_to_object(r)) && same(role, name))
+        else {
+            continue;
+        };
+        if !associators {
+            if same(result_class, association_name) {
+                items.push(association.clone());
+            }
+            continue;
+        }
+        if !same(association_class, association_name) {
+            continue;
+        }
+        for (name, value) in &association.properties {
+            let Value::Reference(other) = value else { continue };
+            if name.eq_ignore_ascii_case(object_role)
+                || !same(result_role, name)
+                || !same(result_class, other.class_name())
+            {
+                continue;
+            }
+            let Some(instance) = repository.find(namespace, other.class_name(), &other.selectors) else {
+                continue;
+            };
+            let path = other.to_path().to_ascii_lowercase();
+            if !seen.contains(&path) {
+                seen.push(path);
+                items.push(instance.clone());
+            }
+        }
+    }
+    items
+}
+
 /// Whether the WQL text is an `ASSOCIATORS OF` or `REFERENCES OF` query.
-fn is_association_query(text: &str) -> bool {
+pub(crate) fn is_association_query(text: &str) -> bool {
     text.split_whitespace()
         .next()
         .is_some_and(|w| w.eq_ignore_ascii_case("ASSOCIATORS") || w.eq_ignore_ascii_case("REFERENCES"))

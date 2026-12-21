@@ -44,6 +44,24 @@ let client = WinRmClient::connect_ntlm(&server.address().to_string(), credential
 
 `Responder` is the sans-I/O part: request envelope in, response envelope out.
 
+With the `dcom` feature, `WmiDcomServer` serves the same repository over DCOM ([MS-WMI]) on a local port
+(ironmsrpc-server, NTLM): `NTLMLogin` to a namespace that holds instances or classes, then `IWbemServices`
+`GetObject` (instances by path, classes from `add_class` with their method signatures), `ExecQuery` (the same
+WQL, associations, `__NAMESPACE`), `CreateInstanceEnum`, `CreateClassEnum`, `ExecMethod` (the `on_method`
+handlers, output typed by the class), `PutInstance` (`WBEM_FLAG_CREATE_ONLY` / `UPDATE_ONLY`),
+`DeleteInstance`, `OpenNamespace` and `ExecNotificationQuery` (the `raise_event` events of the namespace;
+`Next` answers `WBEM_S_TIMEDOUT` at once when there is none), synchronously or with `IWbemCallResult`. Clients
+reach the object resolver on the server's port rather than 135. `wmi_dcom_server` gives the `DcomServer` alone,
+for a caller's own RPC server.
+
+```rust,ignore
+let server = WmiDcomServer::start(ServerConfig::with_user("alice", "secret"), repository).await?;
+let dcom = DcomClient::new("127.0.0.1", credentials).with_resolver_port(server.address().port());
+let client = WmiClient::connect_with(dcom, Login::new("root\\cimv2")).await?;
+```
+
+[MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
+
 `KdcProxyServer` is a KDC proxy ([MS-KKDCP]) for tests: it takes `KDC-PROXY-MESSAGE`s POSTed over HTTP or
 HTTPS (`start_tls` with a certificate chain), relays the Kerberos message inside to a KDC over TCP, and counts
 what it relayed, so a test can check that a client went through it.
