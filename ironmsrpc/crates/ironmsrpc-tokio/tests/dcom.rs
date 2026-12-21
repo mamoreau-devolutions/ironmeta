@@ -82,9 +82,10 @@ async fn dcom_against_the_test_server() {
     let unknown = adder.query_interface(IID_IUNKNOWN).await.expect("QueryInterface");
     assert_eq!(unknown.oid(), adder.oid());
 
-    // The pinger runs on its own: a ComplexPing with the OID, then SimplePings.
+    // The pinger runs on its own: a ComplexPing with the OID, then SimplePings. The client counts a ping once
+    // its answer is back, after the server counted it: wait for both.
     tokio::time::timeout(Duration::from_secs(10), async {
-        while server.stats().simple_pings < 2 {
+        while server.stats().simple_pings < 2 || dcom.pings() < 3 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -132,8 +133,11 @@ async fn dcom_against_the_test_server() {
 /// pinged live on.
 #[tokio::test(flavor = "multi_thread")]
 async fn unpinged_objects_are_reclaimed() {
+    const PING_TIMEOUT: Duration = Duration::from_secs(5);
     let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
-    server.set_ping_timeout(Duration::from_millis(400));
+    // A hundred ping periods of the pinging client: a loaded machine delays its pings, not by that much (pings
+    // held up for the whole time-out expire its ping set, and the pinged object is reclaimed).
+    server.set_ping_timeout(PING_TIMEOUT);
     let (address, _task) = Server::new(Services::new(server.services()), ConnectionConfig::new(Vec::new()))
         .spawn_local()
         .await
@@ -147,6 +151,15 @@ async fn unpinged_objects_are_reclaimed() {
     let pinging = client(Duration::from_millis(50));
     let silent = client(Duration::from_secs(3600));
     let kept = pinging.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
+    // The pinger connects to the resolver on its first ping, which a loaded machine can delay: until then no ping
+    // set holds the object. Wait for it before the other object's time-out starts.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !server.pinged_oids().contains(&kept.oid()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the pinged object joins a ping set");
     let lost = silent.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
     assert_eq!(add(&lost.call(OPNUM_ADD, &add_stub(1, 1)).await.unwrap()), 2);
 
@@ -161,7 +174,7 @@ async fn unpinged_objects_are_reclaimed() {
     assert_eq!(server.live_objects(), 1);
     assert!(lost.call(OPNUM_ADD, &add_stub(1, 1)).await.is_err());
     // Well past the time-out, the pinged object is still there.
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    tokio::time::sleep(PING_TIMEOUT * 3 / 2).await;
     server.collect_unpinged();
     assert_eq!(add(&kept.call(OPNUM_ADD, &add_stub(40, 2)).await.unwrap()), 42);
     assert_eq!(server.pinged_oids().into_iter().collect::<Vec<_>>(), [kept.oid()]);

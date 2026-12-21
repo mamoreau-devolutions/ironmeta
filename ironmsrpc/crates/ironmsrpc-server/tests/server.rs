@@ -450,8 +450,14 @@ async fn abandoned_calls() {
         .unwrap();
     let big: Vec<u8> = (0..50_000u32).map(|i| (i % 241) as u8).collect();
     for _ in 0..3 {
-        let slow = tokio::time::timeout(Duration::from_millis(50), rpc.call(&ECHO, OP_SLOW, None, &big)).await;
-        assert!(slow.is_err(), "the slow call answered in time: {slow:?}");
+        // The timer first: on a loaded machine the task may be polled only after the answer is in, which
+        // `tokio::time::timeout` (the call first) would take.
+        let slow = tokio::select! {
+            biased;
+            () = tokio::time::sleep(Duration::from_millis(50)) => None,
+            answer = rpc.call(&ECHO, OP_SLOW, None, &big) => Some(answer),
+        };
+        assert!(slow.is_none(), "the slow call answered in time: {slow:?}");
         assert_eq!(rpc.association().outstanding_calls(), 0);
         // Dropped before its first poll ended: written whole all the same.
         assert!(poll_once(rpc.call(&ECHO, OP_ECHO, None, &big)).await.is_none());
@@ -620,19 +626,15 @@ async fn rpc_over_http_through_a_proxy() {
         let rpc = RpcClient::bind(transport, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
             .await
             .unwrap();
-        // About 1.2 MB each way: nine IN channels and a dozen OUT channels, within the receive windows of both
-        // (a sender left waiting for an acknowledgment would take 30 s).
-        tokio::time::timeout(Duration::from_secs(20), async {
-            for round in 0..4 {
-                assert_eq!(
-                    rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(),
-                    big,
-                    "{recycling:?} {round}"
-                );
-            }
-        })
-        .await
-        .expect("flow control stalled");
+        // About 1.2 MB each way: nine IN channels and a dozen OUT channels, within the receive windows of both.
+        // A sender left waiting for an acknowledgment would take 30 s on one call; each call has 20 s, room
+        // enough for a loaded machine.
+        for round in 0..4 {
+            let echoed = tokio::time::timeout(Duration::from_secs(20), rpc.call(&ECHO, OP_ECHO, None, &big))
+                .await
+                .unwrap_or_else(|_| panic!("flow control stalled: {recycling:?} {round}"));
+            assert_eq!(echoed.unwrap(), big, "{recycling:?} {round}");
+        }
         // Concurrent calls across recycling.
         let calls = (0..8).map(|i| {
             let rpc = &rpc;
