@@ -189,3 +189,9 @@ opt-level = 3
 
 [profile.test.package.aes]
 opt-level = 3
+
+# sspi-rs fixes on its ironmeta branch (NTLM MsvAvTargetName, Kerberos make/verify_signature, SPNEGO without
+# mechListMIC). Keep the rev equal to the sspi-rs submodule pointer. A git source, not a path, because CI does not
+# check out submodules.
+[patch.crates-io]
+sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "305f879a390280a9fb97b66ffc9bf29ca43019fe" }

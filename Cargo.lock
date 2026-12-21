@@ -3633,8 +3633,7 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 [[package]]
 name = "sspi"
 version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e20b6d9616102a3b3359890dd1ecc76960e0e659549e74d8a14ee3b0a26c59d"
+source = "git+https://github.com/Devolutions/sspi-rs.git?rev=305f879a390280a9fb97b66ffc9bf29ca43019fe#305f879a390280a9fb97b66ffc9bf29ca43019fe"
 dependencies = [
  "async-dnssd",
  "async-recursion",
