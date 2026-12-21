@@ -197,6 +197,14 @@ impl Client {
         response.await.map_err(|_| TokioError::closed())?
     }
 
+    /// The next connection to `listener`, or an error once the connection to the server is gone.
+    async fn accept_local(&self, listener: &TcpListener) -> TokioResult<(TcpStream, SocketAddr)> {
+        tokio::select! {
+            accepted = listener.accept() => Ok(accepted?),
+            () = self.commands.closed() => Err(TokioError::closed()),
+        }
+    }
+
     /// Opens a session channel.
     pub async fn open_session(&self) -> TokioResult<Channel> {
         self.open_channel(ChannelType::Session).await
@@ -237,14 +245,12 @@ impl Client {
         let socket_path = socket_path.to_owned();
         tokio::spawn(async move {
             loop {
-                let (socket, _) = listener.accept().await?;
-                let channel = match client.open_direct_streamlocal(&socket_path).await {
-                    Ok(channel) => channel,
-                    Err(TokioError::ChannelOpenFailed { .. }) => continue,
-                    Err(e) => return Err(e),
-                };
+                let (mut socket, _) = client.accept_local(&listener).await?;
+                let (client, socket_path) = (client.clone(), socket_path.clone());
                 tokio::spawn(async move {
-                    let mut socket = socket;
+                    let Ok(channel) = client.open_direct_streamlocal(&socket_path).await else {
+                        return;
+                    };
                     let mut stream = channel.into_stream();
                     let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
                 });
@@ -275,14 +281,13 @@ impl Client {
         let host = host.to_owned();
         tokio::spawn(async move {
             loop {
-                let (socket, peer) = listener.accept().await?;
-                let channel = match client.open_direct_tcpip(&host, port, peer).await {
-                    Ok(channel) => channel,
-                    Err(TokioError::ChannelOpenFailed { .. }) => continue,
-                    Err(e) => return Err(e),
-                };
+                let (mut socket, peer) = client.accept_local(&listener).await?;
+                let (client, host) = (client.clone(), host.clone());
+                // Each on its own: a destination slow to answer does not hold the next connections back.
                 tokio::spawn(async move {
-                    let mut socket = socket;
+                    let Ok(channel) = client.open_direct_tcpip(&host, port, peer).await else {
+                        return;
+                    };
                     let mut stream = channel.into_stream();
                     // Either side's EOF is passed on; the copy ends when both directions are done.
                     let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
@@ -299,10 +304,7 @@ impl Client {
         let client = self.clone();
         tokio::spawn(async move {
             loop {
-                let (mut socket, peer) = listener.accept().await?;
-                if client.commands.is_closed() {
-                    return Err(TokioError::closed());
-                }
+                let (mut socket, peer) = client.accept_local(&listener).await?;
                 let client = client.clone();
                 tokio::spawn(async move {
                     let Ok(request) = socks::accept(&mut socket).await else {
@@ -389,6 +391,7 @@ impl Client {
                     events: incoming.events,
                     buffered: VecDeque::new(),
                     closed: false,
+                    unanswered: 0,
                     lost: false,
                 };
                 let connect = std::sync::Arc::clone(&connect);
@@ -427,6 +430,7 @@ impl Client {
                     events: incoming.events,
                     buffered: VecDeque::new(),
                     closed: false,
+                    unanswered: 0,
                     lost: false,
                 };
                 let shared = std::sync::Arc::clone(&shared);
@@ -476,6 +480,7 @@ impl Client {
             events,
             buffered: VecDeque::new(),
             closed: false,
+            unanswered: 0,
             lost: false,
         })
     }
@@ -516,6 +521,8 @@ pub struct Channel {
     /// Events read while waiting for a request result.
     pub(crate) buffered: VecDeque<ChannelEvent>,
     pub(crate) closed: bool,
+    /// Requests whose answer is still to come, those of dropped `request` calls included.
+    pub(crate) unanswered: usize,
     /// The connection ended before the channel did.
     pub(crate) lost: bool,
 }
@@ -550,6 +557,9 @@ impl Channel {
             }
             event
         };
+        if matches!(event, Some(ChannelEvent::RequestResult { .. })) {
+            self.unanswered = self.unanswered.saturating_sub(1);
+        }
         if let Some(ChannelEvent::Data(data) | ChannelEvent::ExtendedData { data, .. }) = &event {
             let _ = self.commands.send(Command::Consumed {
                 id: self.id,
@@ -568,13 +578,20 @@ impl Channel {
     /// Sends a channel request; with `want_reply`, waits for the answer and returns whether it succeeded.
     pub async fn request(&mut self, request: ChannelRequestKind, want_reply: bool) -> TokioResult<bool> {
         let id = self.id;
-        self.call(|reply| Command::Request {
-            id,
-            request,
-            want_reply,
-            reply,
-        })
-        .await?;
+        // Counted before the first wait: a call dropped there is still answered.
+        self.unanswered += usize::from(want_reply);
+        let sent = self
+            .call(|reply| Command::Request {
+                id,
+                request,
+                want_reply,
+                reply,
+            })
+            .await;
+        if let Err(e) = sent {
+            self.unanswered -= usize::from(want_reply);
+            return Err(e);
+        }
         if !want_reply {
             return Ok(true);
         }
@@ -583,7 +600,13 @@ impl Channel {
                 return Err(TokioError::closed());
             }
             match self.events.recv().await {
-                Some(ChannelEvent::RequestResult { success }) => return Ok(success),
+                Some(ChannelEvent::RequestResult { success }) => {
+                    self.unanswered = self.unanswered.saturating_sub(1);
+                    // Answers come in order: those before ours are to requests whose caller gave up.
+                    if self.unanswered == 0 {
+                        return Ok(success);
+                    }
+                }
                 Some(event) => {
                     if event == ChannelEvent::Closed {
                         self.closed = true;
@@ -787,6 +810,7 @@ impl RemoteListener {
                 events: incoming.events,
                 buffered: VecDeque::new(),
                 closed: false,
+                unanswered: 0,
                 lost: false,
             },
             (incoming.originator_address, incoming.originator_port),

@@ -590,7 +590,7 @@ pub(crate) async fn run<S>(
     config: Config,
     mut agent: Option<crate::Agent>,
     mut commands: mpsc::UnboundedReceiver<Command>,
-    ready: oneshot::Sender<TokioResult<(ConnectionInfo, Vec<String>)>>,
+    mut ready: oneshot::Sender<TokioResult<(ConnectionInfo, Vec<String>)>>,
     host_keys: watch::Sender<Option<Vec<Vec<u8>>>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -632,7 +632,7 @@ pub(crate) async fn run<S>(
     let mut banners = Vec::new();
     let mut kerberos: Option<KerberosContext> = None;
     let mut gssapi_error = None;
-    let result = async {
+    let login = async {
         loop {
             driver.flush().await?;
             if driver.dispatch(&mut banners) {
@@ -663,8 +663,12 @@ pub(crate) async fn run<S>(
             }
             driver.read(&mut buf).await?;
         }
-    }
-    .await;
+    };
+    let result = tokio::select! {
+        result = login => result,
+        // The caller gave up (a timeout): a silent server would hold the connection for good.
+        () = ready.closed() => return,
+    };
     if let Err(e) = result {
         // When authentication failed after the Kerberos context did, the context's error says more.
         let e = match (e, gssapi_error) {

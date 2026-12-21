@@ -53,6 +53,18 @@ fn data_or_eof(response: Response) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// The entries of a `READDIR` answer, without `.` and `..`. A name with a slash is not a name: a caller that
+/// joins it to a local directory would write out of it.
+fn listed(names: Vec<NameEntry>) -> Result<Vec<NameEntry>> {
+    if let Some(entry) = names.iter().find(|entry| entry.filename.contains('/')) {
+        return Err(protocol_error(format!("a directory entry named `{}`", entry.filename)));
+    }
+    Ok(names
+        .into_iter()
+        .filter(|entry| entry.filename != "." && entry.filename != "..")
+        .collect())
+}
+
 struct Session {
     channel: Channel,
     reader: PacketReader,
@@ -257,11 +269,10 @@ impl SftpClient {
         let mut entries = Vec::new();
         let result = loop {
             match session.call(&Request::Readdir { handle: handle.clone() }).await {
-                Ok(Response::Name(names)) => entries.extend(
-                    names
-                        .into_iter()
-                        .filter(|entry| entry.filename != "." && entry.filename != ".."),
-                ),
+                Ok(Response::Name(names)) => match listed(names) {
+                    Ok(names) => entries.extend(names),
+                    Err(e) => break Err(e),
+                },
                 Ok(Response::Status {
                     code: StatusCode::EOF, ..
                 }) => break Ok(()),

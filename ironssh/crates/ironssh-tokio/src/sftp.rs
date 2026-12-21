@@ -32,6 +32,18 @@ fn status_error(code: StatusCode, message: String) -> TokioError {
     TokioError::Sftp { code, message }
 }
 
+/// The entries of a `READDIR` answer, without `.` and `..`. A name with a slash is not a name: a caller that
+/// joins it to a local directory would write out of it.
+fn listed(names: Vec<NameEntry>) -> TokioResult<Vec<NameEntry>> {
+    if let Some(entry) = names.iter().find(|entry| entry.filename.contains('/')) {
+        return Err(protocol_error(format!("a directory entry named `{}`", entry.filename)));
+    }
+    Ok(names
+        .into_iter()
+        .filter(|entry| entry.filename != "." && entry.filename != "..")
+        .collect())
+}
+
 /// An SFTP session. Clones share it, and requests from any of them run concurrently; the session ends when
 /// the last clone and file are dropped.
 #[derive(Debug, Clone)]
@@ -57,6 +69,7 @@ impl SftpClient {
         stream
             .write_all(&encode(Hello::init().encode_packet(packet_type::INIT))?)
             .await?;
+        stream.flush().await?;
         let mut reader = PacketReader::new();
         let mut buf = vec![0u8; 64 * 1024];
         let hello = loop {
@@ -78,7 +91,7 @@ impl SftpClient {
         let (requests, receiver) = mpsc::unbounded_channel();
         let (read_half, write_half) = tokio::io::split(stream);
         tokio::spawn(write_loop(write_half, receiver, Arc::clone(&pending)));
-        tokio::spawn(read_loop(read_half, reader, buf, pending));
+        tokio::spawn(read_loop(read_half, reader, buf, pending, requests.downgrade()));
         Ok(Self {
             requests,
             version: hello.version,
@@ -273,15 +286,22 @@ impl SftpClient {
 
     /// The entries of a directory, without `.` and `..`.
     pub async fn read_dir(&self, path: &str) -> TokioResult<Vec<NameEntry>> {
-        let handle = self.call_handle(Request::Opendir { path: path.to_owned() }).await?;
+        // As a file, so that the handle is closed if this call is dropped half-way.
+        let directory = SftpFile {
+            handle: self.call_handle(Request::Opendir { path: path.to_owned() }).await?,
+            client: self.clone(),
+            closed: false,
+        };
         let mut entries = Vec::new();
         let result = loop {
-            match self.call(Request::Readdir { handle: handle.clone() }).await {
-                Ok(Response::Name(names)) => entries.extend(
-                    names
-                        .into_iter()
-                        .filter(|entry| entry.filename != "." && entry.filename != ".."),
-                ),
+            let request = Request::Readdir {
+                handle: directory.handle.clone(),
+            };
+            match self.call(request).await {
+                Ok(Response::Name(names)) => match listed(names) {
+                    Ok(names) => entries.extend(names),
+                    Err(e) => break Err(e),
+                },
                 Ok(Response::Status {
                     code: StatusCode::EOF, ..
                 }) => break Ok(()),
@@ -289,7 +309,7 @@ impl SftpClient {
                 Err(e) => break Err(e),
             }
         };
-        let closed = self.call_status(Request::Close { handle }).await;
+        let closed = directory.close().await;
         result.and(closed)?;
         Ok(entries)
     }
@@ -466,6 +486,10 @@ impl SftpFile {
                 && let Some(receiver) = in_flight.pop_front()
             {
                 result = result.and(wait(receiver).await.and_then(expect_ok));
+                // A full disk, say: the rest would fail one by one.
+                if result.is_err() {
+                    break;
+                }
             }
         }
         for receiver in in_flight {
@@ -590,6 +614,10 @@ async fn write_loop<S: AsyncWrite>(
         if writer.write_all(&packet).await.is_err() {
             break;
         }
+        // A buffered stream would keep the last request to itself.
+        if requests.is_empty() && writer.flush().await.is_err() {
+            break;
+        }
     }
     // Every handle is gone (or the stream failed): send EOF, which ends the server's subsystem.
     let _ = writer.shutdown().await;
@@ -601,6 +629,7 @@ async fn read_loop<S: AsyncRead>(
     mut reader: PacketReader,
     mut buf: Vec<u8>,
     pending: PendingMap,
+    requests: mpsc::WeakUnboundedSender<(Request, ReplySender)>,
 ) {
     let reason = 'outer: loop {
         loop {
@@ -614,7 +643,13 @@ async fn read_loop<S: AsyncRead>(
                             .and_then(|map| map.remove(&id));
                         match reply {
                             Some(reply) => {
-                                let _ = reply.send(Ok(response));
+                                // The caller gave up on an `open`: nobody else would close the handle.
+                                if let Err(Ok(Response::Handle(handle))) = reply.send(Ok(response))
+                                    && let Some(requests) = requests.upgrade()
+                                {
+                                    let (ignored, _) = oneshot::channel();
+                                    let _ = requests.send((Request::Close { handle }, ignored));
+                                }
                             }
                             None => break 'outer format!("a reply to unknown request {id}"),
                         }

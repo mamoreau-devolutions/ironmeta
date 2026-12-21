@@ -6,9 +6,10 @@ mod common;
 
 use std::time::Duration;
 
-use ironssh_connector::{ConnectorResult, ServerConnector, ServerEvent};
-use ironssh_pdu::DisconnectReason;
-use ironssh_tokio::{Client, Config, Credentials, HostKeyPolicy};
+use ironssh_connector::{ConnectorResult, ServerConfig, ServerConnector, ServerEvent};
+use ironssh_pdu::{ChannelRequestKind, DisconnectReason};
+use ironssh_tokio::proxy::Upstream;
+use ironssh_tokio::{Agent, AuthMethodKind, Client, Config, ConnectorError, Credentials, HostKeyPolicy, TokioError};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
 fn password_config() -> Config {
@@ -17,11 +18,18 @@ fn password_config() -> Config {
 
 /// Serves one connection: `handle` gets each event, and `false` from it closes the stream once the output is
 /// written, all in one piece.
-async fn serve<H>(mut stream: DuplexStream, mut handle: H)
+async fn serve<H>(stream: DuplexStream, handle: H)
 where
     H: FnMut(&mut ServerConnector, ServerEvent) -> ConnectorResult<bool>,
 {
-    let mut server = ServerConnector::new(common::server_config(&[])).expect("server");
+    serve_with(stream, common::server_config(&[]), handle).await;
+}
+
+async fn serve_with<H>(mut stream: DuplexStream, config: ServerConfig, mut handle: H)
+where
+    H: FnMut(&mut ServerConnector, ServerEvent) -> ConnectorResult<bool>,
+{
+    let mut server = ServerConnector::new(config).expect("server");
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let mut open = true;
@@ -83,10 +91,7 @@ async fn the_output_before_a_disconnect_passes_the_proxy() {
             }
             Ok(true)
         }));
-        Some(ironssh_tokio::proxy::Upstream::new(
-            Box::new(proxy_end),
-            common::injected_config(),
-        ))
+        Some(Upstream::new(Box::new(proxy_end), common::injected_config()))
     };
     let alice = Config::new(Credentials::password("alice", "proxy-pass"), HostKeyPolicy::AcceptAny);
     let (client, _log) = common::connect_through_proxy_to(alice, Box::new(upstream), None).await;
@@ -196,4 +201,168 @@ async fn one_port_forwarded_on_two_addresses() {
         channel.into_stream().read_to_string(&mut received).await.expect("read");
         assert_eq!(received, address);
     }
+}
+
+/// Round 5 bug: a `connect` given up (a timeout) left its task and its connection to a silent server behind.
+#[tokio::test]
+async fn a_connect_given_up_ends_the_connection() {
+    let (client_end, mut server_end) = tokio::io::duplex(1024);
+    let connecting = Client::connect_stream(client_end, password_config());
+    tokio::time::timeout(Duration::from_millis(50), connecting)
+        .await
+        .expect_err("a silent server");
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), server_end.read_to_end(&mut received))
+        .await
+        .expect("the connection stays open")
+        .expect("read");
+}
+
+/// Round 5 bug: the answer to a request given up was taken for the answer to the next one.
+#[tokio::test]
+async fn an_answer_goes_to_its_own_request() {
+    let client = connect(|server, event| {
+        if let ServerEvent::Exec { channel, .. } = event {
+            server.close(channel)?;
+        }
+        Ok(true)
+    })
+    .await;
+    let mut channel = client.open_session().await.expect("session");
+    {
+        // The server refuses it.
+        let unknown = ChannelRequestKind::Other {
+            name: "unknown@test".to_owned(),
+            data: Vec::new(),
+        };
+        let request = channel.request(unknown, true);
+        tokio::pin!(request);
+        assert!(futures_poll_once(request.as_mut()).await.is_none(), "answered at once");
+    }
+    channel.exec("accepted").await.expect("the answer to exec");
+}
+
+/// Round 5 bug: while one destination took its time to answer, `forward_local` served no other connection.
+#[tokio::test]
+async fn a_slow_destination_does_not_hold_other_forwards() {
+    let mut config = common::server_config(&[]);
+    config.delegate = true;
+    let mut opened = 0;
+    let (client_end, server_end) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(serve_with(server_end, config, move |server, event| {
+        match event {
+            ServerEvent::AuthRequest { .. } => server.accept_auth()?,
+            ServerEvent::ChannelOpenRequest { channel, .. } => {
+                opened += 1;
+                // The first is never answered.
+                if opened > 1 {
+                    server.accept_channel(channel)?;
+                    server.send_data(channel, b"hi")?;
+                    server.close(channel)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
+    }));
+    let client = Client::connect_stream(client_end, password_config())
+        .await
+        .expect("connect");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let task = client.forward_local(listener, "slow", 80);
+    let _first = tokio::net::TcpStream::connect(address).await.expect("connect");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut second = tokio::net::TcpStream::connect(address).await.expect("connect");
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), second.read_to_end(&mut received))
+        .await
+        .expect("held back by the first")
+        .expect("read");
+    assert_eq!(received, b"hi");
+    task.abort();
+}
+
+fn alice() -> Config {
+    let mut config = Config::new(Credentials::password("alice", "proxy-pass"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    config
+}
+
+/// Round 5 bug: the proxy wrote to one side without reading it, so with a server that writes before it reads
+/// again, each waited for the other for good.
+#[tokio::test]
+async fn the_proxy_reads_while_it_writes() {
+    const LEN: usize = 1 << 20;
+    let upstream = || {
+        // Less than what goes each way at once.
+        let (proxy_end, server_end) = tokio::io::duplex(4096);
+        tokio::spawn(serve(server_end, |server, event| {
+            match event {
+                ServerEvent::Data { channel, data } => server.send_data(channel, &data)?,
+                ServerEvent::Eof(channel) => server.close(channel)?,
+                _ => {}
+            }
+            Ok(true)
+        }));
+        Some(Upstream::new(Box::new(proxy_end), common::injected_config()))
+    };
+    let (client, _log) = common::connect_through_proxy_to(alice(), Box::new(upstream), None).await;
+    let mut channel = client.expect("login").open_session().await.expect("session");
+    channel.exec("echo everything").await.expect("exec");
+    let (mut read, mut write) = tokio::io::split(channel.into_stream());
+    let echoed = async {
+        let mut echoed = Vec::new();
+        read.read_to_end(&mut echoed).await.expect("read");
+        echoed.len()
+    };
+    let written = async {
+        write.write_all(&vec![7; LEN]).await.expect("write");
+        write.shutdown().await.expect("eof");
+    };
+    let (echoed, ()) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(echoed, written) })
+        .await
+        .expect("blocked");
+    assert_eq!(echoed, LEN);
+}
+
+/// Round 5 bug: an agent for the upstream login that did not answer ended the client's connection; like any
+/// other upstream failure, it only refuses the login.
+#[tokio::test]
+async fn a_broken_upstream_agent_refuses_the_login() {
+    let upstream = || {
+        let (agent, _) = tokio::io::duplex(64);
+        let mut upstream = Upstream::new(
+            Box::new(common::spawn_server(common::server_config(&[]))),
+            common::injected_config(),
+        );
+        upstream.agent = Some(Agent::new(agent));
+        Some(upstream)
+    };
+    let (client, log) = common::connect_through_proxy_to(alice(), Box::new(upstream), None).await;
+    let error = client.expect_err("no agent");
+    assert!(
+        matches!(
+            error,
+            TokioError::Connector(ConnectorError::AuthenticationFailed { .. })
+        ),
+        "{error}"
+    );
+    assert_eq!(log.lock().expect("log").upstream_failures.len(), 1);
+}
+
+/// Round 5 bug: the proxy dropped the connection without the disconnect message that says why.
+#[tokio::test]
+async fn the_proxy_says_why_it_disconnects() {
+    let mut proxy = common::proxy_config();
+    proxy.max_auth_tries = 1;
+    let mut wrong = alice();
+    wrong.credentials = Credentials::password("alice", "wrong");
+    let (client, _log) = common::connect_through_proxy_with(wrong, Box::new(|| None), None, proxy).await;
+    let error = client.expect_err("wrong password");
+    assert!(
+        matches!(&error, TokioError::Connector(ConnectorError::Disconnected { description, .. })
+            if description.contains("too many authentication failures")),
+        "{error}"
+    );
 }

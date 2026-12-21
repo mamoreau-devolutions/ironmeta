@@ -62,6 +62,11 @@ pub use policy::{Allow, PolicyFilter, ProxyPolicy, SftpPolicy};
 
 /// Data queued towards one side above which the other side's data is no longer credited.
 const MAX_QUEUED: usize = 1 << 20;
+/// Output waiting for one side to read it above which nothing more is read from that side: far more than the
+/// channel windows let through, so only a side that asks without reading the answers gets there.
+const MAX_UNREAD: usize = 16 << 20;
+/// How long the last output may take to leave when the session ends.
+const LAST_WRITES: core::time::Duration = core::time::Duration::from_secs(5);
 const AGENT_REQUEST: &str = ironssh_connector::AUTH_AGENT_REQUEST;
 const AGENT_CHANNEL: &str = ironssh_connector::AUTH_AGENT_CHANNEL;
 
@@ -250,6 +255,8 @@ fn framed(packet: &[u8]) -> Vec<u8> {
 
 struct Upside {
     connector: ClientConnector,
+    /// Output not written yet.
+    out: Vec<u8>,
     reader: tokio::io::ReadHalf<Box<dyn ProxyStream>>,
     writer: tokio::io::WriteHalf<Box<dyn ProxyStream>>,
     agent: Option<Agent>,
@@ -312,124 +319,45 @@ where
         x11_session: None,
     };
     let (mut down_reader, mut down_writer) = tokio::io::split(downstream);
-    let mut keepalive_at: Option<tokio::time::Instant> = None;
-    let mut down_buf = vec![0u8; 64 * 1024];
-    let mut up_buf = vec![0u8; 64 * 1024];
-    let result: TokioResult<()> = async {
-    loop {
-        relay.step().await?;
-        let output = relay.server.take_output();
-        // Each batch is flushed: on a buffered stream (a WebSocket, TLS) unflushed bytes would wait forever
-        // for the peer's answer to them.
-        if !output.is_empty() {
-            down_writer.write_all(&output).await?;
-            down_writer.flush().await?;
-        }
-        if let Some(up) = &mut relay.up {
-            let output = up.connector.take_output();
-            if !output.is_empty() {
-                let written = async {
-                    up.writer.write_all(&output).await?;
-                    up.writer.flush().await
-                }
-                .await
-                .map_err(TokioError::from);
-                relay.upstream_failure(written)?;
+    let mut down_out = Vec::new();
+    let result = relay
+        .run(&mut down_reader, &mut down_writer, &mut down_out, login_deadline)
+        .await;
+    // What is queued when the session ends still goes out: the last data of the side that left, or a
+    // disconnect message. Best effort, as either side may be gone.
+    let last_writes = async {
+        down_out.extend(relay.server.take_output());
+        let down = async {
+            down_writer.write_all(&down_out).await?;
+            down_writer.flush().await
+        };
+        let up = async {
+            if let Some(up) = &mut relay.up {
+                up.out.extend(up.connector.take_output());
+                up.writer.write_all(&up.out).await?;
+                up.writer.flush().await?;
             }
-        }
-        let login_deadline = login_deadline.filter(|_| !relay.server.is_authenticated());
-        let keepalive = relay
-            .up
-            .as_ref()
-            .filter(|up| up.authenticated)
-            .and_then(|up| up.connector.config().keepalive_interval.map(|interval| (interval, up.connector.config().keepalive_count_max)));
-        if keepalive.is_none() {
-            keepalive_at = None;
-        } else if keepalive_at.is_none() {
-            keepalive_at = keepalive.map(|(interval, _)| tokio::time::Instant::now() + interval);
-        }
-        let up_reader = relay.up.as_mut().map(|up| &mut up.reader);
-        tokio::select! {
-            () = sleep_until_optional(keepalive_at) => {
-                let Some((interval, count_max)) = keepalive else {
-                    continue;
-                };
-                if relay.keepalives_unanswered >= count_max {
-                    return Err(TokioError::Closed {
-                        reason: Some(format!("the server answered none of {count_max} keepalives")),
-                    });
-                }
-                if let Some(up) = &mut relay.up {
-                    up.connector.keepalive()?;
-                }
-                relay.globals.push_back(PendingGlobal::Keepalive);
-                relay.keepalives_unanswered += 1;
-                keepalive_at = Some(tokio::time::Instant::now() + interval);
-            }
-            () = sleep_until_optional(login_deadline) => {
-                relay.server.disconnect(DisconnectReason::BY_APPLICATION, "login grace time exceeded")?;
-                let output = relay.server.take_output();
-                // Best effort: the client is going away either way.
-                let _ = down_writer.write_all(&output).await;
-                let _ = down_writer.flush().await;
-                return Err(TokioError::Closed {
-                    reason: Some("the client did not log in within the login grace time".to_owned()),
-                });
-            }
-            read = down_reader.read(&mut down_buf) => {
-                let n = read?;
-                if n == 0 {
-                    return Ok(());
-                }
-                match relay.server.receive(down_buf.get(..n).unwrap_or_default()) {
-                    // The client said goodbye; what it sent before still goes through.
-                    Err(ConnectorError::Disconnected { .. }) => {
-                        relay.step().await?;
-                        if let Some(up) = &mut relay.up {
-                            up.writer.write_all(&up.connector.take_output()).await?;
-                            up.writer.flush().await?;
-                        }
-                        return Ok(());
-                    }
-                    result => result?,
-                }
-            }
-            read = read_optional(up_reader, &mut up_buf) => {
-                let received = match read {
-                    Ok(0) => Err(TokioError::Closed {
-                        reason: Some("the server closed the connection".to_owned()),
-                    }),
-                    Ok(n) => {
-                        // Anything from the server shows it is alive.
-                        relay.keepalives_unanswered = 0;
-                        keepalive_at = None;
-                        match &mut relay.up {
-                            Some(up) => up.connector.receive(up_buf.get(..n).unwrap_or_default()).map_err(TokioError::from),
-                            None => Ok(()),
-                        }
-                    }
-                    Err(e) => Err(e.into()),
-                };
-                // After the upstream login, the server going away ends the session.
-                let gone = matches!(
-                    received,
-                    Err(TokioError::Closed { .. } | TokioError::Connector(ConnectorError::Disconnected { .. }))
-                );
-                if gone && relay.up.as_ref().is_some_and(|up| up.authenticated) {
-                    // What the server sent before still goes through.
-                    relay.step().await?;
-                    down_writer.write_all(&relay.server.take_output()).await?;
-                    down_writer.flush().await?;
-                    return Ok(());
-                }
-                relay.upstream_failure(received)?;
-            }
-        }
-    }
-    }
-    .await;
+            std::io::Result::Ok(())
+        };
+        let _ = tokio::join!(down, up);
+    };
+    let _ = tokio::time::timeout(LAST_WRITES, last_writes).await;
     relay.close_remaining();
     result
+}
+
+/// Writes some of `out`, flushing once it is all written: on a buffered stream (a WebSocket, TLS) unflushed
+/// bytes would wait forever for the peer's answer to them.
+async fn write_some<W: AsyncWrite + Unpin>(writer: &mut W, out: &mut Vec<u8>) -> std::io::Result<()> {
+    let written = writer.write(out).await?;
+    if written == 0 {
+        return Err(std::io::ErrorKind::WriteZero.into());
+    }
+    out.drain(..written);
+    if out.is_empty() {
+        writer.flush().await?;
+    }
+    Ok(())
 }
 
 /// Sleeps until `deadline`, or forever without one.
@@ -448,6 +376,14 @@ async fn read_optional<R: AsyncRead + Unpin>(reader: Option<&mut R>, buf: &mut [
     }
 }
 
+/// [`write_some`] to the upstream side, or waits forever when there is nothing to write.
+async fn write_optional<W: AsyncWrite + Unpin>(up: Option<(&mut W, &mut Vec<u8>)>) -> std::io::Result<()> {
+    match up {
+        Some((writer, out)) if !out.is_empty() => write_some(writer, out).await,
+        _ => core::future::pending().await,
+    }
+}
+
 /// Errors on a channel that the other side already closed are not the session's: the data is dropped.
 fn lenient(result: Result<(), ConnectorError>) -> TokioResult<()> {
     match result {
@@ -457,6 +393,147 @@ fn lenient(result: Result<(), ConnectorError>) -> TokioResult<()> {
 }
 
 impl<F: ProxyFilter> Relay<F> {
+    /// Relays until either side ends. Both sides are read while output waits for the other: two peers that
+    /// write before they read (another proxy, say) would otherwise block each other for good.
+    async fn run<R, W>(
+        &mut self,
+        down_reader: &mut R,
+        down_writer: &mut W,
+        down_out: &mut Vec<u8>,
+        login_deadline: Option<tokio::time::Instant>,
+    ) -> TokioResult<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut keepalive_at: Option<tokio::time::Instant> = None;
+        let mut down_buf = vec![0u8; 64 * 1024];
+        let mut up_buf = vec![0u8; 64 * 1024];
+        loop {
+            self.step().await?;
+            down_out.extend(self.server.take_output());
+            let login_deadline = login_deadline.filter(|_| !self.server.is_authenticated());
+            let keepalive = self.up.as_ref().filter(|up| up.authenticated).and_then(|up| {
+                let config = up.connector.config();
+                config
+                    .keepalive_interval
+                    .map(|interval| (interval, config.keepalive_count_max))
+            });
+            if keepalive.is_none() {
+                keepalive_at = None;
+            } else if keepalive_at.is_none() {
+                keepalive_at = keepalive.map(|(interval, _)| tokio::time::Instant::now() + interval);
+            }
+            let (up_reader, up_writer) = match &mut self.up {
+                Some(up) => {
+                    up.out.extend(up.connector.take_output());
+                    let reader = (up.out.len() < MAX_UNREAD).then_some(&mut up.reader);
+                    (reader, Some((&mut up.writer, &mut up.out)))
+                }
+                None => (None, None),
+            };
+            let down_readable = down_out.len() < MAX_UNREAD;
+            tokio::select! {
+                () = sleep_until_optional(keepalive_at) => {
+                    let Some((interval, count_max)) = keepalive else {
+                        continue;
+                    };
+                    if self.keepalives_unanswered >= count_max {
+                        return Err(TokioError::Closed {
+                            reason: Some(format!("the server answered none of {count_max} keepalives")),
+                        });
+                    }
+                    if let Some(up) = &mut self.up {
+                        up.connector.keepalive()?;
+                    }
+                    self.globals.push_back(PendingGlobal::Keepalive);
+                    self.keepalives_unanswered += 1;
+                    keepalive_at = Some(tokio::time::Instant::now() + interval);
+                }
+                () = sleep_until_optional(login_deadline) => {
+                    self.server
+                        .disconnect(DisconnectReason::BY_APPLICATION, "login grace time exceeded")?;
+                    return Err(TokioError::Closed {
+                        reason: Some("the client did not log in within the login grace time".to_owned()),
+                    });
+                }
+                written = write_some(down_writer, down_out), if !down_out.is_empty() => written?,
+                written = write_optional(up_writer) => {
+                    self.upstream_failure(written.map_err(TokioError::from))?;
+                }
+                read = down_reader.read(&mut down_buf), if down_readable => {
+                    let n = read?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    match self.server.receive(down_buf.get(..n).unwrap_or_default()) {
+                        // The client said goodbye; what it sent before still goes through.
+                        Err(ConnectorError::Disconnected { .. }) => return self.step().await,
+                        result => result?,
+                    }
+                }
+                read = read_optional(up_reader, &mut up_buf) => {
+                    let received = match read {
+                        Ok(0) => Err(TokioError::Closed {
+                            reason: Some("the server closed the connection".to_owned()),
+                        }),
+                        Ok(n) => {
+                            // Anything from the server shows it is alive.
+                            self.keepalives_unanswered = 0;
+                            keepalive_at = None;
+                            match &mut self.up {
+                                Some(up) => up
+                                    .connector
+                                    .receive(up_buf.get(..n).unwrap_or_default())
+                                    .map_err(TokioError::from),
+                                None => Ok(()),
+                            }
+                        }
+                        Err(e) => Err(e.into()),
+                    };
+                    // After the upstream login, the server going away ends the session.
+                    let gone = matches!(
+                        received,
+                        Err(TokioError::Closed { .. } | TokioError::Connector(ConnectorError::Disconnected { .. }))
+                    );
+                    if gone && self.up.as_ref().is_some_and(|up| up.authenticated) {
+                        // What the server sent before still goes through.
+                        return self.step().await;
+                    }
+                    self.upstream_failure(received)?;
+                }
+            }
+        }
+    }
+
+    /// Prepares the upstream login: the agent's keys, and the connector.
+    async fn upstream_login(upstream: Upstream) -> TokioResult<Upside> {
+        let mut config = upstream.config;
+        let mut agent = upstream.agent;
+        config.auto_window_adjust = false;
+        if let Some(agent) = &mut agent {
+            for identity in agent.identities().await? {
+                if !config.credentials.external_keys.contains(&identity.public_key) {
+                    config.credentials.external_keys.push(identity.public_key);
+                }
+            }
+        }
+        let kerberos = config.kerberos.clone();
+        let connector = ClientConnector::new(config)?;
+        let (reader, writer) = tokio::io::split(upstream.stream);
+        Ok(Upside {
+            connector,
+            out: Vec::new(),
+            reader,
+            writer,
+            agent,
+            kerberos,
+            kerberos_context: None,
+            gssapi_error: None,
+            authenticated: false,
+        })
+    }
+
     /// Handles the events of both sides until neither has any.
     async fn step(&mut self) -> TokioResult<()> {
         loop {
@@ -535,32 +612,14 @@ impl<F: ProxyFilter> Relay<F> {
     async fn downstream_event(&mut self, event: ServerEvent) -> TokioResult<()> {
         match event {
             ServerEvent::AuthRequest { user, attempt } => match self.filter.authenticate(&user, &attempt).await {
-                Some(upstream) => {
-                    let mut config = upstream.config;
-                    let mut agent = upstream.agent;
-                    config.auto_window_adjust = false;
-                    if let Some(agent) = &mut agent {
-                        for identity in agent.identities().await? {
-                            if !config.credentials.external_keys.contains(&identity.public_key) {
-                                config.credentials.external_keys.push(identity.public_key);
-                            }
-                        }
+                // The client's login is answered once the upstream login is done.
+                Some(upstream) => match Self::upstream_login(upstream).await {
+                    Ok(up) => self.up = Some(up),
+                    Err(e) => {
+                        self.filter.upstream_login_failed(&e.to_string());
+                        self.server.reject_auth()?;
                     }
-                    let kerberos = config.kerberos.clone();
-                    let connector = ClientConnector::new(config)?;
-                    let (reader, writer) = tokio::io::split(upstream.stream);
-                    // The client's login is answered once the upstream login is done.
-                    self.up = Some(Upside {
-                        connector,
-                        reader,
-                        writer,
-                        agent,
-                        kerberos,
-                        kerberos_context: None,
-                        gssapi_error: None,
-                        authenticated: false,
-                    });
-                }
+                },
                 None => self.server.reject_auth()?,
             },
             ServerEvent::ChannelOpenRequest { channel, channel_type } => {

@@ -400,6 +400,8 @@ pub struct ServerConnector {
     skip_guessed_packet: bool,
     /// The client offered `ext-info-c` (RFC 8308).
     client_takes_ext_info: bool,
+    /// What RSA host keys prove themselves with ([`HOSTKEYS_PROVE`](hostkeys::HOSTKEYS_PROVE)).
+    rsa_proof_algorithm: &'static str,
     initial_kex_done: bool,
     session_id: Option<Vec<u8>>,
     /// Non-key-exchange payloads written during a key exchange.
@@ -467,6 +469,7 @@ impl ServerConnector {
             peer_kexinit_seq: 0,
             skip_guessed_packet: false,
             client_takes_ext_info: false,
+            rsa_proof_algorithm: "rsa-sha2-512",
             initial_kex_done: false,
             session_id: None,
             deferred: Vec::new(),
@@ -1326,6 +1329,11 @@ impl ServerConnector {
                 let ephemeral = EcdhExchange::generate(negotiated.kex)?;
                 let (reply, output) =
                     ephemeral.server_reply(&transcript, &init, &host_key, |hash| signer.sign(&algorithm, hash))?;
+                self.rsa_proof_algorithm = if algorithm == "rsa-sha2-256" {
+                    "rsa-sha2-256"
+                } else {
+                    "rsa-sha2-512"
+                };
                 let session_id = self
                     .session_id
                     .get_or_insert_with(|| output.exchange_hash.clone())
@@ -1724,6 +1732,8 @@ impl ServerConnector {
     }
 
     /// Signs for each requested key, which must all be ours; RSA keys sign with `rsa-sha2-512`.
+    /// RSA keys sign with the algorithm of the key exchange when that is an RSA one: OpenSSH's client accepts
+    /// no other then.
     fn prove_host_keys(&self, data: &[u8]) -> ConnectorResult<Vec<u8>> {
         let session_id = self.session_id.as_deref().unwrap_or_default();
         let mut signatures = Vec::new();
@@ -1732,7 +1742,7 @@ impl ServerConnector {
                 .host_keys()
                 .find(|key| key.public_key_blob() == blob.as_slice())
                 .ok_or_else(|| ConnectorError::protocol("proof asked for a key that is not ours"))?;
-            let algorithm = key.signature_algorithm(Some(&NameList::from(["rsa-sha2-512"])));
+            let algorithm = key.signature_algorithm(Some(&NameList::from([self.rsa_proof_algorithm])));
             signatures.push(key.sign(algorithm, &hostkeys::prove_data(session_id, &blob)?)?);
         }
         hostkeys::encode_strings(&signatures)

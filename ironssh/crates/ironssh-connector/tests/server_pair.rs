@@ -813,6 +813,39 @@ fn forwarded_ports_stay_valid_and_unique() {
     }
 }
 
+/// Round 5 bug: RSA host keys proved themselves with `rsa-sha2-512` whatever the key exchange used; OpenSSH's
+/// client wants the algorithm of the key exchange.
+#[test]
+fn rsa_host_keys_prove_with_the_algorithm_of_the_key_exchange() {
+    let rsa = UserKey::from_picky(SshPrivateKey::generate_rsa(2048, None, None).expect("key")).expect("key");
+    let blob = rsa.public_key_blob().to_vec();
+    let mut server_config = ServerConfig::new(rsa);
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    for algorithm in ["rsa-sha2-256", "rsa-sha2-512"] {
+        let mut server = ServerConnector::new(server_config.clone()).expect("test harness");
+        let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+        config.algorithms.host_key = vec![algorithm.to_owned()];
+        let mut client = ClientConnector::new(config).expect("test harness");
+        pump(&mut client, &mut server);
+        let mut data = u32::try_from(blob.len()).expect("length").to_be_bytes().to_vec();
+        data.extend_from_slice(&blob);
+        let prove = ironssh_pdu::GlobalRequestKind::Other {
+            name: ironssh_connector::HOSTKEYS_PROVE.to_owned(),
+            data,
+        };
+        client.global_request(prove, true).expect("prove");
+        let proof = pump(&mut client, &mut server)
+            .into_iter()
+            .find_map(|event| match event {
+                Event::GlobalRequestResult { success: true, data } => Some(data),
+                _ => None,
+            })
+            .expect("a proof");
+        // `string signature`, itself starting with `string algorithm`.
+        assert_eq!(proof.get(8..20), Some(algorithm.as_bytes()));
+    }
+}
+
 /// Round 4 bug: the same Unix socket could be forwarded twice, so cancelling it once left it forwarded.
 #[test]
 fn a_socket_is_forwarded_once() {

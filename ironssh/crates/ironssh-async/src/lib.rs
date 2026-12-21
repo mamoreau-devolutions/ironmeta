@@ -210,6 +210,7 @@ impl Client {
             events,
             buffered: VecDeque::new(),
             closed: false,
+            unanswered: 0,
         })
     }
 
@@ -254,6 +255,8 @@ pub struct Channel {
     /// Events read while waiting for a request result.
     buffered: VecDeque<ChannelEvent>,
     closed: bool,
+    /// Requests whose answer is still to come, those of dropped `request` calls included.
+    unanswered: usize,
 }
 
 impl Channel {
@@ -274,6 +277,9 @@ impl Channel {
             }
             event
         };
+        if matches!(event, Some(ChannelEvent::RequestResult { .. })) {
+            self.unanswered = self.unanswered.saturating_sub(1);
+        }
         if let Some(ChannelEvent::Data(data) | ChannelEvent::ExtendedData { data, .. }) = &event {
             let _ = self.commands.unbounded_send(Command::Consumed {
                 id: self.id,
@@ -286,13 +292,19 @@ impl Channel {
     /// Sends a channel request; with `want_reply`, waits for the answer and returns whether it succeeded.
     pub async fn request(&mut self, request: ChannelRequestKind, want_reply: bool) -> Result<bool> {
         let id = self.id;
-        call(&self.commands, |reply| Command::Request {
+        // Counted before the first wait: a call dropped there is still answered.
+        self.unanswered += usize::from(want_reply);
+        let sent = call(&self.commands, |reply| Command::Request {
             id,
             request,
             want_reply,
             reply,
         })
-        .await?;
+        .await;
+        if let Err(e) = sent {
+            self.unanswered -= usize::from(want_reply);
+            return Err(e);
+        }
         if !want_reply {
             return Ok(true);
         }
@@ -301,7 +313,13 @@ impl Channel {
                 return Err(Error::closed());
             }
             match self.events.next().await {
-                Some(ChannelEvent::RequestResult { success }) => return Ok(success),
+                Some(ChannelEvent::RequestResult { success }) => {
+                    self.unanswered = self.unanswered.saturating_sub(1);
+                    // Answers come in order: those before ours are to requests whose caller gave up.
+                    if self.unanswered == 0 {
+                        return Ok(success);
+                    }
+                }
                 Some(event) => {
                     if event == ChannelEvent::Closed {
                         self.closed = true;
@@ -484,6 +502,7 @@ impl RemoteListener {
                 events: incoming.events,
                 buffered: VecDeque::new(),
                 closed: false,
+                unanswered: 0,
             },
             incoming.originator,
         ))
