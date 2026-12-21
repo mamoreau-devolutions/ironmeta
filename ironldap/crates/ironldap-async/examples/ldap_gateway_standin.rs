@@ -1,7 +1,8 @@
 //! Runs a stand-in for Devolutions Gateway's `/jet/fwd/tcp` route, for clients outside this process: ironldap-web's
-//! WebAssembly tests in Node.js. In front of the test server (`EXAMPLE\admin`, `P@ssw0rd`, NTLM), or of the server
-//! given as `host:port`. Prints the variables those tests read, one `NAME=value` per line, and serves for 600
-//! seconds (or the number given after the server).
+//! WebAssembly tests in Node.js. In front of the test server (`EXAMPLE\admin`, `P@ssw0rd`, NTLM), with its
+//! `/jet/fwd/tls` route too (TLS to the test server's LDAPS port), or of the server given as `host:port`. Prints the
+//! variables those tests read, one `NAME=value` per line, and serves for 600 seconds (or the number given after the
+//! server).
 //!
 //! ```sh
 //! cargo run -p ironldap-async --example ldap_gateway_standin                # the test server
@@ -16,8 +17,8 @@ mod common;
 use std::io::Write as _;
 use std::time::Duration;
 
-use common::server::directory;
-use common::start_gateway;
+use common::server::{certificates, directory};
+use common::{Route, start_gateway, start_gateway_on, tls_client_config};
 use ironldap_server::{Server, ServerConfig};
 use tokio::net::TcpListener;
 
@@ -34,8 +35,19 @@ async fn main() {
         None => {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let server = Server::new(directory(), ServerConfig::default());
+            let (ca, chain, key) = certificates();
+            let server = Server::new(directory(), ServerConfig::default())
+                .with_tls(chain, key, None)
+                .unwrap();
+            let ldaps = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ldaps_address = ldaps.local_addr().unwrap();
+            let other = server.clone();
             tokio::spawn(async move { server.listen(listener).await });
+            tokio::spawn(async move { other.listen_ldaps(ldaps).await });
+            let (gateway, _) = start_gateway_on(ldaps_address, 1000, Route::Tls(tls_client_config(&ca))).await;
+            println!(
+                "IRONLDAP_WEB_TEST_TLS_URL=ws://{gateway}/jet/fwd/tls/00000000-0000-0000-0000-000000000002?token=test"
+            );
             ("IRONLDAP_WEB_TEST_URL", address)
         }
     };

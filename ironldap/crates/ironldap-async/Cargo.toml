@@ -25,6 +25,9 @@ ironldap-server = { workspace = true }
 ironldap-tokio = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 sha1 = "0.11"
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 base64 = "0.23"
 
 [lints]

@@ -1,5 +1,5 @@
 //! Test support: a Tokio-to-futures stream adapter, a minimal WebSocket (RFC 6455) for both ends, and an
-//! in-process stand-in for Devolutions Gateway's `/jet/fwd/tcp/{id}` route.
+//! in-process stand-in for Devolutions Gateway's `/jet/fwd/tcp/{id}` and `/jet/fwd/tls/{id}` routes.
 
 #![allow(dead_code, clippy::unwrap_used, clippy::indexing_slicing)]
 
@@ -268,6 +268,33 @@ pub(crate) struct GatewayStats {
     pub(crate) messages_in: AtomicUsize,
 }
 
+/// The routes the stand-in serves.
+#[derive(Clone)]
+pub(crate) enum Route {
+    /// `/jet/fwd/tcp/{id}`: the bytes as they are.
+    Tcp,
+    /// `/jet/fwd/tls/{id}`: the stand-in runs TLS to the target (for the name `localhost`, trusting the given
+    /// roots), and the client's bytes go inside it.
+    Tls(Arc<rustls::ClientConfig>),
+}
+
+/// A TLS client configuration that trusts `ca` (DER).
+pub(crate) fn tls_client_config(ca: &[u8]) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(rustls::pki_types::CertificateDer::from(ca.to_vec())).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+trait Upstream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Upstream for T {}
+
 /// A stand-in for Devolutions Gateway's `/jet/fwd/tcp/{id}?token=...`: upgrades to a WebSocket, dials `target`
 /// (where the token's `dst_hst` would point), and copies bytes both ways. Towards the client it cuts the bytes into
 /// messages of at most `chunk` bytes, which carry no meaning, and sends a ping first. A Close from the client is
@@ -275,6 +302,15 @@ pub(crate) struct GatewayStats {
 pub(crate) async fn start_gateway(
     target: std::net::SocketAddr,
     chunk: usize,
+) -> (std::net::SocketAddr, Arc<GatewayStats>) {
+    start_gateway_on(target, chunk, Route::Tcp).await
+}
+
+/// As [`start_gateway`], on the given route.
+pub(crate) async fn start_gateway_on(
+    target: std::net::SocketAddr,
+    chunk: usize,
+    route: Route,
 ) -> (std::net::SocketAddr, Arc<GatewayStats>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -284,21 +320,32 @@ pub(crate) async fn start_gateway(
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let stats = Arc::clone(&shared);
+            let route = route.clone();
             tokio::spawn(async move {
-                let _ = serve(stream, target, chunk, &stats).await;
+                let _ = serve(stream, target, chunk, &route, &stats).await;
             });
         }
     });
     (address, stats)
 }
 
-async fn serve(stream: TcpStream, target: std::net::SocketAddr, chunk: usize, stats: &GatewayStats) -> io::Result<()> {
+async fn serve(
+    stream: TcpStream,
+    target: std::net::SocketAddr,
+    chunk: usize,
+    route: &Route,
+    stats: &GatewayStats,
+) -> io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let head = read_head(&mut reader).await?;
     let request = head.first().cloned().unwrap_or_default();
     let path = request.split_whitespace().nth(1).unwrap_or_default();
-    let authorized = path.starts_with("/jet/fwd/tcp/") && path.contains("?token=");
+    let prefix = match route {
+        Route::Tcp => "/jet/fwd/tcp/",
+        Route::Tls(_) => "/jet/fwd/tls/",
+    };
+    let authorized = path.starts_with(prefix) && path.contains("?token=");
     let key = header(&head, "Sec-WebSocket-Key").map(accept_key);
     let (true, Some(accept)) = (authorized, key) else {
         writer
@@ -307,7 +354,18 @@ async fn serve(stream: TcpStream, target: std::net::SocketAddr, chunk: usize, st
         return Ok(());
     };
     stats.sessions.fetch_add(1, Ordering::SeqCst);
-    let upstream = TcpStream::connect(target).await?;
+    let tcp = TcpStream::connect(target).await?;
+    let upstream: Box<dyn Upstream> = match route {
+        Route::Tcp => Box::new(tcp),
+        Route::Tls(config) => {
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            Box::new(
+                tokio_rustls::TlsConnector::from(Arc::clone(config))
+                    .connect(name, tcp)
+                    .await?,
+            )
+        }
+    };
     writer
         .write_all(
             format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n")
@@ -315,7 +373,7 @@ async fn serve(stream: TcpStream, target: std::net::SocketAddr, chunk: usize, st
         )
         .await?;
     writer.write_all(&frame(true, OP_PING, b"gw", None)).await?;
-    let (mut up_reader, mut up_writer) = upstream.into_split();
+    let (mut up_reader, mut up_writer) = tokio::io::split(upstream);
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
     let down_writer = Arc::clone(&writer);
     let downstream = async move {

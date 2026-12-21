@@ -45,6 +45,8 @@ through ironldap-async's stand-in for `/jet/fwd/tcp`:
 
 - against the test server: sealed `GSS-SPNEGO` and Sicily NTLM sessions (who am I, a paged search, a modify read
   back, an add and a delete), a refused password, a simple bind refused over `/jet/fwd/tcp`;
+- through the stand-in's `/jet/fwd/tls` (TLS to the test server's LDAPS port): NTLM with no security layer and a
+  simple bind, each with a paged search;
 - against a domain controller: `GSS-SPNEGO` and `GSSAPI` with Kerberos through a KDC proxy (`fetch`), sealed, and
   a paged search of the users.
 

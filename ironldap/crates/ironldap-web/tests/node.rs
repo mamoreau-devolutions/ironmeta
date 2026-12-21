@@ -2,7 +2,7 @@
 //! for Devolutions Gateway's `/jet/fwd/tcp`. Start it, put the variable it prints in the environment, then run:
 //!
 //! ```sh
-//! cargo run -p ironldap-async --example ldap_gateway_standin   # prints IRONLDAP_WEB_TEST_URL=...
+//! cargo run -p ironldap-async --example ldap_gateway_standin   # prints IRONLDAP_WEB_TEST_URL and _TLS_URL
 //! CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
 //!     cargo test -p ironldap-web --target wasm32-unknown-unknown
 //! ```
@@ -97,6 +97,38 @@ async fn test_server_through_jet_fwd_tcp() {
 
         let root = session.root_dse().await.unwrap();
         assert_eq!(first(&root, "defaultNamingContext").as_deref(), Some(BASE));
+        session.close().await.unwrap();
+    }
+}
+
+/// `/jet/fwd/tls`: the gateway runs TLS to the server, so the session negotiates no SASL security layer (`tls` is
+/// taken from the URL) and a simple bind is allowed.
+#[wasm_bindgen_test]
+async fn test_server_through_jet_fwd_tls() {
+    let Some(url) = env("IRONLDAP_WEB_TEST_TLS_URL") else {
+        return;
+    };
+    let ntlm = LdapOptions::new()
+        .credentials("EXAMPLE\\admin".to_owned(), "P@ssw0rd".to_owned())
+        .package("ntlm".to_owned());
+    let simple = LdapOptions::new()
+        .credentials(ADMIN.to_owned(), "P@ssw0rd".to_owned())
+        .mechanism("simple".to_owned());
+    for options in [ntlm, simple] {
+        let mut session = LdapSession::connect(url.clone(), options).await.expect("bind");
+        assert!(!session.has_security_layer());
+        assert_eq!(session.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+        let users = session
+            .search(
+                BASE.to_owned(),
+                "sub".to_owned(),
+                "(cn=User*)".to_owned(),
+                Vec::new(),
+                Some(4),
+            )
+            .await
+            .unwrap();
+        assert_eq!(users.length(), 9);
         session.close().await.unwrap();
     }
 }

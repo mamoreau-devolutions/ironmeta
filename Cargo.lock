@@ -1175,8 +1175,11 @@ dependencies = [
  "ironldap-pdu",
  "ironldap-server",
  "ironldap-tokio",
+ "picky",
+ "rustls",
  "sha1",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
