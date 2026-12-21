@@ -102,9 +102,10 @@ SSPI code is a copy of `ironsmb-connector`'s portable path (the system SSPI back
 The context requirements follow the security layer, because Active Directory expects a layer whenever the context
 has integrity: with `SecurityLayer::Seal` the client asks for integrity and confidentiality; with
 `SecurityLayer::None`, for TLS connections, it asks for neither (AD refuses a layer on TLS, [MS-ADTS]
-5.1.1.1.2). Without integrity, Windows ends SPNEGO with accept-completed and no `mechListMIC`; sspi-rs keeps
-waiting for one, so the connector accepts a successful bind with an incomplete context only when there is no
-security layer.
+5.1.1.1.2). Without integrity, Windows ends SPNEGO with accept-completed and no `mechListMIC`, which is
+optional when the client's preferred mechanism was chosen; sspi (the workspace's patched sspi-rs) completes the
+context then, and fails with `DowngradeDetected` when another mechanism was chosen. A successful bind with an
+incomplete context is an error.
 
 Channel bindings (`SaslOptions::channel_bindings`, `tls_server_end_point`) go to sspi-rs as a
 `SEC_CHANNEL_BINDINGS` structure carrying only application data; the driver hashes the server certificate

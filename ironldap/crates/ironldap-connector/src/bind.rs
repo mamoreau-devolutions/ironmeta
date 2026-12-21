@@ -366,9 +366,7 @@ impl Bind {
             return Ok(BindStep::Done(Bound { result, security_layer }));
         }
         // The final token (SPNEGO accept-completed with mechListMIC, Kerberos AP-REP) completes the context.
-        let final_token = server_sasl_creds.filter(|t| !t.is_empty());
-        let had_final_token = final_token.is_some();
-        if let Some(token) = final_token
+        if let Some(token) = server_sasl_creds.filter(|t| !t.is_empty())
             && !sspi.is_complete()
         {
             sspi.step(Some(&token), network).await?;
@@ -380,20 +378,15 @@ impl Bind {
         else {
             return Err(ConnectorError::InvalidState("not a SASL bind"));
         };
+        // Without integrity (no security layer, over TLS), Windows ends SPNEGO with accept-completed and no
+        // mechListMIC, which is optional when the client's preferred mechanism was chosen ([RFC 4178] 5): sspi
+        // completes the context then.
+        //
+        // [RFC 4178]: https://www.rfc-editor.org/rfc/rfc4178
         if !sspi.is_complete() {
-            // Without integrity (no security layer, over TLS), Windows ends SPNEGO with accept-completed and no
-            // mechListMIC, which is optional when the client's preferred mechanism was chosen ([RFC 4178] 5).
-            // sspi-rs then waits for a MIC that never comes; that only matters when the context protects messages.
-            // Fixed in sspi-rs (the ironmeta branch completes the context then); keep this until the workspace
-            // uses a release with that fix.
-            //
-            // [RFC 4178]: https://www.rfc-editor.org/rfc/rfc4178
-            if security_layer == SecurityLayer::Seal || !had_final_token {
-                return Err(ConnectorError::protocol(
-                    "the server accepted the SASL bind before the security context completed",
-                ));
-            }
-            tracing::debug!("SASL bind accepted without the server's mechListMIC");
+            return Err(ConnectorError::protocol(
+                "the server accepted the SASL bind before the security context completed",
+            ));
         }
         let security_layer = match security_layer {
             SecurityLayer::None => None,
