@@ -254,6 +254,7 @@ async fn live_dcom_over_jmux() {
             host: server.clone(),
         };
         let dcom = DcomClient::new(connect, make_binder, network);
+        let opened = stats.opened.load(std::sync::atomic::Ordering::SeqCst);
         let login = dcom
             .activate(CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN)
             .await
@@ -262,13 +263,21 @@ async fn live_dcom_over_jmux() {
         let unknown = login.query_interface(IID_IUNKNOWN).await.expect("QueryInterface");
         assert_eq!((unknown.oid(), unknown.oxid()), (login.oid(), login.oxid()));
         assert_eq!(dcom.live_oids(), 1, "one object, two interfaces");
+        // A second activation goes through the same resolver connection; WMI's exporter is the same process.
+        let second = dcom
+            .activate(CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN)
+            .await
+            .unwrap_or_else(|e| panic!("{package:?} second activation: {e}"));
+        assert_eq!(second.oxid(), login.oxid());
+        assert_eq!(dcom.exporter_connections(), 1);
+        second.release().await.expect("release the second object");
 
         // The caller paces the pings: a ComplexPing creates the set, then SimplePings.
         for _ in 0..3 {
             assert!(dcom.ping().await.expect("ping"));
         }
 
-        // The same object through ResolveOxid2 on the object resolver, and a new exporter connection.
+        // The same object from its OBJREF: its exporter is connected, so no ResolveOxid2 and no new connection.
         let objref = ObjRef {
             iid: IID_IUNKNOWN,
             kind: ObjRefKind::Standard {
@@ -287,9 +296,13 @@ async fn live_dcom_over_jmux() {
         // The last ComplexPing takes the OID out of the set; then there is nothing to ping.
         assert!(dcom.ping().await.expect("ping removing the OID"));
         assert!(!dcom.ping().await.unwrap());
+        assert_eq!(
+            stats.opened.load(std::sync::atomic::Ordering::SeqCst) - opened,
+            2,
+            "{package:?}: one resolver channel and one exporter channel for everything"
+        );
         driver.abort();
     }
-    assert!(stats.opened.load(std::sync::atomic::Ordering::SeqCst) >= 4);
     assert_eq!(
         gateway_stats.sessions.load(std::sync::atomic::Ordering::SeqCst),
         clients,

@@ -103,8 +103,10 @@ one. They pass without doing anything unless configured:
   interfaces carry no authentication; client side only.
 - DCOM: the test server's `dcom::DcomServer` reclaims unpinged objects only when a DCOM call comes in (or on
   `collect_unpinged`), not on a timer of its own. The DCOM client connects to the host it was given,
-  on the port of the exporter's TCP binding (the bindings name the server by its own names) and keeps one exporter
-  connection per activated object (shared by the interfaces and objects unmarshaled from it).
+  on the port of the exporter's TCP binding (the bindings name the server by its own names). Like a Windows client
+  it keeps one object resolver connection for activations and `ResolveOxid2` (the tokio client's pinger has its
+  own; the async client pings on it too) and one connection per exporter (OXID) while one of its objects lives,
+  adding presentation contexts with alter_context.
 - RPC over HTTP ([MS-RPCH]): channels are recycled only through a proxy reached with
   `HttpTransport::connect_proxy` (a virtual connection opened on two given streams, or direct to the server,
   ends when its IN channel's content length is used up or its OUT channel is recycled), TLS is left to the

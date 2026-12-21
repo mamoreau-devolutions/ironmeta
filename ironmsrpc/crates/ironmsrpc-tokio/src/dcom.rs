@@ -9,9 +9,10 @@ use core::fmt;
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 use std::time::Duration;
 
+use ironmsrpc_connector::ndr::NdrSyntax;
 use ironmsrpc_connector::{BindConfig, Binder, Credentials};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_dcom::activation::{
@@ -94,6 +95,15 @@ impl Settings {
 pub struct DcomClient {
     settings: Arc<Settings>,
     pinger: Arc<Pinger>,
+    connections: Arc<Connections>,
+}
+
+/// The connections a client keeps, as a Windows client does: one to the object resolver for activations and OXID
+/// resolutions (the pinger has its own), one per object exporter while one of its objects lives.
+#[derive(Default)]
+struct Connections {
+    resolver: tokio::sync::Mutex<Option<RpcClient<TcpTransport>>>,
+    exporters: StdMutex<BTreeMap<u64, Weak<Exporter>>>,
 }
 
 impl fmt::Debug for DcomClient {
@@ -138,6 +148,7 @@ impl DcomClient {
         Self {
             pinger: Arc::new(Pinger::new(Arc::clone(&settings), PING_PERIOD)),
             settings,
+            connections: Arc::default(),
         }
     }
 
@@ -240,19 +251,83 @@ impl DcomClient {
         Ok(self.object(exporter, iid, std))
     }
 
-    /// Connects to an object exporter on `port`, binding `IRemUnknown2` and `iid`.
+    /// The connection to exporter `oxid`, if one of its objects still holds it.
+    fn live_exporter(&self, oxid: u64) -> Option<Arc<Exporter>> {
+        self.exporters().get(&oxid).and_then(Weak::upgrade)
+    }
+
+    fn exporters(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Weak<Exporter>>> {
+        self.connections
+            .exporters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The number of object exporter connections open, each shared by the live objects of one OXID.
+    pub fn exporter_connections(&self) -> usize {
+        self.exporters()
+            .values()
+            .filter(|exporter| exporter.strong_count() > 0)
+            .count()
+    }
+
+    /// Calls `opnum` of `interface` on the kept object resolver connection: opened (bound to `interface`) if there
+    /// is none, the interface added with an alter_context if it lacks it. A failed call drops the connection, which
+    /// the next call opens again.
+    async fn resolver_call(
+        &self,
+        interface: SyntaxId,
+        opnum: u16,
+        stub: impl FnOnce(NdrSyntax) -> Result<Vec<u8>>,
+    ) -> Result<(NdrSyntax, Vec<u8>)> {
+        let mut resolver = self.connections.resolver.lock().await;
+        let result = async {
+            let client = match &mut *resolver {
+                Some(client) => client,
+                None => {
+                    let binder = self.settings.binder(vec![interface])?;
+                    let client =
+                        RpcClient::connect_tcp(&self.settings.host, self.settings.resolver_port, binder).await?;
+                    resolver.insert(client)
+                }
+            };
+            if client.context(&interface).is_err() {
+                client.alter_context(interface, false).await?;
+            }
+            let syntax = client.context(&interface)?.syntax;
+            let request = stub(syntax)?;
+            let response = client.call(&interface, opnum, None, &request).await?;
+            Ok((syntax, response))
+        }
+        .await;
+        if result.is_err() {
+            *resolver = None;
+        }
+        result
+    }
+
+    /// Connects to an object exporter on `port`, binding `IRemUnknown2` and `iid`, unless a live object of `oxid`
+    /// holds a connection to it already.
     async fn connect_exporter(&self, port: u16, oxid: u64, ipid_rem_unknown: Uuid, iid: Uuid) -> Result<Arc<Exporter>> {
+        if let Some(exporter) = self.live_exporter(oxid) {
+            exporter.ensure_context(iid).await;
+            return Ok(exporter);
+        }
         // The bindings name the server by its own names: connect to the address the caller gave instead.
         let binder = self.settings.binder(vec![IREM_UNKNOWN2, SyntaxId::new(iid, 0, 0)])?;
         let client = RpcClient::connect_tcp(&self.settings.host, port, binder).await?;
         if client.context(&SyntaxId::new(iid, 0, 0)).is_err() {
             tracing::debug!(%iid, "the object exporter rejected the interface");
         }
-        Ok(Arc::new(Exporter {
+        let exporter = Arc::new(Exporter {
             client,
             oxid,
             ipid_rem_unknown,
-        }))
+        });
+        let mut exporters = self.exporters();
+        exporters.retain(|_, exporter| exporter.strong_count() > 0);
+        exporters.insert(oxid, Arc::downgrade(&exporter));
+        Ok(exporter)
     }
 
     fn object(&self, exporter: Arc<Exporter>, iid: Uuid, std: StdObjRef) -> ComObject {
@@ -273,12 +348,14 @@ impl DcomClient {
         let std = *objref
             .std()
             .ok_or_else(|| Error::protocol("only standard OBJREFs can be unmarshaled"))?;
-        let binder = self.settings.binder(vec![IOBJECT_EXPORTER])?;
-        let resolver = RpcClient::connect_tcp(&self.settings.host, self.settings.resolver_port, binder).await?;
-        let syntax = resolver.context(&IOBJECT_EXPORTER)?.syntax;
-        let stub = ResolveOxid2Request::new(std.oxid).to_stub(syntax)?;
-        let stub = resolver
-            .call(&IOBJECT_EXPORTER, OPNUM_RESOLVE_OXID2, None, &stub)
+        if let Some(exporter) = self.live_exporter(std.oxid) {
+            exporter.ensure_context(objref.iid).await;
+            return Ok(self.object(exporter, objref.iid, std));
+        }
+        let (syntax, stub) = self
+            .resolver_call(IOBJECT_EXPORTER, OPNUM_RESOLVE_OXID2, |syntax| {
+                Ok(ResolveOxid2Request::new(std.oxid).to_stub(syntax)?)
+            })
             .await?;
         let resolved = ResolveOxid2Response::from_stub(syntax, &stub)?;
         if resolved.status != 0 {
@@ -300,12 +377,11 @@ impl DcomClient {
 
     /// `IActivation::RemoteActivation` on the object resolver: the raw activation result.
     pub async fn remote_activation(&self, clsid: Uuid, iids: Vec<Uuid>) -> Result<ActivationResult> {
-        let binder = self.settings.binder(vec![IACTIVATION])?;
-        let resolver = RpcClient::connect_tcp(&self.settings.host, self.settings.resolver_port, binder).await?;
         let request = ActivationRequest::new(clsid, iids);
-        let stub = request.to_remote_activation_stub(&orpc_this(), 0)?;
-        let stub = resolver
-            .call(&IACTIVATION, OPNUM_REMOTE_ACTIVATION, None, &stub)
+        let (_, stub) = self
+            .resolver_call(IACTIVATION, OPNUM_REMOTE_ACTIVATION, |_| {
+                Ok(request.to_remote_activation_stub(&orpc_this(), 0)?)
+            })
             .await?;
         let response = RemoteActivationResponse::from_stub(&request.iids, &stub)?;
         if response.status != 0 {
@@ -322,11 +398,11 @@ impl DcomClient {
 
     /// `RemoteCreateInstance` on the object resolver: the raw activation result.
     pub async fn create_instance(&self, clsid: Uuid, iids: Vec<Uuid>) -> Result<ActivationResult> {
-        let binder = self.settings.binder(vec![IREMOTE_SCM_ACTIVATOR])?;
-        let resolver = RpcClient::connect_tcp(&self.settings.host, self.settings.resolver_port, binder).await?;
-        let stub = ActivationRequest::new(clsid, iids).to_stub(&orpc_this(), OPNUM_REMOTE_CREATE_INSTANCE)?;
-        let stub = resolver
-            .call(&IREMOTE_SCM_ACTIVATOR, OPNUM_REMOTE_CREATE_INSTANCE, None, &stub)
+        let request = ActivationRequest::new(clsid, iids);
+        let (_, stub) = self
+            .resolver_call(IREMOTE_SCM_ACTIVATOR, OPNUM_REMOTE_CREATE_INSTANCE, |_| {
+                Ok(request.to_stub(&orpc_this(), OPNUM_REMOTE_CREATE_INSTANCE)?)
+            })
             .await?;
         ActivationResponse::from_stub(&stub)?
             .result()
@@ -343,6 +419,20 @@ struct Exporter {
     client: RpcClient<TcpTransport>,
     oxid: u64,
     ipid_rem_unknown: Uuid,
+}
+
+impl Exporter {
+    /// Adds a presentation context for `iid` on the connection if it has none.
+    async fn ensure_context(&self, iid: Uuid) {
+        let interface = SyntaxId::new(iid, 0, 0);
+        let client = &self.client;
+        if client.context(&interface).is_err() {
+            // IUnknown and the like need no context of their own: only their IPID matters.
+            if let Err(error) = client.alter_context(interface, false).await {
+                tracing::debug!(%iid, %error, "no presentation context for the interface");
+            }
+        }
+    }
 }
 
 /// An interface pointer on a remote object. Release it with [`ComObject::release`]; dropping it leaves the
@@ -446,14 +536,7 @@ impl ComObject {
 
     /// Adds a presentation context for `iid` on the exporter connection if it has none.
     async fn ensure_context(&self, iid: Uuid) {
-        let interface = SyntaxId::new(iid, 0, 0);
-        let client = &self.exporter.client;
-        if client.context(&interface).is_err() {
-            // IUnknown and the like need no context of their own: only their IPID matters.
-            if let Err(error) = client.alter_context(interface, false).await {
-                tracing::debug!(%iid, %error, "no presentation context for the interface");
-            }
-        }
+        self.exporter.ensure_context(iid).await;
     }
 
     /// Releases the references (`RemRelease`) and stops pinging the object.
@@ -522,7 +605,7 @@ impl Pinger {
     }
 
     fn send(&self, command: PingCommand) {
-        let mut sender = self.sender.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut sender = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
         if sender.is_none() {
             let (tx, rx) = mpsc::unbounded_channel();
             let state = PingState {
@@ -536,7 +619,7 @@ impl Pinger {
                 removed: Vec::new(),
             };
             let task = tokio::spawn(state.run(rx, self.period));
-            *self.task.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
+            *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
             *sender = Some(tx);
         }
         if let Some(sender) = sender.as_ref() {

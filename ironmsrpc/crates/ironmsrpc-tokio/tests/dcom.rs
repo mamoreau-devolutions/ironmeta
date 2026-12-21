@@ -94,7 +94,7 @@ async fn dcom_against_the_test_server() {
     assert_eq!(server.stats().complex_pings, 1);
     assert_eq!(server.pinged_oids().into_iter().collect::<Vec<_>>(), [adder.oid()]);
 
-    // ResolveOxid2, then the same object over a second exporter connection.
+    // The same object from its OBJREF: its exporter is connected already, so the connection is shared.
     let objref = ObjRef {
         iid: IID_IADDER,
         kind: ObjRefKind::Standard {
@@ -359,4 +359,42 @@ async fn unauthenticated_client() {
         drop(counter);
         drop(login);
     }
+}
+
+/// Activations share the object resolver connection and the exporter connection of their OXID, as long as one of
+/// its objects lives; then the next object opens a new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_are_shared() {
+    let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
+    let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
+    let (address, _task) = Server::new(Services::new(server.services()), config)
+        .spawn_local()
+        .await
+        .unwrap();
+    server.set_endpoint("testserver", address.port());
+    let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
+    credentials.package = AuthPackage::Ntlm;
+    let dcom = DcomClient::new("127.0.0.1", credentials)
+        .with_spn("host/testserver")
+        .with_resolver_port(address.port());
+
+    let mut adders = Vec::new();
+    for i in 0..4 {
+        let adder = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
+        assert_eq!(add(&adder.call(OPNUM_ADD, &add_stub(i, 1)).await.unwrap()), i + 1);
+        adders.push(adder);
+    }
+    assert_eq!(server.stats().activations, 4);
+    assert_eq!(dcom.exporter_connections(), 1);
+    for adder in adders {
+        adder.release().await.unwrap();
+    }
+    assert_eq!(dcom.exporter_connections(), 0);
+    let adder = dcom
+        .activate(CLSID_ADDER, IID_IADDER)
+        .await
+        .expect("activation on a new connection");
+    assert_eq!(dcom.exporter_connections(), 1);
+    adder.release().await.unwrap();
 }

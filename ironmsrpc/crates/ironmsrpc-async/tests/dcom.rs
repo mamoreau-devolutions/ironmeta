@@ -269,3 +269,52 @@ async fn dcom_through_a_policy() {
         denied.load(Ordering::SeqCst) + sealed_denied.load(Ordering::SeqCst) + weak_denied.load(Ordering::SeqCst);
     assert_eq!(total, 3, "the other class, the sealed activation, the weak bind");
 }
+
+/// Connections are shared as a Windows client shares them: one object resolver connection for the activations,
+/// OXID resolutions and pings, one connection per object exporter for all its objects. In a browser each connection
+/// is a JMUX channel and, with Kerberos, a logon through the KDC proxy.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_are_shared() {
+    let (address, server) = start_server().await;
+    let (dcom, ports, _) = client(address, AuthLevel::PKT_PRIVACY, None);
+
+    let mut adders = Vec::new();
+    for i in 0..5 {
+        let adder = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
+        let (sum, _) = read_u32_and_hresult(&adder.call(OPNUM_ADD, &add_stub(i, 1)).await.unwrap());
+        assert_eq!(sum, i + 1);
+        adders.push(adder);
+    }
+    let first = &adders[0];
+    let name = first.query_interface(IID_INAME).await.expect("QueryInterface");
+    let objref = ObjRef {
+        iid: IID_IADDER,
+        kind: ObjRefKind::Standard {
+            std: *adders[1].std_objref(),
+            resolver_address: DualStringArray::default(),
+        },
+    };
+    let unmarshaled = dcom.unmarshal(&objref).await.expect("unmarshal");
+    assert_eq!(unmarshaled.oid(), adders[1].oid());
+    assert!(dcom.ping().await.unwrap());
+    assert!(dcom.ping().await.unwrap());
+    assert_eq!(server.stats().activations, 5);
+    assert_eq!(dcom.exporter_connections(), 1);
+    assert_eq!(
+        *ports.lock().unwrap(),
+        [135, address.port()],
+        "five activations, an unmarshal and pings: one resolver connection, one exporter connection"
+    );
+
+    // When no object holds the exporter connection any more, the next object opens a new one.
+    name.release().await.unwrap();
+    // A copy of adders[1]'s OBJREF, whose references are adders[1]'s: dropped, not released.
+    drop(unmarshaled);
+    for adder in adders {
+        adder.release().await.unwrap();
+    }
+    assert_eq!(dcom.exporter_connections(), 0);
+    let adder = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
+    assert_eq!(*ports.lock().unwrap(), [135, address.port(), address.port()]);
+    adder.release().await.unwrap();
+}

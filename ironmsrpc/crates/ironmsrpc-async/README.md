@@ -15,7 +15,9 @@ executor's streams, or a browser WebSocket to [Devolutions Gateway] (see `ironms
 - `dcom::DcomClient`: DCOM activation (`RemoteCreateInstance`, `RemoteActivation`), ORPC calls,
   `QueryInterface`, unmarshaling (on the exporter connection, or through `ResolveOxid2`) and release, over
   connections a `Connect` opens: `JmuxConnect` makes each port a JMUX channel, so the object resolver and the
-  exporters share one gateway WebSocket. There is no background task: the caller calls `ping()` at least every
+  exporters share one gateway WebSocket. The client keeps one object resolver connection (activations,
+  `ResolveOxid2`, pings) and one per exporter OXID while one of its objects lives: with Kerberos, each is one logon
+  through the KDC proxy, so a session with many objects costs two. There is no background task: the caller calls `ping()` at least every
   6 minutes to keep its objects alive.
 - `np` (feature `smb`): named pipes (`ncacn_np`) over ironsmb-async, whose SMB connection runs over any stream:
   `connect_ipc` authenticates an SMB session and connects `IPC$`, `bind_pipe` opens a pipe and binds an
