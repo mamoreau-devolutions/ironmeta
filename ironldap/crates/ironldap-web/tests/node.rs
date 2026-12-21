@@ -133,6 +133,64 @@ async fn test_server_through_jet_fwd_tls() {
     }
 }
 
+/// A trusted root from base64 DER, as PEM text.
+fn pem(base64: &str) -> JsValue {
+    JsValue::from_str(&format!(
+        "-----BEGIN CERTIFICATE-----\n{base64}\n-----END CERTIFICATE-----\n"
+    ))
+}
+
+/// StartTLS over `/jet/fwd/tcp`: TLS from the WebAssembly build (rustls on the pure-Rust provider) to the test
+/// server, checked against the stand-in's test CA; then NTLM with channel bindings and no SASL layer, or a simple
+/// bind. A CA that did not issue the certificate fails the handshake.
+#[wasm_bindgen_test]
+async fn start_tls_through_jet_fwd_tcp() {
+    let (Some(url), Some(ca), Some(other)) = (
+        env("IRONLDAP_WEB_TEST_URL"),
+        env("IRONLDAP_WEB_TEST_CA"),
+        env("IRONLDAP_WEB_TEST_OTHER_CA"),
+    ) else {
+        return;
+    };
+    let tls = |options: LdapOptions, ca: &str| {
+        options
+            .start_tls(true)
+            .server_name("localhost".to_owned())
+            .ca_certificate(pem(ca))
+            .unwrap()
+    };
+    let ntlm = || {
+        LdapOptions::new()
+            .credentials("EXAMPLE\\admin".to_owned(), "P@ssw0rd".to_owned())
+            .package("ntlm".to_owned())
+    };
+    let simple = || {
+        LdapOptions::new()
+            .credentials(ADMIN.to_owned(), "P@ssw0rd".to_owned())
+            .mechanism("simple".to_owned())
+    };
+    for options in [tls(ntlm(), &ca), tls(simple(), &ca)] {
+        let mut session = LdapSession::connect(url.clone(), options)
+            .await
+            .expect("StartTLS and bind");
+        assert!(!session.has_security_layer());
+        assert_eq!(session.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+        let users = session
+            .search(
+                BASE.to_owned(),
+                "sub".to_owned(),
+                "(cn=User*)".to_owned(),
+                Vec::new(),
+                Some(4),
+            )
+            .await
+            .unwrap();
+        assert_eq!(users.length(), 9);
+        session.close().await.unwrap();
+    }
+    assert!(LdapSession::connect(url, tls(simple(), &other)).await.is_err());
+}
+
 /// A wrong password is refused; a simple bind is refused over `/jet/fwd/tcp`, before anything is sent.
 #[wasm_bindgen_test]
 async fn refusals() {

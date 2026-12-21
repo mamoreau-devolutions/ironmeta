@@ -45,6 +45,10 @@ async fn main() {
             tokio::spawn(async move { server.listen(listener).await });
             tokio::spawn(async move { other.listen_ldaps(ldaps).await });
             let (gateway, _) = start_gateway_on(ldaps_address, 1000, Route::Tls(tls_client_config(&ca))).await;
+            // For StartTLS from the client: the test CA, and one that issued nothing here (base64 of their DER).
+            let base64 = |der: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, der);
+            println!("IRONLDAP_WEB_TEST_CA={}", base64(&ca));
+            println!("IRONLDAP_WEB_TEST_OTHER_CA={}", base64(&certificates().0));
             println!(
                 "IRONLDAP_WEB_TEST_TLS_URL=ws://{gateway}/jet/fwd/tls/00000000-0000-0000-0000-000000000002?token=test"
             );

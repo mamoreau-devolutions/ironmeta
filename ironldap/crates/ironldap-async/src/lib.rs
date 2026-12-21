@@ -2,6 +2,8 @@
 
 mod client;
 mod error;
+#[cfg(feature = "rustls")]
+pub mod tls;
 
 pub use client::{Client, NoNetwork, SearchResult};
 pub use error::{Error, Result};

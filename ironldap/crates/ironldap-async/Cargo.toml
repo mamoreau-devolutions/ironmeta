@@ -14,11 +14,20 @@ categories = ["network-programming", "authentication", "wasm"]
 [lib]
 doctest = false
 
+[features]
+default = []
+# LDAPS and StartTLS with rustls, on a crypto provider the caller chooses (a pure-Rust one in the browser).
+rustls = ["dep:rustls", "dep:futures-rustls", "dep:picky"]
+
 [dependencies]
 ironldap-pdu = { workspace = true } # public
 ironldap-connector = { workspace = true } # public
 futures-util = { version = "0.3", default-features = false, features = ["std", "io"] } # public
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+# No provider is enabled here: the caller passes one (never ring; aws-lc-rs does not build for wasm32).
+rustls = { version = "0.23.48", default-features = false, features = ["std", "tls12", "logging"], optional = true } # public
+futures-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging"], optional = true } # public
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"], optional = true }
 
 [dev-dependencies]
 ironldap-server = { workspace = true }

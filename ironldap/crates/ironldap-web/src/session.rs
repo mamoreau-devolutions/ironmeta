@@ -5,6 +5,7 @@ use std::sync::Arc;
 use futures_util::io::{AsyncReadExt as _, AsyncWriteExt};
 use gloo_net::websocket::futures::WebSocket;
 use ironldap_async::Client;
+use ironldap_async::tls::{TlsOptions, peer_certificate_hash};
 use ironldap_connector::{Bind, Credentials, SaslMechanism, SaslOptions, SecurityLayer, SspiPackage};
 use ironldap_pdu::{
     AddRequest, Change, Filter, ModifyOperation, ModifyRequest, PartialAttribute, SearchRequest, SearchResultEntry,
@@ -14,6 +15,7 @@ use js_sys::{Array, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 
 use crate::network::{FetchNetworkClient, NoBlockingNetwork};
+use crate::transport::Transport;
 
 fn js_error(e: impl core::fmt::Display) -> JsValue {
     JsError::new(&e.to_string()).into()
@@ -32,6 +34,8 @@ pub struct LdapOptions {
     spn: Option<String>,
     server_name: Option<String>,
     tls: Option<bool>,
+    start_tls: bool,
+    ca_certificates: Vec<Vec<u8>>,
 }
 
 #[wasm_bindgen]
@@ -93,10 +97,35 @@ impl LdapOptions {
         self.tls = Some(tls);
         self
     }
+
+    /// Runs StartTLS over `/jet/fwd/tcp`, with TLS from the browser to the server (end to end, unlike
+    /// `/jet/fwd/tls`): the certificate must name `serverName` and chain to a `caCertificate`. The bind then
+    /// negotiates no SASL security layer and sends the TLS channel bindings; a simple bind is allowed.
+    #[wasm_bindgen(js_name = startTls)]
+    pub fn start_tls(mut self, start_tls: bool) -> Self {
+        self.start_tls = start_tls;
+        self
+    }
+
+    /// A trusted root for StartTLS: DER bytes (`Uint8Array`) or PEM text, with one or more certificates.
+    #[wasm_bindgen(js_name = caCertificate)]
+    pub fn ca_certificate(mut self, certificate: JsValue) -> Result<LdapOptions, JsValue> {
+        let bytes = if let Some(pem) = certificate.as_string() {
+            pem.into_bytes()
+        } else if certificate.is_instance_of::<Uint8Array>() {
+            Uint8Array::from(certificate).to_vec()
+        } else {
+            return Err(js_error("a CA certificate is PEM text or DER bytes (Uint8Array)"));
+        };
+        self.ca_certificates.push(bytes);
+        Ok(self)
+    }
 }
 
 impl LdapOptions {
-    fn bind(&self, tls: bool) -> Result<Bind, JsValue> {
+    /// The bind; `tls` when TLS protects the connection, with the server certificate's hash when that TLS is end
+    /// to end (StartTLS), for the channel bindings.
+    fn bind(&self, tls: bool, certificate_hash: Option<&[u8]>) -> Result<Bind, JsValue> {
         let has_credentials = self.username.is_some();
         let mechanism = self
             .mechanism
@@ -113,7 +142,7 @@ impl LdapOptions {
             "simple" => {
                 if !tls {
                     return Err(js_error(
-                        "a simple bind sends the password in clear: use it only over /jet/fwd/tls",
+                        "a simple bind sends the password in clear: use it only over /jet/fwd/tls or with StartTLS",
                     ));
                 }
                 let (name, password) = credentials()?;
@@ -149,6 +178,7 @@ impl LdapOptions {
         let options = SaslOptions {
             mechanism: sasl.unwrap_or_default(),
             security_layer: if tls { SecurityLayer::None } else { SecurityLayer::Seal },
+            channel_bindings: SaslOptions::tls(certificate_hash).channel_bindings,
             ..SaslOptions::default()
         };
         let network = Arc::new(NoBlockingNetwork);
@@ -164,27 +194,62 @@ impl LdapOptions {
 /// `.../jet/fwd/tls/{id}?token=...` for LDAPS), or any WebSocket that carries the LDAP byte stream.
 #[wasm_bindgen]
 pub struct LdapSession {
-    client: Option<Client<WebSocket>>,
+    client: Option<Client<Transport>>,
 }
 
 #[wasm_bindgen]
 impl LdapSession {
-    /// Opens the WebSocket at `url` and binds.
+    /// Opens the WebSocket at `url`, runs StartTLS when asked, and binds.
     pub async fn connect(url: String, options: LdapOptions) -> Result<LdapSession, JsValue> {
-        let tls = options.tls.unwrap_or_else(|| url.contains("/jet/fwd/tls/"));
-        let bind = options.bind(tls)?;
+        let gateway_tls = options.tls.unwrap_or_else(|| url.contains("/jet/fwd/tls/"));
+        if options.start_tls && gateway_tls {
+            return Err(js_error("StartTLS over /jet/fwd/tls: the connection is already TLS"));
+        }
+        let tls = if options.start_tls {
+            let server_name = options
+                .server_name
+                .clone()
+                .ok_or_else(|| js_error("StartTLS needs the server's name (serverName)"))?;
+            let mut tls = TlsOptions::new(Arc::new(rustls_rustcrypto::provider()));
+            for certificate in &options.ca_certificates {
+                tls = tls.with_roots(certificate).map_err(js_error)?;
+            }
+            if options.ca_certificates.is_empty() {
+                return Err(js_error("StartTLS needs the server's CA (caCertificate)"));
+            }
+            Some((server_name, tls))
+        } else {
+            // Checks the options before the WebSocket opens.
+            options.bind(gateway_tls, None)?;
+            None
+        };
         let socket = WebSocket::open(&url).map_err(js_error)?;
-        let mut client = Client::new(socket);
-        if let Err(error) = client.bind(bind, &FetchNetworkClient).await {
-            let mut socket = client.into_inner();
-            let _ = AsyncWriteExt::close(&mut socket).await;
-            wasm_bindgen_futures::spawn_local(finish(socket));
-            return Err(js_error(error));
+        let mut client = match tls {
+            None => Client::new(socket).map_stream(Transport::Plain),
+            Some((server_name, tls)) => match Client::new(socket).start_tls(&server_name, &tls).await {
+                Ok(client) => client.map_stream(|stream| Transport::Tls(Box::new(stream))),
+                Err(failure) => {
+                    close(Transport::Plain(failure.stream)).await;
+                    return Err(js_error(failure.error));
+                }
+            },
+        };
+        let hash = match client.get_ref() {
+            Transport::Tls(stream) => peer_certificate_hash(stream),
+            Transport::Plain(_) => None,
+        };
+        let bound = match options.bind(gateway_tls || options.start_tls, hash.as_deref()) {
+            Ok(bind) => client.bind(bind, &FetchNetworkClient).await.map_err(js_error),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = bound {
+            close(client.into_inner()).await;
+            return Err(error);
         }
         Ok(Self { client: Some(client) })
     }
 
-    fn client(&mut self) -> Result<&mut Client<WebSocket>, JsValue> {
+    fn client(&mut self) -> Result<&mut Client<Transport>, JsValue> {
         self.client.as_mut().ok_or_else(|| js_error("the session is closed"))
     }
 
@@ -304,13 +369,19 @@ impl LdapSession {
     pub async fn close(&mut self) -> Result<(), JsValue> {
         match self.client.take() {
             Some(client) => {
-                let socket = client.unbind().await.map_err(js_error)?;
-                wasm_bindgen_futures::spawn_local(finish(socket));
+                let transport = client.unbind().await.map_err(js_error)?;
+                wasm_bindgen_futures::spawn_local(finish(transport.into_socket()));
                 Ok(())
             }
             None => Ok(()),
         }
     }
+}
+
+/// Closes the transport, and waits for the WebSocket's close event in the background.
+async fn close(mut transport: Transport) {
+    let _ = AsyncWriteExt::close(&mut transport).await;
+    wasm_bindgen_futures::spawn_local(finish(transport.into_socket()));
 }
 
 /// Reads a closing WebSocket to its end, in the background of the page, so that it is dropped only after its

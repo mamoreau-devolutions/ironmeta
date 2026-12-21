@@ -8,10 +8,15 @@ bindings, over a WebSocket to [Devolutions Gateway]. It is meant to replace the 
   `wss://gateway/jet/fwd/tcp/{id}?token=...` for LDAP (the gateway opens TCP to the token's `dst_hst`), or
   `wss://gateway/jet/fwd/tls/{id}?token=...` for LDAPS (the gateway does TLS to the server; the page sees
   plaintext).
-- Binds: `GSS-SPNEGO` (Negotiate, Kerberos or NTLM), `GSSAPI` (Kerberos), Sicily NTLM, simple (only over
-  `/jet/fwd/tls`) and anonymous. Over `/jet/fwd/tcp` SASL binds sign and seal every message; over `/jet/fwd/tls`
-  they negotiate no security layer, which Active Directory refuses on TLS. The page never sees the server's
-  certificate, so there is no TLS channel binding.
+- Binds: `GSS-SPNEGO` (Negotiate, Kerberos or NTLM), `GSSAPI` (Kerberos), Sicily NTLM, simple (only over TLS)
+  and anonymous. Over `/jet/fwd/tcp` SASL binds sign and seal every message; over `/jet/fwd/tls` they negotiate
+  no security layer, which Active Directory refuses on TLS. The page never sees the server's certificate there,
+  so there is no TLS channel binding.
+- StartTLS (`startTls(true)`, over `/jet/fwd/tcp`): TLS from the page to the server, end to end through the
+  gateway, with rustls on the pure-Rust `rustls-rustcrypto` provider. The certificate must name `serverName` and
+  chain to a `caCertificate` (PEM text or DER bytes; a browser has no system store to read). The bind then
+  negotiates no security layer and sends the `tls-server-end-point` channel bindings, which a domain controller
+  that enforces LDAP channel binding requires; a simple bind is allowed.
 - Kerberos: only through a KDC proxy, `https://gateway/jet/KdcProxy/{token}`, posted with `fetch`
   (`FetchNetworkClient`); `tcp://` and `udp://` KDCs are refused. NTLM needs nothing more.
 - API:
@@ -47,6 +52,8 @@ through ironldap-async's stand-in for `/jet/fwd/tcp`:
   back, an add and a delete), a refused password, a simple bind refused over `/jet/fwd/tcp`;
 - through the stand-in's `/jet/fwd/tls` (TLS to the test server's LDAPS port): NTLM with no security layer and a
   simple bind, each with a paged search;
+- StartTLS through `/jet/fwd/tcp` against the stand-in's test CA (`IRONLDAP_WEB_TEST_CA`): NTLM with channel
+  bindings and a simple bind; a CA that issued nothing here fails the handshake;
 - against a domain controller: `GSS-SPNEGO` and `GSSAPI` with Kerberos through a KDC proxy (`fetch`), sealed, and
   a paged search of the users.
 

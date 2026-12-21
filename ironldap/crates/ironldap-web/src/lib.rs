@@ -2,6 +2,7 @@
 
 mod network;
 mod session;
+mod transport;
 
 pub use network::FetchNetworkClient;
 pub use session::{LdapOptions, LdapSession};

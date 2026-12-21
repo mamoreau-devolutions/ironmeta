@@ -1170,6 +1170,7 @@ name = "ironldap-async"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "futures-rustls",
  "futures-util",
  "ironldap-connector",
  "ironldap-pdu",
@@ -1268,6 +1269,8 @@ dependencies = [
  "ironldap-connector",
  "ironldap-pdu",
  "js-sys",
+ "rustls-pki-types",
+ "rustls-rustcrypto",
  "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",

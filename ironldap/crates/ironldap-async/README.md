@@ -10,11 +10,16 @@ own timeouts), and the KDC reached through an `AsyncNetworkClient` (a KDC proxy)
   security layer), Sicily NTLM, simple, anonymous. Kerberos sends its KDC requests through the given
   `AsyncNetworkClient`; `NoNetwork` for binds that need none.
 - `search`, `search_paged` (the paged results control), `modify`, `add`, `delete`, `modify_dn`, `compare`,
-  `extended`, `who_am_i`, `root_dse`, `unbind`, and `request` for anything else.
+  `extended`, `who_am_i`, `root_dse`, `unbind` (which returns the closed stream), and `request` for anything else.
+- Feature `rustls`: `Client::start_tls` and `tls::connect` (LDAPS) with rustls on a crypto provider the caller
+  passes (`rustls-rustcrypto` in a browser: never ring, and aws-lc-rs does not build for wasm32). Certificates
+  are checked against the roots given in `tls::TlsOptions`; `tls::peer_certificate_hash` gives the channel
+  bindings for the bind (`SaslOptions::tls`). A failed StartTLS hands the stream back to be closed.
 
 `ironldap-tokio` stays the full-featured client for Tokio (multiplexed requests, referrals, StartTLS, timeouts);
 `ironldap-web` builds on this crate for the browser.
 
 The tests run the client natively over a WebSocket through an in-process stand-in for the gateway's
-`/jet/fwd/tcp` route, against `ironldap-server`; the live test does the same against a domain controller, with
+`/jet/fwd/tcp` and `/jet/fwd/tls` routes (and StartTLS inside `/jet/fwd/tcp`, with `--features rustls`), against
+`ironldap-server`; the live test does the same against a domain controller, with
 Kerberos through a KDC proxy (see the root README for its environment variables).

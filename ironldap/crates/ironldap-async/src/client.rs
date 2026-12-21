@@ -227,6 +227,87 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         Ok(String::from_utf8_lossy(&response.response_value.unwrap_or_default()).into_owned())
     }
 
+    /// Runs StartTLS ([RFC 4511] 4.14), then the TLS handshake for `server_name`; the client continues over TLS.
+    /// Run it before the bind: not after a bind with a SASL security layer, and with no other request outstanding.
+    /// On failure the stream comes back with the error, for a caller that must close it (a browser WebSocket).
+    ///
+    /// [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
+    #[cfg(feature = "rustls")]
+    pub async fn start_tls(
+        mut self,
+        server_name: &str,
+        options: &crate::tls::TlsOptions,
+    ) -> core::result::Result<Client<crate::tls::TlsStream<S>>, crate::tls::StartTlsError<S>> {
+        if let Err(error) = self.start_tls_exchange().await {
+            return Err(crate::tls::StartTlsError {
+                error,
+                stream: self.stream,
+            });
+        }
+        match crate::tls::connect_fallible(self.stream, server_name, options).await {
+            Ok(stream) => Ok(Client {
+                stream,
+                layer: None,
+                raw: Vec::new(),
+                plain: Vec::new(),
+                next_id: self.next_id,
+                closed: None,
+            }),
+            Err((error, stream)) => Err(crate::tls::StartTlsError {
+                error: Error::Io(error),
+                stream,
+            }),
+        }
+    }
+
+    #[cfg(feature = "rustls")]
+    async fn start_tls_exchange(&mut self) -> Result<()> {
+        if self.layer.is_some() {
+            return Err(Error::Protocol(String::from(
+                "StartTLS after a bind with a SASL security layer",
+            )));
+        }
+        let messages = self
+            .exchange(
+                ProtocolOp::ExtendedRequest(ironldap_connector::start_tls_request()),
+                Vec::new(),
+            )
+            .await?;
+        let Some(LdapMessage {
+            protocol_op: ProtocolOp::ExtendedResponse(response),
+            ..
+        }) = messages.into_iter().last()
+        else {
+            return Err(Error::Protocol(String::from(
+                "a StartTLS request answered without an ExtendedResponse",
+            )));
+        };
+        ironldap_connector::check_start_tls_response(&response)?;
+        if !self.raw.is_empty() || !self.plain.is_empty() {
+            return Err(Error::Protocol(String::from(
+                "the server sent data before the TLS handshake",
+            )));
+        }
+        Ok(())
+    }
+
+    /// The same client over another stream that wraps this one (no bytes may be pending in between).
+    pub fn map_stream<T>(self, wrap: impl FnOnce(S) -> T) -> Client<T> {
+        Client {
+            stream: wrap(self.stream),
+            layer: self.layer,
+            raw: self.raw,
+            plain: self.plain,
+            next_id: self.next_id,
+            closed: self.closed,
+        }
+    }
+
+    /// The stream, by reference (to read a TLS stream's server certificate).
+    pub fn get_ref(&self) -> &S {
+        &self.stream
+    }
+
     /// The rootDSE.
     pub async fn root_dse(&mut self) -> Result<RootDse> {
         let result = self.search(RootDse::request(), Vec::new()).await?;
