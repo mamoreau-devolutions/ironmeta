@@ -10,6 +10,7 @@ pub use ironsql_connector::relay::{
     Content, DEFAULT_MAX_MESSAGE_LEN, Direction, ForwardAll, Message, MessageFilter, Output, Relay, RelayOptions,
     Verdict, decode_request, decode_tokens,
 };
+pub use ironsql_connector::statement::{Decision, Statement, StatementFilter, Via, procedure_name, statements};
 pub use ironsql_server::{
     AcceptorConfig, LoginCredentials, LoginDecision, LoginRequest, ServerEncryption, ServerTlsConfig,
 };

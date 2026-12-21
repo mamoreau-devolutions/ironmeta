@@ -29,6 +29,20 @@ bulk loads, SSPI tokens, and server responses (decode their tokens with [`decode
   nothing; a denied login also ends the connection;
 - `Drop`, `Disconnect`.
 
+### Statement policies
+
+[`StatementFilter`] is a ready-made filter for the most common policy: allow or deny each statement a request
+would run. [`statements`] lists them for a decoded request: the text of SQL batches; the text given to
+`sp_executesql`, `sp_prepexec`, `sp_cursoropen` and `sp_cursorprepexec` (runs now) and to `sp_prepare` and
+`sp_cursorprepare` (runs later by handle); prepared statements run by handle (`sp_execute`, `sp_cursorexecute`);
+stored procedures called by name (directly or through `sp_prepexecrpc`); and the cursor and handle housekeeping
+procedures. System procedures are recognized by id and by name, qualified, bracketed or in any case
+(`[master].[sys].[SP_EXECUTESQL]`), so calling one by name does not hide its text; [`procedure_name`] normalizes a
+procedure name the same way. A request is denied at its first denied statement, and a batch or RPC request that does
+not decode reaches the policy as `Statement::Unreadable`, for it to deny. Denying the text given to `sp_prepare`
+keeps its handle from existing, so `sp_execute` only runs text the policy allowed. What the text itself does
+(`EXEC`, dynamic SQL) is the policy's to judge.
+
 Responses go to the filter only when asked (`RelayOptions::filter_responses`, `TerminateConfig::filter_responses`):
 they are then buffered whole, up to `max_message_len`. Otherwise they stream through packet by packet.
 
@@ -55,7 +69,8 @@ the client must trust the proxy's certificate.
 ## Tests
 
 `tests/proxy.rs` runs `ironsql-tokio` clients through both proxies to `ironsql-server`: filters that rewrite SQL
-text, rename procedures, deny statements and rewrite login fields; the visibility rules above for each encryption
+text, rename procedures, deny statements and rewrite login fields; a statement policy over batches, parameterized
+queries, prepared statements and system procedures called by name; the visibility rules above for each encryption
 mode; credential injection with a client that logs in with the proxy's own credentials.
 
 [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/

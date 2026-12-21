@@ -508,3 +508,105 @@ async fn forward_all_is_transparent() {
     let long = format!("SELECT '{}'", "y".repeat(50_000));
     assert_eq!(scalar(&mut client, &long).await, long);
 }
+
+/// A statement policy denies what it should however the client sends it: as a batch, a parameterized query
+/// (`sp_executesql`), a prepared statement (`sp_prepexec`, then `sp_execute` of an allowed one) or by naming a
+/// system procedure; the rest goes through.
+#[tokio::test]
+async fn statement_policy_sees_batches_rpcs_and_prepared_statements() {
+    use ironsql_proxy::{Decision, Statement, StatementFilter, procedure_name};
+
+    let server = server(Echo::default()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = Log::default();
+    let shared = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let seen = Arc::clone(&shared);
+            let filter = StatementFilter::new(move |statement: &Statement<'_>| {
+                seen.lock().unwrap().push(format!("{statement:?}"));
+                let deny = match statement {
+                    Statement::Sql { text, .. } | Statement::Prepare { text, .. } => text.contains("secret"),
+                    Statement::Procedure { name } => procedure_name(name) == "xp_cmdshell",
+                    Statement::Unreadable { .. } => true,
+                    Statement::ExecutePrepared { .. } | Statement::Housekeeping(_) => false,
+                };
+                if deny {
+                    Decision::Deny(denied())
+                } else {
+                    Decision::Allow
+                }
+            });
+            let upstream = server.local_addr();
+            tokio::spawn(async move {
+                let host = upstream.ip().to_string();
+                let _ = ironsql_proxy::relay(client, &host, upstream.port(), RelayOptions::default(), filter).await;
+            });
+        }
+    });
+    let proxy = format!("127.0.0.1,{}", address.port());
+    let mut client = Client::connect(client_config(
+        &proxy,
+        EncryptionMode::NotSupported,
+        SERVER_USER,
+        SERVER_PASSWORD,
+    ))
+    .await
+    .unwrap();
+
+    let denied = |error: ironsql_tokio::Error| assert_eq!(error.code(), Some(50001), "{error}");
+    assert_eq!(scalar(&mut client, "SELECT 1").await, "SELECT 1");
+    denied(client.execute("SELECT * FROM secret", &[]).await.unwrap_err());
+    denied(
+        client
+            .execute("SELECT * FROM secret WHERE id = @P1", &[&1i32])
+            .await
+            .unwrap_err(),
+    );
+
+    // Prepared: the denied text never gets a handle; the allowed one runs twice (prepexec, then execute).
+    let blocked = client.prepare("SELECT secret FROM t WHERE id = @P1");
+    denied(client.execute_prepared(&blocked, &[&1i32]).await.unwrap_err());
+    let allowed = client.prepare("SELECT name FROM t WHERE id = @P1");
+    for id in [1i32, 2] {
+        client.execute_prepared(&allowed, &[&id]).await.unwrap();
+    }
+
+    // sp_executesql called by its qualified name, and an extended procedure.
+    let mut call = RpcCall::new(RpcProc::Name("[master].[sys].[SP_EXECUTESQL]".into()));
+    call.params
+        .push(ironsql_proxy::pdu::rpc::RpcParam::new("", "SELECT secret"));
+    denied(client.rpc(call).await.unwrap().into_row().await.unwrap_err());
+    denied(
+        client
+            .rpc(RpcCall::new(RpcProc::Name("master..xp_cmdshell".into())))
+            .await
+            .unwrap()
+            .into_row()
+            .await
+            .unwrap_err(),
+    );
+    // The connection goes on.
+    assert_eq!(scalar(&mut client, "SELECT 2").await, "SELECT 2");
+    client.close().await.unwrap();
+
+    let seen = seen.lock().unwrap().clone();
+    let kinds: Vec<&str> = seen.iter().map(|s| s.split([' ', '(']).next().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "Sql",
+            "Sql",
+            "Sql",
+            "Sql",
+            "Sql",
+            "ExecutePrepared",
+            "Sql",
+            "Procedure",
+            "Sql"
+        ],
+        "{seen:?}"
+    );
+}

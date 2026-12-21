@@ -10,6 +10,7 @@ pub mod network;
 mod recovery;
 pub mod relay;
 pub mod sspi_auth;
+pub mod statement;
 #[cfg(windows)]
 mod system_sspi;
 
