@@ -4,7 +4,7 @@ use std::io;
 use ironsql_connector::ConnectorError;
 use ironsql_connector::column_encryption::ColumnEncryptionError;
 use ironsql_pdu::row::ValueError;
-use ironsql_pdu::token::ServerMessage;
+use ironsql_pdu::token::{RoutingInfo, ServerMessage};
 use ironsql_pdu::{DecodeError, EncodeError};
 
 pub type Result<T, E = Error> = core::result::Result<T, E>;
@@ -30,6 +30,10 @@ pub enum Error {
     Usage(String),
     /// Always Encrypted: a column encryption key could not be decrypted, a value did not authenticate, ...
     ColumnEncryption(ColumnEncryptionError),
+    /// The server routed the client to another server (Azure SQL redirection, read-only routing): log in there,
+    /// over a stream to that server, with [`Config::follow_routing`](ironsql_connector::Config::follow_routing).
+    /// [`Client::connect_following`](crate::Client::connect_following) does it.
+    Routed(RoutingInfo),
 }
 
 impl Error {
@@ -60,6 +64,11 @@ impl fmt::Display for Error {
             Self::Closed => f.write_str("connection closed"),
             Self::Usage(reason) => f.write_str(reason),
             Self::ColumnEncryption(e) => write!(f, "{e}"),
+            Self::Routed(routing) => write!(
+                f,
+                "the server routes the client to {}:{}, which needs a connection of its own",
+                routing.host, routing.port
+            ),
         }
     }
 }

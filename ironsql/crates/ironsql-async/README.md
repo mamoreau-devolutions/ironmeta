@@ -28,7 +28,10 @@ timeouts. It builds for `wasm32-unknown-unknown`.
 - **Prepared statements** ([`Statement`]: `sp_prepexec` on first use, then `sp_execute` by handle) and savepoints
   (`save_transaction`, `rollback_to`).
 
-Not here (see `ironsql-tokio`): MARS, connection pooling and resiliency,
-routing, TLS channel binding, timeouts (wrap calls in the caller's, and cancel the stream when one fires).
+- **Routing** (Azure SQL redirection, read-only and Enhanced Routing): `connect` reports it as `Error::Routed`
+  with the target; `Client::connect_following` follows it, opening each stream with a closure the caller gives.
+
+Not here (see `ironsql-tokio`): MARS, connection pooling and resiliency, TLS channel binding, timeouts (wrap calls
+in the caller's, and cancel the stream when one fires).
 
 [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/

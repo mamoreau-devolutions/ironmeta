@@ -11,6 +11,7 @@ use ironsql_async::{
     NegotiatedEncryption, QueryItem, Results, RustlsConnector, SqlValue, SspiPackage, Statement, ToSql,
 };
 use js_sys::{Array, Object, Reflect};
+use wasm_bindgen::JsCast as _;
 use wasm_bindgen::prelude::*;
 
 use crate::network::FetchNetworkClient;
@@ -158,6 +159,10 @@ impl SqlSession {
     /// WebSocket decides where the bytes go. Windows authentication (`Authentication=Ntlm`, `Kerberos` or
     /// `Negotiate`, with `User Id=DOMAIN\user;Password=...`) uses NTLM, or Kerberos through `KDC
     /// Proxy=https://gateway/jet/KdcProxy/{token}`, reached with `fetch`.
+    ///
+    /// A server that routes the client elsewhere (Azure SQL redirection, read-only routing) rejects with an error
+    /// whose `routing` is `{ host, port, database }`: open a gateway session to that server and connect again
+    /// with `Server=host,port` (and `Database`, when set).
     pub async fn connect(url: String, connection_string: String, options: SqlOptions) -> Result<SqlSession, JsValue> {
         let config = Config::from_connection_string(&connection_string).map_err(js_error)?;
         check(&config)?;
@@ -177,7 +182,7 @@ impl SqlSession {
         let socket = Socket(Some(WebSocket::open(&url).map_err(js_error)?));
         let client = Client::connect(socket, config, connect_options)
             .await
-            .map_err(js_error)?;
+            .map_err(connect_error)?;
         let shared = Shared::default();
         *shared.client.borrow_mut() = Some(client);
         Ok(Self {
@@ -576,6 +581,24 @@ async fn finish(mut socket: WebSocket) {
             break;
         }
     }
+}
+
+/// A login error; a routing redirection carries `routing: { host, port, database }`, the server to log in to with
+/// a WebSocket of its own.
+fn connect_error(error: ironsql_async::Error) -> JsValue {
+    let js = js_error(&error);
+    if let ironsql_async::Error::Routed(routing) = &error {
+        let target = Object::new();
+        set(&target, "host", &JsValue::from_str(&routing.host));
+        set(&target, "port", &JsValue::from(routing.port));
+        set(
+            &target,
+            "database",
+            &routing.database.as_deref().map_or(JsValue::NULL, JsValue::from_str),
+        );
+        set(&js.clone().unchecked_into(), "routing", &target);
+    }
+    js
 }
 
 fn set(object: &Object, key: &str, value: &JsValue) {

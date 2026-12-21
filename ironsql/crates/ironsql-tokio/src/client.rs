@@ -861,12 +861,7 @@ where
             return Err(Error::Protocol(String::from("too many routing redirections")));
         }
         tracing::debug!(host = %routing.host, port = routing.port, "routed by the server");
-        config.host.clone_from(&routing.host);
-        config.port = Some(routing.port);
-        config.instance = None;
-        if let Some(database) = routing.database.as_ref().filter(|d| !d.is_empty()) {
-            config.database = Some(database.clone());
-        }
+        config.follow_routing(routing);
     }
 }
 

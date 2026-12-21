@@ -194,6 +194,33 @@ async fn through_jet_fwd_tcp() {
     }
 }
 
+/// A server that routes the login elsewhere rejects with the target, and the page connects there with a
+/// WebSocket of its own.
+#[wasm_bindgen_test]
+async fn routing() {
+    let (Some(routed), Some(url)) = (env("IRONSQL_WEB_TEST_ROUTED"), env("IRONSQL_WEB_TEST_TCP")) else {
+        return;
+    };
+    let connection_string = format!("Server=localhost;{LOGIN};Encrypt=NotSupported");
+    let error = match SqlSession::connect(routed, connection_string, SqlOptions::new()).await {
+        Ok(_) => panic!("routed login accepted"),
+        Err(error) => error,
+    };
+    let routing = get(&error, "routing");
+    assert_eq!(get(&routing, "host").as_string().as_deref(), Some("localhost"));
+    let port = get(&routing, "port").as_f64().unwrap();
+    assert_eq!(get(&routing, "database").as_string().as_deref(), Some("sales"));
+
+    // The stand-in's `/jet/fwd/tcp` leads to the server routed to.
+    let connection_string = format!("Server=localhost,{port};Database=sales;{LOGIN};Encrypt=NotSupported");
+    let mut session = SqlSession::connect(url, connection_string, SqlOptions::new())
+        .await
+        .expect("login where routed");
+    let results = session.query("SELECT 1".to_owned(), None).await.unwrap();
+    assert_eq!(scalar(&results).as_string().as_deref(), Some("SELECT 1"));
+    session.close().await.unwrap();
+}
+
 /// `/jet/fwd/tls`: the gateway runs TLS (TDS 8.0) and the page sends TDS on the WebSocket.
 #[wasm_bindgen_test]
 async fn through_jet_fwd_tls() {

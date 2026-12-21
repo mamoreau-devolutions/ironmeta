@@ -22,6 +22,10 @@ await stream.cancel(); // when the user stops it: the server stops, and the sess
 await session.close();
 ```
 
+A server that routes the login elsewhere (Azure SQL redirection, read-only routing) makes `connect` reject with an
+error whose `routing` is `{ host, port, database }`: the page opens a gateway session to that server and connects
+again with `Server=host,port` (and `Database`).
+
 `session.prepare(sql)` returns a statement that `session.queryPrepared(statement, params)` prepares on its first run
 and then runs by handle; `session.unprepare(statement)` releases it. `saveTransaction(name)` and `rollbackTo(name)`
 set and roll back to savepoints.

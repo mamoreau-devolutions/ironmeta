@@ -5,6 +5,7 @@ use core::str::FromStr;
 use core::time::Duration;
 
 use ironsql_pdu::login7::AdalWorkflow;
+use ironsql_pdu::token::RoutingInfo;
 
 use crate::column_encryption::ColumnEncryption;
 use crate::{ConnectorError, ConnectorResult};
@@ -321,6 +322,17 @@ fn default_workstation_id() -> String {
 }
 
 impl Config {
+    /// Points the configuration at the server a routing ENVCHANGE names: its host and port, and its database with
+    /// Enhanced Routing. The TLS server name and SPN follow the new host.
+    pub fn follow_routing(&mut self, routing: &RoutingInfo) {
+        self.host.clone_from(&routing.host);
+        self.port = Some(routing.port);
+        self.instance = None;
+        if let Some(database) = routing.database.as_ref().filter(|d| !d.is_empty()) {
+            self.database = Some(database.clone());
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

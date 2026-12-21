@@ -10,6 +10,9 @@
 //! The test server takes the SQL login `sa` / `Passw0rd`, offers TLS (a self-signed certificate) inside PRELOGIN
 //! and TDS 8.0, and answers every batch with its text, `SELECT @P1` with its parameter.
 //!
+//! A third route (`IRONSQL_WEB_TEST_ROUTED`) leads to a server that routes every login to the test server, with
+//! the database `sales` (Enhanced Routing).
+//!
 //! `/jet/fwd/tcp` copies the bytes to the server as they are. `/jet/fwd/tls` runs TLS (TDS 8.0, ALPN `tds/8.0`,
 //! the certificate not checked) to the server and gives the client the plaintext, as the gateway does. Over a
 //! WebSocket, messages carry bytes whose boundaries mean nothing: the stand-in cuts what it sends in small ones.
@@ -122,6 +125,17 @@ async fn main() {
         .spawn()
         .unwrap();
     let gateway = start_gateway(server.local_addr().to_string()).await;
+    let router = Server::bind(
+        "127.0.0.1:0",
+        ServerConfig::default(),
+        Router(server.local_addr().port()),
+    )
+    .await
+    .unwrap()
+    .spawn()
+    .unwrap();
+    let routed = start_gateway(router.local_addr().to_string()).await;
+    println!("IRONSQL_WEB_TEST_ROUTED=ws://{routed}/jet/fwd/tcp/00000000-0000-0000-0000-000000000003?token=test");
     println!("IRONSQL_WEB_TEST_TCP=ws://{gateway}/jet/fwd/tcp/00000000-0000-0000-0000-000000000001?token=test");
     println!("IRONSQL_WEB_TEST_TLS=ws://{gateway}/jet/fwd/tls/00000000-0000-0000-0000-000000000001?token=test");
     if let Some(target) = std::env::args().nth(1) {
@@ -129,6 +143,24 @@ async fn main() {
         println!("IRONSQL_WEB_TEST_LIVE_TCP=ws://{live}/jet/fwd/tcp/00000000-0000-0000-0000-000000000002?token=test");
     }
     tokio::time::sleep(Duration::from_secs(600)).await;
+}
+
+/// Routes every login to the test server, on `localhost` at this port, and the database `sales`.
+#[derive(Clone)]
+struct Router(u16);
+
+impl Handler for Router {
+    fn login(&self, _request: &LoginRequest) -> LoginDecision {
+        LoginDecision::Route(ironsql_server::pdu::token::RoutingInfo {
+            host: String::from("localhost"),
+            port: self.0,
+            database: Some(String::from("sales")),
+        })
+    }
+
+    async fn query(&self, _session: &mut Session, _query: Query) -> Vec<Reply> {
+        Vec::new()
+    }
 }
 
 async fn start_gateway(target: String) -> std::net::SocketAddr {

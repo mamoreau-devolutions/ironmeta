@@ -10,11 +10,11 @@ use ironsql_async::{
     Client, Config, ConnectOptions, Credentials, EncryptionMode, Error, IsolationLevel, NegotiatedEncryption, RpcCall,
     RpcParam, RpcProc, RustlsConnector, SqlValue, TlsConnector as _, TlsOptions,
 };
-use ironsql_server::pdu::token::{ColumnFlags, ColumnMetadata};
+use ironsql_server::pdu::token::{ColumnFlags, ColumnMetadata, RoutingInfo};
 use ironsql_server::pdu::types::param_type_info;
 use ironsql_server::{
-    AcceptorConfig, BulkLoad, Handler, Procedure, Query, Reply, Server, ServerConfig, ServerEncryption, ServerHandle,
-    ServerTlsConfig, Session,
+    AcceptorConfig, BulkLoad, Handler, LoginDecision, LoginRequest, Procedure, Query, Reply, Server, ServerConfig,
+    ServerEncryption, ServerHandle, ServerTlsConfig, Session,
 };
 use picky::hash::HashAlgorithm;
 use picky::key::{EcCurve, PrivateKey};
@@ -747,4 +747,95 @@ async fn prepared_statements_and_savepoints() {
     client.commit().await.unwrap();
     assert_eq!(client.transaction_descriptor(), 0);
     client.close().await.unwrap();
+}
+
+/// Routes every login to `port` (and `database`, for Enhanced Routing).
+#[derive(Clone)]
+struct Router {
+    port: u16,
+    database: Option<String>,
+}
+
+impl Handler for Router {
+    fn login(&self, _request: &LoginRequest) -> LoginDecision {
+        LoginDecision::Route(RoutingInfo {
+            host: String::from("127.0.0.1"),
+            port: self.port,
+            database: self.database.clone(),
+        })
+    }
+
+    async fn query(&self, _session: &mut Session, _query: Query) -> Vec<Reply> {
+        vec![Reply::error(50000, "routed servers answer nothing")]
+    }
+}
+
+async fn router(port: u16, database: Option<&str>) -> ServerHandle {
+    let handler = Router {
+        port,
+        database: database.map(str::to_owned),
+    };
+    Server::bind("127.0.0.1:0", ServerConfig::default(), handler)
+        .await
+        .unwrap()
+        .spawn()
+        .unwrap()
+}
+
+/// A routing redirection is an error carrying the target with `connect`; `connect_following` opens a stream to
+/// the target and logs in there, and gives up on a server that routes in circles.
+#[tokio::test]
+async fn routing() {
+    let target = server(ServerEncryption::NotSupported, None).await;
+    let gateway = router(target.local_addr().port(), None).await;
+    let config = || config(&address(&gateway), EncryptionMode::NotSupported);
+
+    match connect(&gateway, config(), None).await {
+        Err(Error::Routed(routing)) => assert_eq!(routing.port, target.local_addr().port()),
+        other => panic!("{other:?}"),
+    }
+
+    let mut opened = Vec::new();
+    let mut client = Client::connect_following(config(), ConnectOptions::default(), |config: &Config| {
+        opened.push(config.port.unwrap());
+        let address = format!("{}:{}", config.host, config.port.unwrap());
+        async move { Ok(TcpStream::connect(address).await?.compat()) }
+    })
+    .await
+    .unwrap();
+    assert_eq!(opened, [gateway.local_addr().port(), target.local_addr().port()]);
+    assert_eq!(scalar(&mut client, "routed").await, "routed");
+    client.close().await.unwrap();
+
+    // Enhanced Routing also names the database.
+    let to_sales = router(target.local_addr().port(), Some("sales")).await;
+    let mut seen = None;
+    let client = Client::connect_following(config_for(&to_sales), ConnectOptions::default(), |config: &Config| {
+        seen = config.database.clone();
+        let address = format!("{}:{}", config.host, config.port.unwrap());
+        async move { Ok(TcpStream::connect(address).await?.compat()) }
+    })
+    .await
+    .unwrap();
+    assert_eq!(seen.as_deref(), Some("sales"));
+    client.close().await.unwrap();
+
+    // A server routing to itself is given up on.
+    let looping = router(0, None).await;
+    let port = looping.local_addr().port();
+    let error = Client::connect_following(
+        config_for(&looping),
+        ConnectOptions::default(),
+        |_: &Config| async move { Ok(TcpStream::connect(("127.0.0.1", port)).await?.compat()) },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, Error::Protocol(reason) if reason.contains("redirections")),
+        "{error}"
+    );
+}
+
+fn config_for(handle: &ServerHandle) -> Config {
+    config(&address(handle), EncryptionMode::NotSupported)
 }

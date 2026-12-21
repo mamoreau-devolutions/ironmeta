@@ -144,7 +144,8 @@ impl core::fmt::Debug for Client {
 
 impl Client {
     /// Logs in over `stream`, which the caller connected to the server (or to a gateway that forwards to it).
-    /// `config.host` and `config.port` name the server for TLS and SPNs. Routing is not followed: it is an error.
+    /// `config.host` and `config.port` name the server for TLS and SPNs. Routing is not followed: it is
+    /// [`Error::Routed`] (see [`Client::connect_following`]).
     pub async fn connect<S: Stream + 'static>(stream: S, config: Config, options: ConnectOptions<'_>) -> Result<Self> {
         let port = config.port.unwrap_or(DEFAULT_PORT);
         let tls_options = TlsOptions {
@@ -216,11 +217,9 @@ impl Client {
                 }
             }
         };
-        if let Some(routing) = &info.routing {
-            return Err(Error::Protocol(format!(
-                "the server routes the client to {}:{}, which needs a connection of its own",
-                routing.host, routing.port
-            )));
+        if let Some(routing) = info.routing {
+            let _ = io.transport.close().await;
+            return Err(Error::Routed(routing));
         }
         io.packet_size = usize::try_from(info.packet_size).unwrap_or(io.packet_size);
         let mut decoder = TokenDecoder::new(info.tds_version());
@@ -242,6 +241,35 @@ impl Client {
             next_prepare: None,
             pending_prepare: None,
         })
+    }
+
+    /// Connects with `open`, which opens a stream to the server `config` names (its host and port), and follows the
+    /// server's routing redirections, up to `config.max_redirections`: each opens a stream to the server routed to.
+    /// Through a gateway, `open` gets the gateway's route to that server.
+    pub async fn connect_following<S, F, Fut>(
+        mut config: Config,
+        options: ConnectOptions<'_>,
+        mut open: F,
+    ) -> Result<Self>
+    where
+        S: Stream + 'static,
+        F: FnMut(&Config) -> Fut,
+        Fut: Future<Output = Result<S>>,
+    {
+        let mut redirections = 0u8;
+        loop {
+            let stream = open(&config).await?;
+            match Self::connect(stream, config.clone(), options).await {
+                Err(Error::Routed(routing)) => {
+                    redirections += 1;
+                    if redirections > config.max_redirections {
+                        return Err(Error::Protocol(String::from("too many routing redirections")));
+                    }
+                    config.follow_routing(&routing);
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Login information: server version, negotiated encryption, packet size, features.
