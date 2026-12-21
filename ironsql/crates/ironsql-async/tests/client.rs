@@ -35,6 +35,29 @@ impl Handler for Echo {
             "PRINT" => vec![Reply::info(0, "hello"), Reply::scalar("n", 1i32)],
             "FAIL" => vec![Reply::error(50000, "it failed")],
             "TRAN" => vec![Reply::scalar("transaction", i64::from(session.transaction().is_some()))],
+            "BIG" => vec![Reply::rows(
+                &["n", "pad"],
+                (0..50_000i32)
+                    .map(|n| vec![SqlValue::Int(n), SqlValue::String("x".repeat(50))])
+                    .collect(),
+            )],
+            // Rows, then an error: the rows come first, the error at the end.
+            "PARTIAL" => vec![
+                Reply::rows(&["n"], vec![vec![SqlValue::Int(1)], vec![SqlValue::Int(2)]]),
+                Reply::error(1205, "deadlock victim"),
+            ],
+            // A row, then a long wait the client cancels.
+            "SLOW" => vec![
+                Reply::scalar("first", 1i32),
+                Reply::Delay(std::time::Duration::from_secs(60)),
+                Reply::scalar("late", 2i32),
+            ],
+            // A transaction begins after a large result: a dropped stream still sees it.
+            "BIG THEN BEGIN" => vec![
+                Reply::rows(&["n"], (0..20_000i32).map(|n| vec![SqlValue::Int(n)]).collect()),
+                session.begin_transaction(),
+                Reply::Done,
+            ],
             sql => vec![Reply::scalar("sql", sql.to_owned())],
         }
     }
@@ -468,4 +491,73 @@ async fn encrypted_output_parameter() {
     let ssn = results.output.iter().find(|p| p.name == "@P1").unwrap();
     assert_eq!(ssn.value, SqlValue::String(String::from("987-65-4321")));
     assert!(ssn.crypto.is_none());
+}
+
+/// A large result read as it arrives; a stream dropped half-read, whose session changes still count; rows before an
+/// error; a cancelled request; and the connection goes on after each.
+#[tokio::test]
+async fn streaming_and_cancellation() {
+    use ironsql_async::QueryItem;
+
+    let handle = server(ServerEncryption::NotSupported, None).await;
+    let mut client = connect(&handle, config(&address(&handle), EncryptionMode::NotSupported), None)
+        .await
+        .unwrap();
+
+    let mut stream = client.simple_query_stream("BIG").await.unwrap();
+    let mut rows = 0;
+    let mut items = Vec::new();
+    while let Some(item) = stream.next().await.unwrap() {
+        match item {
+            QueryItem::Row(row) => {
+                assert_eq!(row.get::<i32>(0).unwrap(), rows);
+                rows += 1;
+            }
+            other => items.push(format!("{other:?}").split(['(', ' ']).next().unwrap().to_owned()),
+        }
+    }
+    assert_eq!(rows, 50_000);
+    assert_eq!(items, ["Metadata", "Done"]);
+
+    // Dropped after one row: the rest is read before the next request, transaction included.
+    let mut stream = client.simple_query_stream("BIG THEN BEGIN").await.unwrap();
+    assert_eq!(stream.next_row().await.unwrap().unwrap().get::<i32>(0).unwrap(), 0);
+    drop(stream);
+    let row = client.simple_query("TRAN").await.unwrap().into_row().unwrap();
+    assert_eq!(row.get::<i64>(0).unwrap(), 1);
+    assert_ne!(client.transaction_descriptor(), 0);
+    client.rollback().await.unwrap();
+
+    // The rows that came before an error, then the error.
+    let mut stream = client.simple_query_stream("PARTIAL").await.unwrap();
+    assert_eq!(stream.next_row().await.unwrap().unwrap().get::<i32>(0).unwrap(), 1);
+    assert_eq!(stream.next_row().await.unwrap().unwrap().get::<i32>(0).unwrap(), 2);
+    let error = loop {
+        match stream.next().await {
+            Ok(Some(QueryItem::Row(row))) => panic!("{row:?}"),
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("no error"),
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        matches!(&error, Error::Server(message) if message.number == 1205),
+        "{error}"
+    );
+    assert!(matches!(client.simple_query("PARTIAL").await, Err(Error::Server(_))));
+
+    // Cancelled while the server waits; the server stops at once.
+    let started = std::time::Instant::now();
+    let mut stream = client.query_stream("SLOW", &[]).await.unwrap();
+    assert_eq!(stream.next_row().await.unwrap().unwrap().get::<i32>(0).unwrap(), 1);
+    stream.cancel().await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(scalar(&mut client, "after").await, "after");
+
+    // Cancelling a stream that already ended needs no attention.
+    let mut stream = client.simple_query_stream("done").await.unwrap();
+    while stream.next().await.unwrap().is_some() {}
+    stream.cancel().await.unwrap();
+    assert_eq!(scalar(&mut client, "again").await, "again");
+    client.close().await.unwrap();
 }

@@ -104,6 +104,20 @@ pub struct Client {
     notification: Option<QueryNotification>,
     /// What `sp_describe_parameter_encryption` said about the parameters of the next request.
     parameter_encryption: Option<ParameterEncryption>,
+    /// The response being read.
+    reader: Reader,
+}
+
+/// The response being read: received bytes not decoded yet.
+#[derive(Debug, Default)]
+struct Reader {
+    buf: Vec<u8>,
+    pos: usize,
+    /// The last packet of the response was read.
+    eom: bool,
+    /// A response is being read (a stream was dropped before its end, say): it is read to its end before the next
+    /// request.
+    active: bool,
 }
 
 impl core::fmt::Debug for Client {
@@ -209,6 +223,7 @@ impl Client {
             transaction: 0,
             notification: None,
             parameter_encryption: None,
+            reader: Reader::default(),
         })
     }
 
@@ -238,11 +253,37 @@ impl Client {
 
     /// Runs a batch without parameters, which may hold several statements and return several result sets.
     pub async fn simple_query(&mut self, sql: &str) -> Result<Results> {
+        self.simple_query_stream(sql).await?.into_results().await
+    }
+
+    /// Like [`Client::simple_query`], but the response is read as it arrives: see [`QueryStream`].
+    pub async fn simple_query_stream(&mut self, sql: &str) -> Result<QueryStream<'_>> {
+        self.finish_response().await?;
         let payload = encode_vec(&SqlBatch {
             headers: self.request_headers(),
             sql: sql.into(),
         })?;
-        self.request(PacketType::SqlBatch, &payload).await
+        self.start(PacketType::SqlBatch, &payload).await
+    }
+
+    /// Like [`Client::query`], but the response is read as it arrives: see [`QueryStream`].
+    pub async fn query_stream(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryStream<'_>> {
+        if params.is_empty() {
+            return self.simple_query_stream(sql).await;
+        }
+        let mut call = sp_executesql(sql, params);
+        self.encrypt_parameters(&mut call).await?;
+        self.rpc_stream(call).await
+    }
+
+    /// Like [`Client::rpc`], but the response is read as it arrives: see [`QueryStream`].
+    pub async fn rpc_stream(&mut self, call: RpcCall<'_>) -> Result<QueryStream<'_>> {
+        self.finish_response().await?;
+        let payload = encode_vec(&RpcRequest {
+            headers: self.request_headers(),
+            calls: vec![call],
+        })?;
+        self.start(PacketType::Rpc, &payload).await
     }
 
     /// Runs a query; parameters are referenced as `@P1`, `@P2`, ... and sent with `sp_executesql`.
@@ -292,11 +333,7 @@ impl Client {
 
     /// Calls a stored procedure (or a system procedure by id).
     pub async fn rpc(&mut self, call: RpcCall<'_>) -> Result<Results> {
-        let payload = encode_vec(&RpcRequest {
-            headers: self.request_headers(),
-            calls: vec![call],
-        })?;
-        self.request(PacketType::Rpc, &payload).await
+        self.rpc_stream(call).await?.into_results().await
     }
 
     pub async fn begin_transaction(&mut self, isolation_level: IsolationLevel) -> Result<()> {
@@ -324,11 +361,16 @@ impl Client {
     }
 
     async fn transaction_request(&mut self, request: TmRequest) -> Result<()> {
+        self.finish_response().await?;
         let payload = encode_vec(&TransactionManagerRequest {
             headers: self.headers(),
             request,
         })?;
-        self.request(PacketType::TransactionManager, &payload).await.map(|_| ())
+        self.start(PacketType::TransactionManager, &payload)
+            .await?
+            .into_results()
+            .await
+            .map(|_| ())
     }
 
     /// Closes the connection.
@@ -356,111 +398,221 @@ impl Client {
         }
     }
 
-    /// Sends a request and reads its whole response.
-    async fn request(&mut self, ty: PacketType, payload: &[u8]) -> Result<Results> {
+    /// Sends a request; its response is read through the returned stream.
+    async fn start(&mut self, ty: PacketType, payload: &[u8]) -> Result<QueryStream<'_>> {
         let plan = self.parameter_encryption.take();
         self.io.send(ty, payload, PacketStatus::empty()).await?;
-        let mut results = Results::default();
-        let mut error = None;
-        let mut current: Option<ResultSet> = None;
-        let mut buf = Vec::new();
-        let mut pos = 0;
-        let mut eom = false;
-        loop {
-            if pos < buf.len() {
-                let mut cursor = ReadCursor::new(&buf[pos..]);
-                match self.decoder.decode(&mut cursor) {
-                    Ok(token) => {
-                        pos += cursor.pos();
-                        self.on_token(token, &mut results, &mut current, &mut error);
-                        continue;
-                    }
-                    Err(e) if e.is_incomplete() && !eom => {}
-                    Err(e) => return Err(e.into()),
-                }
-            } else if eom {
-                break;
-            }
-            if pos > 0 {
-                buf.drain(..pos);
-                pos = 0;
-            }
-            eom = self.io.read_packet(&mut buf).await?.is_end_of_message();
-        }
-        if let Some(set) = current.take() {
-            results.result_sets.push(set);
-        }
-        if let Some(error) = error {
-            return Err(Error::Server(error));
-        }
-        if let Some(encryption) = &self.config.column_encryption {
-            for value in &mut results.output {
-                encryption.decrypt_return_value(value, plan.as_ref())?;
-            }
-            for set in &mut results.result_sets {
-                let columns = plaintext_columns(&set.columns);
-                if Arc::ptr_eq(&columns, &set.columns) {
-                    continue;
-                }
-                for row in &mut set.rows {
-                    let mut values = core::mem::replace(row, Row::new(Arc::clone(&columns), Vec::new())).into_values();
-                    encryption.decrypt_row(&columns, &mut values)?;
-                    *row = Row::new(Arc::clone(&columns), values);
-                }
-                set.columns = columns;
-            }
-        }
-        Ok(results)
+        self.reader = Reader {
+            active: true,
+            ..Reader::default()
+        };
+        Ok(QueryStream {
+            client: self,
+            plan,
+            columns: None,
+            error: None,
+        })
     }
 
-    fn on_token(
-        &mut self,
-        token: Token,
-        results: &mut Results,
-        current: &mut Option<ResultSet>,
-        error: &mut Option<ServerMessage>,
-    ) {
-        match token {
-            Token::ColMetaData(columns) => {
-                if let Some(set) = current.take() {
-                    results.result_sets.push(set);
-                }
-                *current = Some(ResultSet {
-                    columns,
-                    rows: Vec::new(),
-                });
+    /// The next token of the response being read; `None` at its end.
+    async fn next_token(&mut self) -> Result<Option<Token>> {
+        loop {
+            let reader = &mut self.reader;
+            if !reader.active {
+                return Ok(None);
             }
-            Token::Row(values) => {
-                if let Some(set) = current.as_mut() {
-                    set.rows.push(Row::new(Arc::clone(&set.columns), values));
+            if reader.pos < reader.buf.len() {
+                let mut cursor = ReadCursor::new(&reader.buf[reader.pos..]);
+                match self.decoder.decode(&mut cursor) {
+                    Ok(token) => {
+                        reader.pos += cursor.pos();
+                        self.track(&token);
+                        return Ok(Some(token));
+                    }
+                    Err(e) if e.is_incomplete() && !reader.eom => {}
+                    Err(e) => {
+                        reader.active = false;
+                        return Err(e.into());
+                    }
+                }
+            } else if reader.eom {
+                reader.active = false;
+                return Ok(None);
+            }
+            if reader.pos > 0 {
+                reader.buf.drain(..reader.pos);
+                reader.pos = 0;
+            }
+            let header = self.io.read_packet(&mut self.reader.buf).await?;
+            self.reader.eom = header.is_end_of_message();
+        }
+    }
+
+    /// Reads the rest of a response a dropped stream left (its session changes still count).
+    async fn finish_response(&mut self) -> Result<()> {
+        while self.next_token().await?.is_some() {}
+        Ok(())
+    }
+
+    /// Cancels the request being answered ([MS-TDS] 2.2.1.7, attention): the server stops, and its response ends
+    /// with an acknowledgement, which is read here with what came before it.
+    async fn cancel_response(&mut self) -> Result<()> {
+        if !self.reader.active {
+            return Ok(());
+        }
+        self.io.send(PacketType::Attention, &[], PacketStatus::empty()).await?;
+        // The acknowledgement may come in a message of its own after the end of the response.
+        loop {
+            while let Some(token) = self.next_token().await? {
+                if let Token::Done(done) = token
+                    && done.status.contains(DoneStatus::ATTN)
+                {
+                    self.reader.active = false;
+                    return Ok(());
                 }
             }
-            Token::Done(done) | Token::DoneProc(done) | Token::DoneInProc(done) => {
-                if done.status.contains(DoneStatus::COUNT) {
-                    results.row_counts.push(done.row_count);
-                }
-            }
-            Token::Error(message) => {
-                if error.is_none() {
-                    *error = Some(message);
-                }
-            }
-            Token::Info(message) => results.messages.push(message),
-            Token::ReturnStatus(status) => results.return_status = Some(status),
-            Token::ReturnValue(value) => results.output.push(*value),
-            Token::EnvChange(change) => match change {
-                EnvChange::BeginTransaction(descriptor) => self.transaction = descriptor,
+            self.reader = Reader {
+                active: true,
+                ..Reader::default()
+            };
+        }
+    }
+
+    /// Session changes a token announces.
+    fn track(&mut self, token: &Token) {
+        if let Token::EnvChange(change) = token {
+            match change {
+                EnvChange::BeginTransaction(descriptor) => self.transaction = *descriptor,
                 EnvChange::CommitTransaction(_)
                 | EnvChange::RollbackTransaction(_)
                 | EnvChange::TransactionEnded(_)
                 | EnvChange::DefectTransaction(_) => self.transaction = 0,
-                EnvChange::Database { new, .. } => self.database = Some(new),
+                EnvChange::Database { new, .. } => self.database = Some(new.clone()),
                 EnvChange::PacketSize { new, .. } => {
-                    self.io.packet_size = usize::try_from(new).unwrap_or(self.io.packet_size);
+                    self.io.packet_size = usize::try_from(*new).unwrap_or(self.io.packet_size);
                 }
                 _ => {}
-            },
-            _ => {}
+            }
         }
+    }
+}
+
+/// One part of a response, as it arrives.
+#[derive(Debug, Clone)]
+pub enum QueryItem {
+    /// The columns of the result set that starts.
+    Metadata(Arc<[ColumnMetadata]>),
+    Row(Row),
+    /// The end of a statement, with the number of rows it affected when the server reports one.
+    Done(Option<u64>),
+    /// An informational message (PRINT, warnings).
+    Message(ServerMessage),
+    /// The return status of a procedure.
+    ReturnStatus(i32),
+    /// An output parameter.
+    Output(Box<ReturnValue>),
+}
+
+/// The response to a request, read as it arrives: large results need not be held in memory, and a request can be
+/// cancelled. Dropping the stream before its end is fine: the rest of the response is read (and discarded) before
+/// the next request, without a timer, so cancel a request that should not run to its end.
+///
+/// The first error the server reported is returned once the response is over, after what came with it.
+#[derive(Debug)]
+pub struct QueryStream<'a> {
+    client: &'a mut Client,
+    /// What `sp_describe_parameter_encryption` said, to decrypt output parameters.
+    plan: Option<ParameterEncryption>,
+    /// The columns of the current result set, decrypted when they are encrypted (Always Encrypted).
+    columns: Option<Arc<[ColumnMetadata]>>,
+    error: Option<ServerMessage>,
+}
+
+impl QueryStream<'_> {
+    /// The next item; `None` at the end of the response, or the first server error then.
+    pub async fn next(&mut self) -> Result<Option<QueryItem>> {
+        while let Some(token) = self.client.next_token().await? {
+            let item = match token {
+                Token::ColMetaData(columns) => {
+                    let columns = plaintext_columns(&columns);
+                    self.columns = Some(Arc::clone(&columns));
+                    QueryItem::Metadata(columns)
+                }
+                Token::Row(mut values) => {
+                    let Some(columns) = &self.columns else { continue };
+                    if let Some(encryption) = &self.client.config.column_encryption {
+                        encryption.decrypt_row(columns, &mut values)?;
+                    }
+                    QueryItem::Row(Row::new(Arc::clone(columns), values))
+                }
+                Token::Done(done) | Token::DoneProc(done) | Token::DoneInProc(done) => {
+                    QueryItem::Done(done.status.contains(DoneStatus::COUNT).then_some(done.row_count))
+                }
+                Token::Error(message) => {
+                    if self.error.is_none() {
+                        self.error = Some(message);
+                    }
+                    continue;
+                }
+                Token::Info(message) => QueryItem::Message(message),
+                Token::ReturnStatus(status) => QueryItem::ReturnStatus(status),
+                Token::ReturnValue(mut value) => {
+                    if let Some(encryption) = &self.client.config.column_encryption {
+                        encryption.decrypt_return_value(&mut value, self.plan.as_ref())?;
+                    }
+                    QueryItem::Output(value)
+                }
+                _ => continue,
+            };
+            return Ok(Some(item));
+        }
+        match self.error.take() {
+            Some(error) => Err(Error::Server(error)),
+            None => Ok(None),
+        }
+    }
+
+    /// The next row of the current or a later result set, skipping the other items.
+    pub async fn next_row(&mut self) -> Result<Option<Row>> {
+        while let Some(item) = self.next().await? {
+            if let QueryItem::Row(row) = item {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reads the rest of the response into [`Results`].
+    pub async fn into_results(mut self) -> Result<Results> {
+        let mut results = Results::default();
+        let mut current: Option<ResultSet> = None;
+        while let Some(item) = self.next().await? {
+            match item {
+                QueryItem::Metadata(columns) => {
+                    results.result_sets.extend(current.take());
+                    current = Some(ResultSet {
+                        columns,
+                        rows: Vec::new(),
+                    });
+                }
+                QueryItem::Row(row) => {
+                    if let Some(set) = current.as_mut() {
+                        set.rows.push(row);
+                    }
+                }
+                QueryItem::Done(count) => results.row_counts.extend(count),
+                QueryItem::Message(message) => results.messages.push(message),
+                QueryItem::ReturnStatus(status) => results.return_status = Some(status),
+                QueryItem::Output(value) => results.output.push(*value),
+            }
+        }
+        results.result_sets.extend(current);
+        Ok(results)
+    }
+
+    /// Cancels the request (an attention): the server stops sending, and what it sent before is discarded. The
+    /// connection is ready for the next request.
+    pub async fn cancel(self) -> Result<()> {
+        self.client.cancel_response().await
     }
 }

@@ -15,9 +15,11 @@ timeouts. It builds for `wasm32-unknown-unknown`.
   after LOGIN7.
 - **Requests**: SQL batches, parameterized queries (`sp_executesql`), stored procedures with output parameters and
   return status, transactions. Responses are read to their end into [`Results`] (result sets of [`Row`]s, row
-  counts, messages).
+  counts, messages), or as they arrive through a [`QueryStream`] (`simple_query_stream`, `query_stream`,
+  `rpc_stream`): large results are not held in memory, a stream dropped before its end is read to its end before
+  the next request, and `QueryStream::cancel` sends an attention so the server stops.
 
 Not here (see `ironsql-tokio`): MARS, connection pooling and resiliency, bulk load, prepared statement handles,
-streaming of large results, cancellation, routing, TLS channel binding.
+routing, TLS channel binding, timeouts (wrap calls in the caller's, and cancel the stream when one fires).
 
 [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/

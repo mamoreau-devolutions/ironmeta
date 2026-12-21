@@ -6,7 +6,7 @@ mod framed;
 mod tls;
 mod transport;
 
-pub use client::{Client, ConnectOptions, ResultSet, Results};
+pub use client::{Client, ConnectOptions, QueryItem, QueryStream, ResultSet, Results};
 pub use error::{Error, Result};
 pub use framed::PreloginFramed;
 pub use ironsql_connector::network::{AsyncNetworkClient, LocalBoxFuture};
