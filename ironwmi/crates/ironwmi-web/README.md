@@ -56,9 +56,10 @@ in-process `/jet/fwd/tcp` stand-in (`ironwmi_server::JetForwarder`).
 
 `tests/node.rs` runs the WebAssembly build in Node.js 22 (its `WebSocket` is the browser's; a shim supplies the
 missing `CloseEvent`) through ironwmi-server's stand-ins for the gateway, `/jet/fwd/tcp` in front of the WinRM
-test server and `/jet/jmux` in front of the DCOM one. Both sessions query, get, call methods and read
-`Win32_Process`'s definition, which must be the same JavaScript object over both transports; WinRM also follows
-associations, DCOM lists classes.
+test server and `/jet/jmux` in front of the DCOM one. Both sessions query, get, call methods, read
+`Win32_Process`'s definition (which must be the same JavaScript object over both transports), create, change and
+delete an instance, and receive the creation event the stand-in's `Win32_Process.Create` raises; WinRM also
+follows associations, DCOM lists classes and runs the semisynchronous calls and a refresher.
 
 ```sh
 cargo run -p ironwmi-server --features dcom --example gateway_standin   # prints IRONWMI_WEB_TEST_...=...

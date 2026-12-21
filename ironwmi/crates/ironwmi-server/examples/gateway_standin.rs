@@ -8,7 +8,8 @@
 //! ```
 //!
 //! Both servers know the user `alice` (`s3cret!`, NTLM) and hold the same `root\cimv2`: `Win32_Process`
-//! (subclass of `CIM_Process`, with `GetOwner` and the static `Create`), two processes, services and their
+//! (subclass of `CIM_Process`, with `GetOwner` and the static `Create`, which raises an
+//! `__InstanceCreationEvent` of the process named by its `CommandLine`), two processes, services and their
 //! `Win32_DependentService` associations. The JMUX stand-in sends every channel to the host `dcomtest` to the
 //! DCOM server.
 
@@ -18,7 +19,10 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use ironwmi_server::wsman::{Instance, Reference, Value};
+use std::sync::{Arc, Mutex};
+
 use ironwmi_server::{JetForwarder, JmuxForwarder, Repository, ServerConfig, WinRmServer, WmiDcomServer};
+use tokio::sync::mpsc;
 
 const NAMESPACE: &str = "root\\cimv2";
 const TOKEN: &str = "test";
@@ -50,7 +54,8 @@ const WIN32_SERVICE: &str = r#"<CLASS NAME="Win32_Service">
 <PROPERTY NAME="State" TYPE="string"></PROPERTY>
 </CLASS>"#;
 
-fn repository() -> Repository {
+/// The repository; `Create` sends its creation events to `events`.
+fn repository(events: mpsc::UnboundedSender<Instance>) -> Repository {
     let mut repository = Repository::new();
     for class in [CIM_PROCESS, WIN32_PROCESS, WIN32_SERVICE] {
         repository.add_class(NAMESPACE, class).unwrap();
@@ -83,7 +88,14 @@ fn repository() -> Repository {
         NAMESPACE,
         "Win32_Process",
         "Create",
-        Box::new(|_, _| {
+        Box::new(move |_, input| {
+            let name = input.text("CommandLine").unwrap_or_default();
+            let process = Instance::new("Win32_Process", "")
+                .with("Handle", Value::Text("4242".into()))
+                .with("Name", Value::Text(name.into()))
+                .with("ProcessId", Value::Text("4242".into()));
+            let _ = events
+                .send(Instance::new("__InstanceCreationEvent", "").with("TargetInstance", Value::Instance(process)));
             Ok(vec![
                 ("ReturnValue".into(), Value::Text("0".into())),
                 ("ProcessId".into(), Value::Text("4242".into())),
@@ -110,15 +122,28 @@ fn repository() -> Repository {
     repository
 }
 
+/// Raises the events the method handlers send, in the server's repository.
+fn raise_events(repository: Arc<Mutex<Repository>>, mut events: mpsc::UnboundedReceiver<Instance>) {
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            repository.lock().unwrap().raise_event(NAMESPACE, event);
+        }
+    });
+}
+
 #[tokio::main]
 async fn main() {
     let seconds = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(600);
     let config = || ServerConfig::with_user("alice", "s3cret!");
-    let winrm = WinRmServer::start(config(), repository()).await.unwrap();
+    let (winrm_events, winrm_raised) = mpsc::unbounded_channel();
+    let winrm = WinRmServer::start(config(), repository(winrm_events)).await.unwrap();
+    raise_events(winrm.repository(), winrm_raised);
     let fwd = JetForwarder::start(winrm.address(), Some(TOKEN.to_owned()))
         .await
         .unwrap();
-    let dcom = WmiDcomServer::start(config(), repository()).await.unwrap();
+    let (dcom_events, dcom_raised) = mpsc::unbounded_channel();
+    let dcom = WmiDcomServer::start(config(), repository(dcom_events)).await.unwrap();
+    raise_events(dcom.repository(), dcom_raised);
     let jmux = JmuxForwarder::start(DCOM_HOST, dcom.address(), Some(TOKEN.to_owned()))
         .await
         .unwrap();

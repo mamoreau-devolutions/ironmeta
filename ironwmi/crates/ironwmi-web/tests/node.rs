@@ -13,7 +13,7 @@
 #![cfg(target_arch = "wasm32")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use ironwmi_web::{ConnectOptions, DcomConnectOptions, WinRmSession, WmiDcomSession};
+use ironwmi_web::{ConnectOptions, DcomConnectOptions, WinRmSession, WmiDcomPendingCall, WmiDcomSession};
 use js_sys::{Array, JSON, Object, Reflect};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_test::wasm_bindgen_test;
@@ -108,6 +108,193 @@ fn check_process_class(class: &JsValue) {
     assert_eq!(get(&method("GetOwner"), "isStatic").as_bool(), Some(false));
 }
 
+/// The query of the creation events of processes, which the stand-in's `Win32_Process.Create` raises.
+const PROCESS_CREATION: &str =
+    "SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'";
+
+/// The `Name` of the `TargetInstance` of each event.
+fn target_names(events: &Array) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| {
+            text(
+                &get(&get(&get(&event, "properties"), "TargetInstance"), "properties"),
+                "Name",
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// Waits up to 10 seconds, with `next(max, timeoutMs)`, for the event of the process `name`; the names of the
+/// processes of the events received until then (the test server queues events per namespace, so earlier
+/// `Create` calls of the same test may come first).
+async fn wait_for_target<F, Fut>(name: &str, mut next: F) -> Vec<String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Array>,
+{
+    let mut received = Vec::new();
+    for _ in 0..20 {
+        received.extend(target_names(&next().await));
+        if received.iter().any(|n| n == name) {
+            break;
+        }
+    }
+    received
+}
+
+/// WinRM: create, change, read and delete an instance.
+async fn winrm_instances(session: &WinRmSession) {
+    let reference = session
+        .create(
+            "Win32_Service".to_owned(),
+            object(&[("Name", "NewSvc"), ("State", "Stopped")]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text(&get(&reference, "selectors"), "Name").as_deref(), Some("NewSvc"));
+    let key = || object(&[("Name", "NewSvc")]);
+    let updated = session
+        .put_instance("Win32_Service".to_owned(), key(), object(&[("State", "Running")]))
+        .await
+        .unwrap();
+    assert_eq!(text(&get(&updated, "properties"), "State").as_deref(), Some("Running"));
+    let read = session.get("Win32_Service".to_owned(), key()).await.unwrap();
+    assert_eq!(text(&get(&read, "properties"), "State").as_deref(), Some("Running"));
+    session.delete("Win32_Service".to_owned(), key()).await.unwrap();
+    assert!(session.get("Win32_Service".to_owned(), key()).await.is_err());
+}
+
+/// WinRM: the creation event of a process `Create` started, pulled over the session.
+async fn winrm_events(session: &WinRmSession) {
+    let events = session.subscribe(PROCESS_CREATION.to_owned()).await.unwrap();
+    let output = session
+        .invoke(
+            "Win32_Process".to_owned(),
+            Object::new(),
+            "Create".to_owned(),
+            object(&[("CommandLine", "winrm.exe")]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text(&get(&output, "properties"), "ProcessId").as_deref(), Some("4242"));
+    let received = wait_for_target("winrm.exe", || async { events.next(10, 500).await.unwrap() }).await;
+    assert_eq!(received, ["winrm.exe"]);
+    events.close().await.unwrap();
+}
+
+/// DCOM: create, change, read and delete an instance; creating one that exists fails.
+async fn dcom_instances(session: &WmiDcomSession) {
+    let path = "Win32_Service.Name=\"NewSvc\"".to_owned();
+    session
+        .create_instance(
+            "Win32_Service".to_owned(),
+            object(&[("Name", "NewSvc"), ("State", "Stopped")]),
+        )
+        .await
+        .unwrap();
+    assert!(
+        session
+            .create_instance("Win32_Service".to_owned(), object(&[("Name", "NewSvc")]))
+            .await
+            .is_err(),
+        "the instance exists"
+    );
+    session
+        .update_instance(path.clone(), object(&[("State", "Running")]))
+        .await
+        .unwrap();
+    let read = session.get_object(path.clone()).await.unwrap();
+    assert_eq!(text(&get(&read, "properties"), "State").as_deref(), Some("Running"));
+    session.delete_instance(path.clone()).await.unwrap();
+    assert!(session.get_object(path).await.is_err());
+}
+
+/// Polls a semisynchronous call until it is done; its value.
+async fn finish(call: WmiDcomPendingCall) -> JsValue {
+    for _ in 0..50 {
+        let answer = call.poll(200).await.unwrap();
+        if get(&answer, "done").as_bool() == Some(true) {
+            call.close().await.unwrap();
+            return get(&answer, "value");
+        }
+    }
+    panic!("the call did not finish");
+}
+
+/// DCOM: the semisynchronous stand-ins for asynchronous calls.
+async fn dcom_semisync(session: &WmiDcomSession) {
+    let system_path = || "Win32_Process.Handle=\"4\"".to_owned();
+    let system = finish(session.start_get_object(system_path()).await.unwrap()).await;
+    assert_eq!(text(&get(&system, "properties"), "Name").as_deref(), Some("System"));
+    let call = session
+        .start_method(system_path(), "GetOwner".to_owned(), Object::new())
+        .await
+        .unwrap();
+    let owner = finish(call).await;
+    assert_eq!(text(&get(&owner, "properties"), "User").as_deref(), Some("SYSTEM"));
+    let doomed = || "Win32_Service.Name=\"Doomed\"".to_owned();
+    session
+        .create_instance("Win32_Service".to_owned(), object(&[("Name", "Doomed")]))
+        .await
+        .unwrap();
+    let deleted = finish(session.start_delete_instance(doomed()).await.unwrap()).await;
+    assert!(deleted.is_null());
+    assert!(session.get_object(doomed()).await.is_err());
+    let call = session
+        .start_get_object("Win32_Process.Handle=\"999\"".to_owned())
+        .await
+        .unwrap();
+    assert!(call.poll(5000).await.is_err(), "a missing object rejects the poll");
+    call.close().await.unwrap();
+}
+
+/// DCOM: a refresher with an object and an enumeration.
+async fn dcom_refresher(session: &WmiDcomSession) {
+    let refresher = session.refresher().await.unwrap();
+    let object_id = refresher
+        .add_object("Win32_Process.Handle=\"4\"".to_owned())
+        .await
+        .unwrap();
+    let enum_id = refresher.add_enum("Win32_Process".to_owned()).await.unwrap();
+    assert!(refresher.is_remote(object_id).is_some());
+    for _ in 0..2 {
+        let refreshed = refresher.refresh().await.unwrap();
+        assert_eq!(refreshed.length(), 2);
+        for entry in refreshed.iter() {
+            let instances = Array::from(&get(&entry, "instances"));
+            let id = get(&entry, "id");
+            if id == object_id {
+                assert_eq!(names(&instances), ["System"]);
+            } else {
+                assert_eq!(id, JsValue::from(enum_id));
+                assert_eq!(names(&instances), ["System", "cmd.exe"]);
+            }
+        }
+    }
+    refresher.remove(enum_id).await.unwrap();
+    assert_eq!(refresher.refresh().await.unwrap().length(), 1);
+    refresher.close().await.unwrap();
+}
+
+/// DCOM: the creation event of a process `Create` started.
+async fn dcom_events(session: &WmiDcomSession) {
+    let events = session.subscribe(PROCESS_CREATION.to_owned()).await.unwrap();
+    session
+        .call_method(
+            "Win32_Process".to_owned(),
+            "Create".to_owned(),
+            object(&[("CommandLine", "dcom.exe")]),
+        )
+        .await
+        .unwrap();
+    let received = wait_for_target("dcom.exe", || async { events.next(10, 500).await.unwrap() }).await;
+    // The process this test created before subscribing, then this one.
+    assert_eq!(received, ["notepad.exe", "dcom.exe"]);
+    events.close().await.unwrap();
+}
+
 async fn winrm_class(url: &str, server: &str) -> Option<String> {
     let session = WinRmSession::connect(ConnectOptions::new(
         url.to_owned(),
@@ -122,7 +309,8 @@ async fn winrm_class(url: &str, server: &str) -> Option<String> {
     JSON::stringify(&class).ok()?.as_string()
 }
 
-/// WinRM through `/jet/fwd/tcp`: queries, a get, method calls, the class definition and associations.
+/// WinRM through `/jet/fwd/tcp`: queries, a get, method calls, the class definition, associations, instances
+/// created, changed and deleted, and events.
 #[wasm_bindgen_test]
 async fn winrm_through_jet_fwd_tcp() {
     let (Some(url), Some(server)) = (env("IRONWMI_WEB_TEST_FWD"), env("IRONWMI_WEB_TEST_WINRM")) else {
@@ -188,10 +376,13 @@ async fn winrm_through_jet_fwd_tcp() {
             .length(),
         3
     );
+    winrm_instances(&session).await;
+    winrm_events(&session).await;
     session.close().await.unwrap();
 }
 
-/// DCOM through `/jet/jmux`: queries, a get, method calls and the class definitions, which equal WinRM's.
+/// DCOM through `/jet/jmux`: queries, a get, method calls, the class definitions (which equal WinRM's),
+/// instances created, changed and deleted, semisynchronous calls, a refresher and events.
 #[wasm_bindgen_test]
 async fn dcom_through_jet_jmux() {
     let (Some(url), Some(server)) = (env("IRONWMI_WEB_TEST_JMUX"), env("IRONWMI_WEB_TEST_DCOM")) else {
@@ -246,6 +437,10 @@ async fn dcom_through_jet_jmux() {
         let over_winrm = winrm_class(&fwd, &winrm).await.expect("the class over WinRM");
         assert_eq!(JSON::stringify(&class).unwrap().as_string().unwrap(), over_winrm);
     }
+    dcom_instances(&session).await;
+    dcom_semisync(&session).await;
+    dcom_refresher(&session).await;
+    dcom_events(&session).await;
     assert!(session.ping().await.unwrap());
     session.close().await.unwrap();
 }
