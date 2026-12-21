@@ -13,7 +13,9 @@ when the caller connected it.
   with its own certificate and its own check of the client's login ([`Authenticator`]), and a client of the real
   server, logged in with credentials of its own (credential injection: the client never learns them). Every
   request and response is visible to the filter, whatever encryption either side uses. TDS 7.x (TLS inside
-  PRELOGIN) and TDS 8.0 strict (TLS first) clients are both served.
+  PRELOGIN) and TDS 8.0 strict (TLS first) clients are both served. A client whose transport already is TLS (TDS 8.0 over a gateway's
+  `/jet/fwd/tls` WebSocket, which sends PRELOGIN in the clear inside it) needs
+  `TerminateConfig::client_transport_is_tls`.
 
 ### Credential injection by identity
 

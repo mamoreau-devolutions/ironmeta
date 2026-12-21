@@ -1886,6 +1886,7 @@ dependencies = [
 name = "ironsql-proxy"
 version = "0.1.0"
 dependencies = [
+ "ironsql-async",
  "ironsql-connector",
  "ironsql-core",
  "ironsql-pdu",
@@ -1894,6 +1895,7 @@ dependencies = [
  "ironsql-tokio",
  "picky",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

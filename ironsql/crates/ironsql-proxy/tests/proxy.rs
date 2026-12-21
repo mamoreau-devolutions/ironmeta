@@ -789,3 +789,46 @@ async fn terminate_accepts_kerberos_clients() {
         }
     }
 }
+
+/// A client whose transport already is TLS (TDS 8.0 over the gateway's `/jet/fwd/tls` WebSocket: `ironsql-async`
+/// with `transport_is_tls`) sends a plaintext PRELOGIN; with `client_transport_is_tls` the proxy takes it as strict,
+/// without a TLS handshake of its own, and injects the server's credentials.
+#[tokio::test]
+async fn terminate_serves_a_client_whose_transport_is_tls() {
+    use ironsql_proxy::LoginAuthenticator;
+    use tokio_util::compat::TokioAsyncReadCompatExt as _;
+
+    let echo = Echo::default();
+    let server = server(echo.clone()).await;
+    let upstream_config = client_config(&server.server(), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
+    let mut config = TerminateConfig::new(upstream_config);
+    config.client_transport_is_tls = true;
+    let authenticator = LoginAuthenticator::new("PROXY").with_sql_login("carol", "Carol-Passw0rd");
+
+    let (client_side, proxy_side) = tokio::io::duplex(64 * 1024);
+    let upstream = TcpStream::connect(server.local_addr()).await.unwrap();
+    let proxy = tokio::spawn(async move {
+        ironsql_proxy::terminate_streams(proxy_side, upstream, &config, authenticator, ForwardAll).await
+    });
+
+    let mut client_config = Config::new();
+    client_config.set_server("sql.example.com").unwrap();
+    client_config.credentials = Credentials::SqlServer {
+        username: String::from("carol"),
+        password: String::from("Carol-Passw0rd"),
+    };
+    client_config.encryption = EncryptionMode::Strict;
+    let options = ironsql_async::ConnectOptions {
+        transport_is_tls: true,
+        ..ironsql_async::ConnectOptions::default()
+    };
+    let mut client = ironsql_async::Client::connect(client_side.compat(), client_config, options)
+        .await
+        .unwrap();
+    assert_eq!(client.connection_info().encryption, NegotiatedEncryption::Strict);
+    let row = client.simple_query("SELECT 1").await.unwrap().into_row().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "SELECT 1");
+    assert_eq!(echo.login.lock().unwrap().clone().unwrap().username, SERVER_USER);
+    client.close().await.unwrap();
+    proxy.await.unwrap().unwrap();
+}

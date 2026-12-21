@@ -44,6 +44,11 @@ pub struct TerminateConfig {
     /// ([`Authenticator::identity`]) and the login: `None` turns the client away (error 18456). Without it, every
     /// client logs in with `upstream.credentials`.
     pub credentials_for: Option<CredentialsFor>,
+    /// The client's transport is already encrypted: TDS 8.0 over a TLS tunnel that something else runs, such as
+    /// Devolutions Gateway's `/jet/fwd/tls` WebSocket (`ironsql-async` with `transport_is_tls`). The client sends
+    /// TDS directly, and the proxy takes it as a strict connection without a TLS handshake of its own. A client
+    /// that starts with a TLS handshake anyway is still served.
+    pub client_transport_is_tls: bool,
 }
 
 /// See [`TerminateConfig::credentials_for`].
@@ -58,6 +63,7 @@ impl TerminateConfig {
             filter_responses: false,
             max_message_len: DEFAULT_MAX_MESSAGE_LEN,
             credentials_for: None,
+            client_transport_is_tls: false,
         }
     }
 
@@ -87,6 +93,7 @@ impl core::fmt::Debug for TerminateConfig {
             .field("filter_responses", &self.filter_responses)
             .field("max_message_len", &self.max_message_len)
             .field("credentials_for", &self.credentials_for.is_some())
+            .field("client_transport_is_tls", &self.client_transport_is_tls)
             .finish()
     }
 }
@@ -166,7 +173,7 @@ where
     acceptor_config.session_recovery = false;
     acceptor_config.mars = false;
     acceptor_config.fed_auth_required = false;
-    let mut acceptor = ServerAcceptor::new(acceptor_config, strict);
+    let mut acceptor = ServerAcceptor::new(acceptor_config, strict || config.client_transport_is_tls);
     let mut reader = MessageReader::new(config.max_message_len);
     let mut writer = PacketWriter::new(ironsql_pdu::packet::DEFAULT_PACKET_SIZE);
     let mut connect = Some(connect);

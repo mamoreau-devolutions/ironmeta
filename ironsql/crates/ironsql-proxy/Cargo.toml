@@ -27,6 +27,8 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "macros"] }
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+ironsql-async = { workspace = true }
+tokio-util = { version = "0.7", features = ["compat"] }
 
 [lints]
 workspace = true
