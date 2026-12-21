@@ -18,9 +18,9 @@
 #![cfg(target_arch = "wasm32")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use ironldap_web::{LdapOptions, LdapSession};
+use ironldap_web::{LdapOptions, LdapSession, SearchOptions};
 use js_sys::{Array, Object, Reflect};
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_test::wasm_bindgen_test;
 
 const BASE: &str = "DC=example,DC=com";
@@ -209,6 +209,169 @@ async fn start_tls_through_jet_fwd_tcp() {
     assert!(LdapSession::connect(url, tls(simple(), &other)).await.is_err());
 }
 
+/// Search controls (sort, virtual list view, extended DNs, size limit), DirSync, ranged retrieval, password change
+/// and reset, and a tree delete, against the test server over a sealed NTLM session.
+#[wasm_bindgen_test]
+async fn search_controls_and_directory_helpers() {
+    let Some(url) = env("IRONLDAP_WEB_TEST_URL") else {
+        return;
+    };
+    let options = LdapOptions::new()
+        .credentials("EXAMPLE\\admin".to_owned(), "P@ssw0rd".to_owned())
+        .package("ntlm".to_owned());
+    let mut session = LdapSession::connect(url, options).await.expect("bind");
+    let search = |options: SearchOptions| {
+        (
+            BASE.to_owned(),
+            "sub".to_owned(),
+            "(cn=User*)".to_owned(),
+            vec!["cn".to_owned()],
+            options,
+        )
+    };
+    let cn = |result: &Object, i: u32| first(&Array::from(&get(result, "entries")).get(i), "cn").unwrap();
+
+    // Sorted in reverse, then a window of a virtual list view.
+    let (base, scope, filter, attributes, options) = search(SearchOptions::new().sort("-cn".to_owned()));
+    let sorted = session
+        .search_with(base, scope, filter, attributes, options)
+        .await
+        .unwrap();
+    assert_eq!(Array::from(&get(&sorted, "entries")).length(), 9);
+    assert_eq!(cn(&sorted, 0), "User8");
+    let (base, scope, filter, attributes, options) = search(SearchOptions::new().sort("cn".to_owned()).vlv(1, 1, 4, 0));
+    let window = session
+        .search_with(base, scope, filter, attributes, options)
+        .await
+        .unwrap();
+    assert_eq!(Array::from(&get(&window, "entries")).length(), 3);
+    assert_eq!(cn(&window, 1), "User3");
+    let vlv = get(&window, "vlv");
+    assert_eq!(get(&vlv, "targetPosition").as_f64(), Some(4.0));
+    assert_eq!(get(&vlv, "contentCount").as_f64(), Some(9.0));
+    let (base, scope, filter, attributes, options) = search(SearchOptions::new().size_limit(2));
+    assert!(
+        session
+            .search_with(base, scope, filter, attributes, options)
+            .await
+            .is_err()
+    );
+
+    // DirSync: everything the first time, then only what changed.
+    let first_sync = session
+        .dirsync(
+            BASE.to_owned(),
+            "(cn=User*)".to_owned(),
+            vec!["cn".to_owned(), "description".to_owned()],
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let synced = Array::from(&get(&first_sync, "entries"));
+    assert_eq!(synced.length(), 9);
+    let cookie = js_sys::Uint8Array::from(get(&first_sync, "cookie"));
+    let suffix = (js_sys::Math::random() * 1e9) as u64;
+    let change = Object::new();
+    Reflect::set(&change, &"operation".into(), &"replace".into()).unwrap();
+    Reflect::set(&change, &"attribute".into(), &"description".into()).unwrap();
+    Reflect::set(&change, &"values".into(), &format!("sync {suffix}").into()).unwrap();
+    let user5 = format!("CN=User5,CN=Users,{BASE}");
+    session.modify(user5.clone(), Array::of1(&change)).await.unwrap();
+    let next = session
+        .dirsync(
+            BASE.to_owned(),
+            "(cn=User*)".to_owned(),
+            vec!["cn".to_owned(), "description".to_owned()],
+            Some(cookie),
+            0,
+        )
+        .await
+        .unwrap();
+    let changed = Array::from(&get(&next, "entries"));
+    assert_eq!(changed.length(), 1);
+    assert!(
+        get(&changed.get(0), "dn")
+            .as_string()
+            .unwrap()
+            .eq_ignore_ascii_case(&user5)
+    );
+
+    // A container with a group and an account: ranged retrieval of the members, passwords, a tree delete.
+    let container = format!("OU=Web{suffix},{BASE}");
+    let attributes = Object::new();
+    Reflect::set(&attributes, &"objectClass".into(), &"organizationalUnit".into()).unwrap();
+    session.add(container.clone(), attributes).await.unwrap();
+    let members: Array = (0..9)
+        .map(|i| JsValue::from(format!("CN=User{i},CN=Users,{BASE}")))
+        .collect();
+    let attributes = Object::new();
+    Reflect::set(&attributes, &"objectClass".into(), &"group".into()).unwrap();
+    Reflect::set(&attributes, &"member".into(), &members).unwrap();
+    let guid: Vec<u8> = (1..=16).collect();
+    Reflect::set(
+        &attributes,
+        &"objectGUID".into(),
+        &js_sys::Uint8Array::from(guid.as_slice()),
+    )
+    .unwrap();
+    let group = format!("CN=Group,{container}");
+    session.add(group.clone(), attributes).await.unwrap();
+    let options = SearchOptions::new().extended_dn(false);
+    let found = session
+        .search_with(
+            group.clone(),
+            "base".to_owned(),
+            "(objectClass=*)".to_owned(),
+            vec!["1.1".to_owned()],
+            options,
+        )
+        .await
+        .unwrap();
+    let dn = get(&Array::from(&get(&found, "entries")).get(0), "dn")
+        .as_string()
+        .unwrap();
+    assert_eq!(dn, format!("<GUID=04030201-0605-0807-090a-0b0c0d0e0f10>;{group}"));
+    let values = session.read_all_values(group, "member".to_owned()).await.unwrap();
+    assert_eq!(values.length(), 9);
+
+    let account = format!("CN=Account,{container}");
+    let attributes = Object::new();
+    Reflect::set(&attributes, &"objectClass".into(), &"user".into()).unwrap();
+    Reflect::set(&attributes, &"userPassword".into(), &"Old-p@ss1".into()).unwrap();
+    session.add(account.clone(), attributes).await.unwrap();
+    assert!(
+        session
+            .change_password(account.clone(), "wrong".to_owned(), "New-p@ss1".to_owned())
+            .await
+            .is_err()
+    );
+    session
+        .change_password(account.clone(), "Old-p@ss1".to_owned(), "New-p@ss1".to_owned())
+        .await
+        .unwrap();
+    session
+        .reset_password(account.clone(), "Reset-p@ss1".to_owned(), true)
+        .await
+        .unwrap();
+    // The reset took: the reset password is the old one of the next change.
+    session
+        .change_password(account, "Reset-p@ss1".to_owned(), "Other-p@ss1".to_owned())
+        .await
+        .unwrap();
+
+    assert!(session.delete(container.clone()).await.is_err());
+    session.delete_tree(container.clone()).await.unwrap();
+    let (_, scope, filter, attributes, options) = search(SearchOptions::new());
+    assert!(
+        session
+            .search_with(container, scope, filter, attributes, options)
+            .await
+            .is_err()
+    );
+    session.close().await.unwrap();
+}
+
 /// A wrong password is refused; a simple bind is refused over `/jet/fwd/tcp`, before anything is sent.
 #[wasm_bindgen_test]
 async fn refusals() {
@@ -253,7 +416,7 @@ async fn domain_controller_with_kerberos_through_a_kdc_proxy() {
         let base = first(&root, "defaultNamingContext").unwrap();
         let users = session
             .search(
-                base,
+                base.clone(),
                 "sub".to_owned(),
                 "(objectCategory=person)".to_owned(),
                 vec!["cn".to_owned()],
@@ -262,6 +425,9 @@ async fn domain_controller_with_kerberos_through_a_kdc_proxy() {
             .await
             .unwrap();
         assert!(users.length() > 5, "{}", users.length());
+        if mechanism == "gss-spnego" {
+            live_search_controls(&mut session, &base).await;
+        }
         session.close().await.unwrap();
     }
 
@@ -291,4 +457,57 @@ async fn domain_controller_with_kerberos_through_a_kdc_proxy() {
         assert!(identity.starts_with("u:"), "{identity}");
         session.close().await.unwrap();
     }
+}
+
+/// The search controls and helpers against a domain controller: a virtual list view, an extended DN, the owner,
+/// group and DACL of a security descriptor, a DirSync (of `name`: a DirSync of `cn` alone, the RDN attribute,
+/// returns next to nothing), and the members of `Administrators` through ranged
+/// retrieval.
+async fn live_search_controls(session: &mut LdapSession, base: &str) {
+    let people = || "(objectCategory=person)".to_owned();
+    let options = SearchOptions::new().sort("cn".to_owned()).vlv(0, 2, 1, 0);
+    let window = session
+        .search_with(
+            base.to_owned(),
+            "sub".to_owned(),
+            people(),
+            vec!["cn".to_owned()],
+            options,
+        )
+        .await
+        .unwrap();
+    assert_eq!(Array::from(&get(&window, "entries")).length(), 3);
+    let count = get(&get(&window, "vlv"), "contentCount").as_f64().unwrap();
+    assert!(count > 5.0, "{count}");
+
+    let options = SearchOptions::new().extended_dn(false).sd_flags(7);
+    let found = session
+        .search_with(
+            base.to_owned(),
+            "base".to_owned(),
+            "(objectClass=*)".to_owned(),
+            vec!["nTSecurityDescriptor".to_owned()],
+            options,
+        )
+        .await
+        .unwrap();
+    let entry = Array::from(&get(&found, "entries")).get(0);
+    let dn = get(&entry, "dn").as_string().unwrap();
+    assert!(dn.starts_with("<GUID=") && dn.contains(";<SID=S-1-5-21-"), "{dn}");
+    let descriptor = Array::from(&get(&get(&entry, "attributes"), "nTSecurityDescriptor")).get(0);
+    assert!(descriptor.is_instance_of::<js_sys::Uint8Array>());
+
+    let synced = session
+        .dirsync(base.to_owned(), people(), vec!["name".to_owned()], None, 0)
+        .await
+        .unwrap();
+    assert!(Array::from(&get(&synced, "entries")).length() > 5);
+    assert!(js_sys::Uint8Array::from(get(&synced, "cookie")).length() > 0);
+
+    let administrators = format!("CN=Administrators,CN=Builtin,{base}");
+    let members = session
+        .read_all_values(administrators, "member".to_owned())
+        .await
+        .unwrap();
+    assert!(members.length() > 0);
 }

@@ -3,12 +3,15 @@
 use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use ironldap_connector::sspi::{self, NetworkRequest};
 use ironldap_connector::{AsyncNetworkClient, Bind, BindStep, LocalBoxFuture, RootDse, SaslLayer};
+use ironldap_pdu::ad::{
+    DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID,
+};
 use ironldap_pdu::controls::PagedResults;
-use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
+use ironldap_pdu::extended::{NOTICE_OF_DISCONNECTION_OID, TtlRefreshResponse};
 use ironldap_pdu::{
-    AddRequest, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, LdapMessage, LdapResult,
-    ModifyDnRequest, ModifyRequest, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, decode_exact, encode_vec,
-    find_control, message_len,
+    AddRequest, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, Filter, LdapMessage,
+    LdapResult, ModifyDnRequest, ModifyRequest, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope,
+    ValueRange, decode_exact, encode_vec, find_control, message_len,
 };
 
 use crate::{Error, Result};
@@ -225,6 +228,106 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     pub async fn who_am_i(&mut self) -> Result<String> {
         let response = self.extended(ExtendedRequest::who_am_i(), Vec::new()).await?;
         Ok(String::from_utf8_lossy(&response.response_value.unwrap_or_default()).into_owned())
+    }
+
+    /// Puts the connection in Active Directory's fast concurrent bind mode ([MS-ADTS] 3.1.1.3.4.2.1), before any
+    /// bind: then [`Client::simple_bind`] only checks a name and password, and the connection stays anonymous.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub async fn fast_bind(&mut self) -> Result<()> {
+        self.extended(ExtendedRequest::fast_bind(), Vec::new()).await.map(drop)
+    }
+
+    /// Refreshes the time to live of the dynamic object `dn` ([RFC 2589]) to `ttl` seconds; returns the time to
+    /// live the server granted.
+    ///
+    /// [RFC 2589]: https://www.rfc-editor.org/rfc/rfc2589
+    pub async fn ttl_refresh(&mut self, dn: &str, ttl: u32) -> Result<u32> {
+        let response = self.extended(ExtendedRequest::ttl_refresh(dn, ttl), Vec::new()).await?;
+        Ok(TtlRefreshResponse::decode(&response)?.response_ttl)
+    }
+
+    /// Changes a password in Active Directory, knowing the old one ([`ModifyRequest::change_password`]). The
+    /// connection must be encrypted: TLS, or a SASL layer that seals.
+    pub async fn change_password(&mut self, dn: &str, old_password: &str, new_password: &str) -> Result<()> {
+        let request = ModifyRequest::change_password(dn, old_password, new_password);
+        self.modify(request, Vec::new()).await.map(drop)
+    }
+
+    /// Resets a password in Active Directory ([`ModifyRequest::reset_password`]), which needs the "Reset
+    /// Password" right on the account; `controls` may carry `LDAP_SERVER_POLICY_HINTS` to enforce the password
+    /// history. The connection must be encrypted.
+    pub async fn reset_password(&mut self, dn: &str, new_password: &str, controls: Vec<Control>) -> Result<()> {
+        let request = ModifyRequest::reset_password(dn, new_password);
+        self.modify(request, controls).await.map(drop)
+    }
+
+    /// A DirSync search of Active Directory ([MS-ADTS] 3.1.1.3.4.1.3): what changed under `request`'s base (a
+    /// naming context) since `cookie` (empty the first time), in as many rounds as the server needs. Returns the
+    /// changed entries and the cookie to give the next call.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub async fn dirsync(
+        &mut self,
+        request: SearchRequest,
+        flags: DirSyncFlags,
+        cookie: Vec<u8>,
+    ) -> Result<(Vec<SearchResultEntry>, Vec<u8>)> {
+        let mut cookie = cookie;
+        let mut entries = Vec::new();
+        loop {
+            let control = DirSyncRequest(DirSyncRequestValue {
+                flags,
+                max_bytes: 0,
+                cookie,
+            });
+            let round = self
+                .search(request.clone(), vec![Control::from_value(&control, true)?])
+                .await?;
+            entries.extend(round.entries);
+            let response: DirSyncResponse = find_control(&round.controls)?
+                .ok_or_else(|| Error::Protocol(String::from("a DirSync search answered without its control")))?;
+            cookie = response.cookie;
+            if !response.more_results {
+                return Ok((entries, cookie));
+            }
+        }
+    }
+
+    /// Reads every value of `attribute` of the entry `dn`, with ranged retrieval ([MS-ADTS] 3.1.1.3.1.3.3), such
+    /// as the `member` attribute of a group larger than `MaxValRange`. `page` asks for that many values per search;
+    /// `None` lets the server choose.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub async fn read_all_values(&mut self, dn: &str, attribute: &str, page: Option<u32>) -> Result<Vec<Vec<u8>>> {
+        let mut values = Vec::new();
+        let mut low = 0u32;
+        loop {
+            let range = match page {
+                Some(page) => ValueRange::sized(low, page.max(1)),
+                None => ValueRange::from(low),
+            };
+            let request = SearchRequest::new(dn, SearchScope::BaseObject, Filter::present("objectClass"))
+                .with_attributes([range.describe(attribute)]);
+            let controls = vec![Control::new(LDAP_SERVER_RANGE_OPTION_OID, false, None)];
+            let result = self.search(request, controls).await?;
+            let Some(entry) = result.entries.first() else {
+                return Err(Error::Protocol(format!("no entry {dn}")));
+            };
+            let Some((found, returned)) = entry.ranged_attribute(attribute) else {
+                return Ok(values);
+            };
+            values.extend(found.values.iter().cloned());
+            match returned.high {
+                None => return Ok(values),
+                Some(high) if high >= low && !found.values.is_empty() => low = high.saturating_add(1),
+                Some(_) => {
+                    return Err(Error::Protocol(format!(
+                        "the range {returned} of {attribute} does not go on from {low}"
+                    )));
+                }
+            }
+        }
     }
 
     /// Runs StartTLS ([RFC 4511] 4.14), then the TLS handshake for `server_name`; the client continues over TLS.

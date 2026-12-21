@@ -7,14 +7,17 @@ use gloo_net::websocket::futures::WebSocket;
 use ironldap_async::Client;
 use ironldap_async::tls::{TlsOptions, peer_certificate_hash};
 use ironldap_connector::{Bind, Credentials, SaslMechanism, SaslOptions, SecurityLayer, SspiPackage};
+use ironldap_pdu::ad::{DirSyncFlags, PolicyHints, TreeDelete};
+use ironldap_pdu::controls::VlvResponse;
 use ironldap_pdu::{
-    AddRequest, AttributeValueAssertion, Change, CompareRequest, Filter, ModifyDnRequest, ModifyOperation,
-    ModifyRequest, PartialAttribute, SearchRequest, SearchResultEntry, SearchScope,
+    AddRequest, AttributeValueAssertion, Change, CompareRequest, Control, Filter, ModifyDnRequest, ModifyOperation,
+    ModifyRequest, PartialAttribute, SearchRequest, SearchResultEntry, SearchScope, find_control,
 };
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 
 use crate::network::{FetchNetworkClient, NoBlockingNetwork};
+use crate::search::SearchOptions;
 use crate::transport::Transport;
 
 fn js_error(e: impl core::fmt::Display) -> JsValue {
@@ -291,14 +294,7 @@ impl LdapSession {
         attributes: Vec<String>,
         page_size: Option<u32>,
     ) -> Result<Array, JsValue> {
-        let scope = match scope.to_ascii_lowercase().as_str() {
-            "base" => SearchScope::BaseObject,
-            "one" | "onelevel" => SearchScope::SingleLevel,
-            "sub" | "subtree" => SearchScope::WholeSubtree,
-            other => return Err(js_error(format!("unknown search scope {other:?}"))),
-        };
-        let filter = Filter::parse(&filter).map_err(js_error)?;
-        let request = SearchRequest::new(base, scope, filter).with_attributes(attributes);
+        let request = search_request(base, &scope, &filter, attributes)?;
         let client = self.client()?;
         let result = match page_size {
             Some(size) => client.search_paged(request, Vec::new(), size).await,
@@ -306,6 +302,141 @@ impl LdapSession {
         }
         .map_err(js_error)?;
         Ok(result.entries.iter().map(entry_object).collect())
+    }
+
+    /// A search with [`SearchOptions`] (taken by the call): returns `{ entries, references, vlv }`, `references`
+    /// the URLs of each continuation reference, and `vlv` `{ targetPosition, contentCount }` for a virtual list
+    /// view.
+    #[wasm_bindgen(js_name = searchWith)]
+    pub async fn search_with(
+        &mut self,
+        base: String,
+        scope: String,
+        filter: String,
+        attributes: Vec<String>,
+        options: SearchOptions,
+    ) -> Result<Object, JsValue> {
+        if options.page_size.is_some() && options.vlv.is_some() {
+            return Err(js_error("a search is paged or a virtual list view, not both"));
+        }
+        let request = options.apply(search_request(base, &scope, &filter, attributes)?);
+        let controls = options.controls().map_err(js_error)?;
+        let client = self.client()?;
+        let result = match options.page_size {
+            Some(size) => client.search_paged(request, controls, size).await,
+            None => client.search(request, controls).await,
+        }
+        .map_err(js_error)?;
+        let object = Object::new();
+        let entries: Array = result.entries.iter().map(entry_object).collect();
+        set(&object, "entries", &entries);
+        let references: Array = result
+            .references
+            .iter()
+            .map(|urls| urls.iter().map(|url| JsValue::from_str(url)).collect::<Array>())
+            .collect();
+        set(&object, "references", &references);
+        if let Some(vlv) = find_control::<VlvResponse>(&result.controls).map_err(js_error)? {
+            let value = Object::new();
+            set(&value, "targetPosition", &JsValue::from(vlv.target_position));
+            set(&value, "contentCount", &JsValue::from(vlv.content_count));
+            set(&object, "vlv", &value);
+        }
+        Ok(object)
+    }
+
+    /// What changed under `base` (a naming context) since `cookie` (`null` the first time), through Active
+    /// Directory's DirSync control; `flags` as in `LDAP_SERVER_DIRSYNC_OID` (1: object security, 0x800: ancestors
+    /// first, 0x80000000: incremental values). Returns `{ entries, cookie }`; give `cookie` to the next call.
+    pub async fn dirsync(
+        &mut self,
+        base: String,
+        filter: String,
+        attributes: Vec<String>,
+        cookie: Option<Uint8Array>,
+        flags: u32,
+    ) -> Result<Object, JsValue> {
+        let request = search_request(base, "sub", &filter, attributes)?;
+        let cookie = cookie.map(|cookie| cookie.to_vec()).unwrap_or_default();
+        let (entries, cookie) = self
+            .client()?
+            .dirsync(request, DirSyncFlags::from_bits_retain(flags), cookie)
+            .await
+            .map_err(js_error)?;
+        let object = Object::new();
+        set(&object, "entries", &entries.iter().map(entry_object).collect::<Array>());
+        set(&object, "cookie", &Uint8Array::from(cookie.as_slice()));
+        Ok(object)
+    }
+
+    /// Every value of `attribute` of `dn`, through ranged retrieval (the members of a group larger than the
+    /// server's `MaxValRange`).
+    #[wasm_bindgen(js_name = readAllValues)]
+    pub async fn read_all_values(&mut self, dn: String, attribute: String) -> Result<Array, JsValue> {
+        let values = self
+            .client()?
+            .read_all_values(&dn, &attribute, None)
+            .await
+            .map_err(js_error)?;
+        Ok(values.iter().map(|value| js_value(value)).collect())
+    }
+
+    /// Changes the password of `dn` in Active Directory, knowing the old one. The connection must be encrypted
+    /// (TLS, or a sealing SASL bind).
+    #[wasm_bindgen(js_name = changePassword)]
+    pub async fn change_password(
+        &mut self,
+        dn: String,
+        old_password: String,
+        new_password: String,
+    ) -> Result<(), JsValue> {
+        self.client()?
+            .change_password(&dn, &old_password, &new_password)
+            .await
+            .map_err(js_error)
+    }
+
+    /// Resets the password of `dn` in Active Directory (the "Reset Password" right); with `enforceHistory`, the
+    /// password history applies as to a change (`LDAP_SERVER_POLICY_HINTS_OID`).
+    #[wasm_bindgen(js_name = resetPassword)]
+    pub async fn reset_password(
+        &mut self,
+        dn: String,
+        new_password: String,
+        enforce_history: bool,
+    ) -> Result<(), JsValue> {
+        let controls = if enforce_history {
+            vec![
+                Control::from_value(
+                    &PolicyHints {
+                        flags: PolicyHints::ENFORCE,
+                    },
+                    true,
+                )
+                .map_err(js_error)?,
+            ]
+        } else {
+            Vec::new()
+        };
+        self.client()?
+            .reset_password(&dn, &new_password, controls)
+            .await
+            .map_err(js_error)
+    }
+
+    /// Deletes `dn` and its whole subtree (`LDAP_SERVER_TREE_DELETE_OID`).
+    #[wasm_bindgen(js_name = deleteTree)]
+    pub async fn delete_tree(&mut self, dn: String) -> Result<(), JsValue> {
+        let control = Control::from_value(&TreeDelete, true).map_err(js_error)?;
+        self.client()?.delete(&dn, vec![control]).await.map_err(js_error)?;
+        Ok(())
+    }
+
+    /// Refreshes the time to live of the dynamic object `dn` (RFC 2589) to `ttl` seconds; returns the time to
+    /// live the server granted.
+    #[wasm_bindgen(js_name = ttlRefresh)]
+    pub async fn ttl_refresh(&mut self, dn: String, ttl: u32) -> Result<u32, JsValue> {
+        self.client()?.ttl_refresh(&dn, ttl).await.map_err(js_error)
     }
 
     /// Modifies `dn` with `changes`: `[{ operation: "add" | "delete" | "replace", attribute, values: [...] }]`,
@@ -420,6 +551,29 @@ async fn finish(mut socket: WebSocket) {
     }
 }
 
+fn set(object: &Object, key: &str, value: &JsValue) {
+    let _ = Reflect::set(object, &JsValue::from_str(key), value);
+}
+
+fn search_request(base: String, scope: &str, filter: &str, attributes: Vec<String>) -> Result<SearchRequest, JsValue> {
+    let scope = match scope.to_ascii_lowercase().as_str() {
+        "base" => SearchScope::BaseObject,
+        "one" | "onelevel" => SearchScope::SingleLevel,
+        "sub" | "subtree" => SearchScope::WholeSubtree,
+        other => return Err(js_error(format!("unknown search scope {other:?}"))),
+    };
+    let filter = Filter::parse(filter).map_err(js_error)?;
+    Ok(SearchRequest::new(base, scope, filter).with_attributes(attributes))
+}
+
+/// A value as a string, or a `Uint8Array` when it is not UTF-8.
+fn js_value(value: &[u8]) -> JsValue {
+    match core::str::from_utf8(value) {
+        Ok(text) => JsValue::from_str(text),
+        Err(_) => Uint8Array::from(value).into(),
+    }
+}
+
 fn get(object: &JsValue, key: &str) -> Result<JsValue, JsValue> {
     Reflect::get(object, &JsValue::from_str(key))
 }
@@ -446,14 +600,7 @@ fn values(value: &JsValue) -> Result<Vec<Vec<u8>>, JsValue> {
 fn entry_object(entry: &SearchResultEntry) -> JsValue {
     let attributes = Object::new();
     for attribute in &entry.attributes {
-        let values: Array = attribute
-            .values
-            .iter()
-            .map(|value| match core::str::from_utf8(value) {
-                Ok(text) => JsValue::from_str(text),
-                Err(_) => Uint8Array::from(value.as_slice()).into(),
-            })
-            .collect();
+        let values: Array = attribute.values.iter().map(|value| js_value(value)).collect();
         let _ = Reflect::set(&attributes, &JsValue::from_str(&attribute.attr_type), &values);
     }
     let object = Object::new();

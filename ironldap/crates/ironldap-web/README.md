@@ -33,8 +33,20 @@ bindings, over a WebSocket to [Devolutions Gateway]. It is meant to replace the 
   await session.rename(dn, "CN=New Name", null);                  // modify DN; a new parent moves it
   await session.compare(dn, "description", "...");               // true or false
   await session.delete(dn);
+  await session.deleteTree(ou);                                   // the whole subtree
+  const page = await session.searchWith(base, "sub", "(objectClass=user)", ["cn"], new SearchOptions()
+      .sort("cn").vlv(0, 49, 1, 0));                              // { entries, references, vlv }
+  const sync = await session.dirsync(base, "(objectClass=user)", ["name"], previousCookie, 0);  // { entries, cookie }
+  await session.readAllValues(groupDn, "member");                // ranged retrieval
+  await session.changePassword(dn, oldPassword, newPassword);    // or resetPassword(dn, password, enforceHistory)
   await session.close();
   ```
+
+  `SearchOptions`: `pageSize`, `sizeLimit`, `timeLimit`, `typesOnly`, `sort` (`-` for reverse order, `:rule` for
+  an ordering rule), `vlv` and `vlvValue` (virtual list views, with `sort`), `extendedDn`, `sdFlags`,
+  `showDeleted`, `showRecycled`, `showDeactivatedLinks`, `domainScope`, `phantomRoot` and `asq` (attribute scoped
+  query). `ttlRefresh` refreshes a dynamic object. A DirSync of `cn` alone, the RDN attribute, returns next to
+  nothing from Active Directory: ask for `name`, or for no attribute.
 
   Entries come back as `{ dn, attributes: { name: [value, ...] } }`, each value a string, or a `Uint8Array` when it
   is not UTF-8. `rootDse()` and `hasSecurityLayer()` complete it.
@@ -51,13 +63,16 @@ same client through a `/jet/fwd/tcp` stand-in is in `ironldap-async/tests/gatewa
 through ironldap-async's stand-in for `/jet/fwd/tcp`:
 
 - against the test server: sealed `GSS-SPNEGO` and Sicily NTLM sessions (who am I, a paged search, a modify read
-  back, an add and a delete), a refused password, a simple bind refused over `/jet/fwd/tcp`;
+  back, an add and a delete), a refused password, a simple bind refused over `/jet/fwd/tcp`; search options
+  (sort, virtual list view, extended DN, size limit), DirSync, ranged retrieval, password change and reset, and a
+  tree delete;
 - through the stand-in's `/jet/fwd/tls` (TLS to the test server's LDAPS port): NTLM with no security layer and a
   simple bind, each with a paged search;
 - StartTLS through `/jet/fwd/tcp` against the stand-in's test CA (`IRONLDAP_WEB_TEST_CA`): NTLM with channel
   bindings and a simple bind; a CA that issued nothing here fails the handshake;
 - against a domain controller: `GSS-SPNEGO` and `GSSAPI` with Kerberos through a KDC proxy (`fetch`), sealed, and
-  a paged search of the users; with `IRONLDAP_WEB_TEST_LIVE_CA` (base64 of the DER of the CA that issued its
+  a paged search of the users, a virtual list view, an extended DN with the domain SID, a security descriptor
+  with `sdFlags`, a DirSync and the members of `Administrators` through ranged retrieval; with `IRONLDAP_WEB_TEST_LIVE_CA` (base64 of the DER of the CA that issued its
   certificate), StartTLS from the page to it, then Kerberos with channel bindings and a simple bind.
 
 ```sh
