@@ -26,6 +26,11 @@ pub struct BindConfig {
     /// does: it restates, under the protection, what the bind exchanged in the clear (the header signing offer,
     /// the presentation contexts), so that the server detects a change made on the way.
     ///
+    /// The trailer starts 4-byte aligned, so a stub whose length is not a multiple of 4 is followed by up to 3
+    /// zero octets, which the server cannot tell from the stub before it unmarshals it: an NDR stub ignores them,
+    /// but a service that reads raw octets sees them. Windows clients send the trailer on the first request of an
+    /// association and of each presentation context.
+    ///
     /// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
     pub verification_trailer: bool,
 }
@@ -49,6 +54,13 @@ impl BindConfig {
     #[must_use]
     pub fn with_auth_level(mut self, level: AuthLevel) -> Self {
         self.auth_level = level;
+        self
+    }
+
+    /// Whether to add a [verification trailer](Self::verification_trailer) (by default, yes).
+    #[must_use]
+    pub fn with_verification_trailer(mut self, verification_trailer: bool) -> Self {
+        self.verification_trailer = verification_trailer;
         self
     }
 

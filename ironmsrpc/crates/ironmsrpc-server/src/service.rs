@@ -29,6 +29,12 @@ pub trait Service: Send + Sync {
 
     /// Runs operation `opnum` on the request stub: the response stub, or a fault status (such as
     /// [`status::NCA_S_OP_RNG_ERROR`] for an unknown operation).
+    ///
+    /// When the request carried a verification trailer ([`CallInfo::verified`]), the stub keeps the zero octets
+    /// that aligned the trailer to 4 bytes ([MS-RPCE] 2.2.2.13): only unmarshaling tells them from the stub, and
+    /// NDR ignores them, as on Windows. A service that reads raw octets sees them.
+    ///
+    /// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
     fn call(&self, call: &CallInfo<'_>, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32>;
 
     /// Whether operation `opnum` streams (it has pipes): it then runs as [`call_streaming`](Self::call_streaming).

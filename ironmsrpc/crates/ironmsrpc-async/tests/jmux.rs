@@ -49,7 +49,11 @@ async fn start_server() -> SocketAddr {
 }
 
 fn ntlm_binder(interfaces: Vec<SyntaxId>) -> Binder {
-    let config = BindConfig::new(interfaces).with_auth_level(AuthLevel::PKT_PRIVACY);
+    ntlm_binder_with(BindConfig::new(interfaces))
+}
+
+fn ntlm_binder_with(config: BindConfig) -> Binder {
+    let config = config.with_auth_level(AuthLevel::PKT_PRIVACY);
     let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
     credentials.package = AuthPackage::Ntlm;
     let provider = SspiProvider::new(&credentials, "host/testserver", Arc::new(KdcClient)).unwrap();
@@ -227,4 +231,57 @@ async fn rpc_over_http_through_a_proxy() {
         Err(error) => error,
     };
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+}
+
+/// Sealed calls whose stubs need padding, over a TCP stream and over a JMUX channel, as Devolutions Gateway's
+/// `msrpc_calls_over_a_jmux_channel` makes them ("over JMUX", 9 octets, as the first call of the association).
+/// The auth padding to 16 octets never reaches the service. The first request carries a verification trailer
+/// (header signing offer, presentation context), aligned to 4 octets ([MS-RPCE] 2.2.2.13): the service sees the
+/// zero octets in front of it, as on Windows, which NDR ignores. Later requests (signed headers) carry none and
+/// come back exact; without the trailer, so does the first.
+///
+/// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
+#[tokio::test(flavor = "multi_thread")]
+async fn sealed_calls_and_their_padding() {
+    async fn check<S: futures_util::AsyncRead + futures_util::AsyncWrite + Unpin + Send>(
+        stream: S,
+        trailer: bool,
+        what: &str,
+    ) {
+        let binder = ntlm_binder_with(BindConfig::new(vec![ECHO]).with_verification_trailer(trailer));
+        let mut rpc = AsyncRpcClient::bind(stream, binder, None).await.unwrap();
+        let first = rpc.call(&ECHO, 0, None, b"over JMUX").await.unwrap();
+        if trailer {
+            assert_eq!(first, b"over JMUX\0\0\0", "{what}: aligned for the trailer");
+        } else {
+            assert_eq!(first, b"over JMUX", "{what}: no trailer");
+        }
+        for len in 0..=40 {
+            let stub: Vec<u8> = (0..len).map(|i| i as u8 + 1).collect();
+            assert_eq!(
+                rpc.call(&ECHO, 0, None, &stub).await.unwrap(),
+                stub,
+                "{what}: {len} octets"
+            );
+        }
+        rpc.close().await.unwrap();
+    }
+
+    let address = start_server().await;
+    for trailer in [true, false] {
+        check(Compat(TcpStream::connect(address).await.unwrap()), trailer, "tcp").await;
+    }
+
+    let (jmux_server, _) = start_jmux_server().await;
+    let (gateway, _) = start_gateway(jmux_server, 1000).await;
+    let socket = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000006?token=pad")
+        .await
+        .unwrap();
+    let (mux, driver) = jmux::connect(socket);
+    let driver = tokio::spawn(driver);
+    for trailer in [true, false] {
+        let channel = mux.open(&format!("tcp://127.0.0.1:{}", address.port())).await.unwrap();
+        check(channel, trailer, "jmux").await;
+    }
+    driver.abort();
 }
