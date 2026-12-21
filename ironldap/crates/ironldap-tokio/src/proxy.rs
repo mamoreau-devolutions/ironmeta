@@ -47,7 +47,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use crate::config::{ClientConfig, TlsMode};
+use crate::config::{Auth, ClientConfig, TlsMode};
 use crate::connection::{MAX_MESSAGE_LEN, Setup};
 use crate::{Client, Error, Result, tls};
 
@@ -301,14 +301,24 @@ impl<F: FnMut(&BindRequest) -> core::result::Result<(), LdapResult> + Send> Auth
 /// Until the client binds, it may only read the rootDSE and run StartTLS (answered by the proxy, with
 /// [`ProxyConfig::tls`]). Every request and response goes through `filter`; the responses keep the client's
 /// message ids. When the server connection fails, the requests in flight get `unavailable`.
+///
+/// The proxy reaches the server only when it needs to, so that a client that never binds never makes it
+/// authenticate: a rootDSE read before the bind opens the server connection without binding, and a client's
+/// successful bind binds it (or opens it bound). When that fails, the client's bind gets `unavailable`.
 pub async fn terminate<S, A, F>(client: S, config: &ProxyConfig, authenticator: A, filter: F) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     A: Authenticator,
     F: MessageFilter,
 {
-    let upstream = Client::connect(&config.upstream).await?;
-    terminate_with(Box::new(client), upstream, config, authenticator, filter).await
+    terminate_with(
+        Box::new(client),
+        Upstream::Unconnected(None),
+        config,
+        authenticator,
+        filter,
+    )
+    .await
 }
 
 /// As [`terminate`], with the connection to the server opened by the caller (it is not dialed), such as a
@@ -327,21 +337,43 @@ where
     A: Authenticator,
     F: MessageFilter,
 {
-    let upstream = Client::connect_over(upstream, &config.upstream).await?;
+    let upstream = Upstream::Unconnected(Some(Box::new(upstream)));
     terminate_with(Box::new(client), upstream, config, authenticator, filter).await
+}
+
+/// The proxy's connection to the server in [`terminate`], opened when first needed.
+enum Upstream {
+    /// Not opened yet: the stream the caller gave, or `None` to dial `config.upstream`.
+    Unconnected(Option<Boxed>),
+    /// Open, without a bind: for rootDSE reads before the client binds.
+    Anonymous(Client),
+    /// Bound with `config.upstream.auth`.
+    Bound(Client),
+    /// The given stream failed to connect: there is none to try again.
+    Failed,
+}
+
+impl Upstream {
+    fn client(&self) -> Option<&Client> {
+        match self {
+            Self::Anonymous(client) | Self::Bound(client) => Some(client),
+            Self::Unconnected(_) | Self::Failed => None,
+        }
+    }
 }
 
 async fn terminate_with<A: Authenticator, F: MessageFilter>(
     client: Boxed,
-    upstream: Client,
+    upstream: Upstream,
     config: &ProxyConfig,
     authenticator: A,
     filter: F,
 ) -> Result<()> {
-    let result = Terminated::new(client, config, authenticator, filter, upstream.clone())
-        .run()
-        .await;
-    let _ = upstream.unbind();
+    let mut terminated = Terminated::new(client, config, authenticator, filter, upstream);
+    let result = terminated.run().await;
+    if let Some(upstream) = terminated.upstream.client() {
+        let _ = upstream.unbind();
+    }
     result
 }
 
@@ -367,7 +399,7 @@ struct Terminated<'a, A, F> {
     config: &'a ProxyConfig,
     authenticator: A,
     filter: F,
-    upstream: Client,
+    upstream: Upstream,
     bound: bool,
     /// Requests in flight: the client's message id, and the id on the server connection.
     in_flight: HashMap<u32, Option<u32>>,
@@ -384,7 +416,7 @@ struct Terminated<'a, A, F> {
 }
 
 impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
-    fn new(client: Boxed, config: &'a ProxyConfig, authenticator: A, filter: F, upstream: Client) -> Self {
+    fn new(client: Boxed, config: &'a ProxyConfig, authenticator: A, filter: F, upstream: Upstream) -> Self {
         Self {
             client,
             config,
@@ -402,7 +434,58 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         }
     }
 
-    async fn run(mut self) -> Result<()> {
+    /// The connection to the server, opened (and, with `bind`, bound) now if it is not yet.
+    async fn upstream(&mut self, bind: bool) -> Result<Client> {
+        let auth = &self.config.upstream.auth;
+        let anonymous_server = matches!(auth, Auth::None);
+        match core::mem::replace(&mut self.upstream, Upstream::Failed) {
+            Upstream::Unconnected(stream) => {
+                let mut config = self.config.upstream.clone();
+                if !bind {
+                    config.auth = Auth::None;
+                }
+                let dialed = stream.is_none();
+                let connected = match stream {
+                    Some(stream) => Client::connect_over(stream, &config).await,
+                    None => Client::connect(&config).await,
+                };
+                let client = match connected {
+                    Ok(client) => client,
+                    Err(error) => {
+                        // A dialed connection can be tried again by the next request; a given stream is spent.
+                        if dialed {
+                            self.upstream = Upstream::Unconnected(None);
+                        }
+                        return Err(error);
+                    }
+                };
+                self.upstream = if bind || anonymous_server {
+                    Upstream::Bound(client.clone())
+                } else {
+                    Upstream::Anonymous(client.clone())
+                };
+                Ok(client)
+            }
+            Upstream::Anonymous(client) if bind && !anonymous_server => {
+                if let Err(error) = client.rebind(auth.clone()).await {
+                    self.upstream = Upstream::Anonymous(client);
+                    return Err(error);
+                }
+                self.upstream = Upstream::Bound(client.clone());
+                Ok(client)
+            }
+            Upstream::Failed => Err(Error::Closed(String::from("the connection to the server failed"))),
+            other => {
+                self.upstream = other;
+                self.upstream
+                    .client()
+                    .cloned()
+                    .ok_or_else(|| Error::Closed(String::from("no connection to the server")))
+            }
+        }
+    }
+
+    async fn run(&mut self) -> Result<()> {
         let mut read = vec![0u8; 16 * 1024];
         // The client's first request is due within `init_recv_timeout`; after it, an idle client (nothing in
         // progress) is closed after `max_idle_time`.
@@ -615,6 +698,16 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                 },
             ),
         };
+        let mut result = result;
+        if result.is_success() && next_layer.is_some() && !anonymous {
+            // The client is in: the proxy's own bind to the server, if not done yet. Without it, the client is
+            // not bound either.
+            if let Err(error) = self.upstream(true).await {
+                tracing::debug!(%error, "the proxy could not bind to the server");
+                result = LdapResult::new(ResultCode::UNAVAILABLE, "the proxy could not reach the server");
+                next_layer = Some(None);
+            }
+        }
         if next_layer.is_some() {
             self.negotiation = None;
         }
@@ -689,8 +782,10 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             ProtocolOp::UnbindRequest => return Ok(false),
             ProtocolOp::BindRequest(request) => self.bind(id, &request).await?,
             ProtocolOp::AbandonRequest(request) => {
-                if let Some(Some(upstream)) = self.in_flight.get(&request.message_id) {
-                    self.upstream.abandon(*upstream)?;
+                if let Some(Some(upstream)) = self.in_flight.get(&request.message_id)
+                    && let Some(client) = self.upstream.client()
+                {
+                    client.abandon(*upstream)?;
                 }
             }
             ProtocolOp::ExtendedRequest(request) if request.request_name == START_TLS_OID => {
@@ -732,7 +827,11 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     &op,
                     LdapResult::new(ResultCode::UNAVAILABLE, "the connection to the server failed"),
                 );
-                let mut exchange = match self.upstream.send(op, message.controls) {
+                let sent = match self.upstream(self.bound).await {
+                    Ok(upstream) => upstream.send(op, message.controls),
+                    Err(error) => Err(error),
+                };
+                let mut exchange = match sent {
                     Ok(exchange) => exchange,
                     Err(error) => {
                         tracing::debug!(%error, "request not sent to the server");

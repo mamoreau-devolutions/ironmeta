@@ -629,3 +629,76 @@ async fn ldaps_handshake_timeout() {
     let read = tokio::time::timeout(Duration::from_secs(5), stalled.read(&mut byte)).await;
     assert_eq!(read.expect("a stalled handshake stays connected").unwrap_or(0), 0);
 }
+
+/// Credential injection reaches the server only when it needs to: not for a client that connects and does
+/// nothing or fails its bind, anonymously for a rootDSE read before the bind (bound once the client binds, on
+/// the same connection), and bound at the client's bind. A server it cannot reach fails the client's bind.
+#[tokio::test]
+async fn credential_injection_connects_on_first_need() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let (server, _) = start_server(None).await;
+    // Counts the proxy's connections to the server.
+    let forwarder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let forwarded = forwarder.local_addr().unwrap().port();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&connections);
+    tokio::spawn(async move {
+        loop {
+            let (mut inbound, _) = forwarder.accept().await.unwrap();
+            counted.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut outbound = tokio::net::TcpStream::connect(("127.0.0.1", server)).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            });
+        }
+    });
+    let upstream = |port: u16| {
+        let mut upstream = ClientConfig::new("127.0.0.1").with_port(port).with_auth(Auth::Simple {
+            name: format!("CN=Admin,{BASE}"),
+            password: PASSWORD.to_owned(),
+        });
+        upstream.allow_cleartext_password = true;
+        upstream.connect_timeout = Duration::from_secs(2);
+        upstream
+    };
+    let (port, _) = start_terminating_proxy(ProxyConfig::new(upstream(forwarded))).await;
+    let count = || connections.load(Ordering::SeqCst);
+
+    // Connected, then a wrong token: no connection to the server.
+    let _idle = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let error = Client::connect(&client_config(port, TlsMode::None, None, gateway("wrong")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(count(), 0);
+
+    // The rootDSE before the bind: one connection, bound on the client's bind.
+    let client = Client::connect(&client_config(port, TlsMode::None, None, Auth::None))
+        .await
+        .unwrap();
+    assert!(client.root_dse().await.is_ok());
+    assert_eq!(count(), 1);
+    client.rebind(gateway("token")).await.unwrap();
+    assert!(client.who_am_i().await.unwrap().contains("Admin"));
+    assert_eq!(count(), 1);
+
+    // A bind first: bound from the start.
+    let client = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+        .await
+        .unwrap();
+    assert_eq!(count(), 2);
+    assert!(client.who_am_i().await.unwrap().contains("Admin"));
+
+    // A server the proxy cannot reach: the client's bind fails.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unreachable = closed.local_addr().unwrap().port();
+    drop(closed);
+    let (port, _) = start_terminating_proxy(ProxyConfig::new(upstream(unreachable))).await;
+    let error = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::UNAVAILABLE), "{error}");
+}

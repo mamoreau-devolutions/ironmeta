@@ -242,6 +242,12 @@ connection's next message id; a task per request feeds its responses back to the
 (it has one owner, the loop) and writes them under the client's id. An abandon is translated to the upstream
 id.
 
+The upstream connection is opened on first need, so that a client that never binds never makes the proxy
+authenticate to the server: a rootDSE read before the bind opens it without a bind, and the client's successful
+bind binds it (`Client::rebind`) or opens it bound; when that fails, the client's bind is answered
+`unavailable`. `ProxyConfig::init_recv_timeout` and `max_idle_time` close silent and idle clients, as Active
+Directory's `InitRecvTimeout` and `MaxConnIdleTime` do.
+
 ## The test server in `ironldap-server`
 
 The directory is a `BTreeMap` from normalized DN (RDNs lower-cased, spaces dropped) to the entry, shared by

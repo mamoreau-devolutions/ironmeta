@@ -2289,6 +2289,16 @@ async fn proxy_credential_injection() {
         assert!(names.contains(&name), "{name} not in {names:?}");
     }
 
+    // The rootDSE before the bind: the proxy reads it on an anonymous connection to the DC, then binds that
+    // connection with Kerberos (and its security layer) when the client binds.
+    let mut anonymous = config.clone();
+    anonymous.auth = Auth::None;
+    let client = Client::connect(&anonymous).await.unwrap();
+    assert!(client.root_dse().await.unwrap().default_naming_context.is_some());
+    client.rebind(config.auth.clone()).await.unwrap();
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+    client.unbind().unwrap();
+
     config.auth = Auth::Simple {
         name: String::from("gateway"),
         password: String::from("wrong"),
