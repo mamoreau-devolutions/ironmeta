@@ -180,14 +180,14 @@ async fn streaming_calls() {
     for _ in 0..3 {
         let mut call = rpc.start_call(&epm::EPM, OPNUM_EPT_MAP, None).await.unwrap();
         for piece in stub.chunks(16) {
-            call.send(piece).unwrap();
+            call.send(piece).await.unwrap();
         }
         let streamed = call.finish(&[]).unwrap().collect().await.expect("streamed ept_map");
         let response = EptMapResponse::from_stub(syntax, &streamed).unwrap();
         assert!(response.towers.iter().any(|t| t.tcp_port() == Some(port)));
 
         let mut abandoned = rpc.start_call(&epm::EPM, OPNUM_EPT_MAP, None).await.unwrap();
-        abandoned.send(&stub[..20]).unwrap();
+        abandoned.send(&stub[..20]).await.unwrap();
         drop(abandoned);
         assert_eq!(epm::map_tcp_with(&rpc, DRSUAPI).await.expect("ept_map after"), port);
     }

@@ -137,9 +137,17 @@ only speaks TCP and UDP.
   other calls take to queue theirs, so that no other request's fragment comes between; the association cuts
   the stub data it gets (`request_part`) into whole fragments with an allocation hint of 0 and keeps the last
   one for `finish_request`, which adds the verification trailer. Their responses are not reassembled:
-  `Received::ResponsePart` goes to the call fragment by fragment, through an unbounded channel. A streaming
-  call dropped before its end finishes its request with what it has (the server fails to unmarshal it) and is
-  abandoned.
+  `Received::ResponsePart` goes to the call fragment by fragment, through a channel of 8: a response that is
+  not read stops the reading task, and with it every call of the connection, until it is read or dropped. A
+  streaming call's `send` waits until its previous piece is written, so that a slow connection holds the
+  sender. A streaming call dropped before its end finishes its request with what it has (the server fails to
+  unmarshal it) and is abandoned. ironmsrpc-async's `start_call` does the same one call at a time: the
+  `AsyncStreamingCall` borrows the client, and a dropped call or response is settled before the next call.
+- The test server's Tokio driver reads PDUs on a task of its own. Operations a `Service` marks as streaming
+  (`streams`) reach it as `Event::StreamStart` and `Event::StreamPart` (sans-I/O `ServerConnection`, through
+  `set_streaming`); the driver runs `call_streaming` on a blocking thread, with channels of 8 parts each way,
+  and sends the response fragments as the service writes them (`start_response`, `response_part`,
+  `finish_response`). PDUs of other calls wait until the streaming call ends.
 - `http::HttpTransport` is RPC over HTTP v2: the OUT channel is the reading half, the IN channel the writing
   half. Through a proxy it sends `RPC_OUT_DATA` with CONN/A1 and `RPC_IN_DATA` with CONN/B1, then reads the
   HTTP 200, CONN/A3 and CONN/C2; `direct` plays the proxies' part toward the server's `ncacn_http` endpoint

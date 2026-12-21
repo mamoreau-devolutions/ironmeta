@@ -56,7 +56,60 @@ impl Service for Echo {
             _ => Err(status::NCA_S_OP_RNG_ERROR),
         }
     }
+
+    fn streams(&self, opnum: u16) -> bool {
+        opnum == OP_PIPE
+    }
+
+    /// `Scale`, streamed: each chunk of the `[in]` pipe is scaled and sent back as soon as it is decoded.
+    fn call_streaming(
+        &self,
+        call: &CallInfo<'_>,
+        _opnum: u16,
+        input: &mut ironmsrpc_server::StubInput,
+        output: &mut ironmsrpc_server::StubOutput,
+    ) -> Result<(), u32> {
+        use ironmsrpc_ndr::{NdrEncoder, PipeRead, StreamDecoder};
+        let fault = |_| status::NCA_S_FAULT_INVALID_BOUND;
+        let mut d = StreamDecoder::new(call.syntax);
+        let factor = loop {
+            if let Some(factor) = d.read_value::<u32>().map_err(fault)? {
+                break factor;
+            }
+            d.feed(&input.next().ok_or(status::NCA_S_FAULT_INVALID_BOUND)?)
+                .map_err(fault)?;
+        };
+        let mut e = NdrEncoder::new(call.syntax);
+        let mut count = 0_u32;
+        loop {
+            match d.read_pipe_chunk::<u32>().map_err(fault)? {
+                PipeRead::NeedMore => match input.next() {
+                    Some(part) => d.feed(&part).map_err(fault)?,
+                    None => return Err(status::NCA_S_FAULT_INVALID_BOUND),
+                },
+                PipeRead::Chunk(chunk) => {
+                    let scaled: Vec<u32> = chunk.iter().map(|v| v.wrapping_mul(factor)).collect();
+                    count += u32::try_from(scaled.len()).unwrap();
+                    e.write_pipe_chunk(&scaled).unwrap();
+                    if !input.request_complete() {
+                        RESPONDED_EARLY.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if !output.send(e.take_written()) {
+                        return Ok(());
+                    }
+                }
+                PipeRead::End => break,
+            }
+        }
+        e.write_pipe_end::<u32>().unwrap();
+        e.write_value(&count).unwrap();
+        output.send(e.into_inner());
+        Ok(())
+    }
 }
+
+/// The streamed `Scale` sent part of its response before the end of its request.
+static RESPONDED_EARLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 async fn start(config: ConnectionConfig) -> SocketAddr {
     // The endpoint mapper names a port before the server listens: register it on a placeholder.
@@ -633,7 +686,7 @@ async fn streaming_pipes() {
         for chunk in 0..50_u32 {
             let values: Vec<u32> = (0..1000).map(|i| chunk * 1000 + i).collect();
             e.write_pipe_chunk(&values).unwrap();
-            call.send(&e.take_written()).unwrap();
+            call.send(&e.take_written()).await.unwrap();
             tokio::task::yield_now().await;
         }
         e.write_pipe_end::<u32>().unwrap();
@@ -659,16 +712,26 @@ async fn streaming_pipes() {
         assert!(parts > 10, "{parts} response fragments");
         assert_eq!(scaled, (0..50_000_u32).map(|v| v * 3).collect::<Vec<_>>());
         assert_eq!(other.await.unwrap(), b"between");
+        assert!(RESPONDED_EARLY.load(std::sync::atomic::Ordering::Relaxed));
 
         // A whole response, and a request abandoned halfway: the connection goes on.
         let mut call = rpc.start_call(&ECHO, OP_ECHO, None).await.unwrap();
-        call.send(&[7; 10_000]).unwrap();
+        call.send(&[7; 10_000]).await.unwrap();
         let echoed = call.finish(&[8; 10_000]).unwrap().collect().await.unwrap();
         assert_eq!(echoed.len(), 20_000);
         let mut call = rpc.start_call(&ECHO, OP_PIPE, None).await.unwrap();
-        call.send(&[0; 20_000]).unwrap();
+        call.send(&[0; 20_000]).await.unwrap();
         drop(call);
         assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"after").await.unwrap(), b"after");
+        // A response of many fragments left unread fills its buffer and holds the reader up; dropping it lets the
+        // connection go on.
+        let call = rpc.start_call(&ECHO, OP_ECHO, None).await.unwrap();
+        let unread = call.finish(&vec![1; 200_000]).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let held = tokio::time::timeout(Duration::from_millis(300), rpc.call(&ECHO, OP_ECHO, None, b"held")).await;
+        assert!(held.is_err(), "the reader waits for the unread response");
+        drop(unread);
+        assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"freed").await.unwrap(), b"freed");
         let fault = rpc.start_call(&ECHO, OP_FAIL, None).await.unwrap().finish(b"").unwrap();
         assert!(matches!(
             fault.collect().await,

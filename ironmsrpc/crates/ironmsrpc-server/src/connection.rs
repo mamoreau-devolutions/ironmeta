@@ -123,6 +123,14 @@ pub enum Event {
     Send(Vec<u8>),
     /// Dispatch this call, then send what [`ServerConnection::respond`] returns.
     Call(IncomingCall),
+    /// A streaming call starts ([`ServerConnection::set_streaming`]): `call.stub` is the stub data of its first
+    /// fragment, the whole request when `last`. Answer with [`ServerConnection::start_response`].
+    StreamStart { call: IncomingCall, last: bool },
+    /// More stub data of a streaming call's request; `last` ends it.
+    StreamPart { call_id: u32, stub: Vec<u8>, last: bool },
+    /// A streaming call ends without its response: the client orphaned it, or its verification trailer failed (a
+    /// fault follows then).
+    StreamAborted { call_id: u32 },
     /// Close the connection (after sending what came before).
     Close,
 }
@@ -153,6 +161,20 @@ struct Partial {
     opnum: u16,
     object: Option<Uuid>,
     stub: Vec<u8>,
+    /// The request is handed over fragment by fragment.
+    streaming: bool,
+}
+
+/// Which operations stream: `(interface, opnum)`.
+pub type StreamingPredicate = Arc<dyn Fn(&SyntaxId, u16) -> bool + Send + Sync>;
+
+/// The response of a streaming call, sent as it is produced ([`ServerConnection::start_response`]).
+#[derive(Debug)]
+pub struct ResponseStream {
+    call_id: u32,
+    context_id: u16,
+    pending: Vec<u8>,
+    first: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +198,15 @@ pub struct ServerConnection {
     features: BindTimeFeatures,
     security: Option<Security>,
     partial: HashMap<u32, Partial>,
+    streaming: Option<Streaming>,
+}
+
+struct Streaming(StreamingPredicate);
+
+impl core::fmt::Debug for Streaming {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Streaming")
+    }
 }
 
 impl ServerConnection {
@@ -191,7 +222,14 @@ impl ServerConnection {
             features: BindTimeFeatures::empty(),
             security: None,
             partial: HashMap::new(),
+            streaming: None,
         }
+    }
+
+    /// Makes the operations `streams` selects streaming calls: their requests come fragment by fragment
+    /// ([`Event::StreamStart`], [`Event::StreamPart`]) instead of whole.
+    pub fn set_streaming(&mut self, streams: StreamingPredicate) {
+        self.streaming = Some(Streaming(streams));
     }
 
     /// The presentation contexts accepted so far.
@@ -254,8 +292,12 @@ impl ServerConnection {
                     PduBody::Auth3 => self.auth3(pdu.auth),
                     PduBody::CoCancel | PduBody::Orphaned => {
                         // The call is abandoned; its fragments so far are dropped.
-                        self.partial.remove(&call_id);
-                        Ok(Vec::new())
+                        let partial = self.partial.remove(&call_id);
+                        Ok(if partial.is_some_and(|p| p.streaming) {
+                            vec![Event::StreamAborted { call_id }]
+                        } else {
+                            Vec::new()
+                        })
                     }
                     other => Err(ServerError::protocol(format!(
                         "unexpected {:?} PDU from a client",
@@ -523,13 +565,23 @@ impl ServerConnection {
         };
         let stub = pdu.stub_data().unwrap_or_default();
         if pdu.is_first_frag() {
+            let streaming = self
+                .streaming
+                .as_ref()
+                .is_some_and(|streams| (streams.0)(&context.interface, request.opnum));
+            let capacity = if streaming {
+                0
+            } else {
+                usize::try_from(request.alloc_hint).unwrap_or(0).min(MAX_STUB_SIZE)
+            };
             self.partial.insert(
                 call_id,
                 Partial {
                     context,
                     opnum: request.opnum,
                     object: request.object,
-                    stub: Vec::with_capacity(usize::try_from(request.alloc_hint).unwrap_or(0).min(MAX_STUB_SIZE)),
+                    stub: Vec::with_capacity(capacity),
+                    streaming,
                 },
             );
         }
@@ -542,12 +594,37 @@ impl ServerConnection {
                 "request fragments of different calls share a call ID",
             ));
         }
-        if partial.stub.len() + stub.len() > MAX_STUB_SIZE {
-            return Err(ServerError::protocol("request too large"));
-        }
-        partial.stub.extend_from_slice(stub);
-        if !pdu.is_last_frag() {
-            return Ok(Vec::new());
+        if partial.streaming {
+            let first = pdu.is_first_frag();
+            let last = pdu.is_last_frag();
+            if !last {
+                let stub = stub.to_vec();
+                return Ok(vec![if first {
+                    Event::StreamStart {
+                        call: IncomingCall {
+                            call_id,
+                            context,
+                            opnum: request.opnum,
+                            object: request.object,
+                            stub,
+                            verification: None,
+                        },
+                        last,
+                    }
+                } else {
+                    Event::StreamPart { call_id, stub, last }
+                }]);
+            }
+            // The verification trailer is whole in the last fragment.
+            partial.stub = stub.to_vec();
+        } else {
+            if partial.stub.len() + stub.len() > MAX_STUB_SIZE {
+                return Err(ServerError::protocol("request too large"));
+            }
+            partial.stub.extend_from_slice(stub);
+            if !pdu.is_last_frag() {
+                return Ok(Vec::new());
+            }
         }
         let mut partial = self.partial.remove(&call_id).unwrap_or_else(|| unreachable!());
         let mut verification = None;
@@ -564,36 +641,73 @@ impl ServerConnection {
             };
             if let Err(reason) = check_trailer(&trailer, security.sign_header, &partial.context, &header) {
                 tracing::warn!(call_id, reason, "verification trailer mismatch");
-                return self.fault(call_id, request.context_id, status::ERROR_ACCESS_DENIED, true);
+                let mut events = Vec::new();
+                if partial.streaming && !pdu.is_first_frag() {
+                    events.push(Event::StreamAborted { call_id });
+                }
+                events.extend(self.fault(call_id, request.context_id, status::ERROR_ACCESS_DENIED, true)?);
+                return Ok(events);
             }
             partial.stub.truncate(offset);
             verification = Some(trailer);
         }
-        Ok(vec![Event::Call(IncomingCall {
+        if partial.streaming && !pdu.is_first_frag() {
+            return Ok(vec![Event::StreamPart {
+                call_id,
+                stub: partial.stub,
+                last: true,
+            }]);
+        }
+        let call = IncomingCall {
             call_id,
             context: partial.context,
             opnum: partial.opnum,
             object: partial.object,
             stub: partial.stub,
             verification,
-        })])
+        };
+        Ok(vec![if partial.streaming {
+            Event::StreamStart { call, last: true }
+        } else {
+            Event::Call(call)
+        }])
     }
 
     /// The fragments of a call's response, or its fault: `Err(status)`.
     pub fn respond(&mut self, call: &IncomingCall, result: Result<Vec<u8>, u32>) -> ServerResult<Vec<Vec<u8>>> {
-        let stub = match result {
-            Ok(stub) => stub,
-            Err(status) => {
-                let events = self.fault(call.call_id, call.context.context_id, status, false)?;
-                return Ok(events
-                    .into_iter()
-                    .filter_map(|e| match e {
-                        Event::Send(pdu) => Some(pdu),
-                        _ => None,
-                    })
-                    .collect());
+        match result {
+            Ok(stub) => {
+                let stream = self.start_response(call);
+                self.finish_response(stream, &stub)
             }
-        };
+            Err(status) => self.fault_fragments(call.call_id, call.context.context_id, status),
+        }
+    }
+
+    /// The fault of a call, as PDUs to send.
+    pub fn fault_fragments(&mut self, call_id: u32, context_id: u16, status: u32) -> ServerResult<Vec<Vec<u8>>> {
+        let events = self.fault(call_id, context_id, status, false)?;
+        Ok(events
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Send(pdu) => Some(pdu),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Starts the response of a call whose stub data is sent as it is produced: [`response_part`](Self::response_part),
+    /// then [`finish_response`](Self::finish_response) (or [`fault_fragments`](Self::fault_fragments)).
+    pub fn start_response(&mut self, call: &IncomingCall) -> ResponseStream {
+        ResponseStream {
+            call_id: call.call_id,
+            context_id: call.context.context_id,
+            pending: Vec::new(),
+            first: true,
+        }
+    }
+
+    fn response_chunk_size(&self) -> ServerResult<(bool, usize, usize)> {
         let (protected, token_size) = match &self.security {
             Some(security) if security.protects_packets() => (true, security.token_size),
             _ => (false, 0),
@@ -606,40 +720,73 @@ impl ServerConnection {
         if protected {
             chunk_size -= chunk_size % AUTH_PAD_ALIGNMENT;
         }
-        let chunks: Vec<&[u8]> = if stub.is_empty() {
-            vec![&stub[..]]
+        Ok((protected, token_size, chunk_size))
+    }
+
+    /// Adds stub data to a response: the fragments it completes (the last one waits for
+    /// [`finish_response`](Self::finish_response)), with an allocation hint of 0.
+    pub fn response_part(&mut self, stream: &mut ResponseStream, stub: &[u8]) -> ServerResult<Vec<Vec<u8>>> {
+        let (_, _, chunk_size) = self.response_chunk_size()?;
+        stream.pending.extend_from_slice(stub);
+        let whole = (stream.pending.len().saturating_sub(1) / chunk_size) * chunk_size;
+        let ready: Vec<u8> = stream.pending.drain(..whole).collect();
+        ready
+            .chunks(chunk_size)
+            .map(|chunk| self.response_fragment(stream, chunk, false, 0))
+            .collect()
+    }
+
+    /// Ends a response with its last stub data.
+    pub fn finish_response(&mut self, mut stream: ResponseStream, stub: &[u8]) -> ServerResult<Vec<Vec<u8>>> {
+        let (_, _, chunk_size) = self.response_chunk_size()?;
+        let mut pending = core::mem::take(&mut stream.pending);
+        pending.extend_from_slice(stub);
+        let chunks: Vec<&[u8]> = if pending.is_empty() {
+            vec![&pending[..]]
         } else {
-            stub.chunks(chunk_size).collect()
+            pending.chunks(chunk_size).collect()
         };
-        let mut remaining = stub.len();
+        let mut remaining = pending.len();
         let mut fragments = Vec::with_capacity(chunks.len());
         for (index, chunk) in chunks.iter().enumerate() {
-            let mut flags = PfcFlags::empty();
-            flags.set(PfcFlags::FIRST_FRAG, index == 0);
-            flags.set(PfcFlags::LAST_FRAG, index + 1 == chunks.len());
-            let mut stub_data = chunk.to_vec();
-            let mut pdu_auth = None;
-            if let Some(security) = self.security.as_ref().filter(|_| protected) {
-                let pad_length = AuthVerifier::pad_length_for(chunk.len());
-                stub_data.resize(chunk.len() + usize::from(pad_length), 0);
-                pdu_auth = Some(verifier(security, vec![0; token_size], pad_length));
-            }
-            let response = Response {
-                alloc_hint: u32::try_from(remaining).unwrap_or(u32::MAX),
-                context_id: call.context.context_id,
-                cancel_count: 0,
-                stub_data,
-            };
+            fragments.push(self.response_fragment(&mut stream, chunk, index + 1 == chunks.len(), remaining)?);
             remaining -= chunk.len();
-            let mut pdu = Pdu::new(call.call_id, PduBody::Response(response)).with_flags(flags);
-            pdu.auth = pdu_auth;
-            let mut bytes = encode_vec(&pdu)?;
-            if let Some(security) = self.security.as_mut().filter(|_| protected) {
-                protect(security, &mut bytes, RESPONSE_HEADER_SIZE, true)?;
-            }
-            fragments.push(bytes);
         }
         Ok(fragments)
+    }
+
+    fn response_fragment(
+        &mut self,
+        stream: &mut ResponseStream,
+        chunk: &[u8],
+        last: bool,
+        alloc_hint: usize,
+    ) -> ServerResult<Vec<u8>> {
+        let (protected, token_size, _) = self.response_chunk_size()?;
+        let mut flags = PfcFlags::empty();
+        flags.set(PfcFlags::FIRST_FRAG, stream.first);
+        flags.set(PfcFlags::LAST_FRAG, last);
+        stream.first = false;
+        let mut stub_data = chunk.to_vec();
+        let mut pdu_auth = None;
+        if let Some(security) = self.security.as_ref().filter(|_| protected) {
+            let pad_length = AuthVerifier::pad_length_for(chunk.len());
+            stub_data.resize(chunk.len() + usize::from(pad_length), 0);
+            pdu_auth = Some(verifier(security, vec![0; token_size], pad_length));
+        }
+        let response = Response {
+            alloc_hint: u32::try_from(alloc_hint).unwrap_or(u32::MAX),
+            context_id: stream.context_id,
+            cancel_count: 0,
+            stub_data,
+        };
+        let mut pdu = Pdu::new(stream.call_id, PduBody::Response(response)).with_flags(flags);
+        pdu.auth = pdu_auth;
+        let mut bytes = encode_vec(&pdu)?;
+        if let Some(security) = self.security.as_mut().filter(|_| protected) {
+            protect(security, &mut bytes, RESPONSE_HEADER_SIZE, true)?;
+        }
+        Ok(bytes)
     }
 
     /// A fault for a call, protected when the association protects its packets.

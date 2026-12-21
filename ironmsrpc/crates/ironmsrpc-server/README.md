@@ -14,7 +14,9 @@ An MS-RPC server for testing clients without a Windows machine ([C706], [MS-RPCE
   Kerberos first are accepted, for any client with a ticket for the principal, named `user@REALM`. SPNEGO
   clients that start with NTLM still get NTLM;
 - `Service`: the server side of an interface, one call at a time on the request stub; `Services` dispatches by
-  interface;
+  interface. Operations with pipes can stream instead (`streams`, `call_streaming`, with the Tokio driver):
+  they read the request's stub data as it arrives (`StubInput`, decoded with `ironmsrpc_ndr::StreamDecoder`)
+  and write the response's as it is produced (`StubOutput`), each side waiting when the other lags;
 - `epm::EndpointMapper`: `ept_map` for the endpoints registered with it;
 - `PipeEndpoint` and `PipeServer`: the server end of a named pipe, sans I/O. An SMB server hands each open's
   `PipeServer` what the client wrote (whole PDUs or pieces of them) and sends back its messages, one per PDU;

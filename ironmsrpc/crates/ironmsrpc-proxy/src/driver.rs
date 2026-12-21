@@ -307,6 +307,8 @@ where
                         writer.send(&fragment).await?;
                     }
                 }
+                // The proxy's connections do not stream calls: each request is forwarded whole.
+                Event::StreamStart { .. } | Event::StreamPart { .. } | Event::StreamAborted { .. } => {}
             }
         }
     }

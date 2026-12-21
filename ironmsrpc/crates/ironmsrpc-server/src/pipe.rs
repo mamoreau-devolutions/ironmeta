@@ -144,6 +144,8 @@ impl PipeServer {
                         .dispatch(&call.context.interface, &info, call.opnum, &call.stub);
                     self.output.extend(self.connection.respond(&call, result)?);
                 }
+                // Calls stream only on connections that ask for it (the Tokio driver).
+                Event::StreamStart { .. } | Event::StreamPart { .. } | Event::StreamAborted { .. } => {}
             }
         }
         Ok(())

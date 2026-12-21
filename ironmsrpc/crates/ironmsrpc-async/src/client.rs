@@ -1,7 +1,9 @@
 //! The client: one call at a time on a futures I/O stream.
 
 use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use ironmsrpc_connector::{Association, AsyncNetworkClient, BindStep, Binder, PresentationContext, Received};
+use ironmsrpc_connector::{
+    Association, AsyncNetworkClient, BindStep, Binder, PresentationContext, Received, RequestStream,
+};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{NdrDecode, NdrEncode};
 use ironmsrpc_pdu::{HEADER_SIZE, SyntaxId, frame_len};
@@ -53,6 +55,8 @@ pub struct AsyncRpcClient<S> {
     in_flight: Option<u32>,
     /// The alter_context whose answer is awaited: still set when its future was dropped.
     pending_alter: Option<u32>,
+    /// The request of a streaming call, until it is finished: still set when the call was dropped.
+    open_request: Option<RequestStream>,
 }
 
 /// The size of each read.
@@ -95,6 +99,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRpcClient<S> {
                         written: 0,
                         in_flight: None,
                         pending_alter: None,
+                        open_request: None,
                     });
                 }
             }
@@ -159,6 +164,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRpcClient<S> {
     /// reads its alter_context's answer.
     async fn settle(&mut self) -> Result<()> {
         self.flush_outbound().await?;
+        if let Some(request) = self.open_request.take() {
+            // A streaming call dropped before its end: its request ends with what was sent.
+            let fragments = self.association.finish_request(request, &[])?;
+            self.send(fragments).await?;
+        }
         if let Some(call_id) = self.in_flight.take()
             && let Some(orphaned) = self.association.orphan(call_id)
         {
@@ -250,6 +260,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRpcClient<S> {
         Ok(ironmsrpc_ndr::decode(syntax, &response)?)
     }
 
+    /// Starts a call whose request and response stream, for `[in]` and `[out]` pipes: send the request's stub
+    /// data in parts with [`AsyncStreamingCall::send`] (cut with
+    /// [`NdrEncoder::take_written`](ironmsrpc_ndr::NdrEncoder::take_written)), end it with
+    /// [`AsyncStreamingCall::finish`], then read the response fragment by fragment (with
+    /// [`StreamDecoder`](ironmsrpc_ndr::StreamDecoder) for pipe chunks). Each send writes its fragments before
+    /// it returns, and the response is read as it is asked for: the stream is the backpressure.
+    ///
+    /// A streaming call dropped before its end ends its request with what was sent (the server fails to unmarshal
+    /// it) and is abandoned at the next operation.
+    pub async fn start_call(
+        &mut self,
+        interface: &SyntaxId,
+        opnum: u16,
+        object: Option<Uuid>,
+    ) -> Result<AsyncStreamingCall<'_, S>> {
+        self.settle().await?;
+        let context = self.context(interface)?;
+        let request = self.association.start_request(context.context_id, opnum, object)?;
+        let call_id = request.call_id();
+        self.association.stream_response(call_id)?;
+        self.in_flight = Some(call_id);
+        self.open_request = Some(request);
+        Ok(AsyncStreamingCall {
+            client: self,
+            call_id,
+            opnum,
+        })
+    }
+
     /// Writes what a dropped call left, then closes the stream.
     pub async fn close(mut self) -> Result<()> {
         self.flush_outbound().await?;
@@ -260,5 +299,94 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRpcClient<S> {
     /// The stream, to reuse it after the association (bytes read past the last PDU are lost).
     pub fn into_inner(self) -> S {
         self.stream
+    }
+}
+
+/// A call whose request is being sent in parts ([`AsyncRpcClient::start_call`]).
+#[derive(Debug)]
+pub struct AsyncStreamingCall<'a, S> {
+    client: &'a mut AsyncRpcClient<S>,
+    call_id: u32,
+    opnum: u16,
+}
+
+impl<'a, S: AsyncRead + AsyncWrite + Unpin> AsyncStreamingCall<'a, S> {
+    /// Sends more of the request's stub data: the fragments it completes are written before it returns (the
+    /// last one waits for [`finish`](Self::finish)).
+    pub async fn send(&mut self, stub: &[u8]) -> Result<()> {
+        let request = self.client.open_request.as_mut().ok_or(Error::Closed)?;
+        let fragments = self.client.association.request_part(request, stub)?;
+        self.client.send(fragments).await
+    }
+
+    /// Ends the request with its last stub data; the response is read from what this returns.
+    pub async fn finish(self, stub: &[u8]) -> Result<AsyncStreamingResponse<'a, S>> {
+        let request = self.client.open_request.take().ok_or(Error::Closed)?;
+        let fragments = self.client.association.finish_request(request, stub)?;
+        self.client.send(fragments).await?;
+        Ok(AsyncStreamingResponse {
+            client: self.client,
+            call_id: self.call_id,
+            opnum: self.opnum,
+            done: false,
+        })
+    }
+}
+
+/// The response of a streaming call, read fragment by fragment. Dropped before its end, the call is abandoned at
+/// the next operation.
+#[derive(Debug)]
+pub struct AsyncStreamingResponse<'a, S> {
+    client: &'a mut AsyncRpcClient<S>,
+    call_id: u32,
+    opnum: u16,
+    done: bool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncStreamingResponse<'_, S> {
+    /// The stub data of the next response fragment, `None` after the last one. A fault fails it with
+    /// [`Error::Fault`].
+    pub async fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.done {
+            return Ok(None);
+        }
+        loop {
+            let pdu = self.client.receive().await?;
+            let received = self.client.association.receive(&pdu)?;
+            match received {
+                // The answer to an abandoned call.
+                Received::Fragment { .. } => {}
+                Received::ResponsePart {
+                    call_id,
+                    stub_data,
+                    last,
+                } if call_id == self.call_id => {
+                    if last {
+                        self.done = true;
+                        self.client.in_flight = None;
+                    }
+                    return Ok(Some(stub_data));
+                }
+                Received::Fault { call_id, status } if call_id == self.call_id => {
+                    self.done = true;
+                    self.client.in_flight = None;
+                    return Err(Error::Fault {
+                        opnum: self.opnum,
+                        status,
+                    });
+                }
+                Received::Shutdown => return Err(Error::Closed),
+                other => return Err(Error::protocol(format!("unexpected {other:?} in a streaming call"))),
+            }
+        }
+    }
+
+    /// The rest of the response, whole.
+    pub async fn collect(mut self) -> Result<Vec<u8>> {
+        let mut stub = Vec::new();
+        while let Some(part) = self.next().await? {
+            stub.extend_from_slice(&part);
+        }
+        Ok(stub)
     }
 }

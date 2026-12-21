@@ -91,9 +91,9 @@ one. They pass without doing anything unless configured:
 ## Known limitations
 
 - Little-endian data representation only (which every Windows and Samba peer uses).
-- NDR: full pointers are encoded without aliasing. Pipes stream across fragments in the Tokio client only
-  (`RpcClient::start_call`): ironmsrpc-async marshals them whole, and the test server's services receive the
-  whole request and return the whole response.
+- NDR: full pointers are encoded without aliasing. Pipes stream across fragments in both clients
+  (`RpcClient::start_call`, `AsyncRpcClient::start_call`) and in the test server's Tokio driver
+  (`Service::call_streaming`); the sans-I/O `PipeServer` and the proxy hand services whole requests.
 - No connectionless (`ncadg_*`) PDUs: only Windows Server 2003 and earlier serve them ([MS-RPCE] 2.2.3).
 - The test server removes a verification trailer from the stub, but not the 0 to 3 bytes of alignment padding
   before it (only unmarshaling would tell them from the stub data, and NDR ignores them).

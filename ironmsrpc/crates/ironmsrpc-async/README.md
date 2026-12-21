@@ -29,6 +29,11 @@ executor's streams, or a browser WebSocket to [Devolutions Gateway] (see `ironms
 Nothing is spawned and no timer is used: calls are made one at a time (`&mut self`), and timeouts are the
 caller's. For concurrent calls on one association and DCOM pinging, use `ironmsrpc-tokio`.
 
+Calls with pipes stream with `start_call`: `AsyncStreamingCall::send` writes the request piece by piece (cut
+with `NdrEncoder::take_written`), `finish` sends the rest, and `AsyncStreamingResponse::next` returns the
+response fragment by fragment (decode with `ironmsrpc_ndr::StreamDecoder`). A call or response dropped early is
+settled before the next call.
+
 Tests: `tests/client.rs` runs the client against ironmsrpc-server over TCP and through an in-process stand-in for
 the gateway's `/jet/fwd/tcp` (a WebSocket, messages cut at random places, pings, Close as end of stream).
 `tests/live.rs` takes the browser's path to a Windows server through that stand-in: NTLM, then Kerberos and

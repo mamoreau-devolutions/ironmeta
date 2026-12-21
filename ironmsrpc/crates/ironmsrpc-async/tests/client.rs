@@ -97,6 +97,45 @@ where
         ));
         assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"after").await.unwrap(), b"after");
 
+        // A streaming call: the request in pieces, the response fragment by fragment.
+        let mut call = rpc.start_call(&ECHO, OP_ECHO, None).await.unwrap();
+        for piece in big.chunks(7000) {
+            call.send(piece).await.unwrap();
+        }
+        let mut response = call.finish(b"tail").await.unwrap();
+        let mut streamed = Vec::new();
+        let mut parts = 0;
+        while let Some(part) = response.next().await.unwrap() {
+            streamed.extend_from_slice(&part);
+            parts += 1;
+        }
+        assert!(parts > 10, "{level:?}: {parts} response fragments");
+        assert_eq!(streamed.len(), big.len() + 4);
+        assert_eq!(&streamed[..big.len()], &big[..]);
+        // Dropped halfway through the request, then through the response: the next call goes on.
+        {
+            let mut call = rpc.start_call(&ECHO, OP_ECHO, None).await.unwrap();
+            call.send(&big).await.unwrap();
+        }
+        assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"one").await.unwrap(), b"one");
+        {
+            let call = rpc.start_call(&ECHO, OP_ECHO, None).await.unwrap();
+            let mut response = call.finish(&big).await.unwrap();
+            response.next().await.unwrap().unwrap();
+        }
+        assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"two").await.unwrap(), b"two");
+        let fault = rpc
+            .start_call(&ECHO, OP_FAIL, None)
+            .await
+            .unwrap()
+            .finish(b"")
+            .await
+            .unwrap();
+        assert!(matches!(
+            fault.collect().await,
+            Err(Error::Fault { status: FAILURE, .. })
+        ));
+
         // Abandoned calls leave the stream in step: dropped at their first poll (before their answer, maybe
         // before the end of their request), or after a millisecond (maybe in the middle of a PDU of the answer).
         for _ in 0..3 {

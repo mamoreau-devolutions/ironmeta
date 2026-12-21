@@ -69,7 +69,7 @@ async fn policy_and_lookups() {
     let mut call = lsa.rpc().start_call(&LSARPC, OPNUM_LOOKUP_NAMES, None).await.unwrap();
     let (head, tail) = stub.split_at(stub.len() / 8 * 4);
     for piece in head.chunks(1000) {
-        call.send(piece).unwrap();
+        call.send(piece).await.unwrap();
     }
     let mut response = call.finish(tail).unwrap();
     let mut streamed = Vec::new();

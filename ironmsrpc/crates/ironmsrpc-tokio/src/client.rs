@@ -63,7 +63,7 @@ pub fn default_network_client() -> Arc<dyn NetworkClient + Send + Sync> {
 pub struct RpcClient<T: Transport> {
     shared: Arc<Shared>,
     /// The writer task's queue, one entry per call (its fragments), in the order the PDUs were protected.
-    outgoing: StdMutex<Option<mpsc::UnboundedSender<Vec<Vec<u8>>>>>,
+    outgoing: StdMutex<Option<mpsc::UnboundedSender<Outgoing>>>,
     writer: Option<tokio::task::JoinHandle<T::Writer>>,
     /// One alter_context at a time.
     altering: Mutex<()>,
@@ -86,7 +86,16 @@ struct Shared {
     waiters: StdMutex<Waiters>,
 }
 
-type StreamWaiter = mpsc::UnboundedSender<Result<Received>>;
+type StreamWaiter = mpsc::Sender<Result<Received>>;
+
+/// The response fragments a streaming call buffers before the reader waits for it to read them.
+const STREAM_BUFFER: usize = 8;
+
+/// PDUs for the writer task, with who waits for them to be written.
+struct Outgoing {
+    pdus: Vec<Vec<u8>>,
+    written: Option<oneshot::Sender<()>>,
+}
 
 #[derive(Default)]
 struct Waiters {
@@ -118,15 +127,25 @@ fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    fn dispatch(&self, call_id: u32, received: Received) {
-        let mut waiters = lock(&self.waiters);
-        if let Some(stream) = waiters.streams.get(&call_id) {
+    /// Hands an answer to its call: a streaming call gets it through its channel, waited for when full (the
+    /// reader then stops reading, which is the backpressure of a streamed response).
+    async fn dispatch(&self, call_id: u32, received: Received) {
+        let stream = {
+            let mut waiters = lock(&self.waiters);
             let ended = !matches!(received, Received::ResponsePart { last: false, .. });
-            let _ = stream.send(Ok(received));
             if ended {
-                waiters.streams.remove(&call_id);
+                waiters.streams.remove(&call_id)
+            } else {
+                waiters.streams.get(&call_id).cloned()
             }
-        } else if let Some(waiter) = waiters.calls.remove(&call_id) {
+        };
+        if let Some(stream) = stream {
+            // An error: the call was dropped, and its answer is discarded.
+            let _ = stream.send(Ok(received)).await;
+            return;
+        }
+        let mut waiters = lock(&self.waiters);
+        if let Some(waiter) = waiters.calls.remove(&call_id) {
             let _ = waiter.send(Ok(received));
         } else if waiters.alter.as_ref().is_some_and(|(id, _)| *id == call_id)
             && let Some((_, waiter)) = waiters.alter.take()
@@ -143,7 +162,8 @@ impl Shared {
             let _ = waiter.send(Err(failure.error()));
         }
         for (_, stream) in waiters.streams.drain() {
-            let _ = stream.send(Err(failure.error()));
+            // A full channel gets its end when the sender is dropped.
+            let _ = stream.try_send(Err(failure.error()));
         }
         if let Some((_, waiter)) = waiters.alter.take() {
             let _ = waiter.send(Err(failure.error()));
@@ -178,12 +198,12 @@ async fn read_loop<R: TransportReader>(mut reader: R, shared: Arc<Shared>) {
         match received {
             Ok(Received::Fragment { .. }) => {}
             Ok(received @ (Received::Response { call_id, .. } | Received::ResponsePart { call_id, .. })) => {
-                shared.dispatch(call_id, received);
+                shared.dispatch(call_id, received).await;
             }
             Ok(Received::Fault { call_id: 0, status }) => {
                 break Failure::Other(format!("fault 0x{status:08X} on the connection"));
             }
-            Ok(received @ Received::Fault { call_id, .. }) => shared.dispatch(call_id, received),
+            Ok(received @ Received::Fault { call_id, .. }) => shared.dispatch(call_id, received).await,
             Ok(received @ Received::ContextsAltered(_)) => {
                 let alter = lock(&shared.waiters).alter.take();
                 match alter {
@@ -206,16 +226,19 @@ async fn read_loop<R: TransportReader>(mut reader: R, shared: Arc<Shared>) {
 /// Writes what the calls queue, whole, until the queue closes; returns the writing half.
 async fn write_loop<W: TransportWriter>(
     mut writer: W,
-    mut queue: mpsc::UnboundedReceiver<Vec<Vec<u8>>>,
+    mut queue: mpsc::UnboundedReceiver<Outgoing>,
     shared: Arc<Shared>,
 ) -> W {
-    while let Some(pdus) = queue.recv().await {
-        for pdu in &pdus {
+    while let Some(outgoing) = queue.recv().await {
+        for pdu in &outgoing.pdus {
             if let Err(error) = writer.send(pdu).await {
                 tracing::debug!(%error, "RPC connection failed while writing");
                 shared.fail(Failure::Other(error.to_string()));
                 return writer;
             }
+        }
+        if let Some(written) = outgoing.written {
+            let _ = written.send(());
         }
     }
     writer
@@ -333,10 +356,18 @@ impl<T: Transport> RpcClient<T> {
 
     /// Queues PDUs built under the queue's lock, so that they go out in the order they were protected.
     fn send_with<R>(&self, build: impl FnOnce(&Shared) -> Result<(Vec<Vec<u8>>, R)>) -> Result<R> {
+        self.queue_with(build, None)
+    }
+
+    fn queue_with<R>(
+        &self,
+        build: impl FnOnce(&Shared) -> Result<(Vec<Vec<u8>>, R)>,
+        written: Option<oneshot::Sender<()>>,
+    ) -> Result<R> {
         let outgoing = lock(&self.outgoing);
         let queue = outgoing.as_ref().ok_or(Error::Closed)?;
         let (pdus, result) = build(&self.shared)?;
-        queue.send(pdus).map_err(|_| Error::Closed)?;
+        queue.send(Outgoing { pdus, written }).map_err(|_| Error::Closed)?;
         Ok(result)
     }
 
@@ -352,7 +383,10 @@ impl<T: Transport> RpcClient<T> {
         let orphaned = lock(&self.shared.association).orphan(call_id);
         tracing::debug!(call_id, orphaned = orphaned.is_some(), "call abandoned");
         if let (Some(pdu), Some(queue)) = (orphaned, outgoing.as_ref()) {
-            let _ = queue.send(vec![pdu]);
+            let _ = queue.send(Outgoing {
+                pdus: vec![pdu],
+                written: None,
+            });
         }
     }
 
@@ -418,7 +452,9 @@ impl<T: Transport> RpcClient<T> {
     /// come).
     ///
     /// Other calls queue their requests until this one's request is finished: the fragments of a request go out
-    /// together. The response's fragments are buffered until read.
+    /// together. [`StreamingCall::send`] waits for the previous send's fragments to be written. Up to 8 response
+    /// fragments wait to be read; beyond, the connection stops reading until they are, which holds up the other
+    /// calls' responses too.
     pub async fn start_call(
         &self,
         interface: &SyntaxId,
@@ -436,7 +472,7 @@ impl<T: Transport> RpcClient<T> {
         let call_id = request.call_id();
         association.stream_response(call_id)?;
         drop(association);
-        let (tx, answers) = mpsc::unbounded_channel();
+        let (tx, answers) = mpsc::channel(STREAM_BUFFER);
         {
             let mut waiters = lock(&self.shared.waiters);
             if let Some(failure) = &waiters.failure {
@@ -451,6 +487,7 @@ impl<T: Transport> RpcClient<T> {
             sending: Some(sending),
             answers: Some(answers),
             opnum,
+            in_flight: None,
         })
     }
 
@@ -489,8 +526,10 @@ pub struct StreamingCall<'a, T: Transport> {
     client: &'a RpcClient<T>,
     request: Option<RequestStream>,
     sending: Option<AsyncMutexGuard<'a, ()>>,
-    answers: Option<mpsc::UnboundedReceiver<Result<Received>>>,
+    answers: Option<mpsc::Receiver<Result<Received>>>,
     opnum: u16,
+    /// The fragments last queued: the next send waits for them to be written.
+    in_flight: Option<oneshot::Receiver<()>>,
 }
 
 impl<T: Transport> fmt::Debug for StreamingCall<'_, T> {
@@ -503,13 +542,23 @@ impl<T: Transport> fmt::Debug for StreamingCall<'_, T> {
 
 impl<'a, T: Transport> StreamingCall<'a, T> {
     /// Sends more of the request's stub data: the fragments it completes go out (the last one waits for
-    /// [`finish`](Self::finish)).
-    pub fn send(&mut self, stub: &[u8]) -> Result<()> {
+    /// [`finish`](Self::finish)). It first waits for the fragments of the previous send to be written, so that
+    /// a fast producer does not queue more than a send ahead of the connection.
+    pub async fn send(&mut self, stub: &[u8]) -> Result<()> {
+        if let Some(in_flight) = self.in_flight.take() {
+            in_flight.await.map_err(|_| Error::Closed)?;
+        }
         let request = self.request.as_mut().ok_or(Error::Closed)?;
-        self.client.send_with(|shared| {
-            let fragments = lock(&shared.association).request_part(request, stub)?;
-            Ok((fragments, ()))
-        })
+        let (written, in_flight) = oneshot::channel();
+        self.client.queue_with(
+            |shared| {
+                let fragments = lock(&shared.association).request_part(request, stub)?;
+                Ok((fragments, ()))
+            },
+            Some(written),
+        )?;
+        self.in_flight = Some(in_flight);
+        Ok(())
     }
 
     /// Ends the request with its last stub data; the response is read from what this returns.
@@ -550,7 +599,7 @@ impl<T: Transport> Drop for StreamingCall<'_, T> {
 pub struct StreamingResponse<'a, T: Transport> {
     client: &'a RpcClient<T>,
     call_id: u32,
-    answers: mpsc::UnboundedReceiver<Result<Received>>,
+    answers: mpsc::Receiver<Result<Received>>,
     opnum: u16,
     done: bool,
 }

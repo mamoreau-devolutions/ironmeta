@@ -10,10 +10,12 @@ mod pipe;
 mod security;
 mod service;
 
-pub use connection::{ConnectionConfig, Event, IncomingCall, ServerConnection};
+pub use connection::{ConnectionConfig, Event, IncomingCall, ResponseStream, ServerConnection, StreamingPredicate};
 #[cfg(feature = "tokio")]
 pub use driver::Server;
 pub use error::{ServerError, ServerResult};
 pub use pipe::{PipeEndpoint, PipeServer};
 pub use security::{Authenticator, KerberosService, ServerSecurityProvider, SspiAcceptor, SspiAuthenticator, User};
 pub use service::{CallInfo, Service, Services};
+#[cfg(feature = "tokio")]
+pub use service::{StubInput, StubOutput};
