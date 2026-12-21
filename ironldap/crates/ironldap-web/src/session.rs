@@ -242,7 +242,7 @@ impl LdapSession {
                 }
             },
         };
-        let hash = match client.get_ref() {
+        let hash = match &*client.get_ref() {
             Transport::Tls(stream) => peer_certificate_hash(stream),
             Transport::Plain(_) => None,
         };
@@ -573,10 +573,10 @@ impl LdapSession {
         Ok(object.into())
     }
 
-    /// Turns the session into a change notification search (`LDAP_SERVER_NOTIFICATION_OID`): `next()` on the
-    /// returned watch gives each entry under `base` as it changes. The session is closed afterwards: open another
-    /// for other operations. Active Directory takes the scopes `"base"` and `"one"` only, the filter
-    /// `(objectClass=*)` only, and at most 5 notification searches per connection.
+    /// Starts a change notification search (`LDAP_SERVER_NOTIFICATION_OID`) on the session's connection: `next()`
+    /// on the returned watch gives each entry under `base` as it changes, while the session runs other operations.
+    /// Active Directory takes the scopes `"base"` and `"one"` only, the filter `(objectClass=*)` only, and at most
+    /// 5 notification searches per connection. The connection closes once the session and its watches are closed.
     pub async fn watch(
         &mut self,
         base: String,
@@ -586,28 +586,29 @@ impl LdapSession {
     ) -> Result<LdapWatch, JsValue> {
         let request = search_request(base, &scope, &filter, attributes)?;
         let control = Control::from_value(&Notification, true).map_err(js_error)?;
-        let mut client = self.client.take().ok_or_else(|| js_error("the session is closed"))?;
-        match client.start_search(request, vec![control]).await {
-            Ok(id) => Ok(LdapWatch {
-                client: Some(client),
-                id,
-            }),
-            Err(error) => {
-                close(client.into_inner()).await;
-                Err(js_error(error))
-            }
-        }
+        let mut client = self.client()?.new_handle();
+        let id = client.start_search(request, vec![control]).await.map_err(js_error)?;
+        Ok(LdapWatch {
+            client: Some(client),
+            id,
+        })
     }
 
+    /// Closes the session; the last of the session and its watches to close unbinds and closes the connection.
     pub async fn close(&mut self) -> Result<(), JsValue> {
-        match self.client.take() {
-            Some(client) => {
-                let transport = client.unbind().await.map_err(js_error)?;
-                wasm_bindgen_futures::spawn_local(finish(transport.into_socket()));
-                Ok(())
-            }
-            None => Ok(()),
+        release(self.client.take()).await
+    }
+}
+
+/// Lets go of a handle: the last one unbinds and closes the connection.
+async fn release(client: Option<Client<Transport>>) -> Result<(), JsValue> {
+    match client {
+        Some(client) if client.handles() == 1 => {
+            let transport = client.unbind().await.map_err(js_error)?;
+            wasm_bindgen_futures::spawn_local(finish(transport.into_socket()));
+            Ok(())
         }
+        _ => Ok(()),
     }
 }
 
@@ -643,17 +644,12 @@ impl LdapWatch {
         }
     }
 
-    /// Abandons the search, unbinds and closes the connection.
+    /// Abandons the search; the last of the session and its watches to close unbinds and closes the connection.
     pub async fn close(&mut self) -> Result<(), JsValue> {
-        match self.client.take() {
-            Some(mut client) => {
-                client.abandon(self.id).await.map_err(js_error)?;
-                let transport = client.unbind().await.map_err(js_error)?;
-                wasm_bindgen_futures::spawn_local(finish(transport.into_socket()));
-                Ok(())
-            }
-            None => Ok(()),
+        if let Some(client) = &mut self.client {
+            client.abandon(self.id).await.map_err(js_error)?;
         }
+        release(self.client.take()).await
     }
 }
 

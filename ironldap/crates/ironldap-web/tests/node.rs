@@ -490,8 +490,8 @@ async fn sleep(ms: i32) {
     wasm_bindgen_futures::JsFuture::from(promise).await.unwrap();
 }
 
-/// A generic extended operation (who am I), one the server does not know, and a change notification search
-/// that sees an entry added and changed under its base.
+/// A generic extended operation (who am I), one the server does not know, and change notification searches
+/// beside the session's other operations, which see an entry added, changed and deleted under their base.
 #[wasm_bindgen_test]
 async fn extended_operations_and_change_notifications() {
     let Some(url) = env("IRONLDAP_WEB_TEST_URL") else {
@@ -517,8 +517,7 @@ async fn extended_operations_and_change_notifications() {
     Reflect::set(&attributes, &"objectClass".into(), &"organizationalUnit".into()).unwrap();
     session.add(container.clone(), attributes).await.unwrap();
 
-    let mut watcher = LdapSession::connect(url, options()).await.expect("bind");
-    let mut watch = watcher
+    let mut watch = session
         .watch(
             container.clone(),
             "one".to_owned(),
@@ -527,7 +526,8 @@ async fn extended_operations_and_change_notifications() {
         )
         .await
         .unwrap();
-    assert!(watcher.who_am_i().await.is_err(), "the session went to the watch");
+    // The session runs other operations meanwhile.
+    assert_eq!(session.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
     // The server registers the search once it reads it.
     sleep(300).await;
 
@@ -547,10 +547,22 @@ async fn extended_operations_and_change_notifications() {
     let entry = watch.next().await.unwrap();
     assert_eq!(first(&entry, "description").as_deref(), Some("watched"));
 
+    // Two watches on the connection, then the session closes before them: the last one closes the connection.
+    let mut other = session
+        .watch(
+            container.clone(),
+            "one".to_owned(),
+            "(objectClass=*)".to_owned(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
     watch.close().await.unwrap();
     assert!(watch.next().await.is_err());
     session.delete_tree(container).await.unwrap();
     session.close().await.unwrap();
+    assert!(other.next().await.unwrap().is_object(), "the tree delete");
+    other.close().await.unwrap();
 }
 
 /// A wrong password is refused; a simple bind is refused over `/jet/fwd/tcp`, before anything is sent.

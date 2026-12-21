@@ -37,7 +37,7 @@ async fn start_tls_through_jet_fwd_tcp() {
             client.simple_bind(ADMIN, PASSWORD).await.unwrap();
         } else {
             // NTLM with the TLS channel bindings and no security layer, as AD requires over TLS.
-            let hash = peer_certificate_hash(client.get_ref()).unwrap();
+            let hash = peer_certificate_hash(&client.get_ref()).unwrap();
             let credentials = Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm);
             let options = SaslOptions::tls(Some(&hash));
             let bind = Bind::sasl(&credentials, "localhost", &options, Arc::new(KdcClient)).unwrap();

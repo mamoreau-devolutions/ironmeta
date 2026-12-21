@@ -2,6 +2,7 @@
 
 mod client;
 mod error;
+mod mux;
 #[cfg(feature = "rustls")]
 pub mod tls;
 

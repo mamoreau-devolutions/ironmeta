@@ -46,9 +46,9 @@ bindings, over a WebSocket to [Devolutions Gateway]. It is meant to replace the 
   await session.changePassword(dn, oldPassword, newPassword);    // or resetPassword(dn, password, enforceHistory)
   await session.rebind(new LdapOptions().credentials(other, otherPassword));  // another identity, same connection
   const { name, value } = await session.extended(oid, requestValue);   // any extended operation (Uint8Array values)
-  const watch = await watcher.watch(ou, "one", "(objectClass=*)", ["description"]);  // the session becomes the watch
+  const watch = await session.watch(ou, "one", "(objectClass=*)", ["description"]);  // beside other operations
   for (let entry; (entry = await watch.next()) !== null;) { ... }                // each entry as it changes
-  await watch.close();                                            // abandons, unbinds
+  await watch.close();                                            // abandons; the last one to close unbinds
   await session.close();
   ```
 

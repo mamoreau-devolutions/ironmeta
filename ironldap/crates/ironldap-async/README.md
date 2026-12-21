@@ -1,8 +1,16 @@
 # ironldap-async
 
 A runtime-agnostic async LDAP client over the `futures` I/O traits, on top of `ironldap-connector`. It runs on any
-executor and in the browser (WebAssembly): one request at a time, no spawned tasks, no timers (wrap calls in your
-own timeouts), and the KDC reached through an `AsyncNetworkClient` (a KDC proxy) instead of blocking sockets.
+executor and in the browser (WebAssembly): no spawned tasks, no timers (wrap calls in your own timeouts), and the
+KDC reached through an `AsyncNetworkClient` (a KDC proxy) instead of blocking sockets.
+
+- Several requests at once: a handle runs one request at a time, and `Client::new_handle` gives another handle on
+  the same connection. The connection sits in an `Rc<RefCell>` that whichever request is polled drives: it writes
+  what the handles queued, reads what arrived and queues each message for its request (by message ID), and a
+  request that gets its message wakes the others so that one of them watches the transport. So a change
+  notification search (`start_search`, `next_response`, `abandon`) runs on one handle while the others run
+  operations. The client is not `Send`. A bind changes the identity of every handle; `unbind` needs the last
+  handle, and `start_tls`, `map_stream` and `into_inner` panic when other handles exist.
 
 - `Client::new(stream)` on any `AsyncRead + AsyncWrite` stream: a TCP or TLS stream, or a WebSocket to Devolutions
   Gateway's `/jet/fwd/tcp/{id}` (LDAP) or `/jet/fwd/tls/{id}` (LDAPS, TLS done by the gateway).
