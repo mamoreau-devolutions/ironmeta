@@ -159,8 +159,8 @@ async fn refusals() {
     );
 }
 
-/// Against a real server: Windows authentication with Kerberos, the KDC reached only through the KDC proxy, with
-/// `fetch`; then with NTLM.
+/// Against a real server, over both gateway routes: Windows authentication with the Kerberos package, with
+/// Negotiate (which picks Kerberos), the KDC reached only through the KDC proxy with `fetch`, and with NTLM.
 #[wasm_bindgen_test]
 async fn real_server_with_kerberos_through_a_kdc_proxy() {
     let (Some(url), Some(server), Some(user), Some(password), Some(kdc_proxy)) = (
@@ -172,15 +172,21 @@ async fn real_server_with_kerberos_through_a_kdc_proxy() {
     ) else {
         return;
     };
-    for package in ["Kerberos", "Ntlm"] {
+    // `/jet/fwd/tcp` (TDS 7.x, TLS in the browser) and `/jet/fwd/tls` (TDS 8.0, TLS in the gateway).
+    let tls_url = url.replace("/jet/fwd/tcp/", "/jet/fwd/tls/");
+    let routes = [(url.as_str(), "true", "full"), (tls_url.as_str(), "Strict", "strict")];
+    for ((url, encrypt, encryption), package) in routes
+        .into_iter()
+        .flat_map(|route| ["Kerberos", "Negotiate", "Ntlm"].map(|package| (route, package)))
+    {
         let connection_string = format!(
             "Server={server};Authentication={package};User Id={user};Password={password};\
-             KDC Proxy={kdc_proxy};Encrypt=true;TrustServerCertificate=true"
+             KDC Proxy={kdc_proxy};Encrypt={encrypt};TrustServerCertificate=true"
         );
-        let mut session = SqlSession::connect(url.clone(), connection_string, SqlOptions::new())
+        let mut session = SqlSession::connect(url.to_owned(), connection_string, SqlOptions::new())
             .await
-            .unwrap_or_else(|e| panic!("{package} login: {e:?}"));
-        assert_eq!(session.encryption(), "full");
+            .unwrap_or_else(|e| panic!("{package} login over {url}: {e:?}"));
+        assert_eq!(session.encryption(), encryption);
         let results = session
             .query(
                 "SELECT auth_scheme FROM sys.dm_exec_connections WHERE session_id = @@SPID".to_owned(),
@@ -189,7 +195,9 @@ async fn real_server_with_kerberos_through_a_kdc_proxy() {
             .await
             .unwrap();
         let scheme = scalar(&results).as_string().unwrap();
-        assert!(scheme.eq_ignore_ascii_case(package), "{scheme}");
+        // Negotiate picks Kerberos, as the KDC proxy is there.
+        let expected = if package == "Negotiate" { "Kerberos" } else { package };
+        assert!(scheme.eq_ignore_ascii_case(expected), "{package} over {url}: {scheme}");
         session.close().await.unwrap();
     }
 }

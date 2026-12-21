@@ -52,5 +52,6 @@ CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
 
 Against a real server, start the stand-in with `-- sql.example.com:1433` (it prints `IRONSQL_WEB_TEST_LIVE_TCP`) and
 set `IRONSQL_WEB_TEST_SERVER` (the server's DNS name), `IRONSQL_WEB_TEST_USER` (`DOMAIN\user`),
-`IRONSQL_WEB_TEST_PASSWORD` and `IRONSQL_WEB_TEST_KDC_PROXY` (Node.js trusts the proxy's CA through
+`IRONSQL_WEB_TEST_PASSWORD` and `IRONSQL_WEB_TEST_KDC_PROXY` (the test logs in over both `/jet/fwd/tcp` and
+`/jet/fwd/tls`, with the Kerberos package, Negotiate and NTLM) (Node.js trusts the proxy's CA through
 `NODE_EXTRA_CA_CERTS`). Without the variables the tests return at once.
