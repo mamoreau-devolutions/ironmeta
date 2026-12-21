@@ -29,7 +29,8 @@ The sans-I/O SSH client sequence. Implemented so far:
   `final` (which bring about a second pass, matching `Host` against the host name, and hold only in it), each
   negatable with `!`; a `Match exec` is reported and its section skipped.
 - `ServerConnector`: a sans-I/O SSH server for tests (every key exchange method of the client, Ed25519,
-  ECDSA and RSA host keys, strict key exchange, rekeying either way, host key rotation, `password`,
+  ECDSA and RSA host keys, OpenSSH host certificates (`host_certificates`, offered first as OpenSSH's sshd
+  does), strict key exchange, rekeying either way, host key rotation, `password`,
   `publickey` (authorized keys, or user certificates from `trusted_user_ca_keys`), `keyboard-interactive`
   (configured prompts) and
   `gssapi-with-mic` (Kerberos with a service key: `ServerConfig::kerberos`, principals allowed per user in

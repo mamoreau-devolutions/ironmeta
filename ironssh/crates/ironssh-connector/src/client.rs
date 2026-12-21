@@ -535,14 +535,20 @@ impl ClientConnector {
                     .iter()
                     .any(|t| t == crate::known_hosts::key_type_of_algorithm(algorithm))
             });
-            // A CA trusted for the host: ask for a certificate first, as OpenSSH does.
+            // A CA trusted for the host: ask for a certificate first, as OpenSSH does. Certificate algorithms
+            // the configuration lists already are kept, moved first; otherwise all of them are added.
             if known_hosts.has_cert_authority(&name) {
-                let certificates = ironssh_crypto::host_key::HOST_CERT_ALGORITHMS
-                    .iter()
-                    .map(|&name| name.to_owned())
-                    .filter(|name| !algorithms.contains(name))
-                    .collect::<Vec<_>>();
-                algorithms = certificates.into_iter().chain(algorithms).collect();
+                let is_certificate =
+                    |name: &String| ironssh_crypto::host_key::HOST_CERT_ALGORITHMS.contains(&name.as_str());
+                if algorithms.iter().any(is_certificate) {
+                    algorithms.sort_by_key(|name| !is_certificate(name));
+                } else {
+                    algorithms = ironssh_crypto::host_key::HOST_CERT_ALGORITHMS
+                        .iter()
+                        .map(|&name| name.to_owned())
+                        .chain(algorithms)
+                        .collect();
+                }
             }
         }
         algorithms

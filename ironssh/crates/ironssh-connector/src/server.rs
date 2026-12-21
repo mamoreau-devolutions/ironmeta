@@ -35,6 +35,26 @@ use crate::{
     KerberosAcceptorSettings,
 };
 
+/// The suffix of the OpenSSH certificate algorithms.
+const CERT_SUFFIX: &str = "-cert-v01@openssh.com";
+
+/// The certificate algorithms a certificate of a key of this type is offered with, as
+/// [`HOST_CERT_ALGORITHMS`](ironssh_crypto::host_key::HOST_CERT_ALGORITHMS) lists them.
+fn cert_algorithms(key_type: &str) -> Vec<&'static str> {
+    let signing: Vec<&str> = match key_type {
+        "ssh-rsa" => vec!["rsa-sha2-512", "rsa-sha2-256"],
+        other => vec![other],
+    };
+    ironssh_crypto::host_key::HOST_CERT_ALGORITHMS
+        .iter()
+        .copied()
+        .filter(|name| {
+            name.strip_suffix(CERT_SUFFIX)
+                .is_some_and(|base| signing.contains(&base))
+        })
+        .collect()
+}
+
 /// The host key algorithms a key signs with: both SHA-2 ones for RSA, its own type otherwise.
 fn key_algorithms(key: &UserKey) -> Vec<&'static str> {
     match key.key_type() {
@@ -112,6 +132,10 @@ pub struct ServerConfig {
     /// Whether the host keys are listed to the client after authentication (the default, as OpenSSH does).
     /// Not in delegate mode, where global requests are the application's.
     pub announce_host_keys: bool,
+    /// OpenSSH host certificates (`HostCertificate`): wire blobs (the base64 field of a `-cert.pub` line),
+    /// each certifying one of the host keys. Each is offered as its `*-cert-v01@openssh.com` algorithms ahead
+    /// of the plain ones, as OpenSSH's sshd does, and signs with the key it certifies.
+    pub host_certificates: Vec<Vec<u8>>,
 }
 
 impl ServerConfig {
@@ -139,6 +163,7 @@ impl ServerConfig {
             algorithms: Algorithms::default(),
             extra_host_keys: Vec::new(),
             announce_host_keys: true,
+            host_certificates: Vec::new(),
         }
     }
 }
@@ -369,6 +394,20 @@ pub struct ServerConnector {
 impl ServerConnector {
     /// Starts a connection: the identification line and the first KEXINIT are queued.
     pub fn new(config: ServerConfig) -> ConnectorResult<Self> {
+        for blob in &config.host_certificates {
+            let certified = HostKey::parse(blob).ok().filter(|cert| {
+                cert.certificate()
+                    .is_some_and(ironssh_crypto::host_key::HostCertificate::is_host)
+                    && core::iter::once(&config.host_key)
+                        .chain(&config.extra_host_keys)
+                        .any(|key| key.public_key_blob() == cert.public_key_blob())
+            });
+            if certified.is_none() {
+                return Err(ConnectorError::InvalidState {
+                    reason: "a host certificate that is not a host certificate of one of the host keys",
+                });
+            }
+        }
         if Self::offered_kex(&config).is_empty() || Self::offered_host_key_algorithms(&config).is_empty() {
             return Err(ConnectorError::InvalidState {
                 reason: "no key exchange method or host key algorithm to offer",
@@ -658,19 +697,62 @@ impl ServerConnector {
             .collect()
     }
 
-    /// The host key algorithms the host keys sign with, in the configured order of preference.
+    /// The certificate algorithms of the host certificates, then the host key algorithms the host keys sign
+    /// with, in the configured order of preference.
     fn offered_host_key_algorithms(config: &ServerConfig) -> Vec<&str> {
+        let certified: Vec<&'static str> = config
+            .host_certificates
+            .iter()
+            .filter_map(|blob| HostKey::parse(blob).ok())
+            .flat_map(|cert| cert_algorithms(cert.key_type()))
+            .collect();
         let signed: Vec<&'static str> = core::iter::once(&config.host_key)
             .chain(&config.extra_host_keys)
             .flat_map(key_algorithms)
             .collect();
-        config
-            .algorithms
-            .host_key
+        let mut offered: Vec<&str> = ironssh_crypto::host_key::HOST_CERT_ALGORITHMS
             .iter()
-            .map(String::as_str)
-            .filter(|name| signed.contains(name))
-            .collect()
+            .copied()
+            .filter(|name| certified.contains(name))
+            .collect();
+        offered.extend(
+            config
+                .algorithms
+                .host_key
+                .iter()
+                .map(String::as_str)
+                .filter(|name| signed.contains(name)),
+        );
+        offered
+    }
+
+    /// The host key blob to send for `algorithm` (a key, or a certificate of one), the key that signs and
+    /// the signature algorithm.
+    fn host_key_for(&self, algorithm: &str) -> ConnectorResult<(Vec<u8>, &UserKey, String)> {
+        if let Some(base) = algorithm.strip_suffix(CERT_SUFFIX) {
+            for blob in &self.config.host_certificates {
+                let Ok(cert) = HostKey::parse(blob) else {
+                    continue;
+                };
+                if !cert_algorithms(cert.key_type()).contains(&algorithm) {
+                    continue;
+                }
+                if let Some(signer) = self
+                    .host_keys()
+                    .find(|key| key.public_key_blob() == cert.public_key_blob())
+                {
+                    return Ok((blob.clone(), signer, base.to_owned()));
+                }
+            }
+            return Err(ConnectorError::protocol(
+                "no host certificate for the negotiated algorithm",
+            ));
+        }
+        let signer = self
+            .host_keys()
+            .find(|key| key_algorithms(key).contains(&algorithm))
+            .ok_or_else(|| ConnectorError::protocol("no host key for the negotiated algorithm"))?;
+        Ok((signer.public_key_blob().to_vec(), signer, algorithm.to_owned()))
     }
 
     fn kexinit(&self) -> ConnectorResult<KexInit> {
@@ -1128,15 +1210,10 @@ impl ServerConnector {
                     client_kexinit: &theirs,
                     server_kexinit: &ours,
                 };
-                let algorithm = negotiated.host_key.as_str();
-                let signer = self
-                    .host_keys()
-                    .find(|key| key_algorithms(key).contains(&algorithm))
-                    .ok_or_else(|| ConnectorError::protocol("no host key for the negotiated algorithm"))?;
-                let host_key = signer.public_key_blob().to_vec();
+                let (host_key, signer, algorithm) = self.host_key_for(&negotiated.host_key)?;
                 let ephemeral = EcdhExchange::generate(negotiated.kex)?;
                 let (reply, output) =
-                    ephemeral.server_reply(&transcript, &init, &host_key, |hash| signer.sign(algorithm, hash))?;
+                    ephemeral.server_reply(&transcript, &init, &host_key, |hash| signer.sign(&algorithm, hash))?;
                 let session_id = self
                     .session_id
                     .get_or_insert_with(|| output.exchange_hash.clone())

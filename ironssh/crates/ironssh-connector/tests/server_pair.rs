@@ -52,6 +52,14 @@ fn finish(server: &mut ServerConnector, channel: ChannelId, status: u32) {
 
 /// Exchanges bytes until both sides are quiet; returns the client's events.
 fn pump(client: &mut ClientConnector, server: &mut ServerConnector) -> Vec<Event> {
+    try_pump(client, server).expect("test harness")
+}
+
+/// [`pump`], returning the client's error.
+fn try_pump(
+    client: &mut ClientConnector,
+    server: &mut ServerConnector,
+) -> Result<Vec<Event>, ironssh_connector::ConnectorError> {
     let mut events = Vec::new();
     let mut cats = CATS.with(|cats| core::mem::take(&mut *cats.borrow_mut()));
     loop {
@@ -59,11 +67,11 @@ fn pump(client: &mut ClientConnector, server: &mut ServerConnector) -> Vec<Event
         let to_client = server.take_output();
         if to_server.is_empty() && to_client.is_empty() {
             CATS.with(|saved| *saved.borrow_mut() = cats);
-            return events;
+            return Ok(events);
         }
         server.receive(&to_server).expect("server");
         run_server(server, &mut cats);
-        client.receive(&to_client).expect("test harness");
+        client.receive(&to_client)?;
         events.extend(core::iter::from_fn(|| client.poll_event()));
     }
 }
@@ -389,4 +397,119 @@ fn every_key_exchange_and_host_key_algorithm() {
     ] {
         login("curve25519-sha256", host_key);
     }
+}
+
+/// An OpenSSH host certificate of `key` for `principal`, signed by `ca`, as its wire blob.
+fn host_certificate(key: &SshPrivateKey, ca: &SshPrivateKey, principal: &str) -> Vec<u8> {
+    use picky::ssh::certificate::{SshCertKeyType, SshCertType, SshCertificateBuilder};
+
+    let key_type = match UserKey::from_picky(key.clone()).expect("key").key_type() {
+        "ssh-rsa" => SshCertKeyType::SshRsaV01,
+        "ecdsa-sha2-nistp256" => SshCertKeyType::EcdsaSha2Nistp256V01,
+        _ => SshCertKeyType::SshEd25519V01,
+    };
+    let builder = SshCertificateBuilder::init();
+    builder.cert_key_type(key_type);
+    builder.key(key.public_key().clone());
+    builder.cert_type(SshCertType::Host);
+    builder.key_id("host".to_owned());
+    builder.principals(vec![principal.to_owned()]);
+    builder.valid_after(0u64);
+    builder.valid_before(u64::MAX);
+    builder.signature_key(ca.clone());
+    // The CA is Ed25519, whatever the certified key: picky otherwise picks from the certified key's type.
+    builder.signature_algo(picky::signature::SignatureAlgorithm::Ed25519);
+    let line = builder.build().expect("certificate").to_string().expect("line");
+    let base64 = line.split_whitespace().nth(1).expect("base64 field");
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, base64).expect("base64")
+}
+
+/// Host certificates: each type negotiated by a client with an `@cert-authority` line for the CA (and
+/// presented as the certificate), refused with another CA's line, and the plain key still offered to a
+/// client that trusts the key itself.
+#[test]
+fn host_certificates() {
+    use ironssh_connector::KnownHosts;
+    use picky::key::EcCurve;
+
+    let ca = SshPrivateKey::generate_ed25519(None, None).expect("key");
+    let ed25519 = SshPrivateKey::generate_ed25519(None, None).expect("key");
+    let rsa = SshPrivateKey::generate_rsa(2048, None, None).expect("key");
+    let ecdsa = SshPrivateKey::generate_ec(EcCurve::NistP256, None, None).expect("key");
+    let mut server_config = ServerConfig::new(UserKey::from_picky(ed25519.clone()).expect("key"));
+    server_config.extra_host_keys = vec![
+        UserKey::from_picky(rsa.clone()).expect("key"),
+        UserKey::from_picky(ecdsa.clone()).expect("key"),
+    ];
+    server_config.host_certificates = [&ed25519, &rsa, &ecdsa]
+        .iter()
+        .map(|key| host_certificate(key, &ca, "server.test"))
+        .collect();
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+
+    let ca_key =
+        ironssh_connector::HostKey::parse(UserKey::from_picky(ca).expect("key").public_key_blob()).expect("key");
+    let login = |known_hosts: String, host_key: Option<&str>| {
+        let mut server = ServerConnector::new(server_config.clone()).expect("server");
+        let mut config = Config::new(
+            Credentials::password("user", "secret"),
+            HostKeyPolicy::KnownHosts {
+                known_hosts: KnownHosts::parse(&known_hosts).0,
+                host: "server.test".to_owned(),
+                port: 22,
+            },
+        );
+        config.auth_methods = vec![AuthMethodKind::Password];
+        if let Some(host_key) = host_key {
+            config.algorithms.host_key = vec![host_key.to_owned()];
+        }
+        let mut client = ClientConnector::new(config).expect("client");
+        let authenticated =
+            try_pump(&mut client, &mut server).is_ok_and(|events| events.contains(&Event::Authenticated));
+        (authenticated, client.negotiated().map(|n| n.host_key.clone()), client)
+    };
+
+    let trusted = KnownHosts::cert_authority_line("server.test", &ca_key);
+    for algorithm in [
+        "ssh-ed25519-cert-v01@openssh.com",
+        "rsa-sha2-512-cert-v01@openssh.com",
+        "rsa-sha2-256-cert-v01@openssh.com",
+        "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+    ] {
+        let (authenticated, negotiated, client) = login(trusted.clone(), Some(algorithm));
+        assert!(authenticated, "{algorithm}");
+        assert_eq!(negotiated.as_deref(), Some(algorithm));
+        assert!(
+            client
+                .host_key()
+                .expect("host key")
+                .certificate()
+                .is_some_and(|cert| cert.is_host())
+        );
+    }
+    // By default the client offers the certificate algorithms first when a CA covers the host.
+    let (authenticated, negotiated, _) = login(trusted, None);
+    assert!(authenticated);
+    assert!(negotiated.expect("negotiated").ends_with("-cert-v01@openssh.com"));
+
+    let other_ca = ironssh_connector::HostKey::parse(&ironssh_crypto::host_key::encode_ed25519_public_key(&[9; 32]));
+    let (authenticated, _, _) = login(
+        KnownHosts::cert_authority_line("server.test", &other_ca.expect("key")),
+        None,
+    );
+    assert!(!authenticated);
+
+    // A plain known key still works: the plain algorithms come after the certificates.
+    let plain =
+        ironssh_connector::HostKey::parse(UserKey::from_picky(ed25519).expect("key").public_key_blob()).expect("key");
+    let (authenticated, negotiated, _) = login(KnownHosts::line("server.test", &plain), None);
+    assert!(authenticated);
+    assert_eq!(negotiated.as_deref(), Some("ssh-ed25519"));
+
+    // A certificate of a key the server does not hold is refused at configuration time.
+    let mut wrong = server_config.clone();
+    let stranger = SshPrivateKey::generate_ed25519(None, None).expect("key");
+    let stranger_ca = SshPrivateKey::generate_ed25519(None, None).expect("key");
+    wrong.host_certificates = vec![host_certificate(&stranger, &stranger_ca, "server.test")];
+    assert!(ServerConnector::new(wrong).is_err());
 }

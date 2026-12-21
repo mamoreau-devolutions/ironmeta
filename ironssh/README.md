@@ -111,6 +111,7 @@ from its directory; Git for Windows ships them all). It checks the server side w
 - exit statuses, standard input, and a shell on a pseudo-terminal;
 - `ssh -W`, `ssh -L` and `ssh -R`;
 - agent forwarding through `ssh-agent`;
+- a host certificate signed by `ssh-keygen -h`, trusted through `@cert-authority` alone;
 - `sftp` in batch mode (including `df`), and `scp` both ways with directory trees.
 - the proxy (`relay` with the test filter) in front of the test server, with OpenSSH's client: key login
   with injected upstream credentials, compression, a refused command, a recorded pty session, SFTP removals

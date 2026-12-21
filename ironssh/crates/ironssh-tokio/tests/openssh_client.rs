@@ -172,23 +172,21 @@ impl OpenSsh {
 
     /// The options every tool gets, then `extra` as `-o` options.
     fn options(&self, extra: &[&str]) -> Vec<String> {
-        let mut args: Vec<String> = [
-            "-F",
-            "none",
-            "-o",
+        // OpenSSH keeps the first value of an option: a default is left out when `extra` sets it.
+        let mut args = vec!["-F".to_owned(), "none".to_owned()];
+        for default in [
             "BatchMode=yes",
-            "-o",
             "StrictHostKeyChecking=no",
-            "-o",
             "UserKnownHostsFile=/dev/null",
-            "-o",
             "LogLevel=ERROR",
-            "-o",
             "IdentitiesOnly=yes",
-        ]
-        .iter()
-        .map(|arg| (*arg).to_owned())
-        .collect();
+        ] {
+            let key = default.split('=').next().unwrap_or_default();
+            if !extra.iter().any(|option| option.starts_with(&format!("{key}="))) {
+                args.push("-o".to_owned());
+                args.push(default.to_owned());
+            }
+        }
         args.push("-i".to_owned());
         args.push(self.key_path.to_string_lossy().into_owned());
         for option in extra {
@@ -680,4 +678,91 @@ async fn through_the_proxy_with_openssh() {
     let fs = openssh.fs.lock().unwrap();
     let nodes = fs.as_ref().unwrap().nodes();
     assert!(nodes.contains_key("/protected/x.txt") && !nodes.contains_key("/free.txt"));
+}
+
+/// A host certificate signed by `ssh-keygen -h`, served by the test server and trusted by OpenSSH's client
+/// through an `@cert-authority` line alone (strict host key checking, no known key).
+#[tokio::test]
+async fn host_certificate_with_openssh() {
+    if std::env::var_os("IRONSSH_TEST_OPENSSH").is_none() {
+        return;
+    }
+    let host = picky::ssh::SshPrivateKey::generate_ed25519(None, Some("host".to_owned())).unwrap();
+    let ca = picky::ssh::SshPrivateKey::generate_ed25519(None, Some("host-ca".to_owned())).unwrap();
+    let work = std::env::temp_dir().join(format!("ironssh-hostcert-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("ca"), ca.to_string().unwrap()).unwrap();
+    let _ = Command::new("chmod").arg("600").arg(work.join("ca")).status();
+    let host_public = host.public_key().to_string().unwrap();
+    std::fs::write(work.join("host.pub"), &host_public).unwrap();
+    let ssh = PathBuf::from(std::env::var_os("IRONSSH_TEST_OPENSSH").unwrap());
+    let keygen = {
+        let mut path = ssh.with_file_name("ssh-keygen");
+        if let Some(extension) = ssh.extension() {
+            path.set_extension(extension);
+        }
+        path
+    };
+    let signed = Command::new(keygen)
+        .args(["-q", "-s"])
+        .arg(work.join("ca"))
+        .args(["-h", "-I", "test-host", "-n", "127.0.0.1", "-V", "-1d:+1d"])
+        .arg(work.join("host.pub"))
+        .output()
+        .unwrap();
+    assert!(
+        signed.status.success(),
+        "ssh-keygen: {}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    let certificate_line = std::fs::read_to_string(work.join("host-cert.pub")).unwrap();
+    let certificate = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        certificate_line.split_whitespace().nth(1).unwrap(),
+    )
+    .unwrap();
+    let ca_public = ca.public_key().to_string().unwrap();
+    let _ = std::fs::remove_dir_all(&work);
+
+    let host_key = UserKey::from_picky(host).unwrap();
+    let Some(openssh) = OpenSsh::start(|config| {
+        config.host_key = host_key;
+        config.host_certificates = vec![certificate];
+    })
+    .await
+    else {
+        return;
+    };
+    let known_hosts = openssh.file("known_hosts");
+    std::fs::write(
+        &known_hosts,
+        format!("@cert-authority [127.0.0.1]:{} {}\n", openssh.port, ca_public.trim()),
+    )
+    .unwrap();
+    let known_hosts_option = format!("UserKnownHostsFile={}", known_hosts.display());
+    let output = openssh
+        .ssh(&["StrictHostKeyChecking=yes", &known_hosts_option], "echo certified")
+        .await;
+    assert_eq!(output, "certified\n");
+
+    // Another CA: refused.
+    let other = picky::ssh::SshPrivateKey::generate_ed25519(None, None).unwrap();
+    std::fs::write(
+        &known_hosts,
+        format!(
+            "@cert-authority [127.0.0.1]:{} {}\n",
+            openssh.port,
+            other.public_key().to_string().unwrap().trim()
+        ),
+    )
+    .unwrap();
+    let output = openssh
+        .ssh_with(
+            &["StrictHostKeyChecking=yes", &known_hosts_option],
+            &[],
+            "echo certified",
+            b"",
+        )
+        .await;
+    assert!(!output.status.success());
 }
