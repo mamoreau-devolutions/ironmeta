@@ -399,7 +399,11 @@ impl Sealing {
             let explicit = <[u8; EXPLICIT_NONCE]>::try_from(explicit).map_err(error)?;
             let plain_length = sealed.len().checked_sub(TAG).ok_or_else(|| error("short record"))?;
             let mut opened = None;
-            for sequence in [self.rx_sequence, u64::from_be_bytes(explicit)] {
+            // The expected sequence number, or the one the explicit nonce gives (the Windows client skips one):
+            // only ahead of the expected one, so that a record already opened is not accepted again.
+            let claimed = u64::from_be_bytes(explicit);
+            let candidates = [Some(self.rx_sequence), (claimed > self.rx_sequence).then_some(claimed)];
+            for sequence in candidates.into_iter().flatten() {
                 let mut buffer = sealed.to_vec();
                 let aad = Self::aad(sequence.to_be_bytes(), plain_length)?;
                 if let Ok(text) = self
@@ -792,5 +796,45 @@ mod tests {
         let reply = post(&mut tcp, None, &encrypted, &body).await;
         assert_eq!(reply.status, 200);
         assert!(open(&mut sealing, &reply.body).contains("System"));
+    }
+}
+
+#[cfg(test)]
+mod sealing_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::Sealing;
+
+    /// Seals and opens with one key, as if the client's records came back from the server.
+    fn loopback() -> Sealing {
+        let key = || {
+            aws_lc_rs::aead::LessSafeKey::new(
+                aws_lc_rs::aead::UnboundKey::new(&aws_lc_rs::aead::AES_128_GCM, &[7; 16]).unwrap(),
+            )
+        };
+        Sealing {
+            rx: key(),
+            rx_salt: [1, 2, 3, 4],
+            rx_sequence: 0,
+            tx: key(),
+            tx_salt: [1, 2, 3, 4],
+            tx_sequence: 0,
+        }
+    }
+
+    // A record may skip ahead (the Windows client skips a sequence number), but never go back: a captured
+    // record replayed in the same session is refused.
+    #[test]
+    fn records_are_opened_once_and_in_order() {
+        let mut sealing = loopback();
+        let first = sealing.seal(b"first").unwrap();
+        let second = sealing.seal(b"second").unwrap();
+        let third = sealing.seal(b"third").unwrap();
+
+        assert_eq!(sealing.open(&first).unwrap(), b"first");
+        assert_eq!(sealing.open(&third).unwrap(), b"third");
+        assert!(sealing.open(&second).is_err(), "an earlier record");
+        assert!(sealing.open(&first).is_err(), "a replayed record");
+        assert!(sealing.open(&third).is_err(), "a replayed record");
     }
 }

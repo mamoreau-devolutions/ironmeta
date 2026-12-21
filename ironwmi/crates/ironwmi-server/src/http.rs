@@ -58,11 +58,7 @@ async fn read_request(stream: &mut impl Stream, buffer: &mut Vec<u8>) -> std::io
         .filter_map(|line| line.split_once(':'))
         .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
         .collect();
-    let length: usize = headers
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or(0);
+    let length = body_length(&headers)?;
     if length > MAX_BODY {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -80,6 +76,32 @@ async fn read_request(stream: &mut impl Stream, buffer: &mut Vec<u8>) -> std::io
     }
     let body = buffer.drain(..length).collect();
     Ok(Some(HttpRequest { headers, body }))
+}
+
+/// The body length of a request with `headers` (RFC 9112 6.3). The server reads only `Content-Length`
+/// framing, so it refuses `Transfer-Encoding` (it would read a chunked body as the next request) and a
+/// `Content-Length` that does not parse or that differs between two fields: framed differently by a proxy in
+/// front, such a request would smuggle another past it.
+fn body_length(headers: &[(String, String)]) -> std::io::Result<usize> {
+    let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    if headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding")) {
+        return Err(invalid("Transfer-Encoding is not supported"));
+    }
+    let mut length = None;
+    for (_, value) in headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("content-length")) {
+        // `1*DIGIT` only: `usize::from_str` would also take a leading `+`.
+        let value = value
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| value.parse::<usize>().ok())
+            .flatten()
+            .ok_or_else(|| invalid("invalid Content-Length"))?;
+        if length.is_some_and(|length| length != value) {
+            return Err(invalid("conflicting Content-Length fields"));
+        }
+        length = Some(value);
+    }
+    Ok(length.unwrap_or(0))
 }
 
 async fn write_response(
@@ -500,7 +522,38 @@ fn envelope_text(body: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::envelope_text;
+    use super::{body_length, envelope_text};
+
+    fn headers(fields: &[(&str, &str)]) -> Vec<(String, String)> {
+        fields.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect()
+    }
+
+    #[test]
+    fn the_body_length_comes_from_content_length() {
+        assert_eq!(body_length(&headers(&[])).unwrap(), 0);
+        assert_eq!(body_length(&headers(&[("content-length", "42")])).unwrap(), 42);
+        // Repeated with the same value, as RFC 9112 6.3 lets a recipient accept.
+        assert_eq!(
+            body_length(&headers(&[("Content-Length", "7"), ("content-length", "7")])).unwrap(),
+            7
+        );
+    }
+
+    // Framings a proxy in front could read otherwise, which would let a request smuggle another.
+    #[test]
+    fn ambiguous_framing_is_refused() {
+        for fields in [
+            &[("Transfer-Encoding", "chunked")][..],
+            &[("Transfer-Encoding", "chunked"), ("Content-Length", "4")],
+            &[("Content-Length", "4"), ("Content-Length", "5")],
+            &[("Content-Length", "+4")],
+            &[("Content-Length", "4, 4")],
+            &[("Content-Length", "")],
+            &[("Content-Length", "99999999999999999999999999")],
+        ] {
+            assert!(body_length(&headers(fields)).is_err(), "{fields:?}");
+        }
+    }
 
     #[test]
     fn envelope_text_reads_utf8_and_utf16() {
