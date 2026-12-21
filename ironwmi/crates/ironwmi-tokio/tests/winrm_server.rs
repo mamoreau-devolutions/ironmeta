@@ -140,6 +140,31 @@ async fn queries_and_get() {
     assert_eq!(names[0].class_name, None);
     assert_eq!(names[0].text("Name"), Some("p42.exe"));
 
+    // The WQL the server evaluates: comparisons, LIKE, OR, NOT and parentheses.
+    for (wql, expected) in [
+        ("SELECT Name FROM Win32_Process WHERE ProcessId >= 1240", 10),
+        ("SELECT Name FROM Win32_Process WHERE Name LIKE 'p1_.exe'", 10),
+        (
+            "SELECT Name FROM Win32_Process WHERE Name LIKE 'p2[0-4]%' AND NOT Name LIKE 'p2_.exe'",
+            50,
+        ),
+        (
+            "SELECT Name FROM Win32_Process WHERE (Handle = 1000 OR Handle = 1001) AND Name <> 'p1.exe'",
+            1,
+        ),
+        (
+            "SELECT Name FROM Win32_Process WHERE ExecutablePath IS NULL AND ProcessId < 1003",
+            3,
+        ),
+    ] {
+        assert_eq!(client.query(wql).await.expect(wql).len(), expected, "{wql}");
+    }
+    let invalid = client.query("SELECT * FROM Win32_Process WHERE (Name = 'x'").await;
+    let Err(Error::WsMan(ironwmi_tokio::wsman::Error::Fault(fault))) = invalid else {
+        panic!("{invalid:?}")
+    };
+    assert_eq!(fault.wsman_code, Some(0x8004_1017), "WBEM_E_INVALID_QUERY");
+
     let one = client.get("Win32_Process", &[("Handle", "1100")]).await.expect("Get");
     assert_eq!(one.text("Name"), Some("p100.exe"));
     let missing = client.get("Win32_Process", &[("Handle", "1")]).await;

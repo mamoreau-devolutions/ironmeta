@@ -1,45 +1,132 @@
-//! The WQL subset the server evaluates: `SELECT * | p1, p2 FROM Class [WHERE p = literal [AND ...]]`, and for
-//! event queries `[WITHIN n]` and `ISA` conditions on `TargetInstance`, which are ignored; and
-//! `ASSOCIATORS OF {path}` / `REFERENCES OF {path}` with `WHERE AssocClass = A ResultClass = C Role = R
-//! ResultRole = S` (any of them, in any order).
+//! The WQL the server evaluates: `SELECT * | p1, p2 FROM Class [WITHIN n] [WHERE condition]`, where a condition
+//! combines with `OR`, `AND`, `NOT` and parentheses the comparisons `p = | <> | != | < | <= | > | >= literal`
+//! (either side may be the property), `p [NOT] LIKE 'pattern'` (`%`, `_`, `[a-z]`, `[^x]`), `p IS [NOT] NULL` and
+//! `p ISA 'Class'`; `p` may be a path into embedded instances (`TargetInstance.Name`). Literals are quoted strings
+//! (with `\` escapes), numbers, `TRUE`, `FALSE` and `NULL`. Values compare as numbers when both sides are numbers,
+//! else as text, case-insensitively, as WMI compares strings. And `ASSOCIATORS OF {path}` / `REFERENCES OF {path}`
+//! with `WHERE AssocClass = A ResultClass = C Role = R ResultRole = S` (any of them, in any order).
 
-use ironwmi_wsman::Instance;
+use ironwmi_wsman::{Instance, Value};
 
-use crate::repository::value_text;
+use crate::repository::{is_of, value_text};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Query {
     /// `None` for `*`.
     pub(crate) properties: Option<Vec<String>>,
     pub(crate) class: String,
-    /// Equality conditions (property path, literal), all of which must hold.
-    pub(crate) conditions: Vec<(String, String)>,
+    /// The `WHERE` condition; `None` selects every instance.
+    pub(crate) filter: Option<Condition>,
 }
 
-/// Splits on whitespace, keeping quoted literals (with their quotes) and `,` / `=` as tokens.
-fn tokens(text: &str) -> Vec<String> {
+/// A literal of a condition.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Literal {
+    Text(String),
+    Number(f64),
+    Bool(bool),
+    Null,
+}
+
+/// A comparison operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Operator {
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+impl Operator {
+    fn parse(token: &str) -> Option<Self> {
+        Some(match token {
+            "=" => Self::Equal,
+            "<>" | "!=" => Self::NotEqual,
+            "<" => Self::Less,
+            "<=" => Self::LessOrEqual,
+            ">" => Self::Greater,
+            ">=" => Self::GreaterOrEqual,
+            _ => return None,
+        })
+    }
+
+    /// The operator with its operands swapped (`1 < p` is `p > 1`).
+    fn swapped(self) -> Self {
+        match self {
+            Self::Less => Self::Greater,
+            Self::LessOrEqual => Self::GreaterOrEqual,
+            Self::Greater => Self::Less,
+            Self::GreaterOrEqual => Self::LessOrEqual,
+            other => other,
+        }
+    }
+
+    fn holds(self, ordering: core::cmp::Ordering) -> bool {
+        use core::cmp::Ordering::{Equal, Greater, Less};
+        match self {
+            Self::Equal => ordering == Equal,
+            Self::NotEqual => ordering != Equal,
+            Self::Less => ordering == Less,
+            Self::LessOrEqual => ordering != Greater,
+            Self::Greater => ordering == Greater,
+            Self::GreaterOrEqual => ordering != Less,
+        }
+    }
+}
+
+/// A `WHERE` condition.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Condition {
+    Or(Vec<Condition>),
+    And(Vec<Condition>),
+    Not(Box<Condition>),
+    Compare(String, Operator, Literal),
+    Like(String, String),
+    IsNull(String),
+    Isa(String, String),
+}
+
+/// Splits into tokens: quoted literals (kept with a leading `'`, escapes resolved), `,`, `(`, `)`, comparison
+/// operators, and words.
+fn tokens(text: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut chars = text.chars().peekable();
     while let Some(&c) = chars.peek() {
         if c.is_whitespace() {
             chars.next();
-        } else if c == ',' || c == '=' {
+        } else if matches!(c, ',' | '(' | ')' | '=') {
             out.push(c.to_string());
             chars.next();
+        } else if matches!(c, '<' | '>' | '!') {
+            chars.next();
+            let mut operator = c.to_string();
+            if let Some(&next) = chars.peek()
+                && (next == '=' || (c == '<' && next == '>'))
+            {
+                operator.push(next);
+                chars.next();
+            }
+            if operator == "!" {
+                return None;
+            }
+            out.push(operator);
         } else if c == '\'' || c == '"' {
             chars.next();
             let mut literal = String::from("'");
-            for d in chars.by_ref() {
-                if d == c {
-                    break;
+            loop {
+                match chars.next()? {
+                    '\\' => literal.push(chars.next()?),
+                    d if d == c => break,
+                    d => literal.push(d),
                 }
-                literal.push(d);
             }
             out.push(literal);
         } else {
             let mut word = String::new();
             while let Some(&d) = chars.peek() {
-                if d.is_whitespace() || d == ',' || d == '=' {
+                if d.is_whitespace() || matches!(d, ',' | '(' | ')' | '=' | '<' | '>' | '!' | '\'' | '"') {
                     break;
                 }
                 word.push(d);
@@ -48,39 +135,51 @@ fn tokens(text: &str) -> Vec<String> {
             out.push(word);
         }
     }
-    out
+    Some(out)
 }
 
+fn is_keyword(token: &str, keyword: &str) -> bool {
+    token.eq_ignore_ascii_case(keyword)
+}
+
+/// Reads a `SELECT` query; `None` for another kind of query or an invalid one.
 pub(crate) fn parse(text: &str) -> Option<Query> {
-    let tokens = tokens(text);
-    let mut it = tokens.iter().map(String::as_str).peekable();
-    if !it.next()?.eq_ignore_ascii_case("SELECT") {
+    let tokens = tokens(text)?;
+    let mut position = 0;
+    let next = |position: &mut usize| {
+        let token = tokens.get(*position).map(String::as_str);
+        *position += 1;
+        token
+    };
+    if !is_keyword(next(&mut position)?, "SELECT") {
         return None;
     }
     let mut properties = Vec::new();
-    for token in it.by_ref() {
-        if token.eq_ignore_ascii_case("FROM") {
+    loop {
+        let token = next(&mut position)?;
+        if is_keyword(token, "FROM") {
             break;
         }
         if token != "," {
             properties.push(token.to_owned());
         }
     }
+    if properties.is_empty() {
+        return None;
+    }
     let properties = (properties != ["*"]).then_some(properties);
-    let class = it.next()?.to_owned();
-    let mut conditions = Vec::new();
-    while let Some(token) = it.next() {
-        if token.eq_ignore_ascii_case("WITHIN") {
-            it.next();
-        } else if token.eq_ignore_ascii_case("WHERE") || token.eq_ignore_ascii_case("AND") {
-            let name = it.next()?.to_owned();
-            let operator = it.next()?;
-            let literal = it.next()?;
-            if operator == "=" {
-                conditions.push((name, literal.strip_prefix('\'').unwrap_or(literal).to_owned()));
-            } else if !operator.eq_ignore_ascii_case("ISA") {
-                return None;
-            }
+    let class = next(&mut position)?.to_owned();
+    let mut filter = None;
+    while let Some(token) = next(&mut position) {
+        if is_keyword(token, "WITHIN") {
+            next(&mut position)?.parse::<f64>().ok()?;
+        } else if is_keyword(token, "WHERE") && filter.is_none() {
+            let mut parser = Parser {
+                tokens: &tokens,
+                position,
+            };
+            filter = Some(parser.or()?);
+            position = parser.position;
         } else {
             return None;
         }
@@ -88,8 +187,156 @@ pub(crate) fn parse(text: &str) -> Option<Query> {
     Some(Query {
         properties,
         class,
-        conditions,
+        filter,
     })
+}
+
+/// The condition grammar, by precedence: `OR`, then `AND`, then `NOT`, then a predicate or parentheses.
+struct Parser<'a> {
+    tokens: &'a [String],
+    position: usize,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<&str> {
+        self.tokens.get(self.position).map(String::as_str)
+    }
+
+    fn next(&mut self) -> Option<&str> {
+        let token = self.tokens.get(self.position).map(String::as_str);
+        self.position += 1;
+        token
+    }
+
+    fn eat(&mut self, keyword: &str) -> bool {
+        let found = self.peek().is_some_and(|t| is_keyword(t, keyword));
+        if found {
+            self.position += 1;
+        }
+        found
+    }
+
+    fn or(&mut self) -> Option<Condition> {
+        let mut terms = vec![self.and()?];
+        while self.eat("OR") {
+            terms.push(self.and()?);
+        }
+        Some(if terms.len() == 1 {
+            terms.remove(0)
+        } else {
+            Condition::Or(terms)
+        })
+    }
+
+    fn and(&mut self) -> Option<Condition> {
+        let mut terms = vec![self.not()?];
+        while self.eat("AND") {
+            terms.push(self.not()?);
+        }
+        Some(if terms.len() == 1 {
+            terms.remove(0)
+        } else {
+            Condition::And(terms)
+        })
+    }
+
+    fn not(&mut self) -> Option<Condition> {
+        if self.eat("NOT") {
+            return Some(Condition::Not(Box::new(self.not()?)));
+        }
+        if self.peek() == Some("(") {
+            self.position += 1;
+            let inner = self.or()?;
+            return (self.next()? == ")").then_some(inner);
+        }
+        self.predicate()
+    }
+
+    fn predicate(&mut self) -> Option<Condition> {
+        let left = self.next()?.to_owned();
+        let token = self.next()?.to_owned();
+        if let Some(operator) = Operator::parse(&token) {
+            let right = self.next()?.to_owned();
+            return match (literal(&left), literal(&right)) {
+                (None, Some(value)) if is_path(&left) => Some(Condition::Compare(left, operator, value)),
+                (Some(value), None) if is_path(&right) => Some(Condition::Compare(right, operator.swapped(), value)),
+                _ => None,
+            };
+        }
+        if !is_path(&left) {
+            return None;
+        }
+        if is_keyword(&token, "IS") {
+            let negated = self.eat("NOT");
+            if !self.eat("NULL") {
+                return None;
+            }
+            let condition = Condition::IsNull(left);
+            return Some(if negated {
+                Condition::Not(Box::new(condition))
+            } else {
+                condition
+            });
+        }
+        let negated = is_keyword(&token, "NOT");
+        let token = if negated { self.next()?.to_owned() } else { token };
+        if is_keyword(&token, "LIKE") {
+            let Some(Literal::Text(pattern)) = literal(self.next()?) else {
+                return None;
+            };
+            let condition = Condition::Like(left, pattern);
+            return Some(if negated {
+                Condition::Not(Box::new(condition))
+            } else {
+                condition
+            });
+        }
+        if is_keyword(&token, "ISA") && !negated {
+            let class = self.next()?;
+            let class = class.strip_prefix('\'').unwrap_or(class).to_owned();
+            return Some(Condition::Isa(left, class));
+        }
+        None
+    }
+}
+
+/// A literal token, or `None` for a name.
+fn literal(token: &str) -> Option<Literal> {
+    if let Some(text) = token.strip_prefix('\'') {
+        return Some(Literal::Text(text.to_owned()));
+    }
+    if is_keyword(token, "TRUE") {
+        return Some(Literal::Bool(true));
+    }
+    if is_keyword(token, "FALSE") {
+        return Some(Literal::Bool(false));
+    }
+    if is_keyword(token, "NULL") {
+        return Some(Literal::Null);
+    }
+    number(token).map(Literal::Number)
+}
+
+fn number(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        #[expect(clippy::cast_precision_loss, reason = "WQL compares numbers as reals")]
+        return u64::from_str_radix(hex, 16).ok().map(|n| n as f64);
+    }
+    let first = text.chars().next()?;
+    if !(first.is_ascii_digit() || first == '-' || first == '+' || first == '.') {
+        return None;
+    }
+    text.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+/// A property name or a path through embedded instances.
+fn is_path(token: &str) -> bool {
+    token
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
 }
 
 /// An `ASSOCIATORS OF` or `REFERENCES OF` query.
@@ -144,7 +391,7 @@ pub(crate) fn parse_association(text: &str) -> Option<AssociationQuery> {
         selectors,
         ..AssociationQuery::default()
     };
-    let tokens = tokens(rest.get(end + 1..)?);
+    let tokens = tokens(rest.get(end + 1..)?)?;
     let mut it = tokens.iter().map(String::as_str);
     match it.next() {
         None => return Some(query),
@@ -225,23 +472,9 @@ pub(crate) fn parse_object_path(path: &str) -> Option<(String, Vec<(String, Stri
 }
 
 impl Query {
-    /// Whether `instance` meets the conditions; a path `TargetInstance.Name` looks into embedded instances.
+    /// Whether `instance` meets the condition.
     pub(crate) fn selects(&self, instance: &Instance) -> bool {
-        self.conditions.iter().all(|(path, literal)| {
-            let mut current = instance;
-            let mut parts = path.split('.').peekable();
-            while let Some(part) = parts.next() {
-                let Some(value) = current.get(part) else { return false };
-                if parts.peek().is_none() {
-                    return value_text(value).is_some_and(|v| v.eq_ignore_ascii_case(literal));
-                }
-                let ironwmi_wsman::Value::Instance(inner) = value else {
-                    return false;
-                };
-                current = inner;
-            }
-            false
-        })
+        self.filter.as_ref().is_none_or(|condition| condition.holds(instance))
     }
 
     /// The selected properties of `instance`: all of them for `*`, else an `XmlFragment` (no class name).
@@ -261,31 +494,268 @@ impl Query {
     }
 }
 
+/// The value at `path` (`TargetInstance.Name` looks into embedded instances); `None` when a part is missing.
+fn resolve<'a>(instance: &'a Instance, path: &str) -> Option<&'a Value> {
+    let mut current = instance;
+    let mut parts = path.split('.').peekable();
+    while let Some(part) = parts.next() {
+        let value = current.get(part)?;
+        if parts.peek().is_none() {
+            return Some(value);
+        }
+        let Value::Instance(inner) = value else { return None };
+        current = inner;
+    }
+    None
+}
+
+impl Condition {
+    fn holds(&self, instance: &Instance) -> bool {
+        match self {
+            Self::Or(terms) => terms.iter().any(|t| t.holds(instance)),
+            Self::And(terms) => terms.iter().all(|t| t.holds(instance)),
+            Self::Not(inner) => !inner.holds(instance),
+            Self::IsNull(path) => resolve(instance, path).is_none_or(|v| *v == Value::Null),
+            Self::Isa(path, class) => {
+                matches!(resolve(instance, path), Some(Value::Instance(inner)) if is_of(inner, class))
+            }
+            Self::Like(path, pattern) => resolve(instance, path)
+                .and_then(value_text)
+                .is_some_and(|text| like(text, pattern)),
+            Self::Compare(path, operator, literal) => {
+                let value = resolve(instance, path).filter(|v| **v != Value::Null);
+                compare(value, *operator, literal)
+            }
+        }
+    }
+}
+
+/// A comparison as WMI evaluates it: with `NULL`, only `= NULL` (and `<> NULL`) of an absent value hold.
+fn compare(value: Option<&Value>, operator: Operator, literal: &Literal) -> bool {
+    let Some(value) = value else {
+        return *literal == Literal::Null && operator == Operator::Equal;
+    };
+    let Some(text) = value_text(value) else {
+        return false;
+    };
+    let ordering = match literal {
+        Literal::Null => return operator == Operator::NotEqual,
+        Literal::Bool(b) => {
+            let Some(value) = parse_bool(text) else { return false };
+            value.cmp(b)
+        }
+        Literal::Number(n) => match number(text) {
+            Some(value) => match value.partial_cmp(n) {
+                Some(ordering) => ordering,
+                None => return false,
+            },
+            None => return false,
+        },
+        Literal::Text(literal) => match (number(text), number(literal)) {
+            (Some(a), Some(b)) => match a.partial_cmp(&b) {
+                Some(ordering) => ordering,
+                None => return false,
+            },
+            _ => text.to_lowercase().cmp(&literal.to_lowercase()),
+        },
+    };
+    operator.holds(ordering)
+}
+
+fn parse_bool(text: &str) -> Option<bool> {
+    if text.eq_ignore_ascii_case("true") || text == "1" {
+        Some(true)
+    } else if text.eq_ignore_ascii_case("false") || text == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// `LIKE`: `%` any run, `_` one character, `[abc]` / `[a-z]` / `[^x]` a set; case-insensitive.
+fn like(text: &str, pattern: &str) -> bool {
+    let text: Vec<char> = text.to_lowercase().chars().collect();
+    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
+    like_from(&text, &pattern)
+}
+
+fn like_from(text: &[char], pattern: &[char]) -> bool {
+    let Some((&first, rest)) = pattern.split_first() else {
+        return text.is_empty();
+    };
+    match first {
+        '%' => (0..=text.len()).any(|skip| text.get(skip..).is_some_and(|t| like_from(t, rest))),
+        '_' => text.split_first().is_some_and(|(_, t)| like_from(t, rest)),
+        '[' => {
+            let Some(close) = rest.iter().position(|&c| c == ']') else {
+                return text.split_first().is_some_and(|(&c, t)| c == '[' && like_from(t, rest));
+            };
+            let (set, after) = rest.split_at(close);
+            let after = after.get(1..).unwrap_or_default();
+            let Some((&c, t)) = text.split_first() else {
+                return false;
+            };
+            let (negated, set) = match set.split_first() {
+                Some(('^', set)) => (true, set),
+                _ => (false, set),
+            };
+            let mut found = false;
+            let mut i = 0;
+            while let Some(&low) = set.get(i) {
+                if set.get(i + 1) == Some(&'-')
+                    && let Some(&high) = set.get(i + 2)
+                {
+                    found |= (low..=high).contains(&c);
+                    i += 3;
+                } else {
+                    found |= low == c;
+                    i += 1;
+                }
+            }
+            found != negated && like_from(t, after)
+        }
+        literal => text
+            .split_first()
+            .is_some_and(|(&c, t)| c == literal && like_from(t, rest)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ironwmi_wsman::Value;
 
     use super::*;
 
+    fn process(name: &str, handle: &str, priority: &str) -> Instance {
+        Instance::new("Win32_Process", "")
+            .with("Name", Value::Text(name.into()))
+            .with("Handle", Value::Text(handle.into()))
+            .with("Priority", Value::Text(priority.into()))
+            .with("ExecutablePath", Value::Null)
+    }
+
+    fn selects(query: &str, instance: &Instance) -> bool {
+        parse(query).unwrap_or_else(|| panic!("{query}")).selects(instance)
+    }
+
     #[test]
     fn queries() {
         let q = parse("SELECT Name, ProcessId FROM Win32_Process WHERE Name = 'cmd.exe' AND Handle=\"4\"").unwrap();
         assert_eq!(q.class, "Win32_Process");
         assert_eq!(q.properties, Some(vec!["Name".into(), "ProcessId".into()]));
-        assert_eq!(
-            q.conditions,
-            [("Name".into(), "cmd.exe".into()), ("Handle".into(), "4".into())]
-        );
+        assert!(q.selects(&process("CMD.EXE", "4", "8")));
+        assert!(!q.selects(&process("cmd.exe", "5", "8")));
         let event = parse(
             "SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process' \
              AND TargetInstance.Name = 'cmd.exe'",
         )
         .unwrap();
         assert_eq!(event.properties, None);
-        let target = Instance::new("Win32_Process", "").with("Name", Value::Text("CMD.EXE".into()));
-        let instance = Instance::new("__InstanceCreationEvent", "").with("TargetInstance", Value::Instance(target));
+        let instance = Instance::new("__InstanceCreationEvent", "")
+            .with("TargetInstance", Value::Instance(process("CMD.EXE", "4", "8")));
         assert!(event.selects(&instance));
-        assert!(parse("SELECT * FROM X WHERE A > 1").is_none());
+        let service = Instance::new("__InstanceCreationEvent", "").with(
+            "TargetInstance",
+            Value::Instance(Instance::new("Win32_Service", "").with("Name", Value::Text("cmd.exe".into()))),
+        );
+        assert!(!event.selects(&service), "ISA is evaluated");
+        for invalid in [
+            "SELECT * FROM X WHERE",
+            "SELECT * FROM X WHERE A >",
+            "SELECT * FROM X WHERE (A = 1",
+            "SELECT * FROM X WHERE A = 'open",
+            "SELECT * FROM X WHERE 1 = 1",
+            "SELECT FROM X",
+            "SELECT * FROM X WHERE A LIKE 3",
+            "SELECT * FROM X WITHIN WHERE A = 1",
+        ] {
+            assert!(parse(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn conditions() {
+        let p = process("svchost.exe", "100", "8");
+        assert!(selects("SELECT * FROM Win32_Process WHERE Handle > 99", &p));
+        assert!(
+            selects("SELECT * FROM Win32_Process WHERE Handle >= '100'", &p),
+            "numbers in quotes"
+        );
+        assert!(!selects("SELECT * FROM Win32_Process WHERE Handle < 100", &p));
+        assert!(
+            selects("SELECT * FROM Win32_Process WHERE 50 < Handle", &p),
+            "swapped operands"
+        );
+        assert!(selects(
+            "SELECT * FROM Win32_Process WHERE Handle <> 4 AND Priority != 9",
+            &p
+        ));
+        assert!(selects("SELECT * FROM Win32_Process WHERE Handle = 0x64", &p));
+        assert!(selects(
+            "SELECT * FROM Win32_Process WHERE Name = 'x' OR Handle = 100",
+            &p
+        ));
+        assert!(!selects(
+            "SELECT * FROM Win32_Process WHERE Name = 'x' OR Handle = 4",
+            &p
+        ));
+        assert!(selects("SELECT * FROM Win32_Process WHERE NOT Name = 'x'", &p));
+        assert!(
+            selects(
+                "SELECT * FROM Win32_Process WHERE (Name = 'x' OR Name = 'svchost.exe') AND Priority = 8",
+                &p
+            ),
+            "parentheses"
+        );
+        assert!(
+            !selects(
+                "SELECT * FROM Win32_Process WHERE Name = 'x' OR Name = 'svchost.exe' AND Priority = 9",
+                &p
+            ),
+            "AND binds tighter than OR"
+        );
+        assert!(
+            selects("SELECT * FROM Win32_Process WHERE Name > 'abc'", &p),
+            "text order"
+        );
+        assert!(selects("SELECT * FROM Win32_Process WHERE ExecutablePath IS NULL", &p));
+        assert!(selects("SELECT * FROM Win32_Process WHERE Missing IS NULL", &p));
+        assert!(selects("SELECT * FROM Win32_Process WHERE Name IS NOT NULL", &p));
+        assert!(selects("SELECT * FROM Win32_Process WHERE ExecutablePath = NULL", &p));
+        assert!(
+            !selects("SELECT * FROM Win32_Process WHERE ExecutablePath <> 'a'", &p),
+            "NULL compares false"
+        );
+        assert!(selects(
+            "SELECT * FROM Win32_Process WHERE Name = 'it\\'s' OR Name LIKE 'SVC%'",
+            &p
+        ));
+        let flag = Instance::new("Win32_Service", "").with("Started", Value::Text("true".into()));
+        assert!(selects("SELECT * FROM Win32_Service WHERE Started = TRUE", &flag));
+        assert!(!selects("SELECT * FROM Win32_Service WHERE Started = FALSE", &flag));
+    }
+
+    #[test]
+    fn like_patterns() {
+        for (text, pattern, expected) in [
+            ("svchost.exe", "svc%", true),
+            ("svchost.exe", "%.EXE", true),
+            ("svchost.exe", "%host%", true),
+            ("svchost.exe", "s_chost.exe", true),
+            ("svchost.exe", "s_host.exe", false),
+            ("cmd", "[abc]md", true),
+            ("dmd", "[a-c]md", false),
+            ("dmd", "[^a-c]md", true),
+            ("cmd", "[^c]md", false),
+            ("", "%", true),
+            ("a", "", false),
+            ("[x", "[x", true),
+        ] {
+            assert_eq!(like(text, pattern), expected, "{text} LIKE {pattern}");
+        }
+        let p = process("svchost.exe", "100", "8");
+        assert!(selects("SELECT * FROM Win32_Process WHERE Name NOT LIKE 'cmd%'", &p));
+        assert!(!selects("SELECT * FROM Win32_Process WHERE NOT Name LIKE '%HOST%'", &p));
     }
 
     #[test]

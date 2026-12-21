@@ -12,8 +12,12 @@ machine. It is not a WMI implementation: it serves the instances, methods and ev
   client's `tls-server-end-point` channel binding hash), messages in clear inside TLS.
 - WS-Transfer `Get`, `Put`, `Create` and `Delete`, selected by matching selectors against properties
   (`Repository::set_keys` gives the selectors of the reference `Create` returns).
-- WS-Enumeration `Enumerate` (plain, or with a WQL filter: `SELECT * | props FROM Class [WHERE p = 'v' [AND
-  ...]]`, the projection as `w:XmlFragment`), optimized or not, `Pull` and `Release`.
+- WS-Enumeration `Enumerate` (plain, or with a WQL filter: `SELECT * | props FROM Class [WHERE condition]`, the
+  projection as `w:XmlFragment`), optimized or not, `Pull` and `Release`. Conditions: `OR`, `AND`, `NOT`,
+  parentheses, `= <> != < <= > >=` (numbers compared as numbers when both sides are, text case-insensitively),
+  `[NOT] LIKE` with `%`, `_` and `[sets]`, `IS [NOT] NULL`, `ISA`, paths into embedded instances, string,
+  number, `TRUE`, `FALSE` and `NULL` literals; an invalid query is `WBEM_E_INVALID_QUERY`. The server does not
+  know property types: a numeric-looking string property compares as a number, where WMI compares strings.
 - Class definitions: `Get` on the `cim-xml` schema resource returns the CIM-XML `<CLASS>` given to
   `Repository::add_class`, so that clients can type values (and its key qualifiers declare the keys).
 - Association queries (DSP0227 8.2 filter): instances with reference properties are associations; the
@@ -27,7 +31,8 @@ machine. It is not a WMI implementation: it serves the instances, methods and ev
   `requests_per_connection` answers with `Connection: close` and closes after that many requests.
 - Methods (`{resource URI}/{method}` actions) through `Repository::on_method` handlers.
 - WS-Eventing `Subscribe` with pull delivery: events queued with `Repository::raise_event` go to the
-  subscriptions whose query selects them (conditions on `TargetInstance.Prop` included); a `Pull` with no
+  subscriptions whose query selects them (`TargetInstance ISA 'Class'` and conditions on `TargetInstance.Prop`
+  included); a `Pull` with no
   event answers `w:TimedOut` at once. `Unsubscribe` takes the identifier in reference properties, as WinRM.
 
 ```rust,ignore

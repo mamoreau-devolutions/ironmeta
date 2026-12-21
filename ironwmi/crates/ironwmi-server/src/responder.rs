@@ -412,7 +412,7 @@ impl Responder {
             None => wql::Query {
                 properties: None,
                 class,
-                conditions: Vec::new(),
+                filter: None,
             },
         };
         let uri = wmi_resource_uri(&namespace, &query.class);
