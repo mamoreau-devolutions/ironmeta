@@ -25,6 +25,7 @@ use sspi::{
     AuthIdentity, BufferType, ClientRequestFlags, CredentialUse, DataRepresentation, Kerberos, KerberosConfig,
     NetworkProtocol, NetworkRequest, SecurityBuffer, SecurityStatus, Sspi, SspiImpl, Username,
 };
+use zeroize::Zeroizing;
 
 use crate::{ConnectorError, ConnectorResult};
 
@@ -57,7 +58,8 @@ fn sspi_error(e: sspi::Error) -> ConnectorError {
 pub struct KerberosSettings {
     /// The client principal (`user@REALM`, or `DOMAIN\user`).
     pub principal: String,
-    pub password: String,
+    /// Wiped when dropped.
+    pub password: Zeroizing<String>,
     /// The server's host name: the service principal is `host/<service_host>`.
     pub service_host: String,
     /// The KDC: `tcp://kdc.example.com:88`, `udp://...`, or a KDC proxy (MS-KKDCP,
@@ -119,7 +121,7 @@ impl KerberosContext {
         })?;
         let identity = sspi::Credentials::AuthIdentity(AuthIdentity {
             username,
-            password: settings.password.clone().into(),
+            password: settings.password.as_str().to_owned().into(),
         });
         let config = match &settings.kdc_url {
             Some(url) => KerberosConfig::new_with_kdc_url(url, settings.client_computer_name.clone()),
@@ -347,7 +349,7 @@ mod tests {
     fn mic_needs_a_complete_context() {
         let mut context = KerberosContext::new(&KerberosSettings {
             principal: "alice@EXAMPLE.TEST".to_owned(),
-            password: "password".to_owned(),
+            password: Zeroizing::new("password".to_owned()),
             service_host: "ssh.example.test".to_owned(),
             kdc_url: Some("tcp://127.0.0.1:1".to_owned()),
             client_computer_name: "client".to_owned(),

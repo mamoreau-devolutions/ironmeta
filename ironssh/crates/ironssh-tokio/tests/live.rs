@@ -16,7 +16,7 @@ fn setup() -> Option<(String, Config)> {
     let config = Config::new(
         Credentials {
             username: var("RDP_USERNAME")?,
-            password: Some(var("RDP_PASSWORD")?),
+            password: Some(var("RDP_PASSWORD")?.into()),
             private_keys: Vec::new(),
             external_keys: Vec::new(),
         },
@@ -115,7 +115,7 @@ async fn wrong_password_is_reported() {
     let Some((server, mut config)) = setup() else {
         return;
     };
-    config.credentials.password = Some("not the password".to_owned());
+    config.credentials.password = Some("not the password".to_owned().into());
     config.auth_methods = vec![ironssh_tokio::AuthMethodKind::Password];
     let error = connect(&server, config).await.expect_err("wrong password");
     assert!(

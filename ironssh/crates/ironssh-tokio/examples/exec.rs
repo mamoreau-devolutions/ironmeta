@@ -69,7 +69,7 @@ async fn run() -> Result<ExitCode, String> {
     }
     let credentials = Credentials {
         username,
-        password: var("IRONSSH_PASSWORD"),
+        password: var("IRONSSH_PASSWORD").map(Into::into),
         private_keys,
         external_keys: Vec::new(),
     };

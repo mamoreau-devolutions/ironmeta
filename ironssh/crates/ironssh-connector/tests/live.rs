@@ -41,7 +41,7 @@ fn config(setup: &Setup, methods: Vec<AuthMethodKind>) -> Config {
     let mut config = Config::new(
         Credentials {
             username: setup.username.clone(),
-            password: Some(setup.password.clone()),
+            password: Some(setup.password.clone().into()),
             private_keys: Vec::new(),
             external_keys: Vec::new(),
         },

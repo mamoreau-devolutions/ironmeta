@@ -50,7 +50,7 @@ fn lab() -> Option<Lab> {
     config.auth_methods = vec![AuthMethodKind::GssapiWithMic];
     config.kerberos = Some(KerberosSettings {
         principal: format!("{account}@{}", realm.to_uppercase()),
-        password: var("RDP_PASSWORD")?,
+        password: var("RDP_PASSWORD")?.into(),
         service_host: var("IRONSSH_TEST_KERBEROS_HOST")?,
         kdc_url: None,
         client_computer_name: "ironssh-test".to_owned(),

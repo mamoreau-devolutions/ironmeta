@@ -28,6 +28,8 @@ sha1 = "0.11"
 sspi = { version = "0.24", default-features = false } # public
 picky-krb = "0.13"
 secrecy = "0.10"
+# Passwords in Credentials and KerberosSettings are wiped when dropped.
+zeroize = "1" # public
 
 [dev-dependencies]
 ed25519-dalek = "3"

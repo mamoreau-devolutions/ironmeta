@@ -3,6 +3,7 @@
 use core::fmt;
 
 use ironssh_crypto::UserKey;
+use zeroize::Zeroizing;
 
 use crate::{KerberosSettings, KnownHosts};
 use ironssh_crypto::cipher::{CIPHERS, MACS};
@@ -33,8 +34,9 @@ pub enum HostKeyPolicy {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
     pub username: String,
-    /// Used for the `password` method and for the hidden prompts of `keyboard-interactive`.
-    pub password: Option<String>,
+    /// Used for the `password` method and for the hidden prompts of `keyboard-interactive`. Wiped when
+    /// dropped.
+    pub password: Option<Zeroizing<String>>,
     /// Keys for the `publickey` method, tried in order.
     pub private_keys: Vec<UserKey>,
     /// Public key (or OpenSSH certificate) blobs of keys whose private half is elsewhere, such as in an SSH
@@ -48,7 +50,7 @@ impl Credentials {
     pub fn password(username: impl Into<String>, password: impl Into<String>) -> Self {
         Self {
             username: username.into(),
-            password: Some(password.into()),
+            password: Some(Zeroizing::new(password.into())),
             private_keys: Vec::new(),
             external_keys: Vec::new(),
         }

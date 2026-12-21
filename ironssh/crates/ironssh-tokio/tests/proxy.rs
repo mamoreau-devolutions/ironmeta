@@ -73,7 +73,7 @@ async fn the_proxy_judges_the_client_login() {
     // failure, and the filter hears why.
     let upstream = || {
         let mut config = common::injected_config();
-        config.credentials.password = Some("not-the-secret".to_owned());
+        config.credentials.password = Some("not-the-secret".to_owned().into());
         Some(Upstream::new(
             Box::new(common::spawn_server(common::server_config(&[]))),
             config,
@@ -386,7 +386,7 @@ async fn kerberos_upstream_through_the_proxy() {
     upstream_config.auth_methods = vec![AuthMethodKind::GssapiWithMic];
     upstream_config.kerberos = Some(ironssh_tokio::KerberosSettings {
         principal: format!("{account}@{}", realm.to_uppercase()),
-        password,
+        password: password.into(),
         service_host: host,
         kdc_url: Some(kdc_url),
         client_computer_name: "ironssh-proxy-test".to_owned(),
@@ -441,7 +441,7 @@ async fn the_proxy_chooses_the_login_methods() {
     let mut config = Config::new(
         Credentials {
             username: "alice".to_owned(),
-            password: Some("proxy-pass".to_owned()),
+            password: Some("proxy-pass".to_owned().into()),
             private_keys: vec![key.clone()],
             external_keys: Vec::new(),
         },
@@ -453,4 +453,40 @@ async fn the_proxy_chooses_the_login_methods() {
             .await;
     client.expect("publickey to the proxy");
     assert_eq!(log.lock().expect("log").logins, [("alice".to_owned(), "publickey")]);
+}
+
+/// Both of the relay's streams hold what is written until they are flushed, as a WebSocket or TLS stream
+/// does: a relay that does not flush each batch stalls at the first exchange.
+#[tokio::test]
+async fn the_relay_flushes_buffered_streams() {
+    const HOLD: usize = 1024 * 1024;
+    let upstream = || {
+        let server = common::spawn_server(common::server_config(&[]));
+        Some(Upstream::new(
+            Box::new(tokio::io::BufStream::with_capacity(HOLD, HOLD, server)),
+            common::injected_config(),
+        ))
+    };
+    let log = std::sync::Arc::new(std::sync::Mutex::new(common::ProxyLog::default()));
+    let filter = common::TestFilter {
+        log: std::sync::Arc::clone(&log),
+        alice_key: None,
+        upstream: Box::new(upstream),
+        recorders: Default::default(),
+    };
+    let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
+    let proxy_end = tokio::io::BufStream::with_capacity(HOLD, HOLD, proxy_end);
+    tokio::spawn(ironssh_tokio::proxy::relay(proxy_end, common::proxy_config(), filter));
+    let client = tokio::time::timeout(
+        Duration::from_secs(20),
+        ironssh_tokio::Client::connect_stream(client_end, alice("proxy-pass")),
+    )
+    .await
+    .expect("the relay must not stall on buffered streams")
+    .expect("login through the proxy");
+    let output = tokio::time::timeout(Duration::from_secs(20), client.exec("echo buffered"))
+        .await
+        .expect("no stall")
+        .expect("exec");
+    assert_eq!(output.stdout, b"buffered\n");
 }

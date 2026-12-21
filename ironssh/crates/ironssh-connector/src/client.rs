@@ -885,7 +885,7 @@ impl ClientConnector {
             method: Some(next),
             info_requests: 0,
         };
-        let password = credentials.password.clone().unwrap_or_default();
+        let password = credentials.password.as_deref().cloned().unwrap_or_default();
         let request = match next {
             AuthMethodKind::Password => self.auth_request(AuthMethod::Password(PasswordAuth {
                 password,
@@ -1040,7 +1040,7 @@ impl ClientConnector {
                         if prompt.echo {
                             credentials.username.clone()
                         } else {
-                            credentials.password.clone().unwrap_or_default()
+                            credentials.password.as_deref().cloned().unwrap_or_default()
                         }
                     })
                     .collect();

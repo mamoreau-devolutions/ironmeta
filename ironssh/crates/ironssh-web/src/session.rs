@@ -22,7 +22,7 @@ fn js_error(e: impl core::fmt::Display) -> JsValue {
 #[derive(Debug, Clone, Default)]
 pub struct SshOptions {
     username: String,
-    password: Option<String>,
+    password: Option<ironssh_connector::Zeroizing<String>>,
     private_key: Option<(String, Option<String>)>,
     kerberos: Option<(String, String)>,
     host_key_fingerprints: Vec<Vec<u8>>,
@@ -41,7 +41,7 @@ impl SshOptions {
 
     /// The password, for `password` and `keyboard-interactive` (and Kerberos, with [`kerberos`](Self::kerberos)).
     pub fn password(mut self, password: String) -> Self {
-        self.password = Some(password);
+        self.password = Some(password.into());
         self
     }
 

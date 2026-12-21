@@ -21,3 +21,4 @@ pub use server::{AuthAttempt, ServerConfig, ServerConnector, ServerEvent};
 pub use ssh_config::{HostConfig, SshConfig, SshConfigWarning};
 /// sspi-rs, whose network client types ([`KerberosContext::step_with`]) are part of this API.
 pub use sspi;
+pub use zeroize::Zeroizing;

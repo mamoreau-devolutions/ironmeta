@@ -274,13 +274,21 @@ where
     loop {
         relay.step().await?;
         let output = relay.server.take_output();
+        // Each batch is flushed: on a buffered stream (a WebSocket, TLS) unflushed bytes would wait forever
+        // for the peer's answer to them.
         if !output.is_empty() {
             down_writer.write_all(&output).await?;
+            down_writer.flush().await?;
         }
         if let Some(up) = &mut relay.up {
             let output = up.connector.take_output();
             if !output.is_empty() {
-                let written = up.writer.write_all(&output).await.map_err(TokioError::from);
+                let written = async {
+                    up.writer.write_all(&output).await?;
+                    up.writer.flush().await
+                }
+                .await
+                .map_err(TokioError::from);
                 relay.upstream_failure(written)?;
             }
         }

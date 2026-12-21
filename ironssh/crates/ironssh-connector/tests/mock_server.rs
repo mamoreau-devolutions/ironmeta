@@ -534,7 +534,7 @@ fn config(methods: Vec<AuthMethodKind>, password: &str) -> Config {
     let mut config = Config::new(
         Credentials {
             username: USER.to_owned(),
-            password: Some(password.to_owned()),
+            password: Some(password.to_owned().into()),
             private_keys: Vec::new(),
             external_keys: Vec::new(),
         },

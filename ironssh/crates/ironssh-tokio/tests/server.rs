@@ -31,7 +31,7 @@ async fn exec_output_and_exit_status() {
 #[tokio::test]
 async fn wrong_password_and_publickey() {
     let mut config = password_config();
-    config.credentials.password = Some("wrong".to_owned());
+    config.credentials.password = Some("wrong".to_owned().into());
     let Err(error) = common::connect(common::server_config(&[]), config).await else {
         panic!("a wrong password must be refused");
     };
@@ -248,7 +248,7 @@ async fn keyboard_interactive() {
         .expect("keyboard-interactive");
     assert_eq!(client.exec("echo ki").await.expect("exec").stdout, b"ki\n");
 
-    config.credentials.password = Some("wrong".to_owned());
+    config.credentials.password = Some("wrong".to_owned().into());
     let error = common::connect(server, config).await.expect_err("a wrong answer");
     assert!(error.to_string().contains("keyboard-interactive"), "{error}");
 }
