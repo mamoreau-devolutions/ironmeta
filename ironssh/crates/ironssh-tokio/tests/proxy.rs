@@ -387,6 +387,67 @@ async fn keyboard_interactive_to_the_proxy() {
     );
 }
 
+/// Credential injection, every way round: the client proves the proxy credential with a password, a public
+/// key or `keyboard-interactive`; the proxy logs in upstream as another user with a password, or with a private
+/// key on a server that takes no password. The filter sees the verified client identity, the server only the
+/// injected one, and channels relay.
+#[tokio::test]
+async fn credential_injection_matrix() {
+    let alice_key = common::ed25519();
+    let upstream_key = common::ed25519();
+    for inject_key in [false, true] {
+        for method in [
+            AuthMethodKind::Password,
+            AuthMethodKind::PublicKey,
+            AuthMethodKind::KeyboardInteractive,
+        ] {
+            let client_config = if method == AuthMethodKind::PublicKey {
+                Config::new(
+                    Credentials::private_key("alice", alice_key.clone()),
+                    HostKeyPolicy::AcceptAny,
+                )
+            } else {
+                Config::new(Credentials::password("alice", "proxy-pass"), HostKeyPolicy::AcceptAny)
+            };
+            let mut client_config = client_config;
+            client_config.auth_methods = vec![method];
+            let upstream_key = upstream_key.clone();
+            let upstream = move || {
+                let (server, injected) = if inject_key {
+                    let mut server = common::server_config(&[&upstream_key]);
+                    server.passwords.clear();
+                    let mut injected = Config::new(
+                        Credentials::private_key("user", upstream_key.clone()),
+                        HostKeyPolicy::AcceptAny,
+                    );
+                    injected.auth_methods = vec![AuthMethodKind::PublicKey];
+                    (server, injected)
+                } else {
+                    (common::server_config(&[]), common::injected_config())
+                };
+                Some(Upstream::new(
+                    Box::new(common::spawn_server_with(server, None)),
+                    injected,
+                ))
+            };
+            let (client, log) = common::connect_through_proxy_to(
+                client_config,
+                Box::new(upstream),
+                Some(alice_key.public_key_blob().to_vec()),
+            )
+            .await;
+            let client = client.unwrap_or_else(|e| panic!("{method:?}, key upstream {inject_key}: {e}"));
+            let output = client.exec("echo injected").await.expect("exec");
+            assert_eq!(output.stdout, b"injected\n");
+            assert_eq!(
+                log.lock().expect("log").logins,
+                [("alice".to_owned(), method.name())],
+                "{method:?}, key upstream {inject_key}"
+            );
+        }
+    }
+}
+
 /// Live, Kerberos upstream: the proxy logs in to the lab's OpenSSH with `gssapi-with-mic` (through
 /// `IRONSSH_TEST_KDC_PROXY` when set, trusting only `IRONSSH_TEST_KDC_PROXY_CA`; otherwise the KDC at
 /// `IRONSSH_TEST_KDC`), while the client only knows the proxy's own password. Needs the variables of
