@@ -2148,6 +2148,13 @@ async fn batch_requests() {
     let answers = run(vec![add(1, "Batch1"), add(2, "Batch2"), search.clone()])
         .await
         .unwrap();
+    // The client's helper numbers the requests itself.
+    let helper = client
+        .batch(vec![(search.protocol_op.clone(), Vec::new())])
+        .await
+        .unwrap();
+    assert_eq!(helper.failure(), None);
+    assert!(helper.messages.iter().all(|m| m.message_id == 1));
     assert_eq!(
         summary(&answers),
         [
@@ -2162,6 +2169,13 @@ async fn batch_requests() {
     // The duplicate add fails: Batch3 is undone, the search after it never runs.
     let answers = run(vec![add(1, "Batch3"), add(2, "Batch1"), search]).await.unwrap();
     assert_eq!(summary(&answers), [(1, "AddResponse"), (2, "AddResponse")]);
+    let failure = BatchResponse {
+        messages: answers.clone(),
+    };
+    assert_eq!(
+        failure.failure().map(|(id, r)| (id, r.result_code)),
+        Some((2, ResultCode::ENTRY_ALREADY_EXISTS))
+    );
     let ProtocolOp::AddResponse(result) = &answers[1].protocol_op else {
         unreachable!()
     };

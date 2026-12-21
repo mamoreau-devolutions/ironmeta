@@ -26,6 +26,13 @@ pub fn message(data: &[u8]) {
     };
     round_trip(&message);
     // The values of extended requests a server decodes: they must not panic.
+    // A batch response holds messages of its own, which must round-trip too.
+    if let ProtocolOp::ExtendedResponse(response) = &message.protocol_op
+        && let Ok(batch) = ironldap_pdu::extended::BatchResponse::decode(response)
+    {
+        let _ = batch.failure();
+        batch.messages.iter().for_each(round_trip);
+    }
     if let ProtocolOp::ExtendedRequest(request) = &message.protocol_op {
         let _ = ironldap_pdu::extended::decode_cancel_request(request);
         let _ = ironldap_pdu::extended::decode_batch_request(request);

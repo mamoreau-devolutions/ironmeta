@@ -651,3 +651,44 @@ async fn proxy() {
     child.kill().unwrap();
     let _ = child.wait();
 }
+
+/// `modify --atomic` sends the records as one batch: a failure leaves nothing changed. `search --stats` prints how
+/// the server ran the search.
+#[tokio::test(flavor = "multi_thread")]
+async fn atomic_modify_and_stats() {
+    let port = start().await;
+    let server = format!("ldap://127.0.0.1:{port}/");
+    let user = ["-u", "EXAMPLE\\admin", "--auth", "ntlm"];
+    let modify = |ldif: String| {
+        let mut command = args(&["modify", &server, "-", "--atomic"]);
+        command.extend(args(&user));
+        run_with_input(command, ldif)
+    };
+    let add = |name: &str| format!("dn: CN={name},{BASE}\nchangetype: add\nobjectClass: contact\n\n");
+
+    let output = modify(format!("{}{}", add("First"), add("Second"))).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        stdout(&output),
+        format!("added CN=First,{BASE}\nadded CN=Second,{BASE}\n")
+    );
+
+    // The third add works, the fourth fails: the third is undone.
+    let output = modify(format!("{}{}", add("Third"), add("First"))).await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains(&format!("CN=First,{BASE}")) && error.contains("nothing was changed"),
+        "{error}"
+    );
+    let rename = format!("dn: CN=First,{BASE}\nchangetype: modrdn\nnewrdn: CN=Other\ndeleteoldrdn: 1\n");
+    assert!(!modify(rename).await.status.success());
+
+    let url = format!("ldap://127.0.0.1:{port}/{BASE}?1.1?one?(cn=Third)");
+    let mut search = args(&["search", &url, "--stats"]);
+    search.extend(args(&user));
+    let output = stdout(&run(search).await);
+    assert!(output.contains("# stats: Entries Returned: 0\n"), "{output}");
+    assert!(output.contains("# stats: Used Filter: (cn=Third)\n"), "{output}");
+}

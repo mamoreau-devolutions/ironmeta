@@ -8,11 +8,14 @@
   over the entries a DN-valued attribute names (`--asq`); with extended DNs (`--extended-dn`), deleted
   objects (`--show-deleted`), Active Directory's search options (`--domain-scope`, `--phantom-root`), the
   parts of security descriptors to read (`--sd-flags`), SIDs, GUIDs and security descriptors (in SDDL)
-  written as text (`--decode`), and referrals and continuation references followed to other servers (`--follow`).
+  written as text (`--decode`), referrals and continuation references followed to other servers (`--follow`), and
+  how the server ran the search, from Active Directory's search statistics (`--stats`: the time, the entries
+  visited, the indexes used).
 - `values`: every value of a large attribute, through ranged retrieval.
 - `modify`: the change records of an LDIF file (RFC 2849: add, delete, modify, modrdn), applied in order;
   deletes of whole subtrees with `--tree-delete`, modifies that tolerate existing or missing values with
-  `--permissive`.
+  `--permissive`; all or nothing with `--atomic`, which sends the adds, modifies and deletes as one Active
+  Directory batch, undone when one of them fails.
 - `passwd`: Active Directory password changes and resets (`--reset`, with the history enforced by
   `--policy-hints`).
 - `refresh`: the time to live of a dynamic object (RFC 2589).

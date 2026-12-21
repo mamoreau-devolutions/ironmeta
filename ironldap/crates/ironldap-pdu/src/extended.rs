@@ -7,7 +7,7 @@
 use ironldap_core::{Decode as _, DecodeError, DecodeResult, EncodeResult, ReadCursor, Tag, WriteBuf};
 
 use crate::common::{complete, read_bytes, read_string};
-use crate::{LdapMessage, LdapResult};
+use crate::{LdapMessage, LdapResult, ProtocolOp};
 
 /// StartTLS ([RFC 4511] section 4.14): `LDAP_SERVER_START_TLS_OID`.
 ///
@@ -118,7 +118,12 @@ impl ExtendedRequest {
         Self::new(PASSWORD_MODIFY_OID, Some(buf.into_inner()))
     }
 
-    /// Runs `messages` as one batch; the response carries a [`BatchResponse`].
+    /// Runs `messages` as one batch ([MS-ADTS] 3.1.1.3.4.2.5); the response carries a [`BatchResponse`]. A domain
+    /// controller runs searches, adds, modifies and deletes (any other operation refuses the whole batch with
+    /// `unwillingToPerform`), in order, until one fails: then it undoes the changes of the batch, and the batch
+    /// itself still succeeds. Each response keeps the message ID of its request.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
     pub fn batch(messages: &[LdapMessage]) -> EncodeResult<Self> {
         let mut buf = WriteBuf::new();
         buf.write_constructed(Tag::SEQUENCE, |dst| {
@@ -324,6 +329,24 @@ pub struct BatchResponse {
 }
 
 impl BatchResponse {
+    /// The request that failed, which stopped the batch and undid its changes: the message ID of the request,
+    /// and its result. `None` when every request succeeded.
+    pub fn failure(&self) -> Option<(u32, &LdapResult)> {
+        self.messages.iter().find_map(|message| match &message.protocol_op {
+            ProtocolOp::SearchResultDone(result)
+            | ProtocolOp::AddResponse(result)
+            | ProtocolOp::ModifyResponse(result)
+            | ProtocolOp::DelResponse(result)
+            | ProtocolOp::ModifyDnResponse(result)
+            | ProtocolOp::CompareResponse(result)
+                if !result.is_success() =>
+            {
+                Some((message.message_id, result))
+            }
+            _ => None,
+        })
+    }
+
     pub fn decode(response: &ExtendedResponse) -> DecodeResult<Self> {
         sequence_response(response.response_value.as_deref(), "BatchResponse", |c| {
             let mut messages = Vec::new();

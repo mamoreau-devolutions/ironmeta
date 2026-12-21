@@ -8,13 +8,14 @@ use std::process::ExitCode;
 
 use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
 use ironldap::pdu::ad::{
-    Asq, AsqResponse, DirSyncFlags, ExtendedDn, ExtendedDnFormat, Notification, PermissiveModify, PolicyHints, SdFlags,
-    SearchOptions, SearchOptionsFlags, SecurityInformation, ShowDeleted, TreeDelete,
+    Asq, AsqResponse, DirSyncFlags, ExtendedDn, ExtendedDnFormat, GetStats, GetStatsFlags, GetStatsResponse,
+    Notification, PermissiveModify, PolicyHints, SdFlags, SearchOptions, SearchOptionsFlags, SecurityInformation,
+    ShowDeleted, StatName, StatValue, TreeDelete,
 };
 use ironldap::pdu::controls::{SortKey, SortRequest, VlvRequest, VlvResponse, VlvTarget};
 use ironldap::pdu::{
-    Control, Filter, LdapUrl, ModifyRequest, PartialAttribute, ResultCode, SearchRequest, SearchResultEntry,
-    SearchScope, find_control,
+    Control, DelRequest, Filter, LdapUrl, ModifyRequest, PartialAttribute, ProtocolOp, ResultCode, SearchRequest,
+    SearchResultEntry, SearchScope, find_control,
 };
 use ironldap::tokio::{ClientCertificate, ReferralFollower, SearchItem};
 use ironldap::{Auth, Client, ClientConfig, TlsMode};
@@ -31,7 +32,8 @@ Commands:
   search               search, printing LDIF (scope base when the URL has none)
   values <attribute>   print every value of an attribute of the URL's entry, in ranges if needed
   modify <file>        apply the change records of an LDIF file (add, delete, modify, modrdn), in order,
-                       stopping at the first failure; `-` reads standard input
+                       stopping at the first failure (with --atomic, all or nothing); `-` reads standard
+                       input
   passwd               set the Active Directory password of the URL's entry to $IRONLDAP_NEW_PASSWORD: a
                        change from the bind password (your own), or with --reset a reset (needs the right);
                        the connection must be encrypted (TLS, or the default sealing layer)
@@ -82,6 +84,8 @@ Options:
       --phantom-root       from the empty base, search every naming context (Active Directory; on port 389
                            that base holds nothing below it otherwise)
       --extended-dn        DNs as <GUID=…>;<SID=…>;dn (Active Directory's extended DN control)
+      --stats              print, as comments after the entries, how the server ran the search: the time, the
+                           entries visited, the filter and the indexes it used (Active Directory)
       --follow             follow referrals and continuation references, with the same credentials, and print
                            the entries of every server (not with --page, --vlv or --dirsync)
       --reset              passwd: reset the password instead of changing it
@@ -89,6 +93,8 @@ Options:
       --tree-delete        modify: a delete removes the entry's whole subtree (Active Directory)
       --permissive         modify: adding a value an attribute has, or deleting one it lacks, is no error
                            (Active Directory)
+      --atomic             modify: all or nothing; the adds, modifies and deletes go as one batch, which Active
+                           Directory undoes when one fails (no modrdn)
       --plain              no SASL security layer on a connection without TLS
       --listen <address>   proxy: the address to listen on (127.0.0.1:3890 by default)
       --read-only          proxy: refuse adds, modifies, deletes, renames and extended operations (but StartTLS
@@ -136,6 +142,8 @@ struct Args {
     notify: bool,
     tree_delete: bool,
     permissive: bool,
+    atomic: bool,
+    stats: bool,
 }
 
 fn read_file(path: &str) -> Result<Vec<u8>, String> {
@@ -178,6 +186,8 @@ fn parse_args() -> Result<Args, String> {
     let mut notify = false;
     let mut tree_delete = false;
     let mut permissive = false;
+    let mut atomic = false;
+    let mut stats = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -243,6 +253,8 @@ fn parse_args() -> Result<Args, String> {
             "--notify" => notify = true,
             "--tree-delete" => tree_delete = true,
             "--permissive" => permissive = true,
+            "--atomic" => atomic = true,
+            "--stats" => stats = true,
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => return Err(String::new()),
             _ if arg.starts_with('-') && arg.len() > 1 => return Err(format!("unknown option {arg}")),
@@ -348,6 +360,8 @@ fn parse_args() -> Result<Args, String> {
         notify,
         tree_delete,
         permissive,
+        atomic,
+        stats,
     })
 }
 
@@ -584,6 +598,19 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                 };
                 controls.push(Control::from_value(&asq, true).map_err(|e| format!("--asq: {e}"))?);
             }
+            if args.stats {
+                if args.page.is_some() || args.follow || args.dirsync.is_some() || args.notify {
+                    return Err(String::from(
+                        "--stats does not go with --page, --follow, --dirsync or --notify",
+                    ));
+                }
+                // The named statistics of Windows Server 2012 and later, with the filter and indexes; not
+                // critical, so that a server without it still searches.
+                let stats = GetStats {
+                    flags: Some(GetStatsFlags::STATS | GetStatsFlags::EXTENDED_FMT),
+                };
+                controls.push(Control::from_value(&stats, false).map_err(|e| format!("--stats: {e}"))?);
+            }
             if args.notify {
                 if !controls.is_empty() || args.page.is_some() || args.follow || args.dirsync.is_some() {
                     return Err(String::from("--notify goes alone"));
@@ -660,6 +687,12 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                     {
                         println!("# asq: {}", asq.result);
                     }
+                    if args.stats {
+                        match done.map(|done| find_control::<GetStatsResponse>(&done.controls)) {
+                            Some(Ok(Some(stats))) => print_stats(&stats),
+                            _ => println!("# stats: none returned"),
+                        }
+                    }
                 }
             }
             for uris in references {
@@ -735,6 +768,48 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
             } else {
                 Vec::new()
             };
+            if args.atomic {
+                let mut names = Vec::new();
+                let mut requests = Vec::new();
+                for record in records {
+                    names.push(record.dn().to_owned());
+                    requests.push(match record {
+                        ldif::Record::Add(request) => (ProtocolOp::AddRequest(request), Vec::new()),
+                        ldif::Record::Delete(entry) => (ProtocolOp::DelRequest(DelRequest { entry }), tree.clone()),
+                        ldif::Record::Modify(request) => (ProtocolOp::ModifyRequest(request), permissive.clone()),
+                        ldif::Record::ModifyDn(request) => {
+                            return Err(format!("{}: --atomic cannot rename", request.entry));
+                        }
+                    });
+                }
+                let response = client.batch(requests).await.map_err(error)?;
+                if let Some((id, result)) = response.failure() {
+                    let dn = usize::try_from(id)
+                        .ok()
+                        .and_then(|id| names.get(id.wrapping_sub(1)))
+                        .map_or("?", String::as_str);
+                    let message = if result.diagnostic_message.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", result.diagnostic_message)
+                    };
+                    return Err(format!("{dn}: {}{message}; nothing was changed", result.result_code));
+                }
+                for message in &response.messages {
+                    let done = match message.protocol_op {
+                        ProtocolOp::AddResponse(_) => "added",
+                        ProtocolOp::DelResponse(_) => "deleted",
+                        ProtocolOp::ModifyResponse(_) => "modified",
+                        _ => continue,
+                    };
+                    let dn = usize::try_from(message.message_id)
+                        .ok()
+                        .and_then(|id| names.get(id.wrapping_sub(1)))
+                        .map_or("?", String::as_str);
+                    println!("{done} {dn}");
+                }
+                return Ok(());
+            }
             for record in records {
                 let dn = record.dn().to_owned();
                 let done = match record {
@@ -752,6 +827,47 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
         other => return Err(format!("unknown command {other}")),
     }
     Ok(())
+}
+
+/// Prints the statistics of `LDAP_SERVER_GET_STATS_OID` as comments, named by the server (the extended format)
+/// or, from a server that answers in the positional format, by [MS-ADTS] 3.1.1.3.4.1.6.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+fn print_stats(stats: &GetStatsResponse) {
+    for stat in &stats.stats {
+        let name = match &stat.name {
+            StatName::Name(name) => name.clone(),
+            StatName::Tag(tag) => match tag {
+                1 => "Thread count",
+                3 => "Call time (in ms)",
+                5 => "Entries Returned",
+                6 => "Entries Visited",
+                7 => "Used Filter",
+                8 => "Used Indexes",
+                9 => "Pages Referenced",
+                10 => "Pages Read From Disk",
+                11 => "Pages Pre-read From Disk",
+                12 => "Clean Pages Modified",
+                13 => "Dirty Pages Modified",
+                14 => "Log Records Generated",
+                15 => "Log Record Bytes Generated",
+                _ => "",
+            }
+            .to_owned(),
+        };
+        let name = if name.is_empty() {
+            format!("statistic {:?}", stat.name)
+        } else {
+            name
+        };
+        let value = match &stat.value {
+            StatValue::Integer(value) => value.to_string(),
+            StatValue::String(value) => String::from_utf8_lossy(value)
+                .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                .to_owned(),
+        };
+        println!("# stats: {name}: {value}");
+    }
 }
 
 fn handle_item(item: SearchItem, count: &mut usize, references: &mut Vec<Vec<String>>) {

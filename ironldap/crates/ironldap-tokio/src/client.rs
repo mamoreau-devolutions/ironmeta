@@ -9,7 +9,7 @@ use ironldap_pdu::ad::{
     DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID,
 };
 use ironldap_pdu::controls::PagedResults;
-use ironldap_pdu::extended::TtlRefreshResponse;
+use ironldap_pdu::extended::{BatchResponse, TtlRefreshResponse};
 use ironldap_pdu::{
     AddRequest, BindResponse, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, Filter,
     LdapMessage, LdapResult, MAX_INT, ModifyDnRequest, ModifyRequest, ProtocolOp, ResultCode, SearchRequest,
@@ -460,6 +460,19 @@ impl Client {
         Ok(response.response_ttl)
     }
 
+    /// Runs `requests` as one Active Directory batch ([MS-ADTS] 3.1.1.3.4.2.5), each with its controls; their
+    /// message IDs in the batch are 1, 2, and so on. The domain controller runs searches, adds, modifies and
+    /// deletes in order until one fails, and then undoes the changes of the batch: [`BatchResponse::failure`]
+    /// names the request that failed. Another operation fails the whole batch with `unwillingToPerform`. Domain
+    /// controllers support batches without listing them in the rootDSE.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub async fn batch(&self, requests: Vec<(ProtocolOp, Vec<Control>)>) -> Result<BatchResponse> {
+        let request = ExtendedRequest::batch(&batch_messages(requests)).map_err(Error::Encode)?;
+        let (response, _) = self.extended(request, Vec::new()).await?;
+        BatchResponse::decode(&response).map_err(Error::Decode)
+    }
+
     pub async fn who_am_i(&self) -> Result<String> {
         let (response, _) = self.extended(ExtendedRequest::who_am_i(), Vec::new()).await?;
         Ok(response.who_am_i()?)
@@ -783,4 +796,12 @@ impl PagedSearch {
         }
         Ok(entries)
     }
+}
+
+/// The messages of a batch: the requests with the message IDs 1, 2, and so on.
+fn batch_messages(requests: Vec<(ProtocolOp, Vec<Control>)>) -> Vec<LdapMessage> {
+    (1..)
+        .zip(requests)
+        .map(|(id, (op, controls))| LdapMessage::new(id, op).with_controls(controls))
+        .collect()
 }

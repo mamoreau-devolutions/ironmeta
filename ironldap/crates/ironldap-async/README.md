@@ -12,7 +12,8 @@ own timeouts), and the KDC reached through an `AsyncNetworkClient` (a KDC proxy)
 - `search`, `search_paged` (the paged results control), `modify`, `add`, `delete`, `modify_dn`, `compare`,
   `extended`, `who_am_i`, `root_dse`, `unbind` (which returns the closed stream), and `request` for anything else.
 - Active Directory helpers, as in ironldap-tokio: `dirsync` (rounds until the DC has no more, returns the new
-  cookie), `read_all_values` (ranged retrieval), `change_password` and `reset_password`, `ttl_refresh`, `fast_bind`.
+  cookie), `read_all_values` (ranged retrieval), `change_password` and `reset_password`, `ttl_refresh`, `fast_bind`,
+  `batch` (Active Directory batches, undone when a request fails).
 - Feature `rustls`: `Client::start_tls` and `tls::connect` (LDAPS) with rustls on a crypto provider the caller
   passes (`rustls-rustcrypto` in a browser: never ring, and aws-lc-rs does not build for wasm32). Certificates
   are checked against the roots given in `tls::TlsOptions`; `tls::peer_certificate_hash` gives the channel

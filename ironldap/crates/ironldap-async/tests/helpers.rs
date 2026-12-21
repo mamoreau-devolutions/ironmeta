@@ -120,6 +120,22 @@ async fn passwords_dynamic_objects_and_fast_bind() {
     plain.add(add, Vec::new()).await.unwrap();
     assert_eq!(plain.ttl_refresh(&dn, 2000).await.unwrap(), 2000);
     assert_eq!(plain.ttl_refresh(&dn, 10).await.unwrap(), 900);
+
+    // A batch: the second add fails, and the first one is undone.
+    let contact = |name: &str| {
+        let add = AddRequest {
+            entry: format!("CN={name},{BASE}"),
+            attributes: vec![PartialAttribute::new("objectClass", ["contact"])],
+        };
+        (ironldap_pdu::ProtocolOp::AddRequest(add), Vec::new())
+    };
+    let response = plain.batch(vec![contact("One"), contact("Two")]).await.unwrap();
+    assert_eq!(response.failure(), None);
+    let response = plain.batch(vec![contact("Three"), contact("One")]).await.unwrap();
+    let (id, result) = response.failure().unwrap();
+    assert_eq!((id, result.result_code), (2, ResultCode::ENTRY_ALREADY_EXISTS));
+    let error = plain.delete(&format!("CN=Three,{BASE}"), Vec::new()).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::NO_SUCH_OBJECT));
     plain.unbind().await.unwrap();
 
     // Fast concurrent bind: binds check the password and leave the connection anonymous.

@@ -26,7 +26,7 @@ thin driver on top.
   functional levels, highest committed USN, synchronization and global catalog state)
 - A Tokio client: LDAP, StartTLS and LDAPS, concurrent requests on one connection, streamed and paged
   searches, every operation, ranged retrieval of large attributes (`member;range=…`), Active Directory
-  password changes and resets (`unicodePwd`), DirSync, fast binds and TTL refreshes, rebinding an open
+  password changes and resets (`unicodePwd`), DirSync, fast binds, TTL refreshes and batches, rebinding an open
   connection, and an opt-in follower of referrals and continuation references (LDAP URLs, [RFC 4516]);
   Kerberos through a KDC proxy (MS-KKDCP)
 - Building blocks for an LDAP proxy: a sans-I/O relay that hands each message of both directions to a filter
@@ -93,13 +93,13 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 | `ironldap-core` | byte cursors, BER primitives, errors |
 | `ironldap-pdu` | LDAPv3 messages, filters and controls |
 | `ironldap-connector` | sans-I/O bind, SASL security layer, StartTLS and rootDSE |
-| `ironldap-tokio` | Tokio client: transports, binds and rebinds, multiplexing, searches, Active Directory helpers (DirSync, passwords, fast bind, TTL refresh) |
+| `ironldap-tokio` | Tokio client: transports, binds and rebinds, multiplexing, searches, Active Directory helpers (DirSync, passwords, fast bind, TTL refresh, batches) |
 | `ironldap-async` | runtime-agnostic client over `futures` I/O, for any executor and the browser: binds with signing and sealing, paged searches, writes, Active Directory helpers (DirSync, ranged retrieval, passwords) |
 | `ironldap-web` | the browser client (WebAssembly, wasm-bindgen) over Devolutions Gateway's `/jet/fwd/tcp` and `/jet/fwd/tls` WebSockets, Kerberos through a KDC proxy with `fetch` |
 | `ironldap` | meta crate: re-exports the crates above |
 | `ironldap-server` | in-memory LDAP server for end-to-end tests of clients |
 | `ironldap-fuzzing` | fuzzing oracles: decoders, controls, filters and URLs, the test server (cargo-fuzz targets in `fuzz/`) |
-| `ironldap-cli` | `ironldap` command-line client: rootDSE, who am I, LDIF searches (paged, sorted, virtual list views, DirSync, attribute scoped queries, extended DNs, change notifications, referrals followed) and changes, ranged values, passwords, TTL refresh |
+| `ironldap-cli` | `ironldap` command-line client: rootDSE, who am I, LDIF searches (paged, sorted, virtual list views, DirSync, attribute scoped queries, extended DNs, change notifications, referrals followed, search statistics) and changes (all or nothing with Active Directory's batches), ranged values, passwords, TTL refresh |
 
 ## License
 

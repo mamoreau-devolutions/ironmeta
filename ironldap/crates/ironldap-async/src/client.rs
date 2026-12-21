@@ -7,7 +7,7 @@ use ironldap_pdu::ad::{
     DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID,
 };
 use ironldap_pdu::controls::PagedResults;
-use ironldap_pdu::extended::{NOTICE_OF_DISCONNECTION_OID, TtlRefreshResponse};
+use ironldap_pdu::extended::{BatchResponse, NOTICE_OF_DISCONNECTION_OID, TtlRefreshResponse};
 use ironldap_pdu::{
     AddRequest, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, Filter, LdapMessage,
     LdapResult, ModifyDnRequest, ModifyRequest, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope,
@@ -245,6 +245,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     pub async fn ttl_refresh(&mut self, dn: &str, ttl: u32) -> Result<u32> {
         let response = self.extended(ExtendedRequest::ttl_refresh(dn, ttl), Vec::new()).await?;
         Ok(TtlRefreshResponse::decode(&response)?.response_ttl)
+    }
+
+    /// Runs `requests` as one Active Directory batch ([MS-ADTS] 3.1.1.3.4.2.5), each with its controls; their
+    /// message IDs in the batch are 1, 2, and so on. The domain controller runs searches, adds, modifies and
+    /// deletes in order until one fails, and then undoes the changes of the batch: [`BatchResponse::failure`]
+    /// names the request that failed. Another operation fails the whole batch with `unwillingToPerform`. Domain
+    /// controllers support batches without listing them in the rootDSE.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub async fn batch(&mut self, requests: Vec<(ProtocolOp, Vec<Control>)>) -> Result<BatchResponse> {
+        let messages: Vec<LdapMessage> = (1..)
+            .zip(requests)
+            .map(|(id, (op, controls))| LdapMessage::new(id, op).with_controls(controls))
+            .collect();
+        let response = self.extended(ExtendedRequest::batch(&messages)?, Vec::new()).await?;
+        Ok(BatchResponse::decode(&response)?)
     }
 
     /// Changes a password in Active Directory, knowing the old one ([`ModifyRequest::change_password`]). The
