@@ -61,7 +61,10 @@ impl Handler for Echo {
         }
     }
 
-    async fn query(&self, _session: &mut Session, query: Query) -> Vec<Reply> {
+    async fn query(&self, session: &mut Session, query: Query) -> Vec<Reply> {
+        if query.sql == "RECOVERED" {
+            return vec![Reply::scalar("recovered", session.recovered().is_some())];
+        }
         vec![Reply::scalar("sql", query.sql)]
     }
 
@@ -1017,4 +1020,68 @@ async fn terminate_checks_channel_binding() {
         }
         task.abort();
     }
+}
+
+/// Session recovery through the terminating proxy: the server drops its connections (a failover), the client's
+/// next request opens a new connection to the proxy and recovers; the proxy passes the client's recovery data on
+/// to the server with the injected credentials, and the server restores the session.
+#[tokio::test]
+async fn terminate_passes_session_recovery_through() {
+    use ironsql_async::{BoxStream, LocalBoxFuture, Reconnector};
+    use ironsql_proxy::LoginAuthenticator;
+    use tokio_util::compat::TokioAsyncReadCompatExt as _;
+
+    struct Opener(std::net::SocketAddr);
+    impl Reconnector for Opener {
+        fn open(&self) -> LocalBoxFuture<'_, std::io::Result<BoxStream>> {
+            Box::pin(async move {
+                let stream: BoxStream = Box::new(TcpStream::connect(self.0).await?.compat());
+                Ok(stream)
+            })
+        }
+        fn options(&self) -> ironsql_async::ConnectOptions<'_> {
+            ironsql_async::ConnectOptions::default()
+        }
+    }
+
+    let echo = Echo::default();
+    let server = server(echo.clone()).await;
+    let upstream_config = client_config(&server.server(), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
+    let config = TerminateConfig::new(upstream_config).with_tls(tls());
+    let authenticator = LoginAuthenticator::new("PROXY").with_sql_login("carol", "Carol-Passw0rd");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let (config, authenticator) = (config.clone(), authenticator.clone());
+            tokio::spawn(async move {
+                let _ = ironsql_proxy::terminate(client, &config, authenticator, ForwardAll).await;
+            });
+        }
+    });
+
+    let mut client_config = Config::new();
+    client_config
+        .set_server(&format!("127.0.0.1,{}", proxy.port()))
+        .unwrap();
+    client_config.credentials = Credentials::SqlServer {
+        username: String::from("carol"),
+        password: String::from("Carol-Passw0rd"),
+    };
+    client_config.encryption = EncryptionMode::NotSupported;
+    let stream = TcpStream::connect(proxy).await.unwrap().compat();
+    let mut client = ironsql_async::Client::connect(stream, client_config, ironsql_async::ConnectOptions::default())
+        .await
+        .unwrap();
+    client.set_reconnector(Opener(proxy));
+    let recovered = |results: ironsql_async::Results| results.into_row().unwrap().get::<bool>(0).unwrap();
+    assert!(!recovered(client.simple_query("RECOVERED").await.unwrap()));
+    assert!(client.is_recoverable(), "the proxy offers session recovery");
+
+    server.drop_connections();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(recovered(client.simple_query("RECOVERED").await.unwrap()));
+    assert_eq!(client.reconnections(), 1);
+    assert_eq!(echo.login.lock().unwrap().clone().unwrap().username, SERVER_USER);
 }

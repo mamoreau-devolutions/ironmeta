@@ -150,7 +150,7 @@ impl Client {
         config.connect_retry_count = 0;
         let (io, info) = tokio::time::timeout(
             config.connect_timeout,
-            handshake_over(BoxedStream::new(stream), &config, &mut token_provider),
+            handshake_over(BoxedStream::new(stream), &config, &mut token_provider, None),
         )
         .await
         .map_err(|_| Error::Timeout)??;
@@ -872,13 +872,14 @@ pub(crate) async fn handshake_over<F, Fut>(
     stream: BoxedStream,
     config: &Config,
     token_provider: &mut F,
+    recovery: Option<&[u8]>,
 ) -> Result<(PacketIo, ConnectionResult)>
 where
     F: FnMut(FedAuthInfo) -> Fut,
     Fut: Future<Output = Result<String>>,
 {
     let port = config.port.unwrap_or(DEFAULT_PORT);
-    let (io, info) = handshake(stream, config.clone(), port, token_provider, None).await?;
+    let (io, info) = handshake(stream, config.clone(), port, token_provider, recovery).await?;
     if let Some(routing) = &info.routing {
         return Err(Error::Protocol(format!(
             "the server routes the client to {}:{}, which needs a connection of its own",

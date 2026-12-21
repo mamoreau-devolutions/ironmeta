@@ -42,6 +42,12 @@ ironsql clients bind in both TDS versions (`ChannelBinding=true`); Windows clien
 `tls-unique`, which the proxy cannot compute, so keep it for TDS 8.0 and ironsql clients. Kerberos logins are not
 checked (a ticket only opens the service it names).
 
+Session recovery ([MS-TDS] 2.2.6.4) passes through: when the server acknowledges it, the proxy offers it to the
+client with the server's initial session state, the session state tokens of responses reach the client, and a
+client that reconnects after a failover sends its recovery data in the login, which the proxy passes on to the
+server with the injected credentials (`RawConnection::connect_recovering`). Set `acceptor.session_recovery` to
+`false` to turn it off.
+
 ## Filters
 
 A [`MessageFilter`] gets each message with its decoded [`Content`]: PRELOGIN, LOGIN7, SQL batches (text and

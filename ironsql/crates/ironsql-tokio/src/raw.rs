@@ -25,21 +25,44 @@ pub struct RawConnection {
 
 impl RawConnection {
     /// Connects and logs in (following routing).
-    pub async fn connect(mut config: Config) -> Result<Self> {
-        config.mars = false;
-        let timeout = config.connect_timeout;
-        let mut token_provider = no_token_provider;
-        let (io, info, _) = with_timeout(timeout, Box::pin(establish(config, &mut token_provider, None))).await?;
-        Ok(Self::new(io, info))
+    pub async fn connect(config: Config) -> Result<Self> {
+        Self::connect_recovering(config, None).await
     }
 
     /// Logs in over a stream the caller opened (see [`Client::connect_over`](crate::Client::connect_over)).
-    pub async fn connect_over<S: Stream>(stream: S, mut config: Config) -> Result<Self> {
+    pub async fn connect_over<S: Stream>(stream: S, config: Config) -> Result<Self> {
+        Self::connect_over_recovering(stream, config, None).await
+    }
+
+    /// As [`RawConnection::connect`], with the session recovery data of the login ([MS-TDS] 2.2.6.4: the
+    /// `SESSIONRECOVERY` feature's data, empty for a new session): a proxy passes on its client's, so that the
+    /// server restores the client's session. The server's state of the session then flows through the responses
+    /// (`SESSIONSTATE` tokens) and the `SESSIONRECOVERY` acknowledgement
+    /// ([`ConnectionResult::feature`](ironsql_connector::ConnectionResult::feature)).
+    pub async fn connect_recovering(mut config: Config, recovery: Option<&[u8]>) -> Result<Self> {
+        config.mars = false;
+        let timeout = config.connect_timeout;
+        let mut token_provider = no_token_provider;
+        let (io, info, _) = with_timeout(timeout, Box::pin(establish(config, &mut token_provider, recovery))).await?;
+        Ok(Self::new(io, info))
+    }
+
+    /// As [`RawConnection::connect_over`], with session recovery data (see [`RawConnection::connect_recovering`]).
+    pub async fn connect_over_recovering<S: Stream>(
+        stream: S,
+        mut config: Config,
+        recovery: Option<&[u8]>,
+    ) -> Result<Self> {
         config.mars = false;
         let mut token_provider = no_token_provider;
         let (io, info) = with_timeout(
             config.connect_timeout,
-            Box::pin(handshake_over(BoxedStream::new(stream), &config, &mut token_provider)),
+            Box::pin(handshake_over(
+                BoxedStream::new(stream),
+                &config,
+                &mut token_provider,
+                recovery,
+            )),
         )
         .await?;
         Ok(Self::new(io, info))

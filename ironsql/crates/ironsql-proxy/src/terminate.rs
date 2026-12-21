@@ -9,8 +9,10 @@ use ironsql_connector::relay::{
     Content, DEFAULT_MAX_MESSAGE_LEN, Direction, Message, MessageFilter, Verdict, decode_request,
 };
 use ironsql_connector::{Config, Credentials};
+use ironsql_core::ReadCursor;
+use ironsql_pdu::login7::{FeatureExt, Login7, feature_id};
 use ironsql_pdu::packet::PacketStatus;
-use ironsql_pdu::token::ServerMessage;
+use ironsql_pdu::token::{ServerMessage, decode_state_set};
 use ironsql_server::acceptor::{Message as AcceptorMessage, Step};
 use ironsql_server::{
     AcceptorConfig, ClientIdentity, LoginDecision, LoginRequest, ServerAcceptor, ServerEncryption, ServerTlsConfig,
@@ -28,7 +30,9 @@ const TLS_HANDSHAKE: u8 = 0x16;
 #[derive(Clone)]
 pub struct TerminateConfig {
     /// The proxy's identity towards clients: the encryption it offers (`Off`, `Required`...), its name. Session
-    /// recovery, MARS and federated authentication are turned off: the proxy does not offer them.
+    /// recovery passes through when `session_recovery` is set (the default) and the server supports it: the client's
+    /// recovery login reaches the server, which restores the session. MARS and federated authentication are turned
+    /// off: the proxy does not offer them.
     pub acceptor: AcceptorConfig,
     /// The proxy's certificate and key. Without them, the proxy offers no encryption, and clients that require it
     /// are turned away.
@@ -111,7 +115,10 @@ where
     F: MessageFilter,
 {
     // Boxed: the login and relay state is large.
-    Box::pin(run(client, config, authenticator, filter, RawConnection::connect)).await
+    let connect = |config: Config, recovery: Option<Vec<u8>>| async move {
+        RawConnection::connect_recovering(config, recovery.as_deref()).await
+    };
+    Box::pin(run(client, config, authenticator, filter, connect)).await
 }
 
 /// As [`terminate`], with the connection to the server opened by the caller (it is not dialed); the login to the
@@ -129,7 +136,9 @@ where
     A: Authenticator,
     F: MessageFilter,
 {
-    let connect = |config: Config| RawConnection::connect_over(upstream, config);
+    let connect = |config: Config, recovery: Option<Vec<u8>>| async move {
+        RawConnection::connect_over_recovering(upstream, config, recovery.as_deref()).await
+    };
     Box::pin(run(client, config, authenticator, filter, connect)).await
 }
 
@@ -144,7 +153,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     A: Authenticator,
     F: MessageFilter,
-    C: FnOnce(Config) -> Fut,
+    C: FnOnce(Config, Option<Vec<u8>>) -> Fut,
     Fut: Future<Output = ironsql_tokio::Result<RawConnection>>,
 {
     let Some((first, client)) = Prefixed::new(client).await? else {
@@ -170,6 +179,8 @@ where
     if config.tls.is_none() {
         acceptor_config.encryption = ServerEncryption::NotSupported;
     }
+    // Session recovery passes through: offered to the client once the server acknowledged it (see `adopt`).
+    let session_recovery = acceptor_config.session_recovery;
     acceptor_config.session_recovery = false;
     acceptor_config.mars = false;
     acceptor_config.fed_auth_required = false;
@@ -222,7 +233,8 @@ where
                             .take()
                             .ok_or_else(|| Error::Config(String::from("the login was decided twice")))?;
                         let connected = if mapped {
-                            Some(connect(upstream_config).await)
+                            let recovery = session_recovery.then(|| client_recovery(&request.login)).flatten();
+                            Some(connect(upstream_config, recovery).await)
                         } else {
                             None
                         };
@@ -237,7 +249,7 @@ where
                                 line: 1,
                             }),
                             Some(Ok(connection)) => {
-                                adopt(acceptor.config_mut(), &connection);
+                                adopt(acceptor.config_mut(), &connection, session_recovery);
                                 upstream = Some(connection);
                                 accepted
                             }
@@ -357,8 +369,28 @@ fn upstream_config(base: &Config, request: &LoginRequest) -> Config {
 }
 
 /// Gives the client the session the server opened: database, collation, and no larger packets than the server's.
-fn adopt(acceptor: &mut AcceptorConfig, connection: &RawConnection) {
+/// The `SESSIONRECOVERY` data of the client's login (empty for a new session): passed on to the server, which
+/// restores the client's session.
+fn client_recovery(login: &Login7) -> Option<Vec<u8>> {
+    login.features.iter().find_map(|feature| match feature {
+        FeatureExt::SessionRecovery(data) => Some(data.clone()),
+        _ => None,
+    })
+}
+
+fn adopt(acceptor: &mut AcceptorConfig, connection: &RawConnection, session_recovery: bool) {
     let info = connection.connection_info();
+    // The server acknowledged session recovery: the client gets the server's initial session state, and its
+    // recovery logins are passed on.
+    if session_recovery && let Some(data) = info.feature(feature_id::SESSION_RECOVERY) {
+        match decode_state_set(&mut ReadCursor::new(data)) {
+            Ok(states) => {
+                acceptor.session_recovery = true;
+                acceptor.initial_session_state = states;
+            }
+            Err(error) => tracing::debug!(%error, "the server's session recovery acknowledgement is malformed"),
+        }
+    }
     if let Some(database) = &info.database {
         acceptor.default_database.clone_from(database);
     }
