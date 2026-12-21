@@ -84,7 +84,9 @@ through ironldap-async's stand-in for `/jet/fwd/tcp`:
   bindings and a simple bind; a CA that issued nothing here fails the handshake;
 - against a domain controller: `GSS-SPNEGO` and `GSSAPI` with Kerberos through a KDC proxy (`fetch`), sealed, and
   a paged search of the users, a virtual list view, an extended DN with the domain SID, a security descriptor
-  with `sdFlags`, a DirSync and the members of `Administrators` through ranged retrieval; with `IRONLDAP_WEB_TEST_LIVE_CA` (base64 of the DER of the CA that issued its
+  with `sdFlags`, a DirSync and the members of `Administrators` through ranged retrieval, calls at once, a change notification
+  search beside them on a temporary organizational unit, and the 6th notification search on the connection
+  refused; with `IRONLDAP_WEB_TEST_LIVE_CA` (base64 of the DER of the CA that issued its
   certificate), StartTLS from the page to it, then Kerberos with channel bindings and a simple bind.
 
 ```sh

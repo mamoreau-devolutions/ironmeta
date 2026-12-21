@@ -651,6 +651,7 @@ async fn domain_controller_with_kerberos_through_a_kdc_proxy() {
         assert!(users.length() > 5, "{}", users.length());
         if mechanism == "gss-spnego" {
             live_search_controls(&session, &base).await;
+            live_watches_and_concurrent_calls(&session, &base).await;
         }
         session.close().await.unwrap();
     }
@@ -681,6 +682,69 @@ async fn domain_controller_with_kerberos_through_a_kdc_proxy() {
         assert!(identity.starts_with("u:"), "{identity}");
         session.close().await.unwrap();
     }
+}
+
+/// Calls at once on a sealed session to a domain controller, a change notification search beside them that sees
+/// an add and a modify under a temporary organizational unit, and the domain controller's limit of 5 notification
+/// searches per connection (`MaxNotificationPerConn`): the 6th is refused.
+async fn live_watches_and_concurrent_calls(session: &LdapSession, base: &str) {
+    let people = || {
+        session.search(
+            base.to_owned(),
+            "sub".to_owned(),
+            "(objectCategory=person)".to_owned(),
+            vec!["cn".to_owned()],
+            Some(5),
+        )
+    };
+    let (who, one, two) = futures_util::future::join3(session.who_am_i(), people(), people()).await;
+    assert!(who.unwrap().starts_with("u:"));
+    assert_eq!(one.unwrap().length(), two.unwrap().length());
+
+    let unit = format!("OU=ildweb{},{base}", (js_sys::Math::random() * 1e9) as u64);
+    let attributes = Object::new();
+    Reflect::set(&attributes, &"objectClass".into(), &"organizationalUnit".into()).unwrap();
+    session.add(unit.clone(), attributes).await.unwrap();
+    let watch = || {
+        session.watch(
+            unit.clone(),
+            "one".to_owned(),
+            "(objectClass=*)".to_owned(),
+            vec!["description".to_owned()],
+        )
+    };
+    let mut watcher = watch().await.unwrap();
+    sleep(500).await;
+    let contact = format!("CN=Contact,{unit}");
+    let attributes = Object::new();
+    Reflect::set(&attributes, &"objectClass".into(), &"contact".into()).unwrap();
+    session.add(contact.clone(), attributes).await.unwrap();
+    let entry = watcher.next().await.unwrap();
+    assert!(get(&entry, "dn").as_string().unwrap().eq_ignore_ascii_case(&contact));
+    let change = Object::new();
+    Reflect::set(&change, &"operation".into(), &"replace".into()).unwrap();
+    Reflect::set(&change, &"attribute".into(), &"description".into()).unwrap();
+    Reflect::set(&change, &"values".into(), &"watched".into()).unwrap();
+    let changes: Array = [JsValue::from(change)].into_iter().collect();
+    session.modify(contact, changes).await.unwrap();
+    let entry = watcher.next().await.unwrap();
+    assert_eq!(first(&entry, "description").as_deref(), Some("watched"));
+
+    // Four more are accepted; the 6th ends at once.
+    let mut others = Vec::new();
+    for _ in 0..4 {
+        others.push(watch().await.unwrap());
+    }
+    let mut sixth = watch().await.unwrap();
+    let error = sixth.next().await.unwrap_err();
+    let message = error.dyn_into::<js_sys::Error>().unwrap().message();
+    assert!(String::from(message).contains("00002024"), "not the notification limit");
+    sixth.close().await.unwrap();
+    for mut other in others {
+        other.close().await.unwrap();
+    }
+    watcher.close().await.unwrap();
+    session.delete_tree(unit).await.unwrap();
 }
 
 /// The search controls and helpers against a domain controller: a virtual list view, an extended DN, the owner,
