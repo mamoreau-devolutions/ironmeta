@@ -239,3 +239,53 @@ async fn client_info_and_backup() {
     // The restore ended the connection of the login: closing it may fail.
     drop(client.close().await);
 }
+
+/// Semisynchronous calls (`IWbemCallResult`), which the browser uses in place of asynchronous ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn semisynchronous_calls() {
+    use ironwmi_async::connector::Poll;
+
+    let server = server().await;
+    let dcom = DcomClient::new(
+        LocalConnect(server.address().port()),
+        make_binder(AuthLevel::PKT_PRIVACY),
+        None,
+    );
+    let client = WmiClient::connect_with(dcom, Login::new(NAMESPACE))
+        .await
+        .expect("login");
+
+    let pending = client
+        .get_object_semisync("Win32_OperatingSystem=@")
+        .await
+        .expect("GetObject");
+    let Poll::Ready(Some(object)) = pending.object(-1).await.expect("object") else {
+        panic!("no object");
+    };
+    let instance = object.object.as_instance().expect("an instance");
+    assert_eq!(
+        instance.get("Caption").and_then(CimValue::as_str),
+        Some("ironwmi test OS")
+    );
+    pending.release().await.expect("release");
+
+    let pending = client
+        .get_object_semisync("Win32_Process.Name=\"none\"")
+        .await
+        .expect("GetObject starts");
+    let error = pending.status(0).await.expect_err("missing");
+    assert_eq!(error.status(), Some(WbemStatus::WBEM_E_NOT_FOUND));
+    pending.release().await.expect("release");
+
+    let pending = client
+        .delete_instance_semisync("Win32_Process.Name=\"p0.exe\"")
+        .await
+        .expect("DeleteInstance");
+    assert_eq!(
+        pending.status(0).await.expect("status"),
+        Poll::Ready(WbemStatus::WBEM_S_NO_ERROR)
+    );
+    pending.release().await.expect("release");
+    assert_eq!(client.instances("Win32_Process").await.expect("instances").len(), 2);
+    client.close().await.expect("close");
+}
