@@ -425,3 +425,55 @@ async fn every_extension_served() {
     let nodes = server.await.unwrap();
     assert_eq!(nodes.get("/b"), Some(&Node::File(b"data".to_vec())));
 }
+
+/// The SFTP client against `SftpServer` over `LocalFs`: a scratch directory of this machine served as `/`.
+#[tokio::test]
+async fn a_local_directory() {
+    use ironssh_sftp::local::LocalFs;
+
+    let root = std::env::temp_dir().join(format!("ironssh-sftp-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("scratch");
+    std::fs::write(root.join("existing.txt"), b"on disk").expect("write");
+
+    let (client_end, mut server_end) = tokio::io::duplex(256 * 1024);
+    let mut server = SftpServer::new(LocalFs::new(&root).expect("root"));
+    let task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let output = server.take_output();
+            if !output.is_empty() && server_end.write_all(&output).await.is_err() {
+                return;
+            }
+            match server_end.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => server.receive(&buf[..n]).expect("server: request"),
+            }
+        }
+    });
+    let client = SftpClient::start_on(client_end).await.expect("start");
+    assert_eq!(client.realpath(".").await.expect("realpath"), "/");
+    assert_eq!(client.read_file("/existing.txt").await.expect("read"), b"on disk");
+    let data = pattern(500_000);
+    client.mkdir("/dir").await.expect("mkdir");
+    client.write_file("/dir/big", &data).await.expect("write");
+    assert!(client.read_file("/dir/big").await.expect("read") == data);
+    assert!(std::fs::read(root.join("dir").join("big")).expect("on disk") == data);
+    let names: Vec<String> = client
+        .read_dir("/dir")
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|e| e.filename)
+        .collect();
+    assert!(names.contains(&"big".to_owned()), "{names:?}");
+    // `..` stops at the root.
+    assert_eq!(client.read_file("/../../existing.txt").await.expect("read"), b"on disk");
+    client.posix_rename("/dir/big", "/moved").await.expect("rename");
+    client.remove("/moved").await.expect("remove");
+    client.rmdir("/dir").await.expect("rmdir");
+    assert_eq!(code(client.stat("/moved").await), StatusCode::NO_SUCH_FILE);
+    drop(client);
+    task.await.expect("server");
+    let _ = std::fs::remove_dir_all(&root);
+}

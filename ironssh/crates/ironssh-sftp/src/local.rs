@@ -1,0 +1,490 @@
+//! [`LocalFs`]: a directory of the local file system served as the SFTP root, with blocking `std::fs` calls.
+
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::server::{FileSystem, SftpResult};
+use crate::{FileAttributes, NameEntry, OpenFlags, StatusCode};
+
+/// Entries returned per `READDIR`.
+const READDIR_BATCH: usize = 100;
+
+/// A local directory served as `/`: every path the client names, relative ones from `/`, is resolved under
+/// it, `..` stops at it, and a path whose existing part leads out of it through a symbolic link is refused.
+/// Symbolic links are followed but not created; hard links are created within the root.
+///
+/// The checks run before each operation, so a process changing the directory meanwhile (replacing a
+/// directory with a link) can race them: serve a directory only this server writes to, or run it as a user
+/// confined by the operating system. Calls block: run the server on a thread that may block.
+#[derive(Debug)]
+pub struct LocalFs {
+    root: PathBuf,
+    /// The root as the operating system resolves it, to compare resolved paths with.
+    canonical_root: PathBuf,
+}
+
+/// An open file.
+#[derive(Debug)]
+pub struct LocalFile {
+    file: File,
+    append: bool,
+}
+
+/// An open directory: its entries, listed when opened, handed out in batches.
+#[derive(Debug)]
+pub struct LocalDir {
+    entries: Vec<NameEntry>,
+}
+
+fn status(error: &io::Error) -> StatusCode {
+    match error.kind() {
+        io::ErrorKind::NotFound => StatusCode::NO_SUCH_FILE,
+        io::ErrorKind::PermissionDenied => StatusCode::PERMISSION_DENIED,
+        _ => StatusCode::FAILURE,
+    }
+}
+
+/// `path` as `/`-separated components without `.` and `..` (which stops at the root).
+fn virtual_components(path: &str) -> SftpResult<Vec<&str>> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            // A backslash or drive letter would leave the root on Windows; NUL is never valid.
+            part if part.contains('\0') || (cfg!(windows) && part.contains(['\\', ':'])) => {
+                return Err(StatusCode::PERMISSION_DENIED);
+            }
+            part => parts.push(part),
+        }
+    }
+    Ok(parts)
+}
+
+fn unix_seconds(time: io::Result<SystemTime>) -> u32 {
+    time.ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |elapsed| u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX))
+}
+
+fn attributes(metadata: &Metadata) -> FileAttributes {
+    #[cfg(unix)]
+    let (permissions, uid_gid) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (metadata.mode(), Some((metadata.uid(), metadata.gid())))
+    };
+    #[cfg(not(unix))]
+    let (permissions, uid_gid) = {
+        let kind = if metadata.is_dir() {
+            0o040_000
+        } else if metadata.is_symlink() {
+            0o120_000
+        } else {
+            0o100_000
+        };
+        let access = match (metadata.is_dir(), metadata.permissions().readonly()) {
+            (true, _) => 0o755,
+            (false, false) => 0o644,
+            (false, true) => 0o444,
+        };
+        (kind | access, None)
+    };
+    FileAttributes {
+        size: Some(metadata.len()),
+        uid_gid,
+        permissions: Some(permissions),
+        atime_mtime: Some((unix_seconds(metadata.accessed()), unix_seconds(metadata.modified()))),
+        extended: Vec::new(),
+    }
+}
+
+/// An `ls -l` style line.
+fn long_name(name: &str, attrs: &FileAttributes) -> String {
+    let mode = attrs.permissions.unwrap_or(0);
+    let kind = match mode & 0o170_000 {
+        0o040_000 => 'd',
+        0o120_000 => 'l',
+        _ => '-',
+    };
+    let bits: String = (0..9)
+        .map(|i| {
+            if mode & (0o400 >> i) == 0 {
+                '-'
+            } else {
+                ['r', 'w', 'x'][i % 3]
+            }
+        })
+        .collect();
+    format!("{kind}{bits} 1 owner group {:>8} {name}", attrs.size.unwrap_or(0))
+}
+
+/// Applies the attributes a client may set: size, permissions, times.
+fn apply_attributes(path: &Path, file: Option<&File>, attrs: &FileAttributes) -> io::Result<()> {
+    if let Some(size) = attrs.size {
+        match file {
+            Some(file) => file.set_len(size)?,
+            None => OpenOptions::new().write(true).open(path)?.set_len(size)?,
+        }
+    }
+    if let Some(mode) = attrs.permissions {
+        let mut permissions = fs::metadata(path)?.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            permissions.set_mode(mode & 0o7777);
+        }
+        #[cfg(not(unix))]
+        permissions.set_readonly(mode & 0o222 == 0);
+        fs::set_permissions(path, permissions)?;
+    }
+    if let Some((atime, mtime)) = attrs.atime_mtime {
+        let times = fs::FileTimes::new()
+            .set_accessed(UNIX_EPOCH + Duration::from_secs(atime.into()))
+            .set_modified(UNIX_EPOCH + Duration::from_secs(mtime.into()));
+        match file {
+            Some(file) => file.set_times(times)?,
+            None => OpenOptions::new().write(true).open(path)?.set_times(times)?,
+        }
+    }
+    Ok(())
+}
+
+impl LocalFs {
+    /// Serves the directory `root`, which must exist.
+    pub fn new(root: impl Into<PathBuf>) -> io::Result<Self> {
+        let root = root.into();
+        let canonical_root = fs::canonicalize(&root)?;
+        if !canonical_root.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "the SFTP root is not a directory",
+            ));
+        }
+        Ok(Self { root, canonical_root })
+    }
+
+    /// The local path of a client's path, checked to stay under the root: the longest part that exists must
+    /// resolve (through any symbolic links) under it.
+    fn resolve(&self, path: &str) -> SftpResult<PathBuf> {
+        let mut local = self.root.clone();
+        local.extend(virtual_components(path)?);
+        let mut existing = local.as_path();
+        loop {
+            match fs::canonicalize(existing) {
+                Ok(canonical) if canonical.starts_with(&self.canonical_root) => return Ok(local),
+                Ok(_) => return Err(StatusCode::PERMISSION_DENIED),
+                Err(_) => match existing.parent() {
+                    Some(parent) if parent.starts_with(&self.root) => existing = parent,
+                    _ => return Err(StatusCode::PERMISSION_DENIED),
+                },
+            }
+        }
+    }
+}
+
+impl FileSystem for LocalFs {
+    type File = LocalFile;
+    type Dir = LocalDir;
+
+    fn open(&mut self, path: &str, flags: OpenFlags, attrs: &FileAttributes) -> SftpResult<LocalFile> {
+        let local = self.resolve(path)?;
+        let write = flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::APPEND);
+        let create = flags.contains(OpenFlags::CREATE);
+        let mut options = OpenOptions::new();
+        options
+            .read(flags.contains(OpenFlags::READ) || !write)
+            .write(write)
+            .truncate(write && flags.contains(OpenFlags::TRUNCATE));
+        if create && flags.contains(OpenFlags::EXCLUSIVE) {
+            options.create_new(true);
+        } else {
+            options.create(create && write);
+        }
+        let existed = local.exists();
+        let file = options.open(&local).map_err(|e| status(&e))?;
+        if !existed && attrs.permissions.is_some() {
+            let only_mode = FileAttributes {
+                permissions: attrs.permissions,
+                ..FileAttributes::default()
+            };
+            apply_attributes(&local, Some(&file), &only_mode).map_err(|e| status(&e))?;
+        }
+        Ok(LocalFile {
+            file,
+            append: flags.contains(OpenFlags::APPEND),
+        })
+    }
+
+    fn read(&mut self, file: &mut LocalFile, offset: u64, len: u32) -> SftpResult<Vec<u8>> {
+        file.file.seek(SeekFrom::Start(offset)).map_err(|e| status(&e))?;
+        let mut data = Vec::new();
+        (&mut file.file)
+            .take(u64::from(len))
+            .read_to_end(&mut data)
+            .map_err(|e| status(&e))?;
+        Ok(data)
+    }
+
+    fn write(&mut self, file: &mut LocalFile, offset: u64, data: &[u8]) -> SftpResult<()> {
+        let position = if file.append {
+            SeekFrom::End(0)
+        } else {
+            SeekFrom::Start(offset)
+        };
+        file.file.seek(position).map_err(|e| status(&e))?;
+        file.file.write_all(data).map_err(|e| status(&e))
+    }
+
+    fn fstat(&mut self, file: &mut LocalFile) -> SftpResult<FileAttributes> {
+        file.file.metadata().map(|m| attributes(&m)).map_err(|e| status(&e))
+    }
+
+    fn fsetstat(&mut self, file: &mut LocalFile, attrs: &FileAttributes) -> SftpResult<()> {
+        if let Some(size) = attrs.size {
+            file.file.set_len(size).map_err(|e| status(&e))?;
+        }
+        if let Some((atime, mtime)) = attrs.atime_mtime {
+            let times = fs::FileTimes::new()
+                .set_accessed(UNIX_EPOCH + Duration::from_secs(atime.into()))
+                .set_modified(UNIX_EPOCH + Duration::from_secs(mtime.into()));
+            file.file.set_times(times).map_err(|e| status(&e))?;
+        }
+        if let Some(mode) = attrs.permissions {
+            let mut permissions = file.file.metadata().map_err(|e| status(&e))?.permissions();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                permissions.set_mode(mode & 0o7777);
+            }
+            #[cfg(not(unix))]
+            permissions.set_readonly(mode & 0o222 == 0);
+            file.file.set_permissions(permissions).map_err(|e| status(&e))?;
+        }
+        Ok(())
+    }
+
+    fn fsync(&mut self, file: &mut LocalFile) -> SftpResult<()> {
+        file.file.sync_all().map_err(|e| status(&e))
+    }
+
+    fn opendir(&mut self, path: &str) -> SftpResult<LocalDir> {
+        let local = self.resolve(path)?;
+        let mut entries = Vec::new();
+        for (name, metadata) in [(".", fs::metadata(&local)), ("..", fs::metadata(&local))] {
+            let attrs = attributes(&metadata.map_err(|e| status(&e))?);
+            entries.push(NameEntry {
+                longname: long_name(name, &attrs),
+                filename: name.to_owned(),
+                attrs,
+            });
+        }
+        for entry in fs::read_dir(&local).map_err(|e| status(&e))? {
+            let entry = entry.map_err(|e| status(&e))?;
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let filename = entry.file_name().to_string_lossy().into_owned();
+            let attrs = attributes(&metadata);
+            entries.push(NameEntry {
+                longname: long_name(&filename, &attrs),
+                filename,
+                attrs,
+            });
+        }
+        entries.reverse();
+        Ok(LocalDir { entries })
+    }
+
+    fn readdir(&mut self, dir: &mut LocalDir) -> SftpResult<Vec<NameEntry>> {
+        let keep = dir.entries.len().saturating_sub(READDIR_BATCH);
+        let mut batch = dir.entries.split_off(keep);
+        batch.reverse();
+        Ok(batch)
+    }
+
+    fn stat(&mut self, path: &str) -> SftpResult<FileAttributes> {
+        fs::metadata(self.resolve(path)?)
+            .map(|m| attributes(&m))
+            .map_err(|e| status(&e))
+    }
+
+    fn lstat(&mut self, path: &str) -> SftpResult<FileAttributes> {
+        fs::symlink_metadata(self.resolve(path)?)
+            .map(|m| attributes(&m))
+            .map_err(|e| status(&e))
+    }
+
+    fn setstat(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()> {
+        apply_attributes(&self.resolve(path)?, None, attrs).map_err(|e| status(&e))
+    }
+
+    fn remove(&mut self, path: &str) -> SftpResult<()> {
+        fs::remove_file(self.resolve(path)?).map_err(|e| status(&e))
+    }
+
+    fn mkdir(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()> {
+        let local = self.resolve(path)?;
+        fs::create_dir(&local).map_err(|e| status(&e))?;
+        if attrs.permissions.is_some() {
+            let only_mode = FileAttributes {
+                permissions: attrs.permissions,
+                ..FileAttributes::default()
+            };
+            apply_attributes(&local, None, &only_mode).map_err(|e| status(&e))?;
+        }
+        Ok(())
+    }
+
+    fn rmdir(&mut self, path: &str) -> SftpResult<()> {
+        fs::remove_dir(self.resolve(path)?).map_err(|e| status(&e))
+    }
+
+    fn realpath(&mut self, path: &str) -> SftpResult<String> {
+        Ok(format!("/{}", virtual_components(path)?.join("/")))
+    }
+
+    fn rename(&mut self, from: &str, to: &str, overwrite: bool) -> SftpResult<()> {
+        let (from, to) = (self.resolve(from)?, self.resolve(to)?);
+        if !overwrite && fs::symlink_metadata(&to).is_ok() {
+            return Err(StatusCode::FAILURE);
+        }
+        fs::rename(from, to).map_err(|e| status(&e))
+    }
+
+    /// The target as stored when it is relative; an absolute one is given as a path under the root, and
+    /// refused if it points out of it.
+    fn readlink(&mut self, path: &str) -> SftpResult<String> {
+        let target = fs::read_link(self.resolve(path)?).map_err(|e| status(&e))?;
+        if target.is_relative() {
+            return Ok(target.to_string_lossy().replace('\\', "/"));
+        }
+        let inside = target
+            .strip_prefix(&self.canonical_root)
+            .or_else(|_| target.strip_prefix(&self.root))
+            .map_err(|_| StatusCode::PERMISSION_DENIED)?;
+        Ok(format!("/{}", inside.to_string_lossy().replace('\\', "/")))
+    }
+
+    fn symlink(&mut self, _link: &str, _target: &str) -> SftpResult<()> {
+        Err(StatusCode::OP_UNSUPPORTED)
+    }
+
+    fn hardlink(&mut self, existing: &str, new: &str) -> SftpResult<()> {
+        fs::hard_link(self.resolve(existing)?, self.resolve(new)?).map_err(|e| status(&e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ironssh-sftp-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    #[test]
+    fn files_directories_and_the_root() {
+        let dir = scratch("local");
+        fs::create_dir(dir.join("sub")).expect("mkdir");
+        let mut local = LocalFs::new(&dir).expect("root");
+        let create = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
+        let mut file = local
+            .open("/sub/a.txt", create, &FileAttributes::default())
+            .expect("create");
+        local.write(&mut file, 0, b"hello world").expect("write");
+        local.write(&mut file, 6, b"there").expect("write");
+        local.close(file).expect("close");
+        let mut file = local
+            .open("sub/../sub/a.txt", OpenFlags::READ, &FileAttributes::default())
+            .expect("open");
+        assert_eq!(local.read(&mut file, 0, 100).expect("read"), b"hello there");
+        assert_eq!(local.read(&mut file, 6, 3).expect("read"), b"the");
+        assert!(local.read(&mut file, 100, 3).expect("read").is_empty());
+        assert_eq!(local.fstat(&mut file).expect("fstat").size, Some(11));
+        local.close(file).expect("close");
+
+        // `..` stops at the root: this is the root's `a.txt`, which does not exist.
+        assert_eq!(local.stat("/../../a.txt").err(), Some(StatusCode::NO_SUCH_FILE));
+        assert_eq!(local.realpath("../sub/./x").expect("realpath"), "/sub/x");
+        let mut listing = local.opendir("/sub").expect("opendir");
+        let names: Vec<String> = local
+            .readdir(&mut listing)
+            .expect("readdir")
+            .into_iter()
+            .map(|e| e.filename)
+            .collect();
+        assert_eq!(names, [".", "..", "a.txt"]);
+        assert!(local.readdir(&mut listing).expect("readdir").is_empty());
+
+        local.rename("/sub/a.txt", "/b.txt", false).expect("rename");
+        let mut other = local
+            .open("/c.txt", create, &FileAttributes::default())
+            .expect("create");
+        local.close(local_file(&mut other)).expect("close");
+        assert_eq!(local.rename("/b.txt", "/c.txt", false).err(), Some(StatusCode::FAILURE));
+        local.rename("/b.txt", "/c.txt", true).expect("posix-rename");
+        local
+            .setstat(
+                "/c.txt",
+                &FileAttributes {
+                    size: Some(4),
+                    ..FileAttributes::default()
+                },
+            )
+            .expect("truncate");
+        assert_eq!(local.stat("/c.txt").expect("stat").size, Some(4));
+        local.mkdir("/d", &FileAttributes::default()).expect("mkdir");
+        local.rmdir("/d").expect("rmdir");
+        local.remove("/c.txt").expect("remove");
+        assert_eq!(local.remove("/c.txt").err(), Some(StatusCode::NO_SUCH_FILE));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn local_file(file: &mut LocalFile) -> LocalFile {
+        LocalFile {
+            file: file.file.try_clone().expect("clone"),
+            append: false,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_stay_under_the_root() {
+        let dir = scratch("windows");
+        let mut local = LocalFs::new(&dir).expect("root");
+        for path in [
+            "/C:/Windows/win.ini",
+            "C:\\Windows\\win.ini",
+            "/sub\\..\\..\\x",
+            "/\\\\server\\share",
+        ] {
+            assert_eq!(local.stat(path).err(), Some(StatusCode::PERMISSION_DENIED), "{path}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbolic_links_out_of_the_root_are_refused() {
+        let dir = scratch("links");
+        let outside = scratch("outside");
+        fs::write(outside.join("secret"), b"x").expect("write");
+        std::os::unix::fs::symlink(&outside, dir.join("escape")).expect("symlink");
+        std::os::unix::fs::symlink("inner", dir.join("relative")).expect("symlink");
+        fs::write(dir.join("inner"), b"y").expect("write");
+        let mut local = LocalFs::new(&dir).expect("root");
+        assert_eq!(local.stat("/escape/secret").err(), Some(StatusCode::PERMISSION_DENIED));
+        assert_eq!(local.stat("/escape/new").err(), Some(StatusCode::PERMISSION_DENIED));
+        assert_eq!(local.stat("/relative").expect("stat").size, Some(1));
+        assert_eq!(local.readlink("/relative").expect("readlink"), "inner");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+}

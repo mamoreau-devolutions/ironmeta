@@ -17,6 +17,10 @@ included) speaks, without I/O:
   `limits`, `lsetstat` and `expand-path` (all announced unless `with_extensions` keeps fewer).
 - `memory`: `MemoryFs`, an in-memory `FileSystem` for tests, with optional short reads and small directory
   batches to exercise clients.
+- `local`: `LocalFs`, a local directory served as `/` with blocking `std::fs` calls: `..` stops at the root,
+  paths whose existing part leads out of it through a symbolic link are refused (and, on Windows, drive
+  letters and backslashes), links are followed but not created. The checks can race a process changing
+  the directory meanwhile: serve a directory only the server writes to, or confine the server's user.
 
 The I/O lives in `ironssh-tokio` (`SftpClient`), which runs it over the `sftp` subsystem of a session
 channel; the tests there run `SftpServer` over `MemoryFs` behind the test SSH server and the proxy.

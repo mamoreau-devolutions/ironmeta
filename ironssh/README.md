@@ -41,7 +41,7 @@ targets; read-only SFTP confined to some directories), and asciicast recording.
 | `ironssh-pdu` | version exchange, binary packet framing, transport, authentication and connection messages |
 | `ironssh-crypto` | key exchange, host keys, ciphers, MACs |
 | `ironssh-connector` | sans-I/O key exchange, authentication and channels |
-| `ironssh-sftp` | SFTP version 3 messages and framing, and a sans-I/O SFTP server over a `FileSystem` trait (with an in-memory one) |
+| `ironssh-sftp` | SFTP version 3 messages and framing, and a sans-I/O SFTP server over a `FileSystem` trait (in memory, or a local directory as the root) |
 | `ironssh-tokio` | Tokio client, SFTP client |
 | `ironssh-async` | runtime-agnostic client over `futures` I/O (sessions, exec, shells, SFTP): any runtime, and the browser |
 | `ironssh-web` | WebAssembly bindings (wasm-bindgen) over a WebSocket to Devolutions Gateway's `/jet/fwd/tcp`, Kerberos through a KDC proxy with `fetch` |

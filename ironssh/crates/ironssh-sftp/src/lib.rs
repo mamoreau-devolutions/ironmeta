@@ -4,6 +4,7 @@ pub use ironssh_core::{DecodeError, DecodeResult, EncodeError, EncodeResult};
 use ironssh_core::{ReadCursor, WriteBuf};
 
 pub mod extensions;
+pub mod local;
 pub mod memory;
 pub mod server;
 
