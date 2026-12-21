@@ -68,6 +68,10 @@ do not cover this.)
 | `/jet/fwd/tcp/{id}` | `Encrypt=Strict` (TDS 8.0) | the page, TLS 1.3 or 1.2 with ALPN `tds/8.0` |
 | `/jet/fwd/tls/{id}` | `Encrypt=Strict` (TDS 8.0) only | the gateway, which checks the server certificate |
 
+With credential injection on `/jet/fwd/tcp`, the gateway terminates the login and answers that it does not support
+encryption (the WebSocket already protects the login): use `Encrypt=NotSupported` or `false` there, and TDS 8.0
+strict on `/jet/fwd/tls`.
+
 TLS in the page runs on rustls with the pure-Rust [`rustls-rustcrypto`](https://crates.io/crates/rustls-rustcrypto)
 provider (never `ring`; `aws-lc-rs` does not build for `wasm32-unknown-unknown`). A page has no store of root
 certificates: give the server's CA with `SqlOptions.caCertificate`, or set `TrustServerCertificate=true` (insecure).
