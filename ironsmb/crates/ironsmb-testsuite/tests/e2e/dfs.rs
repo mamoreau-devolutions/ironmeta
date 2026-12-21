@@ -28,7 +28,7 @@ async fn namespace(elsewhere: Option<std::net::SocketAddr>) -> (Fixture, TempDir
 #[tokio::test]
 async fn referrals() {
     let (fixture, _root) = namespace(None).await;
-    let session = fixture.session(ClientConfig::default()).await;
+    let session = fixture.session(crate::common::patient(ClientConfig::default())).await;
 
     let link = session
         .dfs_referral("\\\\localhost\\dfs\\docs\\report.txt")
@@ -61,7 +61,9 @@ async fn referrals() {
 #[tokio::test]
 async fn dfs_share_paths() {
     let (fixture, root) = namespace(None).await;
-    let tree = fixture.tree_named(ClientConfig::default(), "dfs").await;
+    let tree = fixture
+        .tree_named(crate::common::patient(ClientConfig::default()), "dfs")
+        .await;
     assert!(tree.is_dfs());
 
     // Paths outside links live in the root share (sent as `localhost\dfs\...` with the DFS flag).
@@ -90,8 +92,8 @@ async fn dfs_share_paths() {
 async fn resolver_follows_links() {
     let (fixture, _root) = namespace(None).await;
     let addr = fixture.addr();
-    let resolver =
-        DfsResolver::new(credentials(), ClientConfig::default()).with_address_resolver(move |_| addr.to_string());
+    let resolver = DfsResolver::new(credentials(), crate::common::patient(ClientConfig::default()))
+        .with_address_resolver(move |_| addr.to_string());
 
     let resolved = resolver
         .resolve(&format!("\\\\localhost:{}\\dfs\\docs\\sub\\report.txt", addr.port()))
@@ -137,13 +139,14 @@ async fn resolver_follows_links_to_other_servers() {
     let other_addr = other.addr();
     let (fixture, _root) = namespace(Some(other_addr)).await;
     let addr = fixture.addr();
-    let resolver = DfsResolver::new(credentials(), ClientConfig::default()).with_address_resolver(move |host| {
-        if host.eq_ignore_ascii_case("elsewhere") {
-            other_addr.to_string()
-        } else {
-            addr.to_string()
-        }
-    });
+    let resolver = DfsResolver::new(credentials(), crate::common::patient(ClientConfig::default()))
+        .with_address_resolver(move |host| {
+            if host.eq_ignore_ascii_case("elsewhere") {
+                other_addr.to_string()
+            } else {
+                addr.to_string()
+            }
+        });
 
     let resolved = resolver
         .resolve("\\\\localhost\\dfs\\away\\deep\\file.bin")
@@ -183,7 +186,7 @@ async fn resolver_follows_domain_namespaces() {
     std::fs::create_dir(fixture.path("docs")).expect("mkdir");
     std::fs::write(fixture.path("docs/report.txt"), b"in the domain").expect("write");
     let addr = fixture.addr();
-    let session = fixture.session(ClientConfig::default()).await;
+    let session = fixture.session(crate::common::patient(ClientConfig::default())).await;
 
     // The referrals as a DC answers them.
     let dcs = session.dfs_referral("\\\\corp.example").await.expect("DC referral");
@@ -207,8 +210,8 @@ async fn resolver_follows_domain_namespaces() {
         Some(NtStatus::NOT_FOUND)
     );
 
-    let resolver =
-        DfsResolver::new(credentials(), ClientConfig::default()).with_address_resolver(move |_| addr.to_string());
+    let resolver = DfsResolver::new(credentials(), crate::common::patient(ClientConfig::default()))
+        .with_address_resolver(move |_| addr.to_string());
     let resolved = resolver
         .resolve("\\\\corp.example\\ns\\docs\\report.txt")
         .await
@@ -254,9 +257,8 @@ async fn resolver_fails_over_to_the_next_target() {
     let other = Fixture::start().await;
     let other_addr = other.addr();
     // A port nobody listens on.
-    let down = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("free port");
+    // Nothing serves SMB there.
+    let down = crate::common::refusing_addr().await;
     let root = tempfile::tempdir().expect("temporary directory");
     let root_path = root.path().to_path_buf();
     let fixture = Fixture::with_config(move |config| {
@@ -264,13 +266,11 @@ async fn resolver_fails_over_to_the_next_target() {
     })
     .await;
     let addr = fixture.addr();
-    let resolver =
-        DfsResolver::new(credentials(), ClientConfig::default()).with_address_resolver(move |host| {
-            match host.to_ascii_lowercase().as_str() {
-                "down" => down.to_string(),
-                "elsewhere" => other_addr.to_string(),
-                _ => addr.to_string(),
-            }
+    let resolver = DfsResolver::new(credentials(), crate::common::patient(ClientConfig::default()))
+        .with_address_resolver(move |host| match host.to_ascii_lowercase().as_str() {
+            "down" => down.to_string(),
+            "elsewhere" => other_addr.to_string(),
+            _ => addr.to_string(),
         });
     for _ in 0..2 {
         let resolved = resolver
@@ -295,13 +295,22 @@ async fn resolver_caches_referrals() {
     let other_addr = other.addr();
     let (fixture, _root) = namespace(Some(other_addr)).await;
     let addr = fixture.addr();
-    let resolver = DfsResolver::new(credentials(), ClientConfig::default()).with_address_resolver(move |host| {
-        if host.eq_ignore_ascii_case("elsewhere") {
-            other_addr.to_string()
-        } else {
-            addr.to_string()
-        }
-    });
+    let gone = crate::common::refusing_addr().await;
+    let namespace_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let resolver = DfsResolver::new(credentials(), crate::common::patient(ClientConfig::default()))
+        .with_address_resolver({
+            let namespace_up = std::sync::Arc::clone(&namespace_up);
+            move |host| {
+                if host.eq_ignore_ascii_case("elsewhere") {
+                    other_addr.to_string()
+                } else if namespace_up.load(std::sync::atomic::Ordering::SeqCst) {
+                    addr.to_string()
+                } else {
+                    // Not the old port: another process may listen there by now.
+                    gone.to_string()
+                }
+            }
+        });
     let first = resolver
         .resolve("\\\\localhost\\dfs\\away\\deep\\one.bin")
         .await
@@ -309,6 +318,7 @@ async fn resolver_caches_referrals() {
     assert_eq!(first.unc, "\\\\elsewhere\\data\\one.bin");
 
     fixture.shutdown().await;
+    namespace_up.store(false, std::sync::atomic::Ordering::SeqCst);
     let cached = resolver
         .resolve("\\\\LOCALHOST\\dfs\\Away\\deep\\sub\\two.bin")
         .await
@@ -332,9 +342,8 @@ async fn refreshed_referrals_keep_their_hint_or_fail_back() {
     let near = Fixture::start().await;
     let far = Fixture::start().await;
     let (near_addr, far_addr) = (near.addr(), far.addr());
-    let down = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("free port");
+    // Nothing serves SMB there.
+    let down = crate::common::refusing_addr().await;
     let root = tempfile::tempdir().expect("temporary directory");
     let root_path = root.path().to_path_buf();
     let fixture = Fixture::with_config(move |config| {
@@ -347,15 +356,16 @@ async fn refreshed_referrals_keep_their_hint_or_fail_back() {
     .await;
     let addr = fixture.addr();
     let near_up = Arc::new(AtomicBool::new(false));
-    let resolver = DfsResolver::new(credentials(), ClientConfig::default()).with_address_resolver({
-        let near_up = Arc::clone(&near_up);
-        move |host| match host.to_ascii_lowercase().as_str() {
-            "near" if near_up.load(Ordering::SeqCst) => near_addr.to_string(),
-            "near" => down.to_string(),
-            "far" => far_addr.to_string(),
-            _ => addr.to_string(),
-        }
-    });
+    let resolver = DfsResolver::new(credentials(), crate::common::patient(ClientConfig::default()))
+        .with_address_resolver({
+            let near_up = Arc::clone(&near_up);
+            move |host| match host.to_ascii_lowercase().as_str() {
+                "near" if near_up.load(Ordering::SeqCst) => near_addr.to_string(),
+                "near" => down.to_string(),
+                "far" => far_addr.to_string(),
+                _ => addr.to_string(),
+            }
+        });
     let resolve = |link: &'static str| {
         let resolver = &resolver;
         async move {

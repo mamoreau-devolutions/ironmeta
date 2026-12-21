@@ -130,7 +130,7 @@ async fn compressing_share() -> Fixture {
 #[tokio::test]
 async fn shares_that_ask_for_it_compress_reads_and_writes() {
     let fixture = compressing_share().await;
-    let (client, wire) = sniffing_client(&fixture, ClientConfig::default()).await;
+    let (client, wire) = sniffing_client(&fixture, crate::common::patient(ClientConfig::default())).await;
     let info = client.connection_info();
     assert_eq!(info.dialect, Dialect::SMB_3_1_1);
     let negotiated = info.compression.clone().expect("compression negotiated");
@@ -178,7 +178,7 @@ async fn every_algorithm_chained_and_unchained() {
             let config = ClientConfig {
                 compression: vec![algorithm, CompressionAlgorithm::PATTERN_V1],
                 compress_data: true,
-                ..ClientConfig::default()
+                ..crate::common::patient(ClientConfig::default())
             };
             let (client, wire) = sniffing_client(&fixture, config).await;
             let negotiated = client.connection_info().compression.clone().expect("negotiated");
@@ -213,7 +213,7 @@ async fn pattern_v1_alone_compresses_runs_when_chained() {
     let fixture = compressing_share().await;
     let config = ClientConfig {
         compression: vec![CompressionAlgorithm::PATTERN_V1],
-        ..ClientConfig::default()
+        ..crate::common::patient(ClientConfig::default())
     };
     let (client, wire) = sniffing_client(&fixture, config).await;
     let tree = tree_of(&client).await;
@@ -229,7 +229,7 @@ async fn compression_inside_encryption() {
     let fixture = compressing_share().await;
     let config = ClientConfig {
         encryption: EncryptionMode::Required,
-        ..ClientConfig::default()
+        ..crate::common::patient(ClientConfig::default())
     };
     let (client, wire) = sniffing_client(&fixture, config).await;
     let tree = tree_of(&client).await;
@@ -249,7 +249,7 @@ async fn no_compression_unless_both_sides_want_it() {
     let fixture = compressing_share().await;
     let config = ClientConfig {
         compression: Vec::new(),
-        ..ClientConfig::default()
+        ..crate::common::patient(ClientConfig::default())
     };
     let (client, wire) = sniffing_client(&fixture, config).await;
     assert!(client.connection_info().compression.is_none());
@@ -269,7 +269,7 @@ async fn no_compression_unless_both_sides_want_it() {
     .await;
     let config = ClientConfig {
         compress_data: true,
-        ..ClientConfig::default()
+        ..crate::common::patient(ClientConfig::default())
     };
     let (client, wire) = sniffing_client(&fixture, config).await;
     assert!(client.connection_info().compression.is_none());
@@ -281,7 +281,8 @@ async fn no_compression_unless_both_sides_want_it() {
 
     // Before 3.1.1 there is no compression.
     let fixture = compressing_share().await;
-    let config = ClientConfig::default().with_dialect_range(Dialect::SMB_2_0_2, Dialect::SMB_3_0_2);
+    let config =
+        crate::common::patient(ClientConfig::default()).with_dialect_range(Dialect::SMB_2_0_2, Dialect::SMB_3_0_2);
     let (client, _) = sniffing_client(&fixture, config).await;
     assert!(client.connection_info().compression.is_none());
     assert!(!tree_of(&client).await.compresses_data());
@@ -302,7 +303,7 @@ async fn remote_compression() {
         let config = ClientConfig {
             compression: vec![algorithm, CompressionAlgorithm::PATTERN_V1],
             compress_data: true,
-            ..ClientConfig::default()
+            ..crate::common::patient(ClientConfig::default())
         };
         let (client, wire) = sniffing_client_to(target.address.as_str(), &target.host, config).await;
         let negotiated = client
@@ -342,7 +343,7 @@ async fn remote_compression() {
     let config = ClientConfig {
         encryption: EncryptionMode::Required,
         compress_data: true,
-        ..ClientConfig::default()
+        ..crate::common::patient(ClientConfig::default())
     };
     let (client, wire) = sniffing_client_to(target.address.as_str(), &target.host, config).await;
     let tree = client

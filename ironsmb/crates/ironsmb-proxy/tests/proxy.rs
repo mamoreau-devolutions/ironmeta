@@ -45,6 +45,25 @@ async fn backend(customize: impl FnOnce(ServerConfig) -> ServerConfig) -> Backen
     }
 }
 
+/// The longest a test waits for something that must happen: generous, so that a loaded machine slows the tests
+/// down without failing them; it only bounds a hang.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `config` with a request timeout, kept by the proxy's own connections made from it: a request never answered
+/// fails the test instead of hanging it.
+fn patient(mut config: ClientConfig) -> ClientConfig {
+    config.request_timeout.get_or_insert(PATIENCE);
+    config
+}
+
+/// Waits for a proxy task to end, within [`PATIENCE`].
+async fn finish<T>(task: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(PATIENCE, task)
+        .await
+        .expect("the proxy ends with its client")
+        .unwrap()
+}
+
 fn credentials(user: &str, password: &str) -> Credentials {
     Credentials::new(user, password).with_package(SspiPackage::Ntlm)
 }
@@ -81,7 +100,7 @@ fn unsigned() -> ClientConfig {
     ClientConfig {
         require_signing: false,
         always_sign: false,
-        ..ClientConfig::default()
+        ..patient(ClientConfig::default())
     }
 }
 
@@ -129,7 +148,7 @@ async fn relay_enforces_a_policy_on_unsigned_sessions() {
     assert!(names.contains(&"real.txt".to_owned()), "{names:?}");
     session.logoff().await.unwrap();
     drop(tree);
-    task.await.unwrap();
+    finish(task).await;
     backend.handle.shutdown().await;
 }
 
@@ -176,7 +195,7 @@ async fn relay_rewrites_unsigned_requests() {
     assert_eq!(tree.read_file(r"docs\alias.txt").await.unwrap(), b"the real file");
     session.logoff().await.unwrap();
     drop(tree);
-    task.await.unwrap();
+    finish(task).await;
     assert!(seen.load(Ordering::Relaxed) > 4);
     backend.handle.shutdown().await;
 }
@@ -189,7 +208,7 @@ async fn relay_closes_on_a_denied_signed_request() {
         Policy::new().allow_share("data").read_only(),
     )
     .await;
-    let session = open_session(proxy, ClientConfig::default(), SERVER_USER, SERVER_PASSWORD)
+    let session = open_session(proxy, patient(ClientConfig::default()), SERVER_USER, SERVER_PASSWORD)
         .await
         .unwrap();
     let tree = session.tree_connect("data").await.unwrap();
@@ -199,7 +218,7 @@ async fn relay_closes_on_a_denied_signed_request() {
     let error = tree.write_file("new.txt", b"x").await.unwrap_err();
     assert_ne!(status(&error), Some(NtStatus::ACCESS_DENIED), "{error}");
     assert!(tree.read_file(r"docs\real.txt").await.is_err());
-    assert!(task.await.unwrap().is_some());
+    assert!(finish(task).await.is_some());
     assert!(!backend.data.path().join("new.txt").exists());
     backend.handle.shutdown().await;
 }
@@ -214,21 +233,21 @@ async fn relay_refuses_encrypted_sessions_unless_allowed() {
     let server = backend.handle.local_addr();
 
     let (proxy, task) = relay_proxy(server, Policy::new().allow_share("data")).await;
-    let session = open_session(proxy, ClientConfig::default(), SERVER_USER, SERVER_PASSWORD)
+    let session = open_session(proxy, patient(ClientConfig::default()), SERVER_USER, SERVER_PASSWORD)
         .await
         .unwrap();
     assert!(session.tree_connect("data").await.is_err());
-    task.await.unwrap();
+    finish(task).await;
 
     let (proxy, task) = relay_proxy(server, Policy::new().allow_share("data").allow_opaque(true)).await;
-    let session = open_session(proxy, ClientConfig::default(), SERVER_USER, SERVER_PASSWORD)
+    let session = open_session(proxy, patient(ClientConfig::default()), SERVER_USER, SERVER_PASSWORD)
         .await
         .unwrap();
     let tree = session.tree_connect("data").await.unwrap();
     assert_eq!(tree.read_file(r"docs\real.txt").await.unwrap(), b"the real file");
     session.logoff().await.unwrap();
     drop(tree);
-    task.await.unwrap();
+    finish(task).await;
     backend.handle.shutdown().await;
 }
 
@@ -275,7 +294,7 @@ async fn relay_reads_compressed_frames() {
         reads: Arc::clone(&reads),
     };
     let (proxy, task) = relay_proxy(backend.handle.local_addr(), filter).await;
-    let session = open_session(proxy, ClientConfig::default(), SERVER_USER, SERVER_PASSWORD)
+    let session = open_session(proxy, patient(ClientConfig::default()), SERVER_USER, SERVER_PASSWORD)
         .await
         .unwrap();
     assert!(session.client().connection_info().compression.is_some());
@@ -292,7 +311,7 @@ async fn relay_reads_compressed_frames() {
     assert_eq!(std::fs::read(backend.data.path().join("compressed.txt")).unwrap(), data);
     session.logoff().await.unwrap();
     drop(tree);
-    assert!(task.await.unwrap().is_some());
+    assert!(finish(task).await.is_some());
     assert!(writes.load(Ordering::Relaxed) >= 1);
     assert!(reads.load(Ordering::Relaxed) >= 1);
     backend.handle.shutdown().await;
@@ -312,7 +331,7 @@ async fn terminating_proxy<F: Filter + 'static>(
         // Credential injection: the proxy's own session to the server, encrypted.
         let config = ClientConfig {
             encryption: ironsmb_tokio::EncryptionMode::Required,
-            ..ClientConfig::default()
+            ..patient(ClientConfig::default())
         };
         let outbound = open_session(server, config, SERVER_USER, SERVER_PASSWORD)
             .await
@@ -338,7 +357,7 @@ async fn reoriginate_injects_credentials_and_filters_encrypted_sessions() {
     .await;
 
     // The client knows only the proxy's account.
-    let session = open_session(proxy, ClientConfig::default(), PROXY_USER, PROXY_PASSWORD)
+    let session = open_session(proxy, patient(ClientConfig::default()), PROXY_USER, PROXY_PASSWORD)
         .await
         .unwrap();
     assert!(session.is_encrypted());
@@ -368,7 +387,7 @@ async fn reoriginate_injects_credentials_and_filters_encrypted_sessions() {
     tree.remove_file(r"docs\big.bin").await.unwrap();
     session.logoff().await.unwrap();
     drop(tree);
-    task.await.unwrap();
+    finish(task).await;
     backend.handle.shutdown().await;
 }
 
@@ -378,7 +397,7 @@ async fn reoriginate_rejects_unknown_users() {
     let (proxy, task) =
         terminating_proxy(backend.handle.local_addr(), inbound(), Policy::new().allow_any_share()).await;
     // The server's own account is not one of the proxy's.
-    let error = open_session(proxy, ClientConfig::default(), SERVER_USER, SERVER_PASSWORD)
+    let error = open_session(proxy, patient(ClientConfig::default()), SERVER_USER, SERVER_PASSWORD)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("LOGON_FAILURE"), "{error}");
@@ -392,7 +411,7 @@ async fn reoriginate_serves_every_dialect() {
     for dialect in ironsmb_tokio::pdu::Dialect::ALL {
         let (proxy, task) =
             terminating_proxy(backend.handle.local_addr(), inbound(), Policy::new().allow_any_share()).await;
-        let config = ClientConfig::default().with_dialect_range(dialect, dialect);
+        let config = patient(ClientConfig::default()).with_dialect_range(dialect, dialect);
         let session = open_session(proxy, config, PROXY_USER, PROXY_PASSWORD).await.unwrap();
         assert_eq!(session.client().dialect(), dialect);
         let tree = session.tree_connect("data").await.unwrap();
@@ -403,7 +422,7 @@ async fn reoriginate_serves_every_dialect() {
         );
         session.logoff().await.unwrap();
         drop(tree);
-        task.await.unwrap();
+        finish(task).await;
     }
     backend.handle.shutdown().await;
 }
@@ -415,7 +434,7 @@ async fn reoriginate_goes_async_and_cancels() {
     let backend = backend(|c| c).await;
     let (proxy, task) =
         terminating_proxy(backend.handle.local_addr(), inbound(), Policy::new().allow_any_share()).await;
-    let session = open_session(proxy, ClientConfig::default(), PROXY_USER, PROXY_PASSWORD)
+    let session = open_session(proxy, patient(ClientConfig::default()), PROXY_USER, PROXY_PASSWORD)
         .await
         .unwrap();
     let tree = session.tree_connect("data").await.unwrap();
@@ -442,6 +461,6 @@ async fn reoriginate_goes_async_and_cancels() {
     assert_eq!(tree.read_file(r"docs\new.txt").await.unwrap(), b"new");
     session.logoff().await.unwrap();
     drop(tree);
-    task.await.unwrap();
+    finish(task).await;
     backend.handle.shutdown().await;
 }

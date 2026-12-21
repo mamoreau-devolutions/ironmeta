@@ -19,6 +19,27 @@ pub(crate) const PATIENCE: std::time::Duration = std::time::Duration::from_secs(
 /// least that long, one whose break was acknowledged takes far less, even on a loaded machine.
 pub(crate) const ACKNOWLEDGED: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// `config` with a request timeout of [`PATIENCE`] (unless it has one), which the connections made from it later
+/// (channels, reconnections) keep: a request the server never answers fails the test instead of hanging it.
+pub(crate) fn patient(mut config: ClientConfig) -> ClientConfig {
+    config.request_timeout.get_or_insert(PATIENCE);
+    config
+}
+
+/// An address where connections are closed at once, as with a server that is down. The test keeps the port while
+/// it runs: a port freed for the purpose could be taken by another process meanwhile (tests running in parallel),
+/// whose listener would then get connections meant for nobody.
+pub(crate) async fn refusing_addr() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+    addr
+}
+
 pub(crate) const USER: &str = "alice";
 pub(crate) const PASSWORD: &str = "Wonderland-2026";
 pub(crate) const SHARE: &str = "data";
@@ -86,7 +107,7 @@ impl Fixture {
     }
 
     pub(crate) async fn client(&self, config: ClientConfig) -> Client {
-        let client = Client::connect(self.addr(), "localhost", config)
+        let client = Client::connect(self.addr(), "localhost", patient(config))
             .await
             .expect("connect");
         // A request the server never answers fails the test instead of hanging it.
@@ -163,10 +184,9 @@ pub(crate) async fn severable_client(
             std::future::pending::<()>().await;
         }
     });
-    let client = Client::connect_stream(client_end, server_name, config)
+    let client = Client::connect_stream(client_end, server_name, patient(config))
         .await
         .expect("connect");
-    client.set_request_timeout(Some(PATIENCE));
     (
         client,
         Severable {

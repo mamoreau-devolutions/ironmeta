@@ -473,8 +473,10 @@ async fn a_new_session_ends_the_one_it_replaces() {
         let _server_side = relay.sever_client_side();
         let started = Instant::now();
         file.write_all_at(6, b" and after").await.expect("write after the loss");
+        // Without PreviousSessionId the old session would hold the handle until the request timeout; a loaded
+        // machine takes seconds, not that.
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < crate::common::ACKNOWLEDGED,
             "{dialect:?}: reclaimed after {:?}",
             started.elapsed()
         );

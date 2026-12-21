@@ -66,7 +66,7 @@ async fn files_over_quic() {
     for encryption in [EncryptionMode::Disabled, EncryptionMode::Required] {
         let config = ClientConfig {
             encryption,
-            ..ClientConfig::default()
+            ..crate::common::patient(ClientConfig::default())
         };
         let client = Client::connect_quic(addr, "localhost", config, &trusting(&certificate))
             .await
@@ -89,14 +89,24 @@ async fn quic_checks_the_server_certificate() {
     let addr = handle.quic_addr().expect("QUIC address");
     // Another certificate is not the server's.
     let (other, _) = certificate("localhost");
-    let error = Client::connect_quic(addr, "localhost", ClientConfig::default(), &trusting(&other))
-        .await
-        .expect_err("an untrusted certificate");
+    let error = Client::connect_quic(
+        addr,
+        "localhost",
+        crate::common::patient(ClientConfig::default()),
+        &trusting(&other),
+    )
+    .await
+    .expect_err("an untrusted certificate");
     assert!(error.to_string().to_lowercase().contains("certificate"), "{error}");
     // Nor is a name the certificate does not carry.
-    let error = Client::connect_quic(addr, "elsewhere", ClientConfig::default(), &trusting(&served))
-        .await
-        .expect_err("a name not in the certificate");
+    let error = Client::connect_quic(
+        addr,
+        "elsewhere",
+        crate::common::patient(ClientConfig::default()),
+        &trusting(&served),
+    )
+    .await
+    .expect_err("a name not in the certificate");
     assert!(error.to_string().to_lowercase().contains("certificate"), "{error}");
 }
 
@@ -104,7 +114,8 @@ async fn quic_checks_the_server_certificate() {
 async fn quic_needs_smb_3_1_1() {
     let (server, certificate, _dir) = server().await;
     let addr = server.quic_addr().expect("QUIC address");
-    let config = ClientConfig::default().with_dialect_range(Dialect::SMB_2_1, Dialect::SMB_3_0_2);
+    let config =
+        crate::common::patient(ClientConfig::default()).with_dialect_range(Dialect::SMB_2_1, Dialect::SMB_3_0_2);
     let error = Client::connect_quic(addr, "localhost", config, &trusting(&certificate))
         .await
         .expect_err("SMB 3.0.2 over QUIC");
@@ -126,9 +137,14 @@ async fn quic_security_replaces_smb_encryption() {
         let addr = server.quic_addr().expect("QUIC address");
         for offering in [true, false] {
             let options = trusting(&certificate).with_accept_transport_security(offering);
-            let client = Client::connect_quic(addr, "localhost", ClientConfig::default(), &options)
-                .await
-                .expect("connect over QUIC");
+            let client = Client::connect_quic(
+                addr,
+                "localhost",
+                crate::common::patient(ClientConfig::default()),
+                &options,
+            )
+            .await
+            .expect("connect over QUIC");
             let skipped = accepting && offering;
             assert_eq!(
                 client.connection_info().accept_transport_security,
@@ -154,9 +170,13 @@ async fn quic_security_replaces_smb_encryption() {
             session.logoff().await.expect("logoff");
         }
         // Not offered over TCP, whatever the server accepts.
-        let client = Client::connect(server.local_addr(), "localhost", ClientConfig::default())
-            .await
-            .expect("connect over TCP");
+        let client = Client::connect(
+            server.local_addr(),
+            "localhost",
+            crate::common::patient(ClientConfig::default()),
+        )
+        .await
+        .expect("connect over TCP");
         assert!(!client.connection_info().accept_transport_security);
         let session = client.authenticate(&credentials()).await.expect("authenticate");
         assert!(session.is_encrypted());
@@ -189,7 +209,13 @@ async fn client_certificates() {
     let addr = server.quic_addr().expect("QUIC address");
 
     let connect = |options: QuicOptions| async move {
-        let client = Client::connect_quic(addr, "localhost", ClientConfig::default(), &options).await?;
+        let client = Client::connect_quic(
+            addr,
+            "localhost",
+            crate::common::patient(ClientConfig::default()),
+            &options,
+        )
+        .await?;
         let session = client.authenticate(&credentials()).await?;
         session.tree_connect(SHARE).await
     };
@@ -220,9 +246,14 @@ async fn reconnects_over_quic() {
     .await;
     let addr = server.quic_addr().expect("QUIC address");
     let options = trusting(&certificate).with_accept_transport_security(true);
-    let client = Client::connect_quic(addr, "localhost", ClientConfig::default(), &options)
-        .await
-        .expect("connect over QUIC");
+    let client = Client::connect_quic(
+        addr,
+        "localhost",
+        crate::common::patient(ClientConfig::default()),
+        &options,
+    )
+    .await
+    .expect("connect over QUIC");
     assert!(client.can_reconnect());
     let again = client.reconnect().await.expect("reconnect");
     assert_eq!(again.connection_info().dialect, Dialect::SMB_3_1_1);

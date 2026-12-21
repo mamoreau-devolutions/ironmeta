@@ -181,6 +181,7 @@ impl Client {
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
         let connection = Connection::start(stream);
+        connection.set_request_timeout(config.request_timeout);
         let kept = Arc::new(config.clone());
         let mut negotiator = Negotiator::new(config, server_name)?;
         if transport_security {
@@ -253,7 +254,8 @@ impl Client {
         self.info.dialect
     }
 
-    /// Sets a timeout for each request (none by default).
+    /// Sets a timeout for each request of this connection (by default [`ClientConfig::request_timeout`]); the
+    /// connections made from it later (channels, reconnections) take the configuration's.
     pub fn set_request_timeout(&self, timeout: Option<Duration>) {
         self.connection.set_request_timeout(timeout);
     }
