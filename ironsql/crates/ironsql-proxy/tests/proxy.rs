@@ -888,7 +888,7 @@ async fn terminate_reoriginates_to_a_real_server() {
                 let (config, authenticator) = (config.clone(), authenticator.clone());
                 tokio::spawn(async move {
                     if let Err(error) = ironsql_proxy::terminate(client, &config, authenticator, ForwardAll).await {
-                        eprintln!("proxy: {error}");
+                        tracing::debug!(%error, "proxy ended");
                     }
                 });
             }
