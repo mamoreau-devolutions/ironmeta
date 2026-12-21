@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::extensions::{self, ExtendedRequest, Limits};
+use crate::extensions::{self, ExtendedRequest, Limits, StatVfs};
 use crate::{
     DecodeError, DecodeResult, FileAttributes, Hello, MAX_PACKET_LEN, NameEntry, OpenFlags, PacketReader, Request,
     Response, SFTP_VERSION, StatusCode, packet_type,
@@ -72,7 +72,36 @@ pub trait FileSystem {
         let _ = (existing, new);
         Err(StatusCode::OP_UNSUPPORTED)
     }
+    /// `statvfs@openssh.com`: statistics of the file system holding `path`. Override
+    /// [`serves`](Self::serves) too, so that the server announces it.
+    fn statvfs(&mut self, path: &str) -> SftpResult<StatVfs> {
+        let _ = path;
+        Err(StatusCode::OP_UNSUPPORTED)
+    }
+    /// `fstatvfs@openssh.com`: the same for an open file.
+    fn fstatvfs(&mut self, file: &mut Self::File) -> SftpResult<StatVfs> {
+        let _ = file;
+        Err(StatusCode::OP_UNSUPPORTED)
+    }
+    /// `home-directory`: the absolute home directory of `user` (the session's user when empty).
+    fn home_directory(&mut self, user: &str) -> SftpResult<String> {
+        let _ = user;
+        Err(StatusCode::OP_UNSUPPORTED)
+    }
+    /// Whether this file system implements `extension`'s method, so that the server announces it: by
+    /// default every extension but `statvfs@openssh.com`, `fstatvfs@openssh.com` and `home-directory`,
+    /// whose methods default to unsupported. (`copy-data` needs nothing: the server copies with
+    /// [`read`](Self::read) and [`write`](Self::write).)
+    fn serves(&self, extension: &str) -> bool {
+        !matches!(
+            extension,
+            extensions::STATVFS | extensions::FSTATVFS | extensions::HOME_DIRECTORY
+        )
+    }
 }
+
+/// `copy-data` reads and writes this much at a time.
+const COPY_CHUNK: u32 = 64 * 1024;
 
 /// An open handle.
 enum Open<F: FileSystem> {
@@ -83,8 +112,9 @@ enum Open<F: FileSystem> {
 /// An SFTP version 3 server over a [`FileSystem`], without I/O: feed it the bytes of the `sftp` subsystem
 /// channel with [`receive`](Self::receive) and send what [`take_output`](Self::take_output) (or, one
 /// reply at a time, [`poll_reply`](Self::poll_reply)) gives. It announces and serves the extensions
-/// `posix-rename`, `hardlink`, `fsync`, `limits`, `lsetstat` and `expand-path` (`@openssh.com`), or the
-/// ones [`with_extensions`](Self::with_extensions) keeps.
+/// `posix-rename`, `hardlink`, `fsync`, `limits`, `lsetstat`, `expand-path` (`@openssh.com`) and `copy-data`,
+/// plus `statvfs`, `fstatvfs` and `home-directory` when the file system [serves](FileSystem::serves) them, or
+/// the ones [`with_extensions`](Self::with_extensions) keeps.
 pub struct SftpServer<F: FileSystem> {
     fs: F,
     reader: PacketReader,
@@ -105,14 +135,19 @@ impl<F: FileSystem> core::fmt::Debug for SftpServer<F> {
     }
 }
 
-/// The extensions this server can serve, all announced by default.
-pub const EXTENSIONS: [&str; 6] = [
+/// The extensions this server can serve, each announced by default when the file system
+/// [serves](FileSystem::serves) it.
+pub const EXTENSIONS: [&str; 10] = [
     extensions::POSIX_RENAME,
     extensions::HARDLINK,
     extensions::FSYNC,
     extensions::LIMITS,
     extensions::LSETSTAT,
     extensions::EXPAND_PATH,
+    extensions::COPY_DATA,
+    extensions::STATVFS,
+    extensions::FSTATVFS,
+    extensions::HOME_DIRECTORY,
 ];
 
 fn handle_id(handle: &[u8]) -> Option<u32> {
@@ -163,21 +198,24 @@ fn attrs(result: SftpResult<FileAttributes>) -> Response {
 impl<F: FileSystem> SftpServer<F> {
     pub fn new(fs: F) -> Self {
         Self {
-            fs,
             reader: PacketReader::new(),
             initialized: false,
             handles: BTreeMap::new(),
             next_handle: 0,
             replies: VecDeque::new(),
-            extensions: EXTENSIONS.to_vec(),
+            extensions: EXTENSIONS.into_iter().filter(|name| fs.serves(name)).collect(),
+            fs,
         }
     }
 
-    /// Announces and serves only these of [`EXTENSIONS`] (others named are ignored); a request for any
-    /// other extension gets `SSH_FX_OP_UNSUPPORTED`.
+    /// Announces and serves only these of [`EXTENSIONS`] that the file system [serves](FileSystem::serves)
+    /// (others named are ignored); a request for any other extension gets `SSH_FX_OP_UNSUPPORTED`.
     #[must_use]
     pub fn with_extensions(mut self, names: &[&str]) -> Self {
-        self.extensions = EXTENSIONS.into_iter().filter(|name| names.contains(name)).collect();
+        self.extensions = EXTENSIONS
+            .into_iter()
+            .filter(|name| names.contains(name) && self.fs.serves(name))
+            .collect();
         self
     }
 
@@ -329,6 +367,25 @@ impl<F: FileSystem> SftpServer<F> {
             },
             ExtendedRequest::Lsetstat { path, attrs } => done(self.fs.setstat(&path, &attrs)),
             ExtendedRequest::ExpandPath { path } => one_name(self.fs.realpath(&path)),
+            ExtendedRequest::Statvfs { path } => match self.fs.statvfs(&path) {
+                Ok(stats) => Response::ExtendedReply(stats.encode()),
+                Err(code) => status(code),
+            },
+            ExtendedRequest::Fstatvfs { handle } => match file_of(&mut self.handles, &handle) {
+                Some(file) => match self.fs.fstatvfs(file) {
+                    Ok(stats) => Response::ExtendedReply(stats.encode()),
+                    Err(code) => status(code),
+                },
+                None => status(StatusCode::FAILURE),
+            },
+            ExtendedRequest::HomeDirectory { user } => one_name(self.fs.home_directory(&user)),
+            ExtendedRequest::CopyData {
+                from,
+                from_offset,
+                length,
+                to,
+                to_offset,
+            } => done(self.copy_data(&from, from_offset, length, &to, to_offset)),
             ExtendedRequest::Limits => Response::ExtendedReply(
                 Limits {
                     max_packet_length: MAX_PACKET_LEN as u64,
@@ -338,8 +395,45 @@ impl<F: FileSystem> SftpServer<F> {
                 }
                 .encode(),
             ),
-            _ => status(StatusCode::OP_UNSUPPORTED),
         }
+    }
+
+    /// `copy-data`: `length` bytes (0: to the end of the source) through [`FileSystem::read`] and
+    /// [`FileSystem::write`]. Overlapping ranges of one handle are refused, as OpenSSH does.
+    fn copy_data(&mut self, from: &[u8], from_offset: u64, length: u64, to: &[u8], to_offset: u64) -> SftpResult<()> {
+        if file_of(&mut self.handles, from).is_none() || file_of(&mut self.handles, to).is_none() {
+            return Err(StatusCode::FAILURE);
+        }
+        if from == to {
+            let end = |offset: u64| {
+                if length == 0 {
+                    u64::MAX
+                } else {
+                    offset.saturating_add(length)
+                }
+            };
+            if from_offset < end(to_offset) && to_offset < end(from_offset) {
+                return Err(StatusCode::FAILURE);
+            }
+        }
+        let mut copied = 0u64;
+        while length == 0 || copied < length {
+            let want = if length == 0 {
+                COPY_CHUNK
+            } else {
+                u32::try_from(length - copied).unwrap_or(COPY_CHUNK).min(COPY_CHUNK)
+            };
+            let source = file_of(&mut self.handles, from).ok_or(StatusCode::FAILURE)?;
+            let data = self.fs.read(source, from_offset.saturating_add(copied), want)?;
+            if data.is_empty() {
+                // The source ended: fine for "to the end", short otherwise.
+                return if length == 0 { Ok(()) } else { Err(StatusCode::EOF) };
+            }
+            let target = file_of(&mut self.handles, to).ok_or(StatusCode::FAILURE)?;
+            self.fs.write(target, to_offset.saturating_add(copied), &data)?;
+            copied += data.len() as u64;
+        }
+        Ok(())
     }
 
     fn new_handle(&mut self, open: Open<F>) -> Response {

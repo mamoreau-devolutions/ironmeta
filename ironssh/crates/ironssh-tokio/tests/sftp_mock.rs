@@ -411,7 +411,8 @@ async fn a_read_only_policy_through_the_proxy() {
 }
 
 /// With every extension it serves announced, the server answers OpenSSH's extensions: a hard link,
-/// `fsync`, `limits` and `expand-path`.
+/// `copy-data` (whole file, a range within one file, and the refusals), `statvfs` / `fstatvfs` and
+/// `home-directory`.
 #[tokio::test]
 async fn every_extension_served() {
     let (client, server) = start(SftpServer::new(MemoryFs::new())).await;
@@ -421,9 +422,37 @@ async fn every_extension_served() {
     client.write_file("/a", b"data").await.unwrap();
     client.hardlink("/a", "/b").await.unwrap();
     assert_eq!(client.read_file("/b").await.unwrap(), b"data");
+
+    // copy-data on the server: a whole file into another, then a range within one file.
+    let content: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+    client.write_file("/big", &content).await.unwrap();
+    let source = client.open("/big", OpenFlags::READ | OpenFlags::WRITE).await.unwrap();
+    let create = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
+    let target = client.open("/copy", create).await.unwrap();
+    client.copy_data(&source, 0, 0, &target, 0).await.unwrap();
+    // 10 bytes from the start to the end of the same file; overlapping ranges are refused.
+    client.copy_data(&source, 0, 10, &source, 200_000).await.unwrap();
+    assert!(client.copy_data(&source, 0, 100, &source, 50).await.is_err());
+    // A 10-byte request starting 5 bytes before the end (200 010 bytes now): the source runs out.
+    let scratch = client.open("/scratch", create).await.unwrap();
+    assert!(client.copy_data(&source, 200_005, 10, &scratch, 0).await.is_err());
+    scratch.close().await.unwrap();
+    assert_eq!(source.statvfs().await.unwrap().block_size, 4096);
+    source.close().await.unwrap();
+    target.close().await.unwrap();
+    assert!(client.read_file("/copy").await.unwrap() == content);
+
+    let stats = client.statvfs("/").await.unwrap();
+    assert!(stats.blocks_free < stats.blocks && stats.name_max == 255, "{stats:?}");
+    assert_eq!(code(client.statvfs("/missing").await), StatusCode::NO_SUCH_FILE);
+    assert_eq!(client.home_directory("").await.unwrap(), "/home/user");
+    assert_eq!(client.home_directory("alice").await.unwrap(), "/home/alice");
     drop(client);
     let nodes = server.await.unwrap();
     assert_eq!(nodes.get("/b"), Some(&Node::File(b"data".to_vec())));
+    let mut grown = content.clone();
+    grown.extend_from_slice(&content[..10]);
+    assert_eq!(nodes.get("/big"), Some(&Node::File(grown)));
 }
 
 /// The SFTP client against `SftpServer` over `LocalFs`: a scratch directory of this machine served as `/`.
@@ -469,6 +498,8 @@ async fn a_local_directory() {
     assert!(names.contains(&"big".to_owned()), "{names:?}");
     // `..` stops at the root.
     assert_eq!(client.read_file("/../../existing.txt").await.expect("read"), b"on disk");
+    assert_eq!(client.home_directory("").await.expect("home"), "/");
+    assert!(!client.has_extension(extensions::STATVFS));
     client.posix_rename("/dir/big", "/moved").await.expect("rename");
     client.remove("/moved").await.expect("remove");
     client.rmdir("/dir").await.expect("rmdir");

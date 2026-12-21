@@ -376,6 +376,16 @@ impl FileSystem for LocalFs {
     fn hardlink(&mut self, existing: &str, new: &str) -> SftpResult<()> {
         fs::hard_link(self.resolve(existing)?, self.resolve(new)?).map_err(|e| status(&e))
     }
+
+    /// The root, `/`, for any user: the one directory this file system serves.
+    fn home_directory(&mut self, _user: &str) -> SftpResult<String> {
+        Ok("/".to_owned())
+    }
+
+    /// Everything but `statvfs` and `fstatvfs`, which the standard library cannot answer.
+    fn serves(&self, extension: &str) -> bool {
+        !matches!(extension, crate::extensions::STATVFS | crate::extensions::FSTATVFS)
+    }
 }
 
 #[cfg(test)]

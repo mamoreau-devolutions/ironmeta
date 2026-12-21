@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::extensions::StatVfs;
 use crate::server::{FileSystem, SftpResult};
 use crate::{FileAttributes, NameEntry, OpenFlags, StatusCode};
 
@@ -384,6 +385,59 @@ impl FileSystem for MemoryFs {
         self.require_dir(parent(&new))?;
         self.nodes.insert(new, Node::File(data));
         Ok(())
+    }
+
+    /// Made-up statistics: 4 KiB blocks, as many used as the files' bytes need, out of a 1 GiB file system.
+    fn statvfs(&mut self, path: &str) -> SftpResult<StatVfs> {
+        if !self.nodes.contains_key(&self.resolve(path)) {
+            return Err(StatusCode::NO_SUCH_FILE);
+        }
+        Ok(self.stats())
+    }
+
+    fn fstatvfs(&mut self, _file: &mut MemoryFile) -> SftpResult<StatVfs> {
+        Ok(self.stats())
+    }
+
+    /// `/home/<user>` (`/home/user` for the session's user), whether it exists or not.
+    fn home_directory(&mut self, user: &str) -> SftpResult<String> {
+        if user.contains('/') {
+            return Err(StatusCode::FAILURE);
+        }
+        Ok(format!("/home/{}", if user.is_empty() { "user" } else { user }))
+    }
+
+    fn serves(&self, _extension: &str) -> bool {
+        true
+    }
+}
+
+impl MemoryFs {
+    fn stats(&self) -> StatVfs {
+        const BLOCK: u64 = 4096;
+        const BLOCKS: u64 = (1 << 30) / BLOCK;
+        let used: u64 = self
+            .nodes
+            .values()
+            .map(|node| match node {
+                Node::File(data) => (data.len() as u64).div_ceil(BLOCK),
+                _ => 0,
+            })
+            .sum();
+        let free = BLOCKS.saturating_sub(used);
+        StatVfs {
+            block_size: BLOCK,
+            fragment_size: BLOCK,
+            blocks: BLOCKS,
+            blocks_free: free,
+            blocks_available: free,
+            files: 1 << 20,
+            files_free: (1 << 20) - self.nodes.len() as u64,
+            files_available: (1 << 20) - self.nodes.len() as u64,
+            fs_id: 0,
+            flags: 0,
+            name_max: 255,
+        }
     }
 }
 

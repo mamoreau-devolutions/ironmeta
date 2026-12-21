@@ -1,5 +1,5 @@
 //! OpenSSH's SFTP extensions (`PROTOCOL`, section 4 of OpenSSH's `PROTOCOL` file), carried in
-//! [`Request::Extended`](crate::Request::Extended) and answered with a status,
+//! [`Request::Extended`] and answered with a status,
 //! [`Response::ExtendedReply`](crate::Response::ExtendedReply) or [`Response::Name`](crate::Response::Name).
 
 use ironssh_core::{DecodeResult, EncodeResult, ReadCursor, WriteBuf};

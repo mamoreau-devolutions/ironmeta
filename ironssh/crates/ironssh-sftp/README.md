@@ -14,9 +14,11 @@ included) speaks, without I/O:
 - `server`: `SftpServer`, the server side without I/O: it answers `SSH_FXP_INIT`, decodes requests, keeps
   the open handles, encodes the replies, and leaves the work to a `FileSystem` (open, read, write,
   directories, attributes, rename, links). It serves the extensions `posix-rename`, `hardlink`, `fsync`,
-  `limits`, `lsetstat` and `expand-path` (all announced unless `with_extensions` keeps fewer).
+  `limits`, `lsetstat`, `expand-path` and `copy-data` (done on the server with the file system's reads and
+  writes), plus `statvfs`, `fstatvfs` and `home-directory` when the file system implements them
+  (`FileSystem::serves`); all are announced unless `with_extensions` keeps fewer.
 - `memory`: `MemoryFs`, an in-memory `FileSystem` for tests, with optional short reads and small directory
-  batches to exercise clients.
+  batches to exercise clients; it serves every extension (made-up `statvfs` figures, `/home/<user>`).
 - `local`: `LocalFs`, a local directory served as `/` with blocking `std::fs` calls: `..` stops at the root,
   paths whose existing part leads out of it through a symbolic link are refused (and, on Windows, drive
   letters and backslashes), links are followed but not created. The checks can race a process changing
