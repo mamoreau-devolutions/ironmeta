@@ -1103,7 +1103,8 @@ async fn live_read_only_samr_and_drsuapi() {
         let cracked = drs
             .crack_names(
                 &binding,
-                ironmsrpc_drsr::name_format::NT4_ACCOUNT,
+                // `DOMAIN\user` or `user@REALM`: the server tells which.
+                ironmsrpc_drsr::name_format::UNKNOWN,
                 ironmsrpc_drsr::name_format::FQDN_1779,
                 &[&user],
             )
