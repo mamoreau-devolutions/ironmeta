@@ -30,7 +30,7 @@ Wire formats of [MS-SMB2] section 2 and [MS-FSCC]:
   `STATUS_MORE_PROCESSING_REQUIRED` for SESSION_SETUP or `STATUS_BUFFER_OVERFLOW` for READ)
 - `transform`: the TRANSFORM_HEADER of encrypted messages
 - `compression`: the COMPRESSION_TRANSFORM_HEADER (chained and unchained) and the [MS-XCA] codecs (plain LZ77,
-  LZ77+Huffman, LZNT1, behind one hash-chain match finder) and Pattern_V1; `compress_message` keeps a prefix
+  LZ77+Huffman, LZNT1), the LZ4 block format, all behind one hash-chain match finder, and Pattern_V1; `compress_message` keeps a prefix
   uncompressed, cuts runs of one byte at both ends into Pattern_V1 payloads when chained, and gives up when the
   result is not smaller
 - `fscc`: file information classes, directory entries, file system information, FSCTL codes

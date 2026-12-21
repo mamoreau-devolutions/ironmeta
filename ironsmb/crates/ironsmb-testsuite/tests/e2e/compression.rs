@@ -165,6 +165,7 @@ async fn every_algorithm_chained_and_unchained() {
             CompressionAlgorithm::LZ77,
             CompressionAlgorithm::LZ77_HUFFMAN,
             CompressionAlgorithm::LZNT1,
+            CompressionAlgorithm::LZ4,
         ] {
             let fixture = Fixture::with_config(|mut config: ServerConfig| {
                 config.compression = Some(CompressionContext {
@@ -286,9 +287,9 @@ async fn no_compression_unless_both_sides_want_it() {
     assert!(!tree_of(&client).await.compresses_data());
 }
 
-/// Against a real server (see `remote.rs`): Windows Server 2022 and later negotiate compression. Each LZ
-/// algorithm compresses our WRITE requests, which the server must decompress, and the server compresses the READ
-/// responses we ask for, which we must decompress.
+/// Against a real server (see `remote.rs`): Windows Server 2022 and later negotiate compression (2025 adds LZ4).
+/// Each LZ algorithm compresses our WRITE requests, which the server must decompress, and the server compresses
+/// the READ responses we ask for, which we must decompress.
 #[tokio::test]
 async fn remote_compression() {
     let Some(target) = crate::remote::target() else { return };
@@ -296,6 +297,7 @@ async fn remote_compression() {
         CompressionAlgorithm::LZ77,
         CompressionAlgorithm::LZ77_HUFFMAN,
         CompressionAlgorithm::LZNT1,
+        CompressionAlgorithm::LZ4,
     ] {
         let config = ClientConfig {
             compression: vec![algorithm, CompressionAlgorithm::PATTERN_V1],

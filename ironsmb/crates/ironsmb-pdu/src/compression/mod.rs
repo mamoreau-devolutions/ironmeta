@@ -1,10 +1,11 @@
 //! SMB 3.1.1 compression ([MS-SMB2] 2.2.42, 3.1.4.4, 3.1.5.3) and the algorithms of [MS-XCA]: plain LZ77,
-//! LZ77+Huffman, LZNT1 and Pattern_V1 (LZ4 is not implemented).
+//! LZ77+Huffman, LZNT1 and Pattern_V1, and the LZ4 block format.
 //!
 //! [`compress_message`] turns an SMB2 message (a single message or a whole compound) into a compressed frame
 //! (`0xFC 'S' 'M' 'B'`) when that makes it smaller; [`decompress_message`] reverses it.
 
 mod huffman;
+mod lz4;
 mod lz77;
 mod lznt1;
 mod matcher;
@@ -25,14 +26,14 @@ impl CompressionAlgorithm {
     pub const PATTERN_V1: Self = Self(0x0004);
     pub const LZ4: Self = Self(0x0005);
 
-    /// What this crate implements, in its order of preference: LZ77 is fast, LZ77+Huffman and LZNT1 follow, and
-    /// Pattern_V1 (runs of one byte) only works in chained compression.
-    pub const SUPPORTED: [Self; 4] = [Self::LZ77, Self::LZ77_HUFFMAN, Self::LZNT1, Self::PATTERN_V1];
+    /// What this crate implements, in its order of preference: LZ77 is fast, LZ77+Huffman, LZNT1 and LZ4 follow,
+    /// and Pattern_V1 (runs of one byte) only works in chained compression.
+    pub const SUPPORTED: [Self; 5] = [Self::LZ77, Self::LZ77_HUFFMAN, Self::LZNT1, Self::LZ4, Self::PATTERN_V1];
 
-    /// `true` for the algorithms that compress arbitrary data (LZNT1, LZ77, LZ77+Huffman), which this crate can
-    /// both compress and decompress.
+    /// `true` for the algorithms that compress arbitrary data (LZNT1, LZ77, LZ77+Huffman, LZ4), which this crate
+    /// can both compress and decompress.
     pub fn is_lz(self) -> bool {
-        matches!(self, Self::LZNT1 | Self::LZ77 | Self::LZ77_HUFFMAN)
+        matches!(self, Self::LZNT1 | Self::LZ77 | Self::LZ77_HUFFMAN | Self::LZ4)
     }
 
     pub fn name(self) -> &'static str {
@@ -123,6 +124,7 @@ pub fn compress(algorithm: CompressionAlgorithm, data: &[u8]) -> Option<Vec<u8>>
         CompressionAlgorithm::LZ77 => Some(lz77::compress(data)),
         CompressionAlgorithm::LZ77_HUFFMAN => Some(huffman::compress(data)),
         CompressionAlgorithm::LZNT1 => Some(lznt1::compress(data)),
+        CompressionAlgorithm::LZ4 => Some(lz4::compress(data)),
         _ => None,
     }
 }
@@ -133,6 +135,7 @@ pub fn decompress(algorithm: CompressionAlgorithm, data: &[u8], expected: usize)
         CompressionAlgorithm::LZ77 => lz77::decompress(data, expected),
         CompressionAlgorithm::LZ77_HUFFMAN => huffman::decompress(data, expected),
         CompressionAlgorithm::LZNT1 => lznt1::decompress(data, expected),
+        CompressionAlgorithm::LZ4 => lz4::decompress(data, expected),
         other => Err(DecodeError::unsupported("compressed data", other.name())),
     }
 }

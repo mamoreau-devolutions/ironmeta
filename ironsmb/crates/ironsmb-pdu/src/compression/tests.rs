@@ -138,6 +138,7 @@ fn round_trips() {
         CompressionAlgorithm::LZ77,
         CompressionAlgorithm::LZ77_HUFFMAN,
         CompressionAlgorithm::LZNT1,
+        CompressionAlgorithm::LZ4,
     ] {
         for &size in &sizes {
             for (kind, data) in [
@@ -177,6 +178,7 @@ fn garbage_never_panics() {
             CompressionAlgorithm::LZ77,
             CompressionAlgorithm::LZ77_HUFFMAN,
             CompressionAlgorithm::LZNT1,
+            CompressionAlgorithm::LZ4,
         ] {
             let _ = decompress(algorithm, &data, 10_000);
         }
@@ -199,6 +201,10 @@ fn messages_round_trip_chained_and_unchained() {
         CompressionContext::supported(),
         CompressionContext {
             algorithms: vec![CompressionAlgorithm::LZNT1],
+            chained: false,
+        },
+        CompressionContext {
+            algorithms: vec![CompressionAlgorithm::LZ4],
             chained: false,
         },
         CompressionContext {
@@ -275,12 +281,75 @@ fn capabilities_and_negotiation() {
     let agreed = CompressionContext::negotiate(&offer, &CompressionContext::supported()).unwrap();
     assert_eq!(
         agreed.algorithms,
-        [CompressionAlgorithm::LZNT1, CompressionAlgorithm::PATTERN_V1]
+        [
+            CompressionAlgorithm::LZ4,
+            CompressionAlgorithm::LZNT1,
+            CompressionAlgorithm::PATTERN_V1
+        ]
     );
     assert!(agreed.chained);
-    let lz4_only = CompressionCapabilities {
-        algorithms: vec![CompressionAlgorithm::LZ4],
+    let pattern_only = CompressionCapabilities {
+        algorithms: vec![CompressionAlgorithm::PATTERN_V1],
         chained: false,
     };
-    assert!(CompressionContext::negotiate(&lz4_only, &CompressionContext::supported()).is_none());
+    assert!(CompressionContext::negotiate(&pattern_only, &CompressionContext::supported()).is_none());
+}
+
+/// Sequences with long literal runs and long matches, as the LZ4 block format describes them.
+#[test]
+fn lz4_blocks() {
+    // "abc" then a 297-byte match at distance 3, then the five final literals.
+    let mut data = abc300();
+    data.extend_from_slice(b"12345");
+    let compressed = compress(CompressionAlgorithm::LZ4, &data).unwrap();
+    assert_eq!(compressed, hex("3f 616263 0300 ff 17 50 3132333435"));
+    assert_eq!(
+        decompress(CompressionAlgorithm::LZ4, &compressed, data.len()).unwrap(),
+        data
+    );
+
+    // Too short to hold a match: literals only.
+    let compressed = compress(CompressionAlgorithm::LZ4, &alphabet()).unwrap();
+    assert_eq!(compressed[0], 0xF0);
+    assert_eq!(compressed[1], 26 - 15);
+    assert_eq!(
+        decompress(CompressionAlgorithm::LZ4, &compressed, 26).unwrap(),
+        alphabet()
+    );
+    assert_eq!(compress(CompressionAlgorithm::LZ4, &[]).unwrap(), [0]);
+    assert!(decompress(CompressionAlgorithm::LZ4, &[0], 0).unwrap().is_empty());
+
+    let mut text = Vec::new();
+    for i in 0..20_000u32 {
+        text.extend_from_slice(format!("line {} of {}\n", i % 977, i % 13).as_bytes());
+    }
+    let compressed = compress(CompressionAlgorithm::LZ4, &text).unwrap();
+    assert!(compressed.len() < text.len() / 3);
+    assert_eq!(
+        decompress(CompressionAlgorithm::LZ4, &compressed, text.len()).unwrap(),
+        text
+    );
+
+    // Corrupt blocks are refused.
+    assert!(
+        decompress(CompressionAlgorithm::LZ4, &hex("10 61 0000"), 10).is_err(),
+        "offset 0"
+    );
+    assert!(
+        decompress(CompressionAlgorithm::LZ4, &hex("10 61 0200"), 10).is_err(),
+        "before the start"
+    );
+    assert!(
+        decompress(CompressionAlgorithm::LZ4, &hex("f0 ff"), 1000).is_err(),
+        "truncated length"
+    );
+    assert!(
+        decompress(CompressionAlgorithm::LZ4, &hex("30 6161"), 3).is_err(),
+        "truncated literals"
+    );
+    assert!(decompress(CompressionAlgorithm::LZ4, &hex("1f 61 0100 ff ff ff"), 100).is_err());
+    assert!(
+        decompress(CompressionAlgorithm::LZ4, &hex("20 6162"), 3).is_err(),
+        "less than announced"
+    );
 }

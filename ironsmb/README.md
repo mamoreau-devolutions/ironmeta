@@ -12,7 +12,7 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   key exists, and required when the client, the server or the session asks for it
 - **Encryption**: AES-128-CCM, AES-128-GCM, AES-256-CCM, AES-256-GCM, per session or per share, with a policy
   of `disabled`, `auto` (when the server asks) or `required`
-- **Compression** (3.1.1): LZ77, LZ77+Huffman and LZNT1 ([MS-XCA]) and Pattern_V1, chained or not, negotiated
+- **Compression** (3.1.1): LZ77, LZ77+Huffman and LZNT1 ([MS-XCA]), LZ4 and Pattern_V1, chained or not, negotiated
   with `ClientConfig::compression`; WRITE requests are compressed and READ responses asked for compressed on the
   shares that ask for it (`SMB2_SHAREFLAG_COMPRESS_DATA`), or on all of them with `ClientConfig::compress_data`
   (`--compress` in the CLI), before encryption when both apply. The test server decompresses requests and
@@ -175,7 +175,7 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 - Persistent handles live in the test server's memory: they survive lost connections, not a restart.
 - A parent lease key travels in a lease request only: an open without a lease of its own breaks the
   directory leases of its client like any other change.
-- Compression: LZ4 is not supported, and nothing but READ and WRITE data is compressed (as Windows does).
+- Compression: nothing but READ and WRITE data is compressed (as Windows does).
 - Multichannel: channels are added when the application asks (`add_channel` or `connect_interfaces`), not
   when the server's interfaces change; RDMA is not supported. The test server checks the ChannelSequence of
   each open without counting the outstanding requests of the older sequence ([MS-SMB2] 3.3.5.2.10).
