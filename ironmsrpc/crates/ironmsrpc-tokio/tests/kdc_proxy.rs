@@ -329,3 +329,42 @@ async fn live_kerberos_through_the_lab_kdc_proxy() {
     let binder = sspi_binder_with(config, &credentials, &spn, Arc::new(KdcNetworkClient::new(options))).unwrap();
     assert!(RpcClient::connect_tcp(&server, epm::EPM_PORT, binder).await.is_err());
 }
+
+/// Packet integrity without sealing with Kerberos and with SPNEGO over Kerberos (RFC 4121 MIC tokens through
+/// `MakeSignature` / `VerifySignature`), with and without header signing, against a real server: calls to the
+/// endpoint mapper, signed both ways. The KDC is `IRONMSRPC_TEST_KDC` (`tcp://host:88`), or the server's port 88.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_kerberos_packet_integrity() {
+    let Some(server) = env("IRONMSRPC_TEST_SERVER") else {
+        return;
+    };
+    let (Some(user), Some(password)) = (env("IRONMSRPC_TEST_USER"), env("IRONMSRPC_TEST_PASSWORD")) else {
+        return;
+    };
+    let kdc = env("IRONMSRPC_TEST_KDC").unwrap_or_else(|| format!("tcp://{server}:88"));
+    let spn = env("IRONMSRPC_TEST_SPN").unwrap_or_else(|| format!("host/{server}"));
+    for package in [AuthPackage::Kerberos, AuthPackage::Negotiate] {
+        for header_signing in [true, false] {
+            let what = format!("{package:?}, header signing {header_signing}");
+            let mut credentials = Credentials::new(user.clone(), password.clone()).with_kdc_url(kdc.clone());
+            credentials.package = package;
+            let mut config = BindConfig::new(vec![epm::EPM]).with_auth_level(AuthLevel::PKT_INTEGRITY);
+            config.header_signing = header_signing;
+            let network = KdcNetworkClient::new(KdcProxyOptions::default());
+            let binder = sspi_binder_with(config, &credentials, &spn, Arc::new(network)).unwrap();
+            let rpc = RpcClient::connect_tcp(&server, epm::EPM_PORT, binder)
+                .await
+                .unwrap_or_else(|e| panic!("{what}: bind: {e}"));
+            assert_eq!(rpc.association().auth_level(), AuthLevel::PKT_INTEGRITY, "{what}");
+            // Windows accepts header signing with Kerberos: the PDU header and sec_trailer are then in the MIC.
+            assert_eq!(rpc.association().is_header_signed(), header_signing, "{what}");
+            for _ in 0..20 {
+                match epm::map_tcp_with(&rpc, epm::EPM).await {
+                    Ok(_) | Err(Error::EndpointNotFound) => {}
+                    Err(e) => panic!("{what}: ept_map: {e}"),
+                }
+            }
+            rpc.close().await.unwrap();
+        }
+    }
+}

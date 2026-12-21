@@ -310,6 +310,12 @@ async fn ntlm_privacy() {
     authenticated_round_trip(AuthPackage::Ntlm, AuthLevel::PKT_PRIVACY).await;
 }
 
+/// SPNEGO over NTLM, signed only: both sides go through `MakeSignature` / `VerifySignature`.
+#[tokio::test(flavor = "multi_thread")]
+async fn spnego_integrity() {
+    authenticated_round_trip(AuthPackage::Negotiate, AuthLevel::PKT_INTEGRITY).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn spnego_privacy() {
     authenticated_round_trip(AuthPackage::Negotiate, AuthLevel::PKT_PRIVACY).await;

@@ -316,6 +316,12 @@ impl SspiAcceptor {
 
     /// The buffers of a PDU, laid out as the client does ([MS-RPCE] 3.3.1.5.2.2): NTLM always covers the header
     /// and the trailer, SPNEGO only with header signing.
+    /// Whether a PDU at integrity level goes through `MakeSignature` / `VerifySignature` (Kerberos and SPNEGO:
+    /// an RFC 4121 MIC token) rather than `EncryptMessage` with read-only buffers, which NTLM signs unsealed.
+    fn signs_only(&self, pdu: &ProtectedPdu<'_>) -> bool {
+        !pdu.seal && self.auth_type != AuthType::WINNT
+    }
+
     fn buffers<'a>(&self, pdu: &'a mut ProtectedPdu<'_>) -> Vec<SecurityBufferRef<'a>> {
         let readonly = if pdu.sign_header {
             SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM
@@ -441,14 +447,24 @@ impl ServerSecurityProvider for SspiAcceptor {
     }
 
     fn protect(&mut self, mut pdu: ProtectedPdu<'_>) -> ServerResult<()> {
+        let signs_only = self.signs_only(&pdu);
         let mut buffers = self.buffers(&mut pdu);
-        self.context.encrypt_message(EncryptionFlags::empty(), &mut buffers)?;
+        if signs_only {
+            self.context.make_signature(0, &mut buffers, 0)?;
+        } else {
+            self.context.encrypt_message(EncryptionFlags::empty(), &mut buffers)?;
+        }
         Ok(())
     }
 
     fn unprotect(&mut self, mut pdu: ProtectedPdu<'_>) -> ServerResult<()> {
+        let signs_only = self.signs_only(&pdu);
         let mut buffers = self.buffers(&mut pdu);
-        self.context.decrypt_message(&mut buffers)?;
+        if signs_only {
+            self.context.verify_signature(&mut buffers, 0)?;
+        } else {
+            self.context.decrypt_message(&mut buffers)?;
+        }
         Ok(())
     }
 }

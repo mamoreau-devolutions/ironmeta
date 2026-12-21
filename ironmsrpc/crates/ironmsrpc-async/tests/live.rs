@@ -26,8 +26,11 @@ async fn through_gateway(
     credentials: &Credentials,
     spn: &str,
     network: Option<&dyn AsyncNetworkClient>,
+    level: AuthLevel,
+    header_signing: bool,
 ) {
-    let config = BindConfig::new(vec![epm::EPM]).with_auth_level(AuthLevel::PKT_PRIVACY);
+    let mut config = BindConfig::new(vec![epm::EPM]).with_auth_level(level);
+    config.header_signing = header_signing;
     let provider = SspiProvider::new(credentials, spn, Arc::new(KdcClient)).unwrap();
     let binder = Binder::with_security(config, Box::new(provider)).unwrap();
     let socket = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000002?token=live")
@@ -36,10 +39,13 @@ async fn through_gateway(
     let mut rpc = AsyncRpcClient::bind(socket, binder, network)
         .await
         .unwrap_or_else(|e| panic!("{:?} bind through the gateway: {e}", credentials.package));
-    assert_eq!(rpc.association().auth_level(), AuthLevel::PKT_PRIVACY);
-    match epm::map_tcp(&mut rpc, epm::EPM).await {
-        Ok(_) | Err(Error::EndpointNotFound) => {}
-        Err(e) => panic!("ept_map: {e}"),
+    assert_eq!(rpc.association().auth_level(), level);
+    assert_eq!(rpc.association().is_header_signed(), header_signing);
+    for _ in 0..10 {
+        match epm::map_tcp(&mut rpc, epm::EPM).await {
+            Ok(_) | Err(Error::EndpointNotFound) => {}
+            Err(e) => panic!("{:?} at {level:?}: ept_map: {e}", credentials.package),
+        }
     }
     rpc.close().await.unwrap();
 }
@@ -62,7 +68,7 @@ async fn live_through_a_gateway_websocket() {
 
     let mut ntlm = Credentials::new(user.clone(), password.clone());
     ntlm.package = AuthPackage::Ntlm;
-    through_gateway(gateway, &ntlm, &spn, None).await;
+    through_gateway(gateway, &ntlm, &spn, None, AuthLevel::PKT_PRIVACY, true).await;
 
     let (Some(proxy), Some(ca)) = (env("IRONMSRPC_TEST_KDC_PROXY"), env("IRONMSRPC_TEST_KDC_PROXY_CA")) else {
         return;
@@ -76,7 +82,14 @@ async fn live_through_a_gateway_websocket() {
     for package in [AuthPackage::Kerberos, AuthPackage::Negotiate] {
         let mut credentials = Credentials::new(user.clone(), password.clone()).with_kdc_url(proxy.clone());
         credentials.package = package;
-        through_gateway(gateway, &credentials, &spn, Some(&network)).await;
+        // Sealed, then signed only (RFC 4121 MIC tokens), with and without header signing.
+        for (level, header_signing) in [
+            (AuthLevel::PKT_PRIVACY, true),
+            (AuthLevel::PKT_INTEGRITY, true),
+            (AuthLevel::PKT_INTEGRITY, false),
+        ] {
+            through_gateway(gateway, &credentials, &spn, Some(&network), level, header_signing).await;
+        }
     }
 }
 

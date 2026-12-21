@@ -99,8 +99,6 @@ one. They pass without doing anything unless configured:
 - No connectionless (`ncadg_*`) PDUs: only Windows Server 2003 and earlier serve them ([MS-RPCE] 2.2.3).
 - The test server removes a verification trailer from the stub, but not the 0 to 3 bytes of alignment padding
   before it (only unmarshaling would tell them from the stub data, and NDR ignores them).
-- Packet integrity without privacy needs NTLM: sspi-rs has no Kerberos `MakeSignature`. Kerberos and SPNEGO
-  work at `PKT_PRIVACY` (the default) and `CONNECT`.
 - One security context per association (no security context multiplexing), and alter_context PDUs that add
   interfaces carry no authentication; client side only.
 - DCOM: the test server's `dcom::DcomServer` reclaims unpinged objects only when a DCOM call comes in (or on

@@ -271,13 +271,11 @@ impl SspiProvider {
         })
     }
 
-    fn check_level(&self, pdu: &ProtectedPdu<'_>) -> ConnectorResult<()> {
-        if !pdu.seal && self.auth_type != AuthType::WINNT {
-            return Err(ConnectorError::config(
-                "packet integrity without privacy is only supported with NTLM: use PKT_PRIVACY",
-            ));
-        }
-        Ok(())
+    /// Whether a PDU at integrity level goes through `MakeSignature` / `VerifySignature` (Kerberos, and SPNEGO
+    /// over it: an RFC 4121 MIC token over the `Data` buffers) rather than through `EncryptMessage` with read-only
+    /// buffers, which NTLM signs without sealing.
+    fn signs_only(&self, pdu: &ProtectedPdu<'_>) -> bool {
+        !pdu.seal && self.auth_type != AuthType::WINNT
     }
 }
 
@@ -306,16 +304,25 @@ impl SecurityProvider for SspiProvider {
     }
 
     fn protect(&mut self, mut pdu: ProtectedPdu<'_>) -> ConnectorResult<()> {
-        self.check_level(&pdu)?;
+        let signs_only = self.signs_only(&pdu);
         let mut buffers = self.buffers(&mut pdu);
-        self.context.encrypt_message(EncryptionFlags::empty(), &mut buffers)?;
+        if signs_only {
+            // sspi-rs numbers the tokens itself.
+            self.context.make_signature(0, &mut buffers, 0)?;
+        } else {
+            self.context.encrypt_message(EncryptionFlags::empty(), &mut buffers)?;
+        }
         Ok(())
     }
 
     fn unprotect(&mut self, mut pdu: ProtectedPdu<'_>) -> ConnectorResult<()> {
-        self.check_level(&pdu)?;
+        let signs_only = self.signs_only(&pdu);
         let mut buffers = self.buffers(&mut pdu);
-        self.context.decrypt_message(&mut buffers)?;
+        if signs_only {
+            self.context.verify_signature(&mut buffers, 0)?;
+        } else {
+            self.context.decrypt_message(&mut buffers)?;
+        }
         Ok(())
     }
 }

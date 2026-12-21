@@ -86,7 +86,10 @@ parses the body before it. The PDU layer stays a codec:
   `SspiProvider` implements it with sspi-rs (NTLM, Kerberos, SPNEGO, with `KdcClient` reaching the KDC over TCP
   or UDP) and the tests use a mock. The provider gets each PDU split into header, body (stub and padding),
   `sec_trailer` and token ([MS-RPCE] 3.3.1.5.2.2): NTLM always signs the header and trailer, Kerberos and SPNEGO
-  only when header signing (`PFC_SUPPORT_HEADER_SIGN`) was negotiated.
+  only when header signing (`PFC_SUPPORT_HEADER_SIGN`) was negotiated. Sealed PDUs go through `EncryptMessage`;
+  signed-only ones (`PKT_INTEGRITY`) through `EncryptMessage` with read-only buffers for NTLM, and through
+  `MakeSignature` / `VerifySignature` (an RFC 4121 MIC token over the `Data` buffers) for Kerberos and SPNEGO.
+  The test server's `SspiAcceptor` does the same.
 - `Association::request` assigns the call ID, splits the stub into fragments that fit `max_xmit_frag` (a
   multiple of 16 bytes when protected, so that only the last fragment is padded), and protects each fragment in
   place. Fragments carry sequence numbers and are sent in order.
