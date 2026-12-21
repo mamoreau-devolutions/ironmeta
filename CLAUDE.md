@@ -47,7 +47,9 @@ cargo test -p ironldap-core -p ironldap-pdu
 
   Add `Cargo.toml` and `Cargo.lock` to both commands only when you changed them.
 - Before committing `Cargo.lock`, run `git diff Cargo.lock`: it must contain only packages your change
-  added. If it holds other sessions' entries, leave `Cargo.lock` out and say so in your report.
+  added. If it also holds other sessions' entries, commit only your hunks: save them as a patch, stage it with
+  `git apply --cached`, and run `git commit` without a pathspec (a pathspec commit takes the whole working-tree
+  file). Never commit a manifest change without its lock entries: CI builds with `--locked`.
 - Never `git add -A`, `git add .`, `git commit -a`, `git stash`, `git reset`, `git checkout -- .`,
   `git restore .`, `git clean`, `git rebase`, `git commit --amend` of a commit you did not just make, or
   create branches.
@@ -60,18 +62,21 @@ cargo test -p ironldap-core -p ironldap-pdu
 
 | Project | State | Depends on |
 | --- | --- | --- |
-| `ironsql` | implemented (client, pooling, test server, fuzzing) | sspi, picky |
-| `ironsmb` | implemented (client, signing/encryption, DFS, test server) | sspi, picky |
-| `ironldap` | in progress | sspi-rs (bind) |
-| `ironmsrpc` | in progress; includes `ironmsrpc-dcom` | sspi-rs; `ironmsrpc-tokio` → ironsmb (named pipes) |
-| `ironssh` | in progress | picky, sspi-rs (GSSAPI) |
-| `ironwmi` | skeleton | `ironmsrpc-ndr`, `ironmsrpc-dcom`, `ironmsrpc-tokio`, `ironposh-winrm` |
+| `ironsql` | implemented (client, pooling, test server, proxy, web client, fuzzing) | sspi, picky |
+| `ironsmb` | implemented (client, signing/encryption, DFS, test server, proxy, web client) | sspi, picky |
+| `ironldap` | implemented (client, test server, proxy, web client, fuzzing) | sspi, picky |
+| `ironmsrpc` | implemented (client, DCOM, interface crates, test server, proxy, web client) | sspi; `ironmsrpc-tokio` → ironsmb (named pipes) |
+| `ironssh` | implemented (client, SFTP, test server, proxy, web client, fuzzing) | sspi, picky |
+| `ironwmi` | implemented (DCOM and WinRM clients, test server, proxy, web client, fuzzing) | ironmsrpc (NDR, DCOM, Tokio, proxy, server); WinRM is its own `ironwmi-wsman`, not ironposh |
 
-- In-tree crates use **sspi and picky from crates.io**, not the `sspi-rs/` and `picky-rs/` submodules (there
-  is no `[patch.crates-io]`). A change in a submodule does not reach ironsql or ironsmb until it is released
-  or a patch section is added.
-- `ironwmi` waits on ironmsrpc's NDR and DCOM layers, except `ironwmi-wmio` (MS-WMIO encoding), which has no
-  dependency on DCOM.
+- In-tree crates use **picky from crates.io**, and **sspi from the `sspi-rs/` submodule's `ironmeta` branch**
+  through `[patch.crates-io]` in the root `Cargo.toml`: a git source pinned to a rev, not a path, because CI
+  does not check out submodules. Keep that rev equal to the `sspi-rs` submodule pointer; a change in sspi-rs
+  reaches the workspace only once it is pushed and the rev is moved. A change in `picky-rs/` does not reach the
+  workspace until it is released or patched the same way.
+- Every project's proxy terminates the client's authentication and re-authenticates to the target, for
+  Devolutions Gateway's RDP-style credential injection; the gateway side lives in the `devolutions-gateway`
+  submodule.
 - A crate that depends on another project's crate needs that crate listed in `[workspace.dependencies]` in
   the other project's section: ask, or do it only if the task says so.
 
