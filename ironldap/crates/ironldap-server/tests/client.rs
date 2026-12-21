@@ -1366,6 +1366,17 @@ async fn change_notifications() {
         "{}",
         deleted.object_name
     );
+    // A bind ends the operations in progress (RFC 4511 4.2.1): no more changes.
+    watcher.rebind(admin()).await.unwrap();
+    client
+        .modify(describe(format!("CN=User1,{users}")), Vec::new())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), search.next())
+            .await
+            .is_err()
+    );
     drop(search);
     client.unbind().unwrap();
     watcher.unbind().unwrap();
@@ -2443,4 +2454,75 @@ async fn paged_cookies() {
     assert_eq!(code, ResultCode::SUCCESS);
     assert!(entries > 2, "{entries}");
     assert!(cookie.is_empty());
+}
+
+/// An exchange dropped before its final response abandons the request: more change notifications than a connection
+/// may have at once, one after the other. One that times out goes on.
+#[tokio::test]
+async fn dropped_exchanges_are_abandoned() {
+    use std::time::Duration;
+
+    use ironldap_pdu::ad::Notification;
+    use ironldap_pdu::{Control, ProtocolOp};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    for _ in 0..8 {
+        let search = SearchRequest::new(BASE, SearchScope::BaseObject, Filter::present("objectClass"));
+        let notification = vec![Control::from_value(&Notification, true).unwrap()];
+        let mut exchange = client.send(ProtocolOp::SearchRequest(search), notification).unwrap();
+        exchange.set_timeout(Some(Duration::from_millis(100)));
+        for _ in 0..2 {
+            let next = exchange.next().await;
+            assert!(matches!(next, Err(ironldap_tokio::Error::Timeout)), "{next:?}");
+        }
+    }
+    client.unbind().unwrap();
+}
+
+/// A batch that fails undoes its own changes, not those other connections made meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_rollback_keeps_other_changes() {
+    use ironldap_pdu::{AddRequest, ProtocolOp};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let batches = connect(port, admin()).await.unwrap();
+    let adds = connect(port, admin()).await.unwrap();
+    let add = |name: String| AddRequest {
+        entry: format!("CN={name},{BASE}"),
+        attributes: vec![PartialAttribute::new("objectClass", ["contact"])],
+    };
+    let failing = tokio::spawn(async move {
+        for _ in 0..100 {
+            // The last one exists already.
+            let mut requests: Vec<_> = (0..20).map(|i| add(format!("Undone{i}"))).collect();
+            requests.push(add(String::from("Undone0")));
+            let requests = requests
+                .into_iter()
+                .map(|request| (ProtocolOp::AddRequest(request), Vec::new()));
+            batches.batch(requests.collect()).await.unwrap();
+        }
+    });
+    let mut added = 0;
+    while !failing.is_finished() {
+        let request = AddRequest {
+            entry: format!("CN=Kept{added},{BASE}"),
+            attributes: vec![PartialAttribute::new("objectClass", ["contact"])],
+        };
+        adds.add(request, Vec::new()).await.unwrap();
+        added += 1;
+    }
+    failing.await.unwrap();
+    let count = async |filter: &str| {
+        let request =
+            SearchRequest::new(BASE, SearchScope::SingleLevel, Filter::parse(filter).unwrap()).with_attributes(["1.1"]);
+        let mut search = adds.search_paged(request, 500, Vec::new());
+        let mut count = 0;
+        while search.next().await.unwrap().is_some() {
+            count += 1;
+        }
+        count
+    };
+    assert_eq!(count("(cn=Kept*)").await, added);
+    assert_eq!(count("(cn=Undone*)").await, 0);
 }

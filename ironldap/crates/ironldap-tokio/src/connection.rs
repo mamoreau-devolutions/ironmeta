@@ -425,7 +425,10 @@ where
                 }
             }
             Event::Command(Some(Command::Abandon { id, message_id })) => {
-                routes.remove(&id);
+                // Answered or abandoned already: nothing to abandon.
+                if routes.remove(&id).is_none() {
+                    continue;
+                }
                 let abandon = ProtocolOp::AbandonRequest(AbandonRequest { message_id: id });
                 if let Err(e) = send(&mut stream, &mut framer, LdapMessage::new(message_id, abandon)).await {
                     break e.to_string();

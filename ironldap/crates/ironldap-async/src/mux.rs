@@ -101,9 +101,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
     }
 
     fn take_id(&mut self) -> u32 {
-        let id = self.next_id;
-        self.next_id = if id >= i32::MAX as u32 { 1 } else { id + 1 };
-        id
+        loop {
+            let id = self.next_id;
+            self.next_id = if id >= i32::MAX as u32 { 1 } else { id + 1 };
+            // After a wraparound, a long-lived request may still have the id.
+            if !self.routes.contains_key(&id) {
+                return id;
+            }
+        }
     }
 
     /// Queues `op` for the transport under a new message ID, which it returns; with `route`, the responses to it
@@ -355,5 +360,21 @@ fn disconnection_reason(message: &LdapMessage) -> String {
             )
         }
         op => format!("unsolicited {}", op.name()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After the last message id, the ids of requests still in progress are skipped.
+    #[test]
+    fn message_ids_wrap_around_open_requests() {
+        let mut mux = Mux::new(futures_util::io::Cursor::new(Vec::new()));
+        let first = mux.enqueue(ProtocolOp::UnbindRequest, Vec::new(), true).unwrap();
+        assert_eq!(first, 1);
+        mux.next_id = i32::MAX as u32;
+        assert_eq!(mux.take_id(), i32::MAX as u32);
+        assert_eq!(mux.take_id(), 2);
     }
 }

@@ -195,6 +195,10 @@ impl<F: MessageFilter> Relay<F> {
         if self.mode != Mode::StartingTls {
             return Err(ConnectorError::InvalidState("TLS is not starting"));
         }
+        // Sent in clear after the StartTLS response: it must not pass for something TLS carried.
+        if !self.server.is_empty() {
+            return Err(ConnectorError::protocol("the server sent data before TLS started"));
+        }
         self.mode = Mode::Messages;
         Ok(())
     }
@@ -260,7 +264,10 @@ impl<F: MessageFilter> Relay<F> {
                 if !self.client.is_empty() {
                     return Err(ConnectorError::protocol("the client sent data before TLS started"));
                 }
-                break;
+                // The server may still answer earlier requests, up to its StartTLS response.
+                if direction == Direction::ClientToServer || matches!(out.last(), Some(Output::StartTls { .. })) {
+                    break;
+                }
             }
         }
         Ok(out)
@@ -339,7 +346,14 @@ impl<F: MessageFilter> Relay<F> {
                 self.pending
                     .insert(id, if layered { Pending::LayeredBind } else { Pending::Bind });
             }
-            ProtocolOp::AbandonRequest(_) | ProtocolOp::UnbindRequest => {}
+            // The server answers an abandoned request no more. A bind or StartTLS cannot be abandoned (RFC 4511
+            // 4.11): what its response changes still counts.
+            ProtocolOp::AbandonRequest(abandon) => {
+                if self.pending.get(&abandon.message_id) == Some(&Pending::Other) {
+                    self.pending.remove(&abandon.message_id);
+                }
+            }
+            ProtocolOp::UnbindRequest => {}
             _ => {
                 self.pending.insert(id, Pending::Other);
             }
@@ -488,6 +502,79 @@ mod tests {
 
     fn allow_all(_: Direction, _: &LdapMessage) -> Verdict {
         Verdict::Forward
+    }
+
+    fn forwarding() -> Relay<fn(Direction, &LdapMessage) -> Verdict> {
+        Relay::new(
+            allow_all,
+            RelayOptions {
+                start_tls: StartTlsMode::Forward,
+                ..RelayOptions::default()
+            },
+        )
+    }
+
+    fn start_tls_answered(id: u32) -> Vec<u8> {
+        bytes(&LdapMessage::new(
+            id,
+            ProtocolOp::ExtendedResponse(ExtendedResponse {
+                result: LdapResult::success(),
+                response_name: Some(START_TLS_OID.to_owned()),
+                response_value: None,
+            }),
+        ))
+    }
+
+    /// The server's last answers and its StartTLS response in one read: all go through, then TLS starts.
+    #[test]
+    fn start_tls_response_behind_other_responses() {
+        let mut relay = forwarding();
+        relay.from_client(&bytes(&search(1, "DC=example,DC=com"))).unwrap();
+        let start_tls = LdapMessage::new(2, ProtocolOp::ExtendedRequest(ExtendedRequest::start_tls()));
+        relay.from_client(&bytes(&start_tls)).unwrap();
+        let mut answers = bytes(&LdapMessage::new(
+            1,
+            ProtocolOp::SearchResultDone(LdapResult::success()),
+        ));
+        answers.extend(start_tls_answered(2));
+        let out = relay.from_server(&answers).unwrap();
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(out[2], Output::StartTls { upstream: true });
+        relay.tls_started().unwrap();
+    }
+
+    /// A response injected in clear behind the StartTLS response does not come out as if TLS had carried it.
+    #[test]
+    fn clear_response_behind_the_start_tls_response() {
+        let mut relay = forwarding();
+        let start_tls = LdapMessage::new(2, ProtocolOp::ExtendedRequest(ExtendedRequest::start_tls()));
+        relay.from_client(&bytes(&start_tls)).unwrap();
+        let mut answers = start_tls_answered(2);
+        answers.extend(bytes(&LdapMessage::new(
+            3,
+            ProtocolOp::SearchResultDone(LdapResult::success()),
+        )));
+        relay.from_server(&answers).unwrap();
+        assert!(relay.tls_started().is_err());
+    }
+
+    /// An abandoned request is forgotten, since no response will end it; a bind is not.
+    #[test]
+    fn abandoned_requests_are_forgotten() {
+        let mut relay = Relay::new(allow_all, RelayOptions::default());
+        let abandon = |id: u32, message_id: u32| {
+            LdapMessage::new(
+                id,
+                ProtocolOp::AbandonRequest(ironldap_pdu::AbandonRequest { message_id }),
+            )
+        };
+        relay.from_client(&bytes(&search(1, "DC=example,DC=com"))).unwrap();
+        relay.from_client(&bytes(&abandon(2, 1))).unwrap();
+        assert!(relay.pending.is_empty());
+        let bind = LdapMessage::new(3, ProtocolOp::BindRequest(BindRequest::sasl("GSS-SPNEGO", None)));
+        relay.from_client(&bytes(&bind)).unwrap();
+        relay.from_client(&bytes(&abandon(4, 3))).unwrap();
+        assert_eq!(relay.pending.get(&3), Some(&Pending::LayeredBind));
     }
 
     #[test]

@@ -202,7 +202,7 @@ impl Client {
         let mut request = request?;
         loop {
             let response = self.bind_step(request).await?;
-            guard.server_ended = response.result.result_code != ResultCode::SASL_BIND_IN_PROGRESS;
+            guard.server_ended = bind.is_final_response(&response);
             let (returned, step) = blocking(bind, |b: &mut Bind| b.handle_response(response)).await?;
             bind = returned;
             match step? {
@@ -282,7 +282,7 @@ impl Client {
     /// Sends any request and returns its responses as they come, the final one last: for a proxy, or for an
     /// operation the client has no method for. Binds ([`Client::rebind`]), unbind, abandon ([`Client::abandon`])
     /// and StartTLS are refused, since they change the connection itself. Each response must come within the
-    /// operation timeout; a long-lived search, such as a change notification, needs none.
+    /// operation timeout; for a long-lived search, such as a change notification, see [`Exchange::set_timeout`].
     pub fn send(&self, op: ProtocolOp, controls: Vec<Control>) -> Result<Exchange> {
         let refused = match &op {
             ProtocolOp::BindRequest(_) => Some("a bind goes through Client::rebind"),
@@ -309,6 +309,7 @@ impl Client {
         }
         Ok(Exchange {
             pending: Some(self.submit(op, controls)?),
+            client: self.clone(),
         })
     }
 
@@ -612,10 +613,19 @@ impl Pending {
     }
 }
 
-/// The responses of a request sent with [`Client::send`].
+/// The responses of a request sent with [`Client::send`]. Dropped before the final one, it abandons the request.
 #[derive(Debug)]
 pub struct Exchange {
+    client: Client,
     pending: Option<Pending>,
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        if let Some(pending) = &self.pending {
+            let _ = self.client.abandon(pending.id);
+        }
+    }
 }
 
 impl Exchange {
@@ -624,13 +634,26 @@ impl Exchange {
         self.pending.as_ref().map(|p| p.id)
     }
 
-    /// The next response, the final one last; `None` after it.
+    /// How long [`Exchange::next`] waits for each response instead of the operation timeout; `None` for a request
+    /// that may stay quiet, such as a change notification search.
+    pub fn set_timeout(&mut self, timeout: Option<Duration>) {
+        if let Some(pending) = &mut self.pending {
+            pending.timeout = timeout;
+        }
+    }
+
+    /// The next response, the final one last; `None` after it. After [`Error::Timeout`] the request is still in
+    /// progress: call this again to go on waiting.
     pub async fn next(&mut self) -> Result<Option<LdapMessage>> {
         let Some(pending) = &mut self.pending else {
             return Ok(None);
         };
         let message = pending.recv().await;
-        if message.as_ref().map_or(true, |m| is_final(&m.protocol_op)) {
+        let ended = match &message {
+            Ok(message) => is_final(&message.protocol_op),
+            Err(error) => !matches!(error, Error::Timeout),
+        };
+        if ended {
             self.pending = None;
         }
         message.map(Some)

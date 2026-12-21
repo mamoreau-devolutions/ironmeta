@@ -865,6 +865,12 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
     /// Answers a client bind. Any bind makes the client anonymous and ends its security layer once answered,
     /// unless a `GSS-SPNEGO` or Sicily bind is in progress (the layer stays) or succeeds (its layer replaces it).
     async fn bind(&mut self, id: u32, request: &BindRequest) -> Result<()> {
+        // RFC 4511 4.2.1: the requests in progress complete or are abandoned before a bind. Their responses would
+        // go out under the old identity, and in clear if the bind sets up a security layer.
+        let outstanding: Vec<InFlight> = self.in_flight.drain().map(|(_, request)| request).collect();
+        for request in &outstanding {
+            self.abandon(request)?;
+        }
         self.bound = false;
         let mut next_layer = Some(None);
         let mut anonymous = false;
@@ -1156,10 +1162,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             ProtocolOp::AbandonRequest(request) => {
                 // The client expects nothing more for it ([RFC 4511] 4.11): it no longer takes room.
                 if let Some(abandoned) = self.in_flight.remove(&request.message_id) {
-                    abandoned.task.abort();
-                    if let (Some(upstream), Some(client)) = (abandoned.upstream, self.upstream.client()) {
-                        client.abandon(upstream)?;
-                    }
+                    self.abandon(&abandoned)?;
                 }
             }
             ProtocolOp::ExtendedRequest(request) if request.request_name == START_TLS_OID => {
@@ -1225,6 +1228,8 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                         return Ok(true);
                     }
                 };
+                // The client decides how long it waits: a change notification search may stay quiet for hours.
+                exchange.set_timeout(None);
                 let upstream = exchange.message_id();
                 let sender = self.responses.0.clone();
                 let serial = self.next_serial;
@@ -1254,6 +1259,15 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             }
         }
         Ok(true)
+    }
+
+    /// Stops relaying the responses to a request, and abandons it at the server.
+    fn abandon(&mut self, request: &InFlight) -> Result<()> {
+        request.task.abort();
+        if let (Some(upstream), Some(client)) = (request.upstream, self.upstream.client()) {
+            client.abandon(upstream)?;
+        }
+        Ok(())
     }
 
     /// Sends a response from the server to the client, under the client's message id.

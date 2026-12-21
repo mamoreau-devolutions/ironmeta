@@ -254,20 +254,9 @@ impl Server {
 
     /// Serves a connection; `tls` is `Some` on a TLS connection, with the client's certificate, if any.
     async fn serve_tls(&self, mut stream: Box<dyn Stream>, tls: Option<Option<Vec<u8>>>) -> io::Result<()> {
-        let mut connection = Connection {
-            tls: tls.is_some(),
-            client_certificate: tls.flatten(),
-            start_tls: false,
-            fast_bind: false,
-            server: self,
-            bound: None,
-            negotiation: None,
-            layer: None,
-            sealed: None,
-            next_layer: None,
-            raw_reply: None,
-            watches: Vec::new(),
-        };
+        let mut connection = Connection::new(self);
+        connection.tls = tls.is_some();
+        connection.client_certificate = tls.flatten();
         let mut changes = self.changes.subscribe();
         // Bytes as received, and LDAP messages once a security layer has unwrapped them.
         let mut raw = Vec::new();
@@ -415,6 +404,25 @@ fn reply(id: u32, op: ProtocolOp) -> Vec<LdapMessage> {
 
 fn outcome(result: Result<(), LdapResult>) -> LdapResult {
     result.err().unwrap_or_else(LdapResult::success)
+}
+
+impl<'a> Connection<'a> {
+    fn new(server: &'a Server) -> Self {
+        Self {
+            tls: false,
+            client_certificate: None,
+            start_tls: false,
+            fast_bind: false,
+            server,
+            bound: None,
+            negotiation: None,
+            layer: None,
+            sealed: None,
+            next_layer: None,
+            raw_reply: None,
+            watches: Vec::new(),
+        }
+    }
 }
 
 impl Connection<'_> {
@@ -1090,6 +1098,8 @@ impl Connection<'_> {
         // `GSS-SPNEGO` or Sicily bind succeeds and replaces it.
         self.bound = None;
         self.next_layer = Some(None);
+        // RFC 4511 4.2.1: the operations in progress are abandoned.
+        self.watches.clear();
         if self.fast_bind {
             // [MS-ADTS] 3.1.1.3.4.2.1: simple binds are checked and leave the connection anonymous; others are
             // refused.
@@ -1379,11 +1389,20 @@ impl Connection<'_> {
             );
             return response(result, None);
         }
-        let snapshot = self.server.read(Clone::clone);
+        // The batch runs on a copy, which replaces the directory if every request succeeds; the other connections
+        // wait meanwhile, so that neither outcome loses their changes.
+        let mut directory = self.server.directory.write().unwrap_or_else(PoisonError::into_inner);
+        let copy = Server {
+            directory: Arc::new(RwLock::new(directory.clone())),
+            ..self.server.clone()
+        };
+        let mut batch = Connection::new(&copy);
+        batch.tls = self.tls;
+        batch.bound.clone_from(&self.bound);
         let mut messages = Vec::new();
         let mut rolled_back = false;
         for request in requests {
-            let answers = self.handle(request);
+            let answers = batch.handle(request);
             let failed = answers.last().is_some_and(|last| match &last.protocol_op {
                 ProtocolOp::SearchResultDone(result)
                 | ProtocolOp::ModifyResponse(result)
@@ -1397,9 +1416,10 @@ impl Connection<'_> {
                 break;
             }
         }
-        if rolled_back {
-            self.server.with_directory(|d| *d = snapshot);
+        if !rolled_back {
+            *directory = copy.read(Clone::clone);
         }
+        drop(directory);
         if messages.len() > self.server.config.max_batch_return_messages {
             // As the lab's domain controller answers it: no messages, and nothing changed.
             let result = LdapResult::new(
@@ -2673,12 +2693,15 @@ fn view(entries: &[&Entry], vlv: &VlvRequest, sort: &SortRequest) -> (core::ops:
     (first - 1..last.max(first - 1), response)
 }
 
-/// Orders two values of an attribute: numerically when both are integers, case-insensitively otherwise.
+/// Orders two values of an attribute: integers first, numerically, then the others, case-insensitively. (Comparing
+/// an integer with another value as text would not be a total order: `9 < 10 < 1a < 9`.)
 fn compare_values(a: &[u8], b: &[u8]) -> core::cmp::Ordering {
     let integer = |v: &[u8]| core::str::from_utf8(v).ok()?.parse::<i64>().ok();
     match (integer(a), integer(b)) {
         (Some(a), Some(b)) => a.cmp(&b),
-        _ => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
+        (Some(_), None) => core::cmp::Ordering::Less,
+        (None, Some(_)) => core::cmp::Ordering::Greater,
+        (None, None) => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
     }
 }
 
@@ -2777,5 +2800,22 @@ fn root_dse(directory: &Directory) -> Entry {
     Entry {
         dn: String::new(),
         attributes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cmp::Ordering;
+
+    use super::*;
+
+    /// The order of values is total, as `sort_by` needs: integers, then the rest.
+    #[test]
+    fn values_have_a_total_order() {
+        for pair in ["9", "10", "1a", "A", "b"].windows(2) {
+            assert_eq!(compare_values(pair[0].as_bytes(), pair[1].as_bytes()), Ordering::Less);
+        }
+        assert_eq!(compare_values(b"9", b"1a"), Ordering::Less);
+        assert_eq!(compare_values(b"1a", b"9"), Ordering::Greater);
     }
 }

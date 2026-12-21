@@ -145,7 +145,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
                     "a bind request answered without a BindResponse",
                 )));
             };
-            let ended = response.result.result_code != ResultCode::SASL_BIND_IN_PROGRESS;
+            let ended = bind.is_final_response(&response);
             let step = match bind.handle_response_async(response, network).await {
                 Ok(step) => step,
                 Err(error) => {

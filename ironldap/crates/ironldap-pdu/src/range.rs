@@ -84,14 +84,19 @@ impl fmt::Display for ValueRange {
 
 impl SearchResultEntry {
     /// The values of `attribute` in this entry and their range: a ranged description (`member;range=0-1499`), or
-    /// the plain one, which holds every value (`ValueRange::from(0)`).
+    /// the plain one, which holds every value (`ValueRange::from(0)`). The ranged one wins when both are there:
+    /// the plain one is then empty.
     pub fn ranged_attribute(&self, attribute: &str) -> Option<(&PartialAttribute, ValueRange)> {
-        self.attributes.iter().find_map(|a| {
-            if a.attr_type.eq_ignore_ascii_case(attribute) {
-                return Some((a, ValueRange::from(0)));
-            }
+        let ranged = self.attributes.iter().find_map(|a| {
             let (name, range) = ValueRange::parse_description(&a.attr_type)?;
             name.eq_ignore_ascii_case(attribute).then_some((a, range))
+        });
+        ranged.or_else(|| {
+            let plain = self
+                .attributes
+                .iter()
+                .find(|a| a.attr_type.eq_ignore_ascii_case(attribute))?;
+            Some((plain, ValueRange::from(0)))
         })
     }
 }
@@ -118,6 +123,21 @@ mod tests {
         assert_eq!(ValueRange::parse_description("member;range=x-1"), None);
         assert_eq!(ValueRange::sized(2, 2).describe("member"), "member;range=2-3");
         assert_eq!(ValueRange::from(4).describe("member"), "member;range=4-*");
+    }
+
+    /// An empty `member` next to `member;range=0-1` is not "no members".
+    #[test]
+    fn ranged_wins_over_an_empty_plain_attribute() {
+        let entry = SearchResultEntry {
+            object_name: String::from("CN=Group"),
+            attributes: vec![
+                PartialAttribute::new("member", Vec::<Vec<u8>>::new()),
+                PartialAttribute::new("member;range=0-1", ["CN=a", "CN=b"]),
+            ],
+        };
+        let (attribute, range) = entry.ranged_attribute("member").unwrap();
+        assert_eq!(attribute.values.len(), 2);
+        assert_eq!(range, ValueRange { low: 0, high: Some(1) });
     }
 
     #[test]

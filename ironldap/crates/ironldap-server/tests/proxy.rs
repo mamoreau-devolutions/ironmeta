@@ -1498,3 +1498,62 @@ async fn proxy_closes_on_clear_requests_after_start_tls_and_reused_ids() {
         );
     }
 }
+
+/// A change notification search through the credential-injection proxy: it stays open past the operation timeout of
+/// the proxy's own client, and a new bind ends it (RFC 4511 4.2.1).
+#[tokio::test]
+async fn proxy_long_lived_searches() {
+    use std::time::Duration;
+
+    use ironldap_pdu::{Change, Control, ModifyOperation, ModifyRequest, PartialAttribute};
+
+    let (server, _) = start_server(None).await;
+    let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+    upstream.allow_cleartext_password = true;
+    upstream.operation_timeout = Some(Duration::from_secs(1));
+    let config = ProxyConfig::new(upstream);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let config = config.clone();
+            let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+            tokio::spawn(async move { proxy::terminate(stream, &config, Mapper::default(), forward).await });
+        }
+    });
+    let direct = common::connect(&client_config(server, TlsMode::None, None, simple()))
+        .await
+        .unwrap();
+    let change = || ModifyRequest {
+        object: ADMIN.to_owned(),
+        changes: vec![Change::new(
+            ModifyOperation::Replace,
+            PartialAttribute::new("description", ["changed"]),
+        )],
+    };
+
+    let client = common::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+        .await
+        .unwrap();
+    let request = SearchRequest::new(ADMIN, SearchScope::BaseObject, Filter::present("objectClass"));
+    let notification = Control::new(ironldap_pdu::ad::LDAP_SERVER_NOTIFICATION_OID, true, None);
+    let mut watch = client
+        .send(ProtocolOp::SearchRequest(request), vec![notification])
+        .unwrap();
+    watch.set_timeout(Some(Duration::from_secs(2)));
+    let quiet = watch.next().await;
+    assert!(matches!(quiet, Err(ironldap_tokio::Error::Timeout)), "{quiet:?}");
+    direct.modify(change(), Vec::new()).await.unwrap();
+    watch.set_timeout(Some(Duration::from_secs(30)));
+    let changed = watch.next().await.unwrap().unwrap();
+    assert!(
+        matches!(changed.protocol_op, ProtocolOp::SearchResultEntry(_)),
+        "{changed:?}"
+    );
+
+    client.rebind(gateway("token")).await.unwrap();
+    direct.modify(change(), Vec::new()).await.unwrap();
+    watch.set_timeout(Some(Duration::from_secs(1)));
+    let ended = watch.next().await;
+    assert!(matches!(ended, Err(ironldap_tokio::Error::Timeout)), "{ended:?}");
+}

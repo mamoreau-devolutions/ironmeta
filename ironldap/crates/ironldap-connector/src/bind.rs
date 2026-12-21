@@ -263,6 +263,14 @@ impl Bind {
         self.handle_response_with(response, Some(network)).await
     }
 
+    /// Whether `response`, not yet given to [`Bind::handle_response`], ends the bind at the server, and with it the
+    /// security layer in effect: not `saslBindInProgress`, nor the success that carries a Sicily challenge.
+    pub fn is_final_response(&self, response: &BindResponse) -> bool {
+        let code = response.result.result_code;
+        let challenge = matches!(&self.method, Method::Sicily { responded: false, .. }) && code == ResultCode::SUCCESS;
+        code != ResultCode::SASL_BIND_IN_PROGRESS && !challenge
+    }
+
     async fn handle_response_with(
         &mut self,
         response: BindResponse,
@@ -570,5 +578,23 @@ mod tests {
             .handle_response(response(ResultCode::STRONGER_AUTH_REQUIRED, None))
             .unwrap_err();
         assert_eq!(error.result_code(), Some(ResultCode::STRONGER_AUTH_REQUIRED));
+    }
+
+    /// The success that carries a Sicily challenge does not end the bind, nor the security layer in effect.
+    #[test]
+    fn a_sicily_challenge_is_not_the_end() {
+        let answer = |code: ResultCode| BindResponse {
+            result: LdapResult::new(code, ""),
+            server_sasl_creds: None,
+        };
+        let credentials = Credentials::new("EXAMPLE\\user", "password").with_package(SspiPackage::Ntlm);
+        let network = Arc::new(KdcClient);
+        let mut sicily = Bind::sicily(&credentials, "server", &SaslOptions::default(), network).unwrap();
+        sicily.start().unwrap();
+        assert!(!sicily.is_final_response(&answer(ResultCode::SUCCESS)));
+        assert!(sicily.is_final_response(&answer(ResultCode::INVALID_CREDENTIALS)));
+        let anonymous = Bind::anonymous();
+        assert!(anonymous.is_final_response(&answer(ResultCode::SUCCESS)));
+        assert!(!anonymous.is_final_response(&answer(ResultCode::SASL_BIND_IN_PROGRESS)));
     }
 }
