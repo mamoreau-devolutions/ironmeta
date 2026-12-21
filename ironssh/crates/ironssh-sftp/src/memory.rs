@@ -805,4 +805,124 @@ mod tests {
         fs.mkdir("/empty", &FileAttributes::default()).unwrap();
         fs.rename("/dir", "/empty", true).unwrap();
     }
+
+    fn open_handle(server: &mut SftpServer<MemoryFs>, path: &str, flags: OpenFlags) -> Vec<u8> {
+        let open = Request::Open {
+            path: path.to_owned(),
+            flags,
+            attrs: FileAttributes::default(),
+        };
+        match call(server, open) {
+            Response::Handle(handle) => handle,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Round 2 bug: `limits@openssh.com` announced no handle limit (0) while one is enforced.
+    #[test]
+    fn limits_announce_the_handle_limit() {
+        use crate::extensions::{ExtendedRequest, Limits};
+
+        let mut server = SftpServer::new(MemoryFs::new()).with_max_handles(3);
+        let init = Hello {
+            version: 3,
+            extensions: Vec::new(),
+        };
+        server.receive(&init.encode_packet(packet_type::INIT).unwrap()).unwrap();
+        server.poll_reply().unwrap();
+        let Response::ExtendedReply(data) = call(&mut server, ExtendedRequest::Limits.to_request().unwrap()) else {
+            panic!("no limits");
+        };
+        assert_eq!(Limits::decode(&data).unwrap().max_open_handles, 3);
+    }
+
+    /// Round 2 bug: a known request that does not decode (here a truncated OPEN) got
+    /// `SSH_FX_OP_UNSUPPORTED`, as if the server did not know it; it is `SSH_FX_BAD_MESSAGE`.
+    #[test]
+    fn a_malformed_known_request_is_a_bad_message() {
+        let mut server = server();
+        // length 9: OPEN, id 7, then a path length promising more bytes than there are.
+        server
+            .receive(&[0, 0, 0, 9, packet_type::OPEN, 0, 0, 0, 7, 0, 0, 0, 9])
+            .unwrap();
+        let reply = server.poll_reply().unwrap();
+        let (id, response) = Response::decode_packet(&reply[4..]).unwrap();
+        assert_eq!(id, 7);
+        assert_eq!(code(&response), StatusCode::BAD_MESSAGE);
+        // An unknown type is still unsupported.
+        server.receive(&[0, 0, 0, 5, 150, 0, 0, 0, 8]).unwrap();
+        let reply = server.poll_reply().unwrap();
+        assert_eq!(
+            code(&Response::decode_packet(&reply[4..]).unwrap().1),
+            StatusCode::OP_UNSUPPORTED
+        );
+    }
+
+    /// Round 2 bug: `lsetstat@openssh.com` followed a final link, so `lsetstat(link, size 0)` truncated the
+    /// file the link points to.
+    #[test]
+    fn lsetstat_does_not_follow_links() {
+        use crate::extensions::ExtendedRequest;
+
+        let mut server = server();
+        let handle = open_handle(&mut server, "/target", OpenFlags::WRITE | OpenFlags::CREATE);
+        let write = Request::Write {
+            handle,
+            offset: 0,
+            data: b"contents".to_vec(),
+        };
+        assert_eq!(code(&call(&mut server, write)), StatusCode::OK);
+        let symlink = Request::Symlink {
+            link: "/link".to_owned(),
+            target: "/target".to_owned(),
+        };
+        assert_eq!(code(&call(&mut server, symlink)), StatusCode::OK);
+        let lsetstat = ExtendedRequest::Lsetstat {
+            path: "/link".to_owned(),
+            attrs: FileAttributes {
+                size: Some(0),
+                ..FileAttributes::default()
+            },
+        };
+        call(&mut server, lsetstat.to_request().unwrap());
+        let Response::Attrs(attrs) = call(
+            &mut server,
+            Request::Stat {
+                path: "/target".to_owned(),
+            },
+        ) else {
+            panic!("no attributes");
+        };
+        assert_eq!(attrs.size, Some(8));
+    }
+
+    /// Round 2 bug: `copy-data` "to the end" between two handles on one file, to its end, grew the source as
+    /// fast as it read it and never ended (until the capacity ran out). It now copies the file as it was.
+    #[test]
+    fn copy_data_to_the_end_ends() {
+        use crate::extensions::ExtendedRequest;
+
+        let mut server = server();
+        let flags = OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE;
+        let source = open_handle(&mut server, "/f", flags);
+        let write = Request::Write {
+            handle: source.clone(),
+            offset: 0,
+            data: vec![1; 100_000],
+        };
+        assert_eq!(code(&call(&mut server, write)), StatusCode::OK);
+        let target = open_handle(&mut server, "/f", flags);
+        let copy = ExtendedRequest::CopyData {
+            from: source,
+            from_offset: 0,
+            length: 0,
+            to: target,
+            to_offset: 100_000,
+        };
+        assert_eq!(code(&call(&mut server, copy.to_request().unwrap())), StatusCode::OK);
+        let Response::Attrs(attrs) = call(&mut server, Request::Stat { path: "/f".to_owned() }) else {
+            panic!("no attributes");
+        };
+        assert_eq!(attrs.size, Some(200_000));
+    }
 }

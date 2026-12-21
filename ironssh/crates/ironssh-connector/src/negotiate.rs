@@ -100,7 +100,7 @@ pub(crate) fn negotiate(client: &KexInit, server: &KexInit) -> ConnectorResult<N
     })
 }
 
-/// Whether the server's guessed key exchange packet (`first_kex_packet_follows`) used the wrong algorithms and
+/// Whether the sender's guessed key exchange packet (`first_kex_packet_follows`) used the wrong algorithms and
 /// must be ignored ([RFC 4253] section 7).
 ///
 /// [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253#section-7

@@ -865,3 +865,89 @@ fn channel_requests_need_a_confirmed_open_channel() {
     server.close(opened).expect("close");
     assert!(server.exit_status(opened, 0).is_err(), "already closed");
 }
+
+/// Round 2 bug: a client that sets `first_kex_packet_follows` was disconnected, while RFC 4253 section 7
+/// says a wrong guess is ignored (and a right one used). The wrongly guessed packet is now skipped.
+#[test]
+fn a_wrongly_guessed_kex_packet_is_ignored() {
+    let algorithms = ironssh_connector::Algorithms::default();
+    let list = |names: &[&str]| names.iter().copied().collect::<ironssh_pdu::NameList>();
+    let owned = |names: &[String]| names.iter().map(String::as_str).collect::<ironssh_pdu::NameList>();
+    // First choice unknown to the server: the server negotiates curve25519, so the guess is wrong.
+    let kexinit = ironssh_pdu::KexInit {
+        cookie: [7; 16],
+        kex_algorithms: list(&["guess@example.com", "curve25519-sha256"]),
+        server_host_key_algorithms: list(&["ssh-ed25519"]),
+        encryption_algorithms_client_to_server: owned(&algorithms.ciphers),
+        encryption_algorithms_server_to_client: owned(&algorithms.ciphers),
+        mac_algorithms_client_to_server: owned(&algorithms.macs),
+        mac_algorithms_server_to_client: owned(&algorithms.macs),
+        compression_algorithms_client_to_server: list(&["none"]),
+        compression_algorithms_server_to_client: list(&["none"]),
+        languages_client_to_server: ironssh_pdu::NameList::new(),
+        languages_server_to_client: ironssh_pdu::NameList::new(),
+        first_kex_packet_follows: true,
+        reserved: 0,
+    };
+    let kexinit = ironssh_pdu::encode_vec(&ironssh_pdu::Message::KexInit(kexinit)).expect("encode");
+    let guessed = plain_packet(&[30, 0xde, 0xad]);
+    let mut input = b"SSH-2.0-guesser\r\n".to_vec();
+    input.extend(plain_packet(&kexinit));
+    input.extend(&guessed);
+    let mut server = ServerConnector::new(ServerConfig::new(ed25519())).expect("test harness");
+    server.receive(&input).expect("the wrong guess is ignored");
+    // The next key exchange packet is read for real: this one does not decode.
+    assert!(server.receive(&guessed).is_err());
+}
+
+/// Round 2 bug: the client answered a channel request (want reply) with CHANNEL_FAILURE after it had sent
+/// its CLOSE, though nothing may follow a CLOSE on the channel (RFC 4254 section 5.3).
+#[test]
+fn nothing_follows_the_clients_close() {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let mut client = ClientConnector::new(config).expect("test harness");
+    pump(&mut client, &mut server);
+    let channel = client.open_session().expect("open");
+    pump(&mut client, &mut server);
+    client.close_channel(channel).expect("close");
+    drop(client.take_output());
+    // Before the server sees the CLOSE, it sends a request that wants a reply.
+    server
+        .send_channel_request(
+            ChannelId(0),
+            ironssh_pdu::ChannelRequestKind::Other {
+                name: "keepalive@openssh.com".to_owned(),
+                data: Vec::new(),
+            },
+            true,
+        )
+        .expect("request");
+    client.receive(&server.take_output()).expect("client");
+    assert!(client.take_output().is_empty(), "no reply after our CLOSE");
+}
+
+/// Round 2 bug: the server answered a channel request (want reply) after it had sent its CLOSE.
+#[test]
+fn nothing_follows_the_servers_close() {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let mut client = ClientConnector::new(config).expect("test harness");
+    pump(&mut client, &mut server);
+    let channel = client.open_session().expect("open");
+    pump(&mut client, &mut server);
+    server.close(ChannelId(0)).expect("close");
+    drop(server.take_output());
+    // Before the client sees the CLOSE, it asks for a shell.
+    client
+        .channel_request(channel, ironssh_pdu::ChannelRequestKind::Shell, true)
+        .expect("request");
+    server.receive(&client.take_output()).expect("server");
+    assert!(server.take_output().is_empty(), "no reply after our CLOSE");
+}

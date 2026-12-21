@@ -951,6 +951,10 @@ impl<F: ProxyFilter> Relay<F> {
                 Err(_) => return Ok(SftpVerdict::Malformed),
             };
             if !sftp.init_seen {
+                // Only `SSH_FXP_INIT` goes by uninspected: any other first packet would slip past the policy.
+                if packet.first() != Some(&ironssh_sftp::packet_type::INIT) {
+                    return Ok(SftpVerdict::Malformed);
+                }
                 sftp.init_seen = true;
                 forward.extend(framed(&packet));
                 continue;

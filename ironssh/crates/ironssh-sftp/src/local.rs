@@ -340,6 +340,10 @@ impl FileSystem for LocalFs {
     }
 
     fn rmdir(&mut self, path: &str) -> SftpResult<()> {
+        // The served root stays, even empty: without it every later request would fail.
+        if virtual_components(path)?.is_empty() {
+            return Err(StatusCode::FAILURE);
+        }
         fs::remove_dir(self.resolve(path)?).map_err(|e| status(&e))
     }
 
@@ -496,5 +500,21 @@ mod tests {
         assert_eq!(local.readlink("/relative").expect("readlink"), "inner");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// Round 2 bug: `rmdir /` removed the served root once it was empty, and every request failed after.
+    #[test]
+    fn the_root_cannot_be_removed() {
+        use crate::server::FileSystem as _;
+
+        let dir = scratch("rmdir-root");
+        let mut local = LocalFs::new(&dir).expect("root");
+        for root in ["/", ".", "/sub/.."] {
+            assert_eq!(local.rmdir(root), Err(StatusCode::FAILURE), "{root}");
+        }
+        assert!(dir.is_dir());
+        local.mkdir("/sub", &FileAttributes::default()).expect("mkdir");
+        local.rmdir("/sub").expect("rmdir");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

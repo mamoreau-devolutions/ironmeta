@@ -1347,7 +1347,8 @@ impl ClientConnector {
 
     fn handle_channel_request(&mut self, request: ChannelRequest) -> ConnectorResult<()> {
         let id = request.recipient_channel;
-        let remote_id = self.open_channel_mut(id)?.remote_id;
+        let open = self.open_channel_mut(id)?;
+        let (remote_id, close_sent) = (open.remote_id, open.close_sent);
         let channel = ChannelId(id);
         match request.request {
             ChannelRequestKind::ExitStatus { exit_status } => {
@@ -1371,7 +1372,8 @@ impl ClientConnector {
             }
             _ => {}
         }
-        if request.want_reply {
+        // Nothing more goes out on a channel once our CLOSE did (RFC 4254 section 5.3).
+        if request.want_reply && !close_sent {
             self.send(&Message::ChannelFailure(ChannelFailure {
                 recipient_channel: remote_id,
             }))?;

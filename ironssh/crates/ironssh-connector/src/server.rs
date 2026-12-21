@@ -385,6 +385,8 @@ pub struct ServerConnector {
     strict_kex: bool,
     /// The sequence number of the client's last `SSH_MSG_KEXINIT` (strict key exchange: 0 the first time).
     peer_kexinit_seq: u32,
+    /// The client's guessed key exchange packet is next and must be ignored (its guess was wrong).
+    skip_guessed_packet: bool,
     initial_kex_done: bool,
     session_id: Option<Vec<u8>>,
     /// Non-key-exchange payloads written during a key exchange.
@@ -450,6 +452,7 @@ impl ServerConnector {
             kex: Kex::Idle,
             strict_kex: false,
             peer_kexinit_seq: 0,
+            skip_guessed_packet: false,
             initial_kex_done: false,
             session_id: None,
             deferred: Vec::new(),
@@ -867,6 +870,7 @@ impl ServerConnector {
                 self.peer_kexinit_seq = seq;
                 self.handle_kex(message, payload)
             }
+            Message::KexMethod(_) if core::mem::take(&mut self.skip_guessed_packet) => Ok(()),
             Message::KexMethod(_) | Message::NewKeys => self.handle_kex(message, payload),
             Message::Disconnect(m) => Err(ConnectorError::Disconnected {
                 reason: m.reason_code,
@@ -1138,7 +1142,8 @@ impl ServerConnector {
             }
             Message::ChannelRequest(request) => {
                 let id = request.recipient_channel;
-                let remote_id = self.channel_mut(id)?.remote_id;
+                let open = self.channel_mut(id)?;
+                let (remote_id, close_sent) = (open.remote_id, open.close_sent);
                 let accepted = match request.request {
                     ChannelRequestKind::Exec { command } => {
                         self.events.push_back(ServerEvent::Exec {
@@ -1194,7 +1199,8 @@ impl ServerConnector {
                     }
                     _ => false,
                 };
-                if request.want_reply {
+                // Nothing more goes out on a channel once our CLOSE did (RFC 4254 section 5.3).
+                if request.want_reply && !close_sent {
                     if accepted {
                         self.send(&Message::ChannelSuccess(ChannelSuccess {
                             recipient_channel: remote_id,
@@ -1260,12 +1266,10 @@ impl ServerConnector {
                 let Message::KexInit(server) = Message::decode_payload(&ours)? else {
                     unreachable!("our own KEXINIT");
                 };
-                if client.first_kex_packet_follows {
-                    return Err(ConnectorError::protocol(
-                        "guessed key exchange packets are not supported",
-                    ));
-                }
                 let negotiated = negotiate(&client, &server)?;
+                // A guessed first key exchange packet (RFC 4253 section 7) is used when the guess was right
+                // and ignored when it was wrong.
+                self.skip_guessed_packet = crate::negotiate::wrong_guess(&client, &negotiated);
                 if !self.initial_kex_done {
                     self.strict_kex = client.kex_algorithms.contains(KEX_STRICT_C);
                     // Strict key exchange: the client's KEXINIT must be its very first packet.

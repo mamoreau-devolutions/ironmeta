@@ -410,6 +410,58 @@ async fn a_read_only_policy_through_the_proxy() {
     assert!(!log.sftp.iter().any(|r| r.contains("secret")), "{:?}", log.sftp);
 }
 
+/// Round 2 bug: the proxy passed the first packet of an SFTP stream on uninspected, whatever its type, so a
+/// REMOVE sent in place of INIT slipped past a read-only policy (to a server that does not insist on INIT,
+/// like this one). Anything but INIT first now closes the channel.
+#[tokio::test]
+async fn the_proxy_inspects_a_first_packet_that_is_not_init() {
+    use ironssh_tokio::proxy::{Allow, ProxyPolicy, SftpPolicy};
+
+    let handler: common::SubsystemHandler = Box::new(|name, stream| {
+        if name != "sftp" {
+            return false;
+        }
+        let mut fs = MemoryFs::new();
+        fs.insert_file("/keep.txt", b"kept".to_vec()).expect("file");
+        // Initialized up front: this server takes requests without an INIT.
+        let mut server = SftpServer::new(fs);
+        let init = Hello {
+            version: 3,
+            extensions: Vec::new(),
+        };
+        server
+            .receive(&init.encode_packet(packet_type::INIT).expect("init"))
+            .expect("init");
+        let _ = server.poll_reply();
+        tokio::spawn(serve(stream, server));
+        true
+    });
+    let policy = ProxyPolicy::deny_all()
+        .with_sessions(true)
+        .with_subsystems(Allow::only(["sftp"]))
+        .with_sftp(SftpPolicy::allow_all().read_only());
+    let mut config = ironssh_tokio::Config::new(
+        ironssh_tokio::Credentials::password("alice", "proxy-pass"),
+        ironssh_tokio::HostKeyPolicy::AcceptAny,
+    );
+    config.auth_methods = vec![ironssh_tokio::AuthMethodKind::Password];
+    let (client, log) = common::connect_through_proxy_with_policy(config, Some(handler), policy).await;
+    let client = client.expect("login through the proxy");
+    let mut channel = client.open_session().await.expect("session");
+    channel.subsystem("sftp").await.expect("subsystem");
+    let remove = ironssh_sftp::Request::Remove {
+        path: "/keep.txt".to_owned(),
+    };
+    channel
+        .write(&remove.encode_packet(1).expect("remove"))
+        .await
+        .expect("write");
+    // The proxy closes the channel; nothing is answered.
+    let output = channel.collect().await.expect("closed");
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    assert!(!log.lock().expect("log").sftp.iter().any(|r| r.contains("remove")));
+}
+
 /// With every extension it serves announced, the server answers OpenSSH's extensions: a hard link,
 /// `copy-data` (whole file, a range within one file, and the refusals), `statvfs` / `fstatvfs` and
 /// `home-directory`.
@@ -507,4 +559,59 @@ async fn a_local_directory() {
     drop(client);
     task.await.expect("server");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Round 2 bug: a server answering READ with empty DATA (not EOF) made `read_to_end` ask again at the same
+/// offset forever; it is now an error.
+#[tokio::test]
+async fn an_empty_data_reply_is_an_error() {
+    use ironssh_sftp::{Request, Response};
+
+    let (client_end, mut server_end) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        let mut reader = PacketReader::new();
+        let mut buf = vec![0u8; 4096];
+        let mut initialized = false;
+        loop {
+            let Ok(n) = server_end.read(&mut buf).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            reader.push(&buf[..n]);
+            while let Some(packet) = reader.next_packet().unwrap() {
+                let reply = if initialized {
+                    let (id, request) = Request::decode_packet(&packet).unwrap();
+                    let response = match request {
+                        Request::Open { .. } => Response::Handle(b"h".to_vec()),
+                        Request::Read { .. } => Response::Data(Vec::new()),
+                        _ => Response::Status {
+                            code: StatusCode::OK,
+                            message: String::new(),
+                            language_tag: String::new(),
+                        },
+                    };
+                    response.encode_packet(id).unwrap()
+                } else {
+                    initialized = true;
+                    let version = Hello {
+                        version: 3,
+                        extensions: Vec::new(),
+                    };
+                    version.encode_packet(packet_type::VERSION).unwrap()
+                };
+                if server_end.write_all(&reply).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let client = SftpClient::start_on(client_end).await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), client.read_file("/f"))
+        .await
+        .expect("read_file must not loop forever");
+    assert!(result.is_err(), "{result:?}");
+    drop(client);
+    server.await.unwrap();
 }

@@ -57,6 +57,18 @@ pub trait FileSystem {
     /// Attributes, not following a final symbolic link.
     fn lstat(&mut self, path: &str) -> SftpResult<FileAttributes>;
     fn setstat(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()>;
+    /// `lsetstat@openssh.com`: like [`setstat`](Self::setstat) but not following a final symbolic link. By
+    /// default a link is refused with `SSH_FX_OP_UNSUPPORTED` (its own attributes cannot be set portably),
+    /// and anything else goes to `setstat`.
+    fn lsetstat(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()> {
+        const S_IFMT: u32 = 0o170_000;
+        const S_IFLNK: u32 = 0o120_000;
+        let current = self.lstat(path)?;
+        if current.permissions.is_some_and(|mode| mode & S_IFMT == S_IFLNK) {
+            return Err(StatusCode::OP_UNSUPPORTED);
+        }
+        self.setstat(path, attrs)
+    }
     fn remove(&mut self, path: &str) -> SftpResult<()>;
     fn mkdir(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()>;
     fn rmdir(&mut self, path: &str) -> SftpResult<()>;
@@ -278,11 +290,20 @@ impl<F: FileSystem> SftpServer<F> {
             }
             let (id, request) = match Request::decode_packet(&packet) {
                 Ok(decoded) => decoded,
-                // An unknown packet type still has an id to answer.
+                // A request that does not decode still has an id to answer: `SSH_FX_BAD_MESSAGE` for a known
+                // type, `SSH_FX_OP_UNSUPPORTED` for an unknown one.
                 Err(error) => match packet.get(1..5) {
                     Some(&[a, b, c, d]) if packet.first().is_some_and(|kind| *kind >= packet_type::OPEN) => {
                         let id = u32::from_be_bytes([a, b, c, d]);
-                        self.queue(status(StatusCode::OP_UNSUPPORTED).encode_packet(id))?;
+                        let known = packet.first().is_some_and(|kind| {
+                            (packet_type::OPEN..=packet_type::SYMLINK).contains(kind) || *kind == packet_type::EXTENDED
+                        });
+                        let code = if known {
+                            StatusCode::BAD_MESSAGE
+                        } else {
+                            StatusCode::OP_UNSUPPORTED
+                        };
+                        self.queue(status(code).encode_packet(id))?;
                         continue;
                     }
                     _ => return Err(error),
@@ -392,7 +413,7 @@ impl<F: FileSystem> SftpServer<F> {
                 Some(file) => done(self.fs.fsync(file)),
                 None => status(StatusCode::FAILURE),
             },
-            ExtendedRequest::Lsetstat { path, attrs } => done(self.fs.setstat(&path, &attrs)),
+            ExtendedRequest::Lsetstat { path, attrs } => done(self.fs.lsetstat(&path, &attrs)),
             ExtendedRequest::ExpandPath { path } => one_name(self.fs.realpath(&path)),
             ExtendedRequest::Statvfs { path } => match self.fs.statvfs(&path) {
                 Ok(stats) => Response::ExtendedReply(stats.encode()),
@@ -418,7 +439,7 @@ impl<F: FileSystem> SftpServer<F> {
                     max_packet_length: MAX_PACKET_LEN as u64,
                     max_read_length: u64::from(MAX_READ_LEN),
                     max_write_length: u64::from(MAX_READ_LEN),
-                    max_open_handles: 0,
+                    max_open_handles: self.max_handles as u64,
                 }
                 .encode(),
             ),
@@ -443,18 +464,24 @@ impl<F: FileSystem> SftpServer<F> {
                 return Err(StatusCode::FAILURE);
             }
         }
+        // "To the end" is the end as it is now: with two handles on one file, copying past its end would
+        // otherwise grow the source as fast as it is read, without end.
+        let to_end = length == 0;
+        let length = if to_end {
+            let source = file_of(&mut self.handles, from).ok_or(StatusCode::FAILURE)?;
+            let size = self.fs.fstat(source)?.size.ok_or(StatusCode::FAILURE)?;
+            size.saturating_sub(from_offset)
+        } else {
+            length
+        };
         let mut copied = 0u64;
-        while length == 0 || copied < length {
-            let want = if length == 0 {
-                COPY_CHUNK
-            } else {
-                u32::try_from(length - copied).unwrap_or(COPY_CHUNK).min(COPY_CHUNK)
-            };
+        while copied < length {
+            let want = u32::try_from(length - copied).unwrap_or(COPY_CHUNK).min(COPY_CHUNK);
             let source = file_of(&mut self.handles, from).ok_or(StatusCode::FAILURE)?;
             let data = self.fs.read(source, from_offset.saturating_add(copied), want)?;
             if data.is_empty() {
                 // The source ended: fine for "to the end", short otherwise.
-                return if length == 0 { Ok(()) } else { Err(StatusCode::EOF) };
+                return if to_end { Ok(()) } else { Err(StatusCode::EOF) };
             }
             let target = file_of(&mut self.handles, to).ok_or(StatusCode::FAILURE)?;
             self.fs.write(target, to_offset.saturating_add(copied), &data)?;

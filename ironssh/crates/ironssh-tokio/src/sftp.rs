@@ -421,6 +421,10 @@ impl SftpFile {
             if got > len {
                 return Err(protocol_error("a read returned more than asked"));
             }
+            // Asking again at the same offset would loop forever.
+            if got == 0 {
+                return Err(protocol_error("a read returned no data and no EOF"));
+            }
             data.extend_from_slice(&chunk);
             if got < len {
                 in_flight.push_front(read(offset + u64::from(got), len - got));
