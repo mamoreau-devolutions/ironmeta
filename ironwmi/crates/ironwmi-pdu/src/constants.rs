@@ -164,6 +164,8 @@ pub const IID_IWBEM_OBJECT_SINK: Uuid = Uuid::new(
 pub const OPNUM_INDICATE: u16 = 3;
 /// `IWbemObjectSink::SetStatus`.
 pub const OPNUM_SET_STATUS: u16 = 4;
+/// `IWbemServices::QueryObjectSink`: a sink of the server, whose objects it raises as events.
+pub const OPNUM_QUERY_OBJECT_SINK: u16 = 5;
 /// `IWbemServices::CancelAsyncCall`.
 pub const OPNUM_CANCEL_ASYNC_CALL: u16 = 4;
 /// `IWbemServices::GetObjectAsync`.

@@ -62,8 +62,10 @@ to the client (`WBEM_REFRESH_TYPE_NON_HIPERF`). The asynchronous forms of the ca
 (`Indicate` in batches of 16, then `SetStatus`), calling it back without authentication at the resolver
 address and port its OBJREF names; `ExecNotificationQueryAsync` delivers events until `CancelAsyncCall`. `IEnumWbemClassObject::NextAsync`
 delivers the next page to the sink (`WBEM_S_FALSE` when the enumeration ends first; an event enumerator waits
-for the count). The
-login object records `IWbemLoginClientID::SetClientInfo` (`WmiDcomServer::client_infos`) and answers
+for the count). `QueryObjectSink`
+returns a sink whose indicated instances are raised as events of the namespace. The login object answers
+`EstablishPosition` (`LocaleVersion` 1), `RequestChallenge` and `WBEMLogin` (`WBEM_E_NOT_SUPPORTED`) as the
+spec says, records `IWbemLoginClientID::SetClientInfo` (`WmiDcomServer::client_infos`) and answers
 `IWbemLoginHelper::SetEvent`; `WbemBackupRestore` keeps backups in memory by file name (`backups`), restores
 them (only with `WBEM_FLAG_BACKUP_RESTORE_FORCE_SHUTDOWN`; the `IWbemServices` of earlier logins then fault
 with `WBEM_E_INVALID_NAMESPACE`), and pauses (`is_paused`; a second `Pause` or `Resume` is

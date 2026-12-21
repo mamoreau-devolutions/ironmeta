@@ -86,6 +86,8 @@ pub enum WmiCall {
     ReconnectRefresher {
         targets: Vec<RefreshTarget>,
     },
+    /// `IWbemServices::QueryObjectSink`: a sink of the server, through which the client raises events.
+    QueryObjectSink,
     /// `IWbemBackupRestore::Backup`: the CIM database to `file` on the server.
     Backup {
         file: String,
@@ -167,6 +169,7 @@ impl WmiCall {
         // Each async form is the opnum after its synchronous one, with the same leading parameters.
         Ok(match opnum {
             3 => Self::OpenNamespace { namespace: text()? },
+            5 => Self::QueryObjectSink,
             6 | 7 => Self::GetObject { path: text()? },
             8 | 9 => Self::PutClass {
                 class: object_class(&mut d),
@@ -228,6 +231,7 @@ impl WmiCall {
             }
             Self::Login { .. }
             | Self::OpenNamespace { .. }
+            | Self::QueryObjectSink
             | Self::Backup { .. }
             | Self::Restore { .. }
             | Self::PauseServer { .. }
@@ -299,6 +303,7 @@ impl WmiCall {
             | Self::PutInstance { .. }
             | Self::DeleteInstance { .. }
             | Self::ExecMethod { .. }
+            | Self::QueryObjectSink
             | Self::Backup { .. }
             | Self::Restore { .. }
             | Self::PauseServer { .. } => false,
@@ -415,6 +420,10 @@ mod tests {
                 .unwrap()
                 .is_read_only()
         );
+        let sink = crate::query_object_sink_request(&this).unwrap();
+        let call = WmiCall::decode(IID_IWBEM_SERVICES, crate::OPNUM_QUERY_OBJECT_SINK, &sink).unwrap();
+        assert_eq!(call, WmiCall::QueryObjectSink);
+        assert!(!call.is_read_only(), "it raises events");
         let pause = crate::pause_resume_request(&this).unwrap();
         assert_eq!(
             WmiCall::decode(IID_IWBEM_BACKUP_RESTORE_EX, OPNUM_PAUSE, &pause).unwrap(),

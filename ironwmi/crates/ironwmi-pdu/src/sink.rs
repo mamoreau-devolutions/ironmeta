@@ -173,6 +173,18 @@ pub fn next_async_request(orpc_this: &OrpcThis, count: u32, sink: &ObjRef) -> En
     })
 }
 
+/// The stub of `IWbemServices::QueryObjectSink` ([MS-WMI] 3.1.4.3.3): the server's `IWbemObjectSink` for the
+/// namespace, to which a client indicates event objects. The response is an [`crate::InterfaceResponse`].
+///
+/// [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
+pub fn query_object_sink_request(orpc_this: &OrpcThis) -> EncodeResult<Vec<u8>> {
+    orpc_request(orpc_this, |e| {
+        // lFlags: must be 0.
+        e.write_i32(0);
+        Ok(())
+    })
+}
+
 /// The sink parameter of a `*Async` request or of `CancelAsyncCall`, read after the other parameters.
 pub fn read_sink(d: &mut NdrDecoder<'_>) -> DecodeResult<ObjRef> {
     let pointer: Option<MInterfacePointer> = d.read_value()?;

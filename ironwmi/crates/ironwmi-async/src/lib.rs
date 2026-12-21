@@ -6,7 +6,7 @@ mod error;
 mod refresher;
 
 pub use backup::WmiBackupRestore;
-pub use client::{EventSubscription, PendingCall, QueryResults, WmiClient};
+pub use client::{EventSubscription, ObjectSink, PendingCall, QueryResults, WmiClient};
 pub use error::{Error, Result};
 pub use ironmsrpc_async::dcom::{Connect, DcomClient, JmuxConnect, MakeBinder};
 pub use refresher::Refresher;

@@ -10,7 +10,7 @@ mod refresher;
 pub use backup::WmiBackupRestore;
 #[cfg(feature = "async-calls")]
 pub use callback::{AsyncOperation, SinkEvent};
-pub use client::{EventSubscription, PendingCall, QueryResults, WmiClient};
+pub use client::{EventSubscription, ObjectSink, PendingCall, QueryResults, WmiClient};
 pub use error::{Error, Result};
 pub use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
 pub use ironmsrpc_tokio::dcom::DcomClient;

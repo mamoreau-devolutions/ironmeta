@@ -701,3 +701,64 @@ async fn set_client_info<C: Connect>(level1: &ComObject<C>, stub: Vec<u8>) -> Re
     }
     Ok(ironwmi_pdu::decode_status(&response?).map_err(ironwmi_connector::Error::from)?)
 }
+
+impl<C: Connect> WmiClient<C> {
+    /// `IWbemServices::QueryObjectSink`: the server's `IWbemObjectSink` for the namespace. The objects
+    /// indicated to it become events of the namespace (Windows: for an event provider, with write access).
+    pub async fn query_object_sink(&self) -> Result<ObjectSink<C>> {
+        let stub = ironwmi_pdu::query_object_sink_request(&orpc_this()?).map_err(ironwmi_connector::Error::from)?;
+        let response = self.services.call(ironwmi_pdu::OPNUM_QUERY_OBJECT_SINK, &stub).await?;
+        let response = ironwmi_pdu::InterfaceResponse::decode(&response).map_err(ironwmi_connector::Error::from)?;
+        wbem("IWbemServices::QueryObjectSink", response.status)?;
+        let objref = response.interface.ok_or_else(|| {
+            ironwmi_connector::Error::Protocol("QueryObjectSink succeeded without IWbemObjectSink".into())
+        })?;
+        Ok(ObjectSink {
+            sink: self.services.unmarshal(&objref).await?,
+        })
+    }
+}
+
+/// An `IWbemObjectSink` of the server ([`WmiClient::query_object_sink`]).
+#[derive(Debug)]
+pub struct ObjectSink<C: Connect> {
+    sink: ComObject<C>,
+}
+
+impl<C: Connect> ObjectSink<C> {
+    /// `Indicate`: delivers `objects` (event instances) to the server.
+    pub async fn indicate(&self, objects: Vec<EncodingUnit>) -> Result<()> {
+        let stub = ironwmi_pdu::Indicate { objects }
+            .request(&orpc_this()?)
+            .map_err(ironwmi_connector::Error::from)?;
+        let response = self.sink.call(ironwmi_pdu::OPNUM_INDICATE, &stub).await?;
+        wbem(
+            "IWbemObjectSink::Indicate",
+            ironwmi_pdu::decode_status(&response).map_err(ironwmi_connector::Error::from)?,
+        )
+    }
+
+    /// `SetStatus` with `WBEM_STATUS_COMPLETE` and `status`: no more objects.
+    pub async fn set_status(&self, status: WbemStatus) -> Result<()> {
+        let stub = ironwmi_pdu::SetStatus::complete(status)
+            .request(&orpc_this()?)
+            .map_err(ironwmi_connector::Error::from)?;
+        let response = self.sink.call(ironwmi_pdu::OPNUM_SET_STATUS, &stub).await?;
+        wbem(
+            "IWbemObjectSink::SetStatus",
+            ironwmi_pdu::decode_status(&response).map_err(ironwmi_connector::Error::from)?,
+        )
+    }
+
+    /// Releases the sink.
+    pub async fn release(self) -> Result<()> {
+        Ok(self.sink.release().await?)
+    }
+}
+
+fn wbem(operation: &'static str, status: WbemStatus) -> Result<()> {
+    if status.is_error() {
+        return Err(ironwmi_connector::Error::Wbem { operation, status }.into());
+    }
+    Ok(())
+}

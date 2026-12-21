@@ -225,13 +225,13 @@ host sinks for a Windows server, and a live check from the lab (all Windows) end
 A proxy inspects the `*Async` calls as their synchronous forms (same leading parameters), so the class and
 read-only policies apply to them; `CancelAsyncCall` names no target.
 
-`IWbemLoginClientID::SetClientInfo` goes on the login object before `NTLMLogin` when the `Login` carries
-client information, and its failure does not stop the login (the interface is optional). `WmiBackupRestore`
-(tokio and runtime-agnostic) is a separate activation of `WbemBackupRestore`. The proxy reads its calls
-(`WmiCall::Backup`, `Restore`, `PauseServer`) and none is read-only: a backup writes a file on the server, a
-restore replaces the repository and a pause holds it. The test server snapshots its repository for a backup
-and counts restores, so that the `IWbemServices` of earlier logins fail as the spec's deleted namespace
-connections do.
+`IWbemLoginClientID::SetClientInfo` goes on the login object before `NTLMLogin` when the `Login` carries client
+information, and its failure does not stop the login (the interface is optional). `WmiBackupRestore` (tokio and
+runtime-agnostic) is a separate activation of `WbemBackupRestore`. The proxy reads its calls (`WmiCall::Backup`,
+`Restore`, `PauseServer`) and none is read-only: a backup writes a file on the server, a restore replaces the
+repository and a pause holds it. Nor is `WmiCall::QueryObjectSink`, whose sink lets the client raise events. The test server snapshots
+its repository for a backup and counts restores, so that the `IWbemServices` of earlier logins fail as the
+spec's deleted namespace connections do.
 
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
 

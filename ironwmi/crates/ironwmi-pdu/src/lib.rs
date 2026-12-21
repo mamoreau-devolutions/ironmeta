@@ -42,7 +42,7 @@ pub use services::{
 };
 pub use sink::{
     AsyncCall, Indicate, SetStatus, WBEM_STATUS_COMPLETE, WBEM_STATUS_PROGRESS, cancel_async_call_request,
-    next_async_request, read_sink,
+    next_async_request, query_object_sink_request, read_sink,
 };
 pub use smart_enum::{
     ObjectArrayDecoder, ObjectArrayEncoder, SmartNextResponse, get_smart_enum_request, smart_next_request,

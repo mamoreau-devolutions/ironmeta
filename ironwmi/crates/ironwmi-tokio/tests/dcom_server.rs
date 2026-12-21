@@ -943,3 +943,104 @@ async fn client_info_backup_and_restore() {
     admin.close().await.expect("close");
     client.close().await.expect("close");
 }
+
+/// `QueryObjectSink`: the objects a client indicates to the server's sink become events of the namespace.
+#[tokio::test]
+async fn query_object_sink() {
+    let server = server().await;
+    server
+        .repository()
+        .lock()
+        .unwrap()
+        .add_class(
+            NAMESPACE,
+            r#"<CLASS NAME="Test_Event" SUPERCLASS="__ExtrinsicEvent"><PROPERTY NAME="Message" TYPE="string"></PROPERTY></CLASS>"#,
+        )
+        .expect("event class");
+    let client = connect(&server, NAMESPACE).await.expect("login");
+    let mut subscription = client
+        .exec_notification_query(&NotificationQuery::new("SELECT * FROM Test_Event"))
+        .await
+        .expect("subscribe");
+
+    let sink = client.query_object_sink().await.expect("QueryObjectSink");
+    let mut event = client.get_class("Test_Event").await.expect("class").spawn_instance();
+    event
+        .set("Message", CimValue::String("from the client".into()))
+        .expect("Message");
+    sink.indicate(vec![ironwmi_tokio::wmio::EncodingUnit::new(ObjectBlock::instance(
+        event,
+    ))])
+    .await
+    .expect("Indicate");
+    sink.set_status(WbemStatus::WBEM_S_NO_ERROR).await.expect("SetStatus");
+    sink.release().await.expect("release");
+
+    let events = subscription.next_events(10, 100).await.expect("events");
+    assert_eq!(events.len(), 1);
+    let event = events[0].object.as_instance().expect("an instance");
+    assert_eq!(event.class_name(), "Test_Event");
+    assert_eq!(event.get("Message"), Some(&CimValue::String("from the client".into())));
+    subscription.close().await.expect("close");
+    client.close().await.expect("close");
+}
+
+/// The `IWbemLevel1Login` methods that do nothing ([MS-WMI] 3.1.4.1.1-3): `EstablishPosition` answers
+/// `LocaleVersion` 1, `RequestChallenge` and `WBEMLogin` `WBEM_E_NOT_SUPPORTED`.
+#[tokio::test]
+async fn level1_login_reserved_methods() {
+    use ironmsrpc_tokio::dcom::orpc_this;
+    use ironmsrpc_tokio::dcom_pdu::{OrpcResponse, orpc_request};
+    use ironmsrpc_tokio::ndr::WideString;
+    use ironwmi_tokio::pdu::{CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN};
+
+    let server = server().await;
+    let dcom = DcomClient::new("127.0.0.1", credentials("s3cret!"))
+        .with_spn("host/testserver")
+        .with_resolver_port(server.address().port());
+    let login = dcom
+        .activate(CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN)
+        .await
+        .expect("activate");
+
+    let stub = orpc_request(&orpc_this(), |e| {
+        e.write_value(&None::<WideString>)?;
+        e.write_u32(0);
+        Ok(())
+    })
+    .unwrap();
+    let response = login.call(3, &stub).await.expect("EstablishPosition");
+    let mut response = OrpcResponse::decode(&response).unwrap();
+    assert_eq!(response.decoder.read_u32().unwrap(), 1, "LocaleVersion");
+    assert_eq!(response.decoder.read_u32().unwrap(), 0);
+
+    let stub = orpc_request(&orpc_this(), |e| {
+        e.write_value(&None::<WideString>)?;
+        e.write_value(&None::<WideString>)
+    })
+    .unwrap();
+    let response = login.call(4, &stub).await.expect("RequestChallenge");
+    let tail = &response[response.len() - 4..];
+    assert_eq!(
+        u32::from_le_bytes(tail.try_into().unwrap()),
+        WbemStatus::WBEM_E_NOT_SUPPORTED.0
+    );
+
+    let stub = orpc_request(&orpc_this(), |e| {
+        e.write_value(&None::<WideString>)?;
+        // reserved2: a unique pointer, NULL.
+        e.write_u32(0);
+        e.write_i32(0);
+        // reserved4: IWbemContext, NULL.
+        e.write_u32(0);
+        Ok(())
+    })
+    .unwrap();
+    let response = login.call(5, &stub).await.expect("WBEMLogin");
+    let tail = &response[response.len() - 4..];
+    assert_eq!(
+        u32::from_le_bytes(tail.try_into().unwrap()),
+        WbemStatus::WBEM_E_NOT_SUPPORTED.0
+    );
+    login.release().await.expect("release");
+}

@@ -69,6 +69,7 @@ mod opnum {
     pub(super) const EXEC_QUERY: u16 = 20;
     pub(super) const EXEC_NOTIFICATION_QUERY: u16 = 22;
     pub(super) const EXEC_METHOD: u16 = 24;
+    pub(super) const QUERY_OBJECT_SINK: u16 = 5;
 }
 
 fn bad<E>(_: E) -> u32 {
@@ -203,6 +204,7 @@ fn dcom_server(repository: Arc<Mutex<Repository>>, admin: Arc<Mutex<Admin>>) -> 
         IID_IWBEM_CALL_RESULT,
         IID_IWBEM_REFRESHING_SERVICES,
         IID_IWBEM_REMOTE_REFRESHER,
+        ironwmi_pdu::IID_IWBEM_OBJECT_SINK,
     ];
     DcomServer::new_cyclic(interfaces, move |dcom| {
         let context = Context {
@@ -331,6 +333,30 @@ impl ComObject for Login {
                 results.write_u32(0);
                 return Ok(());
             }
+            // `EstablishPosition` does nothing; `LocaleVersion` 1 says that `NTLMLogin` ignores an unknown locale,
+            // as this server does ([MS-WMI] 3.1.4.1.1).
+            (IID_IWBEM_LEVEL1_LOGIN, 3) => {
+                results.write_u32(1);
+                results.write_u32(0);
+                return Ok(());
+            }
+            // `RequestChallenge` and `WBEMLogin` do nothing: `WBEM_E_NOT_SUPPORTED` ([MS-WMI] 3.1.4.1.2, 3.1.4.1.3).
+            (IID_IWBEM_LEVEL1_LOGIN, 4) => {
+                results
+                    .write_value(&ConformantVaryingArray {
+                        max_count: 16,
+                        offset: 0,
+                        items: vec![0u8; 16],
+                    })
+                    .map_err(bad)?;
+                results.write_u32(wbem(WbemStatus::WBEM_E_NOT_SUPPORTED));
+                return Ok(());
+            }
+            (IID_IWBEM_LEVEL1_LOGIN, 5) => {
+                results.write_value(&None::<MInterfacePointer>).map_err(bad)?;
+                results.write_u32(wbem(WbemStatus::WBEM_E_NOT_SUPPORTED));
+                return Ok(());
+            }
             // `SetEvent` does nothing ([MS-WMI] 3.1.4.9.1).
             (IID_IWBEM_LOGIN_HELPER, ironwmi_pdu::OPNUM_SET_EVENT) => {
                 results.write_u32(0);
@@ -369,6 +395,55 @@ struct Services {
     namespace: String,
     /// The generation of the repository at the login: a restore since ends this connection.
     generation: u64,
+}
+
+/// The `IWbemObjectSink` of `QueryObjectSink`: each instance indicated is raised as an event of the namespace,
+/// for its event subscriptions.
+struct EventSink {
+    context: Context,
+    namespace: String,
+}
+
+impl ComObject for EventSink {
+    fn call(
+        &self,
+        _call: &CallInfo<'_>,
+        iid: Uuid,
+        opnum: u16,
+        params: &mut NdrDecoder<'_>,
+        results: &mut NdrEncoder,
+    ) -> Result<(), u32> {
+        if iid != ironwmi_pdu::IID_IWBEM_OBJECT_SINK {
+            return Err(status::NCA_S_OP_RNG_ERROR);
+        }
+        let status = match opnum {
+            ironwmi_pdu::OPNUM_INDICATE => {
+                let indicate = ironwmi_pdu::Indicate::decode(params).map_err(bad)?;
+                let events: Option<Vec<Instance>> = indicate
+                    .objects
+                    .iter()
+                    .map(|object| from_wmio(object, &self.namespace))
+                    .collect();
+                match events {
+                    Some(events) => {
+                        let mut repository = self.context.repository();
+                        for event in events {
+                            repository.raise_event(&self.namespace, event);
+                        }
+                        WbemStatus::WBEM_S_NO_ERROR
+                    }
+                    None => WbemStatus::WBEM_E_INVALID_PARAMETER,
+                }
+            }
+            ironwmi_pdu::OPNUM_SET_STATUS => {
+                ironwmi_pdu::SetStatus::decode(params).map_err(bad)?;
+                WbemStatus::WBEM_S_NO_ERROR
+            }
+            _ => return Err(status::NCA_S_OP_RNG_ERROR),
+        };
+        results.write_u32(wbem(status));
+        Ok(())
+    }
 }
 
 /// `WbemBackupRestore`: `IWbemBackupRestore` and `IWbemBackupRestoreEx`. Backups are snapshots of the
@@ -461,6 +536,19 @@ impl ComObject for Services {
             Ok(pointer.is_some())
         };
         match opnum {
+            // An `IWbemObjectSink` whose objects become events of the namespace ([MS-WMI] 3.1.4.3.3).
+            opnum::QUERY_OBJECT_SINK => {
+                let _flags = params.read_i32().map_err(bad)?;
+                let sink = self.context.export(
+                    Arc::new(EventSink {
+                        context: self.context.clone(),
+                        namespace: self.namespace.clone(),
+                    }),
+                    ironwmi_pdu::IID_IWBEM_OBJECT_SINK,
+                )?;
+                results.write_value(&Some(sink)).map_err(bad)?;
+                results.write_u32(0);
+            }
             opnum::OPEN_NAMESPACE => {
                 let child = text(params)?;
                 let flags = header(params)?;

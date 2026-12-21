@@ -38,7 +38,8 @@ Semisynchronous calls (`get_object_semisync`, `exec_method_semisync`, `put_insta
 `delete_instance_semisync`) return a `PendingCall` (an `IWbemCallResult`) whose `object`, `string` and
 `status` wait up to a timeout for the result.
 
-`Login::with_client_info(machine, process_id)` sends `IWbemLoginClientID::SetClientInfo` before the login, as
+`query_object_sink` returns the server's `IWbemObjectSink` (`ObjectSink::indicate`, `set_status`), through
+which a client raises events in the namespace. `Login::with_client_info(machine, process_id)` sends `IWbemLoginClientID::SetClientInfo` before the login, as
 Windows clients do (the server only logs it; a failure is ignored). `WmiBackupRestore` activates
 `WbemBackupRestore`: `backup` and `restore` (with `WBEM_FLAG_BACKUP_RESTORE_FORCE_SHUTDOWN`, which ends every
 client's connection) take a path on the server, and `pause` / `resume` (`IWbemBackupRestoreEx`, when
