@@ -972,3 +972,82 @@ async fn credential_injection_by_identity() {
     expected.push(ntlm_identity("intruder"));
     assert_eq!(*mapper.0.lock().unwrap(), expected);
 }
+
+/// The client's channel binding to the proxy's own certificate, for NTLM binds (`GSS-SPNEGO` and Sicily) on
+/// StartTLS and LDAPS: a binding for another certificate is refused, a missing one only when bindings are
+/// required; binds without TLS are not checked.
+#[tokio::test]
+async fn credential_injection_checks_channel_binding() {
+    use ironldap_connector::acceptor::ChannelBindingCheck;
+
+    let (ca, chain, key) = certificates();
+    let (_, other_chain, _) = certificates();
+    let (server, _) = start_server(None).await;
+    let serve = |check: ChannelBindingCheck, certificate: Vec<u8>, ldaps: bool| {
+        let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+        upstream.allow_cleartext_password = true;
+        let mut config = ProxyConfig::new(upstream).with_tls_certificate(&chain, &key).unwrap();
+        config.client_channel_binding = check;
+        config.tls_certificate = Some(certificate);
+        config.client_sasl = Some(proxy::ClientSasl::new(
+            "GATEWAY",
+            "GATEWAY",
+            vec![NtlmUser::new("operator", "proxy-secret")],
+        ));
+        let config = Arc::new(config);
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let config = Arc::clone(&config);
+                    let everyone = |_: &ironldap_pdu::BindRequest| Ok(());
+                    let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+                    tokio::spawn(async move {
+                        if ldaps {
+                            proxy::terminate_ldaps(stream, &config, everyone, forward).await
+                        } else {
+                            proxy::terminate(stream, &config, everyone, forward).await
+                        }
+                    });
+                }
+            });
+            port
+        }
+    };
+    let own = chain[0].clone();
+    let other = other_chain[0].clone();
+    let credentials = Credentials::new("GATEWAY\\operator", "proxy-secret").with_package(SspiPackage::Ntlm);
+    let binds = [Auth::Sasl(credentials.clone()), Auth::Sicily(credentials)];
+    let bind = |port: u16, tls: TlsMode, auth: &Auth, binding: bool| {
+        let mut config = client_config(port, tls, Some(&ca), auth.clone());
+        config.channel_binding = binding;
+        async move { Client::connect(&config).await.map(|client| client.unbind().unwrap()) }
+    };
+    let refused = |result: ironldap_tokio::Result<()>| {
+        let error = result.unwrap_err();
+        assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
+    };
+
+    for ldaps in [false, true] {
+        let tls = if ldaps { TlsMode::Ldaps } else { TlsMode::StartTls };
+        let always = serve(ChannelBindingCheck::Always, own.clone(), ldaps).await;
+        let when_supported = serve(ChannelBindingCheck::WhenSupported, own.clone(), ldaps).await;
+        // The certificate the proxy checks is not the one the client sees, as behind another TLS endpoint.
+        let elsewhere = serve(ChannelBindingCheck::WhenSupported, other.clone(), ldaps).await;
+        let never = serve(ChannelBindingCheck::Never, other.clone(), ldaps).await;
+        for auth in &binds {
+            bind(always, tls, auth, true).await.unwrap();
+            refused(bind(always, tls, auth, false).await);
+            bind(when_supported, tls, auth, true).await.unwrap();
+            bind(when_supported, tls, auth, false).await.unwrap();
+            refused(bind(elsewhere, tls, auth, true).await);
+            bind(elsewhere, tls, auth, false).await.unwrap();
+            bind(never, tls, auth, true).await.unwrap();
+            if !ldaps {
+                // Without TLS there is nothing to bind to.
+                bind(always, TlsMode::None, auth, false).await.unwrap();
+            }
+        }
+    }
+}

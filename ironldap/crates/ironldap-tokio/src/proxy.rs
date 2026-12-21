@@ -35,7 +35,9 @@ use std::time::Duration;
 
 use std::collections::{HashMap, VecDeque};
 
-use ironldap_connector::acceptor::{Acceptor, AuthPackage, AuthStep, KerberosService, NtlmUser, authenticate_user};
+use ironldap_connector::acceptor::{
+    Acceptor, AuthPackage, AuthStep, ChannelBindingCheck, KerberosService, NtlmUser, authenticate_user,
+};
 use ironldap_connector::{
     Direction, GSS_SPNEGO, GSSAPI, MessageFilter, Output, Relay, RelayOptions, StartTlsMode, Verdict, response_to,
     result_mut,
@@ -82,6 +84,15 @@ pub struct ProxyConfig {
     /// Beyond it, requests wait for room, in order (up to [`MAX_QUEUED_BYTES`] of them, after which the proxy
     /// stops reading the client); abandons and unbinds never wait. 20 by default, as Active Directory's `MaxActiveQueries`.
     pub max_requests_in_flight: usize,
+    /// In [`terminate`], the check of the channel binding of a client's NTLM or Kerberos bind on TLS (LDAPS or
+    /// StartTLS) to the proxy's certificate, [`ProxyConfig::tls_certificate`]: as Active Directory's
+    /// `LdapEnforceChannelBinding`, a wrong binding is always refused, a missing one only with
+    /// [`ChannelBindingCheck::Always`]. `WhenSupported` by default.
+    pub client_channel_binding: ChannelBindingCheck,
+    /// The certificate (DER) the proxy's TLS presents to clients, for [`ProxyConfig::client_channel_binding`];
+    /// [`ProxyConfig::with_tls_certificate`] sets it with [`ProxyConfig::tls`]. Without it, bindings are not
+    /// checked.
+    pub tls_certificate: Option<Vec<u8>>,
 }
 
 /// The proxy credentials a client may bind with in [`terminate`], besides simple binds: `GSS-SPNEGO` (NTLM for
@@ -124,7 +135,18 @@ impl ProxyConfig {
             init_recv_timeout: Some(Duration::from_secs(120)),
             max_idle_time: Some(Duration::from_secs(900)),
             max_requests_in_flight: 20,
+            client_channel_binding: ChannelBindingCheck::WhenSupported,
+            tls_certificate: None,
         }
+    }
+
+    /// The proxy's TLS for clients from a certificate chain (DER, the proxy's certificate first) and its PKCS#8
+    /// key, as [`server_tls_config`](crate::server_tls_config) builds it; the certificate also serves the check
+    /// of the clients' channel bindings.
+    pub fn with_tls_certificate(mut self, chain: &[Vec<u8>], private_key: &[u8]) -> Result<Self> {
+        self.tls = Some(crate::server_tls_config(chain, private_key)?);
+        self.tls_certificate = chain.first().cloned();
+        Ok(self)
     }
 
     pub fn with_tls(mut self, tls: Arc<rustls::ServerConfig>) -> Self {
@@ -354,6 +376,7 @@ where
 {
     terminate_with(
         Box::new(client),
+        false,
         Upstream::Unconnected(None),
         config,
         authenticator,
@@ -379,7 +402,7 @@ where
     F: MessageFilter,
 {
     let upstream = Upstream::Unconnected(Some(Box::new(upstream)));
-    terminate_with(Box::new(client), upstream, config, authenticator, filter).await
+    terminate_with(Box::new(client), false, upstream, config, authenticator, filter).await
 }
 
 /// The proxy's connection to the server in [`terminate`], opened when first needed.
@@ -405,12 +428,14 @@ impl Upstream {
 
 async fn terminate_with<A: Authenticator, F: MessageFilter>(
     client: Boxed,
+    client_tls: bool,
     upstream: Upstream,
     config: &ProxyConfig,
     authenticator: A,
     filter: F,
 ) -> Result<()> {
     let mut terminated = Terminated::new(client, config, authenticator, filter, upstream);
+    terminated.client_tls = client_tls;
     let result = terminated.run().await;
     if let Some(upstream) = terminated.upstream.client() {
         let _ = upstream.unbind();
@@ -429,7 +454,8 @@ where
         return Err(Error::Config(String::from("LDAPS needs ProxyConfig::tls")));
     };
     let client = accept_tls(tls, client, config).await?;
-    terminate(client, config, authenticator, filter).await
+    let upstream = Upstream::Unconnected(None);
+    terminate_with(Box::new(client), true, upstream, config, authenticator, filter).await
 }
 
 /// A response for the client: its message id there, the message from the server, and whether it is the last.
@@ -457,6 +483,8 @@ struct Terminated<'a, A, F> {
     upstream_auth: Option<Auth>,
     /// Whether a bound server connection must bind again, with other credentials, before the client's next use.
     rebind_upstream: bool,
+    /// Whether the client's connection is on TLS (LDAPS, or after StartTLS), which its binds may bind to.
+    client_tls: bool,
     bound: bool,
     /// Requests in flight, by the client's message id.
     in_flight: HashMap<u32, InFlight>,
@@ -488,6 +516,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             upstream,
             upstream_auth: None,
             rebind_upstream: false,
+            client_tls: false,
             bound: false,
             in_flight: HashMap::new(),
             first_request: true,
@@ -791,13 +820,20 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     .kerberos
                     .as_ref()
                     .filter(|_| bind.mechanism.eq_ignore_ascii_case(GSSAPI));
+                let binding = self.channel_binding();
                 let acceptor = match (self.negotiation.take(), gssapi) {
                     (Some(acceptor), _) => Ok(acceptor),
                     (None, Some(kerberos)) => Acceptor::gssapi(&sasl.computer_name, kerberos),
                     (None, None) => {
                         Acceptor::new(&sasl.computer_name, &sasl.domain, &sasl.users, sasl.kerberos.as_ref())
                     }
-                };
+                }
+                .map(|mut acceptor| {
+                    if let Some((data, check)) = binding {
+                        acceptor.check_channel_binding(data, check);
+                    }
+                    acceptor
+                });
                 let token = bind.credentials.as_deref().unwrap_or_default();
                 match acceptor.and_then(|mut acceptor| acceptor.step(token).map(|step| (acceptor, step))) {
                     Ok((acceptor, AuthStep::Continue(token))) => {
@@ -843,6 +879,9 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             }
             (Authentication::SicilyNegotiate(token), Some(sasl)) => {
                 let mut acceptor = Acceptor::ntlm(&sasl.computer_name);
+                if let Some((data, check)) = self.channel_binding() {
+                    acceptor.check_channel_binding(data, check);
+                }
                 match acceptor.step(token) {
                     Ok(AuthStep::Continue(challenge)) => {
                         next_layer = None;
@@ -933,6 +972,14 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         Ok(())
     }
 
+    /// The binding the client's NTLM and Kerberos binds must carry, on TLS with the proxy's certificate known.
+    fn channel_binding(&self) -> Option<(Vec<u8>, ChannelBindingCheck)> {
+        let certificate = self.config.tls_certificate.as_deref().filter(|_| self.client_tls)?;
+        let data = ironldap_connector::tls_server_end_point(&crate::certificate_hash(certificate));
+        (self.config.client_channel_binding != ChannelBindingCheck::Never)
+            .then_some((data, self.config.client_channel_binding))
+    }
+
     /// The AUTHENTICATE step of a Sicily bind: the user it names must be one of the proxy credentials.
     fn sicily_authenticate(
         &mut self,
@@ -1013,6 +1060,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     self.client.flush().await?;
                     let client = core::mem::replace(&mut self.client, Box::new(tokio::io::duplex(1).0));
                     self.client = Box::new(accept_tls(tls, client, self.config).await?);
+                    self.client_tls = true;
                 }
             }
             op => {

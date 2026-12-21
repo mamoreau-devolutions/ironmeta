@@ -40,6 +40,19 @@ impl core::fmt::Debug for NtlmUser {
     }
 }
 
+/// Whether an acceptor checks the client's channel binding to the TLS connection it binds on (RFC 5929
+/// `tls-server-end-point`), as Active Directory's `LdapEnforceChannelBinding` policy (0, 1, 2) does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChannelBindingCheck {
+    /// Bindings are not checked.
+    Never,
+    /// A client that sends a binding must send the right one; a client that sends none is accepted.
+    #[default]
+    WhenSupported,
+    /// Every client must send the right binding.
+    Always,
+}
+
 /// The security package that authenticated a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthPackage {
@@ -92,6 +105,10 @@ pub struct Acceptor {
     users: Vec<NtlmUser>,
     computer_name: String,
     started: bool,
+    /// The service key, for the check of a Kerberos client's channel binding.
+    kerberos_key: Option<Vec<u8>>,
+    /// The channel binding application data the client must have bound to, and whether it must have.
+    channel_binding: Option<(Vec<u8>, bool)>,
 }
 
 enum Inner {
@@ -175,6 +192,8 @@ impl Acceptor {
             users: users.to_vec(),
             computer_name: computer_name.to_owned(),
             started: false,
+            kerberos_key: kerberos.map(|service| service.key.clone()),
+            channel_binding: None,
         })
     }
 
@@ -182,8 +201,8 @@ impl Acceptor {
     /// negotiation (the client picks no layer or sealing). The bind ends with an empty token.
     ///
     /// [RFC 4752]: https://www.rfc-editor.org/rfc/rfc4752
-    pub fn gssapi(computer_name: &str, kerberos: &KerberosService) -> sspi::Result<Self> {
-        let config = kerberos.server_config(computer_name)?;
+    pub fn gssapi(computer_name: &str, service: &KerberosService) -> sspi::Result<Self> {
+        let config = service.server_config(computer_name)?;
         let kerberos = Kerberos::new_server_from_config(config.kerberos_config, config.server_properties)?;
         Ok(Self {
             inner: Inner::Kerberos(Box::new(kerberos), None),
@@ -191,6 +210,8 @@ impl Acceptor {
             users: Vec::new(),
             computer_name: computer_name.to_owned(),
             started: false,
+            kerberos_key: Some(service.key.clone()),
+            channel_binding: None,
         })
     }
 
@@ -203,7 +224,23 @@ impl Acceptor {
             users: Vec::new(),
             computer_name: computer_name.to_owned(),
             started: false,
+            kerberos_key: None,
+            channel_binding: None,
         }
+    }
+
+    /// Checks the client's channel binding against `application_data` (for TLS, [`tls_server_end_point`] of the
+    /// certificate the client sees), as `check` says: an NTLM client's `MsvAvChannelBindings`, a Kerberos client's
+    /// `Bnd` in the authenticator checksum (RFC 4121 4.1.1). A wrong binding fails the step with
+    /// `SEC_E_BAD_BINDINGS`.
+    ///
+    /// [`tls_server_end_point`]: crate::tls_server_end_point
+    pub fn check_channel_binding(&mut self, application_data: Vec<u8>, check: ChannelBindingCheck) {
+        self.channel_binding = match check {
+            ChannelBindingCheck::Never => None,
+            ChannelBindingCheck::WhenSupported => Some((application_data, false)),
+            ChannelBindingCheck::Always => Some((application_data, true)),
+        };
     }
 
     /// Sets the one user a raw NTLM acceptor accepts, before its AUTHENTICATE step (sspi-rs's NTLM acceptor
@@ -268,6 +305,9 @@ impl Acceptor {
             }
             Some(Gssapi::Context) => self.gssapi = Some(Gssapi::Context),
             None => {}
+        }
+        if let Some((application_data, required)) = &self.channel_binding {
+            check_binding(token, application_data, *required, self.kerberos_key.as_deref())?;
         }
         let step = self.context_step(token)?;
         match (step, self.gssapi.is_some()) {
@@ -383,6 +423,165 @@ impl Acceptor {
         let [_, data] = &buffers;
         Ok(data.data().to_vec())
     }
+}
+
+/// The GSS-API object identifiers of Kerberos V5: the standard one, and Microsoft's.
+const KRB5_OIDS: [&[u8]; 2] = [
+    &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02],
+    &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x82, 0xF7, 0x12, 0x01, 0x02, 0x02],
+];
+
+/// The `MsvAvChannelBindings` AV pair ([MS-NLMP] 2.2.2.1).
+const AV_CHANNEL_BINDINGS: u16 = 0x000A;
+
+/// The GSS checksum type of an AP-REQ authenticator (RFC 4121 4.1.1).
+const GSS_CHECKSUM: i64 = 0x8003;
+
+fn bad_bindings(message: impl Into<String>) -> sspi::Error {
+    sspi::Error::new(sspi::ErrorKind::BadBindings, message.into())
+}
+
+/// Checks the channel binding of the authenticating message in `token` (an NTLM AUTHENTICATE message or a
+/// Kerberos AP-REQ, raw or in SPNEGO): an absent binding passes unless `required`.
+fn check_binding(
+    token: &[u8],
+    application_data: &[u8],
+    required: bool,
+    kerberos_key: Option<&[u8]>,
+) -> sspi::Result<()> {
+    let sent = if let Some(at) = find(token, b"NTLMSSP\0\x03\0\0\0") {
+        ntlm_binding(&token[at..]).ok_or_else(|| bad_bindings("a malformed NTLM AUTHENTICATE message"))?
+    } else if let Some(ap_req) = kerberos_ap_req(token) {
+        let key = kerberos_key.ok_or_else(|| bad_bindings("no service key to read the Kerberos binding"))?;
+        kerberos_binding(ap_req, key)?
+    } else {
+        // Not a message that authenticates: nothing to check yet.
+        return Ok(());
+    };
+    match sent {
+        Some(hash) if hash == binding_hash(application_data) => Ok(()),
+        Some(_) => Err(bad_bindings("the client's channel binding is for another connection")),
+        None if required => Err(bad_bindings("the client sent no channel binding")),
+        None => Ok(()),
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+/// The MD5 of a `gss_channel_bindings_struct` without addresses (RFC 4121 4.1.1.2, [MS-NLMP] 3.1.5.2.2).
+fn binding_hash(application_data: &[u8]) -> [u8; 16] {
+    use md5::Digest as _;
+    let mut md5 = md5::Md5::new();
+    md5.update([0u8; 16]);
+    md5.update(u32::try_from(application_data.len()).unwrap_or(u32::MAX).to_le_bytes());
+    md5.update(application_data);
+    md5.finalize().into()
+}
+
+/// The `MsvAvChannelBindings` of an NTLMv2 AUTHENTICATE message, `None` when absent or zero.
+fn ntlm_binding(message: &[u8]) -> Option<Option<[u8; 16]>> {
+    let len = usize::from(u16::from_le_bytes(message.get(20..22)?.try_into().ok()?));
+    let offset = usize::try_from(u32::from_le_bytes(message.get(24..28)?.try_into().ok()?)).ok()?;
+    let response = message.get(offset..offset.checked_add(len)?)?;
+    // NTProofStr (16) and the NTLMv2 client challenge header (28), then the AV pairs; NTLMv1 has none.
+    let Some(mut pairs) = response.get(44..) else {
+        return Some(None);
+    };
+    while let [a, b, c, d, rest @ ..] = pairs {
+        let (id, len) = (u16::from_le_bytes([*a, *b]), usize::from(u16::from_le_bytes([*c, *d])));
+        let value = rest.get(..len)?;
+        if id == 0 {
+            break;
+        }
+        if id == AV_CHANNEL_BINDINGS {
+            let hash: [u8; 16] = value.try_into().ok()?;
+            return Some((hash != [0; 16]).then_some(hash));
+        }
+        pairs = &rest[len..];
+    }
+    Some(None)
+}
+
+/// The AP-REQ of a Kerberos GSS-API initial token (RFC 4121 4.1), raw or as the mechanism token of SPNEGO.
+fn kerberos_ap_req(token: &[u8]) -> Option<&[u8]> {
+    // The OID, then the token ID of an AP-REQ (01 00) and the AP-REQ, application tag 14. In SPNEGO, the OIDs
+    // come first in the list of mechanisms: every occurrence is tried.
+    KRB5_OIDS.iter().find_map(|oid| {
+        token.windows(oid.len()).enumerate().find_map(|(at, window)| {
+            let rest = token.get(at + oid.len()..).filter(|_| window == *oid)?;
+            let ap_req = rest.strip_prefix(&[0x01, 0x00])?;
+            (ap_req.first() == Some(&0x6E)).then(|| der_element(ap_req)).flatten()
+        })
+    })
+}
+
+/// The first DER element of `bytes`, with its header.
+fn der_element(bytes: &[u8]) -> Option<&[u8]> {
+    let first = usize::from(*bytes.get(1)?);
+    let (header, len) = if first < 0x80 {
+        (2, first)
+    } else {
+        let count = first & 0x7F;
+        let mut len = 0usize;
+        for byte in bytes.get(2..2 + count)? {
+            len = len.checked_mul(256)?.checked_add(usize::from(*byte))?;
+        }
+        (2 + count, len)
+    };
+    bytes.get(..header.checked_add(len)?)
+}
+
+/// The `Bnd` of a Kerberos AP-REQ's authenticator checksum, decrypted with the service `key`: `None` when absent
+/// or zero.
+fn kerberos_binding(ap_req: &[u8], key: &[u8]) -> sspi::Result<Option<[u8; 16]>> {
+    use picky_krb::constants::key_usages::{AP_REQ_AUTHENTICATOR, TICKET_REP};
+    use picky_krb::crypto::CipherSuite;
+    use picky_krb::data_types::{Authenticator, EncTicketPart};
+    use picky_krb::messages::ApReq;
+
+    fn malformed(what: &'static str) -> impl Fn(picky_asn1_der::Asn1DerError) -> sspi::Error {
+        move |e| bad_bindings(format!("{what}: {e}"))
+    }
+    let ap_req: ApReq = picky_asn1_der::from_bytes(ap_req).map_err(malformed("the AP-REQ"))?;
+    let decrypt = |key: &[u8], etype: &[u8], usage: i32, cipher: &[u8]| -> sspi::Result<Vec<u8>> {
+        let suite = CipherSuite::try_from(etype).map_err(|e| bad_bindings(e.to_string()))?;
+        suite
+            .cipher()
+            .decrypt(key, usage, cipher)
+            .map_err(|e| bad_bindings(format!("decrypting the AP-REQ: {e}")))
+    };
+    let ticket = &ap_req.0.ticket.0.0.enc_part.0;
+    let part = decrypt(key, &ticket.etype.0.0, TICKET_REP, &ticket.cipher.0.0)?;
+    let part: EncTicketPart = picky_asn1_der::from_bytes(&part).map_err(malformed("the ticket"))?;
+    let session = &part.0.key.0;
+    let authenticator = &ap_req.0.authenticator.0;
+    let plain = decrypt(
+        &session.key_value.0.0,
+        &session.key_type.0.0,
+        AP_REQ_AUTHENTICATOR,
+        &authenticator.cipher.0.0,
+    )?;
+    let authenticator: Authenticator = picky_asn1_der::from_bytes(&plain).map_err(malformed("the authenticator"))?;
+    let Some(checksum) = authenticator.0.cksum.0.as_ref() else {
+        return Ok(None);
+    };
+    let kind = checksum
+        .0
+        .cksumtype
+        .0
+        .0
+        .iter()
+        .fold(0i64, |n, byte| (n << 8) | i64::from(*byte));
+    let bytes = &checksum.0.checksum.0.0;
+    if kind != GSS_CHECKSUM || bytes.len() < 20 {
+        return Ok(None);
+    }
+    let bnd: [u8; 16] = bytes[4..20]
+        .try_into()
+        .map_err(|_| bad_bindings("a short GSS checksum"))?;
+    Ok((bnd != [0; 16]).then_some(bnd))
 }
 
 /// The user name and domain of an NTLM AUTHENTICATE message ([MS-NLMP] 2.2.1.3).

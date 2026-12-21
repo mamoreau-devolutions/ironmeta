@@ -8,6 +8,7 @@
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`, who may
 //! create users in `CN=Users`) and `IRONLDAP_TEST_PASSWORD` are set. The KDC is on port 88 of the same host.
 
+use ironldap_connector::acceptor::ChannelBindingCheck;
 use ironldap_connector::{Credentials, Direction, SaslMechanism, SecurityLayer, SspiPackage, Verdict};
 use ironldap_pdu::{
     AddRequest, BindRequest, Change, Filter, LdapMessage, LdapResult, ModifyOperation, ModifyRequest, PartialAttribute,
@@ -15,7 +16,7 @@ use ironldap_pdu::{
 };
 use ironldap_server::{Directory, KerberosService, Server, ServerConfig};
 use ironldap_tokio::proxy::{self, Authenticator, ProxyConfig};
-use ironldap_tokio::{Auth, Client, ClientConfig};
+use ironldap_tokio::{Auth, Client, ClientConfig, TlsMode};
 
 /// Refuses simple binds; records the accounts Kerberos authenticated, and their identities.
 #[derive(Clone, Default)]
@@ -50,6 +51,44 @@ impl Authenticator for Accounts {
 }
 
 const BASE: &str = "DC=example,DC=com";
+
+/// A test CA (DER), and a certificate chain for `localhost` with its PKCS#8 key.
+#[expect(clippy::unwrap_used, reason = "test code")]
+fn certificates() -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
+    use picky::hash::HashAlgorithm;
+    use picky::key::{EcCurve, PrivateKey};
+    use picky::signature::SignatureAlgorithm;
+    use picky::x509::certificate::CertificateBuilder;
+    use picky::x509::date::UtcDate;
+    use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
+
+    let validity = || (UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2090, 1, 1).unwrap());
+    let ecdsa = SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256);
+    let ca_key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+    let (from, to) = validity();
+    let ca = CertificateBuilder::new()
+        .validity(from, to)
+        .self_signed(DirectoryName::new_common_name("IronLDAP Kerberos test CA"), &ca_key)
+        .signature_hash_type(ecdsa)
+        .ca(true)
+        .build()
+        .unwrap();
+    let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+    let (from, to) = validity();
+    let leaf = CertificateBuilder::new()
+        .validity(from, to)
+        .subject(
+            DirectoryName::new_common_name("localhost"),
+            key.to_public_key().unwrap(),
+        )
+        .issuer_cert(&ca, &ca_key)
+        .subject_alt_name(GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap()))
+        .signature_hash_type(ecdsa)
+        .build()
+        .unwrap();
+    let ca = ca.to_der().unwrap();
+    (ca.clone(), vec![leaf.to_der().unwrap(), ca], key.to_pkcs8().unwrap())
+}
 
 #[tokio::test]
 async fn kerberos_bind() {
@@ -196,22 +235,39 @@ async fn kerberos_bind() {
         let upstream = ClientConfig::new(&host).with_port(port_of_dc).with_auth(Auth::Sasl(
             Credentials::new(&user, &password).with_package(SspiPackage::Ntlm),
         ));
-        let mut proxy_config = ProxyConfig::new(upstream);
+        // The proxy requires the clients' channel binding to its certificate on TLS.
+        let (ca, chain, tls_key) = certificates();
+        let (_, other_chain, _) = certificates();
+        let mut proxy_config = ProxyConfig::new(upstream)
+            .with_tls_certificate(&chain, &tls_key)
+            .unwrap();
+        proxy_config.client_channel_binding = ChannelBindingCheck::Always;
         let key = KerberosService::aes256_key(&service_password, &format!("{realm}{service_account}")).unwrap();
         proxy_config.client_sasl =
             Some(proxy::ClientSasl::new("PROXY", "PROXY", Vec::new()).with_kerberos(KerberosService::new(&spn, key)));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_port = listener.local_addr().unwrap().port();
         let accounts = Accounts::default();
-        let seen = accounts.clone();
-        let proxy_config = std::sync::Arc::new(proxy_config);
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let (authenticator, config) = (seen.clone(), std::sync::Arc::clone(&proxy_config));
-                let filter = |_: Direction, _: &LdapMessage| Verdict::Forward;
-                tokio::spawn(async move { proxy::terminate(stream, &config, authenticator, filter).await });
+        let serve = |config: ProxyConfig| {
+            let seen = accounts.clone();
+            let config = std::sync::Arc::new(config);
+            async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        let (authenticator, config) = (seen.clone(), std::sync::Arc::clone(&config));
+                        let filter = |_: Direction, _: &LdapMessage| Verdict::Forward;
+                        tokio::spawn(async move { proxy::terminate(stream, &config, authenticator, filter).await });
+                    }
+                });
+                port
             }
-        });
+        };
+        // As behind another TLS endpoint: the certificate the proxy checks is not the one the client sees.
+        let mut elsewhere = proxy_config.clone();
+        elsewhere.tls_certificate = Some(other_chain[0].clone());
+        elsewhere.client_channel_binding = ChannelBindingCheck::WhenSupported;
+        let proxy_port = serve(proxy_config).await;
+        let elsewhere_port = serve(elsewhere).await;
         // GSS-SPNEGO, and GSSAPI with either layer: the client's layer to the proxy is its own, independent of
         // the proxy's sealed NTLM to the domain controller.
         let mechanisms = [
@@ -229,16 +285,42 @@ async fn kerberos_bind() {
             );
             client.unbind()?;
         }
-        assert_eq!(
-            accounts.0.lock().unwrap().as_slice(),
-            [account.to_owned(), account.to_owned(), account.to_owned()]
-        );
+        // On StartTLS, bound to the proxy's certificate: accepted. Without a binding (required here) or with
+        // one for another certificate: refused before the ticket is accepted.
+        let on_tls = |port: u16, mechanism: SaslMechanism, binding: bool| {
+            let mut config = client_with(port, mechanism, SecurityLayer::None).with_tls(TlsMode::StartTls);
+            config.tls_options.server_name = Some(String::from("localhost"));
+            config.tls_options.ca_certificate = Some(ca.clone());
+            config.channel_binding = binding;
+            config
+        };
+        for mechanism in [SaslMechanism::GssSpnego, SaslMechanism::Gssapi] {
+            let client = Client::connect(&on_tls(proxy_port, mechanism, true)).await?;
+            assert!(
+                client
+                    .who_am_i()
+                    .await?
+                    .to_ascii_lowercase()
+                    .ends_with(&account.to_ascii_lowercase())
+            );
+            client.unbind()?;
+            for (port, binding) in [(proxy_port, false), (elsewhere_port, true)] {
+                let error = Client::connect(&on_tls(port, mechanism, binding)).await.unwrap_err();
+                assert_eq!(
+                    error.result_code(),
+                    Some(ironldap_pdu::ResultCode::INVALID_CREDENTIALS),
+                    "{mechanism:?}, binding {binding}: {error}"
+                );
+            }
+        }
+        assert_eq!(accounts.0.lock().unwrap().len(), 5);
+        assert!(accounts.0.lock().unwrap().iter().all(|a| a == account));
         for identity in accounts.1.lock().unwrap().iter() {
             assert_eq!(identity.method, proxy::ClientAuthMethod::Kerberos);
             assert_eq!(identity.name, account);
             assert!(identity.domain.eq_ignore_ascii_case(&realm), "{identity:?}");
         }
-        assert_eq!(accounts.1.lock().unwrap().len(), 3);
+        assert_eq!(accounts.1.lock().unwrap().len(), 5);
         ironldap_tokio::Result::Ok(())
     }
     .await;

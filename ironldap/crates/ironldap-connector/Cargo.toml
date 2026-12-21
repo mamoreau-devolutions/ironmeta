@@ -27,6 +27,9 @@ ironldap-pdu = { workspace = true } # public
 sspi = { version = "0.24", default-features = false } # public
 # The AES key of a service password, for the Kerberos acceptor (already in sspi's tree).
 picky-krb = "0.13.3"
+# The acceptor's check of a Kerberos client's channel binding: the AP-REQ, and the MD5 of the bindings.
+picky-asn1-der = "0.5.9"
+md-5 = "0.11"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]

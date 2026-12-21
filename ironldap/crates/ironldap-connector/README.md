@@ -12,7 +12,10 @@ The sans-I/O LDAP connection sequence:
 - `acceptor::Acceptor`: the server side of those binds, for the test server and the credential-injection
   proxy: `GSS-SPNEGO` (NTLM for known users, Kerberos for a service key), `GSSAPI` (Kerberos, with the RFC 4752
   layer negotiation) and Sicily NTLM; its last step names the account, its NTLM domain or Kerberos realm, and
-  the package (`AuthStep::Done`), and it seals and unseals the layer it set up
+  the package (`AuthStep::Done`), and it seals and unseals the layer it set up. `check_channel_binding` checks
+  the client's `tls-server-end-point` binding (NTLM's `MsvAvChannelBindings`, Kerberos's authenticator
+  checksum, decrypted with the service key: sspi-rs's Kerberos acceptor does not check it) as Active
+  Directory's never / when supported / always policy
 - `start_tls_request` / `check_start_tls_response`: the StartTLS extended operation
 - `RootDse`: the rootDSE search and the attributes a client needs before it binds
 - `Relay`: the core of an LDAP proxy. It frames the messages of both directions, hands each one to a

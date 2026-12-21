@@ -241,7 +241,12 @@ message loop: binds are answered by the proxy (simple binds checked by the `Auth
 and the layer they set up protects the client's connection only), StartTLS is answered by the proxy, and until
 the client binds only the rootDSE is readable. Once a client is authenticated, `Authenticator::upstream_auth`
 gets its `ClientIdentity` (method, name, NTLM domain or Kerberos realm) and may pick the upstream credentials
-for it; when they change, the upstream connection binds again before its next request. Every other request goes out with `Client::send` under the upstream
+for it; when they change, the upstream connection binds again before its next request. On a client connection
+with TLS, the acceptor checks the client's channel binding against the proxy's own certificate
+(`client_channel_binding`, as `LdapEnforceChannelBinding`): the binding is in the NTLM AUTHENTICATE message's
+AV pairs, which sspi-rs then authenticates, and in the Kerberos authenticator's checksum, which the acceptor
+decrypts itself with the service key because sspi-rs's Kerberos acceptor ignores it. The two connections'
+bindings are independent: the upstream `Client` binds to the server's certificate. Every other request goes out with `Client::send` under the upstream
 connection's next message id; a task per request feeds its responses back to the loop, which runs the filter
 (it has one owner, the loop) and writes them under the client's id. An abandon is translated to the upstream
 id.
