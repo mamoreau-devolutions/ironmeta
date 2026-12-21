@@ -1,0 +1,130 @@
+//! The runtime-agnostic client against the test server of ironmsrpc-server: directly over TCP, and through an
+//! in-process stand-in for Devolutions Gateway's `/jet/fwd/tcp` WebSocket route, as a browser client goes.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use common::{Compat, WsClient, start_gateway};
+use ironmsrpc_async::connector::{AuthPackage, BindConfig, Binder, Credentials, SspiProvider};
+use ironmsrpc_async::{AsyncRpcClient, Error, epm};
+use ironmsrpc_core::Uuid;
+use ironmsrpc_pdu::{AuthLevel, MIN_MAX_FRAG, SyntaxId, status};
+use ironmsrpc_server::epm::{Endpoint, EndpointMapper};
+use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
+use tokio::net::TcpStream;
+
+const ECHO: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
+const OTHER: SyntaxId = SyntaxId::new(Uuid::new(0x8765_4321, 0x0FED, 0xCBA9, [8, 7, 6, 5, 4, 3, 2, 1]), 2, 0);
+const OP_ECHO: u16 = 0;
+const OP_WHOAMI: u16 = 1;
+const OP_FAIL: u16 = 2;
+const FAILURE: u32 = 0x0000_4321;
+
+struct Echo(SyntaxId);
+
+impl Service for Echo {
+    fn interface(&self) -> SyntaxId {
+        self.0
+    }
+
+    fn call(&self, call: &CallInfo<'_>, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        match opnum {
+            OP_ECHO => Ok(stub.to_vec()),
+            OP_WHOAMI => Ok(call.client.unwrap_or_default().as_bytes().to_vec()),
+            OP_FAIL => Err(FAILURE),
+            _ => Err(status::NCA_S_OP_RNG_ERROR),
+        }
+    }
+}
+
+async fn start_server() -> SocketAddr {
+    let mapper = EndpointMapper::new().with_endpoint(ECHO, Endpoint::Tcp(Ipv4Addr::LOCALHOST, 4242));
+    let services = Services::new(vec![Arc::new(mapper), Arc::new(Echo(ECHO)), Arc::new(Echo(OTHER))]);
+    let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
+    Server::new(services, config).spawn_local().await.unwrap().0
+}
+
+fn binder(level: AuthLevel, interfaces: Vec<SyntaxId>) -> Binder {
+    let mut config = BindConfig::new(interfaces).with_auth_level(level);
+    config.max_xmit_frag = MIN_MAX_FRAG;
+    config.max_recv_frag = MIN_MAX_FRAG;
+    if level == AuthLevel::NONE {
+        return Binder::new(config).unwrap();
+    }
+    let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
+    credentials.package = AuthPackage::Ntlm;
+    let provider = SspiProvider::new(
+        &credentials,
+        "host/testserver",
+        Arc::new(ironmsrpc_async::connector::KdcClient),
+    )
+    .unwrap();
+    Binder::with_security(config, Box::new(provider)).unwrap()
+}
+
+/// What every transport goes through: the levels, fragments both ways, alter_context, faults, the endpoint mapper.
+async fn exercise<S>(connect: impl AsyncFn() -> S)
+where
+    S: futures_util::io::AsyncRead + futures_util::io::AsyncWrite + Unpin,
+{
+    for level in [AuthLevel::NONE, AuthLevel::PKT_INTEGRITY, AuthLevel::PKT_PRIVACY] {
+        let mut rpc = AsyncRpcClient::bind(connect().await, binder(level, vec![ECHO]), None)
+            .await
+            .unwrap_or_else(|e| panic!("{level:?}: {e}"));
+        assert_eq!(rpc.association().auth_level(), level);
+        let big: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big, "{level:?}");
+        let whoami = rpc.call(&ECHO, OP_WHOAMI, None, b"").await.unwrap();
+        let expected: &[u8] = if level == AuthLevel::NONE {
+            b""
+        } else {
+            b"example\\alice"
+        };
+        assert_eq!(whoami.to_ascii_lowercase(), expected);
+        rpc.alter_context(OTHER, true).await.unwrap();
+        assert_eq!(rpc.call(&OTHER, OP_ECHO, None, b"other").await.unwrap(), b"other");
+        assert!(matches!(
+            rpc.call(&ECHO, OP_FAIL, None, b"").await,
+            Err(Error::Fault { status: FAILURE, .. })
+        ));
+        assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"after").await.unwrap(), b"after");
+        rpc.close().await.unwrap();
+    }
+    let mut rpc = AsyncRpcClient::bind(connect().await, binder(AuthLevel::NONE, vec![epm::EPM]), None)
+        .await
+        .unwrap();
+    assert_eq!(epm::map_tcp(&mut rpc, ECHO).await.unwrap(), 4242);
+    assert!(matches!(
+        epm::map_tcp(&mut rpc, OTHER).await,
+        Err(Error::EndpointNotFound)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn over_tcp() {
+    let server = start_server().await;
+    exercise(async || Compat(TcpStream::connect(server).await.unwrap())).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn through_a_gateway_websocket() {
+    let server = start_server().await;
+    // Messages of 7 bytes towards the client: PDUs span many of them, headers included.
+    let (gateway, stats) = start_gateway(server, 7).await;
+    exercise(async || {
+        WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000001?token=test")
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(stats.sessions.load(Ordering::SeqCst), 4);
+    assert!(stats.messages_in.load(Ordering::SeqCst) > 20);
+    // Without a token, the upgrade is refused.
+    assert!(WsClient::connect(gateway, "/jet/fwd/tcp/1").await.is_err());
+}

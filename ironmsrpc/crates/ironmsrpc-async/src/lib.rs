@@ -1,0 +1,9 @@
+#![doc = include_str!("../README.md")]
+
+mod client;
+pub mod epm;
+mod error;
+
+pub use client::{AsyncRpcClient, read_pdu};
+pub use error::{Error, Result};
+pub use {ironmsrpc_connector as connector, ironmsrpc_ndr as ndr, ironmsrpc_pdu as pdu};

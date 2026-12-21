@@ -1,0 +1,33 @@
+[package]
+name = "ironmsrpc-async"
+version = "0.1.0"
+readme = "README.md"
+description = "Runtime-agnostic async MS-RPC client over futures I/O: Tokio, async-std or a browser WebSocket"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["msrpc", "dcerpc", "rpc", "wasm", "async"]
+categories = ["network-programming", "wasm"]
+
+[lib]
+doctest = false
+
+[dependencies]
+ironmsrpc-connector = { workspace = true } # public
+ironmsrpc-core = { workspace = true } # public
+ironmsrpc-ndr = { workspace = true } # public
+ironmsrpc-pdu = { workspace = true } # public
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] } # public
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+ironmsrpc-server = { workspace = true, features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
+tracing-subscriber = { workspace = true }
+sha1 = "0.11"
+base64 = "0.23"
+
+[lints]
+workspace = true

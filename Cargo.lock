@@ -1159,6 +1159,23 @@ name = "ironmsrpc"
 version = "0.1.0"
 
 [[package]]
+name = "ironmsrpc-async"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "futures-util",
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-server",
+ "sha1",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ironmsrpc-connector"
 version = "0.1.0"
 dependencies = [
