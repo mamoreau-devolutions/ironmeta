@@ -43,7 +43,8 @@ certificate), Kerberos with a `KerberosService` in the `ServerConfig` (the proxy
 real KDC for a domain account's `HTTP/` SPN and runs both, and the configuration Devolutions Gateway builds:
 several service keys, an acceptor identity and an in-process KDC URL the acceptor never calls), and Basic when `ServerConfig::allow_basic` is set
 (over HTTPS, or HTTP with `allow_unencrypted`), and CredSSP with `ServerConfig::with_credssp` (the `credssp`
-test: a CredSSP client through the proxy, with responses of several sealed parts). The upstream side is a full `WinRmClient`: HTTP with NTLM,
+test: a CredSSP client through the proxy, with responses of several sealed parts; the `credssp_standin` example
+for a Windows client, checked live with `winrm enumerate` and `New-CimSession -Authentication CredSsp`). The upstream side is a full `WinRmClient`: HTTP with NTLM,
 Kerberos or Negotiate (a KDC proxy included) and its own message encryption, HTTPS (feature `tls`) or CredSSP
 (feature `credssp`): each side's messages are decrypted and encrypted with that side's security context.
 

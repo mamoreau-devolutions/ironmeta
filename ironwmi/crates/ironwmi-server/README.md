@@ -15,9 +15,15 @@ machine. It is not a WMI implementation: it serves the instances, methods and ev
   `allow_unencrypted`, the messages then in clear. Each request carries the credentials.
 - CredSSP, off by default as in WinRM: `ServerConfig::with_credssp(CredSspService::new(chain, pkcs8_key))` runs
   the TLS 1.2 session of the `CredSSP` scheme with that certificate (clients do not check it against a CA,
-  self-signed is what Windows uses), SPNEGO with NTLM inside it, then takes the client's delegated
-  credentials, which must be those of one of `users`; messages are then sealed with the TLS session
-  (`HTTP-CredSSP-session-encrypted`, in 16 KiB parts), or in clear over HTTPS.
+  self-signed is what Windows uses; AES-GCM suites), SPNEGO with NTLM inside it, or raw NTLM as the Windows
+  client sends it, then takes the client's delegated credentials, which must be those of one of `users`;
+  messages are then sealed with the TLS session (`HTTP-CredSSP-session-encrypted`, in 16 KiB parts), or in
+  clear over HTTPS. What the Windows client does is served: its first message, encrypted, in the request that
+  delegates the credentials; a record sequence number skipped before it (records are opened by the sequence
+  number their explicit nonce gives); envelopes in UTF-16. Checked live with `winrm enumerate` and the CIM
+  cmdlets of a Windows 11 client (the proxy's `credssp_standin` example).
+- Resource URIs of the DMTF CIM schema (`http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/<class>`, the
+  namespace in the `__cimnamespace` selector), which the CIM cmdlets send, are those of the WMI class.
 - The verified client reaches the `Service` as a `ClientIdentity` (`user`, `domain` or Kerberos realm, and
   `method`: `AuthMethod::Basic`, `Ntlm` or `Kerberos`) through `Service::session_for`, which by default calls
   `Service::session` with `ClientIdentity::name()` (`DOMAIN\user`, `user` or `user@REALM`).

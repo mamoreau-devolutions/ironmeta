@@ -378,6 +378,7 @@ impl ProxySession {
         let request = match RequestInfo::parse(envelope) {
             Ok(request) => request,
             Err(error) => {
+                tracing::info!(user = %self.user, %error, "unreadable request");
                 let mut fault = fault("w:SchemaValidationError", format!("unreadable request: {error}"));
                 fault.code = "s:Sender".to_owned();
                 return inspect::fault_envelope("", &fault);

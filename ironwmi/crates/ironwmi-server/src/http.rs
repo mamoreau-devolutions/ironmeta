@@ -139,7 +139,7 @@ async fn respond_plain(
     config: &ServerConfig,
     served: &mut usize,
 ) -> std::io::Result<bool> {
-    let response = session.respond(&String::from_utf8_lossy(body)).await;
+    let response = session.respond(&envelope_text(body)).await;
     let status = if response.contains("<s:Fault>") {
         "500 Internal Server Error"
     } else {
@@ -203,7 +203,7 @@ pub(crate) async fn connection(
             && request
                 .header("wsmanidentify")
                 .is_some_and(|v| v.eq_ignore_ascii_case("unauthenticated"))
-            && let Some(response) = crate::responder::identify_response(&String::from_utf8_lossy(&request.body), false)
+            && let Some(response) = crate::responder::identify_response(&envelope_text(&request.body), false)
         {
             let content_type = ("Content-Type", "application/soap+xml;charset=UTF-8".to_owned());
             write_response(stream, "200 OK", &[content_type], response.as_bytes()).await?;
@@ -265,8 +265,8 @@ pub(crate) async fn connection(
                     acceptor = None;
                     authenticated = false;
                     basic_client = None;
-                    session = Some(service.session_for(&identity));
-                    let headers = if records.is_empty() {
+                    let mut new_session = service.session_for(&identity);
+                    let mut headers = if records.is_empty() {
                         Vec::new()
                     } else {
                         vec![(
@@ -274,6 +274,28 @@ pub(crate) async fn connection(
                             format!("CredSSP {}", crate::base64::encode(&records)),
                         )]
                     };
+                    // A Windows client sends its first message, encrypted, with its credentials.
+                    let content_type = request.header("content-type").unwrap_or_default();
+                    if content_type.starts_with("multipart/") && !request.body.is_empty() {
+                        let reply = credssp_message(context, new_session.as_mut(), &request.body).await;
+                        session = Some(new_session);
+                        let Some((status, mut message_headers, body)) = reply else {
+                            write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+                            continue;
+                        };
+                        headers.append(&mut message_headers);
+                        served += 1;
+                        let last = config.requests_per_connection.is_some_and(|max| served >= max);
+                        if last {
+                            headers.push(("Connection", "close".to_owned()));
+                        }
+                        write_response(stream, status, &headers, &body).await?;
+                        if last {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    session = Some(new_session);
                     write_response(stream, "200 OK", &headers, &[]).await?;
                 }
                 Err(error) => {
@@ -293,24 +315,15 @@ pub(crate) async fn connection(
                 continue;
             }
             if !content_type.starts_with("multipart/") {
+                tracing::debug!(content_type, "CredSSP: a message neither encrypted nor over HTTPS");
                 write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
                 continue;
             }
-            let Ok(plain) = context.unseal(&request.body) else {
+            let Some((status, mut headers, body)) = credssp_message(context, session.as_mut(), &request.body).await
+            else {
                 write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
                 continue;
             };
-            let response = session.respond(&String::from_utf8_lossy(&plain)).await;
-            let status = if response.contains("<s:Fault>") {
-                "500 Internal Server Error"
-            } else {
-                "200 OK"
-            };
-            let Ok((body, content_type)) = context.seal(response.as_bytes()) else {
-                write_response(stream, "500 Internal Server Error", &[], &[]).await?;
-                continue;
-            };
-            let mut headers = vec![("Content-Type", content_type)];
             served += 1;
             let last = config.requests_per_connection.is_some_and(|max| served >= max);
             if last {
@@ -416,7 +429,7 @@ pub(crate) async fn connection(
             continue;
         };
         plain.truncate(part.plain_length);
-        let response = session.respond(&String::from_utf8_lossy(&plain)).await;
+        let response = session.respond(&envelope_text(&plain)).await;
         let status = if response.contains("<s:Fault>") {
             "500 Internal Server Error"
         } else {
@@ -444,4 +457,64 @@ pub(crate) async fn connection(
         }
     }
     Ok(())
+}
+
+/// The status, headers and encrypted body of the response to the CredSSP-encrypted message `body`; none when
+/// it cannot be read (the client is then asked to authenticate again).
+async fn credssp_message(
+    context: &mut CredSspAcceptor,
+    session: &mut dyn Session,
+    body: &[u8],
+) -> Option<(&'static str, Vec<(&'static str, String)>, Vec<u8>)> {
+    let plain = context
+        .unseal(body)
+        .inspect_err(|error| tracing::debug!(%error, length = body.len(), "CredSSP: cannot unseal"))
+        .ok()?;
+    let response = session.respond(&envelope_text(&plain)).await;
+    let status = if response.contains("<s:Fault>") {
+        "500 Internal Server Error"
+    } else {
+        "200 OK"
+    };
+    let (body, content_type) = context
+        .seal(response.as_bytes())
+        .inspect_err(|error| tracing::debug!(%error, "CredSSP: cannot seal"))
+        .ok()?;
+    Some((status, vec![("Content-Type", content_type)], body))
+}
+
+/// The text of a request envelope: UTF-8, or UTF-16 after its byte order mark, as Windows clients send
+/// encrypted messages.
+fn envelope_text(body: &[u8]) -> String {
+    let utf16 = |bytes: &[u8], from: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| from(*pair)).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match body {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(body).into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::envelope_text;
+
+    #[test]
+    fn envelope_text_reads_utf8_and_utf16() {
+        assert_eq!(envelope_text(b"<s:Envelope/>"), "<s:Envelope/>");
+        assert_eq!(envelope_text(b"\xEF\xBB\xBF<e/>"), "<e/>");
+        let le: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain("<é/>".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        assert_eq!(envelope_text(&le), "<é/>");
+        let be: Vec<u8> = [0xFE, 0xFF]
+            .into_iter()
+            .chain("<é/>".encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        assert_eq!(envelope_text(&be), "<é/>");
+    }
 }

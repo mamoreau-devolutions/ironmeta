@@ -2199,12 +2199,14 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
 name = "ironwmi-server"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "futures-util",
  "ironmsrpc-async",
  "ironmsrpc-core",

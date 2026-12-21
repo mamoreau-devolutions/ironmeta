@@ -49,12 +49,25 @@ impl CredSspService {
             .ok_or_else(|| invalid(&"cannot read the certificate's public key"))?;
         let chain = chain.into_iter().map(CertificateDer::from).collect();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key));
-        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        // AES-GCM, whose records carry their sequence number (see `Sealing`).
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.cipher_suites.retain(|suite| {
+            matches!(
+                suite.suite(),
+                rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+                    | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+                    | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                    | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+            )
+        });
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS12])
             .map_err(|e| invalid(&e))?
             .with_no_client_auth()
             .with_single_cert(chain, key)
             .map_err(|e| invalid(&e))?;
+        let mut tls = tls;
+        tls.enable_secret_extraction = true;
         Ok(Self {
             tls: Arc::new(tls),
             public_key,
@@ -64,6 +77,10 @@ impl CredSspService {
 
 /// The accounts NTLM inside CredSSP checks the client against.
 struct Accounts(Vec<AuthIdentity>);
+
+/// Whether the first token of a CredSSP client is a raw NTLM message: Windows sends NTLM without SPNEGO inside
+/// CredSSP when it cannot use Kerberos (as RDP clients do).
+const NTLM_SIGNATURE: &[u8] = b"NTLMSSP\0";
 
 impl CredentialsProxy for Accounts {
     type AuthenticationData = AuthIdentity;
@@ -75,7 +92,11 @@ impl CredentialsProxy for Accounts {
                 i.username.account_name().eq_ignore_ascii_case(username.account_name())
                     && domain(&i.username).map(str::to_ascii_lowercase) == domain(username).map(str::to_ascii_lowercase)
             })
-            .cloned()
+            .map(|i| AuthIdentity {
+                // NTLM computes the response with the user name and domain as the client wrote them.
+                username: username.clone(),
+                password: i.password.clone(),
+            })
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown user"))
     }
 
@@ -93,8 +114,15 @@ pub(crate) enum CredSspStep {
 
 /// The CredSSP context of a connection.
 pub(crate) struct CredSspAcceptor {
-    tls: rustls::ServerConnection,
-    server: CredSspServer<Accounts>,
+    /// The TLS session until the client is authenticated.
+    tls: Option<rustls::ServerConnection>,
+    /// The keys of the TLS session, then.
+    sealing: Option<Sealing>,
+    /// Made from the first `TSRequest`: raw NTLM or SPNEGO, as the client chose.
+    server: Option<CredSspServer<Accounts>>,
+    public_key: Vec<u8>,
+    identities: Vec<AuthIdentity>,
+    computer_name: String,
 }
 
 fn error(e: impl core::fmt::Display) -> String {
@@ -105,28 +133,50 @@ impl CredSspAcceptor {
     pub(crate) fn new(service: &CredSspService, config: &ServerConfig) -> Result<Self, String> {
         let tls = rustls::ServerConnection::new(Arc::clone(&service.tls)).map_err(error)?;
         let identities = crate::auth::identities(&config.domain, &config.users).map_err(error)?;
-        let negotiate = NegotiateConfig::new(
-            Box::new(NtlmConfig::new(config.computer_name.clone())),
-            Some("ntlm,!kerberos".to_owned()),
-            config.computer_name.clone(),
-        );
-        let server = CredSspServer::new(
-            service.public_key.clone(),
-            Accounts(identities),
-            ServerMode::Negotiate(negotiate),
-        )
-        .map_err(error)?;
-        Ok(Self { tls, server })
+        Ok(Self {
+            tls: Some(tls),
+            sealing: None,
+            server: None,
+            public_key: service.public_key.clone(),
+            identities,
+            computer_name: config.computer_name.clone(),
+        })
+    }
+
+    fn server(&mut self, request: &TsRequest) -> Result<&mut CredSspServer<Accounts>, String> {
+        if self.server.is_none() {
+            let raw_ntlm = request
+                .nego_tokens
+                .as_deref()
+                .is_some_and(|token| token.starts_with(NTLM_SIGNATURE));
+            let ntlm = NtlmConfig::new(self.computer_name.clone());
+            let mode = if raw_ntlm {
+                ServerMode::Ntlm(ntlm)
+            } else {
+                ServerMode::Negotiate(NegotiateConfig::new(
+                    Box::new(ntlm),
+                    Some("ntlm,!kerberos".to_owned()),
+                    self.computer_name.clone(),
+                ))
+            };
+            let accounts = Accounts(self.identities.clone());
+            self.server = Some(CredSspServer::new(self.public_key.clone(), accounts, mode).map_err(error)?);
+        }
+        self.server.as_mut().ok_or_else(|| error("no server"))
+    }
+
+    fn tls(&mut self) -> Result<&mut rustls::ServerConnection, String> {
+        self.tls.as_mut().ok_or_else(|| error("the exchange is over"))
     }
 
     /// Takes the TLS records of an `Authorization: CredSSP` header.
     pub(crate) fn step(&mut self, records: &[u8], config: &ServerConfig) -> Result<CredSspStep, String> {
         let plain = self.incoming(records)?;
-        if self.tls.is_handshaking() || plain.is_empty() {
+        if self.tls()?.is_handshaking() || plain.is_empty() {
             return Ok(CredSspStep::Continue(self.outgoing()?));
         }
         let request = TsRequest::from_buffer(&plain).map_err(error)?;
-        let state = self.server.process(request).resolve_to_result();
+        let state = self.server(&request)?.process(request).resolve_to_result();
         match state {
             Ok(ServerState::ReplyNeeded(reply)) => {
                 let mut encoded = Vec::new();
@@ -136,26 +186,31 @@ impl CredSspAcceptor {
             Ok(ServerState::Finished(delegated)) => {
                 let identity = verify_delegated(config, &delegated)
                     .ok_or_else(|| error("the delegated credentials are not those of an account"))?;
-                Ok(CredSspStep::Done(identity, self.outgoing()?))
+                let records = self.outgoing()?;
+                let tls = self.tls.take().ok_or_else(|| error("the exchange is over"))?;
+                self.sealing = Some(Sealing::new(tls.dangerous_extract_secrets().map_err(error)?)?);
+                Ok(CredSspStep::Done(identity, records))
             }
             Err(e) => Err(error(e.error)),
         }
     }
 
     fn outgoing(&mut self) -> Result<Vec<u8>, String> {
+        let tls = self.tls()?;
         let mut out = Vec::new();
-        while self.tls.wants_write() {
-            self.tls.write_tls(&mut out).map_err(error)?;
+        while tls.wants_write() {
+            tls.write_tls(&mut out).map_err(error)?;
         }
         Ok(out)
     }
 
     fn incoming(&mut self, mut records: &[u8]) -> Result<Vec<u8>, String> {
+        let tls = self.tls()?;
         let mut plain = Vec::new();
         while !records.is_empty() {
-            self.tls.read_tls(&mut records).map_err(error)?;
-            self.tls.process_new_packets().map_err(error)?;
-            match self.tls.reader().read_to_end(&mut plain) {
+            tls.read_tls(&mut records).map_err(error)?;
+            tls.process_new_packets().map_err(error)?;
+            match tls.reader().read_to_end(&mut plain) {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(error(e)),
@@ -165,8 +220,14 @@ impl CredSspAcceptor {
     }
 
     fn wrap(&mut self, plain: &[u8]) -> Result<Vec<u8>, String> {
-        self.tls.writer().write_all(plain).map_err(error)?;
+        self.tls()?.writer().write_all(plain).map_err(error)?;
         self.outgoing()
+    }
+
+    fn sealing(&mut self) -> Result<&mut Sealing, String> {
+        self.sealing
+            .as_mut()
+            .ok_or_else(|| error("the client is not authenticated"))
     }
 
     /// The envelope of an encrypted request body (one part or several).
@@ -175,7 +236,7 @@ impl CredSspAcceptor {
         for part in encryption::decode_all(body).map_err(error)? {
             let mut records = part.signature.to_vec();
             records.extend_from_slice(part.sealed);
-            let mut plain = self.incoming(&records)?;
+            let mut plain = self.sealing()?.open(&records)?;
             plain.truncate(part.plain_length);
             envelope.extend_from_slice(&plain);
         }
@@ -188,7 +249,7 @@ impl CredSspAcceptor {
         let chunks: Vec<&[u8]> = plain.chunks(PART).collect();
         let mut body = Vec::new();
         for (i, chunk) in chunks.iter().enumerate() {
-            let wrapped = self.wrap(chunk)?;
+            let wrapped = self.sealing()?.seal(chunk)?;
             let (signature, sealed) = wrapped.split_at(TRAILER_LEN.min(wrapped.len()));
             let mut part = encryption::encode(Protocol::CredSsp, chunk.len(), signature, sealed);
             if i + 1 < chunks.len() {
@@ -204,6 +265,133 @@ impl CredSspAcceptor {
             Protocol::CredSsp.content_type()
         };
         Ok((body, content_type))
+    }
+}
+
+/// The record protection of the TLS session once the client is authenticated (TLS 1.2 with AES-GCM), done
+/// here rather than by rustls: a Windows client skips a sequence number before its first message (its record
+/// nonces, which SChannel makes the sequence numbers, go 0 to 3 for the handshake and the CredSSP exchange, then
+/// 5), which Windows servers accept. A record is opened with the next sequence number, else with the one its
+/// explicit nonce gives (as SChannel numbers them); the count then goes on from the one that opened it.
+struct Sealing {
+    rx: aws_lc_rs::aead::LessSafeKey,
+    rx_salt: [u8; 4],
+    rx_sequence: u64,
+    tx: aws_lc_rs::aead::LessSafeKey,
+    tx_salt: [u8; 4],
+    tx_sequence: u64,
+}
+
+/// The record header: application data, TLS 1.2.
+const APPLICATION_DATA: [u8; 3] = [23, 3, 3];
+/// The explicit nonce and the tag of an AES-GCM record.
+const EXPLICIT_NONCE: usize = 8;
+const TAG: usize = 16;
+
+impl Sealing {
+    fn new(secrets: rustls::ExtractedSecrets) -> Result<Self, String> {
+        let (tx, tx_salt) = Self::key(secrets.tx.1)?;
+        let (rx, rx_salt) = Self::key(secrets.rx.1)?;
+        Ok(Self {
+            rx,
+            rx_salt,
+            rx_sequence: secrets.rx.0,
+            tx,
+            tx_salt,
+            tx_sequence: secrets.tx.0,
+        })
+    }
+
+    fn key(secrets: rustls::ConnectionTrafficSecrets) -> Result<(aws_lc_rs::aead::LessSafeKey, [u8; 4]), String> {
+        use aws_lc_rs::aead::{AES_128_GCM, AES_256_GCM, LessSafeKey, UnboundKey};
+        use rustls::ConnectionTrafficSecrets;
+        let (algorithm, key, iv) = match secrets {
+            ConnectionTrafficSecrets::Aes128Gcm { key, iv } => (&AES_128_GCM, key, iv),
+            ConnectionTrafficSecrets::Aes256Gcm { key, iv } => (&AES_256_GCM, key, iv),
+            _ => return Err(error("not an AES-GCM cipher suite")),
+        };
+        let salt = iv
+            .as_ref()
+            .get(..4)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .ok_or_else(|| error("short IV"))?;
+        let key = UnboundKey::new(algorithm, key.as_ref()).map_err(error)?;
+        Ok((LessSafeKey::new(key), salt))
+    }
+
+    fn nonce(salt: [u8; 4], explicit: [u8; EXPLICIT_NONCE]) -> aws_lc_rs::aead::Nonce {
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&salt);
+        nonce[4..].copy_from_slice(&explicit);
+        aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce)
+    }
+
+    /// The additional data of a record: sequence number, header and plaintext length.
+    fn aad(sequence: [u8; 8], length: usize) -> Result<aws_lc_rs::aead::Aad<[u8; 13]>, String> {
+        let length = u16::try_from(length).map_err(|_| error("record too long"))?;
+        let mut aad = [0u8; 13];
+        aad[..8].copy_from_slice(&sequence);
+        aad[8..11].copy_from_slice(&APPLICATION_DATA);
+        aad[11..].copy_from_slice(&length.to_be_bytes());
+        Ok(aws_lc_rs::aead::Aad::from(aad))
+    }
+
+    /// The plaintext of application data `records`.
+    fn open(&mut self, mut records: &[u8]) -> Result<Vec<u8>, String> {
+        let mut plain = Vec::new();
+        while !records.is_empty() {
+            let (header, rest) = records.split_at_checked(5).ok_or_else(|| error("truncated record"))?;
+            if header.get(..3) != Some(&APPLICATION_DATA[..]) {
+                return Err(error("not an application data record"));
+            }
+            let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+            let (body, next) = rest.split_at_checked(length).ok_or_else(|| error("truncated record"))?;
+            records = next;
+            let (explicit, sealed) = body
+                .split_at_checked(EXPLICIT_NONCE)
+                .ok_or_else(|| error("short record"))?;
+            let explicit = <[u8; EXPLICIT_NONCE]>::try_from(explicit).map_err(error)?;
+            let plain_length = sealed.len().checked_sub(TAG).ok_or_else(|| error("short record"))?;
+            let mut opened = None;
+            for sequence in [self.rx_sequence, u64::from_be_bytes(explicit)] {
+                let mut buffer = sealed.to_vec();
+                let aad = Self::aad(sequence.to_be_bytes(), plain_length)?;
+                if let Ok(text) = self
+                    .rx
+                    .open_in_place(Self::nonce(self.rx_salt, explicit), aad, &mut buffer)
+                {
+                    opened = Some((sequence, text.to_vec()));
+                    break;
+                }
+            }
+            let (sequence, text) = opened.ok_or_else(|| error("cannot decrypt the client's message"))?;
+            self.rx_sequence = sequence.wrapping_add(1);
+            plain.extend_from_slice(&text);
+        }
+        Ok(plain)
+    }
+
+    /// `plain` as application data records.
+    fn seal(&mut self, plain: &[u8]) -> Result<Vec<u8>, String> {
+        let mut records = Vec::new();
+        for chunk in plain.chunks(PART) {
+            let explicit = self.tx_sequence.to_be_bytes();
+            self.tx_sequence += 1;
+            let mut buffer = chunk.to_vec();
+            self.tx
+                .seal_in_place_append_tag(
+                    Self::nonce(self.tx_salt, explicit),
+                    Self::aad(explicit, chunk.len())?,
+                    &mut buffer,
+                )
+                .map_err(error)?;
+            let length = u16::try_from(EXPLICIT_NONCE + buffer.len()).map_err(|_| error("record too long"))?;
+            records.extend_from_slice(&APPLICATION_DATA);
+            records.extend_from_slice(&length.to_be_bytes());
+            records.extend_from_slice(&explicit);
+            records.extend_from_slice(&buffer);
+        }
+        Ok(records)
     }
 }
 

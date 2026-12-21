@@ -800,31 +800,49 @@ fn parse_request(request: &str) -> Result<(Header, Element), Fault> {
     let header = header.ok_or_else(|| invalid("no s:Header"))?;
     let body = body.ok_or_else(|| invalid("no s:Body"))?;
     let text = |name: &str| header.child(name).map(|e| e.text.trim().to_owned());
-    Ok((
-        Header {
-            action: text("Action").ok_or_else(|| invalid("no a:Action"))?,
-            resource_uri: text("ResourceURI").unwrap_or_default(),
-            message_id: text("MessageID").unwrap_or_default(),
-            selectors: header
-                .child("SelectorSet")
-                .map(|set| {
-                    set.children_named("Selector")
-                        .map(|s| (s.attribute("Name").unwrap_or_default().to_owned(), s.text.clone()))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            identifier: text("Identifier"),
-            options: header
-                .child("OptionSet")
-                .map(|set| {
-                    set.children_named("Option")
-                        .map(|o| (o.attribute("Name").unwrap_or_default().to_owned(), o.text.clone()))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        },
-        body,
-    ))
+    let mut parsed = Header {
+        action: text("Action").ok_or_else(|| invalid("no a:Action"))?,
+        resource_uri: text("ResourceURI").unwrap_or_default(),
+        message_id: text("MessageID").unwrap_or_default(),
+        selectors: header
+            .child("SelectorSet")
+            .map(|set| {
+                set.children_named("Selector")
+                    .map(|s| (s.attribute("Name").unwrap_or_default().to_owned(), s.text.clone()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        identifier: text("Identifier"),
+        options: header
+            .child("OptionSet")
+            .map(|set| {
+                set.children_named("Option")
+                    .map(|o| (o.attribute("Name").unwrap_or_default().to_owned(), o.text.clone()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    cim_to_wmi(&mut parsed);
+    Ok((parsed, body))
+}
+
+/// The DMTF CIM resource URI of a class, as Windows' CIM cmdlets send it, with the namespace in the
+/// `__cimnamespace` selector (`root/cimv2` without it).
+const CIM_RESOURCE_PREFIX: &str = "http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/";
+
+/// Makes a DMTF CIM resource URI the WMI one of the same class, as WinRM treats them alike.
+fn cim_to_wmi(header: &mut Header) {
+    let Some(class) = header.resource_uri.strip_prefix(CIM_RESOURCE_PREFIX) else {
+        return;
+    };
+    let class = class.to_owned();
+    let namespace = header
+        .selectors
+        .iter()
+        .position(|(n, _)| n.eq_ignore_ascii_case("__cimnamespace"))
+        .map(|i| header.selectors.remove(i).1)
+        .unwrap_or_else(|| "root/cimv2".to_owned());
+    header.resource_uri = format!("{WMI_RESOURCE_PREFIX}{}/{class}", namespace.trim_matches('/'));
 }
 
 fn fault_xml(fault: &Fault) -> String {
@@ -854,6 +872,33 @@ mod tests {
     use ironwmi_wsman::{Error, Settings, request};
 
     use super::*;
+
+    #[test]
+    fn a_dmtf_cim_resource_uri_is_the_wmi_class() {
+        let mut header = Header {
+            action: String::new(),
+            resource_uri: format!("{CIM_RESOURCE_PREFIX}Win32_Process"),
+            message_id: String::new(),
+            selectors: vec![
+                ("__cimnamespace".to_owned(), "root/StandardCimv2".to_owned()),
+                ("Handle".to_owned(), "4".to_owned()),
+            ],
+            identifier: None,
+            options: Vec::new(),
+        };
+        cim_to_wmi(&mut header);
+        assert_eq!(
+            header.resource_uri,
+            format!("{WMI_RESOURCE_PREFIX}root/StandardCimv2/Win32_Process")
+        );
+        assert_eq!(header.selectors, [("Handle".to_owned(), "4".to_owned())]);
+        header.resource_uri = format!("{CIM_RESOURCE_PREFIX}Win32_Service");
+        cim_to_wmi(&mut header);
+        assert_eq!(
+            header.resource_uri,
+            format!("{WMI_RESOURCE_PREFIX}root/cimv2/Win32_Service")
+        );
+    }
 
     fn settings() -> Settings {
         Settings::new("http://localhost:5985/wsman")
