@@ -25,7 +25,7 @@ tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-ironldap-connector = { workspace = true }
+ironldap-connector = { workspace = true, features = ["kdc-proxy"] }
 ironldap-tokio = { workspace = true }
 # A test certificate; same version as sspi and ironldap-tokio use.
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }

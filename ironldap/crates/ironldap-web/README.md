@@ -1,0 +1,63 @@
+# ironldap-web
+
+LDAP from the browser: `ironldap-async` compiled to WebAssembly (`wasm32-unknown-unknown`), with wasm-bindgen
+bindings, over a WebSocket to [Devolutions Gateway]. It is meant to replace the gateway web UI's closed
+`ldap-wasm-js` client.
+
+- Transport: `gloo-net`'s WebSocket as `AsyncRead + AsyncWrite`, on a URL the caller gets from its gateway:
+  `wss://gateway/jet/fwd/tcp/{id}?token=...` for LDAP (the gateway opens TCP to the token's `dst_hst`), or
+  `wss://gateway/jet/fwd/tls/{id}?token=...` for LDAPS (the gateway does TLS to the server; the page sees
+  plaintext).
+- Binds: `GSS-SPNEGO` (Negotiate, Kerberos or NTLM), `GSSAPI` (Kerberos), Sicily NTLM, simple (only over
+  `/jet/fwd/tls`) and anonymous. Over `/jet/fwd/tcp` SASL binds sign and seal every message; over `/jet/fwd/tls`
+  they negotiate no security layer, which Active Directory refuses on TLS. The page never sees the server's
+  certificate, so there is no TLS channel binding.
+- Kerberos: only through a KDC proxy, `https://gateway/jet/KdcProxy/{token}`, posted with `fetch`
+  (`FetchNetworkClient`); `tcp://` and `udp://` KDCs are refused. NTLM needs nothing more.
+- API:
+
+  ```js
+  const session = await LdapSession.connect(url, new LdapOptions()
+      .credentials("user@AD.EXAMPLE.COM", password)
+      .kdcProxyUrl("https://gateway/jet/KdcProxy/<token>")
+      .serverName("dc.ad.example.com"));
+  await session.whoAmI();
+  const users = await session.search(base, "sub", "(objectClass=user)", ["cn", "objectSid"], 500);
+  await session.modify(dn, [{ operation: "replace", attribute: "description", values: ["..."] }]);
+  await session.add(dn, { objectClass: ["contact"], cn: "..." });
+  await session.delete(dn);
+  await session.close();
+  ```
+
+  Entries come back as `{ dn, attributes: { name: [value, ...] } }`, each value a string, or a `Uint8Array` when it
+  is not UTF-8. `rootDse()` and `hasSecurityLayer()` complete it.
+
+Build: `cargo build -p ironldap-web --target wasm32-unknown-unknown`, then `wasm-bindgen` or `wasm-pack`. The
+getrandom WebAssembly backends sspi and picky need are enabled here, not in the libraries. The native test of the
+same client through a `/jet/fwd/tcp` stand-in is in `ironldap-async/tests/gateway.rs`.
+
+[Devolutions Gateway]: https://github.com/Devolutions/devolutions-gateway
+
+## Tests in Node.js
+
+`tests/node.rs` runs the WebAssembly build in Node.js, whose `WebSocket` and `fetch` stand in for the browser's,
+through ironldap-async's stand-in for `/jet/fwd/tcp`:
+
+- against the test server: sealed `GSS-SPNEGO` and Sicily NTLM sessions (who am I, a paged search, a modify read
+  back, an add and a delete), a refused password, a simple bind refused over `/jet/fwd/tcp`;
+- against a domain controller: `GSS-SPNEGO` and `GSSAPI` with Kerberos through a KDC proxy (`fetch`), sealed, and
+  a paged search of the users.
+
+```sh
+cargo run -p ironldap-async --example ldap_gateway_standin > standin.env &             # the test server
+cargo run -p ironldap-async --example ldap_gateway_standin -- dc.example.com:389 >> standin.env &
+set -a; . ./standin.env; set +a
+export IRONLDAP_WEB_TEST_USER=user@REALM IRONLDAP_WEB_TEST_PASSWORD=... \
+    IRONLDAP_WEB_TEST_SERVER=dc.example.com IRONLDAP_WEB_TEST_KDC_PROXY=https://.../KdcProxy \
+    NODE_EXTRA_CA_CERTS=kdc-proxy-ca.pem
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+    cargo test -p ironldap-web --target wasm32-unknown-unknown --test node
+```
+
+Without the variables the tests return at once. A WebSocket is dropped only after its close event (gloo-net's
+callbacks go with it): `close()` and a failed `connect` hand it to a background task that reads it to its end.

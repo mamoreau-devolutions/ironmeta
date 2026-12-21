@@ -17,6 +17,8 @@ use tokio::io::{
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
+pub(crate) mod server;
+
 /// A Tokio stream as a `futures` stream.
 pub(crate) struct Compat<S>(pub(crate) S);
 
@@ -268,8 +270,8 @@ pub(crate) struct GatewayStats {
 
 /// A stand-in for Devolutions Gateway's `/jet/fwd/tcp/{id}?token=...`: upgrades to a WebSocket, dials `target`
 /// (where the token's `dst_hst` would point), and copies bytes both ways. Towards the client it cuts the bytes into
-/// messages of at most `chunk` bytes, which carry no meaning, and sends a ping first. A Close from the client
-/// closes the TCP connection; the target closing sends a Close.
+/// messages of at most `chunk` bytes, which carry no meaning, and sends a ping first. A Close from the client is
+/// echoed and closes the TCP connection; the target closing sends a Close.
 pub(crate) async fn start_gateway(
     target: std::net::SocketAddr,
     chunk: usize,
@@ -341,6 +343,12 @@ async fn serve(stream: TcpStream, target: std::net::SocketAddr, chunk: usize, st
                     up_writer.write_all(&frame.payload).await?;
                 }
                 OP_CLOSE => {
+                    // As the gateway does: the Close echoed back, then the target's connection closed.
+                    writer
+                        .lock()
+                        .await
+                        .write_all(&self::frame(true, OP_CLOSE, &frame.payload, None))
+                        .await?;
                     up_writer.shutdown().await?;
                     return io::Result::Ok(());
                 }

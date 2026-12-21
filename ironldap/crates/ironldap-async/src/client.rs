@@ -237,12 +237,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         Ok(RootDse::from_entry(entry))
     }
 
-    /// Sends an unbind request and closes the stream.
-    pub async fn unbind(mut self) -> Result<()> {
+    /// Sends an unbind request and closes the stream; returns it, closed, for a caller that must wait for the
+    /// transport to finish closing (a browser WebSocket's close event comes later).
+    pub async fn unbind(mut self) -> Result<S> {
         let id = self.take_id();
         self.send(&LdapMessage::new(id, ProtocolOp::UnbindRequest)).await?;
         self.stream.close().await?;
-        Ok(())
+        Ok(self.stream)
     }
 
     async fn simple_operation(

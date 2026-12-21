@@ -8,6 +8,7 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use common::server::{ADMIN, BASE, PASSWORD, USERS, directory};
 use common::{WsClient, start_gateway};
 use ironldap_async::connector::{Bind, Credentials, KdcClient, SaslOptions, SecurityLayer, SspiPackage};
 use ironldap_async::pdu::{
@@ -15,37 +16,7 @@ use ironldap_async::pdu::{
     PartialAttribute, ResultCode, SearchRequest, SearchScope,
 };
 use ironldap_async::{Client, NoNetwork};
-use ironldap_server::{Directory, Server, ServerConfig};
-
-const BASE: &str = "DC=example,DC=com";
-const ADMIN: &str = "CN=Admin,CN=Users,DC=example,DC=com";
-const PASSWORD: &str = "P@ssw0rd";
-const USERS: usize = 9;
-
-fn directory() -> Directory {
-    let mut directory = Directory::new()
-        .with_naming_context(BASE, [("objectClass", vec!["domain"])])
-        .with_entry(format!("CN=Users,{BASE}"), [("objectClass", vec!["container"])])
-        .with_entry(
-            ADMIN,
-            [
-                ("objectClass", vec!["user"]),
-                ("cn", vec!["Admin"]),
-                ("sAMAccountName", vec!["admin"]),
-                ("userPassword", vec![PASSWORD]),
-            ],
-        );
-    for i in 0..USERS {
-        directory = directory.with_entry(
-            format!("CN=User{i},CN=Users,{BASE}"),
-            [
-                ("objectClass", vec!["user".to_owned()]),
-                ("cn", vec![format!("User{i}")]),
-            ],
-        );
-    }
-    directory
-}
+use ironldap_server::{Server, ServerConfig};
 
 /// The test server behind the gateway stand-in, which cuts what it sends into 7-byte messages.
 async fn start() -> (std::net::SocketAddr, Arc<common::GatewayStats>) {

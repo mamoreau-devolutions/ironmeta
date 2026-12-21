@@ -15,6 +15,8 @@ categories = ["network-programming", "authentication"]
 doctest = false
 
 [features]
+# Off by default in the workspace: ironldap-tokio and ironldap-server turn it on; the async and browser clients
+# reach KDC proxies through an AsyncNetworkClient instead, and aws-lc-rs does not build for wasm32.
 default = ["kdc-proxy"]
 # Kerberos through a KDC proxy ([MS-KKDCP], `https://` KDC URLs): sspi's HTTPS client, reqwest with rustls
 # and the aws-lc-rs crypto provider.

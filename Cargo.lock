@@ -1221,6 +1221,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironldap-web"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "getrandom 0.3.4",
+ "getrandom 0.4.4",
+ "gloo-net",
+ "ironldap-async",
+ "ironldap-connector",
+ "ironldap-pdu",
+ "js-sys",
+ "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "ironmsrpc"
 version = "0.1.0"
 
@@ -1234,6 +1252,7 @@ dependencies = [
  "getrandom 0.3.4",
  "ironmsrpc-connector",
  "ironmsrpc-core",
+ "ironmsrpc-dcom",
  "ironmsrpc-ndr",
  "ironmsrpc-pdu",
  "ironmsrpc-server",

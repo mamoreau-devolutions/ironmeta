@@ -1,0 +1,46 @@
+//! Runs a stand-in for Devolutions Gateway's `/jet/fwd/tcp` route, for clients outside this process: ironldap-web's
+//! WebAssembly tests in Node.js. In front of the test server (`EXAMPLE\admin`, `P@ssw0rd`, NTLM), or of the server
+//! given as `host:port`. Prints the variables those tests read, one `NAME=value` per line, and serves for 600
+//! seconds (or the number given after the server).
+//!
+//! ```sh
+//! cargo run -p ironldap-async --example ldap_gateway_standin                # the test server
+//! cargo run -p ironldap-async --example ldap_gateway_standin -- dc.example.com:389
+//! ```
+
+#![allow(clippy::unwrap_used, clippy::print_stdout, clippy::indexing_slicing)]
+
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+use std::io::Write as _;
+use std::time::Duration;
+
+use common::server::directory;
+use common::start_gateway;
+use ironldap_server::{Server, ServerConfig};
+use tokio::net::TcpListener;
+
+#[tokio::main]
+async fn main() {
+    let mut args = std::env::args().skip(1);
+    let target = args.next().filter(|a| a.contains(':'));
+    let seconds = args.next().and_then(|s| s.parse().ok()).unwrap_or(600);
+    let (name, target) = match target {
+        Some(target) => (
+            "IRONLDAP_WEB_TEST_LIVE_URL",
+            tokio::net::lookup_host(target).await.unwrap().next().unwrap(),
+        ),
+        None => {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = Server::new(directory(), ServerConfig::default());
+            tokio::spawn(async move { server.listen(listener).await });
+            ("IRONLDAP_WEB_TEST_URL", address)
+        }
+    };
+    let (gateway, _) = start_gateway(target, 1000).await;
+    println!("{name}=ws://{gateway}/jet/fwd/tcp/00000000-0000-0000-0000-000000000001?token=test");
+    std::io::stdout().flush().unwrap();
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
+}
