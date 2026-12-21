@@ -1,0 +1,318 @@
+//! Multiple Active Result Sets: the Session Multiplex Protocol ([MC-SMP]) on the server side.
+//!
+//! Once a MARS login completes, every packet is an SMP packet. Each session the client opens (SYN) gets its own
+//! request loop, as a connection without MARS has, over an in-memory pipe: what the client sends on the session
+//! is written to the pipe, and each TDS packet the loop answers with goes out as one DATA packet, within the send
+//! window the client grants. The sessions share the connection's login, id and transaction.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use ironsql_core::{ReadCursor, WriteBuf};
+use ironsql_pdu::packet::HEADER_SIZE as TDS_HEADER_SIZE;
+use ironsql_pdu::smp::{HEADER_SIZE, SmpHeader, SmpKind};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadHalf};
+use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinSet;
+
+use crate::framing::{Conn, PacketWriter};
+use crate::server::{AbortOnDrop, Handler, Session, run_session};
+use crate::{Error, Result};
+
+/// Initial window of both directions ([MC-SMP] 3.1.3.1).
+const INITIAL_WINDOW: u32 = 4;
+/// Acknowledge once this many received packets were consumed without telling the client.
+const ACK_THRESHOLD: u32 = 2;
+/// Bytes buffered between the multiplexer and a session's request loop, each way.
+const PIPE_SIZE: usize = 256 * 1024;
+
+fn violation(message: impl Into<String>) -> Error {
+    Error::Protocol(format!("SMP: {}", message.into()))
+}
+
+/// `a >= b` in the 32-bit sequence space, which wraps.
+fn seq_ge(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b) < 0x8000_0000
+}
+
+/// The SMP state of one session ([MC-SMP] 3.2.1).
+#[derive(Debug)]
+struct SmpSession {
+    id: u16,
+    /// The client sent FIN.
+    fin_received: bool,
+    /// This side sent FIN.
+    fin_sent: bool,
+    /// Sequence number of the last DATA packet sent.
+    seq_send: u32,
+    /// Highest sequence number the client accepts.
+    high_send: u32,
+    /// Sequence number of the last DATA packet received.
+    seq_recv: u32,
+    /// Highest sequence number this side accepts.
+    high_recv: u32,
+    /// `WNDW` of the last packet sent.
+    last_window_sent: u32,
+}
+
+impl SmpSession {
+    fn accept(syn: &SmpHeader) -> Self {
+        Self {
+            id: syn.session,
+            fin_received: false,
+            fin_sent: false,
+            seq_send: 0,
+            high_send: syn.window,
+            seq_recv: 0,
+            high_recv: INITIAL_WINDOW,
+            last_window_sent: INITIAL_WINDOW,
+        }
+    }
+
+    fn closed(&self) -> bool {
+        self.fin_received && self.fin_sent
+    }
+
+    fn can_send(&self) -> bool {
+        !self.fin_sent && self.seq_send != self.high_send
+    }
+
+    /// Checks a received packet ([MC-SMP] 3.2.5.1); `true` for DATA to hand to the session.
+    fn receive(&mut self, header: &SmpHeader) -> Result<bool> {
+        let id = self.id;
+        if self.fin_received {
+            return Err(violation(format!("{:?} after FIN on session {id}", header.kind)));
+        }
+        if !seq_ge(header.window, self.high_send) {
+            return Err(violation(format!("the window of session {id} shrank")));
+        }
+        let data = match header.kind {
+            SmpKind::Data => {
+                let expected = self.seq_recv.wrapping_add(1);
+                if header.sequence != expected {
+                    return Err(violation(format!(
+                        "DATA {} instead of {expected} on session {id}",
+                        header.sequence
+                    )));
+                }
+                if !seq_ge(self.high_recv, header.sequence) {
+                    return Err(violation(format!("DATA beyond the window on session {id}")));
+                }
+                self.seq_recv = header.sequence;
+                true
+            }
+            SmpKind::Ack => false,
+            SmpKind::Fin => {
+                self.fin_received = true;
+                false
+            }
+            SmpKind::Syn => return Err(violation(format!("second SYN for session {id}"))),
+        };
+        self.high_send = header.window;
+        Ok(data)
+    }
+
+    /// One received DATA packet was handed on: the window moves; send the ACK returned, if any.
+    fn consumed(&mut self) -> Option<SmpHeader> {
+        self.high_recv = self.high_recv.wrapping_add(1);
+        let pending = self.high_recv.wrapping_sub(self.last_window_sent);
+        (!self.fin_sent && pending > ACK_THRESHOLD).then(|| self.control(SmpKind::Ack))
+    }
+
+    fn data(&mut self, len: usize) -> SmpHeader {
+        self.seq_send = self.seq_send.wrapping_add(1);
+        self.last_window_sent = self.high_recv;
+        SmpHeader {
+            kind: SmpKind::Data,
+            session: self.id,
+            length: u32::try_from(HEADER_SIZE + len).unwrap_or(u32::MAX),
+            sequence: self.seq_send,
+            window: self.high_recv,
+        }
+    }
+
+    fn fin(&mut self) -> Option<SmpHeader> {
+        if self.fin_sent {
+            return None;
+        }
+        self.fin_sent = true;
+        Some(self.control(SmpKind::Fin))
+    }
+
+    fn control(&mut self, kind: SmpKind) -> SmpHeader {
+        self.last_window_sent = self.high_recv;
+        SmpHeader {
+            kind,
+            session: self.id,
+            length: HEADER_SIZE as u32,
+            sequence: self.seq_send,
+            window: self.high_recv,
+        }
+    }
+}
+
+/// A session as the multiplexer sees it.
+struct Mux {
+    smp: Arc<Mutex<SmpSession>>,
+    /// Woken when the client's window grows or the session ends.
+    window: Arc<Notify>,
+    /// The client's bytes, to the session's request loop.
+    input: tokio::io::WriteHalf<DuplexStream>,
+}
+
+fn lock(smp: &Mutex<SmpSession>) -> MutexGuard<'_, SmpSession> {
+    smp.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn frame(header: SmpHeader, data: &[u8]) -> Vec<u8> {
+    let mut buf = WriteBuf::with_capacity(HEADER_SIZE + data.len());
+    if header.kind == SmpKind::Data {
+        header.encode_with_data(&mut buf, data);
+    } else {
+        header.encode(&mut buf);
+    }
+    buf.as_slice().to_vec()
+}
+
+/// Serves a MARS connection after its login: one request loop per SMP session.
+pub(crate) async fn serve<H: Handler>(conn: Conn, handler: Arc<H>, base: Session, packet_size: usize) -> Result<()> {
+    let (mut read, mut write) = tokio::io::split(conn);
+    let (frames, mut outgoing) = mpsc::channel::<Vec<u8>>(64);
+    let sender = tokio::spawn(async move {
+        while let Some(bytes) = outgoing.recv().await {
+            write.write_all(&bytes).await?;
+            write.flush().await?;
+        }
+        let _ = write.shutdown().await;
+        std::io::Result::Ok(())
+    });
+    let _sender = AbortOnDrop(sender.abort_handle());
+    // Aborted with the connection.
+    let mut tasks = JoinSet::new();
+    let mut sessions: HashMap<u16, Mux> = HashMap::new();
+
+    let result = async {
+        loop {
+            let mut bytes = [0u8; HEADER_SIZE];
+            match read.read_exact(&mut bytes).await {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+            let header = SmpHeader::decode(&mut ReadCursor::new(&bytes)).map_err(|e| violation(e.to_string()))?;
+            let mut data = vec![0u8; header.data_len()];
+            read.read_exact(&mut data).await?;
+
+            if header.kind == SmpKind::Syn {
+                if sessions
+                    .get(&header.session)
+                    .is_some_and(|mux| !lock(&mux.smp).closed())
+                {
+                    return Err(violation(format!("session {} is already open", header.session)));
+                }
+                let smp = Arc::new(Mutex::new(SmpSession::accept(&header)));
+                let window = Arc::new(Notify::new());
+                let (server_side, mux_side) = tokio::io::duplex(PIPE_SIZE);
+                let (from_session, input) = tokio::io::split(mux_side);
+                let (session_read, session_write) = tokio::io::split(server_side);
+                let handler = Arc::clone(&handler);
+                let session = base.mars_session();
+                tasks.spawn(async move {
+                    let writer = PacketWriter::new(packet_size);
+                    if let Err(error) = run_session(&*handler, session, session_read, session_write, writer).await {
+                        tracing::debug!(%error, "MARS session ended");
+                    }
+                });
+                tasks.spawn(pump(
+                    from_session,
+                    Arc::clone(&smp),
+                    Arc::clone(&window),
+                    frames.clone(),
+                ));
+                sessions.insert(header.session, Mux { smp, window, input });
+                continue;
+            }
+
+            let Some(mux) = sessions.get_mut(&header.session) else {
+                return Err(violation(format!(
+                    "{:?} for unknown session {}",
+                    header.kind, header.session
+                )));
+            };
+            let is_data = lock(&mux.smp).receive(&header)?;
+            mux.window.notify_waiters();
+            if is_data {
+                // A closed request loop reads no more: what it would have read is dropped.
+                let _ = mux.input.write_all(&data).await;
+                let ack = lock(&mux.smp).consumed();
+                if let Some(ack) = ack {
+                    let _ = frames.send(frame(ack, &[])).await;
+                }
+            } else if header.kind == SmpKind::Fin {
+                // The request loop reads the end of its input, ends, and its pump answers with FIN.
+                let _ = mux.input.shutdown().await;
+            }
+        }
+    }
+    .await;
+    tasks.abort_all();
+    drop(frames);
+    result
+}
+
+/// Sends what a session's request loop writes, one TDS packet per DATA packet, as the client's window allows;
+/// then FIN.
+async fn pump(
+    mut from_session: ReadHalf<DuplexStream>,
+    smp: Arc<Mutex<SmpSession>>,
+    window: Arc<Notify>,
+    frames: mpsc::Sender<Vec<u8>>,
+) {
+    while let Some(packet) = read_tds_packet(&mut from_session).await {
+        loop {
+            let notified = window.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            // The lock is not held across an await.
+            let next = {
+                let mut state = lock(&smp);
+                if state.fin_received {
+                    // The client reads nothing more on this session.
+                    None
+                } else if state.can_send() {
+                    Some(Some(state.data(packet.len())))
+                } else {
+                    Some(None)
+                }
+            };
+            match next {
+                None => break,
+                Some(Some(header)) => {
+                    if frames.send(frame(header, &packet)).await.is_err() {
+                        return;
+                    }
+                    break;
+                }
+                Some(None) => {}
+            }
+            notified.await;
+        }
+    }
+    let fin = lock(&smp).fin();
+    if let Some(fin) = fin {
+        let _ = frames.send(frame(fin, &[])).await;
+    }
+}
+
+/// The next whole TDS packet, header included; `None` at the end.
+async fn read_tds_packet<R: AsyncRead + Unpin>(reader: &mut R) -> Option<Vec<u8>> {
+    let mut packet = vec![0u8; TDS_HEADER_SIZE];
+    reader.read_exact(&mut packet).await.ok()?;
+    let length = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if length < TDS_HEADER_SIZE {
+        return None;
+    }
+    packet.resize(length, 0);
+    reader.read_exact(&mut packet[TDS_HEADER_SIZE..]).await.ok()?;
+    Some(packet)
+}

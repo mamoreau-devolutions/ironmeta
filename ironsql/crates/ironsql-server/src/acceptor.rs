@@ -52,8 +52,9 @@ pub struct AcceptorConfig {
     pub version: PreloginVersion,
     /// Largest packet size granted to clients.
     pub max_packet_size: u32,
-    /// Accept MARS when the client asks for it. Off by default: the Tokio [`Server`](crate::Server) does not
-    /// serve [MC-SMP] sessions, so only a sans-I/O user that does may turn it on.
+    /// Accept MARS when the client asks for it. Off by default. The Tokio [`Server`](crate::Server) then serves
+    /// each [MC-SMP] session the client opens as a connection of its own, sharing the login, the session id and
+    /// the transaction.
     pub mars: bool,
     /// `FEDAUTHREQUIRED` answered in PRELOGIN.
     pub fed_auth_required: bool,

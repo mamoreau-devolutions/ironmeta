@@ -49,7 +49,8 @@ cargo test -p ironsql-testsuite
 When SQL Server runs as a virtual or machine account and no `MSSQLSvc` SPN is registered, Kerberos works with
 `IRONSQL_TEST_SPN=HOST/sql.example.com`; Negotiate falls back to NTLM without one.
 
-`mars_sessions` covers MARS with full, login-only and (with `IRONSQL_TEST_STRICT`) strict encryption. SQL Server
+`mars_sessions` covers MARS with full, login-only and (with `IRONSQL_TEST_STRICT`) strict encryption (the
+self-test of the same name runs it against `ironsql-server` in all three modes, without a SQL Server). SQL Server
 2022 RTM rejects RPC requests over TDS 8.0, so in strict mode that test uses batches only.
 
 ## Lab tests (`tests/lab.rs`)

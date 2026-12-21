@@ -16,7 +16,7 @@ use ironsql_pdu::tm::{TmRequest, TransactionManagerRequest};
 use ironsql_pdu::token::{ColumnFlags, EnvChange, ReturnValue, ReturnValueStatus, SessionState, SessionStateEntry};
 use ironsql_pdu::types::{SqlValue, param_type_info};
 use ironsql_tls::server::ServerTlsConfig;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
@@ -80,14 +80,14 @@ pub struct Prepared {
     pub declarations: String,
 }
 
-/// The server's state for a connection.
+/// The server's state for a connection; with MARS, for one of its sessions (they share the transaction).
 #[derive(Debug)]
 pub struct Session {
     id: u16,
     info: LoginInfo,
     database: String,
-    transaction: u64,
-    next_transaction: u64,
+    /// Shared by the MARS sessions of a connection, as SQL Server shares the transaction.
+    transaction: Arc<std::sync::Mutex<Transaction>>,
     resets: u32,
     prepared: HashMap<i32, Prepared>,
     next_handle: i32,
@@ -103,6 +103,13 @@ pub struct Session {
     state_sequence: u32,
     /// The query notification subscription of the request being answered.
     notification: Option<QueryNotification>,
+}
+
+/// The transaction of a connection: the active descriptor (0 for none) and the last one handed out.
+#[derive(Debug)]
+struct Transaction {
+    current: u64,
+    last: u64,
 }
 
 impl Session {
@@ -137,8 +144,10 @@ impl Session {
             language: info.language.clone(),
             initial_database,
             info,
-            transaction: 0,
-            next_transaction: u64::from(id) << 32,
+            transaction: Arc::new(std::sync::Mutex::new(Transaction {
+                current: 0,
+                last: u64::from(id) << 32,
+            })),
             resets: 0,
             prepared: HashMap::new(),
             next_handle: 1,
@@ -146,6 +155,27 @@ impl Session {
             states,
             changed: BTreeSet::new(),
             recoverable: true,
+            state_sequence: 0,
+            notification: None,
+        }
+    }
+
+    /// A new MARS session of the same connection: the same login, id and transaction; its own copy of the rest.
+    pub(crate) fn mars_session(&self) -> Self {
+        Self {
+            id: self.id,
+            info: self.info.clone(),
+            database: self.database.clone(),
+            transaction: Arc::clone(&self.transaction),
+            resets: 0,
+            prepared: self.prepared.clone(),
+            next_handle: self.next_handle,
+            language: self.language.clone(),
+            initial_database: self.initial_database.clone(),
+            initial_states: self.initial_states.clone(),
+            states: self.states.clone(),
+            changed: BTreeSet::new(),
+            recoverable: self.recoverable,
             state_sequence: 0,
             notification: None,
         }
@@ -235,16 +265,33 @@ impl Session {
         self.notification.as_ref()
     }
 
+    fn tx(&self) -> std::sync::MutexGuard<'_, Transaction> {
+        self.transaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The active transaction descriptor (0 for none).
+    fn current_transaction(&self) -> u64 {
+        self.tx().current
+    }
+
+    fn set_transaction(&self, descriptor: u64) {
+        self.tx().current = descriptor;
+    }
+
     /// The active transaction descriptor.
     pub fn transaction(&self) -> Option<u64> {
-        (self.transaction != 0).then_some(self.transaction)
+        let current = self.current_transaction();
+        (current != 0).then_some(current)
     }
 
     /// Starts a transaction and returns the ENVCHANGE that tells the client (as `BEGIN TRANSACTION` would).
     pub fn begin_transaction(&mut self) -> Reply {
-        self.next_transaction += 1;
-        self.transaction = self.next_transaction;
-        Reply::EnvChange(EnvChange::BeginTransaction(self.transaction))
+        let mut tx = self.tx();
+        tx.last += 1;
+        tx.current = tx.last;
+        Reply::EnvChange(EnvChange::BeginTransaction(tx.current))
     }
 
     /// How many times the client reset the connection.
@@ -261,7 +308,7 @@ impl Session {
     }
 
     fn reset(&mut self) {
-        self.transaction = 0;
+        self.set_transaction(0);
         self.database.clone_from(&self.initial_database);
         self.prepared.clear();
         self.resets += 1;
@@ -277,11 +324,11 @@ impl Session {
             match change {
                 EnvChange::Database { new, .. } => self.database.clone_from(new),
                 EnvChange::Language { new, .. } => self.language.clone_from(new),
-                EnvChange::BeginTransaction(descriptor) => self.transaction = *descriptor,
+                EnvChange::BeginTransaction(descriptor) => self.set_transaction(*descriptor),
                 EnvChange::CommitTransaction(_)
                 | EnvChange::RollbackTransaction(_)
                 | EnvChange::TransactionEnded(_)
-                | EnvChange::DefectTransaction(_) => self.transaction = 0,
+                | EnvChange::DefectTransaction(_) => self.set_transaction(0),
                 _ => {}
             }
         }
@@ -359,7 +406,7 @@ impl<H: Handler> Server<H> {
                     let mut dropped = self.drop_connections.subscribe();
                     connections.spawn(async move {
                         tokio::select! {
-                            served = serve(tcp, &config, &*handler, id) => {
+                            served = serve(tcp, &config, Arc::clone(&handler), id) => {
                                 if let Err(error) = served {
                                     tracing::debug!(%peer, %error, "connection ended with an error");
                                 }
@@ -418,7 +465,7 @@ impl Drop for ServerHandle {
 }
 
 /// Runs a connection: login, then requests.
-async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: &H, id: u16) -> Result<()> {
+async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: Arc<H>, id: u16) -> Result<()> {
     tcp.set_nodelay(true)?;
     let mut first = [0u8; 1];
     if tcp.peek(&mut first).await? == 0 {
@@ -472,20 +519,35 @@ async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: &H, i
             Step::Accepted(info) => break info,
         }
     };
-    if info.mars {
-        return Err(Error::Protocol(String::from("MARS is not supported by this server")));
-    }
-
     writer.packet_size = usize::try_from(info.packet_size).unwrap_or(4096);
-    let (read_half, mut write_half) = tokio::io::split(conn);
-    let (tx, mut rx) = mpsc::channel(4);
-    let reader = tokio::spawn(read_loop(read_half, tx));
-    let _reader = AbortOnDrop(reader.abort_handle());
+    let mars = info.mars;
+    let session = Session::new(id, *info, &config.acceptor.initial_session_state);
+    if mars {
+        return crate::mars::serve(conn, handler, session, writer.packet_size).await;
+    }
+    let (read_half, write_half) = tokio::io::split(conn);
+    run_session(&*handler, session, read_half, write_half, writer).await
+}
 
-    let mut session = Session::new(id, *info, &config.acceptor.initial_session_state);
+/// Answers the requests read from `read` on `write`, until the client closes.
+pub(crate) async fn run_session<H, R, W>(
+    handler: &H,
+    mut session: Session,
+    read: R,
+    mut write: W,
+    writer: PacketWriter,
+) -> Result<()>
+where
+    H: Handler,
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin,
+{
+    let (tx, mut rx) = mpsc::channel(4);
+    let reader = tokio::spawn(read_loop(read, tx));
+    let _reader = AbortOnDrop(reader.abort_handle());
     let mut output = Output {
         writer,
-        stream: &mut write_half,
+        stream: &mut write,
     };
     while let Some(incoming) = rx.recv().await {
         let incoming = incoming?;
@@ -493,11 +555,11 @@ async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: &H, i
             break;
         }
     }
-    let _ = write_half.shutdown().await;
+    let _ = write.shutdown().await;
     Ok(())
 }
 
-struct AbortOnDrop(AbortHandle);
+pub(crate) struct AbortOnDrop(pub(crate) AbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -505,7 +567,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
-async fn read_loop(mut reader: tokio::io::ReadHalf<Conn>, tx: mpsc::Sender<Result<Incoming>>) {
+async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, tx: mpsc::Sender<Result<Incoming>>) {
     loop {
         let message = read_message(&mut reader).await;
         let end = !matches!(message, Ok(Some(_)));
@@ -520,12 +582,12 @@ async fn read_loop(mut reader: tokio::io::ReadHalf<Conn>, tx: mpsc::Sender<Resul
     }
 }
 
-struct Output<'a> {
+struct Output<'a, W> {
     writer: PacketWriter,
-    stream: &'a mut tokio::io::WriteHalf<Conn>,
+    stream: &'a mut W,
 }
 
-impl Output<'_> {
+impl<W: AsyncWrite + Unpin> Output<'_, W> {
     async fn partial(&mut self, response: &mut ResponseWriter) -> Result<()> {
         let bytes = response.take_whole_packets(self.writer.payload_size());
         self.writer
@@ -558,12 +620,12 @@ enum Item {
 const STREAM_THRESHOLD: usize = 64 * 1024;
 
 /// Handles one message; `false` ends the connection.
-async fn handle_message<H: Handler>(
+async fn handle_message<H: Handler, W: AsyncWrite + Unpin>(
     handler: &H,
     session: &mut Session,
     incoming: Incoming,
     rx: &mut mpsc::Receiver<Result<Incoming>>,
-    output: &mut Output<'_>,
+    output: &mut Output<'_, W>,
 ) -> Result<bool> {
     let request = match Request::decode(incoming.ty, &incoming.payload) {
         Ok(request) => request,
@@ -605,7 +667,7 @@ async fn handle_message<H: Handler>(
 
     session.notification = request_headers(&request).and_then(|headers| headers.query_notification.clone());
     if let Some(headers) = request_headers(&request)
-        && headers.transaction_descriptor != session.transaction
+        && headers.transaction_descriptor != session.current_transaction()
     {
         response.set_scope(Scope::Batch);
         response.write(&Reply::error(
@@ -864,20 +926,22 @@ fn transaction_manager(session: &mut Session, request: TransactionManagerRequest
     };
     match request.request {
         TmRequest::BeginXact { .. } => {
-            if session.transaction != 0 {
+            if session.current_transaction() != 0 {
                 return vec![Reply::error(3998, "A transaction is already active.")];
             }
             vec![session.begin_transaction(), Reply::Done]
         }
         TmRequest::CommitXact { begin_after, .. } | TmRequest::RollbackXact { begin_after, .. }
-            if session.transaction == 0 =>
+            if session.current_transaction() == 0 =>
         {
             let _ = begin_after;
             no_transaction(3902, "COMMIT or ROLLBACK")
         }
         TmRequest::CommitXact { begin_after, .. } => {
-            let mut replies = vec![Reply::EnvChange(EnvChange::CommitTransaction(session.transaction))];
-            session.transaction = 0;
+            let mut replies = vec![Reply::EnvChange(EnvChange::CommitTransaction(
+                session.current_transaction(),
+            ))];
+            session.set_transaction(0);
             if begin_after.is_some() {
                 replies.push(session.begin_transaction());
             }
@@ -889,8 +953,10 @@ fn transaction_manager(session: &mut Session, request: TransactionManagerRequest
                 // Rolling back to a savepoint keeps the transaction.
                 return vec![Reply::Done];
             }
-            let mut replies = vec![Reply::EnvChange(EnvChange::RollbackTransaction(session.transaction))];
-            session.transaction = 0;
+            let mut replies = vec![Reply::EnvChange(EnvChange::RollbackTransaction(
+                session.current_transaction(),
+            ))];
+            session.set_transaction(0);
             if begin_after.is_some() {
                 replies.push(session.begin_transaction());
             }
@@ -898,7 +964,7 @@ fn transaction_manager(session: &mut Session, request: TransactionManagerRequest
             replies
         }
         TmRequest::SaveXact { .. } => {
-            if session.transaction == 0 {
+            if session.current_transaction() == 0 {
                 return no_transaction(628, "SAVE");
             }
             vec![Reply::Done]

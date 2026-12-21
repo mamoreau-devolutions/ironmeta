@@ -45,3 +45,7 @@ workspace = true
 [[test]]
 name = "client"
 required-features = ["rustls"]
+
+[[test]]
+name = "lab"
+required-features = ["rustls"]

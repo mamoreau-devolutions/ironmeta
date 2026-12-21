@@ -1533,3 +1533,108 @@ async fn always_encrypted() {
         .unwrap_err();
     assert!(matches!(error, Error::ColumnEncryption(_)), "{error}");
 }
+
+/// MARS against the server's [MC-SMP] sessions: a large result read in part on one session while others run
+/// (flow control), the shared session id and transaction, a request larger than the send window, concurrent
+/// sessions, a cancelled request, and closing sessions; for each encryption mode.
+#[tokio::test]
+async fn mars_sessions() {
+    let loads = Arc::new(Mutex::new(Vec::new()));
+    let mut handler = Mock::new(|session, query| match query.sql.as_str() {
+        "SPID" => vec![Reply::scalar("spid", i32::from(session.id()))],
+        "TRANCOUNT" => vec![Reply::scalar("trancount", i32::from(session.transaction().is_some()))],
+        "BIG" => vec![Reply::rows(
+            &["n", "pad"],
+            (0..20_000)
+                .map(|n| vec![SqlValue::Int(n), SqlValue::String("x".repeat(100))])
+                .collect(),
+        )],
+        "WAIT" => vec![Reply::Delay(Duration::from_secs(30)), Reply::scalar("late", 1)],
+        sql if sql.starts_with("SELECT TOP 0 * FROM") => vec![Reply::typed_rows(
+            vec![("n", param_type_info(&SqlValue::Int(0)))],
+            Vec::new(),
+        )],
+        sql if sql.starts_with("INSERT BULK") => vec![Reply::Done],
+        sql => match sql.strip_prefix("SELECT ").and_then(|n| n.parse::<i32>().ok()) {
+            Some(n) => vec![Reply::scalar("", n)],
+            None => vec![Reply::error(102, format!("Incorrect syntax near '{sql}'."))],
+        },
+    });
+    handler.bulk = Some(Arc::clone(&loads));
+    let server = start_with(handler, |config| config.acceptor.mars = true).await;
+
+    for encryption in [EncryptionMode::On, EncryptionMode::Off, EncryptionMode::Strict] {
+        let mut config = config(&server, encryption);
+        config.mars = true;
+        let mut first = Client::connect(config).await.unwrap();
+        assert!(first.is_mars(), "{encryption:?}");
+        let mut second = first.new_session().unwrap();
+        let spid = scalar_i32(&mut first, "SPID").await;
+        assert_eq!(scalar_i32(&mut second, "SPID").await, spid);
+
+        // Part of a large result on the first session; the server holds the rest (the window is closed)
+        // while the second session runs requests.
+        let mut stream = first.query("BIG", &[]).await.unwrap();
+        let mut rows = 0;
+        while rows < 10 {
+            if let ironsql_tokio::QueryItem::Row(_) = stream.try_next().await.unwrap().unwrap() {
+                rows += 1;
+            }
+        }
+        for n in 0..5 {
+            assert_eq!(scalar_i32(&mut second, &format!("SELECT {n}")).await, n);
+        }
+        while let Some(item) = stream.try_next().await.unwrap() {
+            if let ironsql_tokio::QueryItem::Row(_) = item {
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, 20_000);
+
+        // The transaction is the connection's.
+        first.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+        assert!(second.in_transaction());
+        assert_eq!(scalar_i32(&mut second, "TRANCOUNT").await, 1);
+        first.rollback().await.unwrap();
+        assert_eq!(scalar_i32(&mut second, "TRANCOUNT").await, 0);
+
+        // A request larger than the send window.
+        let mut bulk = second.bulk_insert("#mars").await.unwrap();
+        for n in 0..20_000 {
+            bulk.send(&[SqlValue::Int(n)]).await.unwrap();
+        }
+        assert_eq!(bulk.finalize().await.unwrap(), 20_000);
+        assert_eq!(loads.lock().unwrap().pop().unwrap().rows.len(), 20_000);
+
+        // Sessions on concurrent tasks.
+        let tasks: Vec<_> = (0..8)
+            .map(|i| {
+                let mut session = first.new_session().unwrap();
+                tokio::spawn(async move {
+                    for j in 0..20 {
+                        let n = i * 1000 + j;
+                        assert_eq!(scalar_i32(&mut session, &format!("SELECT {n}")).await, n);
+                    }
+                    session.close().await.unwrap();
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+
+        // Cancelling a request in one session leaves the others alone.
+        second.set_command_timeout(Some(Duration::from_millis(300)));
+        let error = second.query("WAIT", &[]).await.unwrap().into_row().await.unwrap_err();
+        assert!(matches!(error, Error::Timeout), "{error}");
+        second.set_command_timeout(None);
+        assert_eq!(scalar_i32(&mut second, "SELECT 7").await, 7);
+        assert_eq!(scalar_i32(&mut first, "SELECT 8").await, 8);
+
+        // Closing a session keeps the connection; so does dropping the first one.
+        second.close().await.unwrap();
+        let mut third = first.new_session().unwrap();
+        drop(first);
+        assert_eq!(scalar_i32(&mut third, "SPID").await, spid);
+    }
+}

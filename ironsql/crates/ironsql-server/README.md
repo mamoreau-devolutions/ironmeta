@@ -13,6 +13,10 @@ it, without a SQL Server.
   statements (`sp_prepexec`, `sp_execute`, `sp_unprepare`) and attention signals itself. `Reply::Delay` and
   `Reply::Close` inject delays and dropped connections in the middle of a response;
   `ServerHandle::drop_connections` drops every connection at once, as a failover would.
+- MARS ([MC-SMP]), with `AcceptorConfig::mars`: each session the client opens gets its own request loop, with
+  SMP flow control both ways (a result the client stops reading waits for its window while other sessions run).
+  The sessions share the login, the session id and the transaction; each has its own copy of the rest of the
+  session state.
 - Session recovery: clients that ask for it get session state (`Session::set_session_state`) in SESSIONSTATE
   tokens, and a recovery login restores the database, language and state they send back
   (`Session::recovered`).
@@ -35,3 +39,5 @@ let client = ironsql_tokio::Client::connect_str(&format!(
     "Server={};User Id=sa;Password=x;Encrypt=false", server.server()
 )).await?;
 ```
+
+[MC-SMP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-smp/
