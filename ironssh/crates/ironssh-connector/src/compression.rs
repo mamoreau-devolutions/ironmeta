@@ -72,17 +72,30 @@ fn compression_error(reason: String) -> ConnectorError {
     ConnectorError::protocol(format!("compression: {reason}"))
 }
 
-/// One direction's outgoing zlib stream.
-pub(crate) struct Compressor(Compress);
+/// One direction's outgoing zlib stream, as SSH compression uses it: each payload ends with a sync flush.
+/// The connectors keep one per direction; public for tools that handle SSH payloads themselves.
+pub struct Compressor(Compress);
+
+impl Default for Compressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for Compressor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Compressor").finish_non_exhaustive()
+    }
+}
 
 impl Compressor {
-    fn new() -> Self {
+    pub fn new() -> Self {
         // zlib's default level, with the zlib header, as OpenSSH.
         Self(Compress::new(flate2::Compression::new(6), true))
     }
 
     /// Compresses one payload, ending with a sync flush.
-    pub(crate) fn compress(&mut self, input: &[u8]) -> ConnectorResult<Vec<u8>> {
+    pub fn compress(&mut self, input: &[u8]) -> ConnectorResult<Vec<u8>> {
         let mut output = Vec::with_capacity(input.len() / 2 + 64);
         let start = self.0.total_in();
         loop {
@@ -103,16 +116,28 @@ impl Compressor {
     }
 }
 
-/// One direction's incoming zlib stream.
-pub(crate) struct Decompressor(Decompress);
+/// One direction's incoming zlib stream: the payloads of a [`Compressor`], in order.
+pub struct Decompressor(Decompress);
+
+impl Default for Decompressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for Decompressor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Decompressor").finish_non_exhaustive()
+    }
+}
 
 impl Decompressor {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self(Decompress::new(true))
     }
 
-    /// Decompresses one payload, refusing one that expands past [`MAX_PAYLOAD`].
-    pub(crate) fn decompress(&mut self, input: &[u8]) -> ConnectorResult<Vec<u8>> {
+    /// Decompresses one payload, refusing one that expands past 256 KiB (the largest packet).
+    pub fn decompress(&mut self, input: &[u8]) -> ConnectorResult<Vec<u8>> {
         let too_large = || compression_error(format!("a payload expands past {MAX_PAYLOAD} bytes"));
         // Room for one byte past the limit, to tell a payload of exactly the limit from a larger one.
         let limit = MAX_PAYLOAD + 1;

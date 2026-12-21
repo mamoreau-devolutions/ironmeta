@@ -205,6 +205,23 @@ fn seeds() -> Vec<Vec<u8>> {
         vec![101, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----\n".to_vec(),
     ]);
+    // key_exchange: a valid mlkem768x25519 client init for the server (method 0, side 0), and a reply of the
+    // right size for the client (side 1, 1120 bytes of public value before the signature).
+    let exchange =
+        ironssh_crypto::EcdhExchange::generate(ironssh_crypto::KexMethod::MlKem768X25519Sha256).expect("keys");
+    seeds.push([&[0u8, 0, 0][..], exchange.public_key()].concat());
+    let mut reply = vec![0u8, 1, 255];
+    reply.extend((0..1200u32).map(|i| (i * 13 % 251) as u8));
+    seeds.push(reply);
+    // compression: a valid zlib stream of two payloads, cut at the payload boundary (16 * 2 + 1 bytes).
+    let mut compressor = ironssh_connector::compression::Compressor::new();
+    let first = compressor.compress(&[b'a'; 200]).expect("compress");
+    let second = compressor.compress(b"hello hello hello").expect("compress");
+    let size = u8::try_from((first.len() - 1) / 16).expect("small");
+    let mut stream = vec![size; 4];
+    stream.extend(first);
+    stream.extend(second);
+    seeds.push(stream);
     seeds
 }
 

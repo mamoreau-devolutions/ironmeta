@@ -21,3 +21,8 @@ decode to the same value:
 - `client_session`: a client logged in to the test server, with a session channel open, fed message
   payloads the server sends as is (`ServerConnector::send_payload`): channel, global request and rekey
   handling after authentication, which the byte-level `client` oracle cannot reach through encryption.
+- `key_exchange`: one key exchange per method (`mlkem768x25519-sha256` included) with a hostile peer: the
+  server fed the client's ECDH init public value, or the client fed the server's reply (public value and
+  signature), after a real `KEXINIT` exchange.
+- `compression`: the zlib streams of `zlib@openssh.com`, a decompressor fed hostile payloads (which must stay
+  within the packet limit) and a compression round trip.

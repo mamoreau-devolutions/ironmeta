@@ -317,6 +317,117 @@ pub fn client_session(data: &[u8]) {
     }
 }
 
+/// One key exchange with a hostile peer, for each method (`mlkem768x25519-sha256` included): the first
+/// byte picks the method, the second the side. A real client and the test server exchange their `KEXINIT`s;
+/// then the server gets the rest of the input as the client's `SSH_MSG_KEX_ECDH_INIT` public value, or the
+/// client gets it as the server's `SSH_MSG_KEX_ECDH_REPLY` (public value, then signature, split by the third
+/// byte), with the real host key. It must fail cleanly, never panic.
+pub fn key_exchange(data: &[u8]) {
+    let [method, side, split, rest @ ..] = data else {
+        return;
+    };
+    let methods = ironssh_crypto::KexMethod::NAMES;
+    let Some(&method) = methods.get(usize::from(*method) % methods.len()) else {
+        return;
+    };
+    let Ok(host_key) = UserKey::from_openssh(FUZZ_HOST_KEY, None) else {
+        panic!("the fuzzing host key does not parse");
+    };
+    let host_key_blob = host_key.public_key_blob().to_vec();
+    let mut server_config = ServerConfig::new(host_key);
+    server_config.algorithms.kex = vec![method.to_owned()];
+    let Ok(mut server) = ServerConnector::new(server_config) else {
+        panic!("the server configuration is refused");
+    };
+    let mut config = Config::new(Credentials::password("user", "password"), HostKeyPolicy::AcceptAny);
+    config.algorithms.kex = vec![method.to_owned()];
+    let Ok(mut client) = ClientConnector::new(config) else {
+        panic!("the client configuration is refused");
+    };
+    // Identification lines and KEXINITs both ways; the client's own ECDH init goes nowhere.
+    if server.receive(&client.take_output()).is_err() {
+        return;
+    }
+    let to_client = server.take_output();
+    if client.receive(&to_client).is_err() {
+        return;
+    }
+    let _ = client.take_output();
+    if side % 2 == 0 {
+        let init = ironssh_pdu::KexEcdhInit {
+            client_public_key: rest.to_vec(),
+        };
+        let Ok(payload) = encode_vec(&init) else {
+            return;
+        };
+        let _ = server.receive(&plain_packet(&payload));
+        while server.poll_event().is_some() {}
+    } else {
+        let (public, signature) = rest.split_at(usize::from(*split).min(rest.len()));
+        let reply = ironssh_pdu::KexEcdhReply {
+            host_key: host_key_blob,
+            server_public_key: public.to_vec(),
+            signature: signature.to_vec(),
+        };
+        let Ok(payload) = encode_vec(&reply) else {
+            return;
+        };
+        let _ = client.receive(&plain_packet(&payload));
+        while client.poll_event().is_some() {}
+    }
+}
+
+/// A payload framed as a packet before the first `SSH_MSG_NEWKEYS` (no encryption, no MAC).
+fn plain_packet(payload: &[u8]) -> Vec<u8> {
+    let framing = Framing::INITIAL;
+    let padding = vec![0u8; framing.padding_len(payload.len())];
+    let mut dst = ironssh_pdu::WriteBuf::new();
+    if ironssh_pdu::encode_packet(&mut dst, &framing, payload, &padding).is_err() {
+        return Vec::new();
+    }
+    dst.into_inner()
+}
+
+/// The zlib streams of SSH compression: one decompressor fed the input in pieces (sizes from the first
+/// bytes) as successive payloads, which may fail but must not panic or expand past the packet limit; and
+/// the same pieces compressed and decompressed, which must come back unchanged.
+pub fn compression(data: &[u8]) {
+    use ironssh_connector::compression::{Compressor, Decompressor};
+
+    let (sizes, rest) = data.split_at(data.len().min(4));
+    let mut pieces = Vec::new();
+    let mut remaining = rest;
+    for &size in sizes.iter().cycle() {
+        if remaining.is_empty() {
+            break;
+        }
+        let (piece, tail) = remaining.split_at((usize::from(size) * 16 + 1).min(remaining.len()));
+        pieces.push(piece);
+        remaining = tail;
+    }
+    let mut hostile = Decompressor::new();
+    for piece in &pieces {
+        match hostile.decompress(piece) {
+            Ok(payload) => assert!(
+                payload.len() <= ironssh_pdu::packet::MAX_PACKET_LENGTH,
+                "a payload of {} bytes",
+                payload.len()
+            ),
+            Err(_) => break,
+        }
+    }
+    let (mut compressor, mut decompressor) = (Compressor::new(), Decompressor::new());
+    for piece in &pieces {
+        let compressed = compressor
+            .compress(piece)
+            .unwrap_or_else(|e| panic!("compression failed: {e}"));
+        let back = decompressor
+            .decompress(&compressed)
+            .unwrap_or_else(|e| panic!("our own compressed payload does not decompress: {e}"));
+        assert_eq!(back.as_slice(), *piece, "a payload changed in a compression round trip");
+    }
+}
+
 /// A small standard base64 decoder for the known_hosts oracle (no dependency for it).
 fn ironssh_fuzzing_base64(text: &str) -> Option<Vec<u8>> {
     let mut bits = 0u32;
@@ -358,4 +469,6 @@ pub const ORACLES: &[(&str, Oracle)] = &[
     ("client", client),
     ("server", server),
     ("client_session", client_session),
+    ("key_exchange", key_exchange),
+    ("compression", compression),
 ];

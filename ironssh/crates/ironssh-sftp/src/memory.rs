@@ -41,7 +41,12 @@ pub struct MemoryFs {
     max_read: usize,
     /// The most entries one `READDIR` returns.
     readdir_batch: usize,
+    /// The most bytes all files may hold together.
+    capacity: usize,
 }
+
+/// The default [`MemoryFs::set_capacity`]: 256 MiB.
+pub const DEFAULT_CAPACITY: usize = 256 << 20;
 
 impl Default for MemoryFs {
     fn default() -> Self {
@@ -51,6 +56,7 @@ impl Default for MemoryFs {
             nodes,
             max_read: usize::MAX,
             readdir_batch: 64,
+            capacity: DEFAULT_CAPACITY,
         }
     }
 }
@@ -93,6 +99,32 @@ fn parent(path: &str) -> &str {
 impl MemoryFs {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Limits what all files hold together to `capacity` bytes (default [`DEFAULT_CAPACITY`]): a write or a
+    /// size change past it fails with `SSH_FX_FAILURE`, so a client cannot make the server allocate memory by
+    /// writing at a large offset.
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity;
+    }
+
+    /// The bytes all files hold together.
+    fn used(&self) -> usize {
+        self.nodes
+            .values()
+            .map(|node| match node {
+                Node::File(data) => data.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Fails unless a file of `current` bytes may grow to `new` bytes.
+    fn check_growth(&self, current: usize, new: usize) -> SftpResult<()> {
+        if new > current && self.used().saturating_sub(current).saturating_add(new) > self.capacity {
+            return Err(StatusCode::FAILURE);
+        }
+        Ok(())
     }
 
     /// Makes reads return at most `max_read` bytes, to test clients' handling of short reads.
@@ -201,15 +233,20 @@ impl FileSystem for MemoryFs {
         if !file.flags.contains(OpenFlags::WRITE) {
             return Err(StatusCode::PERMISSION_DENIED);
         }
-        let Some(Node::File(data)) = self.nodes.get_mut(&file.path) else {
-            return Err(StatusCode::FAILURE);
+        let current = match self.nodes.get(&file.path) {
+            Some(Node::File(data)) => data.len(),
+            _ => return Err(StatusCode::FAILURE),
         };
         let start = if file.flags.contains(OpenFlags::APPEND) {
-            data.len()
+            current
         } else {
             usize::try_from(offset).map_err(|_| StatusCode::FAILURE)?
         };
         let end = start.checked_add(bytes.len()).ok_or(StatusCode::FAILURE)?;
+        self.check_growth(current, end)?;
+        let Some(Node::File(data)) = self.nodes.get_mut(&file.path) else {
+            return Err(StatusCode::FAILURE);
+        };
         if data.len() < end {
             data.resize(end, 0);
         }
@@ -271,6 +308,10 @@ impl FileSystem for MemoryFs {
     /// Only the size is applied (a truncation or extension); other attributes are accepted and ignored.
     fn setstat(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()> {
         let path = self.resolve(path);
+        if let (Some(Node::File(data)), Some(size)) = (self.nodes.get(&path), attrs.size) {
+            let size = usize::try_from(size).map_err(|_| StatusCode::FAILURE)?;
+            self.check_growth(data.len(), size)?;
+        }
         match (self.nodes.get_mut(&path), attrs.size) {
             (Some(Node::File(data)), Some(size)) => {
                 data.resize(usize::try_from(size).map_err(|_| StatusCode::FAILURE)?, 0);
@@ -642,5 +683,37 @@ mod tests {
         assert_eq!(code(&call(&mut server, read(5000))), StatusCode::EOF);
         // Open handles are closed with the server.
         assert_eq!(server.into_fs().nodes().len(), 2);
+    }
+
+    /// Writes at a huge offset, or size changes past the capacity, fail instead of allocating.
+    #[test]
+    fn capacity_limits_growth() {
+        use crate::server::FileSystem as _;
+
+        let mut fs = MemoryFs::new();
+        fs.set_capacity(1000);
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE;
+        let mut file = fs.open("/f", flags, &FileAttributes::default()).unwrap();
+        assert_eq!(
+            fs.write(&mut file, 0x0000_3238_0000_0000, b"data"),
+            Err(StatusCode::FAILURE)
+        );
+        fs.write(&mut file, 0, &[1; 600]).unwrap();
+        let mut other = fs.open("/g", flags, &FileAttributes::default()).unwrap();
+        assert_eq!(fs.write(&mut other, 0, &[2; 401]), Err(StatusCode::FAILURE));
+        fs.write(&mut other, 0, &[2; 400]).unwrap();
+        // Overwriting within a file needs no room.
+        fs.write(&mut file, 0, &[3; 600]).unwrap();
+        let grow = FileAttributes {
+            size: Some(601),
+            ..FileAttributes::default()
+        };
+        assert_eq!(fs.setstat("/f", &grow), Err(StatusCode::FAILURE));
+        let shrink = FileAttributes {
+            size: Some(100),
+            ..FileAttributes::default()
+        };
+        fs.setstat("/f", &shrink).unwrap();
+        fs.write(&mut other, 400, &[2; 500]).unwrap();
     }
 }

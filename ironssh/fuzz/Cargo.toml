@@ -96,3 +96,17 @@ path = "fuzz_targets/client_session.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "key_exchange"
+path = "fuzz_targets/key_exchange.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compression"
+path = "fuzz_targets/compression.rs"
+test = false
+doc = false
+bench = false
