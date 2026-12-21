@@ -18,6 +18,9 @@ fn config() -> ServerConfig {
     let key = picky::ssh::SshPrivateKey::generate_ed25519(None, None).expect("key");
     let mut config = ServerConfig::new(UserKey::from_picky(key).expect("key"));
     config.passwords.push((USER.to_owned(), PASSWORD.to_owned()));
+    // Forwarded connections to these echo, like `cat`.
+    config.direct_tcpip_targets.push(("echo".to_owned(), 7));
+    config.direct_streamlocal_targets.push("/run/echo.sock".to_owned());
     // A second host key, announced with `hostkeys-00@openssh.com` after the login.
     let extra = picky::ssh::SshPrivateKey::generate_ed25519(None, None).expect("key");
     config.extra_host_keys.push(UserKey::from_picky(extra).expect("key"));
@@ -95,6 +98,10 @@ fn handle(server: &mut ServerConnector, state: &mut State, event: ServerEvent) -
                 "exit" => finish(server, channel, argument.parse().unwrap_or(1)),
                 _ => finish(server, channel, 127),
             }
+        }
+        ServerEvent::DirectTcpip { channel, .. } | ServerEvent::DirectStreamlocal { channel, .. } => {
+            state.cats.insert(channel);
+            Ok(())
         }
         ServerEvent::Shell(channel) => {
             state.shells.insert(channel, Vec::new());

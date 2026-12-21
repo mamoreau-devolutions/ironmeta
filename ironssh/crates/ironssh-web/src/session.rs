@@ -216,6 +216,33 @@ impl SshSession {
         Ok(Shell::new(channel))
     }
 
+    /// Opens a TCP connection from the server to `host:port` (a `direct-tcpip` channel, the browser's form
+    /// of local port forwarding): `read` gives what the target sends, `write` sends to it, `eof` ends the
+    /// sending side. Fails if the server refuses (its `AllowTcpForwarding`, or a target that cannot be
+    /// reached).
+    #[wasm_bindgen(js_name = openTcp)]
+    pub async fn open_tcp(&self, host: String, port: u16) -> Result<Shell, JsValue> {
+        // A browser has no address of its own to report: the server only logs this.
+        let channel = self
+            .client()?
+            .open_direct_tcpip(&host, port, ("127.0.0.1", 0))
+            .await
+            .map_err(js_error)?;
+        Ok(Shell::new(channel))
+    }
+
+    /// Opens a connection from the server to its Unix socket `socketPath` (a
+    /// `direct-streamlocal@openssh.com` channel, OpenSSH servers only), used like [`open_tcp`](Self::open_tcp).
+    #[wasm_bindgen(js_name = openUnixSocket)]
+    pub async fn open_unix_socket(&self, socket_path: String) -> Result<Shell, JsValue> {
+        let channel = self
+            .client()?
+            .open_direct_streamlocal(&socket_path)
+            .await
+            .map_err(js_error)?;
+        Ok(Shell::new(channel))
+    }
+
     /// Starts SFTP on a new channel.
     pub async fn sftp(&self) -> Result<SftpSession, JsValue> {
         let sftp = self.client()?.sftp().await.map_err(js_error)?;
@@ -277,7 +304,8 @@ impl ExecResult {
     }
 }
 
-/// An interactive channel (a shell or a command): `read` its output while `write`ing its input.
+/// An interactive channel (a shell, a command, or a forwarded connection from [`SshSession::open_tcp`] or
+/// [`SshSession::open_unix_socket`]): `read` its output while `write`ing its input.
 #[wasm_bindgen]
 pub struct Shell {
     reader: Mutex<Channel>,

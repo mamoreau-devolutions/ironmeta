@@ -81,6 +81,59 @@ async fn exec_and_shell() {
     assert!(session.exec("echo".to_owned()).await.is_err(), "closed");
 }
 
+/// Forwarded connections as channels (the browser's port forwarding): the test server echoes `echo:7` and
+/// the socket `/run/echo.sock`, and refuses other targets.
+#[wasm_bindgen_test]
+async fn forwarded_connections() {
+    let Some(session) = connect().await else {
+        return;
+    };
+    for channel in [
+        session.open_tcp("echo".to_owned(), 7).await.unwrap(),
+        session.open_unix_socket("/run/echo.sock".to_owned()).await.unwrap(),
+    ] {
+        channel.write(b"through the server".to_vec()).await.unwrap();
+        channel.eof().await.unwrap();
+        let mut echoed = Vec::new();
+        while echoed.len() < 18 {
+            echoed.extend(channel.read().await.expect("data"));
+        }
+        assert_eq!(echoed, b"through the server");
+        channel.close().await.unwrap();
+    }
+    assert!(session.open_tcp("elsewhere".to_owned(), 22).await.is_err());
+    assert!(
+        session
+            .open_unix_socket("/var/run/docker.sock".to_owned())
+            .await
+            .is_err()
+    );
+    session.close().await.unwrap();
+}
+
+/// Host key rotation: the test server announces a second key.
+#[wasm_bindgen_test]
+async fn host_keys_after_login() {
+    let (Some(url), Some(user), Some(password)) = (
+        env("IRONSSH_WEB_TEST_FWD"),
+        env("IRONSSH_WEB_TEST_USER"),
+        env("IRONSSH_WEB_TEST_PASSWORD"),
+    ) else {
+        return;
+    };
+    let options = SshOptions::new(user)
+        .password(password)
+        .accept_any_host_key()
+        .update_host_keys();
+    let session = SshSession::connect(url, options).await.expect("connect");
+    let fingerprints = session.host_keys_sha256().await.unwrap();
+    assert_eq!(fingerprints.length(), 2);
+    // The key exchange's key is one of them.
+    let current = session.host_key_sha256().unwrap();
+    assert!((0..2).any(|i| js_sys::Uint8Array::new(&fingerprints.get(i)).to_vec() == current));
+    session.close().await.unwrap();
+}
+
 #[wasm_bindgen_test]
 async fn sftp() {
     let Some(session) = connect().await else {

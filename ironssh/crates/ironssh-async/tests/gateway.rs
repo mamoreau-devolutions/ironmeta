@@ -194,3 +194,34 @@ async fn host_keys_after_login() {
     client.disconnect().await.unwrap();
     connection.await.unwrap().unwrap();
 }
+
+/// Forwarded connections as channels, as a browser has them (no local listener): `direct-tcpip` and
+/// `direct-streamlocal@openssh.com`, each echoed by the server; a target it does not allow is refused.
+#[tokio::test]
+async fn forwarded_connections_as_channels() {
+    let (client, _connection) = connect_through_gateway(1000).await;
+    for mut channel in [
+        client.open_direct_tcpip("echo", 7, ("127.0.0.1", 0)).await.unwrap(),
+        client.open_direct_streamlocal("/run/echo.sock").await.unwrap(),
+    ] {
+        let data = vec![9u8; 100_000];
+        channel.write(&data).await.unwrap();
+        channel.eof().await.unwrap();
+        let mut echoed = Vec::new();
+        while echoed.len() < data.len() {
+            match channel.next_event().await {
+                Some(ChannelEvent::Data(chunk)) => echoed.extend(chunk),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(echoed == data);
+    }
+    assert!(matches!(
+        client.open_direct_tcpip("elsewhere", 22, ("127.0.0.1", 0)).await,
+        Err(Error::ChannelOpenFailed { .. })
+    ));
+    assert!(matches!(
+        client.open_direct_streamlocal("/var/run/docker.sock").await,
+        Err(Error::ChannelOpenFailed { .. })
+    ));
+}

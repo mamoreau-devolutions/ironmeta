@@ -152,6 +152,15 @@ impl Client {
         .await
     }
 
+    /// Opens a `direct-streamlocal@openssh.com` channel: the server connects to its Unix socket
+    /// `socket_path` and the channel carries that connection.
+    pub async fn open_direct_streamlocal(&self, socket_path: &str) -> Result<Channel> {
+        self.open_channel(ChannelType::DirectStreamlocal {
+            socket_path: socket_path.to_owned(),
+        })
+        .await
+    }
+
     async fn open_channel(&self, channel_type: ChannelType) -> Result<Channel> {
         let (id, events) = call(&self.commands, |reply| Command::Open { channel_type, reply }).await?;
         Ok(Channel {
