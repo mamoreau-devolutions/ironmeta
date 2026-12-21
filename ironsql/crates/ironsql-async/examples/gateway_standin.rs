@@ -8,7 +8,7 @@
 //! ```
 //!
 //! The test server takes the SQL login `sa` / `Passw0rd`, offers TLS (a self-signed certificate) inside PRELOGIN
-//! and TDS 8.0, and answers every batch with its text, `SELECT @P1` with its parameter.
+//! and TDS 8.0, MARS, and answers every batch with its text, `SELECT @P1` with its parameter.
 //!
 //! A third route (`IRONSQL_WEB_TEST_ROUTED`) leads to a server that routes every login to the test server, with
 //! the database `sales` (Enhanced Routing).
@@ -115,6 +115,7 @@ async fn main() {
     let config = ServerConfig {
         acceptor: AcceptorConfig {
             encryption: ServerEncryption::Off,
+            mars: true,
             ..AcceptorConfig::default()
         },
         tls: Some(tls()),

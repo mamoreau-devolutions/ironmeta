@@ -8,6 +8,7 @@ use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt a
 use ironsql_core::{ReadCursor, WriteBuf};
 use ironsql_pdu::packet::{HEADER_SIZE, PacketHeader, PacketStatus, PacketType, write_message};
 
+use crate::mars::SmpStream;
 use crate::tls::TlsStream;
 use crate::{Error, Result};
 
@@ -23,6 +24,8 @@ pub type BoxStream = Box<dyn Stream>;
 pub(crate) enum Transport {
     Plain(BoxStream),
     Tls(Box<dyn TlsStream>),
+    /// A MARS session.
+    Mars(SmpStream),
     /// While TLS starts or stops.
     Closed,
 }
@@ -33,7 +36,11 @@ fn closed() -> io::Error {
 
 impl Transport {
     pub(crate) fn is_tls(&self) -> bool {
-        matches!(self, Self::Tls(_))
+        match self {
+            Self::Tls(_) => true,
+            Self::Mars(s) => s.is_encrypted(),
+            _ => false,
+        }
     }
 }
 
@@ -42,6 +49,7 @@ impl AsyncRead for Transport {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Mars(s) => Pin::new(s).poll_read(cx, buf),
             Self::Closed => Poll::Ready(Err(closed())),
         }
     }
@@ -52,6 +60,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Mars(s) => Pin::new(s).poll_write(cx, buf),
             Self::Closed => Poll::Ready(Err(closed())),
         }
     }
@@ -60,6 +69,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(s) => Pin::new(s).poll_flush(cx),
+            Self::Mars(s) => Pin::new(s).poll_flush(cx),
             Self::Closed => Poll::Ready(Err(closed())),
         }
     }
@@ -68,6 +78,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_close(cx),
             Self::Tls(s) => Pin::new(s).poll_close(cx),
+            Self::Mars(s) => Pin::new(s).poll_close(cx),
             Self::Closed => Poll::Ready(Ok(())),
         }
     }
@@ -85,9 +96,13 @@ pub(crate) struct PacketIo {
 
 impl PacketIo {
     pub(crate) fn new(stream: BoxStream) -> Self {
+        Self::with_transport(Transport::Plain(stream), ironsql_pdu::packet::DEFAULT_PACKET_SIZE)
+    }
+
+    pub(crate) fn with_transport(transport: Transport, packet_size: usize) -> Self {
         Self {
-            transport: Transport::Plain(stream),
-            packet_size: ironsql_pdu::packet::DEFAULT_PACKET_SIZE,
+            transport,
+            packet_size,
             packet_id: 1,
             header: [0; HEADER_SIZE],
             header_filled: 0,

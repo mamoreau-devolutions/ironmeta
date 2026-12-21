@@ -839,3 +839,82 @@ async fn routing() {
 fn config_for(handle: &ServerHandle) -> Config {
     config(&address(handle), EncryptionMode::NotSupported)
 }
+
+/// MARS: sessions on one connection, driven by whichever is polled. One waits on a slow query while another runs
+/// twenty queries and reads a large result; they share the transaction; closing one leaves the others.
+#[tokio::test]
+async fn mars_sessions() {
+    let server_config = ServerConfig {
+        acceptor: AcceptorConfig {
+            encryption: ServerEncryption::NotSupported,
+            mars: true,
+            ..AcceptorConfig::default()
+        },
+        tls: None,
+    };
+    let handle = Server::bind("127.0.0.1:0", server_config, Echo)
+        .await
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let mut config = config(&address(&handle), EncryptionMode::NotSupported);
+    config.mars = true;
+    let mut first = connect(&handle, config, None).await.unwrap();
+    assert!(first.is_mars());
+    let mut second = first.new_session().unwrap();
+    assert_eq!(scalar(&mut first, "first").await, "first");
+    assert_eq!(scalar(&mut second, "second").await, "second");
+
+    // The first session waits on the server while the second runs: nothing runs in the background, so the
+    // second session's polls move the bytes of both.
+    let mut slow = first.query_stream("SLOW", &[]).await.unwrap();
+    let work = async {
+        for n in 0..20 {
+            let sql = format!("query {n}");
+            assert_eq!(scalar(&mut second, &sql).await, sql);
+        }
+        let mut stream = second.simple_query_stream("BIG").await.unwrap();
+        let mut rows = 0;
+        while stream.next_row().await.unwrap().is_some() {
+            rows += 1;
+        }
+        rows
+    };
+    // `SLOW` sends a row, then waits a minute.
+    let slow_reader = async {
+        let mut items = 0;
+        while slow.next().await.unwrap().is_some() {
+            items += 1;
+        }
+        items
+    };
+    let rows = tokio::select! {
+        items = slow_reader => panic!("the slow query ended after {items} items"),
+        rows = work => rows,
+    };
+    assert_eq!(rows, 50_000);
+    slow.cancel().await.unwrap();
+    assert_eq!(scalar(&mut first, "after cancel").await, "after cancel");
+
+    // The sessions share the transaction.
+    first.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    let row = second.simple_query("TRAN").await.unwrap().into_row().unwrap();
+    assert_eq!(row.get::<i64>(0).unwrap(), 1);
+    assert_eq!(second.transaction_descriptor(), first.transaction_descriptor());
+    second.rollback().await.unwrap();
+    assert_eq!(first.transaction_descriptor(), 0);
+
+    // Closing a session leaves the others; a third opens after.
+    second.close().await.unwrap();
+    assert_eq!(scalar(&mut first, "still here").await, "still here");
+    let mut third = first.new_session().unwrap();
+    assert_eq!(scalar(&mut third, "third").await, "third");
+    drop(third);
+    assert_eq!(scalar(&mut first, "after drop").await, "after drop");
+    first.close().await.unwrap();
+
+    // Without MARS, there are no other sessions.
+    let plain = connect(&handle, config_for(&handle), None).await.unwrap();
+    assert!(!plain.is_mars());
+    assert!(matches!(plain.new_session(), Err(Error::Usage(_))));
+}

@@ -178,6 +178,12 @@ parameters carry no key in their crypto metadata, and `decrypt_return_value` tak
   the caller's `CryptoProvider`, TLS 1.2 only inside PRELOGIN packets (`PreloginFramed`). With
   `ConnectOptions::transport_is_tls` (a gateway's `/jet/fwd/tls`), strict mode sends TDS on the stream directly.
 - Rows and parameters (`Row`, `FromSql`, `ToSql`, `sp_executesql`) live in ironsql-pdu, shared with ironsql-tokio.
+- MARS without tasks: `mars::Mux` keeps the transport, the sessions' receive queues and the bytes queued to send
+  in an `Rc<RefCell<..>>`. Polling any session writes what is queued, reads what has arrived and dispatches it,
+  waking the sessions it concerns; the transport's waker is the last poller's. A session that gets its bytes,
+  or ends, wakes the others so that one of them keeps watching the transport. Writers wait on the send window
+  and on 128 KiB queued. A session's FIN goes out with the next bytes any session moves; the last session to
+  close closes the transport.
 
 ## ironsql-web
 

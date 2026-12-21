@@ -210,6 +210,29 @@ impl SqlSession {
         Some(format!("{}.{}.{}", version.major, version.minor, version.build))
     }
 
+    /// `true` when the connection runs MARS (`MultipleActiveResultSets=true` in the connection string, and the
+    /// server agreed).
+    #[wasm_bindgen(getter)]
+    pub fn mars(&self) -> bool {
+        self.shared.info(Client::is_mars).unwrap_or(false)
+    }
+
+    /// Opens another session on this MARS connection: an `SqlSession` whose calls run alongside this one's, over
+    /// the same WebSocket and in the same transaction. The connection closes with its last session.
+    #[wasm_bindgen(js_name = openSession)]
+    pub fn open_session(&self) -> Result<SqlSession, JsValue> {
+        let client = self
+            .shared
+            .info(Client::new_session)
+            .ok_or_else(|| js_error("the session is closed or busy"))?
+            .map_err(js_error)?;
+        let shared = Shared::default();
+        *shared.client.borrow_mut() = Some(client);
+        Ok(Self {
+            shared: Rc::new(shared),
+        })
+    }
+
     /// The current database.
     #[wasm_bindgen(getter)]
     pub fn database(&self) -> Option<String> {

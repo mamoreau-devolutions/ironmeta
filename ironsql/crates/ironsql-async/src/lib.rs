@@ -4,6 +4,7 @@ mod bulk;
 mod client;
 mod error;
 mod framed;
+mod mars;
 mod prepared;
 mod tls;
 mod transport;

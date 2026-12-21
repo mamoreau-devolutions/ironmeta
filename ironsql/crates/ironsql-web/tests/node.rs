@@ -194,6 +194,40 @@ async fn through_jet_fwd_tcp() {
     }
 }
 
+/// MARS: two sessions on one WebSocket, their calls running at the same time.
+#[wasm_bindgen_test]
+async fn mars_sessions() {
+    let Some(url) = env("IRONSQL_WEB_TEST_TCP") else {
+        return;
+    };
+    let connection_string = format!("Server=localhost;{LOGIN};Encrypt=NotSupported;MultipleActiveResultSets=true");
+    let mut first = SqlSession::connect(url, connection_string, SqlOptions::new())
+        .await
+        .expect("login");
+    assert!(first.mars());
+    let mut second = first.open_session().unwrap();
+
+    // The first session's request is outstanding on the server while the second runs and reads a large result;
+    // then the first cancels it.
+    let mut slow = first.query_stream("SLOW".to_owned(), None).await.unwrap();
+    let started = js_sys::Date::now();
+    let mut stream = second.query_stream("BIG".to_owned(), None).await.unwrap();
+    let mut rows = 0;
+    while !stream.next_row().await.unwrap().is_null() {
+        rows += 1;
+    }
+    assert_eq!(rows, 20_000);
+    slow.cancel().await.unwrap();
+    assert!(js_sys::Date::now() - started < 20_000.0);
+
+    let results = second.query("second".to_owned(), None).await.unwrap();
+    assert_eq!(scalar(&results).as_string().as_deref(), Some("second"));
+    second.close().await.unwrap();
+    let results = first.query("first".to_owned(), None).await.unwrap();
+    assert_eq!(scalar(&results).as_string().as_deref(), Some("first"));
+    first.close().await.unwrap();
+}
+
 /// A server that routes the login elsewhere rejects with the target, and the page connects there with a
 /// WebSocket of its own.
 #[wasm_bindgen_test]

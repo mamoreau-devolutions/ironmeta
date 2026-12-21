@@ -404,3 +404,89 @@ async fn prepared_statements_and_savepoints() {
     );
     client.close().await.unwrap();
 }
+
+/// MARS against SQL Server: one session waits on a `WAITFOR` while another runs queries and streams a large
+/// result over the same connection; they share the transaction; a third session opens after one closed.
+#[tokio::test]
+async fn mars_sessions() {
+    use ironsql_async::{EncryptionMode, IsolationLevel};
+
+    let Some(lab) = Lab::get() else {
+        return;
+    };
+    let mut config = lab.config(SspiPackage::Ntlm);
+    config.encryption = EncryptionMode::On;
+    config.mars = true;
+    let stream = TcpStream::connect((lab.host.as_str(), 1433)).await.unwrap().compat();
+    let tls = rustls();
+    let options = ConnectOptions {
+        tls: Some(&tls),
+        ..ConnectOptions::default()
+    };
+    let mut first = Client::connect(stream, config, options).await.unwrap();
+    assert!(first.is_mars());
+    let mut second = first.new_session().unwrap();
+    // MARS sessions share the SPID, each a logical connection of transport `Session`: both are open.
+    let mars = "SELECT CAST(COUNT(*) AS bigint) FROM sys.dm_exec_connections \
+                WHERE session_id = @@SPID AND net_transport = 'Session'";
+    assert_eq!(scalar_i64(&mut first, mars).await, 2);
+
+    // The first session reads part of a large result; the second runs queries and a large result of its own in
+    // between; then the first reads the rest. (SQL Server interleaves MARS batches where they return rows: a
+    // WAITFOR, which returns none, holds the other sessions until it ends.)
+    let big = "SELECT TOP 100000 CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS bigint) \
+               FROM sys.all_columns a CROSS JOIN sys.all_columns b";
+    let mut outer = first.simple_query_stream(big).await.unwrap();
+    for n in 1..=1_000i64 {
+        assert_eq!(outer.next_row().await.unwrap().unwrap().get::<i64>(0).unwrap(), n);
+    }
+    for n in 0..20i64 {
+        assert_eq!(scalar_i64(&mut second, &format!("SELECT CAST({n} AS bigint)")).await, n);
+    }
+    let mut inner = second.simple_query_stream(big).await.unwrap();
+    let mut rows = 0;
+    while inner.next_row().await.unwrap().is_some() {
+        rows += 1;
+    }
+    assert_eq!(rows, 100_000);
+    let mut n = 1_000i64;
+    while let Some(row) = outer.next_row().await.unwrap() {
+        n += 1;
+        assert_eq!(row.get::<i64>(0).unwrap(), n);
+    }
+    assert_eq!(n, 100_000);
+
+    // A cancelled WAITFOR on one session; the other goes on after.
+    let mut slow = first
+        .simple_query_stream("WAITFOR DELAY '00:01:00'; SELECT CAST(1 AS bigint)")
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let pending = tokio::time::timeout(std::time::Duration::from_secs(1), slow.next()).await;
+    assert!(pending.is_err());
+    slow.cancel().await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert_eq!(scalar_i64(&mut second, "SELECT CAST(42 AS bigint)").await, 42);
+    assert_eq!(scalar_i64(&mut first, "SELECT CAST(43 AS bigint)").await, 43);
+
+    first.simple_query("CREATE TABLE #m (n int)").await.unwrap();
+    first.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    first.simple_query("INSERT #m VALUES (1)").await.unwrap();
+    // The second session sees the first one's uncommitted row: same transaction.
+    assert_eq!(
+        scalar_i64(&mut second, "SELECT CAST(COUNT(*) AS bigint) FROM #m").await,
+        1
+    );
+    second.rollback().await.unwrap();
+    assert_eq!(first.transaction_descriptor(), 0);
+    assert_eq!(
+        scalar_i64(&mut first, "SELECT CAST(COUNT(*) AS bigint) FROM #m").await,
+        0
+    );
+
+    second.close().await.unwrap();
+    let mut third = first.new_session().unwrap();
+    assert_eq!(scalar_i64(&mut third, "SELECT CAST(3 AS bigint)").await, 3);
+    third.close().await.unwrap();
+    first.close().await.unwrap();
+}

@@ -31,7 +31,13 @@ timeouts. It builds for `wasm32-unknown-unknown`.
 - **Routing** (Azure SQL redirection, read-only and Enhanced Routing): `connect` reports it as `Error::Routed`
   with the target; `Client::connect_following` follows it, opening each stream with a closure the caller gives.
 
-Not here (see `ironsql-tokio`): MARS, connection pooling and resiliency, TLS channel binding, timeouts (wrap calls
-in the caller's, and cancel the stream when one fires).
+- **MARS** ([MC-SMP]): with `MultipleActiveResultSets=true`, `Client::new_session` opens another session on the
+  connection, a `Client` of its own that runs requests while the others read theirs, in the same transaction.
+  Nothing runs in the background: whichever session is polled moves the bytes of all of them, so a session waiting
+  on the server makes progress while another is driven.
+
+Not here (see `ironsql-tokio`): connection pooling and resiliency, TLS channel binding, timeouts (wrap calls in the
+caller's, and cancel the stream when one fires).
 
 [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/
+[MC-SMP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-smp/

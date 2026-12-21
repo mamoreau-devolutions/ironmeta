@@ -30,6 +30,10 @@ again with `Server=host,port` (and `Database`).
 and then runs by handle; `session.unprepare(statement)` releases it. `saveTransaction(name)` and `rollbackTo(name)`
 set and roll back to savepoints.
 
+With `MultipleActiveResultSets=true`, `session.openSession()` returns another `SqlSession` on the same WebSocket
+(MARS): its calls run while this session's are pending, in the same transaction (`session.mars` says whether the
+server agreed). The WebSocket closes with the last session.
+
 `session.bulkInsert(table, rows, options)` inserts an array of rows with a bulk load (`options`: `columns`,
 `keepIdentity`, `keepNulls`, `tableLock`, `checkConstraints`, `fireTriggers`).
 

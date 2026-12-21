@@ -1,6 +1,8 @@
 //! The client: connection sequence and requests over any futures stream.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures_util::io::AsyncWriteExt as _;
@@ -22,6 +24,7 @@ use ironsql_pdu::token::{ColumnMetadata, DoneStatus, EnvChange, ReturnValue, Ser
 use ironsql_pdu::types::SqlValue;
 
 use crate::framed::PreloginFramed;
+use crate::mars::Mux;
 use crate::tls::{TlsConnector, TlsOptions};
 use crate::transport::{PacketIo, Stream, Transport};
 use crate::{Error, Result};
@@ -101,7 +104,10 @@ pub struct Client {
     info: ConnectionResult,
     config: Config,
     decoder: TokenDecoder,
-    transaction: u64,
+    /// The transaction descriptor, shared by the MARS sessions of a connection (they share its transaction).
+    transaction: Rc<Cell<u64>>,
+    /// The multiplexed connection, when MARS is enabled.
+    mux: Option<Mux>,
     database: Option<String>,
     notification: Option<QueryNotification>,
     /// What `sp_describe_parameter_encryption` said about the parameters of the next request.
@@ -137,7 +143,7 @@ impl core::fmt::Debug for Client {
         f.debug_struct("Client")
             .field("host", &self.config.host)
             .field("database", &self.database)
-            .field("transaction", &self.transaction)
+            .field("transaction", &self.transaction.get())
             .finish_non_exhaustive()
     }
 }
@@ -225,13 +231,22 @@ impl Client {
         let mut decoder = TokenDecoder::new(info.tds_version());
         decoder.set_data_classification_version(info.data_classification_version());
         decoder.set_column_encryption(info.column_encryption_version() > 0);
+        // With MARS, SMP starts once the login completes ([MC-SMP] 2.1).
+        let mux = if info.mars {
+            let mux = Mux::start(core::mem::replace(&mut io.transport, Transport::Closed));
+            io.transport = Transport::Mars(mux.open()?);
+            Some(mux)
+        } else {
+            None
+        };
         Ok(Self {
             io,
             database: info.database.clone(),
             info,
             config,
             decoder,
-            transaction: 0,
+            transaction: Rc::new(Cell::new(0)),
+            mux,
             notification: None,
             parameter_encryption: None,
             reader: Reader::default(),
@@ -293,7 +308,44 @@ impl Client {
 
     /// The current transaction descriptor (0 outside of a transaction).
     pub fn transaction_descriptor(&self) -> u64 {
-        self.transaction
+        self.transaction.get()
+    }
+
+    /// `true` when the connection runs MARS (`MultipleActiveResultSets=true`, and the server agreed).
+    pub fn is_mars(&self) -> bool {
+        self.mux.is_some()
+    }
+
+    /// Opens another session on this MARS connection: a `Client` that runs its own requests while other sessions
+    /// read theirs, in the same transaction. Nothing runs in the background: a session's bytes move while one
+    /// of the connection's sessions is polled. The connection closes with its last session.
+    pub fn new_session(&self) -> Result<Self> {
+        let mux = self.mux.as_ref().ok_or_else(|| {
+            Error::Usage(String::from(
+                "MARS is not enabled on this connection: set MultipleActiveResultSets=true",
+            ))
+        })?;
+        let io = PacketIo::with_transport(Transport::Mars(mux.open()?), self.io.packet_size);
+        let mut decoder = TokenDecoder::new(self.info.tds_version());
+        decoder.set_data_classification_version(self.info.data_classification_version());
+        decoder.set_column_encryption(self.info.column_encryption_version() > 0);
+        Ok(Self {
+            io,
+            info: self.info.clone(),
+            config: self.config.clone(),
+            decoder,
+            transaction: Rc::clone(&self.transaction),
+            mux: Some(mux.clone()),
+            database: self.database.clone(),
+            notification: None,
+            parameter_encryption: None,
+            reader: Reader::default(),
+            requests: 0,
+            writing: None,
+            prepared: HashMap::new(),
+            next_prepare: None,
+            pending_prepare: None,
+        })
     }
 
     /// Runs a batch without parameters, which may hold several statements and return several result sets.
@@ -440,7 +492,7 @@ impl Client {
     }
 
     fn headers(&self) -> AllHeaders {
-        AllHeaders::with_transaction(self.transaction)
+        AllHeaders::with_transaction(self.transaction.get())
     }
 
     /// Subscribes the next query or procedure call to a query notification ([MS-TDS] 2.2.5.3.1): SQL Server sends a
@@ -570,11 +622,11 @@ impl Client {
         }
         if let Token::EnvChange(change) = token {
             match change {
-                EnvChange::BeginTransaction(descriptor) => self.transaction = *descriptor,
+                EnvChange::BeginTransaction(descriptor) => self.transaction.set(*descriptor),
                 EnvChange::CommitTransaction(_)
                 | EnvChange::RollbackTransaction(_)
                 | EnvChange::TransactionEnded(_)
-                | EnvChange::DefectTransaction(_) => self.transaction = 0,
+                | EnvChange::DefectTransaction(_) => self.transaction.set(0),
                 EnvChange::Database { new, .. } => self.database = Some(new.clone()),
                 EnvChange::PacketSize { new, .. } => {
                     self.io.packet_size = usize::try_from(*new).unwrap_or(self.io.packet_size);
