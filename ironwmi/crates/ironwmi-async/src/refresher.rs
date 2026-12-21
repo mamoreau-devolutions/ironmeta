@@ -1,5 +1,7 @@
 //! A WMI refresher over DCOM: objects and enumerations read again with one call.
 
+use core::ops::Deref;
+
 use ironmsrpc_async::dcom::{ComObject, Connect, new_cid, orpc_this};
 use ironwmi_connector::{RefreshMode, RefreshTarget, Refreshed, RefresherState};
 use ironwmi_pdu::{IID_IWBEM_REFRESHING_SERVICES, WbemStatus};
@@ -15,10 +17,14 @@ use crate::error::{Error, Result};
 /// itself (high-performance classes, such as `Win32_PerfRawData_*` on Windows) comes in one
 /// `RemoteRefresh`; the rest is read with `GetObject` and `CreateInstanceEnum`.
 ///
+/// `H` is how the refresher holds its client: a reference from [`WmiClient::refresher`], or a shared
+/// handle (`Rc<WmiClient<C>>`, `Arc<WmiClient<C>>`) from [`Refresher::with_client`], for a refresher that
+/// outlives a borrow (a JavaScript object in the browser).
+///
 /// [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
 #[derive(Debug)]
-pub struct Refresher<'a, C: Connect> {
-    client: &'a WmiClient<C>,
+pub struct Refresher<C: Connect, H: Deref<Target = WmiClient<C>>> {
+    client: H,
     refreshing: ComObject<C>,
     remote: Option<ComObject<C>>,
     state: RefresherState,
@@ -27,26 +33,32 @@ pub struct Refresher<'a, C: Connect> {
 impl<C: Connect> WmiClient<C> {
     /// A new refresher (`IWbemRefreshingServices` of this client's `IWbemServices`), named `IRONWMI` with
     /// a new refresher id.
-    pub async fn refresher(&self) -> Result<Refresher<'_, C>> {
-        self.refresher_named("IRONWMI").await
+    pub async fn refresher(&self) -> Result<Refresher<C, &Self>> {
+        Refresher::with_client(self, "IRONWMI").await
     }
 
     /// [`WmiClient::refresher`] for the client machine `machine_name` (its NetBIOS name).
-    pub async fn refresher_named(&self, machine_name: &str) -> Result<Refresher<'_, C>> {
-        let refreshing = self.services().query_interface(IID_IWBEM_REFRESHING_SERVICES).await?;
+    pub async fn refresher_named(&self, machine_name: &str) -> Result<Refresher<C, &Self>> {
+        Refresher::with_client(self, machine_name).await
+    }
+}
+
+impl<C: Connect, H: Deref<Target = WmiClient<C>>> Refresher<C, H> {
+    /// A new refresher on the namespace of `client`, for the client machine `machine_name` (its NetBIOS
+    /// name).
+    pub async fn with_client(client: H, machine_name: &str) -> Result<Self> {
+        let refreshing = client.services().query_interface(IID_IWBEM_REFRESHING_SERVICES).await?;
         let refresher_id = new_cid()?;
         // A process id is not known everywhere (WebAssembly): any number unique within the client will do.
         let [a, b, c, d, ..] = refresher_id.to_le_bytes();
-        Ok(Refresher {
-            client: self,
+        Ok(Self {
+            client,
             refreshing,
             remote: None,
             state: RefresherState::new(machine_name, u32::from_le_bytes([a, b, c, d]), refresher_id),
         })
     }
-}
 
-impl<C: Connect> Refresher<'_, C> {
     /// The entries and their mode.
     pub fn state(&self) -> &RefresherState {
         &self.state

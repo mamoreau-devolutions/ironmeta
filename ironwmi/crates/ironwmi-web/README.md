@@ -29,7 +29,9 @@ DCOM:
 - API: `WmiDcomSession.connect(new DcomConnectOptions(jmuxUrl, server, username, password))`, then
   `query(wql)`, `getObject(path)`, `callMethod(path, method, parameters)`, `createInstance(class, properties)`,
   `updateInstance(path, properties)`, `deleteInstance(path)`, `subscribe(wql)` (a `WmiDcomEvents` with
-  `next(max, timeoutMs)` and `close()`), `openNamespace(child)`, `ping()` (more often than every 6 minutes) and
+  `next(max, timeoutMs)` and `close()`), `refresher()` (a `WmiDcomRefresher` with `addObject(path)`,
+  `addEnum(class)`, `isRemote(id)`, `refresh()` → `[{ id, instances }]`, `remove(id)` and `close()`, closed
+  before the session), `openNamespace(child)`, `ping()` (more often than every 6 minutes) and
   `close()`. Parameters and properties are typed by the class: numbers or decimal strings (or BigInts) for
   integers, strings for date-times and references, arrays for arrays; 64-bit integers come back as strings.
   The client is `ironwmi-async`'s.

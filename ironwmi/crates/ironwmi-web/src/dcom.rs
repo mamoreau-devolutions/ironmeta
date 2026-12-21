@@ -7,7 +7,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gloo_net::websocket::futures::WebSocket;
-use ironwmi_async::EventSubscription;
 use ironwmi_async::connector::{Login, NotificationQuery, PutInstance};
 use ironwmi_async::ironmsrpc_async::connector::sspi::network_client::NetworkClient;
 use ironwmi_async::ironmsrpc_async::connector::sspi::{self, NetworkProtocol, NetworkRequest};
@@ -18,6 +17,7 @@ use ironwmi_async::ironmsrpc_async::jmux;
 use ironwmi_async::ironmsrpc_async::pdu::AuthLevel;
 use ironwmi_async::pdu::flags;
 use ironwmi_async::wmio::{CimValue, ClassType, InstanceType};
+use ironwmi_async::{EventSubscription, Refresher};
 
 use crate::values::{Loose, coerce};
 use ironwmi_async::{DcomClient, JmuxConnect, MakeBinder, WmiClient};
@@ -286,6 +286,17 @@ impl WmiDcomSession {
         })
     }
 
+    /// A refresher on this session's namespace: objects and enumerations read again with one call, as
+    /// performance counters (`Win32_PerfRawData_*`) are read. Close it before closing the session.
+    pub async fn refresher(&self) -> Result<WmiDcomRefresher, JsValue> {
+        let refresher = Refresher::with_client(Rc::clone(&self.client), "IRONWMI")
+            .await
+            .map_err(error)?;
+        Ok(WmiDcomRefresher {
+            refresher: Rc::new(RefCell::new(Some(refresher))),
+        })
+    }
+
     /// A session on a child namespace of this one (`Security` from `root\cimv2`), over the same connection.
     #[wasm_bindgen(js_name = openNamespace)]
     pub async fn open_namespace(&self, namespace: String) -> Result<WmiDcomSession, JsValue> {
@@ -356,6 +367,90 @@ impl WmiDcomEvents {
             return Ok(());
         };
         subscription.close().await.map_err(error)
+    }
+}
+
+type SharedRefresher = Refresher<JmuxConnect, Rc<WmiClient<JmuxConnect>>>;
+
+/// A refresher (`IWbemRefreshingServices`): entries added once, all read again by `refresh`.
+#[wasm_bindgen]
+pub struct WmiDcomRefresher {
+    refresher: Rc<RefCell<Option<SharedRefresher>>>,
+}
+
+impl WmiDcomRefresher {
+    fn take(&self) -> Result<SharedRefresher, JsValue> {
+        self.refresher
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| error("the refresher is closed or busy"))
+    }
+
+    fn put(&self, refresher: SharedRefresher) {
+        *self.refresher.borrow_mut() = Some(refresher);
+    }
+}
+
+#[wasm_bindgen]
+impl WmiDcomRefresher {
+    /// Adds the instance at `path` (`Win32_PerfRawData_PerfOS_Memory=@`); resolves to the entry's id.
+    #[wasm_bindgen(js_name = addObject)]
+    pub async fn add_object(&self, path: String) -> Result<u32, JsValue> {
+        let mut refresher = self.take()?;
+        let result = refresher.add_object(&path).await;
+        self.put(refresher);
+        result.map_err(error)
+    }
+
+    /// Adds every instance of `class` (`Win32_PerfRawData_PerfOS_Processor`); resolves to the entry's id.
+    #[wasm_bindgen(js_name = addEnum)]
+    pub async fn add_enum(&self, class: String) -> Result<u32, JsValue> {
+        let mut refresher = self.take()?;
+        let result = refresher.add_enum(&class).await;
+        self.put(refresher);
+        result.map_err(error)
+    }
+
+    /// Whether the server refreshes the entry `id` itself (one `RemoteRefresh` for all of them) rather than
+    /// the session reading it again; undefined for an unknown id.
+    #[wasm_bindgen(js_name = isRemote)]
+    pub fn is_remote(&self, id: u32) -> Option<bool> {
+        self.refresher.borrow().as_ref().and_then(|r| r.is_remote(id))
+    }
+
+    /// Reads every entry again; resolves to an array of `{ id, instances }`, `instances` an array of
+    /// `{ className, properties }` (one for an object, empty if it could not be read).
+    pub async fn refresh(&self) -> Result<Array, JsValue> {
+        let mut refresher = self.take()?;
+        let result = refresher.refresh().await;
+        self.put(refresher);
+        Ok(result
+            .map_err(error)?
+            .iter()
+            .map(|refreshed| {
+                let object = Object::new();
+                set(&object, "id", &refreshed.id.into());
+                let instances: Array = refreshed.instances.iter().map(instance_to_js).collect();
+                set(&object, "instances", &instances);
+                JsValue::from(object)
+            })
+            .collect())
+    }
+
+    /// Removes the entry `id`.
+    pub async fn remove(&self, id: u32) -> Result<(), JsValue> {
+        let mut refresher = self.take()?;
+        let result = refresher.remove(id).await;
+        self.put(refresher);
+        result.map_err(error)
+    }
+
+    /// Releases the refresher's objects on the server.
+    pub async fn close(&self) -> Result<(), JsValue> {
+        let Some(refresher) = self.refresher.borrow_mut().take() else {
+            return Ok(());
+        };
+        refresher.close().await.map_err(error)
     }
 }
 
