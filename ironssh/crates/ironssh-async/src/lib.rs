@@ -340,6 +340,15 @@ impl Channel {
         call(&self.commands, |reply| Command::Close { id, reply }).await
     }
 
+    /// A handle that writes to the channel while another task waits for its events (a terminal's input and
+    /// output).
+    pub fn writer(&self) -> ChannelWriter {
+        ChannelWriter {
+            id: self.id,
+            commands: self.commands.clone(),
+        }
+    }
+
     /// Reads events until the channel closes and collects the output and exit status.
     pub async fn collect(&mut self) -> Result<ExecOutput> {
         let mut output = ExecOutput::default();
@@ -363,5 +372,65 @@ impl Drop for Channel {
             let (reply, _) = oneshot::channel();
             let _ = self.commands.unbounded_send(Command::Close { id: self.id, reply });
         }
+    }
+}
+
+/// Writes to a [`Channel`] from elsewhere than its reader, from [`Channel::writer`]. Clones share the channel.
+/// Once the channel is closed, calls fail.
+#[derive(Debug, Clone)]
+pub struct ChannelWriter {
+    id: ChannelId,
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+impl ChannelWriter {
+    /// Queues data for the server; this waits while too much is queued.
+    pub async fn write(&self, data: &[u8]) -> Result<()> {
+        let id = self.id;
+        let data = data.to_vec();
+        call(&self.commands, |reply| Command::Data { id, data, reply }).await
+    }
+
+    /// Sends EOF after the queued data.
+    pub async fn eof(&self) -> Result<()> {
+        let id = self.id;
+        call(&self.commands, |reply| Command::Eof { id, reply }).await
+    }
+
+    /// Closes the channel.
+    pub async fn close(&self) -> Result<()> {
+        let id = self.id;
+        call(&self.commands, |reply| Command::Close { id, reply }).await
+    }
+
+    /// Sends a request without waiting for an answer.
+    async fn notify(&self, request: ChannelRequestKind) -> Result<()> {
+        let id = self.id;
+        call(&self.commands, |reply| Command::Request {
+            id,
+            request,
+            want_reply: false,
+            reply,
+        })
+        .await
+    }
+
+    /// Tells the server the terminal's new size (`window-change`).
+    pub async fn window_change(&self, width: u32, height: u32) -> Result<()> {
+        self.notify(ChannelRequestKind::WindowChange {
+            width_chars: width,
+            height_rows: height,
+            width_pixels: 0,
+            height_pixels: 0,
+        })
+        .await
+    }
+
+    /// Sends a signal (such as `INT`) to the remote process.
+    pub async fn signal(&self, name: &str) -> Result<()> {
+        self.notify(ChannelRequestKind::Signal {
+            signal_name: name.to_owned(),
+        })
+        .await
     }
 }

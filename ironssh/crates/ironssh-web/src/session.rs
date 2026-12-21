@@ -1,0 +1,408 @@
+//! The JavaScript-facing API. Every method borrows its object shared (`&self`), so JavaScript may run calls
+//! side by side, such as a shell's `read` while it calls `write`.
+
+use std::cell::{Cell, RefCell};
+
+use futures_util::lock::Mutex;
+use ironssh_async::{
+    AuthMethodKind, Channel, ChannelEvent, ChannelWriter, Client, Config, Credentials, FileAttributes, HostKeyPolicy,
+    KerberosSettings, SftpClient, UserKey,
+};
+use wasm_bindgen::prelude::*;
+
+use crate::network::FetchNetworkClient;
+use crate::socket::Socket;
+
+fn js_error(e: impl core::fmt::Display) -> JsValue {
+    JsError::new(&e.to_string()).into()
+}
+
+/// How to log in and which server keys to trust.
+#[wasm_bindgen]
+#[derive(Debug, Clone, Default)]
+pub struct SshOptions {
+    username: String,
+    password: Option<String>,
+    private_key: Option<(String, Option<String>)>,
+    kerberos: Option<(String, String)>,
+    host_key_fingerprints: Vec<Vec<u8>>,
+    accept_any_host_key: bool,
+}
+
+#[wasm_bindgen]
+impl SshOptions {
+    #[wasm_bindgen(constructor)]
+    pub fn new(username: String) -> Self {
+        Self {
+            username,
+            ..Self::default()
+        }
+    }
+
+    /// The password, for `password` and `keyboard-interactive` (and Kerberos, with [`kerberos`](Self::kerberos)).
+    pub fn password(mut self, password: String) -> Self {
+        self.password = Some(password);
+        self
+    }
+
+    /// An OpenSSH private key (`-----BEGIN OPENSSH PRIVATE KEY-----`), with its passphrase if encrypted.
+    #[wasm_bindgen(js_name = privateKey)]
+    pub fn private_key(mut self, pem: String, passphrase: Option<String>) -> Self {
+        self.private_key = Some((pem, passphrase));
+        self
+    }
+
+    /// Logs in with Kerberos (`gssapi-with-mic`) first, as the user name (`user@REALM` or `DOMAIN\user`) with the
+    /// password, for the service `host/{service_host}`, through the KDC proxy `kdc_proxy_url`
+    /// (`https://gateway/jet/KdcProxy/{token}`).
+    pub fn kerberos(mut self, service_host: String, kdc_proxy_url: String) -> Self {
+        self.kerberos = Some((service_host, kdc_proxy_url));
+        self
+    }
+
+    /// Trusts the server key whose blob has this SHA-256 fingerprint (32 bytes); may be given several times.
+    #[wasm_bindgen(js_name = hostKeySha256)]
+    pub fn host_key_sha256(mut self, fingerprint: Vec<u8>) -> Self {
+        self.host_key_fingerprints.push(fingerprint);
+        self
+    }
+
+    /// Trusts any server key: open to man-in-the-middle attacks, for tests and first contact only (read
+    /// [`SshSession::host_key_sha256`] and keep it).
+    #[wasm_bindgen(js_name = acceptAnyHostKey)]
+    pub fn accept_any_host_key(mut self) -> Self {
+        self.accept_any_host_key = true;
+        self
+    }
+}
+
+impl SshOptions {
+    fn config(&self) -> Result<Config, JsValue> {
+        let policy = if !self.host_key_fingerprints.is_empty() {
+            HostKeyPolicy::Sha256Fingerprints(self.host_key_fingerprints.clone())
+        } else if self.accept_any_host_key {
+            HostKeyPolicy::AcceptAny
+        } else {
+            return Err(js_error(
+                "give the server's key fingerprint (hostKeySha256) or acceptAnyHostKey()",
+            ));
+        };
+        let mut private_keys = Vec::new();
+        if let Some((pem, passphrase)) = &self.private_key {
+            private_keys.push(UserKey::from_openssh(pem, passphrase.as_deref()).map_err(js_error)?);
+        }
+        let credentials = Credentials {
+            username: self.username.clone(),
+            password: self.password.clone(),
+            private_keys,
+            external_keys: Vec::new(),
+        };
+        let mut config = Config::new(credentials, policy);
+        if let Some((service_host, kdc_proxy_url)) = &self.kerberos {
+            if !kdc_proxy_url.starts_with("https://") && !kdc_proxy_url.starts_with("http://") {
+                return Err(js_error("Kerberos in a browser needs a KDC proxy URL (https://...)"));
+            }
+            config.kerberos = Some(KerberosSettings {
+                principal: self.username.clone(),
+                password: self.password.clone().unwrap_or_default(),
+                service_host: service_host.clone(),
+                kdc_url: Some(kdc_proxy_url.clone()),
+                client_computer_name: "browser".to_owned(),
+                kdc_proxy_ca_certificate: None,
+                kdc_proxy_exclude_system_roots: false,
+            });
+            config.auth_methods.insert(0, AuthMethodKind::GssapiWithMic);
+        }
+        Ok(config)
+    }
+}
+
+/// An SSH connection over a WebSocket to Devolutions Gateway (`wss://gateway/jet/fwd/tcp/{id}?token=...`), or any
+/// WebSocket that carries the TCP byte stream.
+#[wasm_bindgen]
+pub struct SshSession {
+    client: RefCell<Option<Client>>,
+}
+
+#[wasm_bindgen]
+impl SshSession {
+    /// Opens the WebSocket at `url`, runs the key exchange and logs in; the connection then runs in the
+    /// background of the page.
+    pub async fn connect(url: String, options: SshOptions) -> Result<SshSession, JsValue> {
+        let config = options.config()?;
+        let socket = Socket::open(&url).map_err(js_error)?;
+        let (client, connection) = ironssh_async::connect(socket, config, &FetchNetworkClient)
+            .await
+            .map_err(js_error)?;
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = connection.run().await;
+        });
+        Ok(Self {
+            client: RefCell::new(Some(client)),
+        })
+    }
+
+    fn client(&self) -> Result<Client, JsValue> {
+        self.client
+            .borrow()
+            .clone()
+            .ok_or_else(|| js_error("the session is closed"))
+    }
+
+    /// The server's identification string (`SSH-2.0-...`).
+    #[wasm_bindgen(js_name = serverIdentification)]
+    pub fn server_identification(&self) -> Result<String, JsValue> {
+        Ok(self.client()?.info().server_identification.clone())
+    }
+
+    /// The SHA-256 fingerprint of the server's key blob, to keep for [`SshOptions::host_key_sha256`].
+    #[wasm_bindgen(js_name = hostKeySha256)]
+    pub fn host_key_sha256(&self) -> Result<Vec<u8>, JsValue> {
+        Ok(self.client()?.info().host_key_fingerprint_sha256.clone())
+    }
+
+    /// Runs `command` and collects its output and exit status.
+    pub async fn exec(&self, command: String) -> Result<ExecResult, JsValue> {
+        let output = self.client()?.exec(&command).await.map_err(js_error)?;
+        Ok(ExecResult {
+            stdout: output.stdout,
+            stderr: output.stderr,
+            exit_status: output.exit_status,
+            exit_signal: output.exit_signal,
+        })
+    }
+
+    /// Starts the user's shell on a pseudo-terminal of `columns` x `rows` with the `TERM` value `term`.
+    pub async fn shell(&self, term: String, columns: u32, rows: u32) -> Result<Shell, JsValue> {
+        let mut channel = self.client()?.open_session().await.map_err(js_error)?;
+        channel.request_pty(&term, columns, rows).await.map_err(js_error)?;
+        channel.shell().await.map_err(js_error)?;
+        Ok(Shell::new(channel))
+    }
+
+    /// Starts `command` with its input and output as a [`Shell`] (no pseudo-terminal).
+    #[wasm_bindgen(js_name = execInteractive)]
+    pub async fn exec_interactive(&self, command: String) -> Result<Shell, JsValue> {
+        let mut channel = self.client()?.open_session().await.map_err(js_error)?;
+        channel.exec(&command).await.map_err(js_error)?;
+        Ok(Shell::new(channel))
+    }
+
+    /// Starts SFTP on a new channel.
+    pub async fn sftp(&self) -> Result<SftpSession, JsValue> {
+        let sftp = self.client()?.sftp().await.map_err(js_error)?;
+        Ok(SftpSession { sftp })
+    }
+
+    /// Sends a keepalive; call it from a timer (`setInterval`) to detect a dead connection.
+    pub async fn keepalive(&self) -> Result<(), JsValue> {
+        self.client()?.keepalive().await.map_err(js_error)
+    }
+
+    /// Disconnects. Shells and SFTP sessions stop working.
+    pub async fn close(&self) -> Result<(), JsValue> {
+        let client = self.client.borrow_mut().take();
+        match client {
+            Some(client) => client.disconnect().await.map_err(js_error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What [`SshSession::exec`] collects.
+#[wasm_bindgen]
+#[derive(Debug, Clone)]
+pub struct ExecResult {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exit_status: Option<u32>,
+    exit_signal: Option<String>,
+}
+
+#[wasm_bindgen]
+impl ExecResult {
+    #[wasm_bindgen(getter)]
+    pub fn stdout(&self) -> Vec<u8> {
+        self.stdout.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn stderr(&self) -> Vec<u8> {
+        self.stderr.clone()
+    }
+
+    /// Standard output decoded as UTF-8 (invalid sequences replaced).
+    #[wasm_bindgen(getter, js_name = stdoutText)]
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    /// `undefined` when the server sent none (a command killed by a signal).
+    #[wasm_bindgen(getter, js_name = exitStatus)]
+    pub fn exit_status(&self) -> Option<u32> {
+        self.exit_status
+    }
+
+    #[wasm_bindgen(getter, js_name = exitSignal)]
+    pub fn exit_signal(&self) -> Option<String> {
+        self.exit_signal.clone()
+    }
+}
+
+/// An interactive channel (a shell or a command): `read` its output while `write`ing its input.
+#[wasm_bindgen]
+pub struct Shell {
+    reader: Mutex<Channel>,
+    writer: ChannelWriter,
+    exit_status: Cell<Option<u32>>,
+}
+
+impl Shell {
+    fn new(channel: Channel) -> Self {
+        Self {
+            writer: channel.writer(),
+            reader: Mutex::new(channel),
+            exit_status: Cell::new(None),
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl Shell {
+    /// The next output (standard output and error, in order), or `undefined` once the channel is closed.
+    pub async fn read(&self) -> Option<Vec<u8>> {
+        let mut channel = self.reader.lock().await;
+        loop {
+            match channel.next_event().await? {
+                ChannelEvent::Data(data) | ChannelEvent::ExtendedData { data, .. } => return Some(data),
+                ChannelEvent::ExitStatus(status) => self.exit_status.set(Some(status)),
+                ChannelEvent::Closed => return None,
+                _ => {}
+            }
+        }
+    }
+
+    /// Sends input.
+    pub async fn write(&self, data: Vec<u8>) -> Result<(), JsValue> {
+        self.writer.write(&data).await.map_err(js_error)
+    }
+
+    /// Ends the input (EOF).
+    pub async fn eof(&self) -> Result<(), JsValue> {
+        self.writer.eof().await.map_err(js_error)
+    }
+
+    /// Tells the server the terminal's new size.
+    pub async fn resize(&self, columns: u32, rows: u32) -> Result<(), JsValue> {
+        self.writer.window_change(columns, rows).await.map_err(js_error)
+    }
+
+    /// Sends a signal (`INT`, `TERM`, ...); many servers ignore it.
+    pub async fn signal(&self, name: String) -> Result<(), JsValue> {
+        self.writer.signal(&name).await.map_err(js_error)
+    }
+
+    /// The exit status, once `read` has seen it.
+    #[wasm_bindgen(getter, js_name = exitStatus)]
+    pub fn exit_status(&self) -> Option<u32> {
+        self.exit_status.get()
+    }
+
+    /// Closes the channel.
+    pub async fn close(&self) -> Result<(), JsValue> {
+        self.writer.close().await.map_err(js_error)
+    }
+}
+
+/// An attributes object: `size`, `permissions`, `mtime`, `atime` (seconds), `uid`, `gid`, `isDirectory`,
+/// `isSymlink`, each present when the server gave it.
+fn attributes_object(attrs: &FileAttributes) -> js_sys::Object {
+    let object = js_sys::Object::new();
+    let set = |key: &str, value: JsValue| {
+        let _ = js_sys::Reflect::set(&object, &JsValue::from_str(key), &value);
+    };
+    if let Some(size) = attrs.size {
+        // Exact up to 2^53 bytes.
+        set("size", JsValue::from_f64(size as f64));
+    }
+    if let Some(permissions) = attrs.permissions {
+        set("permissions", JsValue::from(permissions));
+        set("isDirectory", JsValue::from_bool(permissions & 0o170_000 == 0o040_000));
+        set("isSymlink", JsValue::from_bool(permissions & 0o170_000 == 0o120_000));
+    }
+    if let Some((atime, mtime)) = attrs.atime_mtime {
+        set("atime", JsValue::from(atime));
+        set("mtime", JsValue::from(mtime));
+    }
+    if let Some((uid, gid)) = attrs.uid_gid {
+        set("uid", JsValue::from(uid));
+        set("gid", JsValue::from(gid));
+    }
+    object
+}
+
+/// An SFTP session. Paths are the server's (`/home/user/file`, or relative to the login directory).
+#[wasm_bindgen]
+pub struct SftpSession {
+    sftp: SftpClient,
+}
+
+#[wasm_bindgen]
+impl SftpSession {
+    /// A whole file.
+    #[wasm_bindgen(js_name = readFile)]
+    pub async fn read_file(&self, path: String) -> Result<Vec<u8>, JsValue> {
+        self.sftp.read_file(&path).await.map_err(js_error)
+    }
+
+    /// Creates or replaces a file.
+    #[wasm_bindgen(js_name = writeFile)]
+    pub async fn write_file(&self, path: String, data: Vec<u8>) -> Result<(), JsValue> {
+        self.sftp.write_file(&path, &data).await.map_err(js_error)
+    }
+
+    /// The entries of a directory: objects with `name`, `longname` and the attributes of [`stat`](Self::stat).
+    pub async fn list(&self, path: String) -> Result<js_sys::Array, JsValue> {
+        let entries = self.sftp.read_dir(&path).await.map_err(js_error)?;
+        let list = js_sys::Array::new();
+        for entry in entries {
+            let object = attributes_object(&entry.attrs);
+            let _ = js_sys::Reflect::set(&object, &JsValue::from_str("name"), &JsValue::from_str(&entry.filename));
+            let _ = js_sys::Reflect::set(
+                &object,
+                &JsValue::from_str("longname"),
+                &JsValue::from_str(&entry.longname),
+            );
+            list.push(&object);
+        }
+        Ok(list)
+    }
+
+    /// The attributes of `path`, following links: `size`, `permissions`, `mtime`, `isDirectory`, ...
+    pub async fn stat(&self, path: String) -> Result<js_sys::Object, JsValue> {
+        let attrs = self.sftp.stat(&path).await.map_err(js_error)?;
+        Ok(attributes_object(&attrs))
+    }
+
+    /// The canonical absolute form of `path` (`.` gives the login directory).
+    pub async fn realpath(&self, path: String) -> Result<String, JsValue> {
+        self.sftp.realpath(&path).await.map_err(js_error)
+    }
+
+    pub async fn mkdir(&self, path: String) -> Result<(), JsValue> {
+        self.sftp.mkdir(&path).await.map_err(js_error)
+    }
+
+    pub async fn rmdir(&self, path: String) -> Result<(), JsValue> {
+        self.sftp.rmdir(&path).await.map_err(js_error)
+    }
+
+    /// Removes a file.
+    pub async fn remove(&self, path: String) -> Result<(), JsValue> {
+        self.sftp.remove(&path).await.map_err(js_error)
+    }
+
+    pub async fn rename(&self, from: String, to: String) -> Result<(), JsValue> {
+        self.sftp.rename(&from, &to).await.map_err(js_error)
+    }
+}

@@ -1,0 +1,38 @@
+[package]
+name = "ironssh-web"
+version = "0.1.0"
+readme = "README.md"
+description = "SSH and SFTP in the browser: WebAssembly bindings over a Devolutions Gateway WebSocket"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["ssh", "sftp", "wasm", "browser"]
+categories = ["network-programming", "wasm"]
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+ironssh-async = { workspace = true }
+ironssh-connector = { workspace = true }
+futures-util = { version = "0.3", default-features = false, features = ["std", "io", "sink"] }
+
+# WebAssembly
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+gloo-net = { version = "0.7", default-features = false, features = ["websocket", "http", "io-util"] }
+
+# The WebAssembly backend of getrandom, which sspi and picky pull in (as ironrdp-web does).
+getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom4 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[lints]
+workspace = true

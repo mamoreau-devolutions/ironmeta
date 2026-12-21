@@ -39,6 +39,8 @@ protocol).
 | `ironssh-connector` | sans-I/O key exchange, authentication and channels |
 | `ironssh-sftp` | SFTP version 3 messages and framing, and a sans-I/O SFTP server over a `FileSystem` trait (with an in-memory one) |
 | `ironssh-tokio` | Tokio client, SFTP client |
+| `ironssh-async` | runtime-agnostic client over `futures` I/O (sessions, exec, shells, SFTP): any runtime, and the browser |
+| `ironssh-web` | WebAssembly bindings (wasm-bindgen) over a WebSocket to Devolutions Gateway's `/jet/fwd/tcp`, Kerberos through a KDC proxy with `fetch` |
 | `ironssh` | meta crate |
 | `ironssh-fuzzing` | fuzzing oracles (messages, packets, keys, `known_hosts`, `ssh_config`, SFTP, the client and test-server sequences, the client after login), run by the cargo-fuzz targets of [`fuzz/`](fuzz) and by a stable smoke test |
 

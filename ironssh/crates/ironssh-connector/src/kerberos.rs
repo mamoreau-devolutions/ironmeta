@@ -12,8 +12,8 @@
 
 use std::future::Future;
 use std::io::{Read as _, Write as _};
-use std::pin::Pin;
 use std::net::{TcpStream, ToSocketAddrs as _, UdpSocket};
+use std::pin::Pin;
 use std::time::Duration;
 
 use picky_krb::crypto::ChecksumSuite;
