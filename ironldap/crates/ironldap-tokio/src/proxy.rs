@@ -30,6 +30,7 @@
 //! proxy is an end of both connections.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use std::collections::HashMap;
 
@@ -67,6 +68,13 @@ pub struct ProxyConfig {
     pub max_message_len: usize,
     /// In [`terminate`], the SASL and Sicily binds the proxy accepts from clients; without it, simple binds only.
     pub client_sasl: Option<ClientSasl>,
+    /// How long a new client has to finish its TLS handshake (LDAPS) and, in [`terminate`], to send its first
+    /// request: Active Directory's `InitRecvTimeout`, 120 s. `None` waits forever.
+    pub init_recv_timeout: Option<Duration>,
+    /// In [`terminate`], how long a client may stay idle (no request from it, none in progress) before the proxy
+    /// closes its connection: Active Directory's `MaxConnIdleTime`, 900 s. `None` keeps it open. (A relay leaves
+    /// this to the server, which closes an idle connection, and the relay with it.)
+    pub max_idle_time: Option<Duration>,
 }
 
 /// The proxy credentials a client may bind with in [`terminate`], besides simple binds: `GSS-SPNEGO` (NTLM for
@@ -106,6 +114,8 @@ impl ProxyConfig {
             allow_sasl_layer: true,
             max_message_len: MAX_MESSAGE_LEN,
             client_sasl: None,
+            init_recv_timeout: Some(Duration::from_secs(120)),
+            max_idle_time: Some(Duration::from_secs(900)),
         }
     }
 
@@ -137,7 +147,7 @@ where
     let Some(tls) = &config.tls else {
         return Err(Error::Config(String::from("LDAPS needs ProxyConfig::tls")));
     };
-    let client = tokio_rustls::TlsAcceptor::from(Arc::clone(tls)).accept(client).await?;
+    let client = accept_tls(tls, client, config).await?;
     run(Box::new(client), config, filter).await
 }
 
@@ -151,6 +161,21 @@ where
     F: MessageFilter,
 {
     run_with(Box::new(client), Box::new(upstream), config, filter).await
+}
+
+/// The TLS handshake of an LDAPS client, within `config.init_recv_timeout`.
+async fn accept_tls<S: AsyncRead + AsyncWrite + Unpin>(
+    tls: &Arc<rustls::ServerConfig>,
+    client: S,
+    config: &ProxyConfig,
+) -> Result<tokio_rustls::server::TlsStream<S>> {
+    let accept = tokio_rustls::TlsAcceptor::from(Arc::clone(tls)).accept(client);
+    match config.init_recv_timeout {
+        Some(timeout) => Ok(tokio::time::timeout(timeout, accept)
+            .await
+            .map_err(|_| Error::Timeout)??),
+        None => Ok(accept.await?),
+    }
 }
 
 /// Opens the connection to the server, with TLS as configured.
@@ -238,7 +263,7 @@ async fn run_with<F: MessageFilter>(
                     let Some(tls) = &config.tls else {
                         return Err(Error::Config(String::from("StartTLS needs ProxyConfig::tls")));
                     };
-                    client = Box::new(tokio_rustls::TlsAcceptor::from(Arc::clone(tls)).accept(client).await?);
+                    client = Box::new(accept_tls(tls, client, config).await?);
                     relay.tls_started()?;
                 }
             }
@@ -330,7 +355,7 @@ where
     let Some(tls) = &config.tls else {
         return Err(Error::Config(String::from("LDAPS needs ProxyConfig::tls")));
     };
-    let client = tokio_rustls::TlsAcceptor::from(Arc::clone(tls)).accept(client).await?;
+    let client = accept_tls(tls, client, config).await?;
     terminate(client, config, authenticator, filter).await
 }
 
@@ -379,7 +404,19 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
 
     async fn run(mut self) -> Result<()> {
         let mut read = vec![0u8; 16 * 1024];
+        // The client's first request is due within `init_recv_timeout`; after it, an idle client (nothing in
+        // progress) is closed after `max_idle_time`.
+        let mut first_request = true;
+        let mut active = tokio::time::Instant::now();
         loop {
+            let limit = if first_request {
+                self.config.init_recv_timeout
+            } else if self.in_flight.is_empty() {
+                self.config.max_idle_time
+            } else {
+                None
+            };
+            let deadline = limit.map(|limit| active + limit);
             tokio::select! {
                 n = self.client.read(&mut read) => {
                     let n = n?;
@@ -389,6 +426,8 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     self.raw.extend_from_slice(&read[..n]);
                     self.unwrap_layer()?;
                     while let Some(message) = self.next_message()? {
+                        first_request = false;
+                        active = tokio::time::Instant::now();
                         if !self.request(message).await? {
                             let _ = self.client.shutdown().await;
                             return Ok(());
@@ -399,7 +438,13 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     if last {
                         self.in_flight.remove(&id);
                     }
+                    active = tokio::time::Instant::now();
                     self.response(id, message).await?;
+                }
+                () = sleep_until(deadline) => {
+                    tracing::debug!(first_request, "the client was idle too long");
+                    let _ = self.client.shutdown().await;
+                    return Ok(());
                 }
             }
             self.client.flush().await?;
@@ -670,7 +715,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     }
                     self.client.flush().await?;
                     let client = core::mem::replace(&mut self.client, Box::new(tokio::io::duplex(1).0));
-                    self.client = Box::new(tokio_rustls::TlsAcceptor::from(Arc::clone(tls)).accept(client).await?);
+                    self.client = Box::new(accept_tls(tls, client, self.config).await?);
                 }
             }
             op => {
@@ -745,6 +790,14 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             ..message
         })?;
         self.send(bytes).await
+    }
+}
+
+/// Sleeps until `deadline`, or forever without one.
+async fn sleep_until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => core::future::pending().await,
     }
 }
 

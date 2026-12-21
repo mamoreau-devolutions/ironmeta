@@ -563,3 +563,69 @@ async fn credential_injection_ignores_binds_without_password() {
     );
     assert!(client.who_am_i().await.unwrap().contains("Admin"));
 }
+
+/// Credential injection closes a client that sends no first request within `init_recv_timeout`, and one idle
+/// (nothing in progress) for `max_idle_time`; a client that keeps working stays.
+#[tokio::test]
+async fn credential_injection_timeouts() {
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt as _;
+
+    let (server, _) = start_server(None).await;
+    let mut upstream = ClientConfig::new("127.0.0.1")
+        .with_port(server)
+        .with_auth(Auth::Simple {
+            name: format!("CN=Admin,{BASE}"),
+            password: PASSWORD.to_owned(),
+        });
+    upstream.allow_cleartext_password = true;
+    let mut config = ProxyConfig::new(upstream);
+    config.init_recv_timeout = Some(Duration::from_millis(300));
+    config.max_idle_time = Some(Duration::from_secs(2));
+    let (port, _) = start_terminating_proxy(config).await;
+
+    // Silent: closed once the first request is overdue.
+    let mut silent = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut byte = [0];
+    let read = tokio::time::timeout(Duration::from_secs(5), silent.read(&mut byte)).await;
+    assert_eq!(read.expect("a silent client stays connected").unwrap_or(0), 0);
+
+    // Busy: a request every 200 ms keeps the connection well past both limits.
+    let client = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        client.who_am_i().await.unwrap();
+    }
+    // Idle: closed after max_idle_time.
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    assert!(client.who_am_i().await.is_err());
+}
+
+/// An LDAPS client that does not finish its TLS handshake within `init_recv_timeout` is closed.
+#[tokio::test]
+async fn ldaps_handshake_timeout() {
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt as _;
+
+    let (_, chain, key) = certificates();
+    let (server, _) = start_server(None).await;
+    let mut config = ProxyConfig::new(ClientConfig::new("127.0.0.1").with_port(server))
+        .with_tls(server_tls_config(&chain, &key).unwrap());
+    config.init_recv_timeout = Some(Duration::from_millis(300));
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+        proxy::relay_ldaps(stream, &config, forward).await
+    });
+    let mut stalled = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut byte = [0];
+    let read = tokio::time::timeout(Duration::from_secs(5), stalled.read(&mut byte)).await;
+    assert_eq!(read.expect("a stalled handshake stays connected").unwrap_or(0), 0);
+}
