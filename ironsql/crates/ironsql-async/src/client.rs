@@ -530,6 +530,10 @@ pub struct QueryStream<'a> {
 
 impl QueryStream<'_> {
     /// The next item; `None` at the end of the response, or the first server error then.
+    ///
+    /// Cancel safe: a timeout may drop the returned future (what was read is kept for the next call), and then
+    /// [`QueryStream::cancel`] stops the request. SQL Server may hold rows in its output buffer while a statement
+    /// runs, so a timeout can fire before the first row.
     pub async fn next(&mut self) -> Result<Option<QueryItem>> {
         while let Some(token) = self.client.next_token().await? {
             let item = match token {

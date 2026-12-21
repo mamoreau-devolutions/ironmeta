@@ -1,7 +1,7 @@
-//! `ironsql-async` through a `/jet/fwd/tls` stand-in (TLS run by the "gateway", TDS 8.0 over it) against a real
-//! SQL Server whose Extended Protection is set to Required: skipped unless
-//! `IRONSQL_LAB_SERVER` (host name), `RDP_USERNAME` (`DOMAIN\user`), `RDP_PASSWORD` and
-//! `IRONSQL_LAB_EXTENDED_PROTECTION=required` are set.
+//! `ironsql-async` against a real SQL Server: skipped unless `IRONSQL_LAB_SERVER` (host name), `RDP_USERNAME`
+//! (`DOMAIN\user`) and `RDP_PASSWORD` are set. The Extended Protection test, through a `/jet/fwd/tls` stand-in (TLS
+//! run by the "gateway", TDS 8.0 over it), also needs `IRONSQL_LAB_EXTENDED_PROTECTION=required` and the server set
+//! to Required.
 
 #![expect(clippy::unwrap_used, reason = "tests")]
 #![expect(clippy::print_stderr, reason = "says why a test is skipped")]
@@ -28,9 +28,17 @@ struct Lab {
 }
 
 impl Lab {
+    /// The lab, for the Extended Protection test.
+    fn extended_protection() -> Option<Self> {
+        if env("IRONSQL_LAB_EXTENDED_PROTECTION").as_deref() != Some("required") {
+            eprintln!("skipping: IRONSQL_LAB_EXTENDED_PROTECTION=required is not set");
+            return None;
+        }
+        Self::get()
+    }
+
     fn get() -> Option<Self> {
         let lab = (|| {
-            (env("IRONSQL_LAB_EXTENDED_PROTECTION")? == "required").then_some(())?;
             Some(Self {
                 host: env("IRONSQL_LAB_SERVER")?,
                 username: env("RDP_USERNAME")?,
@@ -38,10 +46,7 @@ impl Lab {
             })
         })();
         if lab.is_none() {
-            eprintln!(
-                "skipping: IRONSQL_LAB_SERVER, RDP_USERNAME, RDP_PASSWORD or IRONSQL_LAB_EXTENDED_PROTECTION=required \
-                 is not set"
-            );
+            eprintln!("skipping: IRONSQL_LAB_SERVER, RDP_USERNAME or RDP_PASSWORD is not set");
         }
         lab
     }
@@ -93,7 +98,7 @@ async fn scheme(client: &mut Client) -> String {
 /// passes, with nothing from the TLS session; sspi-rs NTLM names no SPN (`MsvAvTargetName`) and is refused.
 #[tokio::test]
 async fn windows_logins_over_a_gateway_tls() {
-    let Some(lab) = Lab::get() else {
+    let Some(lab) = Lab::extended_protection() else {
         return;
     };
     for (package, passes) in [(SspiPackage::Kerberos, true), (SspiPackage::Ntlm, false)] {
@@ -143,4 +148,105 @@ async fn windows_logins_over_a_gateway_tls() {
         };
         futures_util::future::join(gateway, client).await;
     }
+}
+
+async fn scalar_i64(client: &mut Client, sql: &str) -> i64 {
+    let row = client.simple_query(sql).await.unwrap().into_row().unwrap();
+    row.get::<i64>(0).unwrap()
+}
+
+/// Responses read as they arrive, over TDS 7.4 with TLS inside PRELOGIN and NTLM: a large result, a parameterized
+/// query, a stream dropped half-read whose later `BEGIN TRANSACTION` still counts, rows before an error, and a
+/// `WAITFOR` cancelled with an attention.
+#[tokio::test]
+async fn streaming_and_cancellation() {
+    use ironsql_async::{EncryptionMode, QueryItem};
+
+    let Some(lab) = Lab::get() else {
+        return;
+    };
+    let mut config = lab.config(SspiPackage::Ntlm);
+    config.encryption = EncryptionMode::On;
+    let stream = TcpStream::connect((lab.host.as_str(), 1433)).await.unwrap().compat();
+    let tls = rustls();
+    let options = ConnectOptions {
+        tls: Some(&tls),
+        ..ConnectOptions::default()
+    };
+    let mut client = Client::connect(stream, config, options).await.unwrap();
+
+    let sql = "SELECT TOP 200000 CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS bigint), REPLICATE(N'x', 40) \
+               FROM sys.all_columns a CROSS JOIN sys.all_columns b";
+    let mut stream = client.simple_query_stream(sql).await.unwrap();
+    let mut rows = 0i64;
+    let mut count = None;
+    while let Some(item) = stream.next().await.unwrap() {
+        match item {
+            QueryItem::Row(row) => {
+                rows += 1;
+                assert_eq!(row.get::<i64>(0).unwrap(), rows);
+            }
+            QueryItem::Done(Some(n)) => count = Some(n),
+            _ => {}
+        }
+    }
+    assert_eq!(rows, 200_000);
+    assert_eq!(count, Some(200_000));
+
+    let mut stream = client.query_stream("SELECT @P1 * 2", &[&21i32]).await.unwrap();
+    assert_eq!(stream.next_row().await.unwrap().unwrap().get::<i32>(0).unwrap(), 42);
+    assert!(stream.next_row().await.unwrap().is_none());
+
+    // Dropped after one row: the rest is read before the next request, and its transaction counts.
+    let mut stream = client
+        .simple_query_stream(&format!("{sql}; BEGIN TRANSACTION"))
+        .await
+        .unwrap();
+    assert_eq!(stream.next_row().await.unwrap().unwrap().get::<i64>(0).unwrap(), 1);
+    drop(stream);
+    assert_eq!(scalar_i64(&mut client, "SELECT CAST(@@TRANCOUNT AS bigint)").await, 1);
+    assert_ne!(client.transaction_descriptor(), 0);
+    client.rollback().await.unwrap();
+    assert_eq!(client.transaction_descriptor(), 0);
+
+    // Rows, then the error.
+    let mut stream = client
+        .simple_query_stream("SELECT CAST(1 AS bigint); RAISERROR('it failed', 16, 1)")
+        .await
+        .unwrap();
+    assert_eq!(stream.next_row().await.unwrap().unwrap().get::<i64>(0).unwrap(), 1);
+    let error = loop {
+        match stream.next().await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("no error"),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error.code(), Some(50000), "{error}");
+
+    // A caller's timeout during a one-minute wait, then a cancel: the server stops at once. (SQL Server holds the
+    // first row in its output buffer during the WAITFOR, so the timeout fires before any row.)
+    let started = std::time::Instant::now();
+    let mut stream = client
+        .simple_query_stream("SELECT CAST(1 AS bigint); WAITFOR DELAY '00:01:00'; SELECT CAST(2 AS bigint)")
+        .await
+        .unwrap();
+    let pending = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()).await;
+    assert!(pending.is_err(), "{pending:?}");
+    stream.cancel().await.unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(scalar_i64(&mut client, "SELECT CAST(42 AS bigint)").await, 42);
+
+    // Cancelled while rows are still coming.
+    let mut stream = client.simple_query_stream(sql).await.unwrap();
+    for _ in 0..10 {
+        stream.next_row().await.unwrap().unwrap();
+    }
+    stream.cancel().await.unwrap();
+    assert_eq!(scalar_i64(&mut client, "SELECT CAST(7 AS bigint)").await, 7);
+    client.close().await.unwrap();
 }
