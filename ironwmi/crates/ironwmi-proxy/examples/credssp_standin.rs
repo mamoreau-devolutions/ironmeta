@@ -62,8 +62,9 @@ fn certificate() -> CredSspService {
 
 /// With `IRONWMI_STANDIN_SPN_HOST`, `IRONWMI_STANDIN_SPN_ACCOUNT`, `IRONWMI_STANDIN_SPN_PASSWORD` (a domain
 /// account with the SPNs `HTTP/<host>` and `WSMAN/<host>`), `IRONWMI_STANDIN_REALM`, `IRONWMI_STANDIN_KDC`
-/// (`tcp://dc:88`) and `IRONWMI_STANDIN_USER`: Kerberos inside
-/// CredSSP for that user, with the account's key, instead of the `TEST\alice` account.
+/// (`tcp://dc:88`) and `IRONWMI_STANDIN_USER`: Kerberos inside CredSSP for that user, with the account's key,
+/// instead of the `TEST\alice` account. With `IRONWMI_STANDIN_GATEWAY_SHAPE` as well, the configuration has the
+/// shape Devolutions Gateway gives it: a first service name no client asks for, the others added with their keys.
 fn kerberos() -> Option<(String, KerberosService)> {
     let var = |name: &str| std::env::var(format!("IRONWMI_STANDIN_{name}")).ok();
     let (host, account, password) = (var("SPN_HOST")?, var("SPN_ACCOUNT")?, var("SPN_PASSWORD")?);
@@ -71,10 +72,14 @@ fn kerberos() -> Option<(String, KerberosService)> {
     let key = KerberosService::aes256_key(&password, &format!("{realm}{account}")).unwrap();
     // Windows CredSSP clients ask for a ticket for `WSMAN/<host>`, other clients for `HTTP/<host>`. Both ask
     // for user-to-user: the acceptor gets a ticket-granting ticket of its own, for the account, from the KDC.
-    // sspi-rs takes the user-to-user request (TGT-REQ) for its first service name only: `WSMAN/<host>`, for
-    // Windows.
+    let alias = format!("alias-{host}");
+    let (first, added): (&[&str], Vec<&str>) = if var("GATEWAY_SHAPE").is_some() {
+        (&["HTTP", &alias], vec!["HTTP", "WSMAN"])
+    } else {
+        (&["HTTP", &host], vec!["WSMAN"])
+    };
     let mut properties = ironwmi_server::sspi::kerberos::ServerProperties::new(
-        &["WSMAN", &host],
+        first,
         Some(ironwmi_server::sspi::CredentialsBuffers::AuthIdentity(
             ironwmi_server::sspi::AuthIdentityBuffers::from_utf8(&account, &realm, &password),
         )),
@@ -83,7 +88,11 @@ fn kerberos() -> Option<(String, KerberosService)> {
         std::sync::Arc::default(),
     )
     .unwrap();
-    properties.add_service_key(&["HTTP", &host], key.into()).unwrap();
+    for service in &added {
+        properties
+            .add_service_key(&[service, &host], key.clone().into())
+            .unwrap();
+    }
     let config = ironwmi_server::sspi::KerberosServerConfig {
         kerberos_config: ironwmi_server::sspi::KerberosConfig::new(
             ironwmi_server::sspi::KdcResolution::KdcUrl(Some(kdc.parse().unwrap())),
@@ -91,7 +100,10 @@ fn kerberos() -> Option<(String, KerberosService)> {
         ),
         server_properties: properties,
     };
-    println!("Kerberos: HTTP/{host} and WSMAN/{host}, for {user}");
+    println!(
+        "Kerberos: {} first, then {added:?} for {host}, for {user}",
+        first.join("/")
+    );
     let kdc_client = ironwmi_tokio::KdcProxyConfig::default().network_client();
     Some((user, KerberosService::from_config(config).with_kdc_client(kdc_client)))
 }

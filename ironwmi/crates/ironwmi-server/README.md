@@ -29,8 +29,9 @@ machine. It is not a WMI implementation: it serves the instances, methods and ev
   sspi-rs CredSSP clients ask for user-to-user: the acceptor then needs the account of its principal
   (`ServerProperties::user`, so `KerberosService::from_config`), a KDC URL, and
   `KerberosService::with_kdc_client(network_client)` to get its own ticket-granting ticket. Windows asks for
-  `WSMAN/<host>` (sspi-rs clients for `HTTP/<host>`), and sspi-rs takes the user-to-user request for the first
-  service name of its configuration only. Checked live: a Windows 11 client's CIM cmdlets through the proxy,
+  `WSMAN/<host>` (sspi-rs clients for `HTTP/<host>`): give the configuration both names, in any order (the
+  others with `ServerProperties::add_service_key`). Checked live: a Windows 11 client's CIM cmdlets through the
+  proxy, with `HTTP/<host>` first and with the gateway's shape (a first name no client asks for),
   and the proxy's `credssp` test (an sspi-rs client, real KDC).
 - Resource URIs of the DMTF CIM schema (`http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/<class>`, the
   namespace in the `__cimnamespace` selector), which the CIM cmdlets send, are those of the WMI class.
