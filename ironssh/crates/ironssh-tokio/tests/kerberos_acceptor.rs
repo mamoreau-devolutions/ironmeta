@@ -5,7 +5,8 @@
 //! `IRONSSH_TEST_KERBEROS_SERVICE_HOST` (tickets are for `host/<it>`), `IRONSSH_TEST_KERBEROS_SERVICE_PASSWORD`
 //! and `IRONSSH_TEST_KERBEROS_SERVICE_SALT` (Active Directory: the realm in upper case, then the account name of
 //! the service, which needs AES enabled). The KDC is `IRONSSH_TEST_KDC_PROXY` (with `IRONSSH_TEST_KDC_PROXY_CA`)
-//! or `IRONSSH_TEST_KDC`.
+//! or `IRONSSH_TEST_KDC`. `kerberos_to_the_proxy_and_upstream` also needs `IRONSSH_TEST_SERVER` and
+//! `IRONSSH_TEST_KERBEROS_HOST`.
 
 mod common;
 
@@ -127,6 +128,58 @@ async fn kerberos_login_to_the_proxy() {
         common::connect_through_proxy_with(kerberos_client("alice", lab.client), Box::new(upstream), None, proxy).await;
     let client = client.expect("Kerberos login to the proxy");
     assert_eq!(client.exec("echo via").await.expect("exec").stdout, b"via\n");
+    assert_eq!(
+        log.lock().expect("log").logins,
+        [("alice".to_owned(), "gssapi-with-mic")]
+    );
+}
+
+/// Kerberos on both sides: the client logs in to the proxy with a ticket for the proxy's service, and the
+/// proxy logs in to the lab's OpenSSH with `gssapi-with-mic` too, for its own principal. Also needs
+/// `IRONSSH_TEST_SERVER` and `IRONSSH_TEST_KERBEROS_HOST` (the server's host name, for `host/<it>`).
+#[tokio::test(flavor = "multi_thread")]
+async fn kerberos_to_the_proxy_and_upstream() {
+    let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+    let (Some(lab), Some(server), Some(host), Some(username)) = (
+        lab(),
+        var("IRONSSH_TEST_SERVER"),
+        var("IRONSSH_TEST_KERBEROS_HOST"),
+        var("RDP_USERNAME"),
+    ) else {
+        return;
+    };
+    let server = if server.contains(':') {
+        server
+    } else {
+        format!("{server}:22")
+    };
+    let mut proxy = common::proxy_config();
+    proxy.kerberos = Some(lab.acceptor.clone());
+    let upstream_settings = KerberosSettings {
+        service_host: host,
+        ..lab.client.clone()
+    };
+    let upstream_config = kerberos_client(&username, upstream_settings);
+    let upstream = move || {
+        let tcp = std::net::TcpStream::connect(&server).ok()?;
+        tcp.set_nonblocking(true).ok()?;
+        let stream = tokio::net::TcpStream::from_std(tcp).ok()?;
+        Some(ironssh_tokio::proxy::Upstream::new(
+            Box::new(stream),
+            upstream_config.clone(),
+        ))
+    };
+    let (client, log) =
+        common::connect_through_proxy_with(kerberos_client("alice", lab.client), Box::new(upstream), None, proxy).await;
+    let client = client.expect("Kerberos to the proxy and upstream");
+    let output = client.exec("whoami").await.expect("exec");
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .to_lowercase()
+            .contains(&lab.account.to_lowercase()),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     assert_eq!(
         log.lock().expect("log").logins,
         [("alice".to_owned(), "gssapi-with-mic")]
