@@ -1715,6 +1715,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironsql-proxy"
+version = "0.1.0"
+dependencies = [
+ "ironsql-connector",
+ "ironsql-core",
+ "ironsql-pdu",
+ "ironsql-server",
+ "ironsql-tls",
+ "ironsql-tokio",
+ "picky",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ironsql-server"
 version = "0.1.0"
 dependencies = [
