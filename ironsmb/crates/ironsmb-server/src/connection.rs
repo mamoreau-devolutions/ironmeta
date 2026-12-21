@@ -21,7 +21,7 @@ use ironsmb_pdu::{
     transport_frame, transport_frame_len,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tracing::{debug, trace, warn};
 
 use crate::auth::Acceptor;
@@ -204,6 +204,8 @@ impl Session {
 pub(crate) struct SessionTable {
     sessions: Mutex<HashMap<u64, Session>>,
     next_id: AtomicU64,
+    /// Closes a connection from another one (its session was replaced).
+    closers: Mutex<HashMap<u64, Arc<Notify>>>,
 }
 
 impl Default for SessionTable {
@@ -211,6 +213,7 @@ impl Default for SessionTable {
         Self {
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0x0000_0400_0000_0001),
+            closers: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -218,6 +221,10 @@ impl Default for SessionTable {
 impl SessionTable {
     fn lock(&self) -> MutexGuard<'_, HashMap<u64, Session>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn closers(&self) -> MutexGuard<'_, HashMap<u64, Arc<Notify>>> {
+        self.closers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Expires every established session now (see `ServerHandle::expire_sessions`).
@@ -347,7 +354,10 @@ where
     let locks = Arc::clone(&shared.locks);
     let mut connection = Connection::new(shared, id);
     connection.local_addr = local_addr;
-    let result = run(stream, &mut connection, &locks, notices).await;
+    let closer = Arc::new(Notify::new());
+    connection.shared_sessions.closers().insert(id, Arc::clone(&closer));
+    let result = run(stream, &mut connection, &locks, notices, &closer).await;
+    connection.shared_sessions.closers().remove(&id);
     connection.with_sessions(Connection::disconnect);
     result
 }
@@ -357,6 +367,7 @@ async fn run<S>(
     connection: &mut Connection,
     locks: &LockTable,
     mut notices: mpsc::UnboundedReceiver<Notice>,
+    closer: &Notify,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
@@ -410,6 +421,10 @@ where
                         return Ok(());
                     }
                 }
+            }
+            () = closer.notified() => {
+                debug!("closing connection: its session was replaced");
+                return Ok(());
             }
             () = &mut released, if !connection.pending_locks.is_empty() => {}
             () = &mut oplocks_changed, if create_deadline.is_some() => {}
@@ -850,6 +865,13 @@ impl Connection {
         debug!(async_id = request.async_id, "request cancelled");
         let body = ResponseBody::Error(ErrorResponse::default());
         self.complete_async(&request, NtStatus::CANCELLED, body)
+    }
+
+    /// Closes connection `id` (another one of this server).
+    pub(crate) fn close_connection(&self, id: u64) {
+        if let Some(closer) = self.shared_sessions.closers().get(&id) {
+            closer.notify_one();
+        }
     }
 
     pub(crate) fn allocate_session_id(&self) -> u64 {

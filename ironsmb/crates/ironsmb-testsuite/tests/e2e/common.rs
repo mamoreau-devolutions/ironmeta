@@ -144,24 +144,58 @@ pub(crate) async fn severable_client(
 ) -> (Client, Severable) {
     let mut server = TcpStream::connect(addr).await.expect("connect");
     let (client_end, mut relay_end) = tokio::io::duplex(1 << 20);
+    let (half_tx, mut half_rx) = tokio::sync::oneshot::channel::<()>();
     let relay = tokio::spawn(async move {
-        let _ = tokio::io::copy_bidirectional(&mut relay_end, &mut server).await;
+        let half = tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut relay_end, &mut server) => false,
+            Ok(()) = &mut half_rx => true,
+        };
+        if half {
+            // The client's end goes; the server's stays, silent.
+            drop(relay_end);
+            std::future::pending::<()>().await;
+        }
     });
     let client = Client::connect_stream(client_end, server_name, config)
         .await
         .expect("connect");
     client.set_request_timeout(Some(PATIENCE));
-    (client, Severable { relay })
+    (
+        client,
+        Severable {
+            relay,
+            half: Some(half_tx),
+        },
+    )
 }
 
 /// The relay of a [`severable_client`].
 pub(crate) struct Severable {
     relay: JoinHandle<()>,
+    half: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Severable {
     /// Drops both ends of the connection without a word to the server.
     pub(crate) fn sever(self) {
         self.relay.abort();
+    }
+
+    /// Drops the client's end only: to the server, the connection looks alive (half-open) until the returned
+    /// guard is dropped.
+    pub(crate) fn sever_client_side(mut self) -> HalfOpen {
+        if let Some(half) = self.half.take() {
+            let _ = half.send(());
+        }
+        HalfOpen(self.relay)
+    }
+}
+
+/// The server's end of a half-open connection (see [`Severable::sever_client_side`]).
+pub(crate) struct HalfOpen(JoinHandle<()>);
+
+impl Drop for HalfOpen {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }

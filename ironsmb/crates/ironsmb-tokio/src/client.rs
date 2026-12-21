@@ -228,7 +228,15 @@ impl Client {
     /// Authenticates a new session. The session keeps the credentials, to reauthenticate when the server
     /// reports that the session expired.
     pub async fn authenticate(&self, credentials: &Credentials) -> Result<Session> {
-        let setup = SessionSetup::new(&self.info, credentials, Arc::clone(&self.network))?;
+        self.authenticate_replacing(credentials, 0).await
+    }
+
+    /// Authenticates a new session that replaces `previous_session_id`, a session lost with its connection
+    /// ([MS-SMB2] 3.2.4.2.3): the server ends the old session at once, so its durable opens can be reclaimed
+    /// without waiting for the server to notice the old connection is gone.
+    pub async fn authenticate_replacing(&self, credentials: &Credentials, previous_session_id: u64) -> Result<Session> {
+        let setup = SessionSetup::new(&self.info, credentials, Arc::clone(&self.network))?
+            .with_previous_session(previous_session_id);
         let info = match self.run_session_setup(setup, None, false).await? {
             SessionStep::Established(info) => info,
             _ => return Err(Error::protocol("SESSION_SETUP ended without a session")),
@@ -1073,7 +1081,7 @@ impl Session {
     }
 
     /// Sets up a session on `client` (a new connection, see [`Client::reconnect`]) with this session's
-    /// credentials.
+    /// credentials, naming this session as the one it replaces (`PreviousSessionId`).
     pub async fn reestablish(&self, client: &Client) -> Result<Session> {
         let credentials = self
             .shared
@@ -1081,7 +1089,7 @@ impl Session {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        client.authenticate(&credentials).await
+        client.authenticate_replacing(&credentials, self.info.session_id).await
     }
 
     /// Logs the session off.

@@ -65,7 +65,8 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   tree, or `OpenOptions::parent_lease_key`), so the client's own changes do not break it
 - **Durable handles**: `OpenOptions::durable` asks for one (version 1, or version 2 on SMB 3.x); after a lost
   connection, the next request on the file connects again to the server (same `ClientConfig`, same
-  credentials), reclaims every durable handle of the tree there and goes again (`Tree::recover`; a LOCK is not
+  credentials, the new session naming the lost one in `PreviousSessionId` so that the server lets go of it
+  even if it has not noticed the loss), reclaims every durable handle of the tree there and goes again (`Tree::recover`; a LOCK is not
   resent), so the `File` carries on with a new FileId. `Tree::reconnect` reopens one by hand. On continuously
   available shares, `OpenOptions::persistent` asks for a persistent handle, which needs no oplock or lease; a
   CREATE sent again with `SMB2_FLAGS_REPLAY_OPERATION` and the same `CreateGuid` gets the first open back
@@ -177,7 +178,7 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
   each open without counting the outstanding requests of the older sequence ([MS-SMB2] 3.3.5.2.10).
 - Durable handles are reclaimed on their own only by a client made with `Client::connect` (or given an
   address with `Client::with_reconnect_address`), when a request on one of them finds its connection lost;
-  the new session does not send a `PreviousSessionId`, and trees without a durable open are not reconnected.
+  trees without a durable open are not reconnected.
 - The client caches no data or handles: it holds oplocks and leases for the application to use, and
   acknowledges breaks at once.
 - DFS: referrals are cached for their time to live and a failed target makes way for the next one, but

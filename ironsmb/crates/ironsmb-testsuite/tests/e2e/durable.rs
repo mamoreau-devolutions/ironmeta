@@ -452,3 +452,37 @@ async fn no_reclaim_without_an_address() {
     assert!(file.write_all_at(0, b"x").await.is_err());
     assert!(file.durable_handle().is_some(), "the application can still reclaim it");
 }
+
+/// The client lost its connection but the server did not notice (half-open): the new session names the old one
+/// (`PreviousSessionId`, [MS-SMB2] 3.2.4.2.3), so the server ends it at once and the durable handle is
+/// reclaimed without waiting.
+#[tokio::test]
+async fn a_new_session_ends_the_one_it_replaces() {
+    for dialect in [Dialect::SMB_2_1, Dialect::SMB_3_1_1] {
+        let fixture = Fixture::start().await;
+        let config = ClientConfig::default().with_dialect_range(dialect, dialect);
+        let (client, relay) = fixture.severable_client(config).await;
+        let client = client.with_reconnect_address(fixture.addr());
+        let tree = tree_of(&client, None).await;
+        let file = tree
+            .open("held.bin", &rw().create(true).lease(LeaseState::RWH).durable(true))
+            .await
+            .expect("open");
+        file.write_all_at(0, b"before").await.expect("write");
+
+        let _server_side = relay.sever_client_side();
+        let started = Instant::now();
+        file.write_all_at(6, b" and after").await.expect("write after the loss");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{dialect:?}: reclaimed after {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            file.read_to_end().await.expect("read"),
+            b"before and after",
+            "{dialect:?}"
+        );
+        file.close().await.expect("close");
+    }
+}

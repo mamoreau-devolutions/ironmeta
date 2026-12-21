@@ -73,6 +73,8 @@ pub struct SessionSetup {
     /// For a session binding: the session's signing key, which signs the requests and the intermediate
     /// responses.
     binding: Option<Signer>,
+    /// `PreviousSessionId`: the session this one replaces after a lost connection.
+    previous_session_id: u64,
 }
 
 impl SessionSetup {
@@ -94,7 +96,16 @@ impl SessionSetup {
             state: State::Initial,
             reauthentication: false,
             binding: None,
+            previous_session_id: 0,
         })
+    }
+
+    /// Names the session this one replaces, which the client lost with its connection ([MS-SMB2] 3.2.4.2.3:
+    /// `PreviousSessionId`): the server ends it at once, and its durable opens wait to be reclaimed.
+    #[must_use]
+    pub fn with_previous_session(mut self, session_id: u64) -> Self {
+        self.previous_session_id = session_id;
+        self
     }
 
     /// Binds the established session `session_id` to this connection, a new channel ([MS-SMB2] 3.2.4.1.7,
@@ -166,6 +177,7 @@ impl SessionSetup {
                 SessionSetupFlags::empty()
             },
             security_buffer: token,
+            previous_session_id: self.previous_session_id,
             ..SessionSetupRequest::default()
         }
     }

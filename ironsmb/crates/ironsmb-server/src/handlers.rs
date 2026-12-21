@@ -392,8 +392,36 @@ impl Connection {
                 return Err(NtStatus::LOGON_FAILURE.into());
             }
         };
+        if reply.status == NtStatus::SUCCESS
+            && request.previous_session_id != 0
+            && request.previous_session_id != session_id
+        {
+            self.end_previous_session(request.previous_session_id, session_id);
+        }
         reply.session_id = Some(session_id);
         Ok(reply)
+    }
+
+    /// A client that lost its connection established a new session naming the old one ([MS-SMB2] 3.3.5.5.3):
+    /// the connections of the old session close now, so its durable opens wait for the client to reclaim them
+    /// at once instead of when the server notices the old connection is gone. Only for the same user.
+    fn end_previous_session(&mut self, previous: u64, session_id: u64) {
+        let Some(user) = self.sessions.get(&session_id).map(|s| s.user.clone()) else {
+            return;
+        };
+        let Some(old) = self
+            .sessions
+            .get(&previous)
+            .filter(|old| old.acceptor.is_none() && old.user.eq_ignore_ascii_case(&user))
+        else {
+            debug!(previous, "previous session not ended: unknown or another user");
+            return;
+        };
+        let connections: Vec<u64> = old.channels.keys().copied().filter(|c| *c != self.id).collect();
+        info!(previous, session_id, ?connections, "previous session ended");
+        for connection in connections {
+            self.close_connection(connection);
+        }
     }
 
     /// Binds an established session to this connection, a new channel ([MS-SMB2] 3.3.5.5). The session's key
