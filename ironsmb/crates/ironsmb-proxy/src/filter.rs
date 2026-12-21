@@ -82,7 +82,8 @@ impl Verdict {
 pub struct OpaqueFrame {
     /// The session of an encrypted frame.
     pub session_id: Option<u64>,
-    /// `true` when encrypted, `false` when compressed.
+    /// `true` when encrypted, `false` when compressed with an algorithm the relay does not know (it reads the
+    /// other compressed frames).
     pub encrypted: bool,
 }
 

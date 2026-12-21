@@ -91,6 +91,52 @@ async fn encrypted_and_signed_sessions() {
     fixture.shutdown().await;
 }
 
+#[tokio::test]
+async fn compressed_reads_and_writes() {
+    use ironsmb_async::pdu::compression::CompressionAlgorithm;
+    let fixture = Fixture::with_config(|mut config| {
+        for share in &mut config.shares {
+            share.compress_data = true;
+        }
+        config
+    })
+    .await;
+    let text: Vec<u8> = b"compressed over futures I/O, "
+        .iter()
+        .copied()
+        .cycle()
+        .take(2 * 1024 * 1024)
+        .collect();
+    for algorithm in [
+        CompressionAlgorithm::LZ77,
+        CompressionAlgorithm::LZ77_HUFFMAN,
+        CompressionAlgorithm::LZNT1,
+    ] {
+        for encryption in [EncryptionMode::Auto, EncryptionMode::Required] {
+            let config = ClientConfig {
+                compression: vec![algorithm, CompressionAlgorithm::PATTERN_V1],
+                encryption,
+                ..ClientConfig::default()
+            };
+            let tree = fixture.tree(config).await;
+            assert!(tree.compresses_data());
+            let compression = tree.session().client().connection_info().compression.clone().unwrap();
+            assert_eq!(compression.algorithms[0], algorithm);
+            tree.write_file("text.txt", &text).await.unwrap();
+            assert_eq!(tree.read_file("text.txt").await.unwrap(), text);
+            exercise_files(&tree, 3).await;
+        }
+    }
+    // The named pipes of IPC$ are not compressed.
+    let config = ClientConfig {
+        compress_data: true,
+        ..ClientConfig::default()
+    };
+    let session = fixture.session(config).await;
+    assert!(!session.tree_connect("IPC$").await.unwrap().compresses_data());
+    fixture.shutdown().await;
+}
+
 /// Helpers on the server configuration.
 trait ServerConfigExt {
     fn signing(self) -> Self;

@@ -3,9 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use ironsmb_pdu::compression::{CompressionAlgorithm, CompressionContext, decompress_message};
 use ironsmb_pdu::{
-    Command, ErrorResponse, FileId, FrameKind, HEADER_SIZE, Header, HeaderFlags, Message, NtStatus, ReadCursor,
-    RequestBody, ResponseBody, SessionFlags, chain_compound, split_compound, transport_frame_len,
+    Command, ErrorResponse, FileId, FrameKind, HEADER_SIZE, Header, HeaderFlags, MAX_TRANSPORT_FRAME, Message,
+    NtStatus, ReadCursor, RequestBody, ResponseBody, SessionFlags, chain_compound, split_compound, transport_frame_len,
 };
 
 use crate::filter::{Filter, OpaqueFrame, RequestInfo, Verdict, Visibility, request_file_id};
@@ -129,7 +130,16 @@ impl<F: Filter> Relay<F> {
     /// A frame from the client (without its 4-byte header).
     pub fn from_client(&mut self, frame: &[u8]) -> RelayResult<Output> {
         let mut output = Output::default();
-        match FrameKind::detect(frame).map_err(error)? {
+        let kind = FrameKind::detect(frame).map_err(error)?;
+        // A compressed frame that is not encrypted is read like any other, and forwarded as it came unless the
+        // filter changes it ([MS-SMB2] 2.2.42).
+        if kind == FrameKind::Compressed
+            && let Some(plain) = decompress(frame)
+        {
+            self.client_messages(&plain, frame, &mut output)?;
+            return Ok(output);
+        }
+        match kind {
             FrameKind::Smb1 => output.to_server.push(frame.to_vec()),
             kind @ (FrameKind::Transform | FrameKind::Compressed) => {
                 let opaque = OpaqueFrame {
@@ -144,12 +154,13 @@ impl<F: Filter> Relay<F> {
                     output.close = true;
                 }
             }
-            FrameKind::Smb2 => self.client_messages(frame, &mut output)?,
+            FrameKind::Smb2 => self.client_messages(frame, frame, &mut output)?,
         }
         Ok(output)
     }
 
-    fn client_messages(&mut self, frame: &[u8], output: &mut Output) -> RelayResult<()> {
+    /// The messages of `frame`, which came as `original` (the same, or compressed).
+    fn client_messages(&mut self, frame: &[u8], original: &[u8], output: &mut Output) -> RelayResult<()> {
         let messages = split_compound(frame).map_err(error)?;
         struct Decided {
             header: Header,
@@ -193,7 +204,7 @@ impl<F: Filter> Relay<F> {
             return Ok(());
         }
         if unchanged {
-            output.to_server.push(frame.to_vec());
+            output.to_server.push(original.to_vec());
             for d in decided {
                 self.remember(d.header.message_id, d.info);
             }
@@ -286,12 +297,26 @@ impl<F: Filter> Relay<F> {
     }
 
     /// A frame from the server (without its 4-byte header).
-    pub fn from_server(&mut self, frame: &[u8]) -> RelayResult<Output> {
+    pub fn from_server(&mut self, original: &[u8]) -> RelayResult<Output> {
         let mut output = Output::default();
-        if FrameKind::detect(frame).map_err(error)? != FrameKind::Smb2 {
-            output.to_client.push(frame.to_vec());
-            return Ok(output);
-        }
+        let decompressed;
+        let frame = match FrameKind::detect(original).map_err(error)? {
+            FrameKind::Smb2 => original,
+            FrameKind::Compressed => match decompress(original) {
+                Some(plain) => {
+                    decompressed = plain;
+                    &decompressed
+                }
+                None => {
+                    output.to_client.push(original.to_vec());
+                    return Ok(output);
+                }
+            },
+            _ => {
+                output.to_client.push(original.to_vec());
+                return Ok(output);
+            }
+        };
         let messages = split_compound(frame).map_err(error)?;
         let mut changed = false;
         let mut rebuilt = Vec::with_capacity(messages.len());
@@ -336,7 +361,7 @@ impl<F: Filter> Relay<F> {
             chain_compound(&mut rebuilt);
             output.to_client.push(rebuilt.concat());
         } else {
-            output.to_client.push(frame.to_vec());
+            output.to_client.push(original.to_vec());
         }
         Ok(output)
     }
@@ -402,4 +427,15 @@ fn trim_padding(raw: &[u8]) -> RelayResult<Vec<u8>> {
     }
     message[ironsmb_pdu::NEXT_COMMAND_OFFSET..ironsmb_pdu::NEXT_COMMAND_OFFSET + 4].fill(0);
     Ok(message)
+}
+
+/// Decompresses a compressed frame that is not encrypted. The relay does not track what the connection negotiated:
+/// it accepts every algorithm it knows, chained or not, and leaves the checks to the peers.
+fn decompress(frame: &[u8]) -> Option<Vec<u8>> {
+    let any = CompressionContext {
+        algorithms: CompressionAlgorithm::SUPPORTED.to_vec(),
+        chained: true,
+    };
+    let plain = decompress_message(frame, &any, MAX_TRANSPORT_FRAME).ok()?;
+    (FrameKind::detect(&plain).ok() == Some(FrameKind::Smb2)).then_some(plain)
 }

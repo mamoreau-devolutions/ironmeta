@@ -41,6 +41,8 @@ Options:
       --max <dialect>       highest dialect to offer (3.1.1)
       --encrypt <mode>      auto (default), required or disabled
       --sign                require signing
+      --compress            compress reads and writes on every share (SMB 3.1.1)
+      --no-compression      do not negotiate compression
   -v, --verbose             log protocol details (RUST_LOG also works)
 ";
 
@@ -82,6 +84,8 @@ fn parse_args() -> Result<Args, String> {
             "--max" => max = value(&arg)?.parse()?,
             "--encrypt" => config.encryption = value(&arg)?.parse::<EncryptionMode>().map_err(|e| e.to_string())?,
             "--sign" => config.require_signing = true,
+            "--compress" => config.compress_data = true,
+            "--no-compression" => config.compression.clear(),
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => return Err(String::new()),
             other if other.starts_with('-') => return Err(format!("unknown option `{other}`")),

@@ -20,6 +20,10 @@ pub struct ReadRequest {
 
 impl ReadRequest {
     pub const STRUCTURE_SIZE: u16 = 49;
+    /// `SMB2_READFLAG_READ_UNBUFFERED`.
+    pub const FLAG_UNBUFFERED: u8 = 0x01;
+    /// `SMB2_READFLAG_REQUEST_COMPRESSED`: the server is asked to compress the response (3.1.1).
+    pub const FLAG_REQUEST_COMPRESSED: u8 = 0x02;
 
     pub(crate) fn encode_body(&self, dst: &mut WriteBuf) {
         dst.write_u16(Self::STRUCTURE_SIZE);

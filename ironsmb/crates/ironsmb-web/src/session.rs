@@ -37,6 +37,7 @@ pub struct ConnectOptions {
     kdc_proxy_url: Option<String>,
     spn: Option<String>,
     require_encryption: bool,
+    compress: bool,
 }
 
 #[wasm_bindgen]
@@ -90,6 +91,14 @@ impl ConnectOptions {
         self.require_encryption = require;
         self
     }
+
+    /// Compresses reads and writes on every share when the server negotiates compression (SMB 3.1.1), not only
+    /// on the shares that ask for it.
+    #[wasm_bindgen(js_name = compressData)]
+    pub fn compress_data(mut self, compress: bool) -> Self {
+        self.compress = compress;
+        self
+    }
 }
 
 impl ConnectOptions {
@@ -135,6 +144,7 @@ impl SmbSession {
             } else {
                 EncryptionMode::Auto
             },
+            compress_data: options.compress,
             ..ClientConfig::default()
         };
         let (client, driver) = Client::connect_local(socket, &server_name, config)

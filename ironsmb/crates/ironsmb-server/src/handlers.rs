@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use ironsmb_core::{ReadCursor, WriteBuf};
 use ironsmb_crypto::{Cipher, PreauthHash, SessionKeys, SigningAlgorithm};
+use ironsmb_pdu::compression::{CompressionAlgorithm, CompressionCapabilities, CompressionContext};
 use ironsmb_pdu::dfs::{
     self, DfsReferral, DfsReferralRequest, DfsReferralResponse, ReferralEntryFlags, ReferralHeaderFlags,
 };
@@ -127,6 +128,7 @@ impl Connection {
 
         let mut cipher = None;
         let mut signing_id = None;
+        let mut compression = None;
         let mut contexts = Vec::new();
         if dialect == Dialect::SMB_3_1_1 {
             let mut has_preauth = false;
@@ -152,6 +154,22 @@ impl Connection {
                         contexts.push(NegotiateContext::Signing {
                             algorithms: vec![selected.id()],
                         });
+                    }
+                    // [MS-SMB2] 3.3.5.4: the algorithms both support, in the client's order.
+                    NegotiateContext::Compression(offer) if config.compression.is_some() => {
+                        if offer.algorithms.is_empty() {
+                            return Err(NtStatus::INVALID_PARAMETER.into());
+                        }
+                        compression = config
+                            .compression
+                            .as_ref()
+                            .and_then(|ours| CompressionContext::negotiate(offer, ours));
+                        contexts.push(NegotiateContext::Compression(CompressionCapabilities {
+                            algorithms: compression
+                                .as_ref()
+                                .map_or_else(|| vec![CompressionAlgorithm::NONE], |c| c.algorithms.clone()),
+                            chained: compression.as_ref().is_some_and(|c| c.chained),
+                        }));
                     }
                     _ => {}
                 }
@@ -188,6 +206,7 @@ impl Connection {
             server_capabilities: capabilities,
             server_security_mode: security_mode,
             max_io,
+            compression,
         });
         debug!(?dialect, ?cipher, "negotiated");
 
@@ -545,6 +564,9 @@ impl Connection {
             let mut flags = ShareFlags::MANUAL_CACHING;
             if share.encrypt {
                 flags |= ShareFlags::ENCRYPT_DATA;
+            }
+            if share.compress_data && self.negotiated.as_ref().is_some_and(|n| n.compression.is_some()) {
+                flags |= ShareFlags::COMPRESS_DATA;
             }
             let mut share_capabilities = ShareCapabilities::empty();
             if share.is_dfs() {

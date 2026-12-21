@@ -5,6 +5,7 @@ use core::str::FromStr;
 
 use ironsmb_crypto::{Cipher, SigningAlgorithm};
 use ironsmb_pdu::Dialect;
+use ironsmb_pdu::compression::CompressionAlgorithm;
 
 use crate::{ConnectorError, ConnectorResult};
 
@@ -53,6 +54,13 @@ pub struct ClientConfig {
     pub signing_algorithms: Vec<SigningAlgorithm>,
     /// Workstation name sent with NTLM.
     pub client_name: String,
+    /// Compression algorithms to offer (3.1.1), most preferred first, chained; empty offers none. By default
+    /// all of [`CompressionAlgorithm::SUPPORTED`]: the server only compresses what the client asks it to.
+    pub compression: Vec<CompressionAlgorithm>,
+    /// Compress WRITE requests and ask for compressed READ responses on every share, when compression was
+    /// negotiated ([MS-SMB2] `CompressWrite`, `CompressRead`). Shares that ask for it (`SMB2_SHAREFLAG_COMPRESS_DATA`)
+    /// get it anyway.
+    pub compress_data: bool,
 }
 
 impl Default for ClientConfig {
@@ -73,6 +81,8 @@ impl Default for ClientConfig {
                 SigningAlgorithm::HmacSha256,
             ],
             client_name: default_client_name(),
+            compression: CompressionAlgorithm::SUPPORTED.to_vec(),
+            compress_data: false,
         }
     }
 }
@@ -93,6 +103,16 @@ impl ClientConfig {
         }
         if self.encryption == EncryptionMode::Required && !self.dialects.iter().any(|d| d.is_smb3()) {
             return Err(ConnectorError::config("encryption requires an SMB 3.x dialect"));
+        }
+        if let Some(a) = self
+            .compression
+            .iter()
+            .find(|a| !CompressionAlgorithm::SUPPORTED.contains(a))
+        {
+            return Err(ConnectorError::config(format!(
+                "unsupported compression algorithm {}",
+                a.name()
+            )));
         }
         if self.encryption != EncryptionMode::Disabled && self.ciphers.is_empty() {
             return Err(ConnectorError::config("no cipher to offer"));

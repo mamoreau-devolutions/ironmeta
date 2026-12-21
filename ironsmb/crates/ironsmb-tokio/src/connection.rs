@@ -6,8 +6,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use ironsmb_connector::codec::{open_frame, seal_request, verify_response};
+use ironsmb_connector::codec::{open_frame_with, seal_request_with, verify_response};
 use ironsmb_core::ReadCursor;
+use ironsmb_pdu::compression::CompressionContext;
 use ironsmb_pdu::fscc::OplockLevel;
 use ironsmb_pdu::oplock::{LeaseBreakAck, OplockBreak, OplockBreakRequest, OplockBreakResponse};
 use ironsmb_pdu::{
@@ -71,6 +72,8 @@ pub(crate) struct Request<'a> {
     pub(crate) payload_size: usize,
     /// Extra header flags (`SMB2_FLAGS_DFS_OPERATIONS`).
     pub(crate) flags: HeaderFlags,
+    /// Compress the request when the connection negotiated compression (a WRITE on a compressing tree).
+    pub(crate) compress: bool,
 }
 
 impl Request<'_> {
@@ -83,6 +86,7 @@ impl Request<'_> {
             encrypt: false,
             payload_size: 0,
             flags: HeaderFlags::empty(),
+            compress: false,
         }
     }
 }
@@ -144,6 +148,8 @@ pub(crate) struct Inner {
     credits_available: Notify,
     reader: Mutex<Option<JoinHandle<()>>>,
     large_mtu: std::sync::atomic::AtomicBool,
+    /// What NEGOTIATE agreed on for compression.
+    compression: Mutex<Option<Arc<CompressionContext>>>,
     request_timeout: Mutex<Option<Duration>>,
     breaks: Mutex<Arc<BreakRegistry>>,
 }
@@ -188,6 +194,7 @@ impl Connection {
             credits_available: Notify::new(),
             reader: Mutex::new(None),
             large_mtu: std::sync::atomic::AtomicBool::new(false),
+            compression: Mutex::new(None),
             request_timeout: Mutex::new(None),
             breaks: Mutex::new(Arc::new(BreakRegistry::new())),
         });
@@ -223,6 +230,10 @@ impl Connection {
         self.inner
             .large_mtu
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_compression(&self, compression: Option<CompressionContext>) {
+        *self.inner.compression.lock().unwrap_or_else(PoisonError::into_inner) = compression.map(Arc::new);
     }
 
     pub(crate) fn set_request_timeout(&self, timeout: Option<Duration>) {
@@ -374,6 +385,7 @@ impl Connection {
                 encrypt: record.encrypt,
                 payload_size: 0,
                 flags: HeaderFlags::empty(),
+                compress: false,
             };
             match connection.send(request).await {
                 Ok(response) if response.header.status == NtStatus::SUCCESS => {}
@@ -552,7 +564,7 @@ impl Connection {
         // A CANCEL is encrypted when the request was and the key is still known, signed otherwise.
         let encrypt = encrypt && session.as_ref().is_some_and(|s| s.encryption.is_some());
         tracing::debug!(message_id, ?async_id, "cancel");
-        let sealed = seal_request(header, &RequestBody::Cancel, session.as_deref(), encrypt)?;
+        let sealed = seal_request_with(header, &RequestBody::Cancel, session.as_deref(), encrypt, None)?;
         Ok(Some(sealed.into_frame()))
     }
 
@@ -579,9 +591,27 @@ impl Connection {
         header.flags |= request.flags;
 
         let encrypted = request.encrypt;
-        let sealed = seal_request(header, &request.body, request.session, request.encrypt)?;
+        let compression = if request.compress {
+            self.inner.compression()
+        } else {
+            None
+        };
+        let sealed = seal_request_with(
+            header,
+            &request.body,
+            request.session,
+            request.encrypt,
+            compression.as_deref(),
+        )?;
         sent(&sealed.message);
-        tracing::trace!(?command, message_id, len = sealed.message.len(), encrypted, "send");
+        tracing::trace!(
+            ?command,
+            message_id,
+            len = sealed.message.len(),
+            encrypted,
+            compressed = sealed.compressed.as_ref().map(Vec::len),
+            "send"
+        );
         let frame = sealed.into_frame();
         write_frame(writer, &frame).await.map_err(|e| {
             self.inner.close(format!("write failed: {e}"));
@@ -617,6 +647,10 @@ impl Inner {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn compression(&self) -> Option<Arc<CompressionContext>> {
+        self.compression.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     fn closed_reason(&self) -> String {
         self.lock_state()
             .closed
@@ -642,12 +676,17 @@ impl Inner {
     /// Handles one frame from the server; returns the break notifications it holds. An error closes the
     /// connection.
     fn dispatch(&self, frame: Vec<u8>) -> core::result::Result<Vec<OplockBreakResponse>, String> {
-        let opened = open_frame(frame, |session_id| {
-            self.lock_state()
-                .sessions
-                .get(&session_id)
-                .and_then(|s| s.decryption.clone())
-        })
+        let compression = self.compression();
+        let opened = open_frame_with(
+            frame,
+            |session_id| {
+                self.lock_state()
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|s| s.decryption.clone())
+            },
+            compression.as_deref(),
+        )
         .map_err(|e| e.to_string())?;
         let encrypted = opened.encrypted;
         let messages = opened.messages().map_err(|e| e.to_string())?;

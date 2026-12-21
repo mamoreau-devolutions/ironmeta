@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use futures_channel::{mpsc, oneshot};
 use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use futures_util::{FutureExt as _, StreamExt as _};
-use ironsmb_connector::codec::{SessionCrypto, message_header, open_frame, seal_request, verify_response};
+use ironsmb_connector::codec::{SessionCrypto, message_header, open_frame_with, seal_request_with, verify_response};
+use ironsmb_pdu::compression::CompressionContext;
 use ironsmb_pdu::{
     Command, Header, HeaderFlags, MAX_TRANSPORT_FRAME, Message, NtStatus, RequestBody, ResponseBody,
     UNSOLICITED_MESSAGE_ID, transport_frame_len,
@@ -62,6 +63,8 @@ pub(crate) struct Request<'a> {
     pub(crate) flags: HeaderFlags,
     /// Keys to use instead of the session's registered ones (a session being set up or bound).
     pub(crate) crypto: Option<&'a SessionCrypto>,
+    /// Compress the request when the connection negotiated compression (a WRITE on a compressing tree).
+    pub(crate) compress: bool,
 }
 
 impl<'a> Request<'a> {
@@ -74,6 +77,7 @@ impl<'a> Request<'a> {
             payload_size: 0,
             flags: HeaderFlags::empty(),
             crypto: None,
+            compress: false,
         }
     }
 }
@@ -93,6 +97,8 @@ struct State {
     next_message_id: u64,
     credits: u32,
     large_mtu: bool,
+    /// What NEGOTIATE agreed on for compression.
+    compression: Option<Arc<CompressionContext>>,
     pending: HashMap<u64, Pending>,
     sessions: HashMap<u64, Arc<SessionCrypto>>,
     closed: Option<String>,
@@ -133,9 +139,12 @@ impl Shared {
 
     /// Handles one frame from the server. An error closes the connection.
     fn dispatch(&self, frame: Vec<u8>) -> core::result::Result<(), String> {
-        let opened = open_frame(frame, |session_id| {
-            self.lock().sessions.get(&session_id).and_then(|s| s.decryption.clone())
-        })
+        let compression = self.lock().compression.clone();
+        let opened = open_frame_with(
+            frame,
+            |session_id| self.lock().sessions.get(&session_id).and_then(|s| s.decryption.clone()),
+            compression.as_deref(),
+        )
         .map_err(|e| e.to_string())?;
         let messages = opened.messages().map_err(|e| e.to_string())?;
         for message in messages {
@@ -331,6 +340,7 @@ impl Connection {
                 next_message_id: 0,
                 credits: 1,
                 large_mtu: false,
+                compression: None,
                 pending: HashMap::new(),
                 sessions: HashMap::new(),
                 closed: None,
@@ -380,6 +390,10 @@ impl Connection {
             result.map(drop)
         };
         (Self { shared }, driver)
+    }
+
+    pub(crate) fn set_compression(&self, compression: Option<CompressionContext>) {
+        self.shared.lock().compression = compression.map(Arc::new);
     }
 
     pub(crate) fn set_large_mtu(&self, enabled: bool) {
@@ -508,7 +522,12 @@ impl Connection {
         header.flags |= request.flags;
         let registered = state.sessions.get(&request.session_id).cloned();
         let crypto = request.crypto.or(registered.as_deref());
-        let sealed = seal_request(header, request.body, crypto, request.encrypt)?;
+        let compression = if request.compress {
+            state.compression.as_deref()
+        } else {
+            None
+        };
+        let sealed = seal_request_with(header, request.body, crypto, request.encrypt, compression)?;
         sent(&sealed.message);
         tracing::trace!(
             command = ?request.body.command(),
@@ -560,7 +579,7 @@ impl Connection {
         }
         let session = state.sessions.get(&session_id).cloned();
         let encrypt = encrypt && session.as_ref().is_some_and(|s| s.encryption.is_some());
-        match seal_request(header, &RequestBody::Cancel, session.as_deref(), encrypt) {
+        match seal_request_with(header, &RequestBody::Cancel, session.as_deref(), encrypt, None) {
             Ok(sealed) => {
                 tracing::debug!(message_id, ?async_id, "cancel");
                 let _ = state.outgoing.unbounded_send(Outgoing::Frame(sealed.into_frame()));

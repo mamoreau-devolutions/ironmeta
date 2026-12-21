@@ -154,7 +154,9 @@ pub enum NegotiateContext {
     },
     /// Server name the client connects to (`SMB2_NETNAME_NEGOTIATE_CONTEXT_ID`).
     NetName(String),
-    /// A context this crate does not interpret (compression, transport, RDMA...).
+    /// Compression algorithms ([MS-SMB2] 2.2.3.1.3).
+    Compression(crate::compression::CompressionCapabilities),
+    /// A context this crate does not interpret (transport, RDMA...).
     Other {
         context_type: u16,
         data: Vec<u8>,
@@ -176,6 +178,7 @@ impl NegotiateContext {
             Self::Encryption { .. } => Self::ENCRYPTION_CAPABILITIES,
             Self::Signing { .. } => Self::SIGNING_CAPABILITIES,
             Self::NetName(_) => Self::NETNAME_NEGOTIATE_CONTEXT_ID,
+            Self::Compression(_) => Self::COMPRESSION_CAPABILITIES,
             Self::Other { context_type, .. } => *context_type,
         }
     }
@@ -203,6 +206,7 @@ impl NegotiateContext {
                 }
             }
             Self::NetName(name) => dst.write_slice(&ironsmb_core::utf16le(name)),
+            Self::Compression(capabilities) => dst.write_slice(&capabilities.encode()),
             Self::Other { data, .. } => dst.write_slice(data),
         }
         Ok(())
@@ -233,6 +237,9 @@ impl NegotiateContext {
                     .map(|_| src.read_u16().map(SigningAlgorithmId))
                     .collect::<DecodeResult<_>>()?;
                 Self::Signing { algorithms }
+            }
+            Self::COMPRESSION_CAPABILITIES => {
+                Self::Compression(crate::compression::CompressionCapabilities::decode(data)?)
             }
             Self::NETNAME_NEGOTIATE_CONTEXT_ID => Self::NetName(ironsmb_core::from_utf16le("NetNameContext", data)?),
             other => Self::Other {

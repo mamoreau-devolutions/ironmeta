@@ -11,12 +11,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use ironsmb_crypto::{Cipher, PreauthHash, SessionKeys, Signer, SigningAlgorithm, transform_session_id};
+use ironsmb_pdu::compression::{CompressionContext, compress_message, decompress_message};
 use ironsmb_pdu::fscc::{AccessMask, DirectoryEntry};
 use ironsmb_pdu::oplock::OplockBreakResponse;
 use ironsmb_pdu::{
-    Capabilities, Command, CreateRequest, Dialect, ErrorResponse, FLAGS_OFFSET, FileId, FrameKind, Header, HeaderFlags,
-    Message, NtStatus, OutputBufferResponse, RequestBody, ResponseBody, SecurityMode, SessionSetupFlags,
-    UNSOLICITED_MESSAGE_ID, chain_compound, split_compound, transport_frame, transport_frame_len,
+    COMPRESSION_PROTOCOL_ID, Capabilities, Command, CreateRequest, Dialect, ErrorResponse, FLAGS_OFFSET, FileId,
+    FrameKind, HEADER_SIZE, Header, HeaderFlags, Message, NtStatus, OutputBufferResponse, ReadRequest, RequestBody,
+    ResponseBody, SecurityMode, SessionSetupFlags, UNSOLICITED_MESSAGE_ID, chain_compound, split_compound,
+    transport_frame, transport_frame_len,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -145,6 +147,8 @@ pub(crate) struct Negotiated {
     pub(crate) server_capabilities: Capabilities,
     pub(crate) server_security_mode: SecurityMode,
     pub(crate) max_io: u32,
+    /// `Connection.CompressionIds` and `Connection.SupportsChainedCompression`.
+    pub(crate) compression: Option<CompressionContext>,
 }
 
 pub(crate) struct Session {
@@ -289,6 +293,8 @@ struct Outgoing {
     bytes: Vec<u8>,
     /// The key that signs the response.
     sign: Option<Signer>,
+    /// The request asked for a compressed response (`Request.CompressReply`).
+    compress: bool,
 }
 
 pub(crate) struct Connection {
@@ -618,7 +624,11 @@ impl Connection {
             .encode()
             .map_err(|_| Disconnect("failed to encode a break notification"))?;
         self.seal(
-            vec![Outgoing { bytes, sign: None }],
+            vec![Outgoing {
+                bytes,
+                sign: None,
+                compress: false,
+            }],
             encrypt.then_some(notice.session_id),
         )
         .map(Some)
@@ -741,7 +751,15 @@ impl Connection {
             .then(|| session.signer(self.id).cloned())
             .flatten();
         let encrypted_session = pending.encrypted.then_some(pending.session_id);
-        self.seal(vec![Outgoing { bytes, sign }], encrypted_session).map(Some)
+        self.seal(
+            vec![Outgoing {
+                bytes,
+                sign,
+                compress: false,
+            }],
+            encrypted_session,
+        )
+        .map(Some)
     }
 
     /// SMB2 CANCEL ([MS-SMB2] 3.3.5.16): completes the matching pending request with `STATUS_CANCELLED`.
@@ -799,8 +817,14 @@ impl Connection {
                 let plain = key.decrypt(frame).map_err(|_| Disconnect("decryption failed"))?;
                 (Cow::Owned(plain), Some(session_id))
             }
-            FrameKind::Compressed => return Err(Disconnect("compression is not supported")),
+            FrameKind::Compressed => (Cow::Owned(self.decompress(frame)?), None),
             FrameKind::Smb1 => return Err(Disconnect("SMB1 is not supported")),
+        };
+        // A compressed message inside an encrypted one ([MS-SMB2] 3.3.5.2.1.1).
+        let plain = if encrypted_session.is_some() && plain.starts_with(&COMPRESSION_PROTOCOL_ID) {
+            Cow::Owned(self.decompress(&plain)?)
+        } else {
+            plain
         };
 
         let messages = split_compound(&plain).map_err(|_| Disconnect("malformed compound"))?;
@@ -831,8 +855,35 @@ impl Connection {
         Ok(result)
     }
 
-    /// Chains, signs and encrypts the responses of a frame.
+    /// Decompresses a compressed request ([MS-SMB2] 3.3.5.2.1.2).
+    fn decompress(&self, frame: &[u8]) -> Result<Vec<u8>, Disconnect> {
+        let context = self
+            .negotiated
+            .as_ref()
+            .and_then(|n| n.compression.as_ref())
+            .ok_or(Disconnect("compressed message without negotiated compression"))?;
+        let max = usize::try_from(self.negotiated.as_ref().map_or(0, |n| n.max_io))
+            .unwrap_or(usize::MAX)
+            .saturating_add(64 * 1024);
+        decompress_message(frame, context, max).map_err(|error| {
+            debug!(%error, "decompression failed");
+            Disconnect("invalid compressed message")
+        })
+    }
+
+    /// Compresses a response chain when one of its responses asked for it and that makes it smaller.
+    fn compress(&self, chain: Vec<u8>, wanted: bool) -> Vec<u8> {
+        let context = self.negotiated.as_ref().and_then(|n| n.compression.as_ref());
+        match context {
+            // The header and the fixed part of the READ response stay uncompressed, as Windows does.
+            Some(context) if wanted => compress_message(&chain, HEADER_SIZE + 16, context).unwrap_or(chain),
+            _ => chain,
+        }
+    }
+
+    /// Chains, signs, compresses and encrypts the responses of a frame.
     fn seal(&self, outgoing: Vec<Outgoing>, encrypted_session: Option<u64>) -> Result<Vec<u8>, Disconnect> {
+        let compress = outgoing.iter().any(|o| o.compress);
         let (mut messages, signers): (Vec<Vec<u8>>, Vec<Option<Signer>>) =
             outgoing.into_iter().map(|o| (o.bytes, o.sign)).unzip();
         chain_compound(&mut messages);
@@ -843,7 +894,7 @@ impl Connection {
                 .and_then(|s| s.keys.as_ref())
                 .and_then(|k| k.server_to_client.as_ref())
                 .ok_or(Disconnect("no encryption key"))?;
-            let chain = messages.concat();
+            let chain = self.compress(messages.concat(), compress);
             return key
                 .encrypt(session_id, &chain)
                 .map_err(|_| Disconnect("encryption failed"));
@@ -860,7 +911,7 @@ impl Connection {
             message[FLAGS_OFFSET..FLAGS_OFFSET + 4].copy_from_slice(&flags.to_le_bytes());
             signer.sign(message).map_err(|_| Disconnect("signing failed"))?;
         }
-        Ok(messages.concat())
+        Ok(self.compress(messages.concat(), compress))
     }
 
     fn grant_credits(&mut self, header: &Header) -> u16 {
@@ -985,7 +1036,12 @@ impl Connection {
                 _ => None,
             }
         };
-        Ok(Some(Outgoing { bytes, sign }))
+        // [MS-SMB2] 3.3.5.12: a READ with SMB2_READFLAG_REQUEST_COMPRESSED gets a compressed response.
+        let compress = command == Some(Command::Read)
+            && raw
+                .get(HEADER_SIZE + 3)
+                .is_some_and(|flags| flags & ReadRequest::FLAG_REQUEST_COMPRESSED != 0);
+        Ok(Some(Outgoing { bytes, sign, compress }))
     }
 
     /// Updates the preauthentication hashes with the NEGOTIATE and SESSION_SETUP exchanges (3.1.1).

@@ -104,6 +104,7 @@ impl Client {
 
         let large_mtu = info.supports_large_mtu();
         connection.set_large_mtu(large_mtu);
+        connection.set_compression(info.compression.clone());
         let cap = if large_mtu { MAX_IO_SIZE } else { SMALL_MTU };
         let limits = Limits {
             max_read: info.max_read_size.clamp(1, cap),
@@ -447,11 +448,37 @@ impl Session {
         payload_size: usize,
         flags: HeaderFlags,
     ) -> Result<Response> {
+        self.send_inner(body, tree_id, encrypt, payload_size, flags, false)
+            .await
+    }
+
+    /// Like [`Session::send`], compressing the request when the connection negotiated compression.
+    pub(crate) async fn send_compressed(
+        &self,
+        body: RequestBody,
+        tree_id: u32,
+        encrypt: bool,
+        payload_size: usize,
+    ) -> Result<Response> {
+        self.send_inner(body, tree_id, encrypt, payload_size, HeaderFlags::empty(), true)
+            .await
+    }
+
+    async fn send_inner(
+        &self,
+        body: RequestBody,
+        tree_id: u32,
+        encrypt: bool,
+        payload_size: usize,
+        flags: HeaderFlags,
+        compress: bool,
+    ) -> Result<Response> {
         let gate = self.shared.gate.read().await;
         let generation = self.reauthentications();
         let channel = self.next_channel();
         let mut request = self.request(&channel.crypto, Cow::Borrowed(&body), tree_id, encrypt, payload_size);
         request.flags = flags;
+        request.compress = compress;
         let response = channel.client.connection.send(request).await?;
         drop(gate);
         if response.header.status != NtStatus::NETWORK_SESSION_EXPIRED {
@@ -463,6 +490,7 @@ impl Session {
         let channel = self.next_channel();
         let mut request = self.request(&channel.crypto, Cow::Owned(body), tree_id, encrypt, payload_size);
         request.flags = flags;
+        request.compress = compress;
         channel.client.connection.send(request).await
     }
 
@@ -482,6 +510,7 @@ impl Session {
             encrypt: encrypt || self.info.encrypt_data,
             payload_size,
             flags: HeaderFlags::empty(),
+            compress: false,
         }
     }
 

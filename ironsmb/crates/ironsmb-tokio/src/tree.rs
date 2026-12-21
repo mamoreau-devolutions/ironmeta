@@ -27,6 +27,8 @@ use crate::{Error, Result};
 struct TreeInner {
     tree_id: u32,
     encrypt: bool,
+    /// WRITE requests are compressed and READ responses asked to be.
+    compress: bool,
     response: TreeConnectResponse,
     path: String,
 }
@@ -46,15 +48,28 @@ impl Tree {
         response: TreeConnectResponse,
         path: String,
     ) -> Self {
+        let info = session.client().connection_info();
+        // [MS-SMB2] 3.2.5.5: TreeConnect.CompressData, or the application's CompressWrite / CompressRead.
+        let compress = info.compression.is_some()
+            && response.share_type == ShareType::DISK
+            && (info.compress_data || response.share_flags.contains(ShareFlags::COMPRESS_DATA));
         Self {
             session,
             inner: Arc::new(TreeInner {
                 tree_id,
                 encrypt,
+                compress,
                 response,
                 path,
             }),
         }
+    }
+
+    /// `true` when this tree compresses WRITE requests and asks for compressed READ responses: compression was
+    /// negotiated, and the share asks for it (`SMB2_SHAREFLAG_COMPRESS_DATA`) or
+    /// [`ClientConfig::compress_data`](crate::ClientConfig::compress_data) is set.
+    pub fn compresses_data(&self) -> bool {
+        self.inner.compress
     }
 
     pub fn session(&self) -> &Session {
@@ -99,6 +114,12 @@ impl Tree {
     }
 
     pub(crate) async fn send(&self, body: RequestBody, payload_size: usize) -> Result<crate::connection::Response> {
+        if self.inner.compress && matches!(body, RequestBody::Write(_)) {
+            return self
+                .session
+                .send_compressed(body, self.inner.tree_id, self.inner.encrypt, payload_size)
+                .await;
+        }
         self.session
             .send(body, self.inner.tree_id, self.inner.encrypt, payload_size)
             .await

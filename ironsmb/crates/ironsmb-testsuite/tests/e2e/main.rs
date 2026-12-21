@@ -1,6 +1,7 @@
 //! End-to-end tests (see the crate documentation).
 
 mod common;
+mod compression;
 mod dfs;
 mod durable;
 mod leases;

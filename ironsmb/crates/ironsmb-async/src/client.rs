@@ -52,6 +52,7 @@ impl Client {
 
         let large_mtu = info.supports_large_mtu();
         connection.set_large_mtu(large_mtu);
+        connection.set_compression(info.compression.clone());
         let cap = if large_mtu { MAX_IO_SIZE } else { SMALL_MTU };
         let limits = Limits {
             max_read: info.max_read_size.clamp(1, cap),
@@ -222,8 +223,24 @@ impl Session {
         payload_size: usize,
         flags: HeaderFlags,
     ) -> Result<Response> {
+        self.send_compressed(body, tree_id, encrypt, payload_size, flags, false)
+            .await
+    }
+
+    /// [`Session::send`], compressing the request when `compress` is set and the connection negotiated
+    /// compression.
+    pub(crate) async fn send_compressed(
+        &self,
+        body: &RequestBody,
+        tree_id: u32,
+        encrypt: bool,
+        payload_size: usize,
+        flags: HeaderFlags,
+        compress: bool,
+    ) -> Result<Response> {
         let mut request = self.request(body, tree_id, encrypt, payload_size);
         request.flags = flags;
+        request.compress = compress;
         self.client.connection.send(request).await
     }
 

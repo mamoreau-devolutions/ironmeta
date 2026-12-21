@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod body;
+pub mod compression;
 mod create;
 pub mod dfs;
 pub mod durable;

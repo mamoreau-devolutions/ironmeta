@@ -6,6 +6,8 @@ use ironsmb_pdu::{
     NegotiateResponse, ResponseBody, SecurityMode, SigningAlgorithmId,
 };
 
+use ironsmb_pdu::compression::{CompressionAlgorithm, CompressionCapabilities, CompressionContext};
+
 use crate::config::{ClientConfig, EncryptionMode};
 use crate::{ConnectorError, ConnectorResult};
 
@@ -41,6 +43,10 @@ pub struct ConnectionInfo {
     /// Server name, used for the SPN and tree connect paths.
     pub server_name: String,
     pub client_name: String,
+    /// The compression algorithms both sides support, when compression was negotiated (3.1.1).
+    pub compression: Option<CompressionContext>,
+    /// [`ClientConfig::compress_data`].
+    pub compress_data: bool,
 }
 
 impl ConnectionInfo {
@@ -105,6 +111,12 @@ impl Negotiator {
             contexts.push(NegotiateContext::Signing {
                 algorithms: config.signing_algorithms.iter().map(|a| a.id()).collect(),
             });
+            if !config.compression.is_empty() {
+                contexts.push(NegotiateContext::Compression(CompressionCapabilities {
+                    algorithms: config.compression.clone(),
+                    chained: true,
+                }));
+            }
             if !server_name.is_empty() {
                 contexts.push(NegotiateContext::NetName(server_name.to_owned()));
             }
@@ -181,6 +193,7 @@ impl Negotiator {
 
         let mut cipher = None;
         let mut signing_id = None;
+        let mut compression = None;
         if dialect == Dialect::SMB_3_1_1 {
             self.preauth.update(message);
             let mut has_preauth = false;
@@ -213,6 +226,9 @@ impl Negotiator {
                         }
                         _ => return Err(ConnectorError::protocol("server must select one signing algorithm")),
                     },
+                    NegotiateContext::Compression(selected) => {
+                        compression = self.compression_selected(selected)?;
+                    }
                     _ => {}
                 }
             }
@@ -257,6 +273,42 @@ impl Negotiator {
             offered_dialects: self.request.dialects,
             server_name: self.server_name,
             client_name: self.config.client_name,
+            compression,
+            compress_data: self.config.compress_data,
         })
+    }
+
+    /// Checks the server's SMB2_COMPRESSION_CAPABILITIES ([MS-SMB2] 3.2.5.2).
+    fn compression_selected(&self, selected: &CompressionCapabilities) -> ConnectorResult<Option<CompressionContext>> {
+        if self.config.compression.is_empty() {
+            return Err(ConnectorError::protocol(
+                "server selected compression, which was not offered",
+            ));
+        }
+        let algorithms = &selected.algorithms;
+        if algorithms.is_empty() {
+            return Err(ConnectorError::protocol("server selected no compression algorithm"));
+        }
+        if algorithms.as_slice() == [CompressionAlgorithm::NONE] {
+            return Ok(None);
+        }
+        for (i, algorithm) in algorithms.iter().enumerate() {
+            if !self.config.compression.contains(algorithm) {
+                return Err(ConnectorError::protocol(format!(
+                    "server selected compression algorithm {}, which was not offered",
+                    algorithm.0
+                )));
+            }
+            if algorithms[..i].contains(algorithm) {
+                return Err(ConnectorError::protocol(
+                    "server selected a compression algorithm twice",
+                ));
+            }
+        }
+        tracing::debug!(?algorithms, chained = selected.chained, "compression negotiated");
+        Ok(Some(CompressionContext {
+            algorithms: algorithms.clone(),
+            chained: selected.chained,
+        }))
     }
 }

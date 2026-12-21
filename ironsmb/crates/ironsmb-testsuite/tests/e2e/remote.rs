@@ -30,15 +30,15 @@ use ironsmb_tokio::{
 
 use crate::common::{credentials_for, init_tracing, pattern, severable_client};
 
-struct Target {
-    address: String,
-    host: String,
-    share: String,
-    user: String,
-    password: String,
+pub(crate) struct Target {
+    pub(crate) address: String,
+    pub(crate) host: String,
+    pub(crate) share: String,
+    pub(crate) user: String,
+    pub(crate) password: String,
 }
 
-fn target() -> Option<Target> {
+pub(crate) fn target() -> Option<Target> {
     let server = std::env::var("IRONSMB_TEST_SERVER").ok().filter(|s| !s.is_empty())?;
     let share = std::env::var("IRONSMB_TEST_SHARE").expect("IRONSMB_TEST_SHARE");
     let user = std::env::var("IRONSMB_TEST_USER").expect("IRONSMB_TEST_USER");
@@ -75,7 +75,7 @@ fn all_dialects_required() -> bool {
     std::env::var("IRONSMB_TEST_ALL_DIALECTS").is_ok_and(|v| v == "1")
 }
 
-fn unique_dir(tag: &str) -> String {
+pub(crate) fn unique_dir(tag: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())

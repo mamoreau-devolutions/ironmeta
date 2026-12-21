@@ -232,6 +232,72 @@ async fn relay_refuses_encrypted_sessions_unless_allowed() {
     backend.handle.shutdown().await;
 }
 
+/// Counts the WRITE requests and READ responses it sees, and refuses frames it cannot read.
+#[derive(Default)]
+struct CountIo {
+    writes: Arc<AtomicUsize>,
+    reads: Arc<AtomicUsize>,
+}
+
+impl Filter for CountIo {
+    fn on_request(&mut self, request: &RequestInfo) -> Verdict {
+        if let Some(RequestBody::Write(write)) = &request.body {
+            assert!(!write.data.is_empty());
+            self.writes.fetch_add(1, Ordering::Relaxed);
+        }
+        Verdict::Allow
+    }
+
+    fn on_opaque(&mut self, _frame: &ironsmb_proxy::OpaqueFrame) -> bool {
+        false
+    }
+
+    fn on_response(&mut self, request: &RequestInfo, status: NtStatus) {
+        if matches!(request.body, Some(RequestBody::Read(_))) && status == NtStatus::SUCCESS {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[tokio::test]
+async fn relay_reads_compressed_frames() {
+    let backend = backend(|mut c| {
+        for share in &mut c.shares {
+            share.compress_data = true;
+        }
+        c
+    })
+    .await;
+    let writes = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let filter = CountIo {
+        writes: Arc::clone(&writes),
+        reads: Arc::clone(&reads),
+    };
+    let (proxy, task) = relay_proxy(backend.handle.local_addr(), filter).await;
+    let session = open_session(proxy, ClientConfig::default(), SERVER_USER, SERVER_PASSWORD)
+        .await
+        .unwrap();
+    assert!(session.client().connection_info().compression.is_some());
+    let tree = session.tree_connect("data").await.unwrap();
+    assert!(tree.compresses_data());
+    let data: Vec<u8> = b"relayed and compressed "
+        .iter()
+        .copied()
+        .cycle()
+        .take(1 << 20)
+        .collect();
+    tree.write_file("compressed.txt", &data).await.unwrap();
+    assert_eq!(tree.read_file("compressed.txt").await.unwrap(), data);
+    assert_eq!(std::fs::read(backend.data.path().join("compressed.txt")).unwrap(), data);
+    session.logoff().await.unwrap();
+    drop(tree);
+    assert!(task.await.unwrap().is_some());
+    assert!(writes.load(Ordering::Relaxed) >= 1);
+    assert!(reads.load(Ordering::Relaxed) >= 1);
+    backend.handle.shutdown().await;
+}
+
 /// A terminating proxy for one connection: clients authenticate as the proxy's user, the proxy as the server's.
 async fn terminating_proxy<F: Filter + 'static>(
     server: SocketAddr,

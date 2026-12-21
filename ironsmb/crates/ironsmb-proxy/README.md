@@ -16,7 +16,9 @@ share, path, handle, the decoded body, so create options, desired access, dispos
   same message ID and credit charge instead, so the message sequence and the credits stay in step on both sides
   (the error response carries the credits the server granted for the ECHO);
 - `Verdict::Rewrite(body)`: forwarded with that body (same header);
-- `on_opaque`: an encrypted or compressed frame, which cannot be read: forwarded, or the connection ends;
+- `on_opaque`: an encrypted frame, or a compressed one with an algorithm the relay does not know, which cannot be
+  read: forwarded, or the connection ends. Other compressed frames are decompressed, filtered like plain ones
+  and forwarded as they came unless the filter changes them;
 - `on_response`: the final status of each forwarded request.
 
 In a compound, a related request after a denied one is denied with it.

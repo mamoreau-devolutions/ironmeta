@@ -29,6 +29,10 @@ Wire formats of [MS-SMB2] section 2 and [MS-FSCC]:
   the direction (an error status carries an ERROR body, except the documented cases such as
   `STATUS_MORE_PROCESSING_REQUIRED` for SESSION_SETUP or `STATUS_BUFFER_OVERFLOW` for READ)
 - `transform`: the TRANSFORM_HEADER of encrypted messages
+- `compression`: the COMPRESSION_TRANSFORM_HEADER (chained and unchained) and the [MS-XCA] codecs (plain LZ77,
+  LZ77+Huffman, LZNT1, behind one hash-chain match finder) and Pattern_V1; `compress_message` keeps a prefix
+  uncompressed, cuts runs of one byte at both ends into Pattern_V1 payloads when chained, and gives up when the
+  result is not smaller
 - `fscc`: file information classes, directory entries, file system information, FSCTL codes
 - `dfs`: DFS referral requests and responses ([MS-DFSC] 2.2)
 - `rpc`: connection-oriented DCE/RPC PDUs (bind, request, response, fault) and the NDR of srvsvc
@@ -59,7 +63,7 @@ Sans-I/O state machines for the parts of the connection that are a sequence of m
 | `SessionSetup` | runs SPNEGO through SSPI (`SessionStep::Send` / `Established`), derives and checks session keys |
 | `ClientConfig`, `Credentials` | dialects, signing and encryption policy, ciphers, security package and library |
 | `UncPath` | `\\server\share\path`, `//server/share` and `smb://` parsing |
-| `codec` | message protection shared by the drivers: `seal_request` (sign or encrypt), `open_frame` (decrypt), `verify_response` |
+| `codec` | message protection shared by the drivers: `seal_request_with` (sign, compress, encrypt, in that order), `open_frame_with` (decrypt, decompress), `verify_response` |
 | `OpenOptions`, `Metadata` | what an open asks for and returns, shared by the drivers |
 | `AsyncNetworkClient` | sspi-rs's network requests sent asynchronously; `start_async` / `response_received_async` drive the SSPI generator with awaits (the sync methods run the same code polled once) |
 
@@ -137,7 +141,7 @@ reclaimed, broken or expired. Sessions live in a fifth table, as multichannel bi
 connection: a connection works on them while it handles a frame, and each open records the connection that
 holds its locks and oplock, which another channel takes over when that connection ends. Named pipes of `IPC$` are pluggable (`ServerConfig::with_pipe`, a `PipeHandler` per open, message mode):
 `srvsvc` is built in, `EchoPipe` serves tests. It negotiates
-every dialect (with configurable signing algorithms and ciphers), authenticates users with the sspi-rs
+every dialect (with configurable signing algorithms, ciphers and compression algorithms), authenticates users with the sspi-rs
 Negotiate acceptor (NTLM), signs and encrypts per session or per share, and serves directories with
 `std::fs`, confining paths to the share. It exists so the client can be tested end to end in CI without a
 Windows or Samba server; `ironsmb-testsuite` drives both against each other, and against real servers.
@@ -146,3 +150,4 @@ Windows or Samba server; `ironsmb-testsuite` drives both against each other, and
 [MS-FSCC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [picky]: https://github.com/Devolutions/picky-rs
+[MS-XCA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-xca/

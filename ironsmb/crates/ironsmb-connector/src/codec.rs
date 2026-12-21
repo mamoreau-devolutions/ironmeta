@@ -1,10 +1,14 @@
-//! Sans-I/O protection of the messages of a connection ([MS-SMB2] 3.2.4.1.1, 3.2.4.1.8, 3.2.5.1): signing and
-//! encrypting requests, decrypting and verifying responses. The drivers (Tokio, futures) only frame and move
-//! the bytes.
+//! Sans-I/O protection of the messages of a connection ([MS-SMB2] 3.2.4.1.1, 3.2.4.1.8, 3.2.4.1.9, 3.2.5.1):
+//! signing, compressing and encrypting requests, decrypting, decompressing and verifying responses. The drivers
+//! (Tokio, futures) only frame and move the bytes.
 
 use ironsmb_core::ReadCursor;
 use ironsmb_crypto::{EncryptionKey, Signer, transform_session_id};
-use ironsmb_pdu::{Command, FrameKind, Header, HeaderFlags, NtStatus, RequestBody, split_compound};
+use ironsmb_pdu::compression::{CompressionContext, compress_message, decompress_message};
+use ironsmb_pdu::{
+    COMPRESSION_PROTOCOL_ID, Command, FrameKind, HEADER_SIZE, Header, HeaderFlags, MAX_TRANSPORT_FRAME, NtStatus,
+    RequestBody, split_compound,
+};
 
 use crate::session::SessionInfo;
 use crate::{ConnectorError, ConnectorResult};
@@ -40,31 +44,58 @@ impl SessionCrypto {
 /// A request ready to be written.
 #[derive(Debug)]
 pub struct SealedRequest {
-    /// The message as signed, before encryption: what the preauthentication hash covers.
+    /// The message as signed, before compression and encryption: what the preauthentication hash covers.
     pub message: Vec<u8>,
-    /// The TRANSFORM_HEADER and the encrypted message, when the request is encrypted.
+    /// The compressed message (COMPRESSION_TRANSFORM_HEADER), when compressing made it smaller.
+    pub compressed: Option<Vec<u8>>,
+    /// The TRANSFORM_HEADER and the encrypted message (compressed or not), when the request is encrypted.
     pub encrypted: Option<Vec<u8>>,
 }
 
 impl SealedRequest {
     /// The payload of the transport frame.
     pub fn frame(&self) -> &[u8] {
-        self.encrypted.as_deref().unwrap_or(&self.message)
+        self.encrypted
+            .as_deref()
+            .or(self.compressed.as_deref())
+            .unwrap_or(&self.message)
     }
 
     /// The payload of the transport frame, by value.
     pub fn into_frame(self) -> Vec<u8> {
-        self.encrypted.unwrap_or(self.message)
+        self.encrypted.or(self.compressed).unwrap_or(self.message)
+    }
+}
+
+/// How much of a request stays uncompressed: the SMB2 header and the fixed part of the body, so that only the
+/// data (of a WRITE) is compressed, as Windows does.
+fn uncompressed_prefix(body: &RequestBody) -> usize {
+    match body {
+        // StructureSize 49 includes the first byte of the buffer.
+        RequestBody::Write(_) => HEADER_SIZE + 48,
+        _ => HEADER_SIZE,
     }
 }
 
 /// Encodes a request with `header` (command, message id, credits, session and tree ids, flags), then signs it
 /// with the session's key, or encrypts it when `encrypt` is set. An encrypted request is not signed.
 pub fn seal_request(
+    header: Header,
+    body: &RequestBody,
+    session: Option<&SessionCrypto>,
+    encrypt: bool,
+) -> ConnectorResult<SealedRequest> {
+    seal_request_with(header, body, session, encrypt, None)
+}
+
+/// [`seal_request`], compressing the signed message with `compression` when that makes it smaller ([MS-SMB2]
+/// 3.1.4.4: signed, then compressed, then encrypted).
+pub fn seal_request_with(
     mut header: Header,
     body: &RequestBody,
     session: Option<&SessionCrypto>,
     encrypt: bool,
+    compression: Option<&CompressionContext>,
 ) -> ConnectorResult<SealedRequest> {
     let encryption = if encrypt {
         Some(
@@ -89,11 +120,16 @@ pub fn seal_request(
     if let Some(signer) = signer {
         signer.sign(&mut message)?;
     }
+    let compressed = compression.and_then(|c| compress_message(&message, uncompressed_prefix(body), c));
     let encrypted = match encryption {
-        Some(key) => Some(key.encrypt(session_id, &message)?),
+        Some(key) => Some(key.encrypt(session_id, compressed.as_deref().unwrap_or(&message))?),
         None => None,
     };
-    Ok(SealedRequest { message, encrypted })
+    Ok(SealedRequest {
+        message,
+        compressed,
+        encrypted,
+    })
 }
 
 /// A frame from the server, decrypted.
@@ -103,6 +139,8 @@ pub struct OpenedFrame {
     pub plain: Vec<u8>,
     /// The frame was encrypted.
     pub encrypted: bool,
+    /// The frame was compressed.
+    pub compressed: bool,
 }
 
 impl OpenedFrame {
@@ -117,22 +155,47 @@ pub fn open_frame(
     frame: Vec<u8>,
     decryption: impl FnOnce(u64) -> Option<EncryptionKey>,
 ) -> ConnectorResult<OpenedFrame> {
+    open_frame_with(frame, decryption, None)
+}
+
+/// [`open_frame`], decompressing a compressed message (also inside an encrypted one) with the algorithms of
+/// `compression`; without it, a compressed frame is an error.
+pub fn open_frame_with(
+    frame: Vec<u8>,
+    decryption: impl FnOnce(u64) -> Option<EncryptionKey>,
+    compression: Option<&CompressionContext>,
+) -> ConnectorResult<OpenedFrame> {
+    let decompress = |plain: Vec<u8>, encrypted: bool| -> ConnectorResult<OpenedFrame> {
+        if !plain.starts_with(&COMPRESSION_PROTOCOL_ID) {
+            return Ok(OpenedFrame {
+                plain,
+                encrypted,
+                compressed: false,
+            });
+        }
+        let context = compression.ok_or_else(|| {
+            ConnectorError::protocol("compressed message on a connection that did not negotiate compression")
+        })?;
+        Ok(OpenedFrame {
+            plain: decompress_message(&plain, context, MAX_TRANSPORT_FRAME)?,
+            encrypted,
+            compressed: true,
+        })
+    };
     match FrameKind::detect(&frame)? {
         FrameKind::Smb2 => Ok(OpenedFrame {
             plain: frame,
             encrypted: false,
+            compressed: false,
         }),
         FrameKind::Transform => {
             let session_id = transform_session_id(&frame).unwrap_or(0);
             let key = decryption(session_id).ok_or_else(|| {
                 ConnectorError::protocol(format!("encrypted message for unknown session {session_id:#x}"))
             })?;
-            Ok(OpenedFrame {
-                plain: key.decrypt(&frame)?,
-                encrypted: true,
-            })
+            decompress(key.decrypt(&frame)?, true)
         }
-        FrameKind::Compressed => Err(ConnectorError::protocol("compressed messages are not supported")),
+        FrameKind::Compressed => decompress(frame, false),
         FrameKind::Smb1 => Err(ConnectorError::protocol(
             "the server answered with SMB1, which is not supported",
         )),

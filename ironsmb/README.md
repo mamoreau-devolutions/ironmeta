@@ -12,6 +12,11 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   key exists, and required when the client, the server or the session asks for it
 - **Encryption**: AES-128-CCM, AES-128-GCM, AES-256-CCM, AES-256-GCM, per session or per share, with a policy
   of `disabled`, `auto` (when the server asks) or `required`
+- **Compression** (3.1.1): LZ77, LZ77+Huffman and LZNT1 ([MS-XCA]) and Pattern_V1, chained or not, negotiated
+  with `ClientConfig::compression`; WRITE requests are compressed and READ responses asked for compressed on the
+  shares that ask for it (`SMB2_SHAREFLAG_COMPRESS_DATA`), or on all of them with `ClientConfig::compress_data`
+  (`--compress` in the CLI), before encryption when both apply. The test server decompresses requests and
+  compresses the READ responses asked for, and the relay proxy reads compressed frames
 - **Authentication**: NTLM, Kerberos and Negotiate (SPNEGO). The security library is chosen for each session:
   [sspi-rs] (portable, explicit credentials) or the system's (Windows SSPI, which can also log in as the
   current user)
@@ -139,8 +144,8 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 
 ## Known limitations
 
-- Persistent handles, SMB Direct (RDMA), QUIC transport, compression and directory leases are not
-  implemented.
+- Persistent handles, SMB Direct (RDMA), QUIC transport and directory leases are not implemented.
+- Compression: LZ4 is not supported, and nothing but READ and WRITE data is compressed (as Windows does).
 - Multichannel: the client adds the channels it is asked to (it picks no interfaces on its own), spreads
   requests round robin without regard to link speed, and does not replay a request lost with its channel.
 - Durable handles are not reclaimed by the client on its own: the application calls `Tree::reconnect` on a
@@ -163,3 +168,4 @@ option.
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [sspi-rs]: https://github.com/Devolutions/sspi-rs
 [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
+[MS-XCA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-xca/

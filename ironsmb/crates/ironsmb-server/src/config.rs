@@ -61,6 +61,9 @@ pub struct Share {
     pub dfs_root: bool,
     /// DFS links of a DFS root share.
     pub dfs_links: Vec<DfsLink>,
+    /// Asks clients to compress reads and writes (`SMB2_SHAREFLAG_COMPRESS_DATA`), when the connection
+    /// negotiated compression.
+    pub compress_data: bool,
 }
 
 /// A DFS link: a path of a DFS root share whose content lives elsewhere.
@@ -82,7 +85,15 @@ impl Share {
             remark: String::new(),
             dfs_root: false,
             dfs_links: Vec::new(),
+            compress_data: false,
         }
+    }
+
+    /// Asks clients to compress reads and writes (`SMB2_SHAREFLAG_COMPRESS_DATA`).
+    #[must_use]
+    pub fn compressed(mut self) -> Self {
+        self.compress_data = true;
+        self
     }
 
     #[must_use]
@@ -181,6 +192,10 @@ pub struct ServerConfig {
     pub durable_handle_timeout: Duration,
     /// Lets clients bind more connections to their SMB 3.x sessions (`SMB2_GLOBAL_CAP_MULTI_CHANNEL`).
     pub multichannel: bool,
+    /// Compression algorithms (3.1.1) and chaining the server supports; `None` disables compression. The server
+    /// decompresses requests and compresses the READ responses that ask for it
+    /// (`SMB2_READFLAG_REQUEST_COMPRESSED`).
+    pub compression: Option<ironsmb_pdu::compression::CompressionContext>,
     pub users: Vec<User>,
     pub shares: Vec<Share>,
     /// Named pipes of `IPC$` served besides `srvsvc` ([`ServerConfig::with_pipe`]).
@@ -227,6 +242,7 @@ impl Default for ServerConfig {
             durable_handles: true,
             durable_handle_timeout: Duration::from_secs(60),
             multichannel: true,
+            compression: Some(ironsmb_pdu::compression::CompressionContext::supported()),
             users: Vec::new(),
             shares: Vec::new(),
             pipes: Vec::new(),

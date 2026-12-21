@@ -73,6 +73,11 @@ impl File {
             length: len,
             offset,
             file_id: self.file_id,
+            flags: if self.tree.compresses_data() {
+                ReadRequest::FLAG_REQUEST_COMPRESSED
+            } else {
+                0
+            },
             ..ReadRequest::default()
         });
         let response = self.tree.send(&request, len as usize).await?;
