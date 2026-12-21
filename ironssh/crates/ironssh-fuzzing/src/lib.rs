@@ -7,8 +7,10 @@ use ironssh_connector::{
 };
 use ironssh_crypto::HostKey;
 use ironssh_pdu::{Framing, Message, decode_packet, encode_vec};
-use ironssh_sftp::extensions::{Limits, StatVfs};
-use ironssh_sftp::{PacketReader, Request, Response};
+use ironssh_sftp::extensions::{ExtendedRequest, Limits, StatVfs};
+use ironssh_sftp::memory::MemoryFs;
+use ironssh_sftp::server::SftpServer;
+use ironssh_sftp::{Hello, PacketReader, Request, Response, packet_type};
 
 /// Decodes an SSH message; a decoded message must encode, and decode again to the same message.
 pub fn message(data: &[u8]) {
@@ -139,6 +141,51 @@ pub fn sftp(data: &[u8]) {
         reader.push(piece);
         rest = tail;
         while let Ok(Some(_)) = reader.next_packet() {}
+    }
+}
+
+/// Runs an SFTP server over an in-memory file system on what a hostile client sends: after `SSH_FXP_INIT`,
+/// a sequence of packet payloads, each prefixed by a length byte. Every reply must decode; extended
+/// requests that decode must encode back the same.
+pub fn sftp_server(data: &[u8]) {
+    let mut server = SftpServer::new(MemoryFs::new());
+    let init = Hello {
+        version: 3,
+        extensions: Vec::new(),
+    };
+    let init = init
+        .encode_packet(packet_type::INIT)
+        .unwrap_or_else(|e| panic!("INIT does not encode: {e}"));
+    server.receive(&init).unwrap_or_else(|e| panic!("INIT is refused: {e}"));
+    let _ = server.poll_reply();
+    let mut rest = data;
+    while let Some((&size, tail)) = rest.split_first() {
+        let (payload, tail) = tail.split_at(usize::from(size).min(tail.len()));
+        rest = tail;
+        if let Ok((_, Request::Extended { name, data })) = Request::decode_packet(payload)
+            && let Ok(Some(extended)) = ExtendedRequest::from_request(&name, &data)
+        {
+            let again = extended
+                .to_request()
+                .unwrap_or_else(|e| panic!("a decoded extended request does not encode: {e}\n{extended:?}"));
+            let Request::Extended { data: again, .. } = again else {
+                panic!("an extended request encodes as another request");
+            };
+            assert_eq!(
+                ExtendedRequest::from_request(&name, &again).ok().flatten().as_ref(),
+                Some(&extended),
+                "the extended request changed in a round trip"
+            );
+        }
+        let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        if server.receive(&[&len.to_be_bytes()[..], payload].concat()).is_err() {
+            return;
+        }
+        while let Some(reply) = server.poll_reply() {
+            if let Err(e) = Response::decode_packet(reply.get(4..).unwrap_or_default()) {
+                panic!("a reply does not decode: {e}\n{reply:?}");
+            }
+        }
     }
 }
 
@@ -307,6 +354,7 @@ pub const ORACLES: &[(&str, Oracle)] = &[
     ("known_hosts", known_hosts),
     ("ssh_config", ssh_config),
     ("sftp", sftp),
+    ("sftp_server", sftp_server),
     ("client", client),
     ("server", server),
     ("client_session", client_session),

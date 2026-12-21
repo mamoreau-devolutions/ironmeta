@@ -2,7 +2,7 @@
 name = "ironssh-sftp"
 version = "0.1.0"
 readme = "README.md"
-description = "SFTP (SSH File Transfer Protocol version 3) message encoding and decoding"
+description = "SFTP (SSH File Transfer Protocol version 3) messages and a server, without I/O"
 edition.workspace = true
 rust-version = "1.88"
 license.workspace = true

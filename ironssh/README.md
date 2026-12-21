@@ -37,7 +37,7 @@ protocol).
 | `ironssh-pdu` | version exchange, binary packet framing, transport, authentication and connection messages |
 | `ironssh-crypto` | key exchange, host keys, ciphers, MACs |
 | `ironssh-connector` | sans-I/O key exchange, authentication and channels |
-| `ironssh-sftp` | SFTP version 3 messages and framing |
+| `ironssh-sftp` | SFTP version 3 messages and framing, and a sans-I/O SFTP server over a `FileSystem` trait (with an in-memory one) |
 | `ironssh-tokio` | Tokio client, SFTP client |
 | `ironssh` | meta crate |
 | `ironssh-fuzzing` | fuzzing oracles (messages, packets, keys, `known_hosts`, `ssh_config`, SFTP, the client and test-server sequences, the client after login), run by the cargo-fuzz targets of [`fuzz/`](fuzz) and by a stable smoke test |

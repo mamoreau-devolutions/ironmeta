@@ -70,6 +70,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "sftp_server"
+path = "fuzz_targets/sftp_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "client"
 path = "fuzz_targets/client.rs"
 test = false

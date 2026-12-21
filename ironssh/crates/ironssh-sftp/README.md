@@ -11,8 +11,15 @@ included) speaks, without I/O:
   `fstatvfs`, `hardlink`, `fsync`, `lsetstat`, `limits`, `expand-path`, `copy-data`, `home-directory`) and
   the `StatVfs` and `Limits` replies.
 
+- `server`: `SftpServer`, the server side without I/O: it answers `SSH_FXP_INIT`, decodes requests, keeps
+  the open handles, encodes the replies, and leaves the work to a `FileSystem` (open, read, write,
+  directories, attributes, rename, links). It serves the extensions `posix-rename`, `hardlink`, `fsync`,
+  `limits`, `lsetstat` and `expand-path` (all announced unless `with_extensions` keeps fewer).
+- `memory`: `MemoryFs`, an in-memory `FileSystem` for tests, with optional short reads and small directory
+  batches to exercise clients.
+
 The I/O lives in `ironssh-tokio` (`SftpClient`), which runs it over the `sftp` subsystem of a session
-channel.
+channel; the tests there run `SftpServer` over `MemoryFs` behind the test SSH server and the proxy.
 
 OpenSSH sends the two paths of `SSH_FXP_SYMLINK` in the reverse of the draft's order (target first);
 `Request::Symlink` follows OpenSSH, which is what servers expect in practice.

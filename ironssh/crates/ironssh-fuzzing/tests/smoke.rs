@@ -156,6 +156,42 @@ fn seeds() -> Vec<Vec<u8>> {
         .map(|payload| u8::try_from(payload.len() - 1).expect("short payload"))
         .collect();
     seeds.push([sizes, session.concat()].concat());
+    // For `sftp_server`: requests, each after a length byte (open, write, read back, rename, stat).
+    let handle = vec![0, 0, 0, 0];
+    let requests = [
+        Request::Open {
+            path: "/f".to_owned(),
+            flags: OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE,
+            attrs: FileAttributes::default(),
+        },
+        Request::Write {
+            handle: handle.clone(),
+            offset: 0,
+            data: b"data".to_vec(),
+        },
+        Request::Read {
+            handle: handle.clone(),
+            offset: 0,
+            len: 100,
+        },
+        Request::Close { handle },
+        ExtendedRequest::PosixRename {
+            from: "/f".to_owned(),
+            to: "/g".to_owned(),
+        }
+        .to_request()
+        .expect("seed"),
+        Request::Stat { path: "/g".to_owned() },
+    ];
+    seeds.push(
+        requests
+            .iter()
+            .flat_map(|request| {
+                let payload = request.encode_packet(9).expect("seed")[4..].to_vec();
+                [vec![u8::try_from(payload.len()).expect("short request")], payload].concat()
+            })
+            .collect(),
+    );
     seeds.extend([
         Vec::new(),
         kexinit,

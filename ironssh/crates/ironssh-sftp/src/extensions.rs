@@ -65,6 +65,47 @@ impl ExtendedRequest {
         }
     }
 
+    /// Decodes the extended request `name` (from [`Request::Extended`]); `None` for an extension this crate
+    /// does not know.
+    pub fn from_request(name: &str, data: &[u8]) -> DecodeResult<Option<Self>> {
+        let mut src = ReadCursor::new(data);
+        let path = |src: &mut ReadCursor<'_>| -> DecodeResult<String> {
+            Ok(String::from_utf8_lossy(src.read_string()?).into_owned())
+        };
+        Ok(Some(match name {
+            POSIX_RENAME => Self::PosixRename {
+                from: path(&mut src)?,
+                to: path(&mut src)?,
+            },
+            STATVFS => Self::Statvfs { path: path(&mut src)? },
+            FSTATVFS => Self::Fstatvfs {
+                handle: src.read_string()?.to_vec(),
+            },
+            HARDLINK => Self::Hardlink {
+                existing: path(&mut src)?,
+                new: path(&mut src)?,
+            },
+            FSYNC => Self::Fsync {
+                handle: src.read_string()?.to_vec(),
+            },
+            LSETSTAT => Self::Lsetstat {
+                path: path(&mut src)?,
+                attrs: FileAttributes::decode(&mut src)?,
+            },
+            LIMITS => Self::Limits,
+            EXPAND_PATH => Self::ExpandPath { path: path(&mut src)? },
+            COPY_DATA => Self::CopyData {
+                from: src.read_string()?.to_vec(),
+                from_offset: src.read_u64()?,
+                length: src.read_u64()?,
+                to: src.read_string()?.to_vec(),
+                to_offset: src.read_u64()?,
+            },
+            HOME_DIRECTORY => Self::HomeDirectory { user: path(&mut src)? },
+            _ => return Ok(None),
+        }))
+    }
+
     /// The [`Request::Extended`] carrying it.
     pub fn to_request(&self) -> EncodeResult<Request> {
         let mut data = WriteBuf::new();
@@ -255,6 +296,48 @@ mod tests {
         let (id, decoded) = Request::decode_packet(&packet[4..]).unwrap();
         assert_eq!(id, 9);
         assert!(matches!(decoded, Request::Extended { name, .. } if name == EXPAND_PATH));
+    }
+
+    #[test]
+    fn every_request_decodes_back() {
+        let attrs = FileAttributes {
+            size: Some(7),
+            ..FileAttributes::default()
+        };
+        for request in [
+            ExtendedRequest::PosixRename {
+                from: "a".to_owned(),
+                to: "b".to_owned(),
+            },
+            ExtendedRequest::Statvfs { path: "/".to_owned() },
+            ExtendedRequest::Fstatvfs { handle: vec![1, 2] },
+            ExtendedRequest::Hardlink {
+                existing: "x".to_owned(),
+                new: "y".to_owned(),
+            },
+            ExtendedRequest::Fsync { handle: vec![3] },
+            ExtendedRequest::Lsetstat {
+                path: "l".to_owned(),
+                attrs,
+            },
+            ExtendedRequest::Limits,
+            ExtendedRequest::ExpandPath { path: "~".to_owned() },
+            ExtendedRequest::CopyData {
+                from: vec![1],
+                from_offset: 2,
+                length: 3,
+                to: vec![4],
+                to_offset: 5,
+            },
+            ExtendedRequest::HomeDirectory { user: "u".to_owned() },
+        ] {
+            let Request::Extended { name, data } = request.to_request().unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(ExtendedRequest::from_request(&name, &data).unwrap(), Some(request));
+        }
+        assert_eq!(ExtendedRequest::from_request("other@example.com", &[]).unwrap(), None);
+        assert!(ExtendedRequest::from_request(POSIX_RENAME, &[0, 0, 0, 9]).is_err());
     }
 
     #[test]

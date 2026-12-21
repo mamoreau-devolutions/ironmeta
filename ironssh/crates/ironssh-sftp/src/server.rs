@@ -1,0 +1,365 @@
+//! The server side of SFTP, without I/O: [`SftpServer`] decodes requests, keeps the open handles and
+//! encodes the replies, and a [`FileSystem`] does the work. [`MemoryFs`](crate::memory::MemoryFs) is an
+//! in-memory one for tests.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use crate::extensions::{self, ExtendedRequest, Limits};
+use crate::{
+    DecodeError, DecodeResult, FileAttributes, Hello, MAX_PACKET_LEN, NameEntry, OpenFlags, PacketReader, Request,
+    Response, SFTP_VERSION, StatusCode, packet_type,
+};
+
+/// The outcome of a file system operation: an error is the status the client gets.
+pub type SftpResult<T> = Result<T, StatusCode>;
+
+/// Reads are capped at this length (OpenSSH's own limit is 255 KiB), so a reply fits in a packet.
+pub const MAX_READ_LEN: u32 = 255 * 1024;
+
+/// The file system an [`SftpServer`] serves. Paths are as the client sent them; the file system resolves
+/// them (relative ones against its own working directory). Methods with a default answer
+/// `SSH_FX_OP_UNSUPPORTED` or do nothing.
+pub trait FileSystem {
+    /// An open file.
+    type File;
+    /// An open directory, listed by [`readdir`](Self::readdir).
+    type Dir;
+
+    fn open(&mut self, path: &str, flags: OpenFlags, attrs: &FileAttributes) -> SftpResult<Self::File>;
+    /// Up to `len` bytes at `offset` (fewer is fine); none at the end of the file (the client gets `EOF`).
+    fn read(&mut self, file: &mut Self::File, offset: u64, len: u32) -> SftpResult<Vec<u8>>;
+    fn write(&mut self, file: &mut Self::File, offset: u64, data: &[u8]) -> SftpResult<()>;
+    fn fstat(&mut self, file: &mut Self::File) -> SftpResult<FileAttributes>;
+    fn fsetstat(&mut self, file: &mut Self::File, attrs: &FileAttributes) -> SftpResult<()> {
+        let _ = (file, attrs);
+        Err(StatusCode::OP_UNSUPPORTED)
+    }
+    /// `fsync@openssh.com`.
+    fn fsync(&mut self, file: &mut Self::File) -> SftpResult<()> {
+        let _ = file;
+        Ok(())
+    }
+    fn close(&mut self, file: Self::File) -> SftpResult<()> {
+        drop(file);
+        Ok(())
+    }
+
+    fn opendir(&mut self, path: &str) -> SftpResult<Self::Dir>;
+    /// The next entries; none at the end (the client gets `EOF`).
+    fn readdir(&mut self, dir: &mut Self::Dir) -> SftpResult<Vec<NameEntry>>;
+    fn closedir(&mut self, dir: Self::Dir) -> SftpResult<()> {
+        drop(dir);
+        Ok(())
+    }
+
+    /// Attributes, following a final symbolic link.
+    fn stat(&mut self, path: &str) -> SftpResult<FileAttributes>;
+    /// Attributes, not following a final symbolic link.
+    fn lstat(&mut self, path: &str) -> SftpResult<FileAttributes>;
+    fn setstat(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()>;
+    fn remove(&mut self, path: &str) -> SftpResult<()>;
+    fn mkdir(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()>;
+    fn rmdir(&mut self, path: &str) -> SftpResult<()>;
+    /// The canonical absolute path (`.` is the working directory).
+    fn realpath(&mut self, path: &str) -> SftpResult<String>;
+    /// Renames; `overwrite` (from `posix-rename@openssh.com`) replaces an existing `to`, which plain
+    /// `SSH_FXP_RENAME` must refuse.
+    fn rename(&mut self, from: &str, to: &str, overwrite: bool) -> SftpResult<()>;
+    fn readlink(&mut self, path: &str) -> SftpResult<String>;
+    fn symlink(&mut self, link: &str, target: &str) -> SftpResult<()>;
+    /// `hardlink@openssh.com`.
+    fn hardlink(&mut self, existing: &str, new: &str) -> SftpResult<()> {
+        let _ = (existing, new);
+        Err(StatusCode::OP_UNSUPPORTED)
+    }
+}
+
+/// An open handle.
+enum Open<F: FileSystem> {
+    File(F::File),
+    Dir(F::Dir),
+}
+
+/// An SFTP version 3 server over a [`FileSystem`], without I/O: feed it the bytes of the `sftp` subsystem
+/// channel with [`receive`](Self::receive) and send what [`take_output`](Self::take_output) (or, one
+/// reply at a time, [`poll_reply`](Self::poll_reply)) gives. It announces and serves the extensions
+/// `posix-rename`, `hardlink`, `fsync`, `limits`, `lsetstat` and `expand-path` (`@openssh.com`), or the
+/// ones [`with_extensions`](Self::with_extensions) keeps.
+pub struct SftpServer<F: FileSystem> {
+    fs: F,
+    reader: PacketReader,
+    initialized: bool,
+    handles: BTreeMap<u32, Open<F>>,
+    next_handle: u32,
+    replies: VecDeque<Vec<u8>>,
+    /// The extensions announced and served.
+    extensions: Vec<&'static str>,
+}
+
+impl<F: FileSystem> core::fmt::Debug for SftpServer<F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SftpServer")
+            .field("initialized", &self.initialized)
+            .field("open_handles", &self.handles.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The extensions this server can serve, all announced by default.
+pub const EXTENSIONS: [&str; 6] = [
+    extensions::POSIX_RENAME,
+    extensions::HARDLINK,
+    extensions::FSYNC,
+    extensions::LIMITS,
+    extensions::LSETSTAT,
+    extensions::EXPAND_PATH,
+];
+
+fn handle_id(handle: &[u8]) -> Option<u32> {
+    <[u8; 4]>::try_from(handle).ok().map(u32::from_be_bytes)
+}
+
+fn handle_of<'a, F: FileSystem>(handles: &'a mut BTreeMap<u32, Open<F>>, handle: &[u8]) -> Option<&'a mut Open<F>> {
+    handles.get_mut(&handle_id(handle)?)
+}
+
+fn file_of<'a, F: FileSystem>(handles: &'a mut BTreeMap<u32, Open<F>>, handle: &[u8]) -> Option<&'a mut F::File> {
+    match handle_of(handles, handle)? {
+        Open::File(file) => Some(file),
+        Open::Dir(_) => None,
+    }
+}
+
+fn status(code: StatusCode) -> Response {
+    Response::Status {
+        code,
+        message: code.name().to_owned(),
+        language_tag: String::new(),
+    }
+}
+
+fn done(result: SftpResult<()>) -> Response {
+    status(result.err().unwrap_or(StatusCode::OK))
+}
+
+fn one_name(result: SftpResult<String>) -> Response {
+    match result {
+        Ok(name) => Response::Name(vec![NameEntry {
+            longname: name.clone(),
+            filename: name,
+            attrs: FileAttributes::default(),
+        }]),
+        Err(code) => status(code),
+    }
+}
+
+fn attrs(result: SftpResult<FileAttributes>) -> Response {
+    match result {
+        Ok(attrs) => Response::Attrs(attrs),
+        Err(code) => status(code),
+    }
+}
+
+impl<F: FileSystem> SftpServer<F> {
+    pub fn new(fs: F) -> Self {
+        Self {
+            fs,
+            reader: PacketReader::new(),
+            initialized: false,
+            handles: BTreeMap::new(),
+            next_handle: 0,
+            replies: VecDeque::new(),
+            extensions: EXTENSIONS.to_vec(),
+        }
+    }
+
+    /// Announces and serves only these of [`EXTENSIONS`] (others named are ignored); a request for any
+    /// other extension gets `SSH_FX_OP_UNSUPPORTED`.
+    #[must_use]
+    pub fn with_extensions(mut self, names: &[&str]) -> Self {
+        self.extensions = EXTENSIONS.into_iter().filter(|name| names.contains(name)).collect();
+        self
+    }
+
+    pub fn fs(&self) -> &F {
+        &self.fs
+    }
+
+    pub fn fs_mut(&mut self) -> &mut F {
+        &mut self.fs
+    }
+
+    /// The file system, with the open handles closed.
+    pub fn into_fs(mut self) -> F {
+        self.close_all();
+        self.fs
+    }
+
+    /// Bytes from the client: every complete packet is answered. An error (bad framing, a packet that does
+    /// not decode, no `SSH_FXP_INIT` first) means the session should end.
+    pub fn receive(&mut self, data: &[u8]) -> DecodeResult<()> {
+        self.reader.push(data);
+        while let Some(packet) = self.reader.next_packet()? {
+            if !self.initialized {
+                let init = Hello::decode_packet(&packet, packet_type::INIT)?;
+                let version = Hello {
+                    version: init.version.min(SFTP_VERSION),
+                    extensions: self
+                        .extensions
+                        .iter()
+                        .map(|name| ((*name).to_owned(), "1".to_owned()))
+                        .collect(),
+                };
+                self.queue(version.encode_packet(packet_type::VERSION))?;
+                self.initialized = true;
+                continue;
+            }
+            let (id, request) = match Request::decode_packet(&packet) {
+                Ok(decoded) => decoded,
+                // An unknown packet type still has an id to answer.
+                Err(error) => match packet.get(1..5) {
+                    Some(&[a, b, c, d]) if packet.first().is_some_and(|kind| *kind >= packet_type::OPEN) => {
+                        let id = u32::from_be_bytes([a, b, c, d]);
+                        self.queue(status(StatusCode::OP_UNSUPPORTED).encode_packet(id))?;
+                        continue;
+                    }
+                    _ => return Err(error),
+                },
+            };
+            let response = self.handle(request);
+            self.queue(response.encode_packet(id))?;
+        }
+        Ok(())
+    }
+
+    /// The next reply packet (framed), in request order.
+    pub fn poll_reply(&mut self) -> Option<Vec<u8>> {
+        self.replies.pop_front()
+    }
+
+    /// All replies so far, concatenated.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        self.replies.drain(..).flatten().collect()
+    }
+
+    fn queue(&mut self, packet: crate::EncodeResult<Vec<u8>>) -> DecodeResult<()> {
+        let packet = packet.map_err(|e| DecodeError::invalid_field("reply", "encoding", e.to_string()))?;
+        self.replies.push_back(packet);
+        Ok(())
+    }
+
+    /// Answers one request (the replies of [`receive`](Self::receive) come from here).
+    pub fn handle(&mut self, request: Request) -> Response {
+        match request {
+            Request::Open { path, flags, attrs } => match self.fs.open(&path, flags, &attrs) {
+                Ok(file) => self.new_handle(Open::File(file)),
+                Err(code) => status(code),
+            },
+            Request::Opendir { path } => match self.fs.opendir(&path) {
+                Ok(dir) => self.new_handle(Open::Dir(dir)),
+                Err(code) => status(code),
+            },
+            Request::Close { handle } => match self.take_handle(&handle) {
+                Some(Open::File(file)) => done(self.fs.close(file)),
+                Some(Open::Dir(dir)) => done(self.fs.closedir(dir)),
+                None => status(StatusCode::FAILURE),
+            },
+            Request::Read { handle, offset, len } => match file_of(&mut self.handles, &handle) {
+                Some(file) => match self.fs.read(file, offset, len.min(MAX_READ_LEN)) {
+                    Ok(data) if data.is_empty() => status(StatusCode::EOF),
+                    Ok(mut data) => {
+                        data.truncate(len.min(MAX_READ_LEN) as usize);
+                        Response::Data(data)
+                    }
+                    Err(code) => status(code),
+                },
+                None => status(StatusCode::FAILURE),
+            },
+            Request::Write { handle, offset, data } => match file_of(&mut self.handles, &handle) {
+                Some(file) => done(self.fs.write(file, offset, &data)),
+                None => status(StatusCode::FAILURE),
+            },
+            Request::Fstat { handle } => match file_of(&mut self.handles, &handle) {
+                Some(file) => attrs(self.fs.fstat(file)),
+                None => status(StatusCode::FAILURE),
+            },
+            Request::Fsetstat { handle, attrs } => match file_of(&mut self.handles, &handle) {
+                Some(file) => done(self.fs.fsetstat(file, &attrs)),
+                None => status(StatusCode::FAILURE),
+            },
+            Request::Readdir { handle } => {
+                let Some(Open::Dir(dir)) = handle_of(&mut self.handles, &handle) else {
+                    return status(StatusCode::FAILURE);
+                };
+                match self.fs.readdir(dir) {
+                    Ok(entries) if entries.is_empty() => status(StatusCode::EOF),
+                    Ok(entries) => Response::Name(entries),
+                    Err(code) => status(code),
+                }
+            }
+            Request::Stat { path } => attrs(self.fs.stat(&path)),
+            Request::Lstat { path } => attrs(self.fs.lstat(&path)),
+            Request::Setstat { path, attrs } => done(self.fs.setstat(&path, &attrs)),
+            Request::Remove { path } => done(self.fs.remove(&path)),
+            Request::Mkdir { path, attrs } => done(self.fs.mkdir(&path, &attrs)),
+            Request::Rmdir { path } => done(self.fs.rmdir(&path)),
+            Request::Realpath { path } => one_name(self.fs.realpath(&path)),
+            Request::Rename { from, to } => done(self.fs.rename(&from, &to, false)),
+            Request::Readlink { path } => one_name(self.fs.readlink(&path)),
+            Request::Symlink { link, target } => done(self.fs.symlink(&link, &target)),
+            Request::Extended { name, data } => self.extended(&name, &data),
+        }
+    }
+
+    fn extended(&mut self, name: &str, data: &[u8]) -> Response {
+        if !self.extensions.contains(&name) {
+            return status(StatusCode::OP_UNSUPPORTED);
+        }
+        let request = match ExtendedRequest::from_request(name, data) {
+            Ok(Some(request)) => request,
+            Ok(None) => return status(StatusCode::OP_UNSUPPORTED),
+            Err(_) => return status(StatusCode::BAD_MESSAGE),
+        };
+        match request {
+            ExtendedRequest::PosixRename { from, to } => done(self.fs.rename(&from, &to, true)),
+            ExtendedRequest::Hardlink { existing, new } => done(self.fs.hardlink(&existing, &new)),
+            ExtendedRequest::Fsync { handle } => match file_of(&mut self.handles, &handle) {
+                Some(file) => done(self.fs.fsync(file)),
+                None => status(StatusCode::FAILURE),
+            },
+            ExtendedRequest::Lsetstat { path, attrs } => done(self.fs.setstat(&path, &attrs)),
+            ExtendedRequest::ExpandPath { path } => one_name(self.fs.realpath(&path)),
+            ExtendedRequest::Limits => Response::ExtendedReply(
+                Limits {
+                    max_packet_length: MAX_PACKET_LEN as u64,
+                    max_read_length: u64::from(MAX_READ_LEN),
+                    max_write_length: u64::from(MAX_READ_LEN),
+                    max_open_handles: 0,
+                }
+                .encode(),
+            ),
+            _ => status(StatusCode::OP_UNSUPPORTED),
+        }
+    }
+
+    fn new_handle(&mut self, open: Open<F>) -> Response {
+        let id = self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1);
+        self.handles.insert(id, open);
+        Response::Handle(id.to_be_bytes().to_vec())
+    }
+
+    fn take_handle(&mut self, handle: &[u8]) -> Option<Open<F>> {
+        self.handles.remove(&handle_id(handle)?)
+    }
+
+    fn close_all(&mut self) {
+        for (_, open) in core::mem::take(&mut self.handles) {
+            // Errors closing at the end of a session have nobody to go to.
+            let _ = match open {
+                Open::File(file) => self.fs.close(file),
+                Open::Dir(dir) => self.fs.closedir(dir),
+            };
+        }
+    }
+}

@@ -12,6 +12,8 @@ decode to the same value:
 - `user_key`: OpenSSH private key files and certificate lines.
 - `known_hosts` and `ssh_config`: the text formats, looked up for a few hosts.
 - `sftp`: SFTP requests and responses (round trip), extension replies, and the packet reader fed in pieces.
+- `sftp_server`: `SftpServer` over `MemoryFs` on hostile requests (every reply must decode), and extended
+  requests decoded and encoded back.
 - `client`: a `ClientConnector` fed server bytes in pieces (identification line first), as a hostile server
   would send them before and during the key exchange.
 - `server`: the in-process test server (`ServerConnector`, with a throwaway host key generated for the

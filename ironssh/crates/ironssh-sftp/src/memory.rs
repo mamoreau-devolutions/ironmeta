@@ -1,0 +1,592 @@
+//! An in-memory [`FileSystem`] for tests: absolute paths with `/` separators, files, directories and
+//! symbolic links, with optional short reads and small directory batches to exercise clients.
+
+use std::collections::BTreeMap;
+
+use crate::server::{FileSystem, SftpResult};
+use crate::{FileAttributes, NameEntry, OpenFlags, StatusCode};
+
+const S_IFREG: u32 = 0o100_000;
+const S_IFDIR: u32 = 0o040_000;
+const S_IFLNK: u32 = 0o120_000;
+
+/// What a path holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Node {
+    File(Vec<u8>),
+    Dir,
+    Symlink(String),
+}
+
+/// An open file of [`MemoryFs`].
+#[derive(Debug)]
+pub struct MemoryFile {
+    path: String,
+    flags: OpenFlags,
+}
+
+/// An open directory of [`MemoryFs`]: the entries left to list.
+#[derive(Debug)]
+pub struct MemoryDir {
+    entries: Vec<NameEntry>,
+}
+
+/// Files in memory, under `/` (the working directory). Relative paths are taken from `/`; `.` and `..`
+/// components are resolved.
+#[derive(Debug, Clone)]
+pub struct MemoryFs {
+    nodes: BTreeMap<String, Node>,
+    /// The most bytes one read returns (to test short reads).
+    max_read: usize,
+    /// The most entries one `READDIR` returns.
+    readdir_batch: usize,
+}
+
+impl Default for MemoryFs {
+    fn default() -> Self {
+        let mut nodes = BTreeMap::new();
+        nodes.insert("/".to_owned(), Node::Dir);
+        Self {
+            nodes,
+            max_read: usize::MAX,
+            readdir_batch: 64,
+        }
+    }
+}
+
+fn attrs_of(node: &Node) -> FileAttributes {
+    let (kind, mode, size) = match node {
+        Node::File(data) => (S_IFREG, 0o644, data.len() as u64),
+        Node::Dir => (S_IFDIR, 0o755, 0),
+        Node::Symlink(target) => (S_IFLNK, 0o777, target.len() as u64),
+    };
+    FileAttributes {
+        size: Some(size),
+        permissions: Some(kind | mode),
+        ..FileAttributes::default()
+    }
+}
+
+/// `path` made absolute and normal: `/a/b`, `/` for the root.
+fn normalize(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+fn parent(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(i) => path.get(..i).unwrap_or("/"),
+    }
+}
+
+impl MemoryFs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Makes reads return at most `max_read` bytes, to test clients' handling of short reads.
+    pub fn set_max_read(&mut self, max_read: usize) {
+        self.max_read = max_read.max(1);
+    }
+
+    /// Makes `READDIR` return at most `batch` entries at a time (64 by default).
+    pub fn set_readdir_batch(&mut self, batch: usize) {
+        self.readdir_batch = batch.max(1);
+    }
+
+    /// What `path` holds (not following a final symbolic link).
+    pub fn get(&self, path: &str) -> Option<&Node> {
+        self.nodes.get(&normalize(path))
+    }
+
+    /// Adds or replaces a file; its directory must exist.
+    pub fn insert_file(&mut self, path: &str, data: impl Into<Vec<u8>>) -> SftpResult<()> {
+        let path = normalize(path);
+        self.require_dir(parent(&path))?;
+        self.nodes.insert(path, Node::File(data.into()));
+        Ok(())
+    }
+
+    /// Every path and what it holds.
+    pub fn nodes(&self) -> &BTreeMap<String, Node> {
+        &self.nodes
+    }
+
+    fn require_dir(&self, path: &str) -> SftpResult<()> {
+        match self.nodes.get(path) {
+            Some(Node::Dir) => Ok(()),
+            Some(_) => Err(StatusCode::FAILURE),
+            None => Err(StatusCode::NO_SUCH_FILE),
+        }
+    }
+
+    /// `path` normalized, with a final symbolic link followed (up to a few links).
+    fn resolve(&self, path: &str) -> String {
+        let mut path = normalize(path);
+        for _ in 0..8 {
+            match self.nodes.get(&path) {
+                Some(Node::Symlink(target)) => {
+                    path = if target.starts_with('/') {
+                        normalize(target)
+                    } else {
+                        normalize(&format!("{}/{target}", parent(&path)))
+                    };
+                }
+                _ => break,
+            }
+        }
+        path
+    }
+
+    fn has_children(&self, path: &str) -> bool {
+        let prefix = if path == "/" {
+            "/".to_owned()
+        } else {
+            format!("{path}/")
+        };
+        self.nodes
+            .keys()
+            .any(|key| key.len() > prefix.len() && key.starts_with(&prefix))
+    }
+}
+
+impl FileSystem for MemoryFs {
+    type File = MemoryFile;
+    type Dir = MemoryDir;
+
+    fn open(&mut self, path: &str, flags: OpenFlags, _attrs: &FileAttributes) -> SftpResult<MemoryFile> {
+        let path = self.resolve(path);
+        match self.nodes.get(&path) {
+            Some(Node::Dir) => return Err(StatusCode::FAILURE),
+            Some(_) if flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUSIVE) => return Err(StatusCode::FAILURE),
+            Some(_) => {
+                if flags.contains(OpenFlags::TRUNCATE) {
+                    self.nodes.insert(path.clone(), Node::File(Vec::new()));
+                }
+            }
+            None if flags.contains(OpenFlags::CREATE) => {
+                self.require_dir(parent(&path))?;
+                self.nodes.insert(path.clone(), Node::File(Vec::new()));
+            }
+            None => return Err(StatusCode::NO_SUCH_FILE),
+        }
+        Ok(MemoryFile { path, flags })
+    }
+
+    fn read(&mut self, file: &mut MemoryFile, offset: u64, len: u32) -> SftpResult<Vec<u8>> {
+        if !file.flags.contains(OpenFlags::READ) {
+            return Err(StatusCode::PERMISSION_DENIED);
+        }
+        let Some(Node::File(data)) = self.nodes.get(&file.path) else {
+            return Err(StatusCode::FAILURE);
+        };
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
+        let len = (len as usize).min(self.max_read);
+        let end = data.len().min(start.saturating_add(len));
+        Ok(data.get(start..end).unwrap_or_default().to_vec())
+    }
+
+    fn write(&mut self, file: &mut MemoryFile, offset: u64, bytes: &[u8]) -> SftpResult<()> {
+        if !file.flags.contains(OpenFlags::WRITE) {
+            return Err(StatusCode::PERMISSION_DENIED);
+        }
+        let Some(Node::File(data)) = self.nodes.get_mut(&file.path) else {
+            return Err(StatusCode::FAILURE);
+        };
+        let start = if file.flags.contains(OpenFlags::APPEND) {
+            data.len()
+        } else {
+            usize::try_from(offset).map_err(|_| StatusCode::FAILURE)?
+        };
+        let end = start.checked_add(bytes.len()).ok_or(StatusCode::FAILURE)?;
+        if data.len() < end {
+            data.resize(end, 0);
+        }
+        data.get_mut(start..end)
+            .ok_or(StatusCode::FAILURE)?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn fstat(&mut self, file: &mut MemoryFile) -> SftpResult<FileAttributes> {
+        self.nodes.get(&file.path).map(attrs_of).ok_or(StatusCode::FAILURE)
+    }
+
+    fn fsetstat(&mut self, file: &mut MemoryFile, attrs: &FileAttributes) -> SftpResult<()> {
+        let path = file.path.clone();
+        self.setstat(&path, attrs)
+    }
+
+    fn opendir(&mut self, path: &str) -> SftpResult<MemoryDir> {
+        let path = self.resolve(path);
+        self.require_dir(&path)?;
+        let prefix = if path == "/" {
+            "/".to_owned()
+        } else {
+            format!("{path}/")
+        };
+        let entries = self
+            .nodes
+            .iter()
+            .filter_map(|(key, node)| {
+                let rest = key.strip_prefix(&prefix)?;
+                (!rest.is_empty() && !rest.contains('/')).then(|| NameEntry {
+                    longname: format!("{} {rest}", if matches!(node, Node::Dir) { "d" } else { "-" }),
+                    filename: rest.to_owned(),
+                    attrs: attrs_of(node),
+                })
+            })
+            .collect();
+        Ok(MemoryDir { entries })
+    }
+
+    fn readdir(&mut self, dir: &mut MemoryDir) -> SftpResult<Vec<NameEntry>> {
+        let count = dir.entries.len().min(self.readdir_batch.max(1));
+        Ok(dir.entries.drain(..count).collect())
+    }
+
+    fn stat(&mut self, path: &str) -> SftpResult<FileAttributes> {
+        let path = self.resolve(path);
+        self.nodes.get(&path).map(attrs_of).ok_or(StatusCode::NO_SUCH_FILE)
+    }
+
+    fn lstat(&mut self, path: &str) -> SftpResult<FileAttributes> {
+        self.nodes
+            .get(&normalize(path))
+            .map(attrs_of)
+            .ok_or(StatusCode::NO_SUCH_FILE)
+    }
+
+    /// Only the size is applied (a truncation or extension); other attributes are accepted and ignored.
+    fn setstat(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()> {
+        let path = self.resolve(path);
+        match (self.nodes.get_mut(&path), attrs.size) {
+            (Some(Node::File(data)), Some(size)) => {
+                data.resize(usize::try_from(size).map_err(|_| StatusCode::FAILURE)?, 0);
+                Ok(())
+            }
+            (Some(_), _) => Ok(()),
+            (None, _) => Err(StatusCode::NO_SUCH_FILE),
+        }
+    }
+
+    fn remove(&mut self, path: &str) -> SftpResult<()> {
+        let path = normalize(path);
+        match self.nodes.get(&path) {
+            Some(Node::Dir) => Err(StatusCode::FAILURE),
+            Some(_) => {
+                self.nodes.remove(&path);
+                Ok(())
+            }
+            None => Err(StatusCode::NO_SUCH_FILE),
+        }
+    }
+
+    fn mkdir(&mut self, path: &str, _attrs: &FileAttributes) -> SftpResult<()> {
+        let path = normalize(path);
+        if self.nodes.contains_key(&path) {
+            return Err(StatusCode::FAILURE);
+        }
+        self.require_dir(parent(&path))?;
+        self.nodes.insert(path, Node::Dir);
+        Ok(())
+    }
+
+    fn rmdir(&mut self, path: &str) -> SftpResult<()> {
+        let path = normalize(path);
+        match self.nodes.get(&path) {
+            Some(Node::Dir) if path == "/" || self.has_children(&path) => Err(StatusCode::FAILURE),
+            Some(Node::Dir) => {
+                self.nodes.remove(&path);
+                Ok(())
+            }
+            Some(_) => Err(StatusCode::FAILURE),
+            None => Err(StatusCode::NO_SUCH_FILE),
+        }
+    }
+
+    fn realpath(&mut self, path: &str) -> SftpResult<String> {
+        Ok(normalize(path))
+    }
+
+    fn rename(&mut self, from: &str, to: &str, overwrite: bool) -> SftpResult<()> {
+        let (from, to) = (normalize(from), normalize(to));
+        if !self.nodes.contains_key(&from) {
+            return Err(StatusCode::NO_SUCH_FILE);
+        }
+        if from == to {
+            return Ok(());
+        }
+        match self.nodes.get(&to) {
+            Some(_) if !overwrite => return Err(StatusCode::FAILURE),
+            Some(Node::Dir) if self.has_children(&to) => return Err(StatusCode::FAILURE),
+            _ => {}
+        }
+        self.require_dir(parent(&to))?;
+        // A directory moves with everything under it.
+        let prefix = format!("{from}/");
+        let moved: Vec<String> = self
+            .nodes
+            .keys()
+            .filter(|key| **key == from || key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        if to.starts_with(&prefix) {
+            return Err(StatusCode::FAILURE);
+        }
+        for key in moved {
+            if let Some(node) = self.nodes.remove(&key) {
+                let rest = key.get(from.len()..).unwrap_or_default();
+                self.nodes.insert(format!("{to}{rest}"), node);
+            }
+        }
+        Ok(())
+    }
+
+    fn readlink(&mut self, path: &str) -> SftpResult<String> {
+        match self.nodes.get(&normalize(path)) {
+            Some(Node::Symlink(target)) => Ok(target.clone()),
+            Some(_) => Err(StatusCode::FAILURE),
+            None => Err(StatusCode::NO_SUCH_FILE),
+        }
+    }
+
+    fn symlink(&mut self, link: &str, target: &str) -> SftpResult<()> {
+        let link = normalize(link);
+        if self.nodes.contains_key(&link) {
+            return Err(StatusCode::FAILURE);
+        }
+        self.require_dir(parent(&link))?;
+        self.nodes.insert(link, Node::Symlink(target.to_owned()));
+        Ok(())
+    }
+
+    fn hardlink(&mut self, existing: &str, new: &str) -> SftpResult<()> {
+        // Files are values here: the new name gets a copy.
+        let existing = self.resolve(existing);
+        let new = normalize(new);
+        let Some(Node::File(data)) = self.nodes.get(&existing).cloned() else {
+            return Err(StatusCode::FAILURE);
+        };
+        if self.nodes.contains_key(&new) {
+            return Err(StatusCode::FAILURE);
+        }
+        self.require_dir(parent(&new))?;
+        self.nodes.insert(new, Node::File(data));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::SftpServer;
+    use crate::{Hello, Request, Response, packet_type};
+
+    fn server() -> SftpServer<MemoryFs> {
+        let mut server = SftpServer::new(MemoryFs::new());
+        let init = Hello {
+            version: 3,
+            extensions: Vec::new(),
+        };
+        server.receive(&init.encode_packet(packet_type::INIT).unwrap()).unwrap();
+        let version = server.poll_reply().unwrap();
+        let hello = Hello::decode_packet(&version[4..], packet_type::VERSION).unwrap();
+        assert_eq!(hello.version, 3);
+        assert!(
+            hello
+                .extensions
+                .iter()
+                .any(|(name, _)| name == "posix-rename@openssh.com")
+        );
+        server
+    }
+
+    /// Sends one request and decodes its reply.
+    fn call(server: &mut SftpServer<MemoryFs>, request: Request) -> Response {
+        server.receive(&request.encode_packet(7).unwrap()).unwrap();
+        let reply = server.poll_reply().unwrap();
+        let (id, response) = Response::decode_packet(&reply[4..]).unwrap();
+        assert_eq!(id, 7);
+        response
+    }
+
+    fn code(response: &Response) -> StatusCode {
+        match response {
+            Response::Status { code, .. } => *code,
+            other => panic!("not a status: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn files_directories_and_links() {
+        let mut server = server();
+        let Response::Handle(handle) = call(
+            &mut server,
+            Request::Open {
+                path: "a.txt".to_owned(),
+                flags: OpenFlags::WRITE | OpenFlags::CREATE,
+                attrs: FileAttributes::default(),
+            },
+        ) else {
+            panic!("no handle");
+        };
+        let write = Request::Write {
+            handle: handle.clone(),
+            offset: 3,
+            data: b"lo".to_vec(),
+        };
+        assert_eq!(code(&call(&mut server, write)), StatusCode::OK);
+        let read = Request::Read {
+            handle: handle.clone(),
+            offset: 0,
+            len: 10,
+        };
+        assert_eq!(code(&call(&mut server, read)), StatusCode::PERMISSION_DENIED);
+        assert_eq!(
+            code(&call(&mut server, Request::Close { handle: handle.clone() })),
+            StatusCode::OK
+        );
+        assert_eq!(code(&call(&mut server, Request::Close { handle })), StatusCode::FAILURE);
+        assert_eq!(server.fs().get("/a.txt"), Some(&Node::File(vec![0, 0, 0, b'l', b'o'])));
+
+        for path in ["/d", "/d/e"] {
+            let mkdir = Request::Mkdir {
+                path: path.to_owned(),
+                attrs: FileAttributes::default(),
+            };
+            assert_eq!(code(&call(&mut server, mkdir)), StatusCode::OK);
+        }
+        let symlink = Request::Symlink {
+            link: "/d/link".to_owned(),
+            target: "../a.txt".to_owned(),
+        };
+        assert_eq!(code(&call(&mut server, symlink)), StatusCode::OK);
+        let Response::Attrs(attrs) = call(
+            &mut server,
+            Request::Stat {
+                path: "/d/link".to_owned(),
+            },
+        ) else {
+            panic!("no attributes");
+        };
+        assert_eq!(attrs.size, Some(5));
+        assert_eq!(
+            code(&call(&mut server, Request::Rmdir { path: "/d".to_owned() })),
+            StatusCode::FAILURE
+        );
+
+        // A directory lists in batches, then EOF.
+        server.fs_mut().set_readdir_batch(1);
+        let Response::Handle(dir) = call(&mut server, Request::Opendir { path: "/d/".to_owned() }) else {
+            panic!("no handle");
+        };
+        let mut names = Vec::new();
+        loop {
+            match call(&mut server, Request::Readdir { handle: dir.clone() }) {
+                Response::Name(entries) => {
+                    assert_eq!(entries.len(), 1);
+                    names.extend(entries.into_iter().map(|entry| entry.filename));
+                }
+                other => {
+                    assert_eq!(code(&other), StatusCode::EOF);
+                    break;
+                }
+            }
+        }
+        assert_eq!(names, ["e", "link"]);
+
+        // Renaming a directory moves what it holds; plain rename does not overwrite.
+        let rename = Request::Rename {
+            from: "/d".to_owned(),
+            to: "/moved".to_owned(),
+        };
+        assert_eq!(code(&call(&mut server, rename)), StatusCode::OK);
+        assert!(server.fs().get("/moved/e").is_some() && server.fs().get("/d/e").is_none());
+        let rename = Request::Rename {
+            from: "/moved/link".to_owned(),
+            to: "/a.txt".to_owned(),
+        };
+        assert_eq!(code(&call(&mut server, rename)), StatusCode::FAILURE);
+        let Response::Name(names) = call(
+            &mut server,
+            Request::Realpath {
+                path: "x/../y/.".to_owned(),
+            },
+        ) else {
+            panic!("no name");
+        };
+        assert_eq!(names[0].filename, "/y");
+    }
+
+    #[test]
+    fn extensions_and_unknown_packets() {
+        let mut server = server();
+        server.fs_mut().insert_file("/f", b"data".to_vec()).unwrap();
+        server.fs_mut().insert_file("/g", b"other".to_vec()).unwrap();
+        let rename = crate::extensions::ExtendedRequest::PosixRename {
+            from: "/f".to_owned(),
+            to: "/g".to_owned(),
+        };
+        assert_eq!(code(&call(&mut server, rename.to_request().unwrap())), StatusCode::OK);
+        assert_eq!(server.fs().get("/g"), Some(&Node::File(b"data".to_vec())));
+        let Response::ExtendedReply(limits) = call(
+            &mut server,
+            crate::extensions::ExtendedRequest::Limits.to_request().unwrap(),
+        ) else {
+            panic!("no limits");
+        };
+        let limits = crate::extensions::Limits::decode(&limits).unwrap();
+        assert_eq!(limits.max_read_length, u64::from(crate::server::MAX_READ_LEN));
+        let unknown = Request::Extended {
+            name: "nope@example.com".to_owned(),
+            data: Vec::new(),
+        };
+        assert_eq!(code(&call(&mut server, unknown)), StatusCode::OP_UNSUPPORTED);
+
+        // A packet type this crate does not know is answered by id.
+        server.receive(&[0, 0, 0, 5, 150, 0, 0, 0, 42]).unwrap();
+        let reply = server.poll_reply().unwrap();
+        let (id, response) = Response::decode_packet(&reply[4..]).unwrap();
+        assert_eq!((id, code(&response)), (42, StatusCode::OP_UNSUPPORTED));
+        // Garbage framing ends the session.
+        assert!(server.receive(&[0xff, 0xff, 0xff, 0xff]).is_err());
+    }
+
+    #[test]
+    fn short_reads_and_eof() {
+        let mut server = server();
+        server.fs_mut().insert_file("/big", vec![9u8; 5000]).unwrap();
+        server.fs_mut().set_max_read(1000);
+        let Response::Handle(handle) = call(
+            &mut server,
+            Request::Open {
+                path: "/big".to_owned(),
+                flags: OpenFlags::READ,
+                attrs: FileAttributes::default(),
+            },
+        ) else {
+            panic!("no handle");
+        };
+        let read = |offset| Request::Read {
+            handle: handle.clone(),
+            offset,
+            len: 4096,
+        };
+        assert!(matches!(call(&mut server, read(0)), Response::Data(data) if data.len() == 1000));
+        assert!(matches!(call(&mut server, read(4500)), Response::Data(data) if data.len() == 500));
+        assert_eq!(code(&call(&mut server, read(5000))), StatusCode::EOF);
+        // Open handles are closed with the server.
+        assert_eq!(server.into_fs().nodes().len(), 2);
+    }
+}

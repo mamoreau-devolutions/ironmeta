@@ -8,4 +8,4 @@ cd ironssh/fuzz
 cargo +nightly fuzz run client
 ```
 
-Targets: `message`, `packet`, `host_key`, `user_key`, `known_hosts`, `ssh_config`, `sftp` and `client`.
+Targets: `message`, `packet`, `host_key`, `user_key`, `known_hosts`, `ssh_config`, `sftp`, `sftp_server` and `client`.
