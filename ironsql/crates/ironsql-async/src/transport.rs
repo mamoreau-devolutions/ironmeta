@@ -1,0 +1,158 @@
+//! The byte stream under the TDS packets, and message framing.
+
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use ironsql_core::{ReadCursor, WriteBuf};
+use ironsql_pdu::packet::{HEADER_SIZE, PacketHeader, PacketStatus, PacketType, write_message};
+
+use crate::tls::TlsStream;
+use crate::{Error, Result};
+
+/// A byte stream a connection runs on: a socket, a WebSocket to a gateway, a tunnel. It need not be `Send`
+/// (browser streams are not).
+pub trait Stream: AsyncRead + AsyncWrite + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin> Stream for T {}
+
+/// A boxed [`Stream`].
+pub type BoxStream = Box<dyn Stream>;
+
+pub(crate) enum Transport {
+    Plain(BoxStream),
+    Tls(Box<dyn TlsStream>),
+    /// While TLS starts or stops.
+    Closed,
+}
+
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "transport closed")
+}
+
+impl Transport {
+    pub(crate) fn is_tls(&self) -> bool {
+        matches!(self, Self::Tls(_))
+    }
+}
+
+impl AsyncRead for Transport {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Closed => Poll::Ready(Err(closed())),
+        }
+    }
+}
+
+impl AsyncWrite for Transport {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Closed => Poll::Ready(Err(closed())),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s).poll_flush(cx),
+            Self::Closed => Poll::Ready(Err(closed())),
+        }
+    }
+
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_close(cx),
+            Self::Tls(s) => Pin::new(s).poll_close(cx),
+            Self::Closed => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+/// Sends and receives TDS messages over a [`Transport`].
+pub(crate) struct PacketIo {
+    pub(crate) transport: Transport,
+    pub(crate) packet_size: usize,
+    packet_id: u8,
+    header: [u8; HEADER_SIZE],
+    header_filled: usize,
+    body_remaining: Option<usize>,
+}
+
+impl PacketIo {
+    pub(crate) fn new(stream: BoxStream) -> Self {
+        Self {
+            transport: Transport::Plain(stream),
+            packet_size: ironsql_pdu::packet::DEFAULT_PACKET_SIZE,
+            packet_id: 1,
+            header: [0; HEADER_SIZE],
+            header_filled: 0,
+            body_remaining: None,
+        }
+    }
+
+    /// Sends a whole message, each packet written on its own (SQL Server decrypts TLS records packet by packet).
+    pub(crate) async fn send(&mut self, ty: PacketType, payload: &[u8], first_status: PacketStatus) -> Result<()> {
+        let mut buf = WriteBuf::with_capacity(payload.len() + HEADER_SIZE * (payload.len() / 512 + 1));
+        write_message(
+            &mut buf,
+            ty,
+            payload,
+            self.packet_size,
+            first_status,
+            &mut self.packet_id,
+        );
+        let mut packets = buf.as_slice();
+        while packets.len() >= HEADER_SIZE {
+            let len = usize::from(u16::from_be_bytes([packets[2], packets[3]])).clamp(HEADER_SIZE, packets.len());
+            let (packet, rest) = packets.split_at(len);
+            self.transport.write_all(packet).await?;
+            packets = rest;
+        }
+        self.transport.flush().await?;
+        Ok(())
+    }
+
+    /// Reads one packet, appends its payload to `dst` and returns its header.
+    ///
+    /// Cancel safe: a partially read packet is resumed by the next call, as long as `dst` is kept.
+    pub(crate) async fn read_packet(&mut self, dst: &mut Vec<u8>) -> Result<PacketHeader> {
+        while self.header_filled < HEADER_SIZE {
+            let n = self.transport.read(&mut self.header[self.header_filled..]).await?;
+            if n == 0 {
+                return Err(Error::Closed);
+            }
+            self.header_filled += n;
+        }
+        let header = PacketHeader::decode(&mut ReadCursor::new(&self.header))?;
+        let mut remaining = *self.body_remaining.get_or_insert_with(|| header.payload_len());
+        let mut chunk = [0u8; 8192];
+        while remaining > 0 {
+            let want = remaining.min(chunk.len());
+            let n = self.transport.read(&mut chunk[..want]).await?;
+            if n == 0 {
+                return Err(Error::Closed);
+            }
+            dst.extend_from_slice(&chunk[..n]);
+            remaining -= n;
+            self.body_remaining = Some(remaining);
+        }
+        self.header_filled = 0;
+        self.body_remaining = None;
+        Ok(header)
+    }
+
+    /// Reads one whole message and returns its payload.
+    pub(crate) async fn read_message(&mut self) -> Result<Vec<u8>> {
+        let mut payload = Vec::new();
+        loop {
+            if self.read_packet(&mut payload).await?.is_end_of_message() {
+                return Ok(payload);
+            }
+        }
+    }
+}

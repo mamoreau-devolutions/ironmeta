@@ -1,5 +1,6 @@
 //! The connection sequence: PRELOGIN, TLS, LOGIN7, authentication and LOGINACK ([MS-TDS] 3.2.5).
 
+use crate::network::{AsyncNetworkClient, Blocking, now};
 use std::sync::Arc;
 
 use ironsql_core::{ReadCursor, decode_exact, encode_vec};
@@ -232,7 +233,28 @@ impl ClientConnector {
     }
 
     /// Advances the connection sequence. `input` is the payload of the message read after [`Step::Receive`].
+    ///
+    /// Kerberos may talk to the KDC with the connector's blocking network client ([`ClientConnector::may_block`]);
+    /// [`ClientConnector::step_async`] sends those requests without blocking.
     pub fn step(&mut self, input: Option<&[u8]>) -> ConnectorResult<Step> {
+        let network = Arc::clone(&self.network);
+        let blocking = Blocking(network.as_ref());
+        now(self.step_with(input, &blocking)).unwrap_or(Err(ConnectorError::InvalidState(
+            "a blocking network request did not complete",
+        )))
+    }
+
+    /// As [`ClientConnector::step`], with the KDC requests of Kerberos sent through `network` (an HTTP client on a
+    /// runtime, `fetch` in a browser): nothing blocks.
+    pub async fn step_async(
+        &mut self,
+        input: Option<&[u8]>,
+        network: &dyn AsyncNetworkClient,
+    ) -> ConnectorResult<Step> {
+        self.step_with(input, network).await
+    }
+
+    async fn step_with(&mut self, input: Option<&[u8]>, network: &dyn AsyncNetworkClient) -> ConnectorResult<Step> {
         let state = core::mem::replace(&mut self.state, State::Connected);
         let (next, step) = match (state, input) {
             (State::Start, None) => {
@@ -248,9 +270,9 @@ impl ClientConnector {
                 }
             }
             (State::SendPreLogin, None) => self.send_prelogin()?,
-            (State::WaitPreLogin, Some(payload)) => self.on_prelogin_response(payload)?,
-            (State::SendLogin, None) => self.send_login()?,
-            (State::WaitLoginResponse, Some(payload)) => self.on_login_response(payload)?,
+            (State::WaitPreLogin, Some(payload)) => self.on_prelogin_response(payload, network).await?,
+            (State::SendLogin, None) => self.send_login(network).await?,
+            (State::WaitLoginResponse, Some(payload)) => self.on_login_response(payload, network).await?,
             (State::SendFedAuthToken(payload), None) => (
                 State::WaitLoginResponse,
                 Step::Send(OutgoingMessage {
@@ -333,7 +355,7 @@ impl ClientConnector {
             version: client_version(),
             encryption,
             instance,
-            thread_id: Some(std::process::id()),
+            thread_id: Some(process_id()),
             fed_auth_required: self.config.credentials.is_federated().then_some(true),
             mars: self.config.mars,
             ..PreLogin::default()
@@ -350,7 +372,11 @@ impl ClientConnector {
         ))
     }
 
-    fn on_prelogin_response(&mut self, payload: &[u8]) -> ConnectorResult<(State, Step)> {
+    async fn on_prelogin_response(
+        &mut self,
+        payload: &[u8],
+        network: &dyn AsyncNetworkClient,
+    ) -> ConnectorResult<(State, Step)> {
         let response: PreLogin = decode_exact(payload)?;
         tracing::debug!(version = %response.version, encryption = ?response.encryption, "PRELOGIN response");
 
@@ -370,7 +396,7 @@ impl ClientConnector {
             NegotiatedEncryption::Full | NegotiatedEncryption::LoginOnly => {
                 Ok((State::WaitTls, Step::TlsHandshake { prelogin_wrapped: true }))
             }
-            NegotiatedEncryption::Strict | NegotiatedEncryption::None => self.send_login(),
+            NegotiatedEncryption::Strict | NegotiatedEncryption::None => self.send_login(network).await,
         }
     }
 
@@ -388,7 +414,7 @@ impl ClientConnector {
         spns
     }
 
-    fn send_login(&mut self) -> ConnectorResult<(State, Step)> {
+    async fn send_login(&mut self, network: &dyn AsyncNetworkClient) -> ConnectorResult<(State, Step)> {
         let config = &self.config;
         let mut login = Login7 {
             tds_version: if self.encryption == NegotiatedEncryption::Strict {
@@ -397,7 +423,7 @@ impl ClientConnector {
                 TdsVersion::V7_4
             },
             packet_size: config.packet_size,
-            client_pid: std::process::id(),
+            client_pid: process_id(),
             hostname: config.workstation_id.clone(),
             app_name: config.application_name.clone(),
             server_name: self.host.clone(),
@@ -438,7 +464,7 @@ impl ClientConnector {
                     {
                         session.set_channel_binding(hash);
                     }
-                    match session.step(None) {
+                    match session.step_async(None, network).await {
                         Ok(output) => {
                             login.sspi = output.token;
                             self.sspi = Some(session);
@@ -497,7 +523,11 @@ impl ClientConnector {
         ))
     }
 
-    fn on_login_response(&mut self, payload: &[u8]) -> ConnectorResult<(State, Step)> {
+    async fn on_login_response(
+        &mut self,
+        payload: &[u8],
+        network: &dyn AsyncNetworkClient,
+    ) -> ConnectorResult<(State, Step)> {
         let mut src = ReadCursor::new(payload);
         let mut errors = Vec::new();
         let mut sspi_token = None;
@@ -534,7 +564,7 @@ impl ClientConnector {
         if self.accumulated.login_ack.is_some() {
             if let (Some(token), Some(session)) = (sspi_token, self.sspi.as_mut()) {
                 // Final mutual authentication token.
-                if let Err(error) = session.step(Some(&token)) {
+                if let Err(error) = session.step_async(Some(&token), network).await {
                     tracing::warn!(%error, "SSPI mutual authentication token rejected");
                 }
             }
@@ -557,7 +587,7 @@ impl ClientConnector {
                 .sspi
                 .as_mut()
                 .ok_or_else(|| ConnectorError::protocol("unexpected SSPI token"))?;
-            let output = session.step(Some(&token))?;
+            let output = session.step_async(Some(&token), network).await?;
             if output.token.is_empty() {
                 // The server sent its final token (such as a Kerberos AP-REP) on its own; LOGINACK follows without
                 // anything from the client. An empty SSPI message would make the server drop the connection.
@@ -638,6 +668,18 @@ fn client_version() -> PreloginVersion {
         minor: u8::try_from(parse(env!("CARGO_PKG_VERSION_MINOR"))).unwrap_or(0),
         build: parse(env!("CARGO_PKG_VERSION_PATCH")),
         sub_build: 0,
+    }
+}
+
+/// The process id sent in PRELOGIN and LOGIN7; a browser has none.
+fn process_id() -> u32 {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        0
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        std::process::id()
     }
 }
 

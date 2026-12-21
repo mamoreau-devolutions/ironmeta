@@ -28,6 +28,7 @@ authors = ["Devolutions Inc. <infos@devolutions.net>"]
 ironsql-core = { path = "ironsql/crates/ironsql-core", version = "0.1.0" }
 ironsql-pdu = { path = "ironsql/crates/ironsql-pdu", version = "0.1.0" }
 ironsql-connector = { path = "ironsql/crates/ironsql-connector", version = "0.1.0" }
+ironsql-async = { path = "ironsql/crates/ironsql-async", version = "0.1.0" }
 ironsql-tls = { path = "ironsql/crates/ironsql-tls", version = "0.1.0", default-features = false }
 ironsql-tokio = { path = "ironsql/crates/ironsql-tokio", version = "0.1.0", default-features = false }
 ironsql-server = { path = "ironsql/crates/ironsql-server", version = "0.1.0" }

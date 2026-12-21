@@ -1,0 +1,56 @@
+# ironsql-web
+
+SQL Server in the browser: WebAssembly bindings (`wasm-bindgen`) of [`ironsql-async`](../ironsql-async) over a
+WebSocket to [Devolutions Gateway](https://github.com/Devolutions/devolutions-gateway).
+
+```js
+import init, { SqlSession, SqlOptions } from "./pkg/ironsql_web.js";
+await init();
+const session = await SqlSession.connect(
+  "wss://gateway.example.com/jet/fwd/tcp/{session}?token=...",
+  "Server=sql.example.com,1433;User Id=app;Password=...;Encrypt=true",
+  new SqlOptions().caCertificate(pem),
+);
+const { resultSets } = await session.query("SELECT name FROM sys.databases WHERE database_id > @P1", [4]);
+await session.close();
+```
+
+## Routes
+
+| Route | Encryption | Who runs TLS |
+| --- | --- | --- |
+| `/jet/fwd/tcp/{id}` | `Encrypt=NotSupported`, `false` (login only), `true` (TDS 7.x) | the page, inside PRELOGIN packets, TLS 1.2 |
+| `/jet/fwd/tcp/{id}` | `Encrypt=Strict` (TDS 8.0) | the page, TLS 1.3 or 1.2 with ALPN `tds/8.0` |
+| `/jet/fwd/tls/{id}` | `Encrypt=Strict` (TDS 8.0) only | the gateway, which checks the server certificate |
+
+TLS in the page runs on rustls with the pure-Rust [`rustls-rustcrypto`](https://crates.io/crates/rustls-rustcrypto)
+provider (never `ring`; `aws-lc-rs` does not build for `wasm32-unknown-unknown`). A page has no store of root
+certificates: give the server's CA with `SqlOptions.caCertificate`, or set `TrustServerCertificate=true` (insecure).
+`rustls-rustcrypto` is a pre-release that has not been audited; `/jet/fwd/tls` leaves TLS to the gateway.
+
+## Authentication
+
+- SQL Server logins, and Microsoft Entra ID access tokens (`Access Token=...`) acquired by the page.
+- Windows authentication (`Authentication=Ntlm`, `Kerberos` or `Negotiate` with `User Id=DOMAIN\user;Password=...`):
+  NTLM, or Kerberos with the KDC reached only through a KDC proxy
+  (`KDC Proxy=https://gateway/jet/KdcProxy/{token}`, MS-KKDCP), posted with `fetch`. The browser checks the proxy's
+  certificate with its own trust store.
+
+Values come back as `null`, booleans, numbers, `BigInt`s (bigint), strings (decimal, money, dates, GUIDs, XML) or
+`Uint8Array`s (binary). Nothing is spawned except the task that reads a closing WebSocket to its close event.
+
+## Tests
+
+`tests/node.rs` runs the WebAssembly build in Node.js 22 (its `WebSocket` and `fetch` are the browser's; a shim
+supplies the missing `CloseEvent`) through ironsql-async's stand-in for the gateway's `/jet/fwd` routes:
+
+```sh
+cargo run -p ironsql-async --example gateway_standin     # prints IRONSQL_WEB_TEST_TCP=... and IRONSQL_WEB_TEST_TLS=...
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+    cargo test -p ironsql-web --target wasm32-unknown-unknown
+```
+
+Against a real server, start the stand-in with `-- sql.example.com:1433` (it prints `IRONSQL_WEB_TEST_LIVE_TCP`) and
+set `IRONSQL_WEB_TEST_SERVER` (the server's DNS name), `IRONSQL_WEB_TEST_USER` (`DOMAIN\user`),
+`IRONSQL_WEB_TEST_PASSWORD` and `IRONSQL_WEB_TEST_KDC_PROXY` (Node.js trusts the proxy's CA through
+`NODE_EXTRA_CA_CERTS`). Without the variables the tests return at once.

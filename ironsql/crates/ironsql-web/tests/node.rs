@@ -1,0 +1,195 @@
+//! The WebAssembly build in Node.js (its WebSocket and fetch are the browser's), through ironsql-async's stand-in
+//! for Devolutions Gateway's `/jet/fwd/tcp` and `/jet/fwd/tls`. Start it, put the variables it prints in the
+//! environment, then run:
+//!
+//! ```sh
+//! cargo run -p ironsql-async --example gateway_standin   # prints IRONSQL_WEB_TEST_TCP=... and IRONSQL_WEB_TEST_TLS=...
+//! CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+//!     cargo test -p ironsql-web --target wasm32-unknown-unknown
+//! ```
+//!
+//! Against a real server: start the stand-in with `-- sql.example.com:1433` (it prints
+//! `IRONSQL_WEB_TEST_LIVE_TCP`), and set `IRONSQL_WEB_TEST_SERVER` (the server's DNS name), `IRONSQL_WEB_TEST_USER`
+//! (`DOMAIN\user`), `IRONSQL_WEB_TEST_PASSWORD` and `IRONSQL_WEB_TEST_KDC_PROXY` (a KDC proxy URL; Node.js trusts its
+//! CA through `NODE_EXTRA_CA_CERTS`).
+//!
+//! Without the variables the tests return at once.
+
+#![cfg(target_arch = "wasm32")]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use ironsql_web::{SqlOptions, SqlSession};
+use js_sys::{Array, Reflect};
+use wasm_bindgen::JsValue;
+use wasm_bindgen_test::wasm_bindgen_test;
+
+const LOGIN: &str = "User Id=sa;Password=Passw0rd;TrustServerCertificate=true";
+
+/// Node.js 22 has `WebSocket` but not `CloseEvent`, which gloo-net's close handler expects.
+fn close_event_shim() {
+    let shim = js_sys::Function::new_no_args(
+        "if (typeof globalThis.CloseEvent === 'undefined') { \
+           globalThis.CloseEvent = class CloseEvent extends Event { \
+             constructor(type, init = {}) { super(type, init); \
+               this.code = init.code ?? 0; this.reason = init.reason ?? ''; this.wasClean = init.wasClean ?? false; } \
+           }; \
+         }",
+    );
+    shim.call0(&JsValue::UNDEFINED).unwrap();
+}
+
+/// `process.env[name]`, in Node.js.
+fn env(name: &str) -> Option<String> {
+    close_event_shim();
+    let global = js_sys::global();
+    let process = Reflect::get(&global, &JsValue::from_str("process")).ok()?;
+    let env = Reflect::get(&process, &JsValue::from_str("env")).ok()?;
+    Reflect::get(&env, &JsValue::from_str(name)).ok()?.as_string()
+}
+
+fn get(object: &JsValue, key: &str) -> JsValue {
+    Reflect::get(object, &JsValue::from_str(key)).unwrap()
+}
+
+/// The first value of the first row of the first result set.
+fn scalar(results: &JsValue) -> JsValue {
+    let sets = Array::from(&get(results, "resultSets"));
+    let rows = Array::from(&get(&sets.get(0), "rows"));
+    Array::from(&rows.get(0)).get(0)
+}
+
+/// Queries with and without parameters, errors, transactions.
+async fn exercise(session: &mut SqlSession) {
+    let results = session.query("SELECT 1".to_owned(), None).await.unwrap();
+    assert_eq!(scalar(&results).as_string().as_deref(), Some("SELECT 1"));
+    let columns = Array::from(&get(&Array::from(&get(&results, "resultSets")).get(0), "columns"));
+    assert_eq!(columns.get(0).as_string().as_deref(), Some("sql"));
+
+    let results = session
+        .query("SELECT @P1".to_owned(), Some(Array::of1(&JsValue::from(42))))
+        .await
+        .unwrap();
+    assert_eq!(scalar(&results).as_f64(), Some(42.0));
+    let results = session
+        .query("SELECT @P1".to_owned(), Some(Array::of1(&"héllo".into())))
+        .await
+        .unwrap();
+    assert_eq!(scalar(&results).as_string().as_deref(), Some("héllo"));
+
+    assert!(session.query("FAIL".to_owned(), None).await.is_err());
+
+    session.begin_transaction().await.unwrap();
+    let results = session.query("TRAN".to_owned(), None).await.unwrap();
+    assert!(scalar(&results).is_bigint());
+    session.commit().await.unwrap();
+    session.begin_transaction().await.unwrap();
+    session.rollback().await.unwrap();
+}
+
+/// `/jet/fwd/tcp`, TDS 7.x: no encryption, login-only, and full TLS inside PRELOGIN with pure-Rust cryptography;
+/// then TDS 8.0 with TLS in the page.
+#[wasm_bindgen_test]
+async fn through_jet_fwd_tcp() {
+    let Some(url) = env("IRONSQL_WEB_TEST_TCP") else {
+        return;
+    };
+    for (encrypt, expected) in [
+        ("NotSupported", "none"),
+        ("false", "login-only"),
+        ("true", "full"),
+        ("Strict", "strict"),
+    ] {
+        let connection_string = format!("Server=localhost;{LOGIN};Encrypt={encrypt}");
+        let mut session = SqlSession::connect(url.clone(), connection_string, SqlOptions::new())
+            .await
+            .expect("login");
+        assert_eq!(session.encryption(), expected);
+        assert!(session.server_version().is_some());
+        exercise(&mut session).await;
+        session.close().await.unwrap();
+    }
+}
+
+/// `/jet/fwd/tls`: the gateway runs TLS (TDS 8.0) and the page sends TDS on the WebSocket.
+#[wasm_bindgen_test]
+async fn through_jet_fwd_tls() {
+    let Some(url) = env("IRONSQL_WEB_TEST_TLS") else {
+        return;
+    };
+    let connection_string = format!("Server=localhost;{LOGIN};Encrypt=Strict");
+    let mut session = SqlSession::connect(url.clone(), connection_string, SqlOptions::new())
+        .await
+        .expect("login");
+    assert_eq!(session.encryption(), "strict");
+    exercise(&mut session).await;
+    session.close().await.unwrap();
+
+    // TDS 7.x cannot go through a route that starts with TLS.
+    let connection_string = format!("Server=localhost;{LOGIN};Encrypt=true");
+    assert!(
+        SqlSession::connect(url, connection_string, SqlOptions::new())
+            .await
+            .is_err()
+    );
+}
+
+/// A wrong password is refused; so is a certificate the page cannot check, and Kerberos without a KDC proxy.
+#[wasm_bindgen_test]
+async fn refusals() {
+    let Some(url) = env("IRONSQL_WEB_TEST_TCP") else {
+        return;
+    };
+    let wrong = "Server=localhost;User Id=sa;Password=wrong;TrustServerCertificate=true;Encrypt=true";
+    assert!(
+        SqlSession::connect(url.clone(), wrong.to_owned(), SqlOptions::new())
+            .await
+            .is_err()
+    );
+    let unchecked = "Server=localhost;User Id=sa;Password=Passw0rd;Encrypt=true";
+    assert!(
+        SqlSession::connect(url.clone(), unchecked.to_owned(), SqlOptions::new())
+            .await
+            .is_err()
+    );
+    let kerberos = "Server=localhost;Authentication=Kerberos;User Id=EXAMPLE\\alice;Password=x";
+    assert!(
+        SqlSession::connect(url, kerberos.to_owned(), SqlOptions::new())
+            .await
+            .is_err()
+    );
+}
+
+/// Against a real server: Windows authentication with Kerberos, the KDC reached only through the KDC proxy, with
+/// `fetch`; then with NTLM.
+#[wasm_bindgen_test]
+async fn real_server_with_kerberos_through_a_kdc_proxy() {
+    let (Some(url), Some(server), Some(user), Some(password), Some(kdc_proxy)) = (
+        env("IRONSQL_WEB_TEST_LIVE_TCP"),
+        env("IRONSQL_WEB_TEST_SERVER"),
+        env("IRONSQL_WEB_TEST_USER"),
+        env("IRONSQL_WEB_TEST_PASSWORD"),
+        env("IRONSQL_WEB_TEST_KDC_PROXY"),
+    ) else {
+        return;
+    };
+    for package in ["Kerberos", "Ntlm"] {
+        let connection_string = format!(
+            "Server={server};Authentication={package};User Id={user};Password={password};\
+             KDC Proxy={kdc_proxy};Encrypt=true;TrustServerCertificate=true"
+        );
+        let mut session = SqlSession::connect(url.clone(), connection_string, SqlOptions::new())
+            .await
+            .unwrap_or_else(|e| panic!("{package} login: {e:?}"));
+        assert_eq!(session.encryption(), "full");
+        let results = session
+            .query(
+                "SELECT auth_scheme FROM sys.dm_exec_connections WHERE session_id = @@SPID".to_owned(),
+                None,
+            )
+            .await
+            .unwrap();
+        let scheme = scalar(&results).as_string().unwrap();
+        assert!(scheme.eq_ignore_ascii_case(package), "{scheme}");
+        session.close().await.unwrap();
+    }
+}

@@ -1,0 +1,300 @@
+//! `ironsql-async` against `ironsql-server`, over Tokio sockets seen through futures I/O, with TLS on the pure-Rust
+//! `rustls-rustcrypto` provider (the one a browser build uses).
+
+#![expect(clippy::unwrap_used, reason = "tests")]
+
+use std::sync::Arc;
+
+use futures_util::io::AsyncWriteExt as _;
+use ironsql_async::{
+    Client, Config, ConnectOptions, Credentials, EncryptionMode, Error, IsolationLevel, NegotiatedEncryption, RpcCall,
+    RpcProc, RustlsConnector, TlsConnector as _, TlsOptions,
+};
+use ironsql_server::{
+    AcceptorConfig, Handler, Procedure, Query, Reply, Server, ServerConfig, ServerEncryption, ServerHandle,
+    ServerTlsConfig, Session,
+};
+use picky::hash::HashAlgorithm;
+use picky::key::{EcCurve, PrivateKey};
+use picky::signature::SignatureAlgorithm;
+use picky::x509::certificate::CertificateBuilder;
+use picky::x509::date::UtcDate;
+use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::compat::TokioAsyncReadCompatExt as _;
+
+#[derive(Clone)]
+struct Echo;
+
+impl Handler for Echo {
+    async fn query(&self, session: &mut Session, query: Query) -> Vec<Reply> {
+        if let Some(value) = query.param("P1") {
+            return vec![Reply::scalar("p1", value.clone())];
+        }
+        match query.sql.as_str() {
+            "PRINT" => vec![Reply::info(0, "hello"), Reply::scalar("n", 1i32)],
+            "FAIL" => vec![Reply::error(50000, "it failed")],
+            "TRAN" => vec![Reply::scalar("transaction", i64::from(session.transaction().is_some()))],
+            sql => vec![Reply::scalar("sql", sql.to_owned())],
+        }
+    }
+
+    async fn procedure(&self, _session: &mut Session, call: Procedure) -> Vec<Reply> {
+        vec![Reply::scalar("procedure", call.name)]
+    }
+}
+
+/// A self-signed certificate for localhost and 127.0.0.1, as DER, with its server TLS configuration.
+fn tls() -> (Vec<u8>, ServerTlsConfig) {
+    let validity = (UtcDate::ymd(2024, 1, 1).unwrap(), UtcDate::ymd(2044, 1, 1).unwrap());
+    let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+    let names = GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap())
+        .with_name(GeneralName::new_ip_address(vec![127, 0, 0, 1]));
+    let certificate = CertificateBuilder::new()
+        .validity(validity.0, validity.1)
+        .self_signed(DirectoryName::new_common_name("localhost"), &key)
+        .subject_alt_name(names)
+        .signature_hash_type(SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256))
+        .build()
+        .unwrap();
+    let der = certificate.to_der().unwrap();
+    let config = ServerTlsConfig::new(vec![der.clone()], key.to_pkcs8().unwrap()).unwrap();
+    (der, config)
+}
+
+async fn server(encryption: ServerEncryption, tls: Option<ServerTlsConfig>) -> ServerHandle {
+    let config = ServerConfig {
+        acceptor: AcceptorConfig {
+            encryption,
+            ..AcceptorConfig::default()
+        },
+        tls,
+    };
+    Server::bind("127.0.0.1:0", config, Echo)
+        .await
+        .unwrap()
+        .spawn()
+        .unwrap()
+}
+
+fn config(address: &str, encryption: EncryptionMode) -> Config {
+    let mut config = Config::new();
+    config.set_server(address).unwrap();
+    config.credentials = Credentials::SqlServer {
+        username: String::from("sa"),
+        password: String::from("Passw0rd"),
+    };
+    config.encryption = encryption;
+    config.trust_server_certificate = true;
+    config
+}
+
+fn address(handle: &ServerHandle) -> String {
+    format!("127.0.0.1,{}", handle.local_addr().port())
+}
+
+fn rustls() -> RustlsConnector {
+    RustlsConnector::new(Arc::new(rustls_rustcrypto::provider()))
+}
+
+async fn connect(handle: &ServerHandle, config: Config, tls: Option<&RustlsConnector>) -> Result<Client, Error> {
+    let stream = TcpStream::connect(handle.local_addr()).await.unwrap().compat();
+    let options = ConnectOptions {
+        tls: tls.map(|tls| tls as &dyn ironsql_async::TlsConnector),
+        ..ConnectOptions::default()
+    };
+    Client::connect(stream, config, options).await
+}
+
+async fn scalar(client: &mut Client, sql: &str) -> String {
+    let row = client.simple_query(sql).await.unwrap().into_row().unwrap();
+    row.get::<String>(0).unwrap()
+}
+
+/// Queries, parameters, procedures, messages, errors and transactions on one connection.
+async fn exercise(client: &mut Client) {
+    assert_eq!(scalar(client, "SELECT 1").await, "SELECT 1");
+
+    let row = client.query("SELECT @P1", &[&42i32]).await.unwrap().into_row().unwrap();
+    assert_eq!(row.get::<i32>(0).unwrap(), 42);
+
+    let results = client
+        .rpc(RpcCall::new(RpcProc::Name("dbo.my_proc".into())))
+        .await
+        .unwrap();
+    let row = results.into_row().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "dbo.my_proc");
+
+    let results = client.simple_query("PRINT").await.unwrap();
+    assert_eq!(results.messages.len(), 1);
+    assert_eq!(results.messages[0].message, "hello");
+
+    let error = client.simple_query("FAIL").await.unwrap_err();
+    assert_eq!(error.code(), Some(50000));
+    // The connection is still usable after a server error.
+    assert_eq!(scalar(client, "after").await, "after");
+
+    client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    assert_ne!(client.transaction_descriptor(), 0);
+    let row = client.simple_query("TRAN").await.unwrap().into_row().unwrap();
+    assert_eq!(row.get::<i64>(0).unwrap(), 1);
+    client.commit().await.unwrap();
+    assert_eq!(client.transaction_descriptor(), 0);
+    client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    client.rollback().await.unwrap();
+    assert_eq!(client.transaction_descriptor(), 0);
+}
+
+#[tokio::test]
+async fn without_encryption() {
+    let handle = server(ServerEncryption::NotSupported, None).await;
+    let mut client = connect(&handle, config(&address(&handle), EncryptionMode::NotSupported), None)
+        .await
+        .unwrap();
+    assert_eq!(client.connection_info().encryption, NegotiatedEncryption::None);
+    assert!(!client.is_encrypted());
+    exercise(&mut client).await;
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn tds7_full_encryption_inside_prelogin() {
+    let (_, tls) = tls();
+    let handle = server(ServerEncryption::Off, Some(tls)).await;
+    let connector = rustls();
+    let mut client = connect(&handle, config(&address(&handle), EncryptionMode::On), Some(&connector))
+        .await
+        .unwrap();
+    assert_eq!(client.connection_info().encryption, NegotiatedEncryption::Full);
+    assert!(client.is_encrypted());
+    exercise(&mut client).await;
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn tds7_login_only_encryption() {
+    let (_, tls) = tls();
+    let handle = server(ServerEncryption::Off, Some(tls)).await;
+    let connector = rustls();
+    let mut client = connect(
+        &handle,
+        config(&address(&handle), EncryptionMode::Off),
+        Some(&connector),
+    )
+    .await
+    .unwrap();
+    assert_eq!(client.connection_info().encryption, NegotiatedEncryption::LoginOnly);
+    assert!(!client.is_encrypted());
+    exercise(&mut client).await;
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn tds8_strict_with_a_trusted_certificate() {
+    let (certificate, tls) = tls();
+    let handle = server(ServerEncryption::Required, Some(tls)).await;
+    let connector = rustls().with_roots([certificate]);
+    let mut config = config(
+        &format!("localhost,{}", handle.local_addr().port()),
+        EncryptionMode::Strict,
+    );
+    config.trust_server_certificate = false;
+    let mut client = connect(&handle, config, Some(&connector)).await.unwrap();
+    assert_eq!(client.connection_info().encryption, NegotiatedEncryption::Strict);
+    exercise(&mut client).await;
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn untrusted_certificates_are_refused() {
+    let (_, tls) = tls();
+    let handle = server(ServerEncryption::Required, Some(tls)).await;
+    let (other, _) = self::tls();
+    let connector = rustls().with_roots([other]);
+    let mut config = config(
+        &format!("localhost,{}", handle.local_addr().port()),
+        EncryptionMode::Strict,
+    );
+    config.trust_server_certificate = false;
+    connect(&handle, config.clone(), Some(&connector)).await.unwrap_err();
+
+    // No root at all: refused before the handshake.
+    let error = connect(&handle, config, Some(&rustls())).await.unwrap_err();
+    assert!(error.to_string().contains("no trusted root"), "{error}");
+}
+
+#[tokio::test]
+async fn encryption_needs_a_tls_connector() {
+    let (_, tls) = tls();
+    let handle = server(ServerEncryption::Off, Some(tls)).await;
+    let error = connect(&handle, config(&address(&handle), EncryptionMode::On), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Usage(_)), "{error}");
+}
+
+/// A stand-in for Devolutions Gateway `/jet/fwd/tls`: it runs TLS to the server and hands the client the plaintext,
+/// so the client, told `transport_is_tls`, sends TDS 8.0 without a TLS layer of its own.
+#[tokio::test]
+async fn strict_over_a_transport_that_already_is_tls() {
+    let (certificate, tls) = tls();
+    let handle = server(ServerEncryption::Required, Some(tls)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway_address = listener.local_addr().unwrap();
+    let server_address = handle.local_addr();
+
+    let gateway = async move {
+        let (client_side, _) = listener.accept().await.unwrap();
+        let upstream = TcpStream::connect(server_address).await.unwrap().compat();
+        let connector = rustls().with_roots([certificate]);
+        let options = TlsOptions {
+            server_name: String::from("localhost"),
+            alpn_tds8: true,
+            ..TlsOptions::default()
+        };
+        let framed = ironsql_async::PreloginFramed::new(Box::new(upstream) as ironsql_async::BoxStream, false);
+        let tls = connector.connect(framed, &options).await.unwrap();
+        let (mut tls_read, mut tls_write) = futures_util::io::AsyncReadExt::split(tls);
+        let (mut client_read, mut client_write) = futures_util::io::AsyncReadExt::split(client_side.compat());
+        let up = async {
+            let _ = futures_util::io::copy(&mut client_read, &mut tls_write).await;
+            let _ = tls_write.close().await;
+        };
+        let down = async {
+            let _ = futures_util::io::copy(&mut tls_read, &mut client_write).await;
+            let _ = client_write.close().await;
+        };
+        futures_util::future::join(up, down).await;
+    };
+
+    let client = async move {
+        let stream = TcpStream::connect(gateway_address).await.unwrap().compat();
+        let mut config = config(&format!("localhost,{}", server_address.port()), EncryptionMode::Strict);
+        config.trust_server_certificate = false;
+        let options = ConnectOptions {
+            transport_is_tls: true,
+            ..ConnectOptions::default()
+        };
+        let mut client = Client::connect(stream, config, options).await.unwrap();
+        assert_eq!(client.connection_info().encryption, NegotiatedEncryption::Strict);
+        exercise(&mut client).await;
+        client.close().await.unwrap();
+    };
+
+    futures_util::future::join(gateway, client).await;
+}
+
+#[tokio::test]
+async fn sql_values_round_trip() {
+    let handle = server(ServerEncryption::NotSupported, None).await;
+    let mut client = connect(&handle, config(&address(&handle), EncryptionMode::NotSupported), None)
+        .await
+        .unwrap();
+    let row = client
+        .query("SELECT @P1", &[&"héllo"])
+        .await
+        .unwrap()
+        .into_row()
+        .unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "héllo");
+}

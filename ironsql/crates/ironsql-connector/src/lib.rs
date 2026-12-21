@@ -4,6 +4,7 @@ pub mod config;
 pub mod connector;
 mod error;
 pub mod mars;
+pub mod network;
 mod recovery;
 pub mod relay;
 pub mod sspi_auth;

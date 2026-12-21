@@ -10,6 +10,7 @@ ironsql-cli ──► ironsql (meta) ──► ironsql-tokio ──► ironsql-c
 
 ironsql-server ──► ironsql-tls (server feature), ironsql-pdu       (tests: ironsql-testsuite)
 ironsql-proxy  ──► ironsql-connector (relay), ironsql-tokio (RawConnection), ironsql-server (acceptor)
+ironsql-web    ──► ironsql-async ──► ironsql-connector          (futures I/O, rustls on a given provider)
 ```
 
 ## ironsql-core
@@ -142,6 +143,26 @@ split at the packet size of the login response.
   (the configured credentials, with the client's database, language, application name and packet size), gives the
   client that session's database and collation, then relays messages: requests through the filter, responses
   packet by packet (or buffered for the filter).
+
+## ironsql-async
+
+- The same connector, driven over any `futures` `AsyncRead + AsyncWrite` (not `Send`: browser streams are not).
+  Nothing is spawned and there are no timers, so it runs on any executor, `wasm-bindgen-futures` included.
+- `ClientConnector::step_async` runs the SSPI exchange with an `AsyncNetworkClient` for sspi-rs's network requests
+  (`step` is `step_async` over the blocking client, polled once: its futures are ready at once).
+- TLS goes through a `TlsConnector` trait: `RustlsConnector` (feature `rustls`) runs rustls over `futures-rustls` on
+  the caller's `CryptoProvider`, TLS 1.2 only inside PRELOGIN packets (`PreloginFramed`). With
+  `ConnectOptions::transport_is_tls` (a gateway's `/jet/fwd/tls`), strict mode sends TDS on the stream directly.
+- Rows and parameters (`Row`, `FromSql`, `ToSql`, `sp_executesql`) live in ironsql-pdu, shared with ironsql-tokio.
+
+## ironsql-web
+
+- `SqlSession.connect(url, connectionString, options)` opens a gloo-net WebSocket and logs in with
+  ironsql-async: rustls on `rustls-rustcrypto` (pure Rust; never `ring`, and `aws-lc-rs` does not build for
+  `wasm32-unknown-unknown`), Kerberos through `FetchNetworkClient` (a KDC proxy, with `fetch`).
+- The WebSocket is wrapped so that it is never dropped before its close event (gloo-net throws otherwise): dropping
+  it closes it and reads it to its end in a `spawn_local` task.
+- getrandom's `wasm_js` backends (0.3 and 0.4) and pki-types' `web` time are enabled here, as `ironrdp-web` does.
 
 ## ironsql-server
 

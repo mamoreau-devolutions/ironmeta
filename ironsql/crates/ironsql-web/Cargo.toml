@@ -1,0 +1,42 @@
+[package]
+name = "ironsql-web"
+version = "0.1.0"
+readme = "README.md"
+description = "SQL Server in the browser: WebAssembly bindings over a Devolutions Gateway WebSocket"
+edition.workspace = true
+rust-version = "1.93"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["tds", "sql-server", "mssql", "wasm", "browser"]
+categories = ["database", "network-programming", "wasm"]
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+ironsql-async = { workspace = true, features = ["rustls"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+# Pure-Rust TLS for TDS 7.x (TLS inside PRELOGIN): never ring, and aws-lc-rs does not build for wasm32.
+rustls-rustcrypto = "0.1.0-pre.0"
+# rustls reads the time through pki-types, which needs `Date.now()` in WebAssembly.
+rustls-pki-types = { version = "1.12", features = ["web"] }
+
+# WebAssembly
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+gloo-net = { version = "0.7", default-features = false, features = ["websocket", "http", "io-util"] }
+
+# The WebAssembly backends of getrandom, which sspi, picky and rustls-rustcrypto pull in (as ironrdp-web does).
+getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom4 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[lints]
+workspace = true

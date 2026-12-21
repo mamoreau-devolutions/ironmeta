@@ -1,0 +1,25 @@
+#![doc = include_str!("../README.md")]
+
+mod client;
+mod error;
+mod framed;
+mod tls;
+mod transport;
+
+pub use client::{Client, ConnectOptions, ResultSet, Results};
+pub use error::{Error, Result};
+pub use framed::PreloginFramed;
+pub use ironsql_connector::network::{AsyncNetworkClient, LocalBoxFuture};
+pub use ironsql_connector::{
+    Config, ConnectionResult, Credentials, EncryptionMode, NegotiatedEncryption, SspiCredentials, SspiPackage,
+};
+pub use ironsql_pdu::params::ToSql;
+pub use ironsql_pdu::row::{ColumnIndex, FromSql, Row, ValueError};
+pub use ironsql_pdu::rpc::{ProcId, RpcCall, RpcParam, RpcProc};
+pub use ironsql_pdu::tm::IsolationLevel;
+pub use ironsql_pdu::types::SqlValue;
+#[cfg(feature = "rustls")]
+pub use tls::RustlsConnector;
+pub use tls::{TlsConnector, TlsOptions, TlsStream};
+pub use transport::{BoxStream, Stream};
+pub use {ironsql_connector as connector, ironsql_pdu as pdu};

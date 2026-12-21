@@ -45,6 +45,11 @@ sans-I/O, and the I/O layer is a thin driver on top.
   to the server with credentials of its own (credential injection). Both take the client's (and optionally the
   server's) stream from the caller, as a gateway does ([`ironsql-proxy`](crates/ironsql-proxy))
 - **Any transport**: `Client::connect_over` logs in over a stream the caller opened (a gateway WebSocket, a tunnel)
+- **Any runtime, and the browser**: [`ironsql-async`](crates/ironsql-async) is a client over `futures` I/O that
+  spawns nothing, with TLS on a rustls crypto provider of the caller's choice and Kerberos through an asynchronous
+  KDC client; [`ironsql-web`](crates/ironsql-web) builds it to WebAssembly over a Devolutions Gateway WebSocket
+  (`/jet/fwd/tcp` for TDS 7.x with TLS inside PRELOGIN on pure-Rust cryptography, or TDS 8.0; `/jet/fwd/tls` for
+  TDS 8.0 with the gateway running TLS), with Kerberos through a KDC proxy posted with `fetch`
 - **Test server**: [`ironsql-server`](crates/ironsql-server) answers TDS clients with a handler instead of a
   database, so the client is tested without SQL Server, including faults (delays, dropped connections, routing)
 
@@ -57,6 +62,8 @@ sans-I/O, and the I/O layer is a thin driver on top.
 | [`ironsql-connector`](crates/ironsql-connector) | Sans-I/O connection state machine, configuration, SSPI |
 | [`ironsql-tls`](crates/ironsql-tls) | PRELOGIN-wrapped TLS (TDS 7.x) and strict TLS (TDS 8.0) for Tokio |
 | [`ironsql-tokio`](crates/ironsql-tokio) | Asynchronous client |
+| [`ironsql-async`](crates/ironsql-async) | Client over `futures` I/O: any runtime, any transport, WebAssembly |
+| [`ironsql-web`](crates/ironsql-web) | WebAssembly bindings over a Devolutions Gateway WebSocket |
 | [`ironsql`](crates/ironsql) | Meta crate re-exporting the above |
 | [`ironsql-cli`](crates/ironsql-cli) | Command-line client |
 | [`ironsql-proxy`](crates/ironsql-proxy) | Filtering relay and credential-injecting proxy (Tokio) |

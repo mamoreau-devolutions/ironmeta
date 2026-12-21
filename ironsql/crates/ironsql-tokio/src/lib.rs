@@ -35,7 +35,7 @@ pub use params::ToSql;
 pub use pool::{Pool, PoolOptions, PoolStatus, PooledClient};
 pub use prepared::Statement;
 pub use raw::RawConnection;
-pub use row::{ColumnIndex, FromSql, Row};
+pub use row::{ColumnIndex, FromSql, Row, ValueError};
 pub use stream::{DoneInfo, ExecuteResult, ProcedureOutput, QueryItem, QueryStream};
 pub use transport::Stream;
 pub use {ironsql_connector as connector, ironsql_pdu as pdu};

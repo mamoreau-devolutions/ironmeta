@@ -1,0 +1,23 @@
+# ironsql-async
+
+A SQL Server ([MS-TDS]) client over [`futures`](https://docs.rs/futures) I/O traits, for any runtime and any
+transport: a socket, a Devolutions Gateway WebSocket in a browser (see `ironsql-web`), a tunnel. It drives the
+same sans-I/O connector as `ironsql-tokio`, and spawns nothing and sets no timers: wrap calls in the caller's
+timeouts. It builds for `wasm32-unknown-unknown`.
+
+- **Login**: SQL Server logins, NTLM, Kerberos and Negotiate with sspi-rs (Kerberos requests to the KDC go through
+  an [`AsyncNetworkClient`] when given: `fetch` to a KDC proxy in a browser), access tokens.
+- **Encryption**: TLS from a [`TlsConnector`]. With the `rustls` feature, [`RustlsConnector`] runs rustls on a crypto
+  provider the caller chooses: a pure-Rust one (`rustls-rustcrypto`) in WebAssembly, where neither `ring` nor
+  `aws-lc-rs` is used. TDS 7.x carries the handshake inside PRELOGIN packets ([`PreloginFramed`]), limited to
+  TLS 1.2; TDS 8.0 (`Encrypt=Strict`) starts with TLS, and can also run on a transport that already is TLS to the
+  server (`ConnectOptions::transport_is_tls`, a gateway's `/jet/fwd/tls` route). Login-only encryption drops TLS
+  after LOGIN7.
+- **Requests**: SQL batches, parameterized queries (`sp_executesql`), stored procedures with output parameters and
+  return status, transactions. Responses are read to their end into [`Results`] (result sets of [`Row`]s, row
+  counts, messages).
+
+Not here (see `ironsql-tokio`): MARS, connection pooling and resiliency, bulk load, prepared statement handles,
+streaming of large results, cancellation, routing, TLS channel binding.
+
+[MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/

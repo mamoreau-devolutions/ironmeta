@@ -11,6 +11,7 @@ use std::net::{TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
+use sspi::generator::GeneratorState;
 use sspi::negotiate::ProtocolConfig;
 use sspi::network_client::NetworkClient;
 use sspi::ntlm::NtlmConfig;
@@ -21,6 +22,7 @@ use sspi::{
 };
 
 use crate::config::{SspiBackend, SspiCredentials, SspiPackage};
+use crate::network::{AsyncNetworkClient, Blocking, now};
 use crate::{ConnectorError, ConnectorResult};
 
 const KDC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -193,12 +195,24 @@ impl SspiSession {
     ///
     /// This may block while talking to the KDC.
     pub fn step(&mut self, server_token: Option<&[u8]>) -> ConnectorResult<SspiOutput> {
-        let cb = self.channel_bindings.as_deref();
         let network = Arc::clone(&self.network);
+        let blocking = Blocking(network.as_ref());
+        now(self.step_async(server_token, &blocking)).unwrap_or(Err(ConnectorError::InvalidState(
+            "a blocking network request did not complete",
+        )))
+    }
+
+    /// As [`SspiSession::step`], with the network requests sent through `network`, without blocking.
+    pub async fn step_async(
+        &mut self,
+        server_token: Option<&[u8]>,
+        network: &dyn AsyncNetworkClient,
+    ) -> ConnectorResult<SspiOutput> {
+        let cb = self.channel_bindings.as_deref();
         let (status, token) = match &mut self.provider {
-            Provider::Ntlm(ctx) => isc(ctx, &self.target, server_token, cb, network.as_ref())?,
-            Provider::Kerberos(ctx) => isc(ctx, &self.target, server_token, cb, network.as_ref())?,
-            Provider::Negotiate(ctx) => isc(ctx, &self.target, server_token, cb, network.as_ref())?,
+            Provider::Ntlm(ctx) => isc(ctx, &self.target, server_token, cb, network).await?,
+            Provider::Kerberos(ctx) => isc(ctx, &self.target, server_token, cb, network).await?,
+            Provider::Negotiate(ctx) => isc(ctx, &self.target, server_token, cb, network).await?,
             #[cfg(windows)]
             Provider::System(ctx) => {
                 let (token, complete) = ctx.step(server_token, cb)?;
@@ -228,12 +242,12 @@ impl SspiSession {
     }
 }
 
-fn isc<P>(
+async fn isc<P>(
     ctx: &mut Context<P>,
     target: &str,
     server_token: Option<&[u8]>,
     channel_bindings: Option<&[u8]>,
-    network: &dyn NetworkClient,
+    network: &dyn AsyncNetworkClient,
 ) -> ConnectorResult<(SecurityStatus, Vec<u8>)>
 where
     P: Sspi + SspiImpl,
@@ -262,11 +276,17 @@ where
             .with_input(&mut input)
             .with_output(&mut output);
 
-        let result = ctx
-            .provider
-            .initialize_security_context_impl(&mut builder)?
-            .resolve_with_client(network)?;
-        result.status
+        let mut generator = ctx.provider.initialize_security_context_impl(&mut builder)?;
+        let mut state = generator.start();
+        loop {
+            match state {
+                GeneratorState::Suspended(request) => {
+                    let reply = network.send(&request).await;
+                    state = generator.resume(reply);
+                }
+                GeneratorState::Completed(result) => break result?.status,
+            }
+        }
     };
 
     let [out] = output;

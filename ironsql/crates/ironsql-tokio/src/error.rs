@@ -77,6 +77,15 @@ impl core::error::Error for Error {
     }
 }
 
+impl From<ironsql_pdu::row::ValueError> for Error {
+    fn from(e: ironsql_pdu::row::ValueError) -> Self {
+        match e {
+            ironsql_pdu::row::ValueError::NoColumn(reason) => Self::Usage(reason),
+            ironsql_pdu::row::ValueError::Conversion(reason) => Self::Conversion(reason),
+        }
+    }
+}
+
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
