@@ -15,6 +15,7 @@ use ironssh_pdu::{
     gssapi_mic_data, msg, read_version_line,
 };
 
+use crate::hostkeys;
 use crate::negotiate::{NegotiatedAlgorithms, negotiate, wrong_guess};
 use crate::packet::PacketLayer;
 use crate::{AuthMethodKind, Config, ConnectorError, ConnectorResult, HostKeyPolicy};
@@ -109,6 +110,25 @@ pub enum Event {
         connected_port: u32,
         originator_address: String,
         originator_port: u32,
+    },
+    /// With [`Config::update_host_keys`]: every host key the server holds, as plain key blobs, each proven
+    /// (the key exchange's by the exchange, the others by `hostkeys-prove-00@openssh.com`). Keys of types this
+    /// crate does not support are left out. Record them as the server's keys (replacing the ones known for it),
+    /// so a key the server rotates in is trusted before the old one goes.
+    HostKeys {
+        keys: Vec<Vec<u8>>,
+    },
+}
+
+/// A global request sent with `want_reply`, waiting for its answer.
+#[derive(Debug)]
+enum PendingGlobal {
+    /// The application's; `Some` with the port a `tcpip-forward` asked for.
+    Application(Option<u32>),
+    /// Our `hostkeys-prove-00@openssh.com` for these keys (the key exchange's is first in `known`).
+    HostKeysProve {
+        known: Vec<Vec<u8>>,
+        to_prove: Vec<HostKey>,
     },
 }
 
@@ -222,7 +242,9 @@ pub struct ClientConnector {
     bytes_since_kex: u64,
     /// Global requests sent with `want_reply` and not answered yet, with the `tcpip-forward` port each asked
     /// for (`Some` only for those).
-    pending_global: VecDeque<Option<u32>>,
+    pending_global: VecDeque<PendingGlobal>,
+    /// Whether the server's `hostkeys-00@openssh.com` was handled (only the first one is).
+    host_keys_seen: bool,
     /// Ports the server listens on for us: `forwarded-tcpip` channels to other ports are refused.
     remote_forwards: Vec<u32>,
     /// An `auth-agent-req@openssh.com` was sent: the server may open agent channels.
@@ -276,6 +298,7 @@ impl ClientConnector {
             gssapi: None,
             bytes_since_kex: 0,
             pending_global: VecDeque::new(),
+            host_keys_seen: false,
             remote_forwards: Vec::new(),
             agent_forwarding: false,
             can_continue: NameList::new(),
@@ -579,6 +602,10 @@ impl ClientConnector {
             Message::UserauthFailure(failure) => self.handle_auth_failure(&failure.authentications_that_can_continue),
             Message::UserauthSuccess => self.handle_auth_success(),
             Message::UserauthMethod(raw) => self.handle_auth_method(&raw),
+            Message::GlobalRequest(GlobalRequest {
+                request: GlobalRequestKind::Other { name, data },
+                want_reply: false,
+            }) if name == hostkeys::HOSTKEYS => self.handle_host_keys(&data),
             Message::GlobalRequest(request) => {
                 if request.want_reply {
                     self.send(&Message::RequestFailure)?;
@@ -1343,7 +1370,7 @@ impl ClientConnector {
                 GlobalRequestKind::TcpipForward { port_to_bind, .. } => Some(*port_to_bind),
                 _ => None,
             };
-            self.pending_global.push_back(port);
+            self.pending_global.push_back(PendingGlobal::Application(port));
         }
         if let GlobalRequestKind::CancelTcpipForward { port_to_bind, .. } = &request {
             self.remote_forwards.retain(|port| port != port_to_bind);
@@ -1367,8 +1394,15 @@ impl ClientConnector {
     }
 
     fn handle_global_result(&mut self, success: bool, data: Vec<u8>) -> ConnectorResult<()> {
-        let Some(port) = self.pending_global.pop_front() else {
-            return Err(ConnectorError::protocol("global request answer without a request"));
+        let port = match self.pending_global.pop_front() {
+            Some(PendingGlobal::Application(port)) => port,
+            Some(PendingGlobal::HostKeysProve { known, to_prove }) => {
+                if success {
+                    self.check_host_key_proofs(known, &to_prove, &data);
+                }
+                return Ok(());
+            }
+            None => return Err(ConnectorError::protocol("global request answer without a request")),
         };
         if success && let Some(port) = port {
             let port = if port == 0 {
@@ -1380,6 +1414,65 @@ impl ClientConnector {
         }
         self.events.push_back(Event::GlobalRequestResult { success, data });
         Ok(())
+    }
+
+    /// The server's `hostkeys-00@openssh.com`: keys besides the key exchange's are sent for proof. A list that
+    /// does not parse is ignored, like keys of unsupported types and certificates.
+    fn handle_host_keys(&mut self, data: &[u8]) -> ConnectorResult<()> {
+        if !self.config.update_host_keys || self.host_keys_seen || !self.is_authenticated() {
+            return Ok(());
+        }
+        self.host_keys_seen = true;
+        let Some(current) = self.host_key.as_ref().map(|key| key.public_key_blob().to_vec()) else {
+            return Ok(());
+        };
+        let Ok(blobs) = hostkeys::decode_strings(data) else {
+            return Ok(());
+        };
+        let known = vec![current];
+        let mut to_prove: Vec<HostKey> = Vec::new();
+        for blob in blobs {
+            if known.contains(&blob) || to_prove.iter().any(|key| key.blob() == blob.as_slice()) {
+                continue;
+            }
+            match HostKey::parse(&blob) {
+                Ok(key) if key.certificate().is_none() => to_prove.push(key),
+                _ => {}
+            }
+        }
+        if to_prove.is_empty() {
+            self.events.push_back(Event::HostKeys { keys: known });
+            return Ok(());
+        }
+        let blobs: Vec<&[u8]> = to_prove.iter().map(HostKey::blob).collect();
+        let request = GlobalRequestKind::Other {
+            name: hostkeys::HOSTKEYS_PROVE.to_owned(),
+            data: hostkeys::encode_strings(&blobs)?,
+        };
+        self.pending_global
+            .push_back(PendingGlobal::HostKeysProve { known, to_prove });
+        self.send(&Message::GlobalRequest(GlobalRequest {
+            want_reply: true,
+            request,
+        }))
+    }
+
+    /// The proofs, one signature per key in order; any that fails discards the whole list, as OpenSSH does.
+    fn check_host_key_proofs(&mut self, mut known: Vec<Vec<u8>>, to_prove: &[HostKey], data: &[u8]) {
+        let session_id = self.session_id.clone().unwrap_or_default();
+        let Ok(signatures) = hostkeys::decode_strings(data) else {
+            return;
+        };
+        if signatures.len() != to_prove.len() {
+            return;
+        }
+        for (key, signature) in to_prove.iter().zip(&signatures) {
+            if hostkeys::verify_proof(key, &session_id, signature).is_err() {
+                return;
+            }
+            known.push(key.blob().to_vec());
+        }
+        self.events.push_back(Event::HostKeys { keys: known });
     }
 
     fn handle_channel_open(&mut self, open: ChannelOpen) -> ConnectorResult<()> {

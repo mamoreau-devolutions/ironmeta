@@ -22,8 +22,11 @@ use ironssh_pdu::{
     KexInit, Message, NameList, Prompt, RequestSuccess, ServiceAccept, UserauthFailure, UserauthInfoRequest,
     UserauthInfoResponse, UserauthPkOk, VersionLine, encode_vec, read_version_line,
 };
-use ironssh_pdu::{RawMessage, UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken, gssapi_mic_data, msg};
+use ironssh_pdu::{
+    GlobalRequest, RawMessage, UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken, gssapi_mic_data, msg,
+};
 
+use crate::hostkeys;
 use crate::negotiate::{NegotiatedAlgorithms, negotiate};
 use crate::packet::PacketLayer;
 use crate::{
@@ -81,6 +84,13 @@ pub struct ServerConfig {
     pub auto_window_adjust: bool,
     /// Ciphers and MACs offered (the key exchange and host key algorithms are fixed).
     pub algorithms: Algorithms,
+    /// More host keys of any type, not used for key exchange: listed with [`Self::host_key`] in
+    /// `hostkeys-00@openssh.com` after authentication and signed for on `hostkeys-prove-00@openssh.com`
+    /// (host key rotation).
+    pub extra_host_keys: Vec<UserKey>,
+    /// Whether the host keys are listed to the client after authentication (the default, as OpenSSH does).
+    /// Not in delegate mode, where global requests are the application's.
+    pub announce_host_keys: bool,
 }
 
 impl ServerConfig {
@@ -102,6 +112,8 @@ impl ServerConfig {
                 .to_vec(),
             auto_window_adjust: true,
             algorithms: Algorithms::default(),
+            extra_host_keys: Vec::new(),
+            announce_host_keys: true,
         }
     }
 }
@@ -673,6 +685,12 @@ impl ServerConnector {
                             (Message::RequestFailure, None)
                         }
                     }
+                    GlobalRequestKind::Other { name, data } if name == hostkeys::HOSTKEYS_PROVE => {
+                        match self.prove_host_keys(&data) {
+                            Ok(data) => (Message::RequestSuccess(RequestSuccess { data }), None),
+                            Err(_) => (Message::RequestFailure, None),
+                        }
+                    }
                     _ => (Message::RequestFailure, None),
                 };
                 self.events.extend(event);
@@ -1082,6 +1100,16 @@ impl ServerConnector {
             Some(method) => {
                 self.authenticated = true;
                 self.send(&Message::UserauthSuccess)?;
+                if self.config.announce_host_keys {
+                    let keys: Vec<&[u8]> = self.host_keys().map(UserKey::public_key_blob).collect();
+                    self.send(&Message::GlobalRequest(GlobalRequest {
+                        want_reply: false,
+                        request: GlobalRequestKind::Other {
+                            name: hostkeys::HOSTKEYS.to_owned(),
+                            data: hostkeys::encode_strings(&keys)?,
+                        },
+                    }))?;
+                }
                 self.events.push_back(ServerEvent::Authenticated {
                     user,
                     method: method.to_owned(),
@@ -1254,6 +1282,26 @@ impl ServerConnector {
             authentications_that_can_continue: methods,
             partial_success: false,
         }))
+    }
+
+    /// The key exchange's host key, then the others.
+    fn host_keys(&self) -> impl Iterator<Item = &UserKey> {
+        core::iter::once(&self.config.host_key).chain(&self.config.extra_host_keys)
+    }
+
+    /// Signs for each requested key, which must all be ours; RSA keys sign with `rsa-sha2-512`.
+    fn prove_host_keys(&self, data: &[u8]) -> ConnectorResult<Vec<u8>> {
+        let session_id = self.session_id.as_deref().unwrap_or_default();
+        let mut signatures = Vec::new();
+        for blob in hostkeys::decode_strings(data)? {
+            let key = self
+                .host_keys()
+                .find(|key| key.public_key_blob() == blob.as_slice())
+                .ok_or_else(|| ConnectorError::protocol("proof asked for a key that is not ours"))?;
+            let algorithm = key.signature_algorithm(Some(&NameList::from(["rsa-sha2-512"])));
+            signatures.push(key.sign(algorithm, &hostkeys::prove_data(session_id, &blob)?)?);
+        }
+        hostkeys::encode_strings(&signatures)
     }
 
     /// Delegate mode: accepts the login of the last [`ServerEvent::AuthRequest`].

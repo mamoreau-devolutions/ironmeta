@@ -6,7 +6,7 @@ use crate::kdc_proxy::KdcNetworkClient;
 use ironssh_connector::{ChannelId, ClientConnector, Config, ConnectorError, Event, KerberosContext, KerberosSettings};
 use ironssh_pdu::{ChannelRequestKind, ChannelType};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{ChannelEvent, ConnectionInfo, TokioError, TokioResult};
 
@@ -66,6 +66,8 @@ pub(crate) enum Command {
 }
 
 struct Driver<S> {
+    /// The server's proven host keys ([`Event::HostKeys`]).
+    host_keys: watch::Sender<Option<Vec<Vec<u8>>>>,
     reader: ReadHalf<S>,
     writer: WriteHalf<S>,
     /// Connector output not written to the stream yet. The session loop writes it a piece at a time while
@@ -182,6 +184,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 }
                 Event::Banner(banner) => {
                     banners.push(banner);
+                    continue;
+                }
+                Event::HostKeys { keys } => {
+                    self.host_keys.send_replace(Some(keys));
                     continue;
                 }
                 Event::GssapiStep { server_token } => {
@@ -465,6 +471,7 @@ pub(crate) async fn run<S>(
     mut agent: Option<crate::Agent>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     ready: oneshot::Sender<TokioResult<(ConnectionInfo, Vec<String>)>>,
+    host_keys: watch::Sender<Option<Vec<Vec<u8>>>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -495,6 +502,7 @@ pub(crate) async fn run<S>(
         keepalives_unanswered: 0,
         remote_listeners: HashMap::new(),
         agent_listener: None,
+        host_keys,
     };
     let mut buf = vec![0u8; 64 * 1024];
 

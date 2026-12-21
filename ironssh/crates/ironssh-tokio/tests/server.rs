@@ -242,6 +242,22 @@ async fn dynamic_port_forwarding() {
     forwarding.abort();
 }
 
+/// Host key rotation: the test server lists its key and an extra one, and `wait_host_keys` gives both once
+/// the client verified the extra one's proof.
+#[tokio::test]
+async fn host_keys_after_login() {
+    let extra = common::ed25519();
+    let mut server = common::server_config(&[]);
+    server.extra_host_keys = vec![extra.clone()];
+    let host_key = server.host_key.public_key_blob().to_vec();
+    let mut config = password_config();
+    config.update_host_keys = true;
+    let client = common::connect(server, config).await.expect("connect");
+    let keys = client.wait_host_keys().await.expect("host keys");
+    assert_eq!(keys, [host_key, extra.public_key_blob().to_vec()]);
+    assert_eq!(client.host_keys(), Some(keys));
+}
+
 #[tokio::test]
 async fn remote_port_forwarding() {
     let client = common::connect(common::server_config(&[]), password_config())

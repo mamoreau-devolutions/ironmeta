@@ -107,6 +107,13 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
 - Automatic rekeying: the connector counts the payload bytes of non key exchange messages both ways and
   starts a key exchange past `Config::rekey_after_bytes` (1 GiB by default, as [RFC 4253] section 9
   suggests). Time-based rekeying is left to the application (`rekey`), since the connector has no clock.
+- Host key rotation (`hostkeys-00@openssh.com`, with `Config::update_host_keys`): the server's first list
+  after the login is parsed (unsupported types and certificates dropped), the keys besides the key exchange's
+  are sent back in `hostkeys-prove-00@openssh.com`, and each signature (over the session identifier and the
+  key; SHA-2 only for RSA) must verify before `Event::HostKeys` reports the whole list; one bad proof
+  discards it, as OpenSSH does. The connector has no file to update: the application records the keys.
+  `ServerConnector` lists `host_key` and `extra_host_keys` after a login (not in delegate mode) and signs
+  for them.
 - Global requests get their answers in order (`Event::GlobalRequestResult`). After a successful
   `tcpip-forward` the connector accepts the server's `forwarded-tcpip` opens for that bound port, as
   `Event::ForwardedChannelOpened` on an already open channel, and refuses other ports and channel types.

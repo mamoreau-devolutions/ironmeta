@@ -12,7 +12,8 @@ messages of the transport, authentication and connection layers) are implemented
 `publickey` (Ed25519, RSA, ECDSA keys from OpenSSH files, optionally with an OpenSSH user certificate, or
 keys held by an SSH agent), `password`, `keyboard-interactive` and Kerberos
 `gssapi-with-mic` (through sspi-rs) authentication, `exec`, flow-controlled channel data, `direct-tcpip`
-channels, and `tcpip-forward` with the `forwarded-tcpip` channels the server opens.
+channels, `tcpip-forward` with the `forwarded-tcpip` channels the server opens, and host key rotation
+(`hostkeys-00@openssh.com`, keys proven before they are reported).
 `ironssh-tokio` is the async client on top: `Client::connect`, `exec` with standard output, standard error
 and exit status, any number of concurrent channels on one connection, local, remote and dynamic (SOCKS4/4a/5) port forwarding, shells on pseudo-terminals, and an SFTP client (`ironssh-sftp` holds the
 protocol). `ironssh_tokio::proxy` holds the building blocks of a filtering proxy: a relay that terminates both
@@ -83,7 +84,7 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   or PEM file; `kdc_proxy_exclude_system_roots`), and checks it is refused with no CA or another one. Local port forwarding
   to the server's own SSH port, twice through one listener, and a `direct-tcpip` channel to a closed port.
   A second connection through the first to the server's own SSH port (a jump host).
-  Keepalives on an idle connection, and a connection closed after its keepalives go unanswered (through a
+  Host key rotation: every host key the server lists after the login, proven. Keepalives on an idle connection, and a connection closed after its keepalives go unanswered (through a
   local proxy that stops relaying the server's bytes).
   Remote port forwarding from a loopback port the server chooses to a service on the test machine, which
   PowerShell on the server connects to (so this one assumes a Windows server). Automatic rekeying with a

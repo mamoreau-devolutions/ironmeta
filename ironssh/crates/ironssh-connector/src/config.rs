@@ -178,6 +178,11 @@ pub struct Config {
     /// The connection is closed when this many keepalives in a row get no answer (OpenSSH's
     /// `ServerAliveCountMax`). Default: 3.
     pub keepalive_count_max: u32,
+    /// Host key rotation (OpenSSH's `UpdateHostKeys`): when the server lists its host keys after
+    /// authentication, have it prove the ones besides the key exchange's, and report them all as
+    /// [`Event::HostKeys`](crate::Event::HostKeys) for the application to record. Default: off (the list is
+    /// ignored).
+    pub update_host_keys: bool,
 }
 
 impl Config {
@@ -197,6 +202,7 @@ impl Config {
             kerberos: None,
             keepalive_interval: None,
             keepalive_count_max: 3,
+            update_host_keys: false,
         }
     }
 }

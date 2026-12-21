@@ -18,8 +18,9 @@ pub use agent::{Agent, AgentIdentity};
 pub use config_file::{expand_home, load_ssh_config, local_user};
 pub use error::{TokioError, TokioResult};
 pub use ironssh_connector::{
-    AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostConfig, HostKeyPolicy, KerberosSettings,
-    KnownHostStatus, KnownHosts, MatchContext, NegotiatedAlgorithms, SshConfig, SshConfigWarning, UserKey,
+    AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostConfig, HostKey, HostKeyPolicy,
+    KerberosSettings, KnownHostStatus, KnownHosts, MatchContext, NegotiatedAlgorithms, SshConfig, SshConfigWarning,
+    UserKey,
 };
 use std::net::SocketAddr;
 
@@ -29,7 +30,7 @@ pub use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, StatusCode};
 pub use sftp::{SftpClient, SftpFile};
 pub use stream::ChannelStream;
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::driver::Command;
 
@@ -85,6 +86,7 @@ pub struct Client {
     commands: mpsc::UnboundedSender<Command>,
     info: ConnectionInfo,
     banners: Vec<String>,
+    host_keys: watch::Receiver<Option<Vec<Vec<u8>>>>,
 }
 
 impl Client {
@@ -131,12 +133,14 @@ impl Client {
     {
         let (commands, receiver) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
-        tokio::spawn(driver::run(stream, config, agent, receiver, ready_tx));
+        let (host_keys_tx, host_keys) = watch::channel(None);
+        tokio::spawn(driver::run(stream, config, agent, receiver, ready_tx, host_keys_tx));
         let (info, banners) = ready_rx.await.map_err(|_| TokioError::closed())??;
         Ok(Self {
             commands,
             info,
             banners,
+            host_keys,
         })
     }
 
@@ -147,6 +151,25 @@ impl Client {
     /// Banners the server sent during authentication.
     pub fn banners(&self) -> &[String] {
         &self.banners
+    }
+
+    /// With [`Config::update_host_keys`]: every host key the server holds, each proven, as plain key blobs,
+    /// once the server listed them (OpenSSH servers do right after the login); see
+    /// [`Event::HostKeys`](ironssh_connector::Event::HostKeys). Record them for the host, in place of the
+    /// keys known for it, to follow the server's key rotation (`KnownHosts::line` builds the lines).
+    pub fn host_keys(&self) -> Option<Vec<Vec<u8>>> {
+        self.host_keys.borrow().clone()
+    }
+
+    /// Waits for [`host_keys`](Self::host_keys): `None` if the connection ends first (a server that never
+    /// lists its keys, or a list whose proofs fail, leaves it waiting until then).
+    pub async fn wait_host_keys(&self) -> Option<Vec<Vec<u8>>> {
+        let mut receiver = self.host_keys.clone();
+        receiver
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|keys| keys.clone())
     }
 
     async fn call<T>(&self, command: impl FnOnce(oneshot::Sender<TokioResult<T>>) -> Command) -> TokioResult<T> {

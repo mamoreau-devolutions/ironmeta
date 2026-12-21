@@ -225,3 +225,45 @@ fn a_bad_kerberos_token_fails_gssapi_with_mic() {
         (b"in\n".to_vec(), Some(0))
     );
 }
+
+/// Host key rotation: the server lists its key exchange key and two more (RSA, ECDSA) after the login; the client asks it
+/// to prove the two others and reports all three. Without `update_host_keys` the list is ignored.
+#[test]
+fn host_key_rotation() {
+    let rsa = UserKey::from_picky(SshPrivateKey::generate_rsa(2048, None, None).expect("key")).expect("key");
+    let extra =
+        UserKey::from_picky(SshPrivateKey::generate_ec(picky::key::EcCurve::NistP256, None, None).expect("key"))
+            .expect("key");
+    let host_key = ed25519();
+    for update in [true, false] {
+        let mut server_config = ServerConfig::new(host_key.clone());
+        server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+        server_config.extra_host_keys = vec![rsa.clone(), extra.clone()];
+        let mut server = ServerConnector::new(server_config).expect("server");
+        let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+        config.auth_methods = vec![AuthMethodKind::Password];
+        config.update_host_keys = update;
+        let mut client = ClientConnector::new(config).expect("client");
+        let events = pump(&mut client, &mut server);
+        let reported: Vec<&Vec<u8>> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::HostKeys { keys } => Some(keys),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if update {
+            let expected = [
+                host_key.public_key_blob(),
+                rsa.public_key_blob(),
+                extra.public_key_blob(),
+            ];
+            assert_eq!(reported, expected.map(<[u8]>::to_vec).iter().collect::<Vec<_>>());
+        } else {
+            assert!(reported.is_empty());
+        }
+        // The connection goes on as before.
+        assert!(events.iter().any(|event| matches!(event, Event::Authenticated)));
+    }
+}

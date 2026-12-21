@@ -3,6 +3,7 @@
 mod client;
 mod config;
 mod error;
+mod hostkeys;
 mod kerberos;
 mod known_hosts;
 mod negotiate;
@@ -13,7 +14,8 @@ mod ssh_config;
 pub use client::{AUTH_AGENT_CHANNEL, AUTH_AGENT_REQUEST, ChannelId, ClientConnector, Event, bound_port};
 pub use config::{Algorithms, AuthMethodKind, Config, Credentials, HostKeyPolicy};
 pub use error::{ConnectorError, ConnectorResult};
-pub use ironssh_crypto::UserKey;
+pub use hostkeys::{HOSTKEYS, HOSTKEYS_PROVE};
+pub use ironssh_crypto::{HostKey, UserKey};
 pub use kerberos::{
     AsyncNetworkClient, KdcClient, KerberosAcceptor, KerberosAcceptorSettings, KerberosContext, KerberosSettings,
     LocalBoxFuture, kerberos_key_from_password,

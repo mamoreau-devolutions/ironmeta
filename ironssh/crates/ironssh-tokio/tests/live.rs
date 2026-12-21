@@ -699,3 +699,33 @@ async fn sftp_extensions() {
     sftp.rmdir(&dir).await.expect("rmdir");
     assert!(!checked.is_empty(), "the server announces none of the extensions");
 }
+
+/// Host key rotation against the real server: OpenSSH lists all its host keys after the login, the client
+/// has it prove the ones the key exchange did not use, and every key verifies. Each key is a different
+/// type, the key exchange's among them.
+#[tokio::test]
+async fn host_key_rotation() {
+    let Some((server, mut config)) = setup() else {
+        return;
+    };
+    config.update_host_keys = true;
+    let client = connect(&server, config).await.expect("connect");
+    let keys = tokio::time::timeout(std::time::Duration::from_secs(20), client.wait_host_keys())
+        .await
+        .expect("the server lists its keys")
+        .expect("host keys");
+    let parsed: Vec<_> = keys
+        .iter()
+        .map(|blob| ironssh_tokio::HostKey::parse(blob).expect("host key"))
+        .collect();
+    assert!(
+        parsed.len() >= 2,
+        "{:?}",
+        parsed.iter().map(|k| k.key_type()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        parsed[0].fingerprint_sha256(),
+        client.info().host_key_fingerprint_sha256
+    );
+    client.disconnect().await.expect("disconnect");
+}
