@@ -30,7 +30,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use ironmsrpc_core::Uuid;
-use ironmsrpc_dcom::{MInterfacePointer, ObjRef};
+use ironmsrpc_dcom::{MInterfacePointer, ObjRef, ObjRefKind};
 use ironmsrpc_ndr::{ConformantVaryingArray, NdrDecoder, NdrEncoder, WideString};
 use ironmsrpc_pdu::status;
 use ironmsrpc_server::dcom::{ComClass, ComObject, DcomServer, DcomStats};
@@ -584,10 +584,12 @@ impl ComObject for Services {
             opnum::EXEC_METHOD => {
                 let path = text(params)?;
                 let method = text(params)?;
-                let flags = header(params)?;
+                let flags = params.read_i32().map_err(bad)?;
+                let context: Option<MInterfacePointer> = params.read_value().map_err(bad)?;
                 let input: Option<MInterfacePointer> = params.read_value().map_err(bad)?;
                 let (wants_object, wants_result) = (in_out(params)?, in_out(params)?);
-                let result = self.exec_method(&path, &method, input.as_ref());
+                let result = context_values(context.as_ref())
+                    .and_then(|context| self.exec_method(&path, &method, input.as_ref(), &context));
                 self.object_response(results, flags, wants_object, wants_result, result)?;
             }
             opnum::PUT_INSTANCE | opnum::DELETE_INSTANCE | opnum::PUT_CLASS | opnum::DELETE_CLASS => {
@@ -660,6 +662,43 @@ impl ComObject for Services {
         }
         Ok(())
     }
+}
+
+/// The properties of the `IWbemContext` of a call, as text, for the method handlers; an `IWbemContext` that
+/// is not a context buffer is an invalid parameter.
+fn context_values(pointer: Option<&MInterfacePointer>) -> WbemResult<Vec<(String, String)>> {
+    use ironwmi_pdu::{ContextValue, WbemContext};
+
+    fn text(value: &ContextValue) -> String {
+        match value {
+            ContextValue::Null => String::new(),
+            ContextValue::I1(v) => v.to_string(),
+            ContextValue::Ui1(v) => v.to_string(),
+            ContextValue::I2(v) => v.to_string(),
+            ContextValue::Ui2(v) => v.to_string(),
+            ContextValue::Bool(v) => v.to_string(),
+            ContextValue::I4(v) => v.to_string(),
+            ContextValue::Ui4(v) => v.to_string(),
+            ContextValue::R4(v) => v.to_string(),
+            ContextValue::R8(v) => v.to_string(),
+            ContextValue::Bstr(v) => v.clone(),
+            ContextValue::Array(items) => items.iter().map(text).collect::<Vec<_>>().join(","),
+        }
+    }
+    let Some(pointer) = pointer else {
+        return Ok(Vec::new());
+    };
+    let invalid = wbem(WbemStatus::WBEM_E_INVALID_PARAMETER);
+    let objref = pointer.objref().map_err(|_| invalid)?;
+    let ObjRefKind::Custom { object_data, .. } = objref.kind else {
+        return Err(invalid);
+    };
+    let context = WbemContext::decode(&object_data).map_err(|_| invalid)?;
+    Ok(context
+        .properties
+        .iter()
+        .map(|(name, value)| (name.clone(), text(value)))
+        .collect())
 }
 
 fn semisync(flags: i32) -> bool {
@@ -816,6 +855,7 @@ impl Services {
         path: &str,
         method: &str,
         input: Option<&MInterfacePointer>,
+        call_context: &[(String, String)],
     ) -> WbemResult<Option<EncodingUnit>> {
         let repository = self.context.repository();
         let (class, selectors) = if path.contains(['.', '=']) {
@@ -840,8 +880,8 @@ impl Services {
             }
             None => Instance::default(),
         };
-        let output =
-            handler(target, &input).map_err(|fault| fault.wsman_code.unwrap_or(wbem(WbemStatus::WBEM_E_FAILED)))?;
+        let output = handler(target, &input, call_context)
+            .map_err(|fault| fault.wsman_code.unwrap_or(wbem(WbemStatus::WBEM_E_FAILED)))?;
         let schema = repository
             .class(&self.namespace, &class)
             .and_then(schema_of)
@@ -2197,9 +2237,13 @@ impl Services {
                 OPNUM_EXEC_METHOD_ASYNC => {
                     let path = text(params)?;
                     let method = text(params)?;
-                    header(params)?;
+                    let _flags = params.read_i32().map_err(bad)?;
+                    let context: Option<MInterfacePointer> = params.read_value().map_err(bad)?;
                     let input: Option<MInterfacePointer> = params.read_value().map_err(bad)?;
-                    objects(self.exec_method(&path, &method, input.as_ref()))
+                    objects(
+                        context_values(context.as_ref())
+                            .and_then(|context| self.exec_method(&path, &method, input.as_ref(), &context)),
+                    )
                 }
                 _ => {
                     let language = text(params)?;
@@ -2257,7 +2301,7 @@ fn start_delivery(context: &Context, sink: ObjRef, delivery: WbemResult<Delivery
 
 /// The object resolver a sink's OBJREF names (`saResAddr`, `host[port]` over TCP).
 fn callback_resolver(sink: &ObjRef) -> Option<(String, u16)> {
-    let ironmsrpc_dcom::ObjRefKind::Standard { resolver_address, .. } = &sink.kind else {
+    let ObjRefKind::Standard { resolver_address, .. } = &sink.kind else {
         return None;
     };
     let binding = resolver_address.tcp_binding()?;

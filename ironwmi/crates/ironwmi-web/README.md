@@ -45,7 +45,9 @@ DCOM:
   `close()`. Parameters and properties are typed by the class: numbers or decimal strings (or BigInts) for
   integers, strings for date-times and references, arrays for arrays; 64-bit integers come back as strings.
   The client is `ironwmi-async`'s. `DcomConnectOptions.setClientInfo(machine, processId)` sends
-  `IWbemLoginClientID::SetClientInfo` at the login. Asynchronous calls need the server to call the client back,
+  `IWbemLoginClientID::SetClientInfo` at the login; `DcomConnectOptions.setContext({ __ProviderArchitecture: 32,
+  __RequiredArchitecture: true })` sends that `IWbemContext` with every call of the session and of the
+  namespaces it opens (booleans, 32-bit integers, other numbers, strings, and arrays of them). Asynchronous calls need the server to call the client back,
   which a page cannot accept: `startGetObject(path)`, `startMethod(path, method, parameters)`,
   `startCreateInstance(class, properties)`, `startUpdateInstance(path, properties)` and
   `startDeleteInstance(path)` are the semisynchronous stand-in, returning a `WmiDcomPendingCall` at once whose

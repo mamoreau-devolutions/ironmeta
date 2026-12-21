@@ -217,6 +217,39 @@ async fn dcom_instances(session: &WmiDcomSession) {
     assert!(session.get_object(path).await.is_err());
 }
 
+/// The `Test_Context.Read` output of `session`: its context's architecture, required flag and tags.
+async fn read_context(session: &WmiDcomSession) -> [String; 3] {
+    let output = session
+        .call_method("Test_Context".to_owned(), "Read".to_owned(), Object::new())
+        .await
+        .unwrap();
+    let properties = get(&output, "properties");
+    ["Architecture", "Required", "Tags"].map(|name| text(&properties, name).unwrap_or_default())
+}
+
+/// DCOM: `setContext` sends an `IWbemContext` with every call; a session without one sends none.
+async fn dcom_context(session: &WmiDcomSession) {
+    assert_eq!(read_context(session).await, ["", "", ""]);
+    let (url, server) = (
+        env("IRONWMI_WEB_TEST_JMUX").unwrap(),
+        env("IRONWMI_WEB_TEST_DCOM").unwrap(),
+    );
+    let mut options = DcomConnectOptions::new(url, server, format!("TEST\\{USER}"), PASSWORD.to_owned());
+    options.set_package("ntlm".to_owned());
+    let bad = Object::new();
+    Reflect::set(&bad, &"x".into(), &Object::new()).unwrap();
+    assert!(options.set_context(bad).is_err(), "an object is not a context value");
+    let context = Object::new();
+    Reflect::set(&context, &"__ProviderArchitecture".into(), &JsValue::from(32)).unwrap();
+    Reflect::set(&context, &"__RequiredArchitecture".into(), &JsValue::TRUE).unwrap();
+    let tags: Array = ["a", "b"].iter().map(|t| JsValue::from_str(t)).collect();
+    Reflect::set(&context, &"Tags".into(), &tags).unwrap();
+    options.set_context(context).unwrap();
+    let wow32 = WmiDcomSession::connect(options).await.expect("connect with a context");
+    assert_eq!(read_context(&wow32).await, ["32", "true", "a,b"]);
+    wow32.close().await.unwrap();
+}
+
 /// Polls a semisynchronous call until it is done; its value.
 async fn finish(call: WmiDcomPendingCall) -> JsValue {
     for _ in 0..50 {
@@ -469,6 +502,7 @@ async fn dcom_through_jet_jmux() {
     dcom_semisync(&session).await;
     dcom_refresher(&session).await;
     dcom_events(&session).await;
+    dcom_context(&session).await;
     assert!(session.ping().await.unwrap());
     session.close().await.unwrap();
 }

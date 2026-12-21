@@ -1114,3 +1114,60 @@ async fn class_schema_from_dcom() {
     }
     client.close().await.expect("close");
 }
+
+/// The client's `IWbemContext` reaches the method handlers that read it, as text; none once it is cleared.
+#[tokio::test]
+async fn context_reaches_methods() {
+    use ironwmi_tokio::{ContextValue, WbemContext};
+
+    let server = server().await;
+    server.repository().lock().unwrap().on_method_with_context(
+        NAMESPACE,
+        "Win32_Process",
+        "Create",
+        Box::new(|_, _, context| {
+            let value = |name: &str| context.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+            assert_eq!(value("__RequiredArchitecture").as_deref().unwrap_or("true"), "true");
+            assert_eq!(value("Tags").as_deref().unwrap_or("a,b"), "a,b");
+            Ok(vec![
+                ("ReturnValue".into(), Value::Text(context.len().to_string())),
+                (
+                    "ProcessId".into(),
+                    Value::Text(value("__ProviderArchitecture").unwrap_or_else(|| "0".into())),
+                ),
+            ])
+        }),
+    );
+    let mut client = connect(&server, NAMESPACE).await.expect("login");
+    let create = async |client: &WmiClient| {
+        let output = client
+            .call_method(
+                "Win32_Process",
+                "Create",
+                [("CommandLine", CimValue::String("x".into()))],
+            )
+            .await
+            .expect("Create")
+            .expect("output");
+        (output.get("ReturnValue").cloned(), output.get("ProcessId").cloned())
+    };
+    client.set_context(Some(
+        WbemContext::new(ironwmi_tokio::pdu::Uuid::new(1, 2, 3, [4; 8]))
+            .with("__ProviderArchitecture", ContextValue::I4(32))
+            .with("__RequiredArchitecture", ContextValue::Bool(true))
+            .with(
+                "Tags",
+                ContextValue::Array(vec![ContextValue::Bstr("a".into()), ContextValue::Bstr("b".into())]),
+            ),
+    ));
+    assert_eq!(
+        create(&client).await,
+        (Some(CimValue::Uint32(3)), Some(CimValue::Uint32(32)))
+    );
+    client.set_context(None);
+    assert_eq!(
+        create(&client).await,
+        (Some(CimValue::Uint32(0)), Some(CimValue::Uint32(0)))
+    );
+    client.close().await.expect("close");
+}

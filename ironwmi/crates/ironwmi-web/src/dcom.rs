@@ -16,6 +16,7 @@ use ironwmi_async::ironmsrpc_async::connector::{
 use ironwmi_async::ironmsrpc_async::jmux;
 use ironwmi_async::ironmsrpc_async::pdu::AuthLevel;
 use ironwmi_async::pdu::flags;
+use ironwmi_async::pdu::{ContextValue, WbemContext};
 use ironwmi_async::wmio::{CimValue, ClassType, InstanceType};
 use ironwmi_async::{EventSubscription, Refresher};
 
@@ -95,6 +96,8 @@ pub struct DcomConnectOptions {
     spn: Option<String>,
     auth_level: u8,
     client_info: Option<(String, i32)>,
+    /// The `IWbemContext` properties of every call, when any.
+    context: Vec<(String, ContextValue)>,
 }
 
 #[wasm_bindgen]
@@ -115,6 +118,7 @@ impl DcomConnectOptions {
             spn: None,
             auth_level: AuthLevel::PKT_PRIVACY.0,
             client_info: None,
+            context: Vec::new(),
         }
     }
 
@@ -123,6 +127,31 @@ impl DcomConnectOptions {
     #[wasm_bindgen(js_name = setClientInfo)]
     pub fn set_client_info(&mut self, machine: String, process_id: i32) {
         self.client_info = Some((machine, process_id));
+    }
+
+    /// The `IWbemContext` sent with every call of the session and of the namespaces it opens: an object of
+    /// property names to values (`{ __ProviderArchitecture: 32, __RequiredArchitecture: true }` for the
+    /// 32-bit registry view). Booleans are `VT_BOOL`, integers that fit in 32 bits `VT_I4`, other numbers
+    /// `VT_R8`, strings `VT_BSTR`, and non-empty arrays of one of those `VT_ARRAY`.
+    #[wasm_bindgen(js_name = setContext)]
+    pub fn set_context(&mut self, properties: Object) -> Result<(), JsValue> {
+        let mut context = Vec::new();
+        for entry in Object::entries(&properties).iter() {
+            let entry = Array::from(&entry);
+            let name = entry
+                .get(0)
+                .as_string()
+                .ok_or_else(|| error("a context property name"))?;
+            let value = context_value(&entry.get(1), true).map_err(|e| {
+                error(format!(
+                    "context property {name}: {}",
+                    e.as_string().unwrap_or_default()
+                ))
+            })?;
+            context.push((name, value));
+        }
+        self.context = context;
+        Ok(())
     }
 
     /// `negotiate` (the default), `kerberos` or `ntlm`.
@@ -215,7 +244,13 @@ impl WmiDcomSession {
         if let Some((machine, process_id)) = &options.client_info {
             login = login.with_client_info(machine.clone(), *process_id);
         }
-        let client = WmiClient::connect_with(dcom, login).await.map_err(error)?;
+        let mut client = WmiClient::connect_with(dcom, login).await.map_err(error)?;
+        if !options.context.is_empty() {
+            client.set_context(Some(WbemContext {
+                guid: random_guid()?,
+                properties: options.context.clone(),
+            }));
+        }
         Ok(Self::new(client))
     }
 
@@ -712,6 +747,50 @@ impl WmiDcomRefresher {
 }
 
 /// The class name of an object path (`\\server\root\cimv2:Win32_Service.Name="WinRM"` → `Win32_Service`).
+/// A JavaScript value as an `IWbemContext` property value (`array`: whether an array is allowed here).
+fn context_value(value: &JsValue, array: bool) -> Result<ContextValue, JsValue> {
+    if let Some(flag) = value.as_bool() {
+        return Ok(ContextValue::Bool(flag));
+    }
+    if let Some(number) = value.as_f64() {
+        return Ok(
+            if number.fract() == 0.0 && number >= f64::from(i32::MIN) && number <= f64::from(i32::MAX) {
+                #[expect(clippy::cast_possible_truncation, reason = "an integer checked to fit in 32 bits")]
+                ContextValue::I4(number as i32)
+            } else {
+                ContextValue::R8(number)
+            },
+        );
+    }
+    if let Some(text) = value.as_string() {
+        return Ok(ContextValue::Bstr(text));
+    }
+    if array && Array::is_array(value) {
+        let items = Array::from(value)
+            .iter()
+            .map(|item| context_value(&item, false))
+            .collect::<Result<Vec<_>, _>>()?;
+        if items.is_empty() {
+            return Err(error("an empty array"));
+        }
+        return Ok(ContextValue::Array(items));
+    }
+    Err(error("not a boolean, number, string or array of them"))
+}
+
+/// A random GUID for a context buffer.
+fn random_guid() -> Result<ironwmi_async::pdu::Uuid, JsValue> {
+    let mut bytes = [0u8; 16];
+    getrandom3::fill(&mut bytes).map_err(|e| error(format!("no random source: {e}")))?;
+    let [a0, a1, a2, a3, b0, b1, c0, c1, d @ ..] = bytes;
+    Ok(ironwmi_async::pdu::Uuid::new(
+        u32::from_le_bytes([a0, a1, a2, a3]),
+        u16::from_le_bytes([b0, b1]),
+        u16::from_le_bytes([c0, c1]),
+        d,
+    ))
+}
+
 fn class_of(path: &str) -> &str {
     let path = path.rsplit_once(':').map_or(path, |(_, rest)| rest);
     path.split(['.', '=']).next().unwrap_or(path)

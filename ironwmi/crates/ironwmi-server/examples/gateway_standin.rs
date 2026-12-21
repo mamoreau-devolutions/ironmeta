@@ -10,7 +10,8 @@
 //! Both servers know the user `alice` (`s3cret!`, NTLM) and hold the same `root\cimv2`: `Win32_Process`
 //! (subclass of `CIM_Process`, with `GetOwner` and the static `Create`, which raises an
 //! `__InstanceCreationEvent` of the process named by its `CommandLine`), two processes, services and their
-//! `Win32_DependentService` associations. The JMUX stand-in sends every channel to the host `dcomtest` to the
+//! `Win32_DependentService` associations, and `Test_Context.Read`, whose output parameters are the
+//! `__ProviderArchitecture`, `__RequiredArchitecture` and `Tags` of the call's context (empty without one). The JMUX stand-in sends every channel to the host `dcomtest` to the
 //! DCOM server.
 
 #![allow(clippy::unwrap_used, clippy::print_stdout)]
@@ -49,6 +50,15 @@ const WIN32_PROCESS: &str = r#"<CLASS NAME="Win32_Process" SUPERCLASS="CIM_Proce
 </METHOD>
 </CLASS>"#;
 
+const TEST_CONTEXT: &str = r#"<CLASS NAME="Test_Context">
+<METHOD NAME="Read" TYPE="uint32">
+<QUALIFIER NAME="Static" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER>
+<PARAMETER NAME="Architecture" TYPE="string"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+<PARAMETER NAME="Required" TYPE="string"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+<PARAMETER NAME="Tags" TYPE="string"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+</METHOD>
+</CLASS>"#;
+
 const WIN32_SERVICE: &str = r#"<CLASS NAME="Win32_Service">
 <PROPERTY NAME="Name" TYPE="string"><QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PROPERTY>
 <PROPERTY NAME="State" TYPE="string"></PROPERTY>
@@ -57,7 +67,7 @@ const WIN32_SERVICE: &str = r#"<CLASS NAME="Win32_Service">
 /// The repository; `Create` sends its creation events to `events`.
 fn repository(events: mpsc::UnboundedSender<Instance>) -> Repository {
     let mut repository = Repository::new();
-    for class in [CIM_PROCESS, WIN32_PROCESS, WIN32_SERVICE] {
+    for class in [CIM_PROCESS, WIN32_PROCESS, WIN32_SERVICE, TEST_CONTEXT] {
         repository.add_class(NAMESPACE, class).unwrap();
     }
     for (name, id) in [("System", 4u32), ("cmd.exe", 100)] {
@@ -99,6 +109,23 @@ fn repository(events: mpsc::UnboundedSender<Instance>) -> Repository {
             Ok(vec![
                 ("ReturnValue".into(), Value::Text("0".into())),
                 ("ProcessId".into(), Value::Text("4242".into())),
+            ])
+        }),
+    );
+    repository.on_method_with_context(
+        NAMESPACE,
+        "Test_Context",
+        "Read",
+        Box::new(|_, _, context| {
+            let value = |name: &str| {
+                let value = context.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+                Value::Text(value.unwrap_or_default())
+            };
+            Ok(vec![
+                ("ReturnValue".into(), Value::Text("0".into())),
+                ("Architecture".into(), value("__ProviderArchitecture")),
+                ("Required".into(), value("__RequiredArchitecture")),
+                ("Tags".into(), value("Tags")),
             ])
         }),
     );

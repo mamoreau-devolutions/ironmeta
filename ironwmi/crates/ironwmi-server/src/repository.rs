@@ -10,6 +10,16 @@ use ironwmi_wsman::{Fault, Instance, Value};
 pub type MethodHandler =
     Box<dyn Fn(Option<&Instance>, &Instance) -> Result<Vec<(String, Value)>, Fault> + Send + Sync + 'static>;
 
+/// A method implementation that also receives the context of the call: over DCOM the properties of its
+/// `IWbemContext`, as text (`__ProviderArchitecture` → `32`, a boolean `true` or `false`, an array its items
+/// joined by commas); empty over WinRM and when the call has none.
+pub type ContextMethodHandler = Box<
+    dyn Fn(Option<&Instance>, &Instance, &[(String, String)]) -> Result<Vec<(String, Value)>, Fault>
+        + Send
+        + Sync
+        + 'static,
+>;
+
 /// Instances by namespace and class, the key properties of classes and the method handlers.
 #[derive(Default)]
 pub struct Repository {
@@ -18,7 +28,7 @@ pub struct Repository {
     /// Key property names by `namespace:class` (lower case).
     keys: HashMap<String, Vec<String>>,
     /// Handlers by `namespace:class.method` (lower case).
-    methods: HashMap<String, MethodHandler>,
+    methods: HashMap<String, ContextMethodHandler>,
     /// CIM-XML class definitions (`<CLASS>` elements) by `namespace:class` (lower case).
     classes: HashMap<String, String>,
     /// Pending events by namespace, delivered to the subscriptions whose query selects their class.
@@ -243,13 +253,30 @@ impl Repository {
 
     /// Implements `method` of `class`.
     pub fn on_method(&mut self, namespace: &str, class: &str, method: &str, handler: MethodHandler) {
+        self.on_method_with_context(
+            namespace,
+            class,
+            method,
+            Box::new(move |target, input, _| handler(target, input)),
+        );
+    }
+
+    /// Implements `method` of `class` with a handler that reads the context of the call (how a provider
+    /// honors `__ProviderArchitecture`, say).
+    pub fn on_method_with_context(
+        &mut self,
+        namespace: &str,
+        class: &str,
+        method: &str,
+        handler: ContextMethodHandler,
+    ) {
         self.methods.insert(
             format!("{}.{}", class_key(namespace, class), method.to_ascii_lowercase()),
             handler,
         );
     }
 
-    pub(crate) fn method(&self, namespace: &str, class: &str, method: &str) -> Option<&MethodHandler> {
+    pub(crate) fn method(&self, namespace: &str, class: &str, method: &str) -> Option<&ContextMethodHandler> {
         self.methods.get(&format!(
             "{}.{}",
             class_key(namespace, class),

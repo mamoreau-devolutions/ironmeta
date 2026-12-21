@@ -645,7 +645,8 @@ impl Responder {
                 .ok_or_else(|| not_found(&class))?;
             Some(target)
         };
-        let output = handler(target, &input)?;
+        // WinRM requests carry no IWbemContext.
+        let output = handler(target, &input, &[])?;
         let output: Vec<(&str, Value)> = output.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
         Ok(properties_xml(
             &format!("{method}_OUTPUT"),
