@@ -6,12 +6,12 @@ is updated once for all of them, and the same patterns apply everywhere.
 
 | Project | Protocol |
 | --- | --- |
-| [ironsql](ironsql) | [MS-TDS], SQL Server's Tabular Data Stream: client, connection pooling, test server |
-| [ironsmb](ironsmb) | [MS-SMB2], SMB 2.0.2 to 3.1.1: client, signing and encryption, DFS, test server |
-| [ironldap](ironldap) | LDAPv3 ([RFC 4511]) with the Active Directory extensions ([MS-ADTS]) (skeleton) |
-| [ironmsrpc](ironmsrpc) | MS-RPC: DCE/RPC ([C706]) with the Microsoft extensions ([MS-RPCE]) (skeleton) |
-| [ironwmi](ironwmi) | WMI remoting: [MS-WMI] over DCOM and CIM over WinRM (skeleton) |
-| [ironssh](ironssh) | SSH-2 ([RFC 4251] to RFC 4254) (skeleton) |
+| [ironsql](ironsql) | [MS-TDS], SQL Server's Tabular Data Stream: client, connection pooling, test server, proxy, web client |
+| [ironsmb](ironsmb) | [MS-SMB2], SMB 2.0.2 to 3.1.1: client, signing and encryption, DFS, test server, proxy, web client |
+| [ironldap](ironldap) | LDAPv3 ([RFC 4511]) with the Active Directory extensions ([MS-ADTS]): client, test server, proxy, web client |
+| [ironmsrpc](ironmsrpc) | MS-RPC: DCE/RPC ([C706]) with the Microsoft extensions ([MS-RPCE]) and DCOM: client, interface crates, test server, proxy, web client |
+| [ironwmi](ironwmi) | WMI remoting: [MS-WMI] over DCOM and CIM over WinRM: client, test server, proxy, web client |
+| [ironssh](ironssh) | SSH-2 ([RFC 4251] to RFC 4254): client, SFTP, test server, proxy, web client |
 | [ironposh](ironposh) | PowerShell remoting ([MS-PSRP] over WinRM) (git submodule, see below) |
 | [sspi-rs](sspi-rs) | Windows authentication: NTLM, Kerberos, Negotiate, smart cards, LAPS (git submodule, see below) |
 | [ironrdp](ironrdp) | [IronRDP], the Remote Desktop Protocol: client, server, codecs, web client (git submodule, see below) |
