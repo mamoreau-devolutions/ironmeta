@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ironmsrpc_core::Uuid;
-use ironmsrpc_dcom::{DualStringArray, IID_IUNKNOWN, ObjRef, ObjRefKind, OrpcResponse, hresult, orpc_request};
+use ironmsrpc_dcom::{
+    DualStringArray, IID_IUNKNOWN, MInterfacePointer, ObjRef, ObjRefKind, OrpcResponse, hresult, orpc_request,
+};
 use ironmsrpc_ndr::{NdrDecoder, NdrEncoder};
 use ironmsrpc_pdu::status;
 use ironmsrpc_server::dcom::{ComClass, ComObject, DcomServer, REGDB_E_CLASSNOTREG};
@@ -124,4 +126,155 @@ async fn dcom_against_the_test_server() {
     })
     .await
     .expect("the OID leaves the ping set");
+}
+
+const CLSID_LOGIN: Uuid = Uuid::new(0x1061_0001, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_ILOGIN: Uuid = Uuid::new(0x1061_0002, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+/// An interface only exported objects implement: no class lists it.
+const IID_ICOUNTER: Uuid = Uuid::new(0x1061_0003, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+const OPNUM_LOGIN: u16 = 3;
+const OPNUM_NEXT: u16 = 3;
+/// `E_ACCESSDENIED`.
+const E_ACCESSDENIED: u32 = 0x8007_0005;
+
+/// Like `IWbemLevel1Login`: logging in returns a new object.
+struct Login(std::sync::Weak<DcomServer>);
+
+/// The object a login returns: a counter that also adds, so that `QueryInterface` finds an interface of the
+/// object rather than of a class.
+struct Counter(std::sync::atomic::AtomicU32);
+
+impl ComObject for Login {
+    fn call(
+        &self,
+        _call: &CallInfo<'_>,
+        iid: Uuid,
+        opnum: u16,
+        params: &mut NdrDecoder<'_>,
+        results: &mut NdrEncoder,
+    ) -> Result<(), u32> {
+        if (iid, opnum) != (IID_ILOGIN, OPNUM_LOGIN) {
+            return Err(status::NCA_S_OP_RNG_ERROR);
+        }
+        let start: u32 = params.read_value().map_err(|_| status::RPC_X_BAD_STUB_DATA)?;
+        let bad = |_| status::RPC_X_BAD_STUB_DATA;
+        if start == 0 {
+            results.write_value(&None::<MInterfacePointer>).map_err(bad)?;
+            return results.write_value(&E_ACCESSDENIED).map_err(bad);
+        }
+        let server = self.0.upgrade().ok_or(status::RPC_X_BAD_STUB_DATA)?;
+        let counter = Arc::new(Counter(std::sync::atomic::AtomicU32::new(start)));
+        let objref = server
+            .export(counter, vec![IID_ICOUNTER, IID_IADDER], IID_ICOUNTER)
+            .expect("ICounter is listed");
+        results
+            .write_value(&Some(MInterfacePointer::from_objref(&objref)))
+            .map_err(bad)?;
+        results.write_value(&0u32).map_err(bad)
+    }
+}
+
+impl ComObject for Counter {
+    fn call(
+        &self,
+        call: &CallInfo<'_>,
+        iid: Uuid,
+        opnum: u16,
+        params: &mut NdrDecoder<'_>,
+        results: &mut NdrEncoder,
+    ) -> Result<(), u32> {
+        match (iid, opnum) {
+            (IID_ICOUNTER, OPNUM_NEXT) => {
+                let value = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                results.write_value(&value).map_err(|_| status::RPC_X_BAD_STUB_DATA)?;
+                results.write_value(&0u32).map_err(|_| status::RPC_X_BAD_STUB_DATA)
+            }
+            (IID_IADDER, _) => Adder.call(call, iid, opnum, params, results),
+            _ => Err(status::NCA_S_OP_RNG_ERROR),
+        }
+    }
+}
+
+fn login_stub(start: u32) -> Vec<u8> {
+    orpc_request(&orpc_this(), |e| e.write_value(&start)).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn objects_that_return_objects() {
+    // Only exported counters implement ICounter and IAdder here: the server must be told, to bind them.
+    let server = DcomServer::new_cyclic(vec![IID_ICOUNTER, IID_IADDER], |server| {
+        let server = std::sync::Weak::clone(server);
+        vec![ComClass::new(CLSID_LOGIN, vec![IID_ILOGIN], move || {
+            Arc::new(Login(std::sync::Weak::clone(&server)))
+        })]
+    });
+    let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
+    let (address, _task) = Server::new(Services::new(server.services()), config)
+        .spawn_local()
+        .await
+        .unwrap();
+    server.set_endpoint("testserver", address.port());
+    let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
+    credentials.package = AuthPackage::Ntlm;
+    let dcom = DcomClient::new("127.0.0.1", credentials)
+        .with_spn("host/testserver")
+        .with_resolver_port(address.port());
+
+    let login = dcom.activate(CLSID_LOGIN, IID_ILOGIN).await.expect("activation");
+    let mut counters = Vec::new();
+    for start in [10, 100] {
+        let stub = login.call(OPNUM_LOGIN, &login_stub(start)).await.unwrap();
+        let mut response = OrpcResponse::decode(&stub).unwrap();
+        let pointer: Option<MInterfacePointer> = response.decoder.read_value().unwrap();
+        let hresult: u32 = response.decoder.read_value().unwrap();
+        assert_eq!(hresult, 0);
+        let counter = login
+            .unmarshal(&pointer.unwrap().objref().unwrap())
+            .await
+            .expect("the new object");
+        assert_eq!(counter.iid(), IID_ICOUNTER);
+        assert_ne!(counter.oid(), login.oid());
+        counters.push(counter);
+    }
+    assert_eq!(server.stats().exports, 2);
+    assert_eq!(server.live_objects(), 3);
+
+    // Each object has its own state.
+    let next = |stub: Vec<u8>| {
+        let mut response = OrpcResponse::decode(&stub).unwrap();
+        let value: u32 = response.decoder.read_value().unwrap();
+        assert_eq!(response.decoder.read_value::<u32>().unwrap(), 0);
+        value
+    };
+    let no_params = orpc_request(&orpc_this(), |_| Ok(())).unwrap();
+    assert_eq!(next(counters[0].call(OPNUM_NEXT, &no_params).await.unwrap()), 10);
+    assert_eq!(next(counters[0].call(OPNUM_NEXT, &no_params).await.unwrap()), 11);
+    assert_eq!(next(counters[1].call(OPNUM_NEXT, &no_params).await.unwrap()), 100);
+
+    // QueryInterface follows the interfaces of the exported object, not of a class.
+    let adder = counters[0]
+        .query_interface(IID_IADDER)
+        .await
+        .expect("IAdder of the counter");
+    assert_eq!(add(&adder.call(OPNUM_ADD, &add_stub(2, 3)).await.unwrap()), 5);
+    match counters[0].query_interface(IID_ILOGIN).await {
+        Err(Error::Status { status, .. }) => assert_eq!(status, hresult::E_NOINTERFACE),
+        other => panic!("QueryInterface of the login's interface: {other:?}"),
+    }
+
+    // A refused login returns a null pointer and the HRESULT.
+    let stub = login.call(OPNUM_LOGIN, &login_stub(0)).await.unwrap();
+    let mut response = OrpcResponse::decode(&stub).unwrap();
+    let pointer: Option<MInterfacePointer> = response.decoder.read_value().unwrap();
+    assert!(pointer.is_none());
+    assert_eq!(response.decoder.read_value::<u32>().unwrap(), E_ACCESSDENIED);
+
+    adder.release().await.unwrap();
+    for counter in counters {
+        counter.release().await.unwrap();
+    }
+    assert_eq!(server.live_objects(), 1);
+    login.release().await.unwrap();
+    assert_eq!(server.live_objects(), 0);
 }

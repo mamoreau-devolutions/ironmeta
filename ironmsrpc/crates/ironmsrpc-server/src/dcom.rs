@@ -7,10 +7,15 @@
 //! ([`DcomServer::set_endpoint`]) as the exporter's binding. Objects live until their last reference is released;
 //! the pings are recorded but nothing is collected.
 //!
+//! An object can return new objects, as `IWbemLevel1Login::NTLMLogin` returns an `IWbemServices`: it calls
+//! [`DcomServer::export`] and writes the [`ObjRef`] as an `MInterfacePointer` out-parameter. Objects reach the
+//! server through the [`Weak`] that [`DcomServer::new_cyclic`] hands to the code building the classes, and the
+//! interfaces only exported objects implement are declared there too, so that clients can bind to them.
+//!
 //! [MS-DCOM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dcom/
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use ironmsrpc_core::Uuid;
 use ironmsrpc_dcom::activation::{
@@ -106,8 +111,15 @@ struct InterfacePointer {
 }
 
 struct Object {
-    clsid: Uuid,
+    /// The interfaces it implements, `IUnknown` implied.
+    iids: Vec<Uuid>,
     object: Arc<dyn ComObject>,
+}
+
+impl Object {
+    fn implements(&self, iid: Uuid) -> bool {
+        iid == IID_IUNKNOWN || self.iids.contains(&iid)
+    }
 }
 
 /// What the server holds, and what tests look at.
@@ -154,6 +166,8 @@ impl State {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DcomStats {
     pub activations: usize,
+    /// Objects exported with [`DcomServer::export`].
+    pub exports: usize,
     pub simple_pings: usize,
     pub complex_pings: usize,
     pub destroyed: usize,
@@ -162,6 +176,8 @@ pub struct DcomStats {
 /// The DCOM side of a test server: an object resolver and one object exporter.
 pub struct DcomServer {
     classes: Vec<ComClass>,
+    /// Interfaces of exported objects that no class lists.
+    interfaces: Vec<Uuid>,
     oxid: u64,
     ipid_rem_unknown: Uuid,
     bindings: Mutex<DualStringArray>,
@@ -179,12 +195,51 @@ impl core::fmt::Debug for DcomServer {
 
 impl DcomServer {
     pub fn new(classes: Vec<ComClass>) -> Arc<Self> {
-        Arc::new(Self {
-            classes,
+        Self::with_interfaces(classes, Vec::new())
+    }
+
+    /// A server whose objects also export objects of the `interfaces` no class lists (the services of
+    /// [`services`](Self::services) include them).
+    pub fn with_interfaces(classes: Vec<ComClass>, interfaces: Vec<Uuid>) -> Arc<Self> {
+        Self::new_cyclic(interfaces, |_| classes)
+    }
+
+    /// A server whose classes are built with a [`Weak`] reference to it, for objects that
+    /// [`export`](Self::export) others: the factories capture it, and the objects they make upgrade it when called.
+    pub fn new_cyclic(interfaces: Vec<Uuid>, classes: impl FnOnce(&Weak<Self>) -> Vec<ComClass>) -> Arc<Self> {
+        Arc::new_cyclic(|server| Self {
+            classes: classes(server),
+            interfaces,
             oxid: 0x0E0E_0000_0000_0001,
             ipid_rem_unknown: Uuid::new(0x1D1D_0000, 0xFFFF, 0, [0; 8]),
             bindings: Mutex::new(DualStringArray::default()),
             state: Mutex::default(),
+        })
+    }
+
+    /// Registers `object`, implementing `iids` (`IUnknown` implied), as a new object of this exporter and returns
+    /// the standard OBJREF of its interface `iid`, with the public references Windows gives, to send as an
+    /// `MInterfacePointer` (`MInterfacePointer::from_objref`). Clients then call, query and release it like an
+    /// activated object. `E_NOINTERFACE` if `iid` is not among `iids`.
+    ///
+    /// Call it from [`ComObject::call`]: the server holds no lock while an object runs.
+    pub fn export(&self, object: Arc<dyn ComObject>, iids: Vec<Uuid>, iid: Uuid) -> Result<ObjRef, u32> {
+        let object = Object { iids, object };
+        if !object.implements(iid) {
+            return Err(hresult::E_NOINTERFACE);
+        }
+        let mut state = self.state();
+        state.stats.exports += 1;
+        let oid = state.next();
+        state.objects.insert(oid, object);
+        let ipid = state.new_ipid(oid, iid);
+        drop(state);
+        Ok(ObjRef {
+            iid,
+            kind: ObjRefKind::Standard {
+                std: std_objref(self.oxid, oid, ipid, PUBLIC_REFS),
+                resolver_address: DualStringArray::default(),
+            },
         })
     }
 
@@ -219,7 +274,7 @@ impl DcomServer {
     }
 
     /// The services to add to the server: the resolver's, `IRemUnknown` and `IRemUnknown2`, and one per
-    /// interface of the registered classes.
+    /// interface of the registered classes and of the `interfaces` given at construction.
     pub fn services(self: &Arc<Self>) -> Vec<Arc<dyn Service>> {
         let mut services: Vec<Arc<dyn Service>> = vec![
             Arc::new(Part(Arc::clone(self), Role::Activator)),
@@ -227,7 +282,12 @@ impl DcomServer {
             Arc::new(Part(Arc::clone(self), Role::RemUnknown(IREM_UNKNOWN))),
             Arc::new(Part(Arc::clone(self), Role::RemUnknown(IREM_UNKNOWN2))),
         ];
-        let iids: BTreeSet<Uuid> = self.classes.iter().flat_map(|c| c.iids.iter().copied()).collect();
+        let iids: BTreeSet<Uuid> = self
+            .classes
+            .iter()
+            .flat_map(|c| c.iids.iter().copied())
+            .chain(self.interfaces.iter().copied())
+            .collect();
         for iid in iids {
             services.push(Arc::new(Part(Arc::clone(self), Role::Object(iid))));
         }
@@ -249,7 +309,7 @@ impl DcomServer {
         state.objects.insert(
             oid,
             Object {
-                clsid: class.clsid,
+                iids: class.iids.clone(),
                 object: (class.create)(),
             },
         );
@@ -362,11 +422,11 @@ impl DcomServer {
                     drop(state);
                     return rem_query_interface_response_stub(&[], RPC_E_INVALID_OBJECT).map_err(bad);
                 };
-                let clsid = state.objects.get(&pointer.oid).map(|o| o.clsid);
-                let class = self.classes.iter().find(|c| Some(c.clsid) == clsid);
+                let iids = state.objects.get(&pointer.oid).map(|o| o.iids.clone());
+                let implements = |iid| iid == IID_IUNKNOWN || iids.as_ref().is_some_and(|i| i.contains(&iid));
                 let mut results = Vec::with_capacity(request.iids.len());
                 for &iid in &request.iids {
-                    if class.is_some_and(|c| c.implements(iid)) {
+                    if implements(iid) {
                         let ipid = state.new_ipid(pointer.oid, iid);
                         if let Some(p) = state.ipids.get_mut(&ipid) {
                             p.refs = request.refs;
