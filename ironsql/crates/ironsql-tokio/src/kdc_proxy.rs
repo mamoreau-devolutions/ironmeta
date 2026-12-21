@@ -103,23 +103,49 @@ pub(crate) struct Post {
 
 impl Post {
     pub(crate) async fn send(self) -> io::Result<Vec<u8>> {
-        let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
-        tcp.set_nodelay(true)?;
-        let host = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        let mut request = format!(
-            "POST {} HTTP/1.1\r\nHost: {host}:{}\r\nContent-Type: application/kerberos\r\nContent-Length: {}\r\n\
-             User-Agent: ironsql\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-            self.target,
+        let headers = [("Content-Type", "application/kerberos")];
+        http_request(
+            "POST",
+            &self.host,
             self.port,
-            self.body.len()
+            &self.target,
+            &headers,
+            &self.body,
+            self.tls.as_ref(),
         )
-        .into_bytes();
-        request.extend_from_slice(&self.body);
-        match &self.tls {
+        .await
+    }
+}
+
+/// An HTTP/1.1 request (`Connection: close`), over TLS when `tls` is given: the body of a `200` response.
+pub(crate) async fn http_request(
+    method: &str,
+    host: &str,
+    port: u16,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    tls: Option<&TlsOptions>,
+) -> io::Result<Vec<u8>> {
+    {
+        let tcp = TcpStream::connect((host, port)).await?;
+        tcp.set_nodelay(true)?;
+        let host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        let mut head = format!("{method} {target} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str(&format!(
+            "Content-Length: {}\r\nUser-Agent: ironsql\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            body.len()
+        ));
+        let mut request = head.into_bytes();
+        request.extend_from_slice(body);
+        match tls {
             Some(options) => {
                 let mut tls = ironsql_tls::connect(tcp, options, false).await?;
                 exchange(&mut tls, &request).await

@@ -2394,3 +2394,82 @@ async fn entra_authentication_methods() {
         Config::from_connection_string("Server=x;Authentication=ActiveDirectoryPassword;Access Token=eyJ").is_err()
     );
 }
+
+/// `ActiveDirectoryServicePrincipal` with the built-in client credentials flow: the client POSTs
+/// `grant_type=client_credentials` with its id, secret and the `<resource>/.default` scope to the authority's v2.0
+/// token endpoint (a mock STS here), then logs in with the token.
+#[tokio::test]
+async fn entra_client_credentials_flow() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let sts = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sts_port = sts.local_addr().unwrap().port();
+    let request = tokio::spawn(async move {
+        let (mut stream, _) = sts.accept().await.unwrap();
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            data.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&data).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                if body.len() >= len {
+                    break;
+                }
+            }
+        }
+        let body = r#"{"token_type":"Bearer","expires_in":3599,"access_token":"eyJ.client.credentials"}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        String::from_utf8(data).unwrap()
+    });
+
+    let tokens = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&tokens);
+    let handler = numbers().login(move |request| match &request.credentials {
+        LoginCredentials::AccessToken(token) => {
+            log.lock().unwrap().push(token.clone());
+            LoginDecision::Accept
+        }
+        _ => LoginDecision::Reject(message_with(18456, 14, "token required")),
+    });
+    let server = start_with(handler, |config| {
+        config.acceptor.fed_auth_info.sts_url = Some(format!("http://127.0.0.1:{sts_port}/contoso/"));
+    })
+    .await;
+    let config = Config::from_connection_string(&format!(
+        "Server={};Authentication=ActiveDirectoryServicePrincipal;User ID=app-id;Password=s3cret&x;Encrypt=true;\
+         TrustServerCertificate=true",
+        server.server()
+    ))
+    .unwrap();
+    let authenticator = ironsql_tokio::EntraAuthenticator::new(ironsql_tokio::BuiltinTokenProvider::default());
+    let mut client = Client::connect_with_entra(config, &authenticator).await.unwrap();
+    assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
+    assert_eq!(*tokens.lock().unwrap(), ["eyJ.client.credentials"]);
+
+    let request = request.await.unwrap();
+    assert!(
+        request.starts_with("POST /contoso/oauth2/v2.0/token HTTP/1.1\r\n"),
+        "{request}"
+    );
+    assert!(
+        request.contains("Content-Type: application/x-www-form-urlencoded\r\n"),
+        "{request}"
+    );
+    let body = request.split_once("\r\n\r\n").unwrap().1;
+    assert_eq!(
+        body,
+        "grant_type=client_credentials&client_id=app-id&client_secret=s3cret%26x&\
+         scope=https%3A%2F%2Fdatabase.example.com%2F.default"
+    );
+}

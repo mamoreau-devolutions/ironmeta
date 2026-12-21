@@ -23,8 +23,10 @@ integrated `0x02`, the rest `0x03`); the server answers with its authority and r
 secret, a user-assigned identity's client id). `EntraAuthenticator` caches tokens across connections and acquires a
 new one within 10 minutes of expiry (`with_refresh_margin`).
 
-Not built in yet: the token acquisition itself (OAuth 2.0 client credentials, password, managed identity, workload
-identity, device code); a provider does it. `ActiveDirectoryIntegrated` and `ActiveDirectoryInteractive` need the
+Feature `entra-flows` adds `BuiltinTokenProvider`, which acquires tokens itself over the client's HTTP/1.1 client:
+`ActiveDirectoryServicePrincipal` with a secret (client credentials grant to `{authority}/oauth2/v2.0/token`, scope
+`<resource>/.default`). Not built in yet: certificate assertions, password, managed identity, workload identity and
+device code; a provider does those. `ActiveDirectoryIntegrated` and `ActiveDirectoryInteractive` need the
 Windows identity or a browser, which a provider has to bring. Sessions with Entra credentials are not recovered
 automatically. None of this was tested against Microsoft Entra ID or Azure SQL: the tests use the test server's
 FEDAUTHINFO, with the byte values checked against SqlClient's `TdsEnums`.

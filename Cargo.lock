@@ -1955,6 +1955,7 @@ dependencies = [
  "ironsql-tls",
  "libc",
  "picky",
+ "serde_json",
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
