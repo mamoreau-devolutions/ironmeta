@@ -29,3 +29,6 @@ The interface crates' stubs (`ironmsrpc-srvs`, `ironmsrpc-samr`, ...) are plain 
 and decode a response, so they work with this client through `AsyncRpcClient::call`.
 
 [Devolutions Gateway]: https://github.com/Devolutions/devolutions-gateway
+
+`examples/gateway_standin.rs` runs the test server behind the same stand-ins for clients in other processes,
+such as ironmsrpc-web's tests in Node.js, and prints where they listen.

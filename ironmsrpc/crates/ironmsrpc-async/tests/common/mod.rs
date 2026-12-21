@@ -17,6 +17,8 @@ use tokio::io::{
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
+pub(crate) mod jmux_server;
+
 /// A Tokio stream as a `futures` stream.
 pub(crate) struct Compat<S>(pub(crate) S);
 
@@ -260,7 +262,7 @@ impl futures_util::io::AsyncWrite for WsClient {
 /// What the stand-in saw.
 #[derive(Debug, Default)]
 pub(crate) struct GatewayStats {
-    /// Upgrades on `/jet/fwd/tcp/{id}` with a token.
+    /// Upgrades on `/jet/fwd/tcp/{id}` (or `/jet/jmux`) with a token.
     pub(crate) sessions: AtomicUsize,
     /// Binary messages towards the target.
     pub(crate) messages_in: AtomicUsize,
@@ -296,7 +298,7 @@ async fn serve(stream: TcpStream, target: std::net::SocketAddr, chunk: usize, st
     let head = read_head(&mut reader).await?;
     let request = head.first().cloned().unwrap_or_default();
     let path = request.split_whitespace().nth(1).unwrap_or_default();
-    let authorized = path.starts_with("/jet/fwd/tcp/") && path.contains("?token=");
+    let authorized = (path.starts_with("/jet/fwd/tcp/") || path.starts_with("/jet/jmux")) && path.contains("?token=");
     let key = header(&head, "Sec-WebSocket-Key").map(accept_key);
     let (true, Some(accept)) = (authorized, key) else {
         writer

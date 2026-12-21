@@ -25,3 +25,20 @@ getrandom WebAssembly backends sspi and picky need are enabled here, not in the 
 same client through a `/jet/fwd/tcp` stand-in is in `ironmsrpc-async/tests/client.rs`.
 
 [Devolutions Gateway]: https://github.com/Devolutions/devolutions-gateway
+
+## Tests in Node.js
+
+`tests/node.rs` runs the WebAssembly build in Node.js, whose `WebSocket` and `fetch` stand in for the browser's,
+against the test server behind ironmsrpc-async's stand-ins for `/jet/fwd/tcp` and `/jet/jmux`: an NTLM bind and
+calls over `/jet/fwd/tcp`, then the endpoint mapper, the port it names and RPC over HTTP over one JMUX WebSocket.
+Start the stand-ins, export the `IRONMSRPC_WEB_TEST_*` lines they print, and run the tests with
+`wasm-bindgen-test-runner` (the same version as the `wasm-bindgen` crate in `Cargo.lock`):
+
+```sh
+cargo run -p ironmsrpc-async --example gateway_standin > standin.env &
+set -a; . ./standin.env; set +a
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+    cargo test -p ironmsrpc-web --target wasm32-unknown-unknown
+```
+
+Without the variables the tests return at once.
