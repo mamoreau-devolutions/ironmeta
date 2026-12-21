@@ -211,7 +211,9 @@ fn seeds_decode() {
         assert!(tokens > 0);
     }
 
-    let login = &corpus("connector")[0];
+    // The committed login seed by name: a fuzz run adds its own inputs to the same folder.
+    let login = &std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus/connector/sql_login"))
+        .unwrap();
     let mut connected = false;
     let config = ironsql_connector::Config {
         credentials: ironsql_connector::Credentials::SqlServer {

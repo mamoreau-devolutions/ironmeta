@@ -193,15 +193,9 @@ pub(crate) async fn serve<H: Handler>(conn: Conn, handler: Arc<H>, base: Session
 
     let result = async {
         loop {
-            let mut bytes = [0u8; HEADER_SIZE];
-            match read.read_exact(&mut bytes).await {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-                Err(error) => return Err(error.into()),
-            }
-            let header = SmpHeader::decode(&mut ReadCursor::new(&bytes)).map_err(|e| violation(e.to_string()))?;
-            let mut data = vec![0u8; header.data_len()];
-            read.read_exact(&mut data).await?;
+            let Some((header, data)) = read_smp_packet(&mut read, packet_size).await? else {
+                return Ok(());
+            };
 
             if header.kind == SmpKind::Syn {
                 if sessions
@@ -260,6 +254,31 @@ pub(crate) async fn serve<H: Handler>(conn: Conn, handler: Arc<H>, base: Session
     result
 }
 
+/// Reads the next SMP packet; `None` when the client closed the connection between packets.
+///
+/// A DATA packet carries one TDS packet ([MC-SMP] 2.2.4): larger ones are refused before anything is allocated.
+async fn read_smp_packet<R: AsyncRead + Unpin>(
+    read: &mut R,
+    packet_size: usize,
+) -> Result<Option<(SmpHeader, Vec<u8>)>> {
+    let mut bytes = [0u8; HEADER_SIZE];
+    match read.read_exact(&mut bytes).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let header = SmpHeader::decode(&mut ReadCursor::new(&bytes)).map_err(|e| violation(e.to_string()))?;
+    if header.data_len() > packet_size.max(ironsql_pdu::packet::MAX_PACKET_SIZE) {
+        return Err(violation(format!(
+            "a DATA packet of {} bytes on session {}",
+            header.length, header.session
+        )));
+    }
+    let mut data = vec![0u8; header.data_len()];
+    read.read_exact(&mut data).await?;
+    Ok(Some((header, data)))
+}
+
 /// Sends what a session's request loop writes, one TDS packet per DATA packet, as the client's window allows;
 /// then FIN.
 async fn pump(
@@ -315,4 +334,40 @@ async fn read_tds_packet<R: AsyncRead + Unpin>(reader: &mut R) -> Option<Vec<u8>
     packet.resize(length, 0);
     reader.read_exact(&mut packet[TDS_HEADER_SIZE..]).await.ok()?;
     Some(packet)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_data_packet_is_refused() {
+        // A DATA header announcing 4 GiB, and nothing after it: refused without allocating the announced size.
+        let mut header = WriteBuf::new();
+        SmpHeader {
+            kind: SmpKind::Data,
+            session: 0,
+            length: u32::MAX,
+            sequence: 1,
+            window: 4,
+        }
+        .encode(&mut header);
+        let mut input = header.as_slice();
+        let error = read_smp_packet(&mut input, 4096).await.unwrap_err();
+        assert!(error.to_string().contains("DATA packet"), "{error}");
+
+        // A packet within bounds is read.
+        let mut packet = WriteBuf::new();
+        SmpHeader {
+            kind: SmpKind::Data,
+            session: 0,
+            length: 0,
+            sequence: 1,
+            window: 4,
+        }
+        .encode_with_data(&mut packet, &[1, 2, 3]);
+        let mut input = packet.as_slice();
+        let (_, data) = read_smp_packet(&mut input, 4096).await.unwrap().unwrap();
+        assert_eq!(data, [1, 2, 3]);
+    }
 }

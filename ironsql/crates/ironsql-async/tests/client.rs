@@ -921,6 +921,103 @@ async fn mars_sessions() {
     assert!(matches!(plain.new_session(), Err(Error::Usage(_))));
 }
 
+/// A server that answers PRELOGIN without encryption, then answers LOGIN7 with a response that never ends: packets
+/// without END_OF_MESSAGE, 16 MiB of them, then nothing. Returns its address.
+async fn endless_login_response() -> std::net::SocketAddr {
+    use ironsql_server::pdu::packet::{PacketHeader, PacketStatus, PacketType, write_message};
+    use ironsql_server::pdu::prelogin::{Encryption, PreLogin};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    async fn read_message(tcp: &mut TcpStream) {
+        loop {
+            let mut header = [0u8; 8];
+            tcp.read_exact(&mut header).await.unwrap();
+            let mut body = vec![0u8; usize::from(u16::from_be_bytes([header[2], header[3]])) - 8];
+            tcp.read_exact(&mut body).await.unwrap();
+            if header[1] & 1 != 0 {
+                return;
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        read_message(&mut tcp).await;
+        let prelogin = ironsql_server::pdu::encode_vec(&PreLogin {
+            encryption: Encryption::NotSupported,
+            ..PreLogin::default()
+        })
+        .unwrap();
+        let mut buf = ironsql_server::pdu::WriteBuf::new();
+        let mut packet_id = 1;
+        write_message(
+            &mut buf,
+            PacketType::TabularResult,
+            &prelogin,
+            4096,
+            PacketStatus::empty(),
+            &mut packet_id,
+        );
+        tcp.write_all(buf.as_slice()).await.unwrap();
+        read_message(&mut tcp).await;
+        let mut packet = ironsql_server::pdu::WriteBuf::new();
+        PacketHeader::new(PacketType::TabularResult, PacketStatus::empty(), 32_767, 1).encode(&mut packet);
+        packet.write_slice(&[0u8; 32_759]);
+        for _ in 0..512 {
+            if tcp.write_all(packet.as_slice()).await.is_err() {
+                return;
+            }
+        }
+        // Holds the connection open.
+        let _ = tcp.read(&mut [0u8; 1]).await;
+    });
+    address
+}
+
+#[tokio::test]
+async fn endless_login_response_is_refused() {
+    let address = endless_login_response().await;
+    let stream = TcpStream::connect(address).await.unwrap().compat();
+    let config = config(&format!("127.0.0.1,{}", address.port()), EncryptionMode::NotSupported);
+    // The client gives up once the response is larger than a login response can be.
+    let connect = Client::connect(stream, config, ConnectOptions::default());
+    let error = tokio::time::timeout(std::time::Duration::from_secs(20), connect)
+        .await
+        .expect("the client gives up before the timeout")
+        .unwrap_err();
+    assert!(matches!(error, Error::Protocol(_)), "{error:?}");
+}
+
+/// A caller that gives up while an idle connection is tested gives the connection's count back.
+#[tokio::test]
+async fn pool_get_cancelled_while_testing() {
+    use futures_util::FutureExt as _;
+    use ironsql_async::{Pool, PoolOptions};
+
+    let handle = server(ServerEncryption::NotSupported, None).await;
+    let (address, config) = (handle.local_addr(), config_for(&handle));
+    let options = PoolOptions {
+        max_size: 2,
+        test_on_checkout: true,
+        ..PoolOptions::default()
+    };
+    let pool = Pool::new(options, move || {
+        let config = config.clone();
+        async move {
+            let stream = TcpStream::connect(address).await.unwrap().compat();
+            Client::connect(stream, config, ConnectOptions::default()).await
+        }
+    });
+    drop(pool.get().await.unwrap());
+    assert_eq!((pool.status().open, pool.status().idle), (1, 1));
+
+    // Dropped while the idle connection runs its test query: that connection is closed.
+    assert!(pool.get().now_or_never().is_none());
+    assert_eq!((pool.status().open, pool.status().idle), (0, 0));
+}
+
 /// The pool: connections reused and reset, callers beyond the limit served in turn (and leaving the queue when
 /// they give up), an unread response cancelled before reuse, broken and expired connections closed.
 #[tokio::test]

@@ -24,7 +24,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use crate::acceptor::{
     AcceptorConfig, Authenticator, LoginDecision, LoginInfo, LoginRequest, Message, ServerAcceptor, Step,
 };
-use crate::framing::{Conn, Incoming, PacketWriter, read_message};
+use crate::framing::{Conn, Incoming, MAX_LOGIN_MESSAGE_SIZE, MAX_MESSAGE_SIZE, PacketWriter, read_message};
 use crate::request::{BulkLoad, Request};
 use crate::response::{Reply, ResponseWriter, Scope, message_with};
 use crate::{Error, Result};
@@ -503,7 +503,7 @@ async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: Arc<H
     let mut input = None;
     let info = loop {
         match acceptor.step(input.take())? {
-            Step::Receive => match read_message(&mut conn).await? {
+            Step::Receive => match read_message(&mut conn, MAX_LOGIN_MESSAGE_SIZE).await? {
                 Some(Incoming { ty, payload, .. }) => input = Some(Message { ty, payload }),
                 None => return Ok(()),
             },
@@ -584,7 +584,7 @@ impl Drop for AbortOnDrop {
 
 async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, tx: mpsc::Sender<Result<Incoming>>) {
     loop {
-        let message = read_message(&mut reader).await;
+        let message = read_message(&mut reader, MAX_MESSAGE_SIZE).await;
         let end = !matches!(message, Ok(Some(_)));
         let sent = match message {
             Ok(Some(message)) => tx.send(Ok(message)).await,

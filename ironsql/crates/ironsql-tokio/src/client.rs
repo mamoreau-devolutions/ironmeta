@@ -830,9 +830,11 @@ impl Client {
                 EnvChange::Database { new, .. } => self.database = Some(new.clone()),
                 // A reset returns the session to the login's state, without a database change of its own.
                 EnvChange::ResetConnectionAck => self.database = self.info.database.clone(),
-                EnvChange::PacketSize { new, .. } => {
-                    self.io.packet_size = usize::try_from(*new).unwrap_or(self.io.packet_size);
-                }
+                EnvChange::PacketSize { new, .. } => match ironsql_pdu::packet::valid_packet_size(*new) {
+                    Some(size) => self.io.packet_size = size,
+                    // Packets out of bounds could not be framed: the current size stays.
+                    None => tracing::debug!(size = new, "ignoring an invalid packet size"),
+                },
                 _ => {}
             }
         }
@@ -980,7 +982,9 @@ where
                 }
             }
             Step::Receive => {
-                let (_, payload) = io.read_message().await?;
+                let (_, payload) = io
+                    .read_message(ironsql_connector::connector::MAX_LOGIN_RESPONSE_LEN)
+                    .await?;
                 input = Some(payload);
             }
             Step::TlsHandshake { prelogin_wrapped } => {

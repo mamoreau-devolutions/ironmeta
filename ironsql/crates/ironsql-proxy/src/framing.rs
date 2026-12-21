@@ -112,6 +112,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Conn<S> {
 #[derive(Debug)]
 pub(crate) struct Incoming {
     pub(crate) ty: PacketType,
+    /// Status of the first packet, with `IGNORE` when the last packet has it (the client abandoned the message).
     pub(crate) status: PacketStatus,
     pub(crate) payload: Vec<u8>,
 }
@@ -133,6 +134,11 @@ impl MessageReader {
             first: None,
             max_len,
         }
+    }
+
+    /// Changes the size of the largest message accepted.
+    pub(crate) fn set_max_len(&mut self, max_len: usize) {
+        self.max_len = max_len;
     }
 
     /// Reads the next message; `None` when the stream ends between messages.
@@ -177,7 +183,8 @@ impl MessageReader {
                 self.first = None;
                 return Ok(Some(Incoming {
                     ty,
-                    status: status - PacketStatus::END_OF_MESSAGE,
+                    // IGNORE comes with END_OF_MESSAGE, on the last packet ([MS-TDS] 2.2.1.6).
+                    status: (status - PacketStatus::END_OF_MESSAGE) | (header.status & PacketStatus::IGNORE),
                     payload: core::mem::take(&mut self.payload),
                 }));
             }
@@ -266,5 +273,28 @@ async fn write_packets<W: AsyncWrite + Unpin>(writer: &mut W, mut packets: &[u8]
 impl From<ironsql_pdu::DecodeError> for Error {
     fn from(e: ironsql_pdu::DecodeError) -> Self {
         Self::Relay(ironsql_connector::ConnectorError::Decode(e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn abandoned_message_keeps_ignore() {
+        // A batch in two packets, the client abandoning it on the second one.
+        let mut bytes = WriteBuf::new();
+        PacketHeader::new(PacketType::SqlBatch, PacketStatus::empty(), 12, 1).encode(&mut bytes);
+        bytes.write_slice(&[1, 2, 3, 4]);
+        let last = PacketStatus::END_OF_MESSAGE | PacketStatus::IGNORE;
+        PacketHeader::new(PacketType::SqlBatch, last, 10, 2).encode(&mut bytes);
+        bytes.write_slice(&[5, 6]);
+
+        let mut reader = MessageReader::new(1024);
+        let mut input = bytes.as_slice();
+        let message = reader.read(&mut input).await.unwrap().unwrap();
+        assert_eq!(message.ty, PacketType::SqlBatch);
+        assert_eq!(message.status, PacketStatus::IGNORE);
+        assert_eq!(message.payload, [1, 2, 3, 4, 5, 6]);
     }
 }

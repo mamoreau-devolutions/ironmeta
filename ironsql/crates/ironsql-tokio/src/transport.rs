@@ -283,13 +283,18 @@ impl PacketIo {
         Ok(header)
     }
 
-    /// Reads one whole message (up to the EOM packet) and returns its payload.
-    pub(crate) async fn read_message(&mut self) -> Result<(PacketType, Vec<u8>)> {
+    /// Reads one whole message (up to the EOM packet) of at most `max_len` bytes and returns its payload.
+    pub(crate) async fn read_message(&mut self, max_len: usize) -> Result<(PacketType, Vec<u8>)> {
         let mut payload = Vec::new();
         loop {
             let header = self.read_packet(&mut payload).await?;
             if header.is_end_of_message() {
                 return Ok((header.ty, payload));
+            }
+            if payload.len() > max_len {
+                return Err(Error::Protocol(format!(
+                    "a message from the server exceeds {max_len} bytes"
+                )));
             }
         }
     }

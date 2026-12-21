@@ -12,6 +12,13 @@ pub const MAX_PACKET_SIZE: usize = 32_767;
 /// Packet size used until the server acknowledges a different one.
 pub const DEFAULT_PACKET_SIZE: usize = 4_096;
 
+/// The packet size a server sets in an ENVCHANGE, when it is within the bounds of [MS-TDS] 2.2.6.4 (`PacketSize`).
+pub fn valid_packet_size(size: u32) -> Option<usize> {
+    usize::try_from(size)
+        .ok()
+        .filter(|size| (MIN_PACKET_SIZE..=MAX_PACKET_SIZE).contains(size))
+}
+
 /// Packet header `Type` field ([MS-TDS] 2.2.3.1.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]

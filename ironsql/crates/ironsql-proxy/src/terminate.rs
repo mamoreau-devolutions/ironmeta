@@ -199,7 +199,8 @@ where
     acceptor_config.mars = false;
     acceptor_config.fed_auth_required = false;
     let mut acceptor = ServerAcceptor::new(acceptor_config, strict || config.client_transport_is_tls);
-    let mut reader = MessageReader::new(config.max_message_len);
+    // Before the login, messages are no larger than a LOGIN7 ([MS-TDS] 2.2.6.4).
+    let mut reader = MessageReader::new(config.max_message_len.min(Login7::MAX_LENGTH));
     let mut writer = PacketWriter::new(ironsql_pdu::packet::DEFAULT_PACKET_SIZE);
     let mut connect = Some(connect);
     let mut upstream = None;
@@ -295,12 +296,19 @@ where
         )));
     };
     writer.packet_size = usize::try_from(info.packet_size).unwrap_or(writer.packet_size);
+    reader.set_max_len(config.max_message_len);
 
     let mut response: Option<Vec<u8>> = None;
     loop {
         tokio::select! {
             message = reader.read(&mut conn) => {
                 let Some(message) = message? else { break };
+                if message.status.contains(PacketStatus::IGNORE) {
+                    // Abandoned by the client: the server discards it and answers with a DONE_ERROR ([MS-TDS] 2.2.1.6).
+                    // Passed on as such (IGNORE on its only packet), whatever it held: it must not run.
+                    upstream.send(message.ty, PacketStatus::IGNORE, &[]).await?;
+                    continue;
+                }
                 let message = Message {
                     ty: message.ty,
                     status: message.status,

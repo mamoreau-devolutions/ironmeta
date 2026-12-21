@@ -154,6 +154,11 @@ pub struct ClientConnector {
     recovery: Option<Vec<u8>>,
 }
 
+/// Largest message the server may answer with during the login (PRELOGIN, FEDAUTHINFO, SSPI and login
+/// responses are a few kilobytes): a driver reads no more before giving up, so that a server cannot make it buffer
+/// without bound.
+pub const MAX_LOGIN_RESPONSE_LEN: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Default)]
 struct Accumulated {
     login_ack: Option<LoginAck>,
@@ -563,7 +568,7 @@ impl ClientConnector {
                     self.decoder.set_version(ack.tds_version);
                     self.accumulated.login_ack = Some(ack);
                 }
-                Token::EnvChange(change) => self.on_env_change(change),
+                Token::EnvChange(change) => self.on_env_change(change)?,
                 Token::Info(message) => self.accumulated.messages.push(message),
                 Token::Error(message) => errors.push(message),
                 Token::FeatureExtAck(acks) => {
@@ -632,17 +637,25 @@ impl ClientConnector {
         Err(ConnectorError::protocol("login response without LOGINACK"))
     }
 
-    fn on_env_change(&mut self, change: EnvChange) {
+    fn on_env_change(&mut self, change: EnvChange) -> ConnectorResult<()> {
         tracing::debug!(?change, "ENVCHANGE during login");
         let acc = &mut self.accumulated;
         match change {
-            EnvChange::PacketSize { new, .. } => acc.packet_size = Some(new),
+            EnvChange::PacketSize { new, .. } => {
+                if ironsql_pdu::packet::valid_packet_size(new).is_none() {
+                    return Err(ConnectorError::protocol(format!(
+                        "the server set a packet size of {new} bytes"
+                    )));
+                }
+                acc.packet_size = Some(new);
+            }
             EnvChange::Database { new, .. } => acc.database = Some(new),
             EnvChange::Language { new, .. } => acc.language = Some(new),
             EnvChange::SqlCollation { new, .. } => acc.collation = new,
             EnvChange::Routing(info) => acc.routing = Some(info),
             _ => {}
         }
+        Ok(())
     }
 
     fn take_result(&mut self) -> ConnectorResult<ConnectionResult> {
@@ -804,5 +817,66 @@ mod tests {
             panic!("expected PRELOGIN");
         };
         assert_eq!(message.ty, PacketType::PreLogin);
+    }
+
+    /// Runs a SQL Server login without encryption up to the login response, and returns the connector's answer to
+    /// `response`.
+    fn login_with_response(response: &[u8]) -> ConnectorResult<Step> {
+        let config = Config {
+            encryption: EncryptionMode::NotSupported,
+            ..Config::default()
+        };
+        let mut connector = ClientConnector::new(config, "localhost", 1433);
+        assert!(matches!(connector.step(None), Ok(Step::Send(_))));
+        assert!(matches!(connector.step(None), Ok(Step::Receive)));
+        let prelogin = encode_vec(&PreLogin {
+            encryption: Encryption::NotSupported,
+            ..PreLogin::default()
+        })
+        .unwrap();
+        let Ok(Step::Send(login)) = connector.step(Some(&prelogin)) else {
+            panic!("expected LOGIN7");
+        };
+        assert_eq!(login.ty, PacketType::Login7);
+        assert!(matches!(connector.step(None), Ok(Step::Receive)));
+        connector.step(Some(response))
+    }
+
+    fn login_response(packet_size: u32) -> Vec<u8> {
+        let mut dst = ironsql_core::WriteBuf::new();
+        LoginAck {
+            interface: 1,
+            tds_version: TdsVersion::V7_4,
+            prog_name: String::from("Microsoft SQL Server"),
+            major: 16,
+            minor: 0,
+            build: 1000,
+        }
+        .encode(&mut dst)
+        .unwrap();
+        EnvChange::PacketSize {
+            old: 4096,
+            new: packet_size,
+        }
+        .encode(&mut dst)
+        .unwrap();
+        ironsql_pdu::token::Done::default().encode(&mut dst);
+        dst.into_inner()
+    }
+
+    #[test]
+    fn packet_size_out_of_bounds_is_refused() {
+        // A packet size the client cannot frame packets with (0 divides by zero, below 8 underflows, above 32767
+        // does not fit the header).
+        for size in [0, 8, 511, 32_768, u32::MAX] {
+            assert!(
+                login_with_response(&login_response(size)).is_err(),
+                "packet size {size}"
+            );
+        }
+        let Ok(Step::Connected(result)) = login_with_response(&login_response(8000)) else {
+            panic!("expected a connection");
+        };
+        assert_eq!(result.packet_size, 8000);
     }
 }

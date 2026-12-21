@@ -219,6 +219,19 @@ pub enum TypeLength {
     Scaled,
 }
 
+/// Checks the precision (1 to 38) and scale (at most the precision) of a decimal ([MS-TDS] 2.2.5.5.1.5).
+pub(crate) fn check_decimal(precision: u8, scale: u8) -> DecodeResult<()> {
+    if (1..=Decimal::MAX_PRECISION).contains(&precision) && scale <= precision {
+        Ok(())
+    } else {
+        Err(DecodeError::invalid_field(
+            "TYPE_INFO",
+            "PRECISION/SCALE",
+            format!("decimal({precision}, {scale})"),
+        ))
+    }
+}
+
 /// The `TYPE_INFO` rule: a data type and its parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeInfo {
@@ -280,6 +293,7 @@ impl TypeInfo {
                 ) {
                     info.precision = src.read_u8()?;
                     info.scale = src.read_u8()?;
+                    check_decimal(info.precision, info.scale)?;
                 }
             }
             t if t.is_ushort_len() => {
@@ -609,5 +623,19 @@ mod tests {
         roundtrip(&TypeInfo::new(DataType::DateN, TypeLength::Scaled));
         assert_eq!(nvarchar.sql_type_name(), "nvarchar(50)");
         assert_eq!(decimal.sql_type_name(), "decimal(38,4)");
+    }
+
+    #[test]
+    fn decimal_precision_and_scale_are_checked() {
+        // decimal(38, 200), decimal(0, 0) and decimal(10, 12) are not valid ([MS-TDS] 2.2.5.5.1.5).
+        for (precision, scale) in [(38u8, 200u8), (0, 0), (10, 12), (39, 0)] {
+            let bytes = [DataType::DecimalN as u8, 17, precision, scale];
+            assert!(
+                TypeInfo::decode(&mut ReadCursor::new(&bytes)).is_err(),
+                "decimal({precision}, {scale})"
+            );
+        }
+        let bytes = [DataType::NumericN as u8, 17, 38, 38];
+        assert!(TypeInfo::decode(&mut ReadCursor::new(&bytes)).is_ok());
     }
 }

@@ -67,7 +67,8 @@ pub enum Direction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub ty: PacketType,
-    /// Status of the first packet, without `END_OF_MESSAGE` (it carries `RESETCONNECTION`).
+    /// Status of the first packet, without `END_OF_MESSAGE` (it carries `RESETCONNECTION`), and `IGNORE` when the
+    /// last packet has it: the client abandoned the message ([MS-TDS] 2.2.1.6).
     pub status: PacketStatus,
     pub payload: Vec<u8>,
 }
@@ -499,7 +500,9 @@ impl<F: MessageFilter> Relay<F> {
         if !header.is_end_of_message() {
             return Ok(Some(Unit::Partial));
         }
-        let (ty, status) = side.first.unwrap_or((header.ty, PacketStatus::empty()));
+        let (ty, mut status) = side.first.unwrap_or((header.ty, PacketStatus::empty()));
+        // IGNORE comes with END_OF_MESSAGE, on the last packet.
+        status |= header.status & PacketStatus::IGNORE;
         let raw = core::mem::take(&mut side.raw);
         let payload = core::mem::take(&mut side.payload);
         side.reset_message();
@@ -530,6 +533,13 @@ impl<F: MessageFilter> Relay<F> {
         if self.phase == Phase::Handshake && message.ty == PacketType::PreLogin
             || (self.phase == Phase::Handshake && direction == Direction::ServerToClient)
         {
+            out.push(to(direction, raw));
+            return Ok(());
+        }
+
+        if direction == Direction::ClientToServer && message.status.contains(PacketStatus::IGNORE) {
+            // An abandoned message: the server discards it, whatever it holds. It goes through as it is, so that it
+            // stays abandoned (a rewritten one would lose its IGNORE flag and run).
             out.push(to(direction, raw));
             return Ok(());
         }
@@ -761,6 +771,55 @@ mod tests {
         assert_eq!(concat(&outputs, true), two);
         drop(relay);
         assert_eq!(seen, [false, false, true, true]);
+    }
+
+    /// A message the client abandons (IGNORE on its last packet) stays abandoned, even with a filter that rewrites
+    /// requests.
+    #[test]
+    fn abandoned_message_stays_abandoned() {
+        let mut relay = Relay::new(
+            |_: Direction, message: &Message, content: &Content| match content {
+                Content::SqlBatch(_) => Verdict::Rewrite(message.clone()),
+                _ => Verdict::Forward,
+            },
+            RelayOptions::default(),
+        );
+        relay
+            .from_client(
+                &Message::new(PacketType::PreLogin, prelogin(Encryption::NotSupported, false)).to_packets(4096),
+            )
+            .unwrap();
+        relay
+            .from_server(
+                &Message::new(PacketType::TabularResult, prelogin(Encryption::NotSupported, false)).to_packets(4096),
+            )
+            .unwrap();
+
+        // A batch in two packets, the second one abandoning it.
+        let batch = encode_vec(&SqlBatch {
+            headers: ironsql_pdu::headers::AllHeaders::with_transaction(0),
+            sql: "DELETE FROM t WHERE id = 1".into(),
+        })
+        .unwrap();
+        let (first, second) = batch.split_at(30);
+        let mut packets = WriteBuf::new();
+        let length = |data: &[u8]| u16::try_from(data.len() + HEADER_SIZE).unwrap();
+        PacketHeader::new(PacketType::SqlBatch, PacketStatus::empty(), length(first), 1).encode(&mut packets);
+        packets.write_slice(first);
+        let last = PacketStatus::END_OF_MESSAGE | PacketStatus::IGNORE;
+        PacketHeader::new(PacketType::SqlBatch, last, length(second), 2).encode(&mut packets);
+        packets.write_slice(second);
+
+        let outputs = relay.from_client(packets.as_slice()).unwrap();
+        let sent = concat(&outputs, true);
+        let mut cursor = ReadCursor::new(&sent);
+        let mut statuses = Vec::new();
+        while !cursor.is_empty() {
+            let header = PacketHeader::decode(&mut cursor).unwrap();
+            cursor.advance(header.payload_len()).unwrap();
+            statuses.push(header.status);
+        }
+        assert_eq!(statuses.last(), Some(&last), "{statuses:?}");
     }
 
     #[test]

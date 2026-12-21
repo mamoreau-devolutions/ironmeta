@@ -1075,6 +1075,172 @@ async fn concurrent_clients() {
     }
 }
 
+#[tokio::test]
+async fn invalid_packet_size_is_ignored() {
+    // A server that sets a packet size no packet can be framed with: the client keeps the size of the login.
+    let server = start(Mock::new(|_, query| match query.sql.as_str() {
+        "PACKET 0" => vec![
+            Reply::EnvChange(EnvChange::PacketSize { old: 4096, new: 0 }),
+            Reply::Done,
+        ],
+        _ => vec![Reply::scalar("n", 1i32)],
+    }))
+    .await;
+    let mut client = connect(&server).await;
+    client.execute("PACKET 0", &[]).await.unwrap();
+    assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
+}
+
+#[tokio::test]
+async fn pool_get_cancelled_while_testing() {
+    // The test query of an idle connection takes long: a caller gives up while it runs.
+    let server = start(Mock::new(|_, query| match query.sql.as_str() {
+        "SELECT 1" => vec![Reply::Delay(Duration::from_secs(5)), Reply::Done],
+        _ => vec![Reply::Done],
+    }))
+    .await;
+    let pool = Pool::new(
+        config(&server, EncryptionMode::On),
+        PoolOptions {
+            max_size: 2,
+            test_on_checkout: true,
+            ..PoolOptions::default()
+        },
+    );
+    drop(pool.get().await.unwrap());
+    assert_eq!((pool.status().open, pool.status().idle), (1, 1));
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), pool.get())
+            .await
+            .is_err()
+    );
+    // The connection being tested was closed with the caller's future: it no longer counts.
+    assert_eq!((pool.status().open, pool.status().idle), (0, 0));
+}
+
+/// A server that answers PRELOGIN without encryption, then answers LOGIN7 with a response that never ends: packets
+/// without END_OF_MESSAGE, 16 MiB of them, then nothing. Returns its address.
+async fn endless_login_response() -> std::net::SocketAddr {
+    use ironsql_server::pdu::packet::{PacketHeader, PacketStatus, PacketType, write_message};
+    use ironsql_server::pdu::prelogin::{Encryption, PreLogin};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    async fn read_message(tcp: &mut tokio::net::TcpStream) {
+        loop {
+            let mut header = [0u8; 8];
+            tcp.read_exact(&mut header).await.unwrap();
+            let mut body = vec![0u8; usize::from(u16::from_be_bytes([header[2], header[3]])) - 8];
+            tcp.read_exact(&mut body).await.unwrap();
+            if header[1] & 1 != 0 {
+                return;
+            }
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        read_message(&mut tcp).await;
+        let prelogin = ironsql_server::pdu::encode_vec(&PreLogin {
+            encryption: Encryption::NotSupported,
+            ..PreLogin::default()
+        })
+        .unwrap();
+        let mut buf = ironsql_server::pdu::WriteBuf::new();
+        let mut packet_id = 1;
+        write_message(
+            &mut buf,
+            PacketType::TabularResult,
+            &prelogin,
+            4096,
+            PacketStatus::empty(),
+            &mut packet_id,
+        );
+        tcp.write_all(buf.as_slice()).await.unwrap();
+        read_message(&mut tcp).await;
+        let mut packet = ironsql_server::pdu::WriteBuf::new();
+        PacketHeader::new(PacketType::TabularResult, PacketStatus::empty(), 32_767, 1).encode(&mut packet);
+        packet.write_slice(&[0u8; 32_759]);
+        for _ in 0..512 {
+            if tcp.write_all(packet.as_slice()).await.is_err() {
+                return;
+            }
+        }
+        // Holds the connection open.
+        let _ = tcp.read(&mut [0u8; 1]).await;
+    });
+    address
+}
+
+#[tokio::test]
+async fn endless_login_response_is_refused() {
+    let address = endless_login_response().await;
+    let mut config = Config::new();
+    config.set_server(&format!("127.0.0.1,{}", address.port())).unwrap();
+    config.credentials = Credentials::SqlServer {
+        username: String::from("app"),
+        password: String::from(PASSWORD),
+    };
+    config.encryption = EncryptionMode::NotSupported;
+    config.connect_timeout = Duration::from_secs(20);
+    // The client gives up once the response is larger than a login response can be, not at the timeout.
+    let error = Client::connect(config).await.unwrap_err();
+    assert!(matches!(error, Error::Protocol(_)), "{error:?}");
+}
+
+/// Logs in without encryption with a LOGIN7 larger than [MS-TDS] 2.2.6.4 allows (128K-1 bytes), sent in packets
+/// without END_OF_MESSAGE: `true` when the peer closes the connection instead of buffering the message.
+async fn refuses_oversized_login(address: std::net::SocketAddr) -> bool {
+    use ironsql_server::pdu::packet::{PacketHeader, PacketStatus, PacketType, write_message};
+    use ironsql_server::pdu::prelogin::{Encryption, PreLogin};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+    let prelogin = ironsql_server::pdu::encode_vec(&PreLogin {
+        encryption: Encryption::NotSupported,
+        ..PreLogin::default()
+    })
+    .unwrap();
+    let mut buf = ironsql_server::pdu::WriteBuf::new();
+    let mut packet_id = 1;
+    write_message(
+        &mut buf,
+        PacketType::PreLogin,
+        &prelogin,
+        4096,
+        PacketStatus::empty(),
+        &mut packet_id,
+    );
+    tcp.write_all(buf.as_slice()).await.unwrap();
+    let mut header = [0u8; 8];
+    tcp.read_exact(&mut header).await.unwrap();
+    let mut response = vec![0u8; usize::from(u16::from_be_bytes([header[2], header[3]])) - 8];
+    tcp.read_exact(&mut response).await.unwrap();
+
+    let mut packet = ironsql_server::pdu::WriteBuf::new();
+    PacketHeader::new(PacketType::Login7, PacketStatus::empty(), 32_767, 1).encode(&mut packet);
+    packet.write_slice(&[0u8; 32_759]);
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        for _ in 0..8 {
+            if tcp.write_all(packet.as_slice()).await.is_err() {
+                return true;
+            }
+        }
+        let mut byte = [0u8; 1];
+        matches!(tcp.read(&mut byte).await, Ok(0) | Err(_))
+    })
+    .await;
+    closed == Ok(true)
+}
+
+#[tokio::test]
+async fn oversized_login_is_refused() {
+    let server = start(numbers()).await;
+    assert!(refuses_oversized_login(server.local_addr()).await);
+}
+
 /// Answers `USE <db>`, `SET X <n>` (session state 7), `UNSAFE` (unrecoverable state) and `STATE`
 /// (database, state 7, session id, whether the session was recovered).
 fn stateful() -> Mock {

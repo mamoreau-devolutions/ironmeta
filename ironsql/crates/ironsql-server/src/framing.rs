@@ -13,7 +13,11 @@ use tokio::net::TcpStream;
 use crate::Result;
 
 /// Largest request accepted, to bound memory use.
-const MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
+
+/// Largest message accepted before the client is logged in: a LOGIN7 is at most 128K-1 bytes ([MS-TDS] 2.2.6.4),
+/// and nothing else of the login (PRELOGIN, SSPI and federated authentication tokens) is larger.
+pub(crate) const MAX_LOGIN_MESSAGE_SIZE: usize = ironsql_pdu::login7::Login7::MAX_LENGTH;
 
 /// A whole message from the client.
 #[derive(Debug)]
@@ -26,8 +30,8 @@ pub(crate) struct Incoming {
     pub(crate) ignored: bool,
 }
 
-/// Reads one message; `None` when the client closed the connection between messages.
-pub(crate) async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Incoming>> {
+/// Reads one message of at most `max_size` bytes; `None` when the client closed the connection between messages.
+pub(crate) async fn read_message<R: AsyncRead + Unpin>(reader: &mut R, max_size: usize) -> Result<Option<Incoming>> {
     let mut payload = Vec::new();
     let mut first: Option<(PacketType, PacketStatus)> = None;
     loop {
@@ -39,7 +43,7 @@ pub(crate) async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result
         }
         let header = PacketHeader::decode(&mut ReadCursor::new(&header))?;
         let start = payload.len();
-        if start + header.payload_len() > MAX_MESSAGE_SIZE {
+        if start + header.payload_len() > max_size {
             return Err(crate::Error::Protocol(String::from("message too large")));
         }
         payload.resize(start + header.payload_len(), 0);

@@ -6,7 +6,7 @@
 //! answers with an SSPI token (0xED), and the client continues with SSPI messages (packet type 0x11) until
 //! the server sends LOGINACK ([MS-TDS] 3.2.5.1).
 
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +27,8 @@ use crate::{ConnectorError, ConnectorResult};
 
 const KDC_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_KDC_PORT: u16 = 88;
+/// Largest KDC reply read over TCP (as for the KDC proxy of the Tokio driver).
+const MAX_KDC_REPLY: usize = 1024 * 1024;
 
 /// Outcome of one `InitializeSecurityContext` call.
 #[derive(Debug)]
@@ -362,13 +364,20 @@ impl KdcClient {
         stream.set_read_timeout(Some(KDC_TIMEOUT)).map_err(kdc_error)?;
         stream.set_write_timeout(Some(KDC_TIMEOUT)).map_err(kdc_error)?;
 
-        // The request is already framed with its 4-byte big-endian length.
-        stream.write_all(&request.data).map_err(kdc_error)?;
+        Self::exchange_tcp(&mut stream, &request.data)
+    }
+
+    /// Sends a request, already framed with its 4-byte big-endian length, and reads the framed reply.
+    fn exchange_tcp(stream: &mut (impl Read + Write), request: &[u8]) -> sspi::Result<Vec<u8>> {
+        stream.write_all(request).map_err(kdc_error)?;
 
         let mut len = [0u8; 4];
         stream.read_exact(&mut len).map_err(kdc_error)?;
+        // The length comes from the network, unauthenticated: it is checked before anything is allocated.
         let body_len = usize::try_from(u32::from_be_bytes(len))
-            .map_err(|_| sspi::Error::new(sspi::ErrorKind::NoAuthenticatingAuthority, "KDC reply too long"))?;
+            .ok()
+            .filter(|&len| len <= MAX_KDC_REPLY)
+            .ok_or_else(|| sspi::Error::new(sspi::ErrorKind::NoAuthenticatingAuthority, "KDC reply too long"))?;
         let mut reply = vec![0u8; 4 + body_len];
         reply[..4].copy_from_slice(&len);
         stream.read_exact(&mut reply[4..]).map_err(kdc_error)?;
@@ -426,6 +435,23 @@ mod tests {
         assert_eq!(cb.len(), 32 + 21 + 32);
         assert_eq!(&cb[24..28], &53u32.to_le_bytes());
         assert_eq!(&cb[28..32], &32u32.to_le_bytes());
+    }
+
+    #[test]
+    fn oversized_kdc_reply_is_refused() {
+        // A reply announcing 2 GiB, and nothing after it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let kdc = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 8];
+            stream.read_exact(&mut request).unwrap();
+            stream.write_all(&0x7FFF_FFFFu32.to_be_bytes()).unwrap();
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        let error = KdcClient::exchange_tcp(&mut stream, &[0, 0, 0, 4, 1, 2, 3, 4]).unwrap_err();
+        assert!(error.to_string().contains("too long"), "{error}");
+        kdc.join().unwrap();
     }
 
     #[test]

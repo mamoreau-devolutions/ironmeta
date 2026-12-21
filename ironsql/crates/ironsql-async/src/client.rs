@@ -268,7 +268,12 @@ async fn handshake(
                         io.transport = Transport::Plain(tls.into_plain()?);
                     }
                 }
-                Step::Receive => input = Some(io.read_message().await?),
+                Step::Receive => {
+                    input = Some(
+                        io.read_message(ironsql_connector::connector::MAX_LOGIN_RESPONSE_LEN)
+                            .await?,
+                    )
+                }
                 Step::TlsHandshake { prelogin_wrapped } => {
                     if !prelogin_wrapped && options.transport_is_tls {
                         if config.server_certificate_sha256.is_some() {
@@ -884,9 +889,11 @@ impl Client {
                 EnvChange::Database { new, .. } => self.database = Some(new.clone()),
                 // A reset returns the session to the login's state, without a database change of its own.
                 EnvChange::ResetConnectionAck => self.database = self.info.database.clone(),
-                EnvChange::PacketSize { new, .. } => {
-                    self.io.packet_size = usize::try_from(*new).unwrap_or(self.io.packet_size);
-                }
+                EnvChange::PacketSize { new, .. } => match ironsql_pdu::packet::valid_packet_size(*new) {
+                    Some(size) => self.io.packet_size = size,
+                    // Packets out of bounds could not be framed: the current size stays.
+                    None => tracing::debug!(size = new, "ignoring an invalid packet size"),
+                },
                 _ => {}
             }
         }

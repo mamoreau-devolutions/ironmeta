@@ -257,10 +257,12 @@ impl Pool {
             else {
                 break;
             };
-            if let Some(client) = self.revive(&mut client, created, since).await.then_some(client) {
+            // The idle connection holds a count: given back if it is closed, or dropped with a cancelled caller.
+            let mut reservation = Reservation { inner, kept: false };
+            if self.revive(&mut client, created, since).await {
+                reservation.kept = true;
                 return Ok(PooledClient::new(client, created, Arc::clone(inner), permit));
             }
-            inner.closed_one();
         }
 
         let mut reservation = Reservation { inner, kept: false };
@@ -284,7 +286,8 @@ impl Pool {
     }
 }
 
-/// An `open` slot reserved while a connection is opened, given back if that fails or is cancelled.
+/// An `open` slot reserved while a connection is opened or an idle one revived, given back if that fails or is
+/// cancelled.
 struct Reservation<'a> {
     inner: &'a Inner,
     /// Set once the connection is open: it then holds the slot.

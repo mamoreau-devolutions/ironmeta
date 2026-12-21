@@ -391,6 +391,59 @@ async fn terminating_proxy(upstream: &ServerHandle, filter_responses: bool, dial
     (format!("127.0.0.1,{}", address.port()), log)
 }
 
+/// Logs in without encryption with a LOGIN7 larger than [MS-TDS] 2.2.6.4 allows (128K-1 bytes), sent in packets
+/// without END_OF_MESSAGE: `true` when the peer closes the connection instead of buffering the message.
+async fn refuses_oversized_login(address: std::net::SocketAddr) -> bool {
+    use ironsql_proxy::pdu::packet::{PacketHeader, PacketStatus, PacketType, write_message};
+    use ironsql_proxy::pdu::prelogin::{Encryption, PreLogin};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut tcp = TcpStream::connect(address).await.unwrap();
+    let prelogin = ironsql_proxy::pdu::encode_vec(&PreLogin {
+        encryption: Encryption::NotSupported,
+        ..PreLogin::default()
+    })
+    .unwrap();
+    let mut buf = ironsql_proxy::pdu::WriteBuf::new();
+    let mut packet_id = 1;
+    write_message(
+        &mut buf,
+        PacketType::PreLogin,
+        &prelogin,
+        4096,
+        PacketStatus::empty(),
+        &mut packet_id,
+    );
+    tcp.write_all(buf.as_slice()).await.unwrap();
+    let mut header = [0u8; 8];
+    tcp.read_exact(&mut header).await.unwrap();
+    let mut response = vec![0u8; usize::from(u16::from_be_bytes([header[2], header[3]])) - 8];
+    tcp.read_exact(&mut response).await.unwrap();
+
+    let mut packet = ironsql_proxy::pdu::WriteBuf::new();
+    PacketHeader::new(PacketType::Login7, PacketStatus::empty(), 32_767, 1).encode(&mut packet);
+    packet.write_slice(&[0u8; 32_759]);
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        for _ in 0..8 {
+            if tcp.write_all(packet.as_slice()).await.is_err() {
+                return true;
+            }
+        }
+        let mut byte = [0u8; 1];
+        matches!(tcp.read(&mut byte).await, Ok(0) | Err(_))
+    })
+    .await;
+    closed == Ok(true)
+}
+
+#[tokio::test]
+async fn terminate_refuses_an_oversized_login() {
+    let server = server(Echo::default()).await;
+    let (proxy, _) = terminating_proxy(&server, false, true).await;
+    let port = proxy.rsplit(',').next().unwrap().parse::<u16>().unwrap();
+    assert!(refuses_oversized_login(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await);
+}
+
 #[tokio::test]
 async fn terminate_injects_credentials_and_sees_everything() {
     let echo = Echo::default();

@@ -299,6 +299,8 @@ impl Login7 {
     const NAME: &'static str = "LOGIN7";
     /// Size of the fixed part of the record, up to and including `cbSSPILong`.
     pub const FIXED_PART_SIZE: usize = 94;
+    /// Largest LOGIN7 stream ([MS-TDS] 2.2.6.4: no longer than 128K-1 bytes).
+    pub const MAX_LENGTH: usize = 128 * 1024 - 1;
 
     fn uses_feature_ext(&self) -> bool {
         !self.features.is_empty() && self.tds_version.is_7_4_or_later()

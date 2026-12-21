@@ -118,7 +118,8 @@ fn decode_decimal(info: &TypeInfo, data: &[u8]) -> DecodeResult<Decimal> {
     }
     let mut buf = [0u8; 16];
     buf[..magnitude.len()].copy_from_slice(magnitude);
-    let abs = i128::from_le_bytes(buf);
+    // The magnitude of 38 digits fits in 127 bits: a larger one is not a decimal.
+    let abs = i128::try_from(u128::from_le_bytes(buf)).map_err(|_| invalid_len(info.ty, data.len()))?;
     Ok(Decimal {
         value: if *sign == 0 { -abs } else { abs },
         precision: info.precision,
@@ -260,12 +261,25 @@ fn decode_variant(data: &[u8]) -> DecodeResult<SqlValue> {
         .ok_or_else(|| DecodeError::unsupported("sql_variant", format!("base type {raw:#04x}")))?;
     let prop_len = usize::from(src.read_u8()?);
     let mut props = src.split(prop_len)?;
+    if matches!(
+        base,
+        DataType::SsVariant | DataType::Tvp | DataType::Null | DataType::Udt | DataType::Xml | DataType::Json
+    ) || base.is_text_ptr_type()
+    {
+        // [MS-TDS] 2.2.5.5.4: neither a variant nor a large type can be the base type of a variant.
+        return Err(DecodeError::invalid_field(
+            "sql_variant",
+            "BaseType",
+            format!("{base:?} cannot be held by a sql_variant"),
+        ));
+    }
     let mut info = TypeInfo::new(base, TypeLength::Fixed(0));
     match base {
         DataType::TimeN | DataType::DateTime2N | DataType::DateTimeOffsetN => info.scale = props.read_u8()?,
         DataType::DecimalN | DataType::NumericN => {
             info.precision = props.read_u8()?;
             info.scale = props.read_u8()?;
+            super::check_decimal(info.precision, info.scale)?;
         }
         DataType::BigVarChar | DataType::BigChar | DataType::NVarChar | DataType::NChar => {
             info.collation = Some(Collation::decode(&mut props)?);
@@ -932,5 +946,54 @@ mod tests {
         assert_eq!(bytes, [4, 0, b'c', b'a', b'f', 0xE9]);
         let decoded = decode_value(&mut ReadCursor::new(&bytes), &info).unwrap();
         assert_eq!(decoded, SqlValue::String("café".to_owned()));
+    }
+
+    #[test]
+    fn decimal_magnitude_beyond_i128_is_rejected() {
+        // decimal(38, 0) with a 16-byte magnitude of 2^127: larger than any 38-digit value.
+        let mut info = TypeInfo::new(DataType::DecimalN, TypeLength::Byte(17));
+        info.precision = 38;
+        let mut bytes = vec![17, 0];
+        bytes.extend_from_slice(&[0; 15]);
+        bytes.push(0x80);
+        assert!(decode_value(&mut ReadCursor::new(&bytes), &info).is_err());
+        bytes[1] = 1;
+        assert!(decode_value(&mut ReadCursor::new(&bytes), &info).is_err());
+    }
+
+    #[test]
+    fn nested_variant_is_rejected() {
+        // A sql_variant whose base type is sql_variant, nested deeply: no recursion without bound.
+        let depth = 200_000;
+        let mut data = Vec::with_capacity(depth * 2 + 1);
+        for _ in 0..depth {
+            data.extend_from_slice(&[DataType::SsVariant as u8, 0]);
+        }
+        data.push(DataType::Int1 as u8);
+        data.push(0);
+        data.push(7);
+        let mut bytes = u32::try_from(data.len()).unwrap().to_le_bytes().to_vec();
+        bytes.extend_from_slice(&data);
+        let info = TypeInfo::new(DataType::SsVariant, TypeLength::Long(8009));
+        let decoded = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || decode_value(&mut ReadCursor::new(&bytes), &info).is_err())
+            .unwrap()
+            .join();
+        assert_eq!(
+            decoded.ok(),
+            Some(true),
+            "a nested sql_variant must be an error, not a stack overflow"
+        );
+    }
+
+    #[test]
+    fn variant_decimal_scale_is_checked() {
+        // sql_variant holding a decimal with scale 200: formatting it would overflow.
+        let data = [DataType::DecimalN as u8, 2, 38, 200, 1, 1, 0, 0, 0];
+        let mut bytes = u32::try_from(data.len()).unwrap().to_le_bytes().to_vec();
+        bytes.extend_from_slice(&data);
+        let info = TypeInfo::new(DataType::SsVariant, TypeLength::Long(8009));
+        assert!(decode_value(&mut ReadCursor::new(&bytes), &info).is_err());
     }
 }
