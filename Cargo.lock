@@ -1705,6 +1705,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironsmb-web"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "getrandom 0.3.4",
+ "getrandom 0.4.4",
+ "gloo-net",
+ "ironsmb-async",
+ "ironsmb-connector",
+ "ironsmb-pdu",
+ "js-sys",
+ "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "ironsql"
 version = "0.1.0"
 dependencies = [

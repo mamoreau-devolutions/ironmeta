@@ -7,7 +7,7 @@ the runtime-specific code is a thin driver.
 ironsmb-cli ──► ironsmb (meta) ──► ironsmb-tokio ──► ironsmb-connector ──► ironsmb-crypto ──► ironsmb-pdu ──► ironsmb-core
                                                      ▲      │                    │
                                    ironsmb-async ────┘      └──► sspi-rs         └──► picky, RustCrypto
-                                   (futures I/O, no runtime)
+                                   (futures I/O, no runtime) ◄── ironsmb-web (wasm-bindgen, gloo-net WebSocket, fetch)
 
 ironsmb-server ──► ironsmb-crypto, ironsmb-pdu, sspi-rs        (test server)
 ironsmb-proxy ──► ironsmb-pdu, ironsmb-crypto; tokio driver ──► ironsmb-tokio, ironsmb-server (inbound NTLM)

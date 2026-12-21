@@ -25,6 +25,9 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 - **Runtime-agnostic client** (`ironsmb-async`): the same protocol code over `futures` I/O, with no spawn, timers
   or blocking threads, for any executor and for WebAssembly; files and named pipes (`transact`, and the pipe as
   an `AsyncRead + AsyncWrite` stream for DCE/RPC)
+- **Browser** (`ironsmb-web`): the runtime-agnostic client in WebAssembly over a Devolutions Gateway WebSocket
+  (`/jet/fwd/tcp`), Kerberos through a KDC proxy with `fetch`; files, directories and named pipes from
+  JavaScript, tested in Node.js against the test server and, live, against Windows
 - **Proxy building blocks** (`ironsmb-proxy`): a sans-I/O relay that follows trees and opens and applies a
   per-request filter (allow, deny, rewrite by command, share, path, create options, FSCTL), with a rule-based
   `Policy` and a Tokio driver over two caller-provided streams; and a terminate-and-reoriginate mode that
@@ -65,6 +68,7 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 | [`ironsmb-connector`](crates/ironsmb-connector) | Sans-I/O NEGOTIATE and SESSION_SETUP state machines, configuration, SSPI |
 | [`ironsmb-tokio`](crates/ironsmb-tokio) | Asynchronous client on Tokio, KDC proxy client |
 | [`ironsmb-async`](crates/ironsmb-async) | Runtime-agnostic client over `futures` I/O (any executor, WebAssembly) |
+| [`ironsmb-web`](crates/ironsmb-web) | WebAssembly bindings: SMB from the browser over a Devolutions Gateway WebSocket |
 | [`ironsmb-proxy`](crates/ironsmb-proxy) | Proxy building blocks: filtering relay, terminate and re-originate |
 | [`ironsmb`](crates/ironsmb) | Meta crate re-exporting the above |
 | [`ironsmb-server`](crates/ironsmb-server) | Directory-backed SMB2/SMB3 server for end-to-end testing |

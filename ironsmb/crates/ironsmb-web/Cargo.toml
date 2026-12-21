@@ -1,0 +1,40 @@
+[package]
+name = "ironsmb-web"
+version = "0.1.0"
+readme = "README.md"
+description = "SMB in the browser: WebAssembly bindings over a Devolutions Gateway WebSocket"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["smb", "smb3", "wasm", "browser"]
+categories = ["network-programming", "wasm"]
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+ironsmb-async = { workspace = true }
+ironsmb-connector = { workspace = true }
+ironsmb-pdu = { workspace = true }
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+# WebAssembly
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+gloo-net = { version = "0.7", default-features = false, features = ["websocket", "http", "io-util"] }
+
+# The WebAssembly backends of getrandom, which sspi, picky and the client pull in (as ironrdp-web does).
+getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom4 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[lints]
+workspace = true
