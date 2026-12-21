@@ -367,6 +367,75 @@ async fn remote_leases_and_oplocks() {
     holder.remove_directory(&dir).await.expect("rmdir");
 }
 
+/// Directory leases, when the server grants them: another client's new entry breaks read caching, the holder's
+/// own (through a leased open naming the directory's lease as its parent) does not.
+#[tokio::test]
+async fn remote_directory_leases() {
+    use ironsmb_tokio::Break;
+    use ironsmb_tokio::pdu::oplock::LeaseState;
+
+    let Some(target) = target() else { return };
+    let Some(holder) = connect(&target, ClientConfig::default()).await else {
+        return;
+    };
+    if !holder.session().client().connection_info().supports_directory_leasing() {
+        // The server does not grant directory leases.
+        return;
+    }
+    let other = connect(&target, ClientConfig::default())
+        .await
+        .expect("second connection");
+    let dir = unique_dir("dirlease");
+    holder.create_directory(&dir).await.expect("mkdir");
+    let mut breaks = holder.session().client().breaks();
+    let directory = holder
+        .open(
+            &dir,
+            &OpenOptions::new().read(true).directory(true).lease(LeaseState::RWH),
+        )
+        .await
+        .expect("open the directory");
+    let granted = directory.caching().lease_state();
+    assert!(granted.contains(LeaseState::READ), "{granted:?}");
+    assert!(!granted.contains(LeaseState::WRITE), "{granted:?}");
+
+    let own_path = format!(r"{dir}\own.txt");
+    let own = holder
+        .open(
+            &own_path,
+            &OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .lease(LeaseState::RWH),
+        )
+        .await
+        .expect("create through the holder");
+    own.write_all_at(0, b"mine").await.expect("write");
+    own.close().await.expect("close");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), breaks.recv())
+            .await
+            .is_err(),
+        "the holder's own change broke its directory lease"
+    );
+
+    let theirs = format!(r"{dir}\theirs.txt");
+    other.write_file(&theirs, b"theirs").await.expect("other create");
+    let notice = tokio::time::timeout(Duration::from_secs(5), breaks.recv())
+        .await
+        .expect("break in time")
+        .expect("break");
+    let Break::Lease { new, .. } = notice else {
+        panic!("lease break expected: {notice:?}");
+    };
+    assert!(!new.contains(LeaseState::READ), "{new:?}");
+    directory.close().await.expect("close");
+    holder.remove_file(&own_path).await.expect("rm");
+    holder.remove_file(&theirs).await.expect("rm");
+    holder.remove_directory(&dir).await.expect("rmdir");
+}
+
 #[tokio::test]
 async fn remote_durable_handles() {
     use ironsmb_tokio::pdu::fscc::OplockLevel;

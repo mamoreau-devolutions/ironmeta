@@ -93,7 +93,8 @@ an HTTP client: ironsmb-tokio's `KdcNetworkClient` (rustls with aws-lc-rs), or `
 - Oplocks and leases: opens granted one are registered with their connection. The reader task matches break
   notifications (`MessageId` 0xFFFFFFFFFFFFFFFF) to them by `FileId` or lease key, updates their state and
   sends the acknowledgment from a spawned task; a break that arrives before its CREATE response reached the
-  caller is kept for a moment.
+  caller is kept for a moment. A `Tree` remembers the leases its opens hold on directories (by path, weakly):
+  a lease request below one of them carries it as `ParentLeaseKey`.
 - Durable handles: a durable `File` keeps what its CREATE asked for (path, options, `FileId`, `CreateGuid`);
   `Tree::reconnect` sends it back with a reconnect context and the lease key.
 - Multichannel: a `Session` keeps its channels, each a `Client` with its own signing key (the encryption keys
@@ -136,7 +137,9 @@ A test server: a Tokio listener, one task per connection processing its requests
 table shared by the connections. A blocked LOCK stays pending in its connection, which tries it again each
 time a lock is released. Two more shared tables work the same way: change notifications (a broadcast of the
 changes made through the server, buffered by each watching handle) and oplocks and leases (a CREATE that has
-to wait for breaks stays pending; break notifications reach the holder's connection through a channel). Durable opens of a connection that ends move to a fourth table until they are
+to wait for breaks stays pending; break notifications reach the holder's connection through a channel). Directory
+leases live in the same table: a change to an entry (create, delete on close, rename, size or attributes) breaks
+the read caching of the directory's leases, except the one the changing open names as its parent. Durable opens of a connection that ends move to a fourth table until they are
 reclaimed, broken or expired. Sessions live in a fifth table, as multichannel binds them to more than one
 connection: a connection works on them while it handles a frame, and each open records the connection that
 holds its locks and oplock, which another channel takes over when that connection ends. Named pipes of `IPC$` are pluggable (`ServerConfig::with_pipe`, a `PipeHandler` per open, message mode):

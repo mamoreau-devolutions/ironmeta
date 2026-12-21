@@ -5,7 +5,11 @@
 //!   removes write caching from leases; the open waits until the holders acknowledge (or the break times out);
 //! - an open granted while other opens exist gets at most level II, or a lease without write caching;
 //! - a write or a truncation breaks the level II oplocks and read caching leases of the other opens, without
-//!   waiting.
+//!   waiting;
+//! - directories get leases only (read, or read and handle caching: [MS-SMB2] 3.3.5.9.11), whose read caching
+//!   breaks, without waiting, when an entry of the directory is added, removed, renamed or has its size or
+//!   attributes changed, unless the open that changes it names that lease as its parent ([MS-FSA] 2.1.4.12,
+//!   `ParentOplockKey`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -70,6 +74,29 @@ enum OpenCaching {
 struct OpenEntry {
     info: OpenInfo,
     caching: OpenCaching,
+    /// The lease of the parent directory the open's client holds (`ParentLeaseKey`).
+    parent_key: Option<LeaseKey>,
+}
+
+/// Who changes an entry of a directory: the directory's lease of this client with this key does not break.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Actor {
+    pub(crate) client_guid: [u8; 16],
+    pub(crate) parent_key: Option<LeaseKey>,
+}
+
+impl Actor {
+    /// The actor of a CREATE, from its lease request.
+    pub(crate) fn of_request(client_guid: [u8; 16], requested: Requested) -> Self {
+        let parent_key = match requested {
+            Requested::Lease(lease) if lease.flags.contains(LeaseFlags::PARENT_LEASE_KEY_SET) => Some(lease.parent_key),
+            _ => None,
+        };
+        Self {
+            client_guid,
+            parent_key,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -80,6 +107,7 @@ struct Lease {
     v2: bool,
     epoch: u16,
     breaking_to: Option<(LeaseState, Instant)>,
+    parent_key: Option<LeaseKey>,
 }
 
 #[derive(Debug, Default)]
@@ -420,12 +448,23 @@ impl OplockTable {
 
     /// Records a new open of `path` and grants what it can of `requested`; returns the oplock level of the
     /// response and its lease context.
+    /// Directories get leases only, without write caching.
     pub(crate) fn grant(
         &self,
         path: &Path,
         info: OpenInfo,
         requested: Requested,
+        directory: bool,
     ) -> (OplockLevel, Option<LeaseContext>) {
+        let parent_key = Actor::of_request(info.client_guid, requested).parent_key;
+        let requested = match requested {
+            Requested::Oplock(_) if directory => Requested::None,
+            Requested::Lease(mut lease) if directory => {
+                lease.state -= LeaseState::WRITE;
+                Requested::Lease(lease)
+            }
+            other => other,
+        };
         let mut files = self.lock_files();
         let entry = files.entry(path.to_path_buf()).or_default();
         let others = |key: Option<LeaseKey>| {
@@ -477,6 +516,7 @@ impl OplockTable {
                             v2: request.v2,
                             epoch: 1,
                             breaking_to: None,
+                            parent_key: parent_key.filter(|_| request.v2),
                         });
                         entry.leases.last_mut().expect("just pushed")
                     }
@@ -485,19 +525,95 @@ impl OplockTable {
                 if lease.breaking_to.is_some() {
                     flags |= LeaseFlags::BREAK_IN_PROGRESS;
                 }
+                if lease.parent_key.is_some() && request.v2 {
+                    flags |= LeaseFlags::PARENT_LEASE_KEY_SET;
+                }
                 let context = LeaseContext {
                     key: lease.key,
                     state: lease.state,
                     flags,
                     v2: request.v2,
-                    parent_key: [0; 16],
+                    parent_key: lease.parent_key.unwrap_or_default(),
                     epoch: if request.v2 { lease.epoch } else { 0 },
                 };
                 (OpenCaching::Lease(request.key), OplockLevel::LEASE, Some(context))
             }
         };
-        entry.opens.push(OpenEntry { info, caching });
+        entry.opens.push(OpenEntry {
+            info,
+            caching,
+            parent_key,
+        });
         (level, context)
+    }
+
+    /// The actor of changes made through an open.
+    pub(crate) fn actor(&self, path: &Path, owner: Owner) -> Actor {
+        let files = self.lock_files();
+        files
+            .get(path)
+            .and_then(|entry| entry.opens.iter().find(|o| o.info.owner == owner))
+            .map_or_else(Actor::default, |open| Actor {
+                client_guid: open.info.client_guid,
+                parent_key: open.parent_key,
+            })
+    }
+
+    /// Breaks the read caching of the leases on the directory of `child`, which `actor` changed (added,
+    /// removed, renamed, resized or changed the attributes of). Nothing waits for these breaks: a lease that
+    /// keeps handle caching needs an acknowledgment, one that keeps nothing does not.
+    pub(crate) fn break_parent(&self, child: &Path, actor: Actor) {
+        let Some(directory) = child.parent() else {
+            return;
+        };
+        let mut notices = Vec::new();
+        {
+            let mut files = self.lock_files();
+            let Some(entry) = files.get_mut(directory) else {
+                return;
+            };
+            let now = Instant::now();
+            let mut lease_notices = Vec::new();
+            for lease in &mut entry.leases {
+                let own = actor.parent_key == Some(lease.key) && actor.client_guid == lease.client_guid;
+                if own || !lease.state.contains(LeaseState::READ) || lease.breaking_to.is_some() {
+                    continue;
+                }
+                let new_state = lease.state - LeaseState::READ - LeaseState::WRITE;
+                let ack_required = !new_state.is_empty();
+                if lease.v2 {
+                    lease.epoch = lease.epoch.wrapping_add(1);
+                }
+                let notification = LeaseBreakNotification {
+                    new_epoch: if lease.v2 { lease.epoch } else { 0 },
+                    ack_required,
+                    lease_key: lease.key,
+                    current_state: lease.state,
+                    new_state,
+                };
+                if ack_required {
+                    lease.breaking_to = Some((new_state, now + Duration::from_secs(35)));
+                } else {
+                    lease.state = new_state;
+                }
+                lease_notices.push(((lease.client_guid, lease.key), notification));
+            }
+            let connected = self.connected();
+            settle_disconnected(entry, &connected);
+            for ((guid, key), notification) in lease_notices {
+                if let Some(open) = entry
+                    .opens
+                    .iter()
+                    .find(|o| o.caching == OpenCaching::Lease(key) && o.info.client_guid == guid)
+                {
+                    notices.push((open.info, OplockBreakResponse::LeaseNotification(notification)));
+                }
+            }
+        }
+        for (open, body) in notices {
+            debug!(?body, "break of a directory lease");
+            self.send(&open, body);
+        }
     }
 
     /// Forgets a closed open.
@@ -662,7 +778,7 @@ mod tests {
         let table = OplockTable::default();
         let mut notices = table.add_connection(1);
         let path = Path::new("/f");
-        let (level, _) = table.grant(path, info(1, 1, GUID_A), Requested::Oplock(OplockLevel::BATCH));
+        let (level, _) = table.grant(path, info(1, 1, GUID_A), Requested::Oplock(OplockLevel::BATCH), false);
         assert_eq!(level, OplockLevel::BATCH);
 
         let requester = Requester {
@@ -681,7 +797,7 @@ mod tests {
             "more than offered"
         );
         assert!(table.break_for_open(path, requester, Duration::from_secs(1)).is_none());
-        let (level, _) = table.grant(path, info(2, 1, GUID_B), Requested::Oplock(OplockLevel::BATCH));
+        let (level, _) = table.grant(path, info(2, 1, GUID_B), Requested::Oplock(OplockLevel::BATCH), false);
         assert_eq!(level, OplockLevel::II, "another open exists");
     }
 
@@ -690,7 +806,7 @@ mod tests {
         let table = OplockTable::default();
         let _notices = table.add_connection(1);
         let path = Path::new("/f");
-        let (_, context) = table.grant(path, info(1, 1, GUID_A), lease(1, LeaseState::RWH));
+        let (_, context) = table.grant(path, info(1, 1, GUID_A), lease(1, LeaseState::RWH), false);
         assert_eq!(context.expect("lease").state, LeaseState::RWH);
         // A second open with the same key shares the lease without breaking it.
         let same = Requester {
@@ -698,7 +814,7 @@ mod tests {
             lease_key: Some([1; 16]),
         };
         assert!(table.break_for_open(path, same, Duration::from_secs(1)).is_none());
-        table.grant(path, info(1, 2, GUID_A), lease(1, LeaseState::RWH));
+        table.grant(path, info(1, 2, GUID_A), lease(1, LeaseState::RWH), false);
 
         let other = Requester {
             client_guid: GUID_B,
@@ -713,7 +829,7 @@ mod tests {
             table.acknowledge_lease(GUID_A, [1; 16], LeaseState::RH),
             Ok(LeaseState::RH)
         );
-        let (_, context) = table.grant(path, info(2, 1, GUID_B), lease(2, LeaseState::RWH));
+        let (_, context) = table.grant(path, info(2, 1, GUID_B), lease(2, LeaseState::RWH), false);
         assert_eq!(context.expect("lease").state, LeaseState::RH);
 
         table.break_for_write(path, Owner { connection: 2, file: 1 });
@@ -741,7 +857,12 @@ mod tests {
         let table = OplockTable::default();
         let _notices = table.add_connection(1);
         let path = Path::new("/f");
-        table.grant(path, info(1, 1, GUID_A), Requested::Oplock(OplockLevel::EXCLUSIVE));
+        table.grant(
+            path,
+            info(1, 1, GUID_A),
+            Requested::Oplock(OplockLevel::EXCLUSIVE),
+            false,
+        );
         let requester = Requester {
             client_guid: GUID_B,
             lease_key: None,
@@ -758,7 +879,7 @@ mod tests {
         let path = Path::new("/f");
         let batch = info(1, 1, GUID_A);
         let leased = info(1, 2, GUID_A);
-        table.grant(path, batch, Requested::Oplock(OplockLevel::BATCH));
+        table.grant(path, batch, Requested::Oplock(OplockLevel::BATCH), false);
         assert!(table.durable_qualifies(path, batch.owner));
         // The connection goes; both opens stay, as durable opens do.
         table.remove_connection(1, &[batch.owner]);

@@ -181,6 +181,9 @@ pub struct ServerConfig {
     pub session_lifetime: Option<Duration>,
     /// Grants leases (`SMB2_GLOBAL_CAP_LEASING`) for 2.1 and later.
     pub leasing: bool,
+    /// Grants leases on directories (`SMB2_GLOBAL_CAP_DIRECTORY_LEASING`) for 3.x, when `leasing` is set: read or
+    /// read and handle caching, whose read caching breaks when an entry of the directory changes.
+    pub directory_leasing: bool,
     /// How long an open waits for the holders of an oplock or a lease to acknowledge its break, before they
     /// lose it ([MS-SMB2] 3.3.2.1: 35 seconds by default).
     pub oplock_break_timeout: Duration,
@@ -238,6 +241,7 @@ impl Default for ServerConfig {
             max_io_size: 8 * 1024 * 1024,
             session_lifetime: None,
             leasing: true,
+            directory_leasing: true,
             oplock_break_timeout: Duration::from_secs(35),
             durable_handles: true,
             durable_handle_timeout: Duration::from_secs(60),

@@ -60,6 +60,11 @@ impl ConnectionInfo {
         self.dialect != Dialect::SMB_2_0_2 && self.server_capabilities.contains(Capabilities::LEASING)
     }
 
+    /// `true` when the server grants leases on directories (SMB 3.x).
+    pub fn supports_directory_leasing(&self) -> bool {
+        self.dialect.is_smb3() && self.server_capabilities.contains(Capabilities::DIRECTORY_LEASING)
+    }
+
     /// `true` when more connections can be bound to a session (SMB 3.x multichannel).
     pub fn supports_multichannel(&self) -> bool {
         self.dialect.is_smb3() && self.server_capabilities.contains(Capabilities::MULTI_CHANNEL)
@@ -92,7 +97,7 @@ impl Negotiator {
             capabilities |= Capabilities::ENCRYPTION;
         }
         if config.dialects.iter().any(|d| d.is_smb3()) {
-            capabilities |= Capabilities::MULTI_CHANNEL;
+            capabilities |= Capabilities::MULTI_CHANNEL | Capabilities::DIRECTORY_LEASING;
         }
 
         let mut contexts = Vec::new();

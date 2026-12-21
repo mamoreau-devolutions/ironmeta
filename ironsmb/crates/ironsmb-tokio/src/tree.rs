@@ -1,6 +1,7 @@
 //! Tree connects (shares) and path-based operations.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 pub use ironsmb_connector::OpenOptions;
@@ -9,10 +10,10 @@ use ironsmb_pdu::durable::{
     DurableReconnectV2, DurableRequestV2, DurableResponseV2, durable_reconnect_v1, durable_request_v1,
 };
 use ironsmb_pdu::fscc::{
-    AccessMask, FileFsFullSizeInformation, FileRenameInformation, FsInformationClass, ImpersonationLevel, InfoType,
-    OplockLevel,
+    AccessMask, FileAttributes, FileFsFullSizeInformation, FileRenameInformation, FsInformationClass,
+    ImpersonationLevel, InfoType, OplockLevel,
 };
-use ironsmb_pdu::oplock::{LeaseContext, LeaseKey, LeaseState};
+use ironsmb_pdu::oplock::{LeaseContext, LeaseFlags, LeaseKey, LeaseState};
 use ironsmb_pdu::{
     Command, CompletionFilter, CreateContext, CreateRequest, CreateResponse, FileId, HeaderFlags, RequestBody,
     ResponseBody, ShareCapabilities, ShareFlags, ShareType, TreeConnectResponse, find_create_context,
@@ -31,6 +32,8 @@ struct TreeInner {
     compress: bool,
     response: TreeConnectResponse,
     path: String,
+    /// Leases held on directories of the share, by lowercase path: the parent lease key of opens below them.
+    directory_leases: Mutex<HashMap<String, (LeaseKey, Weak<OpenRecord>)>>,
 }
 
 /// A connected share.
@@ -61,8 +64,21 @@ impl Tree {
                 compress,
                 response,
                 path,
+                directory_leases: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// The lease an open of this tree holds on the parent directory of `name` ([MS-SMB2] 3.2.4.3.8).
+    fn parent_lease(&self, name: &str) -> Option<LeaseKey> {
+        let parent = name.rsplit_once('\\').map_or("", |(parent, _)| parent).to_lowercase();
+        let mut leases = self
+            .inner
+            .directory_leases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        leases.retain(|_, (_, open)| open.strong_count() > 0);
+        leases.get(&parent).map(|(key, _)| *key)
     }
 
     /// `true` when this tree compresses WRITE requests and asks for compressed READ responses: compression was
@@ -129,7 +145,8 @@ impl Tree {
     pub async fn open(&self, path: &str, options: &OpenOptions) -> Result<File> {
         let name = normalize_share_path(path).map_err(|e| Error::InvalidInput(e.to_string()))?;
         let info = self.session.client().connection_info();
-        let (requested_oplock_level, mut contexts) = self.caching_request(options.lease, options.oplock);
+        let parent = options.parent_lease.or_else(|| self.parent_lease(&name));
+        let (requested_oplock_level, mut contexts) = self.caching_request(options.lease, options.oplock, parent);
         let mut create_guid = None;
         if options.durable {
             if info.dialect.is_smb3() {
@@ -151,20 +168,21 @@ impl Tree {
         }
         let body = self.create(&name, options, requested_oplock_level, contexts).await?;
         let durable = granted_durability(&body).map(|timeout| DurableHandle {
-            path: name,
+            path: name.clone(),
             options: options.clone(),
             file_id: body.file_id,
             create_guid,
             timeout,
         });
-        Ok(self.finish_open(body, durable))
+        Ok(self.finish_open(&name, body, durable))
     }
 
     /// Reopens a durable handle after its connection was lost ([MS-SMB2] 3.2.4.4), on this tree: a tree of the
     /// same share, on a session of the same user. The file keeps its oplock or lease, and what was written
     /// through it.
     pub async fn reconnect(&self, handle: &DurableHandle) -> Result<File> {
-        let (requested_oplock_level, mut contexts) = self.caching_request(handle.lease(), handle.oplock());
+        let (requested_oplock_level, mut contexts) =
+            self.caching_request(handle.lease(), handle.oplock(), handle.options.parent_lease);
         match handle.create_guid {
             Some(create_guid) => {
                 let reconnect = DurableReconnectV2 {
@@ -189,7 +207,8 @@ impl Tree {
             file_id: body.file_id,
             ..handle.clone()
         };
-        Ok(self.finish_open(body, Some(durable)))
+        let path = handle.path.clone();
+        Ok(self.finish_open(&path, body, Some(durable)))
     }
 
     /// The oplock level and the lease context to ask for.
@@ -197,14 +216,23 @@ impl Tree {
         &self,
         lease: Option<(LeaseKey, LeaseState)>,
         oplock: OplockLevel,
+        parent: Option<LeaseKey>,
     ) -> (OplockLevel, Vec<CreateContext>) {
         let info = self.session.client().connection_info();
         match lease {
             Some((key, state)) if info.supports_leasing() => {
+                let v2 = info.dialect.is_smb3();
+                let parent = parent.filter(|_| v2);
                 let lease = LeaseContext {
                     key,
                     state,
-                    v2: info.dialect.is_smb3(),
+                    v2,
+                    flags: if parent.is_some() {
+                        LeaseFlags::PARENT_LEASE_KEY_SET
+                    } else {
+                        LeaseFlags::empty()
+                    },
+                    parent_key: parent.unwrap_or_default(),
                     ..LeaseContext::default()
                 };
                 let context = CreateContext::new(CreateContext::REQUEST_LEASE, lease.encode());
@@ -263,8 +291,9 @@ impl Tree {
         Ok(body)
     }
 
-    fn finish_open(&self, body: CreateResponse, durable: Option<DurableHandle>) -> File {
+    fn finish_open(&self, name: &str, body: CreateResponse, durable: Option<DurableHandle>) -> File {
         let caching = granted_caching(&body);
+        let directory = body.file_attributes.contains(FileAttributes::DIRECTORY);
         let mut file = File::new(self.clone(), body);
         if caching != Caching::None {
             let record = OpenRecord::new(
@@ -275,6 +304,13 @@ impl Tree {
                 caching,
             );
             self.session.client().connection().register_open(&record);
+            if let (true, Caching::Lease { key, .. }) = (directory, caching) {
+                self.inner
+                    .directory_leases
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(name.to_lowercase(), (key, Arc::downgrade(&record)));
+            }
             file.set_record(record);
         }
         if let Some(durable) = durable {

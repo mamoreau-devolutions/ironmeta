@@ -216,3 +216,111 @@ async fn leases_fall_back_to_oplocks_on_2_0_2_and_without_server_support() {
         .expect("open");
     assert_eq!(file.caching(), Caching::None);
 }
+
+/// Directory leases ([MS-SMB2] 3.3.5.9.11, [MS-FSA] 2.1.4.12): read and handle caching on a directory, which
+/// loses read caching when another client changes its entries, but not when the holder does through opens that
+/// name it as their parent lease.
+#[tokio::test]
+async fn directory_leases_break_on_changes_by_others() {
+    let fixture = Fixture::start().await;
+    let (holder_client, holder) = connect(&fixture, ClientConfig::default()).await;
+    let (_, other) = connect(&fixture, ClientConfig::default()).await;
+    assert!(holder_client.connection_info().supports_directory_leasing());
+    holder.create_directory("cached").await.expect("mkdir");
+    let mut breaks = holder_client.breaks();
+    let dir_options = || OpenOptions::new().read(true).directory(true).lease(LeaseState::RWH);
+
+    // No write caching on a directory.
+    let directory = holder.open("cached", &dir_options()).await.expect("open the directory");
+    assert_eq!(lease_state(&directory), LeaseState::RH);
+
+    // The holder's own changes, through leased opens below the directory, keep it.
+    let own = holder
+        .open("cached/own.txt", &rw().create(true).lease(LeaseState::RWH))
+        .await
+        .expect("create through the holder");
+    own.write_all_at(0, b"mine").await.expect("write");
+    own.set_len(2).await.expect("truncate");
+    own.close().await.expect("close");
+    assert!(breaks.try_recv().is_err(), "the holder's changes break nothing");
+    assert_eq!(lease_state(&directory), LeaseState::RH);
+
+    // Another client adds an entry: read caching goes, handle caching stays (acknowledged).
+    other
+        .write_file("cached/theirs.txt", b"theirs")
+        .await
+        .expect("other create");
+    let Break::Lease { current, new, .. } = next_break(&mut breaks).await else {
+        panic!("lease break expected");
+    };
+    assert_eq!((current, new), (LeaseState::RH, LeaseState::HANDLE));
+    assert_eq!(lease_state(&directory), LeaseState::HANDLE);
+
+    // A new lease on the directory (another key) breaks on a removal, a rename and a size change too.
+    for change in ["remove", "rename", "truncate"] {
+        let directory = holder.open("cached", &dir_options()).await.expect("open again");
+        assert_eq!(lease_state(&directory), LeaseState::RH, "{change}");
+        match change {
+            "remove" => other.remove_file("cached/theirs.txt").await.expect("remove"),
+            "rename" => other
+                .rename("cached/own.txt", "cached/renamed.txt", false)
+                .await
+                .expect("rename"),
+            _ => {
+                let file = other.open("cached/renamed.txt", &rw()).await.expect("open");
+                file.set_len(0).await.expect("truncate");
+            }
+        }
+        let Break::Lease { new, .. } = next_break(&mut breaks).await else {
+            panic!("lease break expected after {change}");
+        };
+        assert_eq!(new, LeaseState::HANDLE, "{change}");
+        directory.close().await.expect("close");
+    }
+
+    // A read-only lease breaks to nothing, without an acknowledgment.
+    let directory = holder
+        .open(
+            "cached",
+            &OpenOptions::new().read(true).directory(true).lease(LeaseState::READ),
+        )
+        .await
+        .expect("open");
+    assert_eq!(lease_state(&directory), LeaseState::READ);
+    other
+        .write_file("cached/more.txt", b"more")
+        .await
+        .expect("other create");
+    let Break::Lease { new, .. } = next_break(&mut breaks).await else {
+        panic!("lease break expected");
+    };
+    assert_eq!(new, LeaseState::empty());
+}
+
+#[tokio::test]
+async fn no_directory_leases_without_support() {
+    // The server does not grant them.
+    let fixture = Fixture::with_config(|mut config| {
+        config.directory_leasing = false;
+        config
+    })
+    .await;
+    let (client, tree) = connect(&fixture, ClientConfig::default()).await;
+    assert!(!client.connection_info().supports_directory_leasing());
+    tree.create_directory("plain").await.expect("mkdir");
+    let options = OpenOptions::new().read(true).directory(true).lease(LeaseState::RWH);
+    let directory = tree.open("plain", &options).await.expect("open");
+    assert_eq!(directory.caching(), Caching::None);
+
+    // SMB 2.1 has file leases only.
+    let fixture = Fixture::start().await;
+    let (client, tree) = connect(
+        &fixture,
+        ClientConfig::default().with_dialect_range(Dialect::SMB_2_1, Dialect::SMB_2_1),
+    )
+    .await;
+    assert!(!client.connection_info().supports_directory_leasing());
+    tree.create_directory("plain").await.expect("mkdir");
+    let directory = tree.open("plain", &options).await.expect("open");
+    assert_eq!(directory.caching(), Caching::None);
+}

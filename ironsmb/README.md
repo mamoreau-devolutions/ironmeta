@@ -53,7 +53,9 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 - **Change notifications**: `Tree::watch` reports what changes in a directory (and its subdirectories)
 - **Oplocks and leases**: opens can ask for an oplock or a lease (version 1 or 2, shared by opens with the
   same key); the client acknowledges breaks, `File::caching` shows the current state and `Client::breaks`
-  reports each break
+  reports each break. Directories get leases too on SMB 3.x (read, or read and handle caching): an open below a
+  leased directory names that lease as its parent (`ParentLeaseKey`, filled in from the directory leases of the
+  tree, or `OpenOptions::parent_lease_key`), so the client's own changes do not break it
 - **Durable handles**: `OpenOptions::durable` asks for one (version 1, or version 2 on SMB 3.x); after a lost
   connection, `Tree::reconnect` reopens the file on a new connection with its oplock or lease
 - **Multichannel** (SMB 3.x): `Session::network_interfaces` lists the server's interfaces
@@ -144,7 +146,9 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 
 ## Known limitations
 
-- Persistent handles, SMB Direct (RDMA), QUIC transport and directory leases are not implemented.
+- Persistent handles, SMB Direct (RDMA) and QUIC transport are not implemented.
+- A parent lease key travels in a lease request only: an open without a lease of its own breaks the
+  directory leases of its client like any other change.
 - Compression: LZ4 is not supported, and nothing but READ and WRITE data is compressed (as Windows does).
 - Multichannel: the client adds the channels it is asked to (it picks no interfaces on its own), spreads
   requests round robin without regard to link speed, and does not replay a request lost with its channel.

@@ -24,6 +24,8 @@ pub struct OpenOptions {
     pub lease: Option<(LeaseKey, LeaseState)>,
     /// Asks for a durable handle ([`OpenOptions::durable`]).
     pub durable: bool,
+    /// Lease of the parent directory held by this client ([`OpenOptions::parent_lease_key`]).
+    pub parent_lease: Option<LeaseKey>,
 }
 
 impl Default for OpenOptions {
@@ -44,7 +46,16 @@ impl OpenOptions {
             oplock: OplockLevel::NONE,
             lease: None,
             durable: false,
+            parent_lease: None,
         }
+    }
+
+    /// Names the lease this client holds on the parent directory (`ParentLeaseKey`, SMB 3.x): changes made
+    /// through this open do not break it ([MS-SMB2] 3.2.4.3.8). Only sent with a lease request. The Tokio client
+    /// fills it in on its own when an open of the parent directory on the same tree holds a lease.
+    pub fn parent_lease_key(mut self, key: LeaseKey) -> Self {
+        self.parent_lease = Some(key);
+        self
     }
 
     /// Asks for a durable handle: one the server keeps for a while when the connection breaks, so that

@@ -49,7 +49,7 @@ use crate::durable::{DurableInfo, DurableTable, Parked, next_file_id};
 use crate::fs::{self as sfs, Attributes, CLUSTER_SIZE, status_from_io};
 use crate::locks::{LockTable, Owner, Range};
 use crate::notify::{ChangeHub, Watch};
-use crate::oplocks::{OpenInfo, OplockTable, Requested, Requester};
+use crate::oplocks::{Actor, OpenInfo, OplockTable, Requested, Requester};
 use crate::pipe::{self, OpenPipe, SrvsvcPipe};
 
 /// Capacity reported for every share, in allocation units.
@@ -124,6 +124,14 @@ impl Connection {
         }
         if config.shares.iter().any(Share::is_dfs) {
             capabilities |= Capabilities::DFS;
+        }
+        // [MS-SMB2] 3.3.5.4: 3.x, when the client supports it too.
+        if config.leasing
+            && config.directory_leasing
+            && dialect.is_smb3()
+            && request.capabilities.contains(Capabilities::DIRECTORY_LEASING)
+        {
+            capabilities |= Capabilities::DIRECTORY_LEASING;
         }
 
         let mut cipher = None;
@@ -755,6 +763,10 @@ impl Connection {
 
         let metadata = fs::metadata(&path).map_err(|e| status_from_io(&e))?;
         let is_dir = metadata.is_dir();
+        if action != CreateAction::OPENED {
+            self.oplocks
+                .break_parent(&path, Actor::of_request(client_guid, requested));
+        }
         if action == CreateAction::CREATED {
             self.changes.one(&path, FileAction::ADDED, name_filter(is_dir));
         } else if action != CreateAction::OPENED {
@@ -805,7 +817,11 @@ impl Connection {
             volatile: id,
         };
         let encrypt = tree_encrypt || self.session(session_id)?.encrypt_data;
-        let (oplock_level, lease) = if is_dir {
+        let directory_leasing = self
+            .negotiated
+            .as_ref()
+            .is_some_and(|n| n.server_capabilities.contains(Capabilities::DIRECTORY_LEASING));
+        let (oplock_level, lease) = if is_dir && !(directory_leasing && matches!(requested, Requested::Lease(_))) {
             (OplockLevel::NONE, None)
         } else {
             let info = OpenInfo {
@@ -818,7 +834,7 @@ impl Connection {
                 client_guid,
                 encrypt,
             };
-            self.oplocks.grant(&path, info, requested)
+            self.oplocks.grant(&path, info, requested, is_dir)
         };
         if let Some(lease) = lease {
             contexts.push(CreateContext::new(CreateContext::REQUEST_LEASE, lease.encode()));
@@ -1775,6 +1791,11 @@ impl Connection {
                     let info = ironsmb_pdu::fscc::FileBasicInformation::decode(&mut cursor)
                         .map_err(|_| NtStatus::INFO_LENGTH_MISMATCH)?;
                     set_times(open, info.last_access_time, info.last_write_time)?;
+                    let owner = Owner {
+                        connection: open.owner,
+                        file: request.file_id.volatile,
+                    };
+                    oplocks.break_parent(&open.path, oplocks.actor(&open.path, owner));
                     changes.one(
                         &open.path,
                         FileAction::MODIFIED,
@@ -1795,6 +1816,7 @@ impl Connection {
                             file: request.file_id.volatile,
                         };
                         oplocks.break_for_write(&open.path, owner);
+                        oplocks.break_parent(&open.path, oplocks.actor(&open.path, owner));
                         close_lost_durable(&durable, &locks, &changes, &oplocks, &open.path);
                         changes.one(&open.path, FileAction::MODIFIED, CompletionFilter::SIZE);
                     }
@@ -1841,9 +1863,13 @@ impl Connection {
         if target_relative.is_empty() {
             return Err(NtStatus::ACCESS_DENIED.into());
         }
-        let (source, source_relative) = {
+        let (source, source_relative, owner) = {
             let open = self.open(session_id, tree_id, request.file_id)?;
-            (open.path.clone(), open.relative.clone())
+            let owner = Owner {
+                connection: open.owner,
+                file: request.file_id.volatile,
+            };
+            (open.path.clone(), open.relative.clone(), owner)
         };
         if source_relative.is_empty() {
             return Err(NtStatus::ACCESS_DENIED.into());
@@ -1862,7 +1888,10 @@ impl Connection {
         if !target.parent().is_some_and(|p| p.is_dir()) {
             return Err(NtStatus::OBJECT_PATH_NOT_FOUND.into());
         }
+        let actor = self.oplocks.actor(&source, owner);
         fs::rename(&source, &target).map_err(|e| status_from_io(&e))?;
+        self.oplocks.break_parent(&source, actor);
+        self.oplocks.break_parent(&target, actor);
         self.changes.send(
             name_filter(target.is_dir()),
             vec![
@@ -2024,13 +2053,12 @@ enum DurableRequest {
 /// Releases the locks of an open, closes it and deletes the file when asked to.
 pub(crate) fn finish_open(locks: &LockTable, changes: &ChangeHub, oplocks: &OplockTable, id: u64, open: Open) {
     locks.release(open.owner, Some(id));
-    oplocks.close(
-        &open.path,
-        Owner {
-            connection: open.owner,
-            file: id,
-        },
-    );
+    let owner = Owner {
+        connection: open.owner,
+        file: id,
+    };
+    let actor = oplocks.actor(&open.path, owner);
+    oplocks.close(&open.path, owner);
     let Open {
         path,
         file,
@@ -2046,7 +2074,10 @@ pub(crate) fn finish_open(locks: &LockTable, changes: &ChangeHub, oplocks: &Oplo
             fs::remove_file(&path)
         };
         match result {
-            Ok(()) => changes.one(&path, FileAction::REMOVED, name_filter(is_dir)),
+            Ok(()) => {
+                oplocks.break_parent(&path, actor);
+                changes.one(&path, FileAction::REMOVED, name_filter(is_dir));
+            }
             Err(error) => debug!(%error, path = %path.display(), "delete on close failed"),
         }
     }
