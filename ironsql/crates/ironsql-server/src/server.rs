@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
-use ironsql_pdu::headers::AllHeaders;
+use ironsql_pdu::headers::{AllHeaders, QueryNotification};
 use ironsql_pdu::login7::Login7;
 use ironsql_pdu::packet::{PacketStatus, PacketType};
 use ironsql_pdu::rpc::{ParamStatus, ProcId, RpcParam, RpcProc};
@@ -101,6 +101,8 @@ pub struct Session {
     changed: BTreeSet<u8>,
     recoverable: bool,
     state_sequence: u32,
+    /// The query notification subscription of the request being answered.
+    notification: Option<QueryNotification>,
 }
 
 impl Session {
@@ -145,6 +147,7 @@ impl Session {
             changed: BTreeSet::new(),
             recoverable: true,
             state_sequence: 0,
+            notification: None,
         }
     }
 
@@ -215,6 +218,12 @@ impl Session {
 
     pub fn database(&self) -> &str {
         &self.database
+    }
+
+    /// The query notification subscription the current request asks for ([MS-TDS] 2.2.5.3.1): a server registers
+    /// it for the queries of the request, and notifies `ssb_deployment` when their results change.
+    pub fn query_notification(&self) -> Option<&QueryNotification> {
+        self.notification.as_ref()
     }
 
     /// The active transaction descriptor.
@@ -584,6 +593,7 @@ async fn handle_message<H: Handler>(
         response.write(&Reply::EnvChange(EnvChange::ResetConnectionAck))?;
     }
 
+    session.notification = request_headers(&request).and_then(|headers| headers.query_notification.clone());
     if let Some(headers) = request_headers(&request)
         && headers.transaction_descriptor != session.transaction
     {

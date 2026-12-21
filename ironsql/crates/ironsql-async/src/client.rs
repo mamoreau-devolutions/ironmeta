@@ -7,7 +7,7 @@ use ironsql_connector::config::DEFAULT_PORT;
 use ironsql_connector::network::AsyncNetworkClient;
 use ironsql_connector::{ClientConnector, Config, ConnectionResult, EncryptionMode, Step};
 use ironsql_core::{ReadCursor, encode_vec};
-use ironsql_pdu::headers::AllHeaders;
+use ironsql_pdu::headers::{AllHeaders, QueryNotification};
 use ironsql_pdu::packet::{PacketStatus, PacketType};
 use ironsql_pdu::params::{ToSql, sp_executesql};
 use ironsql_pdu::row::Row;
@@ -98,6 +98,7 @@ pub struct Client {
     decoder: TokenDecoder,
     transaction: u64,
     database: Option<String>,
+    notification: Option<QueryNotification>,
 }
 
 impl core::fmt::Debug for Client {
@@ -188,6 +189,7 @@ impl Client {
             config,
             decoder,
             transaction: 0,
+            notification: None,
         })
     }
 
@@ -218,7 +220,7 @@ impl Client {
     /// Runs a batch without parameters, which may hold several statements and return several result sets.
     pub async fn simple_query(&mut self, sql: &str) -> Result<Results> {
         let payload = encode_vec(&SqlBatch {
-            headers: self.headers(),
+            headers: self.request_headers(),
             sql: sql.into(),
         })?;
         self.request(PacketType::SqlBatch, &payload).await
@@ -240,7 +242,7 @@ impl Client {
     /// Calls a stored procedure (or a system procedure by id).
     pub async fn rpc(&mut self, call: RpcCall<'_>) -> Result<Results> {
         let payload = encode_vec(&RpcRequest {
-            headers: self.headers(),
+            headers: self.request_headers(),
             calls: vec![call],
         })?;
         self.request(PacketType::Rpc, &payload).await
@@ -286,6 +288,21 @@ impl Client {
 
     fn headers(&self) -> AllHeaders {
         AllHeaders::with_transaction(self.transaction)
+    }
+
+    /// Subscribes the next query or procedure call to a query notification ([MS-TDS] 2.2.5.3.1): SQL Server sends a
+    /// message to the Service Broker service of `notification.ssb_deployment` when the results of its queries
+    /// change.
+    pub fn subscribe_next(&mut self, notification: QueryNotification) {
+        self.notification = Some(notification);
+    }
+
+    /// The headers of a query or procedure call: with the query notification subscription, if one is pending.
+    fn request_headers(&mut self) -> AllHeaders {
+        AllHeaders {
+            query_notification: self.notification.take(),
+            ..self.headers()
+        }
     }
 
     /// Sends a request and reads its whole response.

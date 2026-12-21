@@ -14,7 +14,7 @@
 #![expect(clippy::unwrap_used, reason = "tests")]
 #![expect(clippy::print_stderr, reason = "skip notices")]
 
-use ironsql_tokio::{Client, Config, Credentials, SspiBackend, SspiCredentials, SspiPackage};
+use ironsql_tokio::{Client, Config, Credentials, QueryNotification, SspiBackend, SspiCredentials, SspiPackage};
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -174,5 +174,99 @@ async fn kdc_proxy_from_the_connection_string() {
     );
     let mut client = Client::connect_str(&connection_string).await.unwrap();
     assert_eq!(auth_scheme(&mut client).await, "KERBEROS");
+    client.close().await.unwrap();
+}
+
+/// The first column of the first row, as a string.
+async fn text(client: &mut Client, sql: &str) -> Option<String> {
+    let row = client.query(sql, &[]).await.unwrap().into_row().await.unwrap()?;
+    row.get::<Option<String>>(0).unwrap()
+}
+
+/// A query notification end to end: a subscribed query, a change to its results, and SQL Server's message in the
+/// Service Broker queue named by the subscription. Creates (and drops) the database `ironsql_qn_test`.
+#[tokio::test]
+async fn query_notification_is_delivered() {
+    let Some(lab) = Lab::get("query_notification_is_delivered") else {
+        return;
+    };
+    const DB: &str = "ironsql_qn_test";
+    let mut client = Client::connect(lab.config(lab.sspi(SspiPackage::Ntlm))).await.unwrap();
+    client
+        .execute(
+            &format!(
+                "IF DB_ID('{DB}') IS NOT NULL BEGIN ALTER DATABASE {DB} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+                 DROP DATABASE {DB}; END; CREATE DATABASE {DB};"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            &format!("ALTER DATABASE {DB} SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE"),
+            &[],
+        )
+        .await
+        .unwrap();
+    client.execute(&format!("USE {DB}"), &[]).await.unwrap();
+    for statement in [
+        "CREATE QUEUE dbo.Changes",
+        "CREATE SERVICE Changes ON QUEUE dbo.Changes \
+         ([http://schemas.microsoft.com/SQL/Notifications/PostQueryNotification])",
+        "CREATE TABLE dbo.Items (id int PRIMARY KEY, name nvarchar(50) NOT NULL)",
+        "INSERT INTO dbo.Items VALUES (1, N'a'), (2, N'b')",
+        // The SET options a subscription needs.
+        "SET ANSI_NULLS ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON; SET CONCAT_NULL_YIELDS_NULL ON; \
+         SET QUOTED_IDENTIFIER ON; SET NUMERIC_ROUNDABORT OFF; SET ARITHABORT ON;",
+    ] {
+        client.execute(statement, &[]).await.unwrap();
+    }
+
+    client.subscribe_next(QueryNotification {
+        notify_id: String::from("ironsql-notification"),
+        ssb_deployment: format!("service=Changes;local database={DB}"),
+        timeout: Some(60_000),
+    });
+    let rows = client
+        .query("SELECT id, name FROM dbo.Items WHERE id = @P1", &[&1i32])
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let subscriptions = text(
+        &mut client,
+        "SELECT CAST(COUNT(*) AS nvarchar(10)) FROM sys.dm_qn_subscriptions",
+    )
+    .await;
+    assert_ne!(
+        subscriptions.as_deref(),
+        Some("0"),
+        "the server registered no subscription"
+    );
+
+    client
+        .execute("UPDATE dbo.Items SET name = N'changed' WHERE id = 1", &[])
+        .await
+        .unwrap();
+    let message = text(
+        &mut client,
+        "WAITFOR (RECEIVE TOP (1) CAST(CAST(message_body AS xml) AS nvarchar(max)) FROM dbo.Changes), TIMEOUT 15000",
+    )
+    .await
+    .expect("a query notification message");
+    assert!(message.contains("ironsql-notification"), "{message}");
+    assert!(message.contains("info=\"update\""), "{message}");
+
+    client.execute("USE master", &[]).await.unwrap();
+    client
+        .execute(
+            &format!("ALTER DATABASE {DB} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {DB};"),
+            &[],
+        )
+        .await
+        .unwrap();
     client.close().await.unwrap();
 }

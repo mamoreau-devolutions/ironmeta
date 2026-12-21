@@ -13,6 +13,7 @@ pub use ironsql_connector::network::{AsyncNetworkClient, LocalBoxFuture};
 pub use ironsql_connector::{
     Config, ConnectionResult, Credentials, EncryptionMode, NegotiatedEncryption, SspiCredentials, SspiPackage,
 };
+pub use ironsql_pdu::headers::QueryNotification;
 pub use ironsql_pdu::params::ToSql;
 pub use ironsql_pdu::row::{ColumnIndex, FromSql, Row, ValueError};
 pub use ironsql_pdu::rpc::{ProcId, RpcCall, RpcParam, RpcProc};

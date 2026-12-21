@@ -23,6 +23,7 @@ pub use ironsql_connector::{
     ApplicationIntent, Config, ConnectionResult, Credentials, EncryptionMode, Features, NegotiatedEncryption,
     SspiBackend, SspiCredentials, SspiPackage,
 };
+pub use ironsql_pdu::headers::QueryNotification;
 pub use ironsql_pdu::rpc::{ParamStatus, ParamValue, ProcId, RpcCall, RpcParam, RpcProc};
 pub use ironsql_pdu::tm::IsolationLevel;
 pub use ironsql_pdu::token::{ColumnMetadata, FedAuthInfo, ReturnValue, ServerMessage};

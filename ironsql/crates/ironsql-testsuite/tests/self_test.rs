@@ -19,7 +19,7 @@ use ironsql_server::{
 use ironsql_tokio::connector::ConnectorError;
 use ironsql_tokio::{
     Client, Config, Credentials, Date, DateTime2, DateTimeOffset, Decimal, EncryptionMode, Error, Guid, IsolationLevel,
-    NegotiatedEncryption, Pool, PoolOptions, ProcId, RpcCall, RpcProc, SqlValue, Time,
+    NegotiatedEncryption, Pool, PoolOptions, ProcId, QueryNotification, RpcCall, RpcProc, SqlValue, Time, ToSql,
 };
 use picky::hash::HashAlgorithm;
 use picky::key::{EcCurve, PrivateKey};
@@ -331,10 +331,7 @@ async fn data_types_round_trip() {
         }),
         SqlValue::Null,
     ];
-    let params = values
-        .iter()
-        .map(|v| v as &dyn ironsql_tokio::ToSql)
-        .collect::<Vec<_>>();
+    let params = values.iter().map(|v| v as &dyn ToSql).collect::<Vec<_>>();
     let sql = (1..=values.len())
         .map(|i| format!("@P{i}"))
         .collect::<Vec<_>>()
@@ -565,6 +562,55 @@ async fn transactions() {
     assert_eq!(scalar_i32(&mut client, "TRANCOUNT").await, 1);
     client.execute("COMMIT", &[]).await.unwrap();
     assert_eq!(scalar_i32(&mut client, "TRANCOUNT").await, 0);
+}
+
+/// A subscription goes with the next query or procedure call only, in its ALL_HEADERS.
+#[tokio::test]
+async fn query_notifications() {
+    let server = start(Mock::new(|session, _query| {
+        let seen = session.query_notification().map_or_else(String::new, |notification| {
+            format!(
+                "{}|{}|{:?}",
+                notification.notify_id, notification.ssb_deployment, notification.timeout
+            )
+        });
+        vec![Reply::scalar("notification", seen)]
+    }))
+    .await;
+    let mut client = connect(&server).await;
+    let seen = async |client: &mut Client, sql: &str, params: &[&dyn ToSql]| -> String {
+        let row = client
+            .query(sql, params)
+            .await
+            .unwrap()
+            .into_row()
+            .await
+            .unwrap()
+            .unwrap();
+        row.get::<String>(0).unwrap()
+    };
+    assert_eq!(seen(&mut client, "SELECT 1", &[]).await, "");
+
+    client.subscribe_next(QueryNotification {
+        notify_id: String::from("orders-1"),
+        ssb_deployment: String::from("service=Changes;local database=Shop"),
+        timeout: Some(60_000),
+    });
+    assert_eq!(
+        seen(&mut client, "SELECT 1", &[]).await,
+        "orders-1|service=Changes;local database=Shop|Some(60000)"
+    );
+    assert_eq!(seen(&mut client, "SELECT 1", &[]).await, "", "one request only");
+
+    client.subscribe_next(QueryNotification {
+        notify_id: String::from("orders-2"),
+        ssb_deployment: String::from("service=Changes"),
+        timeout: None,
+    });
+    assert_eq!(
+        seen(&mut client, "SELECT @P1", &[&1i32]).await,
+        "orders-2|service=Changes|None"
+    );
 }
 
 #[tokio::test]

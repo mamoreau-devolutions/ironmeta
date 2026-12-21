@@ -11,7 +11,7 @@ use ironsql_connector::{
     ClientConnector, Config, ConnectionResult, Credentials, EncryptionMode, SessionRecovery, SspiCredentials, Step,
 };
 use ironsql_core::{ReadCursor, encode_vec};
-use ironsql_pdu::headers::AllHeaders;
+use ironsql_pdu::headers::{AllHeaders, QueryNotification};
 use ironsql_pdu::login7::feature_id;
 use ironsql_pdu::packet::{PacketStatus, PacketType};
 use ironsql_pdu::rpc::{RpcCall, RpcRequest};
@@ -75,6 +75,8 @@ pub struct Client {
     /// Session state to restore on a new connection, when the server supports session recovery.
     recovery: Option<SessionRecovery>,
     reconnections: u32,
+    /// The query notification subscription for the next query or procedure call.
+    notification: Option<QueryNotification>,
 }
 
 /// Token provider used when the configuration does not need one.
@@ -178,6 +180,7 @@ impl Client {
             writing: false,
             recovery,
             reconnections: 0,
+            notification: None,
         })
     }
 
@@ -344,6 +347,7 @@ impl Client {
             writing: false,
             recovery: None,
             reconnections: 0,
+            notification: None,
         })
     }
 
@@ -371,10 +375,18 @@ impl Client {
         self.reader.active || self.attention_pending
     }
 
+    /// Subscribes the next query or procedure call to a query notification ([MS-TDS] 2.2.5.3.1): SQL Server sends a
+    /// message to the Service Broker service of `notification.ssb_deployment` (`service=Name;local database=Db`)
+    /// when the results of its queries change, until `notification.timeout` (milliseconds) passes. The queries must
+    /// meet SQL Server's rules for notifications (two-part table names, explicit columns, `ANSI_NULLS` on, ...).
+    pub fn subscribe_next(&mut self, notification: QueryNotification) {
+        self.notification = Some(notification);
+    }
+
     /// Runs a batch without parameters. The batch may contain several statements and return several result sets.
     pub async fn simple_query(&mut self, sql: &str) -> Result<QueryStream<'_>> {
         let payload = encode_vec(&SqlBatch {
-            headers: self.headers(),
+            headers: self.request_headers(),
             sql: sql.into(),
         })?;
         self.send_request(PacketType::SqlBatch, &payload).await?;
@@ -411,7 +423,7 @@ impl Client {
         pending: Option<PendingPrepare>,
     ) -> Result<QueryStream<'_>> {
         let payload = encode_vec(&RpcRequest {
-            headers: self.headers(),
+            headers: self.request_headers(),
             calls,
         })?;
         self.send_request(PacketType::Rpc, &payload).await?;
@@ -519,6 +531,14 @@ impl Client {
 
     pub(crate) fn headers(&self) -> AllHeaders {
         AllHeaders::with_transaction(self.transaction_descriptor())
+    }
+
+    /// The headers of a query or procedure call: with the query notification subscription, if one is pending.
+    fn request_headers(&mut self) -> AllHeaders {
+        AllHeaders {
+            query_notification: self.notification.take(),
+            ..self.headers()
+        }
     }
 
     pub(crate) fn packet_size(&self) -> usize {

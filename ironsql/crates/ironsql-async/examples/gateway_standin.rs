@@ -14,7 +14,12 @@
 //! the certificate not checked) to the server and gives the client the plaintext, as the gateway does. Over a
 //! WebSocket, messages carry bytes whose boundaries mean nothing: the stand-in cuts what it sends in small ones.
 
-#![allow(clippy::unwrap_used, clippy::print_stdout, clippy::print_stderr, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::indexing_slicing
+)]
 
 use std::io;
 use std::sync::Arc;
