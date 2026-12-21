@@ -147,6 +147,10 @@ pub struct ServerConfig {
     /// The most `tcpip-forward` and `streamlocal-forward@openssh.com` forwards held at once; requests past
     /// it fail. Default: 64.
     pub max_forwards: usize,
+    /// How long a client may take to log in after connecting (OpenSSH's `LoginGraceTime`); `None` allows
+    /// any time. The connector keeps no time: the I/O layer (ironssh-tokio's proxy `relay`) closes the
+    /// connection when it runs out, with `SSH_MSG_DISCONNECT`. Default: 120 seconds.
+    pub login_grace_time: Option<core::time::Duration>,
 }
 
 impl ServerConfig {
@@ -178,6 +182,7 @@ impl ServerConfig {
             max_channels: 256,
             max_auth_tries: 6,
             max_forwards: 64,
+            login_grace_time: Some(core::time::Duration::from_secs(120)),
         }
     }
 }
@@ -461,6 +466,20 @@ impl ServerConnector {
         };
         server.start_kex()?;
         Ok(server)
+    }
+
+    /// Whether the client has logged in.
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated
+    }
+
+    /// Sends `SSH_MSG_DISCONNECT` with `reason_code`; close the connection once the output is written.
+    pub fn disconnect(&mut self, reason_code: DisconnectReason, description: &str) -> ConnectorResult<()> {
+        self.send(&Message::Disconnect(Disconnect {
+            reason_code,
+            description: description.to_owned(),
+            language_tag: String::new(),
+        }))
     }
 
     /// Bytes to send to the client.

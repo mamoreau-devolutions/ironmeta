@@ -342,6 +342,45 @@ async fn a_session_open_when_the_client_leaves_is_still_recorded() {
     assert!(recordings[0].contains("vt100"), "{}", recordings[0]);
 }
 
+/// A client that does not log in within `login_grace_time` is disconnected; one that logged in is not.
+#[tokio::test]
+async fn login_grace_time() {
+    let mut proxy = common::proxy_config();
+    proxy.login_grace_time = Some(Duration::from_millis(300));
+    let (client_end, proxy_end) = tokio::io::duplex(64 * 1024);
+    let filter = common::TestFilter {
+        log: std::sync::Arc::default(),
+        alice_key: None,
+        upstream: Box::new(|| None),
+        recorders: std::collections::HashMap::new(),
+    };
+    let relay = tokio::spawn(ironssh_tokio::proxy::relay(proxy_end, proxy.clone(), filter));
+    let (mut reader, mut writer) = tokio::io::split(client_end);
+    writer.write_all(b"SSH-2.0-idle\r\n").await.expect("write");
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut received))
+        .await
+        .expect("disconnected in time")
+        .expect("read");
+    assert!(received.starts_with(b"SSH-2.0-"));
+    let result = relay.await.expect("relay task");
+    assert!(
+        matches!(&result, Err(TokioError::Closed { reason: Some(reason) }) if reason.contains("grace")),
+        "{result:?}"
+    );
+
+    let upstream = || {
+        Some(Upstream::new(
+            Box::new(common::spawn_server(common::server_config(&[]))),
+            common::injected_config(),
+        ))
+    };
+    let (client, _) = common::connect_through_proxy_with(alice("proxy-pass"), Box::new(upstream), None, proxy).await;
+    let client = client.expect("login");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(client.exec("echo later").await.expect("exec").stdout, b"later\n");
+}
+
 #[tokio::test]
 async fn a_stalled_server_holds_the_client_back() {
     let upstream = || {

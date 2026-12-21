@@ -34,6 +34,8 @@
 //! prompts of [`ServerConfig::keyboard_interactive`], or Kerberos (`gssapi-with-mic`) with the service key of
 //! [`ServerConfig::kerberos`], the filter then judging the principal. Data is credited to each side only as the other side
 //! takes it, so a slow reader holds the writer back rather than filling the proxy's memory.
+//! A client that has not logged in within [`ServerConfig::login_grace_time`] (120 seconds by default) is
+//! disconnected, and [`relay`] returns [`TokioError::Closed`].
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -41,7 +43,7 @@ use ironssh_connector::{
     ChannelId, ClientConnector, Config, ConnectorError, Event, KerberosContext, ServerConnector, ServerEvent,
     bound_port,
 };
-use ironssh_pdu::{ChannelOpenFailureReason, ChannelRequestKind, ChannelType, GlobalRequestKind};
+use ironssh_pdu::{ChannelOpenFailureReason, ChannelRequestKind, ChannelType, DisconnectReason, GlobalRequestKind};
 use ironssh_sftp::{PacketReader, Request, Response, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
@@ -275,6 +277,7 @@ where
 {
     config.delegate = true;
     config.auto_window_adjust = false;
+    let login_deadline = config.login_grace_time.map(|grace| tokio::time::Instant::now() + grace);
     let mut relay = Relay {
         server: ServerConnector::new(config)?,
         filter,
@@ -311,7 +314,18 @@ where
             }
         }
         let up_reader = relay.up.as_mut().map(|up| &mut up.reader);
+        let login_deadline = login_deadline.filter(|_| !relay.server.is_authenticated());
         tokio::select! {
+            () = sleep_until_optional(login_deadline) => {
+                relay.server.disconnect(DisconnectReason::BY_APPLICATION, "login grace time exceeded")?;
+                let output = relay.server.take_output();
+                // Best effort: the client is going away either way.
+                let _ = down_writer.write_all(&output).await;
+                let _ = down_writer.flush().await;
+                return Err(TokioError::Closed {
+                    reason: Some("the client did not log in within the login grace time".to_owned()),
+                });
+            }
             read = down_reader.read(&mut down_buf) => {
                 let n = read?;
                 if n == 0 {
@@ -350,6 +364,14 @@ where
     .await;
     relay.close_remaining();
     result
+}
+
+/// Sleeps until `deadline`, or forever without one.
+async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => core::future::pending().await,
+    }
 }
 
 /// Reads from the upstream side, or waits forever when there is none yet.

@@ -68,6 +68,8 @@ The sans-I/O SSH client sequence. Implemented so far:
   channel the peer opens past that is refused with `SSH_OPEN_RESOURCE_SHORTAGE`.
 - The test server disconnects after `ServerConfig::max_auth_tries` failed authentication requests (6, like
   OpenSSH's `MaxAuthTries`) and holds at most `max_forwards` remote forwards (64).
+- `ServerConfig::login_grace_time` (120 s, OpenSSH's `LoginGraceTime`): how long a client may take to log in;
+  the connector keeps no time, the I/O layer (the proxy's `relay`) disconnects the client when it runs out.
 - `keepalive()` sends a `keepalive@openssh.com` global request; `Config::keepalive_interval` and
   `keepalive_count_max` tell the I/O layer when to send them and when to give up (the connector keeps no
   time).
