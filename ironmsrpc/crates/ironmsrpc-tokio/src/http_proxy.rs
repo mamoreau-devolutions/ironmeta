@@ -130,6 +130,8 @@ pub struct RpcProxyChannels {
     stats: Arc<RecyclingStats>,
     /// The channel binding required of clients, with the `SEC_CHANNEL_BINDINGS` of the proxy's TLS endpoint.
     channel_binding: Option<(ChannelBinding, Arc<Vec<u8>>)>,
+    /// How long a client may take to send each request of a connection; 30 s by default.
+    request_timeout: Option<Duration>,
 }
 
 /// Channels recycled through a proxy.
@@ -277,6 +279,14 @@ impl RpcProxyChannels {
         self
     }
 
+    /// How long a client may take to send each request (its head and an echo request's body, or the first RTS
+    /// PDU of a channel) before the connection is closed; 30 s by default.
+    #[must_use]
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = Some(timeout);
+        self
+    }
+
     /// How channels are recycled.
     #[must_use]
     pub fn with_recycling(mut self, recycling: ChannelRecycling) -> Self {
@@ -299,7 +309,8 @@ impl RpcProxyChannels {
         let mut user = None;
         let mut last_token: Option<String> = None;
         for _ in 0..MAX_REQUESTS {
-            let head = tokio::time::timeout(REQUEST_TIMEOUT, HttpHead::read(&mut reader))
+            let request_timeout = self.request_timeout.unwrap_or(REQUEST_TIMEOUT);
+            let head = tokio::time::timeout(request_timeout, HttpHead::read(&mut reader))
                 .await
                 .map_err(|_| Error::protocol("no request on the RPC proxy connection"))??;
             let (out, server, port) = match parse_request_line(&head.first_line) {
@@ -319,7 +330,9 @@ impl RpcProxyChannels {
                         let error = Error::protocol("an RPC proxy channel request without authentication");
                         return refuse(reader, writer, &response, error).await;
                     }
-                    head.skip_body(&mut reader).await?;
+                    tokio::time::timeout(request_timeout, head.skip_body(&mut reader))
+                        .await
+                        .map_err(|_| Error::protocol("no request body on the RPC proxy connection"))??;
                     writer.write_all(&response).await?;
                     writer.flush().await?;
                     continue;
@@ -353,7 +366,9 @@ impl RpcProxyChannels {
                         let error = Error::protocol("an RPC proxy channel request in the middle of the authentication");
                         return refuse(reader, writer, &response, error).await;
                     }
-                    head.skip_body(&mut reader).await?;
+                    tokio::time::timeout(request_timeout, head.skip_body(&mut reader))
+                        .await
+                        .map_err(|_| Error::protocol("no request body on the RPC proxy connection"))??;
                     writer.write_all(&response).await?;
                     writer.flush().await?;
                     continue;
@@ -375,12 +390,14 @@ impl RpcProxyChannels {
             }
 
             if echo {
-                head.skip_body(&mut reader).await?;
+                tokio::time::timeout(request_timeout, head.skip_body(&mut reader))
+                    .await
+                    .map_err(|_| Error::protocol("no request body on the RPC proxy connection"))??;
                 writer.write_all(&echo_response(last_token.take().as_deref())).await?;
                 writer.flush().await?;
                 continue;
             }
-            let first = tokio::time::timeout(REQUEST_TIMEOUT, read_pdu(&mut reader))
+            let first = tokio::time::timeout(request_timeout, read_pdu(&mut reader))
                 .await
                 .map_err(|_| Error::protocol("no RTS PDU in the RPC proxy channel request"))??;
             if !RtsPdu::is_rts(&first) {
@@ -707,6 +724,8 @@ async fn read_in(
     }
     .await;
     drop(response);
+    // The client's acknowledgments of the OUT channel come on the IN channel.
+    out_window.close();
     if let Err(error) = result {
         let _ = items.send(Err(error));
     }
@@ -807,7 +826,7 @@ impl TransportWriter for ProxyServerWriter {
                 return Err(error);
             }
         }
-        self.out_window.reserve(pdu.len()).await;
+        self.out_window.reserve(pdu.len()).await?;
         self.out.lock().await.write(pdu).await
     }
 

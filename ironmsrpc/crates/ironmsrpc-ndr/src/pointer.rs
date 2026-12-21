@@ -162,8 +162,9 @@ impl<T: NdrDecode + Clone + 'static> NdrDecode for Full<T> {
         self.value = Some(match d.full_pointer::<T>(id)? {
             Some(referent) => referent,
             None => {
+                let start = d.pos();
                 let referent: T = d.read_value()?;
-                d.insert_full_pointer(id, &referent);
+                d.insert_full_pointer(id, &referent, d.pos() - start);
                 referent
             }
         });

@@ -18,7 +18,15 @@ use crate::{
 
 /// What a `[range]` attribute bounds: the value of an integer, the maximum count of an array or string.
 pub trait RangeValue {
+    /// A pointer: its referent comes after the inline part, so the range is checked only then.
+    const POINTER: bool = false;
+
     fn range_value(&self) -> i128;
+
+    /// Whether the value is in `[min, max]`.
+    fn in_range(&self, min: i128, max: i128) -> bool {
+        (min..=max).contains(&self.range_value())
+    }
 }
 
 macro_rules! range_integer {
@@ -50,9 +58,16 @@ impl<T> RangeValue for crate::ConformantVaryingArray<T> {
 }
 
 impl<T: RangeValue> RangeValue for Option<T> {
-    /// A null pointer is not checked: its range value is the one of an empty referent.
+    const POINTER: bool = true;
+
+    /// The range value of the referent; 0 for a null pointer, which is not checked.
     fn range_value(&self) -> i128 {
         self.as_ref().map_or(0, RangeValue::range_value)
+    }
+
+    /// A null pointer is in any range: the attribute bounds its referent.
+    fn in_range(&self, min: i128, max: i128) -> bool {
+        self.as_ref().is_none_or(|value| value.in_range(min, max))
     }
 }
 
@@ -75,7 +90,7 @@ impl<T: RangeValue, const MIN: i128, const MAX: i128> Ranged<T, MIN, MAX> {
     }
 
     fn contains(value: &T) -> bool {
-        (MIN..=MAX).contains(&value.range_value())
+        value.in_range(MIN, MAX)
     }
 
     fn reason(value: &T) -> String {
@@ -126,7 +141,8 @@ impl<T: NdrDecode + RangeValue, const MIN: i128, const MAX: i128> NdrDecode for 
 
     fn decode_inline(d: &mut NdrDecoder<'_>) -> DecodeResult<Self> {
         let value = T::decode_inline(d)?;
-        if Self::contains(&value) {
+        // A pointer's referent, which the range bounds, is not read yet (`decode_deferred` checks it).
+        if T::POINTER || Self::contains(&value) {
             Ok(Self(value))
         } else {
             Err(DecodeError::invalid_field("Ranged", "value", Self::reason(&value)))
@@ -194,7 +210,8 @@ impl NdrDecoder<'_> {
             ));
         }
         self.check_count(count)?;
-        let mut items = Vec::with_capacity(count);
+        // `count` is the sender's: `check_count` bounds it by the bytes left, not by the size of a `T`.
+        let mut items = Vec::new();
         for _ in 0..count {
             let mut item = T::decode_inline(self)?;
             item.decode_deferred(self)?;

@@ -152,8 +152,9 @@ impl NdrDecode for AnsiString {
 /// } RPC_UNICODE_STRING;
 /// ```
 ///
-/// `None` is a null `Buffer`. `MaximumLength` is encoded equal to `Length`; when decoding, the buffer is cut
-/// at `Length` and any extra capacity is ignored.
+/// `None` is a null `Buffer`. `MaximumLength` is encoded equal to `Length`. Decoding holds the buffer's counts to
+/// the lengths, as Windows does: its maximum count is `MaximumLength / 2`, its actual count `Length / 2`, and
+/// `Length` is at most `MaximumLength`; a filtering proxy otherwise decodes another string than the server.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct RpcUnicodeString(pub Option<String>);
 
@@ -202,18 +203,38 @@ impl NdrDecode for RpcUnicodeString {
     fn decode_inline(d: &mut NdrDecoder<'_>) -> DecodeResult<Self> {
         let align = Self::alignment(d.syntax());
         d.align(align)?;
-        let _length = d.read_u16()?;
-        let _maximum_length = d.read_u16()?;
+        let length = d.read_u16()?;
+        let maximum_length = d.read_u16()?;
+        if length > maximum_length {
+            return Err(crate::DecodeError::invalid_field(
+                Self::CTX,
+                "Length",
+                format!("{length} is above MaximumLength {maximum_length}"),
+            ));
+        }
         let buffer = d.read_pointer()?;
         d.align_ndr64(align)?;
-        Ok(Self((buffer != 0).then(String::new)))
+        // Until the deferred part, the string holds the counts its buffer must have.
+        Ok(Self(
+            (buffer != 0).then(|| format!("{}:{}", maximum_length / 2, length / 2)),
+        ))
     }
 
     fn decode_deferred(&mut self, d: &mut NdrDecoder<'_>) -> DecodeResult<()> {
         if let Some(s) = &mut self.0 {
+            let expected = s
+                .split_once(':')
+                .and_then(|(max, len)| Some((max.parse::<usize>().ok()?, len.parse::<usize>().ok()?)));
             let max_count = d.read_count()?;
             d.push_conformance(max_count);
             let len = decode_string_counts(Self::CTX, d)?;
+            if expected != Some((max_count, len)) {
+                return Err(crate::DecodeError::invalid_field(
+                    Self::CTX,
+                    "Buffer",
+                    format!("{len} of {max_count} characters, for lengths of {expected:?} characters"),
+                ));
+            }
             *s = from_utf16le(Self::CTX, d.read_bytes(len * 2)?)?;
         }
         Ok(())

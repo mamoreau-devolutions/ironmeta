@@ -14,9 +14,23 @@ pub struct NdrDecoder<'a> {
     syntax: NdrSyntax,
     /// Maximum counts read ahead of a conformant structure, waiting for its conformant array.
     conformance: Vec<usize>,
-    /// Referents of the full pointers decoded so far, by referent ID.
-    full_pointers: HashMap<u64, Box<dyn Any>>,
+    /// Referents of the full pointers decoded so far, by referent ID, with the bytes each took.
+    full_pointers: HashMap<u64, (Box<dyn Any>, usize)>,
+    /// The bytes of the referents copied for full pointers aliasing them, so far.
+    aliased: usize,
+    /// The size of the input.
+    input_len: usize,
+    /// How many values are being decoded inside one another ([`read_value`](Self::read_value)).
+    depth: usize,
 }
+
+/// The deepest nesting of pointed-to values (a linked list is as deep as it is long): deeper ones would overflow
+/// the stack, which cannot be caught.
+pub(crate) const MAX_DEPTH: usize = 256;
+
+/// How many times the input's size the referents copied for aliasing full pointers may take: each alias is a
+/// copy, so a few bytes naming one large referent again and again would otherwise allocate without bound.
+const MAX_ALIASED_FACTOR: usize = 4;
 
 macro_rules! read_aligned {
     ($name:ident, $ty:ty, $read:ident, $align:expr) => {
@@ -37,6 +51,9 @@ impl<'a> NdrDecoder<'a> {
             syntax,
             conformance: Vec::new(),
             full_pointers: HashMap::new(),
+            aliased: 0,
+            input_len: bytes.len(),
+            depth: 0,
         }
     }
 
@@ -61,10 +78,22 @@ impl<'a> NdrDecoder<'a> {
     /// Decodes a complete value: its hoisted conformance, its inline representation and the referents of its
     /// embedded pointers. This is how a top-level parameter is unmarshaled.
     pub fn read_value<T: NdrDecode>(&mut self) -> DecodeResult<T> {
-        T::decode_conformance(self)?;
-        let mut value = T::decode_inline(self)?;
-        value.decode_deferred(self)?;
-        Ok(value)
+        if self.depth >= MAX_DEPTH {
+            return Err(DecodeError::invalid_field(
+                Self::CTX,
+                "depth",
+                format!("values nested deeper than {MAX_DEPTH}"),
+            ));
+        }
+        self.depth += 1;
+        let value = (|| {
+            T::decode_conformance(self)?;
+            let mut value = T::decode_inline(self)?;
+            value.decode_deferred(self)?;
+            Ok(value)
+        })();
+        self.depth -= 1;
+        value
     }
 
     /// Skips the padding up to the next multiple of `align` (a power of two).
@@ -157,20 +186,32 @@ impl<'a> NdrDecoder<'a> {
         })
     }
 
-    pub(crate) fn full_pointer<T: Clone + 'static>(&self, referent_id: u64) -> DecodeResult<Option<T>> {
-        match self.full_pointers.get(&referent_id) {
-            None => Ok(None),
-            Some(value) => value.downcast_ref::<T>().cloned().map(Some).ok_or_else(|| {
-                DecodeError::invalid_field(
-                    Self::CTX,
-                    "referent ID",
-                    format!("full pointer {referent_id:#x} aliases a referent of another type"),
-                )
-            }),
+    /// The referent a full pointer aliases, copied: the copies may take at most [`MAX_ALIASED_FACTOR`] times the
+    /// input, counting each as the bytes its referent took.
+    pub(crate) fn full_pointer<T: Clone + 'static>(&mut self, referent_id: u64) -> DecodeResult<Option<T>> {
+        let Some((value, size)) = self.full_pointers.get(&referent_id) else {
+            return Ok(None);
+        };
+        self.aliased = self.aliased.saturating_add(*size);
+        if self.aliased > self.input_len.saturating_mul(MAX_ALIASED_FACTOR) {
+            return Err(DecodeError::invalid_field(
+                Self::CTX,
+                "referent ID",
+                "full pointers alias more than the input could hold",
+            ));
+        }
+        match value.downcast_ref::<T>() {
+            Some(value) => Ok(Some(value.clone())),
+            None => Err(DecodeError::invalid_field(
+                Self::CTX,
+                "referent ID",
+                format!("full pointer {referent_id:#x} aliases a referent of another type"),
+            )),
         }
     }
 
-    pub(crate) fn insert_full_pointer<T: Clone + 'static>(&mut self, referent_id: u64, value: &T) {
-        self.full_pointers.insert(referent_id, Box::new(value.clone()));
+    /// Records the referent of a full pointer, which took `size` bytes of the input.
+    pub(crate) fn insert_full_pointer<T: Clone + 'static>(&mut self, referent_id: u64, value: &T, size: usize) {
+        self.full_pointers.insert(referent_id, (Box::new(value.clone()), size));
     }
 }

@@ -251,16 +251,22 @@ struct Recycler {
 }
 
 impl Recycler {
-    /// Opens a connection to the proxy and authenticates it.
+    /// Opens a connection to the proxy and authenticates it, within the recycling time-out: a connection that
+    /// never completes (a dropped SYN, a proxy that does not answer the authentication) fails the recycling.
     async fn open(&self, method: &str) -> Result<Box<dyn ProxyStream>> {
-        let connection = self.connector.connect().await?;
-        let bindings = connection.channel_bindings();
-        let mut stream = connection.stream;
-        if let Some(auth) = &self.options.auth {
-            auth.authenticate(&mut stream, bindings.as_deref(), |a| self.options.echo(method, a))
-                .await?;
-        }
-        Ok(stream)
+        let open = async {
+            let connection = self.connector.connect().await?;
+            let bindings = connection.channel_bindings();
+            let mut stream = connection.stream;
+            if let Some(auth) = &self.options.auth {
+                auth.authenticate(&mut stream, bindings.as_deref(), |a| self.options.echo(method, a))
+                    .await?;
+            }
+            Ok(stream)
+        };
+        tokio::time::timeout(self.options.recycle_timeout, open)
+            .await
+            .map_err(|_| Error::protocol("the successor channel to the RPC proxy did not open in time"))?
     }
 }
 
@@ -830,6 +836,17 @@ impl HttpReader {
 
 impl TransportReader for HttpReader {
     async fn receive(&mut self) -> Result<Vec<u8>> {
+        let received = self.receive_pdu().await;
+        if received.is_err() {
+            // The acknowledgments of the IN channel come on the OUT channel, which this reader no longer reads.
+            self.in_window.close();
+        }
+        received
+    }
+}
+
+impl HttpReader {
+    async fn receive_pdu(&mut self) -> Result<Vec<u8>> {
         loop {
             // While the OUT channel recycles, the proxy owes the next step: bounded, as the IN channel's is.
             let pdu = if self.successor.is_some() {
@@ -905,7 +922,7 @@ impl TransportWriter for HttpWriter {
             }
         }
         // RPC PDUs only: RTS PDUs are not flow controlled.
-        self.in_window.reserve(pdu.len()).await;
+        self.in_window.reserve(pdu.len()).await?;
         self.in_channel.lock().await.write(pdu).await
     }
 

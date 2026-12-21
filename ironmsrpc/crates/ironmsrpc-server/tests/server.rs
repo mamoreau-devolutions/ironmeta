@@ -800,6 +800,8 @@ async fn rpc_over_http_recycling_with_a_failed_connection() {
         Abandoned,
         /// The connection is made, and nothing gets through it, either way.
         Stalled,
+        /// The connection is never made, nor fails (a SYN dropped on its way).
+        Hanging,
     }
 
     /// Fails its `fail`-th connection (counted from 1).
@@ -841,6 +843,7 @@ async fn rpc_over_http_recycling_with_a_failed_connection() {
                         drop(real.await?);
                         Err(error(std::io::ErrorKind::TimedOut))
                     }
+                    Failure::Hanging => core::future::pending().await,
                     Failure::Stalled => unreachable!("answered above"),
                 }
             })
@@ -866,6 +869,7 @@ async fn rpc_over_http_recycling_with_a_failed_connection() {
                 (n, Failure::Closed),
                 (n, Failure::Abandoned),
                 (n, Failure::Stalled),
+                (n, Failure::Hanging),
             ]
         }) {
             let mut options = ProxyOptions::new("proxy.example.com", "server.example.com", 593);
@@ -902,4 +906,30 @@ async fn rpc_over_http_recycling_with_a_failed_connection() {
             .unwrap_or_else(|_| panic!("{recycling:?}: hung with connection {fail} failed ({how:?})"));
         }
     }
+}
+
+/// An echo request whose body never comes is dropped after the proxy's request time-out, not held forever (with
+/// its task and socket).
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_proxy_drops_a_request_without_its_body() {
+    use ironmsrpc_tokio::http::RpcProxyChannels;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let channels = RpcProxyChannels::new().with_request_timeout(Duration::from_millis(500));
+    let (proxy, _task) = Server::new(
+        Services::new(vec![Arc::new(Echo(ECHO))]),
+        ConnectionConfig::new(Vec::new()),
+    )
+    .spawn_local_rpc_proxy(channels)
+    .await
+    .unwrap();
+    let mut tcp = retry_dropped(|| async { Ok(tokio::net::TcpStream::connect(proxy).await?) })
+        .await
+        .unwrap();
+    tcp.write_all(b"RPC_IN_DATA /rpc/rpcproxy.dll?server:593 HTTP/1.1\r\nContent-Length: 16\r\n\r\n")
+        .await
+        .unwrap();
+    let mut rest = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(10), tcp.read_to_end(&mut rest)).await;
+    assert!(closed.is_ok(), "the proxy still waits for the body");
 }

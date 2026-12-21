@@ -425,6 +425,76 @@ fn linked_list() {
     round_trip(NdrSyntax::Ndr64, &list);
 }
 
+/// A list deeper than `MAX_DEPTH` fails to decode instead of overflowing the stack (a few bytes per node).
+#[test]
+fn nesting_is_bounded() {
+    let list = |len: u32| {
+        let mut node = Node { value: len, next: None };
+        for value in (0..len).rev() {
+            node = Node {
+                value,
+                next: Some(Box::new(node)),
+            };
+        }
+        node
+    };
+    let deep = u32::try_from(crate::decoder::MAX_DEPTH).unwrap();
+    round_trip(NdrSyntax::Ndr20, &list(deep - 2));
+    let bytes = encode(NdrSyntax::Ndr20, &list(deep + 10)).unwrap();
+    assert!(decode::<Node>(NdrSyntax::Ndr20, &bytes).is_err());
+}
+
+/// Full pointers naming one large referent again and again cost a copy each: their total is bounded by the
+/// input's size, instead of 14 KB of input decoding to 10 MB.
+#[test]
+fn full_pointer_aliases_are_bounded() {
+    let decode_aliases = |pointers: u32, referent: u32| {
+        let mut bytes = pointers.to_le_bytes().to_vec();
+        for _ in 0..pointers {
+            bytes.extend_from_slice(&0x0002_0000_u32.to_le_bytes());
+        }
+        bytes.extend_from_slice(&referent.to_le_bytes());
+        bytes.resize(bytes.len() + referent as usize, 7);
+        decode::<Vec<Full<Vec<u8>>>>(NdrSyntax::Ndr20, &bytes)
+    };
+    let few = decode_aliases(3, 100).unwrap();
+    assert_eq!(few.len(), 3);
+    assert!(
+        few.iter()
+            .all(|pointer| pointer.clone().into_inner() == Some(vec![7; 100]))
+    );
+    assert!(decode_aliases(1000, 10_000).is_err());
+}
+
+/// The counts of an `RPC_UNICODE_STRING`'s buffer must match its lengths (`size_is(MaximumLength/2)`,
+/// `length_is(Length/2)`): a buffer of 1000 characters behind a `Length` of 2 is refused, as Windows refuses it.
+#[test]
+fn unicode_string_counts_match_the_lengths() {
+    let string = |length: u16, maximum: u16, max_count: u32, actual: u32| {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&length.to_le_bytes());
+        bytes.extend_from_slice(&maximum.to_le_bytes());
+        bytes.extend_from_slice(&0x0002_0000_u32.to_le_bytes());
+        bytes.extend_from_slice(&max_count.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&actual.to_le_bytes());
+        for _ in 0..actual {
+            bytes.extend_from_slice(&[0x41, 0]);
+        }
+        decode::<RpcUnicodeString>(NdrSyntax::Ndr20, &bytes)
+    };
+    assert_eq!(string(4, 8, 4, 2).unwrap(), RpcUnicodeString::from("AA"));
+    assert!(string(2, 2, 1000, 1000).is_err(), "a buffer longer than the lengths");
+    assert!(string(4, 8, 4, 1).is_err(), "an actual count other than Length / 2");
+    assert!(
+        string(4, 8, 8, 2).is_err(),
+        "a maximum count other than MaximumLength / 2"
+    );
+    assert!(string(8, 4, 2, 2).is_err(), "Length above MaximumLength");
+    round_trip(NdrSyntax::Ndr64, &RpcUnicodeString::from("wïde"));
+    round_trip(NdrSyntax::Ndr20, &RpcUnicodeString(None));
+}
+
 #[test]
 fn primitives_and_arrays() {
     for syntax in BOTH {
@@ -574,6 +644,23 @@ fn range_checks() {
     }
     assert!(Ranged::<i16, -5, 5>::new(-6).is_err());
     assert_eq!(*Ranged::<i16, -5, 5>::new(-5).unwrap(), -5);
+}
+
+/// `[range(1, 10)] T *p`: the range bounds the referent, known only after the inline part, and a null pointer is
+/// not checked. The inline phase used to check a placeholder (0), rejecting every valid value.
+#[test]
+fn range_of_a_pointer() {
+    use crate::Ranged;
+    type Names = Ranged<Option<Vec<u16>>, 1, 10>;
+    for syntax in BOTH {
+        round_trip(syntax, &Names::new(Some(vec![1, 2, 3])).unwrap());
+        round_trip(syntax, &Names::new(None).unwrap());
+        for outside in [Vec::new(), vec![0; 11]] {
+            assert!(Names::new(Some(outside.clone())).is_err());
+            let bytes = encode(syntax, &Some(outside)).unwrap();
+            assert!(decode::<Names>(syntax, &bytes).is_err());
+        }
+    }
 }
 
 #[test]

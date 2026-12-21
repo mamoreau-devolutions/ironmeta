@@ -152,7 +152,8 @@ struct Reader<'a> {
 impl Reader<'_> {
     fn take(&mut self, n: usize) -> DecodeResult<&[u8]> {
         let end = self.pos.checked_add(n).filter(|&end| end <= self.bytes.len());
-        let end = end.ok_or_else(|| DecodeError::not_enough_bytes(CTX, self.bytes.len(), self.pos + n))?;
+        let end =
+            end.ok_or_else(|| DecodeError::not_enough_bytes(CTX, self.bytes.len(), self.pos.saturating_add(n)))?;
         let slice = &self.bytes[self.pos..end];
         self.pos = end;
         Ok(slice)

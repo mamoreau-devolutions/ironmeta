@@ -24,6 +24,11 @@ use crate::{ServerError, ServerResult};
 const FAULT_HEADER_SIZE: usize = 32;
 /// Size of an object UUID in a request.
 const OBJECT_SIZE: usize = 16;
+/// The most calls whose request fragments are being reassembled on one connection at a time.
+const MAX_PARTIAL_CALLS: usize = 32;
+/// The most stub bytes reserved for a call from its `alloc_hint`, which the client chooses: the stub grows with
+/// the fragments that actually arrive.
+const MAX_PREALLOCATED_STUB: usize = 64 * 1024;
 
 /// What the server offers on its connections.
 #[derive(Debug, Clone)]
@@ -35,7 +40,9 @@ pub struct ConnectionConfig {
     pub accept_any_interface: bool,
     /// The transfer syntaxes accepted: NDR20 and NDR64 by default.
     pub syntaxes: Vec<NdrSyntax>,
-    /// The bind time features supported.
+    /// The bind time features supported: keeping the connection on orphaned calls by default. Not security
+    /// context multiplexing ([MS-RPCE] 3.3.1.5.2.2): an association has one security context, and a second one
+    /// fails it.
     pub bind_time_features: BindTimeFeatures,
     /// The largest fragment the server sends or receives.
     pub max_frag: u16,
@@ -53,8 +60,7 @@ impl ConnectionConfig {
             interfaces,
             accept_any_interface: false,
             syntaxes: vec![NdrSyntax::Ndr20, NdrSyntax::Ndr64],
-            bind_time_features: BindTimeFeatures::SECURITY_CONTEXT_MULTIPLEXING
-                | BindTimeFeatures::KEEP_CONNECTION_ON_ORPHAN,
+            bind_time_features: BindTimeFeatures::KEEP_CONNECTION_ON_ORPHAN,
             max_frag: DEFAULT_MAX_FRAG,
             secondary_address: String::new(),
             authenticator: None,
@@ -580,8 +586,15 @@ impl ServerConnection {
             let capacity = if streaming {
                 0
             } else {
-                usize::try_from(request.alloc_hint).unwrap_or(0).min(MAX_STUB_SIZE)
+                usize::try_from(request.alloc_hint)
+                    .unwrap_or(0)
+                    .min(MAX_PREALLOCATED_STUB)
             };
+            if !self.partial.contains_key(&call_id) && self.partial.len() >= MAX_PARTIAL_CALLS {
+                return Err(ServerError::protocol(format!(
+                    "more than {MAX_PARTIAL_CALLS} calls in fragments at once"
+                )));
+            }
             self.partial.insert(
                 call_id,
                 Partial {
@@ -897,5 +910,73 @@ fn protect(security: &mut Security, bytes: &mut [u8], header_len: usize, outgoin
         security.provider.protect(pdu)
     } else {
         security.provider.unprotect(pdu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironmsrpc_core::encode_vec;
+    use ironmsrpc_pdu::{Bind, ContextElement, NDR20, Pdu, PduBody, PfcFlags, Request, SyntaxId};
+
+    use super::*;
+
+    const ECHO: SyntaxId = SyntaxId::new(Uuid::new(1, 2, 3, [4; 8]), 1, 0);
+
+    fn bound() -> ServerConnection {
+        let mut connection = ServerConnection::new(Arc::new(ConnectionConfig::new(vec![ECHO])), 1);
+        let bind = Bind {
+            contexts: vec![ContextElement::new(0, ECHO, vec![NDR20])],
+            ..Bind::default()
+        };
+        connection
+            .receive(&encode_vec(&Pdu::new(1, PduBody::Bind(bind))).unwrap())
+            .unwrap();
+        connection
+    }
+
+    fn first_fragment(call_id: u32, alloc_hint: u32) -> Vec<u8> {
+        let request = Request {
+            alloc_hint,
+            context_id: 0,
+            opnum: 0,
+            object: None,
+            stub_data: vec![0; 8],
+        };
+        encode_vec(&Pdu::new(call_id, PduBody::Request(request)).with_flags(PfcFlags::FIRST_FRAG)).unwrap()
+    }
+
+    /// A client offering security context multiplexing is told the server does not do it: a second context on
+    /// the association (a new `auth_context_id`) would fail it, and every call after with it.
+    #[test]
+    fn multiplexing_is_not_advertised() {
+        let mut connection = ServerConnection::new(Arc::new(ConnectionConfig::new(vec![ECHO])), 1);
+        let offered = BindTimeFeatures::SECURITY_CONTEXT_MULTIPLEXING | BindTimeFeatures::KEEP_CONNECTION_ON_ORPHAN;
+        let bind = Bind {
+            contexts: vec![
+                ContextElement::new(0, ECHO, vec![NDR20]),
+                ContextElement::bind_time_feature_negotiation(1, ECHO, offered),
+            ],
+            ..Bind::default()
+        };
+        connection
+            .receive(&encode_vec(&Pdu::new(1, PduBody::Bind(bind))).unwrap())
+            .unwrap();
+        assert_eq!(
+            connection.bind_time_features(),
+            BindTimeFeatures::KEEP_CONNECTION_ON_ORPHAN
+        );
+    }
+
+    /// A first fragment claiming a huge stub reserves little, and a client cannot keep more than
+    /// `MAX_PARTIAL_CALLS` calls in fragments: each would otherwise hold up to 64 MiB for 24 bytes sent.
+    #[test]
+    fn calls_in_fragments_are_bounded() {
+        let mut connection = bound();
+        for call_id in 0..MAX_PARTIAL_CALLS {
+            let call_id = u32::try_from(call_id).unwrap() + 2;
+            connection.receive(&first_fragment(call_id, u32::MAX)).unwrap();
+            assert!(connection.partial[&call_id].stub.capacity() <= MAX_PREALLOCATED_STUB);
+        }
+        assert!(connection.receive(&first_fragment(1000, u32::MAX)).is_err());
     }
 }

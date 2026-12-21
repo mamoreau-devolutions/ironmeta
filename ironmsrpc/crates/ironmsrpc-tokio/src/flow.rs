@@ -28,6 +28,8 @@ struct Window {
     sent: u32,
     /// `Sender AvailableWindow`.
     available: i64,
+    /// The acknowledgments ended (their channel closed): no sender may wait for one.
+    closed: bool,
 }
 
 /// The sending side of a channel: [`reserve`](Self::reserve) before each RPC PDU, [`acknowledged`](Self::acknowledged)
@@ -46,6 +48,7 @@ impl SendWindow {
                 size,
                 sent: 0,
                 available: i64::from(size),
+                closed: false,
             }),
             changed: Notify::new(),
         }
@@ -68,20 +71,32 @@ impl SendWindow {
         self.changed.notify_waiters();
     }
 
+    /// The acknowledgments ended: senders waiting for one, and later ones, fail at once instead of waiting
+    /// [`ACK_TIMEOUT`] for each window.
+    pub(crate) fn close(&self) {
+        self.lock().closed = true;
+        self.changed.notify_waiters();
+    }
+
     /// Waits until the recipient has room for `len` bytes (or has nothing unacknowledged, for a PDU larger than its
-    /// window), and counts them as sent.
-    pub(crate) async fn reserve(&self, len: usize) {
+    /// window), and counts them as sent. Fails once the acknowledgments ended ([`close`](Self::close)).
+    pub(crate) async fn reserve(&self, len: usize) -> crate::Result<()> {
         let len = u32::try_from(len).unwrap_or(u32::MAX);
         let deadline = tokio::time::Instant::now() + ACK_TIMEOUT;
         loop {
             let changed = self.changed.notified();
             {
                 let mut window = self.lock();
+                if window.closed {
+                    return Err(crate::Error::protocol(
+                        "the flow control acknowledgments of the channel ended",
+                    ));
+                }
                 let idle = window.available >= i64::from(window.size);
                 if window.available >= i64::from(len) || idle {
                     window.sent = window.sent.wrapping_add(len);
                     window.available -= i64::from(len);
-                    return;
+                    return Ok(());
                 }
             }
             if tokio::time::timeout_at(deadline, changed).await.is_err() {
@@ -92,7 +107,7 @@ impl SendWindow {
                 );
                 window.sent = window.sent.wrapping_add(len);
                 window.available = i64::from(window.size) - i64::from(len);
-                return;
+                return Ok(());
             }
         }
     }
@@ -139,6 +154,7 @@ pub(crate) async fn read_acks<R: AsyncRead + Unpin>(mut stream: R, window: std::
             acknowledge_sent(&rts, &window);
         }
     }
+    window.close();
 }
 
 /// The receive window an RTS PDU announces.
@@ -204,8 +220,8 @@ mod tests {
     async fn the_sender_waits_for_room() {
         let cookie = Uuid::new(1, 2, 3, [4; 8]);
         let window = std::sync::Arc::new(SendWindow::new(cookie, 100));
-        window.reserve(60).await;
-        window.reserve(40).await;
+        window.reserve(60).await.unwrap();
+        window.reserve(40).await.unwrap();
         // Full: the next PDU waits for an acknowledgment.
         let waiting = tokio::spawn({
             let window = std::sync::Arc::clone(&window);
@@ -225,13 +241,31 @@ mod tests {
             available_window: 100,
             channel_cookie: cookie,
         }));
-        waiting.await.unwrap();
+        waiting.await.unwrap().unwrap();
         // 130 sent, 60 acknowledged with a window of 100: 30 left.
         assert_eq!(window.lock().available, 30);
         // A PDU larger than the window goes once nothing is outstanding.
         window.reset(cookie, Some(10));
-        window.reserve(50).await;
+        window.reserve(50).await.unwrap();
         assert_eq!(window.lock().sent, 50);
+    }
+
+    /// A sender waiting for an acknowledgment that can no longer come (the channel carrying them closed) fails at
+    /// once, instead of waiting 30 s for each window before sending into a dead connection.
+    #[tokio::test]
+    async fn a_closed_window_fails_its_senders() {
+        let window = std::sync::Arc::new(SendWindow::new(Uuid::new(1, 2, 3, [4; 8]), 100));
+        window.reserve(100).await.unwrap();
+        let waiting = tokio::spawn({
+            let window = std::sync::Arc::clone(&window);
+            async move { window.reserve(30).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        window.close();
+        let result = tokio::time::timeout(Duration::from_secs(1), waiting).await;
+        assert!(result.expect("the sender still waits").unwrap().is_err());
+        assert!(window.reserve(1).await.is_err());
     }
 
     #[test]

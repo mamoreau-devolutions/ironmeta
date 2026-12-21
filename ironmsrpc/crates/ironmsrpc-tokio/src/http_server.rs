@@ -303,7 +303,7 @@ impl core::fmt::Debug for HttpServerWriter {
 
 impl TransportWriter for HttpServerWriter {
     async fn send(&mut self, pdu: &[u8]) -> Result<()> {
-        self.window.reserve(pdu.len()).await;
+        self.window.reserve(pdu.len()).await?;
         self.out_channel.write_all(pdu).await?;
         self.out_channel.flush().await?;
         Ok(())
