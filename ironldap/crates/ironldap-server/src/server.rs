@@ -335,6 +335,24 @@ impl Server {
     }
 }
 
+/// The length of a paged results cookie: the offset of the next page, then the fingerprint of the search.
+const PAGED_COOKIE_LEN: usize = 12;
+
+/// What a paged results cookie ties it to: the base, scope, filter and attributes of the search (FNV-1a).
+fn paged_fingerprint(request: &SearchRequest) -> [u8; 8] {
+    let attributes: Vec<String> = request.attributes.iter().map(|a| a.to_ascii_lowercase()).collect();
+    let text = format!(
+        "{}|{:?}|{:?}|{attributes:?}",
+        request.base_object.to_ascii_lowercase(),
+        request.scope,
+        request.filter
+    );
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    hash.to_be_bytes()
+}
+
 fn invalid_data(error: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
@@ -1472,6 +1490,24 @@ impl Connection<'_> {
                 )];
             }
         };
+        // A cookie this server did not make: a critical control fails the search, a non-critical one is ignored
+        // and the search is not paged (as a domain controller does).
+        let paged = match paged {
+            Some(paged) if !paged.cookie.is_empty() && paged.cookie.len() != PAGED_COOKIE_LEN => {
+                let critical = controls
+                    .iter()
+                    .any(|c| c.control_type == PAGED_RESULTS_OID && c.criticality);
+                if critical {
+                    let result = LdapResult::new(
+                        ResultCode::UNAVAILABLE_CRITICAL_EXTENSION,
+                        "00000057: LdapErr: DSID-0C090E41, comment: Error processing control, data 0, v65f4",
+                    );
+                    return vec![done(result, Vec::new())];
+                }
+                None
+            }
+            paged => paged,
+        };
         let sort = match find_control::<SortRequest>(controls) {
             Ok(sort) => sort,
             Err(error) => {
@@ -1662,16 +1698,24 @@ impl Connection<'_> {
             return messages;
         };
 
-        // The cookie is the offset of the next page; the result set is computed again for each page.
+        // The cookie is the offset of the next page and a fingerprint of the search (base, scope, filter and
+        // attributes, not the page size), which a domain controller also checks; the result set is computed again
+        // for each page.
+        let fingerprint = paged_fingerprint(request);
         let offset = match paged.cookie.as_slice() {
             [] => 0,
-            cookie => match <[u8; 4]>::try_from(cookie) {
-                Ok(bytes) => usize::try_from(u32::from_be_bytes(bytes)).unwrap_or(usize::MAX),
-                Err(_) => {
-                    let result = LdapResult::new(ResultCode::UNWILLING_TO_PERFORM, "invalid paged results cookie");
+            cookie => {
+                let (offset, print) = cookie.split_at(4);
+                if print != fingerprint {
+                    let result = LdapResult::new(
+                        ResultCode::UNAVAILABLE_CRITICAL_EXTENSION,
+                        "00002040: SvcErr: DSID-03140489, problem 5010 (UNAVAIL_EXTENSION), data 0\n",
+                    );
                     return vec![done(result, Vec::new())];
                 }
-            },
+                let offset = <[u8; 4]>::try_from(offset).map_or(0, u32::from_be_bytes);
+                usize::try_from(offset).unwrap_or(usize::MAX)
+            }
         };
         let total = u32::try_from(entries.len()).unwrap_or(u32::MAX);
         let page = paged.size.clamp(1, config.size_limit.max(1));
@@ -1698,7 +1742,8 @@ impl Connection<'_> {
         let cookie = if last_page {
             Vec::new()
         } else {
-            u32::try_from(end).unwrap_or(u32::MAX).to_be_bytes().to_vec()
+            let offset = u32::try_from(end).unwrap_or(u32::MAX).to_be_bytes();
+            [offset.as_slice(), &fingerprint].concat()
         };
         let response = PagedResults { size: total, cookie };
         match Control::from_value(&response, false) {

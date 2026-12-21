@@ -3058,3 +3058,66 @@ async fn batch_message_limit() {
     assert_eq!(refused, Some(ResultCode::SIZE_LIMIT_EXCEEDED));
     assert_eq!(description, Some(vec![b"before".to_vec()]));
 }
+
+/// Paged results cookies of a domain controller: a search may have many paged searches going on, a cookie works
+/// with another page size but not another search, and a cookie it did not make fails a critical control and is
+/// ignored in a non-critical one.
+#[tokio::test]
+async fn paged_cookies() {
+    use ironldap_pdu::controls::PagedResults;
+    use ironldap_pdu::{Control, ProtocolOp, ResultCode, find_control};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let base = base.as_str();
+    let page = |filter: &str, size: u32, cookie: Vec<u8>, critical: bool| {
+        let request =
+            SearchRequest::new(base, SearchScope::WholeSubtree, Filter::present(filter)).with_attributes(["1.1"]);
+        let control = Control::from_value(&PagedResults { size, cookie }, critical).unwrap();
+        (ProtocolOp::SearchRequest(request), vec![control])
+    };
+    // The result code, the entries, and the cookie of a search.
+    async fn run(client: &Client, (op, controls): (ProtocolOp, Vec<Control>)) -> (ResultCode, usize, Vec<u8>) {
+        let mut exchange = client.send(op, controls).unwrap();
+        let mut entries = 0;
+        loop {
+            let message = exchange.next().await.unwrap().unwrap();
+            match &message.protocol_op {
+                ProtocolOp::SearchResultDone(result) => {
+                    let paged = find_control::<PagedResults>(&message.controls).ok().flatten();
+                    return (result.result_code, entries, paged.map(|p| p.cookie).unwrap_or_default());
+                }
+                ProtocolOp::SearchResultEntry(_) => entries += 1,
+                _ => {}
+            }
+        }
+    }
+    // Interleaved paged searches all go on.
+    let mut cookies = Vec::new();
+    for _ in 0..12 {
+        let (code, entries, cookie) = run(&client, page("objectClass", 2, Vec::new(), true)).await;
+        assert_eq!((code, entries), (ResultCode::SUCCESS, 2));
+        assert!(!cookie.is_empty());
+        cookies.push(cookie);
+    }
+    for cookie in &cookies {
+        let (code, entries, _) = run(&client, page("objectClass", 2, cookie.clone(), true)).await;
+        assert_eq!((code, entries), (ResultCode::SUCCESS, 2));
+    }
+    // Another page size is fine; another search is not.
+    let (code, entries, _) = run(&client, page("objectClass", 1, cookies[0].clone(), true)).await;
+    assert_eq!((code, entries), (ResultCode::SUCCESS, 1));
+    let (code, ..) = run(&client, page("cn", 2, cookies[0].clone(), true)).await;
+    assert_eq!(code, ResultCode::UNAVAILABLE_CRITICAL_EXTENSION);
+    // A cookie the server did not make: refused in a critical control, ignored (no paging) otherwise.
+    let (code, ..) = run(&client, page("objectClass", 2, vec![1, 2, 3], true)).await;
+    assert_eq!(code, ResultCode::UNAVAILABLE_CRITICAL_EXTENSION);
+    let (code, entries, cookie) = run(&client, page("objectClass", 2, vec![1, 2, 3], false)).await;
+    assert_eq!(code, ResultCode::SUCCESS);
+    assert!(entries > 2, "{entries}");
+    assert!(cookie.is_empty());
+}
