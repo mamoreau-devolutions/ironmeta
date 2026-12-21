@@ -296,6 +296,30 @@ impl OplockTable {
         }
     }
 
+    /// The oplock level and lease an open holds now (for a replayed CREATE), after moving it to `connection`.
+    pub(crate) fn current(
+        &self,
+        path: &Path,
+        owner: Owner,
+        connection: u64,
+        lease_v2: bool,
+    ) -> (OplockLevel, Option<LeaseContext>) {
+        let mut info = None;
+        {
+            let files = self.lock_files();
+            if let Some(open) = files
+                .get(path)
+                .and_then(|entry| entry.opens.iter().find(|o| o.info.owner == owner))
+            {
+                let mut moved = open.info;
+                moved.owner.connection = connection;
+                info = Some(moved);
+            }
+        }
+        info.and_then(|info| self.reattach(path, owner, info, lease_v2))
+            .unwrap_or((OplockLevel::NONE, None))
+    }
+
     /// Moves a reclaimed durable open to its new connection; returns its oplock level and lease.
     pub(crate) fn reattach(
         &self,

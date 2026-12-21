@@ -61,6 +61,9 @@ pub struct Share {
     pub dfs_root: bool,
     /// DFS links of a DFS root share.
     pub dfs_links: Vec<DfsLink>,
+    /// A continuously available share (`SMB2_SHARE_CAP_CONTINUOUS_AVAILABILITY`): its opens can be persistent,
+    /// when the server grants persistent handles.
+    pub continuously_available: bool,
     /// Asks clients to compress reads and writes (`SMB2_SHAREFLAG_COMPRESS_DATA`), when the connection
     /// negotiated compression.
     pub compress_data: bool,
@@ -86,7 +89,15 @@ impl Share {
             dfs_root: false,
             dfs_links: Vec::new(),
             compress_data: false,
+            continuously_available: false,
         }
+    }
+
+    /// Makes the share continuously available, for persistent handles.
+    #[must_use]
+    pub fn continuously_available(mut self) -> Self {
+        self.continuously_available = true;
+        self
     }
 
     /// Asks clients to compress reads and writes (`SMB2_SHAREFLAG_COMPRESS_DATA`).
@@ -190,6 +201,9 @@ pub struct ServerConfig {
     /// Grants durable handles: opens holding a batch oplock or a lease with handle caching that survive the loss
     /// of their connection ([MS-SMB2] 3.3.5.9.6, 3.3.5.9.10).
     pub durable_handles: bool,
+    /// Grants persistent handles (`SMB2_GLOBAL_CAP_PERSISTENT_HANDLES`, 3.x) on continuously available shares:
+    /// durable handles that need no oplock or lease ([MS-SMB2] 3.3.5.9.10).
+    pub persistent_handles: bool,
     /// How long a durable open waits for its client after the connection broke, unless a version 2 request
     /// asks for less (up to 300 seconds).
     pub durable_handle_timeout: Duration,
@@ -245,6 +259,7 @@ impl Default for ServerConfig {
             oplock_break_timeout: Duration::from_secs(35),
             durable_handles: true,
             durable_handle_timeout: Duration::from_secs(60),
+            persistent_handles: true,
             multichannel: true,
             compression: Some(ironsmb_pdu::compression::CompressionContext::supported()),
             users: Vec::new(),

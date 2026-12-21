@@ -24,6 +24,8 @@ pub struct OpenOptions {
     pub lease: Option<(LeaseKey, LeaseState)>,
     /// Asks for a durable handle ([`OpenOptions::durable`]).
     pub durable: bool,
+    /// Asks for a persistent handle ([`OpenOptions::persistent`]).
+    pub persistent: bool,
     /// Lease of the parent directory held by this client ([`OpenOptions::parent_lease_key`]).
     pub parent_lease: Option<LeaseKey>,
 }
@@ -46,6 +48,7 @@ impl OpenOptions {
             oplock: OplockLevel::NONE,
             lease: None,
             durable: false,
+            persistent: false,
             parent_lease: None,
         }
     }
@@ -64,6 +67,14 @@ impl OpenOptions {
     /// `File::durable_handle` tells whether the server granted it.
     pub fn durable(mut self, durable: bool) -> Self {
         self.durable = durable;
+        self
+    }
+
+    /// Asks for a persistent handle ([MS-SMB2] 3.2.4.3.5): a durable handle that needs no oplock or lease, on a
+    /// continuously available share (`Tree::is_continuously_available`) of a server that grants them (SMB 3.x,
+    /// `ConnectionInfo::supports_persistent_handles`). Elsewhere it asks for a plain durable handle.
+    pub fn persistent(mut self, persistent: bool) -> Self {
+        self.persistent = persistent;
         self
     }
 

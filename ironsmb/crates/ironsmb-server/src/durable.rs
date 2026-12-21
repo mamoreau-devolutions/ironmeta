@@ -28,6 +28,8 @@ pub(crate) struct DurableInfo {
     pub(crate) share: String,
     pub(crate) client_guid: [u8; 16],
     pub(crate) lease_key: Option<LeaseKey>,
+    /// Persistent (continuously available share): durable whatever its oplock or lease.
+    pub(crate) persistent: bool,
 }
 
 /// A durable open whose connection is gone.

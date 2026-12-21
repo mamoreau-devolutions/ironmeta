@@ -270,6 +270,9 @@ pub(crate) struct Open {
     pub(crate) pipe: Option<OpenPipe>,
     /// Change notification state of a directory, from its first CHANGE_NOTIFY.
     pub(crate) watch: Option<Watch>,
+    /// `Open.CreateGuid` and `Open.IsReplayEligible` ([MS-SMB2] 3.3.5.9.10): a replayed CREATE with this
+    /// `CreateGuid` gets this open back.
+    pub(crate) replay_guid: Option<[u8; 16]>,
 }
 
 /// State of a directory enumeration.
@@ -577,6 +580,7 @@ impl Connection {
                 &pending.create,
                 pending.dfs_operation,
                 true,
+                false,
             );
             let (status, body) = match result {
                 Ok(reply) => (reply.status, reply.body),
@@ -1175,7 +1179,8 @@ impl Connection {
             RequestBody::Create(request) => {
                 let dfs_operation = header.flags.contains(HeaderFlags::DFS_OPERATIONS);
                 let may_wait = !self.in_compound;
-                match self.create(sid, tid, &request, dfs_operation, may_wait) {
+                let replay = header.flags.contains(HeaderFlags::REPLAY_OPERATION);
+                match self.create(sid, tid, &request, dfs_operation, may_wait, replay) {
                     Err(Fail::Wait { path, deadline }) => {
                         let (pending, reply) = self.go_async(header, Command::Create, FileId::default(), encrypted);
                         self.pending_creates.push(PendingCreate {
@@ -1290,7 +1295,11 @@ impl Connection {
                 continue;
             };
             for (id, open) in session.opens {
-                if open.durable.is_some() && self.oplocks.durable_qualifies(&open.path, owner(id)) {
+                if open
+                    .durable
+                    .as_ref()
+                    .is_some_and(|d| d.persistent || self.oplocks.durable_qualifies(&open.path, owner(id)))
+                {
                     durable.push((id, open));
                 } else {
                     finish_open(&self.locks, &self.changes, &self.oplocks, id, open);
@@ -1302,7 +1311,7 @@ impl Connection {
         self.oplocks.remove_connection(connection, &keep);
         for (id, mut open) in durable {
             match open.durable.take() {
-                Some(info) if self.oplocks.durable_qualifies(&open.path, owner(id)) => {
+                Some(info) if info.persistent || self.oplocks.durable_qualifies(&open.path, owner(id)) => {
                     debug!(path = %open.path.display(), "durable open kept");
                     open.search = None;
                     self.durable.park(open, info, owner(id));

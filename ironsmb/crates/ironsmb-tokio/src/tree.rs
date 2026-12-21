@@ -113,6 +113,14 @@ impl Tree {
         self.inner.response.capabilities
     }
 
+    /// `true` for a continuously available share, whose opens can be persistent (`OpenOptions::persistent`).
+    pub fn is_continuously_available(&self) -> bool {
+        self.inner
+            .response
+            .capabilities
+            .contains(ShareCapabilities::CONTINUOUS_AVAILABILITY)
+    }
+
     pub fn maximal_access(&self) -> AccessMask {
         self.inner.response.maximal_access
     }
@@ -148,10 +156,13 @@ impl Tree {
         let parent = options.parent_lease.or_else(|| self.parent_lease(&name));
         let (requested_oplock_level, mut contexts) = self.caching_request(options.lease, options.oplock, parent);
         let mut create_guid = None;
-        if options.durable {
+        if options.durable || options.persistent {
             if info.dialect.is_smb3() {
                 let request = DurableRequestV2 {
                     create_guid: new_lease_key(),
+                    persistent: options.persistent
+                        && info.supports_persistent_handles()
+                        && self.is_continuously_available(),
                     ..DurableRequestV2::default()
                 };
                 create_guid = Some(request.create_guid);
@@ -167,12 +178,13 @@ impl Tree {
             }
         }
         let body = self.create(&name, options, requested_oplock_level, contexts).await?;
-        let durable = granted_durability(&body).map(|timeout| DurableHandle {
+        let durable = granted_durability(&body).map(|(timeout, persistent)| DurableHandle {
             path: name.clone(),
             options: options.clone(),
             file_id: body.file_id,
             create_guid,
             timeout,
+            persistent,
         });
         Ok(self.finish_open(&name, body, durable))
     }
@@ -188,7 +200,7 @@ impl Tree {
                 let reconnect = DurableReconnectV2 {
                     file_id: handle.file_id,
                     create_guid,
-                    persistent: false,
+                    persistent: handle.persistent,
                 };
                 contexts.push(CreateContext::new(
                     CreateContext::DURABLE_HANDLE_RECONNECT_V2,
@@ -499,15 +511,15 @@ fn granted_caching(response: &CreateResponse) -> Caching {
     }
 }
 
-/// The durability a CREATE response grants: `Some(timeout)` (`None` when the server did not say).
-fn granted_durability(response: &CreateResponse) -> Option<Option<Duration>> {
+/// The durability a CREATE response grants: `Some((timeout, persistent))`, the timeout `None` when the server did
+/// not say.
+fn granted_durability(response: &CreateResponse) -> Option<(Option<Duration>, bool)> {
     if let Some(context) = find_create_context(&response.contexts, CreateContext::DURABLE_HANDLE_REQUEST_V2) {
-        let timeout = DurableResponseV2::decode(&context.data)
-            .ok()
-            .map(|r| Duration::from_millis(u64::from(r.timeout_ms)));
-        return Some(timeout);
+        let decoded = DurableResponseV2::decode(&context.data).ok();
+        let timeout = decoded.map(|r| Duration::from_millis(u64::from(r.timeout_ms)));
+        return Some((timeout, decoded.is_some_and(|r| r.persistent)));
     }
-    find_create_context(&response.contexts, CreateContext::DURABLE_HANDLE_REQUEST).map(|_| None)
+    find_create_context(&response.contexts, CreateContext::DURABLE_HANDLE_REQUEST).map(|_| (None, false))
 }
 
 /// What it takes to reopen a durable handle after a disconnection ([`File::durable_handle`],
@@ -520,6 +532,7 @@ pub struct DurableHandle {
     /// Version 2 (SMB 3.x).
     create_guid: Option<[u8; 16]>,
     timeout: Option<Duration>,
+    persistent: bool,
 }
 
 impl DurableHandle {
@@ -540,6 +553,11 @@ impl DurableHandle {
     /// Version 2 durable handle (SMB 3.x), identified by a create GUID.
     pub fn is_v2(&self) -> bool {
         self.create_guid.is_some()
+    }
+
+    /// A persistent handle: the server keeps it whatever happens to its oplock or lease.
+    pub fn is_persistent(&self) -> bool {
+        self.persistent
     }
 
     fn lease(&self) -> Option<(LeaseKey, LeaseState)> {

@@ -253,3 +253,139 @@ async fn opens_by_others_break_disconnected_durable_handles() {
         second.close().await.expect("close");
     }
 }
+
+async fn continuously_available() -> Fixture {
+    Fixture::with_config(|mut config| {
+        for share in &mut config.shares {
+            share.continuously_available = true;
+        }
+        config
+    })
+    .await
+}
+
+/// Persistent handles ([MS-SMB2] 3.2.4.3.5, 3.3.5.9.10): on a continuously available share, durable without an
+/// oplock or a lease, and kept whatever other clients do meanwhile.
+#[tokio::test]
+async fn persistent_handle_needs_no_caching() {
+    let fixture = continuously_available().await;
+    let (tree, relay) = severable_tree(&fixture, ClientConfig::default()).await;
+    assert!(tree.is_continuously_available());
+    assert!(tree.session().client().connection_info().supports_persistent_handles());
+    let file = tree
+        .open("persistent.txt", &rw().create(true).persistent(true))
+        .await
+        .expect("open");
+    assert_eq!(file.caching(), Caching::None);
+    let handle = file.durable_handle().expect("durable");
+    assert!(handle.is_persistent() && handle.is_v2());
+    file.write_all_at(0, b"kept ").await.expect("write");
+    relay.sever();
+
+    // Another client opens and writes the file meanwhile: a durable handle would be lost, not this one.
+    let other = fixture.tree(ClientConfig::default()).await;
+    let theirs = other.open("persistent.txt", &rw()).await.expect("other open");
+    theirs.write_all_at(5, b"while away ").await.expect("other write");
+    theirs.close().await.expect("close");
+
+    let client = fixture.client(ClientConfig::default()).await;
+    let tree = tree_of(&client, None).await;
+    let file = reconnect(&tree, &handle).await.expect("reconnect");
+    assert!(file.durable_handle().is_some_and(|h| h.is_persistent()));
+    file.write_all_at(16, b"back").await.expect("write");
+    file.close().await.expect("close");
+    assert_eq!(
+        std::fs::read(fixture.path("persistent.txt")).expect("on disk"),
+        b"kept while away back"
+    );
+}
+
+#[tokio::test]
+async fn no_persistent_handles_without_continuous_availability() {
+    // Not a continuously available share: a plain durable handle, which needs caching.
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    assert!(!tree.is_continuously_available());
+    let options = rw().create(true).persistent(true);
+    let file = tree.open("plain.txt", &options).await.expect("open");
+    assert!(file.durable_handle().is_none(), "no caching, no durability");
+    let file = tree
+        .open("leased.txt", &options.clone().lease(LeaseState::RWH))
+        .await
+        .expect("open");
+    let handle = file.durable_handle().expect("durable");
+    assert!(!handle.is_persistent());
+
+    // A server that does not grant them.
+    let fixture = Fixture::with_config(|mut config| {
+        config.persistent_handles = false;
+        for share in &mut config.shares {
+            share.continuously_available = true;
+        }
+        config
+    })
+    .await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    assert!(!tree.session().client().connection_info().supports_persistent_handles());
+    let file = tree.open("plain.txt", &options).await.expect("open");
+    assert!(file.durable_handle().is_none());
+
+    // SMB 3.0 has them; 2.1 has no continuous availability.
+    let fixture = continuously_available().await;
+    let config = ClientConfig::default().with_dialect_range(Dialect::SMB_3_0, Dialect::SMB_3_0);
+    let tree = fixture.tree(config).await;
+    let file = tree.open("v30.txt", &options).await.expect("open");
+    assert!(file.durable_handle().is_some_and(|h| h.is_persistent()));
+    let config = ClientConfig::default().with_dialect_range(Dialect::SMB_2_1, Dialect::SMB_2_1);
+    let tree = fixture.tree(config).await;
+    assert!(!tree.is_continuously_available());
+}
+
+/// A CREATE sent again with the same `CreateGuid` ([MS-SMB2] 3.3.5.9.10): a replay (`SMB2_FLAGS_REPLAY_OPERATION`)
+/// gets the first open back, anything else `STATUS_DUPLICATE_OBJECTID`.
+#[tokio::test]
+async fn replayed_create_returns_the_same_open() {
+    use ironsmb_tokio::pdu::durable::DurableRequestV2;
+    use ironsmb_tokio::pdu::fscc::{AccessMask, CreateDisposition, ShareAccess};
+    use ironsmb_tokio::pdu::{CreateContext, CreateRequest, HeaderFlags, RequestBody, ResponseBody};
+
+    for persistent in [false, true] {
+        let fixture = continuously_available().await;
+        let tree = fixture.tree(ClientConfig::default()).await;
+        let request = CreateRequest {
+            desired_access: AccessMask::FILE_READ_DATA | AccessMask::FILE_WRITE_DATA,
+            share_access: ShareAccess::READ | ShareAccess::WRITE,
+            create_disposition: CreateDisposition::OPEN_IF,
+            name: "replayed.txt".to_owned(),
+            contexts: vec![CreateContext::new(
+                CreateContext::DURABLE_HANDLE_REQUEST_V2,
+                DurableRequestV2 {
+                    create_guid: [0x5A; 16],
+                    persistent,
+                    ..DurableRequestV2::default()
+                }
+                .encode(),
+            )],
+            ..CreateRequest::default()
+        };
+        let send = |flags| {
+            tree.session()
+                .request_raw(RequestBody::Create(request.clone()), tree.tree_id(), false, flags)
+        };
+        let first = send(HeaderFlags::empty()).await.expect("create");
+        let ResponseBody::Create(first) = first.body else {
+            panic!("CREATE response expected: {:?}", first.header.status);
+        };
+        let again = send(HeaderFlags::empty()).await.expect("create again");
+        assert_eq!(
+            again.header.status,
+            NtStatus::DUPLICATE_OBJECTID,
+            "persistent={persistent}"
+        );
+        let replayed = send(HeaderFlags::REPLAY_OPERATION).await.expect("replay");
+        let ResponseBody::Create(replayed) = replayed.body else {
+            panic!("CREATE response expected: {:?}", replayed.header.status);
+        };
+        assert_eq!(replayed.file_id, first.file_id, "persistent={persistent}");
+    }
+}

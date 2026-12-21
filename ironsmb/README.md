@@ -57,7 +57,9 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   leased directory names that lease as its parent (`ParentLeaseKey`, filled in from the directory leases of the
   tree, or `OpenOptions::parent_lease_key`), so the client's own changes do not break it
 - **Durable handles**: `OpenOptions::durable` asks for one (version 1, or version 2 on SMB 3.x); after a lost
-  connection, `Tree::reconnect` reopens the file on a new connection with its oplock or lease
+  connection, `Tree::reconnect` reopens the file on a new connection with its oplock or lease. On continuously
+  available shares, `OpenOptions::persistent` asks for a persistent handle, which needs no oplock or lease; a
+  CREATE sent again with `SMB2_FLAGS_REPLAY_OPERATION` and the same `CreateGuid` gets the first open back
 - **Multichannel** (SMB 3.x): `Session::network_interfaces` lists the server's interfaces
   (`FSCTL_QUERY_NETWORK_INTERFACE_INFO`), `Session::add_channel` binds another connection to the session with
   its own signing key, requests take turns on the channels, and the session goes on when one of them is lost
@@ -146,7 +148,8 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 
 ## Known limitations
 
-- Persistent handles, SMB Direct (RDMA) and QUIC transport are not implemented.
+- SMB Direct (RDMA) and QUIC transport are not implemented.
+- Persistent handles live in the test server's memory: they survive lost connections, not a restart.
 - A parent lease key travels in a lease request only: an open without a lease of its own breaks the
   directory leases of its client like any other change.
 - Compression: LZ4 is not supported, and nothing but READ and WRITE data is compressed (as Windows does).

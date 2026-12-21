@@ -125,6 +125,12 @@ impl Connection {
         if config.shares.iter().any(Share::is_dfs) {
             capabilities |= Capabilities::DFS;
         }
+        if config.persistent_handles
+            && dialect.is_smb3()
+            && request.capabilities.contains(Capabilities::PERSISTENT_HANDLES)
+        {
+            capabilities |= Capabilities::PERSISTENT_HANDLES;
+        }
         // [MS-SMB2] 3.3.5.4: 3.x, when the client supports it too.
         if config.leasing
             && config.directory_leasing
@@ -581,6 +587,9 @@ impl Connection {
                 flags |= ShareFlags::DFS | ShareFlags::DFS_ROOT;
                 share_capabilities |= ShareCapabilities::DFS;
             }
+            if share.continuously_available && self.negotiated()?.dialect.is_smb3() {
+                share_capabilities |= ShareCapabilities::CONTINUOUS_AVAILABILITY;
+            }
             let maximal_access = if share.read_only {
                 AccessMask::FILE_GENERIC_READ | AccessMask::FILE_EXECUTE
             } else {
@@ -635,6 +644,7 @@ impl Connection {
         request: &CreateRequest,
         dfs_operation: bool,
         may_wait: bool,
+        replay: bool,
     ) -> HandlerResult {
         let tree_encrypt = self.tree(session_id, tree_id)?.encrypt;
         let Some(share) = self.tree(session_id, tree_id)?.share.clone() else {
@@ -643,6 +653,15 @@ impl Connection {
         let durable = self.durable_request(request)?;
         if let DurableRequest::Reconnect { file_id, create_guid } = durable {
             return self.reconnect_durable(session_id, tree_id, &share, request, file_id, create_guid);
+        }
+        // [MS-SMB2] 3.3.5.9.10: a CREATE whose CreateGuid names an open is a replay, or a mistake.
+        if let DurableRequest::V2(v2) = &durable
+            && let Some(id) = self.replayable(session_id, v2.create_guid)
+        {
+            if !replay {
+                return Err(NtStatus::DUPLICATE_OBJECTID.into());
+            }
+            return self.replay_create(session_id, id, request);
         }
         let name = if share.is_dfs() {
             dfs_normalize(&share, &request.name, dfs_operation)?
@@ -842,8 +861,31 @@ impl Connection {
         // Durable when asked for, with a batch oplock or handle caching ([MS-SMB2] 3.3.5.9.6, 3.3.5.9.10).
         let caching_allows =
             oplock_level == OplockLevel::BATCH || lease.is_some_and(|lease| lease.state.contains(LeaseState::HANDLE));
+        let persistent = matches!(&durable, DurableRequest::V2(v2) if v2.persistent)
+            && share.continuously_available
+            && self
+                .negotiated
+                .as_ref()
+                .is_some_and(|n| n.server_capabilities.contains(Capabilities::PERSISTENT_HANDLES));
+        let replay_guid = match &durable {
+            DurableRequest::V2(v2)
+                if persistent
+                    || (!is_dir
+                        && access.intersects(
+                            AccessMask::FILE_READ_DATA
+                                | AccessMask::FILE_EXECUTE
+                                | AccessMask::FILE_WRITE_DATA
+                                | AccessMask::FILE_APPEND_DATA
+                                | AccessMask::DELETE,
+                        )) =>
+            {
+                Some(v2.create_guid)
+            }
+            _ => None,
+        };
         let durable = match durable {
-            DurableRequest::V1 | DurableRequest::V2(_) if is_dir || !caching_allows => None,
+            DurableRequest::V2(_) if is_dir => None,
+            DurableRequest::V1 | DurableRequest::V2(_) if !persistent && (is_dir || !caching_allows) => None,
             DurableRequest::V1 => {
                 contexts.push(CreateContext::new(
                     CreateContext::DURABLE_HANDLE_REQUEST,
@@ -858,7 +900,7 @@ impl Connection {
                 };
                 let response = DurableResponseV2 {
                     timeout_ms: u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
-                    persistent: false,
+                    persistent,
                 };
                 contexts.push(CreateContext::new(
                     CreateContext::DURABLE_HANDLE_REQUEST_V2,
@@ -876,6 +918,7 @@ impl Connection {
             share: share.name.clone(),
             client_guid,
             lease_key: lease.map(|lease| lease.key),
+            persistent,
         });
         let owner = self.id;
         self.session(session_id)?.opens.insert(
@@ -894,6 +937,7 @@ impl Connection {
                 search: None,
                 pipe: None,
                 watch: None,
+                replay_guid,
             },
         );
 
@@ -985,7 +1029,7 @@ impl Connection {
                 || !info.share.eq_ignore_ascii_case(&share.name)
                 || info.lease_key != lease_key
                 || (info.lease_key.is_some() && info.client_guid != client_guid)
-                || !oplocks.durable_qualifies(&parked.open.path, parked.owner)
+                || !(info.persistent || oplocks.durable_qualifies(&parked.open.path, parked.owner))
             {
                 return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
             }
@@ -1035,7 +1079,7 @@ impl Connection {
         if create_guid.is_some() {
             let response = DurableResponseV2 {
                 timeout_ms: u32::try_from(info.timeout.as_millis()).unwrap_or(u32::MAX),
-                persistent: false,
+                persistent: info.persistent,
             };
             contexts.push(CreateContext::new(
                 CreateContext::DURABLE_HANDLE_REQUEST_V2,
@@ -1053,6 +1097,81 @@ impl Connection {
         open.owner = self.id;
         open.durable = Some(info);
         self.session(session_id)?.opens.insert(id, open);
+        let mut reply = Reply::ok(ResponseBody::Create(CreateResponse {
+            oplock_level,
+            flags: CreateResponseFlags::empty(),
+            create_action: CreateAction::OPENED,
+            creation_time: attributes.creation_time,
+            last_access_time: attributes.last_access_time,
+            last_write_time: attributes.last_write_time,
+            change_time: attributes.change_time,
+            allocation_size: attributes.allocation_size,
+            end_of_file: attributes.end_of_file,
+            file_attributes: attributes.file_attributes,
+            file_id,
+            contexts,
+        }));
+        reply.file_id = Some(file_id);
+        Ok(reply)
+    }
+
+    /// The open of the session a CREATE with this `CreateGuid` replays ([MS-SMB2] 3.3.5.9.10).
+    fn replayable(&mut self, session_id: u64, create_guid: [u8; 16]) -> Option<u64> {
+        let session = self.session(session_id).ok()?;
+        session
+            .opens
+            .iter()
+            .find(|(_, open)| open.replay_guid == Some(create_guid))
+            .map(|(id, _)| *id)
+    }
+
+    /// Answers a replayed CREATE with the open it made the first time, which moves to this connection.
+    fn replay_create(&mut self, session_id: u64, id: u64, request: &CreateRequest) -> HandlerResult {
+        let connection = self.id;
+        let lease_v2 = matches!(self.requested_caching(request), Requested::Lease(lease) if lease.v2);
+        let (path, relative, previous, persistent_id, durable) = {
+            let open = self
+                .session(session_id)?
+                .opens
+                .get_mut(&id)
+                .ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
+            let previous = open.owner;
+            open.owner = connection;
+            (
+                open.path.clone(),
+                open.relative.clone(),
+                previous,
+                open.persistent,
+                open.durable.clone(),
+            )
+        };
+        let owner = Owner {
+            connection: previous,
+            file: id,
+        };
+        let (oplock_level, lease) = self.oplocks.current(&path, owner, connection, lease_v2);
+        self.locks.rehome(owner, Owner { connection, file: id });
+        debug!(path = %path.display(), "CREATE replayed");
+        let metadata = fs::metadata(&path).map_err(|e| status_from_io(&e))?;
+        let attributes = Attributes::from_metadata(&metadata, &relative);
+        let mut contexts = Vec::new();
+        if let Some(lease) = lease {
+            contexts.push(CreateContext::new(CreateContext::REQUEST_LEASE, lease.encode()));
+        }
+        if let Some(info) = durable {
+            let response = DurableResponseV2 {
+                timeout_ms: u32::try_from(info.timeout.as_millis()).unwrap_or(u32::MAX),
+                persistent: info.persistent,
+            };
+            contexts.push(CreateContext::new(
+                CreateContext::DURABLE_HANDLE_REQUEST_V2,
+                response.encode(),
+            ));
+        }
+        let file_id = FileId {
+            persistent: persistent_id,
+            volatile: id,
+        };
         let mut reply = Reply::ok(ResponseBody::Create(CreateResponse {
             oplock_level,
             flags: CreateResponseFlags::empty(),
@@ -1174,6 +1293,7 @@ impl Connection {
                     None => Box::new(SrvsvcPipe::new(shares)),
                 })),
                 watch: None,
+                replay_guid: None,
             },
         );
         let mut reply = Reply::ok(ResponseBody::Create(CreateResponse {
@@ -2029,7 +2149,9 @@ pub(crate) fn close_lost_durable(
     oplocks: &OplockTable,
     path: &Path,
 ) {
-    for parked in durable.take_where(|p| p.open.path == path && !oplocks.durable_qualifies(path, p.owner)) {
+    for parked in
+        durable.take_where(|p| p.open.path == path && !p.info.persistent && !oplocks.durable_qualifies(path, p.owner))
+    {
         debug!(path = %path.display(), "durable open lost its caching");
         finish_open(locks, changes, oplocks, parked.owner.file, parked.open);
     }

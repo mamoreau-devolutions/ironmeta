@@ -654,3 +654,71 @@ async fn remote_kerberos_kdc_proxy() {
         .expect_err("a proxy with an untrusted certificate");
     assert!(error.to_string().contains("KDC proxy"), "{error}");
 }
+
+/// Persistent handles where the share is continuously available, plain durable handles elsewhere; and a
+/// replayed CREATE gets its open back.
+#[tokio::test]
+async fn remote_persistent_handles_and_replay() {
+    use ironsmb_tokio::pdu::durable::DurableRequestV2;
+    use ironsmb_tokio::pdu::fscc::{AccessMask, CreateDisposition, CreateOptions, ShareAccess};
+    use ironsmb_tokio::pdu::oplock::LeaseState;
+    use ironsmb_tokio::pdu::{CloseRequest, CreateContext, CreateRequest, HeaderFlags, RequestBody, ResponseBody};
+
+    let Some(target) = target() else { return };
+    let Some(tree) = connect(&target, ClientConfig::default()).await else {
+        return;
+    };
+    let dir = unique_dir("persistent");
+    tree.create_directory(&dir).await.expect("mkdir");
+    let path = format!(r"{dir}\file.txt");
+    let options = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .lease(LeaseState::RWH)
+        .persistent(true);
+    let file = tree.open(&path, &options).await.expect("open");
+    let handle = file.durable_handle().expect("durable");
+    let expected =
+        tree.is_continuously_available() && tree.session().client().connection_info().supports_persistent_handles();
+    assert_eq!(handle.is_persistent(), expected);
+    file.close().await.expect("close");
+
+    let request = CreateRequest {
+        desired_access: AccessMask::FILE_READ_DATA | AccessMask::FILE_WRITE_DATA | AccessMask::SYNCHRONIZE,
+        share_access: ShareAccess::READ | ShareAccess::WRITE | ShareAccess::DELETE,
+        create_disposition: CreateDisposition::OPEN,
+        create_options: CreateOptions::NON_DIRECTORY_FILE,
+        name: path.clone(),
+        contexts: vec![CreateContext::new(
+            CreateContext::DURABLE_HANDLE_REQUEST_V2,
+            DurableRequestV2 {
+                create_guid: ironsmb_tokio::connector::new_lease_key(),
+                ..DurableRequestV2::default()
+            }
+            .encode(),
+        )],
+        ..CreateRequest::default()
+    };
+    let session = tree.session();
+    let send = |flags| session.request_raw(RequestBody::Create(request.clone()), tree.tree_id(), false, flags);
+    let first = send(HeaderFlags::empty()).await.expect("create");
+    let ResponseBody::Create(first) = first.body else {
+        panic!("CREATE: {:?}", first.header.status);
+    };
+    let replayed = send(HeaderFlags::REPLAY_OPERATION).await.expect("replay");
+    let ResponseBody::Create(replayed) = replayed.body else {
+        panic!("replayed CREATE: {:?}", replayed.header.status);
+    };
+    assert_eq!(replayed.file_id, first.file_id);
+    let close = CloseRequest {
+        file_id: first.file_id,
+        ..CloseRequest::default()
+    };
+    session
+        .request_raw(RequestBody::Close(close), tree.tree_id(), false, HeaderFlags::empty())
+        .await
+        .expect("close");
+    tree.remove_file(&path).await.expect("rm");
+    tree.remove_directory(&dir).await.expect("rmdir");
+}
