@@ -1139,3 +1139,79 @@ async fn credential_injection_behind_the_callers_tls() {
         assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
     }
 }
+
+/// The test server checks the channel binding of NTLM binds on TLS to its certificate, as Active Directory
+/// does: a client behind the relay, which ends TLS with its own certificate, binds to the wrong one and is
+/// refused with `80090346`; leaving the binding out passes unless bindings are required.
+#[tokio::test]
+async fn server_checks_channel_binding() {
+    use ironldap_connector::acceptor::ChannelBindingCheck;
+
+    let (ca, chain, key) = certificates();
+    let (relay_ca, relay_chain, relay_key) = certificates();
+    let start = |check: ChannelBindingCheck| {
+        let (chain, key) = (chain.clone(), key.clone());
+        async move {
+            let directory = Directory::new()
+                .with_naming_context(BASE, [("objectClass", vec!["domain"])])
+                .with_entry(
+                    ADMIN,
+                    [
+                        ("objectClass", vec![b"user".to_vec()]),
+                        ("sAMAccountName", vec![b"admin".to_vec()]),
+                        ("userPassword", vec![PASSWORD.as_bytes().to_vec()]),
+                    ],
+                );
+            let config = ServerConfig {
+                channel_binding: check,
+                ..ServerConfig::default()
+            };
+            let server = Server::new(directory, config).with_tls(chain, key, None).unwrap();
+            let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ldaps = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ports = (plain.local_addr().unwrap().port(), ldaps.local_addr().unwrap().port());
+            let other = server.clone();
+            tokio::spawn(async move { server.listen(plain).await });
+            tokio::spawn(async move { other.listen_ldaps(ldaps).await });
+            ports
+        }
+    };
+    let credentials = Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm);
+    let binds = [Auth::Sasl(credentials.clone()), Auth::Sicily(credentials)];
+    let connect = |port: u16, tls: TlsMode, ca: &[u8], auth: &Auth, binding: bool| {
+        let mut config = client_config(port, tls, Some(ca), auth.clone());
+        config.channel_binding = binding;
+        async move { Client::connect(&config).await.map(|client| client.unbind().unwrap()) }
+    };
+    let bad_bindings = |result: ironldap_tokio::Result<()>| {
+        let error = result.unwrap_err();
+        assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
+        assert!(error.to_string().contains("data 80090346"), "{error}");
+    };
+
+    let (plain, ldaps) = start(ChannelBindingCheck::Always).await;
+    for auth in &binds {
+        for (port, tls) in [(plain, TlsMode::StartTls), (ldaps, TlsMode::Ldaps)] {
+            connect(port, tls, &ca, auth, true).await.unwrap();
+            bad_bindings(connect(port, tls, &ca, auth, false).await);
+        }
+        // Without TLS, nothing to bind to.
+        connect(plain, TlsMode::None, &ca, auth, false).await.unwrap();
+    }
+
+    // Behind the relay: StartTLS ends at the relay, which reaches the server with StartTLS of its own.
+    let (plain, _) = start(ChannelBindingCheck::WhenSupported).await;
+    let mut upstream = ClientConfig::new("127.0.0.1")
+        .with_port(plain)
+        .with_tls(TlsMode::StartTls);
+    upstream.tls_options.server_name = Some(String::from("localhost"));
+    upstream.tls_options.ca_certificate = Some(ca.clone());
+    let relay = ProxyConfig::new(upstream).with_tls(server_tls_config(&relay_chain, &relay_key).unwrap());
+    let (relay_port, _) = start_proxy(relay, false).await;
+    for auth in &binds {
+        bad_bindings(connect(relay_port, TlsMode::StartTls, &relay_ca, auth, true).await);
+        connect(relay_port, TlsMode::StartTls, &relay_ca, auth, false)
+            .await
+            .unwrap();
+    }
+}

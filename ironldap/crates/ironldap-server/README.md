@@ -15,7 +15,9 @@ access control beyond "bind to write" and no persistence.
   `KerberosService::aes256_key` derives from the account's password), `GSS-SPNEGO` also accepts Kerberos
   tickets a real KDC issued for that principal, and SASL `GSSAPI` (RFC 4752: raw Kerberos, then the security
   layer negotiation, sealing or none): the client is the entry whose `sAMAccountName` is the ticket's client
-  name. Other SASL mechanisms get `authMethodNotSupported`.
+  name. On TLS, NTLM and Kerberos binds must carry the `tls-server-end-point` channel binding of the server's
+  certificate as `ServerConfig::channel_binding` says (Active Directory's `LdapEnforceChannelBinding`: a wrong
+  binding is refused with `invalidCredentials`, data `80090346`; a missing one only under `Always`). Other SASL mechanisms get `authMethodNotSupported`.
   Anonymous clients may search (`ServerConfig::anonymous_search`); writes need a bind.
 - `KdcProxy`: a KDC proxy (MS-KKDCP) over HTTP or HTTPS that forwards each `KDC-PROXY-MESSAGE` to one KDC
   over TCP, to test a client's KDC proxy path against a real KDC.

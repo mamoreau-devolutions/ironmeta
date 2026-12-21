@@ -44,7 +44,9 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 
 use crate::directory::{Directory, Entry, LINKED_ATTRIBUTES, TIME_TO_DIE_ATTRIBUTE, entry_ttl};
 use crate::{dn, matching};
-use ironldap_connector::acceptor::{Acceptor, AuthStep, KerberosService, NtlmUser, authenticate_user};
+use ironldap_connector::acceptor::{
+    Acceptor, AuthStep, ChannelBindingCheck, KerberosService, NtlmUser, authenticate_user,
+};
 
 /// The attribute that holds a user's password, for simple and NTLM binds; never returned by searches.
 pub const PASSWORD_ATTRIBUTE: &str = "userPassword";
@@ -100,6 +102,10 @@ pub struct ServerConfig {
     /// The most messages a batch request returns (`MaxBatchReturnMessages`): one that would return more fails as
     /// a whole with `sizeLimitExceeded`, and its changes are rolled back.
     pub max_batch_return_messages: usize,
+    /// The check of the channel binding of NTLM and Kerberos binds on TLS to the server's certificate
+    /// (`LdapEnforceChannelBinding`): a wrong binding fails the bind with `invalidCredentials` (data `80090346`),
+    /// a missing one only with [`ChannelBindingCheck::Always`]. `WhenSupported` by default.
+    pub channel_binding: ChannelBindingCheck,
 }
 
 impl Default for ServerConfig {
@@ -118,6 +124,7 @@ impl Default for ServerConfig {
             max_pre_auth_receive_buffer: 262_144,
             max_notifications_per_connection: 5,
             max_batch_return_messages: 1100,
+            channel_binding: ChannelBindingCheck::WhenSupported,
         }
     }
 }
@@ -133,6 +140,8 @@ pub struct Server {
     directory: Arc<RwLock<Directory>>,
     config: Arc<ServerConfig>,
     tls: Option<TlsAcceptor>,
+    /// The `tls-server-end-point` channel binding data of the server's certificate.
+    tls_binding: Option<Vec<u8>>,
     /// Signals every change of the directory, to the connections that watch for changes.
     changes: broadcast::Sender<()>,
 }
@@ -152,6 +161,7 @@ impl Server {
             directory: Arc::new(RwLock::new(directory)),
             config: Arc::new(config),
             tls: None,
+            tls_binding: None,
             changes: broadcast::channel(16).0,
         }
     }
@@ -166,6 +176,9 @@ impl Server {
         client_ca: Option<Vec<u8>>,
     ) -> io::Result<Self> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        self.tls_binding = certificates
+            .first()
+            .map(|leaf| ironldap_connector::tls_server_end_point(&certificate_hash(leaf)));
         let certificates = certificates.into_iter().map(CertificateDer::from).collect();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(private_key));
         let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
@@ -1111,6 +1124,7 @@ impl Connection<'_> {
             }
             Authentication::SicilyNegotiate(token) => {
                 let mut acceptor = Acceptor::ntlm(&self.server.config.computer_name);
+                self.check_channel_binding(&mut acceptor);
                 return match acceptor.step(token) {
                     Ok(AuthStep::Continue(challenge)) => {
                         // The layer in effect stays until the bind ends.
@@ -1119,7 +1133,7 @@ impl Connection<'_> {
                         self.sicily_reply(id, ResultCode::SUCCESS, &challenge)
                     }
                     Ok(AuthStep::Done { .. }) => Some(failed_bind("unexpected end of the NTLM exchange")),
-                    Err(error) => Some(failed_bind(&error.to_string())),
+                    Err(error) => Some(failed_bind(&accept_error(&error))),
                 };
             }
             Authentication::SicilyResponse(token) => return Some(self.sicily_authenticate(token)),
@@ -1177,7 +1191,7 @@ impl Connection<'_> {
             return failed_bind("unknown user");
         };
         if let Err(error) = acceptor.set_ntlm_user(&user, &domain, &password) {
-            return failed_bind(&error.to_string());
+            return failed_bind(&accept_error(&error));
         }
         match acceptor.step(token) {
             Ok(AuthStep::Done { .. }) => {
@@ -1189,7 +1203,14 @@ impl Connection<'_> {
                 }
             }
             Ok(AuthStep::Continue(_)) => failed_bind("unexpected NTLM step"),
-            Err(error) => failed_bind(&error.to_string()),
+            Err(error) => failed_bind(&accept_error(&error)),
+        }
+    }
+
+    /// On TLS, makes a new acceptor check the client's channel binding to the server's certificate.
+    fn check_channel_binding(&self, acceptor: &mut Acceptor) {
+        if let Some(binding) = self.server.tls_binding.as_ref().filter(|_| self.tls) {
+            acceptor.check_channel_binding(binding.clone(), self.server.config.channel_binding);
         }
     }
 
@@ -1214,7 +1235,10 @@ impl Connection<'_> {
                     ),
                 };
                 match acceptor {
-                    Ok(acceptor) => acceptor,
+                    Ok(mut acceptor) => {
+                        self.check_channel_binding(&mut acceptor);
+                        acceptor
+                    }
                     Err(error) => return failed(error.to_string()),
                 }
             }
@@ -1247,7 +1271,7 @@ impl Connection<'_> {
                     server_sasl_creds: (!token.is_empty()).then_some(token),
                 }
             }
-            Err(error) => failed(error.to_string()),
+            Err(error) => failed(accept_error(&error)),
         }
     }
 
@@ -2189,6 +2213,24 @@ fn cut(attribute: &PartialAttribute, range: ValueRange, max: u32, types_only: bo
 }
 
 /// The certificate the client sent in the TLS handshake, if any.
+/// The hash of a certificate for `tls-server-end-point` ([RFC 5929] 4.1): with the hash of its signature
+/// algorithm, and SHA-256 when that is MD5 or SHA-1 or cannot be determined.
+///
+/// [RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929
+fn certificate_hash(der: &[u8]) -> Vec<u8> {
+    use picky::hash::HashAlgorithm;
+    use picky::signature::SignatureAlgorithm;
+
+    let signature = picky::x509::Cert::from_der(der)
+        .ok()
+        .and_then(|cert| SignatureAlgorithm::from_algorithm_identifier(cert.signature_algorithm()).ok());
+    let hash = match signature.map(|signature| signature.hash_algorithm()) {
+        None | Some(HashAlgorithm::MD5 | HashAlgorithm::SHA1) => HashAlgorithm::SHA2_256,
+        Some(hash) => hash,
+    };
+    hash.digest(der)
+}
+
 fn client_certificate<S>(stream: &tokio_rustls::server::TlsStream<S>) -> Option<Vec<u8>> {
     let (_, connection) = stream.get_ref();
     connection
@@ -2401,6 +2443,16 @@ fn percent_encode(text: &str) -> String {
         }
     }
     out
+}
+
+/// The diagnostic of a failed security context step; a wrong or missing channel binding as Active Directory
+/// words it.
+fn accept_error(error: &sspi::Error) -> String {
+    if error.error_type == sspi::ErrorKind::BadBindings {
+        String::from("80090346: LdapErr: DSID-0C09071F, comment: AcceptSecurityContext error, data 80090346, v65f4")
+    } else {
+        error.to_string()
+    }
 }
 
 fn failed_bind(message: &str) -> BindResponse {

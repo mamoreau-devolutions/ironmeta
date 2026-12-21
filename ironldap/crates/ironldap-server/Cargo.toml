@@ -24,12 +24,12 @@ rustls = { version = "0.23.48", default-features = false, features = ["std", "aw
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+# The tls-server-end-point hash of the server's certificate, for the check of the clients' channel bindings.
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 
 [dev-dependencies]
 ironldap-connector = { workspace = true, features = ["kdc-proxy"] }
 ironldap-tokio = { workspace = true }
-# A test certificate; same version as sspi and ironldap-tokio use.
-picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "macros"] }
 
 [lints]
