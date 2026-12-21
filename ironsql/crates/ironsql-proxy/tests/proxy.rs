@@ -949,3 +949,72 @@ async fn terminate_reoriginates_to_a_real_server() {
         server.abort();
     }
 }
+
+/// Extended Protection on the proxy: a Windows client that binds its NTLM login to the TLS channel is accepted only
+/// when it bound it to the proxy's certificate (a login relayed from another TLS channel is refused), and with
+/// `require` a login without a binding is refused too. Over TDS 8.0 strict and TDS 7.x.
+#[tokio::test]
+async fn terminate_checks_channel_binding() {
+    use ironsql_proxy::LoginAuthenticator;
+    use ironsql_tokio::{SspiBackend, SspiCredentials, SspiPackage};
+
+    let echo = Echo::default();
+    let server = server(echo.clone()).await;
+    let upstream_config = client_config(&server.server(), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
+    let (tls, certificate) = tls_and_certificate();
+    let (_, other_certificate) = tls_and_certificate();
+    let config = TerminateConfig::new(upstream_config).with_tls(tls);
+    let users = LoginAuthenticator::new("PROXY").with_windows_user("EXAMPLE", "alice", "Alice-Passw0rd");
+
+    // (proxy certificate given to the authenticator, require, client binds) -> accepted
+    let cases = [
+        (&certificate, true, true, true),
+        (&certificate, true, false, false),
+        (&certificate, false, false, true),
+        (&other_certificate, false, true, false),
+        (&other_certificate, false, false, true),
+    ];
+    for (bound_to, require, client_binds, accepted) in cases {
+        let authenticator = users.clone().with_channel_binding(bound_to, require);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("127.0.0.1,{}", listener.local_addr().unwrap().port());
+        let config = config.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (client, _) = listener.accept().await.unwrap();
+                let (config, authenticator) = (config.clone(), authenticator.clone());
+                tokio::spawn(async move {
+                    let _ = ironsql_proxy::terminate(client, &config, authenticator, ForwardAll).await;
+                });
+            }
+        });
+        for mode in [EncryptionMode::Strict, EncryptionMode::On] {
+            for package in [SspiPackage::Ntlm, SspiPackage::Negotiate] {
+                let mut client = client_config(&proxy, mode, "", "");
+                client.credentials = Credentials::Sspi(SspiCredentials {
+                    package,
+                    backend: SspiBackend::Portable,
+                    username: String::from("EXAMPLE\\alice"),
+                    password: String::from("Alice-Passw0rd"),
+                    channel_binding: client_binds,
+                    ..SspiCredentials::default()
+                });
+                let case = format!(
+                    "{mode:?} {package:?} own certificate={} require={require} client binds={client_binds}",
+                    std::ptr::eq(bound_to, &certificate)
+                );
+                match Client::connect(client).await {
+                    Ok(client) => {
+                        assert!(accepted, "{case}: accepted");
+                        client.close().await.unwrap();
+                    }
+                    Err(error) => {
+                        assert!(!accepted, "{case}: {error}");
+                        assert!(error.to_string().contains("18452"), "{case}: {error}");
+                    }
+                }
+            }
+        }
+        task.abort();
+    }
+}

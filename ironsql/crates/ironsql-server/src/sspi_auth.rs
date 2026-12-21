@@ -98,6 +98,9 @@ struct Accounts {
     sql_logins: Vec<User>,
     windows_users: Vec<User>,
     kerberos: Option<KerberosService>,
+    /// `SEC_CHANNEL_BINDINGS` with the `tls-server-end-point` of the server certificate.
+    channel_bindings: Option<Vec<u8>>,
+    require_channel_binding: bool,
 }
 
 /// Decides on client logins like SQL Server: SQL Server authentication against [`with_sql_login`] entries, NTLM
@@ -187,6 +190,24 @@ impl LoginAuthenticator {
         self
     }
 
+    /// Checks NTLM logins against the TLS channel (Extended Protection): a client that binds its login to a
+    /// TLS channel (`tls-server-end-point`, RFC 5929, as ironsql clients and Windows clients over TDS 8.0 do) must
+    /// have bound it to this server's certificate, `certificate_der` (the leaf the TLS configuration presents).
+    /// A login relayed from another TLS channel is refused. With `require`, an NTLM login without a channel
+    /// binding is refused too, as SQL Server's `Required` setting does.
+    ///
+    /// Kerberos logins are not checked (sspi-rs does not verify their channel binding); a Kerberos ticket only
+    /// opens the service it was issued for, so it cannot be relayed to another one. Clients that bind TDS 7.x
+    /// logins with `tls-unique` (Windows clients) are refused: use this with TDS 8.0 clients and ironsql clients.
+    #[must_use]
+    pub fn with_channel_binding(mut self, certificate_der: &[u8], require: bool) -> Self {
+        let hash = ironsql_tls::certificate_hash(certificate_der);
+        let accounts = self.accounts();
+        accounts.channel_bindings = Some(sec_channel_bindings(b"tls-server-end-point:", &hash));
+        accounts.require_channel_binding = require;
+        self
+    }
+
     fn sql_login(&mut self, username: &str, password: &str) -> LoginDecision {
         let known = self
             .accounts
@@ -238,7 +259,16 @@ impl LoginAuthenticator {
         };
         let context = self.context.insert(context);
         context.select_ntlm_user(&accounts, token)?;
-        let mut input = [SecurityBuffer::new(token.to_vec(), BufferType::Token)];
+        if accounts.require_channel_binding && ntlm_authenticate_binding(token) == Some(false) {
+            return Err(sspi::Error::new(
+                sspi::ErrorKind::BadBindings,
+                "the NTLM login has no channel binding, which is required",
+            ));
+        }
+        let mut input = vec![SecurityBuffer::new(token.to_vec(), BufferType::Token)];
+        if let Some(bindings) = &accounts.channel_bindings {
+            input.push(SecurityBuffer::new(bindings.clone(), BufferType::ChannelBindings));
+        }
         let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
         let status = {
             let builder = context
@@ -480,6 +510,45 @@ fn prefers_kerberos(token: &[u8]) -> bool {
 }
 
 /// The user and domain names of an NTLM AUTHENTICATE message ([MS-NLMP] 2.2.1.3), if `token` is one.
+/// `SEC_CHANNEL_BINDINGS` with no addresses and `prefix` + `hash` as application data.
+fn sec_channel_bindings(prefix: &[u8], hash: &[u8]) -> Vec<u8> {
+    const HEADER_SIZE: u32 = 32;
+    let app_data_len = u32::try_from(prefix.len() + hash.len()).unwrap_or(0);
+    let mut out = vec![0u8; 24];
+    out.extend_from_slice(&app_data_len.to_le_bytes());
+    out.extend_from_slice(&HEADER_SIZE.to_le_bytes());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(hash);
+    out
+}
+
+/// For a token holding an NTLM AUTHENTICATE message (raw, or inside SPNEGO): whether its NTLMv2 response carries a
+/// channel binding (a non-zero `MsvAvChannelBindings`, [MS-NLMP] 2.2.2.1). `None` for other tokens.
+fn ntlm_authenticate_binding(token: &[u8]) -> Option<bool> {
+    const AUTHENTICATE: &[u8] = b"NTLMSSP\0\x03\0\0\0";
+    const MSV_AV_EOL: u16 = 0;
+    const MSV_AV_CHANNEL_BINDINGS: u16 = 0x000A;
+    /// NTProofStr, then the NTLMv2_CLIENT_CHALLENGE fields before its AV pairs ([MS-NLMP] 2.2.2.7).
+    const AV_PAIRS_OFFSET: usize = 16 + 28;
+    let start = token.windows(AUTHENTICATE.len()).position(|w| w == AUTHENTICATE)?;
+    let message = &token[start..];
+    let u16_at = |b: &[u8], i: usize| -> Option<u16> { Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?)) };
+    // NtChallengeResponseFields: length, maximum length, offset.
+    let len = usize::from(u16_at(message, 20)?);
+    let offset = usize::try_from(u32::from_le_bytes(message.get(24..28)?.try_into().ok()?)).ok()?;
+    let response = message.get(offset..offset.checked_add(len)?)?;
+    let mut pairs = response.get(AV_PAIRS_OFFSET..)?;
+    loop {
+        let (id, len) = (u16_at(pairs, 0)?, usize::from(u16_at(pairs, 2)?));
+        let value = pairs.get(4..4 + len)?;
+        match id {
+            MSV_AV_EOL => return Some(false),
+            MSV_AV_CHANNEL_BINDINGS => return Some(value.iter().any(|b| *b != 0)),
+            _ => pairs = &pairs[4 + len..],
+        }
+    }
+}
+
 fn ntlm_authenticate_names(token: &[u8]) -> Option<(String, String)> {
     if token.get(..8)? != b"NTLMSSP\0" || token.get(8..12)? != [3, 0, 0, 0] {
         return None;

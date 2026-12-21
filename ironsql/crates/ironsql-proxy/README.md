@@ -35,6 +35,13 @@ login| ...)` maps it to the `Credentials` the proxy logs in to the server with; 
 (18456), as do a wrong password and an unknown user (18456 for SQL Server logins, 18452 for Windows logins), all
 before anything reaches the server. A clone of the authenticator serves one connection.
 
+`with_channel_binding(certificate_der, require)` adds Extended Protection for NTLM: a client that binds its login to
+the TLS channel (`tls-server-end-point`) must have bound it to the proxy's certificate, so an NTLM exchange relayed
+from another TLS session is refused (18452), and with `require` an NTLM login without a binding is refused too.
+ironsql clients bind in both TDS versions (`ChannelBinding=true`); Windows clients bind TDS 7.x logins with
+`tls-unique`, which the proxy cannot compute, so keep it for TDS 8.0 and ironsql clients. Kerberos logins are not
+checked (a ticket only opens the service it names).
+
 ## Filters
 
 A [`MessageFilter`] gets each message with its decoded [`Content`]: PRELOGIN, LOGIN7, SQL batches (text and
