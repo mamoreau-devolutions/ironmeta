@@ -9,6 +9,7 @@ ironsql-cli ──► ironsql (meta) ──► ironsql-tokio ──► ironsql-c
                                         └──► ironsql-tls     └──► sspi-rs
 
 ironsql-server ──► ironsql-tls (server feature), ironsql-pdu       (tests: ironsql-testsuite)
+ironsql-proxy  ──► ironsql-connector (relay), ironsql-tokio (RawConnection), ironsql-server (acceptor)
 ```
 
 ## ironsql-core
@@ -66,6 +67,15 @@ Tokio driver hands sspi-rs its own network client, which adds KDC proxies ([MS-K
 Kerberos message in a `KDC-PROXY-MESSAGE`, and the client POSTs it (`application/kerberos`) over HTTP or HTTPS
 on the runtime, waiting for the reply on the blocking thread; `tcp://` and `udp://` go to `KdcClient`.
 
+`relay::Relay` is the sans-I/O core of a proxy. It frames the bytes of each direction into TDS messages (or TLS
+records and SMP packets, which it does not open), decodes requests for a `MessageFilter` (`Content`), and returns
+what to write where (`Output`). It follows the PRELOGIN encryption negotiation to know what is visible: everything
+without encryption; all but LOGIN7 with login-only encryption (LOGIN7 is TLS records from the client, after which
+both sides talk in clear text); PRELOGIN only with full encryption (the TLS handshake travels in PRELOGIN packets,
+then TLS records flow end to end); nothing with TDS 8.0 (the first byte is a ClientHello). It clears the MARS flag
+of the server's PRELOGIN response unless MARS is allowed. Forwarded messages keep their packets; rewritten ones are
+split at the packet size of the login response.
+
 ## ironsql-tls
 
 - `PreloginFramed`: during a TDS 7.x handshake, TLS records travel inside PRELOGIN packets. Each TLS flight
@@ -118,6 +128,20 @@ on the runtime, waiting for the reply on the blocking thread; `tcp://` and `udp:
   A response left unread is cancelled with an attention. `Client` marks itself broken on I/O, framing or
   decoding errors, and when a request is abandoned halfway through its write (the future dropped), so the pool
   drops it.
+
+- Streams: the transport boxes any `AsyncRead + AsyncWrite + Send` stream, so `Client::connect_over` and
+  `RawConnection::connect_over` log in over a stream the caller opened (no routing, no reconnection).
+  `RawConnection` carries whole messages (cancel-safe reads) for proxies that relay a client's requests.
+
+## ironsql-proxy
+
+- `relay_streams`: one task reads both streams with `select!` (cancel-safe reads), feeds the `Relay` and writes its
+  outputs; once the traffic is opaque, `copy_bidirectional` takes over.
+- `terminate`: the client side runs `ServerAcceptor` (TLS with the proxy's certificate, PRELOGIN-wrapped, strict or
+  login-only); at the login decision the proxy asks its `Authenticator`, logs in upstream with a `RawConnection`
+  (the configured credentials, with the client's database, language, application name and packet size), gives the
+  client that session's database and collation, then relays messages: requests through the filter, responses
+  packet by packet (or buffered for the filter).
 
 ## ironsql-server
 

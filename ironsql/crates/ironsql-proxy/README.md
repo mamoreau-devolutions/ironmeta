@@ -1,0 +1,62 @@
+# ironsql-proxy
+
+Building blocks for a SQL Server ([MS-TDS]) proxy on Tokio, such as the protocol-aware routes of a gateway.
+Both take the client's stream from the caller (a TCP socket, a gateway's WebSocket...), and the server's too
+when the caller connected it.
+
+- **Relay** ([`relay`], [`relay_streams`]): the Tokio driver of the sans-I/O
+  [`Relay`](ironsql_connector::relay::Relay) of `ironsql-connector`. A byte pipe that understands TDS: it frames
+  messages in both directions and hands each one to a [`MessageFilter`], which forwards, rewrites, denies or drops
+  it. It terminates nothing, so what it sees depends on the encryption the client and the server negotiate (see
+  below).
+- **Terminate and re-originate** ([`terminate`], [`terminate_streams`]): the proxy is the server for the client,
+  with its own certificate and its own check of the client's login ([`Authenticator`]), and a client of the real
+  server, logged in with credentials of its own (credential injection: the client never learns them). Every
+  request and response is visible to the filter, whatever encryption either side uses.
+
+## Filters
+
+A [`MessageFilter`] gets each message with its decoded [`Content`]: PRELOGIN, LOGIN7, SQL batches (text and
+`ALL_HEADERS`), RPC requests (procedure names or ids, parameters), transaction manager requests, attentions,
+bulk loads, SSPI tokens, and server responses (decode their tokens with [`decode_tokens`]). It answers with a
+[`Verdict`]:
+
+- `Forward`: the packets that came in go out unchanged;
+- `Rewrite(message)`: another message goes out, such as a batch with other text or an RPC call to another
+  procedure ([`Message::with_payload`] keeps the type and the `RESETCONNECTION` status); keep the request's
+  `ALL_HEADERS`, which carry the transaction descriptor;
+- `Deny(error)`: the client gets this error (an ERROR token and a DONE with the error flag) and the server
+  nothing; a denied login also ends the connection;
+- `Drop`, `Disconnect`.
+
+Responses go to the filter only when asked (`RelayOptions::filter_responses`, `TerminateConfig::filter_responses`):
+they are then buffered whole, up to `max_message_len`. Otherwise they stream through packet by packet.
+
+## What the relay sees once TLS is on
+
+TDS negotiates encryption in PRELOGIN ([MS-TDS] 2.2.6.5). The relay follows that negotiation:
+
+| Encryption | Visible to the filter |
+|---|---|
+| none (`Encrypt=NotSupported`, or a server without TLS) | everything, LOGIN7 included (its password is only obfuscated, so a filter can read and rewrite it) |
+| login only (`Encrypt=False` and a server that allows it) | PRELOGIN, then everything after LOGIN7: requests, responses, SSPI exchanges. LOGIN7 itself is TLS records the relay passes through unseen, so login fields cannot be read or rewritten |
+| full (`Encrypt=True`, or a server that forces encryption) | PRELOGIN only. The TLS handshake runs inside PRELOGIN packets, then the traffic is TLS records end to end |
+| strict (TDS 8.0, `Encrypt=Strict`) | nothing: TLS starts before PRELOGIN |
+
+Once the traffic is opaque, the relay copies bytes, or ends the connection when `RelayOptions::allow_opaque` is
+off. MARS ([MC-SMP]) would hide messages inside SMP packets too: unless `RelayOptions::allow_mars` is set, the
+relay clears the MARS flag of the server's PRELOGIN response, so clients run one request at a time. A server that
+routes clients (Azure SQL gateways, read-only routing) sends them to another address, which bypasses the relay.
+
+The terminating proxy sees everything: TLS ends at the proxy on both sides. It breaks what binds the client to the
+server's TLS session (Windows authentication with channel binding, which the injected credentials replace), and
+the client must trust the proxy's certificate.
+
+## Tests
+
+`tests/proxy.rs` runs `ironsql-tokio` clients through both proxies to `ironsql-server`: filters that rewrite SQL
+text, rename procedures, deny statements and rewrite login fields; the visibility rules above for each encryption
+mode; credential injection with a client that logs in with the proxy's own credentials.
+
+[MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/
+[MC-SMP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-smp/

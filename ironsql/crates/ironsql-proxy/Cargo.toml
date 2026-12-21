@@ -1,0 +1,32 @@
+[package]
+name = "ironsql-proxy"
+version = "0.1.0"
+readme = "README.md"
+description = "MS-TDS (SQL Server) proxy building blocks on Tokio: a filtering relay and a credential-injecting proxy"
+edition.workspace = true
+rust-version = "1.93"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["tds", "sql-server", "mssql", "proxy", "protocol"]
+categories = ["database", "network-programming"]
+
+[lib]
+doctest = false
+
+[dependencies]
+ironsql-core = { workspace = true }
+ironsql-pdu = { workspace = true } # public
+ironsql-connector = { workspace = true } # public
+ironsql-tokio = { workspace = true, features = ["rustls"] } # public
+ironsql-server = { workspace = true } # public
+ironsql-tls = { workspace = true, features = ["server"] }
+tokio = { workspace = true, features = ["net", "io-util", "time", "macros"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "macros"] }
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+
+[lints]
+workspace = true

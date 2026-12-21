@@ -5,6 +5,7 @@ pub mod connector;
 mod error;
 pub mod mars;
 mod recovery;
+pub mod relay;
 pub mod sspi_auth;
 #[cfg(windows)]
 mod system_sspi;

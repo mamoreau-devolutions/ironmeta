@@ -1,0 +1,359 @@
+//! Terminate and re-originate: the proxy is the server for the client and a client of the real server, with
+//! credentials of its own (credential injection).
+
+use core::future::Future;
+
+use ironsql_connector::Config;
+use ironsql_connector::relay::{
+    Content, DEFAULT_MAX_MESSAGE_LEN, Direction, Message, MessageFilter, Verdict, decode_request,
+};
+use ironsql_pdu::packet::PacketStatus;
+use ironsql_pdu::token::ServerMessage;
+use ironsql_server::acceptor::{Message as AcceptorMessage, Step};
+use ironsql_server::{AcceptorConfig, LoginDecision, LoginRequest, ServerAcceptor, ServerEncryption, ServerTlsConfig};
+use ironsql_tokio::{RawConnection, Stream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
+
+use crate::framing::{Conn, MessageReader, PacketWriter, Prefixed};
+use crate::{Error, Result};
+
+/// First byte of a TLS ClientHello: a TDS 8.0 client.
+const TLS_HANDSHAKE: u8 = 0x16;
+
+/// Settings of a terminating proxy.
+#[derive(Clone)]
+pub struct TerminateConfig {
+    /// The proxy's identity towards clients: the encryption it offers (`Off`, `Required`...), its name. Session
+    /// recovery, MARS and federated authentication are turned off: the proxy does not offer them.
+    pub acceptor: AcceptorConfig,
+    /// The proxy's certificate and key. Without them, the proxy offers no encryption, and clients that require it
+    /// are turned away.
+    pub tls: Option<ServerTlsConfig>,
+    /// The server and the credentials the proxy logs in with (the injected credentials). The client's database,
+    /// language, application name and packet size are applied on top.
+    pub upstream: Config,
+    /// Hand server responses to the filter, buffered whole. When `false`, they stream through.
+    pub filter_responses: bool,
+    /// The largest message buffered from either side.
+    pub max_message_len: usize,
+}
+
+impl TerminateConfig {
+    pub fn new(upstream: Config) -> Self {
+        Self {
+            acceptor: AcceptorConfig::default(),
+            tls: None,
+            upstream,
+            filter_responses: false,
+            max_message_len: DEFAULT_MAX_MESSAGE_LEN,
+        }
+    }
+
+    pub fn with_tls(mut self, tls: ServerTlsConfig) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+}
+
+impl core::fmt::Debug for TerminateConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TerminateConfig")
+            .field("acceptor", &self.acceptor)
+            .field("tls", &self.tls.is_some())
+            .field("upstream", &self.upstream)
+            .field("filter_responses", &self.filter_responses)
+            .field("max_message_len", &self.max_message_len)
+            .finish()
+    }
+}
+
+/// Decides on a client's login to the proxy: SQL Server credentials it checks, an SSPI exchange it runs (answer
+/// `SspiContinue` until done), or an access token it validates.
+pub trait Authenticator {
+    fn authenticate(&mut self, request: &LoginRequest) -> LoginDecision;
+}
+
+impl<F: FnMut(&LoginRequest) -> LoginDecision> Authenticator for F {
+    fn authenticate(&mut self, request: &LoginRequest) -> LoginDecision {
+        self(request)
+    }
+}
+
+/// Serves one client: authenticates it with `authenticator`, logs in to `config.upstream` (dialed here) with the
+/// configured credentials, then relays its requests through `filter`. Returns the filter.
+pub async fn terminate<S, A, F>(client: S, config: &TerminateConfig, authenticator: A, filter: F) -> Result<F>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: Authenticator,
+    F: MessageFilter,
+{
+    // Boxed: the login and relay state is large.
+    Box::pin(run(client, config, authenticator, filter, RawConnection::connect)).await
+}
+
+/// As [`terminate`], with the connection to the server opened by the caller (it is not dialed); the login to the
+/// server runs over it.
+pub async fn terminate_streams<S, U, A, F>(
+    client: S,
+    upstream: U,
+    config: &TerminateConfig,
+    authenticator: A,
+    filter: F,
+) -> Result<F>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    U: Stream,
+    A: Authenticator,
+    F: MessageFilter,
+{
+    let connect = |config: Config| RawConnection::connect_over(upstream, config);
+    Box::pin(run(client, config, authenticator, filter, connect)).await
+}
+
+async fn run<S, A, F, C, Fut>(
+    client: S,
+    config: &TerminateConfig,
+    mut authenticator: A,
+    mut filter: F,
+    connect: C,
+) -> Result<F>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: Authenticator,
+    F: MessageFilter,
+    C: FnOnce(Config) -> Fut,
+    Fut: Future<Output = ironsql_tokio::Result<RawConnection>>,
+{
+    let Some((first, client)) = Prefixed::new(client).await? else {
+        return Ok(filter);
+    };
+    let tls_config = || {
+        config.tls.as_ref().ok_or_else(|| {
+            Error::Config(String::from(
+                "the client asks for TLS, and the proxy has no certificate",
+            ))
+        })
+    };
+    let strict = first == TLS_HANDSHAKE;
+    let mut conn = if strict {
+        Conn::Tls(Box::new(
+            ironsql_tls::server::accept(client, tls_config()?, false).await?,
+        ))
+    } else {
+        Conn::Plain(client)
+    };
+
+    let mut acceptor_config = config.acceptor.clone();
+    if config.tls.is_none() {
+        acceptor_config.encryption = ServerEncryption::NotSupported;
+    }
+    acceptor_config.session_recovery = false;
+    acceptor_config.mars = false;
+    acceptor_config.fed_auth_required = false;
+    let mut acceptor = ServerAcceptor::new(acceptor_config, strict);
+    let mut reader = MessageReader::new(config.max_message_len);
+    let mut writer = PacketWriter::new(ironsql_pdu::packet::DEFAULT_PACKET_SIZE);
+    let mut connect = Some(connect);
+    let mut upstream = None;
+    let mut input = None;
+
+    let info = loop {
+        match acceptor.step(input.take())? {
+            Step::Receive => match reader.read(&mut conn).await? {
+                Some(message) => {
+                    input = Some(AcceptorMessage {
+                        ty: message.ty,
+                        payload: message.payload,
+                    });
+                }
+                None => return Ok(filter),
+            },
+            Step::Send(message) => writer.send(&mut conn, message.ty, &message.payload).await?,
+            Step::TlsHandshake => {
+                let Conn::Plain(plain) = core::mem::replace(&mut conn, Conn::Closed) else {
+                    return Err(Error::Config(String::from("TLS is already established")));
+                };
+                conn = Conn::Tls(Box::new(ironsql_tls::server::accept(plain, tls_config()?, true).await?));
+            }
+            Step::DisableTls => {
+                let Conn::Tls(tls) = core::mem::replace(&mut conn, Conn::Closed) else {
+                    return Err(Error::Config(String::from("TLS is not established")));
+                };
+                conn = Conn::Plain(ironsql_tls::server::into_plain(*tls)?);
+            }
+            Step::Authenticate(request) => {
+                let decision = match authenticator.authenticate(&request) {
+                    LoginDecision::Accept => {
+                        let connect = connect
+                            .take()
+                            .ok_or_else(|| Error::Config(String::from("the login was decided twice")))?;
+                        match connect(upstream_config(&config.upstream, &request)).await {
+                            Ok(connection) => {
+                                adopt(acceptor.config_mut(), &connection);
+                                upstream = Some(connection);
+                                LoginDecision::Accept
+                            }
+                            Err(error) => {
+                                tracing::debug!(%error, "login to the server failed");
+                                LoginDecision::Reject(upstream_failure(&config.acceptor, &error))
+                            }
+                        }
+                    }
+                    LoginDecision::Route(_) => {
+                        return Err(Error::Config(String::from(
+                            "a terminating proxy does not route clients",
+                        )));
+                    }
+                    other => other,
+                };
+                acceptor.decide(decision)?;
+            }
+            Step::Close => {
+                let _ = conn.shutdown().await;
+                return Ok(filter);
+            }
+            Step::Accepted(info) => break info,
+        }
+    };
+    let Some(mut upstream) = upstream else {
+        return Err(Error::Config(String::from(
+            "the login was accepted without a server connection",
+        )));
+    };
+    writer.packet_size = usize::try_from(info.packet_size).unwrap_or(writer.packet_size);
+
+    let mut response: Option<Vec<u8>> = None;
+    loop {
+        tokio::select! {
+            message = reader.read(&mut conn) => {
+                let Some(message) = message? else { break };
+                let message = Message {
+                    ty: message.ty,
+                    status: message.status,
+                    payload: message.payload,
+                };
+                let content = decode_request(&message);
+                match filter.filter(Direction::ClientToServer, &message, &content) {
+                    Verdict::Forward => upstream.send(message.ty, message.status, &message.payload).await?,
+                    Verdict::Rewrite(rewritten) => {
+                        upstream.send(rewritten.ty, rewritten.status, &rewritten.payload).await?;
+                    }
+                    Verdict::Deny(error) => {
+                        if !matches!(content, Content::Attention) {
+                            let denied = Message::error_response(&error)?;
+                            writer.send(&mut conn, denied.ty, &denied.payload).await?;
+                        }
+                    }
+                    Verdict::Drop => {}
+                    Verdict::Disconnect => break,
+                }
+            }
+            packet = upstream.read_packet() => {
+                let (header, payload) = packet?;
+                let last = header.is_end_of_message();
+                if !config.filter_responses {
+                    writer.send_part(&mut conn, header.ty, &payload, last).await?;
+                    continue;
+                }
+                let buffered = response.get_or_insert_with(Vec::new);
+                if buffered.len() + payload.len() > config.max_message_len {
+                    return Err(Error::Config(String::from("server response larger than max_message_len")));
+                }
+                buffered.extend_from_slice(&payload);
+                if !last {
+                    continue;
+                }
+                let message = Message {
+                    ty: header.ty,
+                    status: PacketStatus::empty(),
+                    payload: response.take().unwrap_or_default(),
+                };
+                let out = match filter.filter(Direction::ServerToClient, &message, &Content::Response) {
+                    Verdict::Forward => Some(message),
+                    Verdict::Rewrite(rewritten) => Some(rewritten),
+                    Verdict::Deny(error) => Some(Message::error_response(&error)?),
+                    Verdict::Drop => None,
+                    Verdict::Disconnect => break,
+                };
+                if let Some(out) = out {
+                    writer.send(&mut conn, out.ty, &out.payload).await?;
+                }
+            }
+        }
+    }
+    let _ = conn.shutdown().await;
+    let _ = upstream.shutdown().await;
+    Ok(filter)
+}
+
+/// The upstream login: the proxy's server and credentials, with the client's session choices.
+fn upstream_config(base: &Config, request: &LoginRequest) -> Config {
+    let mut config = base.clone();
+    let login = &request.login;
+    if !login.database.is_empty() {
+        config.database = Some(login.database.clone());
+    }
+    if !login.language.is_empty() {
+        config.language = Some(login.language.clone());
+    }
+    if !login.app_name.is_empty() {
+        config.application_name.clone_from(&login.app_name);
+    }
+    if let Ok(size) = u32::try_from(ironsql_pdu::packet::MIN_PACKET_SIZE)
+        && login.packet_size >= size
+    {
+        config.packet_size = login.packet_size;
+    }
+    config.mars = false;
+    config
+}
+
+/// Gives the client the session the server opened: database, collation, and no larger packets than the server's.
+fn adopt(acceptor: &mut AcceptorConfig, connection: &RawConnection) {
+    let info = connection.connection_info();
+    if let Some(database) = &info.database {
+        acceptor.default_database.clone_from(database);
+    }
+    if let Some(collation) = info.collation {
+        acceptor.collation = collation;
+    }
+    acceptor.max_packet_size = info.packet_size;
+}
+
+/// The error a client gets when the proxy cannot log in to the server.
+fn upstream_failure(acceptor: &AcceptorConfig, error: &ironsql_tokio::Error) -> ServerMessage {
+    let message = match error.server_message() {
+        Some(server) => server.message.clone(),
+        None => String::from("Login failed: the proxy could not reach the server."),
+    };
+    ServerMessage {
+        number: 18456,
+        state: 1,
+        class: 14,
+        message,
+        server: acceptor.server_name.clone(),
+        procedure: String::new(),
+        line: 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironsql_pdu::packet::PacketType;
+
+    use super::*;
+
+    #[test]
+    fn packet_type_is_tabular_for_errors() {
+        let error = ServerMessage {
+            number: 50000,
+            state: 1,
+            class: 16,
+            message: String::from("denied"),
+            server: String::new(),
+            procedure: String::new(),
+            line: 1,
+        };
+        assert_eq!(Message::error_response(&error).unwrap().ty, PacketType::TabularResult);
+    }
+}

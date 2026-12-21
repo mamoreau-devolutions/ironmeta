@@ -11,6 +11,7 @@ mod net;
 mod params;
 mod pool;
 mod prepared;
+mod raw;
 mod row;
 mod stream;
 mod transport;
@@ -33,6 +34,8 @@ pub use ironsql_pdu::types::{
 pub use params::ToSql;
 pub use pool::{Pool, PoolOptions, PoolStatus, PooledClient};
 pub use prepared::Statement;
+pub use raw::RawConnection;
 pub use row::{ColumnIndex, FromSql, Row};
 pub use stream::{DoneInfo, ExecuteResult, ProcedureOutput, QueryItem, QueryStream};
+pub use transport::Stream;
 pub use {ironsql_connector as connector, ironsql_pdu as pdu};

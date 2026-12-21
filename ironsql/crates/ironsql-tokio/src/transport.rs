@@ -7,15 +7,55 @@ use std::task::{Context, Poll};
 use ironsql_core::{ReadCursor, WriteBuf};
 use ironsql_pdu::packet::{HEADER_SIZE, PacketHeader, PacketStatus, PacketType, write_message};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
-use tokio::net::TcpStream;
 
 use crate::{Error, Result};
+
+/// A byte stream a connection runs on: a TCP socket, or any stream the caller connected (a WebSocket from a
+/// gateway, a tunnel...).
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for T {}
+
+/// A boxed [`Stream`].
+pub(crate) struct BoxedStream(Box<dyn Stream>);
+
+impl BoxedStream {
+    pub(crate) fn new(stream: impl Stream) -> Self {
+        Self(Box::new(stream))
+    }
+}
+
+impl core::fmt::Debug for BoxedStream {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("BoxedStream")
+    }
+}
+
+impl AsyncRead for BoxedStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.get_mut().0.as_mut()).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for BoxedStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(self.get_mut().0.as_mut()).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.get_mut().0.as_mut()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.get_mut().0.as_mut()).poll_shutdown(cx)
+    }
+}
 
 /// The byte stream under the TDS packets.
 #[derive(Debug)]
 pub(crate) enum Transport {
-    Plain(TcpStream),
-    Tls(Box<ironsql_tls::TlsStream<TcpStream>>),
+    Plain(BoxedStream),
+    Tls(Box<ironsql_tls::TlsStream<BoxedStream>>),
     /// A MARS session over the connection's transport.
     Mars(crate::mars::SmpStream),
     /// Placeholder while the stream is being upgraded or downgraded.
@@ -126,7 +166,7 @@ impl PacketIo {
         Pin::new(&mut self.transport).poll_read(&mut cx, &mut buf).is_pending()
     }
 
-    pub(crate) fn new(stream: TcpStream) -> Self {
+    pub(crate) fn new(stream: BoxedStream) -> Self {
         Self::with_transport(Transport::Plain(stream), ironsql_pdu::packet::DEFAULT_PACKET_SIZE)
     }
 

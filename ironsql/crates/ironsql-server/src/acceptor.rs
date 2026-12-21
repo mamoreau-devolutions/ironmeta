@@ -219,6 +219,12 @@ impl ServerAcceptor {
         }
     }
 
+    /// The settings. They may change until the login is accepted: a proxy that logs in to the real server first
+    /// gives the client that server's database and collation.
+    pub fn config_mut(&mut self) -> &mut AcceptorConfig {
+        &mut self.config
+    }
+
     /// Advances the sequence; `input` is the message read after [`Step::Receive`].
     pub fn step(&mut self, input: Option<Message>) -> Result<Step> {
         if let Some(message) = input {

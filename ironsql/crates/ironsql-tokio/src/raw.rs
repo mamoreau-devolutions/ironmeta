@@ -1,0 +1,112 @@
+//! A logged-in connection that carries whole TDS messages, for proxies that relay a client's requests.
+
+use std::time::Duration;
+
+use ironsql_connector::{Config, ConnectionResult};
+use ironsql_pdu::packet::{PacketHeader, PacketStatus, PacketType};
+
+use crate::client::{establish, handshake_over, no_token_provider};
+use crate::transport::{BoxedStream, PacketIo, Stream};
+use crate::{Error, Result};
+
+/// A connection to SQL Server, logged in with the configuration's credentials, that sends and receives raw TDS
+/// messages: what a proxy that injects credentials needs on its server side. It keeps no session state: the
+/// messages it carries are the client's.
+///
+/// MARS is never negotiated, so messages are plain TDS.
+#[derive(Debug)]
+pub struct RawConnection {
+    io: PacketIo,
+    info: ConnectionResult,
+    /// The message being read: its payload so far and the type and status of its first packet.
+    payload: Vec<u8>,
+    first: Option<(PacketType, PacketStatus)>,
+}
+
+impl RawConnection {
+    /// Connects and logs in (following routing).
+    pub async fn connect(mut config: Config) -> Result<Self> {
+        config.mars = false;
+        let timeout = config.connect_timeout;
+        let mut token_provider = no_token_provider;
+        let (io, info, _) = with_timeout(timeout, Box::pin(establish(config, &mut token_provider, None))).await?;
+        Ok(Self::new(io, info))
+    }
+
+    /// Logs in over a stream the caller opened (see [`Client::connect_over`](crate::Client::connect_over)).
+    pub async fn connect_over<S: Stream>(stream: S, mut config: Config) -> Result<Self> {
+        config.mars = false;
+        let mut token_provider = no_token_provider;
+        let (io, info) = with_timeout(
+            config.connect_timeout,
+            Box::pin(handshake_over(BoxedStream::new(stream), &config, &mut token_provider)),
+        )
+        .await?;
+        Ok(Self::new(io, info))
+    }
+
+    fn new(io: PacketIo, info: ConnectionResult) -> Self {
+        Self {
+            io,
+            info,
+            payload: Vec::new(),
+            first: None,
+        }
+    }
+
+    /// Login information: server version, database, collation, packet size.
+    pub fn connection_info(&self) -> &ConnectionResult {
+        &self.info
+    }
+
+    /// The packet size messages are split into.
+    pub fn packet_size(&self) -> usize {
+        self.io.packet_size
+    }
+
+    /// `true` while the transport is encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        self.io.transport.is_tls()
+    }
+
+    /// Sends a whole message; `status` goes on its first packet (such as `RESETCONNECTION`).
+    pub async fn send(&mut self, ty: PacketType, status: PacketStatus, payload: &[u8]) -> Result<()> {
+        self.io.send(ty, payload, status).await
+    }
+
+    /// Reads one packet: its header and payload.
+    ///
+    /// Cancel safe. Do not mix with [`RawConnection::read_message`] inside a message.
+    pub async fn read_packet(&mut self) -> Result<(PacketHeader, Vec<u8>)> {
+        let header = self.io.read_packet(&mut self.payload).await?;
+        Ok((header, core::mem::take(&mut self.payload)))
+    }
+
+    /// Reads one whole message: its type, the status of its first packet and its payload.
+    ///
+    /// Cancel safe: the packets read so far are kept for the next call.
+    pub async fn read_message(&mut self) -> Result<(PacketType, PacketStatus, Vec<u8>)> {
+        loop {
+            let header = self.io.read_packet(&mut self.payload).await?;
+            let (ty, status) = *self.first.get_or_insert((header.ty, header.status));
+            if header.is_end_of_message() {
+                self.first = None;
+                let status = status - PacketStatus::END_OF_MESSAGE;
+                return Ok((ty, status, core::mem::take(&mut self.payload)));
+            }
+        }
+    }
+
+    /// Closes the connection.
+    pub async fn shutdown(&mut self) -> Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        self.io.transport.shutdown().await?;
+        Ok(())
+    }
+}
+
+async fn with_timeout<T>(timeout: Duration, future: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(timeout, future)
+        .await
+        .map_err(|_| Error::Timeout)?
+}

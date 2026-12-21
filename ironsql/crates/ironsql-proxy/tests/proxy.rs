@@ -1,0 +1,463 @@
+//! End to end: `ironsql-tokio` clients through the relay and the terminating proxy to `ironsql-server`.
+
+#![expect(clippy::unwrap_used, reason = "tests")]
+
+use std::sync::{Arc, Mutex};
+
+use ironsql_proxy::pdu::rpc::RpcProc;
+use ironsql_proxy::pdu::sql_batch::SqlBatch;
+use ironsql_proxy::pdu::token::ServerMessage;
+use ironsql_proxy::{
+    Content, Direction, ForwardAll, LoginCredentials, LoginDecision, Message, RelayOptions, TerminateConfig, Verdict,
+};
+use ironsql_server::{
+    Handler, LoginRequest, Procedure, Query, Reply, Server, ServerConfig, ServerHandle, ServerTlsConfig, Session,
+    message_with,
+};
+use ironsql_tokio::{Client, Config, Credentials, EncryptionMode, NegotiatedEncryption, RpcCall};
+use picky::hash::HashAlgorithm;
+use picky::key::{EcCurve, PrivateKey};
+use picky::signature::SignatureAlgorithm;
+use picky::x509::certificate::CertificateBuilder;
+use picky::x509::date::UtcDate;
+use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
+use tokio::net::{TcpListener, TcpStream};
+
+/// The server's own login.
+const SERVER_USER: &str = "sa";
+const SERVER_PASSWORD: &str = "Server-Passw0rd";
+/// The login clients use with the terminating proxy.
+const PROXY_USER: &str = "alice";
+const PROXY_PASSWORD: &str = "Proxy-Passw0rd";
+
+/// What the server saw of the last login.
+#[derive(Debug, Default, Clone)]
+struct SeenLogin {
+    username: String,
+    app_name: String,
+    database: String,
+}
+
+/// Echoes the SQL text it receives, names the procedures it is called with, and records logins.
+#[derive(Default, Clone)]
+struct Echo {
+    login: Arc<Mutex<Option<SeenLogin>>>,
+}
+
+impl Handler for Echo {
+    fn login(&self, request: &LoginRequest) -> LoginDecision {
+        let LoginCredentials::SqlServer { username, password } = &request.credentials else {
+            return LoginDecision::Reject(message_with(18456, 14, "Login failed."));
+        };
+        *self.login.lock().unwrap() = Some(SeenLogin {
+            username: username.clone(),
+            app_name: request.login.app_name.clone(),
+            database: request.login.database.clone(),
+        });
+        if username == SERVER_USER && password == SERVER_PASSWORD {
+            LoginDecision::Accept
+        } else {
+            LoginDecision::Reject(message_with(18456, 14, format!("Login failed for user '{username}'.")))
+        }
+    }
+
+    async fn query(&self, _session: &mut Session, query: Query) -> Vec<Reply> {
+        vec![Reply::scalar("sql", query.sql)]
+    }
+
+    async fn procedure(&self, _session: &mut Session, call: Procedure) -> Vec<Reply> {
+        vec![Reply::scalar("procedure", call.name)]
+    }
+}
+
+fn tls() -> ServerTlsConfig {
+    let validity = (UtcDate::ymd(2024, 1, 1).unwrap(), UtcDate::ymd(2044, 1, 1).unwrap());
+    let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+    let names = GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap())
+        .with_name(GeneralName::new_ip_address(vec![127, 0, 0, 1]));
+    let certificate = CertificateBuilder::new()
+        .validity(validity.0, validity.1)
+        .self_signed(DirectoryName::new_common_name("localhost"), &key)
+        .subject_alt_name(names)
+        .signature_hash_type(SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256))
+        .build()
+        .unwrap();
+    ServerTlsConfig::new(vec![certificate.to_der().unwrap()], key.to_pkcs8().unwrap()).unwrap()
+}
+
+async fn server(handler: Echo) -> ServerHandle {
+    let config = ServerConfig {
+        tls: Some(tls()),
+        ..ServerConfig::default()
+    };
+    Server::bind("127.0.0.1:0", config, handler)
+        .await
+        .unwrap()
+        .spawn()
+        .unwrap()
+}
+
+fn client_config(address: &str, encryption: EncryptionMode, username: &str, password: &str) -> Config {
+    let mut config = Config::new();
+    config.set_server(address).unwrap();
+    config.credentials = Credentials::SqlServer {
+        username: username.to_owned(),
+        password: password.to_owned(),
+    };
+    config.encryption = encryption;
+    config.trust_server_certificate = true;
+    config.connect_retry_count = 0;
+    config
+}
+
+/// What a filter saw: the kinds of content, in order.
+type Log = Arc<Mutex<Vec<String>>>;
+
+fn kind(direction: Direction, content: &Content) -> String {
+    let name = match content {
+        Content::PreLogin(_) => "prelogin",
+        Content::Login(_) => "login",
+        Content::SqlBatch(_) => "batch",
+        Content::Rpc(_) => "rpc",
+        Content::TransactionManager(_) => "tm",
+        Content::Attention => "attention",
+        Content::BulkLoad => "bulk",
+        Content::Sspi => "sspi",
+        Content::FedAuthToken => "fedauth",
+        Content::Response => "response",
+        Content::Other => "other",
+    };
+    match direction {
+        Direction::ClientToServer => format!("> {name}"),
+        Direction::ServerToClient => format!("< {name}"),
+    }
+}
+
+/// The filter of the tests: logs what it sees, rewrites `SELECT 'old'`, renames `dbo.old_name`, denies `DROP`,
+/// and renames the application at login.
+fn test_filter(log: Log) -> impl FnMut(Direction, &Message, &Content) -> Verdict + Send + 'static {
+    move |direction, message, content| {
+        log.lock().unwrap().push(kind(direction, content));
+        match content {
+            Content::Login(login) => {
+                let mut login = login.clone();
+                login.app_name = String::from("rewritten by the proxy");
+                Verdict::Rewrite(message.with_payload(&*login).unwrap())
+            }
+            Content::SqlBatch(batch) if batch.sql.contains("DROP") => Verdict::Deny(denied()),
+            Content::SqlBatch(batch) if batch.sql == "SELECT 'old'" => Verdict::Rewrite(
+                message
+                    .with_payload(&SqlBatch {
+                        headers: batch.headers.clone(),
+                        sql: "SELECT 'new'".into(),
+                    })
+                    .unwrap(),
+            ),
+            Content::Rpc(request) => {
+                let mut request = request.clone();
+                for call in &mut request.calls {
+                    if call.proc == RpcProc::Name("dbo.old_name".into()) {
+                        call.proc = RpcProc::Name("dbo.new_name".into());
+                    }
+                }
+                Verdict::Rewrite(message.with_payload(&request).unwrap())
+            }
+            _ => Verdict::Forward,
+        }
+    }
+}
+
+fn denied() -> ServerMessage {
+    ServerMessage {
+        number: 50001,
+        state: 1,
+        class: 16,
+        message: String::from("Statement denied by the proxy."),
+        server: String::from("proxy"),
+        procedure: String::new(),
+        line: 1,
+    }
+}
+
+/// A relay in front of `upstream`, serving each connection with the test filter; returns its address and log.
+async fn relay_proxy(upstream: std::net::SocketAddr, options: RelayOptions) -> (String, Log) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let log = Log::default();
+    let shared = Arc::clone(&log);
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let filter = test_filter(Arc::clone(&shared));
+            let options = options.clone();
+            tokio::spawn(async move {
+                let host = upstream.ip().to_string();
+                if let Err(error) = ironsql_proxy::relay(client, &host, upstream.port(), options, filter).await {
+                    tracing::debug!(%error, "relay ended");
+                }
+            });
+        }
+    });
+    (format!("127.0.0.1,{}", address.port()), log)
+}
+
+async fn scalar(client: &mut Client, sql: &str) -> String {
+    let row = client.query(sql, &[]).await.unwrap().into_row().await.unwrap().unwrap();
+    row.get::<String>(0).unwrap()
+}
+
+#[tokio::test]
+async fn relay_filters_everything_without_encryption() {
+    let echo = Echo::default();
+    let server = server(echo.clone()).await;
+    let (proxy, log) = relay_proxy(server.local_addr(), RelayOptions::default()).await;
+
+    let mut config = client_config(&proxy, EncryptionMode::NotSupported, SERVER_USER, SERVER_PASSWORD);
+    config.database = Some(String::from("app"));
+    let mut client = Client::connect(config).await.unwrap();
+    assert_eq!(client.connection_info().encryption, NegotiatedEncryption::None);
+
+    // The login went through the filter, which renamed the application.
+    let seen = echo.login.lock().unwrap().clone().unwrap();
+    assert_eq!(seen.app_name, "rewritten by the proxy");
+    assert_eq!(seen.database, "app");
+
+    assert_eq!(scalar(&mut client, "SELECT 'old'").await, "SELECT 'new'");
+    assert_eq!(scalar(&mut client, "SELECT 'other'").await, "SELECT 'other'");
+
+    let error = client.execute("DROP TABLE t", &[]).await.unwrap_err();
+    assert_eq!(error.code(), Some(50001), "{error}");
+    // The connection goes on after a denied statement.
+    assert_eq!(scalar(&mut client, "SELECT 'after'").await, "SELECT 'after'");
+
+    let row = client
+        .rpc(RpcCall::new(RpcProc::Name("dbo.old_name".into())))
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "dbo.new_name");
+
+    // Parameterized queries are RPC requests too (sp_executesql): they keep working through the rewrite.
+    let row = client
+        .query("SELECT @P1", &[&42i32])
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "SELECT @P1");
+
+    client.close().await.unwrap();
+    let log = log.lock().unwrap().clone();
+    assert_eq!(&log[..2], ["> prelogin", "< prelogin"]);
+    assert!(log.contains(&String::from("> login")), "{log:?}");
+    assert!(log.contains(&String::from("> rpc")), "{log:?}");
+}
+
+/// What the relay sees for each encryption mode.
+#[tokio::test]
+async fn relay_sees_what_encryption_leaves_visible() {
+    let server = server(Echo::default()).await;
+    let options = RelayOptions {
+        filter_responses: true,
+        ..RelayOptions::default()
+    };
+    for (mode, expected) in [
+        // Login only: LOGIN7 is hidden, the rest is visible.
+        (
+            EncryptionMode::Off,
+            &["> prelogin", "< prelogin", "< response", "> batch", "< response"][..],
+        ),
+        // Full: PRELOGIN only.
+        (EncryptionMode::On, &["> prelogin", "< prelogin"][..]),
+        // Strict: nothing.
+        (EncryptionMode::Strict, &[][..]),
+    ] {
+        let (proxy, log) = relay_proxy(server.local_addr(), options.clone()).await;
+        let mut client = Client::connect(client_config(&proxy, mode, SERVER_USER, SERVER_PASSWORD))
+            .await
+            .unwrap();
+        // The filter rewrites this only where it sees it.
+        let expected_sql = if mode == EncryptionMode::Off {
+            "SELECT 'new'"
+        } else {
+            "SELECT 'old'"
+        };
+        assert_eq!(scalar(&mut client, "SELECT 'old'").await, expected_sql, "{mode:?}");
+        client.close().await.unwrap();
+        let log = log.lock().unwrap().clone();
+        assert_eq!(log, expected, "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn relay_refuses_opaque_traffic_when_asked() {
+    let server = server(Echo::default()).await;
+    let options = RelayOptions {
+        allow_opaque: false,
+        ..RelayOptions::default()
+    };
+    let (proxy, _) = relay_proxy(server.local_addr(), options).await;
+    for mode in [EncryptionMode::On, EncryptionMode::Strict] {
+        let result = Client::connect(client_config(&proxy, mode, SERVER_USER, SERVER_PASSWORD)).await;
+        assert!(result.is_err(), "{mode:?}");
+    }
+    // Login-only encryption hides LOGIN7 only, which the relay tolerates.
+    let mut client = Client::connect(client_config(&proxy, EncryptionMode::Off, SERVER_USER, SERVER_PASSWORD))
+        .await
+        .unwrap();
+    assert_eq!(scalar(&mut client, "SELECT 1").await, "SELECT 1");
+}
+
+#[tokio::test]
+async fn relay_turns_mars_off() {
+    let server = server(Echo::default()).await;
+    let (proxy, _) = relay_proxy(server.local_addr(), RelayOptions::default()).await;
+    let mut config = client_config(&proxy, EncryptionMode::NotSupported, SERVER_USER, SERVER_PASSWORD);
+    config.mars = true;
+    let mut client = Client::connect(config).await.unwrap();
+    assert!(!client.is_mars());
+    assert_eq!(scalar(&mut client, "SELECT 'old'").await, "SELECT 'new'");
+}
+
+/// The proxy's own login: alice with her proxy password.
+fn proxy_authenticator(request: &LoginRequest) -> LoginDecision {
+    match &request.credentials {
+        LoginCredentials::SqlServer { username, password } if username == PROXY_USER && password == PROXY_PASSWORD => {
+            LoginDecision::Accept
+        }
+        _ => LoginDecision::Reject(message_with(18456, 14, "Login failed: unknown proxy user.")),
+    }
+}
+
+/// A terminating proxy in front of `upstream`, logging in there as the server's own user.
+async fn terminating_proxy(upstream: &ServerHandle, filter_responses: bool, dial: bool) -> (String, Log) {
+    let mut upstream_config = client_config(&upstream.server(), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
+    upstream_config.application_name = String::from("proxy");
+    let mut config = TerminateConfig::new(upstream_config).with_tls(tls());
+    config.filter_responses = filter_responses;
+    let upstream = upstream.local_addr();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let log = Log::default();
+    let shared = Arc::clone(&log);
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let config = config.clone();
+            let filter = test_filter(Arc::clone(&shared));
+            tokio::spawn(async move {
+                let result = if dial {
+                    ironsql_proxy::terminate(client, &config, proxy_authenticator, filter).await
+                } else {
+                    let stream = TcpStream::connect(upstream).await.unwrap();
+                    ironsql_proxy::terminate_streams(client, stream, &config, proxy_authenticator, filter).await
+                };
+                if let Err(error) = result {
+                    tracing::debug!(%error, "proxy ended");
+                }
+            });
+        }
+    });
+    (format!("127.0.0.1,{}", address.port()), log)
+}
+
+#[tokio::test]
+async fn terminate_injects_credentials_and_sees_everything() {
+    let echo = Echo::default();
+    let server = server(echo.clone()).await;
+    for dial in [true, false] {
+        let (proxy, log) = terminating_proxy(&server, true, dial).await;
+        for mode in [
+            EncryptionMode::Strict,
+            EncryptionMode::On,
+            EncryptionMode::Off,
+            EncryptionMode::NotSupported,
+        ] {
+            let mut config = client_config(&proxy, mode, PROXY_USER, PROXY_PASSWORD);
+            config.database = Some(String::from("sales"));
+            config.application_name = String::from("report");
+            let mut client = Client::connect(config).await.unwrap();
+
+            // The server saw the proxy's credentials, with the client's database and application.
+            let seen = echo.login.lock().unwrap().clone().unwrap();
+            assert_eq!(seen.username, SERVER_USER);
+            assert_eq!(seen.database, "sales");
+            assert_eq!(seen.app_name, "report");
+            assert_eq!(client.database(), Some("sales"));
+
+            // Whatever the client's encryption, the filter sees and rewrites requests.
+            assert_eq!(scalar(&mut client, "SELECT 'old'").await, "SELECT 'new'", "{mode:?}");
+            let error = client.execute("DROP TABLE t", &[]).await.unwrap_err();
+            assert_eq!(error.code(), Some(50001));
+            let row = client
+                .rpc(RpcCall::new(RpcProc::Name("dbo.old_name".into())))
+                .await
+                .unwrap()
+                .into_row()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.get::<String>(0).unwrap(), "dbo.new_name");
+            client.close().await.unwrap();
+        }
+        let log = log.lock().unwrap().clone();
+        assert!(log.contains(&String::from("< response")), "{log:?}");
+        // The proxy authenticates the client itself: the filter never sees LOGIN7.
+        assert!(!log.contains(&String::from("> login")), "{log:?}");
+    }
+}
+
+#[tokio::test]
+async fn terminate_rejects_unknown_clients_and_streams_responses() {
+    let server = server(Echo::default()).await;
+    let (proxy, log) = terminating_proxy(&server, false, true).await;
+
+    // The server's own credentials mean nothing to the proxy.
+    let error = Client::connect(client_config(&proxy, EncryptionMode::On, SERVER_USER, SERVER_PASSWORD))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(18456), "{error}");
+
+    let mut client = Client::connect(client_config(&proxy, EncryptionMode::On, PROXY_USER, PROXY_PASSWORD))
+        .await
+        .unwrap();
+    // A response larger than many packets streams through.
+    let long = format!("SELECT '{}'", "x".repeat(100_000));
+    assert_eq!(scalar(&mut client, &long).await, long);
+    client.close().await.unwrap();
+    let log = log.lock().unwrap().clone();
+    assert!(!log.contains(&String::from("< response")), "{log:?}");
+}
+
+/// A filter that forwards everything leaves the protocol untouched.
+#[tokio::test]
+async fn forward_all_is_transparent() {
+    let server = server(Echo::default()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = server.local_addr();
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let upstream = TcpStream::connect(upstream).await.unwrap();
+        ironsql_proxy::relay_streams(client, upstream, RelayOptions::default(), ForwardAll)
+            .await
+            .unwrap();
+    });
+    let proxy = format!("127.0.0.1,{}", address.port());
+    let mut client = Client::connect(client_config(
+        &proxy,
+        EncryptionMode::NotSupported,
+        SERVER_USER,
+        SERVER_PASSWORD,
+    ))
+    .await
+    .unwrap();
+    let long = format!("SELECT '{}'", "y".repeat(50_000));
+    assert_eq!(scalar(&mut client, &long).await, long);
+}

@@ -19,13 +19,12 @@ use ironsql_pdu::sql_batch::SqlBatch;
 use ironsql_pdu::tm::{IsolationLevel, TmRequest, TransactionManagerRequest};
 use ironsql_pdu::token::{DoneStatus, EnvChange, FedAuthInfo, Token, TokenDecoder};
 use tokio::io::AsyncWriteExt as _;
-use tokio::net::TcpStream;
 
 use crate::mars::Mux;
 use crate::params::{ToSql, sp_executesql};
 use crate::prepared::{PendingPrepare, PreparedHandle};
 use crate::stream::{ExecuteResult, QueryStream};
-use crate::transport::{PacketIo, Transport};
+use crate::transport::{BoxedStream, PacketIo, Stream, Transport};
 use crate::{Error, Result, browser, net};
 
 /// Reads the token stream of the current response, packet by packet.
@@ -79,7 +78,7 @@ pub struct Client {
 }
 
 /// Token provider used when the configuration does not need one.
-fn no_token_provider(_: FedAuthInfo) -> core::future::Ready<Result<String>> {
+pub(crate) fn no_token_provider(_: FedAuthInfo) -> core::future::Ready<Result<String>> {
     core::future::ready(Err(Error::Usage(String::from(
         "the server asked for a federated authentication token: use Client::connect_with_token_provider",
     ))))
@@ -114,7 +113,41 @@ impl Client {
         F: FnMut(FedAuthInfo) -> Fut,
         Fut: Future<Output = Result<String>>,
     {
-        let (mut io, info, config) = establish(config, token_provider, None).await?;
+        let (io, info, config) = establish(config, token_provider, None).await?;
+        Self::from_established(io, info, config)
+    }
+
+    /// Connects and logs in over a stream the caller opened, such as a WebSocket to a gateway that forwards to
+    /// the server, or a tunnel: `config.host` and `config.port` only name the server (for TLS, SPNs). Routing is
+    /// not followed (the routed server would need a stream of its own), and a connection lost while idle is not
+    /// replaced (`ConnectRetryCount` is ignored).
+    pub async fn connect_over<S: Stream>(stream: S, config: Config) -> Result<Self> {
+        Self::connect_over_with_token_provider(stream, config, no_token_provider).await
+    }
+
+    /// [`Client::connect_over`] with a Microsoft Entra ID token provider (see
+    /// [`Client::connect_with_token_provider`]).
+    pub async fn connect_over_with_token_provider<S, F, Fut>(
+        stream: S,
+        mut config: Config,
+        mut token_provider: F,
+    ) -> Result<Self>
+    where
+        S: Stream,
+        F: FnMut(FedAuthInfo) -> Fut,
+        Fut: Future<Output = Result<String>>,
+    {
+        config.connect_retry_count = 0;
+        let (io, info) = tokio::time::timeout(
+            config.connect_timeout,
+            handshake_over(BoxedStream::new(stream), &config, &mut token_provider),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+        Self::from_established(io, info, config)
+    }
+
+    fn from_established(mut io: PacketIo, info: ConnectionResult, config: Config) -> Result<Self> {
         let mux = if info.mars {
             // SMP starts once the login completes ([MS-TDS] 3.2.5.7).
             let mux = Mux::start(core::mem::replace(&mut io.transport, Transport::Closed));
@@ -676,7 +709,7 @@ impl Client {
 
 /// Connects and logs in, following routing redirections. Returns the configuration of the server finally
 /// reached.
-async fn establish<F, Fut>(
+pub(crate) async fn establish<F, Fut>(
     mut config: Config,
     token_provider: &mut F,
     recovery: Option<&[u8]>,
@@ -697,7 +730,7 @@ where
 
         tracing::debug!(host = %config.host, port, "connecting");
         let tcp = net::connect(&config.host, port, config.multi_subnet_failover).await?;
-        let (io, info) = handshake(tcp, config.clone(), port, token_provider, recovery).await?;
+        let (io, info) = handshake(BoxedStream::new(tcp), config.clone(), port, token_provider, recovery).await?;
 
         let Some(routing) = &info.routing else {
             return Ok((io, info, config));
@@ -716,9 +749,30 @@ where
     }
 }
 
-/// Runs the connection sequence over a fresh TCP stream.
-async fn handshake<F, Fut>(
-    tcp: TcpStream,
+/// Runs the connection sequence over a stream the caller opened; routing is an error.
+pub(crate) async fn handshake_over<F, Fut>(
+    stream: BoxedStream,
+    config: &Config,
+    token_provider: &mut F,
+) -> Result<(PacketIo, ConnectionResult)>
+where
+    F: FnMut(FedAuthInfo) -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
+    let port = config.port.unwrap_or(DEFAULT_PORT);
+    let (io, info) = handshake(stream, config.clone(), port, token_provider, None).await?;
+    if let Some(routing) = &info.routing {
+        return Err(Error::Protocol(format!(
+            "the server routes the client to {}:{}, which needs a connection of its own",
+            routing.host, routing.port
+        )));
+    }
+    Ok((io, info))
+}
+
+/// Runs the connection sequence over a fresh stream.
+pub(crate) async fn handshake<F, Fut>(
+    tcp: BoxedStream,
     config: Config,
     port: u16,
     token_provider: &mut F,

@@ -39,6 +39,12 @@ sans-I/O, and the I/O layer is a thin driver on top.
 - **Transactions** (transaction manager requests, savepoints, T-SQL transaction tracking), **bulk insert**
   (column selection, identity values, `TABLOCK`, `KEEP_NULLS`, `CHECK_CONSTRAINTS`, `FIRE_TRIGGERS`, `ORDER`),
   **cancellation** (attention) and command timeouts, connection reset
+- **Proxy building blocks**: a sans-I/O relay that frames TDS messages both ways and hands each one to a filter
+  (inspect, forward, rewrite SQL text, RPC procedure names or login fields, deny, drop), following the encryption
+  negotiation to tell what stays visible; and a terminating proxy that authenticates the client itself and logs in
+  to the server with credentials of its own (credential injection). Both take the client's (and optionally the
+  server's) stream from the caller, as a gateway does ([`ironsql-proxy`](crates/ironsql-proxy))
+- **Any transport**: `Client::connect_over` logs in over a stream the caller opened (a gateway WebSocket, a tunnel)
 - **Test server**: [`ironsql-server`](crates/ironsql-server) answers TDS clients with a handler instead of a
   database, so the client is tested without SQL Server, including faults (delays, dropped connections, routing)
 
@@ -53,6 +59,7 @@ sans-I/O, and the I/O layer is a thin driver on top.
 | [`ironsql-tokio`](crates/ironsql-tokio) | Asynchronous client |
 | [`ironsql`](crates/ironsql) | Meta crate re-exporting the above |
 | [`ironsql-cli`](crates/ironsql-cli) | Command-line client |
+| [`ironsql-proxy`](crates/ironsql-proxy) | Filtering relay and credential-injecting proxy (Tokio) |
 | [`ironsql-server`](crates/ironsql-server) | Minimal TDS server (sans-I/O acceptor, Tokio server and a handler trait), for tests |
 | [`ironsql-testsuite`](crates/ironsql-testsuite) | Self-tests against `ironsql-server`, integration tests against SQL Server |
 | [`ironsql-fuzzing`](crates/ironsql-fuzzing) | Fuzzing oracles, run by the [`fuzz`](fuzz) targets and a stable smoke test |
