@@ -109,7 +109,8 @@ decrypt them and caches the result by key id and version. Keys and signatures go
 does not expose through RustCrypto at picky's versions (`rsa` for OAEP, `aes`, `cbc`, `hmac`, `sha1`, `sha2`).
 Clients turn encrypted columns into their plaintext type (`plaintext_columns`), decrypt rows (`decrypt_row`), and
 before an `sp_executesql`, `sp_prepexec` or `sp_execute` call read `sp_describe_parameter_encryption` (`ParameterEncryption`) to encrypt the
-parameters it names (`encrypt_parameters`). Known-answer vectors from SqlClient cover every type.
+parameters it names (`encrypt_parameters`). That answer stays with the request it describes: encrypted output
+parameters carry no key in their crypto metadata, and `decrypt_return_value` takes it from there. Known-answer vectors from SqlClient cover every type.
 
 ## ironsql-tokio
 

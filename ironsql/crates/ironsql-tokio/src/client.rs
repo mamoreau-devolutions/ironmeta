@@ -70,6 +70,8 @@ pub struct Client {
     prepared: HashMap<u64, PreparedHandle>,
     /// The `sp_prepexec` of the current response, whose handle is not read yet.
     pending_prepare: Option<PendingPrepare>,
+    /// What `sp_describe_parameter_encryption` said about the parameters of the next request.
+    parameter_encryption: Option<ParameterEncryption>,
     /// The multiplexed connection, when MARS is enabled.
     mux: Option<Mux>,
     /// An I/O, framing or decoding error left the connection unusable.
@@ -180,6 +182,7 @@ impl Client {
             attention_pending: false,
             prepared: HashMap::new(),
             pending_prepare: None,
+            parameter_encryption: None,
             mux,
             broken: false,
             writing: false,
@@ -349,6 +352,7 @@ impl Client {
             attention_pending: false,
             prepared: HashMap::new(),
             pending_prepare: None,
+            parameter_encryption: None,
             mux: Some(mux.clone()),
             broken: false,
             writing: false,
@@ -426,7 +430,10 @@ impl Client {
         let notification = self.notification.take();
         let described = self.describe_parameter_encryption(&sql, &declarations).await;
         self.notification = notification;
-        encryption.encrypt_parameters(call, &described?)?;
+        let plan = described?;
+        encryption.encrypt_parameters(call, &plan)?;
+        // Kept for the response: encrypted output parameters are decrypted with the keys it names.
+        self.parameter_encryption = Some(plan);
         Ok(())
     }
 
@@ -449,7 +456,9 @@ impl Client {
         self.notification = notification;
         let mut call = RpcCall::new(RpcProc::Id(ProcId::SpExecute));
         call.params = params;
-        encryption.encrypt_parameters(&mut call, &described?)?;
+        let plan = described?;
+        encryption.encrypt_parameters(&mut call, &plan)?;
+        self.parameter_encryption = Some(plan);
         Ok(call.params)
     }
 
@@ -505,7 +514,8 @@ impl Client {
         })?;
         self.send_request(PacketType::Rpc, &payload).await?;
         self.pending_prepare = pending;
-        Ok(QueryStream::new(self))
+        let plan = self.parameter_encryption.take();
+        Ok(QueryStream::new(self).with_parameter_encryption(plan))
     }
 
     pub(crate) fn prepared_handle(&self, statement: u64) -> Option<&PreparedHandle> {

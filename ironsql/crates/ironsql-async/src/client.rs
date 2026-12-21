@@ -102,6 +102,8 @@ pub struct Client {
     transaction: u64,
     database: Option<String>,
     notification: Option<QueryNotification>,
+    /// What `sp_describe_parameter_encryption` said about the parameters of the next request.
+    parameter_encryption: Option<ParameterEncryption>,
 }
 
 impl core::fmt::Debug for Client {
@@ -206,6 +208,7 @@ impl Client {
             decoder,
             transaction: 0,
             notification: None,
+            parameter_encryption: None,
         })
     }
 
@@ -277,6 +280,8 @@ impl Client {
         };
         let plan = ParameterEncryption::from_results(&rows(0), &rows(1))?;
         encryption.encrypt_parameters(call, &plan)?;
+        // Kept for the response: encrypted output parameters are decrypted with the keys it names.
+        self.parameter_encryption = Some(plan);
         Ok(())
     }
 
@@ -353,6 +358,7 @@ impl Client {
 
     /// Sends a request and reads its whole response.
     async fn request(&mut self, ty: PacketType, payload: &[u8]) -> Result<Results> {
+        let plan = self.parameter_encryption.take();
         self.io.send(ty, payload, PacketStatus::empty()).await?;
         let mut results = Results::default();
         let mut error = None;
@@ -388,6 +394,9 @@ impl Client {
             return Err(Error::Server(error));
         }
         if let Some(encryption) = &self.config.column_encryption {
+            for value in &mut results.output {
+                encryption.decrypt_return_value(value, plan.as_ref())?;
+            }
             for set in &mut results.result_sets {
                 let columns = plaintext_columns(&set.columns);
                 if Arc::ptr_eq(&columns, &set.columns) {

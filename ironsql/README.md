@@ -165,7 +165,8 @@ server responses on the stable toolchain, and [`fuzz/`](fuzz) has coverage-guide
 
 - Always Encrypted: enclave computations (secure enclaves) are not supported, nor are the certificate store and
   Azure Key Vault reached directly (hand their RSA keys to `RsaKeyStoreProvider`, or implement
-  `KeyStoreProvider`); encrypted output parameters are returned undecrypted, with their crypto metadata.
+  `KeyStoreProvider`). Encrypted output parameters are decrypted when the call went through `encrypt_parameters`
+  (which `query` does), since only `sp_describe_parameter_encryption` names their key.
 - SQL Server 2022 RTM (16.0.1000) rejects RPC requests (parameterized queries, stored procedures) over TDS 8.0
   strict encryption with error 4002; Microsoft's ODBC Driver 18 fails the same way there. Batches work, and
   SQL Server 2025 accepts both.

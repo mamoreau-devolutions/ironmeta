@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use ironsql_connector::column_encryption::plaintext_columns;
+use ironsql_connector::column_encryption::{ParameterEncryption, plaintext_columns};
 use ironsql_pdu::token::{ColumnMetadata, Done, DoneStatus, ReturnValue, ServerMessage, Token};
 
 use crate::client::Client;
@@ -88,11 +88,22 @@ impl ProcedureOutput {
 pub struct QueryStream<'a> {
     client: &'a mut Client,
     columns: Option<Arc<[ColumnMetadata]>>,
+    /// Keys of encrypted output parameters.
+    parameter_encryption: Option<ParameterEncryption>,
 }
 
 impl<'a> QueryStream<'a> {
     pub(crate) fn new(client: &'a mut Client) -> Self {
-        Self { client, columns: None }
+        Self {
+            client,
+            columns: None,
+            parameter_encryption: None,
+        }
+    }
+
+    pub(crate) fn with_parameter_encryption(mut self, plan: Option<ParameterEncryption>) -> Self {
+        self.parameter_encryption = plan;
+        self
     }
 
     /// Columns of the current result set.
@@ -149,7 +160,14 @@ impl<'a> QueryStream<'a> {
                 Token::Error(message) => return Err(Error::Server(message)),
                 Token::Info(message) => QueryItem::Message(message),
                 Token::ReturnStatus(status) => QueryItem::ReturnStatus(status),
-                Token::ReturnValue(value) => QueryItem::ReturnValue(value),
+                Token::ReturnValue(mut value) => {
+                    if value.crypto.is_some()
+                        && let Some(encryption) = self.client.column_encryption()
+                    {
+                        encryption.decrypt_return_value(&mut value, self.parameter_encryption.as_ref())?;
+                    }
+                    QueryItem::ReturnValue(value)
+                }
                 _ => continue,
             };
             return Ok(Some(item));

@@ -286,6 +286,7 @@ async fn always_encrypted_round_trip() {
     use ironsql_tokio::connector::column_encryption::{
         CERTIFICATE_STORE, ColumnEncryption, RsaKeyStoreProvider, encrypt_column_encryption_key,
     };
+    use ironsql_tokio::pdu::rpc::{ParamValue, ProcId, RpcCall, RpcParam, RpcProc};
     use ironsql_tokio::{Date, Decimal, Money, SqlValue, Typed};
     use picky::key::PrivateKey;
 
@@ -482,6 +483,27 @@ async fn always_encrypted_round_trip() {
         .unwrap()
         .unwrap();
     assert_eq!(note.get::<String>(0).unwrap(), "prepared 5");
+
+    // An output parameter that receives an encrypted column comes back encrypted and is decrypted.
+    let output_type = ironsql_tokio::pdu::types::TypeInfo::from_sql_type("nvarchar(11)").unwrap();
+    let mut call = RpcCall::new(RpcProc::Id(ProcId::SpExecuteSql));
+    call.params
+        .push(RpcParam::new("", "SELECT @ssn = ssn FROM dbo.People WHERE id = @id"));
+    call.params.push(RpcParam::new("", "@id int, @ssn nvarchar(11) OUTPUT"));
+    call.params.push(RpcParam::new("@id", 2));
+    call.params.push(RpcParam::output(
+        "@ssn",
+        ParamValue::Typed {
+            type_info: output_type.clone(),
+            value: SqlValue::Null,
+        },
+    ));
+    client.encrypt_parameters(&mut call).await.unwrap();
+    let output = client.rpc(call).await.unwrap().into_procedure_output().await.unwrap();
+    let ssn = output.output_param("ssn").unwrap();
+    assert_eq!(ssn.value, SqlValue::String(String::from("987-65-4321")));
+    assert_eq!(ssn.type_info, output_type);
+    assert!(ssn.crypto.is_none());
 
     drop(client);
     drop(plain);

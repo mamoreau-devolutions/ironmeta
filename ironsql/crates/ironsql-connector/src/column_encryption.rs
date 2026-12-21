@@ -23,7 +23,7 @@ use ironsql_pdu::encryption::{
     NORMALIZATION_VERSION, ParamCipherInfo, denormalize, normalize,
 };
 use ironsql_pdu::rpc::{ParamStatus, ParamValue, RpcCall, RpcParam, RpcProc};
-use ironsql_pdu::token::ColumnMetadata;
+use ironsql_pdu::token::{ColumnMetadata, ReturnValue};
 use ironsql_pdu::types::{SqlValue, TypeInfo};
 use picky::hash::HashAlgorithm;
 use picky::key::{PrivateKey, PublicKey};
@@ -459,6 +459,28 @@ impl ColumnEncryption {
                     .map_err(|e| ColumnEncryptionError::new(format!("column {}: {}", column.name, e.0)))?;
             }
         }
+        Ok(())
+    }
+
+    /// Decrypts an encrypted output parameter in place, giving it its plaintext type. Its crypto metadata names no
+    /// key: the key is the one `sp_describe_parameter_encryption` gave for that parameter, in `plan`.
+    pub fn decrypt_return_value(&self, value: &mut ReturnValue, plan: Option<&ParameterEncryption>) -> Result<()> {
+        let Some(crypto) = value.crypto.take() else {
+            return Ok(());
+        };
+        let key = plan
+            .and_then(|plan| plan.parameter(&value.name).and_then(|p| plan.keys.get(&p.key_ordinal)))
+            .ok_or_else(|| {
+                ColumnEncryptionError::new(format!(
+                    "output parameter {}: encrypted with a key sp_describe_parameter_encryption did not give",
+                    value.name
+                ))
+            })?;
+        value.value = self
+            .decrypt_value(&crypto, Some(key), &value.value)
+            .map_err(|e| ColumnEncryptionError::new(format!("output parameter {}: {}", value.name, e.0)))?;
+        value.type_info = crypto.base_type;
+        value.user_type = crypto.user_type;
         Ok(())
     }
 

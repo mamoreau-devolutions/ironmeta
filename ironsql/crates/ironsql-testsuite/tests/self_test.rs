@@ -1273,6 +1273,36 @@ async fn always_encrypted() {
             table.lock().unwrap().push((ciphertext, plaintext, *id));
             return vec![Reply::Count(1)];
         }
+        let crypto = CryptoMetadata {
+            ordinal: 0,
+            user_type: 0,
+            base_type: select_type.clone(),
+            algorithm: AEAD_AES_256_CBC_HMAC_SHA256,
+            algorithm_name: None,
+            encryption_type: EncryptionType::Deterministic,
+            normalization_version: 1,
+            key: None,
+        };
+        if query.sql.starts_with("SELECT @P1 =") {
+            // An encrypted output parameter: its metadata names no key, the client knows it from
+            // sp_describe_parameter_encryption.
+            let Some(SqlValue::Int(id)) = query.param("P2") else {
+                panic!("plaintext parameter");
+            };
+            let output = query.params.iter().find(|p| p.name == "@P1").unwrap();
+            assert!(output.status.contains(ParamStatus::BY_REF | ParamStatus::ENCRYPTED));
+            let ciphertext = table.lock().unwrap().iter().find(|row| row.2 == *id).unwrap().0.clone();
+            return vec![Reply::Output(Box::new(ReturnValue {
+                ordinal: 0,
+                name: String::from("@P1"),
+                status: ReturnValueStatus::OutputParameter,
+                user_type: 0,
+                flags: ColumnFlags::NULLABLE | ColumnFlags::ENCRYPTED,
+                type_info: ciphertext_type(),
+                crypto: Some(crypto),
+                value: SqlValue::Binary(ciphertext),
+            }))];
+        }
         // SELECT id, ssn: the ssn column is encrypted.
         let mut ssn = ColumnMetadata::new("ssn", ciphertext_type());
         ssn.flags |= ColumnFlags::ENCRYPTED;
@@ -1391,6 +1421,25 @@ async fn always_encrypted() {
         let normalized = normalize(&SqlValue::String(String::from("987-65-4321")), &ssn_type).unwrap();
         assert_eq!(CellKey::new(&cek).unwrap().decrypt(&rows[1].0).unwrap(), normalized);
     }
+
+    // An encrypted output parameter is decrypted with the key sp_describe_parameter_encryption gave.
+    let mut call = RpcCall::new(RpcProc::Id(ProcId::SpExecuteSql));
+    call.params
+        .push(RpcParam::new("", "SELECT @P1 = ssn FROM people WHERE id = @P2"));
+    call.params.push(RpcParam::new("", "@P1 nvarchar(11) OUTPUT, @P2 int"));
+    call.params.push(RpcParam::output(
+        "@P1",
+        ParamValue::Typed {
+            type_info: ssn_type.clone(),
+            value: SqlValue::Null,
+        },
+    ));
+    call.params.push(RpcParam::new("@P2", 2));
+    client.encrypt_parameters(&mut call).await.unwrap();
+    let output = client.rpc(call).await.unwrap().into_procedure_output().await.unwrap();
+    let ssn = output.output_param("P1").unwrap();
+    assert_eq!(ssn.value, SqlValue::String(String::from("987-65-4321")));
+    assert_eq!(ssn.type_info, ssn_type);
 
     let mut stream = client.query("SELECT id, ssn FROM people", &[]).await.unwrap();
     let mut rows = Vec::new();
