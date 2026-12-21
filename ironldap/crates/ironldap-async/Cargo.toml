@@ -1,0 +1,31 @@
+[package]
+name = "ironldap-async"
+version = "0.1.0"
+readme = "README.md"
+description = "Runtime-agnostic async LDAP client over futures I/O: for any runtime, and the browser"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["ldap", "active-directory", "async", "wasm"]
+categories = ["network-programming", "authentication", "wasm"]
+
+[lib]
+doctest = false
+
+[dependencies]
+ironldap-pdu = { workspace = true } # public
+ironldap-connector = { workspace = true } # public
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] } # public
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+ironldap-server = { workspace = true }
+ironldap-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync"] }
+sha1 = "0.11"
+base64 = "0.23"
+
+[lints]
+workspace = true

@@ -8,6 +8,7 @@ use ironldap_pdu::{Authentication, BindRequest, BindResponse, LdapResult, Result
 use sspi::network_client::NetworkClient;
 
 use crate::config::{Credentials, SaslMechanism, SaslOptions, SecurityLayer};
+use crate::network::{AsyncNetworkClient, now};
 use crate::sasl::{DEFAULT_MAX_BUFFER, SaslLayer};
 use crate::sspi_auth::{Mechanism, SspiSession};
 use crate::{ConnectorError, ConnectorResult};
@@ -211,20 +212,33 @@ impl Bind {
     }
 
     /// The first bind request.
+    ///
+    /// For Kerberos, this may block while talking to the KDC ([`Bind::may_block`]); [`Bind::start_async`] does
+    /// not.
     pub fn start(&mut self) -> ConnectorResult<BindRequest> {
+        now(self.start_with(None)).unwrap_or_else(|| Err(pending()))
+    }
+
+    /// [`Bind::start`], with sspi-rs's network requests (Kerberos) sent through `network`, asynchronously: the
+    /// path of runtimes that must not block, such as a browser's.
+    pub async fn start_async(&mut self, network: &dyn AsyncNetworkClient) -> ConnectorResult<BindRequest> {
+        self.start_with(Some(network)).await
+    }
+
+    async fn start_with(&mut self, network: Option<&dyn AsyncNetworkClient>) -> ConnectorResult<BindRequest> {
         if self.state != State::Initial {
             return Err(ConnectorError::InvalidState("the bind already started"));
         }
         let request = match &mut self.method {
             Method::Request(request) => request.take().ok_or(ConnectorError::InvalidState("no bind request"))?,
             Method::Sasl { sspi, mechanism, .. } => {
-                let token = sspi.step(None)?;
+                let token = sspi.step(None, network).await?;
                 BindRequest::sasl(mechanism.name(), Some(token))
             }
             Method::Sicily { sspi, .. } => BindRequest {
                 version: 3,
                 name: String::from(SICILY_NTLM),
-                authentication: Authentication::SicilyNegotiate(sspi.step(None)?),
+                authentication: Authentication::SicilyNegotiate(sspi.step(None, network).await?),
             },
         };
         self.state = State::AwaitingResponse;
@@ -232,7 +246,28 @@ impl Bind {
     }
 
     /// Handles the response to the last request.
+    ///
+    /// For Kerberos, this may block while talking to the KDC ([`Bind::may_block`]);
+    /// [`Bind::handle_response_async`] does not.
     pub fn handle_response(&mut self, response: BindResponse) -> ConnectorResult<BindStep> {
+        now(self.handle_response_with(response, None)).unwrap_or_else(|| Err(pending()))
+    }
+
+    /// [`Bind::handle_response`], with sspi-rs's network requests (Kerberos) sent through `network`,
+    /// asynchronously.
+    pub async fn handle_response_async(
+        &mut self,
+        response: BindResponse,
+        network: &dyn AsyncNetworkClient,
+    ) -> ConnectorResult<BindStep> {
+        self.handle_response_with(response, Some(network)).await
+    }
+
+    async fn handle_response_with(
+        &mut self,
+        response: BindResponse,
+        network: Option<&dyn AsyncNetworkClient>,
+    ) -> ConnectorResult<BindStep> {
         if self.state != State::AwaitingResponse {
             return Err(ConnectorError::InvalidState(
                 "no bind request is waiting for a response",
@@ -256,7 +291,8 @@ impl Bind {
                     server_sasl_creds,
                 };
                 let token = sspi
-                    .step(Some(challenge.sicily_server_creds()))
+                    .step(Some(challenge.sicily_server_creds()), network)
+                    .await
                     .inspect_err(|_| self.state = State::Done)?;
                 *responded = true;
                 return Ok(BindStep::Send(BindRequest {
@@ -300,8 +336,8 @@ impl Bind {
         if code == ResultCode::SASL_BIND_IN_PROGRESS {
             let server_token = server_sasl_creds.unwrap_or_default();
             let token = match mechanism {
-                SaslMechanism::GssSpnego => spnego_continue(sspi, &server_token),
-                SaslMechanism::Gssapi => gssapi_continue(sspi, phase, *security_layer, &server_token),
+                SaslMechanism::GssSpnego => spnego_continue(sspi, &server_token, network).await,
+                SaslMechanism::Gssapi => gssapi_continue(sspi, phase, *security_layer, &server_token, network).await,
             }
             .inspect_err(|_| self.state = State::Done)?;
             return Ok(BindStep::Send(BindRequest::sasl(mechanism.name(), Some(token))));
@@ -335,7 +371,7 @@ impl Bind {
         if let Some(token) = final_token
             && !sspi.is_complete()
         {
-            sspi.step(Some(&token))?;
+            sspi.step(Some(&token), network).await?;
         }
 
         let Method::Sasl {
@@ -366,28 +402,33 @@ impl Bind {
 }
 
 /// The next `GSS-SPNEGO` token.
-fn spnego_continue(sspi: &mut SspiSession, server_token: &[u8]) -> ConnectorResult<Vec<u8>> {
+async fn spnego_continue(
+    sspi: &mut SspiSession,
+    server_token: &[u8],
+    network: Option<&dyn AsyncNetworkClient>,
+) -> ConnectorResult<Vec<u8>> {
     if sspi.is_complete() {
         return Err(ConnectorError::protocol(
             "the server continues a SASL bind whose security context is complete",
         ));
     }
-    sspi.step(Some(server_token))
+    sspi.step(Some(server_token), network).await
 }
 
 /// The next `GSSAPI` response ([RFC 4752] 3.1): the context tokens, an empty response once the context is
 /// established, then the wrapped choice of security layer.
 ///
 /// [RFC 4752]: https://www.rfc-editor.org/rfc/rfc4752
-fn gssapi_continue(
+async fn gssapi_continue(
     sspi: &mut SspiSession,
     phase: &mut GssapiPhase,
     security_layer: SecurityLayer,
     server_token: &[u8],
+    network: Option<&dyn AsyncNetworkClient>,
 ) -> ConnectorResult<Vec<u8>> {
     match *phase {
         GssapiPhase::Context => {
-            let token = sspi.step(Some(server_token))?;
+            let token = sspi.step(Some(server_token), network).await?;
             if sspi.is_complete() {
                 *phase = GssapiPhase::AwaitingOffer;
             }
@@ -415,6 +456,11 @@ fn gssapi_continue(
             "the server continues the GSSAPI bind after the security layer negotiation",
         )),
     }
+}
+
+/// A blocking step whose future was not ready: a network client that is not blocking.
+fn pending() -> ConnectorError {
+    ConnectorError::InvalidState("a blocking bind step did not complete")
 }
 
 fn refused(result: LdapResult) -> ConnectorError {

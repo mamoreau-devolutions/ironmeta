@@ -11,6 +11,7 @@ use std::net::{TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
+use sspi::generator::GeneratorState;
 use sspi::negotiate::ProtocolConfig;
 use sspi::network_client::NetworkClient;
 use sspi::ntlm::NtlmConfig;
@@ -21,6 +22,7 @@ use sspi::{
 };
 
 use crate::config::{Credentials, SspiPackage, sec_channel_bindings};
+use crate::network::{AsyncNetworkClient, Blocking};
 use crate::{ConnectorError, ConnectorResult};
 
 const KDC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -283,8 +285,16 @@ impl SspiSession {
     /// Runs one `InitializeSecurityContext` round with the server token (none for the first round) and returns
     /// the token for the server, which may be empty.
     ///
-    /// This may block while talking to the KDC.
-    pub(crate) fn step(&mut self, server_token: Option<&[u8]>) -> ConnectorResult<Vec<u8>> {
+    /// The network requests go through `network`, or through the session's blocking client when `None`
+    /// (which may block while talking to the KDC).
+    pub(crate) async fn step(
+        &mut self,
+        server_token: Option<&[u8]>,
+        network: Option<&dyn AsyncNetworkClient>,
+    ) -> ConnectorResult<Vec<u8>> {
+        let blocking = Arc::clone(&self.network);
+        let blocking = Blocking(blocking.as_ref());
+        let network = network.unwrap_or(&blocking);
         // Kerberos needs an input buffer list even on the first round (it looks for channel bindings in it).
         let mut input = Vec::with_capacity(2);
         if let Some(token) = server_token {
@@ -305,10 +315,17 @@ impl SspiSession {
                 .with_input(&mut input)
                 .with_output(&mut output);
 
-            provider
-                .initialize_security_context_impl(&mut builder)?
-                .resolve_with_client(self.network.as_ref())?
-                .status
+            let mut generator = provider.initialize_security_context_impl(&mut builder)?;
+            let mut state = generator.start();
+            loop {
+                match state {
+                    GeneratorState::Suspended(request) => {
+                        let reply = network.send(&request).await;
+                        state = generator.resume(reply);
+                    }
+                    GeneratorState::Completed(result) => break result?.status,
+                }
+            }
         }, system => {
             let (token, complete) = system.step(server_token)?;
             self.complete = complete;
@@ -510,7 +527,9 @@ mod tests {
             Arc::new(KdcClient),
         )
         .expect("NTLM context");
-        let token = session.step(None).expect("first round");
+        let token = crate::network::now(session.step(None, None))
+            .unwrap()
+            .expect("first round");
         assert!(!session.is_complete());
         // SPNEGO NegTokenInit: [APPLICATION 0] (0x60).
         assert_eq!(token.first(), Some(&0x60));

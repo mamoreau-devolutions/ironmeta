@@ -92,6 +92,7 @@ IRONLDAP_TEST_SERVER=dc.example.test IRONLDAP_TEST_USER='EXAMPLE\alice' IRONLDAP
 | `ironldap-pdu` | LDAPv3 messages, filters and controls |
 | `ironldap-connector` | sans-I/O bind, SASL security layer, StartTLS and rootDSE |
 | `ironldap-tokio` | Tokio client: transports, binds and rebinds, multiplexing, searches, Active Directory helpers (DirSync, passwords, fast bind, TTL refresh) |
+| `ironldap-async` | runtime-agnostic client over `futures` I/O, for any executor and the browser: binds with signing and sealing, paged searches, writes |
 | `ironldap` | meta crate: re-exports the crates above |
 | `ironldap-server` | in-memory LDAP server for end-to-end tests of clients |
 | `ironldap-fuzzing` | fuzzing oracles: decoders, controls, filters and URLs, the test server (cargo-fuzz targets in `fuzz/`) |

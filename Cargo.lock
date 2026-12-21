@@ -1133,6 +1133,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironldap-async"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "futures-util",
+ "ironldap-connector",
+ "ironldap-pdu",
+ "ironldap-server",
+ "ironldap-tokio",
+ "sha1",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ironldap-cli"
 version = "0.1.0"
 dependencies = [

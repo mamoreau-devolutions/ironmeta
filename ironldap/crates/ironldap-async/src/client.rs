@@ -1,0 +1,418 @@
+//! The client: requests one at a time over any `futures` stream.
+
+use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use ironldap_connector::sspi::{self, NetworkRequest};
+use ironldap_connector::{AsyncNetworkClient, Bind, BindStep, LocalBoxFuture, RootDse, SaslLayer};
+use ironldap_pdu::controls::PagedResults;
+use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
+use ironldap_pdu::{
+    AddRequest, CompareRequest, Control, DelRequest, ExtendedRequest, ExtendedResponse, LdapMessage, LdapResult,
+    ModifyDnRequest, ModifyRequest, ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, decode_exact, encode_vec,
+    find_control, message_len,
+};
+
+use crate::{Error, Result};
+
+/// The largest LDAP message accepted: 64 MiB.
+const MAX_MESSAGE_LEN: usize = 64 * 1024 * 1024;
+
+/// An [`AsyncNetworkClient`] for binds that never reach a KDC (simple, NTLM): any request fails.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoNetwork;
+
+impl AsyncNetworkClient for NoNetwork {
+    fn send<'a>(&'a self, _request: &'a NetworkRequest) -> LocalBoxFuture<'a, sspi::Result<Vec<u8>>> {
+        Box::pin(core::future::ready(Err(sspi::Error::new(
+            sspi::ErrorKind::NoAuthenticatingAuthority,
+            "no KDC is reachable: give a KDC proxy for Kerberos",
+        ))))
+    }
+}
+
+/// The entries, references and final result of a search.
+#[derive(Debug, Clone, Default)]
+pub struct SearchResult {
+    pub entries: Vec<SearchResultEntry>,
+    /// The URLs of each continuation reference.
+    pub references: Vec<Vec<String>>,
+    /// The `searchResDone` result (of the last page, for a paged search).
+    pub result: LdapResult,
+    /// The controls of the `searchResDone` message.
+    pub controls: Vec<Control>,
+}
+
+/// An LDAP client over a `futures` stream (a TCP socket, a TLS stream, a browser WebSocket to Devolutions
+/// Gateway's `/jet/fwd/tcp` or `/jet/fwd/tls`): one request at a time, with the SASL security layer of the bind
+/// when it negotiates one. It spawns nothing and keeps no timer: wrap calls in the caller's timeouts.
+#[derive(Debug)]
+pub struct Client<S> {
+    stream: S,
+    layer: Option<SaslLayer>,
+    /// Received bytes the SASL layer has not unwrapped yet.
+    raw: Vec<u8>,
+    /// LDAP bytes not decoded yet.
+    plain: Vec<u8>,
+    next_id: u32,
+    closed: Option<String>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
+    /// A client on a connected stream, before any bind.
+    pub fn new(stream: S) -> Self {
+        Self {
+            stream,
+            layer: None,
+            raw: Vec::new(),
+            plain: Vec::new(),
+            next_id: 1,
+            closed: None,
+        }
+    }
+
+    /// `true` once a bind negotiated a SASL security layer (signing and sealing).
+    pub fn has_sasl_layer(&self) -> bool {
+        self.layer.is_some()
+    }
+
+    /// The stream, giving up the connection.
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
+
+    /// Runs a bind to its end: SASL (`GSS-SPNEGO`, `GSSAPI`), Sicily, simple or anonymous. Kerberos reaches the KDC
+    /// through `network` (a KDC proxy client in a browser; [`NoNetwork`] when none is needed). A security layer
+    /// the bind negotiates protects every message after it.
+    pub async fn bind(&mut self, mut bind: Bind, network: &dyn AsyncNetworkClient) -> Result<LdapResult> {
+        let mut request = bind.start_async(network).await?;
+        loop {
+            let messages = self.exchange(ProtocolOp::BindRequest(request), Vec::new()).await?;
+            let Some(LdapMessage {
+                protocol_op: ProtocolOp::BindResponse(response),
+                ..
+            }) = messages.into_iter().last()
+            else {
+                return Err(Error::Protocol(String::from(
+                    "a bind request answered without a BindResponse",
+                )));
+            };
+            match bind.handle_response_async(response, network).await? {
+                BindStep::Send(next) => request = next,
+                BindStep::Done(bound) => {
+                    self.replace_layer(bound.security_layer);
+                    return Ok(bound.result);
+                }
+            }
+        }
+    }
+
+    /// A simple bind; the password travels as is, so only over TLS (`/jet/fwd/tls`, LDAPS).
+    pub async fn simple_bind(&mut self, name: &str, password: &str) -> Result<LdapResult> {
+        self.bind(Bind::simple(name, password.as_bytes())?, &NoNetwork).await
+    }
+
+    /// Sends a request and returns every message answering it, the final response last.
+    pub async fn request(&mut self, op: ProtocolOp, controls: Vec<Control>) -> Result<Vec<LdapMessage>> {
+        self.exchange(op, controls).await
+    }
+
+    /// A search, read to its end.
+    pub async fn search(&mut self, request: SearchRequest, controls: Vec<Control>) -> Result<SearchResult> {
+        let messages = self.exchange(ProtocolOp::SearchRequest(request), controls).await?;
+        let mut result = SearchResult::default();
+        for message in messages {
+            match message.protocol_op {
+                ProtocolOp::SearchResultEntry(entry) => result.entries.push(entry),
+                ProtocolOp::SearchResultReference(reference) => result.references.push(reference.uris),
+                ProtocolOp::SearchResultDone(done) => {
+                    result.result = done;
+                    result.controls = message.controls;
+                }
+                _ => {}
+            }
+        }
+        check("search", &result.result, &result.controls)?;
+        Ok(result)
+    }
+
+    /// A search in pages of `page_size` entries (the paged results control, [RFC 2696]), every page read: how to
+    /// read more entries than the server's size limit.
+    ///
+    /// [RFC 2696]: https://www.rfc-editor.org/rfc/rfc2696
+    pub async fn search_paged(
+        &mut self,
+        request: SearchRequest,
+        controls: Vec<Control>,
+        page_size: u32,
+    ) -> Result<SearchResult> {
+        let mut all = SearchResult::default();
+        let mut cookie = Vec::new();
+        loop {
+            let mut page_controls = controls.clone();
+            let paged = PagedResults {
+                size: page_size,
+                cookie: core::mem::take(&mut cookie),
+            };
+            page_controls.push(Control::from_value(&paged, true)?);
+            let page = self.search(request.clone(), page_controls).await?;
+            all.entries.extend(page.entries);
+            all.references.extend(page.references);
+            let response: Option<PagedResults> = find_control(&page.controls)?;
+            all.result = page.result;
+            all.controls = page.controls;
+            match response {
+                Some(response) if response.has_more() => cookie = response.cookie,
+                _ => return Ok(all),
+            }
+        }
+    }
+
+    pub async fn modify(&mut self, request: ModifyRequest, controls: Vec<Control>) -> Result<LdapResult> {
+        self.simple_operation("modify", ProtocolOp::ModifyRequest(request), controls)
+            .await
+    }
+
+    pub async fn add(&mut self, request: AddRequest, controls: Vec<Control>) -> Result<LdapResult> {
+        self.simple_operation("add", ProtocolOp::AddRequest(request), controls)
+            .await
+    }
+
+    pub async fn delete(&mut self, dn: &str, controls: Vec<Control>) -> Result<LdapResult> {
+        let request = DelRequest { entry: dn.to_owned() };
+        self.simple_operation("delete", ProtocolOp::DelRequest(request), controls)
+            .await
+    }
+
+    pub async fn modify_dn(&mut self, request: ModifyDnRequest, controls: Vec<Control>) -> Result<LdapResult> {
+        self.simple_operation("modify DN", ProtocolOp::ModifyDnRequest(request), controls)
+            .await
+    }
+
+    /// Whether the entry has the value: `compareTrue` or `compareFalse`.
+    pub async fn compare(&mut self, request: CompareRequest, controls: Vec<Control>) -> Result<bool> {
+        let (result, controls) = self.final_result(ProtocolOp::CompareRequest(request), controls).await?;
+        match result.result_code {
+            ResultCode::COMPARE_TRUE => Ok(true),
+            ResultCode::COMPARE_FALSE => Ok(false),
+            _ => Err(Error::Operation {
+                operation: "compare",
+                result,
+                controls,
+            }),
+        }
+    }
+
+    /// An extended operation; its response, which succeeded.
+    pub async fn extended(&mut self, request: ExtendedRequest, controls: Vec<Control>) -> Result<ExtendedResponse> {
+        let messages = self.exchange(ProtocolOp::ExtendedRequest(request), controls).await?;
+        match messages.into_iter().last() {
+            Some(LdapMessage {
+                protocol_op: ProtocolOp::ExtendedResponse(response),
+                controls,
+                ..
+            }) => {
+                check("extended operation", &response.result, &controls)?;
+                Ok(response)
+            }
+            _ => Err(Error::Protocol(String::from(
+                "an extended request answered without an ExtendedResponse",
+            ))),
+        }
+    }
+
+    /// The identity the server sees ("Who am I?", [RFC 4532]): `dn:...`, `u:DOMAIN\user` or empty.
+    ///
+    /// [RFC 4532]: https://www.rfc-editor.org/rfc/rfc4532
+    pub async fn who_am_i(&mut self) -> Result<String> {
+        let response = self.extended(ExtendedRequest::who_am_i(), Vec::new()).await?;
+        Ok(String::from_utf8_lossy(&response.response_value.unwrap_or_default()).into_owned())
+    }
+
+    /// The rootDSE.
+    pub async fn root_dse(&mut self) -> Result<RootDse> {
+        let result = self.search(RootDse::request(), Vec::new()).await?;
+        let entry = result
+            .entries
+            .first()
+            .ok_or_else(|| Error::Protocol(String::from("no rootDSE entry")))?;
+        Ok(RootDse::from_entry(entry))
+    }
+
+    /// Sends an unbind request and closes the stream.
+    pub async fn unbind(mut self) -> Result<()> {
+        let id = self.take_id();
+        self.send(&LdapMessage::new(id, ProtocolOp::UnbindRequest)).await?;
+        self.stream.close().await?;
+        Ok(())
+    }
+
+    async fn simple_operation(
+        &mut self,
+        operation: &'static str,
+        op: ProtocolOp,
+        controls: Vec<Control>,
+    ) -> Result<LdapResult> {
+        let (result, controls) = self.final_result(op, controls).await?;
+        check(operation, &result, &controls)?;
+        Ok(result)
+    }
+
+    async fn final_result(&mut self, op: ProtocolOp, controls: Vec<Control>) -> Result<(LdapResult, Vec<Control>)> {
+        let message = self
+            .exchange(op, controls)
+            .await?
+            .pop()
+            .ok_or_else(|| Error::Protocol(String::from("no response")))?;
+        let result = message
+            .protocol_op
+            .result()
+            .cloned()
+            .ok_or_else(|| Error::Protocol(format!("{} has no result", message.protocol_op.name())))?;
+        Ok((result, message.controls))
+    }
+
+    fn take_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = if id >= i32::MAX as u32 { 1 } else { id + 1 };
+        id
+    }
+
+    async fn send(&mut self, message: &LdapMessage) -> Result<()> {
+        if let Some(reason) = &self.closed {
+            return Err(Error::Closed(reason.clone()));
+        }
+        let bytes = encode_vec(message)?;
+        let bytes = match &mut self.layer {
+            Some(layer) => layer.wrap(&bytes)?,
+            None => bytes,
+        };
+        self.stream.write_all(&bytes).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    /// Sends a request and reads messages until the final response to it.
+    async fn exchange(&mut self, op: ProtocolOp, controls: Vec<Control>) -> Result<Vec<LdapMessage>> {
+        let id = self.take_id();
+        let searching = matches!(op, ProtocolOp::SearchRequest(_));
+        self.send(&LdapMessage::new(id, op).with_controls(controls)).await?;
+        let mut messages = Vec::new();
+        loop {
+            let message = self.read_message().await?;
+            if message.is_unsolicited() {
+                let reason = disconnection_reason(&message);
+                self.closed = Some(reason.clone());
+                return Err(Error::Closed(reason));
+            }
+            if message.message_id != id {
+                tracing::debug!(id = message.message_id, "dropping a message for another request");
+                continue;
+            }
+            let last = match &message.protocol_op {
+                ProtocolOp::SearchResultEntry(_)
+                | ProtocolOp::SearchResultReference(_)
+                | ProtocolOp::IntermediateResponse(_) => false,
+                ProtocolOp::SearchResultDone(_) => true,
+                _ => !searching,
+            };
+            messages.push(message);
+            if last {
+                return Ok(messages);
+            }
+        }
+    }
+
+    /// Replaces the security layer after a bind: bytes received but not unwrapped or decoded yet came after the
+    /// bind response, so they belong to the new layer.
+    fn replace_layer(&mut self, layer: Option<SaslLayer>) {
+        let leftover = if self.layer.is_some() {
+            core::mem::take(&mut self.raw)
+        } else {
+            core::mem::take(&mut self.plain)
+        };
+        self.layer = layer;
+        if self.layer.is_some() {
+            self.raw.extend_from_slice(&leftover);
+        } else {
+            self.plain.extend_from_slice(&leftover);
+        }
+    }
+
+    async fn read_message(&mut self) -> Result<LdapMessage> {
+        let mut buffer = vec![0; 16 * 1024];
+        loop {
+            if let Some(message) = self.next_message()? {
+                return Ok(message);
+            }
+            let n = self.stream.read(&mut buffer).await?;
+            if n == 0 {
+                let reason = String::from("the server closed the connection");
+                self.closed = Some(reason.clone());
+                return Err(Error::Closed(reason));
+            }
+            let incoming = if self.layer.is_some() {
+                &mut self.raw
+            } else {
+                &mut self.plain
+            };
+            incoming.extend_from_slice(&buffer[..n]);
+        }
+    }
+
+    /// Decodes the next complete message, if the buffers hold one.
+    fn next_message(&mut self) -> Result<Option<LdapMessage>> {
+        loop {
+            match message_len(&self.plain) {
+                Ok(len) if len > MAX_MESSAGE_LEN => {
+                    return Err(Error::Protocol(format!("message of {len} bytes")));
+                }
+                Ok(len) if self.plain.len() >= len => {
+                    let message = decode_exact(&self.plain[..len])?;
+                    self.plain.drain(..len);
+                    return Ok(Some(message));
+                }
+                Ok(_) => {}
+                Err(e) if e.is_incomplete() => {}
+                Err(e) => return Err(e.into()),
+            }
+            let Some(layer) = &mut self.layer else {
+                return Ok(None);
+            };
+            match layer.buffer_len(&self.raw) {
+                Ok(len) if self.raw.len() >= len => {
+                    let plain = layer.unwrap(&self.raw[..len])?;
+                    self.raw.drain(..len);
+                    self.plain.extend_from_slice(&plain);
+                }
+                Ok(_) => return Ok(None),
+                Err(e) if e.is_incomplete() => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+fn check(operation: &'static str, result: &LdapResult, controls: &[Control]) -> Result<()> {
+    if result.result_code == ResultCode::SUCCESS {
+        Ok(())
+    } else {
+        Err(Error::Operation {
+            operation,
+            result: result.clone(),
+            controls: controls.to_vec(),
+        })
+    }
+}
+
+fn disconnection_reason(message: &LdapMessage) -> String {
+    match &message.protocol_op {
+        ProtocolOp::ExtendedResponse(response)
+            if response.response_name.as_deref() == Some(NOTICE_OF_DISCONNECTION_OID) =>
+        {
+            format!(
+                "notice of disconnection: {} ({})",
+                response.result.result_code, response.result.diagnostic_message
+            )
+        }
+        op => format!("unsolicited {}", op.name()),
+    }
+}

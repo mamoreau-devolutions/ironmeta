@@ -5,7 +5,9 @@ The sans-I/O LDAP connection sequence:
 - `Bind`: anonymous, simple and SASL binds ([RFC 4513]) through [sspi-rs]: `GSS-SPNEGO` with NTLM, Kerberos
   or Negotiate, and `GSSAPI` (Kerberos, [RFC 4752]); Sicily NTLM ([MS-ADTS] 5.1.1.1.3); TLS channel binding
   (`tls-server-end-point`); on Windows, the system SSPI library instead of sspi-rs, to log in as
-  the current user (`Credentials::current_user`, `SspiBackend`)
+  the current user (`Credentials::current_user`, `SspiBackend`). `Bind::start` and `Bind::handle_response`
+  send Kerberos's KDC requests through a blocking client; `Bind::start_async` and `Bind::handle_response_async`
+  send them through an `AsyncNetworkClient` instead (a KDC proxy reached with `fetch` in a browser)
 - `SaslLayer`: the SASL security layer (signing and sealing of every message) negotiated by a bind
 - `start_tls_request` / `check_start_tls_response`: the StartTLS extended operation
 - `RootDse`: the rootDSE search and the attributes a client needs before it binds
