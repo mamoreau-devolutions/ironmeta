@@ -6,6 +6,8 @@ pub mod epm;
 mod error;
 pub mod http;
 pub mod jmux;
+#[cfg(feature = "smb")]
+pub mod np;
 
 pub use client::{AsyncRpcClient, read_pdu};
 pub use error::{Error, Result};

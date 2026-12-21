@@ -3,7 +3,7 @@
 //! proxy, asynchronously. Needs `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` and `IRONMSRPC_TEST_PASSWORD`; the
 //! Kerberos part also `IRONMSRPC_TEST_KDC_PROXY` and `IRONMSRPC_TEST_KDC_PROXY_CA`.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 mod common;
 
@@ -332,4 +332,113 @@ async fn live_dcom_through_a_policy() {
         "denials: {}",
         denied.load(Ordering::SeqCst)
     );
+}
+
+/// Named pipes as a browser would use them: SMB over the `/jet/fwd/tcp` stand-in to port 445, the SMB session
+/// with NTLM and then Kerberos through the KDC proxy, and `NetrRemoteTOD` on the `srvsvc` pipe, with and without
+/// RPC security.
+#[cfg(feature = "smb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn live_named_pipe_through_a_gateway() {
+    use ironmsrpc_async::np::{self, smb};
+
+    const SRVSVC: ironmsrpc_pdu::SyntaxId = ironmsrpc_pdu::SyntaxId::new(
+        ironmsrpc_core::Uuid::new(
+            0x4B32_4FC8,
+            0x1670,
+            0x01D3,
+            [0x12, 0x78, 0x5A, 0x47, 0xBF, 0x6E, 0xE1, 0x88],
+        ),
+        3,
+        0,
+    );
+    const OPNUM_REMOTE_TOD: u16 = 28;
+
+    let Some(server) = env("IRONMSRPC_TEST_SERVER") else {
+        return;
+    };
+    let (Some(user), Some(password)) = (env("IRONMSRPC_TEST_USER"), env("IRONMSRPC_TEST_PASSWORD")) else {
+        return;
+    };
+    let target = tokio::net::lookup_host((server.as_str(), 445))
+        .await
+        .unwrap()
+        .find(std::net::SocketAddr::is_ipv4)
+        .expect("the server resolves");
+    let (gateway, _) = start_gateway(target, 1400).await;
+
+    let mut variants: Vec<(Credentials, Option<Arc<dyn AsyncNetworkClient>>)> = Vec::new();
+    let mut ntlm = Credentials::new(user.clone(), password.clone());
+    ntlm.package = AuthPackage::Ntlm;
+    variants.push((ntlm, None));
+    if let (Some(proxy), Some(ca)) = (env("IRONMSRPC_TEST_KDC_PROXY"), env("IRONMSRPC_TEST_KDC_PROXY_CA")) {
+        let ca = std::fs::read(ca).expect("the KDC proxy's CA certificate");
+        let network = KdcNetworkClient::new(
+            KdcProxyOptions::default()
+                .with_exclude_system_roots(true)
+                .with_ca_certificate(ca),
+        );
+        let mut kerberos = Credentials::new(user.clone(), password.clone()).with_kdc_url(proxy);
+        kerberos.package = AuthPackage::Kerberos;
+        variants.push((kerberos, Some(Arc::new(network))));
+    }
+
+    for (credentials, network) in variants {
+        let package = credentials.package;
+        let socket = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000445?token=live")
+            .await
+            .unwrap();
+        let (client, driver) = smb::Client::connect(socket, &server, smb::ClientConfig::default())
+            .await
+            .unwrap_or_else(|e| panic!("{package:?} SMB negotiate: {e}"));
+        let driver = tokio::spawn(driver);
+        let ipc = np::connect_ipc(&client, &credentials, network.as_deref())
+            .await
+            .unwrap_or_else(|e| panic!("{package:?} SMB session: {e}"));
+
+        // NetrRemoteTOD(ServerName = NULL): a pointer to TIME_OF_DAY_INFO (12 values), then the status.
+        let tod = |stub: Vec<u8>| {
+            assert_eq!(stub.len(), 4 + 48 + 4, "{package:?} NetrRemoteTOD response");
+            assert_eq!(stub[52..], [0, 0, 0, 0], "NERR_Success");
+            u32::from_le_bytes(stub[4..8].try_into().unwrap())
+        };
+        let binder = Binder::new(BindConfig::new(vec![SRVSVC]).with_ndr64(false)).unwrap();
+        let mut rpc = np::bind_pipe(&ipc, "srvsvc", binder, None)
+            .await
+            .expect("srvsvc over the pipe");
+        let elapsed = tod(rpc.call(&SRVSVC, OPNUM_REMOTE_TOD, None, &[0; 4]).await.unwrap());
+        assert!(elapsed > 1_700_000_000, "the server's clock: {elapsed}");
+        rpc.close().await.unwrap();
+
+        // RPC security on top of the SMB session's: srvsvc registers none (a bind_nak with reason 8,
+        // authentication type not recognized), lsass does. LsarClose on a null handle, sealed both ways.
+        const LSARPC: ironmsrpc_pdu::SyntaxId = ironmsrpc_pdu::SyntaxId::new(
+            ironmsrpc_core::Uuid::new(
+                0x1234_5778,
+                0x1234,
+                0xABCD,
+                [0xEF, 0, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB],
+            ),
+            0,
+            0,
+        );
+        let spn = env("IRONMSRPC_TEST_SPN").unwrap_or_else(|| format!("host/{server}"));
+        let provider = SspiProvider::new(&credentials, &spn, Arc::new(KdcClient)).unwrap();
+        let config = BindConfig::new(vec![LSARPC])
+            .with_ndr64(false)
+            .with_auth_level(AuthLevel::PKT_PRIVACY);
+        let binder = Binder::with_security(config, Box::new(provider)).unwrap();
+        let mut rpc = np::bind_pipe(&ipc, "lsarpc", binder, network.as_deref())
+            .await
+            .unwrap_or_else(|e| panic!("{package:?} authenticated bind over the pipe: {e}"));
+        assert_eq!(rpc.association().auth_level(), AuthLevel::PKT_PRIVACY);
+        match rpc.call(&LSARPC, 0, None, &[0; 20]).await {
+            // The handle back, then STATUS_INVALID_HANDLE; or a fault for the null context handle.
+            Ok(stub) => assert_eq!(stub.len(), 24, "{package:?} LsarClose response"),
+            Err(Error::Fault { .. }) => {}
+            Err(e) => panic!("{package:?} LsarClose: {e}"),
+        }
+        rpc.close().await.unwrap();
+        driver.abort();
+    }
 }

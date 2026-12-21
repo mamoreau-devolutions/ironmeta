@@ -14,6 +14,10 @@ categories = ["network-programming", "wasm"]
 [lib]
 doctest = false
 
+[features]
+# Named pipes (`ncacn_np`) over ironsmb-async: SMB to port 445 through any stream, the browser's included.
+smb = ["dep:ironsmb-async"]
+
 [dependencies]
 ironmsrpc-connector = { workspace = true } # public
 ironmsrpc-core = { workspace = true } # public
@@ -22,10 +26,12 @@ ironmsrpc-ndr = { workspace = true } # public
 ironmsrpc-pdu = { workspace = true } # public
 futures-util = { version = "0.3", default-features = false, features = ["std", "io"] } # public
 futures-channel = { version = "0.3", default-features = false, features = ["std"] }
+ironsmb-async = { workspace = true, optional = true } # public
 getrandom = { version = "0.3", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+ironsmb-server = { workspace = true }
 ironmsrpc-proxy = { workspace = true, features = ["tokio"] }
 ironmsrpc-server = { workspace = true, features = ["tokio"] }
 ironmsrpc-tokio = { workspace = true, features = ["kdc-proxy"] }

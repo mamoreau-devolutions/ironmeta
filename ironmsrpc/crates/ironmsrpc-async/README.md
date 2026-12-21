@@ -15,6 +15,11 @@ executor's streams, or a browser WebSocket to [Devolutions Gateway] (see `ironms
   connections a `Connect` opens: `JmuxConnect` makes each port a JMUX channel, so the object resolver and the
   exporters share one gateway WebSocket. There is no background task: the caller calls `ping()` at least every
   6 minutes to keep its objects alive.
+- `np` (feature `smb`): named pipes (`ncacn_np`) over ironsmb-async, whose SMB connection runs over any stream:
+  `connect_ipc` authenticates an SMB session and connects `IPC$`, `bind_pipe` opens a pipe and binds an
+  association over it (with or without RPC security on top of the session's). The live test reaches a domain
+  controller and a member server through a `/jet/fwd/tcp` stand-in to port 445, with NTLM and with Kerberos
+  through the KDC proxy; `tests/np.rs` runs against ironsmb-server with ironmsrpc-server behind the pipe.
 - `jmux`: a JMUX client (Devolutions Gateway's `/jet/jmux`): many TCP channels over one connection, each an
   `AsyncRead + AsyncWrite` the client binds over, so the endpoint mapper and the port it names share one
   WebSocket. `jmux::connect` returns the handle and the future driving the connection, which the caller runs

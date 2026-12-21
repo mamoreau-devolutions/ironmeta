@@ -30,6 +30,9 @@ pub enum Error {
     InterfaceNotBound,
     /// Something else went wrong.
     Protocol(String),
+    /// The SMB connection of a named pipe failed (feature `smb`).
+    #[cfg(feature = "smb")]
+    Smb(ironsmb_async::Error),
 }
 
 impl Error {
@@ -54,6 +57,8 @@ impl fmt::Display for Error {
             Self::EndpointNotFound => write!(f, "the endpoint mapper knows no endpoint for the interface"),
             Self::InterfaceNotBound => write!(f, "the interface is not bound on the association"),
             Self::Protocol(reason) => write!(f, "{reason}"),
+            #[cfg(feature = "smb")]
+            Self::Smb(e) => write!(f, "SMB: {e}"),
         }
     }
 }
@@ -65,6 +70,8 @@ impl core::error::Error for Error {
             Self::Connector(e) => Some(e),
             Self::Decode(e) => Some(e),
             Self::Encode(e) => Some(e),
+            #[cfg(feature = "smb")]
+            Self::Smb(e) => Some(e),
             _ => None,
         }
     }
@@ -95,5 +102,12 @@ impl From<DecodeError> for Error {
 impl From<EncodeError> for Error {
     fn from(e: EncodeError) -> Self {
         Self::Encode(e)
+    }
+}
+
+#[cfg(feature = "smb")]
+impl From<ironsmb_async::Error> for Error {
+    fn from(e: ironsmb_async::Error) -> Self {
+        Self::Smb(e)
     }
 }

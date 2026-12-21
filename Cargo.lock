@@ -1283,6 +1283,8 @@ dependencies = [
  "ironmsrpc-proxy",
  "ironmsrpc-server",
  "ironmsrpc-tokio",
+ "ironsmb-async",
+ "ironsmb-server",
  "sha1",
  "tokio",
  "tracing",
