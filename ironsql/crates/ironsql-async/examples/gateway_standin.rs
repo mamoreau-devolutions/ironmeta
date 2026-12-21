@@ -238,23 +238,29 @@ where
     let downstream = async {
         let mut buffer = vec![0; 16 * 1024];
         loop {
-            let n = up_reader.read(&mut buffer).await?;
+            let n = up_reader.read(&mut buffer).await.map_err(side("server read"))?;
             if n == 0 {
-                writer.write_all(&frame(OP_CLOSE, &1000u16.to_be_bytes())).await?;
+                writer
+                    .write_all(&frame(OP_CLOSE, &1000u16.to_be_bytes()))
+                    .await
+                    .map_err(side("WebSocket write"))?;
                 return io::Result::Ok(());
             }
             for piece in buffer[..n].chunks(CHUNK) {
-                writer.write_all(&frame(OP_BINARY, piece)).await?;
+                writer
+                    .write_all(&frame(OP_BINARY, piece))
+                    .await
+                    .map_err(side("WebSocket write"))?;
             }
         }
     };
     let upstream = async {
         loop {
-            let (opcode, payload) = read_frame(&mut reader).await?;
+            let (opcode, payload) = read_frame(&mut reader).await.map_err(side("WebSocket read"))?;
             match opcode {
-                OP_BINARY | OP_CONTINUATION => up_writer.write_all(&payload).await?,
+                OP_BINARY | OP_CONTINUATION => up_writer.write_all(&payload).await.map_err(side("server write"))?,
                 OP_CLOSE => {
-                    up_writer.shutdown().await?;
+                    up_writer.shutdown().await.map_err(side("server write"))?;
                     return io::Result::Ok(());
                 }
                 _ => {}
@@ -265,6 +271,11 @@ where
         result = downstream => result,
         result = upstream => result,
     }
+}
+
+/// Names the socket an error came from, so that a reset says which peer sent it.
+fn side(what: &'static str) -> impl Fn(io::Error) -> io::Error {
+    move |error| io::Error::new(error.kind(), format!("{what}: {error}"))
 }
 
 async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<(u8, Vec<u8>)> {
