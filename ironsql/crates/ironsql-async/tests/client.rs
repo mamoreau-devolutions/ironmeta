@@ -8,7 +8,7 @@ use std::sync::Arc;
 use futures_util::io::AsyncWriteExt as _;
 use ironsql_async::{
     Client, Config, ConnectOptions, Credentials, EncryptionMode, Error, IsolationLevel, NegotiatedEncryption, RpcCall,
-    RpcProc, RustlsConnector, TlsConnector as _, TlsOptions,
+    RpcParam, RpcProc, RustlsConnector, SqlValue, TlsConnector as _, TlsOptions,
 };
 use ironsql_server::{
     AcceptorConfig, Handler, Procedure, Query, Reply, Server, ServerConfig, ServerEncryption, ServerHandle,
@@ -317,4 +317,155 @@ async fn sql_values_round_trip() {
         .into_row()
         .unwrap();
     assert_eq!(row.get::<String>(0).unwrap(), "héllo");
+}
+
+/// Always Encrypted test server: `sp_describe_parameter_encryption` says `@P1` targets a deterministically encrypted
+/// `nvarchar` column, and `SELECT @P1 = ...` returns `@P1` encrypted, as SQL Server does.
+#[derive(Clone)]
+struct Encrypted {
+    key: Arc<ironsql_async::pdu::encryption::EncryptionKeyInfo>,
+    cek: [u8; 32],
+}
+
+impl Handler for Encrypted {
+    async fn query(&self, _session: &mut Session, query: Query) -> Vec<Reply> {
+        use ironsql_async::connector::column_encryption::CellKey;
+        use ironsql_async::pdu::encryption::{
+            AEAD_AES_256_CBC_HMAC_SHA256, CryptoMetadata, EncryptionType, ciphertext_type, normalize,
+        };
+        use ironsql_async::pdu::rpc::ParamStatus;
+        use ironsql_async::pdu::token::{ColumnFlags, ReturnValue, ReturnValueStatus};
+        use ironsql_async::pdu::types::param_type_info;
+
+        let output = query.params.iter().find(|p| p.name == "@P1").unwrap();
+        assert!(output.status.contains(ParamStatus::BY_REF | ParamStatus::ENCRYPTED));
+        let base_type = param_type_info(&SqlValue::String(String::new()));
+        let plaintext = normalize(&SqlValue::String(String::from("987-65-4321")), &base_type).unwrap();
+        let ciphertext = CellKey::new(&self.cek)
+            .unwrap()
+            .encrypt(&plaintext, EncryptionType::Deterministic)
+            .unwrap();
+        vec![Reply::Output(Box::new(ReturnValue {
+            ordinal: 0,
+            name: String::from("@P1"),
+            status: ReturnValueStatus::OutputParameter,
+            user_type: 0,
+            flags: ColumnFlags::NULLABLE | ColumnFlags::ENCRYPTED,
+            type_info: ciphertext_type(),
+            crypto: Some(CryptoMetadata {
+                ordinal: 0,
+                user_type: 0,
+                base_type,
+                algorithm: AEAD_AES_256_CBC_HMAC_SHA256,
+                algorithm_name: None,
+                encryption_type: EncryptionType::Deterministic,
+                normalization_version: 1,
+                key: None,
+            }),
+            value: SqlValue::Binary(ciphertext),
+        }))]
+    }
+
+    async fn procedure(&self, _session: &mut Session, call: Procedure) -> Vec<Reply> {
+        assert_eq!(call.name, "sp_describe_parameter_encryption");
+        let value = &self.key.values[0];
+        let keys = Reply::rows(
+            &[
+                "column_encryption_key_ordinal",
+                "database_id",
+                "column_encryption_key_id",
+                "column_encryption_key_version",
+                "column_encryption_key_metadata_version",
+                "column_encryption_key_encrypted_value",
+                "column_master_key_store_provider_name",
+                "column_master_key_path",
+                "column_encryption_key_encryption_algorithm_name",
+            ],
+            vec![vec![
+                SqlValue::Int(1),
+                SqlValue::Int(7),
+                SqlValue::Int(1),
+                SqlValue::Int(1),
+                SqlValue::Binary(self.key.cek_md_version.to_le_bytes().to_vec()),
+                SqlValue::Binary(value.encrypted_key.clone()),
+                SqlValue::String(value.key_store_name.clone()),
+                SqlValue::String(value.key_path.clone()),
+                SqlValue::String(value.algorithm.clone()),
+            ]],
+        );
+        let params = Reply::rows(
+            &[
+                "parameter_ordinal",
+                "parameter_name",
+                "column_encryption_algorithm",
+                "column_encryption_type",
+                "column_encryption_key_ordinal",
+                "column_encryption_normalization_rule_version",
+            ],
+            vec![vec![
+                SqlValue::Int(1),
+                SqlValue::String(String::from("@P1")),
+                SqlValue::TinyInt(2),
+                SqlValue::TinyInt(1),
+                SqlValue::Int(1),
+                SqlValue::TinyInt(1),
+            ]],
+        );
+        vec![keys, params]
+    }
+}
+
+#[tokio::test]
+async fn encrypted_output_parameter() {
+    use ironsql_async::connector::column_encryption::{
+        CERTIFICATE_STORE, ColumnEncryption, RSA_OAEP, RsaKeyStoreProvider, encrypt_column_encryption_key,
+    };
+    use ironsql_async::pdu::encryption::{EncryptionKeyInfo, EncryptionKeyValue};
+    use ironsql_async::pdu::rpc::ParamValue;
+    use ironsql_async::pdu::types::TypeInfo;
+
+    const PATH: &str = "CurrentUser/My/00112233445566778899AABBCCDDEEFF00112233";
+    let master = PrivateKey::generate_rsa(2048).unwrap();
+    let cek = [9u8; 32];
+    let key = Arc::new(EncryptionKeyInfo {
+        database_id: 7,
+        cek_id: 1,
+        cek_version: 1,
+        cek_md_version: 42,
+        values: vec![EncryptionKeyValue {
+            encrypted_key: encrypt_column_encryption_key(PATH, &cek, &master).unwrap(),
+            key_store_name: String::from(CERTIFICATE_STORE),
+            key_path: String::from(PATH),
+            algorithm: String::from(RSA_OAEP),
+        }],
+    });
+    let handle = Server::bind("127.0.0.1:0", ServerConfig::default(), Encrypted { key, cek })
+        .await
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let mut config = config(&address(&handle), EncryptionMode::NotSupported);
+    config.column_encryption = Some(ColumnEncryption::new().with_provider(Arc::new(
+        RsaKeyStoreProvider::new(CERTIFICATE_STORE).with_key(PATH, master),
+    )));
+    let mut client = connect(&handle, config, None).await.unwrap();
+
+    let ssn_type = TypeInfo::from_sql_type("nvarchar(11)").unwrap();
+    let mut call = RpcCall::new(RpcProc::Id(ironsql_async::ProcId::SpExecuteSql));
+    call.params
+        .push(RpcParam::new("", "SELECT @P1 = ssn FROM people WHERE id = @P2"));
+    call.params.push(RpcParam::new("", "@P1 nvarchar(11) OUTPUT, @P2 int"));
+    call.params.push(RpcParam::output(
+        "@P1",
+        ParamValue::Typed {
+            type_info: ssn_type,
+            value: SqlValue::Null,
+        },
+    ));
+    call.params.push(RpcParam::new("@P2", 2));
+    client.encrypt_parameters(&mut call).await.unwrap();
+    let results = client.rpc(call).await.unwrap();
+    let ssn = results.output.iter().find(|p| p.name == "@P1").unwrap();
+    assert_eq!(ssn.value, SqlValue::String(String::from("987-65-4321")));
+    assert!(ssn.crypto.is_none());
 }
