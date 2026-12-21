@@ -82,6 +82,9 @@ pub struct ConnectionResult {
     /// Multiple Active Result Sets were requested and the server accepted them: requests go through [MC-SMP]
     /// sessions once the login completes.
     pub mars: bool,
+    /// The server's TLS certificate (DER), when the driver reported it: its SHA-256 is what
+    /// [`Config::server_certificate_sha256`](crate::Config::server_certificate_sha256) pins.
+    pub server_certificate: Option<Vec<u8>>,
 }
 
 impl ConnectionResult {
@@ -651,6 +654,7 @@ impl ClientConnector {
             routing: acc.routing,
             session_state: acc.session_state,
             mars: self.config.mars && self.server_prelogin.as_ref().is_some_and(|p| p.mars),
+            server_certificate: None,
         })
     }
 }

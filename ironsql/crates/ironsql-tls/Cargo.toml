@@ -16,12 +16,13 @@ doctest = false
 
 [features]
 default = ["rustls"]
-rustls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs"]
+rustls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs", "ironsql-connector/rustls"]
 native-tls = ["dep:tokio-native-tls", "dep:native-tls"]
 # Server side of the handshake (rustls), used by ironsql-server.
 server = ["rustls"]
 
 [dependencies]
+ironsql-connector = { workspace = true }
 ironsql-pdu = { workspace = true }
 tokio = { workspace = true, features = ["io-util"] } # public
 # 0.23.48 deprecates the ring provider and always prefers the post-quantum X25519MLKEM768 key exchange.

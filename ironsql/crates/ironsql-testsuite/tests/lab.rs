@@ -456,3 +456,33 @@ async fn always_encrypted_round_trip() {
         .await
         .unwrap();
 }
+
+/// Certificate pinning against SQL Server's own certificate (self-generated unless one was configured): the
+/// certificate a first connection saw is pinned by its SHA-256, which a second connection accepts without any
+/// CA, and another thumbprint is refused.
+#[tokio::test]
+async fn pinned_server_certificate() {
+    use ironsql_tokio::connector::certificate::sha256;
+
+    let Some(lab) = Lab::get("pinned_server_certificate") else {
+        return;
+    };
+    let first = Client::connect(lab.config(lab.sspi(SspiPackage::Ntlm))).await.unwrap();
+    let certificate = first.connection_info().server_certificate.clone().unwrap();
+    drop(first);
+
+    let mut pinned = lab.config(lab.sspi(SspiPackage::Ntlm));
+    pinned.trust_server_certificate = false;
+    pinned.server_certificate_sha256 = Some(sha256(&certificate));
+    let mut client = Client::connect(pinned.clone()).await.unwrap();
+    assert_eq!(
+        text(&mut client, "SELECT CAST(1 AS nvarchar(10))").await.as_deref(),
+        Some("1")
+    );
+
+    let mut wrong = pinned;
+    let mut other = sha256(&certificate);
+    other[0] ^= 1;
+    wrong.server_certificate_sha256 = Some(other);
+    assert!(Client::connect(wrong).await.is_err());
+}

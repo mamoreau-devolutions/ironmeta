@@ -16,6 +16,9 @@ pub struct TlsOptions {
     pub trust_server_certificate: bool,
     /// Trusted certificates (PEM or DER): a private CA or the server's own certificate.
     pub ca_certificate: Option<Vec<u8>>,
+    /// Accept only the server certificate with this SHA-256 thumbprint, instead of validating a chain and host
+    /// name; the handshake signature is still checked against that certificate's key.
+    pub pinned_sha256: Option<[u8; 32]>,
     /// Offer the `tds/8.0` ALPN protocol (strict encryption).
     pub alpn_tds8: bool,
     /// The TDS 7.x handshake runs inside PRELOGIN packets (and is limited to TLS 1.2, as SQL Server keeps wrapping
@@ -99,7 +102,15 @@ mod rustls_backend {
             let builder = ClientConfig::builder_with_provider(Arc::clone(&self.provider))
                 .with_protocol_versions(versions)
                 .map_err(io::Error::other)?;
-            let mut config = if options.trust_server_certificate {
+            let mut config = if let Some(pin) = options.pinned_sha256 {
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(ironsql_connector::certificate::PinnedVerifier::new(
+                        pin,
+                        Arc::clone(&self.provider),
+                    )))
+                    .with_no_client_auth()
+            } else if options.trust_server_certificate {
                 builder
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(NoVerifier(Arc::clone(&self.provider))))

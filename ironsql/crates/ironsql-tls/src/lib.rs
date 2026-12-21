@@ -31,6 +31,9 @@ pub struct TlsOptions {
     pub exclude_system_roots: bool,
     /// Offer the `tds/8.0` ALPN protocol (strict encryption).
     pub alpn_tds8: bool,
+    /// Accept only the server certificate with this SHA-256 thumbprint, instead of validating a chain and host
+    /// name; the handshake signature is still checked against that certificate's key.
+    pub pinned_sha256: Option<[u8; 32]>,
 }
 
 #[cfg(feature = "rustls")]
@@ -44,6 +47,8 @@ mod backend {
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
     use tokio::io::{AsyncRead, AsyncWrite};
+
+    use ironsql_connector::certificate::PinnedVerifier;
 
     use crate::{PreloginFramed, TDS8_ALPN, TlsOptions};
 
@@ -70,7 +75,7 @@ mod backend {
         connection.peer_certificates()?.first().map(|c| c.as_ref().to_vec())
     }
 
-    fn provider() -> Arc<CryptoProvider> {
+    pub(crate) fn provider() -> Arc<CryptoProvider> {
         Arc::new(aws_lc_rs::default_provider())
     }
 
@@ -87,7 +92,12 @@ mod backend {
             .with_protocol_versions(versions)
             .map_err(io::Error::other)?;
 
-        let mut config = if options.trust_server_certificate {
+        let mut config = if let Some(pin) = options.pinned_sha256 {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinnedVerifier::new(pin, provider)))
+                .with_no_client_auth()
+        } else if options.trust_server_certificate {
             builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(NoVerifier(provider)))
@@ -192,7 +202,8 @@ mod backend {
             // TLS 1.3 is only used with TDS 8.0 (see the rustls backend).
             builder.max_protocol_version(Some(native_tls::Protocol::Tlsv12));
         }
-        if options.trust_server_certificate {
+        // A pin is checked after the handshake, which proved the server holds the certificate's key.
+        if options.trust_server_certificate || options.pinned_sha256.is_some() {
             builder
                 .danger_accept_invalid_certs(true)
                 .danger_accept_invalid_hostnames(true);
@@ -214,10 +225,21 @@ mod backend {
         }
         tracing::debug!(server_name = %options.server_name, "starting native TLS handshake");
         let connector = tokio_native_tls::TlsConnector::from(builder.build().map_err(io::Error::other)?);
-        connector
+        let stream = connector
             .connect(&options.server_name, framed)
             .await
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        if let Some(pin) = options.pinned_sha256 {
+            let matches =
+                peer_certificate(&stream).is_some_and(|der| ironsql_connector::certificate::sha256(&der) == pin);
+            if !matches {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the server certificate is not the pinned one",
+                ));
+            }
+        }
+        Ok(stream)
     }
 
     pub(crate) fn framed_mut<S>(stream: &mut TlsStream<S>) -> &mut PreloginFramed<S>
@@ -318,6 +340,69 @@ mod tests {
             let groups: Vec<_> = config.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
             assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768), "{groups:?}");
         }
+    }
+
+    /// A pinned certificate is accepted only with a handshake signature made with its key.
+    #[cfg(feature = "rustls")]
+    #[test]
+    fn pinned_certificate_needs_its_key() {
+        use rustls::DigitallySignedStruct;
+        use rustls::client::danger::ServerCertVerifier as _;
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+        let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+        let der = certificate(&key, SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256));
+        let verifier = ironsql_connector::certificate::PinnedVerifier::new(
+            ironsql_connector::certificate::sha256(&der),
+            backend::provider(),
+        );
+        let cert = CertificateDer::from(der);
+        let name = ServerName::try_from("anything.example.com").unwrap();
+        assert!(
+            verifier
+                .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
+                .is_ok()
+        );
+        let other_key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+        let other = CertificateDer::from(certificate(
+            &other_key,
+            SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256),
+        ));
+        assert!(
+            verifier
+                .verify_server_cert(&other, &[], &name, &[], UnixTime::now())
+                .is_err()
+        );
+
+        let message = b"handshake transcript";
+        let signature = SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256)
+            .sign(message, &key)
+            .unwrap();
+        let signed = |signature: Vec<u8>| {
+            // DigitallySignedStruct has no public constructor: decode it from its wire form.
+            let mut wire = vec![0x04, 0x03];
+            wire.extend_from_slice(&u16::try_from(signature.len()).unwrap().to_be_bytes());
+            wire.extend_from_slice(&signature);
+            <DigitallySignedStruct as rustls::internal::msgs::codec::Codec>::read_bytes(&wire).unwrap()
+        };
+        assert!(
+            verifier
+                .verify_tls13_signature(message, &cert, &signed(signature.clone()))
+                .is_ok()
+        );
+        let forged = SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256)
+            .sign(message, &PrivateKey::generate_ec(EcCurve::NistP256).unwrap())
+            .unwrap();
+        assert!(
+            verifier
+                .verify_tls13_signature(message, &cert, &signed(forged))
+                .is_err()
+        );
+        assert!(
+            verifier
+                .verify_tls12_signature(b"another", &cert, &signed(signature))
+                .is_err()
+        );
     }
 
     fn certificate(key: &PrivateKey, signature: SignatureAlgorithm) -> Vec<u8> {

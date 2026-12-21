@@ -223,6 +223,26 @@ async fn untrusted_certificates_are_refused() {
     assert!(error.to_string().contains("no trusted root"), "{error}");
 }
 
+/// A pinned certificate needs no root, in TDS 7.x and 8.0; another pin is refused.
+#[tokio::test]
+async fn pinned_certificate() {
+    use ironsql_async::connector::certificate::sha256;
+
+    let (certificate, tls) = tls();
+    let handle = server(ServerEncryption::Required, Some(tls)).await;
+    for mode in [EncryptionMode::On, EncryptionMode::Strict] {
+        let mut config = config(&format!("localhost,{}", handle.local_addr().port()), mode);
+        config.trust_server_certificate = false;
+        config.server_certificate_sha256 = Some(sha256(&certificate));
+        let mut client = connect(&handle, config.clone(), Some(&rustls())).await.unwrap();
+        assert_eq!(scalar(&mut client, "SELECT 1").await, "SELECT 1");
+        assert_eq!(client.connection_info().server_certificate.as_ref(), Some(&certificate));
+
+        config.server_certificate_sha256 = Some([0; 32]);
+        connect(&handle, config, Some(&rustls())).await.unwrap_err();
+    }
+}
+
 #[tokio::test]
 async fn encryption_needs_a_tls_connector() {
     let (_, tls) = tls();

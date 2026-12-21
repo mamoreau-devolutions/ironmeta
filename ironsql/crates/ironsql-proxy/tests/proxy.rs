@@ -71,6 +71,11 @@ impl Handler for Echo {
 }
 
 fn tls() -> ServerTlsConfig {
+    tls_and_certificate().0
+}
+
+/// A self-signed `localhost` certificate and its DER.
+fn tls_and_certificate() -> (ServerTlsConfig, Vec<u8>) {
     let validity = (UtcDate::ymd(2024, 1, 1).unwrap(), UtcDate::ymd(2044, 1, 1).unwrap());
     let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
     let names = GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap())
@@ -82,12 +87,20 @@ fn tls() -> ServerTlsConfig {
         .signature_hash_type(SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256))
         .build()
         .unwrap();
-    ServerTlsConfig::new(vec![certificate.to_der().unwrap()], key.to_pkcs8().unwrap()).unwrap()
+    let der = certificate.to_der().unwrap();
+    (
+        ServerTlsConfig::new(vec![der.clone()], key.to_pkcs8().unwrap()).unwrap(),
+        der,
+    )
 }
 
 async fn server(handler: Echo) -> ServerHandle {
+    server_with_tls(handler, tls()).await
+}
+
+async fn server_with_tls(handler: Echo, tls: ServerTlsConfig) -> ServerHandle {
     let config = ServerConfig {
-        tls: Some(tls()),
+        tls: Some(tls),
         ..ServerConfig::default()
     };
     Server::bind("127.0.0.1:0", config, handler)
@@ -433,6 +446,40 @@ async fn terminate_rejects_unknown_clients_and_streams_responses() {
     client.close().await.unwrap();
     let log = log.lock().unwrap().clone();
     assert!(!log.contains(&String::from("< response")), "{log:?}");
+}
+
+/// The proxy's login to the target checks the target's certificate against a pinned SHA-256 thumbprint: the
+/// pinned target is reached, and with another pin the client's login fails.
+#[tokio::test]
+async fn terminate_checks_a_pinned_target_certificate() {
+    use ironsql_tokio::connector::certificate::sha256;
+
+    let (tls, certificate) = tls_and_certificate();
+    let server = server_with_tls(Echo::default(), tls).await;
+    for (pin, accepted) in [(sha256(&certificate), true), ([7; 32], false)] {
+        let mut upstream = client_config(&server.server(), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
+        upstream.trust_server_certificate = false;
+        upstream.server_certificate_sha256 = Some(pin);
+        let config = TerminateConfig::new(upstream).with_tls(self::tls());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let target = server.local_addr();
+        tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let stream = TcpStream::connect(target).await.unwrap();
+            let filter = test_filter(Log::default());
+            let _ = ironsql_proxy::terminate_streams(client, stream, &config, proxy_authenticator, filter).await;
+        });
+        let proxy = format!("127.0.0.1,{}", address.port());
+        let result = Client::connect(client_config(&proxy, EncryptionMode::On, PROXY_USER, PROXY_PASSWORD)).await;
+        match result {
+            Ok(mut client) => {
+                assert!(accepted);
+                assert_eq!(scalar(&mut client, "SELECT 1").await, "SELECT 1");
+            }
+            Err(error) => assert!(!accepted, "{error}"),
+        }
+    }
 }
 
 /// A filter that forwards everything leaves the protocol untouched.

@@ -17,7 +17,7 @@ doctest = false
 [features]
 default = []
 # TLS with rustls, on a crypto provider the caller chooses (a pure-Rust one in the browser).
-rustls = ["dep:rustls", "dep:futures-rustls"]
+rustls = ["dep:rustls", "dep:futures-rustls", "ironsql-connector/rustls"]
 
 [dependencies]
 ironsql-core = { workspace = true }

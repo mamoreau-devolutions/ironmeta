@@ -10,7 +10,9 @@ sans-I/O, and the I/O layer is a thin driver on top.
   session recovery), routing (Azure SQL gateway, Always On read-only routing), named instances through SQL
   Server Browser ([MC-SQLR]), ADO.NET-style connection strings
 - **Encryption**: TDS 8.0 strict (TLS first, ALPN `tds/8.0`), full, login-only and none; certificate
-  validation with the OS trust store or a given CA, `TrustServerCertificate`, `HostNameInCertificate`
+  validation with the OS trust store or a given CA, `TrustServerCertificate`, `HostNameInCertificate`, or a
+  pinned certificate (`Server Certificate SHA256=<thumbprint>`: only that certificate, from a server holding its
+  key, as a gateway logging in for its client checks the target; `connection_info().server_certificate` gives it)
 - **TLS backends**: [rustls] 0.23.48 or newer with the `aws-lc-rs` provider (default, no `ring`), which prefers
   the post-quantum `X25519MLKEM768` key exchange, or `native-tls` (SChannel on Windows)
 - **Authentication**: SQL Server logins, Windows authentication (NTLM, Kerberos, Negotiate, with an optional

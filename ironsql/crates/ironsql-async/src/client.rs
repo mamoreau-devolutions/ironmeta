@@ -123,12 +123,14 @@ impl Client {
             server_name: config.tls_server_name().to_owned(),
             trust_server_certificate: config.trust_server_certificate,
             ca_certificate: options.ca_certificate.map(<[u8]>::to_vec),
+            pinned_sha256: config.server_certificate_sha256,
             alpn_tds8: config.encryption == EncryptionMode::Strict,
             prelogin_wrapped: false,
         };
         let mut connector = ClientConnector::new(config.clone(), config.host.clone(), port);
         let mut io = PacketIo::new(Box::new(stream));
         let mut input: Option<Vec<u8>> = None;
+        let mut server_certificate = None;
         let info = loop {
             let step = match options.network {
                 Some(network) => connector.step_async(input.take().as_deref(), network).await?,
@@ -147,6 +149,12 @@ impl Client {
                 Step::Receive => input = Some(io.read_message().await?),
                 Step::TlsHandshake { prelogin_wrapped } => {
                     if !prelogin_wrapped && options.transport_is_tls {
+                        if config.server_certificate_sha256.is_some() {
+                            // The transport's TLS (a gateway's) is not ours to check.
+                            return Err(Error::Usage(String::from(
+                                "a pinned server certificate cannot be checked over a transport that already is TLS",
+                            )));
+                        }
                         connector.tls_established(None)?;
                         continue;
                     }
@@ -165,6 +173,7 @@ impl Client {
                     let tls = connector_tls
                         .connect(PreloginFramed::new(plain, prelogin_wrapped), &options)
                         .await?;
+                    server_certificate = tls.peer_certificate();
                     io.transport = Transport::Tls(tls);
                     connector.tls_established(None)?;
                 }
@@ -173,7 +182,10 @@ impl Client {
                         "the server asks for a federated authentication token: use an access token",
                     )));
                 }
-                Step::Connected(result) => break *result,
+                Step::Connected(mut result) => {
+                    result.server_certificate = server_certificate.take();
+                    break *result;
+                }
             }
         };
         if let Some(routing) = &info.routing {

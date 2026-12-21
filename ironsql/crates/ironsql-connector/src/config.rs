@@ -244,6 +244,10 @@ pub struct Config {
     pub host_name_in_certificate: Option<String>,
     /// Path to a PEM or DER file with the CA (or self-signed server) certificate to trust.
     pub server_certificate: Option<String>,
+    /// SHA-256 thumbprint of the one server certificate to accept (`Server Certificate SHA256`). It replaces chain
+    /// and host name validation (and `TrustServerCertificate`): the server must present exactly this certificate
+    /// and prove it holds its key, as a gateway logging in for a client checks the target it was given.
+    pub server_certificate_sha256: Option<[u8; 32]>,
     pub application_name: String,
     /// Client computer name sent at login (`Workstation ID`).
     pub workstation_id: String,
@@ -286,6 +290,7 @@ impl Default for Config {
             trust_server_certificate: false,
             host_name_in_certificate: None,
             server_certificate: None,
+            server_certificate_sha256: None,
             application_name: String::from("ironsql"),
             workstation_id: default_workstation_id(),
             language: None,
@@ -380,6 +385,14 @@ impl Config {
                 }
                 "hostnameincertificate" => config.host_name_in_certificate = Some(value),
                 "servercertificate" => config.server_certificate = Some(value),
+                "servercertificatesha256" | "servercertificatethumbprint" => {
+                    config.server_certificate_sha256 =
+                        Some(crate::certificate::parse_sha256(&value).ok_or_else(|| {
+                            ConnectorError::config(format!(
+                                "{key} must be a SHA-256 thumbprint (64 hexadecimal digits)"
+                            ))
+                        })?);
+                }
                 "applicationname" | "app" => config.application_name = value,
                 "workstationid" | "wsid" => config.workstation_id = value,
                 "currentlanguage" | "language" => config.language = Some(value),

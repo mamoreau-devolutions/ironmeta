@@ -866,6 +866,7 @@ where
         ca_certificate,
         exclude_system_roots: false,
         alpn_tds8: config.encryption == EncryptionMode::Strict,
+        pinned_sha256: config.server_certificate_sha256,
     };
 
     let (kdc_proxy_ca, kdc_proxy_exclude_system_roots) = match &config.credentials {
@@ -897,6 +898,7 @@ where
     }
     let mut io = PacketIo::new(tcp);
     let mut input: Option<Vec<u8>> = None;
+    let mut server_certificate: Option<Vec<u8>> = None;
 
     loop {
         let step = if connector.may_block() {
@@ -927,14 +929,16 @@ where
                 input = Some(payload);
             }
             Step::TlsHandshake { prelogin_wrapped } => {
-                let hash = io.transport.upgrade(&tls_options, prelogin_wrapped).await?;
+                let (hash, certificate) = io.transport.upgrade(&tls_options, prelogin_wrapped).await?;
+                server_certificate = certificate;
                 connector.tls_established(hash)?;
             }
             Step::FedAuthTokenRequired(info) => {
                 let token = token_provider(info).await?;
                 connector.provide_fed_auth_token(&token)?;
             }
-            Step::Connected(result) => {
+            Step::Connected(mut result) => {
+                result.server_certificate = server_certificate.take();
                 io.packet_size = usize::try_from(result.packet_size).unwrap_or(io.packet_size);
                 tracing::debug!(
                     server = %result.login_ack.version_string(),

@@ -14,11 +14,17 @@ categories = ["database", "network-programming"]
 [lib]
 doctest = false
 
+[features]
+rustls = ["dep:rustls", "dep:webpki"]
+
 [dependencies]
 ironsql-core = { workspace = true } # public
 ironsql-pdu = { workspace = true } # public
 sspi = { version = "0.24", default-features = false } # public
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+# Certificate pinning verifier for the drivers' rustls backends (feature `rustls`); no crypto provider of its own.
+rustls = { version = "0.23.48", default-features = false, features = ["std"], optional = true } # public
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"], optional = true }
 # Always Encrypted: RSA keys and signatures from picky; the ciphers it does not expose from RustCrypto, at the
 # versions picky builds on.
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] } # public

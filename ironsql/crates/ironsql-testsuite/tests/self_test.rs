@@ -95,6 +95,7 @@ impl Handler for Mock {
 /// A CA and a server certificate for `localhost` and 127.0.0.1 it signed.
 struct Pki {
     ca_der: Vec<u8>,
+    leaf_der: Vec<u8>,
     tls: ServerTlsConfig,
 }
 
@@ -123,8 +124,9 @@ fn pki() -> Pki {
         .build()
         .unwrap();
     let ca_der = ca.to_der().unwrap();
-    let tls = ServerTlsConfig::new(vec![leaf.to_der().unwrap(), ca_der.clone()], key.to_pkcs8().unwrap()).unwrap();
-    Pki { ca_der, tls }
+    let leaf_der = leaf.to_der().unwrap();
+    let tls = ServerTlsConfig::new(vec![leaf_der.clone(), ca_der.clone()], key.to_pkcs8().unwrap()).unwrap();
+    Pki { ca_der, leaf_der, tls }
 }
 
 async fn start_with(handler: Mock, configure: impl FnOnce(&mut ServerConfig)) -> ServerHandle {
@@ -245,6 +247,55 @@ async fn certificate_validation() {
         assert!(Client::connect(untrusted).await.is_err(), "{mode:?}");
     }
     std::fs::remove_file(ca_path).unwrap();
+}
+
+/// A pinned certificate (SHA-256 thumbprint) is accepted without its CA or a matching host name, and nothing
+/// else is, even with `TrustServerCertificate`.
+#[tokio::test]
+async fn certificate_pinning() {
+    use ironsql_tokio::connector::certificate::sha256;
+
+    let pki = pki();
+    let tls = pki.tls.clone();
+    let server = start_with(numbers(), move |c| c.tls = Some(tls)).await;
+    let pin = sha256(&pki.leaf_der);
+    let hex: String = pin.iter().map(|b| format!("{b:02X}:")).collect();
+
+    for mode in [EncryptionMode::On, EncryptionMode::Strict] {
+        let mut pinned = config(&server, mode);
+        pinned.trust_server_certificate = false;
+        pinned.host_name_in_certificate = Some(String::from("db.example.com"));
+        pinned.server_certificate_sha256 = Some(pin);
+        let mut client = Client::connect(pinned.clone()).await.unwrap();
+        assert_eq!(scalar_i32(&mut client, "SELECT 3").await, 3);
+        assert_eq!(
+            client.connection_info().server_certificate.as_ref(),
+            Some(&pki.leaf_der)
+        );
+
+        let mut other = pinned.clone();
+        other.server_certificate_sha256 = Some(sha256(&pki.ca_der));
+        assert!(Client::connect(other.clone()).await.is_err(), "{mode:?}");
+        other.trust_server_certificate = true;
+        assert!(
+            Client::connect(other).await.is_err(),
+            "the pin wins over TrustServerCertificate"
+        );
+
+        let from_string = Config::from_connection_string(&format!(
+            "Server={};Encrypt={};Server Certificate SHA256={}",
+            server.server(),
+            if mode == EncryptionMode::Strict {
+                "strict"
+            } else {
+                "true"
+            },
+            hex.trim_end_matches(':'),
+        ))
+        .unwrap();
+        assert_eq!(from_string.server_certificate_sha256, Some(pin));
+    }
+    assert!(Config::from_connection_string("Server=x;Server Certificate SHA256=abcd").is_err());
 }
 
 #[tokio::test]

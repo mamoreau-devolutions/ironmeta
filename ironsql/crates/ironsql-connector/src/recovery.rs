@@ -206,6 +206,7 @@ mod tests {
             routing: None,
             session_state: None,
             mars: false,
+            server_certificate: None,
         }
     }
 

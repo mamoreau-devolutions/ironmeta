@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+pub mod certificate;
 pub mod column_encryption;
 pub mod config;
 pub mod connector;

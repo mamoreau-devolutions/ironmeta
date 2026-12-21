@@ -68,14 +68,15 @@ impl Transport {
         &mut self,
         options: &ironsql_tls::TlsOptions,
         prelogin_wrapped: bool,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>)> {
         let Self::Plain(tcp) = core::mem::replace(self, Self::Closed) else {
             return Err(Error::Protocol(String::from("TLS is already established")));
         };
         let tls = ironsql_tls::connect(tcp, options, prelogin_wrapped).await?;
         let hash = ironsql_tls::server_end_point(&tls);
+        let certificate = ironsql_tls::peer_certificate(&tls);
         *self = Self::Tls(Box::new(tls));
-        Ok(hash)
+        Ok((hash, certificate))
     }
 
     /// Drops TLS and continues on the plain TCP stream (login-only encryption).

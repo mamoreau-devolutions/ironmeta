@@ -93,6 +93,13 @@ split at the packet size of the login response.
   `ring`) or native-tls backends, `tls-server-end-point` channel binding hash
   (certificate parsing and hashing with [picky], which sspi-rs already uses).
 
+`certificate` pins server certificates: `Config::server_certificate_sha256` replaces chain and host name
+validation with the certificate's SHA-256, and `PinnedVerifier` (feature `rustls`, shared by `ironsql-tls` and
+`ironsql-async`) still checks the handshake signature against the pinned certificate's key, read with a DER walk
+that also takes the X.509 v1 certificates SQL Server generates (webpki refuses them). The native-tls backend lets
+the OS check the signature, then compares the thumbprint after the handshake. The terminating proxy pins its
+target through `TerminateConfig::upstream`.
+
 `column_encryption` holds the Always Encrypted cryptography and the steps both clients share. `CellKey` derives
 the encryption, MAC and IV keys from a column encryption key and encrypts cells as `version || HMAC-SHA256 tag ||
 IV || AES-256-CBC` (the IV derived from the plaintext for deterministic encryption); the tag is checked before
