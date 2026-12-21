@@ -116,8 +116,11 @@ pub struct SspiCredentials {
     /// library uses the machine's Kerberos configuration.
     pub kdc_url: Option<String>,
     /// Extra trusted certificate (path to a PEM or DER file) for an `https://` KDC proxy, such as a private CA.
-    /// The system's trusted roots are always used.
+    /// The system's trusted roots are used too, unless `kdc_proxy_exclude_system_roots` is set.
     pub kdc_proxy_certificate: Option<String>,
+    /// Trust only `kdc_proxy_certificate` for an `https://` KDC proxy, not the system's root certificates
+    /// (`KDC Proxy Exclude System Roots=true`).
+    pub kdc_proxy_exclude_system_roots: bool,
     /// Service principal name. Defaults to `MSSQLSvc/<host>:<port>`, with the canonical (fully qualified) host
     /// name when the driver resolved it (see [`crate::ClientConnector::with_canonical_host`]). For a named
     /// instance, `MSSQLSvc/<host>:<instance>` is tried next when the KDC does not know the first (Kerberos only:
@@ -137,6 +140,7 @@ impl fmt::Debug for SspiCredentials {
             .field("domain", &self.domain)
             .field("kdc_url", &self.kdc_url)
             .field("kdc_proxy_certificate", &self.kdc_proxy_certificate)
+            .field("kdc_proxy_exclude_system_roots", &self.kdc_proxy_exclude_system_roots)
             .field("spn", &self.spn)
             .field("channel_binding", &self.channel_binding)
             .finish()
@@ -326,6 +330,7 @@ impl Config {
         let mut domain = None;
         let mut kdc_url = None;
         let mut kdc_proxy_certificate = None;
+        let mut kdc_proxy_exclude_system_roots = false;
         let mut spn = None;
         let mut channel_binding = false;
         let mut backend = SspiBackend::default();
@@ -347,6 +352,7 @@ impl Config {
                 "domain" => domain = Some(value),
                 "kdc" | "kdcurl" | "kdcproxy" | "kdcproxyurl" => kdc_url = Some(value),
                 "kdcproxycertificate" => kdc_proxy_certificate = Some(value),
+                "kdcproxyexcludesystemroots" => kdc_proxy_exclude_system_roots = parse_bool(&key, &value, false)?,
                 "serverspn" | "spn" => spn = Some(value),
                 "channelbinding" => channel_binding = parse_bool(&key, &value, false)?,
                 "sspilibrary" | "sspibackend" | "sspiprovider" => backend = value.parse()?,
@@ -423,6 +429,7 @@ impl Config {
                 domain,
                 kdc_url,
                 kdc_proxy_certificate,
+                kdc_proxy_exclude_system_roots,
                 spn,
                 channel_binding,
             })
@@ -621,13 +628,15 @@ mod tests {
     fn parse_kdc_proxy() {
         let config = Config::from_connection_string(
             "Server=db;Authentication=Kerberos;User Id=alice@CONTOSO.COM;Password=x;\
-             KDC Proxy=https://gw.contoso.com/KdcProxy;KDC Proxy Certificate=C:\\ca.pem",
+             KDC Proxy=https://gw.contoso.com/KdcProxy;KDC Proxy Certificate=C:\\ca.pem;\
+             KDC Proxy Exclude System Roots=true",
         )
         .expect("valid connection string");
         match config.credentials {
             Credentials::Sspi(sspi) => {
                 assert_eq!(sspi.kdc_url.as_deref(), Some("https://gw.contoso.com/KdcProxy"));
                 assert_eq!(sspi.kdc_proxy_certificate.as_deref(), Some("C:\\ca.pem"));
+                assert!(sspi.kdc_proxy_exclude_system_roots);
             }
             other => panic!("unexpected credentials {other:?}"),
         }

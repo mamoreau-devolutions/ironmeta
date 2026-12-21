@@ -736,20 +736,29 @@ where
         server_name: config.tls_server_name().to_owned(),
         trust_server_certificate: config.trust_server_certificate,
         ca_certificate,
+        exclude_system_roots: false,
         alpn_tds8: config.encryption == EncryptionMode::Strict,
     };
 
-    let kdc_proxy_ca = match &config.credentials {
+    let (kdc_proxy_ca, kdc_proxy_exclude_system_roots) = match &config.credentials {
         Credentials::Sspi(SspiCredentials {
-            kdc_proxy_certificate: Some(path),
+            kdc_proxy_certificate,
+            kdc_proxy_exclude_system_roots,
             ..
-        }) => Some(tokio::fs::read(path).await?),
-        _ => None,
+        }) => {
+            let ca = match kdc_proxy_certificate {
+                Some(path) => Some(tokio::fs::read(path).await?),
+                None => None,
+            };
+            (ca, *kdc_proxy_exclude_system_roots)
+        }
+        _ => (None, false),
     };
 
     let host = config.host.clone();
-    let mut connector = ClientConnector::new(config, host.clone(), port)
-        .with_network_client(Arc::new(crate::kdc_proxy::KdcNetworkClient::new(kdc_proxy_ca)));
+    let mut connector = ClientConnector::new(config, host.clone(), port).with_network_client(Arc::new(
+        crate::kdc_proxy::KdcNetworkClient::new(kdc_proxy_ca, kdc_proxy_exclude_system_roots),
+    ));
     if let Some(data) = recovery {
         connector = connector.with_session_recovery(data.to_vec());
     }

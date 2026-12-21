@@ -28,14 +28,17 @@ pub(crate) struct KdcNetworkClient {
     runtime: Handle,
     /// An extra trusted certificate for `https://` proxies.
     ca_certificate: Option<Vec<u8>>,
+    /// Trust only `ca_certificate`, not the system's roots.
+    exclude_system_roots: bool,
 }
 
 impl KdcNetworkClient {
     /// Must be created on the runtime that will make the requests.
-    pub(crate) fn new(ca_certificate: Option<Vec<u8>>) -> Self {
+    pub(crate) fn new(ca_certificate: Option<Vec<u8>>, exclude_system_roots: bool) -> Self {
         Self {
             runtime: Handle::current(),
             ca_certificate,
+            exclude_system_roots,
         }
     }
 }
@@ -64,6 +67,7 @@ impl NetworkClient for KdcNetworkClient {
             tls: (request.protocol == NetworkProtocol::Https).then(|| TlsOptions {
                 server_name: host.clone(),
                 ca_certificate: self.ca_certificate.clone(),
+                exclude_system_roots: self.exclude_system_roots,
                 ..TlsOptions::default()
             }),
             host,
@@ -337,9 +341,9 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        // Serves a trusting client, then sees an untrusting one abort the handshake.
+        // Serves trusting clients, then sees an untrusting one abort the handshake.
         let server = tokio::spawn(async move {
-            for trusted in [true, false] {
+            for trusted in [true, true, false] {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let accepted = ironsql_tls::server::accept(tcp, &config, false).await;
                 let Ok(mut tls) = accepted else {
@@ -360,22 +364,25 @@ mod tests {
             }
         });
 
-        let tls = |ca_certificate| {
+        let tls = |ca_certificate, exclude_system_roots| {
             Some(TlsOptions {
                 server_name: String::from("127.0.0.1"),
                 ca_certificate,
+                exclude_system_roots,
                 ..TlsOptions::default()
             })
         };
-        let trusted = Post {
-            tls: tls(Some(ca.to_der().unwrap())),
-            ..post(port)
-        };
-        assert_eq!(trusted.send().await.unwrap(), b"world");
+        for exclude_system_roots in [false, true] {
+            let trusted = Post {
+                tls: tls(Some(ca.to_der().unwrap()), exclude_system_roots),
+                ..post(port)
+            };
+            assert_eq!(trusted.send().await.unwrap(), b"world");
+        }
 
         // Without the CA, the proxy's certificate is not trusted.
         let untrusted = Post {
-            tls: tls(None),
+            tls: tls(None, true),
             ..post(port)
         };
         assert!(untrusted.send().await.is_err());

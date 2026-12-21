@@ -27,6 +27,8 @@ pub struct TlsOptions {
     pub trust_server_certificate: bool,
     /// Extra trusted certificate (PEM or DER), such as a self-signed server certificate or a private CA.
     pub ca_certificate: Option<Vec<u8>>,
+    /// Trust only `ca_certificate`, not the system's root certificates (a private PKI, or a pinned CA).
+    pub exclude_system_roots: bool,
     /// Offer the `tds/8.0` ALPN protocol (strict encryption).
     pub alpn_tds8: bool,
 }
@@ -92,11 +94,13 @@ mod backend {
                 .with_no_client_auth()
         } else {
             let mut roots = RootCertStore::empty();
-            let native = rustls_native_certs::load_native_certs();
-            for error in &native.errors {
-                tracing::debug!(%error, "failed to load a native root certificate");
+            if !options.exclude_system_roots {
+                let native = rustls_native_certs::load_native_certs();
+                for error in &native.errors {
+                    tracing::debug!(%error, "failed to load a native root certificate");
+                }
+                roots.add_parsable_certificates(native.certs);
             }
-            roots.add_parsable_certificates(native.certs);
 
             if let Some(ca) = &options.ca_certificate {
                 for cert in parse_certificates(ca)? {
@@ -192,6 +196,9 @@ mod backend {
             builder
                 .danger_accept_invalid_certs(true)
                 .danger_accept_invalid_hostnames(true);
+        }
+        if options.exclude_system_roots {
+            builder.disable_built_in_roots(true);
         }
         if let Some(ca) = &options.ca_certificate {
             let cert = if ca.starts_with(b"-----BEGIN") {

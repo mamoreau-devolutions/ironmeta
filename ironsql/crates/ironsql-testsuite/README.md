@@ -52,6 +52,23 @@ When SQL Server runs as a virtual or machine account and no `MSSQLSvc` SPN is re
 `mars_sessions` covers MARS with full, login-only and (with `IRONSQL_TEST_STRICT`) strict encryption. SQL Server
 2022 RTM rejects RPC requests over TDS 8.0, so in strict mode that test uses batches only.
 
+## Lab tests (`tests/lab.rs`)
+
+NTLM and Kerberos logins with the portable security library, including Kerberos through a KDC proxy (MS-KKDCP)
+trusted through its CA only (`KDC Proxy Exclude System Roots`), and refused without it. Skipped unless the server
+and a domain account are given:
+
+```powershell
+$env:IRONSQL_LAB_SERVER = 'sql.example.com'           # fully qualified, `host` or `host,port`
+$env:RDP_USERNAME = 'EXAMPLE\user'                    # with $env:RDP_PASSWORD
+$env:IRONSQL_LAB_KDC_PROXY = 'https://dc.example.com/KdcProxy'
+$env:IRONSQL_LAB_KDC_PROXY_CA = 'C:\path\to\root-ca.pem'
+cargo test -p ironsql-testsuite --test lab
+```
+
+The Kerberos realm defaults to the server's DNS domain (`IRONSQL_LAB_REALM` overrides it). Kerberos needs the
+`MSSQLSvc/<fqdn>:<port>` SPN on the service account (the computer account for a virtual account).
+
 ## Fuzzing corpus
 
 `tests/record_corpus.rs` records the seed corpus of the fuzzing targets (`fuzz/corpus`) from a server, through

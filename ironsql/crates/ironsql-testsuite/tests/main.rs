@@ -71,6 +71,7 @@ fn credentials() -> Credentials {
             domain: None,
             kdc_url: env("IRONSQL_TEST_KDC"),
             kdc_proxy_certificate: env("IRONSQL_TEST_KDC_CA"),
+            kdc_proxy_exclude_system_roots: false,
             spn: env("IRONSQL_TEST_SPN"),
             channel_binding: false,
         }),
