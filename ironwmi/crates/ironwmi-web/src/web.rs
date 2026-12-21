@@ -7,7 +7,7 @@ use std::time::Duration;
 use gloo_net::websocket::State;
 use gloo_net::websocket::futures::WebSocket;
 use ironwmi_winrm::sspi::generator::NetworkRequest;
-use ironwmi_winrm::wsman::{Instance, Reference, Value};
+use ironwmi_winrm::wsman::{AssociationFilter, Instance, Reference, Value};
 use ironwmi_winrm::{Credentials, KdcSender, Subscription, Target, WinRmClient};
 use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::prelude::*;
@@ -127,6 +127,38 @@ pub struct WinRmSession {
 }
 
 impl WinRmSession {
+    async fn associated(
+        &self,
+        class: String,
+        selectors: Object,
+        filter: Option<Object>,
+        references: bool,
+    ) -> Result<Array, JsValue> {
+        let selectors = string_pairs(&selectors)?;
+        let selectors: Vec<(&str, &str)> = selectors.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mut association = AssociationFilter::default();
+        if let Some(filter) = &filter {
+            for (name, value) in string_pairs(filter)? {
+                let slot = match name.as_str() {
+                    "associationClass" => &mut association.association_class,
+                    "role" => &mut association.role,
+                    "resultClass" => &mut association.result_class,
+                    "resultRole" => &mut association.result_role,
+                    other => return Err(error(format!("unknown association filter {other}"))),
+                };
+                *slot = Some(value);
+            }
+        }
+        let mut client = self.take()?;
+        let result = if references {
+            client.references(&class, &selectors, &association).await
+        } else {
+            client.associators(&class, &selectors, &association).await
+        };
+        self.put(client);
+        Ok(result.map_err(error)?.iter().map(instance_to_js).collect())
+    }
+
     fn take(&self) -> Result<Client, JsValue> {
         self.client
             .borrow_mut()
@@ -189,6 +221,33 @@ impl WinRmSession {
         let result = client.get(&class, &selectors).await;
         self.put(client);
         Ok(instance_to_js(&result.map_err(error)?))
+    }
+
+    /// The definition of `class` (`{ name, superclass, properties, methods }`), inherited members included;
+    /// the same shape as `WmiDcomSession.getClass`.
+    #[wasm_bindgen(js_name = getClass)]
+    pub async fn get_class(&self, class: String) -> Result<JsValue, JsValue> {
+        let mut client = self.take()?;
+        let result = client.class_schema(&class).await;
+        self.put(client);
+        Ok(crate::schema::schema_to_js(&result.map_err(error)?))
+    }
+
+    /// The instances associated with the instance of `class` with `selectors` (`ASSOCIATORS OF`); `filter`
+    /// may name `associationClass`, `role`, `resultClass` and `resultRole`.
+    pub async fn associators(
+        &self,
+        class: String,
+        selectors: Object,
+        filter: Option<Object>,
+    ) -> Result<Array, JsValue> {
+        self.associated(class, selectors, filter, false).await
+    }
+
+    /// The association instances that refer to the instance of `class` with `selectors` (`REFERENCES OF`);
+    /// `filter` may name `role` and `resultClass` (the association class).
+    pub async fn references(&self, class: String, selectors: Object, filter: Option<Object>) -> Result<Array, JsValue> {
+        self.associated(class, selectors, filter, true).await
     }
 
     /// Calls `method` on `class` (empty `selectors`: a static method) or on the instance with `selectors`,

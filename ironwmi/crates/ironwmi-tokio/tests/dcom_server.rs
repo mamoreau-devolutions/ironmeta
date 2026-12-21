@@ -1057,3 +1057,20 @@ async fn level1_login_reserved_methods() {
     );
     login.release().await.expect("release");
 }
+
+/// `ClassSchema::from_class` of a class read over DCOM equals the CIM-XML definition the server was given:
+/// keys, a typed reference, an embedded instance, an array, and in, out and in-out parameters.
+#[tokio::test]
+async fn class_schema_from_dcom() {
+    use ironwmi_server::wsman::ClassSchema;
+
+    let server = server().await;
+    let client = connect(&server, NAMESPACE).await.expect("login");
+    for (name, xml) in [("Test_Link", LINK_CLASS), ("Win32_Process", PROCESS_CLASS)] {
+        let over_dcom = ClassSchema::from_class(&client.get_class(name).await.expect("class"));
+        let mut declared = ClassSchema::from_element(&ironwmi_server::wsman::xml::parse(xml).unwrap()).unwrap();
+        declared.properties.sort_by_key(|p| p.name.to_ascii_lowercase());
+        assert_eq!(over_dcom, declared, "{name}");
+    }
+    client.close().await.expect("close");
+}

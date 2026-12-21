@@ -65,6 +65,29 @@ fn base_type(name: &str) -> Option<CimBaseType> {
     })
 }
 
+/// The CIM-XML name of a type (`uint32`, `datetime`, `reference`), with `[]` for an array.
+pub fn cim_type_name(ty: CimType) -> String {
+    let base = match ty.base {
+        CimBaseType::Boolean => "boolean",
+        CimBaseType::String => "string",
+        CimBaseType::Char16 => "char16",
+        CimBaseType::Uint8 => "uint8",
+        CimBaseType::Sint8 => "sint8",
+        CimBaseType::Uint16 => "uint16",
+        CimBaseType::Sint16 => "sint16",
+        CimBaseType::Uint32 => "uint32",
+        CimBaseType::Sint32 => "sint32",
+        CimBaseType::Uint64 => "uint64",
+        CimBaseType::Sint64 => "sint64",
+        CimBaseType::Real32 => "real32",
+        CimBaseType::Real64 => "real64",
+        CimBaseType::DateTime => "datetime",
+        CimBaseType::Reference => "reference",
+        CimBaseType::Object => "object",
+    };
+    if ty.array { format!("{base}[]") } else { base.to_owned() }
+}
+
 /// The value of the qualifier `name`: `Some("")` for a qualifier without value.
 fn qualifier<'a>(element: &'a Element, name: &str) -> Option<&'a str> {
     element
@@ -114,6 +137,97 @@ fn property(element: &Element) -> Result<Option<PropertySchema>> {
 }
 
 impl ClassSchema {
+    /// The definition of a class read over DCOM (an [MS-WMIO] class object), in the form WinRM gives it: the
+    /// keys and the classes of references and embedded objects from their qualifiers (an embedded object typed
+    /// as a string, as WinRM declares it), the parameters of each method from its signatures (`ReturnValue`
+    /// giving the return type), the properties sorted by name.
+    ///
+    /// [MS-WMIO]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmio/
+    pub fn from_class(class: &ironwmi_wmio::ClassType) -> Self {
+        use ironwmi_wmio::{Property, find_qualifier};
+
+        let has = |qualifiers: &[ironwmi_wmio::Qualifier], name| {
+            find_qualifier(qualifiers, name).is_some_and(|q| q.value != CimValue::Boolean(false))
+        };
+        let schema = |property: &Property, input: bool, output: bool| {
+            // CIMTYPE is `ref:Class` for a typed reference, `object:Class` for an embedded instance.
+            let cim_type = find_qualifier(&property.qualifiers, "CIMTYPE").and_then(|q| match &q.value {
+                CimValue::String(text) => Some(text.clone()),
+                _ => None,
+            });
+            let class = cim_type
+                .as_deref()
+                .and_then(|t| t.split_once(':'))
+                .map(|(_, class)| class.to_owned());
+            let embedded = cim_type.as_deref().is_some_and(|t| t.starts_with("object:"));
+            // WinRM declares an embedded instance as a string with an EmbeddedInstance qualifier.
+            let ty = if embedded {
+                CimType {
+                    base: CimBaseType::String,
+                    array: property.cim_type.array,
+                }
+            } else {
+                property.cim_type
+            };
+            PropertySchema {
+                name: property.name.clone(),
+                ty,
+                embedded,
+                class,
+                key: has(&property.qualifiers, "key"),
+                input,
+                output,
+            }
+        };
+        /// The parameters of a method signature, in declaration order.
+        fn signature(block: Option<&ironwmi_wmio::ObjectBlock>) -> Vec<&Property> {
+            let mut properties: Vec<&Property> = block
+                .and_then(ironwmi_wmio::ObjectBlock::as_class)
+                .map(|c| c.current.class.properties.iter().collect())
+                .unwrap_or_default();
+            properties.sort_by_key(|p| p.declaration_order);
+            properties
+        }
+        let current = &class.current;
+        let methods = current
+            .methods
+            .iter()
+            .map(|method| {
+                let mut parameters: Vec<PropertySchema> = signature(method.input.as_ref())
+                    .into_iter()
+                    .map(|p| schema(p, true, false))
+                    .collect();
+                let mut return_type = None;
+                for property in signature(method.output.as_ref()) {
+                    if property.name.eq_ignore_ascii_case("ReturnValue") {
+                        return_type = Some(property.cim_type);
+                    } else if let Some(both) = parameters
+                        .iter_mut()
+                        .find(|p| p.name.eq_ignore_ascii_case(&property.name))
+                    {
+                        both.output = true;
+                    } else {
+                        parameters.push(schema(property, false, true));
+                    }
+                }
+                MethodSchema {
+                    name: method.name.clone(),
+                    return_type,
+                    parameters,
+                    is_static: has(&method.qualifiers, "static"),
+                }
+            })
+            .collect();
+        let mut properties: Vec<&Property> = current.class.properties.iter().collect();
+        properties.sort_by_key(|p| p.name.to_ascii_lowercase());
+        Self {
+            name: class.name().unwrap_or_default().to_owned(),
+            superclass: current.class.derivation.first().cloned(),
+            properties: properties.into_iter().map(|p| schema(p, false, false)).collect(),
+            methods,
+        }
+    }
+
     /// The class of a `CLASS` element.
     pub fn from_element(class: &Element) -> Result<Self> {
         let mut properties = Vec::new();

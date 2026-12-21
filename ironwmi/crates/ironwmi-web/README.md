@@ -17,8 +17,16 @@ WinRM:
 - API: `WinRmSession.connect(new ConnectOptions(gatewayUrl, server, username, password))`, then `query(wql)`,
   `get(class, selectors)`, `invoke(class, selectors, method, parameters)`, `create(class, properties)`,
   `put(class, selectors, properties)`, `delete(class, selectors)`, `subscribe(wql)` (a `WinRmEvents` with
-  `next(max, timeoutMs)`, `expiresMs` and `close()`, pulling over the same session) and `close()`. Instances
+  `next(max, timeoutMs)`, `expiresMs` and `close()`, pulling over the same session),
+  `associators(class, selectors, filter)` and `references(class, selectors, filter)` (`filter` may name
+  `associationClass`, `role`, `resultClass`, `resultRole`), `getClass(class)` and `close()`. Instances
   come back as `{ className, properties }` objects.
+- classes: `getClass(class)` on either session resolves to the same shape, inherited members included:
+  `{ name, superclass, properties: [{ name, type, className, key, embedded }], methods: [{ name, returnType,
+  isStatic, parameters: [{ name, type, className, key, embedded, in, out }] }] }`, `type` being the CIM-XML
+  type (`uint32`, `string[]`, `reference`; an embedded instance is a `string` with `embedded` and its
+  `className`). `WmiDcomSession.classes(superclass, shallow)` lists class names (DCOM only:
+  WS-Management does not enumerate WMI classes).
 
 DCOM:
 
@@ -31,7 +39,7 @@ DCOM:
   `updateInstance(path, properties)`, `deleteInstance(path)`, `subscribe(wql)` (a `WmiDcomEvents` with
   `next(max, timeoutMs)` and `close()`), `refresher()` (a `WmiDcomRefresher` with `addObject(path)`,
   `addEnum(class)`, `isRemote(id)`, `refresh()` → `[{ id, instances }]`, `remove(id)` and `close()`, closed
-  before the session), `openNamespace(child)`, `ping()` (more often than every 6 minutes) and
+  before the session), `getClass(class)`, `classes(superclass, shallow)`, `openNamespace(child)`, `ping()` (more often than every 6 minutes) and
   `close()`. Parameters and properties are typed by the class: numbers or decimal strings (or BigInts) for
   integers, strings for date-times and references, arrays for arrays; 64-bit integers come back as strings.
   The client is `ironwmi-async`'s. `DcomConnectOptions.setClientInfo(machine, processId)` sends

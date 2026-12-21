@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ironwmi::connector::{Login, NotificationQuery, PutInstance};
 use ironwmi::pdu::flags;
 use ironwmi::wmio::{CimValue, InstanceType};
-use ironwmi::wsman::{AssociationFilter, ClassSchema, Instance, MethodSchema, PropertySchema, Value};
+use ironwmi::wsman::{AssociationFilter, ClassSchema, Instance, PropertySchema, Value, cim_type_name};
 use ironwmi::{AuthPackage, Credentials, DcomClient, KdcProxyConfig, WinRmClient, WinRmConnector, WmiClient};
 
 const USAGE: &str = "\
@@ -315,82 +315,6 @@ fn print_instance(instance: &InstanceType) {
     }
 }
 
-/// The definition of a class read over DCOM, in the form WinRM gives it.
-fn class_schema(class: &ironwmi::wmio::ClassType) -> ClassSchema {
-    use ironwmi::wmio::{Property, find_qualifier};
-
-    let has = |qualifiers: &[ironwmi::wmio::Qualifier], name| {
-        find_qualifier(qualifiers, name).is_some_and(|q| q.value != CimValue::Boolean(false))
-    };
-    let schema = |property: &Property, input: bool, output: bool| {
-        // CIMTYPE is `ref:Class` for a typed reference, `object:Class` for an embedded instance.
-        let cim_type = find_qualifier(&property.qualifiers, "CIMTYPE").and_then(|q| match &q.value {
-            CimValue::String(text) => Some(text.clone()),
-            _ => None,
-        });
-        let class = cim_type
-            .as_deref()
-            .and_then(|t| t.split_once(':'))
-            .map(|(_, class)| class.to_owned());
-        PropertySchema {
-            name: property.name.clone(),
-            ty: property.cim_type,
-            embedded: cim_type.as_deref().is_some_and(|t| t.starts_with("object:")),
-            class,
-            key: has(&property.qualifiers, "key"),
-            input,
-            output,
-        }
-    };
-    /// The parameters of a method signature, in declaration order.
-    fn signature(block: Option<&ironwmi::wmio::ObjectBlock>) -> Vec<&Property> {
-        let mut properties: Vec<&Property> = block
-            .and_then(ironwmi::wmio::ObjectBlock::as_class)
-            .map(|c| c.current.class.properties.iter().collect())
-            .unwrap_or_default();
-        properties.sort_by_key(|p| p.declaration_order);
-        properties
-    }
-    let current = &class.current;
-    let methods = current
-        .methods
-        .iter()
-        .map(|method| {
-            let mut parameters: Vec<PropertySchema> = signature(method.input.as_ref())
-                .into_iter()
-                .map(|p| schema(p, true, false))
-                .collect();
-            let mut return_type = None;
-            for property in signature(method.output.as_ref()) {
-                if property.name.eq_ignore_ascii_case("ReturnValue") {
-                    return_type = Some(property.cim_type);
-                } else if let Some(both) = parameters
-                    .iter_mut()
-                    .find(|p| p.name.eq_ignore_ascii_case(&property.name))
-                {
-                    both.output = true;
-                } else {
-                    parameters.push(schema(property, false, true));
-                }
-            }
-            MethodSchema {
-                name: method.name.clone(),
-                return_type,
-                parameters,
-                is_static: has(&method.qualifiers, "static"),
-            }
-        })
-        .collect();
-    let mut properties: Vec<&Property> = current.class.properties.iter().collect();
-    properties.sort_by_key(|p| p.name.to_ascii_lowercase());
-    ClassSchema {
-        name: class.name().unwrap_or_default().to_owned(),
-        superclass: current.class.derivation.first().cloned(),
-        properties: properties.into_iter().map(|p| schema(p, false, false)).collect(),
-        methods,
-    }
-}
-
 /// The type of a property or parameter as MOF writes it: `uint32`, `string[]`, `Win32_Process ref`, or the
 /// class of an embedded instance (an `object` over DCOM, a `string` with `EmbeddedInstance` over WinRM).
 fn type_text(property: &PropertySchema) -> String {
@@ -401,7 +325,7 @@ fn type_text(property: &PropertySchema) -> String {
         (CimBaseType::Reference, Some(class)) => format!("{class} ref"),
         (CimBaseType::Object, Some(class)) => class.to_owned(),
         (_, Some(class)) if property.embedded => class.to_owned(),
-        (base, _) => format!("{base:?}").to_ascii_lowercase(),
+        _ => return cim_type_name(ty),
     };
     if ty.array { format!("{base}[]") } else { base }
 }
@@ -431,10 +355,7 @@ fn print_schema(schema: &ClassSchema) {
                 format!("{direction}{} {}", type_text(p), p.name)
             })
             .collect();
-        let returns = method.return_type.map_or_else(
-            || "void".to_owned(),
-            |ty| format!("{:?}{}", ty.base, if ty.array { "[]" } else { "" }).to_ascii_lowercase(),
-        );
+        let returns = method.return_type.map_or_else(|| "void".to_owned(), cim_type_name);
         let modifier = if method.is_static { "static " } else { "" };
         println!("  {modifier}{returns} {}({})", method.name, parameters.join(", "));
     }
@@ -885,7 +806,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             return Err("classes needs DCOM: WS-Management does not enumerate WMI classes".into());
         }
         ("class", Client::Dcom(client)) => {
-            print_schema(&class_schema(&client.get_class(argument(&args, 0, "a class")?).await?));
+            print_schema(&ClassSchema::from_class(
+                &client.get_class(argument(&args, 0, "a class")?).await?,
+            ));
         }
         ("class", Client::WinRm(client)) => print_schema(&client.class_schema(argument(&args, 0, "a class")?).await?),
         ("identify", Client::WinRm(client)) => print_identity(&client.identify().await?),

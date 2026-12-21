@@ -2,6 +2,8 @@
 
 #[cfg(target_arch = "wasm32")]
 mod dcom;
+#[cfg(target_arch = "wasm32")]
+mod schema;
 #[cfg_attr(
     not(any(target_arch = "wasm32", test)),
     expect(dead_code, reason = "used by the DCOM session, which only builds for WebAssembly")

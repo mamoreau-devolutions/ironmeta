@@ -301,6 +301,36 @@ impl WmiDcomSession {
         })
     }
 
+    /// The names of the classes of the namespace, or of the subclasses of `superclass` (`shallow`: only the
+    /// immediate ones), sorted.
+    pub async fn classes(&self, superclass: Option<String>, shallow: Option<bool>) -> Result<Array, JsValue> {
+        let mut request = ironwmi_async::connector::ClassEnum::new(superclass.unwrap_or_default());
+        if shallow.unwrap_or(false) {
+            request.flags |= flags::SHALLOW;
+        }
+        let mut results = self.client.class_enum(&request, 64).await.map_err(error)?;
+        let mut names = Vec::new();
+        while let Some(page) = results.next_page().await.map_err(error)? {
+            names.extend(
+                page.objects
+                    .iter()
+                    .filter_map(|unit| unit.object.as_class()?.name().map(str::to_owned)),
+            );
+        }
+        names.sort_by_key(|name| name.to_ascii_lowercase());
+        Ok(names.iter().map(|name| JsValue::from_str(name)).collect())
+    }
+
+    /// The definition of `class` (`{ name, superclass, properties, methods }`), inherited members included;
+    /// the same shape as `WinRmSession.getClass`.
+    #[wasm_bindgen(js_name = getClass)]
+    pub async fn get_class(&self, class: String) -> Result<JsValue, JsValue> {
+        let definition = self.client.get_class(&class).await.map_err(error)?;
+        Ok(crate::schema::schema_to_js(
+            &ironwmi_winrm::wsman::ClassSchema::from_class(&definition),
+        ))
+    }
+
     /// A session on a child namespace of this one (`Security` from `root\cimv2`), over the same connection.
     #[wasm_bindgen(js_name = openNamespace)]
     pub async fn open_namespace(&self, namespace: String) -> Result<WmiDcomSession, JsValue> {
