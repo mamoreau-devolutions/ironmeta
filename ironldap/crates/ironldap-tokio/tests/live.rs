@@ -2141,7 +2141,7 @@ async fn proxy_policy_batches() {
         SearchScope::BaseObject,
         Filter::default(),
     )
-    .with_attributes(["cn", "memberOf"]);
+    .with_attributes(["cn", "memberOf", "distinguishedName", "objectCategory"]);
     let (entries, _) = client
         .search(request, Vec::new())
         .await
@@ -2151,6 +2151,9 @@ async fn proxy_policy_batches() {
         .unwrap();
     assert!(entries[0].attribute("cn").is_some());
     assert!(entries[0].attribute("memberOf").is_none(), "{:?}", entries[0]);
+    // DN values in the subtrees stay, and so does the schema class (outside them, but readable by everyone).
+    assert!(entries[0].attribute("distinguishedName").is_some(), "{:?}", entries[0]);
+    assert!(entries[0].attribute("objectCategory").is_some(), "{:?}", entries[0]);
 
     // An error names no DN outside the subtrees: not as matched DN, not in the diagnostic message.
     let request = SearchRequest::new(

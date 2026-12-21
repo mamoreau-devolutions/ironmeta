@@ -20,8 +20,8 @@ use ironldap_pdu::extended::{
     decode_batch_request, decode_ttl_refresh_request,
 };
 use ironldap_pdu::{
-    Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage, LdapResult, LdapUrl, ProtocolOp, ResultCode,
-    SearchResultReference, SearchScope, find_control,
+    Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage, LdapResult, LdapUrl, PartialAttribute, ProtocolOp,
+    ResultCode, SearchResultReference, SearchScope, find_control,
 };
 
 use crate::relay::{Direction, MessageFilter, Verdict, result_mut};
@@ -49,8 +49,9 @@ pub struct Policy {
     /// Operations refused.
     pub denied_operations: Vec<Operation>,
     /// When not empty, the DNs requests may name: these entries and their subtrees. A search must have its base
-    /// there (or read the rootDSE); entries elsewhere are removed from the results. A DN the proxy cannot place
-    /// (`<GUID=…>`, `<SID=…>`) is refused.
+    /// there (or read the rootDSE); entries elsewhere are removed from the results, and so are values that name
+    /// them (a `manager` or `memberOf` pointing elsewhere), as do matched DNs and referrals. A DN the proxy cannot
+    /// place (`<GUID=…>`, `<SID=…>`) is refused.
     pub subtrees: Vec<String>,
     /// Attributes hidden from the client (with the attributes that hold the same links, [`LINKED_ATTRIBUTES`]): removed from entries, and refused in filters, compares, writes, sort
     /// keys and attribute scoped queries. While attributes are hidden, requests may not name attributes by OID,
@@ -273,12 +274,23 @@ impl Policy {
             return Verdict::Drop;
         }
         // A server may name an attribute as the request did, by OID: `conceals` drops those too.
-        if !entry.attributes.iter().any(|a| self.conceals(&a.attr_type)) {
+        let elsewhere = |a: &PartialAttribute| a.values.iter().any(|v| self.names_elsewhere(&a.attr_type, v));
+        if !entry
+            .attributes
+            .iter()
+            .any(|a| self.conceals(&a.attr_type) || elsewhere(a))
+        {
             return Verdict::Forward;
         }
         let mut rewritten = message.clone();
         if let ProtocolOp::SearchResultEntry(entry) = &mut rewritten.protocol_op {
             entry.attributes.retain(|a| !self.conceals(&a.attr_type));
+            for attribute in &mut entry.attributes {
+                let name = attribute.attr_type.clone();
+                attribute.values.retain(|v| !self.names_elsewhere(&name, v));
+            }
+            // An attribute whose every value named an entry elsewhere goes too.
+            entry.attributes.retain(|a| !a.values.is_empty());
         }
         Verdict::Rewrite(rewritten)
     }
@@ -345,6 +357,29 @@ impl Policy {
     }
 
     /// `true` when the LDAP URL `url` names a DN in the allowed subtrees.
+    /// `true` when a value of `attribute` in a response is a DN outside the subtrees, such as a `manager`,
+    /// `memberOf` or `managedBy` naming an entry the client may not see. Active Directory does not say which
+    /// attributes hold DNs, so a value counts as one when it reads as a DN of at least two RDNs whose types are
+    /// all naming attributes (`CN`, `OU`, `DC`, `O`, ...), possibly in the extended form (`<GUID=…>;dn`).
+    /// `objectCategory` is spared: it names a class in the schema, which every client may read.
+    fn names_elsewhere(&self, attribute: &str, value: &[u8]) -> bool {
+        const NAMING: &[&str] = &["cn", "ou", "dc", "o", "c", "l", "st", "street", "uid"];
+        if self.subtrees.is_empty() || attribute.eq_ignore_ascii_case("objectCategory") {
+            return false;
+        }
+        let Ok(value) = core::str::from_utf8(value) else {
+            return false;
+        };
+        let dn = value.rsplit_once(">;").map_or(value, |(_, dn)| dn);
+        let rdns: Vec<&str> = dn.split(',').collect();
+        let is_dn = rdns.len() >= 2
+            && rdns.iter().all(|rdn| {
+                rdn.split_once('=')
+                    .is_some_and(|(name, _)| NAMING.iter().any(|naming| name.trim().eq_ignore_ascii_case(naming)))
+            });
+        is_dn && !self.in_subtrees(value)
+    }
+
     fn url_in_subtrees(&self, url: &str) -> bool {
         LdapUrl::parse(url).is_ok_and(|url| self.in_subtrees(&url.dn))
     }
@@ -808,6 +843,57 @@ mod tests {
         assert_eq!(
             code(&policy.check(Direction::ServerToClient, &unreadable)),
             Some(ResultCode::OPERATIONS_ERROR)
+        );
+    }
+
+    /// Entries name no DN outside the subtrees in their values: those values go, and an attribute left without
+    /// values with them; other values, and the schema class in `objectCategory`, stay.
+    #[test]
+    fn dn_values_elsewhere() {
+        let policy = Policy {
+            subtrees: vec![String::from("OU=Sales,DC=example,DC=com")],
+            ..Policy::default()
+        };
+        let entry = |attributes: Vec<PartialAttribute>| {
+            LdapMessage::new(
+                1,
+                ProtocolOp::SearchResultEntry(SearchResultEntry {
+                    object_name: String::from("CN=Bob,OU=Sales,DC=example,DC=com"),
+                    attributes,
+                }),
+            )
+        };
+        let category = "CN=Person,CN=Schema,CN=Configuration,DC=example,DC=com";
+        let kept = vec![
+            PartialAttribute::new("cn", ["Bob"]),
+            PartialAttribute::new("description", ["a=b, c=d", "CN=Bob"]),
+            PartialAttribute::new("objectCategory", [category]),
+            PartialAttribute::new("memberOf", ["CN=Team,OU=Sales,DC=example,DC=com"]),
+        ];
+        assert_eq!(
+            policy.check(Direction::ServerToClient, &entry(kept.clone())),
+            Verdict::Forward
+        );
+        let mut attributes = kept.clone();
+        attributes[3] = PartialAttribute::new(
+            "memberOf",
+            [
+                "CN=Team,OU=Sales,DC=example,DC=com",
+                "CN=Domain Admins,CN=Users,DC=example,DC=com",
+                "<GUID=1>;<SID=S-1-5>;CN=Other,OU=IT,DC=example,DC=com",
+            ],
+        );
+        attributes.push(PartialAttribute::new("manager", ["cn=Boss, ou=IT, dc=example, dc=com"]));
+        assert_eq!(
+            policy.check(Direction::ServerToClient, &entry(attributes)),
+            Verdict::Rewrite(entry(kept))
+        );
+        // Without subtrees, values are not looked at.
+        let open = Policy::default();
+        let attributes = vec![PartialAttribute::new("manager", ["CN=Boss,OU=IT,DC=example,DC=com"])];
+        assert_eq!(
+            open.check(Direction::ServerToClient, &entry(attributes)),
+            Verdict::Forward
         );
     }
 
