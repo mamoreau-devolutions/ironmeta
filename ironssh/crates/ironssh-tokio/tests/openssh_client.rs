@@ -1,27 +1,63 @@
-//! The real OpenSSH client against the test server, for what the lab server cannot check (its OpenSSH may
-//! be older than the client's methods).
+//! The real OpenSSH tools (`ssh`, `sftp`, `scp`, `ssh-agent`) against the test server, for interoperability
+//! the lab server cannot check: the server side of every algorithm, OpenSSH's client behaviour, and methods
+//! newer than the lab's OpenSSH.
 //!
 //! Skipped unless `IRONSSH_TEST_OPENSSH` names an `ssh` executable (OpenSSH 9.9 or later for
-//! `mlkem768x25519-sha256`). It logs in with a key written to a scratch directory, runs one command per
-//! case and checks its output.
+//! `mlkem768x25519-sha256`); `sftp`, `scp`, `ssh-add` and `ssh-agent` are taken from its directory. Each
+//! case logs in with a key written to a scratch directory and checks what the tool printed.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 
 mod common;
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 
-use ironssh_connector::ServerConfig;
+use ironssh_connector::{ServerConfig, UserKey};
+use ironssh_sftp::memory::MemoryFs;
+use ironssh_sftp::server::SftpServer;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
-/// Serves the test server on a local port, each connection bridged to the in-memory harness.
-async fn listen(config: ServerConfig) -> u16 {
+/// One file system for every SFTP session of a test, as a real server's disk.
+type SharedFs = Arc<Mutex<Option<MemoryFs>>>;
+
+/// Serves SFTP over `stream` on the shared file system, putting it back when the session ends.
+async fn serve_sftp(mut stream: DuplexStream, shared: SharedFs) {
+    let fs = shared.lock().unwrap().take().unwrap_or_default();
+    let mut server = SftpServer::new(fs);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        while let Some(reply) = server.poll_reply() {
+            if stream.write_all(&reply).await.is_err() {
+                *shared.lock().unwrap() = Some(server.into_fs());
+                return;
+            }
+        }
+        match stream.read(&mut buf).await {
+            Ok(n) if n > 0 && server.receive(&buf[..n]).is_ok() => {}
+            _ => break,
+        }
+    }
+    *shared.lock().unwrap() = Some(server.into_fs());
+}
+
+/// Serves the test server on a local port, each connection bridged to the in-memory harness, with the
+/// `sftp` subsystem on `fs`.
+async fn listen(config: ServerConfig, fs: SharedFs) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
-            let (mut ours, theirs) = tokio::io::duplex(256 * 1024);
-            tokio::spawn(common::serve(theirs, config.clone()));
+            let fs = Arc::clone(&fs);
+            let handler: common::SubsystemHandler = Box::new(move |name, stream| {
+                if name != "sftp" {
+                    return false;
+                }
+                tokio::spawn(serve_sftp(stream, Arc::clone(&fs)));
+                true
+            });
+            let mut ours = common::spawn_server_with(config.clone(), Some(handler));
             tokio::spawn(async move {
                 let _ = tokio::io::copy_bidirectional(&mut socket, &mut ours).await;
             });
@@ -30,91 +66,248 @@ async fn listen(config: ServerConfig) -> u16 {
     port
 }
 
-struct Scratch(PathBuf);
+/// A test server on a local port, a user key it accepts, and the OpenSSH tools.
+struct OpenSsh {
+    ssh: PathBuf,
+    dir: PathBuf,
+    key_path: PathBuf,
+    port: u16,
+    fs: SharedFs,
+}
 
-impl Drop for Scratch {
+impl Drop for OpenSsh {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-/// Runs `ssh` with `options` against a new test server and returns its standard output, after checking that
-/// it succeeded.
-async fn run_ssh(ssh: &str, options: &[&str], command: &str) -> String {
-    let key = picky::ssh::SshPrivateKey::generate_ed25519(None, None).unwrap();
-    let user_key = ironssh_connector::UserKey::from_picky(key.clone()).unwrap();
-    let port = listen(common::server_config(&[&user_key])).await;
+impl OpenSsh {
+    /// `None` when `IRONSSH_TEST_OPENSSH` is not set.
+    async fn start(configure: impl FnOnce(&mut ServerConfig)) -> Option<Self> {
+        let ssh = PathBuf::from(std::env::var_os("IRONSSH_TEST_OPENSSH")?);
+        let key = picky::ssh::SshPrivateKey::generate_ed25519(None, Some("openssh-test-key".to_owned())).unwrap();
+        let user_key = UserKey::from_picky(key.clone()).unwrap();
+        let mut config = common::server_config(&[&user_key]);
+        configure(&mut config);
+        let fs = SharedFs::default();
+        let port = listen(config, Arc::clone(&fs)).await;
 
-    let dir = Scratch(std::env::temp_dir().join(format!("ironssh-openssh-{}-{port}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
-    let key_path = dir.0.join("id_ed25519");
-    std::fs::write(&key_path, key.to_string().unwrap()).unwrap();
-    // OpenSSH refuses a private key others can read.
-    let _ = Command::new("chmod").arg("600").arg(&key_path).status();
-
-    let ssh = ssh.to_owned();
-    let mut args: Vec<String> = [
-        "-F",
-        "none",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "LogLevel=ERROR",
-        "-p",
-    ]
-    .iter()
-    .map(|arg| (*arg).to_owned())
-    .collect();
-    args.push(port.to_string());
-    args.push("-i".to_owned());
-    args.push(key_path.to_string_lossy().into_owned());
-    for option in options {
-        args.push("-o".to_owned());
-        args.push((*option).to_owned());
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ironssh-openssh-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("id_ed25519");
+        std::fs::write(&key_path, key.to_string().unwrap()).unwrap();
+        // OpenSSH refuses a private key others can read.
+        let _ = Command::new("chmod").arg("600").arg(&key_path).status();
+        Some(Self {
+            ssh,
+            dir,
+            key_path,
+            port,
+            fs,
+        })
     }
-    args.push("user@127.0.0.1".to_owned());
-    args.push(command.to_owned());
-    let output = tokio::task::spawn_blocking(move || Command::new(ssh).args(args).output().unwrap())
+
+    /// Another tool of the same installation.
+    fn tool(&self, name: &str) -> PathBuf {
+        let mut path = self.ssh.with_file_name(name);
+        if let Some(extension) = self.ssh.extension() {
+            path.set_extension(extension);
+        }
+        path
+    }
+
+    /// The options every tool gets, then `extra` as `-o` options.
+    fn options(&self, extra: &[&str]) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "-F",
+            "none",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "LogLevel=ERROR",
+            "-o",
+            "IdentitiesOnly=yes",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+        args.push("-i".to_owned());
+        args.push(self.key_path.to_string_lossy().into_owned());
+        for option in extra {
+            args.push("-o".to_owned());
+            args.push((*option).to_owned());
+        }
+        args
+    }
+
+    async fn run(mut command: Command, stdin: Vec<u8>) -> Output {
+        tokio::task::spawn_blocking(move || {
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            let writer = std::thread::spawn(move || {
+                use std::io::Write as _;
+                let _ = input.write_all(&stdin);
+            });
+            let output = child.wait_with_output().unwrap();
+            writer.join().unwrap();
+            output
+        })
         .await
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "ssh {options:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
+        .unwrap()
+    }
+
+    /// `ssh` with `options` and `args` (before the destination), running `command` with `stdin`.
+    async fn ssh_with(&self, options: &[&str], args: &[&str], command: &str, stdin: &[u8]) -> Output {
+        let mut ssh = Command::new(&self.ssh);
+        ssh.args(self.options(options))
+            .arg("-p")
+            .arg(self.port.to_string())
+            .args(args)
+            .arg("user@127.0.0.1");
+        if !command.is_empty() {
+            ssh.arg(command);
+        }
+        Self::run(ssh, stdin.to_vec()).await
+    }
+
+    /// `ssh` running `command`; checks that it succeeded and returns its standard output.
+    async fn ssh(&self, options: &[&str], command: &str) -> String {
+        let output = self.ssh_with(options, &[], command, b"").await;
+        assert!(
+            output.status.success(),
+            "ssh {options:?} {command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// `sftp` running the commands of `batch`; checks that it succeeded and returns its standard output.
+    async fn sftp(&self, batch: &str) -> String {
+        let batch_path = self.dir.join("batch");
+        std::fs::write(&batch_path, batch).unwrap();
+        let mut sftp = Command::new(self.tool("sftp"));
+        sftp.args(self.options(&[]))
+            .arg("-S")
+            .arg(&self.ssh)
+            .arg("-P")
+            .arg(self.port.to_string())
+            .arg("-b")
+            .arg(&batch_path)
+            .arg("user@127.0.0.1")
+            .current_dir(&self.dir);
+        let output = Self::run(sftp, Vec::new()).await;
+        assert!(
+            output.status.success(),
+            "sftp: {}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// `scp` with `args`, run in the scratch directory; checks that it succeeded.
+    async fn scp(&self, args: &[&str]) {
+        let mut scp = Command::new(self.tool("scp"));
+        scp.args(self.options(&[]))
+            .arg("-S")
+            .arg(&self.ssh)
+            .arg("-P")
+            .arg(self.port.to_string())
+            .args(args)
+            .current_dir(&self.dir);
+        let output = Self::run(scp, Vec::new()).await;
+        assert!(
+            output.status.success(),
+            "scp {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 7 % 251) as u8).collect()
 }
 
 /// The post-quantum hybrid key exchange, our server against OpenSSH's client.
 #[tokio::test]
 async fn mlkem768x25519_with_openssh() {
-    let Ok(ssh) = std::env::var("IRONSSH_TEST_OPENSSH") else {
+    let Some(openssh) = OpenSsh::start(|_| {}).await else {
         return;
     };
-    let output = run_ssh(&ssh, &["KexAlgorithms=mlkem768x25519-sha256"], "echo post-quantum").await;
+    let output = openssh
+        .ssh(&["KexAlgorithms=mlkem768x25519-sha256"], "echo post-quantum")
+        .await;
     assert_eq!(output, "post-quantum\n");
 }
 
 /// Every key exchange method the client offers, each alone, served to OpenSSH's client.
 #[tokio::test]
 async fn every_key_exchange_with_openssh() {
-    let Ok(ssh) = std::env::var("IRONSSH_TEST_OPENSSH") else {
+    let Some(openssh) = OpenSsh::start(|_| {}).await else {
         return;
     };
-    let methods = ironssh_tokio::Config::new(
-        ironssh_tokio::Credentials::password("u", "p"),
-        ironssh_tokio::HostKeyPolicy::AcceptAny,
-    )
-    .algorithms
-    .kex;
-    for kex in methods {
-        let option = format!("KexAlgorithms={kex}");
-        let output = run_ssh(&ssh, &[&option], "echo ok").await;
+    for kex in ironssh_connector::Algorithms::default().kex {
+        let output = openssh.ssh(&[&format!("KexAlgorithms={kex}")], "echo ok").await;
         assert_eq!(output, "ok\n", "{kex}");
+    }
+}
+
+/// Every cipher, every MAC with a non-AEAD cipher, and every host key algorithm, each alone.
+#[tokio::test]
+async fn every_cipher_mac_and_host_key_with_openssh() {
+    use picky::key::EcCurve;
+
+    let generate = |key: picky::ssh::SshPrivateKey| UserKey::from_picky(key).expect("key");
+    let Some(openssh) = OpenSsh::start(|config| {
+        config.extra_host_keys = vec![
+            generate(picky::ssh::SshPrivateKey::generate_rsa(2048, None, None).unwrap()),
+            generate(picky::ssh::SshPrivateKey::generate_ec(EcCurve::NistP256, None, None).unwrap()),
+            generate(picky::ssh::SshPrivateKey::generate_ec(EcCurve::NistP384, None, None).unwrap()),
+            generate(picky::ssh::SshPrivateKey::generate_ec(EcCurve::NistP521, None, None).unwrap()),
+        ];
+    })
+    .await
+    else {
+        return;
+    };
+    let algorithms = ironssh_connector::Algorithms::default();
+    for cipher in &algorithms.ciphers {
+        let output = openssh.ssh(&[&format!("Ciphers={cipher}")], "echo ok").await;
+        assert_eq!(output, "ok\n", "{cipher}");
+    }
+    for mac in &algorithms.macs {
+        let options = ["Ciphers=aes128-ctr".to_owned(), format!("MACs={mac}")];
+        let options: Vec<&str> = options.iter().map(String::as_str).collect();
+        let output = openssh.ssh(&options, "echo ok").await;
+        assert_eq!(output, "ok\n", "{mac}");
+    }
+    for host_key in [
+        "ssh-ed25519",
+        "rsa-sha2-512",
+        "rsa-sha2-256",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+    ] {
+        let output = openssh
+            .ssh(&[&format!("HostKeyAlgorithms={host_key}")], "echo ok")
+            .await;
+        assert_eq!(output, "ok\n", "{host_key}");
     }
 }
 
@@ -122,9 +315,220 @@ async fn every_key_exchange_with_openssh() {
 /// many packets of one zlib stream.
 #[tokio::test]
 async fn compression_with_openssh() {
-    let Ok(ssh) = std::env::var("IRONSSH_TEST_OPENSSH") else {
+    let Some(openssh) = OpenSsh::start(|_| {}).await else {
         return;
     };
-    let output = run_ssh(&ssh, &["Compression=yes"], "flood 1048576").await;
+    let output = openssh.ssh(&["Compression=yes"], "flood 1048576").await;
     assert_eq!(output.len(), 1 << 20);
+}
+
+/// Exit statuses, standard input streamed to `cat`, and a shell on a pseudo-terminal (`ssh -tt`).
+#[tokio::test]
+async fn exec_stdin_and_pty_with_openssh() {
+    let Some(openssh) = OpenSsh::start(|_| {}).await else {
+        return;
+    };
+    let output = openssh.ssh_with(&[], &[], "exit 42", b"").await;
+    assert_eq!(output.status.code(), Some(42));
+
+    let input = pattern(300_000);
+    let output = openssh.ssh_with(&[], &[], "cat", &input).await;
+    assert!(output.status.success());
+    assert!(
+        output.stdout == input,
+        "echoed {} of {} bytes",
+        output.stdout.len(),
+        input.len()
+    );
+
+    let output = openssh
+        .ssh_with(&["SetEnv=LANG=C.UTF-8"], &["-tt"], "", b"echo typed\npty\nexit 3\n")
+        .await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(3), "{stdout}");
+    assert!(stdout.contains("typed"), "{stdout}");
+    // The test shell answers `pty` with the terminal type and size; without one it says `no pty`.
+    assert!(!stdout.contains("no pty"), "{stdout}");
+}
+
+/// Stdio forwarding (`ssh -W`, as `ProxyJump` uses) and local port forwarding (`ssh -L`) to the test
+/// server's `direct-tcpip` echo service.
+#[tokio::test]
+async fn forwarding_with_openssh() {
+    let Some(openssh) = OpenSsh::start(|_| {}).await else {
+        return;
+    };
+    let input = pattern(100_000);
+    let output = openssh.ssh_with(&[], &["-W", "echo:7"], "", &input).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.stdout == input,
+        "echoed {} of {} bytes",
+        output.stdout.len(),
+        input.len()
+    );
+
+    // `-L` on a free port while the session runs `cat`, which ends when ssh's standard input closes.
+    let local = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let forward = format!("{local}:echo:7");
+    let mut ssh = Command::new(&openssh.ssh);
+    ssh.args(openssh.options(&["ExitOnForwardFailure=yes"]))
+        .arg("-p")
+        .arg(openssh.port.to_string())
+        .args(["-N", "-L", &forward, "user@127.0.0.1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = ssh.spawn().unwrap();
+    let mut stream = None;
+    for _ in 0..100 {
+        if let Ok(connected) = tokio::net::TcpStream::connect(("127.0.0.1", local)).await {
+            stream = Some(connected);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let mut stream = stream.expect("ssh -L listens");
+    stream.write_all(b"through -L").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    stream.read_to_end(&mut echoed).await.unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(echoed, b"through -L");
+}
+
+/// `sftp` in batch mode: upload, listing, rename, download, directories, `df` (`statvfs@openssh.com`)
+/// and removal, on the test server's SFTP subsystem.
+#[tokio::test]
+async fn sftp_with_openssh() {
+    let Some(openssh) = OpenSsh::start(|_| {}).await else {
+        return;
+    };
+    let data = pattern(1_500_000);
+    std::fs::write(openssh.file("upload.bin"), &data).unwrap();
+    let output = openssh
+        .sftp(
+            "mkdir /dir\n\
+             put upload.bin /dir/file.bin\n\
+             ls -l /dir\n\
+             rename /dir/file.bin /dir/renamed.bin\n\
+             get /dir/renamed.bin download.bin\n\
+             df -h /\n\
+             pwd\n",
+        )
+        .await;
+    assert!(
+        output.contains("renamed.bin") || output.contains("file.bin"),
+        "{output}"
+    );
+    assert!(std::fs::read(openssh.file("download.bin")).unwrap() == data);
+    openssh.sftp("rm /dir/renamed.bin\nrmdir /dir\n").await;
+    let fs = openssh.fs.lock().unwrap();
+    let nodes = fs.as_ref().unwrap().nodes();
+    assert!(!nodes.contains_key("/dir"), "{:?}", nodes.keys().collect::<Vec<_>>());
+}
+
+/// `scp` (over SFTP, OpenSSH 9's default) both ways, a file and a directory tree.
+#[tokio::test]
+async fn scp_with_openssh() {
+    let Some(openssh) = OpenSsh::start(|_| {}).await else {
+        return;
+    };
+    let data = pattern(700_000);
+    std::fs::write(openssh.file("a.bin"), &data).unwrap();
+    std::fs::create_dir_all(openssh.file("tree/sub")).unwrap();
+    std::fs::write(openssh.file("tree/sub/b.txt"), b"nested").unwrap();
+    openssh.scp(&["a.bin", "user@127.0.0.1:/a.bin"]).await;
+    openssh.scp(&["-r", "tree", "user@127.0.0.1:/tree"]).await;
+    openssh.scp(&["user@127.0.0.1:/a.bin", "back.bin"]).await;
+    openssh.scp(&["-r", "user@127.0.0.1:/tree", "tree-back"]).await;
+    assert!(std::fs::read(openssh.file("back.bin")).unwrap() == data);
+    assert_eq!(std::fs::read(openssh.file("tree-back/sub/b.txt")).unwrap(), b"nested");
+}
+
+/// Agent forwarding (`ssh -A`): the test server lists the forwarded agent's keys through an
+/// `auth-agent@openssh.com` channel. Needs `ssh-agent` and `ssh-add` beside `ssh`.
+#[tokio::test]
+async fn agent_forwarding_with_openssh() {
+    let Some(openssh) = OpenSsh::start(|_| {}).await else {
+        return;
+    };
+    let socket = openssh.file("agent.sock");
+    let mut agent = Command::new(openssh.tool("ssh-agent"))
+        .arg("-D")
+        .arg("-a")
+        .arg(&socket)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if socket.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let added = Command::new(openssh.tool("ssh-add"))
+        .arg(&openssh.key_path)
+        .env("SSH_AUTH_SOCK", &socket)
+        .output()
+        .unwrap();
+    let output = if added.status.success() {
+        let mut ssh = Command::new(&openssh.ssh);
+        ssh.args(openssh.options(&[]))
+            .arg("-p")
+            .arg(openssh.port.to_string())
+            .args(["-A", "user@127.0.0.1", "ssh-add"])
+            .env("SSH_AUTH_SOCK", &socket);
+        Some(OpenSsh::run(ssh, Vec::new()).await)
+    } else {
+        None
+    };
+    let _ = agent.kill();
+    let _ = agent.wait();
+    let added_stderr = String::from_utf8_lossy(&added.stderr);
+    let output = output.unwrap_or_else(|| panic!("ssh-add: {added_stderr}"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("openssh-test-key"), "{stdout}");
+}
+
+/// Remote port forwarding (`ssh -R`): the test server answers each `tcpip-forward` with one connection,
+/// which ssh carries to a local listener.
+#[tokio::test]
+async fn remote_forwarding_with_openssh() {
+    let Some(openssh) = OpenSsh::start(|_| {}).await else {
+        return;
+    };
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let forward = format!("7000:127.0.0.1:{}", target.local_addr().unwrap().port());
+    let mut ssh = Command::new(&openssh.ssh);
+    ssh.args(openssh.options(&["ExitOnForwardFailure=yes"]))
+        .arg("-p")
+        .arg(openssh.port.to_string())
+        .args(["-N", "-R", &forward, "user@127.0.0.1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = ssh.spawn().unwrap();
+    let accepted = tokio::time::timeout(std::time::Duration::from_secs(20), target.accept()).await;
+    let mut received = Vec::new();
+    if let Ok(Ok((mut stream, _))) = accepted {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), stream.read_to_end(&mut received)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let received = String::from_utf8_lossy(&received);
+    assert!(
+        received.starts_with("forwarded to ") && received.trim_end().ends_with(":7000"),
+        "{received:?}"
+    );
 }

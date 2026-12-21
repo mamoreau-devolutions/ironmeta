@@ -100,6 +100,16 @@ pub trait FileSystem {
     }
 }
 
+/// The version string announced for an extension, as OpenSSH's sftp-server: `2` for `statvfs` and
+/// `fstatvfs` (OpenSSH's client checks it), `1` for the others.
+fn extension_version(name: &str) -> &'static str {
+    if matches!(name, extensions::STATVFS | extensions::FSTATVFS) {
+        "2"
+    } else {
+        "1"
+    }
+}
+
 /// `copy-data` reads and writes this much at a time.
 const COPY_CHUNK: u32 = 64 * 1024;
 
@@ -245,7 +255,7 @@ impl<F: FileSystem> SftpServer<F> {
                     extensions: self
                         .extensions
                         .iter()
-                        .map(|name| ((*name).to_owned(), "1".to_owned()))
+                        .map(|name| ((*name).to_owned(), extension_version(name).to_owned()))
                         .collect(),
                 };
                 self.queue(version.encode_packet(packet_type::VERSION))?;

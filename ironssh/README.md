@@ -93,9 +93,28 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   file over 1 MiB written and read back twice at once, attributes, listing, ranged reads, rename, a missing
   file, and cleanup; then each OpenSSH extension the server announces (posix-rename over an existing file,
   hardlink, copy-data and fsync, statvfs, limits, expand-path, home-directory).
+  Then each key exchange method the server offers (`mlkem768x25519-sha256` needs OpenSSH 9.9;
+  `IRONSSH_TEST_EXPECT_KEX` lists methods that must be among them), and `zlib@openssh.com` compression
+  over 400 KB of command output.
 
 ```sh
 IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto -p ironssh-connector -p ironssh-tokio --test live
+```
+
+### Against the OpenSSH tools
+
+`ironssh-tokio`'s `tests/openssh_client.rs` runs OpenSSH's own client tools against the test server when
+`IRONSSH_TEST_OPENSSH` names an `ssh` executable (`sftp`, `scp`, `ssh-add` and `ssh-agent` are taken
+from its directory; Git for Windows ships them all). It checks the server side with a real peer:
+- every key exchange method (`mlkem768x25519-sha256` needs OpenSSH 9.9), cipher, MAC and host key
+  algorithm, and `zlib@openssh.com` compression;
+- exit statuses, standard input, and a shell on a pseudo-terminal;
+- `ssh -W`, `ssh -L` and `ssh -R`;
+- agent forwarding through `ssh-agent`;
+- `sftp` in batch mode (including `df`), and `scp` both ways with directory trees.
+
+```sh
+IRONSSH_TEST_OPENSSH=/usr/bin/ssh cargo test -p ironssh-tokio --test openssh_client
 ```
 
 Windows OpenSSH lists `keyboard-interactive` but has no device behind it (no PAM), so it rejects the method
