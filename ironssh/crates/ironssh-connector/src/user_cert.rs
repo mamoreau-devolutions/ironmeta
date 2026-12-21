@@ -160,4 +160,56 @@ mod tests {
             Some(UserCertificateError::Malformed)
         );
     }
+
+    /// Certificates issued by `UserKey::sign_user_certificate`, with Ed25519 and RSA CAs and subjects, pass
+    /// the server's check; principals, validity and critical options are as asked.
+    #[test]
+    fn issued_certificates() {
+        use crate::{UserCertificateOptions, UserKey};
+
+        let rsa = || UserKey::from_picky(SshPrivateKey::generate_rsa(2048, None, None).expect("rsa")).expect("key");
+        let ed = || UserKey::generate_ed25519().expect("key");
+        let decode = |line: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(line.split_whitespace().nth(1).expect("blob"))
+                .expect("base64")
+        };
+        let now = 1_800_000_000;
+        for (ca, subject) in [(ed(), ed()), (rsa(), ed()), (ed(), rsa())] {
+            let trusted = [ca.public_key_blob().to_vec()];
+            let options = UserCertificateOptions::new("session-1", vec!["user".to_owned()], now, 600);
+            let line = ca.sign_user_certificate(&subject, &options).expect("issue");
+            let certified = subject.clone().with_certificate(&line).expect("attach");
+            let certificate = certified.certificate().expect("certificate");
+            assert_eq!(certificate.key_id(), "session-1");
+            assert_eq!(certificate.validity(), (now - 300, now + 600));
+            let blob = decode(&line);
+            assert_eq!(blob, certificate.blob());
+            assert!(check_user_certificate(&blob, "user", &trusted, &[], now).is_ok());
+            assert_eq!(
+                check_user_certificate(&blob, "root", &trusted, &[], now).err(),
+                Some(UserCertificateError::Principal)
+            );
+            assert_eq!(
+                check_user_certificate(&blob, "user", &trusted, &[], now + 601).err(),
+                Some(UserCertificateError::OutsideValidity)
+            );
+            assert_eq!(
+                check_user_certificate(&blob, "user", &[subject.public_key_blob().to_vec()], &[], now).err(),
+                Some(UserCertificateError::UntrustedCa)
+            );
+        }
+
+        let ca = ed();
+        let trusted = [ca.public_key_blob().to_vec()];
+        let mut options = UserCertificateOptions::new("forced", vec!["user".to_owned()], now, 600);
+        options.force_command = Some("uptime".to_owned());
+        options.permit_all = false;
+        let blob = decode(&ca.sign_user_certificate(&ed(), &options).expect("issue"));
+        assert_eq!(
+            check_user_certificate(&blob, "user", &trusted, &[], now).err(),
+            Some(UserCertificateError::CriticalOption("force-command".to_owned()))
+        );
+        assert!(check_user_certificate(&blob, "user", &trusted, &["force-command"], now).is_ok());
+    }
 }

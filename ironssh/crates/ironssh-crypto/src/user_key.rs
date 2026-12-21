@@ -51,6 +51,46 @@ impl UserCertificate {
     }
 }
 
+/// What a user certificate issued with [`UserKey::sign_user_certificate`] says
+/// (`PROTOCOL.certkeys`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserCertificateOptions {
+    /// Shown in the server's logs.
+    pub key_id: String,
+    /// The user names the certificate is valid for. Empty means any user: OpenSSH's sshd then refuses it
+    /// unless `AuthorizedPrincipalsFile` says otherwise, so name them.
+    pub principals: Vec<String>,
+    /// Validity, in seconds since the Unix epoch.
+    pub valid_after: u64,
+    pub valid_before: u64,
+    pub serial: u64,
+    /// The `force-command` critical option: the only command the certificate may run.
+    pub force_command: Option<String>,
+    /// The `source-address` critical option: comma-separated addresses or CIDR blocks it may come from.
+    pub source_address: Option<String>,
+    /// `permit-pty`, `permit-port-forwarding`, `permit-agent-forwarding`, `permit-X11-forwarding` and
+    /// `permit-user-rc`, as `ssh-keygen` sets them by default; `false` leaves all five out (and `permit-pty`
+    /// out means no terminal).
+    pub permit_all: bool,
+}
+
+impl UserCertificateOptions {
+    /// A certificate for `principals`, valid from 5 minutes before `now` (clock skew) for `lifetime` seconds,
+    /// with the default extensions.
+    pub fn new(key_id: impl Into<String>, principals: Vec<String>, now: u64, lifetime: u64) -> Self {
+        Self {
+            key_id: key_id.into(),
+            principals,
+            valid_after: now.saturating_sub(300),
+            valid_before: now.saturating_add(lifetime),
+            serial: 0,
+            force_command: None,
+            source_address: None,
+            permit_all: true,
+        }
+    }
+}
+
 /// A private key for user authentication, with an optional certificate. `Debug` shows the key type and
 /// public key fingerprint only.
 #[derive(Clone, PartialEq, Eq)]
@@ -66,6 +106,13 @@ impl UserKey {
     /// when it is encrypted.
     pub fn from_openssh(pem: &str, passphrase: Option<&str>) -> CryptoResult<Self> {
         let key = SshPrivateKey::from_pem_str(pem, passphrase.map(str::to_owned))
+            .map_err(|e| CryptoError::InvalidUserKey { reason: e.to_string() })?;
+        Self::from_picky(key)
+    }
+
+    /// A new random Ed25519 key, such as a one-session key to certify with [`Self::sign_user_certificate`].
+    pub fn generate_ed25519() -> CryptoResult<Self> {
+        let key = SshPrivateKey::generate_ed25519(None, None)
             .map_err(|e| CryptoError::InvalidUserKey { reason: e.to_string() })?;
         Self::from_picky(key)
     }
@@ -129,6 +176,80 @@ impl UserKey {
             valid_before: certificate.valid_before.0,
         });
         Ok(self)
+    }
+
+    /// Issues a user certificate for `subject`'s public key with this key as the CA, and returns it in
+    /// `-cert.pub` form, for [`Self::with_certificate`] on the subject or for `ssh -i`. An RSA CA signs with
+    /// `rsa-sha2-512`. Servers trust it through `TrustedUserCAKeys` (OpenSSH) or `trusted_user_ca_keys`.
+    /// NIST P-521 keys cannot be certified or certify.
+    pub fn sign_user_certificate(&self, subject: &UserKey, options: &UserCertificateOptions) -> CryptoResult<String> {
+        use picky::ssh::certificate::{
+            SshCertKeyType, SshCertificateBuilder, SshCriticalOption, SshCriticalOptionType, SshExtension,
+            SshExtensionType,
+        };
+
+        let invalid = |reason: String| CryptoError::InvalidUserKey { reason };
+        let cert_key_type = match subject.key_type {
+            SSH_ED25519 => SshCertKeyType::SshEd25519V01,
+            SSH_RSA => SshCertKeyType::SshRsaV01,
+            ECDSA_SHA2_NISTP256 => SshCertKeyType::EcdsaSha2Nistp256V01,
+            ECDSA_SHA2_NISTP384 => SshCertKeyType::EcdsaSha2Nistp384V01,
+            other => return Err(CryptoError::unsupported(format!("a certificate for a {other} key"))),
+        };
+        let signature_algo = match self.key_type {
+            SSH_ED25519 => SignatureAlgorithm::Ed25519,
+            SSH_RSA => SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA2_512),
+            ECDSA_SHA2_NISTP256 => SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256),
+            ECDSA_SHA2_NISTP384 => SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_384),
+            other => return Err(CryptoError::unsupported(format!("a {other} certificate authority"))),
+        };
+        let mut critical_options = Vec::new();
+        if let Some(command) = &options.force_command {
+            critical_options.push(SshCriticalOption {
+                option_type: SshCriticalOptionType::ForceCommand,
+                data: command.clone(),
+            });
+        }
+        if let Some(addresses) = &options.source_address {
+            critical_options.push(SshCriticalOption {
+                option_type: SshCriticalOptionType::SourceAddress,
+                data: addresses.clone(),
+            });
+        }
+        let extensions = if options.permit_all {
+            [
+                SshExtensionType::PermitX11Forwarding,
+                SshExtensionType::PermitAgentForwarding,
+                SshExtensionType::PermitPortForwarding,
+                SshExtensionType::PermitPty,
+                SshExtensionType::PermitUserPc,
+            ]
+            .into_iter()
+            .map(|extension| SshExtension::new(extension, String::new()))
+            .collect()
+        } else {
+            // Not empty, or picky adds the defaults: `no-touch-required` grants nothing to non-FIDO keys.
+            vec![SshExtension::new(SshExtensionType::NoTouchRequired, String::new())]
+        };
+        let builder = SshCertificateBuilder::init();
+        builder.cert_key_type(cert_key_type);
+        builder.key(subject.key.public_key().clone());
+        builder.serial(options.serial);
+        builder.cert_type(SshCertType::Client);
+        builder.key_id(options.key_id.clone());
+        builder.principals(options.principals.clone());
+        builder.valid_after(options.valid_after);
+        builder.valid_before(options.valid_before);
+        builder.critical_options(critical_options);
+        builder.extensions(extensions);
+        builder.signature_key(self.key.clone());
+        builder.signature_algo(signature_algo);
+        builder
+            .build()
+            .map_err(|e| invalid(e.to_string()))?
+            .to_string()
+            .map(|line| line.trim_end().to_owned())
+            .map_err(|e| invalid(e.to_string()))
     }
 
     /// The attached certificate, if any.

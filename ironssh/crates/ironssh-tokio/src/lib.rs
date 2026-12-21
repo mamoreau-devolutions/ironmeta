@@ -21,7 +21,7 @@ pub use error::{TokioError, TokioResult};
 pub use ironssh_connector::{
     AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostConfig, HostKey, HostKeyPolicy,
     KerberosSettings, KnownHostStatus, KnownHosts, MatchContext, NegotiatedAlgorithms, SshConfig, SshConfigWarning,
-    UserKey,
+    UserCertificateOptions, UserKey,
 };
 use std::net::SocketAddr;
 

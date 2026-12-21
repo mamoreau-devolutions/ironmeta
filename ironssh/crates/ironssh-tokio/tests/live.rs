@@ -250,6 +250,44 @@ async fn publickey_with_certificate() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("cert-ok"));
 }
 
+/// A certificate minted on the spot (as a proxy injecting credentials would): `IRONSSH_TEST_USER_CA` is an
+/// unencrypted OpenSSH private key of a CA the server trusts (`TrustedUserCAKeys`). The test makes a new key,
+/// certifies it for 5 minutes for the account of `RDP_USERNAME` (in its usual spellings), and logs in with it
+/// only. Skipped when unset.
+#[tokio::test]
+async fn publickey_with_a_minted_certificate() {
+    let Some((server, config)) = setup() else {
+        return;
+    };
+    let Some(path) = std::env::var_os("IRONSSH_TEST_USER_CA") else {
+        return;
+    };
+    let ca = UserKey::from_openssh(&std::fs::read_to_string(path).expect("CA file"), None).expect("CA key");
+    let username = config.credentials.username.clone();
+    let mut principals = vec![username.clone()];
+    if let Some((domain, account)) = username.split_once('\\') {
+        principals.extend([account.to_owned(), format!("{account}@{domain}")]);
+    }
+    principals.extend(principals.clone().iter().map(|p| p.to_lowercase()));
+    principals.dedup();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let options = ironssh_tokio::UserCertificateOptions::new("ironssh live test", principals, now, 300);
+    let key = UserKey::generate_ed25519().expect("key");
+    let line = ca.sign_user_certificate(&key, &options).expect("certificate");
+    let mut config = config.clone();
+    config.credentials.password = None;
+    config.auth_methods = vec![ironssh_tokio::AuthMethodKind::PublicKey];
+    config.credentials.private_keys = vec![key.clone()];
+    assert!(connect(&server, config.clone()).await.is_err());
+    config.credentials.private_keys = vec![key.with_certificate(&line).expect("certificate")];
+    let client = connect(&server, config).await.unwrap_or_else(|e| panic!("{e}"));
+    let output = client.exec("echo minted-ok").await.expect("exec");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("minted-ok"));
+}
+
 /// `gssapi-with-mic` with Kerberos. Needs `IRONSSH_TEST_KERBEROS_HOST` (the server's DNS name, for the
 /// `host/` service principal) and `IRONSSH_TEST_KERBEROS_REALM`; the KDC is `IRONSSH_TEST_KDC`
 /// (`tcp://host:88`), by default port 88 of the realm's name. The principal is the account of `RDP_USERNAME`

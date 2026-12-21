@@ -448,6 +448,40 @@ async fn credential_injection_matrix() {
     }
 }
 
+/// Injection by certificate: for each login the proxy makes a one-session key and certifies it for the target
+/// user with its CA, for a few minutes; the server trusts the CA and has no password or authorized key.
+#[tokio::test]
+async fn a_minted_certificate_upstream() {
+    let ca = ironssh_tokio::UserKey::generate_ed25519().expect("CA");
+    let ca_blob = ca.public_key_blob().to_vec();
+    let upstream = move || {
+        let mut server = common::server_config(&[]);
+        server.passwords.clear();
+        server.trusted_user_ca_keys = vec![ca_blob.clone()];
+        let session_key = ironssh_tokio::UserKey::generate_ed25519().ok()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        let options = ironssh_tokio::UserCertificateOptions::new("proxy session", vec!["user".to_owned()], now, 300);
+        let certificate = ca.sign_user_certificate(&session_key, &options).ok()?;
+        let mut config = Config::new(
+            Credentials::private_key("user", session_key.with_certificate(&certificate).ok()?),
+            HostKeyPolicy::AcceptAny,
+        );
+        config.auth_methods = vec![AuthMethodKind::PublicKey];
+        Some(Upstream::new(Box::new(common::spawn_server_with(server, None)), config))
+    };
+    let (client, log) = common::connect_through_proxy_to(alice("proxy-pass"), Box::new(upstream), None).await;
+    let client = client.expect("login with a minted certificate upstream");
+    let mut channel = client.open_session().await.expect("session");
+    channel.request_pty("vt100", 80, 24).await.expect("pty");
+    channel.exec("echo certified").await.expect("exec");
+    let output = channel.collect().await.expect("collect");
+    assert_eq!(output.stdout, b"certified\n");
+    assert_eq!(log.lock().expect("log").logins, [("alice".to_owned(), "password")]);
+}
+
 /// Live, Kerberos upstream: the proxy logs in to the lab's OpenSSH with `gssapi-with-mic` (through
 /// `IRONSSH_TEST_KDC_PROXY` when set, trusting only `IRONSSH_TEST_KDC_PROXY_CA`; otherwise the KDC at
 /// `IRONSSH_TEST_KDC`), while the client only knows the proxy's own password. Needs the variables of

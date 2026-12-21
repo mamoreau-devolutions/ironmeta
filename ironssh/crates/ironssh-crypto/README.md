@@ -38,8 +38,12 @@ SSH key exchange, host keys and key derivation. Implemented so far:
   `-nistp384` / `-nistp521` (also the test server's host keys). `UserKey::with_certificate` attaches an OpenSSH user certificate (a `-cert.pub`
   line, parsed by picky and checked to certify this key): the request then names the `*-cert-v01@openssh.com`
   algorithm and carries the certificate, while the signature keeps the plain algorithm.
+- Issuing user certificates: `UserKey::sign_user_certificate(subject, &UserCertificateOptions)` makes this key
+  a CA and certifies `subject` (key id, principals, validity, `force-command`, `source-address`, the default
+  `permit-*` extensions or none), returning the `-cert.pub` line; `UserKey::generate_ed25519` makes a
+  one-session key to certify. A proxy can inject a short-lived certificate instead of a stored target secret.
+  Accepted by Windows OpenSSH 9.5 (`TrustedUserCAKeys`).
 
-Planned: `mlkem768x25519-sha256`.
 
 Hashes, keys and signature checks come from [picky]. picky exposes no X25519 key agreement, cipher or MAC,
 so those come from the RustCrypto crates at the versions already in the tree (`x25519-dalek`, `aes-gcm`,
