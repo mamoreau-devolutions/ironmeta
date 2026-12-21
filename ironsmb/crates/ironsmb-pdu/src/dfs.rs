@@ -159,10 +159,13 @@ impl DfsReferralResponse {
         let path_consumed = src.read_u16()?;
         let count = usize::from(src.read_u16()?);
         let header_flags = ReferralHeaderFlags::from_bits_retain(src.read_u32()?);
-        let mut referrals = Vec::with_capacity(count);
+        // Each entry takes 8 bytes at least: the count, from the server, cannot reserve more than the reply holds.
+        let mut referrals = Vec::with_capacity(count.min(bytes.len() / 8));
+        // Expanded names may be shared by entries; all of them together are bounded by the size of the reply.
+        let mut names_budget = bytes.len() / 4;
         let mut entry = 8;
         for _ in 0..count {
-            let referral = decode_entry(bytes, entry)?;
+            let referral = decode_entry(bytes, entry, &mut names_budget)?;
             entry += referral.1;
             referrals.push(referral.0);
         }
@@ -187,7 +190,7 @@ impl DfsReferralResponse {
 }
 
 /// Decodes the entry at `entry`; returns it and its size.
-fn decode_entry(message: &[u8], entry: usize) -> DecodeResult<(DfsReferral, usize)> {
+fn decode_entry(message: &[u8], entry: usize, names_budget: &mut usize) -> DecodeResult<(DfsReferral, usize)> {
     const CTX: &str = "DfsReferral";
     let mut src = ReadCursor::new(
         message
@@ -235,6 +238,9 @@ fn decode_entry(message: &[u8], entry: usize) -> DecodeResult<(DfsReferral, usiz
                 let names = src.read_u16()?;
                 let mut offset = usize::from(src.read_u16()?);
                 for _ in 0..names {
+                    *names_budget = names_budget.checked_sub(1).ok_or_else(|| {
+                        DecodeError::invalid_field(CTX, "NumberOfExpandedNames", "more than the reply holds")
+                    })?;
                     let name = string(
                         u16::try_from(offset)
                             .map_err(|_| DecodeError::invalid_field(CTX, "ExpandedNameOffset", "out of range"))?,
@@ -251,6 +257,11 @@ fn decode_entry(message: &[u8], entry: usize) -> DecodeResult<(DfsReferral, usiz
         other => {
             return Err(DecodeError::unsupported(CTX, format!("referral version {other}")));
         }
+    }
+    // An entry's Size covers its fixed part at least: entries cannot overlap.
+    let fixed = message.len() - entry - src.remaining().len();
+    if size < fixed {
+        return Err(DecodeError::invalid_field(CTX, "Size", "smaller than the entry"));
     }
     Ok((referral, size))
 }
@@ -269,6 +280,28 @@ fn null_terminated(context: &'static str, bytes: &[u8]) -> DecodeResult<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn referral_entries_cannot_overlap() {
+        // Two V3 entries 8 bytes apart, though each reads 18: overlapping entries let a reply repeat its work.
+        let mut reply = vec![0u8; 64];
+        reply[2..4].copy_from_slice(&2u16.to_le_bytes());
+        for entry in [8usize, 16] {
+            reply[entry..entry + 2].copy_from_slice(&3u16.to_le_bytes());
+            reply[entry + 2..entry + 4].copy_from_slice(&8u16.to_le_bytes());
+        }
+        assert!(DfsReferralResponse::decode(&reply).is_err());
+        // Expanded names beyond what the reply can hold.
+        let mut names = vec![0u8; 64];
+        names[2..4].copy_from_slice(&1u16.to_le_bytes());
+        names[8..10].copy_from_slice(&3u16.to_le_bytes());
+        names[10..12].copy_from_slice(&40u16.to_le_bytes());
+        names[14..16].copy_from_slice(&ReferralEntryFlags::NAME_LIST_REFERRAL.bits().to_le_bytes());
+        names[20..22].copy_from_slice(&40u16.to_le_bytes());
+        names[22..24].copy_from_slice(&u16::MAX.to_le_bytes());
+        names[24..26].copy_from_slice(&40u16.to_le_bytes());
+        assert!(DfsReferralResponse::decode(&names).is_err());
+    }
 
     #[test]
     fn name_list_referrals_round_trip() {

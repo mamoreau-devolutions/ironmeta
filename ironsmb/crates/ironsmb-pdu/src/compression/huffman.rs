@@ -311,7 +311,8 @@ pub(crate) fn decompress(input: &[u8], expected: usize) -> DecodeResult<Vec<u8>>
                         len = (word(pos) | word(pos + 2) << 16) as usize;
                         pos += 4;
                     }
-                    if pos > input.len() || len < 15 {
+                    // No match is longer than the output (and `len + 3` cannot overflow a 32-bit usize).
+                    if pos > input.len() || len < 15 || len > expected {
                         return Err(err("invalid match length"));
                     }
                     len -= 15;

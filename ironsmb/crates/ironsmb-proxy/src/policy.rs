@@ -1,6 +1,7 @@
 //! A [`Filter`] from rules, as a gateway configures one.
 
-use ironsmb_pdu::fscc::{AccessMask, CreateDisposition, CreateOptions};
+use ironsmb_pdu::ReadCursor;
+use ironsmb_pdu::fscc::{AccessMask, CreateDisposition, CreateOptions, FileRenameInformation, InfoType};
 use ironsmb_pdu::{Command, RequestBody};
 
 use crate::filter::{Filter, OpaqueFrame, RequestInfo, Verdict, share_name};
@@ -99,6 +100,13 @@ impl Policy {
             return true;
         };
         let path = normalize(path);
+        // Servers that resolve `..` (Samba) would leave the prefix: no dot components at all under prefixes.
+        if path
+            .split('\\')
+            .any(|part| part.trim_end_matches(['.', ' ']).is_empty() && !part.is_empty())
+        {
+            return false;
+        }
         path.is_empty()
             || prefixes
                 .iter()
@@ -106,7 +114,9 @@ impl Policy {
     }
 
     fn decide(&self, request: &RequestInfo) -> Result<(), &'static str> {
-        if self.denied_commands.contains(&request.command) {
+        // CANCEL is never denied: it carries the MessageId of the request it cancels, and an error answered in its
+        // place would be taken for that request's response.
+        if self.denied_commands.contains(&request.command) && request.command != Command::Cancel {
             return Err("command denied");
         }
         let Some(body) = &request.body else {
@@ -150,6 +160,16 @@ impl Policy {
                 }
             }
             RequestBody::Write(_) | RequestBody::SetInfo(_) if self.read_only && !ipc => return Err("read-only"),
+            // A rename or a hard link names a second path, which must be allowed too.
+            RequestBody::SetInfo(set)
+                if set.info_type == InfoType::FILE && NAMING_CLASSES.contains(&set.file_info_class) =>
+            {
+                let target = FileRenameInformation::decode(&mut ReadCursor::new(&set.buffer))
+                    .map_err(|_| "rename or link not understood")?;
+                if !self.path_allowed(&target.file_name) {
+                    return Err("path not allowed");
+                }
+            }
             RequestBody::Ioctl(ioctl) => {
                 if let Some(codes) = &self.fsctls
                     && !codes.contains(&ioctl.ctl_code)
@@ -162,6 +182,10 @@ impl Policy {
         Ok(())
     }
 }
+
+/// `FileRenameInformation`, `FileLinkInformation` and their `Ex` forms ([MS-FSCC] 2.4.42.2, 2.4.27.2, 2.4.43,
+/// 2.4.28): the target name sits at the same place in all four.
+const NAMING_CLASSES: [u8; 4] = [10, 11, 65, 72];
 
 fn normalize(path: &str) -> String {
     path.replace('/', "\\").trim_matches('\\').to_ascii_lowercase()

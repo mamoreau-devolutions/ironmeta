@@ -321,7 +321,8 @@ impl Tree {
                 body.file_id,
                 self.session.session_id(),
                 self.inner.tree_id,
-                self.inner.encrypt,
+                // Break acknowledgments go encrypted when the share or the session asks for it.
+                self.is_encrypted(),
                 caching,
             );
             self.session.client().connection().register_open(&open);

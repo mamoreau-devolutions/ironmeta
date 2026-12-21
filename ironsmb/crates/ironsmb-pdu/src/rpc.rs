@@ -479,8 +479,12 @@ impl<'a> NdrReader<'a> {
         let _max = self.u32()?;
         let offset = self.u32()? as usize;
         let actual = self.u32()? as usize;
-        self.take(offset * 2)?;
-        let bytes = self.take(actual * 2)?;
+        let units = |n: usize| {
+            n.checked_mul(2)
+                .ok_or_else(|| DecodeError::invalid_field(Self::CTX, "string", "longer than the message"))
+        };
+        self.take(units(offset)?)?;
+        let bytes = self.take(units(actual)?)?;
         let s = from_utf16le(Self::CTX, bytes)?;
         Ok(s.trim_end_matches('\0').to_owned())
     }

@@ -678,14 +678,18 @@ impl FileNotifyInformation {
             if next == 0 {
                 break;
             }
-            if !next.is_multiple_of(4) || next < 12 {
+            // The next entry starts after this one's name: overlapping entries made decoding quadratic.
+            if !next.is_multiple_of(4) || next < 12 + len {
                 return Err(DecodeError::invalid_field(
                     Self::CTX,
                     "NextEntryOffset",
-                    "misaligned or too small",
+                    "misaligned or inside the entry",
                 ));
             }
-            offset += next;
+            offset = offset
+                .checked_add(next)
+                .filter(|&offset| offset <= buffer.len())
+                .ok_or_else(|| DecodeError::invalid_field(Self::CTX, "NextEntryOffset", "past the buffer"))?;
         }
         Ok(entries)
     }
@@ -754,6 +758,15 @@ impl DirectoryEntry {
             entries.push(Self::decode_one(class, &mut src)?);
             if next == 0 {
                 return Ok(entries);
+            }
+            // The next entry starts after this one, aligned: overlapping entries made decoding quadratic.
+            let consumed = rest.len() - src.remaining().len();
+            if next < consumed || !next.is_multiple_of(8) {
+                return Err(DecodeError::invalid_field(
+                    Self::CTX,
+                    "NextEntryOffset",
+                    "inside the entry or misaligned",
+                ));
             }
             pos = pos
                 .checked_add(next)
@@ -900,6 +913,24 @@ pub mod fsctl {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn listing_entries_cannot_overlap() {
+        // Entries 16 bytes apart (12 for notifications), each naming half the buffer: decoding was quadratic.
+        let mut names = vec![0u8; 64 * 1024];
+        for entry in names.as_chunks_mut::<16>().0 {
+            entry[0..4].copy_from_slice(&16u32.to_le_bytes());
+            entry[8..12].copy_from_slice(&(32 * 1024u32).to_le_bytes());
+        }
+        assert!(DirectoryEntry::decode_list(FileInformationClass::NAMES, &names).is_err());
+
+        let mut notify = vec![0u8; 64 * 1024 + 8];
+        for entry in notify.as_chunks_mut::<12>().0 {
+            entry[0..4].copy_from_slice(&12u32.to_le_bytes());
+            entry[8..12].copy_from_slice(&(32 * 1024u32).to_le_bytes());
+        }
+        assert!(FileNotifyInformation::decode_list(&notify).is_err());
+    }
+
     use super::*;
 
     #[test]

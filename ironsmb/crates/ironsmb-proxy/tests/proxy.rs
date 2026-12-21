@@ -567,3 +567,74 @@ async fn live_relay_and_termination() {
         .await
         .unwrap();
 }
+
+/// Under path prefixes, a rename or a hard link may not name a path outside them, and no path may climb with
+/// `..` (servers like Samba resolve it): the proxy refuses both itself.
+#[tokio::test]
+async fn path_prefixes_hold_for_renames_and_dot_dot() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_share("data").allow_path_prefix("docs");
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let session = open_session(proxy, patient(ClientConfig::default()), PROXY_USER, PROXY_PASSWORD)
+        .await
+        .unwrap();
+    let tree = session.tree_connect("data").await.unwrap();
+
+    let error = tree.rename(r"docs\real.txt", "secret.txt", true).await.unwrap_err();
+    assert_eq!(status(&error), Some(NtStatus::ACCESS_DENIED), "{error}");
+    assert_eq!(
+        std::fs::read(backend.data.path().join("secret.txt")).unwrap(),
+        b"secret"
+    );
+    tree.rename(r"docs\real.txt", r"docs\renamed.txt", false).await.unwrap();
+
+    // Our client refuses `..` itself; another client's CREATE reaches the policy.
+    let mut policy = Policy::new().allow_share("data").allow_path_prefix("docs");
+    for (name, allowed) in [
+        (r"docs\..\secret.txt", false),
+        (r"docs\...\secret.txt", false),
+        (r"docs\.. \secret.txt", false),
+        (r"docs\..a\b.txt", true),
+    ] {
+        let request = RequestInfo {
+            command: ironsmb_tokio::pdu::Command::Create,
+            message_id: 1,
+            session_id: 1,
+            tree_id: 1,
+            share: Some(r"\\server\data".to_owned()),
+            path: Some(name.to_owned()),
+            file_id: None,
+            visibility: Visibility::Clear,
+            body: Some(RequestBody::Create(ironsmb_tokio::pdu::CreateRequest {
+                name: name.to_owned(),
+                ..Default::default()
+            })),
+        };
+        assert_eq!(policy.on_request(&request) == Verdict::Allow, allowed, "{name}");
+    }
+    session.logoff().await.unwrap();
+    drop(tree);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// `deny_command` never applies to CANCEL: a CANCEL carries the MessageId of the request it cancels, so an error
+/// answered in its place would be taken for that request's response.
+#[test]
+fn cancel_is_never_denied() {
+    let mut policy = Policy::new()
+        .allow_any_share()
+        .deny_command(ironsmb_tokio::pdu::Command::Cancel);
+    let request = RequestInfo {
+        command: ironsmb_tokio::pdu::Command::Cancel,
+        message_id: 7,
+        session_id: 1,
+        tree_id: 1,
+        share: None,
+        path: None,
+        file_id: None,
+        visibility: Visibility::Clear,
+        body: Some(RequestBody::Cancel),
+    };
+    assert_eq!(policy.on_request(&request), Verdict::Allow);
+}

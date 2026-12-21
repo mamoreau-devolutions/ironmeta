@@ -298,16 +298,19 @@ fn encode_contexts(contexts: &[NegotiateContext], dst: &mut WriteBuf) -> EncodeR
 }
 
 fn decode_contexts(message: &[u8], offset: usize, count: usize) -> DecodeResult<Vec<NegotiateContext>> {
-    let mut contexts = Vec::with_capacity(count);
+    // Each context takes 8 bytes at least; the offset comes from the peer (checked: usize is 32 bits on wasm).
+    let mut contexts = Vec::with_capacity(count.min(message.len() / 8));
+    let past = || DecodeError::invalid_field("NegotiateContext", "offset", "past the end of the message");
     let mut pos = offset;
     for _ in 0..count {
-        pos = align_up(pos, 8);
+        pos = pos.checked_next_multiple_of(8).ok_or_else(past)?;
         let header = slice_at("NegotiateContext", message, pos, 8)?;
         let context_type = u16::from_le_bytes([header[0], header[1]]);
         let len = usize::from(u16::from_le_bytes([header[2], header[3]]));
-        let data = slice_at("NegotiateContext", message, pos + 8, len)?;
+        let data_at = pos.checked_add(8).ok_or_else(past)?;
+        let data = slice_at("NegotiateContext", message, data_at, len)?;
         contexts.push(NegotiateContext::decode_data(context_type, data)?);
-        pos += 8 + len;
+        pos = data_at + len;
     }
     Ok(contexts)
 }

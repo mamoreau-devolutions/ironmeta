@@ -221,3 +221,15 @@ async fn request_timeout_cancels_a_blocked_lock() {
         "the timed-out lock was cancelled"
     );
 }
+
+/// [MS-FSA] 2.1.5.7: a range whose last byte would be past 2^64 - 1 is refused; one ending exactly there is not.
+#[tokio::test]
+async fn ranges_past_the_end_of_the_file_space_are_invalid() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let file = open_rw(&tree, "range.bin").await;
+    let error = file.try_lock(u64::MAX - 1, 10, true).await.expect_err("past 2^64");
+    assert_eq!(status_of(&error), Some(NtStatus::INVALID_LOCK_RANGE), "{error}");
+    assert!(file.try_lock(u64::MAX - 9, 10, true).await.expect("up to 2^64 - 1"));
+    file.unlock(u64::MAX - 9, 10).await.expect("unlock");
+}

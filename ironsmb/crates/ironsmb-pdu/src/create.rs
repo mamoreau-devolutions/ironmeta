@@ -112,7 +112,15 @@ impl CreateContext {
         let mut contexts = Vec::new();
         let mut pos = 0usize;
         while pos < buffer.len() {
-            let entry = &buffer[pos..];
+            let rest = &buffer[pos..];
+            let next = ReadCursor::new(rest).read_u32()? as usize;
+            // An entry ends where the next begins: entries cannot overlap (which would make decoding quadratic).
+            let entry = match next {
+                0 => rest,
+                _ => rest
+                    .get(..next)
+                    .ok_or_else(|| DecodeError::invalid_field(CTX, "Next", "past the end of the contexts"))?,
+            };
             let mut src = ReadCursor::new(entry);
             let next = src.read_u32()? as usize;
             let name_offset = usize::from(src.read_u16()?);
@@ -126,8 +134,12 @@ impl CreateContext {
             if next == 0 {
                 break;
             }
-            if next < 16 {
-                return Err(DecodeError::invalid_field(CTX, "Next", "offset smaller than a context"));
+            if next < 16 || !next.is_multiple_of(8) {
+                return Err(DecodeError::invalid_field(
+                    CTX,
+                    "Next",
+                    "not an aligned offset past this context",
+                ));
             }
             pos += next;
         }
@@ -425,6 +437,25 @@ impl FlushRequest {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn create_contexts_cannot_overlap() {
+        // Entries 16 bytes apart, each claiming data over half the buffer: one copy per entry made decoding
+        // quadratic. Each entry now ends where the next begins.
+        let mut buffer = vec![0u8; 64 * 1024];
+        for entry in buffer.as_chunks_mut::<16>().0 {
+            entry[0..4].copy_from_slice(&16u32.to_le_bytes());
+            entry[10..12].copy_from_slice(&16u16.to_le_bytes());
+            entry[12..16].copy_from_slice(&(32 * 1024u32).to_le_bytes());
+        }
+        assert!(CreateContext::decode_list(&buffer).is_err());
+        // A Next past the end of the list, or misaligned, is an error rather than the end of the list.
+        let mut far = vec![0u8; 24];
+        far[0..4].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        assert!(CreateContext::decode_list(&far).is_err());
+        far[0..4].copy_from_slice(&20u32.to_le_bytes());
+        assert!(CreateContext::decode_list(&far).is_err());
+    }
+
     use super::*;
     use crate::{Command, Header, HeaderFlags, Message, RequestBody, ResponseBody};
 

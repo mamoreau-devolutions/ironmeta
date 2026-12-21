@@ -36,6 +36,36 @@ fn lease_state(file: &File) -> LeaseState {
     }
 }
 
+/// The server encrypts the session (not the share): the client's break acknowledgment goes encrypted too, else the
+/// server refuses it and the other open waits for the break to time out.
+#[tokio::test]
+async fn break_acknowledgments_follow_session_encryption() {
+    let fixture = Fixture::with_config(|config| ironsmb_server::ServerConfig {
+        encrypt_sessions: true,
+        ..config
+    })
+    .await;
+    let (holder_client, holder) = connect(&fixture, ClientConfig::default()).await;
+    let (_, other) = connect(&fixture, ClientConfig::default()).await;
+    assert!(holder.is_encrypted());
+    holder.write_file("leased.txt", b"cached").await.expect("write");
+    let mut breaks = holder_client.breaks();
+    let cached = holder
+        .open("leased.txt", &rw().lease(LeaseState::RWH))
+        .await
+        .expect("open with a lease");
+    let started = Instant::now();
+    let reader = other.open("leased.txt", &rw()).await.expect("second open");
+    assert!(
+        started.elapsed() < crate::common::ACKNOWLEDGED,
+        "acknowledged, not timed out: {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(next_break(&mut breaks).await, Break::Lease { .. }));
+    reader.close().await.expect("close");
+    cached.close().await.expect("close");
+}
+
 #[tokio::test]
 async fn lease_breaks_between_connections() {
     let dialects = [
@@ -323,4 +353,32 @@ async fn no_directory_leases_without_support() {
     tree.create_directory("plain").await.expect("mkdir");
     let directory = tree.open("plain", &options).await.expect("open");
     assert_eq!(directory.caching(), Caching::None);
+}
+
+/// Opening with OVERWRITE_IF truncates the file: what others cached for reading is stale, so their read leases
+/// break ([MS-FSA] 2.1.5.1.2.1), but not the lease of the client that overwrites.
+#[tokio::test]
+async fn overwriting_opens_break_read_caching() {
+    let fixture = Fixture::start().await;
+    let (holder_client, holder) = connect(&fixture, ClientConfig::default()).await;
+    let (_, other) = connect(&fixture, ClientConfig::default()).await;
+    holder.write_file("cached.txt", b"cached").await.expect("write");
+    let mut breaks = holder_client.breaks();
+    let cached = holder
+        .open("cached.txt", &rw().lease(LeaseState::READ))
+        .await
+        .expect("open with a lease");
+    assert_eq!(lease_state(&cached), LeaseState::READ);
+
+    let truncated = other
+        .open("cached.txt", &rw().truncate(true))
+        .await
+        .expect("overwriting open");
+    let Break::Lease { current, new, .. } = next_break(&mut breaks).await else {
+        panic!("lease break expected");
+    };
+    assert_eq!((current, new), (LeaseState::READ, LeaseState::empty()));
+    assert_eq!(lease_state(&cached), LeaseState::empty());
+    truncated.close().await.expect("close");
+    cached.close().await.expect("close");
 }

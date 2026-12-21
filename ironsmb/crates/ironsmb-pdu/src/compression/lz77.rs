@@ -144,6 +144,10 @@ pub(crate) fn decompress(input: &[u8], expected: usize) -> DecodeResult<Vec<u8>>
                         length = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
                         pos += 4;
                     }
+                    // No match is longer than the output (and `length + 3` cannot overflow a 32-bit usize).
+                    if length > expected {
+                        return Err(err("match longer than the output"));
+                    }
                     if length < 15 + 7 {
                         return Err(err("invalid match length"));
                     }

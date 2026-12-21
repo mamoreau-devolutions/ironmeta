@@ -19,6 +19,9 @@ use crate::tree::Tree;
 use crate::{Error, Result};
 
 /// Concurrent requests used by [`File::read_to_end`] and [`File::write_all_at`].
+/// The most `read_to_end` reserves up front.
+const PREALLOCATED: usize = 64 << 20;
+
 const PIPELINE_DEPTH: usize = 4;
 /// Output buffer of QUERY_DIRECTORY requests.
 const DIRECTORY_BUFFER: u32 = 65536;
@@ -111,7 +114,9 @@ impl File {
     pub async fn read_to_end_from(&self, mut offset: u64) -> Result<Vec<u8>> {
         let chunk = u64::from(self.tree.session().client().limits().max_read);
         let size = self.metadata().await?.end_of_file;
-        let mut out = Vec::with_capacity(usize::try_from(size.saturating_sub(offset)).unwrap_or(0));
+        // The size comes from the server: reserve what is likely, let the vector grow beyond.
+        let mut out =
+            Vec::with_capacity(usize::try_from(size.saturating_sub(offset)).map_or(0, |n| n.min(PREALLOCATED)));
         while offset < size {
             let starts: Vec<u64> = (0..PIPELINE_DEPTH as u64)
                 .map(|i| offset + i * chunk)

@@ -760,14 +760,14 @@ impl Connection {
         // Oplocks and leases of other opens break before this open goes ahead ([MS-SMB2] 3.3.5.9).
         let requested = self.requested_caching(request);
         let client_guid = self.negotiated()?.client_guid;
+        let requester = Requester {
+            client_guid,
+            lease_key: match requested {
+                Requested::Lease(lease) => Some(lease.key),
+                _ => None,
+            },
+        };
         if existing.as_ref().is_some_and(fs::Metadata::is_file) {
-            let requester = Requester {
-                client_guid,
-                lease_key: match requested {
-                    Requested::Lease(lease) => Some(lease.key),
-                    _ => None,
-                },
-            };
             let wait = self
                 .oplocks
                 .break_for_open(&path, requester, self.config.oplock_break_timeout);
@@ -800,6 +800,9 @@ impl Connection {
                         .truncate(true)
                         .open(&path)
                         .map_err(|e| status_from_io(&e))?;
+                    // The content others cached for reading is gone.
+                    self.oplocks.break_for_overwrite(&path, requester);
+                    self.close_lost_durable(&path);
                     if disposition == CreateDisposition::SUPERSEDE {
                         CreateAction::SUPERSEDED
                     } else {
@@ -1569,6 +1572,10 @@ impl Connection {
                 || (request.locks.len() > 1 && !element.flags.contains(LockFlags::FAIL_IMMEDIATELY))
             {
                 return Err(NtStatus::INVALID_PARAMETER.into());
+            }
+            // [MS-FSA] 2.1.5.7: a range whose last byte is past 2^64 - 1.
+            if element.length != 0 && element.offset.checked_add(element.length - 1).is_none() {
+                return Err(NtStatus::INVALID_LOCK_RANGE.into());
             }
             ranges.push(Range {
                 offset: element.offset,

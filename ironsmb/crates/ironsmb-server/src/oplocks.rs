@@ -356,22 +356,32 @@ impl OplockTable {
     /// Breaks the level II oplocks and the read caching of the other opens of `path`, before `writer` changes
     /// the file. Nothing waits for these breaks.
     pub(crate) fn break_for_write(&self, path: &Path, writer: Owner) {
+        let writer_lease = self.lock_files().get(path).and_then(|entry| {
+            let open = entry.opens.iter().find(|o| o.info.owner == writer)?;
+            match open.caching {
+                OpenCaching::Lease(key) => Some((open.info.client_guid, key)),
+                _ => None,
+            }
+        });
+        self.break_reads(path, Some(writer), writer_lease);
+    }
+
+    /// Like [`OplockTable::break_for_write`], for a CREATE about to truncate the file: `requester` has no open yet,
+    /// only the lease it asks for.
+    pub(crate) fn break_for_overwrite(&self, path: &Path, requester: Requester) {
+        let lease = requester.lease_key.map(|key| (requester.client_guid, key));
+        self.break_reads(path, None, lease);
+    }
+
+    fn break_reads(&self, path: &Path, writer: Option<Owner>, writer_lease: Option<([u8; 16], LeaseKey)>) {
         let mut notices = Vec::new();
         {
             let mut files = self.lock_files();
             let Some(entry) = files.get_mut(path) else {
                 return;
             };
-            let writer_lease = entry
-                .opens
-                .iter()
-                .find(|o| o.info.owner == writer)
-                .and_then(|o| match o.caching {
-                    OpenCaching::Lease(key) => Some((o.info.client_guid, key)),
-                    _ => None,
-                });
             for open in &mut entry.opens {
-                if open.info.owner == writer {
+                if Some(open.info.owner) == writer {
                     continue;
                 }
                 if let OpenCaching::Oplock {
