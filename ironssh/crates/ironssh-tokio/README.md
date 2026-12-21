@@ -65,7 +65,10 @@ delegate mode) and the proxy logs in to the real server with the connection and 
 `ProxyFilter::authenticate` returns (credential injection). Channel opens of any type in both directions,
 channel requests with their replies, global requests (`tcpip-forward`) with the forwarded channels that
 follow, data, EOF, close, `exit-status` and `exit-signal` are carried across; the filter can refuse opens
-and requests, and sees every byte each way (`ProxyFilter::data`: session recording). On a channel running the `sftp`
+and requests, and sees every byte each way (`ProxyFilter::data`, with the server's standard error told apart) and how
+commands end (`channel_exit`). `proxy::AsciicastRecorder` turns what the filter sees of a session channel
+into an asciicast v2 recording (terminal size and type from `pty-req`, resizes, output; input only when
+asked, as it holds passwords typed at prompts). On a channel running the `sftp`
 subsystem, each SFTP request goes to `ProxyFilter::sftp_request` (a refused one is answered
 `SSH_FX_PERMISSION_DENIED` by the proxy and never reaches the server) and each response to `sftp_response`;
 a client SFTP stream that does not parse closes the channel. `sftp_mock`'s `through_the_proxy` checks it. Data

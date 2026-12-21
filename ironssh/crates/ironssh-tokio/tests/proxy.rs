@@ -241,6 +241,18 @@ async fn interactive_shell_through_the_proxy() {
     channel.signal("INT").await.expect("signal");
     let output = channel.collect().await.expect("collect");
     assert_eq!(output.exit_status, Some(130));
+    // The proxy finishes a recording once both sides closed the channel, just after the client saw it close.
+    let recordings = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let recordings = log.lock().expect("log").recordings.clone();
+            if recordings.len() == 2 {
+                return recordings;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("two recordings");
     let log = log.lock().expect("log");
     for request in ["Env", "Pty", "Shell", "WindowChange", "Signal"] {
         assert!(
@@ -249,6 +261,31 @@ async fn interactive_shell_through_the_proxy() {
             log.requests
         );
     }
+    assert_eq!(log.exits, ["Status(2)", "Status(130)"]);
+
+    // asciicast v2: the terminal from pty-req, the resize, and the output (input is not recorded).
+    let first: Vec<&str> = recordings[0].lines().collect();
+    assert!(
+        first[0].starts_with(r#"{"version":2,"width":100,"height":30,"#),
+        "{}",
+        first[0]
+    );
+    assert!(first[0].ends_with(r#""env":{"TERM":"vt100"}}"#), "{}", first[0]);
+    assert!(
+        first.iter().any(|line| line.ends_with(r#","r","120x40"]"#)),
+        "{first:?}"
+    );
+    let output: String = first
+        .iter()
+        .skip(1)
+        .filter_map(|line| {
+            line.split_once(r#","o",""#)
+                .map(|(_, text)| text.trim_end_matches("\"]"))
+        })
+        .collect();
+    assert_eq!(output, r"$ salut\n$ vt100 120x40\n$ ", "{first:?}");
+    assert!(!recordings[0].contains("env GREETING"));
+    assert!(recordings[1].contains(r#""o","$ ""#), "{}", recordings[1]);
 }
 
 /// A server that stops reading a channel holds the client back through the proxy, instead of the proxy

@@ -13,7 +13,9 @@
 //!   [`ProxyFilter::channel_request`]; `exit-status` and `exit-signal` come back;
 //! - global requests (`tcpip-forward`, `cancel-tcpip-forward`, ...) with their replies, and the forwarded
 //!   channels that follow, [`ProxyFilter::global_request`];
-//! - data, EOF and close; [`ProxyFilter::data`] sees every byte each way (session recording);
+//! - data, EOF and close; [`ProxyFilter::data`] sees every byte each way, the server's standard error apart,
+//!   and [`ProxyFilter::channel_exit`] how commands end: session recording, with [`AsciicastRecorder`] for
+//!   terminal sessions;
 //! - SFTP: on a channel where the `sftp` subsystem was let through, each request goes to
 //!   [`ProxyFilter::sftp_request`] (a refused one gets `SSH_FX_PERMISSION_DENIED` from the proxy) and each
 //!   response to [`ProxyFilter::sftp_response`]; a client stream that does not parse closes the channel.
@@ -35,6 +37,10 @@ use ironssh_sftp::{PacketReader, Request, Response, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::{TokioError, TokioResult};
+
+mod asciicast;
+
+pub use asciicast::AsciicastRecorder;
 
 /// Data queued towards one side above which the other side's data is no longer credited.
 const MAX_QUEUED: usize = 1 << 20;
@@ -69,6 +75,26 @@ pub enum Direction {
     ToClient,
 }
 
+/// Which stream of a channel data is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataStream {
+    /// Channel data (standard input or output).
+    Data,
+    /// Extended data: the server's standard error.
+    Stderr,
+}
+
+/// How the command of a channel ended, as the server reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelExit {
+    Status(u32),
+    Signal {
+        signal: String,
+        core_dumped: bool,
+        message: String,
+    },
+}
+
 /// The proxy's policy and observer. Channel numbers given to it are the client side's, stable for the
 /// connection. Every method but [`authenticate`](Self::authenticate) has a permissive default.
 pub trait ProxyFilter: Send {
@@ -101,9 +127,14 @@ pub trait ProxyFilter: Send {
         true
     }
 
-    /// Data on a channel, before it is passed on (standard error from the server included).
-    fn data(&mut self, channel: ChannelId, direction: Direction, data: &[u8]) {
-        let _ = (channel, direction, data);
+    /// Data on a channel, before it is passed on; `stream` tells the server's standard error apart.
+    fn data(&mut self, channel: ChannelId, direction: Direction, stream: DataStream, data: &[u8]) {
+        let _ = (channel, direction, stream, data);
+    }
+
+    /// The server's `exit-status` or `exit-signal` on a channel, before it is passed on.
+    fn channel_exit(&mut self, channel: ChannelId, exit: &ChannelExit) {
+        let _ = (channel, exit);
     }
 
     /// An SFTP request from the client, on a channel where the `sftp` subsystem was let through. `false`
@@ -357,7 +388,7 @@ impl<F: ProxyFilter> Relay<F> {
                     link.owed_down += data.len();
                 }
                 if let Some(up) = self.link_by_down(channel).map(|link| link.up) {
-                    self.filter.data(channel, Direction::ToServer, &data);
+                    self.filter.data(channel, Direction::ToServer, DataStream::Data, &data);
                     match self.inspect_sftp_requests(channel, &data)? {
                         SftpVerdict::Forward(data) if !data.is_empty() => lenient(self.up()?.send_data(up, &data))?,
                         SftpVerdict::Forward(_) => {}
@@ -474,6 +505,7 @@ impl<F: ProxyFilter> Relay<F> {
             }
             Event::ExitStatus { channel, status } => {
                 if let Some(down) = self.link_by_up(channel).map(|link| link.down) {
+                    self.filter.channel_exit(down, &ChannelExit::Status(status));
                     lenient(self.server.exit_status(down, status))?;
                 }
             }
@@ -484,6 +516,14 @@ impl<F: ProxyFilter> Relay<F> {
                 message,
             } => {
                 if let Some(down) = self.link_by_up(channel).map(|link| link.down) {
+                    self.filter.channel_exit(
+                        down,
+                        &ChannelExit::Signal {
+                            signal: signal.clone(),
+                            core_dumped,
+                            message: message.clone(),
+                        },
+                    );
                     let request = ChannelRequestKind::ExitSignal {
                         signal_name: signal,
                         core_dumped,
@@ -546,7 +586,8 @@ impl<F: ProxyFilter> Relay<F> {
         };
         link.owed += data.len();
         let down = link.down;
-        self.filter.data(down, Direction::ToClient, data);
+        let stream = if stderr { DataStream::Stderr } else { DataStream::Data };
+        self.filter.data(down, Direction::ToClient, stream, data);
         self.inspect_sftp_responses(down, data);
         if stderr {
             lenient(self.server.send_stderr(down, data))

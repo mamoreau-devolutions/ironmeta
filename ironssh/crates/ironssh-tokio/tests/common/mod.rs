@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use ironssh_connector::{AuthAttempt, ChannelId, ServerConfig, ServerConnector, ServerEvent};
 use ironssh_pdu::{ChannelRequestKind, ChannelType, GlobalRequestKind};
-use ironssh_tokio::proxy::{Direction, ProxyFilter, Upstream, relay};
+use ironssh_tokio::proxy::{AsciicastRecorder, ChannelExit, DataStream, Direction, ProxyFilter, Upstream, relay};
 use ironssh_tokio::{AuthMethodKind, Client, Config, Credentials, HostKeyPolicy, UserKey};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, WriteHalf};
 use tokio::sync::mpsc;
@@ -84,6 +84,10 @@ pub(crate) struct ProxyLog {
     pub(crate) sftp: Vec<String>,
     pub(crate) sftp_refused: Vec<String>,
     pub(crate) sftp_responses: usize,
+    /// Exits the server reported (`Status(0)`, ...).
+    pub(crate) exits: Vec<String>,
+    /// An asciicast recording of each session channel, when it closed.
+    pub(crate) recordings: Vec<String>,
 }
 
 /// The test proxy's policy: `alice` / `proxy-pass` (or `alice` with `alice_key`) logs in, and the proxy logs
@@ -94,6 +98,8 @@ pub(crate) struct TestFilter {
     pub(crate) alice_key: Option<Vec<u8>>,
     /// Makes the upstream connection: the test server, or a real one.
     pub(crate) upstream: Box<dyn Fn() -> Option<Upstream> + Send>,
+    /// Session channels being recorded.
+    pub(crate) recorders: HashMap<ChannelId, AsciicastRecorder<Vec<u8>>>,
 }
 
 impl TestFilter {
@@ -127,17 +133,23 @@ impl ProxyFilter for TestFilter {
         allowed
     }
 
-    fn channel_opened(&mut self, _channel: ChannelId, channel_type: &ChannelType) {
+    fn channel_opened(&mut self, channel: ChannelId, channel_type: &ChannelType) {
+        if *channel_type == ChannelType::Session {
+            self.recorders.insert(channel, AsciicastRecorder::new(Vec::new()));
+        }
         self.log().opened.push(format!("{channel_type:?}"));
     }
 
-    fn channel_request(&mut self, _channel: ChannelId, request: &ChannelRequestKind) -> bool {
+    fn channel_request(&mut self, channel: ChannelId, request: &ChannelRequestKind) -> bool {
         let allowed = match request {
             ChannelRequestKind::Exec { command } => command != "forbidden",
             ChannelRequestKind::Subsystem { name } => name != "nope",
             _ => true,
         };
         let entry = format!("{request:?}");
+        if allowed && let Some(recorder) = self.recorders.get_mut(&channel) {
+            recorder.request(request).expect("record");
+        }
         if allowed {
             self.log().requests.push(entry);
         } else {
@@ -154,7 +166,10 @@ impl ProxyFilter for TestFilter {
         allowed
     }
 
-    fn data(&mut self, _channel: ChannelId, direction: Direction, data: &[u8]) {
+    fn data(&mut self, channel: ChannelId, direction: Direction, stream: DataStream, data: &[u8]) {
+        if let Some(recorder) = self.recorders.get_mut(&channel) {
+            recorder.data(direction, stream, data).expect("record");
+        }
         let mut log = self.log();
         match direction {
             Direction::ToServer => log.to_server += data.len(),
@@ -182,8 +197,20 @@ impl ProxyFilter for TestFilter {
         self.log().sftp_responses += 1;
     }
 
-    fn channel_closed(&mut self, _channel: ChannelId) {
-        self.log().closed += 1;
+    fn channel_exit(&mut self, _channel: ChannelId, exit: &ChannelExit) {
+        self.log().exits.push(format!("{exit:?}"));
+    }
+
+    fn channel_closed(&mut self, channel: ChannelId) {
+        let recording = self
+            .recorders
+            .remove(&channel)
+            .map(|recorder| recorder.finish().expect("record"));
+        let mut log = self.log();
+        log.closed += 1;
+        if let Some(recording) = recording {
+            log.recordings.push(String::from_utf8(recording).expect("UTF-8"));
+        }
     }
 }
 
@@ -228,6 +255,7 @@ pub(crate) async fn connect_through_proxy_to(
         log: std::sync::Arc::clone(&log),
         alice_key,
         upstream,
+        recorders: HashMap::new(),
     };
     let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
     // The proxy's own host key; the client's policy accepts any.
