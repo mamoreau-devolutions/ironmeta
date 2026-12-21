@@ -1,6 +1,6 @@
 //! A sans-I/O SSH server, for testing clients in-process: `curve25519-sha256` with an Ed25519 host key (strict
-//! key exchange included), rekeying either way, `password` and `publickey` authentication against fixed
-//! credentials, session channels whose `exec` and `subsystem` requests the application answers, and
+//! key exchange included), rekeying either way, `password`, `publickey`, `keyboard-interactive` and
+//! `gssapi-with-mic` (Kerberos, with a service key) authentication against fixed credentials, session channels whose `exec` and `subsystem` requests the application answers, and
 //! `direct-tcpip` channels to the targets it allows, and `tcpip-forward` with channels the application opens
 //! back (`open_forwarded`), and agent forwarding with agent channels it opens back (`open_agent`).
 //!
@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use ironssh_crypto::{Curve25519, HostKey, PacketOpener, PacketSealer, SessionKeys, Transcript, UserKey};
 use ironssh_pdu::kex::{KEX_STRICT_C, KEX_STRICT_S};
 use ironssh_pdu::transport::{SERVICE_CONNECTION, SERVICE_USERAUTH};
+use ironssh_pdu::userauth::KRB5_MECHANISM_OID;
 use ironssh_pdu::{
     AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelExtendedData, ChannelFailure, ChannelOpen,
     ChannelOpenConfirmation, ChannelOpenFailure, ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind,
@@ -19,10 +20,14 @@ use ironssh_pdu::{
     KexInit, Message, NameList, Prompt, RequestSuccess, ServiceAccept, UserauthFailure, UserauthInfoRequest,
     UserauthInfoResponse, UserauthPkOk, VersionLine, encode_vec, read_version_line,
 };
+use ironssh_pdu::{RawMessage, UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken, gssapi_mic_data, msg};
 
 use crate::negotiate::{NegotiatedAlgorithms, negotiate};
 use crate::packet::PacketLayer;
-use crate::{AUTH_AGENT_CHANNEL, AUTH_AGENT_REQUEST, Algorithms, ChannelId, ConnectorError, ConnectorResult};
+use crate::{
+    AUTH_AGENT_CHANNEL, AUTH_AGENT_REQUEST, Algorithms, ChannelId, ConnectorError, ConnectorResult, KerberosAcceptor,
+    KerberosAcceptorSettings,
+};
 
 const KEX_METHOD: &str = "curve25519-sha256";
 const HOST_KEY_ALGORITHM: &str = "ssh-ed25519";
@@ -44,12 +49,17 @@ pub struct ServerConfig {
     /// default, leaves the method out. Outside delegate mode a login succeeds when a hidden answer is the
     /// user's password from [`Self::passwords`].
     pub keyboard_interactive: Vec<(String, bool)>,
-    /// The login methods offered, in the order listed to the client (`publickey`, `password`,
-    /// `keyboard-interactive`; the last only with prompts). A request for any other is refused without
+    /// The login methods offered, in the order listed to the client (`gssapi-with-mic`, `publickey`,
+    /// `password`, `keyboard-interactive`; the first only with [`Self::kerberos`], the last only with prompts). A request for any other is refused without
     /// reaching the credentials or, in delegate mode, the application.
     pub auth_methods: Vec<String>,
     /// Accepted user names and public key blobs (plain keys).
     pub authorized_keys: Vec<(String, Vec<u8>)>,
+    /// `gssapi-with-mic` with Kerberos: the service key tickets are checked with.
+    pub kerberos: Option<KerberosAcceptorSettings>,
+    /// Outside delegate mode, the user names and the Kerberos principals (`user@REALM`, compared without regard
+    /// to case) that may log in as them.
+    pub kerberos_principals: Vec<(String, String)>,
     /// `host:port` targets `direct-tcpip` channels may open (others fail with `CONNECT_FAILED`); the
     /// application serves accepted ones from [`ServerEvent::DirectTcpip`].
     pub direct_tcpip_targets: Vec<(String, u32)>,
@@ -78,12 +88,14 @@ impl ServerConfig {
             host_key,
             passwords: Vec::new(),
             authorized_keys: Vec::new(),
+            kerberos: None,
+            kerberos_principals: Vec::new(),
             direct_tcpip_targets: Vec::new(),
             allow_tcpip_forward: false,
             allow_agent_forwarding: false,
             delegate: false,
             keyboard_interactive: Vec::new(),
-            auth_methods: ["publickey", "password", "keyboard-interactive"]
+            auth_methods: ["gssapi-with-mic", "publickey", "password", "keyboard-interactive"]
                 .map(str::to_owned)
                 .to_vec(),
             auto_window_adjust: true,
@@ -105,6 +117,10 @@ pub enum AuthAttempt {
     },
     /// The answers to [`ServerConfig::keyboard_interactive`]'s prompts, in order.
     KeyboardInteractive(Vec<String>),
+    /// `gssapi-with-mic`: the Kerberos principal whose ticket and MIC verified (`user@REALM`).
+    GssapiWithMic {
+        principal: String,
+    },
 }
 
 impl AuthAttempt {
@@ -114,6 +130,7 @@ impl AuthAttempt {
             Self::Password(_) => "password",
             Self::PublicKey { .. } => "publickey",
             Self::KeyboardInteractive(_) => "keyboard-interactive",
+            Self::GssapiWithMic { .. } => "gssapi-with-mic",
         }
     }
 }
@@ -128,6 +145,7 @@ impl core::fmt::Debug for AuthAttempt {
                 .field("public_key_len", &public_key.len())
                 .finish(),
             Self::KeyboardInteractive(answers) => write!(f, "KeyboardInteractive(<{} redacted>)", answers.len()),
+            Self::GssapiWithMic { principal } => f.debug_struct("GssapiWithMic").field("principal", principal).finish(),
         }
     }
 }
@@ -273,6 +291,8 @@ pub struct ServerConnector {
     pending_auth: Option<(String, &'static str)>,
     /// The user whose `keyboard-interactive` prompts were sent, until the answers come.
     keyboard_interactive_user: Option<String>,
+    /// `gssapi-with-mic` under way: the user and the acceptor context.
+    gssapi: Option<(String, Box<KerberosAcceptor>)>,
     /// Delegate mode: channel opens being decided, by the local number reserved for them.
     pending_opens: BTreeMap<u32, ChannelOpen>,
     /// Sessions that asked for agent forwarding.
@@ -308,6 +328,7 @@ impl ServerConnector {
             agent_sessions: BTreeSet::new(),
             pending_auth: None,
             keyboard_interactive_user: None,
+            gssapi: None,
             pending_opens: BTreeMap::new(),
             next_forward_port: 40000,
             events: VecDeque::new(),
@@ -595,6 +616,7 @@ impl ServerConnector {
                 }))
             }
             Message::UserauthRequest(request) => self.handle_userauth(request),
+            Message::UserauthMethod(raw) if self.gssapi.is_some() && !self.authenticated => self.handle_gssapi(&raw),
             Message::UserauthMethod(raw) if self.keyboard_interactive_user.is_some() && !self.authenticated => {
                 let response: UserauthInfoResponse = raw.decode_as()?;
                 self.keyboard_interactive_answers(response.responses)
@@ -975,6 +997,8 @@ impl ServerConnector {
             return Err(ConnectorError::protocol("unexpected authentication request"));
         }
         self.keyboard_interactive_user = None;
+        // A new request abandons a `gssapi-with-mic` exchange under way.
+        self.gssapi = None;
         if !self.offered_methods().contains(&request.method.name()) {
             if self.pending_auth.is_some() {
                 return Err(ConnectorError::protocol(
@@ -1005,6 +1029,26 @@ impl ServerConnector {
             };
             self.keyboard_interactive_user = Some(request.user_name);
             return self.send_payload(&encode_vec(&info)?);
+        }
+        if let AuthMethod::GssapiWithMic { mechanisms } = &request.method {
+            if self.pending_auth.is_some() {
+                return Err(ConnectorError::protocol(
+                    "an authentication request before the answer to the last",
+                ));
+            }
+            let acceptor = match &self.config.kerberos {
+                Some(settings) if mechanisms.iter().any(|oid| oid == KRB5_MECHANISM_OID) => {
+                    KerberosAcceptor::new(settings)
+                }
+                _ => return self.auth_failure(),
+            };
+            let Ok(acceptor) = acceptor else {
+                return self.auth_failure();
+            };
+            self.gssapi = Some((request.user_name, Box::new(acceptor)));
+            return self.send_payload(&encode_vec(&UserauthGssapiResponse {
+                mechanism: KRB5_MECHANISM_OID.to_vec(),
+            })?);
         }
         if self.config.delegate {
             return self.delegate_userauth(request);
@@ -1099,6 +1143,63 @@ impl ServerConnector {
         }
     }
 
+    /// A `gssapi-with-mic` message: the client's context tokens, then its MIC ([RFC 4462] section 3).
+    ///
+    /// [RFC 4462]: https://www.rfc-editor.org/rfc/rfc4462#section-3
+    fn handle_gssapi(&mut self, raw: &RawMessage) -> ConnectorResult<()> {
+        let Some((user, mut acceptor)) = self.gssapi.take() else {
+            return Err(ConnectorError::protocol("no gssapi-with-mic exchange under way"));
+        };
+        match raw.number {
+            msg::USERAUTH_GSSAPI_TOKEN if !acceptor.is_complete() => {
+                let token: UserauthGssapiToken = raw.decode_as()?;
+                let Ok(reply) = acceptor.step(&token.token) else {
+                    return self.auth_failure();
+                };
+                self.gssapi = Some((user, acceptor));
+                if reply.is_empty() {
+                    Ok(())
+                } else {
+                    self.send_payload(&encode_vec(&UserauthGssapiToken { token: reply })?)
+                }
+            }
+            msg::USERAUTH_GSSAPI_MIC if acceptor.is_complete() => {
+                let mic: UserauthGssapiMic = raw.decode_as()?;
+                let session_id = self.session_id.clone().unwrap_or_default();
+                let data = gssapi_mic_data(&session_id, &user, SERVICE_CONNECTION)?;
+                let principal = match (acceptor.verify_mic(&data, &mic.mic), acceptor.client_principal()) {
+                    (Ok(()), Some(principal)) => principal,
+                    _ => return self.auth_failure(),
+                };
+                let attempt = AuthAttempt::GssapiWithMic { principal };
+                if self.config.delegate {
+                    self.pending_auth = Some((user.clone(), attempt.method()));
+                    self.events.push_back(ServerEvent::AuthRequest { user, attempt });
+                    return Ok(());
+                }
+                let AuthAttempt::GssapiWithMic { principal } = &attempt else {
+                    return self.auth_failure();
+                };
+                let allowed = self
+                    .config
+                    .kerberos_principals
+                    .iter()
+                    .any(|(name, allowed)| *name == user && allowed.eq_ignore_ascii_case(principal));
+                if !allowed {
+                    return self.auth_failure();
+                }
+                self.pending_auth = Some((user, attempt.method()));
+                self.accept_auth()
+            }
+            // `SSH_MSG_USERAUTH_GSSAPI_EXCHANGE_COMPLETE` is for contexts without integrity, which this server
+            // does not take; error tokens end the attempt.
+            msg::USERAUTH_GSSAPI_EXCHANGE_COMPLETE | msg::USERAUTH_GSSAPI_ERRTOK => self.auth_failure(),
+            other => Err(ConnectorError::protocol(format!(
+                "unexpected gssapi-with-mic message {other}"
+            ))),
+        }
+    }
+
     /// The answers to the `keyboard-interactive` prompts.
     fn keyboard_interactive_answers(&mut self, answers: Vec<String>) -> ConnectorResult<()> {
         let user = self.keyboard_interactive_user.take().unwrap_or_default();
@@ -1142,6 +1243,7 @@ impl ServerConnector {
             .map(String::as_str)
             .filter(|method| match *method {
                 "publickey" | "password" => true,
+                "gssapi-with-mic" => self.config.kerberos.is_some(),
                 "keyboard-interactive" => !self.config.keyboard_interactive.is_empty(),
                 _ => false,
             })

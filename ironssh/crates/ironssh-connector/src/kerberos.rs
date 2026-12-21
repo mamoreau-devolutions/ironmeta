@@ -14,16 +14,18 @@ use std::future::Future;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use picky_krb::crypto::ChecksumSuite;
+use picky_krb::crypto::{ChecksumSuite, CipherSuite};
 use picky_krb::gss_api::MicToken;
-use secrecy::ExposeSecret as _;
+use secrecy::{ExposeSecret as _, SecretSlice};
 use sspi::generator::GeneratorState;
+use sspi::kerberos::{AuthenticatorsCache, ServerProperties};
 use sspi::network_client::NetworkClient;
 use sspi::{
     AuthIdentity, BufferType, ClientRequestFlags, CredentialUse, DataRepresentation, Kerberos, KerberosConfig,
-    NetworkProtocol, NetworkRequest, SecurityBuffer, SecurityStatus, Sspi, SspiImpl, Username,
+    NetworkProtocol, NetworkRequest, SecurityBuffer, SecurityStatus, ServerRequestFlags, Sspi, SspiImpl, Username,
 };
 use zeroize::Zeroizing;
 
@@ -243,28 +245,11 @@ impl KerberosContext {
             });
         }
         let keys = self.provider.query_context_session_key().map_err(sspi_error)?;
-        let key = keys.session_key.expose_secret();
-        // sspi-rs does not say which enctype the key is for; Active Directory uses the AES ones.
-        let checksum_suite = match key.len() {
-            32 => ChecksumSuite::HmacSha196Aes256,
-            16 => ChecksumSuite::HmacSha196Aes128,
-            n => {
-                return Err(ConnectorError::Gssapi {
-                    reason: format!("unsupported Kerberos session key length {n}"),
-                });
-            }
-        };
         let sequence_number = u64::from(self.provider.next_seq_number());
         // Initiator flags: sent by the initiator, with the acceptor's subkey (sspi-rs always takes the subkey of
         // the AP-REP for per-message tokens).
         let mut token = MicToken::with_initiator_flags().with_seq_number(sequence_number);
-        let mut checksummed = Vec::with_capacity(data.len() + 16);
-        checksummed.extend_from_slice(data);
-        checksummed.extend_from_slice(&token.header());
-        let checksum = checksum_suite
-            .hasher()
-            .checksum(key, KG_USAGE_INITIATOR_SIGN, &checksummed)
-            .map_err(|e| ConnectorError::Gssapi { reason: e.to_string() })?;
+        let checksum = initiator_mic_checksum(keys.session_key.expose_secret(), data, &token)?;
         token.set_checksum(checksum);
         let mut encoded = Vec::new();
         token
@@ -272,6 +257,203 @@ impl KerberosContext {
             .map_err(|e| ConnectorError::Gssapi { reason: e.to_string() })?;
         Ok(encoded)
     }
+}
+
+/// The checksum of an initiator's MIC token over `data` ([RFC 4121] section 4.2.6.1): over the data, then the
+/// token header, with the context's (sub)session key.
+///
+/// [RFC 4121]: https://www.rfc-editor.org/rfc/rfc4121#section-4.2.6.1
+fn initiator_mic_checksum(key: &[u8], data: &[u8], token: &MicToken) -> ConnectorResult<Vec<u8>> {
+    // sspi-rs does not say which enctype the key is for; Active Directory uses the AES ones.
+    let checksum_suite = match key.len() {
+        32 => ChecksumSuite::HmacSha196Aes256,
+        16 => ChecksumSuite::HmacSha196Aes128,
+        n => {
+            return Err(ConnectorError::Gssapi {
+                reason: format!("unsupported Kerberos session key length {n}"),
+            });
+        }
+    };
+    let mut checksummed = Vec::with_capacity(data.len() + 16);
+    checksummed.extend_from_slice(data);
+    checksummed.extend_from_slice(&token.header());
+    checksum_suite
+        .hasher()
+        .checksum(key, KG_USAGE_INITIATOR_SIGN, &checksummed)
+        .map_err(|e| ConnectorError::Gssapi { reason: e.to_string() })
+}
+
+/// The long-term AES256 key of a principal from its password and salt (RFC 3962), as a keytab would hold it.
+/// Active Directory salts a user account's keys with the realm in upper case followed by the account name
+/// (`AD.EXAMPLE.COMuser`), and a computer account's with the realm, `host`, and the lower-case host name
+/// without its trailing `$` and with the realm (`AD.EXAMPLE.COMhostpc.ad.example.com`).
+pub fn kerberos_key_from_password(password: &str, salt: &str) -> ConnectorResult<Zeroizing<Vec<u8>>> {
+    CipherSuite::Aes256CtsHmacSha196
+        .cipher()
+        .generate_key_from_password(password.as_bytes(), salt.as_bytes())
+        .map(Zeroizing::new)
+        .map_err(|e| ConnectorError::Gssapi { reason: e.to_string() })
+}
+
+/// What a Kerberos acceptor (the server side of `gssapi-with-mic`) accepts. `Debug` hides the key. Clones share
+/// one replay cache, so give every connection of a service a clone of the same settings.
+#[derive(Clone)]
+pub struct KerberosAcceptorSettings {
+    service_host: String,
+    key: Zeroizing<Vec<u8>>,
+    max_time_skew: Duration,
+    authenticators: Arc<Mutex<AuthenticatorsCache>>,
+}
+
+impl KerberosAcceptorSettings {
+    /// Tickets for `host/<service_host>` are accepted; `key` is the long-term key of that service principal
+    /// (AES256 or AES128, the type the KDC encrypts its tickets with), from a keytab or
+    /// [`kerberos_key_from_password`]. The clock difference allowed with the client is 5 minutes.
+    pub fn new(service_host: impl Into<String>, key: Zeroizing<Vec<u8>>) -> Self {
+        Self {
+            service_host: service_host.into(),
+            key,
+            max_time_skew: Duration::from_secs(5 * 60),
+            authenticators: Arc::default(),
+        }
+    }
+
+    /// Another allowed clock difference with the client.
+    #[must_use]
+    pub fn with_max_time_skew(mut self, max_time_skew: Duration) -> Self {
+        self.max_time_skew = max_time_skew;
+        self
+    }
+
+    pub fn service_host(&self) -> &str {
+        &self.service_host
+    }
+}
+
+impl core::fmt::Debug for KerberosAcceptorSettings {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KerberosAcceptorSettings")
+            .field("service_host", &self.service_host)
+            .field("key", &"<redacted>")
+            .field("max_time_skew", &self.max_time_skew)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The acceptor side of a Kerberos GSS-API context: it checks the client's AP-REQ with the service key, answers
+/// with an AP-REP (mutual authentication), and verifies the client's MIC. It needs no KDC.
+pub struct KerberosAcceptor {
+    provider: Box<Kerberos>,
+    handle: <Kerberos as SspiImpl>::CredentialsHandle,
+    complete: bool,
+}
+
+impl core::fmt::Debug for KerberosAcceptor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KerberosAcceptor")
+            .field("complete", &self.complete)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KerberosAcceptor {
+    pub fn new(settings: &KerberosAcceptorSettings) -> ConnectorResult<Self> {
+        let properties = ServerProperties::new(
+            &["host", &settings.service_host],
+            None,
+            settings.max_time_skew,
+            Some(SecretSlice::from(settings.key.to_vec())),
+            Arc::clone(&settings.authenticators),
+        )
+        .map_err(sspi_error)?;
+        let config = KerberosConfig::new(sspi::KdcResolution::KdcUrl(None), settings.service_host.clone());
+        let provider = Box::new(Kerberos::new_server_from_config(config, properties).map_err(sspi_error)?);
+        Ok(Self {
+            provider,
+            handle: None,
+            complete: false,
+        })
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Runs one `GSS_Accept_sec_context` step with the client's token and returns the token for the client (the
+    /// AP-REP), which may be empty.
+    pub fn step(&mut self, client_token: &[u8]) -> ConnectorResult<Vec<u8>> {
+        if self.complete {
+            return Err(ConnectorError::InvalidState {
+                reason: "the Kerberos context is already complete",
+            });
+        }
+        let mut input = [SecurityBuffer::new(client_token.to_vec(), BufferType::Token)];
+        let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+        let provider = &mut *self.provider;
+        let builder = provider
+            .accept_security_context()
+            .with_credentials_handle(&mut self.handle)
+            .with_context_requirements(ServerRequestFlags::MUTUAL_AUTH | ServerRequestFlags::INTEGRITY)
+            .with_target_data_representation(DataRepresentation::Native)
+            .with_input(&mut input)
+            .with_output(&mut output);
+        let mut generator = SspiImpl::accept_security_context_impl(provider, builder).map_err(sspi_error)?;
+        let status = match generator.start() {
+            GeneratorState::Completed(result) => result.map_err(sspi_error)?.status,
+            // Only Kerberos user-to-user, which this acceptor has no credentials for, reaches the KDC.
+            GeneratorState::Suspended(_) => {
+                return Err(ConnectorError::Gssapi {
+                    reason: "the client asked for Kerberos user-to-user, which is not supported".to_owned(),
+                });
+            }
+        };
+        drop(generator);
+        self.complete = match status {
+            SecurityStatus::Ok | SecurityStatus::CompleteNeeded => true,
+            SecurityStatus::ContinueNeeded | SecurityStatus::CompleteAndContinue => false,
+            other => {
+                return Err(ConnectorError::Gssapi {
+                    reason: format!("unexpected SSPI status {other:?}"),
+                });
+            }
+        };
+        let [output] = output;
+        Ok(output.buffer)
+    }
+
+    /// The client's principal (`user@REALM`, every component kept), once the context is complete.
+    pub fn client_principal(&self) -> Option<String> {
+        self.provider
+            .client_principal()
+            .map(|principal| format!("{}@{}", principal.components().join("/"), principal.realm()))
+    }
+
+    /// `GSS_VerifyMIC`: checks the client's MIC token over `data`, once the context is complete.
+    pub fn verify_mic(&self, data: &[u8], mic: &[u8]) -> ConnectorResult<()> {
+        if !self.complete {
+            return Err(ConnectorError::InvalidState {
+                reason: "the Kerberos context is not complete",
+            });
+        }
+        let bad = |reason: &str| ConnectorError::Gssapi {
+            reason: format!("invalid MIC: {reason}"),
+        };
+        let token = MicToken::decode(mic).map_err(|e| bad(&e.to_string()))?;
+        // Sent by the initiator (bit 0 clear), protected with the acceptor's subkey (bit 2) of our AP-REP.
+        if token.flags & 0x01 != 0 || token.flags & 0x04 == 0 {
+            return Err(bad("unexpected flags"));
+        }
+        let keys = self.provider.query_context_session_key().map_err(sspi_error)?;
+        let expected = initiator_mic_checksum(keys.session_key.expose_secret(), data, &token)?;
+        if !constant_time_eq(&expected, &token.checksum) {
+            return Err(bad("wrong checksum"));
+        }
+        Ok(())
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// A blocking KDC client over TCP or UDP with `std::net` (10 s timeouts). It refuses `http://` and `https://`

@@ -117,6 +117,8 @@ impl ProxyFilter for TestFilter {
                 AuthAttempt::Password(password) => password == "proxy-pass",
                 AuthAttempt::PublicKey { public_key, .. } => Some(public_key) == self.alice_key.as_ref(),
                 AuthAttempt::KeyboardInteractive(answers) => answers == &["proxy-pass"],
+                // The proxy's acceptor verified the ticket and the MIC: any principal of the realm may be alice.
+                AuthAttempt::GssapiWithMic { principal } => principal.contains('@'),
                 _ => false,
             };
         if !accepted {

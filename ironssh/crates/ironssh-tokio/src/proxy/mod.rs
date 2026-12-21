@@ -26,8 +26,9 @@
 //! The upstream login uses what [`Upstream`] gives: passwords, private keys, an agent's keys, or Kerberos
 //! with [`Config::kerberos`] (KDC proxies included). If it fails, the client's attempt is refused as a plain
 //! authentication failure (the client may try again) and [`ProxyFilter::upstream_login_failed`] hears why.
-//! Towards the proxy the client may use a password, a public key, or `keyboard-interactive` with the
-//! prompts of [`ServerConfig::keyboard_interactive`]. Data is credited to each side only as the other side
+//! Towards the proxy the client may use a password, a public key, `keyboard-interactive` with the
+//! prompts of [`ServerConfig::keyboard_interactive`], or Kerberos (`gssapi-with-mic`) with the service key of
+//! [`ServerConfig::kerberos`], the filter then judging the principal. Data is credited to each side only as the other side
 //! takes it, so a slow reader holds the writer back rather than filling the proxy's memory.
 
 use std::collections::{BTreeMap, VecDeque};

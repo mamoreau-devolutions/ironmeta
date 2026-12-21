@@ -178,3 +178,50 @@ fn large_transfers_and_rekeys_both_ways() {
     assert_eq!(status, Some(0));
     assert!(server.session_id().is_some());
 }
+
+/// `gssapi-with-mic` against the server's Kerberos acceptor: a token that is no AP-REQ fails the method, and
+/// the client goes on to the next one. (A real ticket needs a KDC: see ironssh-tokio's live tests.)
+#[test]
+fn a_bad_kerberos_token_fails_gssapi_with_mic() {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.kerberos = Some(ironssh_connector::KerberosAcceptorSettings::new(
+        "ssh.example.test",
+        ironssh_connector::kerberos_key_from_password("service password", "EXAMPLE.TESTsvc").expect("key"),
+    ));
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::GssapiWithMic, AuthMethodKind::Password];
+    config.kerberos = Some(ironssh_connector::KerberosSettings {
+        principal: "user@EXAMPLE.TEST".to_owned(),
+        password: "unused".to_owned().into(),
+        service_host: "ssh.example.test".to_owned(),
+        kdc_url: None,
+        client_computer_name: "client".to_owned(),
+        kdc_proxy_ca_certificate: None,
+        kdc_proxy_exclude_system_roots: false,
+    });
+    let mut client = ClientConnector::new(config).expect("test harness");
+    let mut steps = 0;
+    let mut events = pump(&mut client, &mut server);
+    while let Some(index) = events.iter().position(|e| matches!(e, Event::GssapiStep { .. })) {
+        events.remove(index);
+        steps += 1;
+        // A GSS-API initial context token framing something other than an AP-REQ.
+        let token = [
+            0x60, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02,
+        ]
+        .to_vec();
+        client.gssapi_step(token, None).expect("step");
+        events.extend(pump(&mut client, &mut server));
+    }
+    assert_eq!(steps, 1);
+    assert!(
+        client.is_authenticated(),
+        "the password after the failed Kerberos attempt"
+    );
+    assert_eq!(
+        exec(&mut client, &mut server, "echo in", b""),
+        (b"in\n".to_vec(), Some(0))
+    );
+}

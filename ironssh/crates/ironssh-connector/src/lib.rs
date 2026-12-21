@@ -14,7 +14,10 @@ pub use client::{AUTH_AGENT_CHANNEL, AUTH_AGENT_REQUEST, ChannelId, ClientConnec
 pub use config::{Algorithms, AuthMethodKind, Config, Credentials, HostKeyPolicy};
 pub use error::{ConnectorError, ConnectorResult};
 pub use ironssh_crypto::UserKey;
-pub use kerberos::{AsyncNetworkClient, KdcClient, KerberosContext, KerberosSettings, LocalBoxFuture};
+pub use kerberos::{
+    AsyncNetworkClient, KdcClient, KerberosAcceptor, KerberosAcceptorSettings, KerberosContext, KerberosSettings,
+    LocalBoxFuture, kerberos_key_from_password,
+};
 pub use known_hosts::{KnownHostStatus, KnownHosts, host_name};
 pub use negotiate::NegotiatedAlgorithms;
 pub use server::{AuthAttempt, ServerConfig, ServerConnector, ServerEvent};

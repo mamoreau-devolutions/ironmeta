@@ -97,6 +97,13 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   ([RFC 4121] section 4.2.6.1) is built from the context's key with picky-krb's `MicToken` and keyed checksum:
   sspi-rs always protects per-message tokens with the acceptor's subkey from the AP-REP, so the token carries
   the `AcceptorSubkey` flag and the sequence number the authenticator announced (`next_seq_number`).
+- `KerberosAcceptor` is the other side, for the test server and the proxy: sspi-rs's Kerberos server with the
+  service key checks the AP-REQ (ticket, authenticator, clock skew, a replay cache shared by the clones of one
+  `KerberosAcceptorSettings`) and builds the AP-REP; it needs no KDC, so `ServerConnector` runs it inline and
+  stays sans-I/O. sspi-rs has no public `GSS_VerifyMIC` either, so the MIC is checked here: the initiator's
+  token with the `AcceptorSubkey` flag, its checksum recomputed with the context key and compared in constant
+  time. The verified principal is the login (`AuthAttempt::GssapiWithMic` in delegate mode, else
+  `ServerConfig::kerberos_principals`); user-to-user Kerberos is refused.
 - Automatic rekeying: the connector counts the payload bytes of non key exchange messages both ways and
   starts a key exchange past `Config::rekey_after_bytes` (1 GiB by default, as [RFC 4253] section 9
   suggests). Time-based rekeying is left to the application (`rekey`), since the connector has no clock.

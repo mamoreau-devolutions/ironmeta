@@ -23,7 +23,9 @@ The sans-I/O SSH client sequence. Implemented so far:
   `final` (which bring about a second pass, matching `Host` against the host name, and hold only in it), each
   negatable with `!`; a `Match exec` is reported and its section skipped.
 - `ServerConnector`: a sans-I/O SSH server for tests (`curve25519-sha256`, Ed25519 host key, strict key
-  exchange, rekeying either way, `password`, `publickey` and `keyboard-interactive` (configured prompts) against fixed credentials, the
+  exchange, rekeying either way, `password`, `publickey`, `keyboard-interactive` (configured prompts) and
+  `gssapi-with-mic` (Kerberos with a service key: `ServerConfig::kerberos`, principals allowed per user in
+  `kerberos_principals`) against fixed credentials, the
   methods offered chosen by `ServerConfig::auth_methods`, session channels whose
   `exec`, `shell` and `subsystem` requests the application answers (with `pty-req`, `env`, `window-change` and `signal` reported as events), `direct-tcpip` channels to allowed targets, `tcpip-forward` with `forwarded-tcpip` channels the application
   opens back (`open_forwarded`), agent forwarding with agent channels opened back (`open_agent`). In delegate mode (`ServerConfig::delegate`,
@@ -43,6 +45,9 @@ The sans-I/O SSH client sequence. Implemented so far:
   any sspi-rs network client, such as ironssh-tokio's, which also reaches KDC proxies (MS-KKDCP,
   `https://host/KdcProxy` in `KerberosSettings::kdc_url`, with `kdc_proxy_ca_certificate` as an extra CA, or the only one
   with `kdc_proxy_exclude_system_roots`).
+- `KerberosAcceptor`: the server side of that context, with the service principal's long-term key
+  (`KerberosAcceptorSettings`, `kerberos_key_from_password` for an AES256 key from a password and salt): it
+  checks the AP-REQ (no KDC needed), answers with an AP-REP and verifies the client's MIC.
 - Global requests, and remote forwarding: `tcpip_forward`, then the `forwarded-tcpip` channels the server
   opens for the bound port.
 - Channels ([RFC 4254]): `session`, `direct-tcpip` (local forwarding) or any type with `open_channel`;
