@@ -44,7 +44,9 @@ The Tokio LDAP client on top of `ironldap-connector`:
   asks), and the proxy sends its requests on a `Client` bound with credentials of its own (`upstream.auth`, or
   per client `Authenticator::upstream_auth` from the verified `ClientIdentity`; on TLS, the client's NTLM or
   Kerberos channel binding is checked against the proxy's certificate, `ProxyConfig::client_channel_binding`
-  and `with_tls_certificate` (or `client_transport_is_tls` for a client whose TLS the caller ended); opened at
+  and `with_tls_certificate` (or `client_transport_is_tls` for a client whose TLS the caller ended); a client
+  may also bind with SASL `EXTERNAL` and a TLS client certificate, which the proxy asks for with
+  `server_tls_config_with_client_ca` and `Authenticator::authenticate_certificate` names; opened at
   the client's bind, or
   anonymously for a rootDSE read before it), under the client's message ids, so the filter sees everything. Windows' own SSPI binds to it with NTLM, `GSS-SPNEGO` and Sicily. The client stream
   can be anything (a gateway's WebSocket); `proxy::relay_streams` and `proxy::terminate_streams` also take the

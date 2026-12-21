@@ -246,7 +246,11 @@ with TLS, the acceptor checks the client's channel binding against the proxy's o
 (`client_channel_binding`, as `LdapEnforceChannelBinding`): the binding is in the NTLM AUTHENTICATE message's
 AV pairs, which sspi-rs then authenticates, and in the Kerberos authenticator's checksum, which the acceptor
 decrypts itself with the service key because sspi-rs's Kerberos acceptor ignores it. The two connections'
-bindings are independent: the upstream `Client` binds to the server's certificate. Every other request goes out with `Client::send` under the upstream
+bindings are independent: the upstream `Client` binds to the server's certificate. A SASL `EXTERNAL` bind
+uses the certificate the client presented in the TLS handshake (LDAPS or StartTLS; the proxy's rustls config
+from `server_tls_config_with_client_ca` asks for one, verifies it against that CA and still serves clients
+without one): `Authenticator::authenticate_certificate` gets it with the requested authorization identity and
+returns the client's name (refusing by default), and the identity's method is `Certificate`. Every other request goes out with `Client::send` under the upstream
 connection's next message id; a task per request feeds its responses back to the loop, which runs the filter
 (it has one owner, the loop) and writes them under the client's id. An abandon is translated to the upstream
 id.

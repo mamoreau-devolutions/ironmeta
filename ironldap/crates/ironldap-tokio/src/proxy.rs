@@ -199,6 +199,12 @@ where
 }
 
 /// The TLS handshake of an LDAPS client, within `config.init_recv_timeout`.
+/// The certificate a client presented in the TLS handshake (DER).
+fn client_certificate<S>(stream: &tokio_rustls::server::TlsStream<S>) -> Option<Vec<u8>> {
+    let (_, connection) = stream.get_ref();
+    connection.peer_certificates()?.first().map(|c| c.as_ref().to_vec())
+}
+
 async fn accept_tls<S: AsyncRead + AsyncWrite + Unpin>(
     tls: &Arc<rustls::ServerConfig>,
     client: S,
@@ -318,6 +324,9 @@ pub enum ClientAuthMethod {
     Ntlm,
     /// A Kerberos ticket for [`ClientSasl::kerberos`], in a `GSS-SPNEGO` or `GSSAPI` bind.
     Kerberos,
+    /// A TLS client certificate in a SASL `EXTERNAL` bind, which [`Authenticator::authenticate_certificate`]
+    /// accepted.
+    Certificate,
 }
 
 /// A client the proxy authenticated in [`terminate`]: given to [`Authenticator::upstream_auth`].
@@ -325,7 +334,7 @@ pub enum ClientAuthMethod {
 pub struct ClientIdentity {
     pub method: ClientAuthMethod,
     /// The bind's name for a simple bind (a DN, `DOMAIN\user` or a UPN, as the client wrote it); the account
-    /// name for NTLM and Kerberos.
+    /// name for NTLM and Kerberos; for a certificate, the name [`Authenticator::authenticate_certificate`] gave.
     pub name: String,
     /// The NTLM domain the client sent, or the realm of its Kerberos ticket; empty for a simple bind.
     pub domain: String,
@@ -351,6 +360,22 @@ pub trait Authenticator: Send {
     /// [`authenticate`](Self::authenticate) or [`authenticate_account`](Self::authenticate_account) accepted it):
     /// `None` for [`ProxyConfig::upstream`]'s `auth` (the default), or an error that refuses the client's bind.
     /// When a client binds again as someone with other credentials, the proxy binds its server connection again.
+    /// Accepts a client that binds with SASL `EXTERNAL` and the TLS client certificate `certificate` (DER; the
+    /// proxy's TLS verified it, see [`server_tls_config_with_client_ca`](crate::server_tls_config_with_client_ca)),
+    /// asking to act as `authorization_id` (empty for the certificate's own identity): returns the client's name
+    /// for [`ClientIdentity`], or the refusal. Certificates are refused by default (`inappropriateAuthentication`).
+    fn authenticate_certificate(
+        &mut self,
+        certificate: &[u8],
+        authorization_id: &str,
+    ) -> core::result::Result<String, LdapResult> {
+        let _ = (certificate, authorization_id);
+        Err(LdapResult::new(
+            ResultCode::INAPPROPRIATE_AUTHENTICATION,
+            "the proxy does not accept certificates",
+        ))
+    }
+
     fn upstream_auth(&mut self, identity: &ClientIdentity) -> core::result::Result<Option<Auth>, LdapResult> {
         let _ = identity;
         Ok(None)
@@ -441,6 +466,11 @@ async fn terminate_with<A: Authenticator, F: MessageFilter>(
 ) -> Result<()> {
     let mut terminated = Terminated::new(client, config, authenticator, filter, upstream);
     terminated.client_tls = client_tls || config.client_transport_is_tls;
+    finish(terminated).await
+}
+
+/// Serves the client, then unbinds the server connection.
+async fn finish<A: Authenticator, F: MessageFilter>(mut terminated: Terminated<'_, A, F>) -> Result<()> {
     let result = terminated.run().await;
     if let Some(upstream) = terminated.upstream.client() {
         let _ = upstream.unbind();
@@ -459,8 +489,17 @@ where
         return Err(Error::Config(String::from("LDAPS needs ProxyConfig::tls")));
     };
     let client = accept_tls(tls, client, config).await?;
-    let upstream = Upstream::Unconnected(None);
-    terminate_with(Box::new(client), true, upstream, config, authenticator, filter).await
+    let certificate = client_certificate(&client);
+    let mut terminated = Terminated::new(
+        Box::new(client),
+        config,
+        authenticator,
+        filter,
+        Upstream::Unconnected(None),
+    );
+    terminated.client_tls = true;
+    terminated.client_certificate = certificate;
+    finish(terminated).await
 }
 
 /// A response for the client: its message id there, the message from the server, and whether it is the last.
@@ -490,6 +529,8 @@ struct Terminated<'a, A, F> {
     rebind_upstream: bool,
     /// Whether the client's connection is on TLS (LDAPS, or after StartTLS), which its binds may bind to.
     client_tls: bool,
+    /// The certificate the client presented in the TLS handshake, for SASL `EXTERNAL`.
+    client_certificate: Option<Vec<u8>>,
     bound: bool,
     /// Requests in flight, by the client's message id.
     in_flight: HashMap<u32, InFlight>,
@@ -522,6 +563,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             upstream_auth: None,
             rebind_upstream: false,
             client_tls: false,
+            client_certificate: None,
             bound: false,
             in_flight: HashMap::new(),
             first_request: true,
@@ -795,6 +837,29 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             // A simple bind without a password authenticates nobody (RFC 4513 5.1.1 and 5.1.2), whatever an
             // authenticator would say: anonymous succeeds and leaves the client unbound, an unauthenticated bind
             // (a name without a password) is refused.
+            (Authentication::Sasl(bind), _) if bind.mechanism.eq_ignore_ascii_case("EXTERNAL") => {
+                match self.client_certificate.as_deref() {
+                    None => LdapResult::new(ResultCode::INAPPROPRIATE_AUTHENTICATION, "no TLS client certificate"),
+                    Some(certificate) => {
+                        let authorization_id =
+                            String::from_utf8_lossy(bind.credentials.as_deref().unwrap_or_default()).into_owned();
+                        match self
+                            .authenticator
+                            .authenticate_certificate(certificate, &authorization_id)
+                        {
+                            Ok(name) => {
+                                identity = Some(ClientIdentity {
+                                    method: ClientAuthMethod::Certificate,
+                                    name,
+                                    domain: String::new(),
+                                });
+                                LdapResult::success()
+                            }
+                            Err(result) => result,
+                        }
+                    }
+                }
+            }
             (Authentication::Simple(password), _) if password.is_empty() => {
                 anonymous = true;
                 if request.name.is_empty() {
@@ -1066,7 +1131,9 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     }
                     self.client.flush().await?;
                     let client = core::mem::replace(&mut self.client, Box::new(tokio::io::duplex(1).0));
-                    self.client = Box::new(accept_tls(tls, client, self.config).await?);
+                    let client = accept_tls(tls, client, self.config).await?;
+                    self.client_certificate = client_certificate(&client);
+                    self.client = Box::new(client);
                     self.client_tls = true;
                 }
             }

@@ -860,6 +860,15 @@ impl proxy::Authenticator for Mapper {
         }
     }
 
+    /// Any certificate the proxy's TLS verified: the operator, or the viewer when the client asks for it.
+    fn authenticate_certificate(&mut self, _: &[u8], authorization_id: &str) -> Result<String, LdapResult> {
+        match authorization_id {
+            "" => Ok(String::from("operator")),
+            "u:viewer" => Ok(String::from("viewer")),
+            _ => Err(LdapResult::new(ResultCode::INSUFFICIENT_ACCESS_RIGHTS, "not allowed")),
+        }
+    }
+
     fn upstream_auth(&mut self, identity: &proxy::ClientIdentity) -> Result<Option<Auth>, LdapResult> {
         self.0.lock().unwrap().push(identity.clone());
         match identity.name.as_str() {
@@ -1232,4 +1241,102 @@ async fn server_checks_channel_binding() {
             .await
             .unwrap();
     }
+}
+
+/// Credential injection for a client that binds to the proxy with SASL `EXTERNAL` and a TLS client certificate,
+/// on LDAPS and StartTLS: the authenticator names the client from the certificate (and the authorization identity
+/// it asks for), and the proxy binds to the server with that name's credentials.
+#[tokio::test]
+async fn credential_injection_by_certificate() {
+    use ironldap_tokio::ClientCertificate;
+    use proxy::{ClientAuthMethod, ClientIdentity};
+
+    let (ca, chain, key) = certificates();
+    let (client_ca, client_chain, client_key) = certificates();
+    let (_, other_chain, other_key) = certificates();
+    let (server, _) = start_server(None).await;
+    let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+    upstream.allow_cleartext_password = true;
+    let tls = ironldap_tokio::server_tls_config_with_client_ca(&chain, &key, &client_ca).unwrap();
+    let config = Arc::new(ProxyConfig::new(upstream).with_tls(tls));
+    let mapper = Mapper::default();
+    let mut ports = Vec::new();
+    for ldaps in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        ports.push(listener.local_addr().unwrap().port());
+        let (config, mapper) = (Arc::clone(&config), mapper.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                let (config, mapper) = (Arc::clone(&config), mapper.clone());
+                let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+                tokio::spawn(async move {
+                    if ldaps {
+                        proxy::terminate_ldaps(stream, &config, mapper, forward).await
+                    } else {
+                        proxy::terminate(stream, &config, mapper, forward).await
+                    }
+                });
+            }
+        });
+    }
+    let (plain, ldaps) = (ports[0], ports[1]);
+    let external = |port: u16, tls: TlsMode, authorization_id: Option<&str>, certificate: Option<(&[u8], &[u8])>| {
+        let auth = Auth::External {
+            authorization_id: authorization_id.map(String::from),
+        };
+        let mut config = client_config(port, tls, Some(&ca), auth);
+        config.tls_options.client_certificate = certificate.map(|(certificates, private_key)| ClientCertificate {
+            certificates: certificates.to_vec(),
+            private_key: private_key.to_vec(),
+        });
+        config
+    };
+    let certificate = Some((client_chain[0].as_slice(), client_key.as_slice()));
+
+    for (port, tls) in [(plain, TlsMode::StartTls), (ldaps, TlsMode::Ldaps)] {
+        let client = common::connect(&external(port, tls, None, certificate)).await.unwrap();
+        assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"), "{tls:?}");
+        client.unbind().unwrap();
+        let client = common::connect(&external(port, tls, Some("u:viewer"), certificate))
+            .await
+            .unwrap();
+        assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{READER}"), "{tls:?}");
+        client.unbind().unwrap();
+        let error = common::connect(&external(port, tls, Some("u:root"), certificate))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.result_code(),
+            Some(ResultCode::INSUFFICIENT_ACCESS_RIGHTS),
+            "{tls:?}: {error}"
+        );
+    }
+    let identities = mapper.0.lock().unwrap().clone();
+    assert!(identities.contains(&ClientIdentity {
+        method: ClientAuthMethod::Certificate,
+        name: String::from("viewer"),
+        domain: String::new(),
+    }));
+
+    // Without a certificate (sent as a plain request: the client refuses EXTERNAL without one itself).
+    let client = common::connect(&client_config(ldaps, TlsMode::Ldaps, Some(&ca), Auth::Anonymous))
+        .await
+        .unwrap();
+    let bind = ProtocolOp::BindRequest(ironldap_pdu::BindRequest::sasl("EXTERNAL", None));
+    let ProtocolOp::BindResponse(response) = client.request(bind, Vec::new()).await.unwrap().protocol_op else {
+        panic!("expected a bind response");
+    };
+    assert_eq!(response.result.result_code, ResultCode::INAPPROPRIATE_AUTHENTICATION);
+    client.unbind().unwrap();
+
+    // A certificate from a CA the proxy does not trust ends the handshake.
+    let untrusted = Some((other_chain[0].as_slice(), other_key.as_slice()));
+    assert!(
+        common::connect(&external(ldaps, TlsMode::Ldaps, None, untrusted))
+            .await
+            .is_err()
+    );
 }

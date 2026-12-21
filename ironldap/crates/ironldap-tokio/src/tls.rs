@@ -36,6 +36,24 @@ pub(crate) fn peer_certificate<S>(stream: &tokio_rustls::client::TlsStream<S>) -
 /// the chain, the proxy's certificate first (each item PEM, or one DER certificate), and `private_key` its key
 /// (PEM, or PKCS#8 DER).
 pub fn server_tls_config(certificates: &[Vec<u8>], private_key: &[u8]) -> io::Result<Arc<rustls::ServerConfig>> {
+    build_server_config(certificates, private_key, None)
+}
+
+/// As [`server_tls_config`], and the proxy asks its clients for a certificate issued by `client_ca` (PEM or DER),
+/// for SASL `EXTERNAL` binds; clients without one are still served.
+pub fn server_tls_config_with_client_ca(
+    certificates: &[Vec<u8>],
+    private_key: &[u8],
+    client_ca: &[u8],
+) -> io::Result<Arc<rustls::ServerConfig>> {
+    build_server_config(certificates, private_key, Some(client_ca))
+}
+
+fn build_server_config(
+    certificates: &[Vec<u8>],
+    private_key: &[u8],
+    client_ca: Option<&[u8]>,
+) -> io::Result<Arc<rustls::ServerConfig>> {
     let mut chain = Vec::new();
     for certificate in certificates {
         chain.extend(parse_certificates(certificate)?);
@@ -45,10 +63,27 @@ pub fn server_tls_config(certificates: &[Vec<u8>], private_key: &[u8]) -> io::Re
     } else {
         PrivateKeyDer::Pkcs8(private_key.to_vec().into())
     };
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
-        .map_err(io::Error::other)?
-        .with_no_client_auth()
+        .map_err(io::Error::other)?;
+    let builder = match client_ca {
+        Some(ca) => {
+            let mut roots = RootCertStore::empty();
+            for certificate in parse_certificates(ca)? {
+                roots
+                    .add(certificate)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .allow_unauthenticated()
+                .build()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let config = builder
         .with_single_cert(chain, key)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(Arc::new(config))
