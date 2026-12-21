@@ -20,8 +20,11 @@
 //!   [`ProxyFilter::sftp_request`] (a refused one gets `SSH_FX_PERMISSION_DENIED` from the proxy) and each
 //!   response to [`ProxyFilter::sftp_response`]; a client stream that does not parse closes the channel.
 //!
-//! Not relayed (yet): agent forwarding (`auth-agent-req@openssh.com` is refused), `gssapi-with-mic` and agent
-//! keys upstream (give the upstream [`Config`] passwords or private keys). Towards the proxy the client may
+//! - agent forwarding: `auth-agent-req@openssh.com` goes to the server like any request, and the agent
+//!   channels the server opens back go to the client (through the session that last asked), each a
+//!   [`ProxyFilter::channel_open`] of type `auth-agent@openssh.com`.
+//!
+//! Not relayed (yet): `gssapi-with-mic` and agent keys upstream (give the upstream [`Config`] passwords or private keys). Towards the proxy the client may
 //! use a password, a public key, or `keyboard-interactive` with the prompts of
 //! [`ServerConfig::keyboard_interactive`]. Data is credited to each side only as the other side takes it, so a slow reader holds the
 //! writer back rather than filling the proxy's memory.
@@ -45,6 +48,7 @@ pub use asciicast::AsciicastRecorder;
 /// Data queued towards one side above which the other side's data is no longer credited.
 const MAX_QUEUED: usize = 1 << 20;
 const AGENT_REQUEST: &str = ironssh_connector::AUTH_AGENT_REQUEST;
+const AGENT_CHANNEL: &str = ironssh_connector::AUTH_AGENT_CHANNEL;
 
 /// A byte stream for either side of the proxy.
 pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -211,6 +215,9 @@ struct Relay<F> {
     links: Vec<Link>,
     /// Global requests sent upstream that wait for an answer: the `tcpip-forward` or cancellation each is.
     globals: VecDeque<Option<GlobalRequestKind>>,
+    /// The client's session that last asked for agent forwarding: agent channels from the server go to the
+    /// client through it.
+    agent_session: Option<ChannelId>,
 }
 
 /// Runs a proxy session on `downstream` (a client's connection) until either side ends. `config.delegate` is
@@ -229,6 +236,7 @@ where
         opening: BTreeMap::new(),
         links: Vec::new(),
         globals: VecDeque::new(),
+        agent_session: None,
     };
     let (mut down_reader, mut down_writer) = tokio::io::split(downstream);
     let mut down_buf = vec![0u8; 64 * 1024];
@@ -355,9 +363,11 @@ impl<F: ProxyFilter> Relay<F> {
                 want_reply,
             } => {
                 let up = self.link_by_down(channel).map(|link| link.up);
-                let refused = matches!(&request, ChannelRequestKind::Other { name, .. } if name == AGENT_REQUEST);
                 match up {
-                    Some(up) if !refused && self.filter.channel_request(channel, &request) => {
+                    Some(up) if self.filter.channel_request(channel, &request) => {
+                        if matches!(&request, ChannelRequestKind::Other { name, .. } if name == AGENT_REQUEST) {
+                            self.agent_session = Some(channel);
+                        }
                         if matches!(&request, ChannelRequestKind::Subsystem { name } if name == "sftp")
                             && let Some(link) = self.link_by_down(channel)
                         {
@@ -495,7 +505,30 @@ impl<F: ProxyFilter> Relay<F> {
                     Err(_) => lenient(self.up()?.close_channel(channel))?,
                 }
             }
-            Event::AgentChannelOpened(channel) => lenient(self.up()?.close_channel(channel))?,
+            Event::AgentChannelOpened(channel) => {
+                let channel_type = ChannelType::Other {
+                    name: AGENT_CHANNEL.to_owned(),
+                    data: Vec::new(),
+                };
+                let down = match self.agent_session {
+                    Some(session) if self.filter.channel_open(&channel_type) => self.server.open_agent(session).ok(),
+                    _ => None,
+                };
+                match down {
+                    // Opened once the client confirms it; data from the server waits for that.
+                    Some(down) => self.links.push(Link {
+                        down,
+                        up: channel,
+                        channel_type,
+                        down_closed: false,
+                        up_closed: false,
+                        owed: 0,
+                        owed_down: 0,
+                        sftp: None,
+                    }),
+                    None => lenient(self.up()?.close_channel(channel))?,
+                }
+            }
             Event::ChannelData { channel, data } => self.pass_to_client(channel, &data, false)?,
             Event::ChannelExtendedData { channel, data, .. } => self.pass_to_client(channel, &data, true)?,
             Event::ChannelRequestResult { channel, success } => {

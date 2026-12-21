@@ -311,3 +311,36 @@ async fn agent_forwarding_against_the_test_server() {
     assert_eq!(output.exit_status, Some(2));
     forwarding.abort();
 }
+
+/// Agent forwarding through the proxy (`proxy::relay`): the upstream server's agent channel comes back
+/// through the proxy to the client's mock agent.
+#[tokio::test]
+async fn agent_forwarding_through_the_proxy() {
+    let mut config = Config::new(Credentials::password("alice", "proxy-pass"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let (client, log) = common::connect_through_proxy(config, None, None).await;
+    let client = client.expect("login through the proxy");
+    let keys = vec![(ed25519(), Behaviour::Sign)];
+    let forwarding = client.forward_agent(move || {
+        let keys = keys.clone();
+        async move { Ok(mock_agent(keys)) }
+    });
+    let mut session = client.open_session().await.expect("session");
+    session.request_agent_forwarding().await.expect("auth-agent-req");
+    session.exec("ssh-add -l").await.expect("exec");
+    let output = session.collect().await.expect("output");
+    assert_eq!(output.stdout, b"mock ssh-ed25519\n");
+    assert_eq!(output.exit_status, Some(0));
+    forwarding.abort();
+    let log = log.lock().expect("log");
+    assert!(
+        log.requests.iter().any(|r| r.contains("auth-agent-req")),
+        "{:?}",
+        log.requests
+    );
+    assert!(
+        log.opened.iter().any(|o| o.contains("auth-agent@openssh.com")),
+        "{:?}",
+        log.opened
+    );
+}

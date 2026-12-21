@@ -434,9 +434,10 @@ impl ServerConnector {
 
     /// Opens an `auth-agent@openssh.com` channel for a session that asked for agent forwarding
     /// ([`ServerEvent::AgentForwardingRequested`]), as an SSH agent client on the server would. The client
-    /// answers with [`ServerEvent::ChannelConfirmed`] or [`ServerEvent::ChannelRefused`].
+    /// answers with [`ServerEvent::ChannelConfirmed`] or [`ServerEvent::ChannelRefused`]. In delegate mode the
+    /// application, which answered the request itself, decides: `session` is not checked.
     pub fn open_agent(&mut self, session: ChannelId) -> ConnectorResult<ChannelId> {
-        if !self.agent_sessions.contains(&session.0) {
+        if !self.config.delegate && !self.agent_sessions.contains(&session.0) {
             return Err(ConnectorError::InvalidState {
                 reason: "the session did not ask for agent forwarding",
             });
