@@ -11,8 +11,10 @@ WinRM:
   gateway's `https://gateway/jet/KdcProxy/{token}`, with sspi-rs's requests sent by `fetch`; `tcp://` and
   `udp://` KDC URLs are refused;
 - API: `WinRmSession.connect(new ConnectOptions(gatewayUrl, server, username, password))`, then `query(wql)`,
-  `get(class, selectors)`, `invoke(class, selectors, method, parameters)` and `close()`. Instances come back as
-  `{ className, properties }` objects.
+  `get(class, selectors)`, `invoke(class, selectors, method, parameters)`, `create(class, properties)`,
+  `put(class, selectors, properties)`, `delete(class, selectors)`, `subscribe(wql)` (a `WinRmEvents` with
+  `next(max, timeoutMs)`, `expiresMs` and `close()`, pulling over the same session) and `close()`. Instances
+  come back as `{ className, properties }` objects.
 
 DCOM:
 

@@ -28,6 +28,7 @@ async fn server() -> WinRmServer {
         "Terminate",
         Box::new(|_, _| Ok(vec![("ReturnValue".into(), Value::Text("0".into()))])),
     );
+    repository.set_keys(NAMESPACE, "Win32_Environment", &["Name", "UserName"]);
     WinRmServer::start(ServerConfig::with_user("alice", "secret"), repository)
         .await
         .unwrap()
@@ -66,6 +67,51 @@ async fn winrm_over_a_websocket() {
         .await
         .unwrap();
     assert_eq!(output.text("ReturnValue"), Some("0"));
+
+    // What the browser session's create, put, delete and subscribe send, through the WebSocket.
+    let selectors = [("Name", "IRONWMI"), ("UserName", "<SYSTEM>")];
+    let reference = client
+        .create(
+            "Win32_Environment",
+            &[
+                ("Name", Value::Text("IRONWMI".into())),
+                ("UserName", Value::Text("<SYSTEM>".into())),
+                ("VariableValue", Value::Text("1".into())),
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(
+        reference.resource_uri.ends_with("Win32_Environment"),
+        "{}",
+        reference.resource_uri
+    );
+    let updated = client
+        .put(
+            "Win32_Environment",
+            &selectors,
+            &[("VariableValue", Value::Text("2".into()))],
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.text("VariableValue"), Some("2"));
+    client.delete("Win32_Environment", &selectors).await.unwrap();
+    assert!(client.get("Win32_Environment", &selectors).await.is_err());
+    let mut subscription = client
+        .subscribe("SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'")
+        .await
+        .unwrap();
+    server.repository().lock().unwrap().raise_event(
+        NAMESPACE,
+        Instance::new("__InstanceCreationEvent", "").with(
+            "TargetInstance",
+            Value::Instance(Instance::new("Win32_Process", "").with("Name", Value::Text("notepad.exe".into()))),
+        ),
+    );
+    let events = client.next_events(&mut subscription, 10, 100).await.unwrap();
+    assert_eq!(events.len(), 1);
+    client.unsubscribe(subscription).await.unwrap();
+
     assert!(client.is_usable());
     client.close().await.unwrap();
     assert_eq!(jet.connections(), 1);

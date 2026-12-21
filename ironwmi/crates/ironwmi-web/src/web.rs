@@ -8,7 +8,7 @@ use gloo_net::websocket::State;
 use gloo_net::websocket::futures::WebSocket;
 use ironwmi_winrm::sspi::generator::NetworkRequest;
 use ironwmi_winrm::wsman::{Instance, Reference, Value};
-use ironwmi_winrm::{Credentials, KdcSender, Target, WinRmClient};
+use ironwmi_winrm::{Credentials, KdcSender, Subscription, Target, WinRmClient};
 use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::prelude::*;
 
@@ -197,12 +197,108 @@ impl WinRmSession {
         Ok(instance_to_js(&result.map_err(error)?))
     }
 
+    /// Creates an instance of `class` with `properties` (an object of names to strings, numbers, booleans,
+    /// arrays or null); resolves to its reference (`{ resourceUri, selectors }`).
+    pub async fn create(&self, class: String, properties: Object) -> Result<JsValue, JsValue> {
+        let properties = values(&properties)?;
+        let properties: Vec<(&str, Value)> = properties.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let mut client = self.take()?;
+        let result = client.create(&class, &properties).await;
+        self.put(client);
+        Ok(reference_to_js(&result.map_err(error)?))
+    }
+
+    /// Changes `properties` of the instance of `class` with `selectors`; resolves to the updated instance.
+    #[wasm_bindgen(js_name = put)]
+    pub async fn put_instance(&self, class: String, selectors: Object, properties: Object) -> Result<JsValue, JsValue> {
+        let selectors = string_pairs(&selectors)?;
+        let selectors: Vec<(&str, &str)> = selectors.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let properties = values(&properties)?;
+        let properties: Vec<(&str, Value)> = properties.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let mut client = self.take()?;
+        let result = client.put(&class, &selectors, &properties).await;
+        self.put(client);
+        Ok(instance_to_js(&result.map_err(error)?))
+    }
+
+    /// Deletes the instance of `class` with `selectors`.
+    pub async fn delete(&self, class: String, selectors: Object) -> Result<(), JsValue> {
+        let selectors = string_pairs(&selectors)?;
+        let selectors: Vec<(&str, &str)> = selectors.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mut client = self.take()?;
+        let result = client.delete(&class, &selectors).await;
+        self.put(client);
+        result.map_err(error)
+    }
+
+    /// Subscribes to a WQL event query (WS-Eventing, pull delivery); the events are pulled over this session,
+    /// one request at a time with its other requests.
+    pub async fn subscribe(&self, wql: String) -> Result<WinRmEvents, JsValue> {
+        let mut client = self.take()?;
+        let result = client.subscribe(&wql).await;
+        self.put(client);
+        Ok(WinRmEvents {
+            session: self.clone(),
+            subscription: Rc::new(RefCell::new(Some(result.map_err(error)?))),
+        })
+    }
+
     /// Closes the session.
     pub async fn close(&self) -> Result<(), JsValue> {
         let Some(client) = self.client.borrow_mut().take() else {
             return Ok(());
         };
         client.close().await.map_err(error)
+    }
+}
+
+/// The events of a WinRM subscription.
+#[wasm_bindgen]
+pub struct WinRmEvents {
+    session: WinRmSession,
+    subscription: Rc<RefCell<Option<Subscription>>>,
+}
+
+#[wasm_bindgen]
+impl WinRmEvents {
+    /// Waits at most `timeout_ms` milliseconds for up to `max` events; resolves to the events received (instances
+    /// with `TargetInstance` among their properties for intrinsic events), possibly none.
+    pub async fn next(&self, max: u32, timeout_ms: u32) -> Result<Array, JsValue> {
+        let Some(mut subscription) = self.subscription.borrow_mut().take() else {
+            return Err(error("the subscription is closed or already waiting"));
+        };
+        let result = match self.session.take() {
+            Ok(mut client) => {
+                let result = client.next_events(&mut subscription, max.max(1), timeout_ms).await;
+                self.session.put(client);
+                result.map_err(error)
+            }
+            Err(e) => Err(e),
+        };
+        *self.subscription.borrow_mut() = Some(subscription);
+        Ok(result?.iter().map(instance_to_js).collect())
+    }
+
+    /// The lifetime the server granted the subscription, in milliseconds, when it said.
+    #[wasm_bindgen(getter, js_name = expiresMs)]
+    pub fn expires_ms(&self) -> Option<f64> {
+        #[expect(clippy::cast_precision_loss, reason = "a lifetime in milliseconds, far below 2^53")]
+        self.subscription
+            .borrow()
+            .as_ref()
+            .and_then(Subscription::expires_ms)
+            .map(|ms| ms as f64)
+    }
+
+    /// Ends the subscription.
+    pub async fn close(&self) -> Result<(), JsValue> {
+        let Some(subscription) = self.subscription.borrow_mut().take() else {
+            return Ok(());
+        };
+        let mut client = self.session.take()?;
+        let result = client.unsubscribe(subscription).await;
+        self.session.put(client);
+        result.map_err(error)
     }
 }
 

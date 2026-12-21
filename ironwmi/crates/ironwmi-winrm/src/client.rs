@@ -443,7 +443,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WinRmClient<S> {
 
     /// Extends `subscription` by `expires_ms` milliseconds (WS-Eventing `Renew`); returns the lifetime the
     /// server granted, when it says. WinRM refuses to renew (`e:UnableToRenew`): subscribe again before
-    /// [`Subscription::expires_ms`] is over. WinRM refuses to renew (`e:UnableToRenew`): subscribe again before
     /// [`Subscription::expires_ms`] is over.
     pub async fn renew(&mut self, subscription: &mut Subscription, expires_ms: u32) -> Result<Option<u64>> {
         let request = request::renew(&subscription.manager_for_requests(), expires_ms);

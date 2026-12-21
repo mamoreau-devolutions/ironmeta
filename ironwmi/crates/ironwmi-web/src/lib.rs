@@ -13,7 +13,7 @@ mod web;
 #[cfg(target_arch = "wasm32")]
 pub use dcom::{DcomConnectOptions, WmiDcomEvents, WmiDcomSession};
 #[cfg(target_arch = "wasm32")]
-pub use web::{ConnectOptions, WinRmSession};
+pub use web::{ConnectOptions, WinRmEvents, WinRmSession};
 
 use ironwmi_winrm::AuthPackage;
 
