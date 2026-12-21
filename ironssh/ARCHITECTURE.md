@@ -20,6 +20,9 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
 - `ironssh-connector`: a sans-I/O state machine for the transport (algorithm negotiation, key exchange,
   rekeying), user authentication, and the connection layer (channel IDs, windows, requests).
 - `ironssh-tokio`: the TCP transport and the session API.
+- `ironssh-sftp`: SFTP version 3 messages, and `SftpServer`, a sans-I/O server that keeps the handles
+  and leaves the work to a `FileSystem` (one in memory for tests). Handles are 4-byte counters, so they can
+  be recognized and freed without asking the file system; an unknown packet type is answered by its id.
 
 ## ironssh-pdu
 
@@ -126,6 +129,18 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   `auto_window_adjust` is off on both sides: server data is credited upstream once the client side's queue
   for that channel (`ServerConnector::queued_len`) is under 1 MiB, and client data is credited to the client
   once the upstream queue (`ClientConnector::pending_data`) is under 1 MiB.
+- The upstream connection exists only after the filter accepts a login, and the client's login is answered
+  with the upstream outcome. Until the upstream login succeeds, any upstream error (I/O, refused
+  credentials, a failed Kerberos step) is turned into a refusal of the client's attempt and dropped with the
+  upstream connection, so a client may try again; afterwards errors end the session. The upstream login's
+  Kerberos steps reuse the client driver's `gssapi_step` (with its KDC proxy network client), and agent
+  signatures go to `Upstream::agent`.
+- SFTP inspection parses packets only on channels whose `sftp` subsystem request was let through. Client
+  bytes are re-framed packet by packet, so a refused request can be answered by the proxy and removed from
+  the stream; a client stream that does not parse closes the channel (fail closed). Responses are parsed
+  for the filter but passed on byte for byte, and inspection stops (not the data) if they do not parse.
+- Agent channels from the server have no session in the protocol; they go back through the client
+  session that last asked for agent forwarding.
 
 - One spawned task per connection owns the stream and the `ClientConnector`. `Client` and `Channel` send it
   commands over an unbounded channel, with a oneshot for each reply; it `select!`s between commands and
