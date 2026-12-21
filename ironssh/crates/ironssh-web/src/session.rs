@@ -27,6 +27,7 @@ pub struct SshOptions {
     kerberos: Option<(String, String)>,
     host_key_fingerprints: Vec<Vec<u8>>,
     accept_any_host_key: bool,
+    update_host_keys: bool,
 }
 
 #[wasm_bindgen]
@@ -74,6 +75,14 @@ impl SshOptions {
         self.accept_any_host_key = true;
         self
     }
+
+    /// Asks the server for every host key it holds after the login (`hostkeys-00@openssh.com`, as OpenSSH's
+    /// `UpdateHostKeys`): read them with [`SshSession::host_keys_sha256`].
+    #[wasm_bindgen(js_name = updateHostKeys)]
+    pub fn update_host_keys(mut self) -> Self {
+        self.update_host_keys = true;
+        self
+    }
 }
 
 impl SshOptions {
@@ -98,6 +107,7 @@ impl SshOptions {
             external_keys: Vec::new(),
         };
         let mut config = Config::new(credentials, policy);
+        config.update_host_keys = self.update_host_keys;
         if let Some((service_host, kdc_proxy_url)) = &self.kerberos {
             if !kdc_proxy_url.starts_with("https://") && !kdc_proxy_url.starts_with("http://") {
                 return Err(js_error("Kerberos in a browser needs a KDC proxy URL (https://...)"));
@@ -159,6 +169,24 @@ impl SshSession {
     #[wasm_bindgen(js_name = hostKeySha256)]
     pub fn host_key_sha256(&self) -> Result<Vec<u8>, JsValue> {
         Ok(self.client()?.info().host_key_fingerprint_sha256.clone())
+    }
+
+    /// With [`SshOptions::update_host_keys`]: waits for the server's host keys, each proven, and gives the
+    /// SHA-256 fingerprint of each (the values [`SshOptions::host_key_sha256`] takes), to keep in place of
+    /// the ones known before. Fails if the connection ends first.
+    #[wasm_bindgen(js_name = hostKeysSha256)]
+    pub async fn host_keys_sha256(&self) -> Result<js_sys::Array, JsValue> {
+        let keys = self
+            .client()?
+            .wait_host_keys()
+            .await
+            .ok_or_else(|| js_error("the connection ended before the server sent its host keys"))?;
+        let fingerprints = js_sys::Array::new();
+        for blob in keys {
+            let key = ironssh_async::HostKey::parse(&blob).map_err(js_error)?;
+            fingerprints.push(&js_sys::Uint8Array::from(key.fingerprint_sha256().as_slice()));
+        }
+        Ok(fingerprints)
     }
 
     /// Runs `command` and collects its output and exit status.

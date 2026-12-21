@@ -14,7 +14,7 @@ use ironssh_pdu::{ChannelRequestKind, ChannelType, PtyRequest, TerminalModes};
 pub use driver::{Connection, connect};
 pub use error::{Error, Result};
 pub use ironssh_connector::{
-    AsyncNetworkClient, AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostKeyPolicy,
+    AsyncNetworkClient, AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostKey, HostKeyPolicy,
     KerberosSettings, LocalBoxFuture, NegotiatedAlgorithms, UserKey,
 };
 pub use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, StatusCode};
@@ -88,6 +88,7 @@ pub struct Client {
     commands: mpsc::UnboundedSender<Command>,
     info: ConnectionInfo,
     banners: Vec<String>,
+    host_keys: driver::SharedHostKeys,
 }
 
 async fn call<T>(
@@ -107,6 +108,31 @@ impl Client {
     /// Banners the server sent during authentication.
     pub fn banners(&self) -> &[String] {
         &self.banners
+    }
+
+    /// With [`Config::update_host_keys`]: every host key the server holds (`hostkeys-00@openssh.com`), each
+    /// proven, as plain key blobs, once the server has sent them. Record them for the host, in place of the
+    /// ones known before.
+    pub fn host_keys(&self) -> Option<Vec<Vec<u8>>> {
+        self.host_keys.lock().ok().and_then(|state| state.keys.clone())
+    }
+
+    /// Waits for [`host_keys`](Self::host_keys): `None` if the connection ends first (a server that never
+    /// sends them keeps this waiting while the connection lasts).
+    pub async fn wait_host_keys(&self) -> Option<Vec<Vec<u8>>> {
+        let waiter = {
+            let mut state = self.host_keys.lock().ok()?;
+            if let Some(keys) = &state.keys {
+                return Some(keys.clone());
+            }
+            if state.ended {
+                return None;
+            }
+            let (sender, receiver) = oneshot::channel();
+            state.waiters.push(sender);
+            receiver
+        };
+        waiter.await.ok()
     }
 
     /// Opens a session channel.

@@ -78,8 +78,20 @@ impl<S> core::fmt::Debug for Connection<S> {
     }
 }
 
+/// The server's proven host keys ([`Event::HostKeys`]), shared with the [`Client`](crate::Client) handles.
+#[derive(Debug, Default)]
+pub(crate) struct HostKeys {
+    pub(crate) keys: Option<Vec<Vec<u8>>>,
+    /// The connection ended: no keys will come.
+    pub(crate) ended: bool,
+    pub(crate) waiters: Vec<oneshot::Sender<Vec<Vec<u8>>>>,
+}
+
+pub(crate) type SharedHostKeys = std::sync::Arc<std::sync::Mutex<HostKeys>>;
+
 struct Driver<S> {
     stream: S,
+    host_keys: SharedHostKeys,
     /// Connector output not written yet: written a piece at a time while reading goes on, so a server that
     /// stops reading until it can send cannot deadlock the connection.
     out: Vec<u8>,
@@ -165,6 +177,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 }
                 Event::Banner(banner) => {
                     banners.push(banner);
+                    continue;
+                }
+                Event::HostKeys { keys } => {
+                    if let Ok(mut state) = self.host_keys.lock() {
+                        for waiter in state.waiters.drain(..) {
+                            let _ = waiter.send(keys.clone());
+                        }
+                        state.keys = Some(keys);
+                    }
                     continue;
                 }
                 Event::GssapiStep { server_token } => {
@@ -423,7 +444,9 @@ where
     // The window follows what the application reads (`Command::Consumed`).
     config.auto_window_adjust = false;
     let connector = ClientConnector::new(config)?;
+    let host_keys = SharedHostKeys::default();
     let mut driver = Driver {
+        host_keys: std::sync::Arc::clone(&host_keys),
         stream,
         out: Vec::new(),
         flush_due: false,
@@ -498,6 +521,7 @@ where
         commands,
         info,
         banners,
+        host_keys,
     };
     Ok((
         client,
@@ -560,6 +584,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             }));
         }
         driver.channels.clear();
+        if let Ok(mut state) = driver.host_keys.lock() {
+            state.ended = true;
+            state.waiters.clear();
+        }
         driver.release_writes();
         commands.close();
         while let Ok(command) = commands.try_recv() {

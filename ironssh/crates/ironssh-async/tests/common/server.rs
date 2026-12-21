@@ -18,6 +18,9 @@ fn config() -> ServerConfig {
     let key = picky::ssh::SshPrivateKey::generate_ed25519(None, None).expect("key");
     let mut config = ServerConfig::new(UserKey::from_picky(key).expect("key"));
     config.passwords.push((USER.to_owned(), PASSWORD.to_owned()));
+    // A second host key, announced with `hostkeys-00@openssh.com` after the login.
+    let extra = picky::ssh::SshPrivateKey::generate_ed25519(None, None).expect("key");
+    config.extra_host_keys.push(UserKey::from_picky(extra).expect("key"));
     config
 }
 

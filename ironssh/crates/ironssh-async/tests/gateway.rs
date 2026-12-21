@@ -175,3 +175,22 @@ async fn the_connection_joined_with_the_work() {
     ran.unwrap();
     assert_eq!(output.stdout, b"joined\n");
 }
+
+/// Host key rotation: with `update_host_keys`, the client learns every key the server proves it holds.
+#[tokio::test]
+async fn host_keys_after_login() {
+    let server = start_server().await;
+    let (gateway, _stats) = start_gateway(server, 64).await;
+    let stream = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000002?token=t")
+        .await
+        .unwrap();
+    let mut config = config(PASSWORD);
+    config.update_host_keys = true;
+    let (client, connection) = connect(stream, config, &NoNetwork).await.unwrap();
+    let connection = tokio::spawn(connection.run());
+    let keys = client.wait_host_keys().await.expect("host keys");
+    assert_eq!(keys.len(), 2);
+    assert_eq!(client.host_keys(), Some(keys));
+    client.disconnect().await.unwrap();
+    connection.await.unwrap().unwrap();
+}

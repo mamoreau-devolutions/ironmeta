@@ -12,6 +12,8 @@ wasm-bindgen bindings, over a WebSocket to [Devolutions Gateway].
   and `udp://` KDCs are refused.
 - Server keys: give the SHA-256 fingerprint to trust (`hostKeySha256`), or `acceptAnyHostKey()` for a first
   contact, then keep `session.hostKeySha256()`. One of them is required.
+- Host key rotation: `updateHostKeys()` asks the server for every key it holds after the login;
+  `await session.hostKeysSha256()` gives their fingerprints, each proven, to keep in place of the old ones.
 
 ```js
 const options = new SshOptions("alice").password(password).hostKeySha256(fingerprint);
