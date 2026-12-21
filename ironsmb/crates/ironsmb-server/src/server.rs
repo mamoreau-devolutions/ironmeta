@@ -24,14 +24,14 @@ pub struct Server {
     listener: TcpListener,
     config: Arc<ServerConfig>,
     sessions: Arc<SessionTable>,
-    #[cfg(feature = "quic")]
+    #[cfg(all(feature = "quic", not(target_family = "wasm")))]
     quic: Option<quinn::Endpoint>,
 }
 
 /// A QUIC connection attempt (none without the `quic` feature).
-#[cfg(feature = "quic")]
+#[cfg(all(feature = "quic", not(target_family = "wasm")))]
 type QuicIncoming = quinn::Incoming;
-#[cfg(not(feature = "quic"))]
+#[cfg(not(all(feature = "quic", not(target_family = "wasm"))))]
 type QuicIncoming = ();
 
 impl Server {
@@ -42,14 +42,14 @@ impl Server {
             listener,
             config: Arc::new(config),
             sessions: Arc::new(SessionTable::default()),
-            #[cfg(feature = "quic")]
+            #[cfg(all(feature = "quic", not(target_family = "wasm")))]
             quic: None,
         })
     }
 
     /// Also accepts SMB over QUIC ([MS-SMB2] 2.1) on UDP `addr` (port 0 for an ephemeral port), with ALPN `smb`,
     /// presenting `certificate_chain` (DER, the server's first) and its PKCS #8 `private_key` (DER).
-    #[cfg(feature = "quic")]
+    #[cfg(all(feature = "quic", not(target_family = "wasm")))]
     pub fn with_quic(
         mut self,
         addr: SocketAddr,
@@ -79,11 +79,11 @@ impl Server {
 
     /// The UDP address of the QUIC endpoint, when there is one.
     pub fn quic_addr(&self) -> Option<SocketAddr> {
-        #[cfg(feature = "quic")]
+        #[cfg(all(feature = "quic", not(target_family = "wasm")))]
         {
             self.quic.as_ref().and_then(|endpoint| endpoint.local_addr().ok())
         }
-        #[cfg(not(feature = "quic"))]
+        #[cfg(not(all(feature = "quic", not(target_family = "wasm"))))]
         {
             None
         }
@@ -91,7 +91,7 @@ impl Server {
 
     /// The next QUIC connection attempt; never without a QUIC endpoint.
     async fn accept_quic(&self) -> Option<QuicIncoming> {
-        #[cfg(feature = "quic")]
+        #[cfg(all(feature = "quic", not(target_family = "wasm")))]
         if let Some(endpoint) = &self.quic {
             return endpoint.accept().await;
         }
@@ -197,7 +197,7 @@ impl Server {
 }
 
 /// Serves a QUIC connection: its first bidirectional stream carries SMB.
-#[cfg(feature = "quic")]
+#[cfg(all(feature = "quic", not(target_family = "wasm")))]
 async fn serve_quic(incoming: QuicIncoming, shared: Shared, id: u64) {
     let peer = incoming.remote_address();
     let connection = match incoming.await {
@@ -226,7 +226,7 @@ async fn serve_quic(incoming: QuicIncoming, shared: Shared, id: u64) {
 }
 
 /// Never called: without a QUIC endpoint, no attempt arrives.
-#[cfg(not(feature = "quic"))]
+#[cfg(not(all(feature = "quic", not(target_family = "wasm"))))]
 async fn serve_quic((): QuicIncoming, _shared: Shared, _id: u64) {}
 
 /// A server running in the background; stops it when dropped.

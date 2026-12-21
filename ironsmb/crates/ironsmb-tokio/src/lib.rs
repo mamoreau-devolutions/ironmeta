@@ -8,7 +8,7 @@ mod file;
 #[cfg(feature = "kdc-proxy")]
 pub mod kdc_proxy;
 mod oplock;
-#[cfg(feature = "quic")]
+#[cfg(all(feature = "quic", not(target_family = "wasm")))]
 pub mod quic;
 mod rpc;
 mod transport;
@@ -26,7 +26,7 @@ pub use ironsmb_pdu::rpc::ShareInfo1;
 #[cfg(feature = "kdc-proxy")]
 pub use kdc_proxy::{KdcNetworkClient, KdcProxyOptions};
 pub use oplock::{Break, Caching};
-#[cfg(feature = "quic")]
+#[cfg(all(feature = "quic", not(target_family = "wasm")))]
 pub use quic::QuicOptions;
 pub use tree::{DurableHandle, OpenOptions, Tree, Watcher};
 

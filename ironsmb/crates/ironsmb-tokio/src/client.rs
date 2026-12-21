@@ -92,7 +92,7 @@ impl Client {
     /// Connects over QUIC ([MS-SMB2] 2.1, UDP port 443 unless `addr` says otherwise) and negotiates SMB 3.1.1,
     /// the only dialect QUIC carries: `config` must allow it. `server_name` is the name the server's certificate
     /// must carry. The client does not reconnect on its own (see [`Client::with_reconnect_address`]).
-    #[cfg(feature = "quic")]
+    #[cfg(all(feature = "quic", not(target_family = "wasm")))]
     pub async fn connect_quic(
         addr: impl ToSocketAddrs,
         server_name: &str,

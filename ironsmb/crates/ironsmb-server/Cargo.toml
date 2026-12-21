@@ -29,6 +29,9 @@ tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 # aws-lc-rs is the crypto provider; ring is never used.
 rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"], optional = true }
+
+# quinn's wasm32 target pulls ring: QUIC is for native targets only.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
 
 [lints]
