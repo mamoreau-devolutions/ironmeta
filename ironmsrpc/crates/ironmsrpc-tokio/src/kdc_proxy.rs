@@ -29,6 +29,8 @@ pub struct KdcProxyOptions {
     /// An extra trusted certificate (DER, or PEM with one or more certificates) for `https://` proxies, on top
     /// of the system's roots.
     pub ca_certificate: Option<Vec<u8>>,
+    /// Trust only `ca_certificate`, not the system's roots.
+    pub exclude_system_roots: bool,
     /// Longest one exchange with the proxy may take, connection and TLS handshake included.
     pub timeout: Duration,
     /// Largest HTTP response accepted, headers included. Kerberos replies are a few kilobytes.
@@ -39,6 +41,7 @@ impl Default for KdcProxyOptions {
     fn default() -> Self {
         Self {
             ca_certificate: None,
+            exclude_system_roots: false,
             timeout: Duration::from_secs(15),
             max_response: 1024 * 1024,
         }
@@ -49,6 +52,7 @@ impl fmt::Debug for KdcProxyOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KdcProxyOptions")
             .field("ca_certificate", &self.ca_certificate.as_ref().map(Vec::len))
+            .field("exclude_system_roots", &self.exclude_system_roots)
             .field("timeout", &self.timeout)
             .field("max_response", &self.max_response)
             .finish()
@@ -56,6 +60,13 @@ impl fmt::Debug for KdcProxyOptions {
 }
 
 impl KdcProxyOptions {
+    /// Trusts only the extra certificate, not the system's roots.
+    #[must_use]
+    pub fn with_exclude_system_roots(mut self, exclude: bool) -> Self {
+        self.exclude_system_roots = exclude;
+        self
+    }
+
     /// Trusts `certificate` (DER or PEM) besides the system's roots.
     #[must_use]
     pub fn with_ca_certificate(mut self, certificate: impl Into<Vec<u8>>) -> Self {
@@ -185,7 +196,7 @@ impl Post {
         request.extend_from_slice(&self.body);
         let max = self.options.max_response;
         if self.tls {
-            let mut stream = tls::connect(tcp, &self.host, self.options.ca_certificate.as_deref()).await?;
+            let mut stream = tls::connect(tcp, &self.host, &self.options).await?;
             exchange(&mut stream, &request, max).await
         } else {
             let mut tcp = tcp;
@@ -349,25 +360,27 @@ pub(crate) mod tls {
 
     pub(crate) type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
 
-    pub(crate) async fn connect(tcp: TcpStream, host: &str, ca: Option<&[u8]>) -> io::Result<TlsStream> {
-        let config = client_config(ca)?;
+    pub(crate) async fn connect(tcp: TcpStream, host: &str, options: &super::KdcProxyOptions) -> io::Result<TlsStream> {
+        let config = client_config(options.ca_certificate.as_deref(), options.exclude_system_roots)?;
         let name = ServerName::try_from(host.to_owned()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect(name, tcp)
             .await
     }
 
-    fn client_config(ca: Option<&[u8]>) -> io::Result<ClientConfig> {
+    fn client_config(ca: Option<&[u8]>, exclude_system_roots: bool) -> io::Result<ClientConfig> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let builder = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?;
         let mut roots = RootCertStore::empty();
-        let native = rustls_native_certs::load_native_certs();
-        for error in &native.errors {
-            tracing::debug!(%error, "failed to load a native root certificate");
+        if !exclude_system_roots {
+            let native = rustls_native_certs::load_native_certs();
+            for error in &native.errors {
+                tracing::debug!(%error, "failed to load a native root certificate");
+            }
+            roots.add_parsable_certificates(native.certs);
         }
-        roots.add_parsable_certificates(native.certs);
         if let Some(ca) = ca {
             for cert in parse_certificates(ca)? {
                 roots

@@ -22,7 +22,9 @@ The Tokio driver of IronMSRPC, on top of `ironmsrpc-connector` and `ironmsrpc-dc
 
 `tests/kdc_proxy.rs` runs an MS-KKDCP proxy in the test that forwards to a KDC over TCP: an HTTPS round trip
 with a test CA everywhere, and against a Windows server a Kerberos bind with the KDC reached only through the
-proxy, over HTTP and HTTPS (`IRONMSRPC_TEST_KDC` names the KDC, by default the server).
+proxy, over HTTP and HTTPS (`IRONMSRPC_TEST_KDC` names the KDC, by default the server). With `IRONMSRPC_TEST_KDC_PROXY` and
+`IRONMSRPC_TEST_KDC_PROXY_CA`, it also binds through a real KDC proxy (the Windows KDC Proxy service), trusting
+only the given root (`KdcProxyOptions::exclude_system_roots`), and checks that the bind fails without it.
 
 ```rust,ignore
 use ironmsrpc_tokio::connector::Credentials;

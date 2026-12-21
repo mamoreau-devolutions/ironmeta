@@ -299,3 +299,33 @@ async fn live_kerberos_through_a_kdc_proxy() {
         );
     }
 }
+
+/// A Kerberos bind with the KDC reached only through a real KDC proxy (the Windows KDC Proxy service):
+/// `IRONMSRPC_TEST_KDC_PROXY` is its URL (`https://host/KdcProxy`), `IRONMSRPC_TEST_KDC_PROXY_CA` a file with the
+/// root of its certificate (DER or PEM). The system's roots are left out, so the CA option is what makes it work.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_kerberos_through_the_lab_kdc_proxy() {
+    let (Some(server), Some(proxy), Some(ca)) = (
+        env("IRONMSRPC_TEST_SERVER"),
+        env("IRONMSRPC_TEST_KDC_PROXY"),
+        env("IRONMSRPC_TEST_KDC_PROXY_CA"),
+    ) else {
+        return;
+    };
+    let (Some(user), Some(password)) = (env("IRONMSRPC_TEST_USER"), env("IRONMSRPC_TEST_PASSWORD")) else {
+        return;
+    };
+    let ca = std::fs::read(&ca).expect("the KDC proxy's CA certificate");
+    let spn = env("IRONMSRPC_TEST_SPN").unwrap_or_else(|| format!("host/{server}"));
+    let mut credentials = Credentials::new(user, password).with_kdc_url(proxy);
+    credentials.package = AuthPackage::Kerberos;
+
+    let options = KdcProxyOptions::default().with_exclude_system_roots(true);
+    let network = KdcNetworkClient::new(options.clone().with_ca_certificate(ca));
+    bind_through(&server, &credentials, &spn, network).await;
+
+    // Without the CA, the proxy's certificate is not trusted and the bind fails.
+    let config = BindConfig::new(vec![epm::EPM]).with_auth_level(AuthLevel::PKT_PRIVACY);
+    let binder = sspi_binder_with(config, &credentials, &spn, Arc::new(KdcNetworkClient::new(options))).unwrap();
+    assert!(RpcClient::connect_tcp(&server, epm::EPM_PORT, binder).await.is_err());
+}
