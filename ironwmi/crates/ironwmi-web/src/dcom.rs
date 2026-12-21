@@ -94,6 +94,7 @@ pub struct DcomConnectOptions {
     namespace: String,
     spn: Option<String>,
     auth_level: u8,
+    client_info: Option<(String, i32)>,
 }
 
 #[wasm_bindgen]
@@ -113,7 +114,15 @@ impl DcomConnectOptions {
             namespace: "root\\cimv2".into(),
             spn: None,
             auth_level: AuthLevel::PKT_PRIVACY.0,
+            client_info: None,
         }
+    }
+
+    /// The machine name and number the login sends with `IWbemLoginClientID::SetClientInfo`, for the server's
+    /// logs (not sent by default; a server that refuses it does not stop the login).
+    #[wasm_bindgen(js_name = setClientInfo)]
+    pub fn set_client_info(&mut self, machine: String, process_id: i32) {
+        self.client_info = Some((machine, process_id));
     }
 
     /// `negotiate` (the default), `kerberos` or `ntlm`.
@@ -144,6 +153,23 @@ impl DcomConnectOptions {
     #[wasm_bindgen(js_name = setAuthLevel)]
     pub fn set_auth_level(&mut self, level: u8) {
         self.auth_level = level;
+    }
+
+    /// The DCOM client over a new JMUX WebSocket, whose connection runs in the background of the page.
+    fn open(&self) -> Result<DcomClient<JmuxConnect>, JsValue> {
+        let make_binder = self.make_binder()?;
+        let socket = WebSocket::open(&self.jmux_url).map_err(error)?;
+        let (mux, driver) = jmux::connect(socket);
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Err(error) = driver.await {
+                tracing::debug!(%error, "JMUX connection ended");
+            }
+        });
+        let connect = JmuxConnect {
+            jmux: mux,
+            host: self.server.clone(),
+        };
+        Ok(DcomClient::new(connect, make_binder, Some(Arc::new(FetchNetwork))))
     }
 
     fn make_binder(&self) -> Result<MakeBinder, JsValue> {
@@ -184,22 +210,12 @@ pub struct WmiDcomSession {
 impl WmiDcomSession {
     /// Opens the JMUX WebSocket (run in the background of the page), activates `WbemLevel1Login` and logs in.
     pub async fn connect(options: DcomConnectOptions) -> Result<WmiDcomSession, JsValue> {
-        let make_binder = options.make_binder()?;
-        let socket = WebSocket::open(&options.jmux_url).map_err(error)?;
-        let (mux, driver) = jmux::connect(socket);
-        wasm_bindgen_futures::spawn_local(async move {
-            if let Err(error) = driver.await {
-                tracing::debug!(%error, "JMUX connection ended");
-            }
-        });
-        let connect = JmuxConnect {
-            jmux: mux,
-            host: options.server.clone(),
-        };
-        let dcom = DcomClient::new(connect, make_binder, Some(Arc::new(FetchNetwork)));
-        let client = WmiClient::connect_with(dcom, Login::new(&options.namespace))
-            .await
-            .map_err(error)?;
+        let dcom = options.open()?;
+        let mut login = Login::new(&options.namespace);
+        if let Some((machine, process_id)) = &options.client_info {
+            login = login.with_client_info(machine.clone(), *process_id);
+        }
+        let client = WmiClient::connect_with(dcom, login).await.map_err(error)?;
         Ok(Self::new(client))
     }
 
@@ -334,6 +350,58 @@ impl WmiDcomSession {
         let class = self.client.get_class(name).await.map_err(error)?;
         self.classes.borrow_mut().insert(key, class.clone());
         Ok(class)
+    }
+}
+
+/// The `WbemBackupRestore` object of a server ([MS-WMI] 3.1.4.10, 3.1.4.11), on its own JMUX connection. Its
+/// calls need an administrator; file paths are the server's.
+///
+/// [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
+#[wasm_bindgen]
+pub struct WmiDcomBackupRestore {
+    inner: ironwmi_async::WmiBackupRestore<JmuxConnect>,
+}
+
+#[wasm_bindgen]
+impl WmiDcomBackupRestore {
+    /// Activates `WbemBackupRestore` (the namespace of `options` is not used).
+    pub async fn connect(options: DcomConnectOptions) -> Result<WmiDcomBackupRestore, JsValue> {
+        let dcom = options.open()?;
+        let inner = ironwmi_async::WmiBackupRestore::connect_with(dcom)
+            .await
+            .map_err(error)?;
+        Ok(Self { inner })
+    }
+
+    /// Whether the server implements `IWbemBackupRestoreEx` (`pause` and `resume`).
+    #[wasm_bindgen(getter, js_name = isExtended)]
+    pub fn is_extended(&self) -> bool {
+        self.inner.is_extended()
+    }
+
+    /// Writes the repository to `file`, a path on the server.
+    pub async fn backup(&self, file: String) -> Result<(), JsValue> {
+        self.inner.backup(&file).await.map_err(error)
+    }
+
+    /// Replaces the repository with the backup in `file`, shutting active clients down: every session,
+    /// this page's included, must log in again.
+    pub async fn restore(&self, file: String) -> Result<(), JsValue> {
+        self.inner.restore(&file).await.map_err(error)
+    }
+
+    /// Holds the repository in a consistent state, so that it can be copied, until `resume`.
+    pub async fn pause(&self) -> Result<(), JsValue> {
+        self.inner.pause().await.map_err(error)
+    }
+
+    pub async fn resume(&self) -> Result<(), JsValue> {
+        self.inner.resume().await.map_err(error)
+    }
+
+    /// Releases the object.
+    pub async fn close(self) -> Result<(), JsValue> {
+        self.inner.close().await.map_err(error)
     }
 }
 

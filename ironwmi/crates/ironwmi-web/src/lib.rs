@@ -11,7 +11,7 @@ mod values;
 mod web;
 
 #[cfg(target_arch = "wasm32")]
-pub use dcom::{DcomConnectOptions, WmiDcomEvents, WmiDcomRefresher, WmiDcomSession};
+pub use dcom::{DcomConnectOptions, WmiDcomBackupRestore, WmiDcomEvents, WmiDcomRefresher, WmiDcomSession};
 #[cfg(target_arch = "wasm32")]
 pub use web::{ConnectOptions, WinRmEvents, WinRmSession};
 

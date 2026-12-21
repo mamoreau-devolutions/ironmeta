@@ -34,7 +34,11 @@ DCOM:
   before the session), `openNamespace(child)`, `ping()` (more often than every 6 minutes) and
   `close()`. Parameters and properties are typed by the class: numbers or decimal strings (or BigInts) for
   integers, strings for date-times and references, arrays for arrays; 64-bit integers come back as strings.
-  The client is `ironwmi-async`'s.
+  The client is `ironwmi-async`'s. `DcomConnectOptions.setClientInfo(machine, processId)` sends
+  `IWbemLoginClientID::SetClientInfo` at the login;
+- administration: `WmiDcomBackupRestore.connect(options)` (its own JMUX connection) with `backup(file)`,
+  `restore(file)` (ends every session), `pause()`, `resume()` (when `isExtended`) and `close()`; paths are
+  the server's and the calls need an administrator.
 
 The WinRM client is `ironwmi-winrm`'s, which runs over any `futures` stream; its tests run natively through an
 in-process `/jet/fwd/tcp` stand-in (`ironwmi_server::JetForwarder`).
