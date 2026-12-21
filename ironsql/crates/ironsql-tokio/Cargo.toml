@@ -19,13 +19,16 @@ default = ["rustls"]
 rustls = ["ironsql-tls/rustls"]
 native-tls = ["ironsql-tls/native-tls"]
 # Built-in Microsoft Entra ID token acquisition (OAuth 2.0 flows over HTTPS).
-entra-flows = ["dep:serde_json"]
+entra-flows = ["dep:serde_json", "dep:picky", "dep:getrandom"]
 
 [dependencies]
 ironsql-core = { workspace = true }
 ironsql-pdu = { workspace = true } # public
 ironsql-connector = { workspace = true } # public
 serde_json = { version = "1", optional = true }
+# Client certificate assertions (RS256 JWTs) and their ids.
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"], optional = true } # public
+getrandom = { version = "0.4", optional = true }
 ironsql-tls = { workspace = true }
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "fs", "sync"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }

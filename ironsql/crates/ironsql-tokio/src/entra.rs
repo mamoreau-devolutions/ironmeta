@@ -77,7 +77,8 @@ impl EntraAuthenticator {
 
 /// Built-in token acquisition for the headless flows (feature `entra-flows`), over the client's own HTTP/1.1 client:
 ///
-/// - `ActiveDirectoryServicePrincipal`: client credentials grant, `User ID` the client id and `Password` the secret.
+/// - `ActiveDirectoryServicePrincipal`: client credentials grant, `User ID` the client id and `Password` the secret,
+///   or with `client_certificate`, a certificate assertion (an RS256 JWT with the certificate's `x5t`).
 /// - `ActiveDirectoryPassword`: resource owner password grant through the public client `public_client_id`.
 /// - `ActiveDirectoryManagedIdentity`/`MSI`: the App Service identity endpoint when the environment names one
 ///   (`IDENTITY_ENDPOINT`, `IDENTITY_HEADER`), else the instance metadata service; `User ID` names a user-assigned
@@ -105,6 +106,8 @@ pub struct BuiltinTokenProvider {
     pub workload_identity: Option<WorkloadIdentity>,
     /// A client secret from the environment for `ActiveDirectoryDefault`: tenant, client id, secret.
     pub environment_secret: Option<(String, String, String)>,
+    /// The application's certificate and key, for `ActiveDirectoryServicePrincipal` without a secret.
+    pub client_certificate: Option<ClientCertificate>,
     /// Shows the device code to the user (`ActiveDirectoryDeviceCodeFlow`).
     pub device_code_callback: Option<DeviceCodeCallback>,
 }
@@ -112,6 +115,73 @@ pub struct BuiltinTokenProvider {
 /// Shows a [`DeviceCode`] to the user.
 #[cfg(feature = "entra-flows")]
 pub type DeviceCodeCallback = Arc<dyn Fn(&DeviceCode) + Send + Sync>;
+
+/// An application's certificate (DER) and its RSA private key, which signs the client assertion.
+#[cfg(feature = "entra-flows")]
+#[derive(Clone)]
+pub struct ClientCertificate {
+    pub certificate: Vec<u8>,
+    pub private_key: picky::key::PrivateKey,
+}
+
+#[cfg(feature = "entra-flows")]
+impl core::fmt::Debug for ClientCertificate {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ClientCertificate").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "entra-flows")]
+impl ClientCertificate {
+    /// From a PEM certificate and a PEM private key (PKCS#8 or PKCS#1).
+    pub fn from_pem(certificate: &str, private_key: &str) -> Result<Self> {
+        let certificate = picky::x509::Cert::from_pem_str(certificate)
+            .and_then(|cert| cert.to_der())
+            .map_err(|e| crate::Error::Usage(format!("client certificate: {e}")))?;
+        let private_key = picky::key::PrivateKey::from_pem_str(private_key)
+            .map_err(|e| crate::Error::Usage(format!("client certificate key: {e}")))?;
+        Ok(Self {
+            certificate,
+            private_key,
+        })
+    }
+
+    /// The client assertion for `client_id` at `audience` (the token endpoint): an RS256 JWT whose header carries
+    /// the certificate's SHA-1 thumbprint (`x5t`), valid for ten minutes.
+    fn assertion(&self, client_id: &str, audience: &str) -> Result<String> {
+        use picky::hash::HashAlgorithm;
+        use picky::signature::SignatureAlgorithm;
+
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut id = [0u8; 16];
+        getrandom::fill(&mut id).map_err(|e| crate::Error::Io(std::io::Error::other(e.to_string())))?;
+        let header = serde_json::json!({
+            "alg": "RS256",
+            "typ": "JWT",
+            "x5t": flows::base64url(&HashAlgorithm::SHA1.digest(&self.certificate)),
+        });
+        let claims = serde_json::json!({
+            "aud": audience,
+            "iss": client_id,
+            "sub": client_id,
+            "jti": id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "nbf": now,
+            "iat": now,
+            "exp": now + 600,
+        });
+        let signing_input = format!(
+            "{}.{}",
+            flows::base64url(header.to_string().as_bytes()),
+            flows::base64url(claims.to_string().as_bytes())
+        );
+        let signature = SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA2_256)
+            .sign(signing_input.as_bytes(), &self.private_key)
+            .map_err(|e| crate::Error::Usage(format!("signing the client assertion: {e}")))?;
+        Ok(format!("{signing_input}.{}", flows::base64url(&signature)))
+    }
+}
 
 /// What the user needs for `ActiveDirectoryDeviceCodeFlow`: the code to enter, and where.
 #[cfg(feature = "entra-flows")]
@@ -162,6 +232,7 @@ impl Default for BuiltinTokenProvider {
             app_service: None,
             workload_identity: None,
             environment_secret: None,
+            client_certificate: None,
             device_code_callback: None,
         }
     }
@@ -331,6 +402,23 @@ impl EntraTokenProvider for BuiltinTokenProvider {
             let usage = |message: &str| Err(crate::Error::Usage(format!("{:?}: {message}", parameters.method)));
             let endpoint = flows::token_endpoint(&parameters.authority);
             match parameters.method {
+                EntraMethod::ServicePrincipal if self.client_certificate.is_some() => {
+                    let (Some(client_id), Some(certificate)) = (&parameters.user_id, &self.client_certificate) else {
+                        return usage("needs User ID (the client id)");
+                    };
+                    let assertion = certificate.assertion(client_id, &endpoint)?;
+                    let form = flows::form(&[
+                        ("grant_type", "client_credentials"),
+                        ("client_id", client_id),
+                        (
+                            "client_assertion_type",
+                            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                        ),
+                        ("client_assertion", &assertion),
+                        ("scope", &parameters.scope()),
+                    ]);
+                    self.post_form(&endpoint, &form).await
+                }
                 EntraMethod::ServicePrincipal => {
                     let (Some(client_id), Some(secret)) = (&parameters.user_id, &parameters.password) else {
                         return usage("needs User ID (the client id) and Password (the secret)");
@@ -413,6 +501,24 @@ mod flows {
             .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
             .collect::<Vec<_>>()
             .join("&")
+    }
+
+    /// Base64url without padding (RFC 7515).
+    pub(super) fn base64url(data: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+        for chunk in data.chunks(3) {
+            let b = [
+                chunk[0],
+                chunk.get(1).copied().unwrap_or(0),
+                chunk.get(2).copied().unwrap_or(0),
+            ];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            for i in 0..=chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 0x3F) as usize]));
+            }
+        }
+        out
     }
 
     pub(super) fn encode(value: &str) -> String {

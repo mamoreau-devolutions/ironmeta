@@ -28,7 +28,7 @@ acquires tokens over the client's own HTTP/1.1 client:
 
 | Method | Request |
 | --- | --- |
-| `ActiveDirectoryServicePrincipal` | client credentials grant to `{authority}/oauth2/v2.0/token`, `User ID` and `Password` the client id and secret |
+| `ActiveDirectoryServicePrincipal` | client credentials grant to `{authority}/oauth2/v2.0/token`, `User ID` and `Password` the client id and secret; or with `client_certificate`, an RS256 client assertion (JWT with the certificate's `x5t`, signed through picky) |
 | `ActiveDirectoryPassword` | resource owner password grant, through SqlClient's public client id |
 | `ActiveDirectoryManagedIdentity` / `MSI` | App Service `IDENTITY_ENDPOINT` (`X-IDENTITY-HEADER`) or the instance metadata service (`Metadata: true`); `User ID` a user-assigned identity's client id |
 | `ActiveDirectoryWorkloadIdentity` | `AZURE_FEDERATED_TOKEN_FILE` as a client assertion, for `AZURE_CLIENT_ID` (or `User ID`) in `AZURE_TENANT_ID` |
@@ -36,7 +36,7 @@ acquires tokens over the client's own HTTP/1.1 client:
 | `ActiveDirectoryDeviceCodeFlow` | device authorization grant: `device_code_callback` shows the code, then the token endpoint is polled |
 
 Scopes are `<resource>/.default` (v2.0 endpoint); managed identity endpoints take the resource. Not built in:
-certificate assertions, Azure CLI and other developer credentials of `DefaultAzureCredential`,
+Azure CLI and other developer credentials of `DefaultAzureCredential`,
 `ActiveDirectoryIntegrated` and `ActiveDirectoryInteractive`; a provider does those. A refused request reports the identity platform's `error` and
 `error_description` (such as an `AADSTS` code). `ActiveDirectoryIntegrated` and `ActiveDirectoryInteractive` need the
 Windows identity or a browser, which a provider has to bring. Sessions with Entra credentials are not recovered

@@ -2649,6 +2649,82 @@ async fn entra_builtin_flows() {
     }
     assert_eq!(tokens.lock().unwrap().last().unwrap(), &format!("eyJ.{}", first + 3));
 
+    // A certificate assertion: an RS256 JWT for the token endpoint, signed by the application's key.
+    let key = PrivateKey::generate_rsa(2048).unwrap();
+    let validity = (UtcDate::ymd(2024, 1, 1).unwrap(), UtcDate::ymd(2044, 1, 1).unwrap());
+    let certificate = CertificateBuilder::new()
+        .validity(validity.0, validity.1)
+        .self_signed(DirectoryName::new_common_name("ironsql test application"), &key)
+        .signature_hash_type(SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA2_256))
+        .build()
+        .unwrap()
+        .to_der()
+        .unwrap();
+    let mut with_certificate = BuiltinTokenProvider::default();
+    with_certificate.client_certificate = Some(ironsql_tokio::ClientCertificate {
+        certificate: certificate.clone(),
+        private_key: key.clone(),
+    });
+    let first = requests.lock().unwrap().len();
+    let config = Config::from_connection_string(&format!(
+        "Server={};Authentication=ActiveDirectoryServicePrincipal;User ID=cert-app;Encrypt=true;\
+         TrustServerCertificate=true",
+        server.server()
+    ))
+    .unwrap();
+    Client::connect_with_entra(config, &EntraAuthenticator::new(with_certificate))
+        .await
+        .unwrap();
+    let request = requests.lock().unwrap()[first].clone();
+    let body = request.split_once("\r\n\r\n").unwrap().1;
+    let prefix = "grant_type=client_credentials&client_id=cert-app&\
+                  client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&\
+                  client_assertion=";
+    assert!(body.starts_with(prefix), "{body}");
+    let (assertion, rest) = body.strip_prefix(prefix).unwrap().split_once('&').unwrap();
+    assert_eq!(rest, scope);
+    let parts: Vec<&str> = assertion.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    let decode = |part: &str| -> Vec<u8> {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let (mut bits, mut acc, mut out) = (0u32, 0u32, Vec::new());
+        for c in part.bytes() {
+            acc = (acc << 6) | alphabet.iter().position(|&a| a == c).unwrap() as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+            }
+        }
+        out
+    };
+    SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA2_256)
+        .verify(
+            &key.to_public_key().unwrap(),
+            format!("{}.{}", parts[0], parts[1]).as_bytes(),
+            &decode(parts[2]),
+        )
+        .unwrap();
+    let header = String::from_utf8(decode(parts[0])).unwrap();
+    let thumbprint = decode_x5t(&header, &decode);
+    assert_eq!(thumbprint, HashAlgorithm::SHA1.digest(&certificate), "{header}");
+    assert!(header.contains(r#""alg":"RS256""#), "{header}");
+    let claims = String::from_utf8(decode(parts[1])).unwrap();
+    assert!(
+        claims.contains(&format!(
+            r#""aud":"http://127.0.0.1:{sts_port}/contoso/oauth2/v2.0/token""#
+        )),
+        "{claims}"
+    );
+    assert!(
+        claims.contains(r#""iss":"cert-app""#) && claims.contains(r#""sub":"cert-app""#),
+        "{claims}"
+    );
+    assert!(
+        claims.contains(r#""jti":""#) && claims.contains(r#""exp":"#),
+        "{claims}"
+    );
+
     // The identity platform's error reaches the caller.
     let config = Config::from_connection_string(&format!(
         "Server={};Authentication=ActiveDirectoryServicePrincipal;User ID=bad-app;Password=x;Encrypt=true;\
@@ -2673,4 +2749,10 @@ async fn entra_builtin_flows() {
     let authenticator = EntraAuthenticator::new(BuiltinTokenProvider::default());
     let error = Client::connect_with_entra(config, &authenticator).await.unwrap_err();
     assert!(error.to_string().contains("EntraTokenProvider"), "{error}");
+}
+
+/// The `x5t` of a JWT header, decoded.
+fn decode_x5t(header: &str, decode: &dyn Fn(&str) -> Vec<u8>) -> Vec<u8> {
+    let (_, rest) = header.split_once(r#""x5t":""#).unwrap();
+    decode(rest.split_once('"').unwrap().0)
 }
