@@ -369,6 +369,18 @@ impl OpenNamespace {
         )?)
     }
 
+    /// Returns at once with an `IWbemCallResult` (`WBEM_FLAG_RETURN_IMMEDIATELY`), whose
+    /// `GetResultServices` gives the `IWbemServices` ([`CallResult::services_response`](crate::CallResult)).
+    pub fn semisync(mut self) -> Self {
+        self.flags |= flags::RETURN_IMMEDIATELY;
+        self
+    }
+
+    /// The `IWbemCallResult` of the response of a semisynchronous call; the caller owns its references.
+    pub fn call_result(stub: &[u8]) -> Result<ObjRef> {
+        crate::call_result::namespace_call_result(stub)
+    }
+
     /// The `IWbemServices` reference of the namespace; the caller owns its references.
     pub fn response(stub: &[u8]) -> Result<ObjRef> {
         let response = NamespaceResponse::decode(stub)?;

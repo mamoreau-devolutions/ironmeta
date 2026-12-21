@@ -266,6 +266,19 @@ async fn methods_instances_and_namespaces() {
     let error = client.open_namespace("nowhere").await.expect_err("missing namespace");
     assert_eq!(error.status(), Some(WbemStatus::WBEM_E_INVALID_NAMESPACE));
 
+    // Semisynchronous OpenNamespace: IWbemCallResult::GetResultServices.
+    let pending = client.open_namespace_semisync("security").await.expect("open");
+    let Poll::Ready(security) = pending.client(-1).await.expect("services") else {
+        panic!("not ready");
+    };
+    pending.release().await.expect("release");
+    assert_eq!(security.namespace(), "root\\cimv2\\security");
+    assert_eq!(security.instances("Win32_Tpm").await.expect("instances").len(), 1);
+    let pending = client.open_namespace_semisync("nowhere").await.expect("call result");
+    let error = pending.client(-1).await.expect_err("missing namespace");
+    assert_eq!(error.status(), Some(WbemStatus::WBEM_E_INVALID_NAMESPACE));
+    pending.release().await.expect("release");
+
     // Login to a namespace the repository does not have.
     let error = connect(&server, "root\\nowhere").await.expect_err("missing namespace");
     assert_eq!(error.status(), Some(WbemStatus::WBEM_E_INVALID_NAMESPACE));

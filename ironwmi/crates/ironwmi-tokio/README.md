@@ -31,12 +31,12 @@ let mut input = class.method("Create").and_then(|m| m.input_parameters()).expect
 input.set("CommandLine", CimValue::String("notepad.exe".into()))?;
 let output = client.exec_method("Win32_Process", "Create", Some(input)).await?;
 ```
- The WS-Management transport (through
-ironposh) is not implemented yet.
+ WinRM (WS-Management) is the `winrm` feature, below.
 
 Semisynchronous calls (`get_object_semisync`, `exec_method_semisync`, `put_instance_semisync`,
 `delete_instance_semisync`) return a `PendingCall` (an `IWbemCallResult`) whose `object`, `string` and
-`status` wait up to a timeout for the result.
+`status` wait up to a timeout for the result; `open_namespace_semisync` returns a `PendingNamespace`, whose
+`client` waits for the `WmiClient` of the namespace.
 
 `query_object_sink` returns the server's `IWbemObjectSink` (`ObjectSink::indicate`, `set_status`), through
 which a client raises events in the namespace. `Login::with_client_info(machine, process_id)` sends `IWbemLoginClientID::SetClientInfo` before the login, as

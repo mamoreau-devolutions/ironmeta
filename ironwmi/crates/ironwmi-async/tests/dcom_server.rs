@@ -30,6 +30,10 @@ async fn server() -> WmiDcomServer {
         NAMESPACE,
         Instance::new("Win32_OperatingSystem", "").with("Caption", Value::Text("ironwmi test OS".into())),
     );
+    repository.add(
+        "root\\cimv2\\security",
+        Instance::new("Win32_Tpm", "").with("IsEnabled_InitialValue", Value::Text("true".into())),
+    );
     for i in 0..3 {
         repository.add(
             NAMESPACE,
@@ -287,5 +291,18 @@ async fn semisynchronous_calls() {
     );
     pending.release().await.expect("release");
     assert_eq!(client.instances("Win32_Process").await.expect("instances").len(), 2);
+
+    let pending = client.open_namespace_semisync("security").await.expect("OpenNamespace");
+    let Poll::Ready(security) = pending.client(-1).await.expect("services") else {
+        panic!("not ready");
+    };
+    pending.release().await.expect("release");
+    assert_eq!(security.instances("Win32_Tpm").await.expect("instances").len(), 1);
+    let pending = client.open_namespace_semisync("nowhere").await.expect("call result");
+    let Err(error) = pending.client(-1).await else {
+        panic!("a missing namespace opened");
+    };
+    assert_eq!(error.status(), Some(WbemStatus::WBEM_E_INVALID_NAMESPACE));
+    pending.release().await.expect("release");
     client.close().await.expect("close");
 }

@@ -230,12 +230,49 @@ impl WmiClient {
             .call(OpenNamespace::OPNUM, &request.request(&orpc_this())?)
             .await?;
         let services = self.services.unmarshal(&OpenNamespace::response(&response)?).await?;
-        Ok(Self {
-            dcom: self.dcom.clone(),
+        Ok(Self::child(
+            &self.dcom,
             services,
+            format!("{}\\{namespace}", self.namespace),
+            self.smart_enum,
+            self.context.clone(),
+        ))
+    }
+
+    /// Starts a semisynchronous `OpenNamespace`; read the client of the namespace with
+    /// [`PendingNamespace::client`].
+    pub async fn open_namespace_semisync(&self, namespace: &str) -> Result<PendingNamespace> {
+        let request = OpenNamespace {
+            context: self.context.clone(),
+            ..OpenNamespace::new(namespace).semisync()
+        };
+        let response = self
+            .services
+            .call(OpenNamespace::OPNUM, &request.request(&orpc_this())?)
+            .await?;
+        Ok(PendingNamespace {
+            call: self.pending(&OpenNamespace::call_result(&response)?).await?,
+            dcom: self.dcom.clone(),
             namespace: format!("{}\\{namespace}", self.namespace),
             smart_enum: self.smart_enum,
             context: self.context.clone(),
+        })
+    }
+
+    /// A client of another namespace on the same DCOM connection.
+    fn child(
+        dcom: &DcomClient,
+        services: ComObject,
+        namespace: String,
+        smart_enum: bool,
+        context: Option<WbemContext>,
+    ) -> Self {
+        Self {
+            dcom: dcom.clone(),
+            services,
+            namespace,
+            smart_enum,
+            context,
             classes: Mutex::default(),
             #[cfg(feature = "async-calls")]
             callback_ip: None,
@@ -243,7 +280,7 @@ impl WmiClient {
             callback_port: 0,
             #[cfg(feature = "async-calls")]
             callbacks: tokio::sync::OnceCell::new(),
-        })
+        }
     }
 
     /// Subscribes to events (`ExecNotificationQuery`); read them with [`EventSubscription::next_events`].
@@ -738,6 +775,47 @@ impl PendingCall {
     /// Releases the `IWbemCallResult`.
     pub async fn release(self) -> Result<()> {
         Ok(self.call_result.release().await?)
+    }
+}
+
+/// A semisynchronous `OpenNamespace` ([`WmiClient::open_namespace_semisync`]).
+#[derive(Debug)]
+pub struct PendingNamespace {
+    call: PendingCall,
+    dcom: DcomClient,
+    namespace: String,
+    smart_enum: bool,
+    context: Option<WbemContext>,
+}
+
+impl PendingNamespace {
+    /// `GetResultServices`: waits at most `timeout` milliseconds for the client of the namespace; a
+    /// missing namespace is the error of `OpenNamespace` (`WBEM_E_INVALID_NAMESPACE`).
+    pub async fn client(&self, timeout: i32) -> Result<Poll<WmiClient>> {
+        let call_result = &self.call.call_result;
+        let response = call_result
+            .call(CallResult::SERVICES_OPNUM, &CallResult::request(&orpc_this(), timeout)?)
+            .await?;
+        Ok(match CallResult::services_response(&response)? {
+            Poll::Ready(objref) => Poll::Ready(WmiClient::child(
+                &self.dcom,
+                call_result.unmarshal(&objref).await?,
+                self.namespace.clone(),
+                self.smart_enum,
+                self.context.clone(),
+            )),
+            Poll::Pending => Poll::Pending,
+        })
+    }
+
+    /// The status of the operation.
+    pub async fn status(&self, timeout: i32) -> Result<Poll<WbemStatus>> {
+        self.call.status(timeout).await
+    }
+
+    /// Releases the `IWbemCallResult`.
+    pub async fn release(self) -> Result<()> {
+        self.call.release().await
     }
 }
 

@@ -98,7 +98,13 @@ pub fn open_namespace_request(
         Bstr::from(namespace).write(e)?;
         e.write_i32(flags);
         write_context(e, context)?;
-        object_out(e)?;
+        if flags & crate::flags::RETURN_IMMEDIATELY != 0 {
+            // ppWorkingNamespace: NULL, as the semisynchronous call returns no IWbemServices (Windows answers
+            // WBEM_E_INVALID_PARAMETER otherwise).
+            e.write_value(&None::<Option<MInterfacePointer>>)?;
+        } else {
+            object_out(e)?;
+        }
         call_result_out(e, flags)
     })
 }

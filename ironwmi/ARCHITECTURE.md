@@ -50,7 +50,8 @@ and class name, but with the `InstPropQualSetFlag` and a heap with its `HeapLeng
 2.2.19 leaves out. Entries the server cannot refresh (`WBEM_REFRESH_TYPE_NON_HIPERF`) are read with `GetObject`
 and `CreateInstanceEnum`. Windows serves the remote refresher from `WmiPrvSE.exe`, on a dynamic port of its own:
 a firewall must let it in, as it lets `winmgmt` in. Semisynchronous calls return a `PendingCall` wrapping the
-`IWbemCallResult`. `WinRmClient` (feature `winrm`) is the WS-Management
+`IWbemCallResult`; `open_namespace_semisync` returns a `PendingNamespace`, whose `client` reads
+`GetResultServices` into the `WmiClient` of the namespace. `WinRmClient` (feature `winrm`) is the WS-Management
   transport (see WinRM below).
 
 ## ironwmi-wmio

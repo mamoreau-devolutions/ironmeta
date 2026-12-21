@@ -436,7 +436,8 @@ async fn class_put_and_delete() {
     root.close().await.expect("close root");
 }
 
-/// `OpenNamespace` from `root` to `cimv2`, then `CreateClassEnum` there.
+/// `OpenNamespace` from `root` to `cimv2`, then `CreateClassEnum` there; then the semisynchronous
+/// `OpenNamespace` (`GetResultServices`), and its error for a missing namespace.
 #[tokio::test(flavor = "multi_thread")]
 async fn open_namespace_and_class_enum() {
     let Some((server, credentials)) = target() else { return };
@@ -460,6 +461,31 @@ async fn open_namespace_and_class_enum() {
         classes.iter().map(ClassType::name).collect::<Vec<_>>()
     );
     cimv2.close().await.expect("close");
+
+    let pending = root
+        .open_namespace_semisync("cimv2")
+        .await
+        .expect("semisynchronous OpenNamespace");
+    let ironwmi_tokio::connector::Poll::Ready(cimv2) = pending.client(-1).await.expect("GetResultServices") else {
+        panic!("not ready with an infinite timeout");
+    };
+    pending.release().await.expect("release");
+    assert_eq!(
+        cimv2.instances("Win32_OperatingSystem").await.expect("instances").len(),
+        1
+    );
+    cimv2.close().await.expect("close");
+    let pending = root
+        .open_namespace_semisync("ironwmiNowhere")
+        .await
+        .expect("call result");
+    let error = pending.client(-1).await.expect_err("missing namespace");
+    assert_eq!(
+        error.status(),
+        Some(ironwmi_tokio::pdu::WbemStatus::WBEM_E_INVALID_NAMESPACE),
+        "{error}"
+    );
+    pending.release().await.expect("release");
     root.close().await.expect("close root");
 }
 

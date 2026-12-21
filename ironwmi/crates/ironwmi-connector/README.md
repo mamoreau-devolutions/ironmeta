@@ -18,9 +18,10 @@ Object calls, each a request builder and a response parser: `GetObject` (a class
 (`ExecNotificationQuery`, events read with a `QueryEnumeration` and a timeout), and `InstanceEnum`
 (`CreateInstanceEnum`, read with a `QueryEnumeration`).
 
-`semisync()` makes `GetObject`, `ExecMethod`, `PutInstance` or `DeleteInstance` semisynchronous: its
-`call_result` parser returns the `IWbemCallResult`, and `CallResult` reads the outcome (`Poll::Pending` on
-`WBEM_S_TIMEDOUT`).
+`semisync()` makes `GetObject`, `ExecMethod`, `PutInstance`, `DeleteInstance` or `OpenNamespace`
+semisynchronous: its `call_result` parser returns the `IWbemCallResult`, and `CallResult` reads the outcome
+(`Poll::Pending` on `WBEM_S_TIMEDOUT`; `services_response` for `GetResultServices`). A semisynchronous
+`OpenNamespace` sends a NULL `ppWorkingNamespace`, which Windows requires.
 
 Each call step has a `context: Option<WbemContext>` field, sent as `pCtx`.
 
