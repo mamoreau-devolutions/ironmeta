@@ -3,12 +3,14 @@
 //! [`ServerConfig::with_pipe`](crate::ServerConfig::with_pipe).
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ironsmb_pdu::rpc::{
     MAX_FRAGMENT, NCA_S_OP_RNG_ERROR, NCA_S_PROTO_ERROR, NDR, NetShareEnumRequest, NetShareEnumResponse,
     OPNUM_NETR_SHARE_ENUM, Pdu, SRVSVC, ShareInfo1,
 };
+use tokio::sync::{Notify, mpsc};
 use tracing::debug;
 
 /// `ERROR_INVALID_LEVEL`.
@@ -20,11 +22,110 @@ const TRANSFER_SYNTAXES_NOT_SUPPORTED: u16 = 2;
 
 /// A named pipe served by the test server (message mode): what clients write reaches [`PipeHandler::write`],
 /// and reads return the messages of [`PipeHandler::next_message`], in parts when a read is too small.
+///
+/// A READ or `FSCTL_PIPE_TRANSCEIVE` that finds no message waits for one (the response goes async). A handler
+/// whose messages come later, from another task, wakes the connection with the [`PipeWaker`] it is given so that
+/// the waiting requests are answered; [`async_pipe`] does all of this over channels.
 pub trait PipeHandler: Send {
     /// Takes what the client wrote (one WRITE, or the input of `FSCTL_PIPE_TRANSCEIVE`).
     fn write(&mut self, data: &[u8]);
     /// The next message for the client, if one is ready.
     fn next_message(&mut self) -> Option<Vec<u8>>;
+    /// Called once when the pipe is opened: `waker` makes the connection look for messages again.
+    fn set_waker(&mut self, waker: PipeWaker) {
+        let _ = waker;
+    }
+}
+
+/// Makes a connection look at its pipes again, for the requests waiting on them.
+#[derive(Debug, Clone)]
+pub struct PipeWaker(pub(crate) Arc<Notify>);
+
+impl PipeWaker {
+    pub fn wake(&self) {
+        // A stored permit covers a wake that comes before the connection waits.
+        self.0.notify_one();
+    }
+}
+
+/// The task side of an [`async_pipe`] open: what the client writes, and how to answer it.
+#[derive(Debug)]
+pub struct PipeEnd {
+    /// Each WRITE (or `FSCTL_PIPE_TRANSCEIVE` input) of the client; `None` once the client closed the pipe.
+    pub incoming: mpsc::UnboundedReceiver<Vec<u8>>,
+    /// Sends messages to the client.
+    pub outgoing: PipeSender,
+}
+
+/// Sends messages to the client of an [`async_pipe`] open.
+#[derive(Debug, Clone)]
+pub struct PipeSender {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    waker: Arc<Mutex<Option<PipeWaker>>>,
+}
+
+impl PipeSender {
+    /// Queues `message` for the client's next READ or transceive, answering one that waits; `false` once the
+    /// pipe is closed.
+    pub fn send(&self, message: Vec<u8>) -> bool {
+        if self.tx.send(message).is_err() {
+            return false;
+        }
+        if let Some(waker) = self.waker.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            waker.wake();
+        }
+        true
+    }
+}
+
+/// A pipe served by a task: each open spawns `serve` (on the current Tokio runtime) with its [`PipeEnd`], which
+/// answers whenever it likes, for example after a round trip to another server. The task ends when the client
+/// closes the pipe (its `incoming` ends) or on its own.
+pub fn async_pipe<F, Fut>(serve: F) -> PipeFactory
+where
+    F: Fn(PipeEnd) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    Arc::new(move || {
+        let (to_task, incoming) = mpsc::unbounded_channel();
+        let (tx, from_task) = mpsc::unbounded_channel();
+        let waker = Arc::new(Mutex::new(None));
+        let end = PipeEnd {
+            incoming,
+            outgoing: PipeSender {
+                tx,
+                waker: Arc::clone(&waker),
+            },
+        };
+        tokio::spawn(serve(end));
+        Box::new(ChannelPipe {
+            to_task,
+            from_task,
+            waker,
+        })
+    })
+}
+
+/// The server side of an [`async_pipe`] open.
+struct ChannelPipe {
+    to_task: mpsc::UnboundedSender<Vec<u8>>,
+    from_task: mpsc::UnboundedReceiver<Vec<u8>>,
+    waker: Arc<Mutex<Option<PipeWaker>>>,
+}
+
+impl PipeHandler for ChannelPipe {
+    fn write(&mut self, data: &[u8]) {
+        // A task that ended answers nothing more: the client's reads keep waiting, as on a silent pipe.
+        let _ = self.to_task.send(data.to_vec());
+    }
+
+    fn next_message(&mut self) -> Option<Vec<u8>> {
+        self.from_task.try_recv().ok()
+    }
+
+    fn set_waker(&mut self, waker: PipeWaker) {
+        *self.waker.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker);
+    }
 }
 
 /// Makes the handler of each open of a pipe.
@@ -66,7 +167,8 @@ pub(crate) struct OpenPipe {
 }
 
 impl OpenPipe {
-    pub(crate) fn new(handler: Box<dyn PipeHandler>) -> Self {
+    pub(crate) fn new(mut handler: Box<dyn PipeHandler>, waker: PipeWaker) -> Self {
+        handler.set_waker(waker);
         Self { handler, current: None }
     }
 
@@ -270,7 +372,7 @@ mod tests {
 
     #[test]
     fn long_messages_are_read_in_parts() {
-        let mut pipe = OpenPipe::new(Box::new(EchoPipe::default()));
+        let mut pipe = OpenPipe::new(Box::new(EchoPipe::default()), PipeWaker(Arc::default()));
         pipe.write(&[1; 10]);
         assert_eq!(pipe.read(4), Some((vec![1; 4], true)));
         assert_eq!(pipe.read(4), Some((vec![1; 4], true)));

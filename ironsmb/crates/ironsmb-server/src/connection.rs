@@ -132,6 +132,8 @@ pub(crate) struct PendingCreate {
 pub(crate) struct PendingPipeRead {
     pub(crate) request: AsyncRequest,
     pub(crate) length: u32,
+    /// The `CtlCode` of an `FSCTL_PIPE_TRANSCEIVE` (answered with an IOCTL response); `None` for a READ.
+    pub(crate) transceive: Option<u32>,
 }
 
 /// A CHANGE_NOTIFY request waiting for changes.
@@ -360,6 +362,8 @@ pub(crate) struct Connection {
     pub(crate) bindings: HashMap<u64, Binding>,
     /// Requests gone async that count in the outstanding requests of an open, by `AsyncId`.
     counted: HashMap<u64, Counted>,
+    /// Woken by pipes whose messages come from elsewhere ([`crate::PipeWaker`]).
+    pub(crate) pipe_wake: Arc<Notify>,
     /// Local address of the connection, reported as the server's network interface.
     pub(crate) local_addr: Option<SocketAddr>,
     credits: u32,
@@ -432,6 +436,7 @@ where
     });
     let _abort = AbortOnDrop(reader_task);
     let mut changes = connection.changes.subscribe();
+    let pipe_wake = Arc::clone(&connection.pipe_wake);
 
     loop {
         let released = locks.released();
@@ -467,6 +472,7 @@ where
                     }
                 }
             }
+            () = pipe_wake.notified(), if !connection.pending_pipe_reads.is_empty() => {}
             () = closer.notified() => {
                 debug!("closing connection: its session was replaced, or the server closes it");
                 return Ok(());
@@ -546,6 +552,7 @@ impl Connection {
             shared_sessions: sessions,
             bindings: HashMap::new(),
             counted: HashMap::new(),
+            pipe_wake: Arc::new(Notify::new()),
             local_addr: None,
             pending_creates: Vec::new(),
             pending_locks: Vec::new(),
@@ -780,7 +787,11 @@ impl Connection {
         let mut frames = Vec::new();
         let mut index = 0;
         while index < self.pending_pipe_reads.len() {
-            let PendingPipeRead { request, length } = self.pending_pipe_reads[index];
+            let PendingPipeRead {
+                request,
+                length,
+                transceive,
+            } = self.pending_pipe_reads[index];
             let pipe = self
                 .sessions
                 .get_mut(&request.session_id)
@@ -789,7 +800,10 @@ impl Connection {
             let (status, body) = match pipe {
                 None => (NtStatus::PIPE_BROKEN, ResponseBody::Error(ErrorResponse::default())),
                 Some(pipe) => match pipe.read(length as usize) {
-                    Some((data, more)) => crate::handlers::pipe_read_response(data, more),
+                    Some((data, more)) => match transceive {
+                        None => crate::handlers::pipe_read_response(data, more),
+                        Some(ctl_code) => crate::handlers::transceive_response(ctl_code, request.file_id, data, more),
+                    },
                     None => {
                         index += 1;
                         continue;
@@ -1363,7 +1377,7 @@ impl Connection {
             }
             RequestBody::Ioctl(mut request) => {
                 request.file_id = file_id(request.file_id);
-                self.ioctl(sid, tid, &request)
+                self.ioctl(header, encrypted, &request)
             }
             RequestBody::Echo => Ok(Reply::ok(ResponseBody::Echo)),
             RequestBody::QueryDirectory(mut request) => {

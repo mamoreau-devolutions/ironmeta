@@ -95,7 +95,9 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   older sequence are still pending
 - **Test server**: a small SMB2/SMB3 server backed by local directories, with pluggable named pipes, used for end-to-end tests of every
   dialect, signing algorithm and cipher, and of session expiry, locks, DFS namespaces, share enumeration,
-  change notifications, oplocks, leases, durable handles and multichannel
+  change notifications, oplocks, leases, durable handles and multichannel. A pipe is a `PipeHandler` that
+  answers at once, or an `async_pipe`: a task per open that receives what the client writes and answers when it
+  likes (a gateway relaying to another server), the READ or `FSCTL_PIPE_TRANSCEIVE` waiting for the answer
 
 ## Crates
 

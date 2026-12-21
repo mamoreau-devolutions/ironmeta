@@ -128,3 +128,63 @@ async fn pipe_read_waits_for_a_message() {
         assert_eq!(pipe.read_at(0, 4096).await.expect("read"), b"again");
     }
 }
+
+/// A pipe served by its own task ([`ironsmb_server::async_pipe`]), which answers later (as a gateway relaying to
+/// another server would): a transceive and a READ wait for the answer, and the task ends with the open.
+#[tokio::test]
+async fn async_pipes_answer_later() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use ironsmb_server::{PipeEnd, async_pipe};
+
+    let ended = Arc::new(AtomicUsize::new(0));
+    let fixture = Fixture::with_config({
+        let ended = Arc::clone(&ended);
+        move |config| {
+            let pipe = async_pipe(move |mut end: PipeEnd| {
+                let ended = Arc::clone(&ended);
+                async move {
+                    while let Some(request) = end.incoming.recv().await {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let mut answer = request;
+                        answer.reverse();
+                        if !end.outgoing.send(answer) {
+                            break;
+                        }
+                    }
+                    ended.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            config.with_pipe("slow", pipe)
+        }
+    })
+    .await;
+    let session = fixture.session(ClientConfig::default()).await;
+    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    let pipe = ipc
+        .open("slow", &OpenOptions::new().read(true).write(true))
+        .await
+        .expect("open the pipe");
+
+    let answer = tokio::time::timeout(Duration::from_secs(10), pipe.transceive(b"abc".to_vec(), 4096))
+        .await
+        .expect("the transceive completes")
+        .expect("transceive");
+    assert_eq!(answer, b"cba");
+
+    pipe.write_at(0, b"xyz").await.expect("write");
+    let answer = tokio::time::timeout(Duration::from_secs(10), pipe.read_at(0, 4096))
+        .await
+        .expect("the read completes")
+        .expect("read");
+    assert_eq!(answer, b"zyx");
+
+    pipe.close().await.expect("close");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while ended.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "the pipe task ends with the open");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}

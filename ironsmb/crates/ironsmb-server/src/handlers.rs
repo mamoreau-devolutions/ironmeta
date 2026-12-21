@@ -50,7 +50,7 @@ use crate::fs::{self as sfs, Attributes, CLUSTER_SIZE, status_from_io};
 use crate::locks::{LockTable, Owner, Range};
 use crate::notify::{ChangeHub, Watch};
 use crate::oplocks::{Actor, OpenInfo, OplockTable, Requested, Requester};
-use crate::pipe::{self, OpenPipe, SrvsvcPipe};
+use crate::pipe::{self, OpenPipe, PipeWaker, SrvsvcPipe};
 
 /// Capacity reported for every share, in allocation units.
 const TOTAL_UNITS: u64 = 1 << 28;
@@ -1332,6 +1332,7 @@ impl Connection {
             volatile: id,
         };
         let owner = self.id;
+        let waker = PipeWaker(Arc::clone(&self.pipe_wake));
         self.session(session_id)?.opens.insert(
             id,
             Open {
@@ -1346,10 +1347,13 @@ impl Connection {
                 access: normalize_access(request.desired_access),
                 delete_on_close: false,
                 search: None,
-                pipe: Some(OpenPipe::new(match configured {
-                    Some(factory) => factory(),
-                    None => Box::new(SrvsvcPipe::new(shares)),
-                })),
+                pipe: Some(OpenPipe::new(
+                    match configured {
+                        Some(factory) => factory(),
+                        None => Box::new(SrvsvcPipe::new(shares)),
+                    },
+                    waker,
+                )),
                 watch: None,
                 replay_guid: None,
                 channel_sequence: 0,
@@ -1441,6 +1445,7 @@ impl Connection {
             self.pending_pipe_reads.push(PendingPipeRead {
                 request: pending,
                 length: request.length,
+                transceive: None,
             });
             return Ok(reply);
         }
@@ -1781,7 +1786,8 @@ impl Connection {
         })))
     }
 
-    pub(crate) fn ioctl(&mut self, session_id: u64, tree_id: u32, request: &IoctlRequest) -> HandlerResult {
+    pub(crate) fn ioctl(&mut self, header: &Header, encrypted: bool, request: &IoctlRequest) -> HandlerResult {
+        let (session_id, tree_id) = (header.session_id, header.tree_id);
         match request.ctl_code {
             fsctl::VALIDATE_NEGOTIATE_INFO => {
                 let negotiated = self.negotiated()?;
@@ -1814,24 +1820,27 @@ impl Connection {
             fsctl::DFS_GET_REFERRALS => self.dfs_referral(request),
             fsctl::QUERY_NETWORK_INTERFACE_INFO => self.network_interfaces(request),
             fsctl::PIPE_TRANSCEIVE => {
+                let in_compound = self.in_compound;
                 let open = self.open(session_id, tree_id, request.file_id)?;
                 let pipe = open.pipe.as_mut().ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
                 pipe.write(&request.input);
-                let (output, more) = pipe.read(request.max_output_response as usize).unwrap_or_default();
-                let status = if more {
-                    NtStatus::BUFFER_OVERFLOW
-                } else {
-                    NtStatus::SUCCESS
-                };
-                Ok(Reply::with_status(
-                    status,
-                    ResponseBody::Ioctl(IoctlResponse {
-                        ctl_code: request.ctl_code,
-                        file_id: request.file_id,
-                        input: Vec::new(),
-                        output,
-                    }),
-                ))
+                if let Some((output, more)) = pipe.read(request.max_output_response as usize) {
+                    let (status, body) = transceive_response(request.ctl_code, request.file_id, output, more);
+                    return Ok(Reply::with_status(status, body));
+                }
+                // The answer comes later (a pipe served by another task): the transceive waits for it, as a
+                // READ does. Inside a compound it gets what there is: nothing.
+                if in_compound {
+                    let (status, body) = transceive_response(request.ctl_code, request.file_id, Vec::new(), false);
+                    return Ok(Reply::with_status(status, body));
+                }
+                let (pending, reply) = self.go_async(header, Command::Ioctl, request.file_id, encrypted);
+                self.pending_pipe_reads.push(PendingPipeRead {
+                    request: pending,
+                    length: request.max_output_response,
+                    transceive: Some(request.ctl_code),
+                });
+                Ok(reply)
             }
             _ => {
                 if request.file_id != FileId::RELATED {
@@ -2395,6 +2404,29 @@ pub(crate) fn notify_response(watch: &mut Watch, output_buffer_length: u32) -> (
 }
 
 /// The response to a READ on a pipe: `STATUS_BUFFER_OVERFLOW` when the message has more.
+/// The response to an `FSCTL_PIPE_TRANSCEIVE` carrying `output`.
+pub(crate) fn transceive_response(
+    ctl_code: u32,
+    file_id: FileId,
+    output: Vec<u8>,
+    more: bool,
+) -> (NtStatus, ResponseBody) {
+    let status = if more {
+        NtStatus::BUFFER_OVERFLOW
+    } else {
+        NtStatus::SUCCESS
+    };
+    (
+        status,
+        ResponseBody::Ioctl(IoctlResponse {
+            ctl_code,
+            file_id,
+            input: Vec::new(),
+            output,
+        }),
+    )
+}
+
 pub(crate) fn pipe_read_response(data: Vec<u8>, more: bool) -> (NtStatus, ResponseBody) {
     let status = if more {
         NtStatus::BUFFER_OVERFLOW
