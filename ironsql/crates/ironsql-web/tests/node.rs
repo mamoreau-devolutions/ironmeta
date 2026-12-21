@@ -387,6 +387,19 @@ async fn live_stream(session: &mut SqlSession) {
     let results = session.query("SELECT 42".to_owned(), None).await.unwrap();
     assert_eq!(scalar(&results).as_f64(), Some(42.0));
 
+    // Cancelled while a `next()` waits on the `WAITFOR`.
+    let started = js_sys::Date::now();
+    let stream = session
+        .query_stream("WAITFOR DELAY '00:01:00'; SELECT 1".to_owned(), None)
+        .await
+        .unwrap();
+    let (item, cancelled) = Box::pin(futures_util::future::join(stream.next(), stream.cancel())).await;
+    assert!(item.unwrap().is_null());
+    cancelled.unwrap();
+    assert!(js_sys::Date::now() - started < 20_000.0);
+    let results = session.query("SELECT 43".to_owned(), None).await.unwrap();
+    assert_eq!(scalar(&results).as_f64(), Some(43.0));
+
     session
         .query(
             "CREATE TABLE #web (id int IDENTITY PRIMARY KEY, name nvarchar(20), n int)".to_owned(),
