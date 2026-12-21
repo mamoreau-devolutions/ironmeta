@@ -8,7 +8,7 @@ use futures_util::io::AsyncReadExt as _;
 use gloo_net::websocket::futures::WebSocket;
 use ironsql_async::{
     BulkOptions, Client, Config, ConnectOptions, Credentials, DetachedStream, EncryptionMode, IsolationLevel,
-    NegotiatedEncryption, QueryItem, Results, RustlsConnector, SqlValue, SspiPackage, ToSql,
+    NegotiatedEncryption, QueryItem, Results, RustlsConnector, SqlValue, SspiPackage, Statement, ToSql,
 };
 use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::prelude::*;
@@ -285,6 +285,59 @@ impl SqlSession {
         Ok(inserted as f64)
     }
 
+    /// A statement prepared on the server the first time it runs (`sp_prepexec`), then run by handle
+    /// (`sp_execute`): for a query run many times. Run it with [`queryPrepared`](Self::query_prepared).
+    pub fn prepare(&self, sql: String) -> SqlStatement {
+        SqlStatement {
+            statement: Statement::new(sql),
+        }
+    }
+
+    /// Runs a prepared statement with `params` (an array), as [`query`](Self::query) runs SQL.
+    #[wasm_bindgen(js_name = queryPrepared)]
+    pub async fn query_prepared(
+        &mut self,
+        statement: &SqlStatement,
+        params: Option<Array>,
+    ) -> Result<JsValue, JsValue> {
+        let values = self::params(params)?;
+        let params: Vec<&dyn ToSql> = values.iter().map(|value| value as &dyn ToSql).collect();
+        let mut lease = self.shared.lease()?;
+        let results = lease
+            .client()
+            .query_prepared(&statement.statement, &params)
+            .await
+            .map_err(js_error)?;
+        Ok(results_object(&results))
+    }
+
+    /// Releases a prepared statement's plan on the server.
+    pub async fn unprepare(&mut self, statement: &SqlStatement) -> Result<(), JsValue> {
+        self.shared
+            .lease()?
+            .client()
+            .unprepare(&statement.statement)
+            .await
+            .map_err(js_error)
+    }
+
+    /// Sets a savepoint in the current transaction.
+    #[wasm_bindgen(js_name = saveTransaction)]
+    pub async fn save_transaction(&mut self, name: String) -> Result<(), JsValue> {
+        self.shared
+            .lease()?
+            .client()
+            .save_transaction(&name)
+            .await
+            .map_err(js_error)
+    }
+
+    /// Rolls back to a savepoint; the transaction goes on.
+    #[wasm_bindgen(js_name = rollbackTo)]
+    pub async fn rollback_to(&mut self, name: String) -> Result<(), JsValue> {
+        self.shared.lease()?.client().rollback_to(&name).await.map_err(js_error)
+    }
+
     /// Begins a transaction (read committed).
     #[wasm_bindgen(js_name = beginTransaction)]
     pub async fn begin_transaction(&mut self) -> Result<(), JsValue> {
@@ -422,6 +475,20 @@ fn item_object(item: QueryItem) -> JsValue {
     };
     set(&object, "type", &JsValue::from_str(kind));
     object.into()
+}
+
+/// A statement from [`SqlSession::prepare`].
+#[wasm_bindgen]
+pub struct SqlStatement {
+    statement: Statement,
+}
+
+#[wasm_bindgen]
+impl SqlStatement {
+    #[wasm_bindgen(getter)]
+    pub fn sql(&self) -> String {
+        self.statement.sql().to_owned()
+    }
 }
 
 /// Refuses what a browser cannot do, before anything is sent.

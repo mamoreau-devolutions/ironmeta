@@ -25,7 +25,10 @@ timeouts. It builds for `wasm32-unknown-unknown`.
   `ironsql-tokio`; a bulk insert dropped before `finalize` is abandoned by the next request (a packet with IGNORE,
   [MS-TDS] 2.2.1.6), and the server inserts none of it.
 
-Not here (see `ironsql-tokio`): MARS, connection pooling and resiliency, prepared statement handles,
+- **Prepared statements** ([`Statement`]: `sp_prepexec` on first use, then `sp_execute` by handle) and savepoints
+  (`save_transaction`, `rollback_to`).
+
+Not here (see `ironsql-tokio`): MARS, connection pooling and resiliency,
 routing, TLS channel binding, timeouts (wrap calls in the caller's, and cancel the stream when one fires).
 
 [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/

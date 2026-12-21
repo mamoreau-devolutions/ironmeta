@@ -694,3 +694,57 @@ async fn bulk_insert() {
     ));
     client.close().await.unwrap();
 }
+
+/// Prepared statements (prepared on first use, then run by handle, prepared again when parameter types change,
+/// their handle kept when a stream is dropped) and savepoints.
+#[tokio::test]
+async fn prepared_statements_and_savepoints() {
+    let handle = server(ServerEncryption::NotSupported, None).await;
+    let mut client = connect(&handle, config(&address(&handle), EncryptionMode::NotSupported), None)
+        .await
+        .unwrap();
+    let first = |results: ironsql_async::Results| results.into_row().unwrap().values()[0].clone();
+
+    let statement = client.prepare("SELECT @P1");
+    assert!(!client.is_prepared(&statement));
+    let results = client.query_prepared(&statement, &[&5i32]).await.unwrap();
+    assert_eq!(first(results), SqlValue::Int(5));
+    assert!(client.is_prepared(&statement));
+    let results = client.query_prepared(&statement, &[&6i32]).await.unwrap();
+    assert_eq!(first(results), SqlValue::Int(6));
+
+    // Other parameter types: prepared again.
+    let results = client.query_prepared(&statement, &[&"text"]).await.unwrap();
+    assert_eq!(first(results), SqlValue::from("text"));
+    assert!(client.is_prepared(&statement));
+
+    // A stream dropped after its first row: its handle, after the rows, is read before the next request.
+    let other = client.prepare("SELECT @P1 + 1");
+    let mut stream = client.query_prepared_stream(&other, &[&1i64]).await.unwrap();
+    assert!(stream.next_row().await.unwrap().is_some());
+    drop(stream);
+    client.simple_query("next request").await.unwrap();
+    assert!(client.is_prepared(&other));
+    let mut stream = client.query_prepared_stream(&other, &[&2i64]).await.unwrap();
+    assert_eq!(
+        stream.next_row().await.unwrap().unwrap().values()[0],
+        SqlValue::BigInt(2)
+    );
+    // The handle is not one of the caller's outputs.
+    let results = client.query_prepared(&other, &[&3i64]).await.unwrap();
+    assert!(results.output.is_empty());
+
+    client.unprepare(&statement).await.unwrap();
+    assert!(!client.is_prepared(&statement));
+    let results = client.query_prepared(&statement, &[&7i32]).await.unwrap();
+    assert_eq!(first(results), SqlValue::Int(7));
+
+    // Savepoints keep the transaction.
+    client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    client.save_transaction("sp1").await.unwrap();
+    client.rollback_to("sp1").await.unwrap();
+    assert_ne!(client.transaction_descriptor(), 0);
+    client.commit().await.unwrap();
+    assert_eq!(client.transaction_descriptor(), 0);
+    client.close().await.unwrap();
+}

@@ -22,6 +22,10 @@ await stream.cancel(); // when the user stops it: the server stops, and the sess
 await session.close();
 ```
 
+`session.prepare(sql)` returns a statement that `session.queryPrepared(statement, params)` prepares on its first run
+and then runs by handle; `session.unprepare(statement)` releases it. `saveTransaction(name)` and `rollbackTo(name)`
+set and roll back to savepoints.
+
 `session.bulkInsert(table, rows, options)` inserts an array of rows with a bulk load (`options`: `columns`,
 `keepIdentity`, `keepNulls`, `tableLock`, `checkConstraints`, `fireTriggers`).
 

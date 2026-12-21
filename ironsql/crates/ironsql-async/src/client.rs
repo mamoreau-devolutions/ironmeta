@@ -1,5 +1,6 @@
 //! The client: connection sequence and requests over any futures stream.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures_util::io::AsyncWriteExt as _;
@@ -18,6 +19,7 @@ use ironsql_pdu::rpc::{RpcCall, RpcRequest};
 use ironsql_pdu::sql_batch::SqlBatch;
 use ironsql_pdu::tm::{IsolationLevel, TmRequest, TransactionManagerRequest};
 use ironsql_pdu::token::{ColumnMetadata, DoneStatus, EnvChange, ReturnValue, ServerMessage, Token, TokenDecoder};
+use ironsql_pdu::types::SqlValue;
 
 use crate::framed::PreloginFramed;
 use crate::tls::{TlsConnector, TlsOptions};
@@ -110,6 +112,12 @@ pub struct Client {
     requests: u64,
     /// A bulk load was started and not finished: the next request abandons it first.
     pub(crate) writing: Option<PacketType>,
+    /// Prepared statements on this connection: statement id → (handle, parameter declarations).
+    pub(crate) prepared: HashMap<u64, (i32, String)>,
+    /// The `sp_prepexec` of the next request, whose handle its response carries.
+    pub(crate) next_prepare: Option<(u64, String)>,
+    /// The `sp_prepexec` of the response being read.
+    pending_prepare: Option<(u64, String)>,
 }
 
 /// The response being read: received bytes not decoded yet.
@@ -230,6 +238,9 @@ impl Client {
             reader: Reader::default(),
             requests: 0,
             writing: None,
+            prepared: HashMap::new(),
+            next_prepare: None,
+            pending_prepare: None,
         })
     }
 
@@ -318,7 +329,7 @@ impl Client {
         let described = self.rpc(describe_parameter_encryption(&sql, &declarations)).await;
         self.notification = notification;
         let described = described?;
-        let rows = |index: usize| -> Vec<Vec<ironsql_pdu::types::SqlValue>> {
+        let rows = |index: usize| -> Vec<Vec<SqlValue>> {
             described
                 .result_sets
                 .get(index)
@@ -353,6 +364,21 @@ impl Client {
     pub async fn commit(&mut self) -> Result<()> {
         self.transaction_request(TmRequest::CommitXact {
             name: String::new(),
+            begin_after: None,
+        })
+        .await
+    }
+
+    /// Sets a savepoint in the current transaction.
+    pub async fn save_transaction(&mut self, name: &str) -> Result<()> {
+        self.transaction_request(TmRequest::SaveXact { name: name.to_owned() })
+            .await
+    }
+
+    /// Rolls back to a savepoint; the transaction goes on.
+    pub async fn rollback_to(&mut self, name: &str) -> Result<()> {
+        self.transaction_request(TmRequest::RollbackXact {
+            name: name.to_owned(),
             begin_after: None,
         })
         .await
@@ -397,7 +423,7 @@ impl Client {
     }
 
     /// The headers of a query or procedure call: with the query notification subscription, if one is pending.
-    fn request_headers(&mut self) -> AllHeaders {
+    pub(crate) fn request_headers(&mut self) -> AllHeaders {
         AllHeaders {
             query_notification: self.notification.take(),
             ..self.headers()
@@ -405,7 +431,7 @@ impl Client {
     }
 
     /// Sends a request; its response is read through the returned stream.
-    async fn start(&mut self, ty: PacketType, payload: &[u8]) -> Result<QueryStream<'_>> {
+    pub(crate) async fn start(&mut self, ty: PacketType, payload: &[u8]) -> Result<QueryStream<'_>> {
         self.io.send(ty, payload, PacketStatus::empty()).await?;
         Ok(self.response())
     }
@@ -413,6 +439,8 @@ impl Client {
     /// The stream of the response to the request just sent.
     pub(crate) fn response(&mut self) -> QueryStream<'_> {
         let plan = self.parameter_encryption.take();
+        self.pending_prepare = self.next_prepare.take();
+        let preparing = self.pending_prepare.is_some();
         self.reader = Reader {
             active: true,
             ..Reader::default()
@@ -426,6 +454,7 @@ impl Client {
                 plan,
                 columns: None,
                 error: None,
+                preparing,
             },
         }
     }
@@ -502,8 +531,15 @@ impl Client {
         }
     }
 
-    /// Session changes a token announces.
+    /// Session changes a token announces, and the handle of a statement being prepared.
     fn track(&mut self, token: &Token) {
+        if let Token::ReturnValue(value) = token
+            && value.name.eq_ignore_ascii_case(crate::prepared::HANDLE_PARAM)
+            && let Some((statement, declarations)) = self.pending_prepare.take()
+            && let SqlValue::Int(handle) = value.value
+        {
+            self.prepared.insert(statement, (handle, declarations));
+        }
         if let Token::EnvChange(change) = token {
             match change {
                 EnvChange::BeginTransaction(descriptor) => self.transaction = *descriptor,
@@ -560,6 +596,8 @@ pub struct DetachedStream {
     /// The columns of the current result set, decrypted when they are encrypted (Always Encrypted).
     columns: Option<Arc<[ColumnMetadata]>>,
     error: Option<ServerMessage>,
+    /// The request prepares a statement: the handle it returns is not an output of the caller's.
+    preparing: bool,
 }
 
 impl DetachedStream {
@@ -611,6 +649,7 @@ impl QueryStream<'_> {
                 }
                 Token::Info(message) => QueryItem::Message(message),
                 Token::ReturnStatus(status) => QueryItem::ReturnStatus(status),
+                Token::ReturnValue(_) if self.state.preparing && is_handle(&token) => continue,
                 Token::ReturnValue(mut value) => {
                     if let Some(encryption) = &self.client.config.column_encryption {
                         encryption.decrypt_return_value(&mut value, self.state.plan.as_ref())?;
@@ -670,4 +709,8 @@ impl QueryStream<'_> {
     pub async fn cancel(self) -> Result<()> {
         self.client.cancel_response().await
     }
+}
+
+fn is_handle(token: &Token) -> bool {
+    matches!(token, Token::ReturnValue(value) if value.name.eq_ignore_ascii_case(crate::prepared::HANDLE_PARAM))
 }

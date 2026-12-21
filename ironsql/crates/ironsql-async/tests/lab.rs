@@ -337,3 +337,70 @@ async fn bulk_insert() {
     );
     client.close().await.unwrap();
 }
+
+/// Prepared statements (sp_prepexec, then sp_execute with the handle, which SQL Server refuses when it is wrong),
+/// one dropped half-read, and savepoints.
+#[tokio::test]
+async fn prepared_statements_and_savepoints() {
+    use ironsql_async::{EncryptionMode, IsolationLevel};
+
+    let Some(lab) = Lab::get() else {
+        return;
+    };
+    let mut config = lab.config(SspiPackage::Ntlm);
+    config.encryption = EncryptionMode::On;
+    let stream = TcpStream::connect((lab.host.as_str(), 1433)).await.unwrap().compat();
+    let tls = rustls();
+    let options = ConnectOptions {
+        tls: Some(&tls),
+        ..ConnectOptions::default()
+    };
+    let mut client = Client::connect(stream, config, options).await.unwrap();
+
+    let statement = client.prepare("SELECT CAST(@P1 * 2 AS bigint)");
+    for n in 1..=3i32 {
+        let row = client
+            .query_prepared(&statement, &[&n])
+            .await
+            .unwrap()
+            .into_row()
+            .unwrap();
+        assert_eq!(row.get::<i64>(0).unwrap(), i64::from(n) * 2);
+        assert!(client.is_prepared(&statement));
+    }
+    // Other parameter types: prepared again.
+    let row = client
+        .query_prepared(&statement, &[&10i64])
+        .await
+        .unwrap()
+        .into_row()
+        .unwrap();
+    assert_eq!(row.get::<i64>(0).unwrap(), 20);
+
+    let many = client.prepare(
+        "SELECT TOP (@P1) CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS bigint) \
+         FROM sys.all_columns a CROSS JOIN sys.all_columns b",
+    );
+    let mut stream = client.query_prepared_stream(&many, &[&50_000i32]).await.unwrap();
+    assert_eq!(stream.next_row().await.unwrap().unwrap().get::<i64>(0).unwrap(), 1);
+    drop(stream);
+    let results = client.query_prepared(&many, &[&3i32]).await.unwrap();
+    assert_eq!(results.into_rows().len(), 3);
+    assert!(client.is_prepared(&many));
+    client.unprepare(&many).await.unwrap();
+    client.unprepare(&statement).await.unwrap();
+
+    client.simple_query("CREATE TABLE #sp (n int)").await.unwrap();
+    client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    client.simple_query("INSERT #sp VALUES (1)").await.unwrap();
+    client.save_transaction("sp1").await.unwrap();
+    client.simple_query("INSERT #sp VALUES (2)").await.unwrap();
+    client.rollback_to("sp1").await.unwrap();
+    assert_ne!(client.transaction_descriptor(), 0);
+    client.commit().await.unwrap();
+    assert_eq!(
+        scalar_i64(&mut client, "SELECT CAST(SUM(n) AS bigint) FROM #sp").await,
+        1
+    );
+    client.close().await.unwrap();
+}

@@ -139,6 +139,21 @@ async fn stream(session: &mut SqlSession) {
         assert!(items < 10);
     }
 
+    // A prepared statement, run three times; savepoints.
+    let statement = session.prepare("SELECT @P1".to_owned());
+    for n in 1..=3 {
+        let results = session
+            .query_prepared(&statement, Some(Array::of1(&JsValue::from(n))))
+            .await
+            .unwrap();
+        assert_eq!(scalar(&results).as_f64(), Some(f64::from(n)));
+    }
+    session.unprepare(&statement).await.unwrap();
+    session.begin_transaction().await.unwrap();
+    session.save_transaction("sp1".to_owned()).await.unwrap();
+    session.rollback_to("sp1".to_owned()).await.unwrap();
+    session.commit().await.unwrap();
+
     // A bulk insert, through the stand-in's `people` table.
     let rows: Array = (0..1_000)
         .map(|n| Array::of2(&JsValue::from_str(&format!("p{n}")), &JsValue::from(n)))

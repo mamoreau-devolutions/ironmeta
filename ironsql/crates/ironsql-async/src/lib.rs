@@ -4,6 +4,7 @@ mod bulk;
 mod client;
 mod error;
 mod framed;
+mod prepared;
 mod tls;
 mod transport;
 
@@ -22,6 +23,7 @@ pub use ironsql_pdu::row::{ColumnIndex, FromSql, Row, ValueError};
 pub use ironsql_pdu::rpc::{ProcId, RpcCall, RpcParam, RpcProc};
 pub use ironsql_pdu::tm::IsolationLevel;
 pub use ironsql_pdu::types::SqlValue;
+pub use prepared::Statement;
 #[cfg(feature = "rustls")]
 pub use tls::RustlsConnector;
 pub use tls::{TlsConnector, TlsOptions, TlsStream};

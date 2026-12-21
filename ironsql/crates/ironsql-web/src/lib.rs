@@ -5,4 +5,4 @@ mod session;
 mod value;
 
 pub use network::FetchNetworkClient;
-pub use session::{SqlOptions, SqlSession, SqlStream};
+pub use session::{SqlOptions, SqlSession, SqlStatement, SqlStream};
