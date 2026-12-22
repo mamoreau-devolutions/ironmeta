@@ -618,15 +618,26 @@ async fn credential_injection_timeouts() {
     assert_eq!(read.expect("a silent client stays connected").unwrap_or(0), 0);
     assert!(start.elapsed() >= init, "closed after {:?}", start.elapsed());
 
-    // Busy: a request every 200 ms keeps the connection past both limits.
-    let client = common::connect(&client_config(port, TlsMode::None, None, gateway("token")))
-        .await
-        .unwrap();
-    let busy = Instant::now();
-    while busy.elapsed() < idle + Duration::from_secs(1) {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        client.who_am_i().await.unwrap();
-    }
+    // Busy: a request every 200 ms keeps the connection past both limits. When the machine itself stalled past a
+    // limit, the proxy was right to close: start again.
+    let client = 'busy: loop {
+        let mut last = Instant::now();
+        let client = match common::connect(&client_config(port, TlsMode::None, None, gateway("token"))).await {
+            Ok(client) => client,
+            Err(_) if last.elapsed() >= init => continue,
+            Err(error) => panic!("{error}"),
+        };
+        let busy = Instant::now();
+        while busy.elapsed() < idle + Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            match client.who_am_i().await {
+                Ok(_) => last = Instant::now(),
+                Err(_) if last.elapsed() >= idle => continue 'busy,
+                Err(error) => panic!("closed after {:?}: {error}", last.elapsed()),
+            }
+        }
+        break client;
+    };
     // Idle: closed after max_idle_time, not before.
     let start = Instant::now();
     while !client.is_closed() {

@@ -417,3 +417,36 @@ async fn dirsync_without_progress() {
         () = serve => panic!("the client keeps asking"),
     }
 }
+
+/// A change notification search outlives the operation timeout; any other search does not, unless told to.
+#[tokio::test]
+async fn quiet_searches() {
+    use std::time::Duration;
+
+    use ironldap_pdu::ad::Notification;
+
+    let mut config = ClientConfig::new("dc.example.com").with_auth(Auth::Anonymous);
+    config.operation_timeout = Some(Duration::from_millis(100));
+    let (client, mut server) = connect_with(config).await;
+    let notification = Control::from_value(&Notification, true).unwrap();
+    let watch = client.search(search_request(), vec![notification]).await.unwrap();
+    let mut patient = client.search(search_request(), Vec::new()).await.unwrap();
+    patient.set_timeout(None);
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.push(server.recv().await.message_id);
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        for id in ids {
+            server.send(id, entry("CN=changed"), Vec::new()).await;
+        }
+        core::future::pending::<()>().await;
+        drop(server);
+    });
+    for mut search in [watch, patient] {
+        assert!(search.next().await.unwrap().is_some());
+    }
+    let mut search = client.search(search_request(), Vec::new()).await.unwrap();
+    assert!(matches!(search.next().await, Err(Error::Timeout)));
+}

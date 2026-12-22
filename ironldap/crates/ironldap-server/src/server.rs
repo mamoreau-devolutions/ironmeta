@@ -2243,7 +2243,7 @@ fn cut(attribute: &PartialAttribute, range: ValueRange, max: u32, types_only: bo
 /// The next connection of `listener`. Errors that concern one connection (aborted or reset before it was
 /// accepted, which a loaded Windows machine reports) or a passing shortage (no socket or file handle left, retried
 /// after a pause) do not end the listener; others do.
-async fn accept(listener: &TcpListener) -> io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+pub(crate) async fn accept(listener: &TcpListener) -> io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
     // EMFILE and ENFILE, and Windows' WSAEMFILE and WSAENOBUFS.
     const SHORTAGES: [i32; 4] = [24, 23, 10024, 10055];
     loop {

@@ -77,7 +77,7 @@ impl KdcProxy {
     /// Accepts connections until the listener fails, each served by its own task.
     pub async fn listen(&self, listener: TcpListener) -> io::Result<()> {
         loop {
-            let (stream, peer) = listener.accept().await?;
+            let (stream, peer) = crate::server::accept(&listener).await?;
             let proxy = self.clone();
             tokio::spawn(async move {
                 let result = tokio::time::timeout(TIMEOUT, proxy.serve(stream))

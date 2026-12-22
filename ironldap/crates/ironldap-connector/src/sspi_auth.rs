@@ -7,7 +7,7 @@
 //! [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
 
 use std::io::{Read as _, Write as _};
-use std::net::{TcpStream, ToSocketAddrs as _, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,6 +27,8 @@ use crate::{ConnectorError, ConnectorResult};
 
 const KDC_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_KDC_PORT: u16 = 88;
+/// The longest KDC reply accepted: a ticket with a large PAC takes tens of kilobytes.
+const MAX_KDC_REPLY: usize = 1024 * 1024;
 
 /// Which tokens the context produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,7 +458,9 @@ impl KdcClient {
         let mut len = [0u8; 4];
         stream.read_exact(&mut len).map_err(kdc_error)?;
         let body_len = usize::try_from(u32::from_be_bytes(len))
-            .map_err(|_| sspi::Error::new(sspi::ErrorKind::NoAuthenticatingAuthority, "KDC reply too long"))?;
+            .ok()
+            .filter(|len| *len <= MAX_KDC_REPLY)
+            .ok_or_else(|| sspi::Error::new(sspi::ErrorKind::NoAuthenticatingAuthority, "KDC reply too long"))?;
         let mut reply = vec![0u8; 4 + body_len];
         reply[..4].copy_from_slice(&len);
         stream.read_exact(&mut reply[4..]).map_err(kdc_error)?;
@@ -465,11 +469,28 @@ impl KdcClient {
 
     fn send_udp(request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
         let addr = Self::address(request)?;
-        let socket = UdpSocket::bind("0.0.0.0:0")
-            .or_else(|_| UdpSocket::bind("[::]:0"))
-            .map_err(kdc_error)?;
-        socket.set_read_timeout(Some(KDC_TIMEOUT)).map_err(kdc_error)?;
-        socket.send_to(&request.data, addr).map_err(kdc_error)?;
+        // A socket of the address's own family, connected: it takes replies from the KDC only.
+        let connect = |addr: SocketAddr| {
+            let socket = UdpSocket::bind(match addr {
+                SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+            })?;
+            socket.connect(addr)?;
+            socket.set_read_timeout(Some(KDC_TIMEOUT))?;
+            socket.send(&request.data)?;
+            Ok::<_, std::io::Error>(socket)
+        };
+        let mut sent = Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "KDC host did not resolve",
+        ));
+        for addr in addr.to_socket_addrs().map_err(kdc_error)? {
+            sent = connect(addr);
+            if sent.is_ok() {
+                break;
+            }
+        }
+        let socket = sent.map_err(kdc_error)?;
 
         let mut buf = vec![0u8; 0xFFFF];
         let n = socket.recv(&mut buf).map_err(kdc_error)?;
@@ -513,6 +534,57 @@ impl NetworkClient for KdcClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kdc_request(protocol: NetworkProtocol, scheme: &str, address: SocketAddr) -> NetworkRequest {
+        NetworkRequest {
+            protocol,
+            url: format!("{scheme}://{address}").parse().unwrap(),
+            data: b"request".to_vec(),
+        }
+    }
+
+    /// A KDC reply that announces 4 GiB is refused before any memory is reserved for it.
+    #[test]
+    fn kdc_reply_length_is_limited() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.read_exact(&mut [0; 7]).unwrap();
+            stream.write_all(&[0xFF; 4]).unwrap();
+        });
+        let error = KdcClient
+            .send(&kdc_request(NetworkProtocol::Tcp, "tcp", address))
+            .unwrap_err();
+        assert!(error.to_string().contains("too long"), "{error}");
+        server.join().unwrap();
+    }
+
+    /// Over UDP: a KDC with an IPv6 address, and a datagram from another address, which is not its reply.
+    #[test]
+    fn kdc_over_udp() {
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            // A machine without IPv6 has nothing to test there.
+            let Ok(kdc) = UdpSocket::bind(local) else {
+                continue;
+            };
+            let address = kdc.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let mut buf = [0; 16];
+                let (len, client) = kdc.recv_from(&mut buf).unwrap();
+                assert_eq!(&buf[..len], b"request");
+                let other = UdpSocket::bind(local).unwrap();
+                other.send_to(b"forged", client).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                kdc.send_to(b"reply", client).unwrap();
+            });
+            let reply = KdcClient
+                .send(&kdc_request(NetworkProtocol::Udp, "udp", address))
+                .unwrap();
+            assert_eq!(reply, b"\0\0\0\x05reply");
+            server.join().unwrap();
+        }
+    }
 
     #[test]
     fn spnego_first_token() {

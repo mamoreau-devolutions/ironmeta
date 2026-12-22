@@ -18,6 +18,10 @@ use crate::{Client, ClientConfig, Error, Response, Result, SearchItem, TlsMode};
 /// Maps the host and port of a referral URL to the address to connect to (split DNS, test labs).
 pub type AddressMap = Arc<dyn Fn(&str, u16) -> (String, u16) + Send + Sync>;
 
+/// What a connection is reused for: the address, port and TLS mode, and the name the server's certificate was checked
+/// for. Two hosts of referrals can map to one address, and a certificate for the first says nothing of the second.
+type ConnectionKey = (String, u16, TlsMode, Option<String>);
+
 /// Follows referrals and continuation references, with a hop limit and a connection per server.
 ///
 /// Followed connections use the template's authentication and TLS options. A URL's `ldaps` scheme gives LDAPS;
@@ -28,7 +32,7 @@ pub struct ReferralFollower {
     template: ClientConfig,
     hop_limit: usize,
     address_map: Option<AddressMap>,
-    clients: Mutex<HashMap<(String, u16, TlsMode), Client>>,
+    clients: Mutex<HashMap<ConnectionKey, Client>>,
 }
 
 impl core::fmt::Debug for ReferralFollower {
@@ -115,7 +119,8 @@ impl ReferralFollower {
             )));
         }
         let config = self.config_for(url);
-        let key = (config.host.to_ascii_lowercase(), config.port(), config.tls);
+        let server_name = config.tls_options.server_name.as_deref().map(str::to_ascii_lowercase);
+        let key = (config.host.to_ascii_lowercase(), config.port(), config.tls, server_name);
         let mut clients = self.clients.lock().await;
         if let Some(client) = clients.get(&key)
             && !client.is_closed()

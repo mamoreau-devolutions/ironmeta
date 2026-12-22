@@ -491,8 +491,23 @@ async fn proxy(args: &Args) -> Result<(), String> {
     }
     let config = Arc::new(config);
     let (policy, verbose) = (args.policy.clone(), args.verbose);
+    let mut failures = 0;
     loop {
-        let (stream, peer) = listener.accept().await.map_err(|e| e.to_string())?;
+        // A connection reset before it was accepted, or no file handle left for now, does not end the proxy; a
+        // listener that keeps failing does.
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => {
+                failures = 0;
+                accepted
+            }
+            Err(error) if failures < 100 => {
+                failures += 1;
+                eprintln!("accepting a connection: {error}");
+                tokio::time::sleep(core::time::Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         let config = Arc::clone(&config);
         let token = token.clone();
         let policy = policy.clone();
@@ -954,21 +969,28 @@ fn decoded(attribute: &str, value: &[u8]) -> Option<String> {
 }
 
 /// An LDIF line (RFC 2849): the value as is when it is a safe string, else in base64 after `::`; with
-/// `--decode`, a SID, GUID or security descriptor as text.
+/// `--decode`, a SID, GUID or security descriptor as text, and other text as it reads.
 fn print_value(attribute: &str, value: &[u8]) {
-    if DECODE.load(core::sync::atomic::Ordering::Relaxed)
-        && let Some(text) = decoded(attribute, value)
-    {
+    let decode = DECODE.load(core::sync::atomic::Ordering::Relaxed);
+    if decode && let Some(text) = decoded(attribute, value) {
         println!("{attribute}: {text}");
         return;
     }
-    let safe = core::str::from_utf8(value).ok().filter(|text| {
-        !text.starts_with([' ', ':', '<']) && !text.ends_with(' ') && !text.chars().any(|c| c.is_control())
-    });
-    match safe {
+    match printable(value, decode) {
         Some(text) => println!("{attribute}: {text}"),
         None => println!("{attribute}:: {}", base64(value)),
     }
+}
+
+/// `value` as text when it can go on an LDIF line as is: a SAFE-STRING of RFC 2849, which is ASCII only. With
+/// `unicode`, for people rather than programs, other characters pass.
+fn printable(value: &[u8], unicode: bool) -> Option<&str> {
+    core::str::from_utf8(value).ok().filter(|text| {
+        (unicode || text.is_ascii())
+            && !text.starts_with([' ', ':', '<'])
+            && !text.ends_with(' ')
+            && !text.chars().any(char::is_control)
+    })
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -1015,4 +1037,19 @@ fn parse_vlv(text: &str) -> Result<VlvRequest, String> {
         target,
         context_id: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::printable;
+
+    #[test]
+    fn safe_strings_are_ascii() {
+        assert_eq!(printable(b"plain: text", false), Some("plain: text"));
+        for value in ["Zo\u{eb}", "\u{c9}lise", " a", "a ", ":a", "<a", "a\nb"] {
+            assert_eq!(printable(value.as_bytes(), false), None, "{value:?}");
+        }
+        assert_eq!(printable("Zo\u{eb}".as_bytes(), true), Some("Zo\u{eb}"));
+        assert_eq!(printable(b"\xff", true), None);
+    }
 }

@@ -186,3 +186,21 @@ async fn external_bind() {
     assert_eq!(response.result.result_code, ResultCode::INAPPROPRIATE_AUTHENTICATION);
     client.unbind().unwrap();
 }
+
+/// Two referral hosts mapped to one address: the certificate must be good for each, not only for the first.
+#[tokio::test]
+async fn referral_connections_are_checked_by_name() {
+    use std::sync::Arc;
+
+    use ironldap_pdu::LdapUrl;
+    use ironldap_tokio::ReferralFollower;
+
+    let (pki, _, ldaps) = start().await;
+    let mut template = config(&pki.ca, ldaps, TlsMode::Ldaps, simple());
+    template.tls_options.server_name = None;
+    let follower = ReferralFollower::new(template)
+        .with_address_map(Arc::new(move |_: &str, _| (String::from("127.0.0.1"), ldaps)));
+    let url = |host: &str| LdapUrl::parse(&format!("ldaps://{host}/{BASE}")).unwrap();
+    follower.connect(&url("localhost")).await.unwrap();
+    assert!(follower.connect(&url("other.example.com")).await.is_err());
+}

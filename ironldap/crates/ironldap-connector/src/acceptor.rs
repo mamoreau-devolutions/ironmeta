@@ -109,6 +109,8 @@ pub struct Acceptor {
     kerberos_key: Option<Vec<u8>>,
     /// The channel binding application data the client must have bound to, and whether it must have.
     channel_binding: Option<(Vec<u8>, bool)>,
+    /// Whether the message that authenticates the client came, and its binding was checked.
+    binding_checked: bool,
 }
 
 enum Inner {
@@ -194,6 +196,7 @@ impl Acceptor {
             started: false,
             kerberos_key: kerberos.map(|service| service.key.clone()),
             channel_binding: None,
+            binding_checked: false,
         })
     }
 
@@ -212,6 +215,7 @@ impl Acceptor {
             started: false,
             kerberos_key: Some(service.key.clone()),
             channel_binding: None,
+            binding_checked: false,
         })
     }
 
@@ -226,6 +230,7 @@ impl Acceptor {
             started: false,
             kerberos_key: None,
             channel_binding: None,
+            binding_checked: false,
         }
     }
 
@@ -307,9 +312,13 @@ impl Acceptor {
             None => {}
         }
         if let Some((application_data, required)) = &self.channel_binding {
-            check_binding(token, application_data, *required, self.kerberos_key.as_deref())?;
+            self.binding_checked |= check_binding(token, application_data, *required, self.kerberos_key.as_deref())?;
         }
         let step = self.context_step(token)?;
+        // The security package read a message that `check_binding` did not recognize.
+        if matches!(step, AuthStep::Done { .. }) && self.channel_binding.is_some() && !self.binding_checked {
+            return Err(bad_bindings("no message whose channel binding can be checked"));
+        }
         match (step, self.gssapi.is_some()) {
             (
                 AuthStep::Done {
@@ -442,32 +451,41 @@ fn bad_bindings(message: impl Into<String>) -> sspi::Error {
 }
 
 /// Checks the channel binding of the authenticating message in `token` (an NTLM AUTHENTICATE message or a
-/// Kerberos AP-REQ, raw or in SPNEGO): an absent binding passes unless `required`.
+/// Kerberos AP-REQ, raw or in SPNEGO): an absent binding passes unless `required`. `false` when there is none.
+///
+/// Every message found must pass, not only the first: which one the security package reads is its business, and a
+/// relayed token can carry one with the right binding in a field nobody reads.
 fn check_binding(
     token: &[u8],
     application_data: &[u8],
     required: bool,
     kerberos_key: Option<&[u8]>,
-) -> sspi::Result<()> {
-    let sent = if let Some(at) = find(token, b"NTLMSSP\0\x03\0\0\0") {
-        ntlm_binding(&token[at..]).ok_or_else(|| bad_bindings("a malformed NTLM AUTHENTICATE message"))?
-    } else if let Some(ap_req) = kerberos_ap_req(token) {
-        let key = kerberos_key.ok_or_else(|| bad_bindings("no service key to read the Kerberos binding"))?;
-        kerberos_binding(ap_req, key)?
-    } else {
-        // Not a message that authenticates: nothing to check yet.
-        return Ok(());
-    };
-    match sent {
-        Some(hash) if hash == binding_hash(application_data) => Ok(()),
-        Some(_) => Err(bad_bindings("the client's channel binding is for another connection")),
-        None if required => Err(bad_bindings("the client sent no channel binding")),
-        None => Ok(()),
+) -> sspi::Result<bool> {
+    let mut sent = Vec::new();
+    for at in find_all(token, b"NTLMSSP\0\x03\0\0\0") {
+        sent.push(ntlm_binding(&token[at..]).ok_or_else(|| bad_bindings("a malformed NTLM AUTHENTICATE message"))?);
     }
+    for ap_req in kerberos_ap_reqs(token) {
+        let ap_req = ap_req.ok_or_else(|| bad_bindings("a malformed AP-REQ"))?;
+        let key = kerberos_key.ok_or_else(|| bad_bindings("no service key to read the Kerberos binding"))?;
+        sent.push(kerberos_binding(ap_req, key)?);
+    }
+    for binding in &sent {
+        match binding {
+            Some(hash) if *hash == binding_hash(application_data) => {}
+            Some(_) => return Err(bad_bindings("the client's channel binding is for another connection")),
+            None if required => return Err(bad_bindings("the client sent no channel binding")),
+            None => {}
+        }
+    }
+    Ok(!sent.is_empty())
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+fn find_all<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter_map(move |(at, window)| (window == needle).then_some(at))
 }
 
 /// The MD5 of a `gss_channel_bindings_struct` without addresses (RFC 4121 4.1.1.2, [MS-NLMP] 3.1.5.2.2).
@@ -504,15 +522,15 @@ fn ntlm_binding(message: &[u8]) -> Option<Option<[u8; 16]>> {
     Some(None)
 }
 
-/// The AP-REQ of a Kerberos GSS-API initial token (RFC 4121 4.1), raw or as the mechanism token of SPNEGO.
-fn kerberos_ap_req(token: &[u8]) -> Option<&[u8]> {
+/// The AP-REQs of Kerberos GSS-API initial tokens (RFC 4121 4.1), raw or as the mechanism token of SPNEGO; `None` for
+/// one whose length is wrong.
+fn kerberos_ap_reqs(token: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
     // The OID, then the token ID of an AP-REQ (01 00) and the AP-REQ, application tag 14. In SPNEGO, the OIDs
     // come first in the list of mechanisms: every occurrence is tried.
-    KRB5_OIDS.iter().find_map(|oid| {
-        token.windows(oid.len()).enumerate().find_map(|(at, window)| {
-            let rest = token.get(at + oid.len()..).filter(|_| window == *oid)?;
-            let ap_req = rest.strip_prefix(&[0x01, 0x00])?;
-            (ap_req.first() == Some(&0x6E)).then(|| der_element(ap_req)).flatten()
+    KRB5_OIDS.iter().flat_map(move |oid| {
+        find_all(token, oid).filter_map(move |at| {
+            let ap_req = token.get(at + oid.len()..)?.strip_prefix(&[0x01, 0x00])?;
+            (ap_req.first() == Some(&0x6E)).then(|| der_element(ap_req))
         })
     })
 }
@@ -669,5 +687,47 @@ impl core::fmt::Debug for KerberosService {
         f.debug_struct("KerberosService")
             .field("principal", &self.principal)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An AUTHENTICATE message with this NTLMv2 channel binding and nothing else.
+    fn authenticate(binding: [u8; 16]) -> Vec<u8> {
+        let mut response = vec![0; 44];
+        response.extend_from_slice(&AV_CHANNEL_BINDINGS.to_le_bytes());
+        response.extend_from_slice(&16u16.to_le_bytes());
+        response.extend_from_slice(&binding);
+        response.extend_from_slice(&[0; 4]);
+        let mut message = b"NTLMSSP\0\x03\0\0\0".to_vec();
+        message.resize(64, 0);
+        let len = u16::try_from(response.len()).unwrap();
+        message[20..22].copy_from_slice(&len.to_le_bytes());
+        message[24..28].copy_from_slice(&64u32.to_le_bytes());
+        message.extend_from_slice(&response);
+        message
+    }
+
+    /// A relayed message with a wrong binding does not pass behind, or in front of, one with the right binding; nor
+    /// does an AP-REQ.
+    #[test]
+    fn every_binding_of_a_token_is_checked() {
+        let data = b"tls-server-end-point:certificate";
+        let right = authenticate(binding_hash(data));
+        let wrong = authenticate([7; 16]);
+        assert!(check_binding(&right, data, true, None).unwrap());
+        assert!(!check_binding(b"NTLMSSP\0\x01\0\0\0", data, true, None).unwrap());
+        for token in [
+            wrong.clone(),
+            [right.as_slice(), &wrong].concat(),
+            [wrong.as_slice(), &right].concat(),
+            [right.as_slice(), KRB5_OIDS[0], &[1, 0, 0x6E, 0]].concat(),
+            [KRB5_OIDS[1], &[1, 0, 0x6E, 0x7F]].concat(),
+        ] {
+            let error = check_binding(&token, data, false, Some(&[0; 32])).unwrap_err();
+            assert_eq!(error.error_type, sspi::ErrorKind::BadBindings, "{error}");
+        }
     }
 }

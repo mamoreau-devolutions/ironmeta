@@ -258,6 +258,22 @@ impl Policy {
         {
             return refused("the proxy does not allow this part of the directory");
         }
+        // A new RDN of several (`CN=a,OU=HR`) would name another place than the superior checked above, and its
+        // attributes are written.
+        if let ProtocolOp::ModifyDnRequest(rename) = op {
+            let new_rdn = rdns(&rename.new_rdn).filter(|rdns| rdns.len() == 1);
+            if new_rdn.is_none() && !(self.subtrees.is_empty() && self.hidden_attributes.is_empty()) {
+                return refused("the proxy cannot read the new name of this rename");
+            }
+            let mut names = new_rdn
+                .iter()
+                .flatten()
+                .flat_map(|rdn| rdn.split('+'))
+                .map(|ava| ava.split('=').next().unwrap_or_default());
+            if names.any(|name| self.conceals(name)) {
+                return refused("the proxy hides an attribute this request names");
+            }
+        }
         // An operation the policy does not know can name any entry (the Password Modify operation names a user).
         if !self.subtrees.is_empty()
             && let Operation::Extended(oid) = &operation
@@ -696,6 +712,35 @@ mod tests {
         assert!(matches!(rewritten.protocol_op, ProtocolOp::SearchResultEntry(entry) if entry.attributes.is_empty()));
         let inside = entry("CN=Smith\\, John,OU=Sales,DC=example,DC=com");
         assert_eq!(policy.check(Direction::ServerToClient, &inside), Verdict::Forward);
+    }
+
+    /// A rename whose new RDN leaves the subtree, or writes a hidden attribute.
+    #[test]
+    fn new_rdn_is_checked() {
+        let check = |policy: &Policy, new_rdn: &str| {
+            let rename = request(ProtocolOp::ModifyDnRequest(ironldap_pdu::ModifyDnRequest {
+                entry: String::from("CN=a,OU=Sales,DC=example,DC=com"),
+                new_rdn: String::from(new_rdn),
+                delete_old_rdn: true,
+                new_superior: None,
+            }));
+            code(&policy.check(Direction::ClientToServer, &rename))
+        };
+        let subtrees = Policy {
+            subtrees: vec![String::from("OU=Sales,DC=example,DC=com")],
+            ..Policy::default()
+        };
+        assert_eq!(check(&subtrees, "CN=b"), None);
+        assert_eq!(check(&subtrees, "CN=Smith\\, John"), None);
+        assert_eq!(check(&subtrees, "CN=b,OU=HR"), DENIED);
+        let hidden = Policy {
+            hidden_attributes: vec![String::from("employeeID")],
+            ..Policy::default()
+        };
+        assert_eq!(check(&hidden, "CN=b"), None);
+        assert_eq!(check(&hidden, "employeeID=7"), DENIED);
+        assert_eq!(check(&hidden, "CN=b + EmployeeID=7"), DENIED);
+        assert_eq!(check(&Policy::default(), "employeeID=7"), None);
     }
 
     /// Controls that test or return attributes are refused while some are hidden.

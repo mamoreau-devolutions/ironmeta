@@ -533,9 +533,17 @@ impl Client {
             .ok_or_else(|| Error::Protocol(String::from("no rootDSE entry")))
     }
 
-    /// Starts a search; its results arrive through the returned [`Search`].
+    /// Starts a search; its results arrive through the returned [`Search`]. Each must come within the operation
+    /// timeout ([`Search::set_timeout`] changes that), except for a change notification search
+    /// ([`Notification`](ironldap_pdu::ad::Notification)), which stays quiet until something changes.
     pub async fn search(&self, request: SearchRequest, controls: Vec<Control>) -> Result<Search> {
-        let pending = self.submit(ProtocolOp::SearchRequest(request), controls)?;
+        let watches = controls
+            .iter()
+            .any(|control| control.control_type == ironldap_pdu::ad::LDAP_SERVER_NOTIFICATION_OID);
+        let mut pending = self.submit(ProtocolOp::SearchRequest(request), controls)?;
+        if watches {
+            pending.timeout = None;
+        }
         Ok(Search {
             client: self.clone(),
             pending: Some(pending),
@@ -694,6 +702,13 @@ impl Search {
     /// The message id of the search request.
     pub fn message_id(&self) -> Option<u32> {
         self.pending.as_ref().map(|p| p.id)
+    }
+
+    /// How long [`Search::next`] waits for each result instead of the operation timeout; `None` for no limit.
+    pub fn set_timeout(&mut self, timeout: Option<Duration>) {
+        if let Some(pending) = &mut self.pending {
+            pending.timeout = timeout;
+        }
     }
 
     /// The next entry or reference; `None` once the search is done. Fails when the search ends with a result
