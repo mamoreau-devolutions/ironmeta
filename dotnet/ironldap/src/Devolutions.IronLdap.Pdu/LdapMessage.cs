@@ -95,8 +95,8 @@ public sealed record LdapMessage(int MessageId, ProtocolOp ProtocolOp)
 
     /// <summary>
     /// Encodes the response of a Sicily bind step (MS-ADTS 5.1.1.1.3), whose <c>serverCreds</c> take the place of the
-    /// <c>matchedDN</c> and may not be UTF-8: <see cref="LdapResult"/> cannot carry them, and <see cref="BindResponse"/>
-    /// decodes them into <see cref="BindResponse.ServerSaslCreds"/>.
+    /// <c>matchedDN</c> and may not be UTF-8: <see cref="LdapResult"/> cannot carry them, and
+    /// <see cref="BindResponse"/> decodes them into <see cref="BindResponse.ServerSaslCreds"/>.
     /// </summary>
     public static byte[] EncodeSicilyResponse(
         int messageId,

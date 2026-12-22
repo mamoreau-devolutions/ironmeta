@@ -1,4 +1,5 @@
 <Solution>
+  <Project Path="src/Devolutions.IronLdap.Connector/Devolutions.IronLdap.Connector.csproj" />
   <Project Path="src/Devolutions.IronLdap.Pdu/Devolutions.IronLdap.Pdu.csproj" />
   <Project Path="src/Devolutions.IronLdap.Tests/Devolutions.IronLdap.Tests.csproj" />
 </Solution>

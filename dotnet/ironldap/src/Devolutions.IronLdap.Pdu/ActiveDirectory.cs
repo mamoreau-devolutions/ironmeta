@@ -13,7 +13,8 @@ public static class ActiveDirectory
     /// </summary>
     public const string UnicodePwd = "unicodePwd";
 
-    internal static readonly UnicodeEncoding StrictUtf16 = new(bigEndian: false, byteOrderMark: false, throwOnInvalidBytes: true);
+    internal static readonly UnicodeEncoding StrictUtf16 =
+        new(bigEndian: false, byteOrderMark: false, throwOnInvalidBytes: true);
 
     private const ushort DaclPresent = 0x0004;
     private const ushort SaclPresent = 0x0010;
@@ -38,14 +39,14 @@ public static class ActiveDirectory
         value.Length >= 4 && value.StartsWith("\"\0"u8) && value.EndsWith("\"\0"u8) ? DecodeUtf16(value[2..^2]) : null;
 
     /// <summary>
-    /// The dashed string of an <c>objectGUID</c> value, such as <c>bdbfd4b3-453c-42ee-98e2-7b4a698a61b8</c>; null unless it
-    /// has 16 bytes.
+    /// The dashed string of an <c>objectGUID</c> value, such as <c>bdbfd4b3-453c-42ee-98e2-7b4a698a61b8</c>; null
+    /// unless it has 16 bytes.
     /// </summary>
     public static string? GuidString(ReadOnlySpan<byte> guid) => guid.Length == 16 ? new Guid(guid).ToString() : null;
 
     /// <summary>
-    /// The SDDL string of an <c>objectSid</c> value (MS-DTYP 2.4.2.1), such as <c>S-1-5-21-…-500</c>; null when the bytes are
-    /// not a SID.
+    /// The SDDL string of an <c>objectSid</c> value (MS-DTYP 2.4.2.1), such as <c>S-1-5-21-…-500</c>; null when the
+    /// bytes are not a SID.
     /// </summary>
     public static string? SidString(ReadOnlySpan<byte> sid)
     {
@@ -72,7 +73,8 @@ public static class ActiveDirectory
         return text.ToString();
     }
 
-    /// <summary>The bytes of a SID from its string form: the inverse of <see cref="SidString"/>. Null when it is not one.
+    /// <summary>The bytes of a SID from its string form: the inverse of <see cref="SidString"/>. Null when it is not
+    /// one.
     /// </summary>
     public static byte[]? SidFromString(string text)
     {
@@ -118,8 +120,8 @@ public static class ActiveDirectory
     }
 
     /// <summary>
-    /// The extended form of a DN that <see cref="ExtendedDn"/> asks for, <c>&lt;GUID=…&gt;;&lt;SID=…&gt;;dn</c>: each part
-    /// present when the object has the attribute (<c>objectGUID</c>, <c>objectSid</c>).
+    /// The extended form of a DN that <see cref="ExtendedDn"/> asks for, <c>&lt;GUID=…&gt;;&lt;SID=…&gt;;dn</c>: each
+    /// part present when the object has the attribute (<c>objectGUID</c>, <c>objectSid</c>).
     /// </summary>
     public static string FormatExtendedDn(ExtendedDnFormat format, byte[]? guid, byte[]? sid, string dn)
     {
@@ -139,10 +141,10 @@ public static class ActiveDirectory
     }
 
     /// <summary>
-    /// The parts of a self-relative <c>SECURITY_DESCRIPTOR</c> (MS-DTYP 2.4.6) that <paramref name="flags"/> names, as a
-    /// domain controller returns <c>nTSecurityDescriptor</c> under <see cref="SdFlags"/>: the offsets of the other parts are
-    /// 0, and the present bits of a dropped ACL are cleared. No flags means all four parts. Null when the descriptor is
-    /// malformed.
+    /// The parts of a self-relative <c>SECURITY_DESCRIPTOR</c> (MS-DTYP 2.4.6) that <paramref name="flags"/> names, as
+    /// a domain controller returns <c>nTSecurityDescriptor</c> under <see cref="SdFlags"/>: the offsets of the other
+    /// parts are 0, and the present bits of a dropped ACL are cleared. No flags means all four parts. Null when the
+    /// descriptor is malformed.
     /// </summary>
     public static byte[]? FilterSecurityDescriptor(ReadOnlySpan<byte> descriptor, SecurityInformation flags)
     {
@@ -194,8 +196,8 @@ public static class ActiveDirectory
     }
 
     /// <summary>
-    /// A self-relative security descriptor with <paramref name="owner"/> (the bytes of a SID) as its owner: the other parts
-    /// of <paramref name="descriptor"/> are kept; with no descriptor, one with only the owner. What
+    /// A self-relative security descriptor with <paramref name="owner"/> (the bytes of a SID) as its owner: the other
+    /// parts of <paramref name="descriptor"/> are kept; with no descriptor, one with only the owner. What
     /// <see cref="SetOwner"/> asks of an add. Null when the descriptor is malformed.
     /// </summary>
     public static byte[]? SecurityDescriptorWithOwner(byte[]? descriptor, ReadOnlySpan<byte> owner)
@@ -258,7 +260,8 @@ public static class ActiveDirectory
     }
 
     /// <summary>
-    /// The owner (0), group (1), SACL (2) or DACL (3) of a descriptor, empty when its offset is 0; false when it does not fit.
+    /// The owner (0), group (1), SACL (2) or DACL (3) of a descriptor, empty when its offset is 0; false when it does
+    /// not fit.
     /// </summary>
     private static bool TryGetPart(ReadOnlySpan<byte> descriptor, int index, out ReadOnlySpan<byte> part)
     {

@@ -1,8 +1,8 @@
 namespace Devolutions.IronLdap.Pdu;
 
 /// <summary>
-/// <c>resultCode</c> of an <c>LDAPResult</c> (RFC 4511 section 4.1.9). Not an enum: servers return codes from extensions
-/// (and Active Directory some of its own), and they must survive a round trip.
+/// <c>resultCode</c> of an <c>LDAPResult</c> (RFC 4511 section 4.1.9). Not an enum: servers return codes from
+/// extensions (and Active Directory some of its own), and they must survive a round trip.
 /// </summary>
 public readonly record struct ResultCode(uint Value)
 {

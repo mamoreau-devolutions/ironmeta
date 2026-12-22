@@ -1,8 +1,8 @@
 namespace Devolutions.IronLdap.Pdu;
 
 /// <summary>
-/// <c>PartialAttribute</c>: an attribute description, such as <c>cn</c> or <c>member;range=0-1499</c>, and its values in
-/// wire order. An <c>Attribute</c>, of an add request, has at least one value.
+/// <c>PartialAttribute</c>: an attribute description, such as <c>cn</c> or <c>member;range=0-1499</c>, and its values
+/// in wire order. An <c>Attribute</c>, of an add request, has at least one value.
 /// </summary>
 public sealed record PartialAttribute(string AttributeType, IReadOnlyList<byte[]> Values)
 {
@@ -189,8 +189,8 @@ public sealed record BindRequest(string BindName, BindAuthentication Authenticat
 /// <summary>
 /// <c>BindResponse [APPLICATION 1]</c>. A Sicily response (MS-ADTS 5.1.1.1.3) carries its <c>serverCreds</c> (binary,
 /// such as the NTLM CHALLENGE) where <c>matchedDN</c> is. Decoding keeps a <c>matchedDN</c> that is not UTF-8 in
-/// <see cref="ServerSaslCreds"/>, which Sicily responses do not use; <see cref="SicilyServerCreds"/> returns them in either
-/// case.
+/// <see cref="ServerSaslCreds"/>, which Sicily responses do not use; <see cref="SicilyServerCreds"/> returns them in
+/// either case.
 /// </summary>
 /// <param name="Result">The outcome.</param>
 /// <param name="ServerSaslCreds">
@@ -402,8 +402,8 @@ public sealed record ModifyRequest(string Object, IReadOnlyList<Change> Changes)
     public override string Name => "ModifyRequest";
 
     /// <summary>
-    /// A password change (MS-ADTS 3.1.1.3.1.5.1): deletes the old <c>unicodePwd</c> value and adds the new one. Any user
-    /// may change their own password this way, knowing the old one.
+    /// A password change (MS-ADTS 3.1.1.3.1.5.1): deletes the old <c>unicodePwd</c> value and adds the new one. Any
+    /// user may change their own password this way, knowing the old one.
     /// </summary>
     public static ModifyRequest ChangePassword(string entry, string oldPassword, string newPassword) => new(
         entry,
@@ -413,8 +413,8 @@ public sealed record ModifyRequest(string Object, IReadOnlyList<Change> Changes)
         ]);
 
     /// <summary>
-    /// A password reset (MS-ADTS 3.1.1.3.1.5.1): replaces <c>unicodePwd</c>, which needs the "Reset Password" right on the
-    /// object.
+    /// A password reset (MS-ADTS 3.1.1.3.1.5.1): replaces <c>unicodePwd</c>, which needs the "Reset Password" right on
+    /// the object.
     /// </summary>
     public static ModifyRequest ResetPassword(string entry, string newPassword) =>
         new(entry, [new Change(ModifyOperation.Replace, Password(newPassword))]);

@@ -45,7 +45,8 @@ public class FilterTests
     [InlineData("A2 03 87 01 61", "(!(a=*))")]
     [InlineData("A4 0C 04 02 63 6E 30 06 80 01 61 82 01 62", "(cn=a*b)")]
     [InlineData("A9 06 82 01 61 83 01 78", "(a:=x)")]
-    public void AcceptsTheSameShapesWhenValid(string hex, string text) => Assert.Equal(text, Decode(Hex(hex)).ToString());
+    public void AcceptsTheSameShapesWhenValid(string hex, string text) =>
+        Assert.Equal(text, Decode(Hex(hex)).ToString());
 
     [Theory]
     [InlineData("(cn=Babs Jensen)")]

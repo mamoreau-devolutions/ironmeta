@@ -7,9 +7,10 @@ The C# implementation of [ironldap](../../ironldap/README.md): LDAP v3 (RFC 4511
 | Project | Rust | State |
 | --- | --- | --- |
 | `Devolutions.IronLdap.Pdu` | `ironldap-core`, `ironldap-pdu` | done: BER, messages, filters, URLs, controls, SDDL |
+| `Devolutions.IronLdap.Connector` | `ironldap-connector` | done: binds, their acceptor, the SASL layer, StartTLS, rootDSE, the relay and its policy |
 | `Devolutions.IronLdap.Tests` | the tests of every crate | follows |
 
-Not started: the connector, the client, the test server, the proxy, the command-line tool.
+Not started: the client, the test server, the proxy, the command-line tool.
 
 ```sh
 dotnet test ironldap/Devolutions.IronLdap.slnx --artifacts-path ../target/dotnet/ironldap
@@ -31,3 +32,13 @@ one.
 - `LdapUrl.Filter` is the parsed filter, not its text.
 - Decimal numbers in URLs, value ranges and SIDs have digits only; Rust also accepts a leading `+`.
 - `Sddl.SecurityDescriptor` refuses ACLs and descriptors shorter than their headers; Rust accepts some.
+- The acceptor cannot tell whether a Kerberos client in SPNEGO asked for signing and sealing, so `Acceptor.IsProtected` is
+  true for it.
+- `Policy` is stricter: it checks every sort and attribute scoped query control of a request, where Rust checks the first; it
+  scrubs the result of a batch response, not only the responses inside, and recognizes one without its optional name; the
+  length in a DN with a string (`S:n:...`) may count bytes, UTF-16 units or characters.
+
+## Left out
+
+- Signing without encryption, in either direction: the security layer is sealed or absent.
+- Accepting Kerberos: `Devolutions.IronMeta.Security` accepts NTLM only, raw or in SPNEGO.

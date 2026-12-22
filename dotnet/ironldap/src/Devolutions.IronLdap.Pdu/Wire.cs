@@ -48,8 +48,8 @@ internal static class Wire
         source.TryReadElement(tag, out var contents) ? BerReader.DecodeUtf8(contents.ReadRemaining()) : null;
 
     /// <summary>
-    /// The contents of a value made of a single <c>SEQUENCE</c>. Components after the ones the caller reads are ignored,
-    /// as RFC 4511 section 4 asks for extensibility.
+    /// The contents of a value made of a single <c>SEQUENCE</c>. Components after the ones the caller reads are
+    /// ignored, as RFC 4511 section 4 asks for extensibility.
     /// </summary>
     public static BerReader Sequence(byte[]? value, string context) =>
         new BerReader(Required(value, context)).ReadElement(BerTag.Sequence);

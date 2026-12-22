@@ -182,7 +182,8 @@ public class MessageTests
         var search = Assert.IsType<SearchRequest>(RoundTrip(new LdapMessage(1, operations[8])).ProtocolOp);
         Assert.Equal(
             ("DC=example,DC=com", SearchScope.SubordinateSubtree, DerefAliases.DerefAlways, 1000, 30, true),
-            (search.BaseObject, search.Scope, search.DerefAliases, search.SizeLimit, search.TimeLimit, search.TypesOnly));
+            (search.BaseObject, search.Scope, search.DerefAliases,
+                search.SizeLimit, search.TimeLimit, search.TypesOnly));
         Assert.Equal(["cn", "memberOf"], search.Attributes);
         var done = Assert.IsType<SearchResultDone>(RoundTrip(new LdapMessage(1, operations[10])).ProtocolOp);
         Assert.Equal(result.Referral, done.Result.Referral);
@@ -311,7 +312,9 @@ public class MessageTests
         var response = new ExtendedResponse(Success, null, responses.EncodeValue());
         var wrapped = BatchResponse.Decode(response);
         Assert.Equal(2, wrapped.Messages.Count);
-        Assert.Equal((2, ResultCode.NoSuchObject), (wrapped.Failure!.Value.MessageId, wrapped.Failure.Value.Result.ResultCode));
+        Assert.Equal(
+            (2, ResultCode.NoSuchObject),
+            (wrapped.Failure!.Value.MessageId, wrapped.Failure.Value.Result.ResultCode));
 
         // The messages unwrapped, as MS-ADTS writes the structure, decode too.
         var writer = new BerWriter();
@@ -381,7 +384,10 @@ public class MessageTests
         [
             new LdapMessage(
                 5,
-                new SearchRequest("DC=x", SearchScope.WholeSubtree, Filter.Parse("(&(a=b*c*d)(!(x:dn:1.2:=y))(z=*))"), "cn"),
+                new SearchRequest(
+                    "DC=x",
+                    SearchScope.WholeSubtree,
+                    Filter.Parse("(&(a=b*c*d)(!(x:dn:1.2:=y))(z=*))"), "cn"),
                 [Control.Create(PagedResults.FirstPage(5)), Control.Create(new VerifyName("gc"))]).Encode(),
             new LdapMessage(1, new BindResponse(new LdapResult { Referral = ["ldap://a/"] }, [1, 2])).Encode(),
             new LdapMessage(1, ModifyRequest.ChangePassword("CN=a", "old", "new")).Encode(),

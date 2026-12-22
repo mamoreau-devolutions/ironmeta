@@ -10,8 +10,8 @@ namespace Devolutions.IronLdap.Pdu;
 public abstract record Filter
 {
     /// <summary>
-    /// The deepest nesting of <c>and</c>, <c>or</c> and <c>not</c> filters accepted, on the wire and in strings: it bounds
-    /// the recursion of the decoders against hostile input.
+    /// The deepest nesting of <c>and</c>, <c>or</c> and <c>not</c> filters accepted, on the wire and in strings: it
+    /// bounds the recursion of the decoders against hostile input.
     /// </summary>
     public const int MaxDepth = 64;
 
@@ -41,8 +41,8 @@ public abstract record Filter
     public static Filter operator !(Filter filter) => new Not(filter);
 
     /// <summary>
-    /// Parses the string representation, such as <c>(&amp;(objectClass=user)(cn=adm*))</c>. The outer parentheses may be
-    /// omitted around a single item (<c>cn=admin</c>).
+    /// Parses the string representation, such as <c>(&amp;(objectClass=user)(cn=adm*))</c>. The outer parentheses may
+    /// be omitted around a single item (<c>cn=admin</c>).
     /// </summary>
     /// <exception cref="FilterParseException">The text is not a filter.</exception>
     public static Filter Parse(string text) => FilterParser.Parse(text);
@@ -156,8 +156,8 @@ public abstract record Filter
         byte[]? final = null;
         var any = new List<byte[]>();
 
-        // RFC 4511 4.5.1.7.2: `initial` at most once and first, `final` at most once and last; and no empty piece, which
-        // the string form (RFC 4515) cannot write.
+        // RFC 4511 4.5.1.7.2: `initial` at most once and first, `final` at most once and last; and no empty piece,
+        // which the string form (RFC 4515) cannot write.
         while (!list.IsEmpty)
         {
             var piece = list.ReadElement(out var tag);

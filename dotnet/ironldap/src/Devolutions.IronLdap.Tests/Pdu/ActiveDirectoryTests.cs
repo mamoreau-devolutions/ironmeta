@@ -24,7 +24,13 @@ public class ActiveDirectoryTests
         return bytes;
     }
 
-    private static byte[] Ace(byte kind, byte flags, uint mask, string trustee, byte[]? type = null, byte[]? inherited = null)
+    private static byte[] Ace(
+        byte kind,
+        byte flags,
+        uint mask,
+        string trustee,
+        byte[]? type = null,
+        byte[]? inherited = null)
     {
         byte[] body = UInt32(mask);
         if (kind is >= 5 and <= 8)

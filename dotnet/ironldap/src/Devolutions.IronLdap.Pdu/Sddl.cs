@@ -66,7 +66,8 @@ public static class Sddl
     };
 
     /// <summary>
-    /// The access rights letters of directory objects (MS-DTYP 2.5.1.1, MS-ADTS 5.1.3.2), in the order Windows writes them.
+    /// The access rights letters of directory objects (MS-DTYP 2.5.1.1, MS-ADTS 5.1.3.2), in the order Windows writes
+    /// them.
     /// </summary>
     private static readonly (uint Bit, string Letters)[] Rights =
     [
@@ -105,16 +106,16 @@ public static class Sddl
     ];
 
     /// <summary>
-    /// The SDDL of a SID: its alias when it has one, such as <c>BA</c>, else its <c>S-1-…</c> string; null when the bytes are
-    /// not a SID.
+    /// The SDDL of a SID: its alias when it has one, such as <c>BA</c>, else its <c>S-1-…</c> string; null when the
+    /// bytes are not a SID.
     /// </summary>
     public static string? Sid(ReadOnlySpan<byte> sid) =>
         ActiveDirectory.SidString(sid) is { } text ? SidAliases.GetValueOrDefault(text, text) : null;
 
     /// <summary>
     /// The SDDL of a self-relative <c>SECURITY_DESCRIPTOR</c> (MS-DTYP 2.4.6), such as
-    /// <c>O:DAG:DAD:AI(A;;RPWPCRCCDCLCLORCWOWDSDDTSW;;;SY)…</c>; null when it is malformed or holds an ACE SDDL cannot write (a
-    /// callback ACE's condition, an unknown type).
+    /// <c>O:DAG:DAD:AI(A;;RPWPCRCCDCLCLORCWOWDSDDTSW;;;SY)…</c>; null when it is malformed or holds an ACE SDDL cannot
+    /// write (a callback ACE's condition, an unknown type).
     /// </summary>
     public static string? SecurityDescriptor(ReadOnlySpan<byte> descriptor)
     {

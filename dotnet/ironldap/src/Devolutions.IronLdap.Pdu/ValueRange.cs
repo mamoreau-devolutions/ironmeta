@@ -4,8 +4,8 @@ using System.Globalization;
 namespace Devolutions.IronLdap.Pdu;
 
 /// <summary>
-/// A range of attribute values, both ends included; <see cref="High"/> is null for <c>*</c>, the end of the values. Active
-/// Directory returns at most <c>MaxValRange</c> values of an attribute per entry (1500 by default), as
+/// A range of attribute values, both ends included; <see cref="High"/> is null for <c>*</c>, the end of the values.
+/// Active Directory returns at most <c>MaxValRange</c> values of an attribute per entry (1500 by default), as
 /// <c>member;range=0-1499</c>, and the client asks for the next ones with <c>member;range=1500-*</c> (MS-ADTS
 /// 3.1.1.3.1.3.3).
 /// </summary>

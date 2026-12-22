@@ -56,8 +56,8 @@ public sealed record ExtendedRequest(string RequestName, byte[]? RequestValue = 
         new(ExtendedOids.Cancel, Wire.EncodeSequence(d => d.WriteMaxInt(messageId, "cancelID")));
 
     /// <summary>
-    /// Refreshes the time to live, in seconds, of the dynamic object <paramref name="entryName"/>; the response carries a
-    /// <see cref="TtlRefreshResponse"/>.
+    /// Refreshes the time to live, in seconds, of the dynamic object <paramref name="entryName"/>; the response carries
+    /// a <see cref="TtlRefreshResponse"/>.
     /// </summary>
     public static ExtendedRequest TtlRefresh(string entryName, uint requestTtl) => new(
         ExtendedOids.TtlRefresh,
@@ -96,8 +96,8 @@ public sealed record ExtendedRequest(string RequestName, byte[]? RequestValue = 
     /// <summary>
     /// Runs <paramref name="messages"/> as one batch (MS-ADTS 3.1.1.3.4.2.5); the response carries a
     /// <see cref="BatchResponse"/>. A domain controller runs searches, adds, modifies and deletes (any other operation
-    /// refuses the whole batch with <c>unwillingToPerform</c>), in order, until one fails: then it undoes the changes of the
-    /// batch, and the batch itself still succeeds. Each response keeps the message ID of its request.
+    /// refuses the whole batch with <c>unwillingToPerform</c>), in order, until one fails: then it undoes the changes
+    /// of the batch, and the batch itself still succeeds. Each response keeps the message ID of its request.
     /// </summary>
     public static ExtendedRequest Batch(IReadOnlyList<LdapMessage> messages) =>
         new(ExtendedOids.BatchRequest, BatchResponse.EncodeMessages(messages));
@@ -254,13 +254,14 @@ public sealed record PasswordModifyResponse(byte[]? GeneratedPassword)
 /// <summary>
 /// The value of a batch response: the responses to the batched requests, in order. MS-ADTS 3.1.1.3.4.2.5 gives
 /// <c>BatchRequestResponseValue ::= SEQUENCE of LDAPMessage</c>, but a domain controller wraps each message in an
-/// <c>OCTET STRING</c>, as in the request: <see cref="EncodeValue"/> does the same, and <see cref="Decode"/> takes both forms.
+/// <c>OCTET STRING</c>, as in the request: <see cref="EncodeValue"/> does the same, and <see cref="Decode"/> takes both
+/// forms.
 /// </summary>
 public sealed record BatchResponse(IReadOnlyList<LdapMessage> Messages)
 {
     /// <summary>
-    /// The request that failed, which stopped the batch and undid its changes: its message ID, and its result. Null when
-    /// every request succeeded.
+    /// The request that failed, which stopped the batch and undid its changes: its message ID, and its result. Null
+    /// when every request succeeded.
     /// </summary>
     public (int MessageId, LdapResult Result)? Failure
     {

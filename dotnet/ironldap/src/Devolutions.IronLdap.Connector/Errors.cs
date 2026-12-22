@@ -1,0 +1,45 @@
+using Devolutions.IronLdap.Pdu;
+using Devolutions.IronMeta.Core;
+
+namespace Devolutions.IronLdap.Connector;
+
+/// <summary>The peer sent valid LDAP that breaks the rules of the exchange.</summary>
+public sealed class LdapProtocolException : WireFormatException
+{
+    public LdapProtocolException(string message)
+        : base(message)
+    {
+    }
+
+    public LdapProtocolException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+}
+
+/// <summary>The server answered an operation with an error.</summary>
+public sealed class LdapResultException : Exception
+{
+    public LdapResultException(string operation, LdapResult result)
+        : base(Describe(operation, result))
+    {
+        Operation = operation;
+        Result = result;
+    }
+
+    /// <summary>What was refused: <c>bind</c>, <c>search</c>...</summary>
+    public string Operation { get; }
+
+    public LdapResult Result { get; }
+
+    public ResultCode ResultCode => Result.ResultCode;
+
+    private static string Describe(string operation, LdapResult result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        var diagnostic = result.DiagnosticMessage.TrimEnd('\0');
+        return diagnostic.Length == 0
+            ? $"{operation} failed: {result.ResultCode}"
+            : $"{operation} failed: {result.ResultCode} ({diagnostic})";
+    }
+}

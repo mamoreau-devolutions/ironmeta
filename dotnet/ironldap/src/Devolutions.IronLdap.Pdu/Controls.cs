@@ -106,10 +106,11 @@ public static class ControlOids
 }
 
 /// <summary>
-/// Paged results (RFC 2696), as a request and as a response control. In a request, <paramref name="Size"/> is the page size
-/// and <paramref name="Cookie"/> is empty on the first search, then the cookie of the previous response. In a response,
-/// <paramref name="Size"/> is the server's estimate of the result set size (or 0), and an empty cookie means that there are
-/// no more pages.
+/// Paged results (RFC 2696), as a request and as a response control. In a request, <paramref name="Size"/> is the page
+/// size and <paramref name="Cookie"/> is empty on the first search, then the cookie of the previous response. In a
+/// response,
+/// <paramref name="Size"/> is the server's estimate of the result set size (or 0), and an empty cookie means that there
+/// are no more pages.
 /// </summary>
 public sealed record PagedResults(int Size, byte[] Cookie) : IControlValue<PagedResults>
 {

@@ -2,8 +2,8 @@ using System.Buffers.Binary;
 
 namespace Devolutions.IronLdap.Pdu;
 
-// The Active Directory controls that carry a value (MS-ADTS 3.1.1.3.4.1). The 32-bit flags are an INTEGER holding the bits
-// as a signed value, as Windows sends them: 0x80000000 takes four bytes. Both readings are accepted.
+// The Active Directory controls that carry a value (MS-ADTS 3.1.1.3.4.1). The 32-bit flags are an INTEGER holding the
+// bits as a signed value, as Windows sends them: 0x80000000 takes four bytes. Both readings are accepted.
 
 /// <summary>
 /// <c>LDAP_SERVER_DOMAIN_SCOPE_OID</c>: no continuation references are generated. Sent with a zero-length value, as the
@@ -33,9 +33,9 @@ public enum SecurityInformation : uint
 }
 
 /// <summary>
-/// <c>LDAP_SERVER_SD_FLAGS_OID</c>: which parts of <c>nTSecurityDescriptor</c> a search returns or a modify sets. No flags
-/// means all four parts. Reading the SACL needs <c>SeSecurityPrivilege</c>, so a search for the descriptor usually asks for
-/// the owner, the group and the DACL.
+/// <c>LDAP_SERVER_SD_FLAGS_OID</c>: which parts of <c>nTSecurityDescriptor</c> a search returns or a modify sets. No
+/// flags means all four parts. Reading the SACL needs <c>SeSecurityPrivilege</c>, so a search for the descriptor
+/// usually asks for the owner, the group and the DACL.
 /// </summary>
 public sealed record SdFlags(SecurityInformation Flags) : IControlValue<SdFlags>
 {
@@ -130,7 +130,8 @@ public sealed record DirSyncRequest(DirSyncRequestValue Value) : IControlValue<D
 }
 
 /// <summary>
-/// <c>LDAP_SERVER_DIRSYNC_EX_OID</c>: as <see cref="DirSyncRequest"/>, but returns the unchanged requested attributes too.
+/// <c>LDAP_SERVER_DIRSYNC_EX_OID</c>: as <see cref="DirSyncRequest"/>, but returns the unchanged requested attributes
+/// too.
 /// </summary>
 public sealed record DirSyncExRequest(DirSyncRequestValue Value) : IControlValue<DirSyncExRequest>
 {
@@ -228,8 +229,9 @@ public enum GetStatsFlags : uint
 
 /// <summary>
 /// <c>LDAP_SERVER_GET_STATS_OID</c>, as a request: the response carries <see cref="GetStatsResponse"/>. The value is a
-/// 32-bit unsigned integer that is not BER, sent little-endian: checked against a Windows Server domain controller, which
-/// answers <c>SO_STATS | SO_EXTENDED_FMT</c> (<c>05 00 00 00</c>) in the named format, and ignores a BER <c>INTEGER</c>.
+/// 32-bit unsigned integer that is not BER, sent little-endian: checked against a Windows Server domain controller,
+/// which answers <c>SO_STATS | SO_EXTENDED_FMT</c> (<c>05 00 00 00</c>) in the named format, and ignores a BER
+/// <c>INTEGER</c>.
 /// </summary>
 /// <param name="Flags">Null omits the value, which means <c>SO_STATS</c>.</param>
 public sealed record GetStats(GetStatsFlags? Flags) : IControlValue<GetStats>
@@ -257,8 +259,8 @@ public sealed record GetStats(GetStatsFlags? Flags) : IControlValue<GetStats>
 }
 
 /// <summary>
-/// One statistic of <see cref="GetStatsResponse"/>: identified by an integer tag in the positional formats (V1 to V3), by a
-/// name in the extended one (V4); an integer or a string.
+/// One statistic of <see cref="GetStatsResponse"/>: identified by an integer tag in the positional formats (V1 to V3),
+/// by a name in the extended one (V4); an integer or a string.
 /// </summary>
 public sealed record Stat
 {
@@ -276,8 +278,8 @@ public sealed record Stat
 }
 
 /// <summary>
-/// <c>LDAP_SERVER_GET_STATS_OID</c>, as a response: <c>StatsResponseValueV1</c> to <c>V4</c>. The positional formats are kept
-/// as (tag, value) pairs; their meaning depends on the DC version.
+/// <c>LDAP_SERVER_GET_STATS_OID</c>, as a response: <c>StatsResponseValueV1</c> to <c>V4</c>. The positional formats
+/// are kept as (tag, value) pairs; their meaning depends on the DC version.
 /// </summary>
 public sealed record GetStatsResponse(IReadOnlyList<Stat> Stats) : IControlValue<GetStatsResponse>
 {
@@ -428,7 +430,8 @@ public sealed record DnInput(string InputDn) : IControlValue<DnInput>
 }
 
 /// <summary>
-/// <c>LDAP_SERVER_POLICY_HINTS_OID</c>: with <see cref="Enforce"/>, a password set enforces the history and age policies.
+/// <c>LDAP_SERVER_POLICY_HINTS_OID</c>: with <see cref="Enforce"/>, a password set enforces the history and age
+/// policies.
 /// </summary>
 public sealed record PolicyHints(uint Flags) : IControlValue<PolicyHints>
 {
@@ -478,7 +481,8 @@ public sealed record UpdateStatsResponse(IReadOnlyList<UpdateStat> Stats) : ICon
 }
 
 /// <summary>
-/// <c>LDAP_SERVER_TREE_DELETE_EX_OID</c>: a subtree delete of at most <paramref name="CountOfObjectsToDelete"/> objects.
+/// <c>LDAP_SERVER_TREE_DELETE_EX_OID</c>: a subtree delete of at most <paramref name="CountOfObjectsToDelete"/>
+/// objects.
 /// </summary>
 public sealed record TreeDeleteEx(uint CountOfObjectsToDelete) : IControlValue<TreeDeleteEx>
 {
@@ -527,7 +531,8 @@ public sealed record SearchHints(params IReadOnlyList<SearchHint> Hints) : ICont
 }
 
 /// <summary>
-/// <c>LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID</c>: a successful search returning fewer than <paramref name="Min"/> or more than
+/// <c>LDAP_SERVER_EXPECTED_ENTRY_COUNT_OID</c>: a successful search returning fewer than <paramref name="Min"/> or more
+/// than
 /// <paramref name="Max"/> entries fails with <c>constraintViolation</c>.
 /// </summary>
 public sealed record ExpectedEntryCount(uint Min, uint Max) : IControlValue<ExpectedEntryCount>
@@ -550,10 +555,10 @@ public sealed record ExpectedEntryCount(uint Min, uint Max) : IControlValue<Expe
 }
 
 /// <summary>
-/// <c>LDAP_SERVER_SET_OWNER_OID</c>: the owner of an object being added. The value is the SDDL form of the SID as raw UTF-8,
-/// not BER. MS-ADTS 3.1.1.3.4.1.34 describes a BER <c>OCTET STRING</c>, but Windows Server refuses that (and a
-/// <c>SEQUENCE</c> around it) with <c>ERROR_INVALID_PARAMETER</c>, and applies the raw string: checked against a Windows
-/// Server domain controller.
+/// <c>LDAP_SERVER_SET_OWNER_OID</c>: the owner of an object being added. The value is the SDDL form of the SID as raw
+/// UTF-8, not BER. MS-ADTS 3.1.1.3.4.1.34 describes a BER <c>OCTET STRING</c>, but Windows Server refuses that (and a
+/// <c>SEQUENCE</c> around it) with <c>ERROR_INVALID_PARAMETER</c>, and applies the raw string: checked against a
+/// Windows Server domain controller.
 /// </summary>
 /// <param name="Sid">SDDL SID string, such as <c>S-1-5-21-…-500</c>.</param>
 public sealed record SetOwner(string Sid) : IControlValue<SetOwner>

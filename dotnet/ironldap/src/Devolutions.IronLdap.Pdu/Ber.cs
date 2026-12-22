@@ -65,8 +65,8 @@ public readonly record struct BerTag(BerTagClass Class, bool IsConstructed, uint
 /// <item><c>OCTET STRING</c>s are primitive only;</item>
 /// <item>a <c>BOOLEAN</c> is true for any non-zero octet.</item>
 /// </list>
-/// <c>System.Formats.Asn1</c> does not fit: its BER accepts indefinite lengths and constructed strings, refuses integers
-/// with redundant octets, and does not tell a message not fully received from a malformed one.
+/// <c>System.Formats.Asn1</c> does not fit: its BER accepts indefinite lengths and constructed strings, refuses
+/// integers with redundant octets, and does not tell a message not fully received from a malformed one.
 /// </summary>
 public ref struct BerReader
 {
@@ -175,7 +175,9 @@ public ref struct BerReader
         return copy.ReadTag();
     }
 
-    /// <summary>Whether the next element has the identifier <paramref name="tag"/>; false at the end of the input.</summary>
+    /// <summary>
+    /// Whether the next element has the identifier <paramref name="tag"/>; false at the end of the input.
+    /// </summary>
     public readonly bool NextIs(BerTag tag)
     {
         // Compares the encoded identifier: an incomplete or malformed one is not the tag, and does not throw here.

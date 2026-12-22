@@ -103,8 +103,8 @@ public sealed record LdapUrl
     }
 
     /// <summary>
-    /// The search to send to this URL to go on with <paramref name="original"/> (RFC 4511 sections 4.1.10 and 4.5.3): the
-    /// URL's DN, scope and filter where it has them, the original ones otherwise.
+    /// The search to send to this URL to go on with <paramref name="original"/> (RFC 4511 sections 4.1.10 and 4.5.3):
+    /// the URL's DN, scope and filter where it has them, the original ones otherwise.
     /// </summary>
     public SearchRequest ContinueSearch(SearchRequest original)
     {
