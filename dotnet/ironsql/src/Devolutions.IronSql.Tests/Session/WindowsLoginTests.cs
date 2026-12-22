@@ -8,6 +8,7 @@ using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Server;
+using Devolutions.IronSql.Tests.Proxy;
 using Devolutions.IronSql.Tests.Server;
 using Microsoft.Win32.SafeHandles;
 using Xunit;
@@ -75,8 +76,10 @@ public sealed class WindowsLoginTests
         {
             Credentials = new SqlCredentials.Integrated(CurrentUser),
         };
+        await using var memory = new MemoryListener(server.ServeAsync);
         var options = new ClientOptions
         {
+            StreamConnector = memory,
             SecurityContextFactory = new Factory(security =>
             {
                 asked.Add(security);
@@ -312,7 +315,13 @@ public sealed class WindowsLoginTests
         {
             Credentials = new SqlCredentials.Integrated(credentials),
         };
-        await using var client = await Client.Connect(async, config, options ?? new(), CancellationToken.None);
+        options ??= new();
+        await using var memory = new MemoryListener(server.ServeAsync);
+        options = options with
+        {
+            StreamConnector = options.StreamConnector is AccountConnector account ? account with { Next = memory } : memory,
+        };
+        await using var client = await Client.Connect(async, config, options, CancellationToken.None);
     }
 
     [SupportedOSPlatform("windows")]
@@ -372,12 +381,14 @@ public sealed class WindowsLoginTests
                 : null;
     }
 
-    private sealed class AccountConnector(NetworkCredential account, Uri kdc) : IStreamConnector
+    private sealed record AccountConnector(NetworkCredential Account, Uri Kdc) : IStreamConnector
     {
+        public IStreamConnector? Next { get; init; }
+
         public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken)
         {
-            var direct = await TcpStreamConnector.Instance.ConnectAsync(host, port, cancellationToken);
-            return new ConnectedStream(direct.Stream) { Credential = account, KdcUrl = kdc };
+            var direct = await Next!.ConnectAsync(host, port, cancellationToken);
+            return new ConnectedStream(direct.Stream) { Credential = Account, KdcUrl = Kdc };
         }
     }
 }
