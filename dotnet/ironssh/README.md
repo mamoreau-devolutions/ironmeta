@@ -55,7 +55,7 @@ Some tests need a program or a server, named by an environment variable, and are
 | Variable | Test |
 | --- | --- |
 | `IRONSSH_TEST_SSH_KEYGEN` | keys and certificates against `ssh-keygen` |
-| `IRONSSH_TEST_OPENSSH` | OpenSSH's client with this server, with each algorithm; random `ssh_config` files against `ssh -G` (`IRONSSH_SSH_CONFIGS` of them, from `IRONSSH_SSH_CONFIG_SEED`) |
+| `IRONSSH_TEST_OPENSSH` | OpenSSH's programs (`ssh`, with `sftp`, `scp` and `ssh-agent` next to it) with this server and proxy, with each algorithm; random `ssh_config` files against `ssh -G` (`IRONSSH_SSH_CONFIGS` of them, from `IRONSSH_SSH_CONFIG_SEED`) |
 | `IRONSSH_TEST_RUST_EXAMPLES` | the Rust client and proxy with this server, proxy and client: the directory of `cargo build -p ironssh-tokio --examples` |
 | `IRONSSH_TEST_SERVER` | a real server, `host` or `host:port`, with the account of `RDP_USERNAME` and `RDP_PASSWORD`; the server is Windows |
 | `IRONSSH_TEST_USER_CA` | with it: a private key of a certificate authority that the server trusts |
