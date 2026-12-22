@@ -137,14 +137,14 @@ async fn opens_survive_the_loss_of_their_channel() {
             started.elapsed() < crate::common::ACKNOWLEDGED,
             "the break was acknowledged"
         );
+        // The lease broke over the remaining channel, which acknowledged it.
+        assert_eq!(file.caching().lease_state(), LeaseState::RH, "{name}");
         assert!(
             !probe.try_lock(0, 4, true).await.expect("try lock"),
             "{name}: lock kept"
         );
         file.write_all_at(4, b"XY").await.expect("write through the handle");
         assert_eq!(file.read_at(0, 10).await.expect("read"), b"0123XY6789");
-        // The lease broke over the remaining channel, which acknowledged it.
-        assert_eq!(file.caching().lease_state(), LeaseState::RH, "{name}");
         probe.close().await.expect("close");
     }
     let broke = tokio::time::timeout(crate::common::PATIENCE, breaks.recv()).await;

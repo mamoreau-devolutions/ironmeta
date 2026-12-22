@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use ironsmb_server::{Dialect, User};
 use ironsmb_tokio::pdu::NtStatus;
-use ironsmb_tokio::pdu::fscc::OplockLevel;
+use ironsmb_tokio::pdu::fscc::{OplockLevel, ShareAccess};
 use ironsmb_tokio::pdu::oplock::LeaseState;
 use ironsmb_tokio::{Caching, Client, ClientConfig, DurableHandle, EncryptionMode, File, OpenOptions, Tree};
 
@@ -509,4 +509,30 @@ async fn a_durable_handle_keeps_its_locks() {
     // Only the lock it still holds can be released.
     file.unlock(0, 10).await.expect("still locked");
     file.close().await.expect("close");
+}
+
+/// A handle whose client is gone holds back nobody who may break its caching ([MS-SMB2] 3.3.4.7), whatever the case
+/// of the name they use.
+#[tokio::test]
+async fn an_exclusive_durable_handle_gives_way_once_disconnected() {
+    let fixture = Fixture::start().await;
+    let (tree, relay) = severable_tree(&fixture, ClientConfig::default()).await;
+    let options = rw()
+        .create(true)
+        .share(ShareAccess::empty())
+        .lease(LeaseState::RWH)
+        .durable(true);
+    let file = tree.open("exclusive.txt", &options).await.expect("open");
+    let handle = file.durable_handle().expect("durable");
+    relay.sever();
+    let other = fixture.tree(ClientConfig::default()).await;
+    let name = if cfg!(windows) {
+        "EXCLUSIVE.txt"
+    } else {
+        "exclusive.txt"
+    };
+    other.open(name, &rw()).await.expect("the holder is gone");
+    // The handle went with its caching.
+    let error = other.reconnect(&handle).await.expect_err("closed");
+    assert_eq!(error.status(), Some(NtStatus::OBJECT_NAME_NOT_FOUND), "{error}");
 }

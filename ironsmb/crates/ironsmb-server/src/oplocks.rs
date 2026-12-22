@@ -226,8 +226,14 @@ impl OplockTable {
 
     /// Breaks what conflicts with a new open of `path` by `requester`. Returns when the open has to wait for
     /// acknowledgments, the time the last of these breaks expires. Holders whose connection is gone (durable
-    /// opens) lose what the break takes at once.
-    pub(crate) fn break_for_open(&self, path: &Path, requester: Requester, timeout: Duration) -> Option<Instant> {
+    /// opens) lose what the break takes at once. `leases` is `false` for an open that leases do not mind.
+    pub(crate) fn break_for_open(
+        &self,
+        path: &Path,
+        requester: Requester,
+        timeout: Duration,
+        leases: bool,
+    ) -> Option<Instant> {
         let now = Instant::now();
         let connected = self.connected();
         let mut notices = Vec::new();
@@ -253,7 +259,7 @@ impl OplockTable {
             }
             for lease in &mut entry.leases {
                 let same = requester.lease_key == Some(lease.key) && requester.client_guid == lease.client_guid;
-                if same || lease.breaking_to.is_some() || !lease.state.contains(LeaseState::WRITE) {
+                if !leases || same || lease.breaking_to.is_some() || !lease.state.contains(LeaseState::WRITE) {
                     continue;
                 }
                 let new_state = lease.state - LeaseState::WRITE;
@@ -280,6 +286,59 @@ impl OplockTable {
             self.send(&open, body);
         }
         wait
+    }
+
+    /// Breaks the handle caching of the other leases on `path`, whose holders may have kept the open that a new one
+    /// conflicts with only to use it again ([MS-FSA] 2.1.5.1.2, "OPEN_BREAK_H"). Returns when to stop waiting for them.
+    pub(crate) fn break_handles(&self, path: &Path, requester: Requester, timeout: Duration) -> Option<Instant> {
+        let now = Instant::now();
+        let connected = self.connected();
+        let mut notices = Vec::new();
+        let wait = {
+            let mut files = self.lock_files();
+            let entry = files.get_mut(&file_key(path))?;
+            for lease in &mut entry.leases {
+                let same = requester.lease_key == Some(lease.key) && requester.client_guid == lease.client_guid;
+                if same || lease.breaking_to.is_some() || !lease.state.contains(LeaseState::HANDLE) {
+                    continue;
+                }
+                let new_state = lease.state - LeaseState::HANDLE;
+                lease.breaking_to = Some((new_state, now + timeout));
+                if lease.v2 {
+                    lease.epoch = lease.epoch.wrapping_add(1);
+                }
+                let notification = LeaseBreakNotification {
+                    new_epoch: if lease.v2 { lease.epoch } else { 0 },
+                    ack_required: true,
+                    lease_key: lease.key,
+                    current_state: lease.state,
+                    new_state,
+                };
+                if let Some(open) = lease_holder(&entry.opens, lease, &connected) {
+                    notices.push((open.info, OplockBreakResponse::LeaseNotification(notification)));
+                }
+            }
+            settle_disconnected(entry, &connected);
+            pending_deadline(entry)
+        };
+        for (open, body) in notices {
+            debug!(?body, "break for a sharing violation");
+            self.send(&open, body);
+        }
+        wait
+    }
+
+    /// Whether the client holds a lease with this key on another file ([MS-SMB2] 3.3.5.9.8).
+    pub(crate) fn lease_elsewhere(&self, path: &Path, client_guid: [u8; 16], key: LeaseKey) -> bool {
+        let path = file_key(path);
+        self.lock_files().iter().any(|(file, entry)| {
+            *file != path
+                && !entry.delete_pending
+                && entry
+                    .leases
+                    .iter()
+                    .any(|lease| lease.key == key && lease.client_guid == client_guid)
+        })
     }
 
     fn connected(&self) -> HashSet<u64> {
@@ -530,6 +589,23 @@ impl OplockTable {
                 (OpenCaching::Lease(other), Some(key)) => other != key || o.info.client_guid != info.client_guid,
                 _ => true,
             })
+        };
+        // An open for attributes only broke nothing: nobody caches beside one who caches writes ([MS-FSA] 2.1.5.18.2).
+        let writes_cached = entry.opens.iter().any(|o| match o.caching {
+            OpenCaching::Oplock { level, .. } => matches!(level, OplockLevel::BATCH | OplockLevel::EXCLUSIVE),
+            _ => false,
+        }) || entry.leases.iter().any(|lease| {
+            let same = matches!(requested, Requested::Lease(request) if request.key == lease.key)
+                && lease.client_guid == info.client_guid;
+            !same && lease.state.contains(LeaseState::WRITE)
+        });
+        let requested = match requested {
+            Requested::Oplock(_) if writes_cached => Requested::None,
+            Requested::Lease(mut lease) if writes_cached => {
+                lease.state = LeaseState::empty();
+                Requested::Lease(lease)
+            }
+            other => other,
         };
         let (caching, level, context) = match requested {
             Requested::None => (OpenCaching::None, OplockLevel::NONE, None),
@@ -891,7 +967,7 @@ mod tests {
             client_guid: GUID_B,
             lease_key: None,
         };
-        let deadline = table.break_for_open(path, requester, Duration::from_secs(1));
+        let deadline = table.break_for_open(path, requester, Duration::from_secs(1), true);
         assert!(deadline.is_some(), "waits for the acknowledgment");
         let notice = notices.try_recv().expect("notification");
         assert!(matches!(notice.body, OplockBreakResponse::Oplock(b) if b.oplock_level == OplockLevel::II));
@@ -902,7 +978,11 @@ mod tests {
             Err(NtStatus::INVALID_OPLOCK_PROTOCOL),
             "more than offered"
         );
-        assert!(table.break_for_open(path, requester, Duration::from_secs(1)).is_none());
+        assert!(
+            table
+                .break_for_open(path, requester, Duration::from_secs(1), true)
+                .is_none()
+        );
         let (level, _) = table.grant(path, info(2, 1, GUID_B), Requested::Oplock(OplockLevel::BATCH), false);
         assert_eq!(level, OplockLevel::II, "another open exists");
     }
@@ -919,14 +999,18 @@ mod tests {
             client_guid: GUID_A,
             lease_key: Some([1; 16]),
         };
-        assert!(table.break_for_open(path, same, Duration::from_secs(1)).is_none());
+        assert!(table.break_for_open(path, same, Duration::from_secs(1), true).is_none());
         table.grant(path, info(1, 2, GUID_A), lease(1, LeaseState::RWH), false);
 
         let other = Requester {
             client_guid: GUID_B,
             lease_key: Some([2; 16]),
         };
-        assert!(table.break_for_open(path, other, Duration::from_secs(1)).is_some());
+        assert!(
+            table
+                .break_for_open(path, other, Duration::from_secs(1), true)
+                .is_some()
+        );
         assert_eq!(
             table.acknowledge_lease(GUID_A, [1; 16], LeaseState::RW),
             Err(NtStatus::REQUEST_NOT_ACCEPTED)
@@ -973,9 +1057,11 @@ mod tests {
             client_guid: GUID_B,
             lease_key: None,
         };
-        let deadline = table.break_for_open(path, requester, Duration::ZERO).expect("waits");
+        let deadline = table
+            .break_for_open(path, requester, Duration::ZERO, true)
+            .expect("waits");
         table.expire(path, deadline);
-        assert!(table.break_for_open(path, requester, Duration::ZERO).is_none());
+        assert!(table.break_for_open(path, requester, Duration::ZERO, true).is_none());
     }
 
     #[test]
@@ -995,7 +1081,9 @@ mod tests {
             lease_key: None,
         };
         assert!(
-            table.break_for_open(path, requester, Duration::from_secs(1)).is_none(),
+            table
+                .break_for_open(path, requester, Duration::from_secs(1), true)
+                .is_none(),
             "no connection to wait for"
         );
         assert!(!table.durable_qualifies(path, batch.owner), "level II is not enough");

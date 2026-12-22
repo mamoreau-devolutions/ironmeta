@@ -798,10 +798,32 @@ impl Connection {
                 _ => None,
             },
         };
-        if existing.as_ref().is_some_and(fs::Metadata::is_file) {
+        // [MS-SMB2] 3.3.5.9.8: a lease is on one file.
+        if let Some(key) = requester.lease_key
+            && self.oplocks.lease_elsewhere(&path, client_guid, key)
+        {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
+        // One that fails whatever the others do disturbs nobody ([MS-FSA] 2.1.5.1.2).
+        if let Some(metadata) = &existing {
+            if disposition == CreateDisposition::CREATE {
+                return Err(NtStatus::OBJECT_NAME_COLLISION.into());
+            }
+            if metadata.is_dir() && wants_file {
+                return Err(NtStatus::FILE_IS_A_DIRECTORY.into());
+            }
+            if !metadata.is_dir() && wants_dir {
+                return Err(NtStatus::NOT_A_DIRECTORY.into());
+            }
+        }
+        // [MS-FSA] 2.1.4.12: an open for attributes only breaks nothing, one for the security descriptor no lease.
+        let attributes = AccessMask::FILE_READ_ATTRIBUTES | AccessMask::FILE_WRITE_ATTRIBUTES | AccessMask::SYNCHRONIZE;
+        let breaks_oplocks = overwrite || !attributes.contains(access);
+        let breaks_leases = overwrite || !(attributes | AccessMask::READ_CONTROL).contains(access);
+        if breaks_oplocks && existing.as_ref().is_some_and(fs::Metadata::is_file) {
             let wait = self
                 .oplocks
-                .break_for_open(&path, requester, self.config.oplock_break_timeout);
+                .break_for_open(&path, requester, self.config.oplock_break_timeout, breaks_leases);
             self.close_lost_durable(&path);
             if let Some(deadline) = wait
                 && may_wait
@@ -813,14 +835,17 @@ impl Connection {
 
         let action = match existing {
             Some(metadata) => {
-                if disposition == CreateDisposition::CREATE {
-                    return Err(NtStatus::OBJECT_NAME_COLLISION.into());
-                }
-                if metadata.is_dir() && wants_file {
-                    return Err(NtStatus::FILE_IS_A_DIRECTORY.into());
-                }
-                if !metadata.is_dir() && wants_dir {
-                    return Err(NtStatus::NOT_A_DIRECTORY.into());
+                if self.oplocks.sharing_violation(&path, access, request.share_access) {
+                    let wait = self
+                        .oplocks
+                        .break_handles(&path, requester, self.config.oplock_break_timeout);
+                    self.close_lost_durable(&path);
+                    if let Some(deadline) = wait
+                        && may_wait
+                    {
+                        debug!(path = %path.display(), "create waits for handle caching to break");
+                        return Err(Fail::Wait { path, deadline });
+                    }
                 }
                 if self.oplocks.sharing_violation(&path, access, request.share_access) {
                     return Err(NtStatus::SHARING_VIOLATION.into());
@@ -1647,6 +1672,9 @@ impl Connection {
                 exclusive,
             });
         }
+        // [MS-FSA] 2.1.5.8: the others may no longer read the range from their caches.
+        self.oplocks.break_for_write(&path, owner);
+        self.close_lost_durable(&path);
         if self.locks.try_lock(&path, owner, &ranges) {
             if let Some(sequence) = sequence {
                 self.open(session_id, tree_id, file_id)?
@@ -2419,9 +2447,10 @@ pub(crate) fn close_lost_durable(
     oplocks: &OplockTable,
     path: &Path,
 ) {
-    for parked in
-        durable.take_where(|p| p.open.path == path && !p.info.persistent && !oplocks.durable_qualifies(path, p.owner))
-    {
+    let key = sfs::file_key(path);
+    for parked in durable.take_where(|p| {
+        sfs::file_key(&p.open.path) == key && !p.info.persistent && !oplocks.durable_qualifies(path, p.owner)
+    }) {
         debug!(path = %path.display(), "durable open lost its caching");
         finish_open(locks, changes, oplocks, parked.owner.file, parked.open);
     }

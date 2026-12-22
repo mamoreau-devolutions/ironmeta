@@ -4,7 +4,8 @@
 use std::time::Instant;
 
 use ironsmb_server::Dialect;
-use ironsmb_tokio::pdu::fscc::OplockLevel;
+use ironsmb_tokio::pdu::NtStatus;
+use ironsmb_tokio::pdu::fscc::{AccessMask, OplockLevel, ShareAccess};
 use ironsmb_tokio::pdu::oplock::LeaseState;
 use ironsmb_tokio::{Break, Caching, Client, ClientConfig, EncryptionMode, File, OpenOptions, Tree};
 use tokio::sync::broadcast;
@@ -381,4 +382,107 @@ async fn overwriting_opens_break_read_caching() {
     assert_eq!(lease_state(&cached), LeaseState::empty());
     truncated.close().await.expect("close");
     cached.close().await.expect("close");
+}
+
+/// [MS-FSA] 2.1.4.12, 2.1.5.1.2: an open for attributes only, or one that fails anyway, breaks no caching.
+#[tokio::test]
+async fn opens_that_touch_no_data_break_nothing() {
+    let fixture = Fixture::start().await;
+    let (holder_client, holder) = connect(&fixture, ClientConfig::default()).await;
+    let (_, other) = connect(&fixture, ClientConfig::default()).await;
+    for options in [rw().lease(LeaseState::RWH), rw().oplock(OplockLevel::BATCH)] {
+        holder.write_file("quiet.txt", b"x").await.expect("write");
+        let mut breaks = holder_client.breaks();
+        let cached = holder.open("quiet.txt", &options).await.expect("open");
+        let granted = cached.caching();
+        assert!(other.exists("quiet.txt").await.expect("stat"));
+        assert!(breaks.try_recv().is_err(), "a stat breaks {granted:?}");
+        let new = rw().create_new(true);
+        let error = other.open("quiet.txt", &new).await.expect_err("it exists");
+        assert_eq!(error.status(), Some(NtStatus::OBJECT_NAME_COLLISION), "{error}");
+        assert!(breaks.try_recv().is_err(), "a CREATE that fails breaks {granted:?}");
+        assert_eq!(cached.caching(), granted);
+        cached.close().await.expect("close");
+    }
+}
+
+/// [MS-FSA] 2.1.5.8: a byte-range lock breaks the read caching of the others, who could read the range from it.
+#[tokio::test]
+async fn locks_break_read_caching() {
+    let fixture = Fixture::start().await;
+    let (holder_client, holder) = connect(&fixture, ClientConfig::default()).await;
+    let (_, other) = connect(&fixture, ClientConfig::default()).await;
+    holder.write_file("locked.txt", b"x").await.expect("write");
+    let mut breaks = holder_client.breaks();
+    let cached = holder
+        .open("locked.txt", &rw().lease(LeaseState::READ))
+        .await
+        .expect("open");
+    let locker = other.open("locked.txt", &rw()).await.expect("open");
+    assert!(breaks.try_recv().is_err(), "nothing to break yet");
+    locker.lock(0, 1, true).await.expect("lock");
+    assert!(matches!(next_break(&mut breaks).await, Break::Lease { .. }));
+    assert_eq!(lease_state(&cached), LeaseState::empty());
+}
+
+/// [MS-FSA] 2.1.5.1.2: a sharing violation breaks handle caching first, so that the holder may close the handle.
+#[tokio::test]
+async fn sharing_violations_break_handle_caching() {
+    let fixture = Fixture::start().await;
+    let (holder_client, holder) = connect(&fixture, ClientConfig::default()).await;
+    let (_, other) = connect(&fixture, ClientConfig::default()).await;
+    holder.write_file("exclusive.txt", b"x").await.expect("write");
+    let mut breaks = holder_client.breaks();
+    let exclusive = rw().share(ShareAccess::empty()).lease(LeaseState::RH);
+    let cached = holder.open("exclusive.txt", &exclusive).await.expect("open");
+    let error = other.open("exclusive.txt", &rw()).await.expect_err("not shared");
+    assert_eq!(error.status(), Some(NtStatus::SHARING_VIOLATION), "{error}");
+    assert!(matches!(
+        next_break(&mut breaks).await,
+        Break::Lease {
+            new: LeaseState::READ,
+            ..
+        }
+    ));
+    assert_eq!(lease_state(&cached), LeaseState::READ);
+}
+
+/// [MS-SMB2] 3.3.5.9.8: a lease key names a lease on one file.
+#[tokio::test]
+async fn a_lease_key_is_for_one_file() {
+    let fixture = Fixture::start().await;
+    let (_, tree) = connect(&fixture, ClientConfig::default()).await;
+    let options = rw().create(true).lease(LeaseState::RWH);
+    let first = tree.open("one.txt", &options).await.expect("open");
+    let error = tree.open("other.txt", &options).await.expect_err("the key is taken");
+    assert_eq!(error.status(), Some(NtStatus::INVALID_PARAMETER), "{error}");
+    assert!(!fixture.path("other.txt").exists());
+    first.close().await.expect("close");
+    tree.open("other.txt", &options).await.expect("the key is free");
+}
+
+/// An open for attributes only leaves write caching alone, and gets no caching beside it.
+#[tokio::test]
+async fn nobody_caches_beside_a_write_cache() {
+    let fixture = Fixture::start().await;
+    let (_, holder) = connect(&fixture, ClientConfig::default()).await;
+    let (_, other) = connect(&fixture, ClientConfig::default()).await;
+    let attributes = OpenOptions {
+        access: AccessMask::FILE_READ_ATTRIBUTES,
+        ..OpenOptions::new()
+    };
+    for options in [rw().lease(LeaseState::RWH), rw().oplock(OplockLevel::BATCH)] {
+        holder.write_file("alone.txt", b"x").await.expect("write");
+        let cached = holder.open("alone.txt", &options).await.expect("open");
+        let leased = attributes.clone().lease(LeaseState::RH);
+        let leased = other.open("alone.txt", &leased).await.expect("open");
+        assert_eq!(leased.caching().lease_state(), LeaseState::empty());
+        let second = attributes.clone().oplock(OplockLevel::II);
+        let second = other.open("alone.txt", &second).await.expect("open");
+        assert_eq!(second.caching(), Caching::None);
+        assert_eq!(cached.caching().lease_state(), LeaseState::RWH);
+        for file in [leased, second, cached] {
+            file.close().await.expect("close");
+        }
+    }
 }
