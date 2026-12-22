@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use ironsmb_pdu::fscc::OplockLevel;
+use ironsmb_pdu::fscc::{AccessMask, OplockLevel, ShareAccess};
 use ironsmb_pdu::oplock::{
     LeaseBreakNotification, LeaseContext, LeaseFlags, LeaseKey, LeaseState, OplockBreak, OplockBreakResponse,
 };
@@ -24,6 +24,7 @@ use ironsmb_pdu::{FileId, NtStatus};
 use tokio::sync::{Notify, mpsc};
 use tracing::debug;
 
+use crate::fs::{file_key, rename_keys};
 use crate::locks::Owner;
 
 /// A break notification for a connection to send.
@@ -58,6 +59,8 @@ pub(crate) struct OpenInfo {
     pub(crate) file_id: FileId,
     pub(crate) client_guid: [u8; 16],
     pub(crate) encrypt: bool,
+    pub(crate) access: AccessMask,
+    pub(crate) share: ShareAccess,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +127,21 @@ pub(crate) struct OplockTable {
     files: Mutex<HashMap<PathBuf, FileEntry>>,
     connections: Mutex<HashMap<u64, mpsc::UnboundedSender<Notice>>>,
     changed: Notify,
+}
+
+/// What the other opens must share with an open that has `access`.
+fn uses(access: AccessMask) -> ShareAccess {
+    let mut uses = ShareAccess::empty();
+    if access.intersects(AccessMask::FILE_READ_DATA | AccessMask::FILE_EXECUTE) {
+        uses |= ShareAccess::READ;
+    }
+    if access.intersects(AccessMask::FILE_WRITE_DATA | AccessMask::FILE_APPEND_DATA) {
+        uses |= ShareAccess::WRITE;
+    }
+    if access.contains(AccessMask::DELETE) {
+        uses |= ShareAccess::DELETE;
+    }
+    uses
 }
 
 /// Order of oplock levels.
@@ -215,7 +233,7 @@ impl OplockTable {
         let mut notices = Vec::new();
         let wait = {
             let mut files = self.lock_files();
-            let entry = files.get_mut(path)?;
+            let entry = files.get_mut(&file_key(path))?;
             for open in &mut entry.opens {
                 if let OpenCaching::Oplock {
                     level,
@@ -272,7 +290,7 @@ impl OplockTable {
     pub(crate) fn rehome(&self, path: &Path, old: Owner, connection: u64) {
         let mut files = self.lock_files();
         if let Some(open) = files
-            .get_mut(path)
+            .get_mut(&file_key(path))
             .and_then(|entry| entry.opens.iter_mut().find(|o| o.info.owner == old))
         {
             open.info.owner.connection = connection;
@@ -283,7 +301,7 @@ impl OplockTable {
     /// ([MS-SMB2] 3.3.5.9.7).
     pub(crate) fn durable_qualifies(&self, path: &Path, owner: Owner) -> bool {
         let files = self.lock_files();
-        let Some(entry) = files.get(path) else {
+        let Some(entry) = files.get(&file_key(path)) else {
             return false;
         };
         let Some(open) = entry.opens.iter().find(|o| o.info.owner == owner) else {
@@ -310,7 +328,7 @@ impl OplockTable {
         {
             let files = self.lock_files();
             if let Some(open) = files
-                .get(path)
+                .get(&file_key(path))
                 .and_then(|entry| entry.opens.iter().find(|o| o.info.owner == owner))
             {
                 let mut moved = open.info;
@@ -331,9 +349,13 @@ impl OplockTable {
         lease_v2: bool,
     ) -> Option<(OplockLevel, Option<LeaseContext>)> {
         let mut files = self.lock_files();
-        let entry = files.get_mut(path)?;
+        let entry = files.get_mut(&file_key(path))?;
         let open = entry.opens.iter_mut().find(|o| o.info.owner == old)?;
-        open.info = info;
+        open.info = OpenInfo {
+            access: open.info.access,
+            share: open.info.share,
+            ..info
+        };
         let caching = open.caching;
         match caching {
             OpenCaching::Oplock { level, .. } => Some((level, None)),
@@ -358,7 +380,7 @@ impl OplockTable {
     /// Breaks the level II oplocks and the read caching of the other opens of `path`, before `writer` changes
     /// the file. Nothing waits for these breaks.
     pub(crate) fn break_for_write(&self, path: &Path, writer: Owner) {
-        let writer_lease = self.lock_files().get(path).and_then(|entry| {
+        let writer_lease = self.lock_files().get(&file_key(path)).and_then(|entry| {
             let open = entry.opens.iter().find(|o| o.info.owner == writer)?;
             match open.caching {
                 OpenCaching::Lease(key) => Some((open.info.client_guid, key)),
@@ -379,7 +401,7 @@ impl OplockTable {
         let mut notices = Vec::new();
         {
             let mut files = self.lock_files();
-            let Some(entry) = files.get_mut(path) else {
+            let Some(entry) = files.get_mut(&file_key(path)) else {
                 return;
             };
             for open in &mut entry.opens {
@@ -454,7 +476,7 @@ impl OplockTable {
     /// Ends the breaks of `path` that expired: their holders get what the break offered.
     pub(crate) fn expire(&self, path: &Path, now: Instant) {
         let mut files = self.lock_files();
-        let Some(entry) = files.get_mut(path) else {
+        let Some(entry) = files.get_mut(&file_key(path)) else {
             return;
         };
         for open in &mut entry.opens {
@@ -502,7 +524,7 @@ impl OplockTable {
             other => other,
         };
         let mut files = self.lock_files();
-        let entry = files.entry(path.to_path_buf()).or_default();
+        let entry = files.entry(file_key(path)).or_default();
         let others = |key: Option<LeaseKey>| {
             entry.opens.iter().any(|o| match (o.caching, key) {
                 (OpenCaching::Lease(other), Some(key)) => other != key || o.info.client_guid != info.client_guid,
@@ -587,7 +609,7 @@ impl OplockTable {
     pub(crate) fn actor(&self, path: &Path, owner: Owner) -> Actor {
         let files = self.lock_files();
         files
-            .get(path)
+            .get(&file_key(path))
             .and_then(|entry| entry.opens.iter().find(|o| o.info.owner == owner))
             .map_or_else(Actor::default, |open| Actor {
                 client_guid: open.info.client_guid,
@@ -605,7 +627,7 @@ impl OplockTable {
         let mut notices = Vec::new();
         {
             let mut files = self.lock_files();
-            let Some(entry) = files.get_mut(directory) else {
+            let Some(entry) = files.get_mut(&file_key(directory)) else {
                 return;
             };
             let now = Instant::now();
@@ -652,9 +674,34 @@ impl OplockTable {
         }
     }
 
+    /// Whether an open with `access` and `share` conflicts with one there is: one reads, writes or deletes what the
+    /// other does not share ([MS-FSA] 2.1.5.1.2.2).
+    pub(crate) fn sharing_violation(&self, path: &Path, access: AccessMask, share: ShareAccess) -> bool {
+        let files = self.lock_files();
+        files.get(&file_key(path)).is_some_and(|entry| {
+            entry.opens.iter().any(|open| {
+                // An open for attributes only takes no part in it.
+                !uses(access).is_empty()
+                    && !uses(open.info.access).is_empty()
+                    && (!open.info.share.contains(uses(access)) || !share.contains(uses(open.info.access)))
+            })
+        })
+    }
+
+    pub(crate) fn is_open(&self, path: &Path) -> bool {
+        self.lock_files().contains_key(&file_key(path))
+    }
+
+    /// The opens of a renamed file or directory, and those below it, follow the rename.
+    pub(crate) fn renamed(&self, source: &Path, target: &Path) {
+        rename_keys(&mut self.lock_files(), source, target);
+    }
+
     /// Whether the file is only waiting for its last open to close to be deleted.
     pub(crate) fn is_delete_pending(&self, path: &Path) -> bool {
-        self.lock_files().get(path).is_some_and(|entry| entry.delete_pending)
+        self.lock_files()
+            .get(&file_key(path))
+            .is_some_and(|entry| entry.delete_pending)
     }
 
     /// Forgets a closed open, which `delete`s the file or not. Returns `true` when the file is to be deleted now:
@@ -662,7 +709,7 @@ impl OplockTable {
     pub(crate) fn close(&self, path: &Path, owner: Owner, delete: bool) -> bool {
         let mut files = self.lock_files();
         let mut delete_now = delete;
-        if let Some(entry) = files.get_mut(path) {
+        if let Some(entry) = files.get_mut(&file_key(path)) {
             entry.opens.retain(|o| o.info.owner != owner);
             entry.delete_pending |= delete;
             delete_now = entry.delete_pending && entry.opens.is_empty();
@@ -682,7 +729,7 @@ impl OplockTable {
     ) -> Result<OplockLevel, NtStatus> {
         let mut files = self.lock_files();
         let open = files
-            .get_mut(path)
+            .get_mut(&file_key(path))
             .and_then(|entry| entry.opens.iter_mut().find(|o| o.info.owner == owner))
             .ok_or(NtStatus::INVALID_OPLOCK_PROTOCOL)?;
         let OpenCaching::Oplock {
@@ -735,7 +782,7 @@ impl OplockTable {
     #[cfg(test)]
     fn lease_state(&self, path: &Path, key: LeaseKey) -> Option<LeaseState> {
         let files = self.lock_files();
-        let entry = files.get(path)?;
+        let entry = files.get(&file_key(path))?;
         let lease = entry.leases.iter().find(|l| l.key == key)?;
         Some(lease.state)
     }
@@ -808,6 +855,8 @@ mod tests {
             },
             client_guid,
             encrypt: false,
+            access: AccessMask::FILE_READ_DATA,
+            share: ShareAccess::READ | ShareAccess::WRITE | ShareAccess::DELETE,
         }
     }
 

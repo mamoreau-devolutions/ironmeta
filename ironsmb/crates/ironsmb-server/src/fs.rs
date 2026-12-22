@@ -1,5 +1,6 @@
 //! Mapping between SMB paths and attributes and the local file system.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs::Metadata;
 use std::hash::{Hash as _, Hasher as _};
@@ -53,6 +54,52 @@ fn is_device_name(part: &str) -> bool {
     let rest: Vec<char> = chars.collect();
     (prefix == "COM" || prefix == "LPT")
         && matches!(rest.as_slice(), [c] if c.is_ascii_digit() || matches!(c, '\u{b9}' | '\u{b2}' | '\u{b3}'))
+}
+
+/// The key of a file in the tables shared by every open: names differing only in case are one file on Windows.
+pub(crate) fn file_key(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Where `path` is once `source` was renamed to `target`: `None` when it is neither `source` nor below it.
+pub(crate) fn renamed_path(path: &Path, source: &Path, target: &Path) -> Option<PathBuf> {
+    if !file_key(path).starts_with(file_key(source)) {
+        return None;
+    }
+    let below: PathBuf = path.components().skip(source.components().count()).collect();
+    Some(if below.as_os_str().is_empty() {
+        target.to_path_buf()
+    } else {
+        target.join(below)
+    })
+}
+
+/// The entries of a table keyed by [`file_key`] follow a rename.
+pub(crate) fn rename_keys<V>(files: &mut HashMap<PathBuf, V>, source: &Path, target: &Path) {
+    let (source, target) = (file_key(source), file_key(target));
+    let moved: Vec<(PathBuf, PathBuf)> = files
+        .keys()
+        .filter_map(|key| Some((key.clone(), renamed_path(key, &source, &target)?)))
+        .collect();
+    let entries: Vec<_> = moved
+        .into_iter()
+        .filter_map(|(old, new)| Some((new, files.remove(&old)?)))
+        .collect();
+    files.extend(entries);
+}
+
+/// The SMB name of `path` in the share of `root`.
+pub(crate) fn relative_to(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let parts: Vec<_> = relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect();
+    Some(parts.join("\\"))
 }
 
 /// Resolves `name`, relative to the share root, to a local path.

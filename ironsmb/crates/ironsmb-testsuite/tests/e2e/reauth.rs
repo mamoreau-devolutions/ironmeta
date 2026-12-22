@@ -151,3 +151,27 @@ async fn session_lifetime_expires_sessions() {
     // At least once: on a loaded machine the new session may expire again before the read is done.
     assert!(tree.session().reauthentications() >= 1);
 }
+
+/// A request that waits (a change notification) does not hold up a reauthentication, nor the requests after it.
+#[tokio::test]
+async fn a_waiting_request_does_not_block_reauthentication() {
+    let fixture = expiring().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.write_file("file.txt", b"data").await.expect("write");
+    tree.create_directory("watched").await.expect("mkdir");
+    let watcher = tree
+        .watch("watched", ironsmb_tokio::pdu::CompletionFilter::FILE_NAME, false)
+        .await
+        .expect("watch");
+    let waiting = tokio::spawn(async move { watcher.next().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fixture.expire_sessions();
+    let read = tokio::time::timeout(Duration::from_secs(10), tree.read_file("file.txt"))
+        .await
+        .expect("not blocked");
+    assert_eq!(read.expect("read"), b"data");
+    assert!(!waiting.is_finished());
+    tree.write_file(r"watched\new.txt", b"").await.expect("write");
+    let changes = waiting.await.expect("task").expect("changes");
+    assert!(!changes.changes.is_empty());
+}

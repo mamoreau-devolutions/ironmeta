@@ -16,7 +16,7 @@ use ironsmb_pdu::{
     UNSOLICITED_MESSAGE_ID,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
-use tokio::sync::{Notify, OwnedMutexGuard, broadcast, oneshot};
+use tokio::sync::{Notify, OwnedMutexGuard, RwLockReadGuard, broadcast, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::oplock::{Break, Caching, OpenRecord};
@@ -78,6 +78,9 @@ pub(crate) struct Request<'a> {
     pub(crate) compress: bool,
     /// `ChannelSequence` of the header (SMB 3.x, [MS-SMB2] 3.2.4.1.2).
     pub(crate) channel_sequence: u16,
+    /// Held until the request is written: no reauthentication starts meanwhile. Not until the response, which may
+    /// take for ever (a lock, a change notification).
+    pub(crate) gate: Option<RwLockReadGuard<'a, ()>>,
 }
 
 impl Request<'_> {
@@ -92,6 +95,7 @@ impl Request<'_> {
             flags: HeaderFlags::empty(),
             compress: false,
             channel_sequence: 0,
+            gate: None,
         }
     }
 }
@@ -398,6 +402,7 @@ impl Connection {
                 flags: HeaderFlags::empty(),
                 compress: false,
                 channel_sequence: 0,
+                gate: None,
             };
             match connection.send(request).await {
                 Ok(response) if response.header.status == NtStatus::SUCCESS => {}
@@ -431,10 +436,17 @@ impl Connection {
 
     /// Like [`Connection::send`]; `sent` sees the message exactly as written (before encryption), for the
     /// preauthentication integrity hash.
-    pub(crate) async fn send_inspect(&self, request: Request<'_>, sent: impl FnOnce(&[u8])) -> Result<Response> {
+    pub(crate) async fn send_inspect(&self, mut request: Request<'_>, sent: impl FnOnce(&[u8])) -> Result<Response> {
         let encrypt = request.encrypt;
         let session_id = request.session_id;
-        let (message_id, rx) = self.write_request(request, sent).await?;
+        let gate = request.gate.take();
+        let timeout = *self
+            .inner
+            .request_timeout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (message_id, rx) = self.write_request(request, timeout, sent).await?;
+        drop(gate);
         // Dropping this future (or timing out) before the response arrives cancels the request on the server.
         let mut guard = CancelOnDrop {
             connection: self.clone(),
@@ -443,11 +455,6 @@ impl Connection {
             encrypt,
             armed: true,
         };
-        let timeout = *self
-            .inner
-            .request_timeout
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         let result = match timeout {
             Some(t) => tokio::time::timeout(t, rx).await.map_err(|_| Error::Timeout)?,
             None => rx.await,
@@ -463,6 +470,7 @@ impl Connection {
     async fn write_request(
         &self,
         request: Request<'_>,
+        timeout: Option<Duration>,
         sent: impl FnOnce(&[u8]),
     ) -> Result<(u64, oneshot::Receiver<Result<Response>>)> {
         let large_mtu = self.inner.large_mtu.load(std::sync::atomic::Ordering::Relaxed);
@@ -473,10 +481,12 @@ impl Connection {
         };
 
         // The writer lock keeps requests in message id order; tokio's mutex is fair.
-        let writer = Arc::clone(&self.inner.writer).lock_owned().await;
-        let writer = self.write_frames(writer, self.cancel_frames()?).await?;
+        let mut writer = Arc::clone(&self.inner.writer).lock_owned().await;
+        let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
         let (message_id, rx, credit_request) = loop {
             let notified = self.inner.credits_available.notified();
+            // CANCELs cost no credit, and may be what gives some back: they do not wait for credits.
+            writer = self.write_frames(writer, self.cancel_frames()?).await?;
             {
                 let mut state = self.inner.lock_state();
                 if let Some(reason) = &state.closed {
@@ -510,7 +520,12 @@ impl Connection {
                 }
                 tracing::trace!(credits = state.credits, charge, "waiting for credits");
             }
-            notified.await;
+            match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, notified)
+                    .await
+                    .map_err(|_| Error::Timeout)?,
+                None => notified.await,
+            }
         };
 
         let frame = match self.encode(request, message_id, charge, credit_request, sent) {
@@ -561,6 +576,8 @@ impl Connection {
     /// call, so a request that is cancelled cannot be answered with what a later request did.
     fn queue_cancel(&self, cancel: QueuedCancel) {
         self.inner.lock_state().cancels.push(cancel);
+        // A request waiting for credits has the writer: it writes the CANCEL.
+        self.inner.credits_available.notify_waiters();
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -830,9 +847,60 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
-    use ironsmb_pdu::{IoctlResponse, Message};
+    use ironsmb_pdu::{ErrorResponse, IoctlResponse, Message};
 
     use super::*;
+
+    /// Leaves the connection with no credit and one pending request; returns the peer's end and the request.
+    async fn without_credits() -> (Connection, tokio::io::DuplexStream, JoinHandle<Result<Response>>) {
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let connection = Connection::start(client);
+        let waiting = tokio::spawn({
+            let connection = connection.clone();
+            async move { connection.send(Request::new(RequestBody::Echo)).await }
+        });
+        let request = read_frame(&mut peer).await.unwrap().unwrap();
+        let mut header = Message::decode_request(&request).unwrap().header;
+        header.flags |= HeaderFlags::SERVER_TO_REDIR | HeaderFlags::ASYNC_COMMAND;
+        header.async_id = 7;
+        header.status = NtStatus::PENDING;
+        header.credits = 0;
+        let interim = Message::response(header, ResponseBody::Error(ErrorResponse::default()));
+        write_frame(&mut peer, &interim.encode().unwrap()).await.unwrap();
+        (connection, peer, waiting)
+    }
+
+    /// A CANCEL may be what frees credits: it goes out while a request waits for some.
+    #[tokio::test]
+    async fn cancels_do_not_wait_for_credits() {
+        let (connection, mut peer, waiting) = without_credits().await;
+        let second = tokio::spawn({
+            let connection = connection.clone();
+            async move { connection.send(Request::new(RequestBody::Echo)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waiting.abort();
+        let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut peer))
+            .await
+            .expect("a CANCEL")
+            .unwrap()
+            .unwrap();
+        let message = Message::decode_request(&frame).unwrap();
+        assert!(matches!(message.body, RequestBody::Cancel));
+        second.abort();
+    }
+
+    /// The request timeout covers the wait for credits.
+    #[tokio::test]
+    async fn waiting_for_credits_times_out() {
+        let (connection, _peer, waiting) = without_credits().await;
+        connection.set_request_timeout(Some(Duration::from_millis(50)));
+        let result = tokio::time::timeout(Duration::from_secs(5), connection.send(Request::new(RequestBody::Echo)))
+            .await
+            .expect("the timeout of the request");
+        assert!(matches!(result, Err(Error::Timeout)));
+        waiting.abort();
+    }
 
     /// Some failures of an IOCTL carry an IOCTL body ([MS-SMB2] 3.3.4.4), such as a refused server-side copy.
     #[test]

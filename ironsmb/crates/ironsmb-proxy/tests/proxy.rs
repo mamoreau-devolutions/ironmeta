@@ -17,7 +17,7 @@ use ironsmb_tokio::connector::SspiPackage;
 use ironsmb_tokio::pdu::fscc::{AccessMask, CreateDisposition, ShareAccess};
 use ironsmb_tokio::pdu::{
     ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, Command, CompletionFilter, CreateRequest, FileId,
-    Header, HeaderFlags, Message, NtStatus, ReadRequest, RequestBody, ResponseBody, TreeConnectRequest,
+    Header, HeaderFlags, IoctlRequest, Message, NtStatus, ReadRequest, RequestBody, ResponseBody, TreeConnectRequest,
 };
 use ironsmb_tokio::{Client, ClientConfig, Credentials, Error, Session};
 use raw::RawClient;
@@ -958,4 +958,34 @@ async fn reoriginate_limits_sessions_being_set_up() {
     drop(client);
     finish(task).await;
     backend.handle.shutdown().await;
+}
+
+/// A junction made under a path prefix would lead out of it.
+#[test]
+fn path_prefixes_refuse_reparse_points() {
+    let decide = |mut policy: Policy| {
+        let request = RequestInfo {
+            command: Command::Ioctl,
+            message_id: 1,
+            session_id: 1,
+            tree_id: 1,
+            share: Some(r"\\files\data".to_owned()),
+            path: None,
+            dfs: false,
+            file_id: None,
+            visibility: Visibility::Clear,
+            body: Some(RequestBody::Ioctl(IoctlRequest {
+                ctl_code: 0x0009_00A4,
+                ..IoctlRequest::default()
+            })),
+        };
+        policy.on_request(&request) == Verdict::Allow
+    };
+    let policy = Policy::new().allow_share("data");
+    assert!(decide(policy.clone()));
+    assert!(!decide(policy.clone().allow_path_prefix("docs")));
+    assert!(
+        decide(policy.allow_path_prefix("docs").allow_fsctl(0x0009_00A4)),
+        "asked for"
+    );
 }

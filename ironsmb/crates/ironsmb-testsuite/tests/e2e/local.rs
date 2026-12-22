@@ -3,8 +3,10 @@
 use std::time::Duration;
 
 use ironsmb_server::{Cipher, Dialect, Share, SigningAlgorithm, User};
-use ironsmb_tokio::pdu::fscc::{CreateDisposition, FileAllInformation, FileInformationClass, InfoType};
-use ironsmb_tokio::pdu::{NtStatus, ReadCursor};
+use ironsmb_tokio::pdu::fscc::{
+    AccessMask, CreateDisposition, FileAllInformation, FileInformationClass, InfoType, ShareAccess,
+};
+use ironsmb_tokio::pdu::{CompletionFilter, NtStatus, ReadCursor};
 use ironsmb_tokio::{Client, ClientConfig, EncryptionMode, OpenOptions, Tree};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -659,4 +661,136 @@ async fn a_dropped_write_leaves_whole_frames() {
     drop(closed);
     client.echo().await.expect("the stream is still in step");
     file.close().await.expect("close");
+}
+
+/// [MS-SMB2] 3.3.5.9: an open must ask for something.
+#[tokio::test]
+async fn opens_without_any_access_are_refused() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.write_file("file.txt", b"data").await.expect("write");
+    let options = OpenOptions {
+        access: AccessMask::empty(),
+        ..OpenOptions::new()
+    };
+    let error = tree.open("file.txt", &options).await.expect_err("must fail");
+    assert_eq!(error.status(), Some(NtStatus::ACCESS_DENIED), "{error}");
+}
+
+/// [MS-FSA] 2.1.5.1.2.2: opens respect what the others share, both ways.
+#[tokio::test]
+async fn opens_respect_share_access() {
+    let fixture = Fixture::start().await;
+    let first = fixture.tree(ClientConfig::default()).await;
+    let second = fixture.tree(ClientConfig::default()).await;
+    first.write_file("file.txt", b"data").await.expect("write");
+    let read = OpenOptions::new().read(true);
+    let write = OpenOptions::new().write(true);
+    let exclusive = first
+        .open("file.txt", &read.clone().share(ShareAccess::READ))
+        .await
+        .expect("open");
+    let error = second.open("file.txt", &write).await.expect_err("writes not shared");
+    assert_eq!(error.status(), Some(NtStatus::SHARING_VIOLATION), "{error}");
+    let reader = second.open("file.txt", &read).await.expect("reads are shared");
+    let error = second
+        .open("file.txt", &read.clone().share(ShareAccess::WRITE))
+        .await
+        .expect_err("the others read");
+    assert_eq!(error.status(), Some(NtStatus::SHARING_VIOLATION), "{error}");
+    second
+        .metadata("file.txt")
+        .await
+        .expect("attributes take no part in it");
+    exclusive.close().await.expect("close");
+    second.open("file.txt", &write).await.expect("nobody minds now");
+    reader.close().await.expect("close");
+}
+
+/// A rename moves the opens of every session, with what they hold.
+#[tokio::test]
+async fn opens_of_other_sessions_follow_a_rename() {
+    let fixture = Fixture::start().await;
+    let first = fixture.tree(ClientConfig::default()).await;
+    let second = fixture.tree(ClientConfig::default()).await;
+    first.write_file("old.txt", b"data").await.expect("write");
+    let options = OpenOptions::new().read(true).write(true);
+    let held = second.open("old.txt", &options).await.expect("open");
+    held.lock(0, 1, true).await.expect("lock");
+    first.rename("old.txt", "new.txt", false).await.expect("rename");
+    // Another file with the old name has nothing to do with the open.
+    first.write_file("old.txt", b"other file").await.expect("write");
+    assert_eq!(held.metadata().await.expect("metadata").end_of_file, 4);
+    let other = first.open("new.txt", &options).await.expect("open");
+    assert!(
+        !other.try_lock(0, 1, true).await.expect("try lock"),
+        "locked under its new name"
+    );
+    other.close().await.expect("close");
+    // The table of opens follows too: the file goes with its last open.
+    first.remove_file("new.txt").await.expect("remove");
+    assert_eq!(held.read_to_end().await.expect("read"), b"data");
+    assert!(fixture.path("old.txt").exists());
+    held.close().await.expect("close");
+    assert!(!fixture.path("new.txt").exists());
+}
+
+/// A rename does not replace a file somebody has open.
+#[tokio::test]
+async fn a_rename_does_not_replace_an_open_file() {
+    let fixture = Fixture::start().await;
+    let first = fixture.tree(ClientConfig::default()).await;
+    let second = fixture.tree(ClientConfig::default()).await;
+    first.write_file("a.txt", b"a").await.expect("write");
+    first.write_file("b.txt", b"b").await.expect("write");
+    let held = second
+        .open("b.txt", &OpenOptions::new().read(true))
+        .await
+        .expect("open");
+    let error = first.rename("a.txt", "b.txt", true).await.expect_err("b.txt is open");
+    assert_eq!(error.status(), Some(NtStatus::ACCESS_DENIED), "{error}");
+    held.close().await.expect("close");
+    first.rename("a.txt", "b.txt", true).await.expect("rename");
+    assert_eq!(first.read_file("b.txt").await.expect("read"), b"a");
+}
+
+/// Names that differ in case are one file on Windows, with one set of locks.
+#[cfg(windows)]
+#[tokio::test]
+async fn locks_hold_whatever_the_case_of_the_name() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.write_file("file.txt", b"data").await.expect("write");
+    let options = OpenOptions::new().read(true).write(true);
+    let lower = tree.open("file.txt", &options).await.expect("open");
+    let upper = tree.open("FILE.TXT", &options).await.expect("open");
+    lower.lock(0, 1, true).await.expect("lock");
+    assert!(!upper.try_lock(0, 1, true).await.expect("try lock"));
+}
+
+/// Requests that wait give their credits back: something else limits how many there are.
+#[tokio::test]
+async fn waiting_requests_are_limited() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.create_directory("watched").await.expect("mkdir");
+    let mut waits = tokio::task::JoinSet::new();
+    for _ in 0..600 {
+        let watcher = tree
+            .watch("watched", CompletionFilter::FILE_NAME, false)
+            .await
+            .expect("watch");
+        waits.spawn(async move { watcher.next().await });
+    }
+    let refused = tokio::time::timeout(Duration::from_secs(30), waits.join_next())
+        .await
+        .expect("some are refused")
+        .expect("a task")
+        .expect("no panic")
+        .expect_err("nothing changed");
+    assert_eq!(refused.status(), Some(NtStatus::INSUFFICIENT_RESOURCES), "{refused}");
+    waits.shutdown().await;
+    tree.write_file("after.txt", b"after")
+        .await
+        .expect("the connection goes on");
 }

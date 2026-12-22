@@ -2,6 +2,7 @@
 //! connection for a while, so that the client can reclaim them on a new one.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 use ironsmb_pdu::oplock::LeaseKey;
 
 use crate::connection::Open;
+use crate::fs::renamed_path;
 use crate::locks::Owner;
 
 /// A new `FileId`, unique in the process so that a durable open keeps an identifier no other open has.
@@ -84,6 +86,18 @@ impl DurableTable {
         let mut parked = self.lock();
         let ids: Vec<u64> = parked.iter().filter(|(_, p)| matches(p)).map(|(id, _)| *id).collect();
         ids.into_iter().filter_map(|id| parked.remove(&id)).collect()
+    }
+
+    /// The parked opens of a renamed file follow the rename.
+    pub(crate) fn renamed(&self, source: &Path, target: &Path, relative: impl Fn(&str, &Path) -> Option<String>) {
+        for parked in self.lock().values_mut() {
+            if let Some(path) = renamed_path(&parked.open.path, source, target) {
+                if let Some(relative) = relative(&parked.info.share, &path) {
+                    parked.open.relative = relative;
+                }
+                parked.open.path = path;
+            }
+        }
     }
 
     /// Removes the opens whose timeout passed.

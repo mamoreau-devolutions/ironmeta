@@ -10,6 +10,8 @@ use std::sync::{Mutex, PoisonError};
 
 use tokio::sync::Notify;
 
+use crate::fs::{file_key, rename_keys};
+
 /// The open that holds a lock: connection and `FileId.Volatile`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Owner {
@@ -63,7 +65,7 @@ impl LockTable {
     /// Takes every range or none of them.
     pub(crate) fn try_lock(&self, path: &Path, owner: Owner, ranges: &[Range]) -> bool {
         let mut files = self.files();
-        let locks = files.entry(path.to_path_buf()).or_default();
+        let locks = files.entry(file_key(path)).or_default();
         let held = locks.len();
         for range in ranges {
             let conflict = locks.iter().any(|lock| {
@@ -89,7 +91,7 @@ impl LockTable {
     /// Releases the lock of `owner` on exactly this range.
     pub(crate) fn unlock(&self, path: &Path, owner: Owner, offset: u64, length: u64) -> bool {
         let mut files = self.files();
-        let Some(locks) = files.get_mut(path) else {
+        let Some(locks) = files.get_mut(&file_key(path)) else {
             return false;
         };
         let Some(index) = locks
@@ -116,17 +118,9 @@ impl LockTable {
         }
     }
 
-    /// Moves the locks of an open to the path its file was renamed to.
-    pub(crate) fn renamed(&self, owner: Owner, path: &Path) {
-        let mut files = self.files();
-        let mut moved = Vec::new();
-        files.retain(|_, locks| {
-            moved.extend(locks.extract_if(.., |l| l.owner == owner));
-            !locks.is_empty()
-        });
-        if !moved.is_empty() {
-            files.entry(path.to_path_buf()).or_default().append(&mut moved);
-        }
+    /// The locks of a renamed file, and of those below a renamed directory, follow the rename.
+    pub(crate) fn renamed(&self, source: &Path, target: &Path) {
+        rename_keys(&mut self.files(), source, target);
     }
 
     /// Releases the locks of a closed open, or of every open of a connection when `file` is `None`.
@@ -146,7 +140,7 @@ impl LockTable {
     /// `true` when the locks of other opens forbid this read or write.
     pub(crate) fn conflicts(&self, path: &Path, owner: Owner, offset: u64, length: u64, write: bool) -> bool {
         let files = self.files();
-        let Some(locks) = files.get(path) else {
+        let Some(locks) = files.get(&file_key(path)) else {
             return false;
         };
         locks.iter().any(|lock| {

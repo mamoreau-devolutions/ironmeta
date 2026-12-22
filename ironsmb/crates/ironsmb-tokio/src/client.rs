@@ -631,14 +631,15 @@ impl Session {
         flags: HeaderFlags,
         compress: bool,
     ) -> Result<Response> {
-        let gate = self.shared.gate.read().await;
-        let generation = self.reauthentications();
         let mut flags = flags;
-        let response = loop {
+        let (response, generation) = loop {
+            let gate = self.shared.gate.read().await;
+            let generation = self.reauthentications();
             let channel = self.next_channel();
             let mut request = self.request(&channel.crypto, Cow::Borrowed(&body), tree_id, encrypt, payload_size);
             request.flags = flags;
             request.compress = compress;
+            request.gate = Some(gate);
             let in_flight = InFlight::new(&channel.state);
             let result = channel.client.connection.send(request).await;
             drop(in_flight);
@@ -660,20 +661,20 @@ impl Session {
                     );
                     flags |= HeaderFlags::REPLAY_OPERATION;
                 }
-                result => break result?,
+                result => break (result?, generation),
             }
         };
-        drop(gate);
         if response.header.status != NtStatus::NETWORK_SESSION_EXPIRED {
             return Ok(response);
         }
         tracing::debug!(session_id = self.info.session_id, "session expired, reauthenticating");
         self.reauthenticate_after(generation, false, None).await?;
-        let _gate = self.shared.gate.read().await;
+        let gate = self.shared.gate.read().await;
         let channel = self.next_channel();
         let mut request = self.request(&channel.crypto, Cow::Owned(body), tree_id, encrypt, payload_size);
         request.flags = flags;
         request.compress = compress;
+        request.gate = Some(gate);
         let _in_flight = InFlight::new(&channel.state);
         channel.client.connection.send(request).await
     }
@@ -735,6 +736,7 @@ impl Session {
             } else {
                 0
             },
+            gate: None,
         }
     }
 

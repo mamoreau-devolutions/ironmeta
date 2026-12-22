@@ -36,6 +36,8 @@ use crate::pipe::OpenPipe;
 
 /// Credits the server lets a client hold.
 const MAX_CREDITS: u32 = 512;
+/// Requests a connection may have waiting: their interim responses give their credits back, which limit nothing then.
+const MAX_PENDING: usize = 512;
 
 /// Ends the connection.
 #[derive(Debug)]
@@ -115,7 +117,6 @@ pub(crate) struct AsyncRequest {
 pub(crate) struct PendingLock {
     pub(crate) request: AsyncRequest,
     pub(crate) owner: Owner,
-    pub(crate) path: PathBuf,
     pub(crate) range: Range,
 }
 
@@ -620,7 +621,14 @@ impl Connection {
         command: Command,
         file_id: FileId,
         encrypted: bool,
-    ) -> (AsyncRequest, Reply) {
+    ) -> Result<(AsyncRequest, Reply), NtStatus> {
+        let pending = self.pending_creates.len()
+            + self.pending_locks.len()
+            + self.pending_notifies.len()
+            + self.pending_pipe_reads.len();
+        if pending >= MAX_PENDING {
+            return Err(NtStatus::INSUFFICIENT_RESOURCES);
+        }
         let async_id = self.allocate_async_id();
         debug!(async_id, message_id = header.message_id, ?command, "pending");
         let request = AsyncRequest {
@@ -636,13 +644,7 @@ impl Connection {
         };
         let mut reply = Reply::with_status(NtStatus::PENDING, ResponseBody::Error(ErrorResponse::default()));
         reply.async_id = Some(async_id);
-        (request, reply)
-    }
-
-    fn open_exists(&self, request: &AsyncRequest) -> bool {
-        self.channel_session(request.session_id)
-            .and_then(|s| s.opens.get(&request.file_id.volatile))
-            .is_some()
+        Ok((request, reply))
     }
 
     /// Completes the pending requests that can be: returns the response frames.
@@ -831,10 +833,14 @@ impl Connection {
         let mut index = 0;
         while index < self.pending_locks.len() {
             let pending = &self.pending_locks[index];
-            let open_exists = self.open_exists(&pending.request);
-            let status = if !open_exists {
+            // The path of the open now: it may have been renamed.
+            let path = self
+                .channel_session(pending.request.session_id)
+                .and_then(|s| s.opens.get(&pending.request.file_id.volatile))
+                .map(|open| open.path.as_path());
+            let status = if path.is_none() {
                 NtStatus::CANCELLED
-            } else if self.locks.try_lock(&pending.path, pending.owner, &[pending.range]) {
+            } else if path.is_some_and(|path| self.locks.try_lock(path, pending.owner, &[pending.range])) {
                 NtStatus::SUCCESS
             } else {
                 index += 1;
@@ -1403,7 +1409,7 @@ impl Connection {
                 let replay = header.flags.contains(HeaderFlags::REPLAY_OPERATION);
                 match self.create(sid, tid, &request, dfs_operation, may_wait, replay) {
                     Err(Fail::Wait { path, deadline }) => {
-                        let (pending, reply) = self.go_async(header, Command::Create, FileId::default(), encrypted);
+                        let (pending, reply) = self.go_async(header, Command::Create, FileId::default(), encrypted)?;
                         self.pending_creates.push(PendingCreate {
                             request: pending,
                             create: request,

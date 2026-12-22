@@ -17,6 +17,9 @@ pub const BASELINE_FSCTLS: [u32; 6] = [
     0x0011_0018,
 ];
 
+/// `FSCTL_SET_REPARSE_POINT` ([MS-FSCC] 2.3.81).
+const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+
 /// A filter that denies what its rules do not allow.
 ///
 /// - Shares: only those allowed by name (`allow_share`, case-insensitive), or any (`allow_any_share`). `IPC$` is a
@@ -25,6 +28,7 @@ pub const BASELINE_FSCTLS: [u32; 6] = [
 /// - Paths: with `allow_path_prefix`, a CREATE on a disk share must name a path under one of the prefixes.
 /// - `read_only`: denies opening for writing or deleting, creating or overwriting, WRITE and SET_INFO (except on
 ///   named pipes).
+///   Setting a reparse point, which could lead out of the prefix, is denied unless `allow_fsctl` allows it.
 /// - Commands: `deny_command` refuses a command outright.
 /// - IOCTLs: when `allow_fsctl` was called, only [`BASELINE_FSCTLS`] and those codes pass.
 /// - Encrypted or compressed frames cannot be inspected: refused (the connection ends) unless `allow_opaque`.
@@ -185,6 +189,10 @@ impl Policy {
                 }
             }
             RequestBody::Ioctl(ioctl) => {
+                // A junction or a link under a prefix would lead the server out of it.
+                if ioctl.ctl_code == FSCTL_SET_REPARSE_POINT && self.path_prefixes.is_some() && self.fsctls.is_none() {
+                    return Err("reparse points not allowed under path prefixes");
+                }
                 if let Some(codes) = &self.fsctls
                     && !codes.contains(&ioctl.ctl_code)
                 {

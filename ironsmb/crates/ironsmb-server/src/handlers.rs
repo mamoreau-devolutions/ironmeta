@@ -20,7 +20,7 @@ use ironsmb_pdu::fscc::{
     AccessMask, CreateAction, CreateDisposition, CreateOptions, DirectoryEntry, FileAction, FileAllInformation,
     FileAttributes, FileFsAttributeInformation, FileFsFullSizeInformation, FileFsSizeInformation,
     FileFsVolumeInformation, FileInformationClass, FileNotifyInformation, FileRenameInformation, FileTime,
-    FsInformationClass, InfoType, OplockLevel, fsctl,
+    FsInformationClass, InfoType, OplockLevel, ShareAccess, fsctl,
 };
 use ironsmb_pdu::network::{InterfaceCapability, NetworkInterfaceInfo};
 use ironsmb_pdu::oplock::{
@@ -732,6 +732,10 @@ impl Connection {
             request.name.clone()
         };
         let (path, relative) = sfs::resolve(&share.path, &name)?;
+        // [MS-SMB2] 3.3.5.9.
+        if request.desired_access.is_empty() {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
         let mut access = normalize_access(request.desired_access);
         if share.read_only {
             access &= !(WRITE_ACCESS | AccessMask::FILE_DELETE_CHILD);
@@ -809,6 +813,9 @@ impl Connection {
                 }
                 if !metadata.is_dir() && wants_dir {
                     return Err(NtStatus::NOT_A_DIRECTORY.into());
+                }
+                if self.oplocks.sharing_violation(&path, access, request.share_access) {
+                    return Err(NtStatus::SHARING_VIOLATION.into());
                 }
                 if overwrite {
                     if metadata.is_dir() {
@@ -929,6 +936,8 @@ impl Connection {
                 file_id,
                 client_guid,
                 encrypt,
+                access,
+                share: request.share_access,
             };
             self.oplocks.grant(&path, info, requested, is_dir)
         };
@@ -1142,6 +1151,9 @@ impl Connection {
             file_id,
             client_guid,
             encrypt,
+            // Those of the open are kept.
+            access: AccessMask::empty(),
+            share: ShareAccess::empty(),
         };
         let metadata = fs::metadata(&open.path);
         let granted = self.oplocks.reattach(&open.path, owner, open_info, lease_v2);
@@ -1464,7 +1476,7 @@ impl Connection {
             if in_compound {
                 return Err(NtStatus::PIPE_EMPTY.into());
             }
-            let (pending, reply) = self.go_async(header, Command::Read, request.file_id, encrypted);
+            let (pending, reply) = self.go_async(header, Command::Read, request.file_id, encrypted)?;
             self.pending_pipe_reads.push(PendingPipeRead {
                 request: pending,
                 length: request.length,
@@ -1610,11 +1622,10 @@ impl Connection {
         if !wait {
             return Err(NtStatus::LOCK_NOT_GRANTED.into());
         }
-        let (request, reply) = self.go_async(header, Command::Lock, file_id, encrypted);
+        let (request, reply) = self.go_async(header, Command::Lock, file_id, encrypted)?;
         self.pending_locks.push(PendingLock {
             request,
             owner,
-            path,
             range: ranges[0],
         });
         Ok(reply)
@@ -1651,7 +1662,7 @@ impl Connection {
         if in_compound {
             return Err(NtStatus::NOT_SUPPORTED.into());
         }
-        let (pending, reply) = self.go_async(header, Command::ChangeNotify, request.file_id, encrypted);
+        let (pending, reply) = self.go_async(header, Command::ChangeNotify, request.file_id, encrypted)?;
         self.pending_notifies.push(PendingNotify {
             request: pending,
             output_buffer_length: request.output_buffer_length,
@@ -1861,7 +1872,7 @@ impl Connection {
                     let (status, body) = transceive_response(request.ctl_code, request.file_id, Vec::new(), false);
                     return Ok(Reply::with_status(status, body));
                 }
-                let (pending, reply) = self.go_async(header, Command::Ioctl, request.file_id, encrypted);
+                let (pending, reply) = self.go_async(header, Command::Ioctl, request.file_id, encrypted)?;
                 self.pending_pipe_reads.push(PendingPipeRead {
                     request: pending,
                     length: request.max_output_response,
@@ -2200,7 +2211,8 @@ impl Connection {
                 if !info.replace_if_exists {
                     return Err(NtStatus::OBJECT_NAME_COLLISION.into());
                 }
-                if existing.is_dir() {
+                // [MS-FSA] 2.1.5.15.11: nor does a file that is open go.
+                if existing.is_dir() || self.oplocks.is_open(&target) {
                     return Err(NtStatus::ACCESS_DENIED.into());
                 }
             }
@@ -2215,44 +2227,31 @@ impl Connection {
         self.changes.send(
             name_filter(target.is_dir()),
             vec![
-                (source, FileAction::RENAMED_OLD_NAME),
+                (source.clone(), FileAction::RENAMED_OLD_NAME),
                 (target.clone(), FileAction::RENAMED_NEW_NAME),
             ],
         );
 
-        // Opens under the old path follow the rename.
-        let locks = Arc::clone(&self.locks);
-        let session = self.session(session_id)?;
-        let opens_on_path: Vec<u64> = session
-            .opens
-            .iter()
-            .filter(|(_, o)| o.tree_id == tree_id)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in opens_on_path {
-            let Some(open) = session.opens.get_mut(&id) else {
-                continue;
-            };
-            if open.relative.eq_ignore_ascii_case(&source_relative) {
-                open.path = target.clone();
-                open.relative = target_relative.clone();
-            } else if let Some(rest) = open
-                .relative
-                .strip_prefix(&source_relative)
-                .filter(|rest| rest.starts_with('\\'))
-            {
-                open.relative = format!("{target_relative}{rest}");
-                let (path, _) = sfs::resolve(&share.path, &open.relative)?;
+        // The opens under the old path, of every session, follow the rename.
+        self.locks.renamed(&source, &target);
+        self.oplocks.renamed(&source, &target);
+        for session in self.sessions.values_mut() {
+            for open in session.opens.values_mut() {
+                let Some(path) = sfs::renamed_path(&open.path, &source, &target) else {
+                    continue;
+                };
+                let root = session.trees.get(&open.tree_id).and_then(|t| t.share.as_ref());
+                if let Some(relative) = root.and_then(|share| sfs::relative_to(&share.path, &path)) {
+                    open.relative = relative;
+                }
                 open.path = path;
-            } else {
-                continue;
             }
-            let owner = Owner {
-                connection: open.owner,
-                file: id,
-            };
-            locks.renamed(owner, &open.path);
         }
+        let config = Arc::clone(&self.config);
+        self.durable.renamed(&source, &target, |share, path| {
+            let share = config.shares.iter().find(|s| s.name.eq_ignore_ascii_case(share))?;
+            sfs::relative_to(&share.path, path)
+        });
         Ok(Reply::ok(ResponseBody::SetInfo))
     }
 }
