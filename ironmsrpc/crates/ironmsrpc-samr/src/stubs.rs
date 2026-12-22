@@ -7,6 +7,8 @@ use ironmsrpc_ndr::{
 };
 use ironmsrpc_pdu::SyntaxId;
 
+use crate::password::UserPassword;
+
 /// `samr` v1.0.
 pub const SAMR: SyntaxId = SyntaxId::new(
     Uuid::new(
@@ -134,6 +136,7 @@ pub mod access {
     pub const ALIAS_REMOVE_MEMBER: u32 = 0x0002;
     pub const USER_WRITE_PREFERENCES: u32 = 0x0004;
     pub const USER_WRITE_ACCOUNT: u32 = 0x0020;
+    pub const USER_FORCE_PASSWORD_CHANGE: u32 = 0x0080;
     pub const DELETE: u32 = 0x0001_0000;
 }
 
@@ -993,6 +996,8 @@ ndr_union! {
         13 => AdminComment(RpcUnicodeString),
         /// `UserControlInformation`: the [`user_account_control`] bits.
         16 => Control(u32),
+        /// `UserInternal7Information`: the password.
+        31 => Password(UserPassword),
     }
 }
 
@@ -1012,6 +1017,7 @@ pub fn set_information_user2_stub(
         UserInfoUpdate::FullName(_) => 8,
         UserInfoUpdate::AdminComment(_) => 13,
         UserInfoUpdate::Control(_) => 16,
+        UserInfoUpdate::Password(_) => 31,
     };
     let mut e = NdrEncoder::new(syntax);
     e.write_value(user)?;

@@ -14,7 +14,7 @@ use ironmsrpc_pdu::SyntaxId;
 
 use tokio::sync::{Mutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard, mpsc, oneshot};
 
-use crate::transport::{TcpTransport, Transport, TransportReader, TransportWriter};
+use crate::transport::{SessionKey, TcpTransport, Transport, TransportReader, TransportWriter};
 use crate::{Error, Result};
 
 /// A binder that authenticates with sspi-rs, to `spn` (`host/server.example.com` for most servers).
@@ -62,6 +62,7 @@ pub fn default_network_client() -> Arc<dyn NetworkClient + Send + Sync> {
 /// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
 pub struct RpcClient<T: Transport> {
     shared: Arc<Shared>,
+    session_key: Option<SessionKey>,
     /// The writer task's queue, one entry per call (its fragments), in the order the PDUs were protected.
     outgoing: StdMutex<Option<mpsc::UnboundedSender<Outgoing>>>,
     writer: Option<tokio::task::JoinHandle<T::Writer>>,
@@ -303,6 +304,7 @@ fn call_id_of(pdu: &[u8]) -> u32 {
 impl<T: Transport> RpcClient<T> {
     /// Binds on `transport`, authenticating if the binder has a security provider, then starts reading.
     pub async fn bind(transport: T, binder: Binder) -> Result<Self> {
+        let session_key = transport.session_key();
         let (mut reader, mut writer) = transport.split();
         let (mut binder, bind) = run_step(binder, Binder::start).await?;
         writer.send(&bind).await?;
@@ -333,6 +335,7 @@ impl<T: Transport> RpcClient<T> {
         let writer = tokio::spawn(write_loop(writer, outgoing, Arc::clone(&shared)));
         Ok(Self {
             shared,
+            session_key,
             outgoing: StdMutex::new(Some(queue)),
             writer: Some(writer),
             altering: Arc::new(Mutex::new(())),
@@ -344,6 +347,12 @@ impl<T: Transport> RpcClient<T> {
     /// The association, locked: do not hold it across an `.await`.
     pub fn association(&self) -> MutexGuard<'_, Association> {
         lock(&self.shared.association)
+    }
+
+    /// The session key of the transport: that of SMB over a named pipe, with which some interfaces encrypt
+    /// passwords.
+    pub fn session_key(&self) -> Option<&SessionKey> {
+        self.session_key.as_ref()
     }
 
     /// The presentation context of `interface`.

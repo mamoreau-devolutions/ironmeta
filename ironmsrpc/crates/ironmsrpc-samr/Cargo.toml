@@ -24,6 +24,11 @@ ironmsrpc-core = { workspace = true } # public
 ironmsrpc-ndr = { workspace = true } # public
 ironmsrpc-pdu = { workspace = true } # public
 ironmsrpc-tokio = { workspace = true, optional = true } # public
+# The encryption of passwords: the RustCrypto crates that ironsmb-crypto and picky use too.
+aes = "0.9"
+hmac = "0.13"
+sha2 = "0.11"
+getrandom = "0.3"
 
 [dev-dependencies]
 ironmsrpc-connector = { workspace = true }

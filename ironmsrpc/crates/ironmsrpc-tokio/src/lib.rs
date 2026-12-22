@@ -21,6 +21,6 @@ pub use ironsmb_tokio as smb;
 #[cfg(feature = "smb")]
 pub use transport::{PipeReader, PipeTransport, PipeWriter};
 pub use transport::{
-    StreamReader, StreamTransport, StreamWriter, TcpTransport, Transport, TransportReader, TransportWriter,
+    SessionKey, StreamReader, StreamTransport, StreamWriter, TcpTransport, Transport, TransportReader, TransportWriter,
 };
 pub use {ironmsrpc_connector as connector, ironmsrpc_dcom as dcom_pdu, ironmsrpc_ndr as ndr, ironmsrpc_pdu as pdu};

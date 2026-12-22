@@ -31,7 +31,28 @@ use ironmsrpc_samr::{
     domain_information_class, rid, se_group, sid_type, status, user_account_control as uac,
 };
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
-use ironmsrpc_tokio::{Error, RpcClient, Transport, sspi_binder};
+use ironmsrpc_tokio::{Error, RpcClient, SessionKey, TcpTransport, Transport, sspi_binder};
+
+/// The session key that the tests give to both sides: a pipe has that of SMB.
+const SESSION_KEY: [u8; 16] = [
+    0x4E, 0x98, 0xC9, 0x10, 0xB2, 0xA9, 0x88, 0xD7, 0x92, 0xFB, 0x5A, 0xA3, 0x3E, 0x8E, 0xF7, 0x86,
+];
+
+/// A connection over TCP that has a session key, as a named pipe does.
+struct Keyed(TcpTransport);
+
+impl Transport for Keyed {
+    type Reader = <TcpTransport as Transport>::Reader;
+    type Writer = <TcpTransport as Transport>::Writer;
+
+    fn split(self) -> (Self::Reader, Self::Writer) {
+        self.0.split()
+    }
+
+    fn session_key(&self) -> Option<SessionKey> {
+        Some(SessionKey::new(SESSION_KEY))
+    }
+}
 
 /// `STATUS_INVALID_HANDLE`.
 const INVALID_HANDLE: u32 = 0xC000_0008;
@@ -75,6 +96,7 @@ enum Kind {
         full_name: String,
         comment: String,
         logon_count: u16,
+        password: String,
     },
     Group {
         comment: String,
@@ -117,6 +139,7 @@ fn user(rid: u32, name: &str, control: u32, full_name: &str) -> Object {
             full_name: full_name.into(),
             comment: String::new(),
             logon_count: u16::try_from(rid % 100).unwrap(),
+            password: String::new(),
         },
     }
 }
@@ -360,6 +383,7 @@ impl Sam {
             full_name,
             comment,
             logon_count,
+            ..
         } = &object.kind
         else {
             unreachable!("a user handle")
@@ -981,24 +1005,30 @@ impl Sam {
                 let handle: ContextHandle = d.read_value()?;
                 let _class: NdrEnum = d.read_value()?;
                 let update: UserInfoUpdate = d.read_value()?;
-                let result = state
-                    .account(&handle, as_user, access::USER_WRITE_ACCOUNT)
-                    .map(|(domain, at)| {
-                        let Kind::User {
-                            control,
-                            full_name,
-                            comment,
-                            ..
-                        } = &mut state.domains[domain].objects[at].kind
-                        else {
-                            unreachable!("a user handle")
-                        };
-                        match update {
-                            UserInfoUpdate::FullName(name) => *full_name = name.0.unwrap_or_default(),
-                            UserInfoUpdate::AdminComment(text) => *comment = text.0.unwrap_or_default(),
-                            UserInfoUpdate::Control(bits) => *control = bits,
+                let wanted = match update {
+                    UserInfoUpdate::Password(_) => access::USER_FORCE_PASSWORD_CHANGE,
+                    _ => access::USER_WRITE_ACCOUNT,
+                };
+                let result = state.account(&handle, as_user, wanted).map(|(domain, at)| {
+                    let Kind::User {
+                        control,
+                        full_name,
+                        comment,
+                        password,
+                        ..
+                    } = &mut state.domains[domain].objects[at].kind
+                    else {
+                        unreachable!("a user handle")
+                    };
+                    match update {
+                        UserInfoUpdate::FullName(name) => *full_name = name.0.unwrap_or_default(),
+                        UserInfoUpdate::AdminComment(text) => *comment = text.0.unwrap_or_default(),
+                        UserInfoUpdate::Control(bits) => *control = bits,
+                        UserInfoUpdate::Password(new) => {
+                            *password = new.password.decrypt(&SESSION_KEY).expect("the key of the session");
                         }
-                    });
+                    }
+                });
                 e.write_value(&result.err().unwrap_or(status::SUCCESS)).unwrap();
             }
             OPNUM_SET_INFORMATION_ALIAS => {
@@ -1562,4 +1592,47 @@ async fn domains_accounts_and_memberships() {
         }
         client.into_rpc().close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_password_is_set_with_the_session_key() {
+    let sam = Arc::new(Sam::new());
+    let services = Services::new(vec![Arc::clone(&sam) as Arc<dyn Service>]);
+    let (address, _task) = Server::new(services, ConnectionConfig::new(Vec::new()))
+        .spawn_local()
+        .await
+        .unwrap();
+    let password_of_alice = || {
+        let state = sam.state.lock().unwrap();
+        let object = state.domains.iter().flat_map(|d| &d.objects).find(|o| o.rid == 1000);
+        match &object.unwrap().kind {
+            Kind::User { password, .. } => password.clone(),
+            _ => unreachable!("a user"),
+        }
+    };
+    let binder = || ironmsrpc_tokio::connector::Binder::new(BindConfig::new(vec![SAMR])).unwrap();
+    let transport = Keyed(TcpTransport::connect("127.0.0.1", address.port()).await.unwrap());
+    let client = SamClient::new(RpcClient::bind(transport, binder()).await.unwrap());
+    let server = client.connect(access::SAM_SERVER_CONNECT).await.unwrap();
+    let domain = client.open_domain(&server, &contoso(), READ_DOMAIN).await.unwrap();
+    let user = client
+        .open_user(&domain, 1000, access::USER_FORCE_PASSWORD_CHANGE)
+        .await
+        .unwrap();
+    client.set_password(&user, "N\u{e9}w Passw0rd!", false).await.unwrap();
+    assert_eq!(password_of_alice(), "N\u{e9}w Passw0rd!");
+    let other = client
+        .open_user(&domain, 1000, access::USER_READ_GENERAL)
+        .await
+        .unwrap();
+    let denied = client.set_password(&other, "x", false).await.unwrap_err();
+    assert_eq!(status_of(denied), status::ACCESS_DENIED);
+
+    // Without a session key, nothing is sent.
+    let rpc = RpcClient::connect_tcp("127.0.0.1", address.port(), binder())
+        .await
+        .unwrap();
+    let refused = SamClient::new(rpc).set_password(&user, "x", false).await.unwrap_err();
+    assert!(matches!(refused, Error::Protocol(_)), "{refused:?}");
+    assert_eq!(password_of_alice(), "N\u{e9}w Passw0rd!");
 }

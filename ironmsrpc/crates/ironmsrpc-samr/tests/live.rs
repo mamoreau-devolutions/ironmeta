@@ -43,6 +43,7 @@ async fn domains_and_users() {
     let Some((sam, _)) = connect().await else {
         return;
     };
+    assert!(sam.rpc().session_key().is_some(), "the session key of SMB");
 
     let server = sam
         .connect(access::SAM_SERVER_CONNECT | access::SAM_SERVER_ENUMERATE_DOMAINS | access::SAM_SERVER_LOOKUP_DOMAIN)

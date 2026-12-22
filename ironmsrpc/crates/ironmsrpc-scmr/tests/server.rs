@@ -20,11 +20,33 @@ use ironmsrpc_scmr::{
     OPNUM_GET_SERVICE_KEY_NAME_W, OPNUM_OPEN_SC_MANAGER_W, OPNUM_OPEN_SERVICE_W, OPNUM_QUERY_SERVICE_CONFIG_W,
     OPNUM_QUERY_SERVICE_CONFIG2_W, OPNUM_QUERY_SERVICE_OBJECT_SECURITY, OPNUM_QUERY_SERVICE_STATUS,
     OPNUM_QUERY_SERVICE_STATUS_EX, OPNUM_SET_SERVICE_OBJECT_SECURITY, OPNUM_START_SERVICE_W, SERVICE_NO_CHANGE, SVCCTL,
-    ScmClient, ServiceConfigChange, ServiceConfigNdr, ServiceStatus, StringPtr, access, config2_level, control,
-    current_state, error, error_control, security_information, service_state, service_type, start_type,
+    ScmClient, ServiceConfigChange, ServiceConfigNdr, ServicePassword, ServiceStatus, StringPtr, access, config2_level,
+    control, current_state, decrypt_secret, error, error_control, security_information, service_state, service_type,
+    start_type,
 };
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
-use ironmsrpc_tokio::{Error, RpcClient, sspi_binder};
+use ironmsrpc_tokio::{Error, RpcClient, SessionKey, TcpTransport, Transport, sspi_binder};
+
+/// The session key that the tests give to both sides: a pipe has that of SMB.
+const SESSION_KEY: [u8; 16] = [
+    0x4E, 0x98, 0xC9, 0x10, 0xB2, 0xA9, 0x88, 0xD7, 0x92, 0xFB, 0x5A, 0xA3, 0x3E, 0x8E, 0xF7, 0x86,
+];
+
+/// A connection over TCP that has a session key, as a named pipe does.
+struct Keyed(TcpTransport);
+
+impl Transport for Keyed {
+    type Reader = <TcpTransport as Transport>::Reader;
+    type Writer = <TcpTransport as Transport>::Writer;
+
+    fn split(self) -> (Self::Reader, Self::Writer) {
+        self.0.split()
+    }
+
+    fn session_key(&self) -> Option<SessionKey> {
+        Some(SessionKey::new(SESSION_KEY))
+    }
+}
 
 /// Services per `REnumServicesStatusW` response, so that the client pages.
 const ENUM_PAGE: usize = 2;
@@ -40,6 +62,8 @@ struct Svc {
     error_control: u32,
     binary_path_name: String,
     start_name: String,
+    /// As it came.
+    password: Option<Vec<u8>>,
     dependencies: Vec<String>,
     description: Option<String>,
     delayed_auto_start: bool,
@@ -221,8 +245,7 @@ impl Svcctl {
                     let _size: u32 = d.read_value()?;
                     let start_name: Option<WideString> = d.read_value()?;
                     svc.start_name = start_name.map_or_else(|| "LocalSystem".to_owned(), |s| s.0);
-                    let password: Option<Vec<u8>> = d.read_value()?;
-                    assert!(password.is_none());
+                    svc.password = d.read_value()?;
                     let _size: u32 = d.read_value()?;
                     new = Some((svc, wanted));
                 }
@@ -390,8 +413,8 @@ impl Svcctl {
                 let _tag: Option<u32> = d.read_value()?;
                 let _dependencies: Option<Vec<u8>> = d.read_value()?;
                 let _size: u32 = d.read_value()?;
-                let _start_name: Option<WideString> = d.read_value()?;
-                let _password: Option<Vec<u8>> = d.read_value()?;
+                let start_name: Option<WideString> = d.read_value()?;
+                let password: Option<Vec<u8>> = d.read_value()?;
                 let _size: u32 = d.read_value()?;
                 let display: Option<WideString> = d.read_value()?;
                 let code = match state.service(&handle, access::SERVICE_CHANGE_CONFIG) {
@@ -405,6 +428,12 @@ impl Svcctl {
                         }
                         if let Some(display) = display {
                             svc.display_name = display.0;
+                        }
+                        if let Some(start_name) = start_name {
+                            svc.start_name = start_name.0;
+                        }
+                        if password.is_some() {
+                            svc.password = password;
                         }
                         error::SUCCESS
                     }
@@ -742,6 +771,7 @@ async fn svcctl_against_the_test_server() {
             error_control: error_control::IGNORE,
             binary_path_name: "C:\\iron\\svc.exe --run",
             service_start_name: None,
+            password: None,
         };
         let denied = scm.create_service(&manager, &new, access::SERVICE_ALL_ACCESS).await;
         assert_eq!(status_of(denied.unwrap_err()), error::ACCESS_DENIED);
@@ -855,4 +885,72 @@ async fn svcctl_against_the_test_server() {
     let state = svcctl.state.lock().unwrap();
     assert!(state.handles.is_empty(), "every handle closed");
     assert_eq!(state.services.len(), 5);
+}
+
+/// Changes the account of a service on a connection with this level; its password as the server got it.
+async fn change_account<T: Transport>(
+    svcctl: &Svcctl,
+    transport: T,
+    level: AuthLevel,
+) -> (Result<(), Error>, Option<Vec<u8>>) {
+    let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
+    credentials.package = AuthPackage::Ntlm;
+    let config = BindConfig::new(vec![SVCCTL]).with_auth_level(level);
+    let binder = sspi_binder(config, &credentials, "host/testserver").unwrap();
+    let scm = ScmClient::new(RpcClient::bind(transport, binder).await.unwrap());
+    let manager = scm.open_sc_manager(access::SC_MANAGER_CONNECT).await.unwrap();
+    let service = scm
+        .open_service(&manager, "Spooler", access::SERVICE_CHANGE_CONFIG)
+        .await
+        .unwrap();
+    let change = ServiceConfigChange {
+        service_start_name: Some(r".\svc"),
+        password: Some(ServicePassword("secret")),
+        ..ServiceConfigChange::default()
+    };
+    let result = scm.change_config(&service, &change).await;
+    let state = svcctl.state.lock().unwrap();
+    let spooler = &state.services[state.find("Spooler").unwrap()];
+    assert_eq!(spooler.start_name == r".\svc", result.is_ok());
+    (result, spooler.password.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_password_of_a_service() {
+    let clear = utf16z("secret");
+    let authenticator = Arc::new(SspiAuthenticator::new(
+        "TESTSERVER",
+        vec![User::new("alice", "EXAMPLE", "Passw0rd!")],
+    ));
+    for (level, keyed) in [
+        (AuthLevel::PKT_INTEGRITY, false),
+        (AuthLevel::PKT_INTEGRITY, true),
+        (AuthLevel::PKT_PRIVACY, false),
+        (AuthLevel::PKT_PRIVACY, true),
+    ] {
+        let svcctl = Arc::new(Svcctl::new());
+        let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::clone(&authenticator) as _);
+        let services = Services::new(vec![Arc::clone(&svcctl) as Arc<dyn Service>]);
+        let (address, _task) = Server::new(services, config).spawn_local().await.unwrap();
+        let tcp = TcpTransport::connect("127.0.0.1", address.port()).await.unwrap();
+        let (result, password) = if keyed {
+            change_account(&svcctl, Keyed(tcp), level).await
+        } else {
+            change_account(&svcctl, tcp, level).await
+        };
+        if level == AuthLevel::PKT_INTEGRITY {
+            // Nothing is sent.
+            assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+            assert_eq!(password, None);
+            continue;
+        }
+        result.unwrap();
+        let password = password.unwrap();
+        if keyed {
+            assert_ne!(password, clear);
+            assert_eq!(decrypt_secret(&password, &SESSION_KEY), Some(clear.clone()));
+        } else {
+            assert_eq!(password, clear);
+        }
+    }
 }

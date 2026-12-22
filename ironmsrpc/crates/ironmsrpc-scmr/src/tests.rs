@@ -185,3 +185,39 @@ fn enumerated_strings_share_a_limit() {
     assert!(parse_enum_buffer(&buffer, 1).is_ok());
     assert!(parse_enum_buffer(&buffer, 56).is_err());
 }
+
+#[test]
+fn encrypted_secrets() {
+    // [MS-LSAD] 5.1.4.1.
+    const KEY: [u8; 16] = [
+        0x4E, 0x98, 0xC9, 0x10, 0xB2, 0xA9, 0x88, 0xD7, 0x92, 0xFB, 0x5A, 0xA3, 0x3E, 0x8E, 0xF7, 0x86,
+    ];
+    let secret: Vec<u8> = "Password123".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encrypted = encrypt_secret(&secret, &KEY);
+    assert_eq!(
+        encrypted,
+        [
+            0xAF, 0x78, 0x44, 0x03, 0xFB, 0xA0, 0x92, 0x27, 0x8C, 0x95, 0xFC, 0x7E, 0x88, 0x56, 0x4C, 0xCD, 0x7C, 0xD0,
+            0xC2, 0x41, 0xDA, 0x6F, 0x14, 0x41, 0x56, 0x26, 0xCD, 0xA5, 0x81, 0xE9, 0x22, 0x3D,
+        ]
+    );
+    assert_eq!(decrypt_secret(&encrypted, &KEY).as_deref(), Some(&secret[..]));
+    assert_eq!(decrypt_secret(&encrypted, &[1; 16]), None);
+}
+
+#[test]
+fn service_passwords() {
+    let password = ServicePassword("p\u{e9}");
+    assert_eq!(password.encode(None).unwrap(), [b'p', 0, 0xE9, 0, 0, 0]);
+    assert_eq!(format!("{password:?}"), "ServicePassword");
+    let encrypted = password.encode(Some(&[1; 16])).unwrap();
+    assert_eq!(
+        decrypt_secret(&encrypted, &[1; 16]).unwrap(),
+        password.encode(None).unwrap()
+    );
+    let longest = "x".repeat(256);
+    assert_eq!(ServicePassword(&longest).encode(None).unwrap().len(), 514);
+    ServicePassword(&longest).encode(Some(&[1; 16])).unwrap_err();
+    ServicePassword(&"x".repeat(257)).encode(None).unwrap_err();
+    ServicePassword("a\0b").encode(None).unwrap_err();
+}

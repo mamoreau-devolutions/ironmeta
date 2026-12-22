@@ -23,4 +23,9 @@ for service in scm.enum_services(&manager, service_type::WIN32, service_state::A
 scm.close(&manager).await?;
 ```
 
+A new service, or a change of its configuration, can have an account and its `ServicePassword`. The password is only sent
+with packet privacy: over TCP it is clear text inside the call. Over the named pipe the protocol also encrypts it with
+the session key of SMB, with DES, and allows about 250 characters. Windows does not check the password, and it does not
+give the account the right to log on as a service: `ironmsrpc-lsa` does (`SeServiceLogonRight`).
+
 [MS-SCMR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-scmr/

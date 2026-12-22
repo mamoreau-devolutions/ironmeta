@@ -4,9 +4,10 @@ use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{ContextHandle, NdrEncoder, NdrSyntax, RpcUnicodeString};
 
 use crate::{
-    EnumerationBuffer, EnumerationResponse, GetGroupsBuffer, GroupMembership, ReturnedUstringArray, RidEnumeration,
-    RpcSid, UlongArray, connect_stub, get_groups_for_user_response, lookup_domain_response, lookup_ids_response,
-    lookup_names_stub, open_domain_stub, sid_type, status,
+    EncryptedPassword, EnumerationBuffer, EnumerationResponse, GetGroupsBuffer, GroupMembership, ReturnedUstringArray,
+    RidEnumeration, RpcSid, UlongArray, UserInfoUpdate, UserPassword, connect_stub, get_groups_for_user_response,
+    lookup_domain_response, lookup_ids_response, lookup_names_stub, open_domain_stub, set_information_user2_stub,
+    sid_type, status,
 };
 
 const HANDLE: ContextHandle = ContextHandle {
@@ -332,4 +333,45 @@ fn read_only_opnums() {
     ] {
         assert!(!READ_ONLY_OPNUMS.contains(&opnum), "{opnum}");
     }
+}
+
+#[test]
+fn encrypted_passwords() {
+    const KEY: [u8; 16] = [7; 16];
+    for password in ["", "p", "P\u{e9}\u{1f600}!", &"x".repeat(256)] {
+        let encrypted = EncryptedPassword::encrypt(password, &KEY).unwrap();
+        // 514 bytes and their padding, whatever the password.
+        assert_eq!(encrypted.cipher_size, 528);
+        assert_eq!(encrypted.cipher.as_ref().unwrap().len(), 528);
+        assert_eq!(encrypted.decrypt(&KEY).as_deref(), Some(password));
+        assert_eq!(encrypted.decrypt(&[8; 16]), None);
+        let mut altered = encrypted.clone();
+        altered.salt[0] ^= 1;
+        assert_eq!(altered.decrypt(&KEY), None);
+        assert_ne!(encrypted, EncryptedPassword::encrypt(password, &KEY).unwrap());
+    }
+    EncryptedPassword::encrypt(&"x".repeat(257), &KEY).unwrap_err();
+}
+
+#[test]
+fn password_layout() {
+    let update = UserInfoUpdate::Password(UserPassword {
+        password: EncryptedPassword {
+            auth_data: [0xAA; 64],
+            salt: [0xBB; 16],
+            cipher_size: 4,
+            cipher: Some(vec![1, 2, 3, 4]),
+            pbkdf2_iterations: 0,
+        },
+        password_expired: true,
+    });
+    let stub = set_information_user2_stub(NdrSyntax::Ndr20, &HANDLE, &update).unwrap();
+    // The class twice, as the parameter and as the discriminant, then the structure at a multiple of 8.
+    assert_eq!(&stub[20..24], &[31, 0, 31, 0]);
+    assert_eq!(&stub[24..88], &[0xAA; 64]);
+    assert_eq!(&stub[88..104], &[0xBB; 16]);
+    assert_eq!(&stub[104..108], &[4, 0, 0, 0]);
+    assert_ne!(&stub[108..112], &[0; 4]);
+    assert_eq!(&stub[112..121], &[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(&stub[124..], &[4, 0, 0, 0, 1, 2, 3, 4]);
 }

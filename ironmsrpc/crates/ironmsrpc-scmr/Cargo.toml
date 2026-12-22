@@ -24,6 +24,8 @@ ironmsrpc-core = { workspace = true } # public
 ironmsrpc-ndr = { workspace = true } # public
 ironmsrpc-pdu = { workspace = true } # public
 ironmsrpc-tokio = { workspace = true, optional = true } # public
+# The encryption of passwords over named pipes, which MS-LSAD defines: the RustCrypto crate that sspi and picky use too.
+des = "0.9"
 
 [dev-dependencies]
 ironmsrpc-connector = { workspace = true }

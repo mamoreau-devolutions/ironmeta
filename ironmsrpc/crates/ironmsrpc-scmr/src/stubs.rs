@@ -4,6 +4,8 @@ use ironmsrpc_core::{DecodeError, DecodeResult, EncodeResult, Uuid};
 use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrEnum, NdrSyntax, WideString, ndr_struct, ndr_union};
 use ironmsrpc_pdu::SyntaxId;
 
+use crate::password::ServicePassword;
+
 /// `svcctl` v2.0.
 pub const SVCCTL: SyntaxId = SyntaxId::new(
     Uuid::new(
@@ -574,15 +576,19 @@ pub struct NewService<'a> {
     pub error_control: u32,
     /// The command line, quoted where it has spaces.
     pub binary_path_name: &'a str,
-    /// The account (`LocalSystem` when `None`); a password is not supported here.
+    /// The account (`LocalSystem` when `None`), as `DOMAIN\user` or `.\user`.
     pub service_start_name: Option<&'a str>,
+    /// Its password, unless it needs none.
+    pub password: Option<ServicePassword<'a>>,
 }
 
-/// `RCreateServiceW` request: no load order group, tag or dependencies.
+/// `RCreateServiceW` request: no load order group, tag or dependencies. `password` is that of the service as
+/// [`ServicePassword::encode`] encodes it for the connection.
 pub fn create_service_stub(
     syntax: NdrSyntax,
     sc_manager: &ContextHandle,
     service: &NewService<'_>,
+    password: Option<&[u8]>,
     desired_access: u32,
 ) -> EncodeResult<Vec<u8>> {
     let mut e = NdrEncoder::new(syntax);
@@ -599,8 +605,7 @@ pub fn create_service_stub(
     e.write_value(&None::<Vec<u8>>)?;
     e.write_value(&0u32)?;
     e.write_value(&service.service_start_name.map(WideString::from))?;
-    e.write_value(&None::<Vec<u8>>)?;
-    e.write_value(&0u32)?;
+    write_password(&mut e, password)?;
     Ok(e.into_inner())
 }
 
@@ -648,6 +653,12 @@ pub fn control_service_stub(syntax: NdrSyntax, service: &ContextHandle, control:
     Ok(e.into_inner())
 }
 
+/// `lpPassword` and `dwPwSize`.
+fn write_password(e: &mut NdrEncoder, password: Option<&[u8]>) -> EncodeResult<()> {
+    e.write_value(&password.map(<[u8]>::to_vec))?;
+    e.write_value(&password.map_or(0, |p| u32::try_from(p.len()).unwrap_or(u32::MAX)))
+}
+
 /// The changes `RChangeServiceConfigW` makes: [`SERVICE_NO_CHANGE`] and `None` keep a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceConfigChange<'a> {
@@ -656,6 +667,10 @@ pub struct ServiceConfigChange<'a> {
     pub error_control: u32,
     pub binary_path_name: Option<&'a str>,
     pub display_name: Option<&'a str>,
+    /// The account, as `DOMAIN\user`, `.\user` or `LocalSystem`.
+    pub service_start_name: Option<&'a str>,
+    /// The password of the account: with a new account, its password, or an empty one if it needs none.
+    pub password: Option<ServicePassword<'a>>,
 }
 
 impl Default for ServiceConfigChange<'_> {
@@ -667,15 +682,19 @@ impl Default for ServiceConfigChange<'_> {
             error_control: SERVICE_NO_CHANGE,
             binary_path_name: None,
             display_name: None,
+            service_start_name: None,
+            password: None,
         }
     }
 }
 
-/// `RChangeServiceConfigW` request: no load order group, tag, dependencies, account or password change.
+/// `RChangeServiceConfigW` request: no load order group, tag or dependencies change. `password` is that of the
+/// change as [`ServicePassword::encode`] encodes it for the connection.
 pub fn change_service_config_stub(
     syntax: NdrSyntax,
     service: &ContextHandle,
     change: &ServiceConfigChange<'_>,
+    password: Option<&[u8]>,
 ) -> EncodeResult<Vec<u8>> {
     let mut e = NdrEncoder::new(syntax);
     e.write_value(service)?;
@@ -687,9 +706,8 @@ pub fn change_service_config_stub(
     e.write_value(&None::<u32>)?;
     e.write_value(&None::<Vec<u8>>)?;
     e.write_value(&0u32)?;
-    e.write_value(&None::<WideString>)?;
-    e.write_value(&None::<Vec<u8>>)?;
-    e.write_value(&0u32)?;
+    e.write_value(&change.service_start_name.map(WideString::from))?;
+    write_password(&mut e, password)?;
     e.write_value(&change.display_name.map(WideString::from))?;
     Ok(e.into_inner())
 }

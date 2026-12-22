@@ -16,6 +16,32 @@ pub trait Transport: Send + 'static {
     type Writer: TransportWriter;
 
     fn split(self) -> (Self::Reader, Self::Writer);
+
+    /// The session key of the transport, when it has one: that of SMB, for a named pipe. Some interfaces encrypt
+    /// passwords with it.
+    fn session_key(&self) -> Option<SessionKey> {
+        None
+    }
+}
+
+/// The session key of a transport. Its `Debug` does not show it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionKey([u8; 16]);
+
+impl SessionKey {
+    pub fn new(key: [u8; 16]) -> Self {
+        Self(key)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+impl core::fmt::Debug for SessionKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SessionKey")
+    }
 }
 
 /// The reading half of a transport.
@@ -125,6 +151,7 @@ impl<S: AsyncWrite + Send + 'static> TransportWriter for StreamWriter<S> {
 #[derive(Debug)]
 pub struct PipeTransport {
     pipe: ironsmb_tokio::File,
+    session_key: Option<SessionKey>,
 }
 
 #[cfg(feature = "smb")]
@@ -132,8 +159,20 @@ impl PipeTransport {
     /// Size of one read: larger than any fragment.
     const READ_SIZE: u32 = 0x1_0000;
 
+    /// A pipe that is open. Without the [`session key`](Self::with_session_key) of its SMB session, the calls that
+    /// encrypt passwords with it fail; [`open`](Self::open) sets it.
     pub fn new(pipe: ironsmb_tokio::File) -> Self {
-        Self { pipe }
+        Self {
+            pipe,
+            session_key: None,
+        }
+    }
+
+    /// Sets the application key of the pipe's SMB session (`ironsmb_tokio::Session::application_key`).
+    #[must_use]
+    pub fn with_session_key(mut self, key: Option<SessionKey>) -> Self {
+        self.session_key = key;
+        self
     }
 
     /// How long [`open`](Self::open) waits for a free pipe instance, as `WaitNamedPipe` does.
@@ -149,7 +188,11 @@ impl PipeTransport {
         let mut delay = core::time::Duration::from_millis(50);
         loop {
             match ipc.open(pipe, &options).await {
-                Ok(file) => return Ok(Self::new(file)),
+                Ok(file) => {
+                    // None in an anonymous or guest session.
+                    let key = ipc.session().application_key().and_then(|key| key.try_into().ok());
+                    return Ok(Self::new(file).with_session_key(key.map(SessionKey::new)));
+                }
                 Err(e)
                     if e.status().map(|s| s.0) == Some(STATUS_PIPE_NOT_AVAILABLE)
                         && tokio::time::Instant::now() + delay < deadline =>
@@ -183,6 +226,10 @@ pub struct PipeWriter {
 impl Transport for PipeTransport {
     type Reader = PipeReader;
     type Writer = PipeWriter;
+
+    fn session_key(&self) -> Option<SessionKey> {
+        self.session_key.clone()
+    }
 
     fn split(self) -> (Self::Reader, Self::Writer) {
         let pipe = Arc::new(self.pipe);

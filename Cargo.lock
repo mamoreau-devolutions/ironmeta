@@ -1509,12 +1509,16 @@ dependencies = [
 name = "ironmsrpc-samr"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "getrandom 0.3.4",
+ "hmac",
  "ironmsrpc-connector",
  "ironmsrpc-core",
  "ironmsrpc-ndr",
  "ironmsrpc-pdu",
  "ironmsrpc-server",
  "ironmsrpc-tokio",
+ "sha2",
  "tokio",
  "tracing-subscriber",
 ]
@@ -1523,6 +1527,7 @@ dependencies = [
 name = "ironmsrpc-scmr"
 version = "0.1.0"
 dependencies = [
+ "des",
  "ironmsrpc-connector",
  "ironmsrpc-core",
  "ironmsrpc-ndr",

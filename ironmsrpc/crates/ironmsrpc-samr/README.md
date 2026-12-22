@@ -9,7 +9,7 @@ Part of the Security Account Manager Remote Protocol ([MS-SAMR], interface `samr
 `SamrOpenGroup`, `SamrQueryInformationGroup`, `SamrGetMembersInGroup`, `SamrOpenAlias`,
 `SamrQueryInformationAlias`, `SamrGetMembersInAlias`, `SamrGetAliasMembership`, and to manage accounts
 `SamrCreateUser2InDomain` (a new account is disabled, without a password), `SamrSetInformationUser2` (full name,
-description, account control), `SamrDeleteUser`, `SamrCreateGroupInDomain`, `SamrAddMemberToGroup`,
+description, account control, password), `SamrDeleteUser`, `SamrCreateGroupInDomain`, `SamrAddMemberToGroup`,
 `SamrRemoveMemberFromGroup`, `SamrDeleteGroup` (global groups: domain controllers only),
 `SamrCreateAliasInDomain`, `SamrSetInformationAlias` (name, description), `SamrAddMemberToAlias`,
 `SamrRemoveMemberFromAlias` and `SamrDeleteAlias`, with `RPC_SID` and the well-known RIDs.
@@ -25,6 +25,11 @@ for name in sam.enumerate_domains(&server).await? {
     println!("{name}: {sid}");
 }
 ```
+
+`SamClient::set_password` sets the password of an account without the old one. The protocol encrypts it with the
+session key of SMB, so it needs the named pipe, in an SMB session that is neither anonymous nor a guest's. Only the
+AES encryption (`UserInternal7Information`) is here: Windows has it since its updates of July 2021, and the older one
+is RC4. An older server answers `STATUS_INVALID_INFO_CLASS`.
 
 `READ_ONLY_OPNUMS` lists the `samr` methods that only read, for a gateway's policy (ironmsrpc-proxy's
 `Policy::allow_operations`): enumerations, lookups, queries and membership reads, without the writes, the

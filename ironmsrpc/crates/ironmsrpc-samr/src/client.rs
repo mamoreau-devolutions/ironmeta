@@ -4,6 +4,7 @@ use ironmsrpc_core::EncodeResult;
 use ironmsrpc_ndr::{ContextHandle, NdrSyntax, RpcSid};
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
+use crate::password::{EncryptedPassword, UserPassword};
 use crate::stubs::{
     AliasGeneralInformation, AliasInfoBuffer, AliasInfoUpdate, DomainInfoBuffer, Entry, EnumerationResponse,
     GroupGeneralInformation, GroupInfoBuffer, GroupMembership, LookedUp, OPNUM_ADD_MEMBER_TO_ALIAS,
@@ -422,6 +423,25 @@ impl<T: Transport> SamClient<T> {
             })
             .await?;
         check("SamrSetInformationUser2", status_response(syntax, &stub)?)
+    }
+
+    /// `SamrSetInformationUser2`: sets the password of a user, without the old one, with
+    /// [`USER_FORCE_PASSWORD_CHANGE`](crate::access::USER_FORCE_PASSWORD_CHANGE) access. The user has to change an
+    /// `expired` one at the next logon.
+    ///
+    /// The password is encrypted with the session key of SMB: this needs a named pipe
+    /// ([`RpcClient::connect_pipe`]) in an SMB session that is neither anonymous nor a guest's, and fails without
+    /// sending anything otherwise. The server needs the AES encryption of passwords, which Windows has since its
+    /// updates of July 2021.
+    pub async fn set_password(&self, user: &ContextHandle, password: &str, expired: bool) -> Result<()> {
+        let key = self.rpc.session_key().ok_or_else(|| {
+            Error::Protocol("a password is only set over a named pipe with an SMB session key".into())
+        })?;
+        let update = UserInfoUpdate::Password(UserPassword {
+            password: EncryptedPassword::encrypt(password, key.as_bytes())?,
+            password_expired: expired,
+        });
+        self.set_user_information(user, &update).await
     }
 
     /// `SamrSetInformationAlias`: renames an alias or changes its description, with

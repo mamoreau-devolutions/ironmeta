@@ -194,6 +194,7 @@ async fn create_control_and_delete_over_named_pipe() {
                 error_control: error_control::IGNORE,
                 binary_path_name: r"%SystemRoot%\System32\cmd.exe /c exit 0",
                 service_start_name: None,
+                password: None,
             },
             access::SERVICE_QUERY_CONFIG
                 | access::SERVICE_CHANGE_CONFIG

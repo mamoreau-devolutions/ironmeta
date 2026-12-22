@@ -1,8 +1,10 @@
 //! The svcctl calls on an `ironmsrpc-tokio` connection.
 
 use ironmsrpc_ndr::ContextHandle;
-use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
+use ironmsrpc_pdu::AuthLevel;
+use ironmsrpc_tokio::{Error, Result, RpcClient, SessionKey, Transport};
 
+use crate::password::ServicePassword;
 use crate::stubs::{
     ConfigInfo, EnumServiceStatus, EnumServicesStatusResponse, MAX_CONFIG_BUFFER, MAX_CONFIG2_BUFFER, MAX_ENUM_BUFFER,
     MAX_SECURITY_BUFFER, NewService, OPNUM_CHANGE_SERVICE_CONFIG_W, OPNUM_CHANGE_SERVICE_CONFIG2_W,
@@ -96,16 +98,44 @@ impl<T: Transport> ScmClient<T> {
         check("RCloseServiceHandle", status)
     }
 
-    /// `RCreateServiceW` (with `SC_MANAGER_CREATE_SERVICE` on the manager): the new service's handle.
+    /// The password of a service for this connection. It is only sent sealed, also over a named pipe: the encryption
+    /// that the protocol adds there is DES.
+    fn encode_password(&self, password: Option<ServicePassword<'_>>) -> Result<Option<Vec<u8>>> {
+        let Some(password) = password else {
+            return Ok(None);
+        };
+        let (level, is_pipe) = {
+            let association = self.rpc.association();
+            let address = association.secondary_address();
+            let is_pipe = address.get(..6).is_some_and(|a| a.eq_ignore_ascii_case(r"\PIPE\"));
+            (association.auth_level(), is_pipe)
+        };
+        if level != AuthLevel::PKT_PRIVACY {
+            return Err(Error::Protocol(
+                "the password of a service is only sent with packet privacy".into(),
+            ));
+        }
+        let key = self.rpc.session_key().map(SessionKey::as_bytes);
+        if is_pipe && key.is_none() {
+            return Err(Error::Protocol(
+                "the password of a service needs the session key of SMB over a named pipe".into(),
+            ));
+        }
+        Ok(Some(password.encode(key)?))
+    }
+
+    /// `RCreateServiceW` (with `SC_MANAGER_CREATE_SERVICE` on the manager): the new service's handle. A password is
+    /// only sent with packet privacy, as in [`change_config`](Self::change_config).
     pub async fn create_service(
         &self,
         sc_manager: &ContextHandle,
         service: &NewService<'_>,
         desired_access: u32,
     ) -> Result<ContextHandle> {
+        let password = self.encode_password(service.password)?;
         let (syntax, stub) = self
             .call(OPNUM_CREATE_SERVICE_W, |s| {
-                create_service_stub(s, sc_manager, service, desired_access)
+                create_service_stub(s, sc_manager, service, password.as_deref(), desired_access)
             })
             .await?;
         let (_, handle, status) = create_service_response(syntax, &stub)?;
@@ -113,11 +143,15 @@ impl<T: Transport> ScmClient<T> {
         Ok(handle)
     }
 
-    /// `RChangeServiceConfigW` (with `SERVICE_CHANGE_CONFIG` access).
+    /// `RChangeServiceConfigW` (with `SERVICE_CHANGE_CONFIG` access). A service that runs keeps its old configuration
+    /// until it restarts, but for its display name. Windows does not check the password: a wrong one fails the start.
+    ///
+    /// A password is only sent with packet privacy; the call fails without sending anything otherwise.
     pub async fn change_config(&self, service: &ContextHandle, change: &ServiceConfigChange<'_>) -> Result<()> {
+        let password = self.encode_password(change.password)?;
         let (syntax, stub) = self
             .call(OPNUM_CHANGE_SERVICE_CONFIG_W, |s| {
-                change_service_config_stub(s, service, change)
+                change_service_config_stub(s, service, change, password.as_deref())
             })
             .await?;
         let (_, status) = change_service_config_response(syntax, &stub)?;
