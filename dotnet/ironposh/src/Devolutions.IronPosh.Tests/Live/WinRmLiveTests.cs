@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronPosh.Psrp;
 using Devolutions.IronPosh.WinRm;
@@ -11,7 +12,9 @@ namespace Devolutions.IronPosh.Tests.Live;
 /// <summary>
 /// Against the PowerShell of a Windows server: <c>IRONPOSH_TEST_SERVER</c> and <c>IRONPOSH_TEST_HTTPS_SERVER</c> (full
 /// names), <c>IRONPOSH_TEST_USER</c> (<c>DOMAIN\user</c>), <c>IRONPOSH_TEST_PASSWORD</c>, and <c>IRONPOSH_TEST_KDC</c>, the
-/// URL of a KDC or a KDC proxy.
+/// URL of a KDC or a KDC proxy. Optional: <c>IRONPOSH_TEST_KDC_CA</c>, the file of the certificate that a KDC proxy is
+/// trusted by; <c>IRONPOSH_TEST_CONFIGURATION</c>, a configuration besides that of Windows PowerShell, such as
+/// <c>PowerShell.7</c>; and <c>IRONPOSH_TEST_SILENCE</c>, for how many seconds a command says nothing.
 /// </summary>
 public class WinRmLiveTests
 {
@@ -84,7 +87,8 @@ public class WinRmLiveTests
     public async Task Silent_commands_go_on(int connections)
     {
         await using var pool = await OpenAsync(Connection(connections));
-        var result = await pool.InvokeAsync("Start-Sleep 25; 'awake'");
+        var seconds = Environment.GetEnvironmentVariable("IRONPOSH_TEST_SILENCE") is { Length: > 0 } text ? int.Parse(text) : 25;
+        var result = await pool.InvokeAsync($"Start-Sleep {seconds}; 'awake'");
         Assert.Equal("awake", result.EnsureNoErrors().Output[0].AsString());
     }
 
@@ -95,6 +99,17 @@ public class WinRmLiveTests
         await Assert.ThrowsAnyAsync<PowerShellException>(() => pool.InvokeAsync("Stop-Process -Id $PID -Force"));
         await pool.Closed.WaitAsync(TimeSpan.FromSeconds(30));
         await Assert.ThrowsAsync<RunspacePoolException>(() => pool.InvokeAsync("1"));
+    }
+
+    [SkippableFact]
+    public async Task Configuration_is_used()
+    {
+        var name = Variable("IRONPOSH_TEST_CONFIGURATION");
+        await using var pool = await RunspacePool.OpenAsync(
+            new WinRmShellTransport(new() { Connection = Connection(), ConfigurationName = name }));
+        var used = await pool.InvokeAsync("$PSSenderInfo.ConfigurationName; $PSVersionTable.PSVersion.Major");
+        Assert.Equal(name, used.EnsureNoErrors().Output[0].AsString());
+        Assert.Equal(pool.ServerVersion!.Major, used.Output[1].AsInt32());
     }
 
     [SkippableFact]
@@ -123,9 +138,29 @@ public class WinRmLiveTests
         {
             Authentication = authentication,
             KdcUrl = new Uri(Variable("IRONPOSH_TEST_KDC")),
+            SecurityContextFactory = new KdcAuthorities(Environment.GetEnvironmentVariable("IRONPOSH_TEST_KDC_CA")),
         });
         var type = await pool.InvokeAsync("$PSSenderInfo.UserInfo.Identity.AuthenticationType");
         Assert.Equal("Kerberos", type.EnsureNoErrors().Output[0].AsString());
+    }
+
+    /// <summary>Trusts one more certificate for a KDC proxy.</summary>
+    private sealed class KdcAuthorities(string? file) : ISecurityContextFactory
+    {
+        public ISecurityContext CreateClient(ClientSecurityOptions options) =>
+            SspiSecurityContextFactory.Instance.CreateClient(new ClientSecurityOptions
+            {
+                Package = options.Package,
+                Credential = options.Credential,
+                TargetName = options.TargetName,
+                KdcUrl = options.KdcUrl,
+                KdcCertificateAuthorities = string.IsNullOrEmpty(file) ? null : [X509CertificateLoader.LoadCertificateFromFile(file)],
+                ChannelBinding = options.ChannelBinding,
+                Sign = options.Sign,
+                Encrypt = options.Encrypt,
+            });
+
+        public ISecurityContext CreateServer(ServerSecurityOptions options) => throw new NotSupportedException();
     }
 
     [SkippableTheory]

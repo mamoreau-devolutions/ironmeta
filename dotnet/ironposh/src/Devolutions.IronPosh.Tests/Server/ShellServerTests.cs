@@ -176,6 +176,36 @@ public class ShellServerTests
     }
 
     [Fact]
+    public async Task Numbers_in_messages_may_differ_from_those_in_requests()
+    {
+        await using var shell = new SimulatedPowerShell(Exercise.RunAsync);
+        await using var server = new TestShellServer(() => shell);
+        await using var client = new WinRmShellTransport(server.Options());
+        Guid pool = Guid.NewGuid(), pipeline = Guid.NewGuid(), otherPool = Guid.NewGuid(), otherPipeline = Guid.NewGuid();
+        var fragmenter = new Fragmenter(10_000);
+        ReadOnlyMemory<byte> Block(PsrpMessageType type, Guid id, PsValue value) =>
+            fragmenter.Fragment(PsrpMessage.Create(PsrpDestination.Server, type, otherPool, id, value)).Single();
+
+        await client.OpenAsync(
+            pool, Block(PsrpMessageType.InitRunspacePool, Guid.Empty, new InitRunspacePool(1, 1, PsHostInfo.OfRunspacePool).ToValue()), default);
+        await client.CreatePipelineAsync(
+            pipeline, Block(PsrpMessageType.CreatePipeline, otherPipeline, new CreatePipeline([[new PsCommand("nothing")]]).ToValue()), default);
+        var defragmenters = new Dictionary<Guid, Defragmenter> { [Guid.Empty] = new(), [pipeline] = new() };
+        while (true)
+        {
+            var block = (await client.ReceiveAsync(default).AsTask().WaitAsync(TimeSpan.FromSeconds(10)))!.Value;
+            foreach (var message in defragmenters[block.PipelineId].Add(block.Data))
+            {
+                Assert.Equal((otherPool, block.PipelineId == pipeline ? otherPipeline : Guid.Empty), (message.PoolId, message.PipelineId));
+                if (message.Type == PsrpMessageType.PipelineState)
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    [Fact]
     public async Task Shells_belong_to_their_user()
     {
         await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync));

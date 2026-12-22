@@ -18,6 +18,10 @@ internal sealed class ServerShell : IAsyncDisposable
     private readonly object _gate = new();
     private readonly Timer _idle;
     private Task _receiving = Task.CompletedTask;
+    private Guid _poolId;
+
+    /// <summary>The number of the pool in the messages of the client.</summary>
+    private Guid _clientPoolId;
     private int _uses;
     private int _isDisposed;
 
@@ -37,6 +41,9 @@ internal sealed class ServerShell : IAsyncDisposable
     /// <summary>The output of a command, or of the shell, that no request took yet.</summary>
     private sealed class Output
     {
+        /// <summary>The number of the pipeline in the messages of the client.</summary>
+        public Guid ClientId { get; init; }
+
         private readonly Queue<ReadOnlyMemory<byte>> _blocks = new();
         private TaskCompletionSource _changed = New();
         private bool _isDone;
@@ -125,6 +132,9 @@ internal sealed class ServerShell : IAsyncDisposable
     public async Task OpenAsync(Guid poolId, byte[] creation, CancellationToken cancellationToken)
     {
         using var use = Use();
+        _poolId = poolId;
+        _clientPoolId = MessageIds.Read(creation)?.Pool ?? poolId;
+        MessageIds.Write(creation, poolId, Guid.Empty);
         _receiving = ReceiveAsync();
         _transport.ExpectsSessionData = true;
         await _transport.OpenAsync(poolId, creation, cancellationToken).ConfigureAwait(false);
@@ -132,11 +142,12 @@ internal sealed class ServerShell : IAsyncDisposable
 
     public async Task CreateCommandAsync(Guid id, byte[] creation, CancellationToken cancellationToken)
     {
-        if (id == Guid.Empty || !_outputs.TryAdd(id, new Output()))
+        if (id == Guid.Empty || !_outputs.TryAdd(id, new Output { ClientId = MessageIds.Read(creation)?.Pipeline ?? id }))
         {
             throw WinRmShellService.Refuse("w:AlreadyExists", $"there is a command {id} already");
         }
 
+        MessageIds.Write(creation, _poolId, id);
         try
         {
             await _transport.CreatePipelineAsync(id, creation, cancellationToken).ConfigureAwait(false);
@@ -151,6 +162,7 @@ internal sealed class ServerShell : IAsyncDisposable
     public Task SendAsync(Guid id, PsrpStream stream, byte[] data, CancellationToken cancellationToken)
     {
         _ = OutputOf(id);
+        MessageIds.Write(data, _poolId, id);
         return _transport.SendAsync(id, stream, data, cancellationToken);
     }
 
@@ -254,7 +266,15 @@ internal sealed class ServerShell : IAsyncDisposable
                             && PipelineStateMessage.Read(message.ReadValue()).IsFinal;
                     }
 
-                    output.Add(block.Data, isDone);
+                    var data = block.Data;
+                    if (_clientPoolId != _poolId || output.ClientId != block.PipelineId)
+                    {
+                        var copy = data.ToArray();
+                        MessageIds.Write(copy, _clientPoolId, output.ClientId);
+                        data = copy;
+                    }
+
+                    output.Add(data, isDone);
                 }
             }
         }

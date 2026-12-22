@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.IO.Pipelines;
 using System.Net;
+using System.Net.Sockets;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronPosh.Server;
@@ -60,6 +61,16 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
         _streams.Add(server);
         _connections.Add(_server.ServeAsync(server, cancellationToken: _stop.Token));
         return ValueTask.FromResult(new ConnectedStream(client));
+    }
+
+    /// <summary>Listens on a port of this computer too, for other programs.</summary>
+    /// <returns>The port.</returns>
+    public int Listen()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        _connections.Add(_server.ListenAsync(listener, useTls: false, _stop.Token));
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
     /// <summary>Breaks all connections.</summary>

@@ -10,6 +10,7 @@ nothing here needs `System.Management.Automation`.
 | `Devolutions.IronPosh.WinRm` | its transport for WinRM, over the WinRM packages of [ironwmi](../ironwmi/README.md) |
 | `Devolutions.IronPosh.Server` | the server side: WinRM shells in front of any session, and a session whose commands are written in .NET |
 | `Devolutions.IronPosh.Proxy` | for proxies: checks what a client runs before the server gets it |
+| `Devolutions.IronPosh.Cli` | `ironposh`, a command-line client; not a package |
 
 ## Usage
 
@@ -61,6 +62,21 @@ await using var pool = await RunspacePool.OpenAsync(transport);
 - Canceling, or disposing a running pipeline, stops it on the server. A pipeline may stay silent for as long as it
   wants; opening, closing and requests to the pool have time limits.
 - `PipelineFailedException` and `RunspacePoolException` tell a script that failed from a session that is lost.
+
+### Command line
+
+```sh
+dotnet run --project ironposh/src/Devolutions.IronPosh.Cli -- run 'param($Name) Get-Service $Name' Name=WinRM -c server.example.com -u 'EXAMPLE\user'
+```
+
+`file` runs the script in a file, and `shell` takes commands from the standard input. Without `-c`, the PowerShell of the
+computer runs them. The password is read from `IRONPOSH_PASSWORD`; `--help` lists the rest.
+
+### An application with a synchronous client
+
+`SynchronousClient` in [the tests](src/Devolutions.IronPosh.Tests/Samples/SynchronousClient.cs) is a sample: commands with
+numbers, output that is asked for again and again, and prompts that are answered later, over a `RunspacePool`. Its tests
+run it with a process, WinRM, and a stream that something else opened.
 
 ## Server
 
@@ -121,6 +137,12 @@ where there is none. Those against a server are skipped unless these variables a
 | `IRONPOSH_TEST_SERVER`, `IRONPOSH_TEST_HTTPS_SERVER` | full names of servers with WinRM over HTTP and HTTPS |
 | `IRONPOSH_TEST_USER`, `IRONPOSH_TEST_PASSWORD` | an administrator, as `DOMAIN\user` |
 | `IRONPOSH_TEST_KDC` | the KDC, `tcp://dc.example.com:88`, or a KDC proxy |
+| `IRONPOSH_TEST_KDC_CA` | optional: the file of a certificate to trust for the KDC proxy |
+| `IRONPOSH_TEST_CONFIGURATION` | another session configuration of the first server, such as `PowerShell.7` |
+| `IRONPOSH_TEST_SILENCE` | how many seconds a command says nothing; 25 by default |
+
+`IRONPOSH_TEST_RUST_CLIENT` names the Rust client, `cargo build -p ironposh-client-tokio` in the submodule: the tests run
+it against the C# server and proxy. There is no Rust server to test the C# client with.
 
 ## Differences from the Rust crates
 
@@ -131,5 +153,6 @@ where there is none. Those against a server are skipped unless these variables a
 - Properties and dictionary entries keep the order they came in.
 - An object that appears twice is written once, and referred to; objects may refer to themselves.
 - The numbers of pools and pipelines have the byte order of .NET in message headers, so that both sides see the same.
+  The server takes either order.
 - Fragments that are repeated, missing or out of order are errors, and so are messages over a size limit.
 - The end of the input is a message without data, as PowerShell sends it. Servers drop the session for one with a null.

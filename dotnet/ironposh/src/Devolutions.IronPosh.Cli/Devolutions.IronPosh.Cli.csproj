@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>ironposh</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <IsAotCompatible>true</IsAotCompatible>
+    <Description>A command-line client for PowerShell remoting, over WinRM or with the PowerShell of this computer.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronPosh.Tests" />
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Security\Devolutions.IronMeta.Security.csproj" />
+    <ProjectReference Include="..\..\..\ironwmi\src\Devolutions.IronWmi.WinRm\Devolutions.IronWmi.WinRm.csproj" />
+    <ProjectReference Include="..\Devolutions.IronPosh\Devolutions.IronPosh.csproj" />
+    <ProjectReference Include="..\Devolutions.IronPosh.WinRm\Devolutions.IronPosh.WinRm.csproj" />
+  </ItemGroup>
+
+</Project>
