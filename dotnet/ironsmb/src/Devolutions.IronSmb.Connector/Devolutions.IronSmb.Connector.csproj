@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>SMB2 and SMB3 connection sequence without I/O: negotiation, session setup, message protection ([MS-SMB2] 3.2).</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../common/src/Devolutions.IronMeta.Security/Devolutions.IronMeta.Security.csproj" />
+    <ProjectReference Include="../Devolutions.IronSmb.Crypto/Devolutions.IronSmb.Crypto.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSmb.Tests" />
+  </ItemGroup>
+</Project>

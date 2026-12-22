@@ -13,7 +13,7 @@
     <Using Include="Xunit" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="../Devolutions.IronSmb.Crypto/Devolutions.IronSmb.Crypto.csproj" />
+    <ProjectReference Include="../Devolutions.IronSmb/Devolutions.IronSmb.csproj" />
     <ProjectReference Include="../Devolutions.IronSmb.Pdu/Devolutions.IronSmb.Pdu.csproj" />
   </ItemGroup>
 </Project>

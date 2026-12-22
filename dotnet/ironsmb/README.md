@@ -8,13 +8,40 @@ both.
 | --- | --- | --- |
 | `Devolutions.IronSmb.Pdu` | `ironsmb-core`, `ironsmb-pdu` | done: messages, information classes, DFS, share listing over RPC, compression |
 | `Devolutions.IronSmb.Crypto` | `ironsmb-crypto` | done: key derivation, signing, encryption |
+| `Devolutions.IronSmb.Connector` | `ironsmb-connector` | done: negotiation, session setup, message protection, options, paths |
+| `Devolutions.IronSmb` | `ironsmb-async`, `ironsmb-tokio`, `ironsmb` | the client, but for the DFS resolver and QUIC |
 | `Devolutions.IronSmb.Tests` | the tests of every crate | follows |
 
-Not started: the connector, the client, the test server, the proxy, the command-line tool.
+Not started: the DFS resolver, the test server, the proxy, the command-line tool, QUIC.
+
+```csharp
+await using var client = await SmbClient.ConnectAsync("fs1.example.com", new SmbClientOptions());
+var session = await client.AuthenticateAsync(new SmbCredential(@"EXAMPLE\alice", password));
+var tree = await session.ConnectTreeAsync("data");
+await foreach (var entry in tree.ListAsync("reports"))
+{
+    Console.WriteLine(entry.FileName);
+}
+
+await using var stream = await tree.OpenStreamAsync("reports/2026.txt", FileMode.Open, FileAccess.Read);
+```
+
+`SmbClient.ConnectAsync` also takes any connected `Stream`. A named pipe is a file of the share `IPC$` opened with
+`SmbOpenOptions.Pipe`: `SmbFile.TransceiveAsync` writes a message and reads the answer in one request, and
+`SmbFile.AsStream` gives a stream.
+
+## Tests
 
 ```sh
 dotnet test ironsmb/Devolutions.IronSmb.slnx --artifacts-path ../target/dotnet/ironsmb
 ```
+
+Some tests need more, and are skipped without it:
+
+- Against the Rust server: build it with `cargo build -p ironsmb-server --example test_server` and set
+  `IRONSMB_TEST_RUST_SERVER` to the program (`target/debug/examples/test_server`). The tests start and stop it.
+- Against a live server: `IRONSMB_TEST_SERVER`, `IRONSMB_TEST_SHARE`, `IRONSMB_TEST_USER` and `IRONSMB_TEST_PASSWORD`, as for
+  the Rust tests.
 
 ## Cryptography
 
@@ -27,3 +54,9 @@ key derivation, which .NET does not have in this form, are written over its AES 
 - Messages are records, but their buffers and lists are compared by reference.
 - Decoded buffers are slices of the received message, not copies.
 - A time that .NET cannot represent (after the year 9999) reads as "no date".
+- `SecurityPackage.Ntlm` sends NTLM without SPNEGO, which Windows and Samba accept and the Rust test server refuses. In Rust,
+  NTLM is SPNEGO that offers only NTLM. The default, `Negotiate`, is the same in both.
+- There is no login as the current Windows user, no workstation name, and no certificate authority for the KDC proxy among the
+  options. `SmbCredential.ContextFactory` takes any other `ISecurityContext`.
+- A connection attempt times out after 30 seconds unless told otherwise.
+- Files are opened with a record, `SmbOpenOptions`, made from a `FileMode` and a `FileAccess`, not with a builder.

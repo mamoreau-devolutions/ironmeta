@@ -28,6 +28,17 @@ internal static class TestData
         return bytes;
     }
 
+    public static byte[] Pattern(int length, byte seed)
+    {
+        var bytes = new byte[length];
+        for (var i = 0; i < length; i++)
+        {
+            bytes[i] = (byte)((byte)(unchecked((uint)i * 2_654_435_761) >> 8) ^ seed);
+        }
+
+        return bytes;
+    }
+
     /// <summary>Text-like data: words from a small vocabulary, so there are matches at every distance.</summary>
     public static byte[] Words(int length, ulong seed)
     {

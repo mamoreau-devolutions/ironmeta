@@ -1,0 +1,332 @@
+using System.Net;
+using System.Net.Sockets;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronSmb.Connector;
+using Devolutions.IronSmb.Pdu;
+
+namespace Devolutions.IronSmb;
+
+/// <summary>
+/// An SMB connection to a server, after NEGOTIATE. Safe to use from several threads: concurrent requests share the
+/// connection. Disposing it closes the connection, and those its sessions opened (channels, reconnections).
+/// </summary>
+public sealed class SmbClient : IAsyncDisposable, IDisposable
+{
+    /// <summary>Largest read, write or transaction this client issues in one request.</summary>
+    private const uint MaxIoSizeLimit = 8 * 1024 * 1024;
+
+    /// <summary>The same, without multi-credit requests.</summary>
+    private const uint SmallMtu = 65536;
+
+    private readonly Endpoint? _endpoint;
+    private readonly object _lock = new();
+    private readonly List<SmbClient> _owned = [];
+    private bool _disposed;
+
+    private SmbClient(Connection connection, ConnectionInfo info, SmbClientOptions options, Endpoint? endpoint)
+    {
+        Connection = connection;
+        ConnectionInfo = info;
+        Options = options;
+        _endpoint = endpoint;
+        var cap = info.SupportsLargeMtu ? MaxIoSizeLimit : SmallMtu;
+        MaxReadSize = Math.Clamp(info.MaxReadSize, 1, cap);
+        MaxWriteSize = Math.Clamp(info.MaxWriteSize, 1, cap);
+        MaxTransactSize = Math.Clamp(info.MaxTransactSize, 1, cap);
+    }
+
+    /// <summary>What was negotiated.</summary>
+    public ConnectionInfo ConnectionInfo { get; }
+
+    /// <summary>The options the client negotiated with.</summary>
+    public SmbClientOptions Options { get; }
+
+    public Dialect Dialect => ConnectionInfo.Dialect;
+
+    /// <summary>The name of the server, for its service principal name and the share paths.</summary>
+    public string ServerName => ConnectionInfo.ServerName;
+
+    /// <summary>The largest read in one request.</summary>
+    public uint MaxReadSize { get; }
+
+    /// <summary>The largest write in one request.</summary>
+    public uint MaxWriteSize { get; }
+
+    /// <summary>The largest query, listing or control output in one request.</summary>
+    public uint MaxTransactSize { get; }
+
+    /// <summary>
+    /// Timeout of each request of this connection, at first <see cref="SmbClientOptions.RequestTimeout"/>; the
+    /// connections made from this one later (channels, reconnections) take that of the options.
+    /// </summary>
+    public TimeSpan? RequestTimeout
+    {
+        get => Connection.RequestTimeout;
+        set => Connection.RequestTimeout = value;
+    }
+
+    /// <summary>Whether the connection is still there.</summary>
+    public bool IsConnected => !Connection.IsClosed;
+
+    /// <summary>
+    /// Whether <see cref="ReconnectAsync"/> knows where to connect: not for a client made over a stream, unless its
+    /// options have a <see cref="SmbClientOptions.Connector"/>.
+    /// </summary>
+    public bool CanReconnect => _endpoint is not null;
+
+    internal Connection Connection { get; }
+
+    /// <summary>The server's address, when the client connected over TCP itself.</summary>
+    internal IPEndPoint? Peer { get; private init; }
+
+    /// <summary>The port of the server.</summary>
+    internal int Port => _endpoint?.Port ?? Options.Port;
+
+    /// <summary>Connects to a server and negotiates.</summary>
+    /// <param name="server">
+    /// The name of the server, for its service principal name and the share paths. It is also where to connect, unless
+    /// the options have a <see cref="SmbClientOptions.Host"/>.
+    /// </param>
+    /// <param name="options">Settings; the default ones when null.</param>
+    /// <param name="cancellationToken">Gives up.</param>
+    public static Task<SmbClient> ConnectAsync(
+        string server, SmbClientOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(server);
+        options ??= new SmbClientOptions();
+        return ConnectAsync(EndpointOf(server, options), server, options, cancellationToken);
+    }
+
+    /// <summary>
+    /// Negotiates over a connection (Direct TCP framing), which the client owns from now on, even when this fails.
+    /// </summary>
+    /// <param name="stream">The connection.</param>
+    /// <param name="serverName">The name of the server, for its service principal name and the share paths.</param>
+    /// <param name="options">Settings; the default ones when null.</param>
+    /// <param name="cancellationToken">Gives up.</param>
+    public static Task<SmbClient> ConnectAsync(
+        Stream stream,
+        string serverName,
+        SmbClientOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentException.ThrowIfNullOrEmpty(serverName);
+        options ??= new SmbClientOptions();
+        var endpoint = options.Connector is null ? null : EndpointOf(serverName, options);
+        return WithTimeoutAsync(
+            token => NegotiateAsync(stream, serverName, options, endpoint, false, token),
+            options.ConnectTimeout,
+            serverName,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Connects again to the same server with the same options (and so the same <c>ClientGuid</c>), to reclaim durable
+    /// handles after this connection was lost.
+    /// </summary>
+    public Task<SmbClient> ReconnectAsync(CancellationToken cancellationToken = default) => _endpoint is { } endpoint
+        ? ConnectAsync(endpoint, ServerName, Options, cancellationToken)
+        : throw new InvalidOperationException("a client made over a stream cannot reconnect on its own");
+
+    /// <summary>
+    /// Oplock and lease breaks the server sends for the opens of this connection, from now on. The client acknowledges
+    /// them itself; this tells an application to drop what it cached (<see cref="SmbFile.Caching"/> shows the new
+    /// state).
+    /// </summary>
+    public BreakSubscription SubscribeBreaks() => Connection.Breaks.Subscribe();
+
+    /// <summary>Sends an ECHO request.</summary>
+    public async Task EchoAsync(CancellationToken cancellationToken = default)
+    {
+        var response = await Connection.SendAsync(new Request(new EchoRequest()), cancellationToken)
+            .ConfigureAwait(false);
+        response.Check(Command.Echo);
+    }
+
+    /// <summary>
+    /// Authenticates a new session. The session keeps the credential, to reauthenticate when the server reports that
+    /// the session expired.
+    /// </summary>
+    /// <param name="credential">The user.</param>
+    /// <param name="previousSessionId">
+    /// The session this one replaces, lost with its connection ([MS-SMB2] 3.2.4.2.3): the server ends it at once, so
+    /// its durable opens can be reclaimed without waiting for the server to notice that the old connection is gone. 0
+    /// for none.
+    /// </param>
+    /// <param name="cancellationToken">Gives up.</param>
+    /// <exception cref="SmbStatusException">The server refused the user.</exception>
+    /// <exception cref="System.Security.Authentication.AuthenticationException">
+    /// The security package failed, for want of a KDC for instance.
+    /// </exception>
+    public async Task<SmbSession> AuthenticateAsync(
+        SmbCredential credential, ulong previousSessionId = 0, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(credential);
+        using var setup = SessionSetup.Create(ConnectionInfo, credential, previousSessionId);
+        var step = await RunSessionSetupAsync(setup, null, false, cancellationToken).ConfigureAwait(false);
+        return step is SessionStep.Established { Info: var info }
+            ? new SmbSession(this, info, credential)
+            : throw new SmbProtocolException("SESSION_SETUP ended without a session");
+    }
+
+    /// <summary>Closes the connection.</summary>
+    public void Dispose()
+    {
+        SmbClient[] owned;
+        lock (_lock)
+        {
+            _disposed = true;
+            owned = [.. _owned];
+            _owned.Clear();
+        }
+
+        foreach (var client in owned)
+        {
+            client.Dispose();
+        }
+
+        Connection.Close("the client was disposed");
+    }
+
+    /// <summary>Closes the connection.</summary>
+    public ValueTask DisposeAsync()
+    {
+        Dispose();
+        return ValueTask.CompletedTask;
+    }
+
+    /// <summary>Connects to another address of the server, with the same options.</summary>
+    internal async Task<SmbClient> ConnectOtherAsync(IPEndPoint address, CancellationToken cancellationToken)
+    {
+        var endpoint = new Endpoint(
+            _endpoint?.Connector ?? Options.Connector ?? SmbTcpConnector.Instance,
+            address.Address.ToString(),
+            address.Port);
+        return await ConnectAsync(endpoint, ServerName, Options, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Makes <paramref name="client"/> close with this one.</summary>
+    internal void Own(SmbClient client)
+    {
+        lock (_lock)
+        {
+            if (!_disposed)
+            {
+                _owned.Add(client);
+                return;
+            }
+        }
+
+        client.Dispose();
+        ObjectDisposedException.ThrowIf(true, this);
+    }
+
+    /// <summary>
+    /// Runs a SESSION_SETUP exchange to its end. For a reauthentication, <paramref name="crypto"/> signs or encrypts
+    /// the requests.
+    /// </summary>
+    internal async Task<SessionStep> RunSessionSetupAsync(
+        SessionSetup setup, SessionCrypto? crypto, bool encrypt, CancellationToken cancellationToken)
+    {
+        var request = await setup.StartAsync(cancellationToken).ConfigureAwait(false);
+        while (true)
+        {
+            byte[] sent = [];
+            var response = await Connection.SendAsync(
+                new Request(request)
+                {
+                    SessionId = setup.SessionId,
+                    Session = crypto,
+                    Encrypt = encrypt,
+                    Sent = message => sent = message,
+                },
+                cancellationToken).ConfigureAwait(false);
+            setup.RequestSent(sent);
+            var step = await setup.ResponseReceivedAsync(response.Raw, cancellationToken).ConfigureAwait(false);
+            if (step is not SessionStep.Send next)
+            {
+                return step;
+            }
+
+            request = next.Request;
+        }
+    }
+
+    private static Endpoint EndpointOf(string server, SmbClientOptions options) =>
+        new(options.Connector ?? SmbTcpConnector.Instance, options.Host ?? server, options.Port);
+
+    private static Task<SmbClient> ConnectAsync(
+        Endpoint endpoint, string serverName, SmbClientOptions options, CancellationToken cancellationToken) =>
+        WithTimeoutAsync(
+            async token =>
+            {
+                var connected = await endpoint.Connector.ConnectAsync(endpoint.Host, endpoint.Port, token)
+                    .ConfigureAwait(false);
+                return await NegotiateAsync(connected.Stream, serverName, options, endpoint, false, token)
+                    .ConfigureAwait(false);
+            },
+            options.ConnectTimeout,
+            endpoint.Host,
+            cancellationToken);
+
+    private static async Task<SmbClient> WithTimeoutAsync(
+        Func<CancellationToken, Task<SmbClient>> connect,
+        TimeSpan timeout,
+        string host,
+        CancellationToken cancellationToken)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(timeout);
+        try
+        {
+            return await connect(limit.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException e) when (
+            limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"`{host}` did not answer in time", e);
+        }
+    }
+
+    /// <param name="stream">The connection.</param>
+    /// <param name="serverName">The name of the server.</param>
+    /// <param name="options">What to offer.</param>
+    /// <param name="endpoint">Where to connect again.</param>
+    /// <param name="transportSecurity">
+    /// Offers the transport's security in place of SMB encryption (a QUIC stream).
+    /// </param>
+    /// <param name="cancellationToken">Gives up.</param>
+    private static async Task<SmbClient> NegotiateAsync(
+        Stream stream,
+        string serverName,
+        SmbClientOptions options,
+        Endpoint? endpoint,
+        bool transportSecurity,
+        CancellationToken cancellationToken)
+    {
+        var peer = (stream as NetworkStream)?.Socket.RemoteEndPoint as IPEndPoint;
+        var connection = Connection.Start(stream);
+        try
+        {
+            connection.RequestTimeout = options.RequestTimeout;
+            var negotiator = new Negotiator(options, serverName, transportSecurity);
+            byte[] sent = [];
+            var response = await connection.SendAsync(
+                new Request(negotiator.Request) { Sent = message => sent = message }, cancellationToken)
+                .ConfigureAwait(false);
+            negotiator.RequestSent(sent);
+            var info = negotiator.ResponseReceived(response.Raw);
+            connection.LargeMtu = info.SupportsLargeMtu;
+            connection.Compression = info.Compression;
+            return new SmbClient(connection, info, options, endpoint) { Peer = peer };
+        }
+        catch (Exception e)
+        {
+            connection.Close($"the negotiation failed: {e.Message}");
+            throw;
+        }
+    }
+
+    private sealed record Endpoint(IStreamConnector Connector, string Host, int Port);
+}
