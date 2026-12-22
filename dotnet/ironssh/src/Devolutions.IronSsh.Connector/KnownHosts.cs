@@ -83,6 +83,70 @@ public sealed class KnownHosts
     public static string FormatAuthorityLine(string patterns, HostKey authority) =>
         "@cert-authority " + FormatLine(patterns, authority);
 
+    /// <summary>
+    /// The text of a <c>known_hosts</c> file with this key for this host, once the user accepted it. It replaces the keys
+    /// of the same type that the host had; keys of other types, of other hosts and of authorities, revoked keys and
+    /// comments stay.
+    /// </summary>
+    /// <param name="text">The text of the file, which may be empty.</param>
+    /// <param name="name">The host, as <see cref="HostName"/> gives it.</param>
+    /// <param name="key">Its key; that of a certificate is listed without the certificate.</param>
+    /// <remarks>
+    /// A line that names the host by a pattern stays, and its key stays trusted: it is there for more than this host.
+    /// </remarks>
+    /// <exception cref="ArgumentException">The name cannot stand in the file.</exception>
+    public static string Remember(string text, string name, HostKey key)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        ArgumentException.ThrowIfNullOrEmpty(name);
+        ArgumentNullException.ThrowIfNull(key);
+        if (name.AsSpan().ContainsAny(",*?!|#@") || name.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
+        {
+            throw new ArgumentException("The name of the host has characters that a line cannot hold.", nameof(name));
+        }
+
+        var newLine = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        var lines = new List<string>();
+        var isListed = false;
+        foreach (var line in text.Split('\n').Select(line => line.TrimEnd('\r')))
+        {
+            var isKey = line.AsSpan().Trim() is not ([] or ['#', ..]);
+            if (!isKey || ParseLine(line.Trim(), null) is not { Marker: Marker.None } entry || entry.KeyType != key.KeyType.Name
+                || !entry.Matches(name))
+            {
+                lines.Add(line);
+            }
+            else if (entry.IsKey(key.PublicKeyBlob))
+            {
+                lines.Add(line);
+                isListed = true;
+            }
+            else if (!entry.IsHashed)
+            {
+                // The other names of the line keep their key.
+                var hosts = line.TrimStart();
+                var end = hosts.AsSpan().IndexOfAny(' ', '\t');
+                var others = hosts[..end].Split(',').Where(host => !host.Equals(name, StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (others.Any(host => !host.StartsWith('!')))
+                {
+                    lines.Add(string.Join(',', others) + hosts[end..]);
+                }
+            }
+        }
+
+        while (lines.Count != 0 && lines[^1].Length == 0)
+        {
+            lines.RemoveAt(lines.Count - 1);
+        }
+
+        if (!isListed)
+        {
+            lines.Add(FormatLine(name, key));
+        }
+
+        return string.Join(newLine, lines) + newLine;
+    }
+
     /// <summary>Adds the entries of another file.</summary>
     public void Add(KnownHosts other)
     {
@@ -284,6 +348,8 @@ public sealed class KnownHosts
         public Marker Marker => marker;
 
         public string KeyType => keyType;
+
+        public bool IsHashed => salt is not null;
 
         public bool IsWildcard { get; } = patterns.Contains("*");
 

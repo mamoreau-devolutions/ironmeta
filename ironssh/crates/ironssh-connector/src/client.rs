@@ -934,6 +934,10 @@ impl ClientConnector {
         let AuthState::Pending { method, .. } = self.auth else {
             return Err(ConnectorError::protocol("unexpected SSH_MSG_USERAUTH_FAILURE"));
         };
+        if self.pending_signature.is_some() {
+            // The request is not sent yet: there is nothing to refuse.
+            return Err(ConnectorError::protocol("unexpected SSH_MSG_USERAUTH_FAILURE"));
+        }
         match method {
             // Each key is a separate attempt: move on to the next one.
             Some(AuthMethodKind::PublicKey) => self.next_key += 1,
@@ -1097,7 +1101,7 @@ impl ClientConnector {
     }
 
     fn handle_auth_success(&mut self) -> ConnectorResult<()> {
-        if !matches!(self.auth, AuthState::Pending { .. }) {
+        if !matches!(self.auth, AuthState::Pending { .. }) || self.pending_signature.is_some() {
             return Err(ConnectorError::protocol("unexpected SSH_MSG_USERAUTH_SUCCESS"));
         }
         self.auth = AuthState::Done;
@@ -1206,6 +1210,10 @@ impl ClientConnector {
     /// the MIC of [`gssapi_mic_data`](Self::gssapi_mic_data) once the context is complete (`None` while it
     /// needs another server token).
     pub fn gssapi_step(&mut self, token: Vec<u8>, mic: Option<Vec<u8>>) -> ConnectorResult<()> {
+        if self.gssapi.is_none() {
+            // The server ended the method in the meantime.
+            return Ok(());
+        }
         if self.gssapi != Some(GssapiPhase::AwaitApplication) {
             return Err(ConnectorError::InvalidState {
                 reason: "no GSS-API step was requested",
@@ -1228,6 +1236,10 @@ impl ClientConnector {
 
     /// Abandons `gssapi-with-mic` after the application's context failed, and moves on to the next method.
     pub fn gssapi_failed(&mut self) -> ConnectorResult<()> {
+        if self.gssapi.is_none() {
+            // The server ended the method in the meantime, and another one was tried.
+            return Ok(());
+        }
         if self.gssapi != Some(GssapiPhase::AwaitApplication) {
             return Err(ConnectorError::InvalidState {
                 reason: "no GSS-API step was requested",

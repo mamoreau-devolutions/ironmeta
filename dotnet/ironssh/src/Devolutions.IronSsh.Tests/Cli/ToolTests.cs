@@ -277,6 +277,49 @@ public sealed class ToolTests : IDisposable
         Assert.Equal("b\n", (await SucceedAsync(Accepted("-F", config, "exec", "box", "echo", "b"))).Text);
     }
 
+    /// <summary>A key is remembered in the file that the configuration reads, or it would be asked about each time.</summary>
+    [Fact]
+    public async Task TheKnownHostsOfTheConfiguration()
+    {
+        var known = Path.Combine(_directory.FullName, "configured");
+        var config = Path.Combine(_directory.FullName, "config");
+        string[] args = ["-F", config, "exec", "box", "echo"];
+        async Task ConfigureAsync(string files) => await File.WriteAllTextAsync(
+            config, $"Host box\n  HostName 127.0.0.1\n  Port {_server.Port}\n  User user\n  UserKnownHostsFile {files}\n");
+
+        await ConfigureAsync($"\"{known}\" \"{known}2\"");
+        Assert.Equal(0, await new Run { Terminal = new FakeTerminal(["yes"]) }.StartAsync(args));
+        Assert.Single(await File.ReadAllLinesAsync(known));
+        Assert.Equal(0, await new Run().StartAsync(args));
+        Assert.False(File.Exists(known + "2"));
+
+        // `none` keeps nothing: neither a file of that name nor the default one.
+        await ConfigureAsync("none");
+        var terminal = new FakeTerminal(["yes"]);
+        Assert.Equal(0, await new Run { Terminal = terminal }.StartAsync(args));
+        Assert.DoesNotContain("remember", Assert.Single(terminal.Prompts));
+        Assert.False(File.Exists("none"));
+    }
+
+    /// <summary>A download that fails here leaves nothing that would stop the next one.</summary>
+    [Fact]
+    public async Task ADownloadThatCannotBeKept()
+    {
+        _files.AddFile("/f", "text"u8);
+        var local = Path.Combine(_directory.FullName, "target");
+        Directory.CreateDirectory(Path.Combine(local, "f"));
+        Assert.Equal(255, await new Run().StartAsync(Accepted("sftp", Host, "get", "/f", local)));
+        Assert.Empty(Directory.GetFiles(local));
+        Directory.Delete(Path.Combine(local, "f"));
+        await SucceedAsync(Accepted("sftp", Host, "get", "/f", local));
+        Assert.Equal("text", await File.ReadAllTextAsync(Path.Combine(local, "f")));
+
+        // The file of another download that still runs is not ours to delete.
+        await File.WriteAllTextAsync(Path.Combine(local, "f.partial"), "other");
+        Assert.Equal(255, await new Run().StartAsync(Accepted("sftp", Host, "get", "/f", local)));
+        Assert.Equal("other", await File.ReadAllTextAsync(Path.Combine(local, "f.partial")));
+    }
+
     // ---- The proxy ----
 
     [Fact]

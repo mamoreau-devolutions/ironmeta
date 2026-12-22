@@ -134,4 +134,39 @@ public class HuntTests
         {
         }
     }
+
+    /// <summary>
+    /// A subsystem that answers as much as it reads fills both directions: the server must go on taking its output while the
+    /// input waits, for this channel and for the others.
+    /// </summary>
+    [Fact]
+    public async Task ASubsystemThatEchoes()
+    {
+        await using var client = await SshClient.ConnectAsync(
+            ClientFixture.Serve(subsystems: (name, stream) =>
+            {
+                _ = Task.Run(async () =>
+                {
+                    await using (stream)
+                    {
+                        await stream.CopyToAsync(stream, 1024);
+                    }
+                });
+                return true;
+            }),
+            ClientFixture.Options());
+        using var channel = await client.StartSubsystemAsync("echo");
+        var data = new byte[5_000_000];
+        Random.Shared.NextBytes(data);
+        var writing = Task.Run(async () =>
+        {
+            await channel.StandardInput.WriteAsync(data);
+            channel.EndInput();
+        });
+        using var copy = new MemoryStream();
+        await channel.StandardOutput.CopyToAsync(copy).WaitAsync(TimeSpan.FromSeconds(30));
+        await writing.WaitAsync(ClientFixture.Limit);
+        Assert.Equal(data, copy.ToArray());
+        Assert.Equal(0u, (await channel.WaitForExitAsync().WaitAsync(ClientFixture.Limit)).Status);
+    }
 }

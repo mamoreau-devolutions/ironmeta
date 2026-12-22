@@ -77,7 +77,7 @@ internal sealed partial class Tool
                 }
                 : null,
             HostKeyCallback = config.HostKeyPolicy is HostKeyPolicy.Ask
-                ? (question, _) => new(ConfirmHostKeyAsync(args, question))
+                ? (question, _) => new(ConfirmHostKeyAsync(GetKnownHostsFiles(args, host).FirstOrDefault(), question))
                 : null,
 
             // Without a terminal, only the password of the environment counts.
@@ -148,10 +148,8 @@ internal sealed partial class Tool
         }
 
         var known = KnownHosts.Parse("");
-        foreach (var file in args.KnownHostsFile is { } chosen ? [chosen]
-            : host.UserKnownHostsFiles.Count != 0 ? host.UserKnownHostsFiles : [DefaultKnownHosts])
+        foreach (var path in GetKnownHostsFiles(args, host))
         {
-            var path = SshConfigFile.ExpandHome(file);
             if (File.Exists(path))
             {
                 known.Add(KnownHosts.Parse(File.ReadAllText(path), NativeAlgorithms.Default));
@@ -165,7 +163,18 @@ internal sealed partial class Tool
 
     private const string DefaultKnownHosts = "~/.ssh/known_hosts";
 
-    private async Task<bool> ConfirmHostKeyAsync(Arguments args, HostKeyQuestion question)
+    /// <summary>The files to read the known hosts from. A new one goes to the first.</summary>
+    private static List<string> GetKnownHostsFiles(Arguments args, HostConfig host)
+    {
+        IReadOnlyList<string> files = args.KnownHostsFile is { } chosen ? [chosen]
+            : host.UserKnownHostsFiles.Count == 0 ? [DefaultKnownHosts]
+            : [.. host.UserKnownHostsFiles.Where(file => !file.Equals("none", StringComparison.OrdinalIgnoreCase))];
+        return [.. files.Select(SshConfigFile.ExpandHome)];
+    }
+
+    /// <param name="path">Where to remember the key; null for nowhere.</param>
+    /// <param name="question">The key.</param>
+    private async Task<bool> ConfirmHostKeyAsync(string? path, HostKeyQuestion question)
     {
         // A key that changed may be an attack: it takes an edit of the file to accept it.
         if (question.Status != KnownHostStatus.Unknown)
@@ -174,12 +183,16 @@ internal sealed partial class Tool
         }
 
         await ReportAsync($"The host key of {KnownHosts.HostName(question.Host, question.Port)} is not known: {Describe(question.Key)}");
-        if (Terminal!.Ask("Connect, and remember it? (yes/no) ", echo: true)?.Trim().ToLowerInvariant() is not "yes")
+        if (Terminal!.Ask(path is null ? "Connect? (yes/no) " : "Connect, and remember it? (yes/no) ", echo: true)?.Trim().ToLowerInvariant() is not "yes")
         {
             return false;
         }
 
-        var path = SshConfigFile.ExpandHome(args.KnownHostsFile ?? DefaultKnownHosts);
+        if (path is null)
+        {
+            return true;
+        }
+
         if (Path.GetDirectoryName(path) is { Length: > 0 } directory)
         {
             Directory.CreateDirectory(directory);

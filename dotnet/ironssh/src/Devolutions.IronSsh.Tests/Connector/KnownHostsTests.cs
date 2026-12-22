@@ -221,4 +221,62 @@ public class KnownHostsTests
             w.WriteSshBytes(Enumerable.Repeat(value, 32).ToArray());
         }),
         Algorithms);
+
+    /// <summary>What a program keeps once the user accepted a key, first with a new host, then with a changed key.</summary>
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public void RememberedKeys(string newLine)
+    {
+        var (first, second) = (UserKey.Generate(NativeAlgorithms.Ed25519), UserKey.Generate(NativeAlgorithms.Ed25519));
+        var other = UserKey.Generate(KeyType.EcdsaNistP256);
+        HostKey Public(UserKey key) => HostKey.Parse(key.PublicKeyBlob, NativeAlgorithms.Default);
+        KnownHostStatus Check(string text, string name, UserKey key) =>
+            KnownHosts.Parse(text, NativeAlgorithms.Default).Check(name, Public(key));
+
+        const string Name = "[server.example]:2222";
+        var text = Remember("", Name, Public(first));
+        Assert.Equal(FormatLine(Name, Public(first)) + "\n", text);
+        Assert.Equal(text, Remember(text, Name, Public(first)));
+
+        // Hashed as ssh-keygen -H does, for "hashed.example".
+        var salt = Convert.ToBase64String(new byte[20]);
+#pragma warning disable CA5350 // The format of the file.
+        var hash = Convert.ToBase64String(HMACSHA1.HashData(new byte[20], "hashed.example"u8));
+#pragma warning restore CA5350
+        text = string.Join(newLine,
+            "# comment",
+            FormatLine($"Server.example,{Name},alias.example", Public(first)) + " a comment",
+            FormatLine(Name, Public(other)),
+            FormatLine("*.wild.example,!no.wild.example", Public(first)),
+            "@revoked " + FormatLine("*", Public(other)),
+            FormatLine($"|1|{salt}|{hash}", Public(first)),
+            "not a line",
+            "",
+            "");
+        var changed = Remember(text, Name, Public(second));
+        Assert.Equal(
+            text[..^newLine.Length].Replace($"Server.example,{Name},alias", "Server.example,alias", StringComparison.Ordinal)
+                + FormatLine(Name, Public(second)) + newLine,
+            changed);
+        Assert.Equal(Trusted, Check(changed, Name, second));
+        Assert.Equal(Changed, Check(changed, Name, first));
+        Assert.Equal(Trusted, Check(changed, "server.example", first));
+        Assert.Equal(Trusted, Check(changed, "alias.example", first));
+
+        changed = Remember(changed, "hashed.example", Public(second));
+        Assert.DoesNotContain("|1|", changed);
+        Assert.Equal((Trusted, Changed), (Check(changed, "hashed.example", second), Check(changed, "hashed.example", first)));
+        changed = Remember(changed, "a.wild.example", Public(second));
+        Assert.Equal((Trusted, Trusted), (Check(changed, "a.wild.example", second), Check(changed, "b.wild.example", first)));
+    }
+
+    [Theory]
+    [InlineData("a b")]
+    [InlineData("a,b")]
+    [InlineData("*")]
+    [InlineData("a\n@cert-authority")]
+    [InlineData("")]
+    public void NamesThatALineCannotHold(string name) => Assert.ThrowsAny<ArgumentException>(
+        () => Remember("", name, HostKey.Parse(Convert.FromBase64String(PlainKey), NativeAlgorithms.Default)));
 }

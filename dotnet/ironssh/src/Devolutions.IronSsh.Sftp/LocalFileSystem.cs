@@ -224,6 +224,14 @@ public sealed class LocalFileSystem : SftpFileSystem
             return;
         }
 
+        // Directory.Move refuses this too, but only once the target below is gone.
+        if (IsRealDirectory(sourceInfo) && target.StartsWith(
+            source + Path.DirectorySeparatorChar,
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+        {
+            throw new SftpException(SftpStatus.Failure);
+        }
+
         // Directory.Move replaces nothing: the target goes first, so this is not atomic. Names that differ only by
         // their case may be one directory, which must not be deleted.
         if (targetInfo is not null && !source.Equals(target, StringComparison.OrdinalIgnoreCase))

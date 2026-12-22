@@ -397,14 +397,14 @@ public class SftpClientTests
             SftpRequest.Readdir => new SftpResponse.Name(name is null ? [] : [new SftpName(name, "", SftpAttributes.None)]),
             _ => Ok,
         });
-        await using (var client = await SftpClient.ConnectAsync(stream))
-        {
-            var error = await Assert.ThrowsAsync<SshException>(
-                () => client.ListDirectoryAsync("/").WaitAsync(ClientFixture.Limit));
-            Assert.Null(error.SftpStatus);
-        }
+        await using var client = await SftpClient.ConnectAsync(stream);
+        var error = await Assert.ThrowsAsync<SshException>(
+            () => client.ListDirectoryAsync("/").WaitAsync(ClientFixture.Limit));
+        Assert.Null(error.SftpStatus);
 
-        Assert.IsType<SftpRequest.Close>(requests.GetConsumingEnumerable().Last());
+        // The end of the connection may overtake what nobody waits for.
+        using var limit = new CancellationTokenSource(ClientFixture.Limit);
+        Assert.Contains(requests.GetConsumingEnumerable(limit.Token), request => request is SftpRequest.Close);
     }
 
     /// <summary>Rust, round 5: the handle of an opening given up stayed open on the server.</summary>

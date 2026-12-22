@@ -776,6 +776,55 @@ fn failed_gssapi_context_falls_back_to_password() {
     assert_eq!(events, [Event::Authenticated]);
 }
 
+/// The server may end the method while the application still works on its step: the login goes on with the next
+/// method, and the answer that comes too late is dropped.
+#[test]
+fn a_gssapi_step_after_the_end_of_the_method() {
+    let config = config(vec![AuthMethodKind::GssapiWithMic, AuthMethodKind::Password], PASSWORD);
+    for fails in [false, true] {
+        let mut server = MockServer::new();
+        let mut client = ClientConnector::new(config.clone()).unwrap();
+        pump(&mut client, &mut server).unwrap();
+        server.gssapi = false;
+        server.send(&Message::UserauthFailure(UserauthFailure {
+            authentications_that_can_continue: NameList::from(["password"]),
+            partial_success: false,
+        }));
+        client.receive(&std::mem::take(&mut server.output)).unwrap();
+        if fails {
+            client.gssapi_failed().unwrap();
+        } else {
+            client.gssapi_step(b"late".to_vec(), None).unwrap();
+        }
+        let events = pump(&mut client, &mut server).unwrap();
+        assert_eq!(events, [Event::Authenticated]);
+    }
+}
+
+/// A request that waits for its signature is not sent: the server cannot answer it.
+#[test]
+fn an_answer_before_the_signature() {
+    use ironssh_connector::UserKey;
+    use picky::ssh::SshPrivateKey;
+
+    let key = UserKey::from_picky(SshPrivateKey::generate_ed25519(None, None).unwrap()).unwrap();
+    let mut config = config(vec![AuthMethodKind::PublicKey], PASSWORD);
+    config.credentials.external_keys = vec![key.public_key_blob().to_vec()];
+    for message in [
+        Message::UserauthSuccess,
+        Message::UserauthFailure(UserauthFailure {
+            authentications_that_can_continue: NameList::from(["publickey"]),
+            partial_success: false,
+        }),
+    ] {
+        let mut server = MockServer::new();
+        let mut client = ClientConnector::new(config.clone()).unwrap();
+        pump(&mut client, &mut server).unwrap();
+        server.send(&message);
+        assert!(client.receive(&std::mem::take(&mut server.output)).is_err());
+    }
+}
+
 #[test]
 fn wrong_mic_fails_over_to_password() {
     let mut server = MockServer::new();

@@ -68,10 +68,15 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
         public bool IsRunning { get; set; }
     }
 
+    /// <param name="Stream">This side of its connection.</param>
+    /// <param name="Input">What it is yet to read.</param>
+    /// <param name="Writing">Ends once it was given all its input.</param>
+    private sealed record Subsystem(DuplexStream Stream, ChannelWriter<ReadOnlyMemory<byte>> Input, Task Writing);
+
     private sealed class Session(
         ServerConfig config, Func<string, Stream, bool>? subsystems, Func<ISecurityContext>? kerberos) : IDisposable
     {
-        private readonly ServerConnector _server = new(config);
+        private readonly ServerConnector _server = new(config with { AutoWindowAdjust = false });
         private readonly GssapiAcceptor _gssapi = new(kerberos);
         private readonly HashSet<ChannelId> _cats = [];
         private readonly Dictionary<ChannelId, Shell> _shells = [];
@@ -82,7 +87,7 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
         /// <summary>The channels to a display, with their session.</summary>
         private readonly Dictionary<ChannelId, ChannelId> _displays = [];
         private readonly Dictionary<ChannelId, X11Cookie> _cookies = [];
-        private readonly Dictionary<ChannelId, DuplexStream> _subsystems = [];
+        private readonly Dictionary<ChannelId, Subsystem> _subsystems = [];
 
         /// <summary>What to do next, in order: with what was read, or with the output of a subsystem.</summary>
         private readonly Channel<Action> _work = Channel.CreateBounded<Action>(1);
@@ -143,7 +148,7 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
             _gssapi.Dispose();
             foreach (var subsystem in _subsystems.Values)
             {
-                subsystem.Dispose();
+                subsystem.Stream.Dispose();
             }
         }
 
@@ -183,25 +188,40 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
                     _gssapi.Verify(_server, mic);
                     break;
                 case ServerEvent.ChannelData data when _subsystems.TryGetValue(data.Channel, out var subsystem):
-                    try
-                    {
-                        await subsystem.WriteAsync(data.Data, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (Exception e) when (e is IOException or ObjectDisposedException)
-                    {
-                        // A subsystem that ended loses the data, as a dead process would.
-                    }
-
+                    subsystem.Input.TryWrite(data.Data);
                     break;
                 case ServerEvent.ChannelEof eof when _subsystems.TryGetValue(eof.Channel, out var subsystem):
-                    subsystem.EndWriting();
+                    subsystem.Input.TryComplete();
                     break;
                 case ServerEvent.ChannelClosed closed when _subsystems.Remove(closed.Channel, out var subsystem):
-                    await subsystem.DisposeAsync().ConfigureAwait(false);
+                    subsystem.Input.TryComplete();
+                    _ = subsystem.Writing.ContinueWith(
+                        _ => subsystem.Stream.Dispose(),
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
                     break;
                 default:
                     Handle(received);
+                    if (received is ServerEvent.ChannelData { Channel: var channel, Data.Length: var length })
+                    {
+                        Consume(channel, length);
+                    }
+                    else if (received is ServerEvent.ChannelExtendedData extended)
+                    {
+                        Consume(extended.Channel, extended.Data.Length);
+                    }
+
                     break;
+            }
+        }
+
+        /// <summary>Lets the client send as much again, unless the configuration leaves that out.</summary>
+        private void Consume(ChannelId channel, int count)
+        {
+            if (config.AutoWindowAdjust)
+            {
+                _server.Consume(channel, count);
             }
         }
 
@@ -405,7 +425,10 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
                 return false;
             }
 
-            _subsystems.Add(channel, ours);
+            // No longer than the window of the channel, which opens again only once the subsystem took the data.
+            var input = Channel.CreateUnbounded<ReadOnlyMemory<byte>>();
+            _subsystems.Add(channel, new Subsystem(
+                ours, input.Writer, Task.Run(() => WriteInputAsync(channel, ours, input.Reader))));
             _ = Task.Run(async () =>
             {
                 try
@@ -428,6 +451,40 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
                 }
             });
             return true;
+        }
+
+        /// <summary>
+        /// Gives a subsystem its input, apart from the session: that one must go on taking the output, for which the subsystem
+        /// may wait before it reads.
+        /// </summary>
+        private async Task WriteInputAsync(ChannelId channel, DuplexStream stream, ChannelReader<ReadOnlyMemory<byte>> input)
+        {
+            var isOpen = true;
+            try
+            {
+                await foreach (var data in input.ReadAllAsync(_stopping).ConfigureAwait(false))
+                {
+                    try
+                    {
+                        if (isOpen)
+                        {
+                            await stream.WriteAsync(data, _stopping).ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception e) when (e is IOException or ObjectDisposedException)
+                    {
+                        // A subsystem that ended loses the data, as a dead process would.
+                        isOpen = false;
+                    }
+
+                    await _work.Writer.WriteAsync(() => Consume(channel, data.Length), _stopping).ConfigureAwait(false);
+                }
+
+                stream.EndWriting();
+            }
+            catch (Exception e) when (e is OperationCanceledException or ChannelClosedException)
+            {
+            }
         }
 
         private void HandleOutput(ChannelId channel, ReadOnlySpan<byte> data)

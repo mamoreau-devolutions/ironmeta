@@ -338,17 +338,17 @@ internal sealed partial class Tool
         }
 
         var partial = local + ".partial";
+        await using var file = new FileStream(partial, FileMode.CreateNew, FileAccess.Write);
         try
         {
-            await using (var file = new FileStream(partial, FileMode.CreateNew, FileAccess.Write))
-            {
-                await sftp.DownloadAsync(remote, file, null, cancellationToken);
-            }
-
+            await sftp.DownloadAsync(remote, file, null, cancellationToken);
+            await file.DisposeAsync();
             File.Move(partial, local, overwrite: true);
         }
-        catch (Exception e) when (e is SshException or OperationCanceledException)
+        catch
         {
+            // Whatever the reason, or the file would stop the next download.
+            await file.DisposeAsync();
             File.Delete(partial);
             throw;
         }

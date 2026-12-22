@@ -234,6 +234,63 @@ impl KnownHosts {
         format!("{name} {} {}", key.key_type(), BASE64.encode(key.public_key_blob()))
     }
 
+    /// The text of a `known_hosts` file with `key` for `name` (as [`host_name`] gives it), once the user accepted
+    /// it. It replaces the keys of the same type that the host had; keys of other types, of other hosts and of
+    /// authorities, revoked keys and comments stay. `None` if `name` cannot stand in the file.
+    ///
+    /// A line that names the host by a pattern stays, and its key stays trusted: it is there for more than this
+    /// host.
+    pub fn remember(text: &str, name: &str, key: &HostKey) -> Option<String> {
+        let unusable = |c: char| ",*?!|#@".contains(c) || c.is_whitespace() || c.is_control();
+        if name.is_empty() || name.contains(unusable) {
+            return None;
+        }
+        let new_line = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let key_blob = key.public_key_blob();
+        let mut lines = Vec::new();
+        let mut listed = false;
+        for line in text.split('\n').map(|line| line.trim_end_matches('\r')) {
+            let trimmed = line.trim();
+            let entry = (!trimmed.is_empty() && !trimmed.starts_with('#'))
+                .then(|| parse_line(trimmed))
+                .flatten()
+                .filter(|entry| {
+                    entry.marker == Marker::None && entry.key_type == key.key_type() && entry.hosts.matches(name)
+                });
+            match entry {
+                None => lines.push(line.to_owned()),
+                Some(entry) if entry.blob == key_blob => {
+                    lines.push(line.to_owned());
+                    listed = true;
+                }
+                Some(Entry {
+                    hosts: Hosts::Patterns(_),
+                    ..
+                }) => {
+                    // The other names of the line keep their key.
+                    let (hosts, rest) = trimmed.split_at(trimmed.find(char::is_whitespace).unwrap_or(trimmed.len()));
+                    let others: Vec<&str> = hosts
+                        .split(',')
+                        .filter(|host| !host.eq_ignore_ascii_case(name))
+                        .collect();
+                    if others.iter().any(|host| !host.starts_with('!')) {
+                        lines.push(format!("{}{rest}", others.join(",")));
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        if !listed {
+            lines.push(Self::line(name, key));
+        }
+        // For the end of the last line.
+        lines.push(String::new());
+        Some(lines.join(new_line))
+    }
+
     /// A `@cert-authority` line trusting the CA key `ca` for the hosts `patterns` (comma-separated).
     pub fn cert_authority_line(patterns: &str, ca: &HostKey) -> String {
         format!(
@@ -544,5 +601,48 @@ mod tests {
             known.check_at(&name, &key(HOST_CERT_CA), IN_2023),
             KnownHostStatus::Trusted
         );
+    }
+
+    #[test]
+    fn remembered_keys() {
+        const NAME: &str = "[server.example]:2222";
+        let (first, second) = (ed25519(1), ed25519(2));
+        let check = |text: &str, name: &str, key: &HostKey| KnownHosts::parse(text).0.check(name, key);
+        let text = KnownHosts::remember("", NAME, &first).unwrap();
+        assert_eq!(text, format!("{}\n", KnownHosts::line(NAME, &first)));
+        assert_eq!(KnownHosts::remember(&text, NAME, &first).unwrap(), text);
+
+        for new_line in ["\n", "\r\n"] {
+            let text = [
+                "# comment".to_owned(),
+                format!(
+                    "{} a comment",
+                    KnownHosts::line(&format!("Server.example,{NAME},alias.example"), &first)
+                ),
+                KnownHosts::line("*.wild.example,!no.wild.example", &first),
+                format!("@revoked {}", KnownHosts::line("*", &ed25519(3))),
+                KnownHosts::line(&hashed("hashed.example", b"salt"), &first),
+                "not a line".to_owned(),
+                String::new(),
+                String::new(),
+            ]
+            .join(new_line);
+            let changed = KnownHosts::remember(&text, NAME, &second).unwrap();
+            let kept = text.strip_suffix(new_line).unwrap().replace(&format!(",{NAME}"), "");
+            assert_eq!(changed, format!("{kept}{}{new_line}", KnownHosts::line(NAME, &second)));
+            assert_eq!(check(&changed, NAME, &second), KnownHostStatus::Trusted);
+            assert_eq!(check(&changed, NAME, &first), KnownHostStatus::Changed);
+            assert_eq!(check(&changed, "alias.example", &first), KnownHostStatus::Trusted);
+
+            let changed = KnownHosts::remember(&changed, "hashed.example", &second).unwrap();
+            assert!(!changed.contains("|1|"));
+            assert_eq!(check(&changed, "hashed.example", &first), KnownHostStatus::Changed);
+            let changed = KnownHosts::remember(&changed, "a.wild.example", &second).unwrap();
+            assert_eq!(check(&changed, "a.wild.example", &second), KnownHostStatus::Trusted);
+            assert_eq!(check(&changed, "b.wild.example", &first), KnownHostStatus::Trusted);
+        }
+        for name in ["", "a b", "a,b", "*", "a\n@cert-authority"] {
+            assert_eq!(KnownHosts::remember("", name, &first), None, "{name:?}");
+        }
     }
 }

@@ -29,6 +29,15 @@ using var channel = await client.StartAsync("tar x"); // StandardInput, Standard
 await using var sftp = await client.OpenSftpAsync();
 ```
 
+PowerShell remoting runs over the subsystem's channel, as one stream; [ironposh](../ironposh/README.md) takes it as is:
+
+```csharp
+var channel = await client.StartSubsystemAsync("powershell");
+await using var pool = await RunspacePool.OpenAsync(new OutOfProcessTransport(channel.AsStream()));
+```
+
+`KnownHosts.Remember` gives the text of a `known_hosts` file with a key that the user accepted, in place of an older one.
+
 PowerShell can load it by path, from a folder that `dotnet publish -r <rid>` filled for `Devolutions.IronSsh` and
 `Devolutions.IronSsh.Native`. It sees only the types of the assemblies that `Add-Type` names:
 

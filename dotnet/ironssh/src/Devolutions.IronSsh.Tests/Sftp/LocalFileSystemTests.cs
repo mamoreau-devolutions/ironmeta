@@ -103,6 +103,9 @@ public sealed class LocalFileSystemTests : IDisposable
         Fails(SftpStatus.Failure, () => _files.Rename("/a", "/full/f", true));
         Fails(SftpStatus.Failure, () => _files.Rename("/full/f", "/a", true));
         Fails(SftpStatus.Failure, () => _files.Rename("/full", "/full/below", true));
+        _files.CreateDirectory("/a/inside", SftpAttributes.None);
+        Fails(SftpStatus.Failure, () => _files.Rename("/a", "/a/inside", true));
+        _files.RemoveDirectory("/a/inside");
         Fails(SftpStatus.Failure, () => _files.Rename("/", "/a/root", true));
         Fails(SftpStatus.Failure, () => _files.Rename("/a", "/", true));
         Fails(SftpStatus.NoSuchFile, () => _files.Rename("/none", "/a", true));
