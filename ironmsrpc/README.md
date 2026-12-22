@@ -109,6 +109,11 @@ one. They pass without doing anything unless configured:
   it keeps one object resolver connection for activations and `ResolveOxid2` (the tokio client's pinger has its
   own; the async client pings on it too) and one connection per exporter (OXID) while one of its objects lives,
   adding presentation contexts with alter_context.
+- TLS key exchange is post-quantum when the server allows it: `TlsProxyConnector` and the KDC proxy client offer
+  TLS 1.3 with `X25519MLKEM768` first, then classical groups. A caller that brings its own TLS (a `ProxyConnector`,
+  or streams for `HttpTransport::through_proxy` or ironmsrpc-async) gets what its stack offers: use one that offers
+  `X25519MLKEM768`, as rustls 0.23.48 or later with aws-lc-rs does by default. Over plain TCP and named pipes, RPC
+  makes no key exchange of its own.
 - RPC over HTTP ([MS-RPCH]): channels are recycled only through a proxy reached with
   `HttpTransport::connect_proxy` (a virtual connection opened on two given streams, or direct to the server,
   ends when its IN channel's content length is used up or its OUT channel is recycled). `TlsProxyConnector`

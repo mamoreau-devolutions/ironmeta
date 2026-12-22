@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials, SecurityProvider, SspiProvider};
 use ironmsrpc_core::Uuid;
@@ -36,6 +36,10 @@ impl Service for Echo {
 /// A certificate for 127.0.0.1, signed by a CA: the CA and the certificate (DER), and the proxy's TLS
 /// configuration.
 fn test_pki() -> (Vec<u8>, Vec<u8>, Arc<rustls::ServerConfig>) {
+    test_pki_with(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+fn test_pki_with(provider: rustls::crypto::CryptoProvider) -> (Vec<u8>, Vec<u8>, Arc<rustls::ServerConfig>) {
     use picky::hash::HashAlgorithm;
     use picky::key::{EcCurve, PrivateKey};
     use picky::signature::SignatureAlgorithm;
@@ -67,8 +71,7 @@ fn test_pki() -> (Vec<u8>, Vec<u8>, Arc<rustls::ServerConfig>) {
         .build()
         .unwrap();
     let leaf = leaf.to_der().unwrap();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ServerConfig::builder_with_provider(provider)
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -80,8 +83,37 @@ fn test_pki() -> (Vec<u8>, Vec<u8>, Arc<rustls::ServerConfig>) {
     (ca.to_der().unwrap(), leaf, Arc::new(config))
 }
 
+/// The TLS version and key exchange group of each handshake a server finished.
+type Handshakes = Arc<Mutex<Vec<(rustls::ProtocolVersion, rustls::NamedGroup)>>>;
+
+fn record(handshakes: &Handshakes, tls: &rustls::ServerConnection) {
+    let version = tls.protocol_version().unwrap();
+    let group = tls.negotiated_key_exchange_group().unwrap().name();
+    handshakes.lock().unwrap().push((version, group));
+}
+
+/// A provider without post-quantum groups, as servers that predate them.
+fn classical() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+    rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx_group::SECP256R1],
+        ..default_provider()
+    }
+}
+
 /// An RPC proxy on a TLS endpoint, with the server behind it.
 async fn spawn_https_proxy(tls: Arc<rustls::ServerConfig>, policy: ChannelBinding, certificate: &[u8]) -> SocketAddr {
+    spawn_recording_https_proxy(tls, policy, certificate, Handshakes::default()).await
+}
+
+/// [`spawn_https_proxy`] that records its TLS handshakes.
+async fn spawn_recording_https_proxy(
+    tls: Arc<rustls::ServerConfig>,
+    policy: ChannelBinding,
+    certificate: &[u8],
+    handshakes: Handshakes,
+) -> SocketAddr {
     let authenticator = Arc::new(SspiAuthenticator::new(
         "TESTSERVER",
         vec![User::new("alice", "EXAMPLE", "Passw0rd!")],
@@ -96,10 +128,12 @@ async fn spawn_https_proxy(tls: Arc<rustls::ServerConfig>, policy: ChannelBindin
                 continue;
             };
             let (tls, channels, server) = (Arc::clone(&tls), channels.clone(), server.clone());
+            let handshakes = Arc::clone(&handshakes);
             tokio::spawn(async move {
                 let Ok(stream) = tokio_rustls::TlsAcceptor::from(tls).accept(tcp).await else {
                     return;
                 };
+                record(&handshakes, stream.get_ref().1);
                 if let Ok(Some(connection)) = channels.offer(stream).await {
                     let _ = server.serve(connection.transport).await;
                 }
@@ -156,6 +190,35 @@ async fn call(address: SocketAddr, ca: &[u8], auth: ProxyAuth) -> Result<Vec<u8>
     let answer = rpc.call(&ECHO, 0, None, b"!").await?;
     let _ = rpc.close().await;
     Ok(answer)
+}
+
+/// `TlsProxyConnector`'s key exchange is post-quantum on both channels when the proxy knows `X25519MLKEM768`,
+/// classical otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn https_key_exchange_is_post_quantum_when_available() {
+    for (provider, group) in [
+        (
+            rustls::crypto::aws_lc_rs::default_provider(),
+            rustls::NamedGroup::X25519MLKEM768,
+        ),
+        (classical(), rustls::NamedGroup::secp256r1),
+    ] {
+        let (ca, certificate, tls) = test_pki_with(provider);
+        let handshakes = Handshakes::default();
+        let address =
+            spawn_recording_https_proxy(tls, ChannelBinding::Required, &certificate, Arc::clone(&handshakes)).await;
+        let auth = proxy_auth(AuthPackage::Ntlm, Client::Bound, &certificate);
+        call(address, &ca, auth).await.expect("RPC over HTTPS");
+        let handshakes = handshakes.lock().unwrap();
+        // The IN and OUT channels.
+        assert!(handshakes.len() >= 2, "{handshakes:?}");
+        assert!(
+            handshakes
+                .iter()
+                .all(|h| *h == (rustls::ProtocolVersion::TLSv1_3, group)),
+            "{handshakes:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

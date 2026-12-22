@@ -11,8 +11,8 @@
 #![cfg(feature = "kdc-proxy")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ironmsrpc_connector::sspi::network_client::NetworkClient as _;
 use ironmsrpc_connector::sspi::{NetworkProtocol, NetworkRequest};
@@ -85,9 +85,37 @@ enum Kdc {
     Fixed(Vec<u8>),
 }
 
+/// The TLS version and key exchange group of each handshake a server finished.
+type Handshakes = Arc<Mutex<Vec<(rustls::ProtocolVersion, rustls::NamedGroup)>>>;
+
+fn record(handshakes: &Handshakes, tls: &rustls::ServerConnection) {
+    let version = tls.protocol_version().unwrap();
+    let group = tls.negotiated_key_exchange_group().unwrap().name();
+    handshakes.lock().unwrap().push((version, group));
+}
+
+/// A provider without post-quantum groups, as servers that predate them.
+fn classical() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+    rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx_group::SECP256R1],
+        ..default_provider()
+    }
+}
+
 /// An MS-KKDCP proxy on 127.0.0.1, over TLS when given a server configuration. Returns its port and the number
 /// of messages it forwarded.
 async fn start_proxy(kdc: Kdc, tls: Option<Arc<rustls::ServerConfig>>) -> (u16, Arc<AtomicUsize>) {
+    start_recording_proxy(kdc, tls, Handshakes::default()).await
+}
+
+/// [`start_proxy`] that records its TLS handshakes.
+async fn start_recording_proxy(
+    kdc: Kdc,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    handshakes: Handshakes,
+) -> (u16, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let forwarded = Arc::new(AtomicUsize::new(0));
@@ -96,12 +124,14 @@ async fn start_proxy(kdc: Kdc, tls: Option<Arc<rustls::ServerConfig>>) -> (u16, 
         loop {
             let Ok((tcp, _)) = listener.accept().await else { return };
             let (kdc, count, tls) = (kdc.clone(), Arc::clone(&count), tls.clone());
+            let handshakes = Arc::clone(&handshakes);
             tokio::spawn(async move {
                 match tls {
                     Some(config) => {
                         let Ok(mut stream) = tokio_rustls::TlsAcceptor::from(config).accept(tcp).await else {
                             return;
                         };
+                        record(&handshakes, stream.get_ref().1);
                         serve(&mut stream, &kdc, &count).await;
                     }
                     None => {
@@ -168,6 +198,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, kdc: &Kdc, cou
 
 /// A CA and a certificate for 127.0.0.1 it issued: the CA (DER) and the proxy's TLS configuration.
 fn test_pki() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+    test_pki_with(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+fn test_pki_with(provider: rustls::crypto::CryptoProvider) -> (Vec<u8>, Arc<rustls::ServerConfig>) {
     use picky::hash::HashAlgorithm;
     use picky::key::{EcCurve, PrivateKey};
     use picky::signature::SignatureAlgorithm;
@@ -197,8 +231,7 @@ fn test_pki() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
         .signature_hash_type(ecdsa)
         .build()
         .unwrap();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ServerConfig::builder_with_provider(provider)
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -251,6 +284,32 @@ async fn https_round_trip_and_untrusted_proxy() {
         .expect_err("untrusted proxy");
     assert!(error.to_string().contains("KDC proxy"), "{error}");
     assert_eq!(forwarded.load(Ordering::SeqCst), 1);
+}
+
+/// The key exchange with a KDC proxy is post-quantum when the proxy knows `X25519MLKEM768`, classical otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn https_key_exchange_is_post_quantum_when_available() {
+    for (provider, group) in [
+        (
+            rustls::crypto::aws_lc_rs::default_provider(),
+            rustls::NamedGroup::X25519MLKEM768,
+        ),
+        (classical(), rustls::NamedGroup::secp256r1),
+    ] {
+        let mut reply = 5u32.to_be_bytes().to_vec();
+        reply.extend_from_slice(b"world");
+        let (ca, tls) = test_pki_with(provider);
+        let handshakes = Handshakes::default();
+        let (port, _) = start_recording_proxy(Kdc::Fixed(reply.clone()), Some(tls), Arc::clone(&handshakes)).await;
+        let client = KdcNetworkClient::new(KdcProxyOptions::default().with_ca_certificate(ca));
+        let request = request(&format!("https://127.0.0.1:{port}/KdcProxy"));
+        let response = tokio::task::spawn_blocking(move || client.send(&request))
+            .await
+            .unwrap()
+            .expect("KDC proxy over HTTPS");
+        assert_eq!(unwrap_proxy_message(&response), reply);
+        assert_eq!(*handshakes.lock().unwrap(), [(rustls::ProtocolVersion::TLSv1_3, group)]);
+    }
 }
 
 /// A Kerberos bind and a call to the endpoint mapper, the KDC reached through the proxy.
