@@ -1416,6 +1416,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironmsrpc-even6"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-server",
+ "ironmsrpc-tokio",
+ "tokio",
+]
+
+[[package]]
 name = "ironmsrpc-lsa"
 version = "0.1.0"
 dependencies = [

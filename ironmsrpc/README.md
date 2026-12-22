@@ -16,7 +16,7 @@ HTTP v2 through an RPC proxy or straight to the server's `ncacn_http` endpoint, 
 background pinging). The interface crates, read-only except for service management, the registry, scheduled
 tasks, accounts, account rights and shares, are `svcctl` (`ironmsrpc-scmr`), `samr` (`ironmsrpc-samr`), `lsarpc`
 (`ironmsrpc-lsa`), `srvsvc` (`ironmsrpc-srvs`), `wkssvc` (`ironmsrpc-wkst`), `winreg` (`ironmsrpc-rrp`),
-Netlogon (`ironmsrpc-nrpc`), `eventlog` (`ironmsrpc-even`), the task scheduler (`ironmsrpc-tsch`), `drsuapi`
+Netlogon (`ironmsrpc-nrpc`), `eventlog` (`ironmsrpc-even`, and `ironmsrpc-even6` for the newer protocol), the task scheduler (`ironmsrpc-tsch`), `drsuapi`
 without replication (`ironmsrpc-drsr`), `dssetup` (`ironmsrpc-dssp`), terminal session enumeration
 (`ironmsrpc-tsts`), printers (`ironmsrpc-rprn`) and remote shutdown (`ironmsrpc-rsp`).
 
@@ -34,7 +34,7 @@ without replication (`ironmsrpc-drsr`), `dssetup` (`ironmsrpc-dssp`), terminal s
 ## Testing
 
 ```sh
-cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even -p ironmsrpc-tsch -p ironmsrpc-drsr -p ironmsrpc-dssp -p ironmsrpc-tsts -p ironmsrpc-rprn -p ironmsrpc-rsp
+cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even -p ironmsrpc-even6 -p ironmsrpc-tsch -p ironmsrpc-drsr -p ironmsrpc-dssp -p ironmsrpc-tsts -p ironmsrpc-rprn -p ironmsrpc-rsp
 ```
 
 The tests check round trips and known byte layouts: the examples of [MS-RPCE] section 4 (`RPC_UNICODE_STRING`,
@@ -75,6 +75,7 @@ the computer's DNS name, `ironmsrpc-rrp` walks and reads registry keys, reads th
 `HKLM\SOFTWARE` (retrying while RemoteRegistry starts on demand) and writes, reads back and deletes a volatile
 key, `ironmsrpc-nrpc` locates a domain controller and lists the site and domain trusts, `ironmsrpc-even` reads
 the System event log backwards and by seeking and writes an event to the Application log and finds it,
+`ironmsrpc-even6` reads the newest events of every channel with their messages (when the firewall lets it),
 `ironmsrpc-tsch` lists task folders and tasks, reads the definition of each, creates and deletes a folder, and registers,
 disables, enables, runs and deletes a task that runs `cmd /c exit 3` as Local System, `ironmsrpc-drsr` cracks
 names both ways and lists the domain controllers (on a domain controller only), `ironmsrpc-dssp` reads the
@@ -152,6 +153,7 @@ one. They pass without doing anything unless configured:
 | `ironmsrpc-rrp` | [MS-RRP] `winreg`: open keys, query key information and values, enumerate subkeys and values, create, flush and delete keys, set and delete values, key security, version |
 | `ironmsrpc-nrpc` | [MS-NRPC] Netlogon without a secure channel: locate a DC, the site, the domain trusts |
 | `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records, write events |
+| `ironmsrpc-even6` | [MS-EVEN6] `IEventService`: query and subscribe to the event logs since Windows Vista, their events as XML, channels, publishers and rendered messages |
 | `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`: folders, tasks, task XML, last run, state; register, enable, run and delete tasks, create folders; a typed task definition |
 | `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without replication: DsBind, name cracking, domain controller information |
 | `ironmsrpc-dssp` | [MS-DSSP] `dssetup`: the domain role of a machine and its domain's names and GUID |
@@ -181,6 +183,7 @@ option.
 [MS-RRP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rrp/
 [MS-NRPC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nrpc/
 [MS-EVEN]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-even/
+[MS-EVEN6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-even6/
 [MS-TSCH]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tsch/
 [MS-DRSR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-drsr/
 [MS-RSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rsp/

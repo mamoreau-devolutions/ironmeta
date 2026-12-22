@@ -279,7 +279,7 @@ The repository's `docs/gateway-and-wasm.md` describes the routes of Devolutions 
 
 ## Interface crates
 
-The interface crates (`ironmsrpc-scmr`, `-samr`, `-lsa`, `-srvs`, `-wkst`, `-rrp`, `-nrpc`, `-even`, `-tsch`,
+The interface crates (`ironmsrpc-scmr`, `-samr`, `-lsa`, `-srvs`, `-wkst`, `-rrp`, `-nrpc`, `-even`, `-even6`, `-tsch`,
 `-drsr`, `-dssp`, `-tsts`, `-rprn`, `-rsp`) follow one pattern. A `stubs` module holds the interface's `SyntaxId`, pipe
 name, opnums and constants, the `ndr_struct!`/`ndr_union!` types of the IDL, and for each method a request
 function `fn(NdrSyntax, ...) -> EncodeResult<Vec<u8>>` that writes each `[in]` parameter with
@@ -292,7 +292,9 @@ non-zero statuses into `Error::Status` and follows enumeration contexts. Types s
 Windows quirks the interface crates handle: `winreg` takes `RRP_UNICODE_STRING`s whose length counts the
 terminator, and its pipe is unavailable until RemoteRegistry starts on demand; `eventlog` refuses calls on an
 unauthenticated binding (fault 5), even over an authenticated pipe, and answers `STATUS_INVALID_PARAMETER` to a
-log name without room for a terminator (`MaximumLength` must exceed `Length`); `ITaskSchedulerService` is also
+log name without room for a terminator (`MaximumLength` must exceed `Length`); `IEventService` answers
+`ERROR_INVALID_PARAMETER` to a message request about an event unless its message number is 0xFFFFFFFF, and to any
+from a publisher opened with the language 0; `ITaskSchedulerService` is also
 served on the `atsvc` pipe, and wants an authenticated binding there too, as do the LSM interfaces of
 `ironmsrpc-tsts`. A pipe whose instances are all busy (two clients opening `svcctl` or `samr` at once) or whose
 service is starting answers `STATUS_PIPE_NOT_AVAILABLE`: `PipeTransport::open` retries for up to ten seconds, as
