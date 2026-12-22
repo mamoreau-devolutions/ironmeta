@@ -1,3 +1,4 @@
+using System.Formats.Asn1;
 using System.Security.Cryptography;
 using System.Text;
 using Devolutions.IronMeta.Core;
@@ -97,15 +98,27 @@ public sealed class UserKey : IDisposable
         new((type ?? KeyType.EcdsaNistP256).Generate(), comment);
 
     /// <summary>
-    /// Reads a private key file: OpenSSH's format, or PKCS#8, PKCS#1 and SEC1 in PEM, and what
+    /// Reads a private key file: OpenSSH's format, or PKCS#8, PKCS#1 and SEC1 in PEM, encrypted or not, and what
     /// <see cref="SshAlgorithms.PrivateKeyConverter"/> adds. Throws
-    /// <see cref="SshCryptoException"/> when it cannot be read, or when the passphrase is missing or wrong.
+    /// <see cref="SshCryptoException"/> when it cannot be read, or when the passphrase is missing or wrong. One
+    /// that the file does not need is ignored.
     /// </summary>
     public static UserKey Parse(string text, string? passphrase = null, SshAlgorithms? algorithms = null)
     {
         algorithms ??= SshAlgorithms.Default;
-        if (!PemEncoding.TryFind(text, out var fields))
+        if (PemEncoding.TryFind(text, out var fields) && text[fields.Label] == "EC PARAMETERS")
         {
+            // OpenSSL names the curve in a block of its own, which the key repeats.
+            text = text[fields.Location.End..];
+        }
+
+        if (!PemEncoding.TryFind(text, out fields))
+        {
+            if (ParseEncryptedPem(text, passphrase, algorithms) is { } key)
+            {
+                return key;
+            }
+
             return text.TrimStart().StartsWith("PuTTY-User-Key-File-", StringComparison.Ordinal)
                 ? Convert(text, passphrase, algorithms, "a PuTTY private key")
                 : throw Invalid("not a private key file");
@@ -114,21 +127,22 @@ public sealed class UserKey : IDisposable
         var label = text[fields.Label];
         try
         {
-            var pem = text.AsSpan()[fields.Location];
             return label switch
             {
                 OpenSshLabel => ParseOpenSsh(text[fields.Location], System.Convert.FromBase64String(text[fields.Base64Data]), passphrase, algorithms),
-                "RSA PRIVATE KEY" => ImportRsa(pem, null, algorithms),
-                "EC PRIVATE KEY" => ImportEcdsa(pem, null, algorithms),
-                "PRIVATE KEY" when IsEd25519(System.Convert.FromBase64String(text[fields.Base64Data])) =>
-                    Convert(text, null, algorithms, "an Ed25519 key"),
-                "PRIVATE KEY" => ImportPkcs8(pem, null, algorithms),
-                "ENCRYPTED PRIVATE KEY" =>
-                    ImportPkcs8(pem, passphrase ?? throw Invalid("the key needs a passphrase"), algorithms),
+                "RSA PRIVATE KEY" =>
+                    ImportRsa(System.Convert.FromBase64String(text[fields.Base64Data]), algorithms),
+                "EC PRIVATE KEY" => ImportEcdsa(System.Convert.FromBase64String(text[fields.Base64Data]), algorithms),
+                "PRIVATE KEY" => ParsePkcs8(System.Convert.FromBase64String(text[fields.Base64Data]), algorithms),
+                "ENCRYPTED PRIVATE KEY" => ParseEncryptedPkcs8(
+                    text[fields.Location],
+                    System.Convert.FromBase64String(text[fields.Base64Data]),
+                    passphrase ?? throw Invalid("the key needs a passphrase"),
+                    algorithms),
                 _ => throw SshCryptoException.Unsupported($"a file with a `{label}`"),
             };
         }
-        catch (Exception e) when (e is CryptographicException or FormatException or ArgumentException)
+        catch (Exception e) when (e is CryptographicException or AsnContentException or FormatException or ArgumentException)
         {
             throw Invalid("the file is damaged, or the passphrase is wrong", e);
         }
@@ -351,6 +365,35 @@ public sealed class UserKey : IDisposable
         }
     }
 
+    /// <summary>Reads the old form of an encrypted PEM file; null when it is something else.</summary>
+    private static UserKey? ParseEncryptedPem(string text, string? passphrase, SshAlgorithms algorithms)
+    {
+        byte[]? der = null;
+        try
+        {
+            if (!EncryptedPem.TryFind(text, out var label, out var cipher, out var iv, out var data))
+            {
+                return null;
+            }
+
+            if (label is not ("RSA PRIVATE KEY" or "EC PRIVATE KEY"))
+            {
+                throw SshCryptoException.Unsupported($"a file with a `{label}`");
+            }
+
+            der = EncryptedPem.Decrypt(cipher, iv, data, passphrase ?? throw Invalid("the key needs a passphrase"));
+            return label == "RSA PRIVATE KEY" ? ImportRsa(der, algorithms) : ImportEcdsa(der, algorithms);
+        }
+        catch (Exception e) when (e is CryptographicException or AsnContentException or FormatException or ArgumentException)
+        {
+            throw Invalid("the file is damaged, or the passphrase is wrong", e);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(der);
+        }
+    }
+
     /// <summary>
     /// Checks how an OpenSSH file is encrypted before it goes to native code. Each round of the key derivation takes
     /// milliseconds: a damaged count would never end.
@@ -377,27 +420,84 @@ public sealed class UserKey : IDisposable
         return new UserKey(key._key, converted.Comment);
     }
 
-    /// <summary>Whether a PKCS#8 key has the object identifier 1.3.101.112.</summary>
-    private static bool IsEd25519(ReadOnlySpan<byte> pkcs8) => pkcs8.Length < 128 && pkcs8.IndexOf((ReadOnlySpan<byte>)[6, 3, 0x2b, 0x65, 0x70]) >= 0;
-
-    private static UserKey ImportPkcs8(ReadOnlySpan<char> pem, string? passphrase, SshAlgorithms algorithms)
+    private static UserKey ParseEncryptedPkcs8(string pem, byte[] file, string passphrase, SshAlgorithms algorithms)
     {
+        if (EncryptedPem.DecryptPkcs8(file, passphrase) is { } plain)
+        {
+            return ParsePkcs8(plain, algorithms);
+        }
+
+        // An older scheme, which .NET may know.
         try
         {
-            return ImportRsa(pem, passphrase, algorithms);
+            return ImportRsa(key => key.ImportFromEncryptedPem(pem, passphrase), algorithms);
         }
         catch (CryptographicException)
         {
-            return ImportEcdsa(pem, passphrase, algorithms);
+            return ImportEcdsa(key => key.ImportFromEncryptedPem(pem, passphrase), algorithms);
         }
     }
 
-    private static UserKey ImportRsa(ReadOnlySpan<char> pem, string? passphrase, SshAlgorithms algorithms)
+    /// <summary>Reads the key, and clears the file.</summary>
+    private static UserKey ParsePkcs8(byte[] file, SshAlgorithms algorithms)
+    {
+        byte[]? ec = null;
+        try
+        {
+            if (IsEd25519(file))
+            {
+                return Convert(PemEncoding.WriteString("PRIVATE KEY", file), null, algorithms, "an Ed25519 key");
+            }
+
+            ec = EcPrivateKeyFile.FromPkcs8(file);
+            return ec is null
+                ? ImportRsa(key => key.ImportPkcs8PrivateKey(file, out _), algorithms)
+                : ImportEcdsa(ec, algorithms);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(ec);
+            CryptographicOperations.ZeroMemory(file);
+        }
+    }
+
+    /// <summary>Whether a PKCS#8 key has the object identifier 1.3.101.112.</summary>
+    private static bool IsEd25519(ReadOnlySpan<byte> pkcs8) =>
+        pkcs8.Length < 128 && pkcs8.IndexOf((ReadOnlySpan<byte>)[6, 3, 0x2b, 0x65, 0x70]) >= 0;
+
+    private static UserKey ImportRsa(byte[] file, SshAlgorithms algorithms)
+    {
+        try
+        {
+            return ImportRsa(key => key.ImportRSAPrivateKey(file, out _), algorithms);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(file);
+        }
+    }
+
+    private static UserKey ImportEcdsa(byte[] file, SshAlgorithms algorithms)
+    {
+        byte[]? complete = null;
+        try
+        {
+            complete = EcPrivateKeyFile.Complete(file);
+            return ImportEcdsa(key => key.ImportECPrivateKey(complete, out _), algorithms);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(complete);
+            CryptographicOperations.ZeroMemory(file);
+        }
+    }
+
+    private static UserKey ImportRsa(Action<RSA> import, SshAlgorithms algorithms)
     {
         var key = RSA.Create();
         try
         {
-            Import(key, pem, passphrase);
+            import(key);
             return algorithms.KeyTypes.OfType<RsaKeyType>().FirstOrDefault() is { } type && key.KeySize >= RsaKeyType.MinBits
                 ? new UserKey(type.Wrap(key))
                 : throw SshCryptoException.Unsupported($"a {key.KeySize}-bit RSA key");
@@ -409,12 +509,12 @@ public sealed class UserKey : IDisposable
         }
     }
 
-    private static UserKey ImportEcdsa(ReadOnlySpan<char> pem, string? passphrase, SshAlgorithms algorithms)
+    private static UserKey ImportEcdsa(Action<ECDsa> import, SshAlgorithms algorithms)
     {
         var key = ECDsa.Create();
         try
         {
-            Import(key, pem, passphrase);
+            import(key);
             var curve = key.ExportParameters(false).Curve.Oid;
             var type = algorithms.KeyTypes.OfType<EcdsaKeyType>().FirstOrDefault(
                 type => type.Curve.Oid.Value == curve.Value || type.Curve.Oid.FriendlyName == curve.FriendlyName);
@@ -426,18 +526,6 @@ public sealed class UserKey : IDisposable
         {
             key.Dispose();
             throw;
-        }
-    }
-
-    private static void Import(AsymmetricAlgorithm key, ReadOnlySpan<char> pem, string? passphrase)
-    {
-        if (passphrase is null)
-        {
-            key.ImportFromPem(pem);
-        }
-        else
-        {
-            key.ImportFromEncryptedPem(pem, passphrase);
         }
     }
 

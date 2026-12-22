@@ -363,6 +363,17 @@ public class MockServerTests
         Assert.Contains(new ClientEvent.Authenticated(), events);
     }
 
+    /// <summary>A server that asks for nothing, for a client that has nothing.</summary>
+    [Fact]
+    public void ALoginWithoutCredentials()
+    {
+        using var server = new MockServer { TakesEveryone = true };
+        using var client = Create(server, [AuthMethodKind.PublicKey, AuthMethodKind.Password]);
+        Pump(client, server);
+        Assert.True(client.IsAuthenticated);
+        Assert.Equal(["none"], server.Tried);
+    }
+
     /// <summary>Round 3 bug: after a request to change the password, the client tried methods that were not listed.</summary>
     [Fact]
     public void AnExpiredPasswordLeavesOnlyTheListedMethods()
@@ -491,6 +502,8 @@ public class MockServerTests
 
         /// <summary>Answers a password with a request to change it, and offers no other method.</summary>
         public bool PasswordExpired { get; init; }
+
+        public bool TakesEveryone { get; init; }
 
         /// <summary>The methods the client tried.</summary>
         public List<string> Tried { get; } = [];
@@ -666,6 +679,9 @@ public class MockServerTests
         {
             switch (request.Method)
             {
+                case AuthMethod.None when TakesEveryone:
+                    Send(new UserauthSuccess());
+                    break;
                 case AuthMethod.Password when PasswordExpired:
                     // SSH_MSG_USERAUTH_PASSWD_CHANGEREQ: a prompt and a language tag.
                     SendPayload([60, 0, 0, 0, 7, .. "expired"u8, 0, 0, 0, 0]);

@@ -140,6 +140,52 @@ public class NativeTests
         Fails(SshCryptoError.Unsupported, () => UserKey.Parse(pem.ToRepr()));
     }
 
+    /// <summary>
+    /// Files of OpenSSL 4.1, made for this test: <c>genpkey -algorithm ed25519 -aes256</c>, and
+    /// <c>pkcs8 -topk8 -v2 des3 -v2prf hmacWithSHA1</c>.
+    /// </summary>
+    [Theory]
+    [InlineData(
+        """
+        MIGjMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBDeNUP5qK1aBGRV0NoG
+        9BMKAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQ2fzVSqZvZMI5aSCS
+        cHITxARAbgAOhS/BJj5ppw8TTXTBis7fNWQgfLjOeH/qFgiKI0QfMCpHYy2DrTSw
+        W02rWHGRe/48wu1f8/AlKGEH/o0xSw==
+        """)]
+    [InlineData(
+        """
+        MIGEMEgGCSqGSIb3DQEFDTA7MCMGCSqGSIb3DQEFDDAWBBBlSzL9Hr0gRECLrF9s
+        Q3otAgIIADAUBggqhkiG9w0DBwQIt+9FTjICCgkEOEOw9+5+JSmPSuos19Hdcfro
+        W3BrFWWaPsbMkbBg9yiS0VN08HBMylQrdVKdeH6NfKAmRVjsiBKH
+        """)]
+    public void EncryptedEd25519Pkcs8Files(string base64)
+    {
+        var file = Convert.FromBase64String(base64);
+        var text = System.Security.Cryptography.PemEncoding.WriteString("ENCRYPTED PRIVATE KEY", file);
+        using var key = UserKey.Parse(text, "secret", Algorithms);
+        Assert.Equal("ssh-ed25519", key.KeyType.Name);
+        HostKey.Parse(key.PublicKeyBlob, Algorithms).Verify("ssh-ed25519", "data"u8, key.Sign("ssh-ed25519", "data"u8));
+        Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(text, "wrong", Algorithms));
+        Fails(SshCryptoError.Unsupported, () => UserKey.Parse(text, "secret"));
+        for (var at = 0; at < file.Length; at++)
+        {
+            foreach (var value in new byte[] { 0, 0x7f, 0xff, (byte)(file[at] ^ 1) })
+            {
+                var damaged = (byte[])file.Clone();
+                damaged[at] = value;
+                try
+                {
+                    UserKey.Parse(
+                        System.Security.Cryptography.PemEncoding.WriteString("ENCRYPTED PRIVATE KEY", damaged), "secret", Algorithms)
+                        .Dispose();
+                }
+                catch (SshCryptoException)
+                {
+                }
+            }
+        }
+    }
+
     [Theory]
     [InlineData("ssh-ed25519")]
     [InlineData("ssh-rsa")]

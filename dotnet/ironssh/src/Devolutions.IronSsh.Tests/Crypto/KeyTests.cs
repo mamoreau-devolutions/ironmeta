@@ -1,3 +1,4 @@
+using System.Formats.Asn1;
 using System.Security.Cryptography;
 using System.Text;
 using Devolutions.IronMeta.Core;
@@ -186,11 +187,14 @@ public class KeyTests
         using var rsa = RSA.Create(2048);
         using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP384);
         var pbe = new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 1000);
+        var old = new PbeParameters(PbeEncryptionAlgorithm.TripleDes3KeyPkcs12, HashAlgorithmName.SHA1, 1000);
         foreach (var (type, text, passphrase) in new[]
         {
             ("ssh-rsa", rsa.ExportRSAPrivateKeyPem(), null),
             ("ssh-rsa", rsa.ExportPkcs8PrivateKeyPem(), null),
             ("ssh-rsa", rsa.ExportEncryptedPkcs8PrivateKeyPem("secret", pbe), "secret"),
+            ("ssh-rsa", rsa.ExportEncryptedPkcs8PrivateKeyPem("secret", old), "secret"),
+            ("ecdsa-sha2-nistp384", ecdsa.ExportEncryptedPkcs8PrivateKeyPem("secret", old), "secret"),
             ("ecdsa-sha2-nistp384", ecdsa.ExportECPrivateKeyPem(), null),
             ("ecdsa-sha2-nistp384", ecdsa.ExportPkcs8PrivateKeyPem(), null),
             ("ecdsa-sha2-nistp384", ecdsa.ExportEncryptedPkcs8PrivateKeyPem("secret", pbe), "secret"),
@@ -206,6 +210,141 @@ public class KeyTests
                 Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(text, "wrong"));
             }
         }
+    }
+
+    /// <summary>A file of OpenSSL 4.1, <c>openssl ec -aes128</c>, made for this test.</summary>
+    private const string EncryptedEcKey = """
+        -----BEGIN EC PRIVATE KEY-----
+        Proc-Type: 4,ENCRYPTED
+        DEK-Info: AES-128-CBC,788BB4A36AB48217F9688194F4CEBE8D
+
+        lJXpZWFcwkGUUDGDGPscycmT7adtc011CmW+zluZHszcNQgu/3ysSwXJL4orCDD9
+        USRiegcZolKkjRa5XhPqBIO9e8565mlZWoU+8q5yHId9g/YNa4nzwtSiS7pc7gX2
+        eHdRQi7KsuPVNEj2bjRJT2F5htUc4eh/Q80JzelxMrk=
+        -----END EC PRIVATE KEY-----
+        """;
+
+    [Fact]
+    public void OldEncryptedPemFiles()
+    {
+        foreach (var form in new[] { EncryptedEcKey, EncryptedEcKey.ReplaceLineEndings("\r\n"), $"\n{EncryptedEcKey}\n" })
+        {
+            using var key = UserKey.Parse(form, "secret");
+            Assert.Equal("ecdsa-sha2-nistp256", key.KeyType.Name);
+            HostKey.Parse(key.PublicKeyBlob).Verify(key.KeyType.Name, "data"u8, key.Sign(key.KeyType.Name, "data"u8));
+        }
+
+        Assert.Contains("passphrase", Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(EncryptedEcKey)).Message);
+        foreach (var wrong in Enumerable.Range(0, 300))
+        {
+            Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(EncryptedEcKey, $"wrong {wrong}"));
+        }
+
+        var error = Fails(
+            SshCryptoError.Unsupported, () => UserKey.Parse(EncryptedEcKey.Replace("AES-128-CBC", "DES-CBC"), "secret"));
+        Assert.Contains("DES-CBC", error.Message);
+        error = Fails(
+            SshCryptoError.Unsupported, () => UserKey.Parse(EncryptedEcKey.Replace("EC PRIVATE", "DSA PRIVATE"), "secret"));
+        Assert.Contains("DSA PRIVATE KEY", error.Message);
+
+        // Damaged in any place: refused, or, in the last blocks, still a key.
+        for (var at = 0; at < EncryptedEcKey.Length; at++)
+        {
+            foreach (var damaged in new[] { EncryptedEcKey[..at], EncryptedEcKey.Remove(at, 1), EncryptedEcKey.Insert(at, "=") })
+            {
+                try
+                {
+                    UserKey.Parse(damaged, "secret").Dispose();
+                }
+                catch (SshCryptoException)
+                {
+                }
+            }
+        }
+    }
+
+    /// <summary>The same from <c>ssh-keygen</c>, whose public keys tell what they hold.</summary>
+    [SkippableFact]
+    public void OldPemFilesOfOpenSsh()
+    {
+        using var keygen = new Keygen();
+        foreach (var (type, bits) in new[] { ("rsa", "2048"), ("ecdsa", "256"), ("ecdsa", "384"), ("ecdsa", "521") })
+        {
+            foreach (var (passphrase, format) in new[] { ("", "PEM"), ("pass phrase", "PEM"), ("", "PKCS8"), ("pass phrase", "PKCS8") })
+            {
+                var name = $"{type}{bits}{format}{passphrase.Length}";
+                keygen.Run("-q", "-t", type, "-b", bits, "-m", format, "-N", passphrase, "-f", name);
+                using var key = UserKey.Parse(keygen.Read(name), "pass phrase");
+                Assert.StartsWith(key.AuthorizedKeyLine, keygen.Read(name + ".pub"));
+            }
+        }
+    }
+
+    /// <summary>
+    /// The private number of this key, made for this test by a build of <c>ssh-keygen</c> that leaves its leading zeros out,
+    /// has 65 bytes, and .NET wants 66.
+    /// </summary>
+    [Fact]
+    public void ShortPrivateNumbers()
+    {
+        const string text = """
+            -----BEGIN EC PRIVATE KEY-----
+            MIHbAgEBBEGzcNolGwb2XsCa4mbWlBIlcPkzRoK6E+RROq0gKaeLj3PF6KNvUZ4m
+            2/5c9ji+sLQC3GVAXnPFlkSJimM84SJW5qAHBgUrgQQAI6GBiQOBhgAEAKFU0Ti9
+            0O5x0KbmuHuEsoYMzaUoR5kn814fGQKp0aYYbazCepSsEFUT2HwCMe876jXNLsrz
+            jtttSxjqkYzP3EuKAIkBl4zw51atoEjzkXJWXWudJUG7y0TGY6kfQS+CID8pzsZ6
+            VEEC9nMxq+TCelwHUyuYbTEPnOA0v5v0Smhbk7/W
+            -----END EC PRIVATE KEY-----
+            """;
+        using var key = UserKey.Parse(text);
+        HostKey.Parse(key.PublicKeyBlob).Verify(key.KeyType.Name, "data"u8, key.Sign(key.KeyType.Name, "data"u8));
+
+        // The same in PKCS#8, where the key need not repeat the curve.
+        var file = new AsnReader(Convert.FromBase64String(string.Concat(text.Split('\n')[1..^1])), AsnEncodingRules.DER)
+            .ReadSequence();
+        file.ReadInteger();
+        var number = file.ReadOctetString();
+        var inner = new AsnWriter(AsnEncodingRules.DER);
+        using (inner.PushSequence())
+        {
+            inner.WriteInteger(1);
+            inner.WriteOctetString(number);
+            file.ReadEncodedValue();
+            inner.WriteEncodedValue(file.ReadEncodedValue().Span);
+        }
+
+        var writer = new AsnWriter(AsnEncodingRules.DER);
+        using (writer.PushSequence())
+        {
+            writer.WriteInteger(0);
+            using (writer.PushSequence())
+            {
+                writer.WriteObjectIdentifier("1.2.840.10045.2.1");
+                writer.WriteObjectIdentifier("1.3.132.0.35");
+            }
+
+            writer.WriteOctetString(inner.Encode());
+        }
+
+        using var pkcs8 = UserKey.Parse(PemEncoding.WriteString("PRIVATE KEY", writer.Encode()));
+        Assert.Equal(key.PublicKeyBlob, pkcs8.PublicKeyBlob);
+        HostKey.Parse(key.PublicKeyBlob).Verify(key.KeyType.Name, "data"u8, pkcs8.Sign(key.KeyType.Name, "data"u8));
+    }
+
+    /// <summary>What <c>openssl ecparam -genkey</c> writes, and a passphrase for a key without one.</summary>
+    [Fact]
+    public void WhatAFileDoesNotNeedIsIgnored()
+    {
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        const string parameters = "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n";
+        using var key = UserKey.Parse(parameters + ecdsa.ExportECPrivateKeyPem());
+        foreach (var text in new[] { ecdsa.ExportECPrivateKeyPem(), ecdsa.ExportPkcs8PrivateKeyPem(), key.ExportOpenSsh() })
+        {
+            using var read = UserKey.Parse(text, "not needed");
+            Assert.Equal(key.PublicKeyBlob, read.PublicKeyBlob);
+        }
+
+        Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(parameters));
     }
 
     [Fact]

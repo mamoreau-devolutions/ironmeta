@@ -77,6 +77,18 @@ Some tests need a program or a server, named by an environment variable, and are
 - OpenSSH private keys with a passphrase (`aes256-ctr` or `aes256-cbc`, `ssh-keygen`'s default), PuTTY keys of versions 2 and
   3, and Ed25519 keys in PKCS#8. These need .NET 10, the only version Picky supports.
 
+Private key files, without and with a passphrase (`UserKey.Parse`):
+
+| Form | RSA, ECDSA | Ed25519 |
+| --- | --- | --- |
+| OpenSSH | yes; with a passphrase, `Native` | `Native` |
+| PEM: PKCS#8 | yes | `Native` |
+| PEM: PKCS#1, SEC1, and their old encrypted form (`Proc-Type: 4,ENCRYPTED`) | yes | does not exist |
+| PuTTY, versions 2 and 3 | `Native` | `Native` |
+
+Other ciphers than `aes256-ctr` and `aes256-cbc` in OpenSSH files, which `ssh-keygen` only uses when asked to, are refused by
+name.
+
 This project is apart because of its native code: the others depend only on .NET. An algorithm that neither has plugs in
 the same way: derive from `KeyAgreement`, `KeyEncapsulation`, `KeyType` or `CipherAlgorithm`, and list the result in an
 `SshAlgorithms`.
@@ -124,7 +136,7 @@ ironssh proxy user@host --listen 0.0.0.0:2222 --record sessions --read-only
 
 - When a write fails because the peer left, what it sent before is still read: its last output, or the reason of a refused
   login. Rust drops it.
-- Private keys are also read from PKCS#8, PKCS#1 and SEC1 files, encrypted PKCS#8 included, and can be written in OpenSSH's
+- Private keys are also read from PKCS#8, PKCS#1 and SEC1 files, encrypted or not, and can be written in OpenSSH's
   format.
 - `diffie-hellman-group14-sha256`, `-group16-sha512` and `-group18-sha512` are off by default (see [Algorithms](#algorithms)).
 - The rest of `WithLegacy()` has no counterpart: Rust has no CBC, no SHA-1 and no Diffie-Hellman group exchange.
