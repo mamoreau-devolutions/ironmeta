@@ -149,6 +149,13 @@ pub struct ResolvedPath {
     pub unc: String,
 }
 
+/// Disconnects a tree that turned out not to hold the path.
+async fn leave(tree: Tree) {
+    if let Err(error) = tree.disconnect().await {
+        tracing::debug!(%error, "tree disconnect failed");
+    }
+}
+
 impl DfsResolver {
     pub fn new(credentials: Credentials, config: ClientConfig) -> Self {
         Self {
@@ -265,22 +272,29 @@ impl DfsResolver {
                 {
                     return Ok(resolved(tree, current));
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    leave(tree).await;
+                    return Err(error);
+                }
             };
             let Some(referred) = Referred::of(&referral) else {
                 return Ok(resolved(tree, current));
             };
             let remaining = referral.remaining_path(&request);
             let prefix = request.get(..request.len() - remaining.len()).unwrap_or(&request);
-            let next = self.remember(prefix, referred, &request)?;
+            let next = match self.remember(prefix, referred, &request) {
+                Ok(next) => next,
+                Err(error) => {
+                    leave(tree).await;
+                    return Err(error);
+                }
+            };
             tracing::debug!(from = %request, %prefix, targets = next.len(), "DFS referral");
             if next.iter().any(|c| same_path(&c.unc, &current)) {
                 // A root referral to the share itself: the root holds the path.
                 return Ok(resolved(tree, current));
             }
-            if let Err(error) = tree.disconnect().await {
-                tracing::debug!(%error, "tree disconnect failed");
-            }
+            leave(tree).await;
             candidates = next;
         }
         Err(Error::protocol("too many DFS referrals"))
@@ -419,7 +433,20 @@ impl DfsResolver {
                             .collect::<Vec<_>>()
                     })
                     .filter(|dcs| !dcs.is_empty()),
-                Err(error) if error.status().is_some() => {
+                Err(error)
+                    if matches!(
+                        error.status(),
+                        Some(
+                            NtStatus::NOT_FOUND
+                                | NtStatus::FS_DRIVER_REQUIRED
+                                | NtStatus::NOT_SUPPORTED
+                                | NtStatus::INVALID_PARAMETER
+                                | NtStatus::INVALID_DEVICE_REQUEST
+                                | NtStatus::OBJECT_NAME_NOT_FOUND
+                                | NtStatus::OBJECT_PATH_NOT_FOUND
+                        )
+                    ) =>
+                {
                     tracing::debug!(%error, name, "no DC referral: not a domain");
                     None
                 }

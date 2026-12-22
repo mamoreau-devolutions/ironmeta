@@ -118,8 +118,10 @@ public sealed class SmbPolicy : IRequestFilter
         };
     }
 
-    private bool IsShareAllowed(string? path) => AllowAnyShare
-        || (path is not null && Shares.Any(share => Same(share.TrimStart('\\'), RequestInfo.ShareNameOf(path))));
+    private bool IsShareAllowed(string? path) => path is null
+        ? AllowAnyShare
+        : RequestInfo.IsTreePath(path) && (AllowAnyShare
+            || Shares.Any(share => Same(share.TrimStart('\\'), RequestInfo.ShareNameOf(path))));
 
     private bool IsPathAllowed(string path)
     {
@@ -142,7 +144,8 @@ public sealed class SmbPolicy : IRequestFilter
 
     /// <summary>
     /// The name of a CREATE. In a DFS operation a DFS share takes the first two components (<c>server\share</c>) off,
-    /// and any other share takes the name as it is: without that prefix, both readings must be allowed.
+    /// and any other share takes the name as it is: both readings must be allowed, unless the server said that the
+    /// share is a DFS one and the name starts with it.
     /// </summary>
     private bool IsCreateAllowed(string name, RequestInfo request)
     {
@@ -153,7 +156,7 @@ public sealed class SmbPolicy : IRequestFilter
 
         var parts = PartsOf(name);
         return IsPathAllowed(string.Join('\\', parts.Skip(2)))
-            && (StartsWithShare(parts, request) || IsPathAllowed(name));
+            && ((request.IsDfsShare && StartsWithShare(parts, request)) || IsPathAllowed(name));
     }
 
     /// <summary>Whether the open that a request uses may be the root of its share.</summary>

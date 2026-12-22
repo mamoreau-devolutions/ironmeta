@@ -17,6 +17,9 @@ internal sealed class RelayConnector : IStreamConnector
     /// </summary>
     public Func<byte[], bool>? OnRequest { get; init; }
 
+    /// <summary>Gets the first frame of the client, and returns what the server gets.</summary>
+    public Func<byte[], byte[]>? OnFirstRequest { get; init; }
+
     /// <summary>Gets each frame of the server, and returns what the client gets.</summary>
     public Func<byte[], byte[]>? OnResponse
     {
@@ -35,6 +38,7 @@ internal sealed class RelayConnector : IStreamConnector
     {
         private readonly List<byte> _written = [];
         private ReadOnlyMemory<byte> _received;
+        private bool _begun = relay.OnFirstRequest is null;
 
         public override async ValueTask<int> ReadAsync(
             Memory<byte> buffer, CancellationToken cancellationToken = default)
@@ -58,6 +62,12 @@ internal sealed class RelayConnector : IStreamConnector
         public override ValueTask WriteAsync(
             ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            if (!_begun && relay.OnFirstRequest is { } onFirstRequest)
+            {
+                _begun = true;
+                buffer = Framing.TransportFrame(onFirstRequest(buffer[Framing.TransportHeaderSize..].ToArray()));
+            }
+
             if (relay.OnRequest is { } onRequest)
             {
                 _written.AddRange(buffer.Span);

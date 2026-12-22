@@ -21,7 +21,7 @@ public sealed class SmbRelay
     private const byte Smb1Negotiate = 0x72;
 
     private readonly IRequestFilter _filter;
-    private readonly Dictionary<(ulong SessionId, uint TreeId), string> _trees = [];
+    private readonly Dictionary<(ulong SessionId, uint TreeId), Tree> _trees = [];
     private readonly Dictionary<FileId, Open> _opens = [];
     private readonly Dictionary<ulong, Pending> _pending = [];
 
@@ -198,6 +198,11 @@ public sealed class SmbRelay
         {
             previous = null;
         }
+        else if (previous?.Info.Command == Command.Cancel)
+        {
+            // Servers may relate it to the request before the CANCEL, or not: no telling what it is about.
+            throw new WireFormatException("a request related to a CANCEL");
+        }
         else if (previous is not null)
         {
             // [MS-SMB2] 3.3.5.2.7.2: related requests use the session and the tree of the previous one.
@@ -215,6 +220,16 @@ public sealed class SmbRelay
         }
 
         var info = Describe(header, body);
+
+        // The server uses the tree that a TREE_CONNECT before it connects, whose id is not known yet, whatever the
+        // header says.
+        var connects = header.Command == Command.TreeConnect;
+        if (!connects && previous is { Connects: true })
+        {
+            connects = true;
+            info = info with { Share = previous.Info.Share, IsDfsShare = false };
+        }
+
         ulong? opener = header.Command == Command.Create ? header.MessageId : null;
         if (previous is not null && info.FileId == FileId.Related)
         {
@@ -225,13 +240,14 @@ public sealed class SmbRelay
 
         // A related request after a denied one fails with it.
         var verdict = previous?.Verdict is Verdict.Deny denied ? denied : _filter.OnRequest(info);
-        return new Decided(raw, info, verdict, opener);
+        return new Decided(raw, info, verdict, opener, connects);
     }
 
     private RequestInfo Describe(in Header header, RequestBody? body)
     {
         var handle = RequestHandles.HandleOf(body);
         var open = handle is { } id ? _opens.GetValueOrDefault(id) : null;
+        var tree = _trees.GetValueOrDefault((header.SessionId, header.TreeId));
         return new RequestInfo
         {
             Command = header.Command,
@@ -240,9 +256,10 @@ public sealed class SmbRelay
             TreeId = header.TreeId,
             Share = body is TreeConnectRequest connect
                 ? connect.Path
-                : _trees.GetValueOrDefault((header.SessionId, header.TreeId)) ?? open?.Share,
+                : tree?.Share ?? open?.Share,
             Path = body is CreateRequest create ? create.Name : open?.Path,
             IsDfs = (header.Flags & HeaderFlags.DfsOperations) != 0,
+            IsDfsShare = tree?.IsDfs ?? false,
             FileId = handle,
             Visibility = header.IsSigned ? Visibility.Signed : Visibility.Clear,
             Body = body,
@@ -268,13 +285,14 @@ public sealed class SmbRelay
                 Forget(_opens, (_, open) => open.Tree.SessionId == request.SessionId);
                 break;
             case Command.TreeConnect when header.Status.IsSuccess() && request.Share is { } share:
-                _trees[(header.SessionId, header.TreeId)] = share;
+                _trees[(header.SessionId, header.TreeId)] =
+                    new Tree(share, BodyOf(raw) is TreeConnectResponse connected && RequestInfo.SaysDfs(connected));
                 break;
             case Command.TreeDisconnect:
                 _trees.Remove(tree);
                 Forget(_opens, (_, open) => open.Tree == tree);
                 break;
-            case Command.Create when header.Status.IsSuccess() && CreatedBy(raw) is { } created:
+            case Command.Create when header.Status.IsSuccess() && BodyOf(raw) is CreateResponse { FileId: var created }:
                 _opens[created] = new Open(request.Share, request.Path ?? "", tree);
 
                 // The requests of its compound that use the handle it opened.
@@ -290,11 +308,11 @@ public sealed class SmbRelay
         }
     }
 
-    private static FileId? CreatedBy(ReadOnlyMemory<byte> raw)
+    private static ResponseBody? BodyOf(ReadOnlyMemory<byte> raw)
     {
         try
         {
-            return (ResponseMessage.Decode(raw).Body as CreateResponse)?.FileId;
+            return ResponseMessage.Decode(raw).Body;
         }
         catch (WireFormatException)
         {
@@ -357,7 +375,13 @@ public sealed class SmbRelay
     /// <param name="Opener">
     /// The CREATE of the same frame that opens the handle the request uses: which one, is known when it is answered.
     /// </param>
-    private sealed record Decided(ReadOnlyMemory<byte> Raw, RequestInfo Info, Verdict Verdict, ulong? Opener);
+    /// <param name="Connects">Connects a tree, or is related to a request that does.</param>
+    private sealed record Decided(
+        ReadOnlyMemory<byte> Raw, RequestInfo Info, Verdict Verdict, ulong? Opener, bool Connects);
+
+    /// <param name="Share">The path of the share, as the client gave it.</param>
+    /// <param name="IsDfs">Whether the server said that the share is a DFS one.</param>
+    private sealed record Tree(string Share, bool IsDfs);
 
     /// <summary>A request whose final response is still to come.</summary>
     private sealed class Pending(RequestInfo info)

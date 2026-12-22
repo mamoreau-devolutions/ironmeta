@@ -143,7 +143,7 @@ async fn main() -> ExitCode {
     match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", printable(&e.to_string()));
             ExitCode::FAILURE
         }
     }
@@ -178,7 +178,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 3 => "ipc",
                 _ => "other",
             };
-            println!("{:<24} {kind:<8} {}", share.name, share.remark);
+            println!("{:<24} {kind:<8} {}", printable(&share.name), printable(&share.remark));
         }
         return Ok(());
     }
@@ -207,7 +207,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         FileAction::RENAMED_NEW_NAME => "renamed to",
                         _ => "changed",
                     };
-                    println!("{action:<13} {}", change.file_name);
+                    println!("{action:<13} {}", printable(&change.file_name));
                 }
             }
             watcher.close().await?;
@@ -217,7 +217,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             entries.sort_by_key(|e| e.file_name.to_lowercase());
             for e in entries {
                 let kind = if e.is_directory() { "d" } else { "-" };
-                println!("{kind} {:>14} {}", e.end_of_file, e.file_name);
+                println!("{kind} {:>14} {}", e.end_of_file, printable(&e.file_name));
             }
         }
         "stat" => {
@@ -266,4 +266,34 @@ fn print_info(client: &Client, tree: &Tree) {
     println!("encrypted:     {}", tree.is_encrypted());
     println!("share type:    {:?}", tree.share_type());
     println!("share flags:   {:?}", tree.share_flags());
+}
+
+/// The names and texts of the server must not steer the terminal: `?` for its control and format characters.
+fn printable(text: &str) -> String {
+    let steers = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{AD}'
+                    | '\u{61C}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+                    | '\u{FFF9}'..='\u{FFFB}'
+                    | '\u{E0000}'..='\u{E007F}'
+            )
+    };
+    text.chars().map(|c| if steers(c) { '?' } else { c }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texts_of_the_server_are_printable() {
+        assert_eq!(printable("a\u{1b}[2Jb\u{202e}é"), "a?[2Jb?é");
+    }
 }

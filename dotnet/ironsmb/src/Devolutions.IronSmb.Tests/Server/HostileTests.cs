@@ -1,6 +1,7 @@
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
 using Devolutions.IronSmb.Tests.Client;
+using static Devolutions.IronSmb.Tests.Client.FileTests;
 using static Devolutions.IronSmb.Tests.Client.SessionTests;
 
 namespace Devolutions.IronSmb.Tests.Server;
@@ -55,6 +56,44 @@ public abstract class HostileTests
             await client.SendAsync(chain.SelectMany(message => message).ToArray());
             await client.ExpectEndAsync();
         }
+    }
+
+    // What a client may make the server keep, and compare for each new lock, is limited.
+    [SkippableFact]
+    public async Task LocksAndUnreadPipesAreLimited()
+    {
+        const LockFlags Exclusive = LockFlags.ExclusiveLock | LockFlags.FailImmediately;
+        await using var server = await StartAsync();
+        var tree = await server.ConnectTreeAsync();
+        await using var file = await tree.OpenAsync("locks.bin", ReadWrite);
+        await file.LockAsync([.. Enumerable.Range(0, 8192).Select(at => new LockElement((ulong)at, 1, Exclusive))]);
+        await FailsAsync(
+            NtStatus.InsufficientResources, () => file.LockAsync([new LockElement(9000, 1, Exclusive)]));
+
+        var ipc = await tree.Session.ConnectTreeAsync("IPC$");
+        await using var pipe = await ipc.OpenAsync("srvsvc", SmbOpenOptions.Pipe);
+        var mebibyte = new byte[1 << 20];
+        for (var i = 0; i < 16; i++)
+        {
+            await pipe.WriteAsync(0, mebibyte);
+        }
+
+        await FailsAsync(NtStatus.InsufficientResources, () => pipe.WriteAsync(0, mebibyte));
+        await pipe.ReadBlockAsync(0, 4096);
+        await pipe.WriteAsync(0, mebibyte);
+    }
+
+    // The keys of an encrypted session protect the refusal of its reauthentication; it ends then.
+    [SkippableFact]
+    public async Task AFailedReauthenticationIsAnsweredEncrypted()
+    {
+        await using var server = await StartAsync();
+        using var client = await RawClient.AuthenticateAsync(server);
+        var setup = new SessionSetupRequest { SecurityBuffer = new byte[] { 1, 2, 3 } };
+        Assert.Equal(NtStatus.LogonFailure, await client.RequestAsync(client.NextHeader(), setup));
+        await client.SendEncryptedAsync(
+            (client.NextHeader(), new TreeConnectRequest { Path = @"\\server\share" }));
+        await client.ExpectEndAsync();
     }
 
     // A transport header announces 16 MiB, then nothing comes: the server goes on with the others.
@@ -244,6 +283,30 @@ public abstract class HostileTests
         await client.SendAsync(
             new TreeConnectRequest { Path = $@"\\localhost\{TestServer.Share}" }.EncodeRequest(client.NextHeader()));
         await client.ExpectEndAsync();
+    }
+
+    // [MS-SMB2] 3.2.5.5: a man in the middle who takes SMB 3.x off the client's offer gets it SMB 2.1, without
+    // encryption: the validation finds that out, signed even when the client does not sign its other requests.
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ADowngradeToSmb2IsNoticed(bool alwaysSign)
+    {
+        await using var server = await StartAsync();
+        var relay = new RelayConnector
+        {
+            OnFirstRequest = frame =>
+            {
+                // DialectCount: SMB 2.1, the first, stays alone.
+                frame[Header.Size + 2] = 1;
+                return frame;
+            },
+        };
+        var session = await server.AuthenticateAsync(
+            o => o.WithDialectRange(Dialect.Smb21, Dialect.Smb302) with { Connector = relay, AlwaysSign = alwaysSign });
+        Assert.Equal(Dialect.Smb21, session.Client.ConnectionInfo.Dialect);
+        await Assert.ThrowsAnyAsync<Exception>(() => session.ConnectTreeAsync(TestServer.Share));
+        Assert.False(session.Client.IsConnected);
     }
 
     // A READ may return less than it was asked for before the end of the file.

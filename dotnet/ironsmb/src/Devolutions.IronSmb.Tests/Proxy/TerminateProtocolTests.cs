@@ -175,6 +175,55 @@ public sealed class TerminateProtocolTests : IAsyncLifetime
         await FinishAsync(client);
     }
 
+    /// <summary>No request is larger than what the proxy offered, whatever it pays.</summary>
+    [Fact]
+    public async Task RefusesOversizedRequests()
+    {
+        await using var fixture = ProxyFixture.Terminate(
+            new SmbPolicy { AllowAnyShare = true }, ProxyFixture.Inbound with { MaxIOSize = 65536 });
+        using var client = await ConnectAsync(fixture);
+        var tree = await ConnectTreeAsync(client);
+        var header = client.NextHeader(2) with { TreeId = tree };
+        await client.SendEncryptedAsync((header, new ReadRequest { Length = 65537 }));
+        Assert.Equal([NtStatus.InvalidParameter], Statuses(await FinalsAsync(client, 1)));
+        client.Dispose();
+        await fixture.FinishAsync();
+    }
+
+    /// <summary>
+    /// The final response to a slow TREE_CONNECT must carry the id of the tree, which one that went async cannot.
+    /// </summary>
+    [Fact]
+    public async Task DoesNotAnswerTreeConnectsAsync()
+    {
+        await using var fixture = ProxyFixture.Terminate(
+            new SmbPolicy { AllowAnyShare = true }, wrap: session => new SlowSession(session));
+        using var client = await ConnectAsync(fixture);
+        var tree = await ConnectTreeAsync(client);
+        await client.SendEncryptedAsync(On(client, tree, PolicyTests.Open(@"docs\real.txt")));
+        Assert.Equal([NtStatus.Success], Statuses(await FinalsAsync(client, 1)));
+        client.Dispose();
+        await fixture.FinishAsync();
+    }
+
+    /// <summary>
+    /// The calls of a frame that logs their session off end unanswered: there are no keys left for their answers.
+    /// </summary>
+    [Fact]
+    public async Task DropsTheCallsOfAFrameThatLogsOff()
+    {
+        using var client = await ConnectAsync(_fixture);
+        var tree = await ConnectTreeAsync(client);
+        await client.SendEncryptedAsync(
+            On(client, tree, PolicyTests.Open(@"docs\real.txt")), (client.NextHeader(), new LogoffRequest()));
+        Assert.Equal(Command.Logoff, (await FinalsAsync(client, 1))[0].Header.Command);
+        var more = client.ReceiveAsync();
+        await Task.WhenAny(more, Task.Delay(700));
+        Assert.False(more.IsCompleted);
+        await FinishAsync(client);
+        await Assert.ThrowsAnyAsync<Exception>(() => more);
+    }
+
     /// <summary>
     /// The trees and handles of one session of a client are not for its others, though all share the proxy's.
     /// </summary>
@@ -293,5 +342,18 @@ public sealed class TerminateProtocolTests : IAsyncLifetime
     {
         await client.ExpectEndAsync();
         await Assert.ThrowsAnyAsync<WireFormatException>(_fixture.FinishAsync);
+    }
+
+    /// <summary>A session whose server takes longer than the client waits for an interim response.</summary>
+    private sealed class SlowSession(IRequestSession session) : IRequestSession
+    {
+        public uint MaxIOSize => session.MaxIOSize;
+
+        public async Task<RawResponse> RequestRawAsync(
+            RequestBody body, uint treeId, bool encrypt, HeaderFlags flags, CancellationToken cancellationToken)
+        {
+            await Task.Delay(800, cancellationToken);
+            return await session.RequestRawAsync(body, treeId, encrypt, flags, cancellationToken);
+        }
     }
 }

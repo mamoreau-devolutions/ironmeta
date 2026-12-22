@@ -139,7 +139,15 @@ public sealed class EchoPipe : IPipeHandler
 /// <summary>An open pipe: its handler, and the rest of a message read in parts.</summary>
 internal sealed class OpenPipe(IPipeHandler handler) : IDisposable
 {
+    /// <summary>
+    /// What a client may write without reading a message: the handler keeps it, or its answers.
+    /// </summary>
+    private const int MaxUnread = 16 << 20;
+
     private ReadOnlyMemory<byte>? _current;
+
+    /// <summary>The bytes written since the client last read a message, or found none.</summary>
+    private int _unread;
 
     /// <summary><paramref name="name"/> without <c>\PIPE\</c> before it.</summary>
     public static string BareName(string name)
@@ -149,7 +157,17 @@ internal sealed class OpenPipe(IPipeHandler handler) : IDisposable
         return name.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase) ? name[Prefix.Length..] : name;
     }
 
-    public void Write(ReadOnlySpan<byte> data) => handler.Write(data);
+    /// <exception cref="StatusException">The client only writes.</exception>
+    public void Write(ReadOnlySpan<byte> data)
+    {
+        if (data.Length > MaxUnread - _unread)
+        {
+            throw new StatusException(NtStatus.InsufficientResources);
+        }
+
+        _unread += data.Length;
+        handler.Write(data);
+    }
 
     /// <summary>
     /// Reads up to <paramref name="max"/> bytes of the next message, and whether it has more
@@ -157,9 +175,13 @@ internal sealed class OpenPipe(IPipeHandler handler) : IDisposable
     /// </summary>
     public (ReadOnlyMemory<byte> Data, bool More)? Read(uint max)
     {
-        if (_current is null && handler.NextMessage() is { } next)
+        if (_current is null)
         {
-            _current = next;
+            _unread = 0;
+            if (handler.NextMessage() is { } next)
+            {
+                _current = next;
+            }
         }
 
         if (_current is not { } message)
@@ -196,7 +218,7 @@ internal sealed class SrvsvcPipe(IReadOnlyList<ShareInfo1> shares) : IPipeHandle
     private const ushort AbstractSyntaxNotSupported = 1;
     private const ushort TransferSyntaxesNotSupported = 2;
 
-    private readonly List<byte> _input = [];
+    private byte[] _input = [];
     private readonly Queue<byte[]> _output = [];
     private readonly HashSet<ushort> _boundContexts = [];
 
@@ -210,20 +232,19 @@ internal sealed class SrvsvcPipe(IReadOnlyList<ShareInfo1> shares) : IPipeHandle
 
     public void Write(ReadOnlySpan<byte> data)
     {
-        _input.AddRange(data);
-        while (RpcPdu.FrameLength(CollectionsMarshal.AsSpan(_input)) is { } length
-            && _input.Count >= length)
+        ReadOnlySpan<byte> rest = [.. _input, .. data];
+        _input = [];
+        while (RpcPdu.FrameLength(rest) is { } length && rest.Length >= length)
         {
             if (length < RpcPdu.HeaderSize)
             {
                 // Where the next PDU begins is unknown.
-                _input.Clear();
                 Reply(new RpcFault(0, RpcPdu.ProtocolError));
                 return;
             }
 
-            var frame = _input.GetRange(0, length).ToArray();
-            _input.RemoveRange(0, length);
+            var frame = rest[..length];
+            rest = rest[length..];
             RpcPdu pdu;
             try
             {
@@ -237,6 +258,8 @@ internal sealed class SrvsvcPipe(IReadOnlyList<ShareInfo1> shares) : IPipeHandle
 
             Handle(pdu);
         }
+
+        _input = rest.ToArray();
     }
 
     private void Reply(RpcPdu pdu) => _output.Enqueue(pdu.Encode());

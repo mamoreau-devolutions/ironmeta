@@ -278,8 +278,7 @@ impl Session {
             return Err(Error::protocol("the share requires encryption, which is not available"));
         }
         let tree = Tree::new(self.clone(), tree_id, encrypt, body, path);
-        let dialect = self.client.info.dialect;
-        if (dialect == Dialect::SMB_3_0 || dialect == Dialect::SMB_3_0_2)
+        if self.client.info.needs_validation()
             && self.info.keys.is_some()
             && tree.share_type() != ShareType::PRINT
             && let Err(error) = self.validate_negotiate(&tree).await

@@ -1,9 +1,15 @@
 //! The Tokio driver of the relay.
 
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::filter::Filter;
-use crate::relay::{FrameReader, Output, Relay, RelayError};
+use crate::relay::{FrameReader, Output, Relay, RelayError, RelayResult};
+
+/// How long the end of a connection waits for a side that does not read.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why a proxied connection ended.
 #[derive(Debug)]
@@ -60,50 +66,50 @@ where
 {
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut server_read, mut server_write) = tokio::io::split(server);
-    let mut from_client = FrameReader::new();
-    let mut from_server = FrameReader::new();
-    let mut client_buf = vec![0u8; 64 * 1024];
-    let mut server_buf = vec![0u8; 64 * 1024];
-
-    let result = loop {
-        // Both reads are cancel-safe: whatever one of them read is kept when the other completes first.
-        let (client_side, read) = tokio::select! {
-            read = client_read.read(&mut client_buf) => (true, read),
-            read = server_read.read(&mut server_buf) => (false, read),
-        };
-        let n = match read {
-            Ok(0) => break Ok(()),
-            Ok(n) => n,
-            Err(e) => break Err(e.into()),
-        };
-        let step = async {
-            let (reader, bytes) = if client_side {
-                (&mut from_client, &client_buf[..n])
-            } else {
-                (&mut from_server, &server_buf[..n])
-            };
-            reader.push(bytes);
-            while let Some(frame) = reader.next_frame()? {
-                let output: Output = if client_side {
-                    relay.from_client(&frame)?
-                } else {
-                    relay.from_server(&frame)?
-                };
-                write_frames(&mut server_write, output.to_server).await?;
-                write_frames(&mut client_write, output.to_client).await?;
-                if output.close {
-                    return Ok::<bool, ProxyError>(true);
-                }
-            }
-            Ok(false)
-        };
-        match step.await {
-            Ok(false) => {}
-            Ok(true) => break Ok(()),
-            Err(e) => break Err(e),
-        }
+    let shared = Mutex::new(&mut relay);
+    let with_relay = |step: &dyn Fn(&mut Relay<F>) -> RelayResult<Output>| {
+        step(&mut shared.lock().unwrap_or_else(PoisonError::into_inner))
     };
-    let _ = client_write.shutdown().await;
-    let _ = server_write.shutdown().await;
+    // Each direction on its own: a side that does not read holds up nothing but what it is sent.
+    let result = tokio::select! {
+        result = pump(&mut client_read, &mut server_write, |frame| {
+            with_relay(&|relay| relay.from_client(frame)).map(|output| (output.to_server, output.close))
+        }) => result,
+        result = pump(&mut server_read, &mut client_write, |frame| {
+            with_relay(&|relay| relay.from_server(frame)).map(|output| (output.to_client, output.close))
+        }) => result,
+    };
+    let shutdown = async {
+        let _ = tokio::join!(client_write.shutdown(), server_write.shutdown());
+    };
+    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown).await;
     result.map(|()| relay)
+}
+
+/// Forwards the frames of one direction, until its end or until `step` says to close.
+async fn pump<R, W>(
+    from: &mut R,
+    to: &mut W,
+    mut step: impl FnMut(&[u8]) -> RelayResult<(Vec<Vec<u8>>, bool)>,
+) -> Result<(), ProxyError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut frames = FrameReader::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        frames.push(&buf[..n]);
+        while let Some(frame) = frames.next_frame()? {
+            let (forwarded, close) = step(&frame)?;
+            write_frames(to, forwarded).await?;
+            if close {
+                return Ok(());
+            }
+        }
+    }
 }

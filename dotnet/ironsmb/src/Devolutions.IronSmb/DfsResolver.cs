@@ -92,20 +92,29 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
 
             var (tree, current) = await ConnectAnyAsync(candidates, cancellationToken).ConfigureAwait(false);
             var request = RequestPath(current);
-            if (!tree.IsDfs
-                || await GetReferralAsync(tree.Session, request, cancellationToken).ConfigureAwait(false)
-                    is not { } response
-                || Referred.Of(response) is not { } referred)
+            IReadOnlyList<ReferralCandidate> next;
+            try
             {
-                return Resolved(tree, current);
-            }
+                if (!tree.IsDfs
+                    || await GetReferralAsync(tree.Session, request, cancellationToken).ConfigureAwait(false)
+                        is not { } response
+                    || Referred.Of(response) is not { } referred)
+                {
+                    return Resolved(tree, current);
+                }
 
-            var prefix = request[..^response.RemainingPath(request).Length];
-            var next = _referrals.Remember(prefix, referred, request);
-            if (next.Any(c => IsSame(c.Unc, current)))
+                var prefix = request[..^response.RemainingPath(request).Length];
+                next = _referrals.Remember(prefix, referred, request);
+                if (next.Any(c => IsSame(c.Unc, current)))
+                {
+                    // A root referral to the share itself: the root holds the path.
+                    return Resolved(tree, current);
+                }
+            }
+            catch
             {
-                // A root referral to the share itself: the root holds the path.
-                return Resolved(tree, current);
+                await tree.DisposeAsync().ConfigureAwait(false);
+                throw;
             }
 
             await tree.DisposeAsync().ConfigureAwait(false);
@@ -342,7 +351,9 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
                 .ToArray();
             controllers = names is { Length: > 0 } ? names : null;
         }
-        catch (SmbStatusException)
+        catch (SmbStatusException e) when (e.Status is NtStatus.NotFound or NtStatus.FsDriverRequired
+            or NtStatus.NotSupported or NtStatus.InvalidParameter or NtStatus.InvalidDeviceRequest
+            or NtStatus.ObjectNameNotFound or NtStatus.ObjectPathNotFound)
         {
             // Not a domain.
         }

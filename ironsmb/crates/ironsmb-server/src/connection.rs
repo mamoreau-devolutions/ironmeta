@@ -1035,7 +1035,8 @@ impl Connection {
             Some(self.seal(outgoing, encrypted_session)?)
         };
         for session_id in std::mem::take(&mut self.logged_off) {
-            self.sessions.remove(&session_id);
+            // With what a request after the LOGOFF in its frame opened.
+            self.remove_session(session_id);
         }
         Ok(result)
     }

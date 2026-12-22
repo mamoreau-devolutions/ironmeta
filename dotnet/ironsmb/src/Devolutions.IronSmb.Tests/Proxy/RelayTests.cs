@@ -1,3 +1,4 @@
+using Devolutions.IronMeta.Core;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
 using Devolutions.IronSmb.Proxy;
@@ -168,6 +169,45 @@ public class RelayTests
         Assert.Null(filter.Seen[^1]);
     }
 
+    /// <summary>
+    /// A server makes a request related to a TREE_CONNECT on the tree it connects, whatever tree the header names: the
+    /// filter must hear of that one.
+    /// </summary>
+    [Fact]
+    public void FollowsTheTreeACompoundConnects()
+    {
+        static byte[] Ask(ulong messageId, RequestBody body, bool related = false) =>
+            body.EncodeRequest(new Header(body.Command)
+            {
+                MessageId = messageId,
+                SessionId = 1,
+                TreeId = 5,
+                Flags = related ? HeaderFlags.RelatedOperations : 0,
+            });
+        static byte[] Chain(params byte[][] messages)
+        {
+            Framing.ChainCompound(messages);
+            return [.. messages.SelectMany(message => message)];
+        }
+
+        var filter = new Shares();
+        var relay = new SmbRelay(filter);
+        relay.FromClient(Ask(1, new TreeConnectRequest { Path = @"\\files\public" }));
+        var connected = new Header(Command.TreeConnect) { MessageId = 1, SessionId = 1, TreeId = 5 };
+        relay.FromServer(new ResponseMessage(connected, new TreeConnectResponse()).Encode());
+        relay.FromClient(Chain(
+            Ask(2, new TreeConnectRequest { Path = @"\\files\private" }),
+            Ask(3, PolicyTests.Open("a.txt"), true),
+            Ask(4, new CloseRequest { FileId = FileId.Related }, true),
+            Ask(5, PolicyTests.Open("b.txt"))));
+        string[] seen = ["public", "private", "private", "private", "public"];
+        Assert.Equal(seen, filter.Seen);
+
+        // What a request related to a CANCEL is about depends on the server.
+        Assert.Throws<WireFormatException>(() => relay.FromClient(Chain(
+            Ask(5, new CancelRequest()), Ask(6, PolicyTests.Open("a.txt"), true))));
+    }
+
     internal static async Task DeniedAsync(Func<Task> request)
     {
         var error = await Assert.ThrowsAsync<SmbStatusException>(request);
@@ -217,6 +257,18 @@ public class RelayTests
         public Verdict OnRequest(RequestInfo request)
         {
             Seen.Add(request.Path);
+            return Verdict.Allow.Instance;
+        }
+    }
+
+    /// <summary>Remembers the share of each request.</summary>
+    private sealed class Shares : IRequestFilter
+    {
+        public List<string?> Seen { get; } = [];
+
+        public Verdict OnRequest(RequestInfo request)
+        {
+            Seen.Add(request.ShareName);
             return Verdict.Allow.Instance;
         }
     }

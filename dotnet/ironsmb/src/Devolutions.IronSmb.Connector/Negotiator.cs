@@ -77,6 +77,13 @@ public sealed record ConnectionInfo
     public bool SupportsLeasing => Dialect != Dialect.Smb202 && Has(Capabilities.Leasing);
 
     /// <summary>
+    /// Whether the client must check with the server that nobody changed the negotiation, with
+    /// <c>FSCTL_VALIDATE_NEGOTIATE_INFO</c> ([MS-SMB2] 3.2.5.5): it offered SMB 3.x, and got less than SMB 3.1.1, which
+    /// protects the negotiation itself.
+    /// </summary>
+    public bool NeedsValidation => Dialect != Dialect.Smb311 && OfferedDialects.Any(dialect => dialect.IsSmb3());
+
+    /// <summary>
     /// Whether the server grants persistent handles on its continuously available shares (SMB 3.x).
     /// </summary>
     public bool SupportsPersistentHandles => Dialect.IsSmb3() && Has(Capabilities.PersistentHandles);

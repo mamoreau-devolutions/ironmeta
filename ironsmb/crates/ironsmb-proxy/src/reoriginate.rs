@@ -1,6 +1,7 @@
 //! The Tokio driver of the terminate-and-reoriginate mode.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -14,13 +15,19 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 
 use crate::driver::{ProxyError, write_frames};
-use crate::filter::{Filter, RequestInfo, Verdict, Visibility, request_file_id, set_request_file_id};
+use crate::filter::{Filter, RequestInfo, Verdict, Visibility, is_dfs_share, request_file_id, set_request_file_id};
 use crate::relay::FrameReader;
 use crate::terminate::{Call, Event, InboundConfig, Terminator};
 
 /// How long a call may take before the client gets an interim response: clients time out requests that neither
 /// complete nor go async.
 const INTERIM_DELAY: Duration = Duration::from_millis(500);
+
+/// The answers that may wait for a client that does not read them, before the proxy stops reading its requests.
+const MAX_QUEUED: usize = 16 << 20;
+
+/// The calls that may be without a final answer. Credits do not limit those that got an interim response.
+const MAX_CALLS: usize = 1024;
 
 /// Create contexts that tie an open to the client's connection: oplock-free re-origination drops them.
 const DROPPED_CONTEXTS: [&[u8]; 5] = [b"RqLs", b"DHnQ", b"DH2Q", b"DHnC", b"DH2C"];
@@ -34,6 +41,8 @@ struct Tree {
     session_id: u64,
     share: String,
     encrypt: bool,
+    /// The server said that the share is a DFS one.
+    dfs: bool,
 }
 
 #[derive(Debug)]
@@ -94,6 +103,32 @@ struct InFlight {
     async_id: Arc<Mutex<Option<u64>>>,
 }
 
+/// The answers to write to the client.
+#[derive(Clone)]
+struct Answers {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// The bytes that wait to be written.
+    queued: Arc<AtomicUsize>,
+    /// Some were written.
+    written: Arc<Notify>,
+}
+
+impl Answers {
+    fn send(&self, frame: Vec<u8>) {
+        self.queued.fetch_add(frame.len(), Ordering::Relaxed);
+        // The connection is ending when nobody writes any more.
+        let _ = self.tx.send(frame);
+    }
+
+    /// Waits while the client does not read its answers; `false` when they cannot be written any more.
+    async fn room(&self) -> bool {
+        while !self.tx.is_closed() && self.queued.load(Ordering::Relaxed) > MAX_QUEUED {
+            self.written.notified().await;
+        }
+        !self.tx.is_closed()
+    }
+}
+
 type Shared<T> = Arc<Mutex<T>>;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -119,11 +154,23 @@ where
 {
     let (mut reader, mut writer) = tokio::io::split(client);
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let writer_task = tokio::spawn(async move {
+    let tx = Answers {
+        tx,
+        queued: Arc::default(),
+        written: Arc::default(),
+    };
+    let (queued, written) = (Arc::clone(&tx.queued), Arc::clone(&tx.written));
+    let mut writer_task = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
-            write_frames(&mut writer, vec![frame]).await?;
+            let size = frame.len();
+            if write_frames(&mut writer, vec![frame]).await.is_err() {
+                break;
+            }
+            queued.fetch_sub(size, Ordering::Relaxed);
+            written.notify_one();
         }
-        Ok::<(), std::io::Error>(())
+        drop(rx);
+        written.notify_one();
     });
 
     // A larger request would be one the server refuses.
@@ -146,6 +193,10 @@ where
                 break 'outer Err(ProxyError::Protocol("a call panicked".to_owned()));
             }
         }
+        // A client that does not read its answers gets no more of them.
+        if !tx.room().await {
+            break Ok(());
+        }
         let n = match reader.read(&mut buf).await {
             Ok(0) => break Ok(()),
             Ok(n) => n,
@@ -162,7 +213,7 @@ where
             for event in events {
                 match event {
                     Event::Send(frame) => {
-                        let _ = tx.send(frame);
+                        tx.send(frame);
                     }
                     Event::Logoff { session_id, answer } => {
                         // Its calls end unanswered: the keys to answer them are gone.
@@ -170,6 +221,7 @@ where
                             let stays = flight.call.header.session_id != session_id;
                             if !stays {
                                 flight.cancel.notify_one();
+                                lock(&terminator).abandon(&flight.call, *lock(&flight.async_id));
                             }
                             stays
                         });
@@ -177,7 +229,7 @@ where
                         let (outbound, tx) = (outbound.clone(), tx.clone());
                         tasks.spawn(async move {
                             disconnect_trees(&outbound, trees).await;
-                            let _ = tx.send(answer);
+                            tx.send(answer);
                         });
                     }
                     Event::Close(reason) => {
@@ -202,7 +254,7 @@ where
                             if let Ok(frame) =
                                 lock(&terminator).respond_error(&flight.call, NtStatus::CANCELLED, async_id)
                             {
-                                let _ = tx.send(frame);
+                                tx.send(frame);
                             }
                         }
                     }
@@ -213,6 +265,15 @@ where
                             calls.into_iter().map(|c| vec![c]).collect()
                         };
                         for group in groups {
+                            if lock(&in_flight).len() + group.len() > MAX_CALLS {
+                                for call in &group {
+                                    let status = NtStatus::INSUFFICIENT_RESOURCES;
+                                    if let Ok(frame) = lock(&terminator).respond_error(call, status, None) {
+                                        tx.send(frame);
+                                    }
+                                }
+                                continue;
+                            }
                             let ids: Vec<(u64, Call)> =
                                 group.iter().map(|c| (c.header.message_id, c.clone())).collect();
                             let async_ids: Vec<Arc<Mutex<Option<u64>>>> = ids.iter().map(|_| Arc::default()).collect();
@@ -245,7 +306,9 @@ where
     let trees = lock(&tracker).take_trees(None);
     disconnect_trees(&outbound, trees).await;
     drop(tx);
-    let _ = writer_task.await;
+    if tokio::time::timeout(CLEANUP_TIMEOUT, &mut writer_task).await.is_err() {
+        writer_task.abort();
+    }
     let filter = Arc::try_unwrap(filter)
         .map_err(|_| ProxyError::Protocol("the filter is still in use".to_owned()))?
         .into_inner()
@@ -259,7 +322,7 @@ struct CallContext<F> {
     filter: Shared<F>,
     tracker: Shared<Tracker>,
     in_flight: Shared<HashMap<u64, InFlight>>,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: Answers,
 }
 
 impl<F: Filter> CallContext<F> {
@@ -327,7 +390,7 @@ impl<F: Filter> CallContext<F> {
         };
         match frame {
             Ok(frame) => {
-                let _ = self.tx.send(frame);
+                self.tx.send(frame);
             }
             Err(reason) => tracing::warn!(reason, "cannot answer the client"),
         }
@@ -337,11 +400,10 @@ impl<F: Filter> CallContext<F> {
         let tracker = lock(&self.tracker);
         let file_id = request_file_id(&call.body);
         let open = file_id.and_then(|id| tracker.opens.get(&id));
+        let tree = tracker.trees.get(&call.header.tree_id);
         let share = match &call.body {
             RequestBody::TreeConnect(tc) => Some(tc.path.clone()),
-            _ => tracker
-                .trees
-                .get(&call.header.tree_id)
+            _ => tree
                 .map(|tree| tree.share.clone())
                 .or_else(|| open.and_then(|o| o.share.clone())),
         };
@@ -357,6 +419,7 @@ impl<F: Filter> CallContext<F> {
             share,
             path,
             dfs: call.header.flags.contains(HeaderFlags::DFS_OPERATIONS),
+            dfs_share: tree.is_some_and(|tree| tree.dfs),
             file_id,
             visibility: Visibility::Terminated,
             body: Some(call.body.clone()),
@@ -410,12 +473,9 @@ impl<F: Filter> CallContext<F> {
         tokio::pin!(request);
         let response = tokio::select! {
             response = &mut request => response,
-            () = tokio::time::sleep(INTERIM_DELAY) => {
-                let interim = lock(&self.terminator).interim(call);
-                if let Ok((id, frame)) = interim {
-                    *lock(async_id) = Some(id);
-                    let _ = self.tx.send(frame);
-                }
+            // Not for a TREE_CONNECT: an async response has no field for the id of the new tree.
+            () = tokio::time::sleep(INTERIM_DELAY), if call.body.command() != Command::TreeConnect => {
+                self.interim(call, async_id);
                 request.await
             }
         };
@@ -431,6 +491,18 @@ impl<F: Filter> CallContext<F> {
         Ok((response.header, response.body))
     }
 
+    /// Tells the client that a call takes time, unless it was cancelled and answered.
+    fn interim(&self, call: &Call, async_id: &Mutex<Option<u64>>) {
+        let in_flight = lock(&self.in_flight);
+        if !in_flight.contains_key(&call.header.message_id) {
+            return;
+        }
+        if let Ok((id, frame)) = lock(&self.terminator).interim(call) {
+            *lock(async_id) = Some(id);
+            self.tx.send(frame);
+        }
+    }
+
     fn learn(&self, request: &RequestInfo, header: &Header, body: &ResponseBody) {
         let mut tracker = lock(&self.tracker);
         match (request.command, body) {
@@ -442,6 +514,7 @@ impl<F: Filter> CallContext<F> {
                         session_id: request.session_id,
                         share: request.share.clone().unwrap_or_default(),
                         encrypt,
+                        dfs: is_dfs_share(tc),
                     },
                 );
             }

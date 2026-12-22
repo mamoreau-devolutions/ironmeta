@@ -12,6 +12,9 @@ use tokio::sync::Notify;
 
 use crate::fs::{file_key, rename_keys};
 
+/// The locks a file may have: each new one is compared with all of them.
+const MAX_LOCKS: usize = 8192;
+
 /// The open that holds a lock: connection and `FileId.Volatile`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Owner {
@@ -102,6 +105,11 @@ impl LockTable {
     /// Future that completes after the next release (create it before checking, to miss none).
     pub(crate) fn released(&self) -> tokio::sync::futures::Notified<'_> {
         self.released.notified()
+    }
+
+    /// Whether the file may have `count` more locks.
+    pub(crate) fn has_room(&self, path: &Path, count: usize) -> bool {
+        self.files().get(&file_key(path)).map_or(0, Vec::len) + count <= MAX_LOCKS
     }
 
     /// Takes every range or none of them.

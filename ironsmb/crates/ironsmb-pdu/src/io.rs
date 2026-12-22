@@ -227,6 +227,24 @@ impl LockRequest {
     pub const STRUCTURE_SIZE: u16 = 48;
     const CTX: &'static str = "LockRequest";
 
+    /// The request that gives back the ranges this one takes; `None` when it takes none.
+    pub fn undo(&self) -> Option<Self> {
+        let locks: Vec<LockElement> = self
+            .locks
+            .iter()
+            .filter(|range| !range.flags.contains(LockFlags::UNLOCK))
+            .map(|range| LockElement {
+                flags: LockFlags::UNLOCK,
+                ..*range
+            })
+            .collect();
+        (!locks.is_empty()).then_some(Self {
+            lock_sequence: 0,
+            file_id: self.file_id,
+            locks,
+        })
+    }
+
     pub(crate) fn encode_body(&self, dst: &mut WriteBuf) -> EncodeResult<()> {
         if self.locks.is_empty() {
             return Err(ironsmb_core::EncodeError::invalid_field(

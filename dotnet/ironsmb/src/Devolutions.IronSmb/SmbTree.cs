@@ -160,13 +160,14 @@ public sealed class SmbTree : IAsyncDisposable
     /// share, and reclaims there every durable handle still open on this tree. Their files carry on with the new tree;
     /// a handle the server no longer has stays lost (its requests fail). Files call it on their own when a request
     /// fails with their connection; concurrent calls share one reconnection. Needs
-    /// <see cref="SmbClient.CanReconnect"/>.
+    /// <see cref="SmbClient.CanReconnect"/>. Returns the tree itself while its session still has a connection: a new
+    /// session would end that one.
     /// </summary>
     /// <param name="cancellationToken">Stops waiting. The recovery goes on.</param>
     public async Task<SmbTree> RecoverAsync(CancellationToken cancellationToken = default)
     {
         var tree = this;
-        while (true)
+        while (tree.Session.ChannelCount == 0)
         {
             Task<SmbTree> recovery;
             lock (tree._lock)
@@ -180,14 +181,11 @@ public sealed class SmbTree : IAsyncDisposable
                 recovery = tree._recovery;
             }
 
+            // The replacement may be lost too: it reclaims the handles it holds then.
             tree = await recovery.WaitAsync(cancellationToken).ConfigureAwait(false);
-            if (tree.Session.Client.IsConnected)
-            {
-                return tree;
-            }
-
-            // The replacement was lost too: it reclaims the handles it holds now.
         }
+
+        return tree;
     }
 
     /// <summary>
@@ -675,7 +673,11 @@ public sealed class SmbTree : IAsyncDisposable
             }
             catch (Exception e) when (SmbSession.IsConnectionFailure(e))
             {
-                // That handle stays lost.
+                // That handle stays lost, unless its request was: then the next recovery tries again.
+                if (tree.Session.ChannelCount == 0)
+                {
+                    tree.RegisterDurable(open);
+                }
             }
         }
 

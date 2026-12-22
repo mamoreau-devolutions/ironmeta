@@ -95,6 +95,30 @@ public abstract class ChannelTests
         await ExerciseAsync(session);
     }
 
+    /// <summary>
+    /// The session goes on over the channel left: it reauthenticates there, and a durable handle is not reclaimed with
+    /// a new session, which would end this one.
+    /// </summary>
+    [SkippableFact]
+    public async Task TheSessionOutlivesItsFirstChannel()
+    {
+        await using var server = await StartAsync();
+        var network = new SeverableConnector();
+        var session = await server.AuthenticateAsync(o => o with { Connector = network });
+        await session.AddChannelAsync(server.Address);
+        var tree = await session.ConnectTreeAsync(TestServer.Share);
+        await using var file = await tree.OpenAsync(
+            "kept.bin", ReadWrite with { Lease = LeaseRequest.New(LeaseState.ReadWriteHandle), Durable = true });
+        network.Sever(1);
+        await UntilAsync(() => session.ChannelCount == 1);
+
+        Assert.Same(tree, await tree.RecoverAsync());
+        await server.ExpireSessionsAsync();
+        await file.WriteAsync(0, "goes on"u8.ToArray());
+        Assert.Equal(1, session.Reauthentications);
+        Assert.Same(session, file.Tree.Session);
+    }
+
     /// <summary>Nothing fails with it, but the server counts the losses too.</summary>
     [SkippableFact]
     public async Task AnIdleChannelThatIsLostIsCounted()

@@ -237,6 +237,11 @@ internal sealed partial class ServerConnection
 
         var ranges = locks.Locks.Select(element => RangeOf(element, locks.Locks.Count)).ToArray();
 
+        if (!file.Locks.HasRoom(ranges.Length))
+        {
+            throw new StatusException(NtStatus.InsufficientResources);
+        }
+
         // [MS-FSA] 2.1.5.8: the others may no longer read the range from their caches.
         file.BreakReads(open.Requester, open);
         _state.CloseLostDurable(file);

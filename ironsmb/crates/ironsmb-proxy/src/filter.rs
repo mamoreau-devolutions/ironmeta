@@ -1,6 +1,6 @@
 //! What a proxy sees of a request, and what it decides.
 
-use ironsmb_pdu::{Command, FileId, NtStatus, RequestBody};
+use ironsmb_pdu::{Command, FileId, NtStatus, RequestBody, ShareCapabilities, ShareFlags, TreeConnectResponse};
 
 /// How much of a request a relay can see and change ([MS-SMB2] 3.1.4.1, 3.1.4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +30,8 @@ pub struct RequestInfo {
     /// The request carries `SMB2_FLAGS_DFS_OPERATIONS`: the name of a CREATE starts with the server and the share,
     /// which a DFS share takes off ([MS-SMB2] 3.3.5.9).
     pub dfs: bool,
+    /// The server said that the share is a DFS one, when the proxy saw it connected.
+    pub dfs_share: bool,
     /// The handle the request uses, if any.
     pub file_id: Option<FileId>,
     pub visibility: Visibility,
@@ -50,6 +52,19 @@ impl RequestInfo {
             _ => None,
         }
     }
+}
+
+/// Whether the server of a TREE_CONNECT answered that the share is a DFS one.
+pub(crate) fn is_dfs_share(response: &TreeConnectResponse) -> bool {
+    response.share_flags.intersects(ShareFlags::DFS | ShareFlags::DFS_ROOT)
+        || response.capabilities.contains(ShareCapabilities::DFS)
+}
+
+/// Whether a tree path is just `\\server\\share`: servers may not agree on the share of a longer one.
+pub(crate) fn is_tree_path(path: &str) -> bool {
+    let mut parts = path.trim_start_matches('\\').split('\\');
+    let named = |part: Option<&str>| part.is_some_and(|part| !part.is_empty());
+    named(parts.next()) && named(parts.next()) && parts.next().is_none() && !path.contains('/')
 }
 
 /// The share name of a tree path (`\\server\share` → `share`), lowercase.

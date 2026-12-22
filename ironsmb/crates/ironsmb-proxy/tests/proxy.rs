@@ -18,11 +18,13 @@ use ironsmb_tokio::pdu::fscc::{AccessMask, CreateDisposition, ShareAccess, fsctl
 use ironsmb_tokio::pdu::{
     ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, CloseResponse, Command, CompletionFilter,
     CreateRequest, CreateResponse, Dialect, FileId, Header, HeaderFlags, IoctlFlags, IoctlRequest, Message, NtStatus,
-    ReadRequest, RequestBody, ResponseBody, TreeConnectRequest, ValidateNegotiateInfoRequest, chain_compound,
+    ReadRequest, RequestBody, ResponseBody, TreeConnectRequest, TreeConnectResponse, ValidateNegotiateInfoRequest,
+    chain_compound,
 };
 use ironsmb_tokio::{Client, ClientConfig, Credentials, Error, Session};
 use raw::RawClient;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
 const SERVER_USER: &str = "alice";
@@ -614,6 +616,7 @@ async fn path_prefixes_hold_for_renames_and_dot_dot() {
             share: Some(r"\\server\data".to_owned()),
             path: Some(name.to_owned()),
             dfs: false,
+            dfs_share: false,
             file_id: None,
             visibility: Visibility::Clear,
             body: Some(RequestBody::Create(CreateRequest {
@@ -642,6 +645,7 @@ fn cancel_is_never_denied() {
         share: None,
         path: None,
         dfs: false,
+        dfs_share: false,
         file_id: None,
         visibility: Visibility::Clear,
         body: Some(RequestBody::Cancel),
@@ -895,6 +899,7 @@ fn path_prefixes_hold_for_dfs_names() {
             share: Some(r"\\files\data".to_owned()),
             path: Some(name.to_owned()),
             dfs,
+            dfs_share: dfs,
             file_id: None,
             visibility: Visibility::Clear,
             body: Some(create(name)),
@@ -909,6 +914,68 @@ fn path_prefixes_hold_for_dfs_names() {
         !decide(r"elsewhere\folder\docs\real.txt", true),
         "as it is for another share"
     );
+}
+
+/// A DFS name on a share that the server did not call a DFS one: the server may open the name as it is.
+#[test]
+fn path_prefixes_hold_for_dfs_names_on_other_shares() {
+    let mut policy = Policy::new().allow_share("data").allow_path_prefix("docs");
+    let mut decide = |dfs_share: bool| {
+        let name = r"archive\data\docs\real.txt";
+        let request = RequestInfo {
+            command: Command::Create,
+            message_id: 1,
+            session_id: 1,
+            tree_id: 1,
+            share: Some(r"\\files\data".to_owned()),
+            path: Some(name.to_owned()),
+            dfs: true,
+            dfs_share,
+            file_id: None,
+            visibility: Visibility::Clear,
+            body: Some(create(name)),
+        };
+        policy.on_request(&request) == Verdict::Allow
+    };
+    assert!(decide(true));
+    assert!(!decide(false));
+}
+
+/// Servers may not agree on the share of a path with more than two parts: some take the second one, others the last.
+#[test]
+fn policy_refuses_odd_share_paths() {
+    let connect = |policy: Policy, path: &str| {
+        let mut policy = policy;
+        let request = RequestInfo {
+            command: Command::TreeConnect,
+            message_id: 1,
+            session_id: 1,
+            tree_id: 0,
+            share: Some(path.to_owned()),
+            path: None,
+            dfs: false,
+            dfs_share: false,
+            file_id: None,
+            visibility: Visibility::Clear,
+            body: Some(RequestBody::TreeConnect(TreeConnectRequest {
+                flags: 0,
+                path: path.to_owned(),
+            })),
+        };
+        policy.on_request(&request) == Verdict::Allow
+    };
+    for policy in [Policy::new().allow_share("data"), Policy::new().allow_any_share()] {
+        assert!(connect(policy.clone(), r"\\files\data"));
+        for path in [
+            r"\\files\data\secret",
+            r"\\files\data\",
+            r"\\files",
+            r"\\files\data/secret",
+            "data",
+        ] {
+            assert!(!connect(policy.clone(), path), "{path}");
+        }
+    }
 }
 
 /// [MS-SMB2] 3.3.5.2.3: a message id is good for one request.
@@ -974,6 +1041,7 @@ fn path_prefixes_refuse_reparse_points() {
             share: Some(r"\\files\data".to_owned()),
             path: None,
             dfs: false,
+            dfs_share: false,
             file_id: None,
             visibility: Visibility::Clear,
             body: Some(RequestBody::Ioctl(IoctlRequest {
@@ -1005,6 +1073,7 @@ fn path_prefixes_refuse_recursive_watches_of_the_root() {
             share: Some(r"\\files\data".to_owned()),
             path: path.map(str::to_owned),
             dfs: false,
+            dfs_share: false,
             file_id: None,
             visibility: Visibility::Clear,
             body: Some(RequestBody::ChangeNotify(ChangeNotifyRequest {
@@ -1120,6 +1189,184 @@ fn relay_forgets_closed_handles() {
         .from_client(&encode(request(Command::Read, 7, false), read(second, 0)))
         .unwrap();
     assert_eq!(relay.filter().0.last(), Some(&None), "closed with its tree");
+}
+
+/// Remembers the share of each request.
+#[derive(Default)]
+struct Shares(Vec<Option<String>>);
+
+impl Filter for Shares {
+    fn on_request(&mut self, request: &RequestInfo) -> Verdict {
+        self.0.push(request.share.clone());
+        Verdict::Allow
+    }
+}
+
+/// A server makes a request related to a TREE_CONNECT on the tree it connects, whatever tree the header names: the
+/// filter must hear of that one.
+#[test]
+fn relay_follows_the_tree_a_compound_connects() {
+    let header = |command: Command, message_id: u64, related: bool| {
+        let mut header = Header::new(command);
+        header.message_id = message_id;
+        header.session_id = 1;
+        header.tree_id = 5;
+        if related {
+            header.flags |= HeaderFlags::RELATED_OPERATIONS;
+        }
+        header
+    };
+    let encode = |header: Header, body: RequestBody| Message::request(header, body).encode().unwrap();
+    let connect = |share: &str| {
+        RequestBody::TreeConnect(TreeConnectRequest {
+            flags: 0,
+            path: format!(r"\\files\{share}"),
+        })
+    };
+    let mut relay = Relay::new(Shares::default());
+    relay
+        .from_client(&encode(header(Command::TreeConnect, 1, false), connect("public")))
+        .unwrap();
+    let mut answered = header(Command::TreeConnect, 1, false);
+    answered.flags = HeaderFlags::SERVER_TO_REDIR;
+    let answer = ResponseBody::TreeConnect(TreeConnectResponse::default());
+    relay
+        .from_server(&Message::response(answered, answer).encode().unwrap())
+        .unwrap();
+
+    let mut chain = vec![
+        encode(header(Command::TreeConnect, 2, false), connect("private")),
+        encode(header(Command::Create, 3, true), create("a.txt")),
+        encode(header(Command::Close, 4, true), close(FileId::RELATED)),
+        encode(header(Command::Create, 5, false), create("b.txt")),
+    ];
+    chain_compound(&mut chain);
+    relay.from_client(&chain.concat()).unwrap();
+    let seen: Vec<_> = relay.filter().0.iter().map(|share| share.as_deref()).collect();
+    let (public, private) = (Some(r"\\files\public"), Some(r"\\files\private"));
+    assert_eq!(seen, [public, private, private, private, public]);
+
+    // What a request related to a CANCEL is about depends on the server.
+    let mut chain = vec![
+        encode(header(Command::Cancel, 5, false), RequestBody::Cancel),
+        encode(header(Command::Create, 6, true), create("a.txt")),
+    ];
+    chain_compound(&mut chain);
+    relay.from_client(&chain.concat()).unwrap_err();
+}
+
+/// A client that does not read its answers still gets its requests to the server.
+#[tokio::test]
+async fn relay_keeps_the_directions_apart() {
+    let (mut client, client_side) = tokio::io::duplex(1024);
+    let (mut server, server_side) = tokio::io::duplex(1024);
+    let task = tokio::spawn(relay_streams(client_side, server_side, Relay::new(Shares::default())));
+    let frame = |size: usize| {
+        let mut header = Header::new(Command::Echo);
+        header.message_id = u64::MAX;
+        let mut message = Message::request(header, RequestBody::Echo).encode().unwrap();
+        message.resize(size, 0);
+        ironsmb_tokio::pdu::transport_frame(&message).unwrap()
+    };
+    // The server fills the streams, as the client reads nothing.
+    let blocked = async {
+        let (mut server_read, mut server_write) = tokio::io::split(&mut server);
+        let (sent, asked) = (frame(1024), frame(8 * 1024));
+        let answers = async {
+            loop {
+                server_write.write_all(&sent).await.unwrap();
+            }
+        };
+        let requests = async {
+            client.write_all(&asked).await.unwrap();
+            let mut received = vec![0; asked.len()];
+            server_read.read_exact(&mut received).await.unwrap();
+        };
+        tokio::select! {
+            () = answers => {}
+            () = requests => {}
+        }
+    };
+    tokio::time::timeout(PATIENCE, blocked).await.expect("no deadlock");
+    drop((client, server));
+    let _ = finish(task).await;
+}
+
+/// The final response to a slow TREE_CONNECT must carry the id of the tree, which one that went async cannot.
+#[tokio::test]
+async fn reoriginate_does_not_answer_tree_connects_async() {
+    let backend = backend(|c| c).await;
+    let server = backend.handle.local_addr();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = listener.local_addr().unwrap();
+    // A link that delivers what the server answers late.
+    tokio::spawn(async move {
+        let (near, _) = listener.accept().await.unwrap();
+        let far = TcpStream::connect(server).await.unwrap();
+        let ((mut near_read, mut near_write), (mut far_read, mut far_write)) = (near.into_split(), far.into_split());
+        let late = async {
+            let mut buf = vec![0; 64 * 1024];
+            while let Ok(n @ 1..) = far_read.read(&mut buf).await {
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                if near_write.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::join!(late, tokio::io::copy(&mut near_read, &mut far_write));
+    });
+    let (proxy, task) = terminating_proxy(link, inbound(), Policy::new().allow_any_share()).await;
+    let (mut client, tree) = raw_client(proxy).await;
+    assert_ne!(tree, 0);
+    let header = on_tree(&mut client, tree, Command::Create, false);
+    client.send_encrypted(vec![(header, create(r"docs\real.txt"))]).await;
+    assert_eq!(statuses(&finals(&mut client, 1).await), [NtStatus::SUCCESS]);
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// No request is larger than what the proxy offered, whatever it pays.
+#[tokio::test]
+async fn reoriginate_refuses_oversized_requests() {
+    let backend = backend(|c| c).await;
+    let mut inbound = inbound();
+    inbound.max_io_size = 65536;
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound, policy).await;
+    let (mut client, tree) = raw_client(proxy).await;
+    let mut header = on_tree(&mut client, tree, Command::Read, false);
+    header.credit_charge = 2;
+    let body = RequestBody::Read(ReadRequest {
+        length: 65537,
+        ..ReadRequest::default()
+    });
+    client.send_encrypted(vec![(header, body)]).await;
+    assert_eq!(statuses(&finals(&mut client, 1).await), [NtStatus::INVALID_PARAMETER]);
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// The calls of a frame that logs their session off end unanswered: there are no keys left for their answers.
+#[tokio::test]
+async fn reoriginate_drops_the_calls_of_a_frame_that_logs_off() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (mut client, tree) = raw_client(proxy).await;
+    let open = on_tree(&mut client, tree, Command::Create, false);
+    let logoff = client.header(Command::Logoff);
+    client
+        .send_encrypted(vec![(open, create(r"docs\real.txt")), (logoff, RequestBody::Logoff)])
+        .await;
+    let answers = finals(&mut client, 1).await;
+    assert_eq!(answers[0].header.command, Command::Logoff as u16);
+    let more = tokio::time::timeout(std::time::Duration::from_millis(700), client.receive()).await;
+    assert!(more.is_err(), "nothing more");
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
 }
 
 /// LOGOFF closes what the session had open on the server, though the proxy's own session goes on.

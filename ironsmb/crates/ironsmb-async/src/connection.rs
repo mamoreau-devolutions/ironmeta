@@ -93,6 +93,15 @@ struct Pending {
     session: Option<Arc<SessionCrypto>>,
     tree_id: u32,
     encrypt: bool,
+    unlock: Option<RequestBody>,
+}
+
+/// The request that gives back the ranges of a LOCK request.
+fn unlock(body: &RequestBody) -> Option<RequestBody> {
+    match body {
+        RequestBody::Lock(request) => request.undo().map(RequestBody::Lock),
+        _ => None,
+    }
 }
 
 enum Outgoing {
@@ -123,9 +132,9 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Closes the handle, or disconnects the tree, that an abandoned request left on the server: its caller went
-    /// before the response came, and nobody else knows what it made.
-    fn undo(&self, response: &Response, session_id: u64, tree_id: u32, encrypt: bool) {
+    /// Closes the handle, disconnects the tree or gives back the locks (with `unlock`) that an abandoned request left
+    /// on the server: its caller went before the response came, and nobody else knows what it made.
+    fn undo(&self, response: &Response, session_id: u64, tree_id: u32, encrypt: bool, unlock: Option<RequestBody>) {
         if !response.header.status.is_success() {
             return;
         }
@@ -138,6 +147,10 @@ impl Shared {
                 (RequestBody::Close(close), tree_id)
             }
             ResponseBody::TreeConnect(_) => (RequestBody::TreeDisconnect, response.header.tree_id),
+            ResponseBody::Lock => match unlock {
+                Some(unlock) => (unlock, tree_id),
+                None => return,
+            },
             _ => return,
         };
         let mut state = self.lock();
@@ -238,6 +251,7 @@ impl Shared {
             session,
             tree_id,
             encrypt,
+            unlock,
             ..
         }) = pending
         else {
@@ -263,7 +277,7 @@ impl Shared {
             None => Some(result),
         };
         if let Some(Ok(abandoned)) = unsent {
-            self.undo(&abandoned, session_id, tree_id, encrypt);
+            self.undo(&abandoned, session_id, tree_id, encrypt, unlock);
         }
     }
 }
@@ -519,6 +533,7 @@ impl Connection {
         let encrypt = request.encrypt;
         let session_id = request.session_id;
         let tree_id = request.tree_id;
+        let unlock = unlock(request.body);
         let (message_id, rx) = self.write_request(request, sent, true).await?;
         let mut guard = CancelOnDrop {
             connection: self,
@@ -526,6 +541,7 @@ impl Connection {
             session_id,
             tree_id,
             encrypt,
+            unlock,
             rx: rx.expect("a waited-for request has a receiver"),
             armed: true,
         };
@@ -644,6 +660,7 @@ impl Connection {
                 session: registered,
                 tree_id: request.tree_id,
                 encrypt: request.encrypt,
+                unlock: unlock(request.body),
             },
         );
         Ok((message_id, rx))
@@ -689,6 +706,7 @@ struct CancelOnDrop<'a> {
     session_id: u64,
     tree_id: u32,
     encrypt: bool,
+    unlock: Option<RequestBody>,
     rx: oneshot::Receiver<Result<Response>>,
     armed: bool,
 }
@@ -701,9 +719,13 @@ impl Drop for CancelOnDrop<'_> {
         self.rx.close();
         if let Ok(Some(answer)) = self.rx.try_recv() {
             if let Ok(response) = answer {
-                self.connection
-                    .shared
-                    .undo(&response, self.session_id, self.tree_id, self.encrypt);
+                self.connection.shared.undo(
+                    &response,
+                    self.session_id,
+                    self.tree_id,
+                    self.encrypt,
+                    self.unlock.take(),
+                );
             }
         } else {
             self.connection.cancel(self.message_id, self.session_id, self.encrypt);
@@ -714,7 +736,9 @@ impl Drop for CancelOnDrop<'_> {
 #[cfg(test)]
 mod tests {
     use futures_util::io::Cursor;
-    use ironsmb_pdu::{CreateRequest, CreateResponse, FileId, IoctlResponse, Message};
+    use ironsmb_pdu::{
+        CreateRequest, CreateResponse, FileId, IoctlResponse, LockElement, LockFlags, LockRequest, Message,
+    };
 
     use super::*;
 
@@ -744,6 +768,33 @@ mod tests {
         let state = connection.shared.lock();
         let undoing: Vec<_> = state.pending.iter().map(|(id, p)| (*id, p.tree_id)).collect();
         assert_eq!(undoing, [(1, 5)], "a CLOSE on the tree of the CREATE");
+    }
+
+    /// The same for a lock granted before its CANCEL came.
+    #[test]
+    fn an_abandoned_lock_is_given_back() {
+        let mut header = Header::new(Command::Lock);
+        header.flags |= HeaderFlags::SERVER_TO_REDIR;
+        header.credits = 10;
+        let granted = Message::response(header, ResponseBody::Lock).encode().expect("encode");
+        for (flags, undone) in [(LockFlags::EXCLUSIVE_LOCK, 1), (LockFlags::UNLOCK, 0)] {
+            let (connection, _driver) = Connection::new(Cursor::new(Vec::new()));
+            let body = RequestBody::Lock(LockRequest {
+                locks: vec![LockElement {
+                    offset: 10,
+                    length: 20,
+                    flags,
+                }],
+                ..LockRequest::default()
+            });
+            let request = Request {
+                tree_id: 5,
+                ..Request::new(&body)
+            };
+            assert!(connection.send(request).now_or_never().is_none());
+            connection.shared.dispatch(granted.clone()).expect("dispatch");
+            assert_eq!(connection.shared.lock().pending.len(), undone);
+        }
     }
 
     /// Some failures of an IOCTL carry an IOCTL body ([MS-SMB2] 3.3.4.4), such as a refused server-side copy.

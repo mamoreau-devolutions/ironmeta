@@ -151,10 +151,19 @@ struct Pending {
     session: Option<Arc<SessionCrypto>>,
     tree_id: u32,
     encrypt: bool,
+    unlock: Option<RequestBody>,
+}
+
+/// The request that gives back the ranges of a LOCK request.
+fn unlock(body: &RequestBody) -> Option<RequestBody> {
+    match body {
+        RequestBody::Lock(request) => request.undo().map(RequestBody::Lock),
+        _ => None,
+    }
 }
 
 /// The request that undoes what an abandoned one did: its caller left before the response came, and nobody else
-/// knows the handle or the tree it made.
+/// knows the handle, the tree or the locks it made.
 struct Undo {
     body: RequestBody,
     session_id: u64,
@@ -163,7 +172,13 @@ struct Undo {
 }
 
 impl Undo {
-    fn of(response: &Response, session_id: u64, tree_id: u32, encrypt: bool) -> Option<Self> {
+    fn of(
+        response: &Response,
+        session_id: u64,
+        tree_id: u32,
+        encrypt: bool,
+        unlock: Option<RequestBody>,
+    ) -> Option<Self> {
         if !response.header.status.is_success() {
             return None;
         }
@@ -176,6 +191,7 @@ impl Undo {
                 (RequestBody::Close(close), tree_id)
             }
             ResponseBody::TreeConnect(_) => (RequestBody::TreeDisconnect, response.header.tree_id),
+            ResponseBody::Lock => (unlock?, tree_id),
             _ => return None,
         };
         Some(Self {
@@ -676,6 +692,7 @@ impl Connection {
                             session,
                             tree_id: request.tree_id,
                             encrypt: request.encrypt,
+                            unlock: unlock(&request.body),
                         },
                     );
                     // Dropping the caller's future (or timing out) from here on, even while the request is being
@@ -686,6 +703,7 @@ impl Connection {
                         session_id: request.session_id,
                         tree_id: request.tree_id,
                         encrypt: request.encrypt,
+                        unlock: unlock(&request.body),
                         rx,
                         armed: true,
                     };
@@ -918,6 +936,7 @@ struct CancelOnDrop {
     session_id: u64,
     tree_id: u32,
     encrypt: bool,
+    unlock: Option<RequestBody>,
     rx: oneshot::Receiver<Result<Response>>,
     armed: bool,
 }
@@ -931,7 +950,13 @@ impl Drop for CancelOnDrop {
         self.rx.close();
         if let Ok(answer) = self.rx.try_recv() {
             if let Ok(response) = answer
-                && let Some(undo) = Undo::of(&response, self.session_id, self.tree_id, self.encrypt)
+                && let Some(undo) = Undo::of(
+                    &response,
+                    self.session_id,
+                    self.tree_id,
+                    self.encrypt,
+                    self.unlock.take(),
+                )
             {
                 self.connection.undo(undo);
             }
@@ -1085,6 +1110,7 @@ impl Inner {
                 pending.session_id,
                 pending.tree_id,
                 pending.encrypt,
+                pending.unlock,
             ));
         }
     }
@@ -1097,7 +1123,9 @@ fn newer_epoch(new: u16, old: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use ironsmb_pdu::{CreateRequest, CreateResponse, ErrorResponse, IoctlResponse, Message};
+    use ironsmb_pdu::{
+        CreateRequest, CreateResponse, ErrorResponse, IoctlResponse, LockElement, LockFlags, LockRequest, Message,
+    };
 
     use super::*;
 
@@ -1219,6 +1247,52 @@ mod tests {
         let close = next_request(&mut peer).await;
         assert_eq!(close.header.tree_id, 5);
         assert!(matches!(close.body, RequestBody::Close(request) if request.file_id == file_id));
+    }
+
+    /// The same for a lock granted before its CANCEL came: only the ranges it took go back.
+    #[tokio::test]
+    async fn an_abandoned_lock_is_given_back() {
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let connection = Connection::start(client);
+        let range = LockElement {
+            offset: 10,
+            length: 20,
+            flags: LockFlags::EXCLUSIVE_LOCK,
+        };
+        let locking = tokio::spawn({
+            let connection = connection.clone();
+            async move {
+                let request = Request {
+                    tree_id: 5,
+                    ..Request::new(RequestBody::Lock(LockRequest {
+                        lock_sequence: 0,
+                        file_id: FileId::default(),
+                        locks: vec![range],
+                    }))
+                };
+                connection.send(request).await
+            }
+        });
+        let mut header = next_request(&mut peer).await.header;
+        locking.abort();
+        assert!(locking.await.unwrap_err().is_cancelled());
+        header.flags |= HeaderFlags::SERVER_TO_REDIR;
+        header.status = NtStatus::SUCCESS;
+        header.credits = 10;
+        let granted = Message::response(header, ResponseBody::Lock).encode().unwrap();
+        write_frame(&mut peer, &granted).await.unwrap();
+        let undo = next_request(&mut peer).await;
+        assert_eq!(undo.header.tree_id, 5);
+        let RequestBody::Lock(undo) = undo.body else {
+            panic!("LOCK expected");
+        };
+        assert_eq!(
+            undo.locks,
+            [LockElement {
+                flags: LockFlags::UNLOCK,
+                ..range
+            }]
+        );
     }
 
     /// A caller that goes while its request is being written leaves a request the server gets whole: it must be

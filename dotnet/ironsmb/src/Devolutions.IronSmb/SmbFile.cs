@@ -832,7 +832,7 @@ public sealed class SmbFile : IAsyncDisposable
     }
 
     /// <summary>
-    /// Sends a request on the open. When the connection of a durable handle is lost, the tree reclaims its durable
+    /// Sends a request on the open. When the last connection of a durable handle is lost, the tree reclaims its durable
     /// handles on a new connection (<see cref="SmbTree.RecoverAsync"/>) and the request goes again, except a LOCK,
     /// which may have been granted: its error is returned once the handle is back.
     /// </summary>
@@ -848,7 +848,7 @@ public sealed class SmbFile : IAsyncDisposable
         }
         catch (SmbConnectionClosedException) when (binding.Durable is not null
             && !_handle.IsClosed
-            && binding.Tree.Session.Client is { IsConnected: false, CanReconnect: true })
+            && binding.Tree.Session is { ChannelCount: 0, Client.CanReconnect: true })
         {
             await binding.Tree.RecoverAsync(cancellationToken).ConfigureAwait(false);
             if (body is LockRequest)

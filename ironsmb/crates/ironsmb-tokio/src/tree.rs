@@ -380,55 +380,57 @@ impl Tree {
         }
     }
 
-    /// `true` when both are the same tree connect.
-    fn same_as(&self, other: &Tree) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
-
     /// Replaces a tree whose connection was lost ([MS-SMB2] 3.2.4.4, 3.2.7.1): connects again to the same server
     /// with the same `ClientConfig` (and so the same `ClientGuid`), sets up a session with the same credentials,
     /// connects the share, and reclaims there every durable handle still open on this tree. Their [`File`]s
     /// carry on with the new tree and FileId; a handle the server no longer has stays lost (its requests fail).
     /// Files call it on their own when a request fails with their connection; concurrent calls share one
     /// reconnection. Needs a client made with [`Client::connect`](crate::Client::connect).
+    ///
+    /// Returns the tree itself while its session still has a connection. The recovery goes on when its caller leaves:
+    /// the other files need it, and the server closes a handle whose reopening is given up.
     pub async fn recover(&self) -> Result<Tree> {
+        let mut tree = self.clone();
+        while tree.session.channel_count() == 0 {
+            // The replacement may be lost too: it reclaims the handles it holds then.
+            tree = tokio::spawn(async move { tree.recover_once().await })
+                .await
+                .map_err(|error| Error::protocol(format!("the recovery failed: {error}")))??;
+        }
+        Ok(tree)
+    }
+
+    async fn recover_once(&self) -> Result<Tree> {
         let mut recovered = self.inner.recovered.lock().await;
         if let Some(tree) = recovered.as_ref() {
-            if !tree.session.client().connection().is_closed() {
-                return Ok(tree.clone());
-            }
-            // The replacement was lost too: it reclaims the handles it holds now.
-            let tree = tree.clone();
-            drop(recovered);
-            return Box::pin(tree.recover()).await;
+            return Ok(tree.clone());
         }
         let client = self.session.client().reconnect().await?;
         let session = self.session.reestablish(&client).await?;
         let tree = session.tree_connect(&self.inner.path).await?;
-        let opens: Vec<Arc<HandleShared>> = self
-            .inner
-            .durable_opens
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let opens = std::mem::take(&mut *self.inner.durable_opens.lock().unwrap_or_else(PoisonError::into_inner));
         let mut reclaimed = 0usize;
-        for open in opens {
-            let binding = open.binding();
-            if open.closed.load(std::sync::atomic::Ordering::SeqCst) || !binding.tree.same_as(self) {
+        for open in opens.iter().filter_map(Weak::upgrade) {
+            if open.closed.load(std::sync::atomic::Ordering::SeqCst) {
                 continue;
             }
-            let Some(handle) = binding.durable_handle() else {
+            let Some(handle) = open.binding().durable_handle() else {
                 continue;
             };
             match tree.reclaim(&handle).await {
                 Ok(file) => {
-                    open.rebind(file.into_binding());
-                    tree.register_durable(&open);
-                    reclaimed += 1;
+                    if file.hand_over(&open) {
+                        tree.register_durable(&open);
+                        reclaimed += 1;
+                    }
                 }
-                Err(error) => tracing::debug!(%error, path = handle.path(), "durable handle not reclaimed"),
+                Err(error) => {
+                    tracing::debug!(%error, path = handle.path(), "durable handle not reclaimed");
+                    if session.channel_count() == 0 {
+                        // The next recovery tries again.
+                        tree.register_durable(&open);
+                    }
+                }
             }
         }
         tracing::debug!(path = %self.inner.path, reclaimed, "tree recovered");

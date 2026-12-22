@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use ironsmb_tokio::connector::{KdcClient, SessionSetup};
 use ironsmb_tokio::pdu::{
-    Capabilities, CloseFlags, CloseRequest, Command, CreateRequest, Dialect, FLAGS_OFFSET, FileId, Header, HeaderFlags,
-    IoctlFlags, IoctlRequest, LockElement, LockFlags, LockRequest, Message, NegotiateRequest, NtStatus,
-    QueryDirectoryRequest, ReadRequest, RequestBody, SecurityMode, TreeConnectRequest, ValidateNegotiateInfoRequest,
-    chain_compound, transport_frame, transport_frame_len,
+    Capabilities, CloseFlags, CloseRequest, Command, CreateRequest, Dialect, FLAGS_OFFSET, FileId, HEADER_SIZE, Header,
+    HeaderFlags, IoctlFlags, IoctlRequest, LockElement, LockFlags, LockRequest, Message, NegotiateRequest, NtStatus,
+    QueryDirectoryRequest, ReadRequest, RequestBody, SecurityMode, SessionSetupRequest, TreeConnectRequest,
+    ValidateNegotiateInfoRequest, chain_compound, transport_frame, transport_frame_len,
 };
 use ironsmb_tokio::{Client, ClientConfig, EncryptionMode, Error, OpenOptions};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -515,6 +515,41 @@ async fn a_doubtful_negotiation_ends_the_connection() {
     assert!(matches!(error, Error::Closed(_)), "{error}");
 }
 
+/// [MS-SMB2] 3.2.5.5: a man in the middle who takes SMB 3.x off the client's offer gets it SMB 2.1, without
+/// encryption: the validation finds that out, signed even when the client does not sign its other requests.
+#[tokio::test]
+async fn a_downgrade_to_smb2_is_noticed() {
+    for always_sign in [true, false] {
+        let fixture = Fixture::start().await;
+        let mut server = TcpStream::connect(fixture.addr()).await.expect("connect");
+        let (client_end, mut relay) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            let mut prefix = [0u8; 4];
+            relay.read_exact(&mut prefix).await.expect("read");
+            let mut frame = vec![0u8; transport_frame_len(prefix).expect("length")];
+            relay.read_exact(&mut frame).await.expect("read");
+            // DialectCount: SMB 2.1, the first, stays alone.
+            frame[HEADER_SIZE + 2] = 1;
+            server
+                .write_all(&transport_frame(&frame).expect("frame"))
+                .await
+                .expect("write");
+            let _ = tokio::io::copy_bidirectional(&mut relay, &mut server).await;
+        });
+        let config = ClientConfig {
+            always_sign,
+            ..ClientConfig::default().with_dialect_range(Dialect::SMB_2_1, Dialect::SMB_3_0_2)
+        };
+        let client = Client::connect_stream(client_end, "localhost", patient(config))
+            .await
+            .expect("connect");
+        assert_eq!(client.connection_info().dialect, Dialect::SMB_2_1);
+        let session = client.authenticate(&credentials()).await.expect("authenticate");
+        session.tree_connect(SHARE).await.expect_err("not validated");
+        client.echo().await.expect_err("the connection ended");
+    }
+}
+
 /// [MS-SMB2] 3.3.5.15.12: a client without room for the answer is not one to talk to.
 #[tokio::test]
 async fn a_validation_without_room_for_its_answer_ends_the_connection() {
@@ -544,4 +579,68 @@ async fn a_validation_without_room_for_its_answer_ends_the_connection() {
         .request_raw(request, tree.tree_id(), false, HeaderFlags::empty())
         .await;
     assert!(result.is_err(), "{result:?}");
+}
+
+/// What a client may make the server keep, and compare for each new lock, is limited.
+#[tokio::test]
+async fn locks_and_unread_pipes_are_limited() {
+    let fixture = Fixture::start().await;
+    let session = fixture.session(ClientConfig::default()).await;
+    let tree = session.tree_connect(SHARE).await.expect("tree");
+    let options = OpenOptions::new().read(true).write(true).create(true);
+    let file = tree.open("locks.bin", &options).await.expect("open");
+    let flags = LockFlags::EXCLUSIVE_LOCK | LockFlags::FAIL_IMMEDIATELY;
+    let locks = |range: std::ops::Range<u64>| -> Vec<LockElement> {
+        range
+            .map(|offset| LockElement {
+                offset,
+                length: 1,
+                flags,
+            })
+            .collect()
+    };
+    file.lock_ranges(&locks(0..8192))
+        .await
+        .expect("as many as there may be");
+    let refused = |error: Error| match error {
+        Error::Status { status, .. } => assert_eq!(status, NtStatus::INSUFFICIENT_RESOURCES),
+        other => panic!("{other}"),
+    };
+    refused(file.lock_ranges(&locks(9000..9001)).await.expect_err("one more"));
+
+    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    let pipe = ipc
+        .open("srvsvc", &OpenOptions::new().read(true).write(true))
+        .await
+        .expect("pipe");
+    let mebibyte = vec![0; 1 << 20];
+    for _ in 0..16 {
+        assert_eq!(pipe.write_at(0, &mebibyte).await.expect("write"), mebibyte.len());
+    }
+    refused(pipe.write_at(0, &mebibyte).await.expect_err("nothing was read"));
+    pipe.read_at(0, 4096).await.expect("a fault");
+    pipe.write_at(0, &mebibyte).await.expect("read meanwhile");
+}
+
+/// The keys of an encrypted session protect the refusal of its reauthentication; it ends then.
+#[tokio::test]
+async fn a_failed_reauthentication_is_answered_encrypted() {
+    let fixture = Fixture::start().await;
+    let mut client = raw_session(&fixture).await;
+    let header = client.header(Command::SessionSetup);
+    let setup = SessionSetupRequest {
+        security_buffer: vec![1, 2, 3],
+        ..SessionSetupRequest::default()
+    };
+    let refused = status(&mut client, header, RequestBody::SessionSetup(setup)).await;
+    assert_eq!(refused, NtStatus::LOGON_FAILURE);
+    let header = client.header(Command::TreeConnect);
+    let connect = TreeConnectRequest {
+        flags: 0,
+        path: format!(r"\\server\{SHARE}"),
+    };
+    client
+        .send_encrypted(vec![(header, RequestBody::TreeConnect(connect))])
+        .await;
+    assert!(client.receive().await.is_none(), "the session is gone");
 }

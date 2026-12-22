@@ -148,11 +148,13 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
             && !info.AcceptTransportSecurity;
         if (encrypt && Info.Keys?.ClientToServer is null)
         {
+            // Nobody else knows of it; the server closes it with the session when it wants that encrypted too.
+            await new SmbTree(this, response.Header.TreeId, false, body, path).DisposeAsync().ConfigureAwait(false);
             throw new SmbProtocolException("the share requires encryption, which is not available");
         }
 
         var tree = new SmbTree(this, response.Header.TreeId, encrypt, body, path);
-        if (info.Dialect is Dialect.Smb30 or Dialect.Smb302
+        if (info.NeedsValidation
             && Info.Keys is not null
             && tree.ShareType != ShareType.Print)
         {
@@ -405,7 +407,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
                     MakeRequest(channel, body, treeId, encrypt, flags, compress, waits, gate), cancellationToken)
                     .ConfigureAwait(false);
             }
-            catch (SmbConnectionClosedException) when (CanReplay(channel, body) && replays.AfterLoss())
+            catch (SmbConnectionClosedException) when (CanReplay(channel, body, waits) && replays.AfterLoss())
             {
                 // [MS-SMB2] 3.2.7.1: the request goes again on another channel, marked as a replay.
                 flags |= HeaderFlags.ReplayOperation;
@@ -428,6 +430,11 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
                     await ReauthenticateAfterAsync(generation, null).WaitAsync(cancellationToken)
                         .ConfigureAwait(false);
                     continue;
+                // The one that went before its channel was lost closed it.
+                case NtStatus.FileClosed when body is CloseRequest && (flags & HeaderFlags.ReplayOperation) != 0:
+                case NtStatus.NetworkNameDeleted
+                    when body is TreeDisconnectRequest && (flags & HeaderFlags.ReplayOperation) != 0:
+                    return response with { Header = response.Header with { Status = NtStatus.Success } };
                 default:
                     return response;
             }
@@ -471,9 +478,10 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
 
     /// <summary>
     /// Whether a request that failed with its connection goes again on another channel: another one is open (SMB 3.x
-    /// multichannel), and sending it twice is safe (a CREATE only with a <c>CreateGuid</c>, no LOCK).
+    /// multichannel), and sending it twice is safe (a CREATE only with a <c>CreateGuid</c>; no LOCK, no
+    /// QUERY_DIRECTORY, whose entries come once, and nothing on a pipe, <paramref name="waits"/>, whose bytes do too).
     /// </summary>
-    private bool CanReplay(Channel channel, RequestBody body)
+    private bool CanReplay(Channel channel, RequestBody body, bool waits)
     {
         if (channel.Client.IsConnected || !Client.Dialect.IsSmb3())
         {
@@ -485,7 +493,9 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
         {
             CreateRequest create => CreateContext.Find(
                 create.Contexts, CreateContext.DurableHandleRequestV2) is not null,
-            LockRequest or NegotiateRequest or SessionSetupRequest or LogoffRequest or CancelRequest => false,
+            ReadRequest or WriteRequest or IoctlRequest => !waits,
+            LockRequest or QueryDirectoryRequest or NegotiateRequest or SessionSetupRequest or LogoffRequest
+                or CancelRequest => false,
             _ => true,
         };
         return replayable && ChannelCount > 0;
@@ -556,12 +566,16 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
         }
 
         credential ??= CurrentCredential();
+
+        // The first channel may be lost.
+        var channel = NextChannel();
+        var client = channel.Client;
         using var setup = SessionSetup.Reauthenticate(
-            Client.ConnectionInfo, Client.CredentialHere(credential), Client.SecurityContextFactory, SessionId);
+            client.ConnectionInfo, client.CredentialHere(credential), client.SecurityContextFactory, SessionId);
         try
         {
-            var step = await Client.RunSessionSetupAsync(
-                setup, _channels[0].Crypto, IsEncrypted, CancellationToken.None).ConfigureAwait(false);
+            var step = await client.RunSessionSetupAsync(
+                setup, channel.Crypto, IsEncrypted, CancellationToken.None).ConfigureAwait(false);
             if (step is not SessionStep.Reauthenticated)
             {
                 throw new SmbProtocolException("unexpected end of the reauthentication");

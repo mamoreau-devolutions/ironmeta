@@ -227,7 +227,9 @@ internal sealed partial class ServerConnection
             var status = result is not null && session.IsReauthenticating
                 ? NtStatus.AccessDenied
                 : NtStatus.LogonFailure;
-            _state.RemoveSession(session);
+
+            // The keys it may have still protect the response.
+            _loggedOff.Add(session);
             throw new StatusException(status);
         }
 
@@ -241,7 +243,7 @@ internal sealed partial class ServerConnection
                 if (session.IsUnproven != (flags != 0)
                     || !user.Equals(session.User, StringComparison.OrdinalIgnoreCase))
                 {
-                    _state.RemoveSession(session);
+                    _loggedOff.Add(session);
                     throw new StatusException(NtStatus.AccessDenied);
                 }
 
@@ -420,7 +422,13 @@ internal sealed partial class ServerConnection
     private Reply ConnectTree(Session session, TreeConnectRequest request)
     {
         var negotiated = Settled;
-        var name = request.Path.TrimEnd('\\').Split('\\')[^1];
+
+        // \\server\share, and nothing after it: a proxy between must not read another share in it than we do.
+        if (request.Path.Trim('\\').Split('\\') is not [_, var name])
+        {
+            throw new StatusException(NtStatus.BadNetworkName);
+        }
+
         SmbShare? share = null;
         TreeConnectResponse response;
         var encrypt = false;

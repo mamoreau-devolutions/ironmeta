@@ -106,8 +106,8 @@ an HTTP client: ironsmb-tokio's `KdcNetworkClient` (rustls with aws-lc-rs), or `
 - Durable handles: a durable `File` keeps what its CREATE asked for (path, options, `FileId`, `CreateGuid`);
   `Tree::reconnect` sends it back with a reconnect context and the lease key. A `File` holds its binding (tree,
   `FileId`, oplock record, durable handle) in a shared slot that its tree registers when the open is durable;
-  a request failing with a lost connection makes the tree `recover` (one reconnection per tree, behind an
-  async mutex), which reclaims every registered slot on the new tree and rebinds it, then the request goes
+  a request failing with the session's last connection makes the tree `recover` (one reconnection per tree, behind
+  an async mutex, in a task that outlives the caller), which reclaims every registered slot on the new tree and rebinds it, then the request goes
   again with the new binding.
 - Multichannel: a `Session` keeps its channels, each a `Client` with its own signing key (the encryption keys
   are the session's), and picks the next open one for each request. Binding runs a SESSION_SETUP with the

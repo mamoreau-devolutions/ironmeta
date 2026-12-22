@@ -266,9 +266,9 @@ internal sealed class Connection
 
     /// <summary>
     /// The request that undoes what an abandoned one did: its caller left before the response came, and nobody else
-    /// knows the handle or the tree it made.
+    /// knows the handle, the tree or the locks it made.
     /// </summary>
-    private static (RequestBody Body, uint TreeId)? Undo(Response response, uint treeId)
+    private static (RequestBody Body, uint TreeId)? Undo(Response response, Pending request)
     {
         if (!response.Header.Status.IsSuccess())
         {
@@ -277,10 +277,26 @@ internal sealed class Connection
 
         return response.Body switch
         {
-            CreateResponse create => (new CloseRequest { FileId = create.FileId }, treeId),
+            CreateResponse create => (new CloseRequest { FileId = create.FileId }, request.TreeId),
             TreeConnectResponse => (new TreeDisconnectRequest(), response.Header.TreeId),
+            LockResponse when request.Unlock is { } unlock => (unlock, request.TreeId),
             _ => null,
         };
+    }
+
+    /// <summary>The request that gives back the ranges of a LOCK request.</summary>
+    private static LockRequest? UnlockOf(RequestBody body)
+    {
+        if (body is not LockRequest request)
+        {
+            return null;
+        }
+
+        var held = request.Locks
+            .Where(range => (range.Flags & LockFlags.Unlock) == 0)
+            .Select(range => range with { Flags = LockFlags.Unlock })
+            .ToArray();
+        return held.Length == 0 ? null : new LockRequest { FileId = request.FileId, Locks = held };
     }
 
     private TaskCompletionSource TakeChange()
@@ -435,6 +451,7 @@ internal sealed class Connection
                 Session = _sessions.GetValueOrDefault(request.SessionId),
                 TreeId = request.TreeId,
                 Encrypt = request.Encrypt,
+                Unlock = UnlockOf(request.Body),
             };
             _nextMessageId += charge;
             _pending.Add(pending.MessageId, pending);
@@ -727,7 +744,7 @@ internal sealed class Connection
         {
             pending.Completion.TrySetResult(response);
         }
-        else if (Undo(response, pending.TreeId) is var (body, treeId))
+        else if (Undo(response, pending) is var (body, treeId))
         {
             SendInBackground(new Request(body)
             {
@@ -800,6 +817,9 @@ internal sealed class Connection
         public uint TreeId { get; init; }
 
         public bool Encrypt { get; init; }
+
+        /// <summary>For a LOCK, what gives the ranges back.</summary>
+        public LockRequest? Unlock { get; init; }
 
         /// <summary><c>AsyncId</c> from an interim response, which a CANCEL must use.</summary>
         public ulong? AsyncId { get; set; }

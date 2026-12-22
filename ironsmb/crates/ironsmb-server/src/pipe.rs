@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use ironsmb_pdu::NtStatus;
 use ironsmb_pdu::rpc::{
     MAX_FRAGMENT, NCA_S_OP_RNG_ERROR, NCA_S_PROTO_ERROR, NDR, NetShareEnumRequest, NetShareEnumResponse,
     OPNUM_NETR_SHARE_ENUM, Pdu, SRVSVC, ShareInfo1,
@@ -165,27 +166,45 @@ pub(crate) fn is_known(name: &str) -> bool {
     bare_name(name).eq_ignore_ascii_case("srvsvc")
 }
 
+/// What a client may write to a pipe without reading a message: the handler keeps it, or its answers.
+const MAX_UNREAD: usize = 16 << 20;
+
 /// An open pipe: its handler and the rest of a message read in parts.
 pub(crate) struct OpenPipe {
     handler: Box<dyn PipeHandler>,
     current: Option<Vec<u8>>,
+    /// The bytes written since the client last read a message, or found none.
+    unread: usize,
 }
 
 impl OpenPipe {
     pub(crate) fn new(mut handler: Box<dyn PipeHandler>, waker: PipeWaker) -> Self {
         handler.set_waker(waker);
-        Self { handler, current: None }
+        Self {
+            handler,
+            current: None,
+            unread: 0,
+        }
     }
 
-    pub(crate) fn write(&mut self, data: &[u8]) {
+    /// Fails with `STATUS_INSUFFICIENT_RESOURCES` when the client only writes.
+    pub(crate) fn write(&mut self, data: &[u8]) -> Result<(), NtStatus> {
+        if self.unread + data.len() > MAX_UNREAD {
+            return Err(NtStatus::INSUFFICIENT_RESOURCES);
+        }
+        self.unread += data.len();
         self.handler.write(data);
+        Ok(())
     }
 
     /// Reads up to `max` bytes of the next message; `true` when the message has more (`STATUS_BUFFER_OVERFLOW`).
     pub(crate) fn read(&mut self, max: usize) -> Option<(Vec<u8>, bool)> {
         let mut message = match self.current.take() {
             Some(message) => message,
-            None => self.handler.next_message()?,
+            None => {
+                self.unread = 0;
+                self.handler.next_message()?
+            }
         };
         if message.len() > max {
             let rest = message.split_off(max);
@@ -233,17 +252,18 @@ impl SrvsvcPipe {
     /// Takes PDUs written by the client; answers each complete one.
     fn take(&mut self, data: &[u8]) {
         self.input.extend_from_slice(data);
-        while let Some(len) = Pdu::frame_len(&self.input)
-            && self.input.len() >= len
+        let input = std::mem::take(&mut self.input);
+        let mut rest = input.as_slice();
+        while let Some(len) = Pdu::frame_len(rest)
+            && let Some((frame, after)) = rest.split_at_checked(len)
         {
             if len < PDU_HEADER {
                 // Where the next PDU begins is unknown.
-                self.input.clear();
                 self.refuse("fragment shorter than its header");
                 return;
             }
-            let frame: Vec<u8> = self.input.drain(..len).collect();
-            let replies = match Pdu::decode(&frame) {
+            rest = after;
+            let replies = match Pdu::decode(frame) {
                 Ok(pdu) => self.handle(pdu),
                 Err(error) => {
                     debug!(%error, "malformed RPC PDU");
@@ -260,6 +280,7 @@ impl SrvsvcPipe {
                 }
             }
         }
+        self.input = rest.to_vec();
     }
 
     /// Answers something that is not an RPC PDU.
@@ -464,7 +485,7 @@ mod tests {
     #[test]
     fn long_messages_are_read_in_parts() {
         let mut pipe = OpenPipe::new(Box::new(EchoPipe::default()), PipeWaker(Arc::default()));
-        pipe.write(&[1; 10]);
+        pipe.write(&[1; 10]).unwrap();
         assert_eq!(pipe.read(4), Some((vec![1; 4], true)));
         assert_eq!(pipe.read(4), Some((vec![1; 4], true)));
         assert_eq!(pipe.read(4), Some((vec![1; 2], false)));

@@ -479,6 +479,30 @@ async fn durable_handles_are_reclaimed_on_their_own() {
     }
 }
 
+/// The one whose request started the recovery may leave: the handles are reclaimed all the same.
+#[tokio::test]
+async fn a_recovery_outlives_its_caller() {
+    let fixture = Fixture::start().await;
+    let (client, relay) = fixture.severable_client(ClientConfig::default()).await;
+    let client = client.with_reconnect_address(fixture.addr());
+    let tree = tree_of(&client, None).await;
+    let mut files = Vec::new();
+    for i in 0..8 {
+        let options = rw().create(true).lease(LeaseState::RWH).durable(true);
+        let file = tree.open(&format!("left{i}.bin"), &options).await.expect("open");
+        file.write_all_at(0, b"before").await.expect("write");
+        files.push(file);
+    }
+    relay.sever();
+    for wait in 0..8 {
+        // Wherever the recovery is by then.
+        let _ = tokio::time::timeout(Duration::from_millis(wait), files[0].read_at(0, 6)).await;
+    }
+    for file in &files {
+        assert_eq!(file.read_at(0, 6).await.expect("reclaimed"), b"before");
+    }
+}
+
 /// A client made over a stream, without an address to connect to again, does not reclaim on its own.
 #[tokio::test]
 async fn no_reclaim_without_an_address() {

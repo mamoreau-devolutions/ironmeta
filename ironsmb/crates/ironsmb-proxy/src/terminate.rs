@@ -170,6 +170,8 @@ pub struct Terminator {
     next_async_id: u64,
     /// The message ids the client may use: its credits.
     window: SequenceWindow,
+    /// The credits that the calls without any response cost.
+    in_flight: u32,
     /// The session a SESSION_SETUP being answered created.
     pending_session: Option<u64>,
 }
@@ -197,6 +199,7 @@ impl Terminator {
             next_session_id: 0x0000_1000_0000_0041,
             next_async_id: 1,
             window: SequenceWindow::default(),
+            in_flight: 0,
             pending_session: None,
         }
     }
@@ -276,10 +279,10 @@ impl Terminator {
             if header.command().is_none() {
                 return Err("unknown command");
             }
-            let credits = self.grant(&header);
             let body = match Message::decode_request(raw) {
                 Ok(message) => message.body,
                 Err(_) => {
+                    let credits = self.grant(&header);
                     events.push(Event::Send(self.error(
                         &header,
                         credits,
@@ -289,10 +292,13 @@ impl Terminator {
                     continue;
                 }
             };
-            // [MS-SMB2] 3.3.5.2.5: the charge covers the payload.
-            if body.credit_charge() > header.credit_charge.max(1)
-                && self.negotiated.as_ref().is_some_and(|n| n.dialect >= Dialect::SMB_2_1)
-            {
+            // [MS-SMB2] 3.3.5.2.5: the charge covers the payload, which is no larger than the client was told.
+            let negotiated = self.negotiated.as_ref();
+            if negotiated.is_some_and(|n| {
+                body.payload_size() > n.max_io as usize
+                    || (n.dialect >= Dialect::SMB_2_1 && body.credit_charge() > header.credit_charge.max(1))
+            }) {
+                let credits = self.grant(&header);
                 events.push(Event::Send(self.error(
                     &header,
                     credits,
@@ -303,6 +309,7 @@ impl Terminator {
             }
             match self.local(raw, &header, &body, encrypted) {
                 Local::Answer(result) => {
+                    let credits = self.grant(&header);
                     let logoff = matches!(body, RequestBody::Logoff) && result.is_ok();
                     let frame = self.answer(&header, credits, result, encrypted)?;
                     if logoff {
@@ -317,8 +324,7 @@ impl Terminator {
                 }
                 Local::Close(reason) => return Err(reason),
                 Local::Forward(user) => {
-                    let mut header = header;
-                    header.credits = credits;
+                    self.in_flight += u32::from(header.credit_charge.max(1));
                     calls.push(Call {
                         header,
                         body,
@@ -329,6 +335,16 @@ impl Terminator {
                 }
             }
         }
+        // Those of a session that this frame logged off end unanswered, like its other calls.
+        calls.retain(|call| {
+            let stays = self.sessions.contains_key(&call.header.session_id);
+            if !stays {
+                self.in_flight = self
+                    .in_flight
+                    .saturating_sub(u32::from(call.header.credit_charge.max(1)));
+            }
+            stays
+        });
         if !calls.is_empty() {
             events.push(Event::Calls(calls));
         }
@@ -337,12 +353,29 @@ impl Terminator {
 
     fn grant(&mut self, header: &Header) -> u16 {
         let requested = u32::from(header.credits.max(1));
-        let mut grant = requested.min(MAX_CREDITS.saturating_sub(self.window.credits()));
+        // A client gets back the credits of a call with its answer, not before: they bound what the proxy holds.
+        let held = self.window.credits().saturating_add(self.in_flight);
+        let mut grant = requested.min(MAX_CREDITS.saturating_sub(held));
         if self.window.credits() + grant == 0 {
             grant = 1;
         }
         self.window.grant(grant);
         u16::try_from(grant).unwrap_or(u16::MAX)
+    }
+
+    /// The credits that the first response to a call grants.
+    fn settle(&mut self, call: &Call) -> u16 {
+        self.abandon(call, None);
+        self.grant(&call.header)
+    }
+
+    /// Forgets a call that ends unanswered; `async_id` is that of its interim response, if one was sent.
+    pub fn abandon(&mut self, call: &Call, async_id: Option<u64>) {
+        if async_id.is_none() {
+            self.in_flight = self
+                .in_flight
+                .saturating_sub(u32::from(call.header.credit_charge.max(1)));
+        }
     }
 
     /// What the proxy answers itself, and checks every other request goes through.
@@ -737,11 +770,12 @@ impl Terminator {
     pub fn interim(&mut self, call: &Call) -> Result<(u64, Vec<u8>), &'static str> {
         let async_id = self.next_async_id;
         self.next_async_id += 1;
+        let credits = self.settle(call);
         let header = Header {
             credit_charge: call.header.credit_charge,
             status: NtStatus::PENDING,
             command: call.header.command,
-            credits: call.header.credits,
+            credits,
             flags: HeaderFlags::SERVER_TO_REDIR | HeaderFlags::ASYNC_COMMAND,
             message_id: call.header.message_id,
             async_id,
@@ -770,11 +804,12 @@ impl Terminator {
         body: ResponseBody,
         async_id: Option<u64>,
     ) -> Result<Vec<u8>, &'static str> {
+        let credits = if async_id.is_some() { 0 } else { self.settle(call) };
         let mut header = Header {
             credit_charge: call.header.credit_charge,
             status,
             command: call.header.command,
-            credits: if async_id.is_some() { 0 } else { call.header.credits },
+            credits,
             flags: HeaderFlags::SERVER_TO_REDIR,
             message_id: call.header.message_id,
             session_id: call.header.session_id,

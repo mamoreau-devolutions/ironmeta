@@ -63,6 +63,13 @@ impl ConnectionInfo {
         self.dialect != Dialect::SMB_2_0_2 && self.server_capabilities.contains(Capabilities::LEASING)
     }
 
+    /// `true` when the client must check with the server that nobody changed the negotiation, with
+    /// FSCTL_VALIDATE_NEGOTIATE_INFO ([MS-SMB2] 3.2.5.5): it offered SMB 3.x, and got less than SMB 3.1.1, which
+    /// protects the negotiation itself.
+    pub fn needs_validation(&self) -> bool {
+        self.dialect != Dialect::SMB_3_1_1 && self.offered_dialects.iter().any(|dialect| dialect.is_smb3())
+    }
+
     /// `true` when the server grants persistent handles on its continuously available shares (SMB 3.x).
     pub fn supports_persistent_handles(&self) -> bool {
         self.dialect.is_smb3() && self.server_capabilities.contains(Capabilities::PERSISTENT_HANDLES)

@@ -20,6 +20,17 @@ internal sealed class TerminatedSession : IDisposable
     /// <summary>How long to wait for the server to disconnect the trees of a client that left.</summary>
     private static readonly TimeSpan s_cleanupTimeout = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// The answers that may wait for a client that does not read them, in bytes, before the proxy stops reading its
+    /// requests.
+    /// </summary>
+    private const long MaxQueued = 16 << 20;
+
+    /// <summary>
+    /// The calls that may be without a final answer. Credits do not limit those that got an interim response.
+    /// </summary>
+    private const int MaxCalls = 1024;
+
     private readonly Stream _client;
     private readonly IRequestSession _upstream;
     private readonly IRequestFilter _filter;
@@ -40,6 +51,8 @@ internal sealed class TerminatedSession : IDisposable
     private readonly Dictionary<ulong, Flight> _flights = [];
 
     private readonly HashSet<Task> _tasks = [];
+    private readonly SemaphoreSlim _written = new(0, 1);
+    private long _queued;
     private Exception? _failure;
 
     public TerminatedSession(
@@ -71,6 +84,12 @@ internal sealed class TerminatedSession : IDisposable
                 foreach (var item in await _terminator.ReceiveAsync(frame, _stop.Token).ConfigureAwait(false))
                 {
                     Handle(item);
+                }
+
+                // A client that does not read its answers gets no more of them.
+                while (Interlocked.Read(ref _queued) > MaxQueued)
+                {
+                    await _written.WaitAsync(_stop.Token).ConfigureAwait(false);
                 }
             }
         }
@@ -109,6 +128,7 @@ internal sealed class TerminatedSession : IDisposable
     {
         _terminator.Dispose();
         _stop.Dispose();
+        _written.Dispose();
     }
 
     private async Task WriteAnswersAsync()
@@ -118,6 +138,12 @@ internal sealed class TerminatedSession : IDisposable
             await foreach (var answer in _answers.Reader.ReadAllAsync(_stop.Token).ConfigureAwait(false))
             {
                 await SmbTransport.WriteFrameAsync(_client, answer, _stop.Token).ConfigureAwait(false);
+                Interlocked.Add(ref _queued, -answer.Length);
+                if (_written.CurrentCount == 0)
+                {
+                    // Only here: it stays at one at most.
+                    _written.Release();
+                }
             }
         }
         catch (Exception e)
@@ -126,7 +152,11 @@ internal sealed class TerminatedSession : IDisposable
         }
     }
 
-    private void Send(byte[] frame) => _answers.Writer.TryWrite(frame);
+    private void Send(byte[] frame)
+    {
+        Interlocked.Add(ref _queued, frame.Length);
+        _answers.Writer.TryWrite(frame);
+    }
 
     /// <summary>Ends the connection, unless it is ending.</summary>
     private void Fail(Exception error)
@@ -156,9 +186,10 @@ internal sealed class TerminatedSession : IDisposable
                 break;
             case ClientEvent.LoggedOff(var sessionId, var answer):
                 LogOff(sessionId);
+                var trees = TakeTrees(sessionId);
                 Start(async () =>
                 {
-                    await DisconnectTreesAsync(TakeTrees(sessionId)).ConfigureAwait(false);
+                    await DisconnectTreesAsync(trees).ConfigureAwait(false);
                     Send(answer);
                 });
                 break;
@@ -195,6 +226,13 @@ internal sealed class TerminatedSession : IDisposable
         List<Flight> flights;
         lock (_gate)
         {
+            if (_flights.Count + calls.Count > MaxCalls)
+            {
+                calls.ForEach(call =>
+                    Send(_terminator.RespondError(call, NtStatus.InsufficientResources, null)));
+                return;
+            }
+
             flights = calls.ConvertAll(call => new Flight(call));
             flights.ForEach(flight => _flights[flight.Call.Header.MessageId] = flight);
         }
@@ -230,6 +268,7 @@ internal sealed class TerminatedSession : IDisposable
                 {
                     _flights.Remove(messageId);
                     flight.Cancel();
+                    _terminator.Abandon(flight.Call, flight.AsyncId);
                 }
             }
         }
@@ -365,7 +404,8 @@ internal sealed class TerminatedSession : IDisposable
                 await responded.CancelAsync().ConfigureAwait(false);
             }
 
-            if (!responding.IsCompleted)
+            // Not for a TREE_CONNECT: an async response has no field for the id of the new tree.
+            if (!responding.IsCompleted && call.Body is not TreeConnectRequest)
             {
                 SendInterim(flight);
             }
@@ -443,6 +483,7 @@ internal sealed class TerminatedSession : IDisposable
     {
         var handle = RequestHandles.HandleOf(call.Body);
         var open = handle is { } id ? _opens.GetValueOrDefault(id) : null;
+        var tree = _trees.GetValueOrDefault(call.Header.TreeId);
         return new RequestInfo
         {
             Command = call.Body.Command,
@@ -451,9 +492,10 @@ internal sealed class TerminatedSession : IDisposable
             TreeId = call.Header.TreeId,
             Share = call.Body is TreeConnectRequest connect
                 ? connect.Path
-                : _trees.GetValueOrDefault(call.Header.TreeId)?.Share ?? open?.Share,
+                : tree?.Share ?? open?.Share,
             Path = call.Body is CreateRequest create ? create.Name : open?.Path,
             IsDfs = (call.Header.Flags & HeaderFlags.DfsOperations) != 0,
+            IsDfsShare = tree?.IsDfs ?? false,
             FileId = handle,
             Visibility = Visibility.Terminated,
             Body = call.Body,
@@ -469,7 +511,8 @@ internal sealed class TerminatedSession : IDisposable
                 _trees[response.Header.TreeId] = new Tree(
                     request.SessionId,
                     request.Share ?? "",
-                    (connected.ShareFlags & ShareFlags.EncryptData) != 0);
+                    (connected.ShareFlags & ShareFlags.EncryptData) != 0,
+                    RequestInfo.SaysDfs(connected));
                 break;
             case (Command.TreeDisconnect, _):
                 ForgetTree(request.TreeId);
@@ -531,7 +574,8 @@ internal sealed class TerminatedSession : IDisposable
     /// </param>
     /// <param name="Share">The path of the share, as the client gave it.</param>
     /// <param name="Encrypt">Whether the server wants its requests encrypted.</param>
-    private sealed record Tree(ulong SessionId, string Share, bool Encrypt);
+    /// <param name="IsDfs">Whether the server said that the share is a DFS one.</param>
+    private sealed record Tree(ulong SessionId, string Share, bool Encrypt, bool IsDfs);
 
     private sealed record Open(ulong SessionId, uint TreeId, string? Share, string Path);
 

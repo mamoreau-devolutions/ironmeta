@@ -4,7 +4,7 @@ use ironsmb_pdu::ReadCursor;
 use ironsmb_pdu::fscc::{AccessMask, CreateDisposition, CreateOptions, FileRenameInformation, InfoType};
 use ironsmb_pdu::{ChangeNotifyFlags, Command, RequestBody};
 
-use crate::filter::{Filter, OpaqueFrame, RequestInfo, Verdict, share_name};
+use crate::filter::{Filter, OpaqueFrame, RequestInfo, Verdict, is_tree_path, share_name};
 
 /// FSCTLs a client needs on any share: `FSCTL_VALIDATE_NEGOTIATE_INFO`, `FSCTL_DFS_GET_REFERRALS(_EX)`,
 /// `FSCTL_QUERY_NETWORK_INTERFACE_INFO`, and `FSCTL_PIPE_TRANSCEIVE`/`FSCTL_PIPE_WAIT` for named pipes.
@@ -96,6 +96,9 @@ impl Policy {
     }
 
     fn share_allowed(&self, share: Option<&str>) -> bool {
+        if share.is_some_and(|path| !is_tree_path(path)) {
+            return false;
+        }
         self.any_share || share.is_some_and(|s| self.shares.iter().any(|allowed| *allowed == share_name(s)))
     }
 
@@ -118,7 +121,8 @@ impl Policy {
     }
 
     /// The name of a CREATE. In a DFS operation a DFS share takes the first two components (`server\share`) off, and
-    /// any other share takes the name as it is: without that prefix, both readings must be allowed.
+    /// any other share takes the name as it is: both readings must be allowed, unless the server said that the share is
+    /// a DFS one and the name starts with it.
     fn create_allowed(&self, name: &str, request: &RequestInfo) -> bool {
         if !request.dfs {
             return self.path_allowed(name);
@@ -128,7 +132,7 @@ impl Policy {
         let (_, share) = (parts.next(), parts.next());
         let rest = parts.collect::<Vec<_>>().join("\\");
         let prefixed = share.is_some() && share == request.share_name().as_deref();
-        self.path_allowed(&rest) && (prefixed || self.path_allowed(&name))
+        self.path_allowed(&rest) && ((prefixed && request.dfs_share) || self.path_allowed(&name))
     }
 
     /// Whether a name a CREATE used may mean the root of the share (see [`Policy::create_allowed`]).

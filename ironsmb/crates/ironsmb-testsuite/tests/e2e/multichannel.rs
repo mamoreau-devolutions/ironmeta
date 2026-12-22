@@ -248,6 +248,33 @@ async fn an_idle_channel_that_is_lost_is_counted() {
     assert_eq!(session.channel_sequence(), 1);
 }
 
+/// The session goes on over the channel left: it reauthenticates there, and a durable handle is not reclaimed with
+/// a new session, which would end this one.
+#[tokio::test]
+async fn the_session_outlives_its_first_channel() {
+    let fixture = Fixture::start().await;
+    let (primary, relay) = fixture.severable_client(ClientConfig::default()).await;
+    let primary = primary.with_reconnect_address(fixture.addr());
+    let session = primary.authenticate(&credentials()).await.expect("authenticate");
+    session.add_channel(fixture.addr()).await.expect("add a channel");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    let durable = OpenOptions::new().read(true).write(true).create(true);
+    let file = tree
+        .open("kept.bin", &durable.lease(LeaseState::RWH).durable(true))
+        .await
+        .expect("open");
+    relay.sever();
+    wait_for_channels(&session, 1).await;
+
+    let recovered = tree.recover().await.expect("nothing to recover");
+    assert_eq!(recovered.session().session_id(), session.session_id());
+    fixture.expire_sessions();
+    file.write_all_at(0, b"goes on").await.expect("write");
+    assert_eq!(session.reauthentications(), 1);
+    assert_eq!(file.tree().session().session_id(), session.session_id());
+    file.close().await.expect("close");
+}
+
 /// Requests lost with their channel go again on another one, marked as replays, with the session's
 /// ChannelSequence counting the loss ([MS-SMB2] 3.2.7.1, 3.3.5.2.10).
 #[tokio::test]

@@ -13,9 +13,15 @@ internal readonly record struct LockRange(ulong Offset, ulong Length, bool Exclu
 /// </remarks>
 internal sealed class RangeLocks
 {
+    /// <summary>The locks a file may have: each new one is compared with all of them.</summary>
+    private const int MaxLocks = 8192;
+
     private readonly List<(object Owner, LockRange Range)> _locks = [];
 
     public bool IsEmpty => _locks.Count == 0;
+
+    /// <summary>Whether the file may have this many more locks.</summary>
+    public bool HasRoom(int count) => _locks.Count + count <= MaxLocks;
 
     /// <summary>Takes every range or none of them.</summary>
     public bool TryLock(object owner, params ReadOnlySpan<LockRange> ranges)

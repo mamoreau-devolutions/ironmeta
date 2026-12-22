@@ -36,7 +36,30 @@ public class PolicyTests
     [InlineData(@"files\data\secret.txt", false)]
     [InlineData(@"elsewhere\folder\docs\real.txt", false)]
     public void PathPrefixesOfDfsNames(string name, bool allowed) =>
-        Assert.Equal(allowed, IsAllowed(s_docs, OnShare(Open(name)) with { IsDfs = true }));
+        Assert.Equal(allowed, IsAllowed(s_docs, OnShare(Open(name)) with { IsDfs = true, IsDfsShare = true }));
+
+    /// <summary>A server may open a DFS name as it is, on a share it did not call a DFS one.</summary>
+    [Fact]
+    public void PathPrefixesOfDfsNamesOnOtherShares() => Assert.False(
+        IsAllowed(s_docs, OnShare(Open(@"archive\data\docs\real.txt")) with { IsDfs = true }));
+
+    /// <summary>
+    /// Servers may not agree on the share of a path with more than two parts: some take the second one, others the
+    /// last.
+    /// </summary>
+    [Theory]
+    [InlineData(@"\\files\data", true)]
+    [InlineData(@"\\files\data\secret", false)]
+    [InlineData(@"\\files\data\", false)]
+    [InlineData(@"\\files\data/secret", false)]
+    [InlineData(@"\\files", false)]
+    [InlineData("data", false)]
+    public void OddSharePaths(string path, bool allowed)
+    {
+        var connect = OnShare(new TreeConnectRequest { Path = path }) with { Share = path };
+        Assert.Equal(allowed, IsAllowed(new SmbPolicy { Shares = ["data"] }, connect));
+        Assert.Equal(allowed, IsAllowed(new SmbPolicy { AllowAnyShare = true }, connect));
+    }
 
     /// <summary>A junction made under a prefix would lead out of it.</summary>
     [Fact]

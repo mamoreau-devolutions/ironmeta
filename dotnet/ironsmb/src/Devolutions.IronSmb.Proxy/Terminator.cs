@@ -11,7 +11,7 @@ namespace Devolutions.IronSmb.Proxy;
 
 /// <summary>A request from the client, to make again on the proxy's own session.</summary>
 /// <param name="Header">
-/// The client's: its message id, session and tree; its credits are those granted with the response.
+/// The client's: its message id, session and tree, and the credits it asks for.
 /// </param>
 /// <param name="Body">The request.</param>
 /// <param name="IsRelated">
@@ -64,6 +64,9 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
     /// <summary>The message ids the client may use: its credits.</summary>
     private readonly SequenceWindow _window = new();
 
+    /// <summary>The credits that the calls without any response cost.</summary>
+    private uint _inFlight;
+
     private Negotiated? _negotiated;
     private PreauthHash _preauth = new();
     private ulong _nextSessionId = 0x0000_1000_0000_0041;
@@ -115,7 +118,8 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
                 continue;
             }
 
-            var request = new Incoming(raw, Pay(header), encryptedSession is not null);
+            Pay(header);
+            var request = new Incoming(raw, header, encryptedSession is not null);
             switch (Check(request, out var body))
             {
                 case { } status:
@@ -129,9 +133,25 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
                     events.Add(answer);
                     break;
                 default:
+                    lock (_gate)
+                    {
+                        _inFlight += CostOf(header);
+                    }
+
                     calls.Add(new Call(request.Header, body!, header.IsRelated, request.IsEncrypted));
                     break;
             }
+        }
+
+        // Those of a session that this frame logged off end unanswered, like its other calls.
+        lock (_gate)
+        {
+            foreach (var call in calls.Where(call => !_sessions.ContainsKey(call.Header.SessionId)))
+            {
+                _inFlight -= CostOf(call.Header);
+            }
+
+            calls.RemoveAll(call => !_sessions.ContainsKey(call.Header.SessionId));
         }
 
         if (calls.Count != 0)
@@ -151,7 +171,7 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
         lock (_gate)
         {
             var asyncId = _nextAsyncId++;
-            var header = ResponseHeader(call.Header, NtStatus.Pending) with
+            var header = ResponseHeader(call.Header, NtStatus.Pending, Settle(call)) with
             {
                 Flags = HeaderFlags.AsyncCommand,
                 AsyncId = asyncId,
@@ -175,11 +195,10 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
     {
         lock (_gate)
         {
-            var header = ResponseHeader(call.Header, status);
+            // The interim response granted the credits.
+            var header = ResponseHeader(call.Header, status, asyncId is null ? Settle(call) : (ushort)0);
             if (asyncId is { } id)
             {
-                // The interim response granted the credits.
-                header.Credits = 0;
                 header.Flags = HeaderFlags.AsyncCommand;
                 header.AsyncId = id;
             }
@@ -196,6 +215,17 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
     public byte[] RespondError(Call call, NtStatus status, ulong? asyncId) =>
         Respond(call, status, call.Header.TreeId, new ErrorResponse(), asyncId);
 
+    /// <summary>Forgets a call that ends unanswered.</summary>
+    /// <param name="call">The call.</param>
+    /// <param name="asyncId">That of the interim response, if one was sent.</param>
+    public void Abandon(Call call, ulong? asyncId)
+    {
+        lock (_gate)
+        {
+            _inFlight -= asyncId is null ? CostOf(call.Header) : 0;
+        }
+    }
+
     public void Dispose()
     {
         lock (_gate)
@@ -209,11 +239,20 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
         }
     }
 
-    private static Header ResponseHeader(in Header request, NtStatus status) => new(request.Command)
+    /// <summary>The credits that the first response to a call grants.</summary>
+    private ushort Settle(Call call)
+    {
+        _inFlight -= CostOf(call.Header);
+        return Grant(call.Header);
+    }
+
+    private static uint CostOf(in Header request) => Math.Max(request.CreditCharge, (ushort)1);
+
+    private static Header ResponseHeader(in Header request, NtStatus status, ushort credits) => new(request.Command)
     {
         CreditCharge = request.CreditCharge,
         Status = status,
-        Credits = request.Credits,
+        Credits = credits,
         MessageId = request.MessageId,
         SessionId = request.SessionId,
     };
@@ -237,10 +276,8 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
         }
     }
 
-    /// <summary>
-    /// Takes the credits a request costs; returns its header, with the credits granted by its response.
-    /// </summary>
-    private Header Pay(Header header)
+    /// <summary>Takes the credits a request costs.</summary>
+    private void Pay(Header header)
     {
         lock (_gate)
         {
@@ -253,18 +290,22 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
             {
                 throw new SmbProtocolException("unknown command");
             }
-
-            var granted = Math.Min(
-                Math.Max(header.Credits, (ushort)1), MaxCredits - Math.Min(_window.Credits, MaxCredits));
-            if (_window.Credits + granted == 0)
-            {
-                granted = 1;
-            }
-
-            _window.Grant(granted);
-            header.Credits = (ushort)granted;
-            return header;
         }
+    }
+
+    /// <summary>Grants the credits a request asks for, as far as its client may hold them.</summary>
+    private ushort Grant(in Header request)
+    {
+        // A client gets back the credits of a call with its answer, not before: they bound what the proxy holds.
+        var held = Math.Min((uint)_window.Credits + _inFlight, MaxCredits);
+        var granted = Math.Min(Math.Max(request.Credits, (ushort)1), MaxCredits - held);
+        if (_window.Credits + granted == 0)
+        {
+            granted = 1;
+        }
+
+        _window.Grant(granted);
+        return (ushort)granted;
     }
 
     /// <summary>
@@ -285,9 +326,9 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
 
         lock (_gate)
         {
-            // [MS-SMB2] 3.3.5.2.5: the charge covers the payload.
-            if (_negotiated?.Dialect >= Dialect.Smb21
-                && body.CreditCharge > Math.Max(header.CreditCharge, (ushort)1))
+            // [MS-SMB2] 3.3.5.2.5: the charge covers the payload, which is no larger than the client was told.
+            if (body.PayloadSize > _negotiated?.Response.MaxTransactSize
+                || (_negotiated?.Dialect >= Dialect.Smb21 && body.CreditCharge > CostOf(header)))
             {
                 return NtStatus.InvalidParameter;
             }
@@ -581,8 +622,9 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
     private byte[] Seal(in Incoming request, NtStatus status, ResponseBody body) =>
         Seal(Encode(request.Header, status, body), request.Header.SessionId, request.IsEncrypted);
 
-    private static byte[] Encode(in Header request, NtStatus status, ResponseBody body) =>
-        new ResponseMessage(ResponseHeader(request, status) with { TreeId = request.TreeId }, body).Encode();
+    private byte[] Encode(in Header request, NtStatus status, ResponseBody body) =>
+        new ResponseMessage(ResponseHeader(request, status, Grant(request)) with { TreeId = request.TreeId }, body)
+            .Encode();
 
     /// <summary>Signs or encrypts a response of a session.</summary>
     private byte[] Seal(byte[] message, ulong sessionId, bool encrypted)

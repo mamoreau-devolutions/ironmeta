@@ -74,8 +74,14 @@ impl HandleShared {
         self.binding.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    pub(crate) fn rebind(&self, binding: Binding) {
-        *self.binding.write().unwrap_or_else(PoisonError::into_inner) = binding;
+    /// Takes a new binding; `false` when the file is closed, by a caller that knows the old one.
+    pub(crate) fn rebind(&self, binding: Binding) -> bool {
+        let mut current = self.binding.write().unwrap_or_else(PoisonError::into_inner);
+        let open = !self.closed.load(Ordering::SeqCst);
+        if open {
+            *current = binding;
+        }
+        open
     }
 }
 
@@ -124,12 +130,13 @@ impl Handle {
         }
     }
 
-    /// `true` when `error` lost the connection of a durable handle still open.
+    /// `true` when `error` lost the last connection of a durable handle still open. A new session would end the one
+    /// that goes on over another.
     fn reclaims(&self, binding: &Binding, error: &Error) -> bool {
         matches!(error, Error::Closed(_) | Error::Io(_))
             && binding.durable.is_some()
             && !self.0.closed.load(Ordering::SeqCst)
-            && binding.tree.session().client().connection().is_closed()
+            && binding.tree.session().channel_count() == 0
             && binding.tree.session().client().can_reconnect()
     }
 
@@ -247,11 +254,14 @@ impl File {
         &self.handle.0
     }
 
-    /// Takes the binding of the file, which is then dropped without closing it (the binding goes to another
-    /// [`File`], see [`Tree::recover`]).
-    pub(crate) fn into_binding(self) -> Binding {
-        self.handle.0.closed.store(true, Ordering::SeqCst);
-        self.handle.binding()
+    /// Gives the binding of the file to another [`File`] (see [`Tree::recover`]), unless that one is closed: then this
+    /// one closes it.
+    pub(crate) fn hand_over(self, to: &HandleShared) -> bool {
+        let taken = to.rebind(self.handle.binding());
+        if taken {
+            self.handle.0.closed.store(true, Ordering::SeqCst);
+        }
+        taken
     }
 
     /// The FileId of the open (a new one when the handle was reclaimed on a new connection).

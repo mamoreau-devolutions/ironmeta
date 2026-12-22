@@ -361,7 +361,9 @@ impl Connection {
                 // The same user must reauthenticate; the keys stay those of the first authentication.
                 if !user.eq_ignore_ascii_case(&session.user) || !known || session.unproven == unproven.is_empty() {
                     debug!(user, session_user = session.user, "reauthentication rejected");
-                    self.remove_session(session_id);
+                    // Its keys still protect the response.
+                    session.acceptor = None;
+                    self.logged_off.push(session_id);
                     return Err(NtStatus::ACCESS_DENIED.into());
                 }
                 drop(session_key);
@@ -423,7 +425,8 @@ impl Connection {
             }
             Err(error) => {
                 debug!(%error, "authentication failed");
-                self.remove_session(session_id);
+                session.acceptor = None;
+                self.logged_off.push(session_id);
                 return Err(NtStatus::LOGON_FAILURE.into());
             }
         };
@@ -598,8 +601,8 @@ impl Connection {
         })))
     }
 
-    /// Removes a session after a failed (re)authentication, closing its opens ([MS-SMB2] 3.3.5.5.3).
-    fn remove_session(&mut self, session_id: u64) {
+    /// Removes a session that ended, or whose (re)authentication failed, closing its opens ([MS-SMB2] 3.3.5.5.3).
+    pub(crate) fn remove_session(&mut self, session_id: u64) {
         if let Some(mut session) = self.sessions.remove(&session_id) {
             for (id, open) in session.opens.drain() {
                 finish_open(&self.locks, &self.changes, &self.oplocks, id, open);
@@ -625,12 +628,11 @@ impl Connection {
         let can_encrypt = negotiated.dialect.is_smb3()
             && negotiated.cipher.is_some()
             && !self.channel_session(session_id).is_some_and(|session| session.unproven);
-        let name = request
-            .path
-            .trim_end_matches('\\')
-            .rsplit('\\')
-            .next()
-            .unwrap_or_default();
+        // `\\server\share`, and nothing after it: a proxy between must not read another share in it than we do.
+        let mut parts = request.path.trim_matches('\\').split('\\');
+        let (Some(_), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(NtStatus::BAD_NETWORK_NAME.into());
+        };
 
         let (tree, response) = if name.eq_ignore_ascii_case("IPC$") {
             (
@@ -1617,7 +1619,7 @@ impl Connection {
             return Err(NtStatus::ACCESS_DENIED.into());
         }
         if let Some(pipe) = open.pipe.as_mut() {
-            pipe.write(&request.data);
+            pipe.write(&request.data)?;
             return Ok(Reply::ok(ResponseBody::Write(WriteResponse {
                 count: u32::try_from(request.data.len()).unwrap_or(u32::MAX),
                 remaining: 0,
@@ -1734,6 +1736,9 @@ impl Connection {
         // [MS-FSA] 2.1.5.8: the others may no longer read the range from their caches.
         self.oplocks.break_for_write(&path, owner);
         self.close_lost_durable(&path);
+        if !self.locks.has_room(&path, ranges.len()) {
+            return Err(NtStatus::INSUFFICIENT_RESOURCES.into());
+        }
         if self.locks.try_lock(&path, owner, &ranges) {
             if let Some(sequence) = sequence {
                 self.open(session_id, tree_id, file_id)?
@@ -2013,7 +2018,7 @@ impl Connection {
                 let others_wait = self.waits_for_pipe(session_id, request.file_id);
                 let open = self.open(session_id, tree_id, request.file_id)?;
                 let pipe = open.pipe.as_mut().ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
-                pipe.write(&request.input);
+                pipe.write(&request.input)?;
                 if !others_wait && let Some((output, more)) = pipe.read(request.max_output_response as usize) {
                     let (status, body) = transceive_response(request.ctl_code, request.file_id, output, more);
                     return Ok(Reply::with_status(status, body));

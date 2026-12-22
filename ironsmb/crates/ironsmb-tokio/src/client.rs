@@ -618,19 +618,27 @@ impl Session {
             .await
     }
 
-    /// Reauthenticates unless another task already did since `generation` (and `force` is false).
+    /// Reauthenticates unless another task already did since `generation` (and `force` is false). It goes on when its
+    /// caller leaves: the server refuses the session's requests until it ends.
     async fn reauthenticate_after(
         &self,
         generation: u64,
         force: bool,
         credentials: Option<&Credentials>,
     ) -> Result<()> {
+        let (session, credentials) = (self.clone(), credentials.cloned());
+        tokio::spawn(async move { session.reauthenticate_now(generation, force, credentials).await })
+            .await
+            .map_err(|error| Error::protocol(format!("the reauthentication failed: {error}")))?
+    }
+
+    async fn reauthenticate_now(&self, generation: u64, force: bool, credentials: Option<Credentials>) -> Result<()> {
         let _guard = self.shared.gate.write().await;
         if !force && self.reauthentications() != generation {
             return Ok(());
         }
         let credentials = match credentials {
-            Some(c) => c.clone(),
+            Some(credentials) => credentials,
             None => self
                 .shared
                 .credentials
@@ -638,15 +646,17 @@ impl Session {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
         };
+        // The first channel may be lost.
+        let channel = self.next_channel();
         let setup = SessionSetup::reauthenticate(
-            &self.client.info,
+            &channel.client.info,
             &credentials,
-            Arc::clone(&self.client.network),
+            Arc::clone(&channel.client.network),
             self.info.session_id,
         )?;
-        let result = self
+        let result = channel
             .client
-            .run_session_setup(setup, Some(&self.crypto), self.info.encrypt_data)
+            .run_session_setup(setup, Some(&channel.crypto), self.info.encrypt_data)
             .await;
         match result {
             Ok(SessionStep::Reauthenticated) => {
@@ -766,7 +776,7 @@ impl Session {
             let result = channel.client.connection.send(request).await;
             drop(in_flight);
             match result {
-                Err(error) if self.replays(&channel, &body, &error) && replays.after_loss() => {
+                Err(error) if self.replays(&channel, &body, waits, &error) && replays.after_loss() => {
                     // [MS-SMB2] 3.2.7.1: the request goes again on another channel, marked as a replay.
                     tracing::debug!(session_id = self.info.session_id, %error, "replaying on another channel");
                     flags |= HeaderFlags::REPLAY_OPERATION;
@@ -783,6 +793,11 @@ impl Session {
                         "replaying after STATUS_FILE_NOT_AVAILABLE"
                     );
                     flags |= HeaderFlags::REPLAY_OPERATION;
+                }
+                // The one that went before its channel was lost did it.
+                Ok(mut response) if flags.contains(HeaderFlags::REPLAY_OPERATION) && is_gone(&body, &response) => {
+                    response.header.status = NtStatus::SUCCESS;
+                    return Ok(response);
                 }
                 result => break (result?, generation),
             }
@@ -805,8 +820,9 @@ impl Session {
 
     /// `true` when a request that failed with `error` on `channel` goes again on another channel: the channel
     /// is lost, another one is open (SMB 3.x multichannel), and sending it twice is safe (a CREATE only with a
-    /// `CreateGuid`, no LOCK). Counts the loss in `ChannelSequence`.
-    fn replays(&self, channel: &Channel, body: &RequestBody, error: &Error) -> bool {
+    /// `CreateGuid`; no LOCK, no QUERY_DIRECTORY, whose entries come once, and nothing on a pipe, `waits`, whose bytes
+    /// do too). Counts the loss in `ChannelSequence`.
+    fn replays(&self, channel: &Channel, body: &RequestBody, waits: bool, error: &Error) -> bool {
         if !matches!(error, Error::Closed(_) | Error::Io(_))
             || !channel.client.connection.is_closed()
             || !self.client.info.dialect.is_smb3()
@@ -818,7 +834,9 @@ impl Session {
             RequestBody::Create(create) => {
                 find_create_context(&create.contexts, CreateContext::DURABLE_HANDLE_REQUEST_V2).is_some()
             }
+            RequestBody::Read(_) | RequestBody::Write(_) | RequestBody::Ioctl(_) => !waits,
             RequestBody::Lock(_)
+            | RequestBody::QueryDirectory(_)
             | RequestBody::Negotiate(_)
             | RequestBody::SessionSetup(_)
             | RequestBody::Logoff
@@ -1268,12 +1286,13 @@ impl Session {
             && self.client.info.dialect.is_smb3()
             && !self.client.info.accept_transport_security;
         if encrypt && self.crypto.encryption.is_none() {
+            // Nobody else knows of it; the server closes it with the session when it wants that encrypted too.
+            let _ = Tree::new(self.clone(), tree_id, false, body, path).disconnect().await;
             return Err(Error::protocol("the share requires encryption, which is not available"));
         }
         let tree = Tree::new(self.clone(), tree_id, encrypt, body, path);
 
-        let dialect = self.client.info.dialect;
-        if (dialect == Dialect::SMB_3_0 || dialect == Dialect::SMB_3_0_2)
+        if self.client.info.needs_validation()
             && self.info.keys.is_some()
             && tree.share_type() != ShareType::PRINT
             && let Err(error) = self.validate_negotiate(&tree).await
@@ -1362,6 +1381,14 @@ impl Session {
         result?.check(Command::Logoff)?;
         Ok(())
     }
+}
+
+/// Whether what a request closes was closed already.
+fn is_gone(body: &RequestBody, response: &Response) -> bool {
+    matches!(
+        (body, response.header.status),
+        (RequestBody::Close(_), NtStatus::FILE_CLOSED) | (RequestBody::TreeDisconnect, NtStatus::NETWORK_NAME_DELETED)
+    )
 }
 
 #[cfg(test)]

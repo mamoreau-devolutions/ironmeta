@@ -47,6 +47,9 @@ public sealed record RequestInfo
     /// </summary>
     public bool IsDfs { get; init; }
 
+    /// <summary>The server said that the share is a DFS one, when the proxy saw it connected.</summary>
+    public bool IsDfsShare { get; init; }
+
     /// <summary>The handle the request uses, if any.</summary>
     public FileId? FileId { get; init; }
 
@@ -64,6 +67,17 @@ public sealed record RequestInfo
         ArgumentNullException.ThrowIfNull(path);
         return path.TrimStart('\\').Split('\\') is [_, var share, ..] ? share : path;
     }
+
+    /// <summary>
+    /// Whether a tree path is just <c>\\server\share</c>: servers may not agree on the share of a longer one.
+    /// </summary>
+    internal static bool IsTreePath(string path) =>
+        path.TrimStart('\\').Split('\\') is [{ Length: > 0 }, { Length: > 0 }] && !path.Contains('/');
+
+    /// <summary>Whether the server of a TREE_CONNECT answered that the share is a DFS one.</summary>
+    internal static bool SaysDfs(TreeConnectResponse response) =>
+        (response.ShareFlags & (ShareFlags.Dfs | ShareFlags.DfsRoot)) != 0
+        || (response.Capabilities & ShareCapabilities.Dfs) != 0;
 }
 
 /// <summary>What to do with a request.</summary>

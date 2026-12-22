@@ -9,7 +9,7 @@ use ironsmb_pdu::{
     NtStatus, ReadCursor, RequestBody, ResponseBody, SessionFlags, chain_compound, split_compound, transport_frame_len,
 };
 
-use crate::filter::{Filter, OpaqueFrame, RequestInfo, Verdict, Visibility, request_file_id};
+use crate::filter::{Filter, OpaqueFrame, RequestInfo, Verdict, Visibility, is_dfs_share, request_file_id};
 
 /// Why the relay gave up on a connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +100,8 @@ enum Pending {
 #[derive(Debug)]
 pub struct Relay<F> {
     filter: F,
-    trees: HashMap<(u64, u32), String>,
+    /// The path of each tree, and whether its share is a DFS one.
+    trees: HashMap<(u64, u32), (String, bool)>,
     opens: HashMap<FileId, OpenInfo>,
     pending: HashMap<u64, Pending>,
     encrypted_sessions: HashSet<u64>,
@@ -187,6 +188,9 @@ impl<F: Filter> Relay<F> {
             info: RequestInfo,
             verdict: Verdict,
             opener: Option<u64>,
+            /// Connects a tree, or is related to a request that does: the server uses that tree, whose id is not
+            /// known yet, whatever the header says.
+            connects: bool,
         }
         let mut decided: Vec<Decided> = Vec::with_capacity(messages.len());
         for raw in &messages {
@@ -196,6 +200,10 @@ impl<F: Filter> Relay<F> {
                 .ok_or_else(|| RelayError(format!("unknown command 0x{:04X}", header.command)))?;
             let related = header.flags.contains(HeaderFlags::RELATED_OPERATIONS);
             let previous = decided.last();
+            if related && previous.is_some_and(|previous| previous.info.command == Command::Cancel) {
+                // Servers may relate it to the request before the CANCEL, or not: no telling what it is about.
+                return Err(RelayError("a request related to a CANCEL".to_owned()));
+            }
             if related && let Some(previous) = previous {
                 // [MS-SMB2] 3.3.5.2.7.2: related requests use the session and tree of the previous one.
                 header.session_id = previous.header.session_id;
@@ -203,6 +211,15 @@ impl<F: Filter> Relay<F> {
             }
             let body = Message::decode_request(raw).ok().map(|m| m.body);
             let mut info = self.describe(&header, command, body);
+            let mut connects = command == Command::TreeConnect;
+            if related
+                && !connects
+                && let Some(previous) = previous.filter(|previous| previous.connects)
+            {
+                connects = true;
+                info.share = previous.info.share.clone();
+                info.dfs_share = false;
+            }
             let mut opener = (command == Command::Create).then_some(header.message_id);
             if related
                 && info.file_id == Some(FileId::RELATED)
@@ -223,6 +240,7 @@ impl<F: Filter> Relay<F> {
                 info,
                 verdict,
                 opener,
+                connects,
             });
         }
 
@@ -297,12 +315,11 @@ impl<F: Filter> Relay<F> {
         };
         let file_id = body.as_ref().and_then(request_file_id);
         let open = file_id.and_then(|id| self.opens.get(&id));
+        let tree = self.trees.get(&(header.session_id, header.tree_id));
         let share = match &body {
             Some(RequestBody::TreeConnect(tc)) => Some(tc.path.clone()),
-            _ => self
-                .trees
-                .get(&(header.session_id, header.tree_id))
-                .cloned()
+            _ => tree
+                .map(|(share, _)| share.clone())
                 .or_else(|| open.and_then(|o| o.share.clone())),
         };
         let path = match &body {
@@ -317,6 +334,7 @@ impl<F: Filter> Relay<F> {
             share,
             path,
             dfs: header.flags.contains(HeaderFlags::DFS_OPERATIONS),
+            dfs_share: tree.is_some_and(|(_, dfs)| *dfs),
             file_id,
             visibility,
             body,
@@ -421,7 +439,12 @@ impl<F: Filter> Relay<F> {
             }
             Command::TreeConnect if success => {
                 if let Some(share) = &request.share {
-                    self.trees.insert((header.session_id, header.tree_id), share.clone());
+                    let dfs = matches!(
+                        Message::decode_response(raw),
+                        Ok(Message { body: ResponseBody::TreeConnect(response), .. }) if is_dfs_share(&response)
+                    );
+                    self.trees
+                        .insert((header.session_id, header.tree_id), (share.clone(), dfs));
                 }
             }
             Command::TreeDisconnect => {

@@ -109,6 +109,21 @@ public class ConnectionTests
         var disconnect = await peer.ReceiveAsync();
         Assert.IsType<TreeDisconnectRequest>(disconnect.Body);
         Assert.Equal(9u, disconnect.Header.TreeId);
+        await peer.AnswerAsync(disconnect, new TreeDisconnectResponse());
+
+        var range = new LockElement { Offset = 10, Length = 20, Flags = LockFlags.ExclusiveLock };
+        using (var left = new CancellationTokenSource(Moment))
+        {
+            var locking = peer.SendAsync(new LockRequest { FileId = new FileId(3, 4), Locks = [range] }, left.Token);
+            var request = await peer.ReceiveAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => locking);
+            await peer.ReceiveAsync();
+            await peer.AnswerAsync(request, new LockResponse());
+        }
+
+        var unlock = Assert.IsType<LockRequest>((await peer.ReceiveAsync()).Body);
+        Assert.Equal(new FileId(3, 4), unlock.FileId);
+        Assert.Equal([range with { Flags = LockFlags.Unlock }], unlock.Locks);
     }
 
     /// <summary>A request given up while its frame is written leaves whole frames, and is cancelled.</summary>

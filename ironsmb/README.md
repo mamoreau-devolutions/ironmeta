@@ -7,7 +7,8 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 ## Features
 
 - **Dialects**: SMB 2.0.2, 2.1, 3.0, 3.0.2 and 3.1.1, with negotiate contexts and preauthentication
-  integrity (3.1.1) and `FSCTL_VALIDATE_NEGOTIATE_INFO` (3.0, 3.0.2)
+  integrity (3.1.1) and `FSCTL_VALIDATE_NEGOTIATE_INFO` (whenever a client that offers SMB 3.x
+  gets less than 3.1.1, so that a downgrade to SMB 2.x is noticed)
 - **Signing**: HMAC-SHA256 (2.x), AES-128-CMAC (3.x), AES-128-GMAC (3.1.1); signing is used whenever a session
   key exists, and required when the client, the server or the session asks for it
 - **Encryption**: AES-128-CCM, AES-128-GCM, AES-256-CCM, AES-256-GCM, per session or per share, with a policy
@@ -75,8 +76,8 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   reports each break. Directories get leases too on SMB 3.x (read, or read and handle caching): an open below a
   leased directory names that lease as its parent (`ParentLeaseKey`, filled in from the directory leases of the
   tree, or `OpenOptions::parent_lease_key`), so the client's own changes do not break it
-- **Durable handles**: `OpenOptions::durable` asks for one (version 1, or version 2 on SMB 3.x); after a lost
-  connection, the next request on the file connects again to the server (same `ClientConfig`, same
+- **Durable handles**: `OpenOptions::durable` asks for one (version 1, or version 2 on SMB 3.x); after the
+  loss of its session's last connection, the next request on the file connects again to the server (same `ClientConfig`, same
   credentials, the new session naming the lost one in `PreviousSessionId` so that the server lets go of it
   even if it has not noticed the loss), reclaims every durable handle of the tree there and goes again (`Tree::recover`; a LOCK is not
   resent), so the `File` carries on with a new FileId. `Tree::reconnect` reopens one by hand. On continuously
@@ -101,7 +102,8 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   server changes its list with `ServerHandle::set_network_interfaces`). Each request goes on the channel with the
   fewest requests in flight for its link speed. When a channel is lost, the session counts it in its
   `ChannelSequence`, and the requests lost with it go again on another channel with
-  `SMB2_FLAGS_REPLAY_OPERATION` (a CREATE only with a `CreateGuid`, never a LOCK); a request answered
+  `SMB2_FLAGS_REPLAY_OPERATION` (a CREATE only with a `CreateGuid`; never a LOCK, a directory
+  listing or a request on a pipe); a request answered
   `STATUS_FILE_NOT_AVAILABLE` is replayed too. The test server counts the outstanding requests of each open by
   ChannelSequence ([MS-SMB2] 3.3.5.2.10) and refuses a replayed WRITE, SET_INFO or IOCTL while requests of an
   older sequence are still pending
