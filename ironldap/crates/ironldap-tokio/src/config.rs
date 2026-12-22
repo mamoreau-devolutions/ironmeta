@@ -62,8 +62,8 @@ impl core::fmt::Debug for ClientCertificate {
     }
 }
 
-/// How the client authenticates.
-#[derive(Debug, Clone, Default)]
+/// How the client authenticates. Its `Debug` output has no password.
+#[derive(Clone, Default)]
 pub enum Auth {
     /// No bind: the connection stays anonymous.
     #[default]
@@ -89,6 +89,22 @@ pub enum Auth {
     /// controller that does not map the certificate on LDAPS leaves the connection anonymous: the bind fails.
     /// StartTLS, where the `EXTERNAL` bind maps the certificate, is the reliable choice with Active Directory.
     External { authorization_id: Option<String> },
+}
+
+impl core::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Anonymous => f.write_str("Anonymous"),
+            Self::Simple { name, .. } => f.debug_struct("Simple").field("name", name).finish_non_exhaustive(),
+            Self::Sasl(credentials) => f.debug_tuple("Sasl").field(credentials).finish(),
+            Self::Sicily(credentials) => f.debug_tuple("Sicily").field(credentials).finish(),
+            Self::External { authorization_id } => f
+                .debug_struct("External")
+                .field("authorization_id", authorization_id)
+                .finish(),
+        }
+    }
 }
 
 /// Settings of an LDAP client connection.

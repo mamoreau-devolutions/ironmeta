@@ -130,6 +130,13 @@ impl Credentials {
     }
 }
 
+/// A URL up to its path: a gateway's KDC proxy URL has a token there.
+fn origin(url: &str) -> &str {
+    let host = url.find("://").map_or(0, |at| at + 3);
+    let end = url.get(host..).and_then(|rest| rest.find(['/', '?']));
+    end.and_then(|end| url.get(..host + end)).unwrap_or(url)
+}
+
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Credentials")
@@ -138,7 +145,7 @@ impl fmt::Debug for Credentials {
             .field("username", &self.username)
             .field("password", &"***")
             .field("domain", &self.domain)
-            .field("kdc_url", &self.kdc_url)
+            .field("kdc_url", &self.kdc_url.as_deref().map(origin))
             .field("spn", &self.spn)
             .finish()
     }
@@ -257,6 +264,14 @@ mod tests {
         assert_eq!("NTLM".parse::<SspiPackage>().unwrap(), SspiPackage::Ntlm);
         assert!("digest".parse::<SspiPackage>().is_err());
         assert!(!format!("{:?}", Credentials::new("u", "secret")).contains("secret"));
+        let mut credentials = Credentials::new("u", "p");
+        credentials.kdc_url = Some(String::from("https://gateway.example.com:8443/jet/KdcProxy/token"));
+        let debug = format!("{credentials:?}");
+        assert!(
+            debug.contains("https://gateway.example.com:8443\"") && !debug.contains("token"),
+            "{debug}"
+        );
+        assert_eq!(origin("tcp://dc.example.com"), "tcp://dc.example.com");
     }
 
     #[test]

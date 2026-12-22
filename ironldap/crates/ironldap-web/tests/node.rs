@@ -549,7 +549,7 @@ async fn extended_operations_and_change_notifications() {
     Reflect::set(&attributes, &"objectClass".into(), &"organizationalUnit".into()).unwrap();
     session.add(container.clone(), attributes).await.unwrap();
 
-    let mut watch = session
+    let watch = session
         .watch(
             container.clone(),
             "one".to_owned(),
@@ -580,7 +580,7 @@ async fn extended_operations_and_change_notifications() {
     assert_eq!(first(&entry, "description").as_deref(), Some("watched"));
 
     // Two watches on the connection, then the session closes before them: the last one closes the connection.
-    let mut other = session
+    let other = session
         .watch(
             container.clone(),
             "one".to_owned(),
@@ -589,7 +589,14 @@ async fn extended_operations_and_change_notifications() {
         )
         .await
         .unwrap();
-    watch.close().await.unwrap();
+    // Closed while `next()` waits, which then gives `null`.
+    let (last, closed) = futures_util::future::join(watch.next(), async {
+        sleep(100).await;
+        watch.close().await
+    })
+    .await;
+    closed.unwrap();
+    assert!(last.unwrap().is_null());
     assert!(watch.next().await.is_err());
     session.delete_tree(container).await.unwrap();
     session.close().await.unwrap();
@@ -610,7 +617,55 @@ async fn refusals() {
     let simple = LdapOptions::new()
         .credentials(ADMIN.to_owned(), "P@ssw0rd".to_owned())
         .mechanism("simple".to_owned());
-    assert!(LdapSession::connect(url, simple).await.is_err());
+    assert!(LdapSession::connect(url.clone(), simple).await.is_err());
+}
+
+/// What JavaScript passes without a type check is refused, instead of a promise that never settles.
+#[wasm_bindgen_test]
+async fn missing_arguments() {
+    let Some(url) = env("IRONLDAP_WEB_TEST_URL") else {
+        return;
+    };
+    let options = LdapOptions::new()
+        .credentials("EXAMPLE\\admin".to_owned(), "P@ssw0rd".to_owned())
+        .package("ntlm".to_owned());
+    let session = LdapSession::connect(url, options).await.unwrap();
+    for operation in ["add", "modify"] {
+        let object = Object::new();
+        Reflect::set(&object, &"operation".into(), &operation.into()).unwrap();
+        Reflect::set(&object, &"dn".into(), &ADMIN.into()).unwrap();
+        let operations: Array = [JsValue::from(object)].into_iter().collect();
+        assert!(session.batch(operations).await.is_err(), "{operation}");
+    }
+    let undefined = || JsValue::UNDEFINED;
+    assert!(session.batch(undefined().unchecked_into()).await.is_err());
+    assert!(
+        session
+            .modify(ADMIN.to_owned(), undefined().unchecked_into())
+            .await
+            .is_err()
+    );
+    assert!(
+        session
+            .add(ADMIN.to_owned(), undefined().unchecked_into())
+            .await
+            .is_err()
+    );
+    // One value, not the last of several.
+    let two: Array = [JsValue::from("Other"), JsValue::from("Admin")].into_iter().collect();
+    assert!(
+        session
+            .compare(ADMIN.to_owned(), "cn".to_owned(), two.into())
+            .await
+            .is_err()
+    );
+    assert!(
+        session
+            .compare(ADMIN.to_owned(), "cn".to_owned(), "Admin".into())
+            .await
+            .unwrap()
+    );
+    session.close().await.unwrap();
 }
 
 /// Against a domain controller: Kerberos (`GSS-SPNEGO` and `GSSAPI`) with the KDC reached only through the KDC
@@ -714,7 +769,7 @@ async fn live_watches_and_concurrent_calls(session: &LdapSession, base: &str) {
             vec!["description".to_owned()],
         )
     };
-    let mut watcher = watch().await.unwrap();
+    let watcher = watch().await.unwrap();
     sleep(500).await;
     let contact = format!("CN=Contact,{unit}");
     let attributes = Object::new();
@@ -736,12 +791,12 @@ async fn live_watches_and_concurrent_calls(session: &LdapSession, base: &str) {
     for _ in 0..4 {
         others.push(watch().await.unwrap());
     }
-    let mut sixth = watch().await.unwrap();
+    let sixth = watch().await.unwrap();
     let error = sixth.next().await.unwrap_err();
     let message = error.dyn_into::<js_sys::Error>().unwrap().message();
     assert!(String::from(message).contains("00002024"), "not the notification limit");
     sixth.close().await.unwrap();
-    for mut other in others {
+    for other in others {
         other.close().await.unwrap();
     }
     watcher.close().await.unwrap();

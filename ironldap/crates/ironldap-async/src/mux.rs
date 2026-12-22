@@ -130,9 +130,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
         Ok(id)
     }
 
-    /// Stops keeping the responses to `id`, and wakes the other requests: one of them watches the transport.
+    /// Stops keeping the responses to `id`, and wakes the other requests: one of them watches the transport. A handle
+    /// that waits for these responses while another one abandons the request learns that they will not come.
     pub(crate) fn finish(&mut self, id: u32) {
-        self.routes.remove(&id);
+        if let Some(waker) = self.routes.remove(&id).and_then(|route| route.waker) {
+            waker.wake();
+        }
         self.wake_others(id);
     }
 

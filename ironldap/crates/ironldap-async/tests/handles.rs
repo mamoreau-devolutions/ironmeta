@@ -197,3 +197,25 @@ async fn dropped_searches_are_abandoned() {
         assert!(ended.is_err(), "{ended:?}");
     }
 }
+
+/// A handle that waits for the next response of a search is woken when another handle abandons it.
+#[tokio::test]
+async fn abandon_wakes_the_waiting_handle() {
+    let mut watcher = sealed().await;
+    let mut client = watcher.new_handle();
+    let request = SearchRequest::new(users(), SearchScope::SingleLevel, Filter::present("objectClass"));
+    let notification = Control::from_value(&Notification, true).unwrap();
+    let id = watcher.start_search(request, vec![notification]).await.unwrap();
+    // Each on a task of its own: polled together, one would find what the other changed without being woken.
+    let local = tokio::task::LocalSet::new();
+    let waiting = local.spawn_local(async move { watcher.next_response(id).await });
+    let response = local
+        .run_until(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            client.abandon(id).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(20), waiting).await
+        })
+        .await
+        .expect("the waiting handle was not woken");
+    assert!(response.unwrap().is_err());
+}

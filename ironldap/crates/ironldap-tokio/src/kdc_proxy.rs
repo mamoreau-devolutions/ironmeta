@@ -80,7 +80,8 @@ impl NetworkClient for KdcNetworkClient {
         });
         rx.recv()
             .map_err(|_| error(String::from("the KDC proxy request was dropped")))?
-            .map_err(|e| error(format!("KDC proxy {url}: {e}")))
+            // Not the whole URL: a gateway's has a token in its path.
+            .map_err(|e| error(format!("KDC proxy {}: {e}", url.host_str().unwrap_or_default())))
     }
 }
 

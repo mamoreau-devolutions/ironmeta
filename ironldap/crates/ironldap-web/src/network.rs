@@ -29,7 +29,9 @@ impl AsyncNetworkClient for FetchNetworkClient {
                     )));
                 }
             }
-            tracing::debug!(url = %request.url, len = request.data.len(), "KDC proxy request");
+            // Not the path: a gateway's holds a token.
+            let proxy = request.url.host_str().unwrap_or_default();
+            tracing::debug!(proxy, len = request.data.len(), "KDC proxy request");
             let body = js_sys::Uint8Array::from(request.data.as_slice());
             let response = gloo_net::http::Request::post(request.url.as_str())
                 .header("Content-Type", "application/kerberos")
@@ -37,11 +39,10 @@ impl AsyncNetworkClient for FetchNetworkClient {
                 .map_err(|e| error(format!("KDC proxy request: {e}")))?
                 .send()
                 .await
-                .map_err(|e| error(format!("KDC proxy {}: {e}", request.url)))?;
+                .map_err(|e| error(format!("KDC proxy {proxy}: {e}")))?;
             if !response.ok() {
                 return Err(error(format!(
-                    "KDC proxy {} answered {} {}",
-                    request.url,
+                    "KDC proxy {proxy} answered {} {}",
                     response.status(),
                     response.status_text()
                 )));

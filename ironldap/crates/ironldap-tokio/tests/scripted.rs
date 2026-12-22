@@ -450,3 +450,13 @@ async fn quiet_searches() {
     let mut search = client.search(search_request(), Vec::new()).await.unwrap();
     assert!(matches!(search.next().await, Err(Error::Timeout)));
 }
+
+#[test]
+fn debug_output_has_no_password() {
+    let config = ClientConfig::new("dc.example.com").with_auth(Auth::Simple {
+        name: String::from("CN=Admin"),
+        password: String::from("hunter2"),
+    });
+    let debug = format!("{config:?}");
+    assert!(debug.contains("CN=Admin") && !debug.contains("hunter2"), "{debug}");
+}

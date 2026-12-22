@@ -17,6 +17,7 @@ use ironldap_pdu::{
     SearchResultEntry, SearchScope, find_control,
 };
 use js_sys::{Array, Object, Reflect, Uint8Array};
+use wasm_bindgen::JsCast as _;
 use wasm_bindgen::prelude::*;
 
 use crate::network::{FetchNetworkClient, NoBlockingNetwork};
@@ -29,7 +30,7 @@ fn js_error(e: impl core::fmt::Display) -> JsValue {
 
 /// How to bind: the mechanism and the credentials.
 #[wasm_bindgen]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct LdapOptions {
     username: Option<String>,
     password: Option<String>,
@@ -137,6 +138,20 @@ impl LdapOptions {
         };
         self.ca_certificates.push(bytes);
         Ok(self)
+    }
+}
+
+/// Without the password, nor the KDC proxy's URL, which has a token.
+impl core::fmt::Debug for LdapOptions {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LdapOptions")
+            .field("username", &self.username)
+            .field("mechanism", &self.mechanism)
+            .field("package", &self.package)
+            .field("server_name", &self.server_name)
+            .field("tls", &self.tls)
+            .field("start_tls", &self.start_tls)
+            .finish_non_exhaustive()
     }
 }
 
@@ -504,7 +519,7 @@ impl LdapSession {
     /// Modifies `dn` with `changes`: `[{ operation: "add" | "delete" | "replace", attribute, values: [...] }]`,
     /// values as strings or `Uint8Array`s.
     pub async fn modify(&self, dn: String, changes: Array) -> Result<(), JsValue> {
-        let changes = parse_changes(&changes)?;
+        let changes = parse_changes(&array(changes.into())?)?;
         let request = ModifyRequest { object: dn, changes };
         self.client()?.modify(request, Vec::new()).await.map_err(js_error)?;
         Ok(())
@@ -513,7 +528,7 @@ impl LdapSession {
     /// Adds `dn` with `attributes`: `{ name: [value, ...] }` (or a single value), values as strings or
     /// `Uint8Array`s.
     pub async fn add(&self, dn: String, attributes: Object) -> Result<(), JsValue> {
-        let attributes = parse_attributes(&attributes)?;
+        let attributes = parse_attributes(&object(attributes.into())?)?;
         let request = AddRequest { entry: dn, attributes };
         self.client()?.add(request, Vec::new()).await.map_err(js_error)?;
         Ok(())
@@ -525,6 +540,7 @@ impl LdapSession {
     /// `add` and `modify` take them. When one fails the domain controller applies none, and the promise rejects
     /// with an error naming the operation (its index) and its result. A domain controller takes at most 1100.
     pub async fn batch(&self, operations: Array) -> Result<(), JsValue> {
+        let operations = array(operations.into())?;
         let requests = operations
             .iter()
             .enumerate()
@@ -539,11 +555,11 @@ impl LdapSession {
                 let op = match text("operation")?.to_ascii_lowercase().as_str() {
                     "add" => ProtocolOp::AddRequest(AddRequest {
                         entry: dn,
-                        attributes: parse_attributes(&Object::from(field("attributes")?))?,
+                        attributes: parse_attributes(&object(field("attributes")?)?)?,
                     }),
                     "modify" => ProtocolOp::ModifyRequest(ModifyRequest {
                         object: dn,
-                        changes: parse_changes(&Array::from(&field("changes")?))?,
+                        changes: parse_changes(&array(field("changes")?)?)?,
                     }),
                     "delete" => ProtocolOp::DelRequest(DelRequest { entry: dn }),
                     other => return Err(js_error(format!("operation {i}: unknown operation {other:?}"))),
@@ -583,9 +599,7 @@ impl LdapSession {
 
     /// Whether `dn` has `value` (a string or a `Uint8Array`) in `attribute`.
     pub async fn compare(&self, dn: String, attribute: String, value: JsValue) -> Result<bool, JsValue> {
-        let value = values(&value)?
-            .pop()
-            .ok_or_else(|| js_error("compare needs one value"))?;
+        let [value] = <[Vec<u8>; 1]>::try_from(values(&value)?).map_err(|_| js_error("compare needs one value"))?;
         let request = CompareRequest {
             entry: dn,
             ava: AttributeValueAssertion::new(attribute, value),
@@ -593,7 +607,6 @@ impl LdapSession {
         self.client()?.compare(request, Vec::new()).await.map_err(js_error)
     }
 
-    /// Unbinds and closes the WebSocket.
     /// An extended operation: `oid` and its value (a `Uint8Array`, or none); returns the response's
     /// `{ name, value }` (a string and a `Uint8Array`, each `null` when absent). Rejects unless it succeeded.
     pub async fn extended(&self, oid: String, value: Option<Uint8Array>) -> Result<JsValue, JsValue> {
@@ -630,7 +643,7 @@ impl LdapSession {
         let mut client = self.client()?;
         let id = client.start_search(request, vec![control]).await.map_err(js_error)?;
         Ok(LdapWatch {
-            client: Some(client),
+            client: RefCell::new(Some(client)),
             id,
         })
     }
@@ -699,19 +712,31 @@ async fn unbind(client: Client<Transport>) -> Result<(), JsValue> {
 /// A change notification search, from [`LdapSession::watch`].
 #[wasm_bindgen]
 pub struct LdapWatch {
-    client: Option<Handle>,
+    /// The watch's handle; each `next()` waits on one of its own, so that `close()` can be called meanwhile.
+    client: RefCell<Option<Handle>>,
     id: u32,
 }
 
 #[wasm_bindgen]
 impl LdapWatch {
     /// The next entry that changed, as `{ dn, attributes }`; `null` once the search ended. Rejects when the server
-    /// ends it with an error (such as `adminLimitExceeded` past 5 notification searches on a connection).
-    pub async fn next(&mut self) -> Result<JsValue, JsValue> {
+    /// ends it with an error (such as `adminLimitExceeded` past 5 notification searches on a connection). A call that
+    /// waits when `close()` is called gives `null`.
+    pub async fn next(&self) -> Result<JsValue, JsValue> {
         let id = self.id;
-        let client = self.client.as_mut().ok_or_else(|| js_error("the watch is closed"))?;
+        let mut client = match &*self.client.borrow() {
+            Some(own) => Handle {
+                client: own.client.new_handle(),
+                closing: Rc::clone(&own.closing),
+            },
+            None => return Err(js_error("the watch is closed")),
+        };
         loop {
-            let message = client.next_response(id).await.map_err(js_error)?;
+            let message = match client.next_response(id).await {
+                Ok(message) => message,
+                Err(_) if self.client.borrow().is_none() => return Ok(JsValue::NULL),
+                Err(error) => return Err(js_error(error)),
+            };
             match message.protocol_op {
                 ProtocolOp::SearchResultEntry(entry) => return Ok(entry_object(&entry)),
                 ProtocolOp::SearchResultDone(result) if result.result_code == ResultCode::SUCCESS => {
@@ -729,11 +754,12 @@ impl LdapWatch {
     }
 
     /// Abandons the search; the last of the session and its watches to close unbinds and closes the connection.
-    pub async fn close(&mut self) -> Result<(), JsValue> {
-        if let Some(client) = &mut self.client {
+    pub async fn close(&self) -> Result<(), JsValue> {
+        let mut own = self.client.borrow_mut().take();
+        if let Some(client) = &mut own {
             client.abandon(self.id).await.map_err(js_error)?;
         }
-        release(self.client.take()).await
+        release(own).await
     }
 }
 
@@ -819,6 +845,25 @@ fn parse_attributes(attributes: &Object) -> Result<Vec<PartialAttribute>, JsValu
             })
         })
         .collect()
+}
+
+/// `value` as an array. JavaScript does not check types: `undefined` taken for an array throws inside the
+/// WebAssembly code, and the promise of the call never settles.
+fn array(value: JsValue) -> Result<Array, JsValue> {
+    if Array::is_array(&value) {
+        Ok(Array::unchecked_from_js(value))
+    } else {
+        Err(js_error("an array is missing"))
+    }
+}
+
+/// As [`array`], for an object.
+fn object(value: JsValue) -> Result<Object, JsValue> {
+    if value.is_object() {
+        Ok(Object::unchecked_from_js(value))
+    } else {
+        Err(js_error("the attributes are missing: { name: [value, ...] }"))
+    }
 }
 
 fn get(object: &JsValue, key: &str) -> Result<JsValue, JsValue> {
