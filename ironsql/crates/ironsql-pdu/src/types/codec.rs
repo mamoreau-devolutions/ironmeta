@@ -509,7 +509,10 @@ fn encode_decimal(
     info: &TypeInfo,
     value: &SqlValue,
 ) -> EncodeResult<Vec<u8>> {
-    let decimal = decimal.rescale(scale).ok_or_else(|| mismatch(info, value))?;
+    let decimal = decimal
+        .round(scale)
+        .rescale(scale)
+        .ok_or_else(|| mismatch(info, value))?;
     let size = Decimal::magnitude_size(precision);
     let abs = decimal.value.unsigned_abs();
     // By digits, not by the size of the magnitude: nobody checks an encrypted value after this.
@@ -568,7 +571,7 @@ fn value_bytes(info: &TypeInfo, value: &SqlValue) -> EncodeResult<Vec<u8>> {
             }
         }
         Money | Money4 | MoneyN => {
-            let d = as_decimal(value).ok_or_else(err)?.rescale(4).ok_or_else(err)?;
+            let d = as_decimal(value).ok_or_else(err)?.round(4).rescale(4).ok_or_else(err)?;
             let v = i64::try_from(d.value).map_err(|_| err())?;
             if int_len == 4 {
                 i32::try_from(v).map_err(|_| err())?.to_le_bytes().to_vec()
@@ -1010,6 +1013,24 @@ mod tests {
         assert_eq!(bytes, [4, 0, b'c', b'a', b'f', 0xE9]);
         let decoded = decode_value(&mut ReadCursor::new(&bytes), &info).unwrap();
         assert_eq!(decoded, SqlValue::String("café".to_owned()));
+    }
+
+    /// Digits beyond the scale of the column are rounded, as when SQL Server converts them.
+    #[test]
+    fn decimal_is_rounded_to_the_scale() {
+        let info = TypeInfo::from_sql_type("decimal(5,2)").unwrap();
+        for (value, sent) in [("1.999", "2.00"), ("-1.995", "-2.00"), ("1.994", "1.99")] {
+            let value = SqlValue::Decimal(value.parse().unwrap());
+            let sent = SqlValue::Decimal(sent.parse().unwrap());
+            assert_eq!(
+                encode_raw_value(&info, &value).unwrap(),
+                encode_raw_value(&info, &sent).unwrap(),
+                "{value}"
+            );
+        }
+        // One digit more than the column has, once rounded.
+        let value = SqlValue::Decimal("999.999".parse().unwrap());
+        assert!(encode_raw_value(&info, &value).is_err());
     }
 
     #[test]

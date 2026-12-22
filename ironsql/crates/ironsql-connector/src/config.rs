@@ -150,6 +150,19 @@ pub struct SspiCredentials {
     pub channel_binding: bool,
 }
 
+/// A URL for logs: the path may hold a token, as that of Devolutions Gateway's KDC proxy does.
+fn without_path(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            // Not what comes before a host either: `user:password@`.
+            let host = authority.rsplit('@').next().unwrap_or_default();
+            format!("{scheme}://{host}/...")
+        }
+        None => String::from("***"),
+    }
+}
+
 impl fmt::Debug for SspiCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SspiCredentials")
@@ -158,7 +171,7 @@ impl fmt::Debug for SspiCredentials {
             .field("username", &self.username)
             .field("password", &"***")
             .field("domain", &self.domain)
-            .field("kdc_url", &self.kdc_url)
+            .field("kdc_url", &self.kdc_url.as_deref().map(without_path))
             .field("kdc_proxy_certificate", &self.kdc_proxy_certificate)
             .field("kdc_proxy_exclude_system_roots", &self.kdc_proxy_exclude_system_roots)
             .field("spn", &self.spn)
@@ -805,6 +818,20 @@ mod tests {
             }
             other => panic!("unexpected credentials {other:?}"),
         }
+    }
+
+    /// The path of a KDC proxy may hold a token: logs only get its host.
+    #[test]
+    fn debug_hides_the_path_of_the_kdc_proxy() {
+        let config = Config::from_connection_string(
+            "Server=db;Integrated Security=true;User Id=alice;Password=x;KDC Proxy=https://gw:7171/jet/KdcProxy/secret",
+        )
+        .expect("valid connection string");
+        let text = format!("{config:?}");
+        assert!(text.contains("https://gw:7171/..."), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        assert_eq!(without_path("https://user:secret@gw?secret"), "https://gw/...");
+        assert_eq!(without_path("secret"), "***");
     }
 
     #[test]

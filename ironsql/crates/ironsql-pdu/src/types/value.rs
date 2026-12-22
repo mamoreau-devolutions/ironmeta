@@ -51,6 +51,28 @@ impl Decimal {
         self.value as f64 / 10f64.powi(i32::from(self.scale))
     }
 
+    /// Changes the scale to a smaller one, rounding halves away from zero, as SQL Server does.
+    #[must_use]
+    pub fn round(self, scale: u8) -> Self {
+        if scale >= self.scale {
+            return self;
+        }
+        // Beyond 38 digits, nothing is left of any value.
+        let value = 10i128.checked_pow(u32::from(self.scale - scale)).map_or(0, |divisor| {
+            let (whole, rest) = (self.value / divisor, self.value % divisor);
+            if rest.abs() >= divisor - rest.abs() {
+                whole + rest.signum()
+            } else {
+                whole
+            }
+        });
+        Self {
+            value,
+            precision: self.precision.max(scale),
+            scale,
+        }
+    }
+
     /// Changes the scale, truncating extra fractional digits.
     pub fn rescale(self, scale: u8) -> Option<Self> {
         let value = if scale >= self.scale {
@@ -399,6 +421,27 @@ mod tests {
         assert!("9".repeat(38).parse::<Decimal>().is_ok());
         assert!(format!("-1{}", "0".repeat(38)).parse::<Decimal>().is_err());
         assert!(format!("1.{}", "0".repeat(38)).parse::<Decimal>().is_err());
+    }
+
+    #[test]
+    fn rounds_decimals() {
+        for (value, scale, rounded) in [
+            ("1.999", 2, "2.00"),
+            ("1.994", 2, "1.99"),
+            ("1.995", 2, "2.00"),
+            ("-1.995", 2, "-2.00"),
+            ("0.4", 0, "0"),
+            ("-0.5", 0, "-1"),
+            ("1.5", 3, "1.5"),
+        ] {
+            assert_eq!(
+                value.parse::<Decimal>().unwrap().round(scale).to_string(),
+                rounded,
+                "{value}"
+            );
+        }
+        assert_eq!(Decimal::new(i128::MAX, 39).round(0).value, 0);
+        assert_eq!(Decimal::new(-i128::MAX, 38).round(0).value, -2);
     }
 
     #[test]
