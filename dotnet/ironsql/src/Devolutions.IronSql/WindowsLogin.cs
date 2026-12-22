@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Security;
 using System.Security.Authentication.ExtendedProtection;
+using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
@@ -8,15 +9,17 @@ using Devolutions.IronSql.Connector;
 namespace Devolutions.IronSql;
 
 /// <summary>
-/// The exchange of a Windows login: with sspi-rs for given credentials, and with the operating system, through .NET, for the
-/// current user.
+/// The exchange of a Windows login: with <see cref="ClientOptions.SecurityContextFactory"/>, or with the operating system,
+/// through .NET, for given credentials that ask for it and for the current user outside of Windows.
 /// </summary>
 internal sealed class WindowsLogin : IDisposable
 {
     private readonly ISecurityContext? _context;
+    private readonly X509Certificate2Collection? _authorities;
     private readonly NegotiateAuthentication? _system;
 
-    private WindowsLogin(ISecurityContext context) => _context = context;
+    private WindowsLogin(ISecurityContext context, X509Certificate2Collection? authorities) =>
+        (_context, _authorities) = (context, authorities);
 
     private WindowsLogin(NegotiateAuthentication system) => _system = system;
 
@@ -76,6 +79,7 @@ internal sealed class WindowsLogin : IDisposable
     public void Dispose()
     {
         _context?.Dispose();
+        DisposeAll(_authorities);
         _system?.Dispose();
     }
 
@@ -98,19 +102,20 @@ internal sealed class WindowsLogin : IDisposable
                 $"a Windows login needs a user name, or {nameof(SspiCredentials.UseCurrentUser)} for the current user");
         }
 
-        var account = new NetworkCredential(credentials.UserName, credentials.Password, credentials.Domain ?? "");
-        if (current || credentials.Backend == SspiBackend.System)
+        if (current && credentials.Backend == SspiBackend.Portable)
         {
-            if (current && credentials.Backend == SspiBackend.Portable)
-            {
-                throw new NotSupportedException("only the system's library can log in as the current user");
-            }
+            throw new NotSupportedException("only the system's library can log in as the current user");
+        }
 
-            if (credentials.KdcUrl is not null)
-            {
-                throw new NotSupportedException("the system's library finds the KDC itself: do not give its URL");
-            }
+        var isSystem = current || credentials.Backend == SspiBackend.System;
+        if (isSystem && credentials.KdcUrl is not null)
+        {
+            throw new NotSupportedException("the system's library finds the KDC itself: do not give its URL");
+        }
 
+        var account = new NetworkCredential(credentials.UserName, credentials.Password, credentials.Domain ?? "");
+        if (isSystem && !(current && OperatingSystem.IsWindows()))
+        {
             return new WindowsLogin(new NegotiateAuthentication(new NegotiateAuthenticationClientOptions
             {
                 Package = credentials.Package switch
@@ -129,25 +134,49 @@ internal sealed class WindowsLogin : IDisposable
             }));
         }
 
-        if (credentials.KdcProxyCertificate is not null || credentials.KdcProxyExcludeSystemRoots)
+        if (!current && credentials.KdcProxyExcludeSystemRoots)
         {
-            throw new NotSupportedException("the system must trust the certificate of the KDC proxy");
+            throw new NotSupportedException("the system's roots are always trusted for the KDC proxy");
         }
 
-        return new WindowsLogin(options.SecurityContextFactory.CreateClient(new ClientSecurityOptions
+        X509Certificate2Collection? authorities =
+            !current && credentials.KdcProxyCertificate is { } path ? [Tls.LoadCertificate(path)] : null;
+        try
         {
-            Package = credentials.Package switch
+            var context = options.SecurityContextFactory.CreateClient(new ClientSecurityOptions
             {
-                SspiPackage.Kerberos => SecurityPackage.Kerberos,
-                SspiPackage.Ntlm => SecurityPackage.Ntlm,
-                _ => SecurityPackage.Negotiate,
-            },
-            Credential = account,
-            TargetName = servicePrincipalName,
-            KdcUrl = credentials.KdcUrl is { } url ? new Uri(url) : null,
-            ChannelBinding = certificate is null ? null : Certificates.ChannelBinding(certificate),
-            Sign = false,
-            Encrypt = false,
-        }));
+                Package = credentials.Package switch
+                {
+                    SspiPackage.Kerberos => SecurityPackage.Kerberos,
+                    SspiPackage.Ntlm => SecurityPackage.Ntlm,
+                    _ => SecurityPackage.Negotiate,
+                },
+                Credential = current ? null : account,
+                UseCurrentUser = current,
+
+                // What SqlClient asks for: linked servers may need the user's identity.
+                Delegate = current,
+                TargetName = servicePrincipalName,
+                KdcUrl = credentials.KdcUrl is { } url ? new Uri(url) : null,
+                KdcCertificateAuthorities = authorities,
+                ChannelBinding = certificate is null ? null : Certificates.ChannelBinding(certificate),
+                Sign = false,
+                Encrypt = false,
+            });
+            return new WindowsLogin(context, authorities);
+        }
+        catch
+        {
+            DisposeAll(authorities);
+            throw;
+        }
+    }
+
+    private static void DisposeAll(X509Certificate2Collection? certificates)
+    {
+        foreach (var certificate in certificates ?? [])
+        {
+            certificate.Dispose();
+        }
     }
 }

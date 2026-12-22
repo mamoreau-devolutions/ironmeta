@@ -124,7 +124,7 @@ internal static class Tls
         }
     }
 
-    private static X509Certificate2 LoadCertificate(string path)
+    internal static X509Certificate2 LoadCertificate(string path)
     {
         var data = File.ReadAllBytes(path);
         return data.AsSpan().StartsWith("-----BEGIN"u8)

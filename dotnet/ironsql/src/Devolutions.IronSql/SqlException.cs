@@ -194,7 +194,12 @@ internal static class SqlErrors
 
     public static SqlException Authentication(string server, Exception cause, uint status)
     {
-        var code = status == 0 ? "" : $" (0x{status:X8})";
+        var code = $" (0x{status:X8})";
+        if (status == 0 || cause.Message.EndsWith(code, StringComparison.Ordinal))
+        {
+            code = "";
+        }
+
         var error = new SqlError(0, 0, 11, server, $"Failed to generate SSPI context: {cause.Message}{code}", "", 0);
         return new SqlException([error], cause) { SecurityStatus = status };
     }

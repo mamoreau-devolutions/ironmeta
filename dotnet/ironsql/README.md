@@ -65,7 +65,8 @@ at once and is never larger than a record: 16,383 bytes, or 16,368 with MARS, wh
 does: `Authentication=Kerberos` or a password without a user name is an error, and so is an `SspiCredentials` that has neither
 a name nor `UseCurrentUser`, so a blank form never logs in with a service's own account. As with SqlClient, a pool belongs to
 one user, and a connection that was lost is not made again for another; here, a `runas /netonly` session is another user. The
-system finds the KDC of the current user; `KDC Proxy` is for given accounts.
+system finds the KDC of the current user; `KDC Proxy` is for given accounts. As with SqlClient, a server that the domain
+trusts for delegation can go on as the current user, for its linked servers.
 
 An `IStreamConnector` can give the account and the KDC of one connection. They win over those of the connection string,
 whether of a Windows or a SQL Server login. When the security package fails, the `SqlException` has its status in
@@ -132,7 +133,8 @@ log in to the proxy with NTLM only.
 - A named pipe that does not exist is waited for until the connect timeout, as .NET's pipes do. Rust fails at once.
 - On Windows, Always Encrypted finds master keys in the certificate store by itself (`MSSQL_CERTIFICATE_STORE`). Others come
   from `ClientOptions.ColumnEncryption`.
-- The certificate of an HTTPS KDC proxy must be one the system trusts: `KDC Proxy Certificate` is refused.
+- `KDC Proxy Certificate` is trusted besides the system's roots for an HTTPS KDC proxy: `KDC Proxy Exclude System Roots` is
+  refused.
 
 ### Differences from Microsoft.Data.SqlClient
 

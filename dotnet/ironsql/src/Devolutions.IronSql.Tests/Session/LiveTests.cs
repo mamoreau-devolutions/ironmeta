@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
+using Devolutions.IronSql.Tests.Server;
 using Xunit;
 
 namespace Devolutions.IronSql.Tests.Session;
@@ -118,6 +119,19 @@ public sealed class LiveTests
         {
             var response = await client.QueryAsync("SELECT auth_scheme FROM sys.dm_exec_connections WHERE session_id = @@SPID");
             Assert.Equal("KERBEROS", (await response.ToListAsync())[0][0].Get<string>(0));
+        }
+
+        // With another authority, .NET talks to the proxy instead of the native library.
+        var authority = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllBytesAsync(authority, TestTdsClient.Certificate.RawData);
+            var other = new SqlCredentials.Integrated(login with { KdcUrl = proxy, KdcProxyCertificate = authority });
+            await using var client = await Client.ConnectAsync(config with { Credentials = other });
+        }
+        finally
+        {
+            File.Delete(authority);
         }
 
         // It goes through the proxy: without one there, Kerberos has no ticket.

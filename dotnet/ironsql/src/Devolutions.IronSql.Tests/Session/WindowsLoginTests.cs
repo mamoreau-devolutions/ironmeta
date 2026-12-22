@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Net;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
@@ -47,6 +48,46 @@ public sealed class WindowsLoginTests
         }
     }
 
+    /// <summary>The status is in the message once, whoever wrote it there.</summary>
+    [Theory]
+    [InlineData("no")]
+    [InlineData("no (0x8009030C)")]
+    public void The_status_is_told_once(string message)
+    {
+        const uint LogonDenied = 0x8009030C;
+        var error = SqlErrors.Authentication("db", new InvalidOperationException(message), LogonDenied);
+        Assert.Equal("Failed to generate SSPI context: no (0x8009030C)", error.Message);
+        Assert.Equal(LogonDenied, error.SecurityStatus);
+    }
+
+    /// <summary>
+    /// The current user can log in to a named instance whose second name only the KDC knows: the system tells that it does not
+    /// know the first.
+    /// </summary>
+    [SkippableFact]
+    public async Task Tries_the_next_name_of_the_server_for_the_current_user()
+    {
+        Skip.If(!OperatingSystem.IsWindows(), "Windows only");
+        var asked = new List<ClientSecurityOptions>();
+        await using var server = Start();
+        var port = server.DataSource.Split(',')[1];
+        var config = SqlConfig.FromConnectionString($@"Server=localhost\instance,{port};TrustServerCertificate=True") with
+        {
+            Credentials = new SqlCredentials.Integrated(CurrentUser),
+        };
+        var options = new ClientOptions
+        {
+            SecurityContextFactory = new Factory(security =>
+            {
+                asked.Add(security);
+                return DispatchProxy.Create<ISecurityContext, UnknownTarget>();
+            }),
+        };
+        await Assert.ThrowsAsync<SqlException>(() => Client.ConnectAsync(config, options));
+        Assert.Equal([port, "instance"], asked.Select(security => security.TargetName.Split(':')[1]));
+        Assert.All(asked, security => Assert.True(security.UseCurrentUser));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("  ")]
@@ -72,6 +113,51 @@ public sealed class WindowsLoginTests
             () => ConnectAsync(server, CurrentUser with { KdcUrl = "tcp://dc.example.com" }));
         await Assert.ThrowsAsync<NotSupportedException>(
             () => ConnectAsync(server, CurrentUser with { Backend = SspiBackend.Portable }));
+    }
+
+    /// <summary>The shared library logs in as the current user, whom the server may go on as elsewhere.</summary>
+    [SkippableFact]
+    public async Task The_current_user_can_be_delegated()
+    {
+        Skip.If(!OperatingSystem.IsWindows(), "Windows only");
+        var asked = await AskedAsync(CurrentUser with { Package = SspiPackage.Kerberos });
+        Assert.True(asked.UseCurrentUser);
+        Assert.True(asked.Delegate);
+        Assert.Null(asked.Credential);
+        Assert.Equal(SecurityPackage.Kerberos, asked.Package);
+        Assert.False(asked.Sign || asked.Encrypt);
+    }
+
+    [Fact]
+    public async Task A_KDC_proxy_can_have_an_authority_of_its_own()
+    {
+        var credentials = new SspiCredentials
+        {
+            UserName = "alice",
+            Password = "Secr3t",
+            KdcUrl = "https://gateway.example.com/KdcProxy",
+        };
+        Assert.Null((await AskedAsync(credentials)).KdcCertificateAuthorities);
+
+        var path = Path.GetTempFileName();
+        try
+        {
+            byte[]? trusted = null;
+            await File.WriteAllBytesAsync(path, TestTdsClient.Certificate.RawData);
+            var asked = await AskedAsync(
+                credentials with { KdcProxyCertificate = path },
+                options => trusted = Assert.Single(options.KdcCertificateAuthorities!).RawData);
+            Assert.Equal(TestTdsClient.Certificate.RawData, trusted);
+            Assert.False(asked.Delegate);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+
+        await using var server = Start();
+        await Assert.ThrowsAsync<NotSupportedException>(
+            () => ConnectAsync(server, credentials with { KdcProxyExcludeSystemRoots = true }));
     }
 
     /// <summary>The account that comes with a connection wins, over the current user too.</summary>
@@ -196,6 +282,26 @@ public sealed class WindowsLoginTests
     private static SqlServer Start() => SqlServer.Start(
         ClientTests.Lengths(), new SqlServerOptions { Certificate = TestTdsClient.Certificate });
 
+    /// <summary>What a login asks the security library for.</summary>
+    private static async Task<ClientSecurityOptions> AskedAsync(
+        SspiCredentials credentials, Action<ClientSecurityOptions>? check = null)
+    {
+        await using var server = Start();
+        ClientSecurityOptions? asked = null;
+        var options = new ClientOptions
+        {
+            CertificateValidation = (_, _, _, _) => true,
+            SecurityContextFactory = new Factory(security =>
+            {
+                asked = security;
+                check?.Invoke(security);
+                throw new SecurityContextException(SecurityError.LogonDenied, "no");
+            }),
+        };
+        await Assert.ThrowsAsync<SqlException>(() => ConnectAsync(server, credentials, options));
+        return asked!;
+    }
+
     private static async Task ConnectAsync(
         SqlServer server,
         SspiCredentials credentials,
@@ -255,6 +361,15 @@ public sealed class WindowsLoginTests
         public ISecurityContext CreateClient(ClientSecurityOptions options) => create(options);
 
         public ISecurityContext CreateServer(ServerSecurityOptions options) => throw new NotSupportedException();
+    }
+
+    /// <summary>A security context whose first step does not find the server.</summary>
+    internal class UnknownTarget : DispatchProxy
+    {
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
+            targetMethod!.Name == nameof(ISecurityContext.StepAsync)
+                ? throw new SecurityContextException(SecurityError.UnknownTarget, "who is it?")
+                : null;
     }
 
     private sealed class AccountConnector(NetworkCredential account, Uri kdc) : IStreamConnector

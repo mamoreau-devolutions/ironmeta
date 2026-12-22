@@ -235,14 +235,21 @@ internal sealed class TerminatedConnection : IAsyncDisposable
     /// <summary>
     /// What the login asks for that the server would not get, and the client would not know; null when there is no such thing.
     /// </summary>
-    private static string? WhyUnsupported(Login7 login) =>
-
+    private static string? WhyUnsupported(Login7 login)
+    {
         // The server speaks TDS 7.4, whose responses pass as they are. Clients before 7.3 revision B misread them.
-        login.TdsVersion != TdsVersion.V8_0 && login.TdsVersion.Value < TdsVersion.V7_3B.Value
-            ? $"the proxy needs TDS 7.3 or later, and the client has {login.TdsVersion}"
-        : login.ChangePassword.Length != 0 ? "the proxy does not change passwords"
-        : login.AttachDbFile.Length != 0 ? "the proxy does not attach databases"
-        : null;
+        if (login.TdsVersion != TdsVersion.V8_0 && login.TdsVersion.Value < TdsVersion.V7_3B.Value)
+        {
+            return $"the proxy needs TDS 7.3 or later, and the client has {login.TdsVersion}";
+        }
+
+        if (login.ChangePassword.Length != 0)
+        {
+            return "the proxy does not change passwords";
+        }
+
+        return login.AttachDbFile.Length != 0 ? "the proxy does not attach databases" : null;
+    }
 
     /// <summary>The login to the server: with what the client chose for its session.</summary>
     private static SqlConfig ConfigFor(SqlConfig config, Login7 login)
