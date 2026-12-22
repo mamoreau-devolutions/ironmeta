@@ -34,7 +34,13 @@ public abstract record AuthAttempt
         protected override bool PrintMembers(StringBuilder builder) => false;
     }
 
-    /// <summary><c>gssapi-with-mic</c>, with the Kerberos principal whose ticket and signature verified.</summary>
+    /// <summary>
+    /// <c>gssapi-with-mic</c>, with the Kerberos principal whose ticket and signature verified (<c>user@REALM</c>).
+    /// </summary>
+    /// <remarks>
+    /// It is not the user name of the login, which the client chooses. Compare all of it, with the realm: the KDC also gives
+    /// tickets to the users of the realms it trusts, where someone else may have the same name.
+    /// </remarks>
     public sealed record GssapiWithMic(string Principal) : AuthAttempt
     {
         public override string Method => AuthMethod.GssapiWithMicName;

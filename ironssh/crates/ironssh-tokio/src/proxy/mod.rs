@@ -32,7 +32,7 @@
 //! authentication failure (the client may try again) and [`ProxyFilter::upstream_login_failed`] hears why.
 //! Towards the proxy the client may use a password, a public key, `keyboard-interactive` with the
 //! prompts of [`ServerConfig::keyboard_interactive`], or Kerberos (`gssapi-with-mic`) with the service key of
-//! [`ServerConfig::kerberos`], the filter then judging the principal. Data is credited to each side only as the other side
+//! [`ServerConfig::kerberos`], the filter then judging the principal, realm included. Data is credited to each side only as the other side
 //! takes it, so a slow reader holds the writer back rather than filling the proxy's memory.
 //! A client that has not logged in within [`ServerConfig::login_grace_time`] (120 seconds by default) is
 //! disconnected, and [`relay`] returns [`TokioError::Closed`].
@@ -137,6 +137,9 @@ pub trait ProxyFilter: Send {
     /// The client's login attempt (a password, or a public key whose signature verified). `Some` accepts it
     /// and gives the upstream connection, which the relay logs in to before telling the client; `None`
     /// refuses it (the client may try again).
+    ///
+    /// With [`AuthAttempt::GssapiWithMic`], any user of the realm, and of those it trusts, gets this far: compare the
+    /// whole `user@REALM`, or a namesake in another realm gets the credentials of the upstream.
     fn authenticate(&mut self, user: &str, attempt: &AuthAttempt) -> impl Future<Output = Option<Upstream>> + Send;
 
     /// The upstream login for an accepted client failed (`reason` says why): the client's attempt is refused

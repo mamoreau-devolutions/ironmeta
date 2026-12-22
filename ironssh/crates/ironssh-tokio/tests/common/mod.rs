@@ -167,8 +167,6 @@ impl ProxyFilter for TestFilter {
                         .is_ok()
                 }
                 AuthAttempt::KeyboardInteractive(answers) => answers == &["proxy-pass"],
-                // The proxy's acceptor verified the ticket and the MIC: any principal of the realm may be alice.
-                AuthAttempt::GssapiWithMic { principal } => principal.contains('@'),
                 _ => false,
             };
         if !accepted {

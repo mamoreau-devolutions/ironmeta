@@ -43,6 +43,10 @@ public abstract class ProxyFilter
     /// verified. Accepting it gives the server to log in to, before the client is answered; null refuses it, and the client may
     /// try again.
     /// </summary>
+    /// <remarks>
+    /// With <see cref="AuthAttempt.GssapiWithMic"/>, any user of the realm, and of those it trusts, gets this far: compare the
+    /// whole <c>user@REALM</c>, or a namesake in another realm gets the credentials of the server.
+    /// </remarks>
     public abstract ValueTask<ProxyUpstream?> AuthenticateAsync(
         string userName, AuthAttempt attempt, CancellationToken cancellationToken);
 

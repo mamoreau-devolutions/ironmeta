@@ -114,7 +114,8 @@ pub struct ServerConfig {
     /// `gssapi-with-mic` with Kerberos: the service key tickets are checked with.
     pub kerberos: Option<KerberosAcceptorSettings>,
     /// Outside delegate mode, the user names and the Kerberos principals (`user@REALM`, compared without regard
-    /// to case) that may log in as them.
+    /// to case) that may log in as them. The realm is part of the comparison, since the KDC also gives tickets to the
+    /// users of the realms it trusts: an entry without one matches nobody.
     pub kerberos_principals: Vec<(String, String)>,
     /// `host:port` targets `direct-tcpip` channels may open (others fail with `CONNECT_FAILED`); the
     /// application serves accepted ones from [`ServerEvent::DirectTcpip`].
@@ -226,7 +227,9 @@ pub enum AuthAttempt {
     PublicKey { algorithm: String, public_key: Vec<u8> },
     /// The answers to [`ServerConfig::keyboard_interactive`]'s prompts, in order.
     KeyboardInteractive(Vec<String>),
-    /// `gssapi-with-mic`: the Kerberos principal whose ticket and MIC verified (`user@REALM`).
+    /// `gssapi-with-mic`: the Kerberos principal whose ticket and MIC verified (`user@REALM`). It is not the user name of
+    /// the login, which the client chooses. Compare all of it, with the realm: the KDC also gives tickets to the users of
+    /// the realms it trusts, where someone else may have the same name.
     GssapiWithMic { principal: String },
 }
 

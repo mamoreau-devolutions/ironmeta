@@ -434,11 +434,10 @@ impl KerberosAcceptor {
         Ok(output.buffer)
     }
 
-    /// The client's principal (`user@REALM`, every component kept), once the context is complete.
+    /// The client's principal (`user@REALM`, every component kept), once the context is complete. A `/`, `@` or `\` within a
+    /// name has a backslash before it (RFC 1964 section 2.1.1), so what follows the last `@` is always the realm.
     pub fn client_principal(&self) -> Option<String> {
-        self.provider
-            .client_principal()
-            .map(|principal| format!("{}@{}", principal.components().join("/"), principal.realm()))
+        self.provider.client_principal().map(ToString::to_string)
     }
 
     /// `GSS_VerifyMIC`: checks the client's MIC token over `data`, once the context is complete.

@@ -145,8 +145,18 @@ var proxy = new SshProxy(config with { AcceptGssapi = true })
 };
 ```
 
-Any valid ticket for the service passes that step. Who may log in is for `ServerConfig.KerberosPrincipals` to say, or for the
-filter of the proxy, which gets the principal (`user@REALM`).
+Any valid ticket for the service passes that step, also that of a user of another realm that the KDC trusts. Who may log in is
+for `ServerConfig.KerberosPrincipals` to say, or for the filter of the proxy. Both get the principal (`user@REALM`), whose
+realm counts as much as its name: an `alice` of another realm is someone else.
+
+```csharp
+public override async ValueTask<ProxyUpstream?> AuthenticateAsync(
+    string userName, AuthAttempt attempt, CancellationToken cancellationToken) =>
+    attempt is AuthAttempt.GssapiWithMic { Principal: var principal }
+        && principal.Equals($"{userName}@EXAMPLE.COM", StringComparison.OrdinalIgnoreCase)
+        ? await ConnectToServerAsync(userName, cancellationToken)
+        : null;
+```
 
 ## Command-line tool
 

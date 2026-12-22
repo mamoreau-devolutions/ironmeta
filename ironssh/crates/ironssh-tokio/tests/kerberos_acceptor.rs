@@ -1,7 +1,8 @@
 //! `gssapi-with-mic` towards the in-process test server and the proxy, which accept Kerberos with a service
-//! key: the client gets a real ticket from the lab's KDC for a service principal whose key the test derives.
+//! key: the client gets a ticket from a KDC in this process ([`kdc::TestKdc`]), or from the lab's for a service
+//! principal whose key the test derives.
 //!
-//! Skipped unless `RDP_USERNAME`, `RDP_PASSWORD`, `IRONSSH_TEST_KERBEROS_REALM` and the service are set:
+//! Those with the lab are skipped unless `RDP_USERNAME`, `RDP_PASSWORD`, `IRONSSH_TEST_KERBEROS_REALM` and the service are set:
 //! `IRONSSH_TEST_KERBEROS_SERVICE_HOST` (tickets are for `host/<it>`), `IRONSSH_TEST_KERBEROS_SERVICE_PASSWORD`
 //! and `IRONSSH_TEST_KERBEROS_SERVICE_SALT` (Active Directory: the realm in upper case, then the account name of
 //! the service, which needs AES enabled). The KDC is `IRONSSH_TEST_KDC_PROXY` (with `IRONSSH_TEST_KDC_PROXY_CA`)
@@ -9,9 +10,132 @@
 //! `IRONSSH_TEST_KERBEROS_HOST`.
 
 mod common;
+mod kdc;
+
+use std::sync::{Arc, Mutex};
 
 use ironssh_connector::{KerberosAcceptorSettings, kerberos_key_from_password};
-use ironssh_tokio::{AuthMethodKind, Config, Credentials, HostKeyPolicy, KerberosSettings};
+use ironssh_tokio::proxy::{AuthAttempt, ProxyFilter, Upstream, relay};
+use ironssh_tokio::{AuthMethodKind, Client, Config, Credentials, HostKeyPolicy, KerberosSettings, TokioResult};
+
+/// Lets one principal in, as `alice`, and says who came.
+struct KerberosFilter {
+    /// `user@REALM`.
+    allowed: String,
+    came: Arc<Mutex<Vec<String>>>,
+    upstream: Box<dyn Fn() -> Option<Upstream> + Send>,
+}
+
+impl ProxyFilter for KerberosFilter {
+    async fn authenticate(&mut self, user: &str, attempt: &AuthAttempt) -> Option<Upstream> {
+        let AuthAttempt::GssapiWithMic { principal } = attempt else {
+            return None;
+        };
+        self.came.lock().expect("log").push(principal.clone());
+        if user != "alice" || !self.allowed.eq_ignore_ascii_case(principal) {
+            return None;
+        }
+        (self.upstream)()
+    }
+}
+
+/// Logs in to a proxy with Kerberos as `alice`: the client, and the principals that the filter was given.
+async fn connect_through_proxy(
+    client: KerberosSettings,
+    acceptor: KerberosAcceptorSettings,
+    allowed: &str,
+    upstream: Box<dyn Fn() -> Option<Upstream> + Send>,
+) -> (TokioResult<Client>, Arc<Mutex<Vec<String>>>) {
+    let came = Arc::new(Mutex::new(Vec::new()));
+    let filter = KerberosFilter {
+        allowed: allowed.to_owned(),
+        came: Arc::clone(&came),
+        upstream,
+    };
+    let mut proxy = common::proxy_config();
+    proxy.kerberos = Some(acceptor);
+    let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(relay(proxy_end, proxy, filter));
+    let client = Client::connect_stream(client_end, kerberos_client("alice", client)).await;
+    (client, came)
+}
+
+/// The test server, with its password.
+#[expect(clippy::unnecessary_wraps, reason = "what the filter answers")]
+fn injected() -> Option<Upstream> {
+    Some(Upstream::new(
+        Box::new(common::spawn_server(common::server_config(&[]))),
+        common::injected_config(),
+    ))
+}
+
+/// `alice` of `realm`, and the service whose tickets the KDC of that realm gives.
+async fn local(realm: &str) -> (KerberosSettings, KerberosAcceptorSettings) {
+    let kdc = kdc::TestKdc::new(realm);
+    let acceptor = KerberosAcceptorSettings::new(kdc::SERVICE_HOST, kdc.service_key());
+    let settings = KerberosSettings {
+        principal: format!("{}@{realm}", kdc::USER),
+        password: kdc::PASSWORD.to_owned().into(),
+        service_host: kdc::SERVICE_HOST.to_owned(),
+        kdc_url: Some(kdc.start().await),
+        client_computer_name: "client".to_owned(),
+        kdc_proxy_ca_certificate: None,
+        kdc_proxy_exclude_system_roots: false,
+    };
+    (settings, acceptor)
+}
+
+/// A user of another realm that the KDC trusts is not the user of that name in this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_compares_the_realm() {
+    for (realm, allowed, accepted) in [
+        ("EXAMPLE.COM", "alice@EXAMPLE.COM", true),
+        ("EXAMPLE.COM", "Alice@example.com", true),
+        ("OTHER.COM", "alice@EXAMPLE.COM", false),
+        ("EXAMPLE.COM", "alice@OTHER.COM", false),
+        ("EXAMPLE.COM", "alice", false),
+        ("EXAMPLE.COM", "alice@", false),
+        ("EXAMPLE.COM", "alice@EXAMPLE", false),
+    ] {
+        let (client, acceptor) = local(realm).await;
+        let mut server = common::server_config(&[]);
+        server.kerberos = Some(acceptor);
+        server.kerberos_principals = vec![("user".to_owned(), allowed.to_owned())];
+        match common::connect(server, kerberos_client("user", client)).await {
+            Ok(client) => {
+                assert!(accepted, "alice@{realm} got in as {allowed}");
+                assert_eq!(client.exec("echo krb").await.expect("exec").stdout, b"krb\n");
+            }
+            Err(error) => {
+                assert!(!accepted, "alice@{realm} as {allowed}: {error}");
+                assert!(error.to_string().contains("authentication"), "{error}");
+            }
+        }
+    }
+}
+
+/// The filter gets the realm, and refuses the namesake before anything is opened to the server with its credentials.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_filter_of_the_proxy_gets_the_realm() {
+    for (realm, accepted) in [("EXAMPLE.COM", true), ("OTHER.COM", false)] {
+        let (client, acceptor) = local(realm).await;
+        let opened = Arc::new(Mutex::new(0));
+        let upstream = {
+            let opened = Arc::clone(&opened);
+            move || {
+                *opened.lock().expect("count") += 1;
+                injected()
+            }
+        };
+        let (client, came) = connect_through_proxy(client, acceptor, "alice@EXAMPLE.COM", Box::new(upstream)).await;
+        assert_eq!(*came.lock().expect("log"), [format!("alice@{realm}")]);
+        assert_eq!(client.is_ok(), accepted, "alice@{realm}");
+        assert_eq!(*opened.lock().expect("count"), i32::from(accepted));
+        if let Ok(client) = client {
+            assert_eq!(client.exec("echo via").await.expect("exec").stdout, b"via\n");
+        }
+    }
+}
 
 struct Lab {
     /// The account part of `RDP_USERNAME`.
@@ -116,22 +240,11 @@ async fn kerberos_login_to_the_proxy() {
     let Some(lab) = lab() else {
         return;
     };
-    let mut proxy = common::proxy_config();
-    proxy.kerberos = Some(lab.acceptor.clone());
-    let upstream = || {
-        Some(ironssh_tokio::proxy::Upstream::new(
-            Box::new(common::spawn_server(common::server_config(&[]))),
-            common::injected_config(),
-        ))
-    };
-    let (client, log) =
-        common::connect_through_proxy_with(kerberos_client("alice", lab.client), Box::new(upstream), None, proxy).await;
+    let principal = lab.client.principal.clone();
+    let (client, came) = connect_through_proxy(lab.client, lab.acceptor, &principal, Box::new(injected)).await;
     let client = client.expect("Kerberos login to the proxy");
     assert_eq!(client.exec("echo via").await.expect("exec").stdout, b"via\n");
-    assert_eq!(
-        log.lock().expect("log").logins,
-        [("alice".to_owned(), "gssapi-with-mic")]
-    );
+    assert_eq!(came.lock().expect("log").len(), 1);
 }
 
 /// Kerberos on both sides: the client logs in to the proxy with a ticket for the proxy's service, and the
@@ -153,8 +266,6 @@ async fn kerberos_to_the_proxy_and_upstream() {
     } else {
         format!("{server}:22")
     };
-    let mut proxy = common::proxy_config();
-    proxy.kerberos = Some(lab.acceptor.clone());
     let upstream_settings = KerberosSettings {
         service_host: host,
         ..lab.client.clone()
@@ -164,13 +275,10 @@ async fn kerberos_to_the_proxy_and_upstream() {
         let tcp = std::net::TcpStream::connect(&server).ok()?;
         tcp.set_nonblocking(true).ok()?;
         let stream = tokio::net::TcpStream::from_std(tcp).ok()?;
-        Some(ironssh_tokio::proxy::Upstream::new(
-            Box::new(stream),
-            upstream_config.clone(),
-        ))
+        Some(Upstream::new(Box::new(stream), upstream_config.clone()))
     };
-    let (client, log) =
-        common::connect_through_proxy_with(kerberos_client("alice", lab.client), Box::new(upstream), None, proxy).await;
+    let principal = lab.client.principal.clone();
+    let (client, came) = connect_through_proxy(lab.client, lab.acceptor, &principal, Box::new(upstream)).await;
     let client = client.expect("Kerberos to the proxy and upstream");
     let output = client.exec("whoami").await.expect("exec");
     assert!(
@@ -180,8 +288,5 @@ async fn kerberos_to_the_proxy_and_upstream() {
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert_eq!(
-        log.lock().expect("log").logins,
-        [("alice".to_owned(), "gssapi-with-mic")]
-    );
+    assert_eq!(came.lock().expect("log").len(), 1);
 }

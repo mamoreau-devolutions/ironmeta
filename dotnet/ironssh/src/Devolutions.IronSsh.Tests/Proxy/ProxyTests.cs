@@ -185,25 +185,39 @@ public class ProxyTests
         await proxy.ExpectAsync("upstream ");
     }
 
-    /// <summary>Kerberos on both sides, with contexts that only play the exchange.</summary>
-    [Fact]
-    public async Task KerberosOnBothSides()
+    /// <summary>
+    /// Kerberos on both sides, with contexts that only play the exchange. The user of another realm is not the user of that
+    /// name in this one.
+    /// </summary>
+    [Theory]
+    [InlineData("alice@REALM", true)]
+    [InlineData("alice@OTHER", false)]
+    public async Task KerberosOnBothSides(string principal, bool isAccepted)
     {
         var principals = new List<string>();
         var filter = new KerberosFilter(principals);
         var (stream, end) = DuplexStream.Create();
         var proxy = new SshProxy(new ProxyFixture().Config with { AcceptGssapi = true })
         {
-            KerberosAcceptor = () => new PlayedContext("alice@REALM", isServer: true),
+            KerberosAcceptor = () => new PlayedContext(principal, isServer: true),
         };
         _ = Task.Run(() => proxy.ServeAsync(end, filter));
         var config = ProxyFixture.Alice(methods: AuthMethodKind.GssapiWithMic).Config;
-        await using var client = await SshClient.ConnectAsync(stream, new SshClientOptions(config)
+        var connecting = SshClient.ConnectAsync(stream, new SshClientOptions(config)
         {
             Kerberos = new SshKerberosOptions(new NetworkCredential("alice", "x"), "host") { ContextFactory = new PlayedContexts() },
         }).WaitAsync(ClientFixture.Limit);
-        Assert.Equal(("kerberos\n", 0u), await client.RunAsync("echo kerberos"));
-        Assert.Equal(["alice@REALM"], principals);
+        if (isAccepted)
+        {
+            await using var client = await connecting;
+            Assert.Equal(("kerberos\n", 0u), await client.RunAsync("echo kerberos"));
+        }
+        else
+        {
+            Assert.Equal(SshError.AuthenticationFailed, (await Assert.ThrowsAsync<SshException>(() => connecting)).Error);
+        }
+
+        Assert.Equal([principal], principals);
     }
 
     private sealed class KerberosFilter(List<string> principals) : ProxyFilter
@@ -211,7 +225,13 @@ public class ProxyTests
         public override ValueTask<ProxyUpstream?> AuthenticateAsync(
             string userName, AuthAttempt attempt, CancellationToken cancellationToken)
         {
-            principals.Add(((AuthAttempt.GssapiWithMic)attempt).Principal);
+            var principal = ((AuthAttempt.GssapiWithMic)attempt).Principal;
+            principals.Add(principal);
+            if (!principal.Equals($"{userName}@REALM", StringComparison.OrdinalIgnoreCase))
+            {
+                return ValueTask.FromResult<ProxyUpstream?>(null);
+            }
+
             var (stream, end) = DuplexStream.Create();
             var config = ClientFixture.ServerConfig() with
             {

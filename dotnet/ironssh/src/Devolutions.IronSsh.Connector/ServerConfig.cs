@@ -85,7 +85,11 @@ public sealed record ServerConfig(UserKey HostKey)
     /// </summary>
     public bool AcceptGssapi { get; init; }
 
-    /// <summary>The users, and the Kerberos principals (<c>user@REALM</c>, in any case) that may log in as them.</summary>
+    /// <summary>
+    /// The users, and the Kerberos principals (<c>user@REALM</c>, in any case) that may log in as them. The realm is part of
+    /// the comparison, since the KDC also gives tickets to the users of the realms it trusts: an entry without one matches
+    /// nobody.
+    /// </summary>
     public IReadOnlyList<UserSecret> KerberosPrincipals { get; init; } = [];
 
     /// <summary>

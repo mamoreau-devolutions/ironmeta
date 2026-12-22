@@ -34,7 +34,8 @@ public class LiveKerberosServerTests
     {
         foreach (var (key, principal) in new[]
         {
-            (Service(), $"somebody.else@{Realm}"), (Service("another password"), Principal),
+            (Service(), $"somebody.else@{Realm}"), (Service(), $"{Account}@OTHER.{Realm}"),
+            (Service("another password"), Principal),
         })
         {
             var error = await Assert.ThrowsAsync<SshException>(() => ConnectAsync(Serve(key, principal)));
@@ -102,6 +103,11 @@ public class LiveKerberosServerTests
             string userName, AuthAttempt attempt, CancellationToken cancellationToken)
         {
             Principal = ((AuthAttempt.GssapiWithMic)attempt).Principal;
+            if (!Principal.Equals(LiveKerberosServerTests.Principal, StringComparison.OrdinalIgnoreCase))
+            {
+                return ValueTask.FromResult<ProxyUpstream?>(null);
+            }
+
             var stream = Serve(service, LiveKerberosServerTests.Principal);
             return ValueTask.FromResult<ProxyUpstream?>(new ProxyUpstream(stream, Config())
             {

@@ -396,6 +396,8 @@ public class ServerPairTests
     [Theory]
     [InlineData("user@EXAMPLE.TEST", "sig", "gssapi-with-mic")]
     [InlineData("other@EXAMPLE.TEST", "sig", "password")]
+    [InlineData("user@OTHER.TEST", "sig", "password")]
+    [InlineData("user", "sig", "password")]
     [InlineData("user@EXAMPLE.TEST", "bad", "password")]
     public void GssapiWithMic(string principal, string mic, string method)
     {
