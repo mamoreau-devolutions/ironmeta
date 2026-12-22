@@ -83,14 +83,9 @@ async fn shut_down_and_abort() {
                 pending: Mutex::new(None),
             });
             let services = Services::new(vec![Arc::clone(&computer) as Arc<dyn Service>]);
-            let (address, _task) = Server::new(services, ConnectionConfig::new(Vec::new()))
-                .spawn_local()
-                .await
-                .unwrap();
+            let server = Server::new(services, ConnectionConfig::new(Vec::new()));
             let binder = Binder::new(BindConfig::new(vec![interface]).with_ndr64(ndr64)).unwrap();
-            let rpc = RpcClient::connect_tcp("127.0.0.1", address.port(), binder)
-                .await
-                .unwrap();
+            let rpc = RpcClient::bind(server.connect_in_memory(), binder).await.unwrap();
             let client = ShutdownClient::new(rpc).with_client_hint("app.exe");
             let options = ShutdownOptions {
                 message: Some("H\u{e9}"),

@@ -114,18 +114,10 @@ fn expected() -> BTreeMap<u32, Vec<u8>> {
 
 /// The fragments of the second call were dropped, and its service waited for them for ever.
 #[tokio::test(flavor = "multi_thread")]
-async fn interleaved_streaming_calls_over_tcp() {
+async fn interleaved_streaming_calls_over_a_stream() {
     let services = Services::new(vec![Arc::new(Echo)]);
-    let (address, _task) = Server::new(services, ConnectionConfig::new(Vec::new()))
-        .spawn_local()
-        .await
-        .unwrap();
-    let mut stream = loop {
-        // Some machines drop loopback connections for a while.
-        if let Ok(stream) = tokio::net::TcpStream::connect(address).await {
-            break stream;
-        }
-    };
+    let server = Server::new(services, ConnectionConfig::new(Vec::new()));
+    let mut stream = server.connect_in_memory().into_inner();
     let mut sent = bind();
     sent.extend(interleaved().concat());
     stream.write_all(&sent).await.unwrap();

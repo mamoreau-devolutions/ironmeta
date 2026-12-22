@@ -314,10 +314,7 @@ async fn locate_site_and_trusts() {
     let netlogon = Netlogon { domains: domains() };
     let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
-    let (address, _task) = Server::new(Services::new(vec![Arc::new(netlogon)]), config)
-        .spawn_local()
-        .await
-        .unwrap();
+    let server = Server::new(Services::new(vec![Arc::new(netlogon)]), config);
     for ndr64 in [false, true] {
         let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
         credentials.package = AuthPackage::Ntlm;
@@ -325,9 +322,7 @@ async fn locate_site_and_trusts() {
             .with_ndr64(ndr64)
             .with_auth_level(AuthLevel::PKT_PRIVACY);
         let binder = sspi_binder(config, &credentials, "host/testserver").unwrap();
-        let rpc = RpcClient::connect_tcp("127.0.0.1", address.port(), binder)
-            .await
-            .unwrap();
+        let rpc = RpcClient::bind(server.connect_in_memory(), binder).await.unwrap();
         let client = NetlogonClient::new(rpc);
         exercise(&client).await;
         client.into_rpc().close().await.unwrap();

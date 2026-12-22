@@ -726,7 +726,7 @@ async fn printers_drivers_ports_and_jobs() {
     let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
     let services = Services::new(vec![Arc::clone(&spooler) as Arc<dyn Service>]);
-    let (address, _task) = Server::new(services, config).spawn_local().await.unwrap();
+    let server = Server::new(services, config);
     for ndr64 in [false, true] {
         let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
         credentials.package = AuthPackage::Ntlm;
@@ -734,9 +734,7 @@ async fn printers_drivers_ports_and_jobs() {
             .with_ndr64(ndr64)
             .with_auth_level(AuthLevel::PKT_PRIVACY);
         let binder = sspi_binder(config, &credentials, "host/testserver").unwrap();
-        let rpc = RpcClient::connect_tcp("127.0.0.1", address.port(), binder)
-            .await
-            .unwrap();
+        let rpc = RpcClient::bind(server.connect_in_memory(), binder).await.unwrap();
         let client = PrintClient::new(rpc);
         exercise(&client, &spooler).await;
         client.into_rpc().close().await.unwrap();

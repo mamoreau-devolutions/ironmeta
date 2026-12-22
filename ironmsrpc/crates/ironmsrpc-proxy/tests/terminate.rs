@@ -4,9 +4,8 @@
 #![cfg(feature = "tokio")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ironmsrpc_connector::{BindConfig, Binder};
@@ -16,7 +15,6 @@ use ironmsrpc_proxy::{AllowAll, Filter, Policy, ProxyError, reoriginate_to};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services};
 use ironmsrpc_tokio::{RpcClient, StreamTransport};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 const ECHO: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
@@ -44,12 +42,8 @@ impl Service for Echo {
     }
 }
 
-async fn start_server(echo: Arc<Echo>) -> SocketAddr {
-    let (address, _task) = Server::new(Services::new(vec![echo]), ConnectionConfig::new(Vec::new()))
-        .spawn_local()
-        .await
-        .unwrap();
-    address
+fn start_server(echo: Arc<Echo>) -> Server {
+    Server::new(Services::new(vec![echo]), ConnectionConfig::new(Vec::new()))
 }
 
 /// A client of the proxy that writes PDUs.
@@ -99,9 +93,9 @@ fn fragment(call_id: u32, opnum: u16, flags: PfcFlags, stub: &[u8]) -> Pdu {
     Pdu::new(call_id, PduBody::Request(request)).with_flags(flags)
 }
 
-/// A client bound through a proxy to the server at `server`; the proxy's end; and how many times it connected.
+/// A client bound through a proxy to the server what `server` connects to; the proxy's end; and how many times it connected.
 async fn connect<F: Filter + Send + 'static>(
-    server: SocketAddr,
+    server: impl Fn() -> StreamTransport<DuplexStream> + Send + 'static,
     mut filter: F,
 ) -> (Client, JoinHandle<Result<(), ProxyError>>, Arc<AtomicUsize>) {
     let (client, proxy) = tokio::io::duplex(64 * 1024);
@@ -111,7 +105,7 @@ async fn connect<F: Filter + Send + 'static>(
         let connect = move |_, interfaces| async move {
             count.fetch_add(1, Ordering::SeqCst);
             let binder = Binder::new(BindConfig::new(interfaces).with_ndr64(false))?;
-            RpcClient::connect_tcp("127.0.0.1", server.port(), binder).await
+            RpcClient::bind(server(), binder).await
         };
         let inbound = ConnectionConfig::new(Vec::new());
         reoriginate_to(StreamTransport::new(proxy), connect, inbound, &mut filter).await
@@ -135,8 +129,8 @@ async fn connect<F: Filter + Send + 'static>(
 /// Fragments of a call that came while another one streamed were lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn interleaved_requests_come_back_whole() {
-    let server = start_server(Arc::default()).await;
-    let (mut client, ..) = connect(server, AllowAll).await;
+    let server = start_server(Arc::default());
+    let (mut client, ..) = connect(move || server.connect_in_memory(), AllowAll).await;
     client.fragment(2, OP_ECHO, PfcFlags::FIRST_FRAG, b"a1").await;
     client.fragment(3, OP_ECHO, PfcFlags::FIRST_FRAG, b"b1").await;
     client.fragment(3, OP_ECHO, PfcFlags::empty(), b"b2").await;
@@ -149,8 +143,8 @@ async fn interleaved_requests_come_back_whole() {
 /// Calls sent during a request that never ends were kept without a limit.
 #[tokio::test(flavor = "multi_thread")]
 async fn calls_during_an_endless_request_are_bounded() {
-    let server = start_server(Arc::default()).await;
-    let (mut client, proxy, _) = connect(server, AllowAll).await;
+    let server = start_server(Arc::default());
+    let (mut client, proxy, _) = connect(move || server.connect_in_memory(), AllowAll).await;
     client.fragment(2, OP_ECHO, PfcFlags::FIRST_FRAG, b"a1").await;
     let call = encode_vec(&fragment(3, OP_ECHO, PfcFlags::SINGLE_FRAG, &[0; 5000])).unwrap();
     // Twice the limit; the proxy closes the connection before the end.
@@ -169,11 +163,11 @@ async fn calls_during_an_endless_request_are_bounded() {
 /// The level a policy requires applies to the calls of a client that the proxy itself authenticates, or does not.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_policy_requires_its_level() {
-    let server = start_server(Arc::default()).await;
+    let server = start_server(Arc::default());
     let policy = Policy::new()
         .allow_interface(ECHO)
         .require_auth_level(AuthLevel::PKT_INTEGRITY);
-    let (mut client, _, connections) = connect(server, policy).await;
+    let (mut client, _, connections) = connect(move || server.connect_in_memory(), policy).await;
     client.fragment(2, OP_ECHO, PfcFlags::SINGLE_FRAG, b"a").await;
     assert_eq!(client.answer().await, (2, Err(status::ERROR_ACCESS_DENIED)));
     assert_eq!(connections.load(Ordering::SeqCst), 0);
@@ -182,8 +176,8 @@ async fn a_policy_requires_its_level() {
 /// A cancel does not take the call away: the client still waits for its answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_request_is_answered() {
-    let server = start_server(Arc::default()).await;
-    let (mut client, ..) = connect(server, AllowAll).await;
+    let server = start_server(Arc::default());
+    let (mut client, ..) = connect(move || server.connect_in_memory(), AllowAll).await;
     client.fragment(2, OP_ECHO, PfcFlags::FIRST_FRAG, b"a1").await;
     client.send(&Pdu::new(2, PduBody::CoCancel)).await;
     client.fragment(2, OP_ECHO, PfcFlags::LAST_FRAG, b"a2").await;
@@ -194,15 +188,19 @@ async fn a_cancelled_request_is_answered() {
 /// last one, and answered nothing any more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_lost_during_a_request_faults_it() {
-    let server = start_server(Arc::default()).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let server = start_server(Arc::default());
+    let (client_end, mut near) = tokio::io::duplex(1024);
     let forwarder = tokio::spawn(async move {
-        let (mut client, _) = listener.accept().await.unwrap();
-        let mut server = TcpStream::connect(server).await.unwrap();
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+        let mut far = server.connect_in_memory().into_inner();
+        let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
     });
-    let (mut client, _, connections) = connect(address, AllowAll).await;
+    // The only connection: another one ends at once.
+    let client_end = Mutex::new(Some(client_end));
+    let connect_once = move || {
+        let stream = client_end.lock().unwrap().take();
+        StreamTransport::new(stream.unwrap_or_else(|| tokio::io::duplex(1).0))
+    };
+    let (mut client, _, connections) = connect(connect_once, AllowAll).await;
     client.fragment(2, OP_ECHO, PfcFlags::FIRST_FRAG, b"a1").await;
     tokio::time::timeout(LONG, async {
         while connections.load(Ordering::SeqCst) == 0 {
@@ -231,8 +229,8 @@ async fn a_server_lost_during_a_request_faults_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_leaves_ends_its_call() {
     let echo = Arc::new(Echo::default());
-    let server = start_server(Arc::clone(&echo)).await;
-    let (mut client, proxy, connections) = connect(server, AllowAll).await;
+    let server = start_server(Arc::clone(&echo));
+    let (mut client, proxy, connections) = connect(move || server.connect_in_memory(), AllowAll).await;
     client.fragment(2, OP_WAIT, PfcFlags::SINGLE_FRAG, b"a").await;
     while connections.load(Ordering::SeqCst) == 0 {
         tokio::time::sleep(Duration::from_millis(10)).await;

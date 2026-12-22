@@ -620,7 +620,7 @@ async fn sessions_states_and_handles() {
     ]);
     let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
-    let (address, _task) = Server::new(services, config).spawn_local().await.unwrap();
+    let server = Server::new(services, config);
     for ndr64 in [false, true] {
         let connect = async |interfaces: Vec<SyntaxId>| {
             let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
@@ -629,9 +629,7 @@ async fn sessions_states_and_handles() {
                 .with_ndr64(ndr64)
                 .with_auth_level(AuthLevel::PKT_PRIVACY);
             let binder = sspi_binder(config, &credentials, "host/testserver").unwrap();
-            RpcClient::connect_tcp("127.0.0.1", address.port(), binder)
-                .await
-                .unwrap()
+            RpcClient::bind(server.connect_in_memory(), binder).await.unwrap()
         };
         let client = TerminalServicesClient::new(connect(vec![TERMSRV_ENUMERATION, TERMSRV_SESSION]).await);
         exercise(&client, &lsm).await;

@@ -127,10 +127,7 @@ async fn domain_controller_over_tcp() {
     let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
     let dc = DsRole::new(5, flags::DS_RUNNING | flags::PRIMARY_DOMAIN_GUID_PRESENT);
-    let (address, _task) = Server::new(Services::new(vec![Arc::new(dc)]), config)
-        .spawn_local()
-        .await
-        .unwrap();
+    let server = Server::new(Services::new(vec![Arc::new(dc)]), config);
     for ndr64 in [false, true] {
         let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
         credentials.package = AuthPackage::Ntlm;
@@ -138,9 +135,7 @@ async fn domain_controller_over_tcp() {
             .with_ndr64(ndr64)
             .with_auth_level(AuthLevel::PKT_PRIVACY);
         let binder = sspi_binder(config, &credentials, "host/testserver").unwrap();
-        let rpc = RpcClient::connect_tcp("127.0.0.1", address.port(), binder)
-            .await
-            .unwrap();
+        let rpc = RpcClient::bind(server.connect_in_memory(), binder).await.unwrap();
         let client = DsRoleClient::new(rpc);
         let role = client.domain_role().await.unwrap();
         assert_eq!(role.machine_role, MachineRole::PrimaryDomainController);

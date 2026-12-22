@@ -31,7 +31,8 @@ use ironmsrpc_samr::{
     domain_information_class, rid, se_group, sid_type, status, user_account_control as uac,
 };
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
-use ironmsrpc_tokio::{Error, RpcClient, SessionKey, TcpTransport, Transport, sspi_binder};
+use ironmsrpc_tokio::{Error, RpcClient, SessionKey, StreamTransport, Transport, sspi_binder};
+use tokio::io::DuplexStream;
 
 /// The session key that the tests give to both sides: a pipe has that of SMB.
 const SESSION_KEY: [u8; 16] = [
@@ -39,11 +40,11 @@ const SESSION_KEY: [u8; 16] = [
 ];
 
 /// A connection over TCP that has a session key, as a named pipe does.
-struct Keyed(TcpTransport);
+struct Keyed(StreamTransport<DuplexStream>);
 
 impl Transport for Keyed {
-    type Reader = <TcpTransport as Transport>::Reader;
-    type Writer = <TcpTransport as Transport>::Writer;
+    type Reader = <StreamTransport<DuplexStream> as Transport>::Reader;
+    type Writer = <StreamTransport<DuplexStream> as Transport>::Writer;
 
     fn split(self) -> (Self::Reader, Self::Writer) {
         self.0.split()
@@ -1571,7 +1572,7 @@ async fn domains_accounts_and_memberships() {
     let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
     let services = Services::new(vec![Arc::clone(&sam) as Arc<dyn Service>]);
-    let (address, _task) = Server::new(services, config).spawn_local().await.unwrap();
+    let server = Server::new(services, config);
     for ndr64 in [false, true] {
         let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
         credentials.package = AuthPackage::Ntlm;
@@ -1579,9 +1580,7 @@ async fn domains_accounts_and_memberships() {
             .with_ndr64(ndr64)
             .with_auth_level(AuthLevel::PKT_PRIVACY);
         let binder = sspi_binder(config, &credentials, "host/testserver").unwrap();
-        let rpc = RpcClient::connect_tcp("127.0.0.1", address.port(), binder)
-            .await
-            .unwrap();
+        let rpc = RpcClient::bind(server.connect_in_memory(), binder).await.unwrap();
         let client = SamClient::new(rpc);
         reads(&client).await;
         writes(&client).await;
@@ -1598,10 +1597,7 @@ async fn domains_accounts_and_memberships() {
 async fn a_password_is_set_with_the_session_key() {
     let sam = Arc::new(Sam::new());
     let services = Services::new(vec![Arc::clone(&sam) as Arc<dyn Service>]);
-    let (address, _task) = Server::new(services, ConnectionConfig::new(Vec::new()))
-        .spawn_local()
-        .await
-        .unwrap();
+    let rpc_server = Server::new(services, ConnectionConfig::new(Vec::new()));
     let password_of_alice = || {
         let state = sam.state.lock().unwrap();
         let object = state.domains.iter().flat_map(|d| &d.objects).find(|o| o.rid == 1000);
@@ -1611,7 +1607,7 @@ async fn a_password_is_set_with_the_session_key() {
         }
     };
     let binder = || ironmsrpc_tokio::connector::Binder::new(BindConfig::new(vec![SAMR])).unwrap();
-    let transport = Keyed(TcpTransport::connect("127.0.0.1", address.port()).await.unwrap());
+    let transport = Keyed(rpc_server.connect_in_memory());
     let client = SamClient::new(RpcClient::bind(transport, binder()).await.unwrap());
     let server = client.connect(access::SAM_SERVER_CONNECT).await.unwrap();
     let domain = client.open_domain(&server, &contoso(), READ_DOMAIN).await.unwrap();
@@ -1629,9 +1625,7 @@ async fn a_password_is_set_with_the_session_key() {
     assert_eq!(status_of(denied), status::ACCESS_DENIED);
 
     // Without a session key, nothing is sent.
-    let rpc = RpcClient::connect_tcp("127.0.0.1", address.port(), binder())
-        .await
-        .unwrap();
+    let rpc = RpcClient::bind(rpc_server.connect_in_memory(), binder()).await.unwrap();
     let refused = SamClient::new(rpc).set_password(&user, "x", false).await.unwrap_err();
     assert!(matches!(refused, Error::Protocol(_)), "{refused:?}");
     assert_eq!(password_of_alice(), "N\u{e9}w Passw0rd!");

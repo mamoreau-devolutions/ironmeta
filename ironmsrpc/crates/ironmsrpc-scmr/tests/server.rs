@@ -25,7 +25,8 @@ use ironmsrpc_scmr::{
     start_type,
 };
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
-use ironmsrpc_tokio::{Error, RpcClient, SessionKey, TcpTransport, Transport, sspi_binder};
+use ironmsrpc_tokio::{Error, RpcClient, SessionKey, StreamTransport, Transport, sspi_binder};
+use tokio::io::DuplexStream;
 
 /// The session key that the tests give to both sides: a pipe has that of SMB.
 const SESSION_KEY: [u8; 16] = [
@@ -33,11 +34,11 @@ const SESSION_KEY: [u8; 16] = [
 ];
 
 /// A connection over TCP that has a session key, as a named pipe does.
-struct Keyed(TcpTransport);
+struct Keyed(StreamTransport<DuplexStream>);
 
 impl Transport for Keyed {
-    type Reader = <TcpTransport as Transport>::Reader;
-    type Writer = <TcpTransport as Transport>::Writer;
+    type Reader = <StreamTransport<DuplexStream> as Transport>::Reader;
+    type Writer = <StreamTransport<DuplexStream> as Transport>::Writer;
 
     fn split(self) -> (Self::Reader, Self::Writer) {
         self.0.split()
@@ -673,7 +674,7 @@ async fn svcctl_against_the_test_server() {
     let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
     let services = Services::new(vec![Arc::clone(&svcctl) as Arc<dyn Service>]);
-    let (address, _task) = Server::new(services, config).spawn_local().await.unwrap();
+    let server = Server::new(services, config);
 
     for ndr64 in [false, true] {
         let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
@@ -682,9 +683,7 @@ async fn svcctl_against_the_test_server() {
             .with_ndr64(ndr64)
             .with_auth_level(AuthLevel::PKT_PRIVACY);
         let binder = sspi_binder(config, &credentials, "host/testserver").unwrap();
-        let rpc = RpcClient::connect_tcp("127.0.0.1", address.port(), binder)
-            .await
-            .unwrap();
+        let rpc = RpcClient::bind(server.connect_in_memory(), binder).await.unwrap();
         assert_eq!(
             rpc.context(&SVCCTL).unwrap().syntax,
             if ndr64 { NdrSyntax::Ndr64 } else { NdrSyntax::Ndr20 }
@@ -931,12 +930,12 @@ async fn the_password_of_a_service() {
         let svcctl = Arc::new(Svcctl::new());
         let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::clone(&authenticator) as _);
         let services = Services::new(vec![Arc::clone(&svcctl) as Arc<dyn Service>]);
-        let (address, _task) = Server::new(services, config).spawn_local().await.unwrap();
-        let tcp = TcpTransport::connect("127.0.0.1", address.port()).await.unwrap();
+        let server = Server::new(services, config);
+        let stream = server.connect_in_memory();
         let (result, password) = if keyed {
-            change_account(&svcctl, Keyed(tcp), level).await
+            change_account(&svcctl, Keyed(stream), level).await
         } else {
-            change_account(&svcctl, tcp, level).await
+            change_account(&svcctl, stream, level).await
         };
         if level == AuthLevel::PKT_INTEGRITY {
             // Nothing is sent.

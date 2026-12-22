@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use ironmsrpc_pdu::status;
 use ironmsrpc_tokio::http::{HttpChannels, RpcProxyChannels};
 use ironmsrpc_tokio::{StreamTransport, Transport, TransportReader, TransportWriter};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -25,6 +25,9 @@ pub struct Server {
     services: Services,
     next_group: Arc<AtomicU32>,
 }
+
+/// What an in-memory connection holds each way before its writer waits, as the buffers of a socket do.
+const IN_MEMORY_BUFFER: usize = 64 * 1024;
 
 fn transport_error(error: ironmsrpc_tokio::Error) -> ServerError {
     match error {
@@ -60,6 +63,31 @@ impl Server {
             }
         });
         Ok((address, task))
+    }
+
+    /// Serves a connection in memory in the background, and returns its client side: a test needs no socket.
+    pub fn connect_in_memory(&self) -> StreamTransport<DuplexStream> {
+        let (client, stream) = tokio::io::duplex(IN_MEMORY_BUFFER);
+        let server = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = server.serve_stream(stream).await {
+                tracing::debug!(%error, "in-memory connection ended");
+            }
+        });
+        StreamTransport::new(client)
+    }
+
+    /// Like [`connect_in_memory`](Self::connect_in_memory), one HTTP connection to the RPC over HTTP proxy that
+    /// [`serve_rpc_proxy`](Self::serve_rpc_proxy) runs. The connections of a virtual connection share `channels`.
+    pub fn connect_rpc_proxy_in_memory(&self, channels: &RpcProxyChannels) -> DuplexStream {
+        let (client, stream) = tokio::io::duplex(IN_MEMORY_BUFFER);
+        let (server, channels) = (self.clone(), channels.clone());
+        tokio::spawn(async move {
+            if let Err(error) = server.serve_proxied(stream, &channels).await {
+                tracing::debug!(%error, "in-memory RPC proxy connection ended");
+            }
+        });
+        client
     }
 
     /// Serves the connections of `listener`, each on a task of its own, until accepting fails.
@@ -142,18 +170,24 @@ impl Server {
             let _ = tcp.set_nodelay(true);
             let (server, channels) = (self.clone(), channels.clone());
             tokio::spawn(async move {
-                let result = match channels.offer(tcp).await {
-                    Ok(Some(connection)) => {
-                        tracing::debug!(%peer, user = ?connection.user, "RPC proxy virtual connection");
-                        server.serve(connection.transport).await
-                    }
-                    Ok(None) => Ok(()),
-                    Err(error) => Err(transport_error(error)),
-                };
-                if let Err(error) = result {
+                if let Err(error) = server.serve_proxied(tcp, &channels).await {
                     tracing::debug!(%peer, %error, "RPC proxy connection ended");
                 }
             });
+        }
+    }
+
+    /// Takes one HTTP connection of an RPC over HTTP client, and serves the virtual connection that it completes.
+    async fn serve_proxied<S>(&self, stream: S, channels: &RpcProxyChannels) -> ServerResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        match channels.offer(stream).await.map_err(transport_error)? {
+            Some(connection) => {
+                tracing::debug!(user = ?connection.user, "RPC proxy virtual connection");
+                self.serve(connection.transport).await
+            }
+            None => Ok(()),
         }
     }
 

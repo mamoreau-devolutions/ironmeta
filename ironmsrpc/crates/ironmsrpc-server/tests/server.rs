@@ -7,7 +7,7 @@
 
 use core::future::Future;
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -19,7 +19,9 @@ use ironmsrpc_pdu::verification::{CLIENT_SUPPORT_HEADER_SIGNING, Header2};
 use ironmsrpc_pdu::{AuthLevel, MIN_MAX_FRAG, NDR64, SyntaxId, VerificationTrailer, status};
 use ironmsrpc_server::epm::{Endpoint, EndpointMapper};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
-use ironmsrpc_tokio::{Error, RpcClient, TcpTransport, epm, sspi_binder};
+use ironmsrpc_tokio::http::RpcProxyChannels;
+use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, epm, sspi_binder};
+use tokio::io::DuplexStream;
 
 const ECHO: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
 const OTHER: SyntaxId = SyntaxId::new(Uuid::new(0x8765_4321, 0x0FED, 0xCBA9, [8, 7, 6, 5, 4, 3, 2, 1]), 2, 0);
@@ -149,13 +151,12 @@ impl Service for Echo {
 /// The streamed `Scale` sent part of its response before the end of its request.
 static RESPONDED_EARLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-async fn start(config: ConnectionConfig) -> SocketAddr {
-    // The endpoint mapper names a port before the server listens: register it on a placeholder.
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
+/// The port that the endpoint mapper names. Nothing listens on it: the tests connect in memory.
+const MAPPED_PORT: u16 = 49_152;
+
+fn start(config: ConnectionConfig) -> Server {
     let mapper = EndpointMapper::new()
-        .with_endpoint(ECHO, Endpoint::Tcp(Ipv4Addr::LOCALHOST, port))
+        .with_endpoint(ECHO, Endpoint::Tcp(Ipv4Addr::LOCALHOST, MAPPED_PORT))
         .with_endpoint(
             ECHO,
             Endpoint::Pipe {
@@ -164,8 +165,7 @@ async fn start(config: ConnectionConfig) -> SocketAddr {
             },
         );
     let services = Services::new(vec![Arc::new(mapper), Arc::new(Echo(ECHO)), Arc::new(Echo(OTHER))]);
-    let (address, _task) = Server::new(services, config).spawn_local().await.unwrap();
-    address
+    Server::new(services, config)
 }
 
 /// `Scale`: multiplies the elements of the `[in]` pipe, sent back in chunks of 1000.
@@ -199,9 +199,8 @@ fn credentials(package: AuthPackage, password: &str) -> Credentials {
     credentials
 }
 
-async fn connect(address: SocketAddr, binder: Binder) -> Result<RpcClient<TcpTransport>, Error> {
-    let tcp = retry_dropped(|| TcpTransport::connect("127.0.0.1", address.port())).await?;
-    RpcClient::bind(tcp, binder).await
+async fn connect(server: &Server, binder: Binder) -> Result<RpcClient<StreamTransport<DuplexStream>>, Error> {
+    RpcClient::bind(server.connect_in_memory(), binder).await
 }
 
 /// Whether the machine dropped a loopback connection: a connect that timed out, or a connection reset.
@@ -233,8 +232,8 @@ fn authenticated(config: BindConfig, package: AuthPackage, password: &str) -> Bi
 
 #[tokio::test]
 async fn unauthenticated_calls_and_the_endpoint_mapper() {
-    let address = start(ConnectionConfig::new(Vec::new())).await;
-    let rpc = connect(address, Binder::new(BindConfig::new(vec![ECHO, epm::EPM])).unwrap())
+    let server = start(ConnectionConfig::new(Vec::new()));
+    let rpc = connect(&server, Binder::new(BindConfig::new(vec![ECHO, epm::EPM])).unwrap())
         .await
         .unwrap();
     assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"hello").await.unwrap(), b"hello");
@@ -267,9 +266,9 @@ async fn unauthenticated_calls_and_the_endpoint_mapper() {
 
 #[tokio::test]
 async fn alter_context_and_transfer_syntaxes() {
-    let address = start(ConnectionConfig::new(Vec::new())).await;
+    let server = start(ConnectionConfig::new(Vec::new()));
     let rpc = connect(
-        address,
+        &server,
         Binder::new(BindConfig::new(vec![ECHO]).with_ndr64(false)).unwrap(),
     )
     .await
@@ -292,12 +291,12 @@ async fn alter_context_and_transfer_syntaxes() {
 }
 
 async fn authenticated_round_trip(package: AuthPackage, level: AuthLevel) {
-    let address = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator())).await;
+    let server = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator()));
     // Small fragments both ways: the stubs below span many of them.
     let mut config = BindConfig::new(vec![ECHO, OTHER]).with_auth_level(level);
     config.max_xmit_frag = MIN_MAX_FRAG;
     config.max_recv_frag = MIN_MAX_FRAG;
-    let rpc = connect(address, authenticated(config, package, "Passw0rd!"))
+    let rpc = connect(&server, authenticated(config, package, "Passw0rd!"))
         .await
         .unwrap_or_else(|e| panic!("{package:?} at {level:?}: {e}"));
     assert_eq!(rpc.association().auth_level(), level);
@@ -385,12 +384,12 @@ async fn spnego_privacy() {
 
 /// Whether each call carried a verification trailer that the server checked.
 async fn verified_calls(level: AuthLevel, header_signing: bool) -> Vec<bool> {
-    let address = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator())).await;
+    let server = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator()));
     let config = BindConfig {
         header_signing,
         ..BindConfig::new(vec![ECHO, OTHER]).with_auth_level(level)
     };
-    let rpc = connect(address, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
+    let rpc = connect(&server, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
         .await
         .unwrap();
     let mut verified = Vec::new();
@@ -422,14 +421,14 @@ async fn verification_trailers() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn verification_trailer_mismatches() {
-    let address = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator())).await;
+    let server = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator()));
     // A client that does not add trailers of its own: the tests write them into the stub.
     let config = BindConfig {
         verification_trailer: false,
         header_signing: false,
         ..BindConfig::new(vec![ECHO]).with_auth_level(AuthLevel::PKT_PRIVACY)
     };
-    let rpc = connect(address, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
+    let rpc = connect(&server, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
         .await
         .unwrap();
     let with = |trailer: VerificationTrailer| {
@@ -505,9 +504,9 @@ async fn verification_trailer_mismatches() {
 /// next calls get their own answers. Sealed, so that a lost or extra PDU would break the sequence numbers.
 #[tokio::test(flavor = "multi_thread")]
 async fn abandoned_calls() {
-    let address = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator())).await;
+    let server = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator()));
     let config = BindConfig::new(vec![ECHO]).with_auth_level(AuthLevel::PKT_PRIVACY);
-    let rpc = connect(address, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
+    let rpc = connect(&server, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
         .await
         .unwrap();
     let big: Vec<u8> = (0..50_000u32).map(|i| (i % 241) as u8).collect();
@@ -529,9 +528,9 @@ async fn abandoned_calls() {
 /// A service that blocks holds up its own connection only, even on a runtime of one thread: it used to run on it.
 #[tokio::test]
 async fn a_blocking_service_holds_its_connection_only() {
-    let address = start(ConnectionConfig::new(Vec::new())).await;
+    let server = start(ConnectionConfig::new(Vec::new()));
     let bind = || async {
-        connect(address, Binder::new(BindConfig::new(vec![ECHO])).unwrap())
+        connect(&server, Binder::new(BindConfig::new(vec![ECHO])).unwrap())
             .await
             .unwrap()
     };
@@ -553,8 +552,8 @@ async fn a_blocking_service_holds_its_connection_only() {
 /// It used to fail at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn abandoned_alter_context() {
-    let address = start(ConnectionConfig::new(Vec::new())).await;
-    let rpc = connect(address, Binder::new(BindConfig::new(vec![ECHO])).unwrap())
+    let server = start(ConnectionConfig::new(Vec::new()));
+    let rpc = connect(&server, Binder::new(BindConfig::new(vec![ECHO])).unwrap())
         .await
         .unwrap();
     // The server answers nothing else on this connection until this call returns.
@@ -577,10 +576,10 @@ async fn abandoned_alter_context() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_password() {
-    let address = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator())).await;
+    let server = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator()));
     // NTLM: the auth3 is not answered, so the bind succeeds and the calls are denied.
     let config = BindConfig::new(vec![ECHO]).with_auth_level(AuthLevel::PKT_PRIVACY);
-    let rpc = connect(address, authenticated(config.clone(), AuthPackage::Ntlm, "wrong"))
+    let rpc = connect(&server, authenticated(config.clone(), AuthPackage::Ntlm, "wrong"))
         .await
         .unwrap();
     let denied = rpc.call(&ECHO, OP_ECHO, None, b"x").await;
@@ -595,7 +594,7 @@ async fn wrong_password() {
         "{denied:?}"
     );
     // SPNEGO: the alter_context that carries the last leg fails.
-    let bound = connect(address, authenticated(config, AuthPackage::Negotiate, "wrong")).await;
+    let bound = connect(&server, authenticated(config, AuthPackage::Negotiate, "wrong")).await;
     assert!(bound.is_err(), "SPNEGO bind with a wrong password");
 }
 
@@ -604,9 +603,9 @@ async fn minimum_authentication_level() {
     let config = ConnectionConfig::new(Vec::new())
         .with_authenticator(authenticator())
         .with_min_auth_level(AuthLevel::PKT_PRIVACY);
-    let address = start(config).await;
+    let server = start(config);
     // Unauthenticated calls are denied.
-    let rpc = connect(address, Binder::new(BindConfig::new(vec![ECHO])).unwrap())
+    let rpc = connect(&server, Binder::new(BindConfig::new(vec![ECHO])).unwrap())
         .await
         .unwrap();
     assert!(matches!(
@@ -651,16 +650,27 @@ async fn rpc_over_http() {
     }
 }
 
-/// Two TCP connections to the proxy at `address`, then the virtual connection through it.
+/// Two connections to the RPC proxy of `server`, then the virtual connection through it.
 async fn through_proxy(
-    address: SocketAddr,
+    server: &Server,
+    channels: &RpcProxyChannels,
     auth: Option<ironmsrpc_tokio::http::ProxyAuth>,
 ) -> Result<ironmsrpc_tokio::http::HttpTransport, Error> {
-    let in_channel = retry_dropped(|| async { Ok(tokio::net::TcpStream::connect(address).await?) }).await?;
-    let out_channel = retry_dropped(|| async { Ok(tokio::net::TcpStream::connect(address).await?) }).await?;
+    let in_channel = server.connect_rpc_proxy_in_memory(channels);
+    let out_channel = server.connect_rpc_proxy_in_memory(channels);
     let mut options = ironmsrpc_tokio::http::ProxyOptions::new("proxy.example.com", "server.example.com", 593);
     options.auth = auth;
     ironmsrpc_tokio::http::HttpTransport::through_proxy(in_channel, out_channel, &options).await
+}
+
+/// Connects in memory to the RPC proxy of a server.
+struct InMemory(Server, RpcProxyChannels);
+
+impl ironmsrpc_tokio::http::ProxyConnector for InMemory {
+    fn connect(&self) -> ironmsrpc_tokio::http::ProxyConnecting<'_> {
+        let stream = self.0.connect_rpc_proxy_in_memory(&self.1);
+        Box::pin(async move { Ok(ironmsrpc_tokio::http::ProxyConnection::new(stream)) })
+    }
 }
 
 fn proxy_auth(package: AuthPackage, password: &str) -> ironmsrpc_tokio::http::ProxyAuth {
@@ -673,36 +683,29 @@ fn proxy_auth(package: AuthPackage, password: &str) -> ironmsrpc_tokio::http::Pr
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_over_http_through_a_proxy() {
-    use ironmsrpc_tokio::http::{ChannelRecycling, HttpTransport, ProxyOptions, RpcProxyChannels, TcpProxyConnector};
+    use ironmsrpc_tokio::http::{ChannelRecycling, HttpTransport, ProxyOptions};
 
     let services = Services::new(vec![Arc::new(Echo(ECHO))]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
     let server = Server::new(services, config);
-    let (open, _open_task) = server
-        .clone()
-        .spawn_local_rpc_proxy(RpcProxyChannels::new())
-        .await
-        .unwrap();
-    let (guarded, _guarded_task) = server
-        .spawn_local_rpc_proxy(RpcProxyChannels::with_authenticator(authenticator()))
-        .await
-        .unwrap();
+    let open = RpcProxyChannels::new();
+    let guarded = RpcProxyChannels::with_authenticator(authenticator());
     let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
     let cases = [
-        (open, None, AuthLevel::NONE),
+        (&open, None, AuthLevel::NONE),
         (
-            guarded,
+            &guarded,
             Some(proxy_auth(AuthPackage::Ntlm, "Passw0rd!")),
             AuthLevel::PKT_PRIVACY,
         ),
         (
-            guarded,
+            &guarded,
             Some(proxy_auth(AuthPackage::Negotiate, "Passw0rd!")),
             AuthLevel::NONE,
         ),
     ];
-    for (address, auth, level) in cases {
-        let transport = retry_dropped(|| through_proxy(address, auth.clone())).await.unwrap();
+    for (channels, auth, level) in cases {
+        let transport = through_proxy(&server, channels, auth).await.unwrap();
         let config = BindConfig::new(vec![ECHO]).with_auth_level(level);
         let binder = if level == AuthLevel::NONE {
             Binder::new(config).unwrap()
@@ -722,17 +725,12 @@ async fn rpc_over_http_through_a_proxy() {
             .with_recycling(recycling);
         let services = Services::new(vec![Arc::new(Echo(ECHO))]);
         let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
-        let (proxy, _task) = Server::new(services, config)
-            .spawn_local_rpc_proxy(channels.clone())
-            .await
-            .unwrap();
+        let server = Server::new(services, config);
         let mut options = ProxyOptions::new("proxy.example.com", "server.example.com", 593);
         options.auth = Some(proxy_auth(AuthPackage::Ntlm, "Passw0rd!"));
         options.channel_lifetime = 128 * 1024;
-        let connector = Arc::new(TcpProxyConnector::new("127.0.0.1", proxy.port()));
-        let transport = retry_dropped(|| HttpTransport::connect_proxy(Arc::clone(&connector) as _, &options))
-            .await
-            .unwrap();
+        let connector = Arc::new(InMemory(server, channels.clone()));
+        let transport = HttpTransport::connect_proxy(connector, &options).await.unwrap();
         let config = BindConfig::new(vec![ECHO]).with_auth_level(AuthLevel::PKT_PRIVACY);
         let rpc = RpcClient::bind(transport, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
             .await
@@ -763,7 +761,7 @@ async fn rpc_over_http_through_a_proxy() {
 
     // Without authentication, or with a wrong password, the proxy refuses the channels.
     for auth in [None, Some(proxy_auth(AuthPackage::Ntlm, "wrong"))] {
-        let error = through_proxy(guarded, auth).await.unwrap_err();
+        let error = through_proxy(&server, &guarded, auth).await.unwrap_err();
         assert!(error.to_string().contains("RPC proxy"), "{error}");
     }
 }
@@ -772,22 +770,17 @@ async fn rpc_over_http_through_a_proxy() {
 /// connection used to fail when one response took more of them than the channel had left.
 #[tokio::test(flavor = "multi_thread")]
 async fn downloads_recycle_the_in_channel() {
-    use ironmsrpc_tokio::http::{HttpTransport, ProxyOptions, RpcProxyChannels, TcpProxyConnector};
+    use ironmsrpc_tokio::http::{HttpTransport, ProxyOptions};
 
     let channels = RpcProxyChannels::new();
-    let (proxy, _task) = Server::new(
+    let server = Server::new(
         Services::new(vec![Arc::new(Echo(ECHO))]),
         ConnectionConfig::new(Vec::new()),
-    )
-    .spawn_local_rpc_proxy(channels.clone())
-    .await
-    .unwrap();
+    );
     let mut options = ProxyOptions::new("proxy.example.com", "server.example.com", 593);
     options.channel_lifetime = 128 * 1024;
-    let connector = Arc::new(TcpProxyConnector::new("127.0.0.1", proxy.port()));
-    let transport = retry_dropped(|| HttpTransport::connect_proxy(Arc::clone(&connector) as _, &options))
-        .await
-        .unwrap();
+    let connector = Arc::new(InMemory(server, channels.clone()));
+    let transport = HttpTransport::connect_proxy(connector, &options).await.unwrap();
     let rpc = RpcClient::bind(transport, Binder::new(BindConfig::new(vec![ECHO])).unwrap())
         .await
         .unwrap();
@@ -828,13 +821,13 @@ async fn streaming_pipes() {
     use ironmsrpc_ndr::{NdrEncoder, PipeRead, StreamDecoder};
 
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
-    let address = start(config).await;
+    let server = start(config);
     for ndr64 in [false, true] {
         let config = BindConfig::new(vec![ECHO])
             .with_ndr64(ndr64)
             .with_auth_level(AuthLevel::PKT_PRIVACY);
         let rpc = Arc::new(
-            connect(address, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
+            connect(&server, authenticated(config, AuthPackage::Ntlm, "Passw0rd!"))
                 .await
                 .unwrap(),
         );
@@ -911,10 +904,7 @@ async fn streaming_pipes() {
 async fn rpc_over_http_recycling_with_a_failed_connection() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use ironmsrpc_tokio::http::{
-        ChannelRecycling, HttpTransport, ProxyConnecting, ProxyConnector, ProxyOptions, RpcProxyChannels,
-        TcpProxyConnector,
-    };
+    use ironmsrpc_tokio::http::{ChannelRecycling, HttpTransport, ProxyConnecting, ProxyConnector, ProxyOptions};
 
     #[derive(Debug, Clone, Copy)]
     enum Failure {
@@ -932,12 +922,12 @@ async fn rpc_over_http_recycling_with_a_failed_connection() {
 
     /// Fails its `fail`-th connection (counted from 1).
     struct Failing {
-        inner: TcpProxyConnector,
+        inner: InMemory,
         made: AtomicUsize,
         fail: usize,
         how: Failure,
         /// The other ends of stalled connections, kept open.
-        stalled: Mutex<Vec<tokio::io::DuplexStream>>,
+        stalled: Mutex<Vec<DuplexStream>>,
     }
 
     impl ProxyConnector for Failing {
@@ -984,10 +974,7 @@ async fn rpc_over_http_recycling_with_a_failed_connection() {
             .with_recycling(recycling)
             .with_recycle_timeout(Duration::from_secs(1));
         let services = Services::new(vec![Arc::new(Echo(ECHO))]);
-        let (proxy, _task) = Server::new(services, ConnectionConfig::new(Vec::new()))
-            .spawn_local_rpc_proxy(channels)
-            .await
-            .unwrap();
+        let server = Server::new(services, ConnectionConfig::new(Vec::new()));
         // The first two connections open the virtual connection; the later ones recycle its channels.
         for (fail, how) in (3..9).flat_map(|n| {
             [
@@ -1001,9 +988,9 @@ async fn rpc_over_http_recycling_with_a_failed_connection() {
             let mut options = ProxyOptions::new("proxy.example.com", "server.example.com", 593);
             options.channel_lifetime = 128 * 1024;
             options.recycle_timeout = Duration::from_secs(1);
-            let failing = || {
+            let failing = {
                 Arc::new(Failing {
-                    inner: TcpProxyConnector::new("127.0.0.1", proxy.port()),
+                    inner: InMemory(server.clone(), channels.clone()),
                     made: AtomicUsize::new(0),
                     fail,
                     how,
@@ -1011,9 +998,7 @@ async fn rpc_over_http_recycling_with_a_failed_connection() {
                 })
             };
             tokio::time::timeout(Duration::from_secs(30), async {
-                let transport = retry_dropped(|| HttpTransport::connect_proxy(failing(), &options))
-                    .await
-                    .unwrap();
+                let transport = HttpTransport::connect_proxy(failing, &options).await.unwrap();
                 let rpc = RpcClient::bind(transport, Binder::new(BindConfig::new(vec![ECHO])).unwrap())
                     .await
                     .unwrap();
@@ -1038,24 +1023,19 @@ async fn rpc_over_http_recycling_with_a_failed_connection() {
 /// its task and socket).
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_proxy_drops_a_request_without_its_body() {
-    use ironmsrpc_tokio::http::RpcProxyChannels;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let channels = RpcProxyChannels::new().with_request_timeout(Duration::from_millis(500));
-    let (proxy, _task) = Server::new(
+    let server = Server::new(
         Services::new(vec![Arc::new(Echo(ECHO))]),
         ConnectionConfig::new(Vec::new()),
-    )
-    .spawn_local_rpc_proxy(channels)
-    .await
-    .unwrap();
-    let mut tcp = retry_dropped(|| async { Ok(tokio::net::TcpStream::connect(proxy).await?) })
-        .await
-        .unwrap();
-    tcp.write_all(b"RPC_IN_DATA /rpc/rpcproxy.dll?server:593 HTTP/1.1\r\nContent-Length: 16\r\n\r\n")
+    );
+    let mut stream = server.connect_rpc_proxy_in_memory(&channels);
+    stream
+        .write_all(b"RPC_IN_DATA /rpc/rpcproxy.dll?server:593 HTTP/1.1\r\nContent-Length: 16\r\n\r\n")
         .await
         .unwrap();
     let mut rest = Vec::new();
-    let closed = tokio::time::timeout(Duration::from_secs(10), tcp.read_to_end(&mut rest)).await;
+    let closed = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut rest)).await;
     assert!(closed.is_ok(), "the proxy still waits for the body");
 }
