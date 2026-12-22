@@ -12,7 +12,7 @@ Windows services. It follows the Rust crates layer by layer; see [the porting ru
 | `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | done: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution, RPC over HTTP (v1, and v2 straight to a server or through an RPC proxy) |
 | `Devolutions.IronMsrpc.NamedPipes` | `ironmsrpc-async`, `ironmsrpc-tokio` (feature `smb`) | done: calls over the named pipes of [ironsmb](../ironsmb/README.md) |
 | `Devolutions.IronMsrpc.Dcom` | `ironmsrpc-dcom`, `ironmsrpc-tokio` (`dcom`) | done: object references, activation, ORPC, `IRemUnknown`, `IObjectExporter`, the client and its pings, the server's side of the messages |
-| `Devolutions.IronMsrpc.Interfaces` | the interface crates | done, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`), `Accounts` (`ironmsrpc-samr`), `RemoteShutdown` (MS-RSP, C# only), `TaskScheduler` (`ironmsrpc-tsch`), `Services` (`ironmsrpc-scmr`), `Registry` (`ironmsrpc-rrp`), `Shares` (`ironmsrpc-srvs`), `EventLog` (`ironmsrpc-even`), `WindowsEvents` (`ironmsrpc-even6`), `Printing` (`ironmsrpc-rprn`), `SecurityPolicy` (`ironmsrpc-lsa`), `Workstation` (`ironmsrpc-wkst`), `DirectoryReplication` (`ironmsrpc-drsr`), `DirectoryRoles` (`ironmsrpc-dssp`), `Netlogon` (`ironmsrpc-nrpc`) |
+| `Devolutions.IronMsrpc.Interfaces` | the interface crates | done, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`), `Accounts` (`ironmsrpc-samr`), `RemoteShutdown` (`ironmsrpc-rsp`), `TaskScheduler` (`ironmsrpc-tsch`), `Services` (`ironmsrpc-scmr`), `Registry` (`ironmsrpc-rrp`), `Shares` (`ironmsrpc-srvs`), `EventLog` (`ironmsrpc-even`), `WindowsEvents` (`ironmsrpc-even6`), `Printing` (`ironmsrpc-rprn`), `SecurityPolicy` (`ironmsrpc-lsa`), `Workstation` (`ironmsrpc-wkst`), `DirectoryReplication` (`ironmsrpc-drsr`), `DirectoryRoles` (`ironmsrpc-dssp`), `Netlogon` (`ironmsrpc-nrpc`) |
 | `Devolutions.IronMsrpc.Server` | `ironmsrpc-server`, the server side of `ironmsrpc-tokio` | done: services over TCP, RPC over HTTP, an RPC proxy, named pipes or any `Stream`, authentication, streaming calls, the endpoint mapper, DCOM |
 | `Devolutions.IronMsrpc.Proxy` | `ironmsrpc-proxy` | done: a filtering relay, credential injection, a policy of interfaces, operations and DCOM classes |
 | `Devolutions.IronMsrpc.Tests` | the tests of every crate | follows |
@@ -25,6 +25,9 @@ dotnet test ironmsrpc/Devolutions.IronMsrpc.slnx --artifacts-path ../target/dotn
 Live tests run when the environment variables of the Rust ones are set: `IRONMSRPC_TEST_SERVER` (a domain controller),
 `IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` and, for Kerberos, `IRONMSRPC_TEST_KDC`. Those of `Services` also need
 `IRONMSRPC_TEST_SCMR_TCP`, and a server whose firewall lets the service manager in over TCP.
+
+The tests of the server with the Rust client run when `IRONMSRPC_TEST_RUST_CLIENT` has the path of its program, which
+`cargo build -p ironmsrpc-tokio --example echo` builds as `target/debug/examples/echo`.
 
 ## Calling a server
 
@@ -171,8 +174,9 @@ Derive from `RpcFilter` for other decisions, such as rewriting a request.
 - `Accounts` returns a result for every name or RID looked up, however many. `SetUserPasswordAsync` needs a named pipe, whose SMB session
   gives the key, and a Windows server with its updates of July 2021: the older encryption is RC4, which .NET does not have.
 - A service of `RpcServer` is asynchronous, and a named pipe takes the same path as the other connections. A streaming service
-  learns that its client left on every transport; in Rust, on named pipes only. The server authenticates clients with NTLM,
-  alone or in SPNEGO, and not with Kerberos yet.
+  learns that its client left on every transport; in Rust, on named pipes only.
+- The server and the proxies take Kerberos, alone or in SPNEGO, given a `KerberosKey`. The client must also be one of the
+  `Accounts`: Rust accepts any client with a ticket, and leaves the decision to the caller.
 - `Services` sends the password of a service's account over a connection with `PacketPrivacy` only, as Rust does. Over a named
   pipe the protocol also encrypts it, with DES.
 - `TaskScheduler` has a model of the XML of tasks, which keeps what it does not know. The last run of a task is in the local time

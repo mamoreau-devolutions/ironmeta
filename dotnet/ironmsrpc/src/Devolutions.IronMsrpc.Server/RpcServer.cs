@@ -23,7 +23,7 @@ public sealed class RpcServer
         _services = [.. services];
         _interfaces = [.. _services.Select(s => s.Interface)];
         Options = options ?? new RpcServerOptions();
-        _ = RpcServerOptions.FactoryFor(Options.Accounts, Options.SecurityContextFactory);
+        _ = RpcServerOptions.FactoryFor(Options.Accounts, Options.KerberosKey, Options.SecurityContextFactory);
     }
 
     public RpcServerOptions Options { get; }

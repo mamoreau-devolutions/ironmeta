@@ -34,9 +34,20 @@ public sealed record RpcServerOptions
 
     /// <summary>
     /// The accounts that may authenticate, with their passwords. They need a <see cref="SecurityContextFactory"/>. Null
-    /// refuses authenticated binds.
+    /// refuses authenticated binds. Clients of Kerberos need an account too: see <see cref="KerberosKey"/>.
     /// </summary>
     public IReadOnlyList<NetworkCredential>? Accounts { get; init; }
+
+    /// <summary>
+    /// The service that Kerberos clients ask for, such as <c>host/server.example.com</c>, and its account; null to accept
+    /// NTLM only. For a proxy, the name is the one by which clients reach the proxy.
+    /// </summary>
+    /// <remarks>
+    /// A ticket is not enough: the client must also be one of <see cref="Accounts"/>, whose password Kerberos does not check.
+    /// The domain of the account is the realm of the client, or its first label for clients of this service's realm. An
+    /// account without a domain accepts this service's realm only: the user of that name in a trusted realm is someone else.
+    /// </remarks>
+    public KerberosServiceKey? KerberosKey { get; init; }
 
     /// <summary>
     /// Creates the security contexts that authenticate clients: <c>SspiSecurityContextFactory.Instance</c> of
@@ -61,7 +72,8 @@ public sealed record RpcServerOptions
 
     /// <summary>The factory that authenticates the accounts, or null when there are none.</summary>
     internal static ISecurityContextFactory? FactoryFor(
-        IReadOnlyList<NetworkCredential>? accounts, ISecurityContextFactory? factory) =>
-        accounts is null ? null
+        IReadOnlyList<NetworkCredential>? accounts, KerberosServiceKey? key, ISecurityContextFactory? factory) =>
+        accounts is null
+            ? key is null ? null : throw new ArgumentException("KerberosKey needs Accounts")
         : factory ?? throw new ArgumentException("Accounts needs a SecurityContextFactory");
 }

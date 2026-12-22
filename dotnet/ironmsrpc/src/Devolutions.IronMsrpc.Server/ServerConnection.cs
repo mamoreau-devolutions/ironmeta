@@ -320,6 +320,7 @@ public sealed class ServerConnection : IDisposable
             {
                 Package = package.Value,
                 Accounts = _options.Accounts,
+                KerberosKey = _options.KerberosKey,
                 DceStyle = true,
             });
         }
@@ -347,7 +348,7 @@ public sealed class ServerConnection : IDisposable
                 return Nak(pdu.CallId, RejectReason.AuthenticationTypeNotRecognized);
             }
 
-            _security = new Security(context, auth, pdu.Flags.HasFlag(PfcFlags.SupportHeaderSign));
+            _security = new Security(context, _options, auth, pdu.Flags.HasFlag(PfcFlags.SupportHeaderSign));
             if (auth.AuthLevel is < AuthLevel.Connect or > AuthLevel.PacketPrivacy
                 || await _security.StepAsync(auth.Token, cancellationToken).ConfigureAwait(false) is not { } token)
             {
@@ -652,7 +653,8 @@ public sealed class ServerConnection : IDisposable
     }
 
     /// <summary>The security context of the association.</summary>
-    private sealed class Security(ISecurityContext context, AuthVerifier first, bool signsHeader)
+    private sealed class Security(
+        ISecurityContext context, RpcServerOptions options, AuthVerifier first, bool signsHeader)
     {
         public ISecurityContext Context => context;
 
@@ -683,6 +685,12 @@ public sealed class ServerConnection : IDisposable
                 var step = await context.StepAsync(token, cancellationToken).ConfigureAwait(false);
                 if (step.IsComplete)
                 {
+                    if (!KerberosClients.IsAccepted(context, options.KerberosKey, options.Accounts!))
+                    {
+                        HasFailed = true;
+                        return null;
+                    }
+
                     Protection = new PacketProtection(context, AuthType, Level, signsHeader);
                 }
 

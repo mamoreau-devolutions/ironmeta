@@ -391,7 +391,7 @@ public class HttpChannelsTests
     }
 
     /// <summary>Connections in memory that a server takes, each on a task of its own.</summary>
-    private sealed class ServerConnector<T>(Func<Stream, CancellationToken, Task<T?>> offer) : IStreamConnector
+    internal sealed class ServerConnector<T>(Func<Stream, CancellationToken, Task<T?>> offer) : IStreamConnector
         where T : class
     {
         private readonly Channel<Task<T?>> _offered = Channel.CreateUnbounded<Task<T?>>();

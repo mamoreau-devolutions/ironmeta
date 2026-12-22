@@ -43,6 +43,11 @@ public sealed record HttpProxyChannelsOptions
     /// </summary>
     public IReadOnlyList<NetworkCredential>? Accounts { get; init; }
 
+    /// <summary>
+    /// The service that Kerberos clients ask for, <c>HTTP/server.example.com</c>, as <see cref="RpcServerOptions.KerberosKey"/>.
+    /// </summary>
+    public KerberosServiceKey? KerberosKey { get; init; }
+
     /// <summary>Creates the security contexts, as <see cref="RpcServerOptions.SecurityContextFactory"/>.</summary>
     public ISecurityContextFactory? SecurityContextFactory { get; init; }
 
@@ -100,7 +105,7 @@ public sealed class HttpProxyChannels
     public HttpProxyChannels(HttpProxyChannelsOptions? options = null)
     {
         _options = options ?? new HttpProxyChannelsOptions();
-        _ = RpcServerOptions.FactoryFor(_options.Accounts, _options.SecurityContextFactory);
+        _ = RpcServerOptions.FactoryFor(_options.Accounts, _options.KerberosKey, _options.SecurityContextFactory);
         _pending = new PendingChannels<Half>(_options.RequestTimeout);
         if (_options.ChannelBinding != HttpChannelBinding.None)
         {
@@ -248,6 +253,13 @@ public sealed class HttpProxyChannels
                         var challenge = step.Token.IsEmpty ? null : $"{scheme} {Convert.ToBase64String(step.Token.Span)}";
                         isAuthenticated = step.IsComplete;
                         if (isAuthenticated
+                            && !KerberosClients.IsAccepted(context, _options.KerberosKey, _options.Accounts!))
+                        {
+                            throw await RefuseAsync(stream, Unauthorized(), "the Kerberos client has no account")
+                                .ConfigureAwait(false);
+                        }
+
+                        if (isAuthenticated
                             && _options.ChannelBinding == HttpChannelBinding.Required
                             && context.IsChannelBound == false)
                         {
@@ -313,6 +325,7 @@ public sealed class HttpProxyChannels
         {
             Package = package,
             Accounts = _options.Accounts!,
+            KerberosKey = _options.KerberosKey,
             ChannelBinding = _binding,
             RequireChannelBinding = _options.ChannelBinding == HttpChannelBinding.Required,
         });
