@@ -31,11 +31,13 @@ public class SecurityTests
         Accounts = [new NetworkCredential("alice", "password")],
     };
 
+    private static BindResponse Refusal => new(new LdapResult(ResultCode.InvalidCredentials));
+
     private static LdapCredentials Alice(Func<ClientSecurityOptions, ISecurityContext>? factory = null) => new()
     {
         Credential = new NetworkCredential("alice", "password", "CONTOSO"),
         ServicePrincipalName = "ldap/dc1.example.com",
-        ContextFactory = factory ?? ScriptedSecurityContext.Client,
+        SecurityContextFactory = new ScriptedFactory(factory),
     };
 
     private static (X509Certificate2 Authority, X509Certificate2 Server) Certificates(string name = Name)
@@ -201,12 +203,64 @@ public class SecurityTests
         var connecting = LdapClient.ConnectAsync(
             new ConnectedStream(stream, IsTlsTerminated: true),
             Options with { Tls = LdapTlsMode.Ldaps, Authentication = LdapAuthentication.Sasl(credentials) });
-        using var acceptor = Acceptor.Spnego(Accounts, ScriptedSecurityContext.Server);
+        using var acceptor = Acceptor.Spnego(Accounts, ScriptedFactory.Instance);
         await serverEnd.WriteAsync(await server.AcceptAsync(acceptor));
         await using var client = await connecting.WaitAsync(ScriptedServer.Patience);
         Assert.True(client.IsTls);
         Assert.False(client.HasSaslLayer);
         Assert.Equal((null, false), (asked!.ChannelBinding, asked.Encrypt));
+    }
+
+    /// <summary>
+    /// The account and the KDC that come with a connection replace those of every bind on it, the current user too.
+    /// </summary>
+    [Fact]
+    public async Task CredentialsOfTheConnection()
+    {
+        var account = new NetworkCredential("token", "secret", "GATEWAY");
+        var kdc = new Uri("https://gateway.example.com/KdcProxy/token");
+        ClientSecurityOptions? asked = null;
+        var factory = new ScriptedFactory(options => ScriptedSecurityContext.Client(asked = options));
+        LdapCredentials[] own =
+        [
+            new()
+            {
+                Credential = new NetworkCredential("alice", "password"),
+                KdcUrl = new Uri("tcp://kdc"),
+                SecurityContextFactory = factory,
+            },
+            new() { Credential = null, UseCurrentUser = true, SecurityContextFactory = factory },
+        ];
+        var (stream, serverEnd) = Duplex.Create();
+        using var closing = serverEnd;
+        var server = new ScriptedServer(serverEnd);
+        await using var client = await LdapClient.ConnectAsync(
+            new ConnectedStream(stream) { Credential = account, KdcUrl = kdc },
+            Options with { AllowCleartextPassword = true });
+        foreach (var authentication in
+            own.Select(LdapAuthentication.Sasl).Concat(own.Select(LdapAuthentication.Sicily)))
+        {
+            asked = null;
+            var refused = client.BindAsync(authentication);
+            await server.SendAsync(await server.ReceiveAsync<BindRequest>(), Refusal);
+            await Assert.ThrowsAsync<LdapResultException>(() => refused.WaitAsync(ScriptedServer.Patience));
+            Assert.Equal((account, kdc, false), (asked!.Credential, asked.KdcUrl, asked.UseCurrentUser));
+        }
+
+        var binding = client.BindAsync(Admin);
+        var message = await server.ReceiveAsync();
+        var simple = Assert.IsType<BindRequest>(message.ProtocolOp);
+        Assert.Equal(@"GATEWAY\token", simple.BindName);
+        Assert.Equal("secret"u8, Assert.IsType<BindAuthentication.Simple>(simple.Authentication).Password);
+        await server.SendAsync(message.MessageId, new BindResponse(LdapResult.Success));
+        await binding.WaitAsync(ScriptedServer.Patience);
+
+        // An empty user name is a mistake, not a way to say "the client's own".
+        (stream, var otherEnd) = Duplex.Create();
+        using var closingOther = otherEnd;
+        await Assert.ThrowsAsync<ArgumentException>(() => LdapClient.ConnectAsync(
+            new ConnectedStream(stream) { Credential = new NetworkCredential("", "secret") },
+            Options with { Authentication = Admin, AllowCleartextPassword = true }));
     }
 
     /// <summary>
@@ -222,7 +276,9 @@ public class SecurityTests
         for (var i = 0; i < 2; i++)
         {
             var binding = client.BindAsync(LdapAuthentication.Sasl(Alice(real ? SecurityContext.CreateClient : null)));
-            using var acceptor = Acceptor.Spnego(Accounts, real ? null : ScriptedSecurityContext.Server);
+            using var acceptor = Acceptor.Spnego(
+                Accounts,
+                real ? SspiSecurityContextFactory.Instance : ScriptedFactory.Instance);
             var response = await server.AcceptAsync(acceptor);
             server.Layer = acceptor.TakeLayer();
             await server.Stream.WriteAsync(response);
@@ -252,7 +308,7 @@ public class SecurityTests
         var (client, server) = await ScriptedServer.ConnectAsync(Options);
         await using var closing = client;
         var binding = client.BindAsync(LdapAuthentication.Sasl(Alice()));
-        using var acceptor = Acceptor.Spnego(Accounts, ScriptedSecurityContext.Server);
+        using var acceptor = Acceptor.Spnego(Accounts, ScriptedFactory.Instance);
         var response = await server.AcceptAsync(acceptor);
         var bindId = LdapMessage.Decode(response).MessageId;
         var answer = new LdapMessage(
@@ -301,11 +357,11 @@ public class SecurityTests
         var credentials = new LdapCredentials
         {
             Credential = new NetworkCredential("alice", "password"),
-            ContextFactory = options =>
+            SecurityContextFactory = new ScriptedFactory(options =>
             {
                 asked.SetResult(options.TargetName);
                 return ScriptedSecurityContext.Client(options);
-            },
+            }),
         };
         _ = LdapClient.ConnectAsync(
             new ConnectedStream(stream, tls),

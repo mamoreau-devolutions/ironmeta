@@ -451,7 +451,13 @@ internal sealed partial class ServerConnection
 
     private LdapEntry RootDse(LdapDirectory directory)
     {
-        string[] mechanisms = [MechanismNames.GssSpnego, MechanismNames.External];
+        var hasContexts = Options.SecurityContextFactory is not null;
+        string[] mechanisms =
+        [
+            .. hasContexts && Options.AcceptGssapi ? [MechanismNames.Gssapi] : Array.Empty<string>(),
+            .. hasContexts ? [MechanismNames.GssSpnego] : Array.Empty<string>(),
+            MechanismNames.External,
+        ];
         List<PartialAttribute> attributes =
         [
             new("objectClass", "top"),
@@ -459,7 +465,7 @@ internal sealed partial class ServerConnection
             new("supportedControl", [.. SupportedControls]),
             new("highestCommittedUSN", $"{directory.HighestUsn}"),
             new("supportedExtension", [.. SupportedExtensions]),
-            new("supportedSASLMechanisms", Options.AcceptGssapi ? [MechanismNames.Gssapi, .. mechanisms] : mechanisms),
+            new("supportedSASLMechanisms", mechanisms),
             new("vendorName", "IronLDAP test server"),
         ];
         if (directory.NamingContexts is [var first, ..] contexts)

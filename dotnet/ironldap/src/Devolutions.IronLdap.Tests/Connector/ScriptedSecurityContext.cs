@@ -216,3 +216,15 @@ internal sealed class ScriptedSecurityContext : ISecurityContext
     private byte[] Direction(bool fromClient, uint sequence) =>
         [.. _key, fromClient ? (byte)1 : (byte)0, .. BitConverter.GetBytes(sequence)];
 }
+
+/// <summary>Creates <see cref="ScriptedSecurityContext"/>s, or what <paramref name="client"/> does.</summary>
+internal sealed class ScriptedFactory(Func<ClientSecurityOptions, ISecurityContext>? client = null)
+    : ISecurityContextFactory
+{
+    public static ScriptedFactory Instance { get; } = new();
+
+    public ISecurityContext CreateClient(ClientSecurityOptions options) =>
+        (client ?? ScriptedSecurityContext.Client)(options);
+
+    public ISecurityContext CreateServer(ServerSecurityOptions options) => ScriptedSecurityContext.Server(options);
+}

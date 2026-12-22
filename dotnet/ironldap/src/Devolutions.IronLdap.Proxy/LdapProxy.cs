@@ -33,6 +33,11 @@ public sealed class LdapProxy
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(options.Upstream);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxRequestsInFlight);
+        if (options.ClientAccounts is not null && options.SecurityContextFactory is null)
+        {
+            throw new ArgumentException("ClientAccounts needs a SecurityContextFactory", nameof(options));
+        }
+
         Options = options;
         var certificate = options.ClientTlsCertificate
             ?? (options.ClientTransportIsTls ? null : options.Certificate?.TargetCertificate);

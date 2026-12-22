@@ -9,6 +9,7 @@ using Devolutions.IronLdap.Server;
 using Devolutions.IronLdap.Tests.Client;
 using Devolutions.IronLdap.Tests.Server;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Xunit;
 using static Devolutions.IronLdap.Tests.Proxy.TestProxy;
 using static Devolutions.IronLdap.Tests.Server.TestServer;
@@ -27,6 +28,10 @@ public sealed class TerminateTests : IDisposable
     private readonly Certificates _certificates = new();
 
     public void Dispose() => _certificates.Dispose();
+
+    [Fact]
+    public void AccountsNeedAContextFactory() => Assert.Throws<ArgumentException>(() => new LdapProxy(
+        new LdapProxyOptions { Upstream = new() { ServerName = "none" }, ClientAccounts = Accounts }));
 
     [Fact]
     public async Task CredentialInjection()
@@ -99,7 +104,7 @@ public sealed class TerminateTests : IDisposable
         await using var server = Start(null, TestProxy.Directory());
         var filter = new RecordingFilter();
         await using var proxy = Terminate(
-            Options(server, Ntlm()) with { ClientAccounts = Accounts },
+            WithAccounts(Options(server, Ntlm())),
             filter);
         foreach (var authenticate in new[] { LdapAuthentication.Sasl, LdapAuthentication.Sicily })
         {
@@ -151,7 +156,7 @@ public sealed class TerminateTests : IDisposable
     public async Task Timeouts()
     {
         await using var server = Start();
-        var (first, idle) = (TimeSpan.FromSeconds(0.7), TimeSpan.FromSeconds(1.5));
+        var (first, idle) = (TimeSpan.FromSeconds(0.7), TimeSpan.FromSeconds(3));
         await using var proxy = Terminate(Options(server, Simple) with
         {
             InitialReceiveTimeout = first,
@@ -166,7 +171,7 @@ public sealed class TerminateTests : IDisposable
         await using var client = await ConnectAsync(proxy.Port, LdapTlsMode.None, Token());
         for (var i = 0; i < 6; i++)
         {
-            await Task.Delay(300);
+            await Task.Delay(600);
             await client.WhoAmIAsync();
         }
 
@@ -308,7 +313,7 @@ public sealed class TerminateTests : IDisposable
         await using var server = Start(null, TestProxy.Directory());
         var authenticator = new Authenticator();
         await using var proxy = Terminate(
-            Options(server, Simple) with { ClientAccounts = Accounts },
+            WithAccounts(Options(server, Simple)),
             null,
             authenticator);
         var ldaps = proxy.Listen(isLdaps: true);
@@ -356,6 +361,7 @@ public sealed class TerminateTests : IDisposable
         await using var proxy = Terminate(Options(server, Simple) with
         {
             ClientAccounts = [new NetworkCredential("operator", "operator-secret")],
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
         });
         await (await ConnectAsync(proxy.Port, LdapTlsMode.None, LdapAuthentication.Sasl(Account("operator"))))
             .DisposeAsync();
@@ -385,6 +391,7 @@ public sealed class TerminateTests : IDisposable
             await using var proxy = Terminate(Options(server, Simple) with
             {
                 ClientAccounts = Accounts,
+                SecurityContextFactory = SspiSecurityContextFactory.Instance,
                 ClientChannelBinding = check,
                 ClientTlsCertificate = certificate,
             });
@@ -414,6 +421,7 @@ public sealed class TerminateTests : IDisposable
             var proxy = new LdapProxy(Options(server, Simple) with
             {
                 ClientAccounts = Accounts,
+                SecurityContextFactory = SspiSecurityContextFactory.Instance,
                 ClientChannelBinding = check,
                 ClientTransportIsTls = true,
                 ClientTlsCertificate = isKnown ? certificate.TargetCertificate : null,
@@ -510,7 +518,7 @@ public sealed class TerminateTests : IDisposable
     public async Task BindStepsStayInTheirMechanism()
     {
         await using var server = Start();
-        await using var proxy = Terminate(Options(server, Simple) with { ClientAccounts = Accounts });
+        await using var proxy = Terminate(WithAccounts(Options(server, Simple)));
         foreach (var mechanism in new[] { MechanismNames.GssSpnego, MechanismNames.Gssapi })
         {
             using var tcp = new TcpClient();
@@ -586,11 +594,11 @@ public sealed class TerminateTests : IDisposable
         var options = Options(server, Simple);
         await using var proxy = Terminate(options with
         {
-            Upstream = options.Upstream with { OperationTimeout = TimeSpan.FromMilliseconds(500) },
+            Upstream = options.Upstream with { OperationTimeout = TimeSpan.FromSeconds(3) },
         });
         await using var client = await ConnectAsync(proxy.Port, LdapTlsMode.None, Token());
         using var watch = Watch(client);
-        watch.Timeout = TimeSpan.FromSeconds(1);
+        watch.Timeout = TimeSpan.FromSeconds(4);
         await Assert.ThrowsAsync<TimeoutException>(async () => await watch.ReadAsync());
         server.Server.Access(directory => directory.Modify(User(1), [Change.Replace("description", "a")]));
         watch.Timeout = ScriptedServer.Patience;
@@ -653,7 +661,7 @@ public sealed class TerminateTests : IDisposable
     public async Task RequestsInClearAfterASealedBind(SecurityLayer layer, bool isPipelined)
     {
         await using var server = Start();
-        var proxy = new LdapProxy(Options(server, Simple) with { ClientAccounts = Accounts });
+        var proxy = new LdapProxy(WithAccounts(Options(server, Simple)));
         var (client, end) = Duplex.Create();
         var serving = proxy.TerminateAsync(end, new Everyone());
         var peer = new ScriptedServer(client);
@@ -680,6 +688,12 @@ public sealed class TerminateTests : IDisposable
             await Assert.ThrowsAnyAsync<WireFormatException>(() => serving.WaitAsync(ScriptedServer.Patience));
         }
     }
+
+    private static LdapProxyOptions WithAccounts(LdapProxyOptions options) => options with
+    {
+        ClientAccounts = Accounts,
+        SecurityContextFactory = SspiSecurityContextFactory.Instance,
+    };
 
     private static LdapExchange Watch(LdapClient client) => client.Send(
         new SearchRequest(Users, SearchScope.SingleLevel, Filter.MatchAll),

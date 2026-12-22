@@ -340,4 +340,13 @@ public class CommandTests
             .Where(line => line.StartsWith("dn: ", StringComparison.Ordinal))
             .Select(line => line[4..]),
     ];
+
+    /// <summary>The current user is never what a missing user name means, and has no other settings.</summary>
+    [Theory]
+    [InlineData("--auth", "ntlm")]
+    [InlineData("--auth", "simple", "--current-user")]
+    [InlineData("--current-user", "--user", "alice")]
+    [InlineData("--current-user", "--kdc", "tcp://kdc.example.com")]
+    public async Task CurrentUserIsExplicit(params string[] options) =>
+        Assert.Equal(2, (await RunAsync(["whoami", "ldap://dc.example.com", .. options])).Code);
 }

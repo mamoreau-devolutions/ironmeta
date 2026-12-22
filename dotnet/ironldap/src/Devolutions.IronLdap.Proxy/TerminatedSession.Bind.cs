@@ -205,7 +205,7 @@ internal sealed partial class TerminatedSession
             throw Refuse(ResultCode.ProtocolError, "only LDAP version 3 is supported");
         }
 
-        var acceptsAccounts = Options.ClientAccounts is not null || Options.SecurityContextFactory is not null;
+        var acceptsAccounts = Options.SecurityContextFactory is not null;
         switch (request.Authentication)
         {
             // Without a password, it authenticates nobody (RFC 4513 sections 5.1.1 and 5.1.2), whatever an
@@ -348,9 +348,9 @@ internal sealed partial class TerminatedSession
         };
         var acceptor = mechanism switch
         {
-            MechanismNames.Gssapi => Acceptor.Gssapi(options, Options.SecurityContextFactory),
-            MechanismNames.SicilyNtlm => Acceptor.Ntlm(options, Options.SecurityContextFactory),
-            _ => Acceptor.Spnego(options, Options.SecurityContextFactory),
+            MechanismNames.Gssapi => Acceptor.Gssapi(options, Options.SecurityContextFactory!),
+            MechanismNames.SicilyNtlm => Acceptor.Ntlm(options, Options.SecurityContextFactory!),
+            _ => Acceptor.Spnego(options, Options.SecurityContextFactory!),
         };
         acceptor.MaxBuffer = Options.MaxMessageLength;
         return acceptor;

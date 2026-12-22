@@ -10,20 +10,31 @@ public sealed class LdapCredentials
     /// <summary>The package of a <c>GSS-SPNEGO</c> bind.</summary>
     public SecurityPackage Package { get; init; } = SecurityPackage.Negotiate;
 
-    /// <summary>The account. Its user name may be a UPN, with an empty domain.</summary>
-    public required NetworkCredential Credential { get; init; }
+    /// <summary>
+    /// The account. Its user name may be a UPN, with an empty domain, but is never empty. Null only with
+    /// <see cref="UseCurrentUser"/>.
+    /// </summary>
+    public required NetworkCredential? Credential { get; init; }
 
-    /// <summary>The KDC (<c>tcp://dc.example.com:88</c>) or KDC proxy (<c>https://</c>), for Kerberos.</summary>
+    /// <summary>
+    /// Logs in as the current Windows user, instead of <see cref="Credential"/>, which must be null: see
+    /// <see cref="ClientSecurityOptions.UseCurrentUser"/>. Only Windows can.
+    /// </summary>
+    public bool UseCurrentUser { get; init; }
+
+    /// <summary>
+    /// The KDC (<c>tcp://dc.example.com:88</c>) or KDC proxy (<c>https://</c>), for Kerberos. Not for the current user.
+    /// </summary>
     public Uri? KdcUrl { get; init; }
 
     /// <summary>The service principal name; <c>ldap/&lt;server name&gt;</c> when null.</summary>
     public string? ServicePrincipalName { get; init; }
 
     /// <summary>
-    /// Creates the security context; <see cref="SecurityContext.CreateClient"/> unless set, to authenticate with
-    /// another security library.
+    /// Creates the security context. The client defaults to <c>SspiSecurityContextFactory</c>; a <see cref="Bind"/>
+    /// used without it needs one.
     /// </summary>
-    public Func<ClientSecurityOptions, ISecurityContext> ContextFactory { get; init; } = SecurityContext.CreateClient;
+    public ISecurityContextFactory? SecurityContextFactory { get; init; }
 }
 
 /// <summary>Protection of the messages that follow a SASL bind.</summary>

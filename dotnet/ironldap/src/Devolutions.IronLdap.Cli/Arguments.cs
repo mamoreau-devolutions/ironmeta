@@ -45,8 +45,9 @@ internal sealed class Arguments
         Options:
           -u, --user <user>        user name: a DN for simple binds, DOMAIN\user or user@REALM otherwise
           -p, --password <pass>    password (default: $IRONLDAP_PASSWORD)
+              --current-user       bind as the current Windows user, with negotiate, ntlm, kerberos, gssapi or sicily
               --auth <method>      anonymous, simple, negotiate, ntlm, kerberos, gssapi, sicily or external
-                                   (default: negotiate with --user, anonymous without)
+                                   (default: negotiate with --user or --current-user, anonymous without)
               --starttls           run StartTLS on an ldap:// URL
               --insecure           accept any server certificate
               --ca <file>          trust this CA certificate (PEM or DER)
@@ -114,6 +115,7 @@ internal sealed class Arguments
     private readonly List<string> _deniedControls = [];
     private string? _authentication;
     private bool _startTls;
+    private bool _isCurrentUser;
     private bool _isInsecure;
     private bool _isPlain;
     private bool _isReadOnly;
@@ -303,6 +305,9 @@ internal sealed class Arguments
             case "-p" or "--password":
                 Password = value();
                 break;
+            case "--current-user":
+                _isCurrentUser = true;
+                break;
             case "--auth":
                 _authentication = value();
                 break;
@@ -489,7 +494,13 @@ internal sealed class Arguments
 
     private void SetAuthentication()
     {
-        var method = _authentication?.ToUpperInvariant() ?? (User is null ? "ANONYMOUS" : "NEGOTIATE");
+        if (_isCurrentUser && (User is not null || _kdc is not null))
+        {
+            throw new UsageException("--current-user excludes --user and --kdc");
+        }
+
+        var method = _authentication?.ToUpperInvariant()
+            ?? (User is null && !_isCurrentUser ? "ANONYMOUS" : "NEGOTIATE");
         Client = method switch
         {
             "ANONYMOUS" => Client with { Authentication = LdapAuthentication.Anonymous },
@@ -539,7 +550,12 @@ internal sealed class Arguments
 
     private LdapCredentials Credentials(SecurityPackage package)
     {
-        var user = User ?? throw new UsageException($"--auth {_authentication} needs --user");
+        if (_isCurrentUser)
+        {
+            return new LdapCredentials { Package = package, Credential = null, UseCurrentUser = true };
+        }
+
+        var user = User ?? throw new UsageException($"--auth {_authentication} needs --user or --current-user");
         return new LdapCredentials
         {
             Package = package,

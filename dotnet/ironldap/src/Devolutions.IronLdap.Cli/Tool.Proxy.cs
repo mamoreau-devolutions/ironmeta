@@ -34,8 +34,12 @@ internal sealed partial class Tool
         var proxy = new LdapProxy(new LdapProxyOptions
         {
             Upstream = args.Client,
+            // Without the root, which clients have: on Windows, .NET installs what it gets in the user's store.
             Certificate = args.ProxyCertificate is { } chain
-                ? SslStreamCertificateContext.Create(chain[0], [.. chain.Skip(1)], offline: true)
+                ? SslStreamCertificateContext.Create(
+                    chain[0],
+                    [.. chain.Skip(1).Where(c => !c.SubjectName.RawData.AsSpan().SequenceEqual(c.IssuerName.RawData))],
+                    offline: true)
                 : null,
             AllowSaslLayer = args.Inject || args.Policy.IsEmpty,
             OnFailure = error => Log($"error: {Describe(error)}"),

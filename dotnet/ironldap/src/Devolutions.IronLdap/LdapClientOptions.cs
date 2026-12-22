@@ -37,7 +37,9 @@ public sealed record LdapTlsOptions
     public bool ExcludeSystemRoots { get; init; }
 
     /// <summary>
-    /// The certificate and private key that authenticate the client, for <see cref="LdapAuthentication.External"/>.
+    /// The certificate and private key that authenticate the client, for <see cref="LdapAuthentication.External"/>. The
+    /// client sends its intermediates only when the system's certificate stores have them: it downloads and installs
+    /// none.
     /// </summary>
     public X509Certificate2? ClientCertificate { get; init; }
 }

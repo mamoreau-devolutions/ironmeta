@@ -332,4 +332,25 @@ public class ServerTests
             await Assert.ThrowsAsync<TimeoutException>(() => exchange.ReadAsync().AsTask());
         }
     }
+
+    /// <summary>Without security contexts, the server has only the binds that need none, and says so.</summary>
+    [Fact]
+    public async Task NoSecurityContexts()
+    {
+        var server = new LdapServer(TestServer.Directory());
+        var (stream, serverEnd) = Duplex.Create();
+        var serving = server.ServeAsync(serverEnd);
+        await using (var client = await LdapClient.ConnectAsync(
+            new ConnectedStream(stream),
+            new LdapClientOptions { ServerName = "none", AllowCleartextPassword = true }))
+        {
+            Assert.Equal(["EXTERNAL"], (await client.ReadRootDseAsync()).SupportedSaslMechanisms);
+            await client.BindAsync(TestServer.Ntlm()).AssertFailsAsync(ResultCode.AuthMethodNotSupported);
+            await client.BindAsync(LdapAuthentication.Sicily(Credentials()))
+                .AssertFailsAsync(ResultCode.AuthMethodNotSupported);
+            await client.BindAsync(TestServer.Simple);
+        }
+
+        await serving.WaitAsync(ScriptedServer.Patience);
+    }
 }

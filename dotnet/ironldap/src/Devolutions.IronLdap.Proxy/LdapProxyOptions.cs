@@ -20,6 +20,12 @@ public sealed record LdapProxyOptions
     /// The proxy's certificate, for clients that use LDAPS or StartTLS. Without it, StartTLS is answered
     /// <c>unavailable</c>.
     /// </summary>
+    /// <remarks>
+    /// On Windows,
+    /// <see cref="SslStreamCertificateContext.Create(X509Certificate2, X509Certificate2Collection?, bool)"/> installs
+    /// the additional certificates that the system lacks in the user's store of intermediates, as Windows sends no
+    /// others. Never give it the root, which clients have.
+    /// </remarks>
     public SslStreamCertificateContext? Certificate { get; init; }
 
     /// <summary>
@@ -45,16 +51,17 @@ public sealed record LdapProxyOptions
 
     /// <summary>
     /// The accounts that clients may bind to the proxy with, by <c>GSS-SPNEGO</c> or Sicily NTLM. Null for simple binds
-    /// (and certificates) only. <see cref="LdapProxyAuthenticator.AuthenticateAccountAsync"/> has the last word.
+    /// (and certificates) only. Needs a <see cref="SecurityContextFactory"/>.
+    /// <see cref="LdapProxyAuthenticator.AuthenticateAccountAsync"/> has the last word.
     /// </summary>
     public IReadOnlyList<NetworkCredential>? ClientAccounts { get; init; }
 
     /// <summary>
-    /// Creates the security contexts that accept clients, which allows <c>GSS-SPNEGO</c> and Sicily binds as
-    /// <see cref="ClientAccounts"/> does; null for those of <see cref="SecurityContext"/>, which accept NTLM, alone or
-    /// in SPNEGO.
+    /// Creates the security contexts that accept clients, which allows <c>GSS-SPNEGO</c> and Sicily binds.
+    /// <c>SspiSecurityContextFactory.Instance</c> accepts NTLM, alone or in SPNEGO, with the
+    /// <see cref="ClientAccounts"/>.
     /// </summary>
-    public Func<ServerSecurityOptions, ISecurityContext>? SecurityContextFactory { get; init; }
+    public ISecurityContextFactory? SecurityContextFactory { get; init; }
 
     /// <summary>
     /// Whether to accept <c>GSSAPI</c> binds, whose contexts <see cref="SecurityContextFactory"/> must create:

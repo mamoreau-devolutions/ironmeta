@@ -274,10 +274,13 @@ public sealed class Bind : IDisposable
     {
         // Active Directory expects a security layer whenever the context has signing or sealing.
         protect |= options.SecurityLayer == SecurityLayer.Seal;
-        return credentials.ContextFactory(new ClientSecurityOptions
+        var factory = credentials.SecurityContextFactory
+            ?? throw new ArgumentException("no SecurityContextFactory", nameof(credentials));
+        return factory.CreateClient(new ClientSecurityOptions
         {
             Package = package,
             Credential = credentials.Credential,
+            UseCurrentUser = credentials.UseCurrentUser,
             TargetName = credentials.ServicePrincipalName ?? $"ldap/{serverName}",
             KdcUrl = credentials.KdcUrl,
             ChannelBinding = options.ChannelBinding,

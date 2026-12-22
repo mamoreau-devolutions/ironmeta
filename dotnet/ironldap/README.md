@@ -21,6 +21,9 @@ dotnet test ironldap/Devolutions.IronLdap.slnx --artifacts-path ../target/dotnet
 The live tests run against a domain controller when `IRONLDAP_TEST_SERVER`, `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 `IRONLDAP_TEST_PASSWORD` are set, as those of the Rust client; the user must be allowed to create users.
 
+To test binds as the current Windows user where Windows does not let the tests act as another one, start them as the test
+user (`runas /netonly`) with `IRONLDAP_TEST_CURRENT_USER=1`.
+
 The interop tests run the same commands with the C# and Rust tools, on the C# and Rust servers and through both proxies, and
 compare what they print. They need the Rust programs:
 
@@ -54,6 +57,9 @@ await foreach (var item in client.SearchPaged(request).WithCancellation(cancella
 - To connect, read the rootDSE and bind as separate steps, leave `Authentication` out and call `BindAsync`.
 - A search that ends with an error, such as the size limit, throws `LdapSearchException`, which has what was found.
 - An operation with a result other than success throws `LdapResultException`: the code, the server's text and the controls.
+- The account and the KDC that a connector returns with a connection (Devolutions Gateway's temporary ones) replace those of
+  every bind on it but anonymous and `EXTERNAL` ones.
+- `LdapCredentials.UseCurrentUser` binds as the current Windows user.
 - `ReferralFollower.Configure` gives each server its own credentials and connector, or refuses it.
 
 ## Test server
@@ -66,7 +72,9 @@ var directory = new LdapDirectory()
         new("objectClass", "user"),
         new("sAMAccountName", "alice"),
         new("userPassword", password));
-var server = new LdapServer(directory);
+var server = new LdapServer(
+    directory,
+    new LdapServerOptions { SecurityContextFactory = SspiSecurityContextFactory.Instance }); // for NTLM, simple binds aside
 await server.ListenAsync(listener, cancellationToken: cancellationToken);
 ```
 
@@ -92,7 +100,8 @@ await proxy.ListenAsync(
 - `RelayAsync` passes the client's binds to the server, and shows each message to an `IMessageFilter`. A SASL security layer
   hides what follows the bind from it: with a filter that must hold, set `AllowSaslLayer` to false.
 - `TerminateAsync` ends the client's binds and binds to the server itself: credential injection. The
-  `LdapProxyAuthenticator` accepts or refuses the client (simple binds, NTLM through `ClientAccounts`, certificates) and
+  `LdapProxyAuthenticator` accepts or refuses the client (simple binds, certificates, and
+  NTLM through `ClientAccounts` and a `SecurityContextFactory`) and
   picks the credentials for the server by the client's identity. The filter sees every message.
 - Both take any stream for the client, and one already open to the server. The proxy opens its own connection on the
   first request that needs one, and again when the server closed it.
@@ -100,8 +109,8 @@ await proxy.ListenAsync(
 ## Command-line tool
 
 `dotnet run --project ironldap/src/Devolutions.IronLdap.Cli -- --help` lists the commands: those of the
-[Rust tool](../../ironldap/crates/ironldap-cli/README.md), with the same output. It has no `--sspi` nor `--kdc-ca`, needs
-`--user` for every bind but the anonymous one, and `-v` only logs the messages of the proxy.
+[Rust tool](../../ironldap/crates/ironldap-cli/README.md), with the same output. It has no `--sspi` nor `--kdc-ca`, binds as
+the current Windows user only with `--current-user`, and `-v` only logs the messages of the proxy.
 
 ## BER
 
@@ -143,7 +152,7 @@ one.
 - Signing without encryption, in either direction: the security layer is sealed or absent.
 - Accepting Kerberos: `Devolutions.IronMeta.Security` accepts NTLM only, raw or in SPNEGO. The test server takes the
   contexts of `LdapServerOptions.SecurityContextFactory` instead, for `GSSAPI` too with `AcceptGssapi`.
-- The current Windows user: every bind but the anonymous one needs credentials.
+- The current user anywhere but on Windows.
 - A certificate authority of its own for an HTTPS KDC proxy: the system must trust it.
 - Finding a domain controller (DNS, sites) or trying another one.
 - A choice of post-quantum key exchange: TLS is the platform's.

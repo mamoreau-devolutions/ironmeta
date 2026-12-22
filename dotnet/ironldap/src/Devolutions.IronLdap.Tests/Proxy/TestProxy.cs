@@ -63,6 +63,7 @@ internal sealed class TestProxy : IAsyncDisposable
     {
         Credential = new NetworkCredential(user, password ?? $"{user}-secret", domain),
         Package = IronMeta.Security.SecurityPackage.Ntlm,
+        SecurityContextFactory = IronMeta.Security.SspiSecurityContextFactory.Instance,
     };
 
     public int Listen(bool isLdaps = false) => TestServer.Listen(

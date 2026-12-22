@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronLdap;
 
@@ -19,12 +20,20 @@ public sealed class LdapClient : IAsyncDisposable
     /// <summary>Keeps binds one at a time.</summary>
     private readonly SemaphoreSlim _binding = new(1, 1);
 
-    private LdapClient(LdapClientOptions options, Connection connection, bool isTls, byte[]? channelBinding)
+    /// <summary>The account of this connection, instead of the one of any bind.</summary>
+    private readonly NetworkCredential? _credential;
+
+    /// <summary>The KDC of this connection, instead of the one of any bind.</summary>
+    private readonly Uri? _kdcUrl;
+
+    private LdapClient(LdapClientOptions options, Connection connection, Transport transport)
     {
         _options = options;
         _connection = connection;
-        IsTls = isTls;
-        _channelBinding = channelBinding;
+        IsTls = transport.IsTls;
+        _channelBinding = transport.ChannelBinding;
+        _credential = transport.Credential;
+        _kdcUrl = transport.KdcUrl;
     }
 
     /// <summary>Whether TLS protects the connection, here or by whoever opened it.</summary>
@@ -442,10 +451,11 @@ public sealed class LdapClient : IAsyncDisposable
         Stream? stream = null;
         try
         {
-            (stream, var isTls) = await open().ConfigureAwait(false);
+            var connected = await open().ConfigureAwait(false);
+            (stream, var isTls) = connected;
             if (options.Tls == LdapTlsMode.None || isTls)
             {
-                return new Transport(stream, isTls, null, 1);
+                return new Transport(stream, isTls, null, 1, connected.Credential, connected.KdcUrl);
             }
 
             var transport = stream;
@@ -464,7 +474,7 @@ public sealed class LdapClient : IAsyncDisposable
             var binding = tls.RemoteCertificate is { } certificate
                 ? TlsChannelBinding.ServerEndPoint(certificate)
                 : null;
-            return new Transport(stream, true, binding, nextId);
+            return new Transport(stream, true, binding, nextId, connected.Credential, connected.KdcUrl);
         }
         catch (Exception e)
         {
@@ -494,7 +504,7 @@ public sealed class LdapClient : IAsyncDisposable
     {
         var transport = await OpenAsync(open, options, timeout).ConfigureAwait(false);
         var connection = new Connection(transport.Stream, transport.NextMessageId, options.MaxUnreadBytes);
-        var client = new LdapClient(options, connection, transport.IsTls, transport.ChannelBinding);
+        var client = new LdapClient(options, connection, transport);
         try
         {
             if (options.Authentication is { } authentication)
@@ -594,7 +604,15 @@ public sealed class LdapClient : IAsyncDisposable
                         "a simple bind without TLS sends the password in clear (AllowCleartextPassword)");
                 }
 
-                return Bind.Simple(simple.Name, simple.Password);
+                if (_credential is not { } account)
+                {
+                    return Bind.Simple(simple.Name, simple.Password);
+                }
+
+                ArgumentException.ThrowIfNullOrEmpty(account.UserName);
+                return Bind.Simple(
+                    account.Domain.Length > 0 ? $@"{account.Domain}\{account.UserName}" : account.UserName,
+                    account.Password);
             case LdapAuthentication.ExternalBind external:
                 if (_channelBinding is null || _options.TlsOptions.ClientCertificate is null)
                 {
@@ -607,13 +625,24 @@ public sealed class LdapClient : IAsyncDisposable
                 var serverName = credentials.ServicePrincipalName is null
                     ? await FindServerNameAsync(cancellationToken).ConfigureAwait(false)
                     : _options.ServerName;
-                return Bind.Sasl(credentials, serverName, CreateSaslOptions());
+                return Bind.Sasl(ForConnection(credentials), serverName, CreateSaslOptions());
             case LdapAuthentication.SicilyBind { Credentials: var credentials }:
-                return Bind.Sicily(credentials, _options.ServerName, CreateSaslOptions());
+                return Bind.Sicily(ForConnection(credentials), _options.ServerName, CreateSaslOptions());
             default:
                 return Bind.Anonymous();
         }
     }
+
+    /// <summary>The credentials, but for those that came with the connection.</summary>
+    private LdapCredentials ForConnection(LdapCredentials credentials) => new()
+    {
+        Package = credentials.Package,
+        Credential = _credential ?? credentials.Credential,
+        UseCurrentUser = credentials.UseCurrentUser && _credential is null,
+        KdcUrl = _kdcUrl ?? credentials.KdcUrl,
+        ServicePrincipalName = credentials.ServicePrincipalName,
+        SecurityContextFactory = credentials.SecurityContextFactory ?? SspiSecurityContextFactory.Instance,
+    };
 
     private SaslOptions CreateSaslOptions() => new()
     {
@@ -712,4 +741,12 @@ public sealed class LdapClient : IAsyncDisposable
 /// <param name="IsTls">Whether TLS protects it.</param>
 /// <param name="ChannelBinding">That of the server's certificate, when TLS was run here.</param>
 /// <param name="NextMessageId">The message ID of the next request.</param>
-internal readonly record struct Transport(Stream Stream, bool IsTls, byte[]? ChannelBinding, int NextMessageId);
+/// <param name="Credential">The account to authenticate with on it, if it came with one.</param>
+/// <param name="KdcUrl">The KDC for it, if it came with one.</param>
+internal readonly record struct Transport(
+    Stream Stream,
+    bool IsTls,
+    byte[]? ChannelBinding,
+    int NextMessageId,
+    NetworkCredential? Credential,
+    Uri? KdcUrl);

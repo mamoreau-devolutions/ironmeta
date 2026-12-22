@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Xunit;
 
 namespace Devolutions.IronLdap.Tests.Server;
 
@@ -55,12 +56,36 @@ internal sealed class Certificates : IDisposable
             X509KeyStorageFlags.Exportable);
     }
 
+    /// <summary>
+    /// Without the authority, which clients have: on Windows, .NET would install it in the user's certificate store.
+    /// </summary>
     public SslStreamCertificateContext IssueServer(string name = "localhost") =>
-        SslStreamCertificateContext.Create(Issue(name, name), [Authority], offline: true);
+        SslStreamCertificateContext.Create(Issue(name, name), null, offline: true);
 
+    /// <summary>Also checks that the test left nothing in the user's certificate stores.</summary>
     public void Dispose()
     {
+        var name = _issuer.Subject;
         _issuer.Dispose();
         Authority.Dispose();
+        AssertNotInstalled(name);
+    }
+
+    /// <summary>
+    /// The user's stores have no certificate of this authority, nor issued by it: its name is unique.
+    /// </summary>
+    private static void AssertNotInstalled(string name)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        foreach (var storeName in new[] { StoreName.CertificateAuthority, StoreName.Root, StoreName.My })
+        {
+            using var store = new X509Store(storeName, StoreLocation.CurrentUser);
+            store.Open(OpenFlags.ReadOnly);
+            Assert.DoesNotContain(store.Certificates, c => c.Subject == name || c.Issuer == name);
+        }
     }
 }

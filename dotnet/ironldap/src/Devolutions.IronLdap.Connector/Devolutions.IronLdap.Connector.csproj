@@ -8,7 +8,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Devolutions.IronLdap.Pdu\Devolutions.IronLdap.Pdu.csproj" />
-    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Security\Devolutions.IronMeta.Security.csproj" />
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Core\Devolutions.IronMeta.Core.csproj" />
   </ItemGroup>
 
 </Project>

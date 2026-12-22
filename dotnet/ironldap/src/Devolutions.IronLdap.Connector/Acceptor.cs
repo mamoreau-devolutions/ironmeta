@@ -34,7 +34,7 @@ public sealed class Acceptor : IDisposable
     private const byte LayerNone = 0x01;
     private const byte LayerConfidentiality = 0x04;
 
-    private readonly Func<ServerSecurityOptions, ISecurityContext> _factory;
+    private readonly ISecurityContextFactory _factory;
     private readonly ServerSecurityOptions _options;
     private readonly Mechanism _mechanism;
     private ISecurityContext? _context;
@@ -48,12 +48,13 @@ public sealed class Acceptor : IDisposable
     private Acceptor(
         Mechanism mechanism,
         ServerSecurityOptions options,
-        Func<ServerSecurityOptions, ISecurityContext>? factory)
+        ISecurityContextFactory factory)
     {
+        ArgumentNullException.ThrowIfNull(factory);
         ArgumentNullException.ThrowIfNull(options);
         _mechanism = mechanism;
         _options = options;
-        _factory = factory ?? SecurityContext.CreateServer;
+        _factory = factory;
     }
 
     private enum Mechanism
@@ -87,28 +88,28 @@ public sealed class Acceptor : IDisposable
     /// For <c>GSS-SPNEGO</c> binds. A client may also send raw NTLM messages, as Windows does when restricted to NTLM.
     /// </summary>
     /// <param name="options">Whom to accept. Its package is that of SPNEGO.</param>
-    /// <param name="contextFactory"><see cref="SecurityContext.CreateServer"/> when null.</param>
+    /// <param name="contextFactory">Creates the security context.</param>
     public static Acceptor Spnego(
         ServerSecurityOptions options,
-        Func<ServerSecurityOptions, ISecurityContext>? contextFactory = null) =>
+        ISecurityContextFactory contextFactory) =>
         new(Mechanism.Spnego, options, contextFactory);
 
     /// <summary>
     /// For <c>GSSAPI</c> binds (RFC 4752): Kerberos, then the negotiation of the security layer.
     /// </summary>
     /// <param name="options">Whom to accept.</param>
-    /// <param name="contextFactory"><see cref="SecurityContext.CreateServer"/> when null.</param>
+    /// <param name="contextFactory">Creates the security context.</param>
     public static Acceptor Gssapi(
         ServerSecurityOptions options,
-        Func<ServerSecurityOptions, ISecurityContext>? contextFactory = null) =>
+        ISecurityContextFactory contextFactory) =>
         new(Mechanism.Gssapi, options, contextFactory);
 
     /// <summary>For Sicily binds: raw NTLM messages.</summary>
     /// <param name="options">Whom to accept.</param>
-    /// <param name="contextFactory"><see cref="SecurityContext.CreateServer"/> when null.</param>
+    /// <param name="contextFactory">Creates the security context.</param>
     public static Acceptor Ntlm(
         ServerSecurityOptions options,
-        Func<ServerSecurityOptions, ISecurityContext>? contextFactory = null) =>
+        ISecurityContextFactory contextFactory) =>
         new(Mechanism.Ntlm, options, contextFactory);
 
     /// <summary>
@@ -170,7 +171,7 @@ public sealed class Acceptor : IDisposable
 
     private async ValueTask<AcceptStep> ContextStepAsync(byte[] token, CancellationToken cancellationToken)
     {
-        _context ??= _factory(WithPackage(_mechanism switch
+        _context ??= _factory.CreateServer(WithPackage(_mechanism switch
         {
             Mechanism.Gssapi => SecurityPackage.Kerberos,
             Mechanism.Ntlm => SecurityPackage.Ntlm,

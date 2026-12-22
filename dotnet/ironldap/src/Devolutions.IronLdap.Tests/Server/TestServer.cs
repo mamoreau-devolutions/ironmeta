@@ -38,6 +38,7 @@ internal sealed class TestServer : IAsyncDisposable
     {
         Credential = new NetworkCredential(user, password, "EXAMPLE"),
         Package = SecurityPackage.Ntlm,
+        SecurityContextFactory = SspiSecurityContextFactory.Instance,
     };
 
     public static string User(int number) => $"CN=User{number},{Users}";
@@ -71,6 +72,11 @@ internal sealed class TestServer : IAsyncDisposable
 
     public static TestServer Start(LdapServerOptions? options = null, LdapDirectory? directory = null)
     {
+        options ??= new LdapServerOptions();
+        options = options with
+        {
+            SecurityContextFactory = options.SecurityContextFactory ?? SspiSecurityContextFactory.Instance,
+        };
         var server = new TestServer(new LdapServer(directory ?? Directory(), options));
         server.Port = server.Listen();
         return server;

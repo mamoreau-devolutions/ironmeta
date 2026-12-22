@@ -29,7 +29,8 @@ internal static class Tls
         };
         if (options.ClientCertificate is { } client)
         {
-            settings.ClientCertificateContext = SslStreamCertificateContext.Create(client, null);
+            // Offline: on Windows, .NET installs the intermediates that it downloads in the user's certificate store.
+            settings.ClientCertificateContext = SslStreamCertificateContext.Create(client, null, offline: true);
         }
 
         await stream.AuthenticateAsClientAsync(settings, timeout.Token).ConfigureAwait(false);

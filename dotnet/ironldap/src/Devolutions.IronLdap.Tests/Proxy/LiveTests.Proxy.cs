@@ -7,7 +7,7 @@ using Xunit;
 
 namespace Devolutions.IronLdap.Tests.Client;
 
-/// <summary>The proxy in front of the domain controller.</summary>
+/// <content>The proxy in front of the domain controller.</content>
 public partial class LiveTests
 {
     /// <summary>

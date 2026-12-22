@@ -53,6 +53,12 @@ public sealed record LdapServerOptions
     public int MaxBatchReturnMessages { get; init; } = 1100;
 
     /// <summary>The server's certificate, for LDAPS and StartTLS. Null for no TLS.</summary>
+    /// <remarks>
+    /// On Windows,
+    /// <see cref="SslStreamCertificateContext.Create(X509Certificate2, X509Certificate2Collection?, bool)"/> installs
+    /// the additional certificates that the system lacks in the user's store of intermediates, as Windows sends no
+    /// others. Never give it the root, which clients have.
+    /// </remarks>
     public SslStreamCertificateContext? Certificate { get; init; }
 
     /// <summary>
@@ -65,10 +71,10 @@ public sealed record LdapServerOptions
     public ChannelBindingCheck ChannelBinding { get; init; } = ChannelBindingCheck.WhenSupported;
 
     /// <summary>
-    /// Creates the security contexts that accept clients; null for those of <see cref="SecurityContext"/>, which accept
-    /// NTLM, alone or in SPNEGO.
+    /// Creates the security contexts that accept clients, for <c>GSS-SPNEGO</c> and Sicily binds; without it, there are
+    /// only simple binds and certificates. <c>SspiSecurityContextFactory.Instance</c> accepts NTLM, alone or in SPNEGO.
     /// </summary>
-    public Func<ServerSecurityOptions, ISecurityContext>? SecurityContextFactory { get; init; }
+    public ISecurityContextFactory? SecurityContextFactory { get; init; }
 
     /// <summary>
     /// Whether to accept <c>GSSAPI</c> binds, whose contexts <see cref="SecurityContextFactory"/> must create:

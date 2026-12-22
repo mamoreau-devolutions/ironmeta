@@ -102,12 +102,13 @@ internal sealed partial class ServerConnection
                 _user = CheckCertificate(sasl.Credentials ?? []);
                 return new BindResponse(LdapResult.Success);
 
-            case BindAuthentication.SicilyPackageDiscovery:
+            case BindAuthentication.SicilyPackageDiscovery when Options.SecurityContextFactory is not null:
                 _layerChange = null;
                 _rawReply = LdapMessage.EncodeSicilyResponse(messageId, ResultCode.Success, "", "NTLM"u8);
                 return null;
 
-            case BindAuthentication.SicilyNegotiate { Token: var negotiate }:
+            case BindAuthentication.SicilyNegotiate { Token: var negotiate }
+                when Options.SecurityContextFactory is not null:
                 var response = await NegotiateAsync(MechanismNames.SicilyNtlm, negotiate, null, cancellationToken)
                     .ConfigureAwait(false);
                 if (response.Result.IsSuccess)
@@ -139,7 +140,9 @@ internal sealed partial class ServerConnection
     private bool IsNegotiated(string name, out string mechanism)
     {
         mechanism = name.ToUpperInvariant();
-        return mechanism == MechanismNames.GssSpnego || (mechanism == MechanismNames.Gssapi && Options.AcceptGssapi);
+        return Options.SecurityContextFactory is not null
+            && (mechanism == MechanismNames.GssSpnego
+                || (mechanism == MechanismNames.Gssapi && Options.AcceptGssapi));
     }
 
     /// <summary>A step of a <c>GSS-SPNEGO</c>, <c>GSSAPI</c> or Sicily bind.</summary>
@@ -194,9 +197,9 @@ internal sealed partial class ServerConnection
         };
         var acceptor = mechanism switch
         {
-            MechanismNames.Gssapi => Acceptor.Gssapi(options, Options.SecurityContextFactory),
-            MechanismNames.SicilyNtlm => Acceptor.Ntlm(options, Options.SecurityContextFactory),
-            _ => Acceptor.Spnego(options, Options.SecurityContextFactory),
+            MechanismNames.Gssapi => Acceptor.Gssapi(options, Options.SecurityContextFactory!),
+            MechanismNames.SicilyNtlm => Acceptor.Ntlm(options, Options.SecurityContextFactory!),
+            _ => Acceptor.Spnego(options, Options.SecurityContextFactory!),
         };
         acceptor.MaxBuffer = Options.MaxReceiveBuffer;
         return acceptor;

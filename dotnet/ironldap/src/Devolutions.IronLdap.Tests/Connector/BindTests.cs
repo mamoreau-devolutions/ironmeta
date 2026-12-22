@@ -18,7 +18,7 @@ public class BindTests
         {
             Credential = new NetworkCredential("alice", password, "CONTOSO"),
             Package = package,
-            ContextFactory = factory ?? ScriptedSecurityContext.Client,
+            SecurityContextFactory = new ScriptedFactory(factory),
         };
 
     private static ServerSecurityOptions Server(byte[]? binding = null, bool required = false) => new()
@@ -111,8 +111,8 @@ public class BindTests
     {
         using var bind = Bind.Sasl(Credentials(), "dc.contoso.com", new SaslOptions { Mechanism = mechanism });
         using var acceptor = mechanism == SaslMechanism.Gssapi
-            ? Acceptor.Gssapi(Server(), ScriptedSecurityContext.Server)
-            : Acceptor.Spnego(Server(), ScriptedSecurityContext.Server);
+            ? Acceptor.Gssapi(Server(), ScriptedFactory.Instance)
+            : Acceptor.Spnego(Server(), ScriptedFactory.Instance);
         var (done, client) = await RunAsync(bind, acceptor);
         Assert.Equal(("alice", "CONTOSO"), (client.Account, client.Domain));
         Assert.True(acceptor.IsProtected);
@@ -131,8 +131,8 @@ public class BindTests
         var options = SaslOptions.Tls([1, 2, 3]) with { Mechanism = mechanism };
         using var bind = Bind.Sasl(credentials, "dc.contoso.com", options);
         using var acceptor = mechanism == SaslMechanism.Gssapi
-            ? Acceptor.Gssapi(Server(Binding, true), ScriptedSecurityContext.Server)
-            : Acceptor.Spnego(Server(Binding, true), ScriptedSecurityContext.Server);
+            ? Acceptor.Gssapi(Server(Binding, true), ScriptedFactory.Instance)
+            : Acceptor.Spnego(Server(Binding, true), ScriptedFactory.Instance);
         var (done, _) = await RunAsync(bind, acceptor);
         Assert.Null(done.SecurityLayer);
         Assert.False(acceptor.IsProtected);
@@ -148,7 +148,7 @@ public class BindTests
     public async Task SicilyBind()
     {
         using var bind = Bind.Sicily(Credentials(), "dc.contoso.com", new SaslOptions());
-        using var acceptor = Acceptor.Ntlm(Server(), ScriptedSecurityContext.Server);
+        using var acceptor = Acceptor.Ntlm(Server(), ScriptedFactory.Instance);
         var (done, client) = await RunAsync(bind, acceptor);
         Assert.Equal("NTLM", client.PackageName);
         ExchangeMessages(done.SecurityLayer!, acceptor.TakeLayer());
@@ -176,7 +176,7 @@ public class BindTests
             ServerSecurityOptions server)
         {
             using var bind = Bind.Sasl(credentials, "server", options);
-            using var acceptor = Acceptor.Spnego(server, ScriptedSecurityContext.Server);
+            using var acceptor = Acceptor.Spnego(server, ScriptedFactory.Instance);
             var error = await Assert.ThrowsAsync<SecurityContextException>(async () => await RunAsync(bind, acceptor));
             await Assert.ThrowsAsync<InvalidOperationException>(async () => await acceptor.StepAsync([]));
             Assert.Throws<InvalidOperationException>(acceptor.TakeLayer);
@@ -269,7 +269,7 @@ public class BindTests
     public async Task GssapiBufferSizes()
     {
         using var bind = Bind.Sasl(Credentials(), "server", new SaslOptions { Mechanism = SaslMechanism.Gssapi });
-        using var acceptor = Acceptor.Gssapi(Server(), ScriptedSecurityContext.Server);
+        using var acceptor = Acceptor.Gssapi(Server(), ScriptedFactory.Instance);
         acceptor.MaxBuffer = 1000;
         var (done, _) = await RunAsync(bind, acceptor);
         using var client = done.SecurityLayer!;
@@ -297,7 +297,7 @@ public class BindTests
         async Task<(SaslLayer Client, SaslLayer Server)> Layers()
         {
             var bind = Bind.Sasl(Credentials(), "server", new SaslOptions());
-            var acceptor = Acceptor.Spnego(Server(), ScriptedSecurityContext.Server);
+            var acceptor = Acceptor.Spnego(Server(), ScriptedFactory.Instance);
             var (done, _) = await RunAsync(bind, acceptor);
             return (done.SecurityLayer!, acceptor.TakeLayer());
         }
@@ -344,7 +344,7 @@ public class BindTests
         Assert.True(context!.IsDisposed);
 
         var bind = Bind.Sasl(credentials, "server", new SaslOptions());
-        var (done, _) = await RunAsync(bind, Acceptor.Spnego(Server(), ScriptedSecurityContext.Server));
+        var (done, _) = await RunAsync(bind, Acceptor.Spnego(Server(), ScriptedFactory.Instance));
         bind.Dispose();
         Assert.False(context!.IsDisposed);
         done.SecurityLayer!.Dispose();
@@ -370,7 +370,9 @@ public class BindTests
         using var bind = sicily
             ? Bind.Sicily(credentials, "dc.contoso.com", options)
             : Bind.Sasl(credentials, "dc.contoso.com", options);
-        using var acceptor = sicily ? Acceptor.Ntlm(server) : Acceptor.Spnego(server);
+        using var acceptor = sicily
+            ? Acceptor.Ntlm(server, SspiSecurityContextFactory.Instance)
+            : Acceptor.Spnego(server, SspiSecurityContextFactory.Instance);
         var (done, client) = await RunAsync(bind, acceptor);
         Assert.Equal(("alice", "CONTOSO", "NTLM"), (client.Account, client.Domain, client.PackageName));
         Assert.Equal(!onTls, acceptor.IsProtected);
