@@ -113,9 +113,9 @@ public static class PipeConnection
             return new SmbCredential(credential) { Package = options.Package, KdcUrl = options.KdcUrl };
         }
 
-        throw options.UseCurrentUser
-            ? new NotSupportedException("the current user cannot open an SMB session yet: open one, and bind on it")
-            : new ArgumentException("a named pipe needs an account for its SMB session", nameof(options));
+        return options.UseCurrentUser
+            ? SmbCredential.CurrentUser with { Package = options.Package }
+            : throw new ArgumentException("a named pipe needs an account for its SMB session", nameof(options));
     }
 
     /// <summary>Remembers what came with the connection it opened.</summary>

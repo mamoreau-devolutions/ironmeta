@@ -4,6 +4,7 @@ using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
+using Devolutions.IronMsrpc.Interfaces.Shares;
 using Devolutions.IronMsrpc.NamedPipes;
 using Devolutions.IronMsrpc.Pdu;
 using Devolutions.IronMsrpc.Proxy;
@@ -28,6 +29,25 @@ public class PipeTransportTests
         });
 
     private static RpcConnectionOptions Options => new() { Credential = EchoService.Alice, Package = SecurityPackage.Ntlm };
+
+    /// <summary>A pipe of this machine, as the user who runs the tests.</summary>
+    [SkippableFact]
+    public async Task TheCurrentUser()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows());
+
+        // This pipe refuses RPC authentication: the SMB session is what the server knows the user by.
+        var options = new RpcConnectionOptions
+        {
+            UseCurrentUser = true,
+            Package = SecurityPackage.Ntlm,
+            Bind = new BindConfig { AuthLevel = AuthLevel.None },
+        };
+        await using var client = await PipeConnection
+            .ConnectAsync("localhost", "srvsvc", ServerService.Interface, options).WaitAsync(EchoService.Limit);
+        Assert.Equal(16, client.GetSessionKey()?.Length);
+        Assert.NotEmpty(await new ServerServiceClient(client).GetSharesAsync());
+    }
 
     /// <summary>The SMB session alone authenticates, then RPC does too, on another open of the pipe.</summary>
     [Fact]

@@ -184,7 +184,6 @@ Derive from `RpcFilter` for other decisions, such as rewriting a request.
 - `SecurityPolicy` looks up any number of names or SIDs, with a result for each, as `Accounts` does. Windows serves it on its
   named pipe only, and `Workstation` too, which refuses RPC authentication: bind it with `AuthLevel.None`.
 - `DirectoryReplication` checks that it got a result for each name, and refuses the counts that MS-DRSR does not allow.
-- `PipeConnection` cannot open the SMB session as the current Windows user yet: open the session, and bind on it.
 - `RpcProxy.TerminateAsync` stands for the three `reoriginate` functions: it always connects at the first call, and its
   clients use NDR 2.0 only. It runs on `RpcServer`, passes the answer of an operation on before the end of its request, and
   asks the filter about the client before it holds a request. A request too large to hold fails, and the connection goes on.
