@@ -704,6 +704,17 @@ impl OplockTable {
             .is_some_and(|entry| entry.delete_pending)
     }
 
+    /// FileDispositionInformation ([MS-FSA] 2.1.5.15.3): the file is deleted, or no longer, whichever open says so.
+    /// Returns `false` when no open of the file is known here (a directory).
+    pub(crate) fn set_delete_pending(&self, path: &Path, delete: bool) -> bool {
+        let mut files = self.lock_files();
+        let Some(entry) = files.get_mut(&file_key(path)).filter(|entry| !entry.opens.is_empty()) else {
+            return false;
+        };
+        entry.delete_pending = delete;
+        true
+    }
+
     /// Forgets a closed open, which `delete`s the file or not. Returns `true` when the file is to be deleted now:
     /// this was its last open, and this one or one closed before deletes it ([MS-FSA] 2.1.5.5).
     pub(crate) fn close(&self, path: &Path, owner: Owner, delete: bool) -> bool {

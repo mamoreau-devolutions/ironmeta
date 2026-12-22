@@ -37,6 +37,37 @@ fn overlaps(a_offset: u64, a_length: u64, b_offset: u64, b_length: u64) -> bool 
     u128::from(a_offset) < b_end && u128::from(b_offset) < a_end
 }
 
+/// `Open.LockSequenceArray` ([MS-SMB2] 3.3.1.10): the last LOCK that succeeded in each of the 64 buckets, so that one
+/// sent again after a lost response is not carried out twice.
+#[derive(Debug, Default)]
+pub(crate) struct LockSequences(HashMap<u32, u32>);
+
+impl LockSequences {
+    /// The bucket (1 to 64) and the number of a `LockSequence` field.
+    fn split(sequence: u32) -> Option<(u32, u32)> {
+        let bucket = sequence >> 4;
+        (1..=64).contains(&bucket).then_some((bucket, sequence & 0xF))
+    }
+
+    /// Whether this LOCK already succeeded. A new one takes the place of the last of its bucket.
+    pub(crate) fn is_repeated(&mut self, sequence: u32) -> bool {
+        let Some((bucket, number)) = Self::split(sequence) else {
+            return false;
+        };
+        let repeated = self.0.get(&bucket) == Some(&number);
+        if !repeated {
+            self.0.remove(&bucket);
+        }
+        repeated
+    }
+
+    pub(crate) fn succeeded(&mut self, sequence: u32) {
+        if let Some((bucket, number)) = Self::split(sequence) {
+            self.0.insert(bucket, number);
+        }
+    }
+}
+
 /// One range of a LOCK request.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Range {
@@ -74,7 +105,7 @@ impl LockTable {
             if conflict {
                 locks.truncate(held);
                 if locks.is_empty() {
-                    files.remove(path);
+                    files.remove(&file_key(path));
                 }
                 return false;
             }
@@ -102,7 +133,7 @@ impl LockTable {
         };
         locks.remove(index);
         if locks.is_empty() {
-            files.remove(path);
+            files.remove(&file_key(path));
         }
         drop(files);
         self.released.notify_waiters();

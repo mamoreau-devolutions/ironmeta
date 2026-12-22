@@ -6,16 +6,17 @@ use std::time::Duration;
 
 use ironsmb_tokio::connector::{KdcClient, SessionSetup};
 use ironsmb_tokio::pdu::{
-    Capabilities, CloseFlags, CloseRequest, Command, CreateRequest, Dialect, FLAGS_OFFSET, FileId, Header, Message,
-    NegotiateRequest, NtStatus, QueryDirectoryRequest, ReadRequest, RequestBody, SecurityMode, TreeConnectRequest,
-    chain_compound, transport_frame, transport_frame_len,
+    Capabilities, CloseFlags, CloseRequest, Command, CreateRequest, Dialect, FLAGS_OFFSET, FileId, Header, HeaderFlags,
+    IoctlFlags, IoctlRequest, LockElement, LockFlags, LockRequest, Message, NegotiateRequest, NtStatus,
+    QueryDirectoryRequest, ReadRequest, RequestBody, SecurityMode, TreeConnectRequest, chain_compound, transport_frame,
+    transport_frame_len,
 };
 use ironsmb_tokio::{Client, ClientConfig, EncryptionMode, Error, OpenOptions};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use crate::common::{Fixture, PATIENCE, SHARE, credentials, patient};
-use crate::forger::{altering_relay, forging_relay, one_byte_more};
+use crate::forger::{altering_relay, forging_relay, half_the_data, one_byte_more};
 use crate::raw::RawClient;
 
 fn request(message_id: u64, credit_charge: u16, body: RequestBody) -> Vec<u8> {
@@ -343,4 +344,121 @@ async fn tree_connects_are_signed_whatever_the_configuration() {
     });
     client.send_clear(header, connect).await;
     assert!(client.receive().await.is_none(), "the server ends the connection");
+}
+
+/// A READ may return less than it was asked for before the end of the file: the rest is read, not lost.
+#[tokio::test]
+async fn short_reads_are_continued() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.require_signing = false;
+        config
+    })
+    .await;
+    let data = crate::common::pattern(300_000, 7);
+    std::fs::write(fixture.path("short.bin"), &data).expect("write");
+    let (relay, altering) = altering_relay(fixture.addr(), half_the_data).await;
+    let config = ClientConfig {
+        require_signing: false,
+        always_sign: false,
+        ..patient(ClientConfig::default())
+    };
+    let client = Client::connect(relay, "localhost", config).await.expect("connect");
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    let tree = session.tree_connect(SHARE).await.expect("tree");
+    altering.store(true, Ordering::SeqCst);
+    let read = tree.read_file("short.bin").await.expect("read");
+    assert_eq!(read.len(), data.len());
+    assert!(read == data, "the same bytes");
+}
+
+/// Data that would end beyond the largest offset is refused, not wrapped to the start of the file.
+#[tokio::test]
+async fn writes_do_not_wrap_around() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let file = tree
+        .open("wrap.bin", &OpenOptions::new().write(true).create(true))
+        .await
+        .expect("open");
+    file.write_all_at(0, b"start").await.expect("write");
+    let chunk = tree.session().client().connection_info().max_write_size as usize;
+    let error = file
+        .write_all_at(u64::MAX, &vec![1; chunk + 1])
+        .await
+        .expect_err("too far");
+    assert!(matches!(error, Error::InvalidInput(_)), "{error}");
+    assert_eq!(std::fs::read(fixture.path("wrap.bin")).expect("read"), b"start");
+    // One request with this offset appends ([MS-SMB2] 2.2.21).
+    file.write_all_at(u64::MAX, b" end").await.expect("append");
+    assert_eq!(std::fs::read(fixture.path("wrap.bin")).expect("read"), b"start end");
+}
+
+/// [MS-SMB2] 3.3.5.14: a LOCK sent again with its LockSequence succeeds without being carried out twice.
+#[tokio::test]
+async fn a_repeated_lock_is_not_taken_twice() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.multichannel = true;
+        config
+    })
+    .await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let options = OpenOptions::new().read(true).write(true).create(true);
+    let file = tree.open("locked.txt", &options).await.expect("open");
+    let lock = async |lock_sequence: u32, flags: LockFlags| {
+        let request = RequestBody::Lock(LockRequest {
+            lock_sequence,
+            file_id: file.file_id(),
+            locks: vec![LockElement {
+                offset: 0,
+                length: 10,
+                flags,
+            }],
+        });
+        let response = tree
+            .session()
+            .request_raw(request, tree.tree_id(), false, HeaderFlags::empty())
+            .await;
+        response.expect("response").header.status
+    };
+    let exclusive = LockFlags::EXCLUSIVE_LOCK | LockFlags::FAIL_IMMEDIATELY;
+    // Bucket 1, number 1; then the same again.
+    assert_eq!(lock(0x11, exclusive).await, NtStatus::SUCCESS);
+    assert_eq!(lock(0x11, exclusive).await, NtStatus::SUCCESS);
+    // Another number is another request, and bucket 0 keeps none.
+    assert_eq!(lock(0x12, exclusive).await, NtStatus::LOCK_NOT_GRANTED);
+    assert_eq!(lock(0x01, exclusive).await, NtStatus::LOCK_NOT_GRANTED);
+    assert_eq!(lock(0x13, LockFlags::UNLOCK).await, NtStatus::SUCCESS);
+    assert_eq!(lock(0x13, LockFlags::UNLOCK).await, NtStatus::SUCCESS);
+    assert_eq!(lock(0x14, LockFlags::UNLOCK).await, NtStatus::RANGE_NOT_LOCKED);
+}
+
+/// [MS-SMB2] 3.3.5.15: IOCTLs that are not FSCTLs, and FSCTLs about no file that name one.
+#[tokio::test]
+async fn malformed_ioctls_are_refused() {
+    let fixture = Fixture::start().await;
+    let session = fixture.session(ClientConfig::default()).await;
+    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    let ioctl = async |flags: IoctlFlags, file_id: FileId| {
+        let request = RequestBody::Ioctl(IoctlRequest {
+            ctl_code: ironsmb_tokio::pdu::fscc::fsctl::QUERY_NETWORK_INTERFACE_INFO,
+            file_id,
+            input: Vec::new(),
+            max_input_response: 0,
+            max_output_response: 65536,
+            flags,
+        });
+        let response = session
+            .request_raw(request, ipc.tree_id(), false, HeaderFlags::empty())
+            .await;
+        response.expect("response").header.status
+    };
+    let file = FileId {
+        persistent: 1,
+        volatile: 1,
+    };
+    assert_eq!(
+        ioctl(IoctlFlags::empty(), FileId::RELATED).await,
+        NtStatus::NOT_SUPPORTED
+    );
+    assert_eq!(ioctl(IoctlFlags::IS_FSCTL, file).await, NtStatus::INVALID_PARAMETER);
 }

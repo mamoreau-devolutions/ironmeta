@@ -36,6 +36,17 @@ pub(crate) fn one_byte_more(frame: &mut Vec<u8>) {
     }
 }
 
+/// A READ response that carries half of the data it had.
+pub(crate) fn half_the_data(frame: &mut Vec<u8>) {
+    const COUNT: usize = HEADER_SIZE + 4;
+    if frame[12] == 8 {
+        let count = u32::from_le_bytes([frame[COUNT], frame[COUNT + 1], frame[COUNT + 2], frame[COUNT + 3]]);
+        let half = count.div_ceil(2);
+        frame[COUNT..COUNT + 4].copy_from_slice(&half.to_le_bytes());
+        frame.truncate(frame.len() - (count - half) as usize);
+    }
+}
+
 /// Relays one connection to `server`, and changes each response with `alter` once the flag is set.
 pub(crate) async fn altering_relay(server: SocketAddr, alter: fn(&mut Vec<u8>)) -> (SocketAddr, Arc<AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

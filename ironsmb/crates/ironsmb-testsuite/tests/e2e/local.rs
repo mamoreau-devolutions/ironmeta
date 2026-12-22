@@ -794,3 +794,65 @@ async fn waiting_requests_are_limited() {
         .await
         .expect("the connection goes on");
 }
+
+/// [MS-SMB2] 3.3.5.11: FLUSH needs write access.
+#[tokio::test]
+async fn a_flush_needs_write_access() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.write_file("flush.txt", b"data").await.expect("write");
+    let reader = tree
+        .open("flush.txt", &OpenOptions::new().read(true))
+        .await
+        .expect("open");
+    let error = reader.flush().await.expect_err("read only");
+    assert_eq!(error.status(), Some(NtStatus::ACCESS_DENIED), "{error}");
+    let writer = tree
+        .open("flush.txt", &OpenOptions::new().write(true))
+        .await
+        .expect("open");
+    writer.flush().await.expect("flush");
+}
+
+/// [MS-FSA] 2.1.5.15.3: a file marked for deletion cannot be opened, until an open of it takes that back.
+#[tokio::test]
+async fn a_deletion_is_seen_by_every_open_and_can_be_taken_back() {
+    let fixture = Fixture::start().await;
+    let first = fixture.tree(ClientConfig::default()).await;
+    let second = fixture.tree(ClientConfig::default()).await;
+    first.write_file("undecided.txt", b"data").await.expect("write");
+    let options = OpenOptions::new().read(true).delete(true);
+    let one = first.open("undecided.txt", &options).await.expect("open");
+    let other = second.open("undecided.txt", &options).await.expect("open");
+    one.set_delete_on_close(true).await.expect("delete");
+    let error = second.read_file("undecided.txt").await.expect_err("being deleted");
+    assert_eq!(error.status(), Some(NtStatus::DELETE_PENDING), "{error}");
+    other.set_delete_on_close(false).await.expect("keep");
+    one.close().await.expect("close");
+    other.close().await.expect("close");
+    assert_eq!(first.read_file("undecided.txt").await.expect("read"), b"data");
+}
+
+/// [MS-FSA] 2.1.5.1.2, 2.1.5.15.3: a read-only file is not deleted, and the client is told.
+#[tokio::test]
+async fn a_read_only_file_cannot_be_deleted() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.write_file("kept.txt", b"data").await.expect("write");
+    let path = fixture.path("kept.txt");
+    let writable = std::fs::metadata(&path).expect("metadata").permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&path, read_only).expect("read-only");
+    let error = tree.remove_file("kept.txt").await.expect_err("read-only");
+    assert_eq!(error.status(), Some(NtStatus::CANNOT_DELETE), "{error}");
+    let file = tree
+        .open("kept.txt", &OpenOptions::new().read(true).delete(true))
+        .await
+        .expect("open");
+    let error = file.set_delete_on_close(true).await.expect_err("read-only");
+    assert_eq!(error.status(), Some(NtStatus::CANNOT_DELETE), "{error}");
+    file.close().await.expect("close");
+    assert!(path.exists());
+    std::fs::set_permissions(&path, writable).expect("writable");
+}

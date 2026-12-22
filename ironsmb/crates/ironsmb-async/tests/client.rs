@@ -383,3 +383,33 @@ async fn dropping_the_driver_fails_requests() {
     assert!(matches!(result, Err(ironsmb_async::Error::Closed(_))), "{result:?}");
     fixture.shutdown().await;
 }
+
+/// A READ may return less than it was asked for before the end of the file: the rest is read, not lost.
+#[tokio::test]
+async fn short_reads_are_continued() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.require_signing = false;
+        config
+    })
+    .await;
+    let data: Vec<u8> = (0..300_000u32).flat_map(u32::to_le_bytes).collect();
+    std::fs::write(fixture.dir.path().join("short.bin"), &data).unwrap();
+    let (relay, altering) = forger::altering_relay(fixture.addr(), forger::half_the_data).await;
+    let stream = tokio::net::TcpStream::connect(relay).await.unwrap();
+    let config = ClientConfig {
+        require_signing: false,
+        always_sign: false,
+        ..ClientConfig::default()
+    };
+    let (client, driver) = Client::connect(common::ws::Compat(stream), "localhost", config)
+        .await
+        .unwrap();
+    tokio::spawn(driver);
+    let session = client.authenticate(&credentials(), &NoNetwork).await.unwrap();
+    let tree = session.tree_connect(SHARE).await.unwrap();
+    altering.store(true, std::sync::atomic::Ordering::SeqCst);
+    let read = tree.read_file("short.bin").await.unwrap();
+    assert_eq!(read.len(), data.len());
+    assert!(read == data, "the same bytes");
+    fixture.shutdown().await;
+}

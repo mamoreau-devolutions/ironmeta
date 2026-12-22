@@ -19,10 +19,9 @@ use crate::oplock::{Caching, OpenRecord};
 use crate::tree::{DurableHandle, Tree};
 use crate::{Error, Result};
 
-/// Concurrent requests used by [`File::read_to_end`] and [`File::write_all_at`].
 /// The most `read_to_end` reserves up front.
 const PREALLOCATED: usize = 64 << 20;
-
+/// Concurrent requests used by [`File::read_to_end`] and [`File::write_all_at`].
 const PIPELINE_DEPTH: usize = 4;
 /// Output buffer of QUERY_DIRECTORY requests.
 const DIRECTORY_BUFFER: u32 = 65536;
@@ -290,13 +289,12 @@ impl File {
             results.sort_by_key(|(start, _)| *start);
             for (start, data) in results {
                 if start != offset {
-                    // A previous chunk was short (the file shrank): stop the parallel phase.
+                    // A previous chunk was short: read on from its end.
                     break;
                 }
                 offset += data.len() as u64;
-                let short = (data.len() as u64) < chunk.min(size - start);
                 out.extend_from_slice(&data);
-                if short {
+                if data.is_empty() {
                     return Ok(out);
                 }
             }
@@ -328,6 +326,11 @@ impl File {
             return Ok(());
         }
         let chunk = self.tree().session().client().limits().max_write as usize;
+        if data.len() > chunk && offset.checked_add(data.len() as u64).is_none() {
+            return Err(Error::InvalidInput(
+                "the data would end beyond the largest offset".to_owned(),
+            ));
+        }
         let data: Arc<[u8]> = Arc::from(data);
         let mut tasks = JoinSet::new();
         let mut position = 0usize;
@@ -341,7 +344,9 @@ impl File {
                 tasks.spawn(async move {
                     let mut done = start;
                     while done < end {
-                        let n = handle.write_at(offset + done as u64, &data[done..end]).await?;
+                        let n = handle
+                            .write_at(offset.saturating_add(done as u64), &data[done..end])
+                            .await?;
                         if n == 0 {
                             return Err(Error::protocol("the server wrote zero bytes"));
                         }

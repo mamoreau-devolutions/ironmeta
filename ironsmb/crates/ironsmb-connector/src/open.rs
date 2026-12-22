@@ -139,10 +139,11 @@ impl OpenOptions {
         self
     }
 
-    /// Truncates the file when it exists.
+    /// Truncates the file when it exists. Changes nothing after [`OpenOptions::create_new`]: no file exists then.
     pub fn truncate(mut self, truncate: bool) -> Self {
         if truncate {
             self.disposition = match self.disposition {
+                CreateDisposition::CREATE => CreateDisposition::CREATE,
                 CreateDisposition::OPEN_IF | CreateDisposition::OVERWRITE_IF => CreateDisposition::OVERWRITE_IF,
                 _ => CreateDisposition::OVERWRITE,
             };
@@ -262,4 +263,28 @@ pub fn new_lease_key() -> LeaseKey {
         key[..8].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes());
     }
     key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispositions() {
+        let disposition = |options: OpenOptions| options.disposition;
+        let new = OpenOptions::new;
+        assert_eq!(disposition(new().create(true)), CreateDisposition::OPEN_IF);
+        assert_eq!(disposition(new().truncate(true)), CreateDisposition::OVERWRITE);
+        for both in [new().create(true).truncate(true), new().truncate(true).create(true)] {
+            assert_eq!(disposition(both), CreateDisposition::OVERWRITE_IF);
+        }
+        // A new file is never an existing one emptied, whatever the order.
+        for exclusive in [
+            new().create_new(true).truncate(true),
+            new().truncate(true).create_new(true),
+            new().create_new(true).create(true).truncate(true),
+        ] {
+            assert_eq!(disposition(exclusive), CreateDisposition::CREATE);
+        }
+    }
 }

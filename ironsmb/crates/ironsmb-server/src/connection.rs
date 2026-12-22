@@ -29,7 +29,7 @@ use crate::auth::Acceptor;
 use crate::config::{ServerConfig, Share};
 use crate::durable::{DurableInfo, DurableTable};
 use crate::handlers::{close_lost_durable, finish_open};
-use crate::locks::{LockTable, Owner, Range};
+use crate::locks::{LockSequences, LockTable, Owner, Range};
 use crate::notify::{Change, ChangeHub, Watch};
 use crate::oplocks::{Notice, OplockTable};
 use crate::pipe::OpenPipe;
@@ -118,6 +118,8 @@ pub(crate) struct PendingLock {
     pub(crate) request: AsyncRequest,
     pub(crate) owner: Owner,
     pub(crate) range: Range,
+    /// `LockSequence`, when the open keeps them.
+    pub(crate) sequence: Option<u32>,
 }
 
 /// A CREATE waiting for oplock or lease breaks.
@@ -308,6 +310,7 @@ pub(crate) struct Open {
     /// `Open.CreateGuid` and `Open.IsReplayEligible` ([MS-SMB2] 3.3.5.9.10): a replayed CREATE with this
     /// `CreateGuid` gets this open back.
     pub(crate) replay_guid: Option<[u8; 16]>,
+    pub(crate) lock_sequences: LockSequences,
     /// `Open.ChannelSequence` ([MS-SMB2] 3.3.5.2.10).
     pub(crate) channel_sequence: u16,
     /// `Open.OutstandingRequestCount`: requests with `channel_sequence` not answered yet.
@@ -847,6 +850,13 @@ impl Connection {
                 continue;
             };
             let pending = self.pending_locks.remove(index);
+            if status == NtStatus::SUCCESS
+                && let Some(sequence) = pending.sequence
+                && let Some(session) = self.channel_session_mut(pending.request.session_id)
+                && let Some(open) = session.opens.get_mut(&pending.request.file_id.volatile)
+            {
+                open.lock_sequences.succeeded(sequence);
+            }
             debug!(async_id = pending.request.async_id, %status, "pending lock completed");
             let body = if status == NtStatus::SUCCESS {
                 ResponseBody::Lock

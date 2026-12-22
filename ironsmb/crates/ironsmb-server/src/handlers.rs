@@ -30,12 +30,12 @@ use ironsmb_pdu::rpc::{self, ShareInfo1};
 use ironsmb_pdu::{
     Capabilities, ChangeNotifyFlags, ChangeNotifyRequest, CipherId, CloseFlags, CloseResponse, Command,
     CompletionFilter, CreateContext, CreateRequest, CreateResponse, CreateResponseFlags, Dialect, FileId,
-    HashAlgorithm, Header, HeaderFlags, IoctlRequest, IoctlResponse, LockFlags, LockRequest, NegotiateContext,
-    NegotiateRequest, NegotiateResponse, NtStatus, OutputBufferResponse, QueryDirectoryFlags, QueryDirectoryRequest,
-    QueryInfoRequest, ReadRequest, ReadResponse, ResponseBody, SecurityMode, SessionFlags, SessionSetupFlags,
-    SessionSetupRequest, SessionSetupResponse, SetInfoRequest, ShareCapabilities, ShareFlags, ShareType,
-    TreeConnectRequest, TreeConnectResponse, ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse, WriteRequest,
-    WriteResponse, find_create_context,
+    HashAlgorithm, Header, HeaderFlags, IoctlFlags, IoctlRequest, IoctlResponse, LockFlags, LockRequest,
+    NegotiateContext, NegotiateRequest, NegotiateResponse, NtStatus, OutputBufferResponse, QueryDirectoryFlags,
+    QueryDirectoryRequest, QueryInfoRequest, ReadRequest, ReadResponse, ResponseBody, SecurityMode, SessionFlags,
+    SessionSetupFlags, SessionSetupRequest, SessionSetupResponse, SetInfoRequest, ShareCapabilities, ShareFlags,
+    ShareType, TreeConnectRequest, TreeConnectResponse, ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse,
+    WriteRequest, WriteResponse, find_create_context,
 };
 use tracing::{debug, info, warn};
 
@@ -47,7 +47,7 @@ use crate::connection::{
 };
 use crate::durable::{DurableInfo, DurableTable, Parked, next_file_id};
 use crate::fs::{self as sfs, Attributes, CLUSTER_SIZE, status_from_io};
-use crate::locks::{LockTable, Owner, Range};
+use crate::locks::{LockSequences, LockTable, Owner, Range};
 use crate::notify::{ChangeHub, Watch};
 use crate::oplocks::{Actor, OpenInfo, OplockTable, Requested, Requester};
 use crate::pipe::{self, OpenPipe, PipeWaker, SrvsvcPipe};
@@ -772,6 +772,14 @@ impl Connection {
             Err(e) => return Err(status_from_io(&e).into()),
         };
 
+        // [MS-FSA] 2.1.5.1.2: a read-only file is not deleted.
+        if delete_on_close
+            && existing
+                .as_ref()
+                .is_some_and(|metadata| metadata.is_file() && metadata.permissions().readonly())
+        {
+            return Err(NtStatus::CANNOT_DELETE.into());
+        }
         // OPEN_IF creates the file too.
         if share.read_only && existing.is_none() && disposition == CreateDisposition::OPEN_IF {
             return Err(NtStatus::ACCESS_DENIED.into());
@@ -1024,6 +1032,7 @@ impl Connection {
                 pipe: None,
                 watch: None,
                 replay_guid,
+                lock_sequences: LockSequences::default(),
                 channel_sequence: 0,
                 outstanding: 0,
                 outstanding_pre: 0,
@@ -1391,6 +1400,7 @@ impl Connection {
                 )),
                 watch: None,
                 replay_guid: None,
+                lock_sequences: LockSequences::default(),
                 channel_sequence: 0,
                 outstanding: 0,
                 outstanding_pre: 0,
@@ -1445,8 +1455,14 @@ impl Connection {
 
     pub(crate) fn flush(&mut self, session_id: u64, tree_id: u32, file_id: FileId) -> HandlerResult {
         let open = self.open(session_id, tree_id, file_id)?;
-        if let Some(file) = open.file.as_mut() {
-            file.flush().map_err(|e| status_from_io(&e))?;
+        if let Some(file) = open.file.as_ref() {
+            if !open
+                .access
+                .intersects(AccessMask::FILE_WRITE_DATA | AccessMask::FILE_APPEND_DATA)
+            {
+                return Err(NtStatus::ACCESS_DENIED.into());
+            }
+            file.sync_data().map_err(|e| status_from_io(&e))?;
         }
         Ok(Reply::ok(ResponseBody::Flush))
     }
@@ -1569,9 +1585,20 @@ impl Connection {
     pub(crate) fn lock(&mut self, header: &Header, encrypted: bool, request: &LockRequest) -> HandlerResult {
         let (session_id, tree_id) = (header.session_id, header.tree_id);
         let file_id = request.file_id;
+        let (keeps_sequences, multichannel) = {
+            let negotiated = self.negotiated()?;
+            (
+                negotiated.dialect != Dialect::SMB_2_0_2,
+                negotiated.dialect.is_smb3() && negotiated.server_capabilities.contains(Capabilities::MULTI_CHANNEL),
+            )
+        };
         let open = self.open(session_id, tree_id, file_id)?;
         if open.file.is_none() {
             return Err(NtStatus::INVALID_DEVICE_REQUEST.into());
+        }
+        let sequence = (keeps_sequences && (open.durable.is_some() || multichannel)).then_some(request.lock_sequence);
+        if sequence.is_some_and(|sequence| open.lock_sequences.is_repeated(sequence)) {
+            return Ok(Reply::ok(ResponseBody::Lock));
         }
         let path = open.path.clone();
         let owner = Owner {
@@ -1591,6 +1618,11 @@ impl Connection {
                 if !self.locks.unlock(&path, owner, element.offset, element.length) {
                     return Err(NtStatus::RANGE_NOT_LOCKED.into());
                 }
+            }
+            if let Some(sequence) = sequence {
+                self.open(session_id, tree_id, file_id)?
+                    .lock_sequences
+                    .succeeded(sequence);
             }
             return Ok(Reply::ok(ResponseBody::Lock));
         }
@@ -1616,6 +1648,11 @@ impl Connection {
             });
         }
         if self.locks.try_lock(&path, owner, &ranges) {
+            if let Some(sequence) = sequence {
+                self.open(session_id, tree_id, file_id)?
+                    .lock_sequences
+                    .succeeded(sequence);
+            }
             return Ok(Reply::ok(ResponseBody::Lock));
         }
         let wait = !first.flags.contains(LockFlags::FAIL_IMMEDIATELY) && !self.in_compound;
@@ -1627,6 +1664,7 @@ impl Connection {
             request,
             owner,
             range: ranges[0],
+            sequence,
         });
         Ok(reply)
     }
@@ -1826,6 +1864,17 @@ impl Connection {
 
     pub(crate) fn ioctl(&mut self, header: &Header, encrypted: bool, request: &IoctlRequest) -> HandlerResult {
         let (session_id, tree_id) = (header.session_id, header.tree_id);
+        // [MS-SMB2] 3.3.5.15: only FSCTLs, and those that are about no file name none.
+        if request.flags != IoctlFlags::IS_FSCTL {
+            return Err(NtStatus::NOT_SUPPORTED.into());
+        }
+        let about_no_file = matches!(
+            request.ctl_code,
+            fsctl::DFS_GET_REFERRALS | fsctl::QUERY_NETWORK_INTERFACE_INFO | fsctl::VALIDATE_NEGOTIATE_INFO
+        );
+        if about_no_file && request.file_id != FileId::RELATED {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
         match request.ctl_code {
             fsctl::VALIDATE_NEGOTIATE_INFO => {
                 let negotiated = self.negotiated()?;
@@ -1964,9 +2013,11 @@ impl Connection {
             .as_ref()
             .map(|s| s.name.clone())
             .unwrap_or_default();
+        let oplocks = Arc::clone(&self.oplocks);
         let open = self.open(session_id, tree_id, request.file_id)?;
         let metadata = fs::metadata(&open.path).map_err(|e| status_from_io(&e))?;
         let attributes = Attributes::from_metadata(&metadata, &open.relative);
+        let delete_pending = open.delete_on_close || oplocks.is_delete_pending(&open.path);
 
         // Variable-size classes are truncated with STATUS_BUFFER_OVERFLOW; fixed-size ones fail.
         let (buffer, variable) = match request.info_type {
@@ -1978,7 +2029,7 @@ impl Connection {
                         Ok(())
                     })?,
                     FileInformationClass::STANDARD => info_buffer(|b| {
-                        attributes.standard(open.delete_on_close).encode(b);
+                        attributes.standard(delete_pending).encode(b);
                         Ok(())
                     })?,
                     FileInformationClass::INTERNAL => attributes.file_id.to_le_bytes().to_vec(),
@@ -2005,7 +2056,7 @@ impl Connection {
                     FileInformationClass::ALL => {
                         let all = FileAllInformation {
                             basic: attributes.basic(),
-                            standard: attributes.standard(open.delete_on_close),
+                            standard: attributes.standard(delete_pending),
                             index_number: attributes.file_id,
                             ea_size: 0,
                             access_flags: open.access,
@@ -2171,7 +2222,15 @@ impl Connection {
                             return Err(NtStatus::DIRECTORY_NOT_EMPTY.into());
                         }
                     }
+                    let read_only = !open.is_dir
+                        && fs::metadata(&open.path).is_ok_and(|metadata| metadata.permissions().readonly());
+                    if delete && read_only {
+                        return Err(NtStatus::CANNOT_DELETE.into());
+                    }
                     open.delete_on_close = delete;
+                    if oplocks.set_delete_pending(&open.path, delete) {
+                        open.delete_on_close = false;
+                    }
                     return Ok(Reply::ok(ResponseBody::SetInfo));
                 }
                 FileInformationClass::POSITION | FileInformationClass::MODE => {

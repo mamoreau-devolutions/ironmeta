@@ -135,10 +135,9 @@ impl File {
                 if start != offset {
                     break;
                 }
-                let short = (data.len() as u64) < chunk.min(size - start);
                 offset += data.len() as u64;
                 out.extend_from_slice(&data);
-                if short {
+                if data.is_empty() {
                     return Ok(out);
                 }
             }
@@ -185,13 +184,20 @@ impl File {
     /// Writes all of `data` at `offset`, with several requests in flight.
     pub async fn write_all_at(&self, offset: u64, data: &[u8]) -> Result<()> {
         let chunk = self.tree.session().client().limits().max_write as usize;
+        if data.len() > chunk && offset.checked_add(data.len() as u64).is_none() {
+            return Err(Error::InvalidInput(
+                "the data would end beyond the largest offset".to_owned(),
+            ));
+        }
         let pieces: Vec<(usize, &[u8])> = data.chunks(chunk).enumerate().map(|(i, c)| (i * chunk, c)).collect();
         for window in pieces.chunks(PIPELINE_DEPTH) {
             let writes = window.iter().map(|&(start, piece)| async move {
                 let mut done = 0;
                 while done < piece.len() {
                     let rest = piece.get(done..).unwrap_or_default();
-                    let n = self.write_at(offset + (start + done) as u64, rest).await?;
+                    let n = self
+                        .write_at(offset.saturating_add((start + done) as u64), rest)
+                        .await?;
                     if n == 0 {
                         return Err(Error::protocol("the server wrote zero bytes"));
                     }
