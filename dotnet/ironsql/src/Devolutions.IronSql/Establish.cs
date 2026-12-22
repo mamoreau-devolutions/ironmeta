@@ -56,16 +56,21 @@ internal static class Establish
         }
     }
 
+    /// <summary>Connects to the server of <paramref name="config"/>, for others to talk to it.</summary>
+    public static async ValueTask<ConnectedStream> OpenStream(SqlConfig config, ClientOptions options, Deadline deadline) =>
+        (await Open(async: true, config, options, deadline).ConfigureAwait(false)).Connection;
+
     /// <summary>Logs in over a stream of the caller, which cannot be redirected.</summary>
     public static async ValueTask<Established> Over(
         bool async,
         ConnectedStream stream,
         SqlConfig config,
         ClientOptions options,
+        byte[]? recovery,
         Deadline deadline)
     {
-        var endpoint = new Endpoint(stream.Stream, stream.IsTlsTerminated, config.Port ?? SqlConfig.DefaultPort, "Stream");
-        var established = await Login(async, endpoint, config, options, null, deadline).ConfigureAwait(false);
+        var endpoint = new Endpoint(stream, config.Port ?? SqlConfig.DefaultPort, "Stream");
+        var established = await Login(async, endpoint, config, options, recovery, deadline).ConfigureAwait(false);
         if (established.Result.Routing is { } routing)
         {
             await established.Transport.Close(async).ConfigureAwait(false);
@@ -110,7 +115,12 @@ internal static class Establish
     /// <summary>A connection to log in over.</summary>
     /// <param name="Port">Null for a named pipe.</param>
     /// <param name="Provider">What SqlClient calls it in its messages.</param>
-    private sealed record Endpoint(Stream Stream, bool IsTlsTerminated, int? Port, string Provider);
+    private sealed record Endpoint(ConnectedStream Connection, int? Port, string Provider)
+    {
+        public Stream Stream => Connection.Stream;
+
+        public bool IsTlsTerminated => Connection.IsTlsTerminated;
+    }
 
     private static async ValueTask<Endpoint> Open(bool async, SqlConfig config, ClientOptions options, Deadline deadline)
     {
@@ -148,10 +158,11 @@ internal static class Establish
                 // It has no synchronous form.
                 var connecting = connector.ConnectAsync(config.Host, port, deadline.Token);
                 var stream = async ? await connecting.ConfigureAwait(false) : connecting.AsTask().GetAwaiter().GetResult();
-                return new Endpoint(stream.Stream, stream.IsTlsTerminated, port, TcpProvider);
+                return new Endpoint(stream, port, TcpProvider);
             }
 
-            return new Endpoint(await OpenTcp(async, config, port, deadline).ConfigureAwait(false), false, port, TcpProvider);
+            var tcp = await OpenTcp(async, config, port, deadline).ConfigureAwait(false);
+            return new Endpoint(new ConnectedStream(tcp), port, TcpProvider);
         }
         catch (Exception e) when (e is not SqlException)
         {
@@ -360,7 +371,7 @@ internal static class Establish
                 pipe.Connect(limit);
             }
 
-            return new Endpoint(pipe, false, null, PipeProvider);
+            return new Endpoint(new ConnectedStream(pipe), null, PipeProvider);
         }
         catch (TimeoutException e)
         {
@@ -385,9 +396,11 @@ internal static class Establish
     {
         // What closes when the time is up. Closing twice does no harm.
         using var abort = deadline.Attach(endpoint.Stream);
-        var driver = new LoginDriver(endpoint, config, options, deadline);
+        LoginDriver? driver = null;
         try
         {
+            config = config with { Credentials = CredentialsFor(endpoint.Connection, config.Credentials) };
+            driver = new LoginDriver(endpoint, config, options, deadline);
             return await driver.Run(async, recovery).ConfigureAwait(false);
         }
         catch (Exception e)
@@ -408,8 +421,34 @@ internal static class Establish
         }
         finally
         {
-            driver.Dispose();
+            driver?.Dispose();
         }
+    }
+
+    /// <summary>What to log in with on this connection, whose connector may give an account and a KDC of its own.</summary>
+    private static SqlCredentials CredentialsFor(ConnectedStream connection, SqlCredentials own)
+    {
+        var credentials = own;
+        if (connection.Credential is { } account)
+        {
+            if (string.IsNullOrWhiteSpace(account.UserName))
+            {
+                throw new InvalidOperationException("the account of the connection has no user name");
+            }
+
+            credentials = own is SqlCredentials.Integrated windows
+                ? new SqlCredentials.Integrated(windows.Options with
+                {
+                    UserName = account.UserName,
+                    Password = account.Password,
+                    Domain = account.Domain.Length == 0 ? null : account.Domain,
+                })
+                : new SqlCredentials.Login(account.UserName, account.Password);
+        }
+
+        return connection.KdcUrl is { } kdc && credentials is SqlCredentials.Integrated integrated
+            ? new SqlCredentials.Integrated(integrated.Options with { KdcUrl = kdc.OriginalString })
+            : credentials;
     }
 
     /// <summary>CERT_E_UNTRUSTEDROOT, what SqlClient gives for a certificate that is refused.</summary>

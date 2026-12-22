@@ -1,0 +1,528 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
+using Devolutions.IronSql.Connector;
+using Devolutions.IronSql.Pdu;
+using Devolutions.IronSql.Proxy;
+using Devolutions.IronSql.Server;
+using Devolutions.IronSql.Tests.Server;
+using Xunit;
+using static Devolutions.IronSql.Tests.Proxy.ProxyFixture;
+
+namespace Devolutions.IronSql.Tests.Proxy;
+
+/// <summary>The terminating proxy between the client and the test server.</summary>
+public class TerminateTests
+{
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Injects_credentials_and_sees_everything(bool dials)
+    {
+        await using var server = new EchoServer();
+        var log = new ConcurrentQueue<string>();
+        using var proxy = new SqlProxy(new SqlProxyOptions
+        {
+            Upstream = UpstreamConfig(server.Address),
+            Certificate = TestTdsClient.Certificate,
+            Messages = new RelayOptions { FilterResponses = true },
+        });
+        await using var listener = new Listener(async (client, token) =>
+        {
+            using var authenticator = new LoginAuthenticator(Accounts);
+            if (dials)
+            {
+                await proxy.TerminateAsync(client, authenticator, new TestFilter(log), token);
+                return;
+            }
+
+            var upstream = await TcpStreamConnector.Instance.ConnectAsync("127.0.0.1", server.Address.Port, token);
+            await proxy.TerminateAsync(client, upstream, authenticator, new TestFilter(log), token);
+        });
+        foreach (var mode in new[] { EncryptionMode.Strict, EncryptionMode.On, EncryptionMode.Off, EncryptionMode.NotSupported })
+        {
+            var config = ClientConfig(listener.Address, mode) with { Database = "sales", ApplicationName = "report" };
+            await using var client = await ConnectAsync(config);
+
+            // The proxy's credentials, with the client's database and application.
+            var seen = server.TakeLogin();
+            Assert.Equal(EchoServer.UserName, seen.UserName);
+            Assert.Equal("sales", seen.Login.Database);
+            Assert.Equal("report", seen.Login.AppName);
+            Assert.Equal("sales", client.Database);
+
+            Assert.Equal("SELECT 'new'", await ScalarAsync(client, "SELECT 'old'"));
+            Assert.Equal(50001, await ErrorAsync(() => client.ExecuteAsync("DROP TABLE t")));
+            Assert.Equal("dbo.new_name", await CallAsync(client, new RpcCall("dbo.old_name")));
+        }
+
+        Assert.Contains("< Response", log);
+
+        // The proxy checks the client itself: no filter sees its password.
+        Assert.DoesNotContain("> Login", log);
+        foreach (var connection in listener.Connections)
+        {
+            await connection.WaitAsync(Limit);
+        }
+    }
+
+    /// <summary>The reset of a pooled connection, on a request that the filter denies, still happens.</summary>
+    [Fact]
+    public async Task Resets_the_session_after_a_denied_request()
+    {
+        await using var server = new EchoServer();
+        await using var proxy = Terminate(server.Address, new TestFilter(new()));
+        await using var client = await ConnectAsync(ClientConfig(proxy.Address));
+        Assert.Equal("0", await ScalarAsync(client, "RESETS"));
+        await client.Recycle(async: true);
+        Assert.Equal(50001, await ErrorAsync(() => client.ExecuteAsync("DROP TABLE t")));
+        Assert.Equal("1", await ScalarAsync(client, "RESETS"));
+        Assert.Equal("1", await ScalarAsync(client, "RESETS"));
+    }
+
+    /// <summary>
+    /// The client gets the features that the server acknowledged, not those that the proxy knows: with column encryption, it
+    /// would look for keys that the server does not send.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Acknowledges_the_features_of_the_server(bool supported)
+    {
+        await using var server = new EchoServer(new() { FeatureAcks = supported ? null : [] });
+        await using var proxy = Terminate(server.Address);
+        await using var client = await ConnectAsync(ClientConfig(proxy.Address) with
+        {
+            ColumnEncryption = new ColumnEncryption(),
+            Features = new SqlFeatures { DataClassification = true, Json = false },
+        });
+        var asked = server.TakeLogin().Login.Features.Select(feature => feature.Id).ToList();
+        Assert.Contains(FeatureId.ColumnEncryption, asked);
+        Assert.Contains(FeatureId.DataClassification, asked);
+        Assert.DoesNotContain(FeatureId.JsonSupport, asked);
+        foreach (var id in new[] { FeatureId.ColumnEncryption, FeatureId.DataClassification, FeatureId.Utf8Support })
+        {
+            Assert.Equal(supported ? 1 : 0, client.Info.FeatureVersion(id));
+        }
+
+        Assert.Equal("SELECT 1", await ScalarAsync(client, "SELECT 1"));
+    }
+
+    [Fact]
+    public async Task Rejects_unknown_clients_and_streams_responses()
+    {
+        await using var server = new EchoServer();
+        var log = new ConcurrentQueue<string>();
+        await using var proxy = Terminate(server.Address, new TestFilter(log));
+
+        // The credentials of the server mean nothing to the proxy.
+        Assert.Equal(18456, await ErrorAsync(() => ConnectAsync(UpstreamConfig(proxy.Address))));
+        Assert.False(server.HasLogins);
+
+        await using var client = await ConnectAsync(ClientConfig(proxy.Address));
+        var text = new string('x', 100_000);
+        Assert.Equal(text, await ScalarAsync(client, text));
+        Assert.DoesNotContain("< Response", log);
+    }
+
+    /// <summary>The proxy checks the certificate of the server, which decides nothing about the client's own check.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Checks_a_pinned_certificate_of_the_server(bool pinned)
+    {
+        await using var server = new EchoServer();
+        var hash = SHA256.HashData(pinned ? TestTdsClient.Certificate.RawData : [7]);
+        var failures = new ConcurrentQueue<Exception>();
+        await using var proxy = Terminate(new SqlProxyOptions
+        {
+            Upstream = UpstreamConfig(server.Address) with { TrustServerCertificate = false, ServerCertificateSha256 = hash },
+            Client = new ClientOptions { CertificateValidation = (_, _, _, _) => false },
+            OnUpstreamFailure = failures.Enqueue,
+        });
+        if (!pinned)
+        {
+            var error = await Assert.ThrowsAsync<SqlException>(() => ConnectAsync(ClientConfig(proxy.Address)));
+            Assert.Equal(18456, error.Number);
+            Assert.Equal("Login failed: the proxy could not reach the server.", error.Message);
+            Assert.IsType<SqlException>(Assert.Single(failures));
+            return;
+        }
+
+        await using var client = await ConnectAsync(ClientConfig(proxy.Address));
+        Assert.Equal("SELECT 1", await ScalarAsync(client, "SELECT 1"));
+    }
+
+    /// <summary>
+    /// The proxy checks the client's login as SQL Server would, alone or with NTLM, then logs in with the credentials of that
+    /// identity. One without credentials, a wrong password and an unknown user are refused.
+    /// </summary>
+    [Theory]
+    [InlineData(EncryptionMode.Strict)]
+    [InlineData(EncryptionMode.On)]
+    public async Task Maps_verified_clients_to_credentials(EncryptionMode mode)
+    {
+        await using var server = new EchoServer();
+        var identities = new ConcurrentQueue<ClientIdentity>();
+        await using var proxy = Terminate(
+            new SqlProxyOptions
+            {
+                Upstream = Config(server.Address, EncryptionMode.On, "nobody", ""),
+                CredentialsFor = (identity, _, _) =>
+                {
+                    identities.Enqueue(identity);
+                    return ValueTask.FromResult<SqlCredentials?>(identity.Name == "bob"
+                        ? null
+                        : new SqlCredentials.Login(EchoServer.UserName, EchoServer.Password));
+                },
+            },
+            accounts: new LoginAccounts
+            {
+                SqlLogins = [new NetworkCredential("carol", "Carol-Passw0rd")],
+                WindowsUsers =
+                [
+                    new NetworkCredential("alice", "Alice-Passw0rd", "EXAMPLE"),
+                    new NetworkCredential("bob", "Bob-Passw0rd", "EXAMPLE"),
+                ],
+                SecurityContextFactory = SspiSecurityContextFactory.Instance,
+            });
+
+        await AcceptedAsync(Config(proxy.Address, mode, "carol", "Carol-Passw0rd"), new(LoginMethod.SqlServer, "carol"));
+        foreach (var package in new[] { SspiPackage.Ntlm, SspiPackage.Negotiate })
+        {
+            await AcceptedAsync(
+                Windows(proxy.Address, mode, package, "alice", "Alice-Passw0rd"),
+                new(LoginMethod.Ntlm, "alice", "EXAMPLE"));
+        }
+
+        await RefusedAsync(Windows(proxy.Address, mode, SspiPackage.Ntlm, "bob", "Bob-Passw0rd"), 18456);
+        await RefusedAsync(Windows(proxy.Address, mode, SspiPackage.Ntlm, "alice", "wrong"), 18452);
+        await RefusedAsync(Windows(proxy.Address, mode, SspiPackage.Negotiate, "mallory", "x"), 18452);
+        await RefusedAsync(Config(proxy.Address, mode, "carol", "wrong"), 18456);
+
+        async Task AcceptedAsync(SqlConfig config, ClientIdentity expected)
+        {
+            identities.Clear();
+            await using var client = await ConnectAsync(config);
+            Assert.Equal("SELECT 1", await ScalarAsync(client, "SELECT 1"));
+            Assert.Equal(expected, Assert.Single(identities));
+            Assert.Equal(EchoServer.UserName, server.TakeLogin().UserName);
+        }
+
+        async Task RefusedAsync(SqlConfig config, int number)
+        {
+            Assert.Equal(number, await ErrorAsync(() => ConnectAsync(config)));
+            Assert.False(server.HasLogins);
+        }
+    }
+
+    /// <summary>
+    /// A login that is bound to a TLS channel must be bound to that of the proxy: one relayed from another channel is
+    /// refused.
+    /// </summary>
+    [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    public async Task Checks_channel_bindings(bool ownCertificate, bool binds, bool accepted)
+    {
+        await using var server = new EchoServer();
+        using var other = TestTdsClient.CreateCertificate();
+        await using var proxy = Terminate(
+            new SqlProxyOptions { Upstream = UpstreamConfig(server.Address) },
+            accounts: new LoginAccounts
+            {
+                WindowsUsers = [new NetworkCredential("alice", "Alice-Passw0rd", "EXAMPLE")],
+                SecurityContextFactory = SspiSecurityContextFactory.Instance,
+                ChannelCertificate = (ownCertificate ? TestTdsClient.Certificate : other).RawData,
+                RequireChannelBinding = true,
+            });
+        foreach (var mode in new[] { EncryptionMode.Strict, EncryptionMode.On })
+        {
+            foreach (var package in new[] { SspiPackage.Ntlm, SspiPackage.Negotiate })
+            {
+                var config = Windows(proxy.Address, mode, package, "alice", "Alice-Passw0rd", binds);
+                if (accepted)
+                {
+                    await using var client = await ConnectAsync(config);
+                    Assert.Equal("SELECT 1", await ScalarAsync(client, "SELECT 1"));
+                }
+                else
+                {
+                    Assert.Equal(18452, await ErrorAsync(() => ConnectAsync(config)));
+                }
+            }
+        }
+    }
+
+    /// <summary>Something else, such as a gateway, already runs TLS with the client: TDS 8.0 without TLS of the proxy.</summary>
+    [Fact]
+    public async Task Serves_a_client_whose_transport_is_tls()
+    {
+        await using var server = new EchoServer();
+        using var proxy = new SqlProxy(new SqlProxyOptions
+        {
+            Upstream = UpstreamConfig(server.Address),
+            Client = TrustAnyCertificate,
+            ClientTransportIsTls = true,
+        });
+        var (accepted, stream) = await StreamPair.CreateAsync();
+        using var authenticator = new LoginAuthenticator(Accounts);
+        var serving = proxy.TerminateAsync(accepted, authenticator);
+        var config = new SqlConfig
+        {
+            Host = "sql.example.com",
+            Encryption = EncryptionMode.Strict,
+            Credentials = new SqlCredentials.Login(ProxyUser, ProxyPassword),
+        };
+        await using (var client = await Client.ConnectAsync(new ConnectedStream(stream, IsTlsTerminated: true), config))
+        {
+            Assert.Equal(NegotiatedEncryption.Strict, client.Info.Encryption);
+            Assert.Equal("SELECT 1", await ScalarAsync(client, "SELECT 1"));
+        }
+
+        Assert.Equal(EchoServer.UserName, server.TakeLogin().UserName);
+        await serving.WaitAsync(Limit);
+    }
+
+    /// <summary>
+    /// The server drops its connections, as in a failover. The client's next request connects to the proxy again, which
+    /// passes on what the client says of its session, with the injected credentials.
+    /// </summary>
+    [Fact]
+    public async Task Lets_session_recovery_through()
+    {
+        await using var server = new EchoServer();
+        await using var proxy = Terminate(server.Address);
+        await using var client = await ConnectAsync(
+            ClientConfig(proxy.Address, EncryptionMode.NotSupported) with { ConnectRetryCount = 1 });
+        Assert.Equal("no", await ScalarAsync(client, "RECOVERED"));
+        server.Server.DropConnections();
+        await Task.WhenAny(proxy.Connections).WaitAsync(Limit);
+        Assert.Equal("yes", await ScalarAsync(client, "RECOVERED"));
+        Assert.Equal(1, client.Reconnections);
+        Assert.Equal(EchoServer.UserName, server.TakeLogin().UserName);
+    }
+
+    /// <summary>The proxy logs in with a token of the injected identity, which it keeps for the next client.</summary>
+    [Fact]
+    public async Task Logs_in_with_an_entra_token()
+    {
+        await using var server = new EchoServer();
+        var requests = new ConcurrentQueue<EntraTokenRequest>();
+        await using var proxy = Terminate(new SqlProxyOptions
+        {
+            Upstream = UpstreamConfig(server.Address) with
+            {
+                Credentials = new SqlCredentials.Entra(new EntraCredentials(
+                    EntraMethod.ServicePrincipal, $"app-{Guid.NewGuid():N}", "injected-secret")),
+            },
+            Client = new ClientOptions
+            {
+                TokenProvider = (request, _) =>
+                {
+                    requests.Enqueue(request);
+                    return ValueTask.FromResult(new EntraToken("eyJ.injected", DateTimeOffset.UtcNow.AddHours(1)));
+                },
+            },
+        });
+        for (var i = 0; i < 2; i++)
+        {
+            await using var client = await ConnectAsync(ClientConfig(proxy.Address));
+            var token = Assert.IsType<LoginCredentials.AccessToken>(server.TakeLogin().Request.Credentials);
+            Assert.Equal("eyJ.injected", token.Token);
+        }
+
+        Assert.Single(requests);
+    }
+
+    /// <summary>A token never goes to the server in clear text: without encryption, the login fails.</summary>
+    [Theory]
+    [InlineData(EncryptionMode.Off, true)]
+    [InlineData(EncryptionMode.NotSupported, false)]
+    public async Task A_token_is_not_sent_in_clear_text(EncryptionMode mode, bool accepted)
+    {
+        const string Marker = "secret-token-";
+        await using var server = new EchoServer();
+        using var sent = new MemoryStream();
+        await using var tap = Tap(server.Address, sent);
+        var token = string.Concat(Enumerable.Repeat(Marker, 400));
+        await using var proxy = Terminate(new SqlProxyOptions
+        {
+            Upstream = UpstreamConfig(tap.Address, mode) with { Credentials = new SqlCredentials.AccessToken(token) },
+        });
+        if (accepted)
+        {
+            await using var client = await ConnectAsync(ClientConfig(proxy.Address));
+        }
+        else
+        {
+            Assert.Equal(18456, await ErrorAsync(() => ConnectAsync(ClientConfig(proxy.Address))));
+        }
+
+        Assert.False(Holds(sent, Marker));
+    }
+
+    /// <summary>
+    /// Each side has the packet size that its own encryption allows, and messages of any size cross. The test server refuses
+    /// a TLS record that is not one packet.
+    /// </summary>
+    [Theory]
+    [InlineData(EncryptionMode.NotSupported, EncryptionMode.NotSupported, 32_767, 32_767)]
+    [InlineData(EncryptionMode.NotSupported, EncryptionMode.On, 32_767, 16_383)]
+    [InlineData(EncryptionMode.NotSupported, EncryptionMode.Strict, 32_767, 16_383)]
+    [InlineData(EncryptionMode.On, EncryptionMode.NotSupported, 16_383, 16_383)]
+    [InlineData(EncryptionMode.Strict, EncryptionMode.On, 16_383, 16_383)]
+    public async Task Sizes_packets_for_each_side(EncryptionMode near, EncryptionMode far, int nearSize, int farSize)
+    {
+        await using var server = new EchoServer();
+        foreach (var filtered in new[] { false, true })
+        {
+            await using var proxy = Terminate(new SqlProxyOptions
+            {
+                Upstream = UpstreamConfig(server.Address, far),
+                Messages = new RelayOptions { FilterResponses = filtered },
+            });
+            await using var client = await ConnectAsync(ClientConfig(proxy.Address, near) with { PacketSize = 32_767 });
+            Assert.Equal(nearSize, client.Info.PacketSize);
+            Assert.Equal((uint)farSize, server.TakeLogin().Login.PacketSize);
+            foreach (var length in new[] { 2_048, 8_180, 16_384, 50_000 })
+            {
+                var text = new string('x', length);
+                Assert.Equal(text, await ScalarAsync(client, text));
+            }
+        }
+    }
+
+    /// <summary>
+    /// With login-only encryption, the first packet of LOGIN7 is encrypted and the others are not ([MS-TDS] 3.2.5.3). To the
+    /// server, through a relay and through the terminating proxy.
+    /// </summary>
+    [Fact]
+    public async Task A_long_login_with_login_only_encryption()
+    {
+        await using var server = new EchoServer();
+        await using var relay = Relay(server.Address, new());
+        await using var proxy = Terminate(server.Address);
+        foreach (var (target, user, password) in new[]
+        {
+            (server.Address, EchoServer.UserName, EchoServer.Password),
+            (relay.Address, EchoServer.UserName, EchoServer.Password),
+            (proxy.Address, ProxyUser, ProxyPassword),
+        })
+        {
+            using var sent = new MemoryStream();
+            await using var tap = Tap(target, sent);
+            var config = Config(tap.Address, EncryptionMode.Off, user, password) with
+            {
+                ApplicationName = new string('a', 5_000) + "the end",
+            };
+            await using var client = await ConnectAsync(config);
+            Assert.Equal(NegotiatedEncryption.LoginOnly, client.Info.Encryption);
+            Assert.Equal("SELECT 1", await ScalarAsync(client, "SELECT 1"));
+            Assert.Equal(config.ApplicationName, server.TakeLogin().Login.AppName);
+            Assert.True(Holds(sent, "the end"));
+            Assert.False(Holds(sent, user));
+        }
+    }
+
+    /// <summary>
+    /// The client learns the language of the session that the server opened, or session recovery would restore another. Its
+    /// read-only intent reaches the server.
+    /// </summary>
+    [Fact]
+    public async Task Reports_the_language_and_passes_the_intent()
+    {
+        await using var server = new EchoServer(new() { DefaultLanguage = "Français" });
+        await using var proxy = Terminate(server.Address);
+        await using (var client = await ConnectAsync(ClientConfig(proxy.Address)))
+        {
+            Assert.Equal("Français", client.Info.Language);
+            Assert.Equal(LoginTypeFlags.None, server.TakeLogin().Login.TypeFlags & LoginTypeFlags.ReadOnlyIntent);
+        }
+
+        await using (var client = await ConnectAsync(ClientConfig(proxy.Address) with
+        {
+            Language = "Deutsch",
+            ApplicationIntent = ApplicationIntent.ReadOnly,
+        }))
+        {
+            Assert.Equal("Deutsch", client.Info.Language);
+            Assert.NotEqual(LoginTypeFlags.None, server.TakeLogin().Login.TypeFlags & LoginTypeFlags.ReadOnlyIntent);
+        }
+    }
+
+    /// <summary>
+    /// A message that the client abandoned reaches the server abandoned, and unseen by the filter: it must not run.
+    /// </summary>
+    [Fact]
+    public async Task An_abandoned_message_does_not_run()
+    {
+        await using var server = new EchoServer();
+        var log = new ConcurrentQueue<string>();
+        await using var proxy = Terminate(server.Address, new TestFilter(log));
+        using var tcp = new TcpClient { NoDelay = true };
+        await tcp.ConnectAsync(proxy.Address);
+        var config = ClientConfig(proxy.Address, EncryptionMode.NotSupported);
+        using var client = await TestTdsClient.ConnectAsync(tcp.GetStream(), config).WaitAsync(Limit);
+        var batch = new SqlBatch(new AllHeaders(), "SELECT 'abandoned'").Encode();
+        var message = new TdsMessage(PacketType.SqlBatch, batch).ToPackets(Packet.DefaultSize);
+        message[1] |= (byte)PacketStatus.Ignore;
+        await client.Current.WriteAsync(message);
+        var tokens = await client.ReadTokensAsync().WaitAsync(Limit);
+        Assert.DoesNotContain(tokens, token => token is RowToken);
+        Assert.DoesNotContain("> Batch", log);
+        Assert.Contains(await client.BatchAsync("SELECT 1").WaitAsync(Limit), token => token is RowToken);
+    }
+
+    /// <summary>An account that the connector gives for a connection replaces the proxy's own, and so does its KDC.</summary>
+    [Fact]
+    public async Task Uses_the_account_of_the_connection()
+    {
+        await using var server = new EchoServer();
+        using var proxy = new SqlProxy(new SqlProxyOptions
+        {
+            Upstream = Config(server.Address, EncryptionMode.On, "nobody", ""),
+            Client = TrustAnyCertificate with { StreamConnector = new AccountConnector() },
+            Certificate = TestTdsClient.Certificate,
+        });
+        await using var listener = new Listener(async (stream, token) =>
+        {
+            using var authenticator = new LoginAuthenticator(Accounts);
+            await proxy.TerminateAsync(stream, authenticator, null, token);
+        });
+        await using var client = await ConnectAsync(ClientConfig(listener.Address));
+        Assert.Equal(EchoServer.UserName, server.TakeLogin().UserName);
+    }
+
+    private static SqlConfig Windows(
+        IPEndPoint address,
+        EncryptionMode mode,
+        SspiPackage package,
+        string user,
+        string password,
+        bool binds = true) => ClientConfig(address, mode) with
+        {
+            Credentials = new SqlCredentials.Integrated(new SspiCredentials
+            {
+                Package = package,
+                Backend = SspiBackend.Portable,
+                UserName = user,
+                Domain = "EXAMPLE",
+                Password = password,
+                ChannelBinding = binds,
+            }),
+        };
+
+    private sealed class AccountConnector : IStreamConnector
+    {
+        public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken) =>
+            await TcpStreamConnector.Instance.ConnectAsync(host, port, cancellationToken) with
+            {
+                Credential = new NetworkCredential(EchoServer.UserName, EchoServer.Password),
+            };
+    }
+}

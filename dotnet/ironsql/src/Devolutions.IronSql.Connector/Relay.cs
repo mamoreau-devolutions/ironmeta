@@ -213,7 +213,8 @@ public sealed record RelayOptions
     public bool AllowOpaque { get; init; } = true;
 
     /// <summary>
-    /// Lets MARS be negotiated. Otherwise the relay turns it off in the server's PRELOGIN, so that messages stay visible.
+    /// Lets MARS be negotiated. Otherwise the relay turns it off in both PRELOGIN messages, so that messages stay visible and
+    /// the server does not expect SMP packets.
     /// </summary>
     public bool AllowMars { get; init; }
 
@@ -616,9 +617,10 @@ public sealed class Relay(IMessageFilter filter, RelayOptions? options = null)
         switch (_phase, direction)
         {
             case (Phase.PreLogin, Direction.ClientToServer) when message.Type == PacketType.PreLogin:
-                _clientEncryption = (TryDecodePreLogin(message)
-                    ?? throw new SqlProtocolException("the PRELOGIN of the client is malformed")).Encryption;
-                break;
+                var request = TryDecodePreLogin(message)
+                    ?? throw new SqlProtocolException("the PRELOGIN of the client is malformed");
+                _clientEncryption = request.Encryption;
+                return WithoutMars(message, request);
             case (Phase.PreLogin, Direction.ServerToClient) when _clientEncryption is { } client:
                 var preLogin = TryDecodePreLogin(message)
                     ?? throw new SqlProtocolException("the PRELOGIN of the server is malformed");
@@ -626,13 +628,7 @@ public sealed class Relay(IMessageFilter filter, RelayOptions? options = null)
 
                 // Sides that cannot agree end the connection themselves.
                 _phase = Encryption == NegotiatedEncryption.None ? Phase.Login : Phase.Handshake;
-                if (preLogin.Mars && !_options.AllowMars)
-                {
-                    preLogin.Mars = false;
-                    return message with { Payload = preLogin.Encode() };
-                }
-
-                break;
+                return WithoutMars(message, preLogin);
             case (Phase.Login, Direction.ClientToServer) when message.Type == PacketType.Login7:
                 if (MessageContent.OfRequest(message) is MessageContent.Login login)
                 {
@@ -646,6 +642,17 @@ public sealed class Relay(IMessageFilter filter, RelayOptions? options = null)
         }
 
         return message;
+    }
+
+    private TdsMessage WithoutMars(TdsMessage message, PreLogin preLogin)
+    {
+        if (!preLogin.Mars || _options.AllowMars)
+        {
+            return message;
+        }
+
+        preLogin.Mars = false;
+        return message with { Payload = preLogin.Encode() };
     }
 
     private void OnLoginResponse(TdsMessage message)

@@ -1,7 +1,9 @@
 <Solution>
   <Project Path="src/Devolutions.IronSql/Devolutions.IronSql.csproj" />
+  <Project Path="src/Devolutions.IronSql.Cli/Devolutions.IronSql.Cli.csproj" />
   <Project Path="src/Devolutions.IronSql.Connector/Devolutions.IronSql.Connector.csproj" />
   <Project Path="src/Devolutions.IronSql.Pdu/Devolutions.IronSql.Pdu.csproj" />
+  <Project Path="src/Devolutions.IronSql.Proxy/Devolutions.IronSql.Proxy.csproj" />
   <Project Path="src/Devolutions.IronSql.Server/Devolutions.IronSql.Server.csproj" />
   <Project Path="src/Devolutions.IronSql.Tests/Devolutions.IronSql.Tests.csproj" />
 </Solution>

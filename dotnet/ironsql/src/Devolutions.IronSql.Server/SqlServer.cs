@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Sockets;
-using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
@@ -56,7 +55,6 @@ public sealed record SqlServerOptions
 /// </summary>
 public sealed class SqlServer : IAsyncDisposable
 {
-    private const byte TlsHandshakeRecord = 0x16;
     private const ushort FirstSessionId = 51;
 
     /// <summary>
@@ -66,7 +64,7 @@ public sealed class SqlServer : IAsyncDisposable
 
     private readonly SqlServerOptions _options;
     private readonly SqlHandler _handler;
-    private readonly X509Certificate2? _certificate;
+    private readonly ServerCertificate? _certificate;
     private readonly CancellationTokenSource _stop = new();
     private readonly object _lock = new();
     private readonly HashSet<Task> _connections = [];
@@ -80,7 +78,7 @@ public sealed class SqlServer : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(handler);
         _handler = handler;
         _options = options ?? new SqlServerOptions();
-        _certificate = _options.Certificate is { } certificate ? WithUsableKey(certificate) : null;
+        _certificate = _options.Certificate is { } certificate ? new ServerCertificate(certificate) : null;
     }
 
     /// <summary>Where the server listens.</summary>
@@ -137,10 +135,10 @@ public sealed class SqlServer : IAsyncDisposable
             return;
         }
 
-        var strict = first == TlsHandshakeRecord;
+        var strict = first == ServerTransport.TlsHandshakeRecord;
         if (strict)
         {
-            await transport.AcceptTlsAsync(RequireCertificate(), inPreLogin: false, stop.Token).ConfigureAwait(false);
+            await transport.AcceptTlsAsync(_certificate, inPreLogin: false, stop.Token).ConfigureAwait(false);
         }
 
         var writer = new PacketWriter(transport);
@@ -204,10 +202,7 @@ public sealed class SqlServer : IAsyncDisposable
         }
 
         await Task.WhenAll(connections).ConfigureAwait(false);
-        if (_certificate != _options.Certificate)
-        {
-            _certificate?.Dispose();
-        }
+        _certificate?.Dispose();
     }
 
     /// <summary>
@@ -234,45 +229,6 @@ public sealed class SqlServer : IAsyncDisposable
         }
     }
 
-    // On Windows, TLS cannot use a key that exists only in memory, such as that of a new self-signed certificate: a
-    // copy imported from PKCS#12 has its key in a file until it is disposed of.
-    private static X509Certificate2 WithUsableKey(X509Certificate2 certificate)
-    {
-        if (!OperatingSystem.IsWindows() || !HasEphemeralKey(certificate))
-        {
-            return certificate;
-        }
-
-        var pkcs12 = certificate.Export(X509ContentType.Pkcs12);
-        try
-        {
-#if NET9_0_OR_GREATER
-            return X509CertificateLoader.LoadPkcs12(pkcs12, null);
-#else
-            return new X509Certificate2(pkcs12);
-#endif
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(pkcs12);
-        }
-
-        static bool HasEphemeralKey(X509Certificate2 certificate)
-        {
-            using AsymmetricAlgorithm? key =
-                (AsymmetricAlgorithm?)certificate.GetRSAPrivateKey() ?? certificate.GetECDsaPrivateKey();
-            return OperatingSystem.IsWindows() && key switch
-            {
-                RSACng rsa => rsa.Key.IsEphemeral,
-                ECDsaCng ecdsa => ecdsa.Key.IsEphemeral,
-                _ => false,
-            };
-        }
-    }
-
-    private X509Certificate2 RequireCertificate() =>
-        _certificate ?? throw new SqlProtocolException("the client asks for TLS, but the server has no certificate");
-
     /// <summary>Runs the connection sequence; null when the client is not to be served.</summary>
     private async ValueTask<LoginInfo?> LogInAsync(
         ServerTransport transport,
@@ -287,52 +243,16 @@ public sealed class SqlServer : IAsyncDisposable
             options = options with { Encryption = ServerEncryption.NotSupported };
         }
 
-        var acceptor = new ServerAcceptor(options, strict);
-        var step = acceptor.Step();
-        while (true)
-        {
-            switch (step)
-            {
-                case AcceptorStep.Receive:
-                    var message = await Framing.ReadMessageAsync(
-                        transport,
-                        ServerAcceptor.MaxLoginMessageLength,
-                        acceptor.TlsEndsAfterFirstPacket ? transport.DisableTls : null,
-                        cancellationToken).ConfigureAwait(false);
-                    if (message is null)
-                    {
-                        return null;
-                    }
-
-                    step = acceptor.Step(message.Type, message.Payload);
-                    CryptographicOperations.ZeroMemory(message.Payload);
-                    continue;
-                case AcceptorStep.Send send:
-                    await writer.WriteAsync(send.Type, send.Payload, isLast: true, cancellationToken)
-                        .ConfigureAwait(false);
-                    break;
-                case AcceptorStep.TlsHandshake:
-                    await transport.AcceptTlsAsync(RequireCertificate(), inPreLogin: true, cancellationToken)
-                        .ConfigureAwait(false);
-                    break;
-                case AcceptorStep.DisableTls:
-                    transport.DisableTls();
-                    break;
-                case AcceptorStep.Authenticate authenticate:
-                    acceptor.Decide(authenticator is null
-                        ? _handler.Login(authenticate.Request)
-                        : await authenticator.AuthenticateAsync(authenticate.Request, cancellationToken)
-                            .ConfigureAwait(false));
-                    break;
-                case AcceptorStep.Close:
-                    await transport.CloseAsync(cancellationToken).ConfigureAwait(false);
-                    return null;
-                case AcceptorStep.Accepted accepted:
-                    return accepted.Info;
-            }
-
-            step = acceptor.Step();
-        }
+        return await ServerLogin.RunAsync(
+            new ServerAcceptor(options, strict),
+            transport,
+            transport,
+            writer,
+            _certificate,
+            (request, token) => authenticator is null
+                ? ValueTask.FromResult(_handler.Login(request))
+                : authenticator.AuthenticateAsync(request, token),
+            cancellationToken).ConfigureAwait(false);
     }
 
     private async Task AcceptAsync(Socket listener)

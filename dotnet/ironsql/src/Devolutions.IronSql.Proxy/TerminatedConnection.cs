@@ -1,0 +1,458 @@
+using Devolutions.IronMeta.Core;
+using Devolutions.IronSql.Connector;
+using Devolutions.IronSql.Pdu;
+using Devolutions.IronSql.Server;
+
+namespace Devolutions.IronSql.Proxy;
+
+/// <summary>One client of a terminating proxy, and its connection to the server.</summary>
+internal sealed class TerminatedConnection : IAsyncDisposable
+{
+    private const int LoginFailed = 18456;
+
+    /// <summary>A side that does not read must not hold up the end.</summary>
+    private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
+
+    // Only a server has to refuse the records that SQL Server refuses.
+    private static readonly SqlServerOptions TransportOptions = new() { RequireOnePacketPerTlsRecord = false };
+
+    private readonly SqlProxyOptions _options;
+    private readonly ServerCertificate? _certificate;
+    private readonly Stream _client;
+    private readonly ConnectedStream? _given;
+    private readonly ILoginAuthenticator _authenticator;
+    private readonly IMessageFilter _filter;
+    private readonly CancellationToken _caller;
+    private readonly CancellationTokenSource _stop;
+    private readonly CancellationTokenRegistration _stopping;
+    private readonly ServerTransport _transport;
+    private readonly ReadAhead _fromClient;
+    private readonly PacketWriter _toClient;
+    private readonly SemaphoreSlim _responding = new(1);
+    private readonly object _filtering = new();
+    private Established? _server;
+    private bool _clientLeft;
+
+    public TerminatedConnection(
+        SqlProxyOptions options,
+        ServerCertificate? certificate,
+        Stream client,
+        ConnectedStream? given,
+        ILoginAuthenticator authenticator,
+        IMessageFilter filter,
+        CancellationToken cancellationToken)
+    {
+        _options = options;
+        _certificate = certificate;
+        _client = client;
+        _given = given;
+        _authenticator = authenticator;
+        _filter = filter;
+        _caller = cancellationToken;
+        _stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _transport = new ServerTransport(client, TransportOptions);
+        _fromClient = new ReadAhead(_transport, _stop.Token);
+        _toClient = new PacketWriter(_transport);
+
+        // Some streams do not look at the token.
+        _stopping = _stop.Token.UnsafeRegister(static self => ((TerminatedConnection)self!).Abort(), this);
+    }
+
+    public async Task RunAsync()
+    {
+        try
+        {
+            if (await LogInAsync().ConfigureAwait(false) is { } info)
+            {
+                _toClient.PacketSize = info.PacketSize;
+                await RelayAsync(_server!).ConfigureAwait(false);
+            }
+        }
+        catch (Exception e) when (_caller.IsCancellationRequested && e is not OperationCanceledException)
+        {
+            throw new OperationCanceledException("the proxy was stopped", e, _caller);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _stopping.DisposeAsync().ConfigureAwait(false);
+        await _stop.CancelAsync().ConfigureAwait(false);
+        Abort();
+        _transport.Dispose();
+        _stop.Dispose();
+    }
+
+    private void Abort()
+    {
+        _client.Dispose();
+        _given?.Stream.Dispose();
+        _server?.Transport.Abort();
+    }
+
+    /// <summary>Logs the client in; null when it left, or was refused.</summary>
+    private async ValueTask<LoginInfo?> LogInAsync()
+    {
+        using var deadline = new Deadline(_options.LoginTimeout, _stop.Token);
+        await using var expiring = deadline.Attach(_client).ConfigureAwait(false);
+        try
+        {
+            if (await _transport.PeekAsync(deadline.Token).ConfigureAwait(false) is not { } first)
+            {
+                return null;
+            }
+
+            var strict = first == ServerTransport.TlsHandshakeRecord;
+            if (strict)
+            {
+                await _transport.AcceptTlsAsync(_certificate, inPreLogin: false, deadline.Token).ConfigureAwait(false);
+            }
+
+            // Session recovery is offered once the server acknowledged it: see Adopt.
+            var acceptor = new ServerAcceptor(
+                _options.Acceptor with
+                {
+                    Encryption = _certificate is null ? ServerEncryption.NotSupported : _options.Acceptor.Encryption,
+                    SessionRecovery = false,
+                    Mars = false,
+                    FedAuthRequired = false,
+                },
+                strict || _options.ClientTransportIsTls);
+            return await ServerLogin.RunAsync(
+                acceptor,
+                _transport,
+                _fromClient,
+                _toClient,
+                _certificate,
+                (request, token) => DecideAsync(acceptor, request, deadline, token),
+                deadline.Token).ConfigureAwait(false);
+        }
+        catch (Exception) when (_clientLeft)
+        {
+            return null;
+        }
+        catch (Exception e) when (deadline.IsExpired)
+        {
+            throw new TimeoutException("the client did not log in in time", e);
+        }
+    }
+
+    private async ValueTask<LoginDecision> DecideAsync(
+        ServerAcceptor acceptor,
+        LoginRequest request,
+        Deadline deadline,
+        CancellationToken cancellationToken)
+    {
+        var decision = await _authenticator.AuthenticateAsync(request, cancellationToken).ConfigureAwait(false);
+        if (decision is LoginDecision.Route)
+        {
+            throw new InvalidOperationException("a terminating proxy does not redirect clients");
+        }
+
+        if (decision is not LoginDecision.Accept)
+        {
+            return decision;
+        }
+
+        var config = ConfigFor(_options.Upstream, request.Login);
+        if (_options.CredentialsFor is { } credentialsFor)
+        {
+            var credentials = _authenticator.Identity is { } identity
+                ? await credentialsFor(identity, request, cancellationToken).ConfigureAwait(false)
+                : null;
+            if (credentials is null)
+            {
+                return Refuse("Login failed: no server credentials for this client.");
+            }
+
+            config = config with { Credentials = credentials };
+        }
+
+        var recovery = _options.Acceptor.SessionRecovery
+            ? request.Login.Features.Find(feature => feature.Id == FeatureId.SessionRecovery)?.Data
+            : null;
+        deadline.Pause();
+        try
+        {
+            _server = await ConnectAsync(config, recovery).ConfigureAwait(false);
+        }
+        catch (Exception e) when (!_clientLeft && !_stop.IsCancellationRequested)
+        {
+            _options.OnUpstreamFailure?.Invoke(e);
+            return Refuse(e is SqlException { IsConnectionError: false, InnerException: null } answer
+                ? answer.Errors[0].Message
+                : "Login failed: the proxy could not reach the server.");
+        }
+        finally
+        {
+            deadline.Resume();
+        }
+
+        acceptor.Options = Adopt(acceptor.Options, _server.Result, _options.Acceptor.SessionRecovery);
+        return decision;
+    }
+
+    /// <summary>Logs in to the server, unless the client leaves first: nobody would wait for the login then.</summary>
+    private async Task<Established> ConnectAsync(SqlConfig config, byte[]? recovery)
+    {
+        using var abandon = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        using var deadline = new Deadline(config.ConnectTimeout, abandon.Token);
+        using var connected = new CancellationTokenSource();
+        var connecting = (_given is { } stream
+            ? Establish.Over(async: true, stream, config, _options.Client, recovery, deadline)
+            : Establish.Connect(async: true, config, _options.Client, recovery, deadline)).AsTask();
+        var leaving = _fromClient.WaitForEndAsync(connected.Token);
+        if (await Task.WhenAny(connecting, leaving).ConfigureAwait(false) == leaving)
+        {
+            _clientLeft = true;
+            await abandon.CancelAsync().ConfigureAwait(false);
+            try
+            {
+                (await connecting.ConfigureAwait(false)).Transport.Abort();
+            }
+            catch (Exception e) when (e is SqlException or OperationCanceledException)
+            {
+                // It was abandoned.
+            }
+
+            throw new EndOfStreamException("the client left during its login", leaving.Exception);
+        }
+
+        // What was read stays, and an error comes back with the next read.
+        await connected.CancelAsync().ConfigureAwait(false);
+        await leaving.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        return await connecting.ConfigureAwait(false);
+    }
+
+    private LoginDecision.Reject Refuse(string message) =>
+        new(new ServerMessage(LoginFailed, 1, 14, message, _options.Acceptor.ServerName, Line: 1));
+
+    /// <summary>The login to the server: with what the client chose for its session.</summary>
+    private static SqlConfig ConfigFor(SqlConfig config, Login7 login)
+    {
+        return config with
+        {
+            Database = login.Database.Length > 0 ? login.Database : config.Database,
+            Language = login.Language.Length > 0 ? login.Language : config.Language,
+            ApplicationName = login.AppName.Length > 0 ? login.AppName : config.ApplicationName,
+
+            // The connector lowers it to what the encryption of this side allows.
+            PacketSize = login.PacketSize >= Packet.MinSize
+                ? (int)Math.Min(login.PacketSize, Packet.MaxSize)
+                : config.PacketSize,
+
+            // An availability group sends the session to a readable secondary.
+            ApplicationIntent = (login.TypeFlags & LoginTypeFlags.ReadOnlyIntent) != 0
+                ? ApplicationIntent.ReadOnly
+                : config.ApplicationIntent,
+            Mars = false,
+
+            // Features change what the server sends: ask for those of the client only, and tell it which ones it got.
+            Features = config.Features with
+            {
+                Utf8 = config.Features.Utf8 && Asks(FeatureId.Utf8Support) is not null,
+                Json = config.Features.Json && Asks(FeatureId.JsonSupport) is not null,
+                Vector = config.Features.Vector && Asks(FeatureId.VectorSupport) is not null,
+
+                // The login asks for version 2, whose tokens a client of version 1 does not know.
+                DataClassification = Asks(FeatureId.DataClassification) is [>= 2, ..],
+
+                // The client's own request goes through.
+                SessionRecovery = false,
+            },
+            ConnectRetryCount = 0,
+
+            // The client has the keys, and decrypts.
+            ColumnEncryption = Asks(FeatureId.ColumnEncryption) is null ? null : new ColumnEncryption(),
+        };
+
+        byte[]? Asks(byte id) => login.Features.Find(feature => feature.Id == id)?.Data;
+    }
+
+    /// <summary>
+    /// Gives the client the session that the server opened. Each side has its own packet size, since encryption limits it and
+    /// messages are cut again on their way.
+    /// </summary>
+    private static AcceptorOptions Adopt(AcceptorOptions options, ConnectionResult server, bool sessionRecovery)
+    {
+        options = options with
+        {
+            FeatureAcks = server.Features,
+            DefaultDatabase = server.Database ?? options.DefaultDatabase,
+            DefaultLanguage = server.Language ?? options.DefaultLanguage,
+            Collation = server.Collation ?? options.Collation,
+        };
+        if (sessionRecovery && server.Feature(FeatureId.SessionRecovery) is { } states)
+        {
+            try
+            {
+                return options with
+                {
+                    SessionRecovery = true,
+                    InitialSessionState = SessionStateEntry.DecodeSet(states),
+                };
+            }
+            catch (WireFormatException)
+            {
+                // The session cannot be recovered, but it works.
+            }
+        }
+
+        return options;
+    }
+
+    private async Task RelayAsync(Established server)
+    {
+        var channel = new PacketChannel(server.Transport, server.Result.PacketSize);
+        var requests = SendRequestsAsync(channel);
+        var responses = SendResponsesAsync(channel);
+        var ended = await Task.WhenAny(requests, responses).ConfigureAwait(false);
+        try
+        {
+            await ended.ConfigureAwait(false);
+            if (_responding.Wait(0, CancellationToken.None))
+            {
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                limit.CancelAfter(CloseTimeout);
+                try
+                {
+                    await _transport.CloseAsync(limit.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!_stop.IsCancellationRequested)
+                {
+                    // The client does not read.
+                }
+            }
+        }
+        finally
+        {
+            Abort();
+            await Task.WhenAll(requests, responses).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    /// <summary>Sends the client's requests to the server, until the client leaves or the filter disconnects it.</summary>
+    private async Task SendRequestsAsync(PacketChannel server)
+    {
+        var pendingReset = new PendingReset();
+        var maxLength = _options.Messages.MaxMessageLength;
+        while (await Framing.ReadMessageAsync(_fromClient, maxLength, null, _stop.Token).ConfigureAwait(false) is { } incoming)
+        {
+            if (incoming.IsIgnored)
+            {
+                // The client abandoned it ([MS-TDS] 2.2.1.6): so does the proxy, whatever it held, for it must not run.
+                await server.Send(async: true, incoming.Type, default, PacketStatus.Ignore).ConfigureAwait(false);
+                continue;
+            }
+
+            var message = new TdsMessage(incoming.Type, incoming.Payload, incoming.Status & ~PacketStatus.EndOfMessage);
+            var content = MessageContent.OfRequest(message);
+            switch (Filter(Direction.ClientToServer, message, content))
+            {
+                case Verdict.Forward:
+                    await SendAsync(message).ConfigureAwait(false);
+                    break;
+                case Verdict.Rewrite rewrite:
+                    await SendAsync(rewrite.Message).ConfigureAwait(false);
+                    break;
+                case Verdict.Deny deny:
+                    pendingReset.Withheld(message);
+                    if (content is not MessageContent.Attention)
+                    {
+                        await RespondAsync(TdsMessage.ErrorResponse(deny.Error)).ConfigureAwait(false);
+                    }
+
+                    break;
+                case Verdict.Drop:
+                    pendingReset.Withheld(message);
+                    break;
+                case Verdict.Disconnect:
+                    return;
+            }
+        }
+
+        ValueTask SendAsync(TdsMessage message) => server.Send(
+            async: true,
+            message.Type,
+            message.Payload,
+            pendingReset.Apply(message.Type, message.Status & ~PacketStatus.EndOfMessage));
+    }
+
+    /// <summary>
+    /// Sends the server's responses to the client: packet by packet, or whole when they are filtered. Ends when the filter
+    /// disconnects the client.
+    /// </summary>
+    private async Task SendResponsesAsync(PacketChannel server)
+    {
+        var received = new ByteQueue();
+        while (true)
+        {
+            var header = await server.ReadPacket(async: true, received).ConfigureAwait(false);
+            if (!_options.Messages.FilterResponses)
+            {
+                await StreamAsync(header).ConfigureAwait(false);
+                continue;
+            }
+
+            if (received.Length > _options.Messages.MaxMessageLength)
+            {
+                throw new SqlProtocolException(
+                    $"a response is larger than {_options.Messages.MaxMessageLength} bytes, the most the filter gets");
+            }
+
+            if (!header.IsEndOfMessage)
+            {
+                continue;
+            }
+
+            var message = new TdsMessage(header.Type, received.Take(received.Length));
+            switch (Filter(Direction.ServerToClient, message, new MessageContent.Response()))
+            {
+                case Verdict.Forward:
+                    await RespondAsync(message).ConfigureAwait(false);
+                    break;
+                case Verdict.Rewrite rewrite:
+                    await RespondAsync(rewrite.Message).ConfigureAwait(false);
+                    break;
+                case Verdict.Deny deny:
+                    await RespondAsync(TdsMessage.ErrorResponse(deny.Error)).ConfigureAwait(false);
+                    break;
+                case Verdict.Disconnect:
+                    return;
+            }
+        }
+
+        async ValueTask StreamAsync(PacketHeader first)
+        {
+            // Nothing goes among the packets of a response.
+            await _responding.WaitAsync(_stop.Token).ConfigureAwait(false);
+            for (var header = first; ; header = await server.ReadPacket(async: true, received).ConfigureAwait(false))
+            {
+                await _toClient
+                    .WriteAsync(header.Type, received.Take(received.Length), header.IsEndOfMessage, _stop.Token)
+                    .ConfigureAwait(false);
+                if (header.IsEndOfMessage)
+                {
+                    break;
+                }
+            }
+
+            _responding.Release();
+        }
+    }
+
+    private Verdict Filter(Direction direction, TdsMessage message, MessageContent content)
+    {
+        lock (_filtering)
+        {
+            return _filter.Filter(direction, message, content);
+        }
+    }
+
+    private async ValueTask RespondAsync(TdsMessage message)
+    {
+        await _responding.WaitAsync(_stop.Token).ConfigureAwait(false);
+        await _toClient.WriteAsync(message.Type, message.Payload, isLast: true, _stop.Token).ConfigureAwait(false);
+        _responding.Release();
+    }
+}

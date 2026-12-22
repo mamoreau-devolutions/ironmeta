@@ -117,7 +117,7 @@ public sealed class Client : IAsyncDisposable, IDisposable
         options ??= new();
         config = config with { ConnectRetryCount = 0 };
         using var deadline = new Deadline(config.ConnectTimeout, cancellationToken);
-        var established = await Establish.Over(async: true, stream, config, options, deadline).ConfigureAwait(false);
+        var established = await Establish.Over(async: true, stream, config, options, null, deadline).ConfigureAwait(false);
         return new Client(config, options, established, new SharedState());
     }
 

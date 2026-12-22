@@ -10,9 +10,9 @@ The C# implementation of [ironsql](../../ironsql/README.md): TDS 7.x and 8.0, th
 | `Devolutions.IronSql.Connector` | `ironsql-connector` | done: configuration, login, MARS sessions, session recovery, bulk plans, Always Encrypted, relaying and statement policy; no I/O |
 | `Devolutions.IronSql` | `ironsql-tls`, `ironsql-async`, `ironsql-tokio`, `ironsql` | done: the client, its pool, and SqlClient's ADO.NET classes |
 | `Devolutions.IronSql.Server` | `ironsql-server` | done: a server for tests, with TLS, MARS, NTLM and bulk inserts |
+| `Devolutions.IronSql.Proxy` | `ironsql-proxy` | done: relaying with filters, and terminating with credential injection |
+| `Devolutions.IronSql.Cli` | `ironsql-cli` | done: `ironsql <connection string> [-q <query>]` |
 | `Devolutions.IronSql.Tests` | the tests of every crate | follows |
-
-Not started: the proxy and the command-line tool.
 
 ```sh
 dotnet test ironsql/Devolutions.IronSql.slnx --artifacts-path ../target/dotnet/ironsql
@@ -21,6 +21,13 @@ dotnet test ironsql/Devolutions.IronSql.slnx --artifacts-path ../target/dotnet/i
 The tests read the streams the Rust test suite recorded from SQL Server (`ironsql/fuzz/corpus`). Those against a real server
 run when `IRONSQL_LAB_SERVER` (its full name), `RDP_USERNAME` (`DOMAIN\user`) and `RDP_PASSWORD` are set. They only make
 temporary tables.
+
+Those that set this implementation against the Rust one run when variables name its programs:
+
+| Variable | Program |
+| --- | --- |
+| `IRONSQL_TEST_RUST_SERVER` | `cargo build -p ironsql-proxy --example tds_test_server`: a server, and a proxy in front of it |
+| `IRONSQL_TEST_RUST_CLI` | `cargo build -p ironsql-cli` |
 
 ## Connecting
 
@@ -59,6 +66,33 @@ which walks the lengths of a row without decoding it and says how much data to w
 `ClientConnector` does no I/O and calls no security library: each `ConnectorStep` tells its driver what to do, and
 `Authenticate` and `AcquireToken` are steps like the others. So the connector needs nothing but
 `Devolutions.IronMeta.Core`, and any library, or a proxy, can authenticate.
+
+## Proxies
+
+`SqlProxy` serves connections that the application accepted:
+
+- `RelayAsync` passes the client's own login on. Its filter sees what the encryption leaves visible: see
+  [the Rust proxy](../../ironsql/crates/ironsql-proxy/README.md) for what that is.
+- `TerminateAsync` is the server of the client, with its own certificate, and a client of the real server, with its own
+  credentials. The client never has them, and the filter sees every request, whatever the encryption.
+
+```csharp
+using var proxy = new SqlProxy(new SqlProxyOptions
+{
+    Upstream = SqlConfig.FromConnectionString("Server=db.example.com;User Id=app;Password=...;Encrypt=Strict"),
+    Certificate = certificate,
+});
+using var authenticator = new LoginAuthenticator(new LoginAccounts
+{
+    SqlLogins = [new NetworkCredential("proxy-user", "...")],
+});
+await proxy.TerminateAsync(accepted, authenticator, new StatementFilter(statement => null), cancellationToken);
+```
+
+`SqlProxyOptions.CredentialsFor` chooses the credentials from who the client proved to be. `LoginTimeout` bounds what the
+client does until it is logged in, and `Upstream.ConnectTimeout` the login to the server. A client that fails to log in, or
+whose server cannot be reached, gets a login error that says no more; `OnUpstreamFailure` has the details. Windows clients
+log in to the proxy with NTLM only.
 
 ## Differences from Rust
 

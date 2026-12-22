@@ -32,6 +32,13 @@ internal static class Framing
         var payload = new ByteQueue();
         while (true)
         {
+            var ignored = (header.Status & PacketStatus.Ignore) != 0;
+            if (ignored && !header.IsEndOfMessage)
+            {
+                // [MS-TDS] 2.2.3.1.2: the end must be marked too.
+                throw new SqlProtocolException("IGNORE on a packet that does not end its message");
+            }
+
             var length = header.PayloadLength;
             if (payload.Length + (long)length > maxLength)
             {
@@ -45,7 +52,6 @@ internal static class Framing
             afterFirstPacket = null;
             if (header.IsEndOfMessage)
             {
-                var ignored = (header.Status & PacketStatus.Ignore) != 0;
                 return new IncomingMessage(first.Type, first.Status, payload.Take(payload.Length), ignored);
             }
 

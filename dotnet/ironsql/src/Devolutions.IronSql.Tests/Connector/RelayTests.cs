@@ -117,8 +117,11 @@ public class RelayTests
     public void ClearsMarsAndFollowsTls()
     {
         var relay = new Relay(new ForwardAll());
-        relay.FromClient(Hello(PacketType.PreLogin, PreLoginEncryption.On, mars: true));
-        var output = Assert.Single(relay.FromServer(Hello(PacketType.TabularResult, PreLoginEncryption.Off, mars: true)));
+
+        // Asked for, the server would expect SMP packets.
+        var output = Assert.Single(relay.FromClient(Hello(PacketType.PreLogin, PreLoginEncryption.On, mars: true)));
+        Assert.False(PreLogin.Decode(output.Data.AsSpan(8)).Mars);
+        output = Assert.Single(relay.FromServer(Hello(PacketType.TabularResult, PreLoginEncryption.Off, mars: true)));
         Assert.Equal(RelayAction.ToClient, output.Action);
         Assert.False(PreLogin.Decode(output.Data.AsSpan(8)).Mars);
         Assert.Equal(NegotiatedEncryption.Full, relay.Encryption);

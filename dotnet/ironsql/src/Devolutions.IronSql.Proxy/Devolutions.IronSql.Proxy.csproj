@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>A TDS (SQL Server) proxy that filters messages, and can log in to the server with credentials of its own.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronSql\Devolutions.IronSql.csproj" />
+    <ProjectReference Include="..\Devolutions.IronSql.Connector\Devolutions.IronSql.Connector.csproj" />
+    <ProjectReference Include="..\Devolutions.IronSql.Pdu\Devolutions.IronSql.Pdu.csproj" />
+    <ProjectReference Include="..\Devolutions.IronSql.Server\Devolutions.IronSql.Server.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSql.Tests" />
+  </ItemGroup>
+
+</Project>

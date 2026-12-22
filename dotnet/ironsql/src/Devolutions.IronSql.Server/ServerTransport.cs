@@ -28,6 +28,9 @@ internal interface IPacketStream
 /// </remarks>
 internal sealed class ServerTransport(Stream stream, SqlServerOptions options) : IPacketStream, IDisposable
 {
+    /// <summary>The first byte of TLS, which TDS 8.0 starts with.</summary>
+    public const byte TlsHandshakeRecord = 0x16;
+
     private const int MaxRecordLength = 16 * 1024;
 
     private readonly PreLoginStream _raw = new(stream);
@@ -38,8 +41,9 @@ internal sealed class ServerTransport(Stream stream, SqlServerOptions options) :
 
     public ValueTask<byte?> PeekAsync(CancellationToken cancellationToken) => _raw.PeekAsync(cancellationToken);
 
+    /// <param name="certificate">Null when the server has none: it refuses the client.</param>
     public async ValueTask AcceptTlsAsync(
-        X509Certificate2 certificate,
+        ServerCertificate? certificate,
         bool inPreLogin,
         CancellationToken cancellationToken)
     {
@@ -48,11 +52,16 @@ internal sealed class ServerTransport(Stream stream, SqlServerOptions options) :
             throw new InvalidOperationException("TLS is already in use");
         }
 
+        if (certificate is null)
+        {
+            throw new SqlProtocolException("the client asks for TLS, but the server has no certificate");
+        }
+
         _raw.StartTls(inPreLogin);
         _tls = new SslStream(_raw, leaveInnerStreamOpen: true);
         var authentication = new SslServerAuthenticationOptions
         {
-            ServerCertificate = certificate,
+            ServerCertificateContext = certificate.Context,
 
             // Clients do not use TLS 1.3 in PRELOGIN packets.
             EnabledSslProtocols = inPreLogin ? SslProtocols.Tls12 : SslProtocols.Tls12 | SslProtocols.Tls13,
