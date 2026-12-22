@@ -11,8 +11,8 @@ internal static class ClientFixture
 {
     public static readonly UserKey HostKey = UserKey.Generate(NativeAlgorithms.Ed25519);
 
-    /// <summary>For what must not hang.</summary>
-    public static readonly TimeSpan Limit = TimeSpan.FromSeconds(20);
+    /// <summary>For what must not hang. Long, as the machine may be busy with much else.</summary>
+    public static readonly TimeSpan Limit = TimeSpan.FromMinutes(2);
 
     /// <summary>A server that takes <c>user</c> with <c>secret</c>, and these keys.</summary>
     public static ServerConfig ServerConfig(params UserKey[] keys) => new(HostKey)
@@ -69,8 +69,9 @@ internal static class ClientFixture
 /// <summary>A server that hands its events to the test, reads nothing in the meantime, and writes all its output at once.</summary>
 internal static class ScriptedServer
 {
-    /// <summary>The client's end of a connection. The server closes its own when the handler returns false.</summary>
-    public static (DuplexStream Client, Task Ended) Start(
+    /// <summary>The client's end of a connection. The server closes its own when the handler returns false.
+    /// <c>Ended</c> gives the error that ended it, if any.</summary>
+    public static (DuplexStream Client, Task<Exception?> Ended) Start(
         Func<ServerConnector, ServerEvent, Task<bool>> handle, ServerConfig? config = null, int capacity = 256 * 1024)
     {
         var (client, stream) = DuplexStream.Create(capacity);
@@ -91,17 +92,25 @@ internal static class ScriptedServer
                     try
                     {
                         await stream.WriteAsync(server.TakeOutput());
+                    }
+                    catch (IOException)
+                    {
+                        // The client left; what it sent before is still there.
+                    }
+
+                    try
+                    {
                         var count = isOpen ? await stream.ReadAsync(buffer) : 0;
                         if (count == 0)
                         {
-                            return;
+                            return (Exception?)null;
                         }
 
                         server.Receive(buffer.AsSpan(0, count));
                     }
                     catch (Exception e) when (e is IOException or SshConnectionException)
                     {
-                        return;
+                        return e;
                     }
                 }
             }

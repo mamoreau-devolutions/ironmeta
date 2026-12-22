@@ -92,7 +92,7 @@ async fn the_handle_of_an_open_given_up_is_closed() {
         .await;
     }
     assert!(matches!(requests.recv().await, Some(Request::Open { .. })));
-    let next = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+    let next = tokio::time::timeout(Duration::from_secs(60), requests.recv())
         .await
         .expect("nothing closes the handle");
     assert_eq!(
@@ -108,7 +108,7 @@ async fn the_handle_of_an_open_given_up_is_closed() {
 #[tokio::test]
 async fn requests_leave_a_buffered_stream() {
     let (stream, _requests) = spawn(|_| status(StatusCode::OK));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         let client = SftpClient::start_on(BufStream::new(stream)).await.expect("start");
         client.remove("/f").await.expect("remove");
     })

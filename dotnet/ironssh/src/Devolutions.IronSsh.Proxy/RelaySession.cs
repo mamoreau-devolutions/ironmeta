@@ -242,7 +242,9 @@ internal sealed class RelaySession(
         {
             // Rounded up, as the delay itself is not: a wait of less than a millisecond would spin.
             var wait = interval - Stopwatch.GetElapsedTime(_lastActivity) + TimeSpan.FromMilliseconds(1);
-            _keepaliveTimer = Task.Delay(wait > TimeSpan.Zero ? wait : TimeSpan.FromMilliseconds(1), _ending.Token);
+            // In steps, as it takes no more than some weeks.
+            wait = TimeSpan.FromTicks(Math.Clamp(wait.Ticks, TimeSpan.TicksPerMillisecond, TimeSpan.TicksPerDay));
+            _keepaliveTimer = Task.Delay(wait, _ending.Token);
         }
 
         return _keepaliveTimer;

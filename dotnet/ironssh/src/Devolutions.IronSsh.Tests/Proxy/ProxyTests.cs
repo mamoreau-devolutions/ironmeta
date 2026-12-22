@@ -357,7 +357,7 @@ public class ProxyTests
                 Interlocked.Add(ref accepted, 64 * 1024);
             }
         });
-        for (var before = -1; before != Volatile.Read(ref accepted);)
+        for (var before = -1; before < 1 << 20 || before != Volatile.Read(ref accepted);)
         {
             before = Volatile.Read(ref accepted);
             await Task.Delay(500);
@@ -551,9 +551,9 @@ public class ProxyTests
         }
 
         // It does not count once the client is logged in.
-        proxy = new ProxyFixture { GraceTime = TimeSpan.FromSeconds(2) };
+        proxy = new ProxyFixture { GraceTime = TimeSpan.FromSeconds(5) };
         await using var client = await proxy.ConnectAsync();
-        await Task.Delay(2500);
+        await Task.Delay(5500);
         Assert.Equal(("later\n", 0u), await client.RunAsync("echo later"));
     }
 
@@ -571,12 +571,12 @@ public class ProxyTests
                 new CutStream(ClientFixture.Serve(), () => Volatile.Read(ref isCut)),
                 ClientFixture.Options().Config with
                 {
-                    KeepaliveInterval = TimeSpan.FromMilliseconds(200),
-                    KeepaliveCountMax = 3,
+                    KeepaliveInterval = TimeSpan.FromMilliseconds(20),
+                    KeepaliveCountMax = 50,
                 }),
         };
         await using var client = await proxy.ConnectAsync();
-        await Task.Delay(1500);
+        await Task.Delay(2500);
         Assert.Equal(("alive\n", 0u), await client.RunAsync("echo alive"));
         Volatile.Write(ref isCut, true);
         await Assert.ThrowsAsync<SshException>(() => client.RunAsync("echo never"));
@@ -621,7 +621,7 @@ public class ProxyTests
         var login = SshClient.ConnectAsync(stream, ProxyFixture.Alice());
         await Task.Delay(300);
         await source.CancelAsync();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => serving.WaitAsync(TimeSpan.FromSeconds(3)));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => serving.WaitAsync(ClientFixture.Limit));
         await FailsAsync(SshError.Disconnected, () => login);
     }
 

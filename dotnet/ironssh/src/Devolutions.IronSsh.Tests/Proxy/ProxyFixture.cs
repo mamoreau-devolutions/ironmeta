@@ -83,7 +83,7 @@ internal sealed class ProxyFixture
     /// <summary>Waits for lines of the journal that start like this.</summary>
     public async Task ExpectAsync(string start, int count = 1)
     {
-        for (var i = 0; i < 1000 && Count(start) < count; i++)
+        for (var i = 0; i < 10_000 && Count(start) < count; i++)
         {
             await Task.Delay(10);
         }

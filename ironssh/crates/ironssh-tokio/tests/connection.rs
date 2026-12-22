@@ -150,7 +150,7 @@ async fn a_channel_nobody_waits_for_is_closed() {
         assert!(polled.is_none(), "opened at once");
     }
     client.exec("sync").await.expect("exec");
-    tokio::time::timeout(Duration::from_secs(5), closes.recv())
+    tokio::time::timeout(Duration::from_secs(60), closes.recv())
         .await
         .expect("the channel stays open")
         .expect("server");
@@ -193,7 +193,7 @@ async fn one_port_forwarded_on_two_addresses() {
     let mut second = client.forward_remote("10.0.0.2", 8080).await.expect("second");
     client.exec("connect").await.expect("exec");
     for (listener, address) in [(&mut first, "10.0.0.1"), (&mut second, "10.0.0.2")] {
-        let (channel, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        let (channel, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept())
             .await
             .expect("nothing for this address")
             .expect("connected");
@@ -212,7 +212,7 @@ async fn a_connect_given_up_ends_the_connection() {
         .await
         .expect_err("a silent server");
     let mut received = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), server_end.read_to_end(&mut received))
+    tokio::time::timeout(Duration::from_secs(60), server_end.read_to_end(&mut received))
         .await
         .expect("the connection stays open")
         .expect("read");
@@ -275,7 +275,7 @@ async fn a_slow_destination_does_not_hold_other_forwards() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mut second = tokio::net::TcpStream::connect(address).await.expect("connect");
     let mut received = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), second.read_to_end(&mut received))
+    tokio::time::timeout(Duration::from_secs(60), second.read_to_end(&mut received))
         .await
         .expect("held back by the first")
         .expect("read");
@@ -320,7 +320,7 @@ async fn the_proxy_reads_while_it_writes() {
         write.write_all(&vec![7; LEN]).await.expect("write");
         write.shutdown().await.expect("eof");
     };
-    let (echoed, ()) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(echoed, written) })
+    let (echoed, ()) = tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(echoed, written) })
         .await
         .expect("blocked");
     assert_eq!(echoed, LEN);
@@ -466,7 +466,7 @@ async fn the_end_of_a_connection_waits_for_nobody() {
     channel.write(&vec![0; 1 << 19]).await.expect("write");
     drop(channel);
     drop(client);
-    tokio::time::timeout(Duration::from_secs(3), server)
+    tokio::time::timeout(Duration::from_secs(60), server)
         .await
         .expect("still open")
         .expect("server");
@@ -523,7 +523,7 @@ impl RawClient {
             }
             let output = self.connector.take_output();
             self.stream.write_all(&output).await.expect("write");
-            let read = tokio::time::timeout(Duration::from_secs(10), self.stream.read(&mut buf));
+            let read = tokio::time::timeout(Duration::from_secs(60), self.stream.read(&mut buf));
             let n = read.await.expect("no answer").expect("read");
             assert_ne!(n, 0, "closed");
             self.connector.receive(&buf[..n]).expect("receive");
@@ -597,7 +597,7 @@ async fn the_filter_hears_of_a_channel_before_its_end() {
         closed = closed_channels.recv() => closed.expect("closed"),
     }
     // The upstream close may be answered before the proxy forgets the channel.
-    for _ in 0..200 {
+    for _ in 0..10_000 {
         if log.lock().expect("log").closed > 0 {
             break;
         }

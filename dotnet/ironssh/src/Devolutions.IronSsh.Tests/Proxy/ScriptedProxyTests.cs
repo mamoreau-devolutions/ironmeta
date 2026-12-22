@@ -428,7 +428,7 @@ public class ScriptedProxyTests
         await client.SendAsync();
         leave.SetResult();
         var start = Stopwatch.GetTimestamp();
-        await proxy.Ended.WaitAsync(TimeSpan.FromSeconds(8));
+        await proxy.Ended.WaitAsync(ClientFixture.Limit);
         Assert.True(Stopwatch.GetElapsedTime(start) > TimeSpan.FromSeconds(4), "the client had no time to read");
         await proxy.ExpectAsync("closed");
     }
@@ -442,7 +442,7 @@ public class ScriptedProxyTests
         var channel = await client.OpenSessionAsync();
         client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Exec("flood 50000000"), true);
         await client.SendAsync();
-        for (var before = -1L; before != Volatile.Read(ref proxy.ToClient);)
+        for (var before = -1L; before < 1 << 20 || before != Volatile.Read(ref proxy.ToClient);)
         {
             before = Volatile.Read(ref proxy.ToClient);
             await Task.Delay(500);
@@ -529,7 +529,7 @@ public class ScriptedProxyTests
                     client.Connector.SendGlobalRequest(request, true);
                 }
 
-                await client.SendAsync(TimeSpan.FromSeconds(2));
+                await client.SendAsync(TimeSpan.FromSeconds(10));
             }
         });
         Assert.InRange(sent, 50, 1400);

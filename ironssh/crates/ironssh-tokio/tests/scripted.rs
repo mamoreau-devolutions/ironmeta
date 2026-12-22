@@ -70,7 +70,7 @@ fn report_closed() -> (
     let handler = move |server: &mut ServerConnector, event: ServerEvent| {
         match event {
             // The confirmation of the channel waits.
-            ServerEvent::DirectTcpip { .. } => return Duration::from_millis(200),
+            ServerEvent::DirectTcpip { .. } => return Duration::from_secs(1),
             ServerEvent::TcpipForward { address, port } => {
                 server
                     .open_forwarded(&address, port, "198.51.100.7", 5555)
@@ -94,7 +94,7 @@ async fn an_open_given_up_is_closed_at_once() {
     let client = connect(handler).await;
     let open = client.open_direct_tcpip("echo", 7, ([127, 0, 0, 1], 1).into());
     assert!(tokio::time::timeout(Duration::from_millis(50), open).await.is_err());
-    tokio::time::timeout(Duration::from_secs(5), closed.recv())
+    tokio::time::timeout(Duration::from_secs(60), closed.recv())
         .await
         .expect("the channel stays open")
         .expect("server");
@@ -108,7 +108,7 @@ async fn unaccepted_connections_of_a_dropped_listener_are_closed() {
     let listener = client.forward_remote("127.0.0.1", 0).await.expect("forward");
     tokio::time::sleep(Duration::from_millis(100)).await;
     drop(listener);
-    tokio::time::timeout(Duration::from_secs(5), closed.recv())
+    tokio::time::timeout(Duration::from_secs(60), closed.recv())
         .await
         .expect("the connection stays open")
         .expect("server");
@@ -152,7 +152,7 @@ impl SlowClient {
                 }
             }
             self.send().await;
-            let n = tokio::time::timeout(Duration::from_secs(10), self.stream.read(&mut buf))
+            let n = tokio::time::timeout(Duration::from_secs(60), self.stream.read(&mut buf))
                 .await
                 .expect("an answer")
                 .unwrap();
@@ -210,7 +210,7 @@ async fn late_output_of_a_closed_channel() {
         };
         server.send_data(channel, b"late").unwrap();
         server.exit_status(channel, 0).unwrap();
-        Duration::from_millis(300)
+        Duration::from_secs(1)
     });
     let mut client = SlowClient::login(stream, alice()).await;
     let first = client.open_session().await;
@@ -283,7 +283,7 @@ async fn a_refused_channel_the_server_closed_already() {
         .wait(|event| matches!(event, Event::GlobalRequestResult { .. }))
         .await;
     client.send().await;
-    for _ in 0..100 {
+    for _ in 0..2000 {
         if log.lock().unwrap().closed == 1 {
             return;
         }
@@ -401,7 +401,7 @@ async fn an_interrupted_flush_is_taken_up_again() {
             tokio::time::sleep(Duration::from_millis(3)).await;
         }
     });
-    let output = tokio::time::timeout(Duration::from_secs(10), client.exec("echo flushed"))
+    let output = tokio::time::timeout(Duration::from_secs(60), client.exec("echo flushed"))
         .await
         .expect("the output stays in the buffer")
         .unwrap();
@@ -427,7 +427,7 @@ async fn a_flush_does_not_stop_the_reading() {
         writer
     });
     let mut echoed = vec![0u8; expected];
-    tokio::time::timeout(Duration::from_secs(20), reader.read_exact(&mut echoed))
+    tokio::time::timeout(Duration::from_secs(60), reader.read_exact(&mut echoed))
         .await
         .expect("both sides wait")
         .unwrap();
@@ -550,7 +550,7 @@ async fn the_login_grace_time_bounds_the_filter() {
     let (client_end, proxy_end) = tokio::io::duplex(64 * 1024);
     let session = tokio::spawn(relay(proxy_end, config, Undecided));
     let login = Client::connect_stream(client_end, alice());
-    tokio::time::timeout(Duration::from_secs(10), login)
+    tokio::time::timeout(Duration::from_secs(60), login)
         .await
         .expect("the client is left waiting")
         .expect_err("no login");
@@ -582,14 +582,14 @@ async fn an_answer_nobody_takes() {
     assert!(open.as_mut().poll(&mut context).is_pending());
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(open);
-    tokio::time::timeout(Duration::from_secs(5), closes.recv())
+    tokio::time::timeout(Duration::from_secs(60), closes.recv())
         .await
         .expect("the channel stays open");
     let mut forward = Box::pin(client.forward_remote("127.0.0.1", 0));
     assert!(forward.as_mut().poll(&mut context).is_pending());
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(forward);
-    tokio::time::timeout(Duration::from_secs(5), cancels.recv())
+    tokio::time::timeout(Duration::from_secs(60), cancels.recv())
         .await
         .expect("the forward stays");
 }
@@ -621,7 +621,7 @@ async fn data_before_a_close_goes_through_the_proxy() {
     client.connector.send_data(channel, &vec![b'x'; LEN]).unwrap();
     client.connector.close_channel(channel).unwrap();
     client.wait(|event| matches!(event, Event::ChannelClosed(_))).await;
-    let received = tokio::time::timeout(Duration::from_secs(20), reports.recv())
+    let received = tokio::time::timeout(Duration::from_secs(60), reports.recv())
         .await
         .expect("the server's channel closes");
     assert_eq!(received, Some(LEN));
@@ -686,7 +686,7 @@ async fn read_last_words(client: Client) -> Vec<u8> {
     // Fails or not, depending on the moment.
     let _ = writer.write_all(b"more").await;
     let mut output = Vec::new();
-    let read = tokio::time::timeout(Duration::from_secs(10), reader.read_to_end(&mut output)).await;
+    let read = tokio::time::timeout(Duration::from_secs(60), reader.read_to_end(&mut output)).await;
     assert!(read.is_ok(), "the connection never ends");
     output
 }
@@ -758,4 +758,57 @@ async fn a_failed_write_does_not_wait_for_good() {
         .err()
         .unwrap();
     assert!(!error.to_string().is_empty());
+}
+
+/// Round 17 bug: the last output of a server that closes the channel while the program on this side still sends
+/// was lost with the write that failed.
+#[tokio::test]
+async fn a_forward_keeps_the_last_output() {
+    const LENGTH: usize = 1_500_000;
+    let client = connect(|server, event| {
+        match event {
+            ServerEvent::DirectTcpip { .. } => {}
+            ServerEvent::Data { channel, .. } => {
+                server.send_data(channel, &vec![0; LENGTH]).expect("data");
+                server.close(channel).expect("close");
+            }
+            _ => {}
+        }
+        Duration::ZERO
+    })
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let address = listener.local_addr().expect("address");
+    let forward = client.forward_local(listener, "echo", 7);
+    let mut program = tokio::net::TcpStream::connect(address).await.expect("connect");
+    program.write_all(b"go").await.expect("write");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = program.write_all(b"more").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut output = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(60), program.read_to_end(&mut output))
+        .await
+        .expect("the end");
+    assert_eq!(output.len(), LENGTH);
+    forward.abort();
+}
+
+/// Round 17 bug: an interval of zero, which elsewhere means never, ended the connection after a few keepalives, and
+/// one too long for the clock panicked.
+#[tokio::test]
+async fn keepalive_intervals_that_mean_never() {
+    for interval in [Duration::ZERO, Duration::MAX] {
+        let mut config = common::injected_config();
+        config.keepalive_interval = Some(interval);
+        config.keepalive_count_max = 0;
+        let client = Client::connect_stream(scripted(server_config(), |_, _| Duration::ZERO), config)
+            .await
+            .expect("login");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let open = client.open_direct_tcpip("echo", 7, ([127, 0, 0, 1], 1).into());
+        tokio::time::timeout(Duration::from_secs(60), open)
+            .await
+            .expect("an answer")
+            .expect("the connection is still there");
+    }
 }

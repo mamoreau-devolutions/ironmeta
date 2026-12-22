@@ -85,6 +85,8 @@ public sealed record ClientCredentials(string UserName)
 /// <summary>The configuration of a <see cref="ClientConnector"/>.</summary>
 public sealed record ClientConfig(ClientCredentials Credentials, HostKeyPolicy HostKeyPolicy)
 {
+    private readonly TimeSpan? _keepaliveInterval;
+
     /// <summary>The software version of the identification line, <c>SSH-2.0-...</c>.</summary>
     public string SoftwareVersion { get; init; } = "IronSSH_0.1";
 
@@ -139,7 +141,12 @@ public sealed record ClientConfig(ClientCredentials Credentials, HostKeyPolicy H
     /// How long the server may be silent before the client asks for a sign of life; null for never. The connector has no
     /// clock: this is for the client that drives it.
     /// </summary>
-    public TimeSpan? KeepaliveInterval { get; init; }
+    /// <remarks>Zero and <see cref="Timeout.InfiniteTimeSpan"/> also mean never.</remarks>
+    public TimeSpan? KeepaliveInterval
+    {
+        get => _keepaliveInterval;
+        init => _keepaliveInterval = value > TimeSpan.Zero ? value : null;
+    }
 
     /// <summary>The unanswered requests after which the connection counts as lost.</summary>
     public uint KeepaliveCountMax { get; init; } = 3;

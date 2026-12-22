@@ -425,9 +425,7 @@ impl<F: ProxyFilter> Relay<F> {
             let login_deadline = login_deadline.filter(|_| !self.server.is_authenticated());
             let keepalive = self.up.as_ref().filter(|up| up.authenticated).and_then(|up| {
                 let config = up.connector.config();
-                config
-                    .keepalive_interval
-                    .map(|interval| (interval, config.keepalive_count_max))
+                crate::driver::keepalive_interval(config).map(|interval| (interval, config.keepalive_count_max))
             });
             if keepalive.is_none() {
                 keepalive_at = None;

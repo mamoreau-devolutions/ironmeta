@@ -89,8 +89,7 @@ where
     };
     server.write_all(&setup).await?;
     server.write_all(&input[used..]).await?;
-    tokio::io::copy_bidirectional(&mut channel, &mut server).await?;
-    Ok(())
+    crate::stream::join(&mut server, &mut channel).await
 }
 
 #[cfg(test)]

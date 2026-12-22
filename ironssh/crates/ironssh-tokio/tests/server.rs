@@ -116,12 +116,13 @@ async fn concurrent_channels() {
 #[tokio::test]
 async fn keepalives_are_answered() {
     let mut config = password_config();
-    config.keepalive_interval = Some(Duration::from_millis(100));
-    config.keepalive_count_max = 2;
+    config.keepalive_interval = Some(Duration::from_millis(20));
+    // More of them go out than may stay without an answer.
+    config.keepalive_count_max = 50;
     let client = common::connect(common::server_config(&[]), config)
         .await
         .expect("connect");
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(client.exec("echo alive").await.expect("exec").stdout, b"alive\n");
 }
 

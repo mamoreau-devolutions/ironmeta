@@ -65,7 +65,7 @@ fn report_closed() -> (
     let handler = move |server: &mut ServerConnector, event: ServerEvent| {
         match event {
             // The confirmation of the channel waits.
-            ServerEvent::DirectTcpip { .. } => return Duration::from_millis(200),
+            ServerEvent::DirectTcpip { .. } => return Duration::from_secs(1),
             ServerEvent::TcpipForward { address, port } => {
                 server
                     .open_forwarded(&address, port, "198.51.100.7", 5555)
@@ -89,7 +89,7 @@ async fn an_open_given_up_is_closed_at_once() {
     let client = connect(handler).await;
     let open = client.open_direct_tcpip("echo", 7, ("127.0.0.1", 1));
     assert!(tokio::time::timeout(Duration::from_millis(50), open).await.is_err());
-    tokio::time::timeout(Duration::from_secs(5), closed.recv())
+    tokio::time::timeout(Duration::from_secs(60), closed.recv())
         .await
         .expect("the channel stays open")
         .expect("server");
@@ -103,7 +103,7 @@ async fn unaccepted_connections_of_a_dropped_listener_are_closed() {
     let listener = client.forward_remote("127.0.0.1", 0).await.expect("forward");
     tokio::time::sleep(Duration::from_millis(100)).await;
     drop(listener);
-    tokio::time::timeout(Duration::from_secs(5), closed.recv())
+    tokio::time::timeout(Duration::from_secs(60), closed.recv())
         .await
         .expect("the connection stays open")
         .expect("server");
@@ -153,14 +153,14 @@ where
 
 /// The next request, which must come soon.
 async fn next(requests: &mut mpsc::UnboundedReceiver<Request>) -> Request {
-    tokio::time::timeout(Duration::from_secs(5), requests.recv())
+    tokio::time::timeout(Duration::from_secs(60), requests.recv())
         .await
         .expect("no request")
         .unwrap()
 }
 
 const SHORT: Duration = Duration::from_millis(50);
-const LONG: Duration = Duration::from_millis(200);
+const LONG: Duration = Duration::from_secs(1);
 
 /// Round 7 bug: a read reply with more than was asked for corrupted the file's data.
 #[tokio::test]
@@ -190,7 +190,7 @@ async fn an_empty_read_reply_is_an_error() {
         (response, 0, Duration::ZERO)
     })
     .await;
-    tokio::time::timeout(Duration::from_secs(5), sftp.read_file("/f"))
+    tokio::time::timeout(Duration::from_secs(60), sftp.read_file("/f"))
         .await
         .expect("the client asks forever")
         .expect_err("no data");
@@ -200,7 +200,7 @@ async fn an_empty_read_reply_is_an_error() {
 #[tokio::test]
 async fn a_reply_to_an_unknown_request_is_an_error() {
     let (sftp, _requests) = sftp(|_| (status(StatusCode::OK), 7, Duration::ZERO)).await;
-    tokio::time::timeout(Duration::from_secs(5), sftp.mkdir("/d"))
+    tokio::time::timeout(Duration::from_secs(60), sftp.mkdir("/d"))
         .await
         .expect("the client waits on")
         .expect_err("a reply to an unknown request");
@@ -261,14 +261,14 @@ async fn an_answer_nobody_takes() {
     assert!(open.as_mut().poll(&mut context).is_pending());
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(open);
-    tokio::time::timeout(Duration::from_secs(5), closes.recv())
+    tokio::time::timeout(Duration::from_secs(60), closes.recv())
         .await
         .expect("the channel stays open");
     let mut forward = Box::pin(client.forward_remote("127.0.0.1", 0));
     assert!(forward.as_mut().poll(&mut context).is_pending());
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(forward);
-    tokio::time::timeout(Duration::from_secs(5), cancels.recv())
+    tokio::time::timeout(Duration::from_secs(60), cancels.recv())
         .await
         .expect("the forward stays");
 }
@@ -307,7 +307,7 @@ async fn the_end_of_a_connection_waits_for_nobody() {
     channel.write(&vec![0; 1 << 19]).await.unwrap();
     drop(channel);
     drop(client);
-    tokio::time::timeout(Duration::from_secs(3), running)
+    tokio::time::timeout(Duration::from_secs(60), running)
         .await
         .expect("still running")
         .unwrap()

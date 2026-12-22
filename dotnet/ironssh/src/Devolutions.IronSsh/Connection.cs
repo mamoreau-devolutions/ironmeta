@@ -18,7 +18,7 @@ namespace Devolutions.IronSsh;
 internal sealed class Connection
 {
     /// <summary>How long the end of the connection waits for the server to take what is still queued.</summary>
-    internal static readonly TimeSpan LastWrites = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan DefaultLastWrites = TimeSpan.FromSeconds(5);
 
     /// <summary>The bytes queued on a channel, for lack of window, above which writers wait.</summary>
     internal const int WriteHighWater = 256 * 1024;
@@ -365,7 +365,7 @@ internal sealed class Connection
         catch (Exception e)
         {
             // What the server sent before it left can still be read, and may say why.
-            await Task.WhenAny(_ended.Task, Task.Delay(LastWrites)).ConfigureAwait(false);
+            await Task.WhenAny(_ended.Task, Task.Delay(_options.LastWrites)).ConfigureAwait(false);
             End(e);
         }
 
@@ -422,7 +422,9 @@ internal sealed class Connection
                 }
 
                 // Rounded up, as the delay itself is not: a wait of less than a millisecond would spin.
-                await Task.Delay(wait + TimeSpan.FromMilliseconds(1), _stopping.Token).ConfigureAwait(false);
+                // In steps, as it takes no more than some weeks.
+                wait = wait < TimeSpan.FromDays(1) ? wait + TimeSpan.FromMilliseconds(1) : TimeSpan.FromDays(1);
+                await Task.Delay(wait, _stopping.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -499,7 +501,7 @@ internal sealed class Connection
     {
         if (hasLastWrites)
         {
-            await Task.WhenAny(_finished, Task.Delay(LastWrites)).ConfigureAwait(false);
+            await Task.WhenAny(_finished, Task.Delay(_options.LastWrites)).ConfigureAwait(false);
         }
 
         await DisposeStreamAsync().ConfigureAwait(false);

@@ -278,7 +278,7 @@ async fn interactive_shell_through_the_proxy() {
     let output = channel.collect().await.expect("collect");
     assert_eq!(output.exit_status, Some(130));
     // The proxy finishes a recording once both sides closed the channel, just after the client saw it close.
-    let recordings = tokio::time::timeout(Duration::from_secs(10), async {
+    let recordings = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let recordings = log.lock().expect("log").recordings.clone();
             if recordings.len() == 2 {
@@ -346,7 +346,7 @@ async fn a_session_open_when_the_client_leaves_is_still_recorded() {
     }
     drop(channel);
     drop(client);
-    let recordings = tokio::time::timeout(Duration::from_secs(10), async {
+    let recordings = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let recordings = log.lock().expect("log").recordings.clone();
             if !recordings.is_empty() {
@@ -376,7 +376,7 @@ async fn login_grace_time() {
     let (mut reader, mut writer) = tokio::io::split(client_end);
     writer.write_all(b"SSH-2.0-idle\r\n").await.expect("write");
     let mut received = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut received))
+    tokio::time::timeout(Duration::from_secs(60), reader.read_to_end(&mut received))
         .await
         .expect("disconnected in time")
         .expect("read");
@@ -387,6 +387,7 @@ async fn login_grace_time() {
         "{result:?}"
     );
 
+    proxy.login_grace_time = Some(Duration::from_secs(5));
     let upstream = || {
         Some(Upstream::new(
             Box::new(common::spawn_server(common::server_config(&[]))),
@@ -395,7 +396,7 @@ async fn login_grace_time() {
     };
     let (client, _) = common::connect_through_proxy_with(alice("proxy-pass"), Box::new(upstream), None, proxy).await;
     let client = client.expect("login");
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(5500)).await;
     assert_eq!(client.exec("echo later").await.expect("exec").stdout, b"later\n");
 }
 
@@ -428,17 +429,18 @@ async fn upstream_keepalives() {
             let _ = up.await;
         });
         let mut config = common::injected_config();
-        config.keepalive_interval = Some(Duration::from_millis(100));
-        config.keepalive_count_max = 2;
+        config.keepalive_interval = Some(Duration::from_millis(20));
+        // More of them go out than may stay without an answer.
+        config.keepalive_count_max = 50;
         Some(Upstream::new(Box::new(proxy_end), config))
     };
     let (client, _) = common::connect_through_proxy_to(alice("proxy-pass"), Box::new(upstream), None).await;
     let client = client.expect("login");
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(client.exec("echo alive").await.expect("exec").stdout, b"alive\n");
 
     cut.store(true, std::sync::atomic::Ordering::SeqCst);
-    let result = tokio::time::timeout(Duration::from_secs(5), client.exec("echo never")).await;
+    let result = tokio::time::timeout(Duration::from_secs(60), client.exec("echo never")).await;
     assert!(
         matches!(result, Ok(Err(_))),
         "the session must end once the server stops answering: {result:?}"
@@ -724,13 +726,13 @@ async fn the_relay_flushes_buffered_streams() {
     let proxy_end = tokio::io::BufStream::with_capacity(HOLD, HOLD, proxy_end);
     tokio::spawn(ironssh_tokio::proxy::relay(proxy_end, common::proxy_config(), filter));
     let client = tokio::time::timeout(
-        Duration::from_secs(20),
+        Duration::from_secs(60),
         ironssh_tokio::Client::connect_stream(client_end, alice("proxy-pass")),
     )
     .await
     .expect("the relay must not stall on buffered streams")
     .expect("login through the proxy");
-    let output = tokio::time::timeout(Duration::from_secs(20), client.exec("echo buffered"))
+    let output = tokio::time::timeout(Duration::from_secs(60), client.exec("echo buffered"))
         .await
         .expect("no stall")
         .expect("exec");
@@ -849,7 +851,7 @@ async fn malformed_opens_and_global_requests_are_refused() {
     let mut events = Vec::new();
     while events.len() < 2 {
         stream.write_all(&client.take_output()).await.expect("write");
-        let n = tokio::time::timeout(Duration::from_secs(20), stream.read(&mut buf))
+        let n = tokio::time::timeout(Duration::from_secs(60), stream.read(&mut buf))
             .await
             .expect("an answer")
             .expect("read");

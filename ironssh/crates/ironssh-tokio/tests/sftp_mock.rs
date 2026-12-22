@@ -709,7 +709,7 @@ async fn an_empty_data_reply_is_an_error() {
         }
     });
     let client = SftpClient::start_on(client_end).await.unwrap();
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), client.read_file("/f"))
+    let result = tokio::time::timeout(std::time::Duration::from_secs(60), client.read_file("/f"))
         .await
         .expect("read_file must not loop forever");
     assert!(result.is_err(), "{result:?}");

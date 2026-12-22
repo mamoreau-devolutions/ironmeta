@@ -282,7 +282,12 @@ public class SshNetReplacementTests
         });
         using var channel = await client.StartShellAsync();
         var expect = new SshExpect(channel.AsStream());
-        Assert.Null(await expect.ExpectAsync(new Regex(@"[>#]\s*$"), TimeSpan.FromMilliseconds(300)));
+        do
+        {
+            Assert.Null(await expect.ExpectAsync(new Regex(@"[>#]\s*$"), TimeSpan.FromMilliseconds(100)));
+        }
+        while (expect.PendingText.Length < 27);
+
         Assert.False(expect.IsEnded);
         Assert.Equal("Press RETURN to get started", expect.PendingText);
     }

@@ -5,7 +5,7 @@ use core::task::{Context, Poll, ready};
 use std::future::Future;
 use std::io;
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::sync::oneshot;
 
 use crate::driver::Command;
@@ -152,4 +152,58 @@ impl AsyncWrite for ChannelStream {
         this.eof_done = true;
         Poll::Ready(Ok(()))
     }
+}
+
+/// The time that a program on this side has to read the last output, once the server closed the channel.
+const LINGER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Copies both ways between `local`, a connection on this side, and the stream of a channel, passing the end of each
+/// direction on, until both are done.
+///
+/// `tokio::io::copy_bidirectional` ends with the first error, which is the failed write when the server closes its
+/// channel while the program on this side still sends: the last output of the server would be lost.
+pub(crate) async fn join<L, C>(local: &mut L, channel: &mut C) -> io::Result<()>
+where
+    L: AsyncRead + AsyncWrite + Unpin,
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut local_reader, mut local_writer) = tokio::io::split(local);
+    let (mut channel_reader, mut channel_writer) = tokio::io::split(channel);
+    let mut down = core::pin::pin!(async {
+        tokio::io::copy(&mut channel_reader, &mut local_writer).await?;
+        local_writer.shutdown().await
+    });
+    let mut up = Box::pin(async {
+        tokio::io::copy(&mut local_reader, &mut channel_writer).await?;
+        channel_writer.shutdown().await
+    });
+    let mut is_received = false;
+    let sent = tokio::select! {
+        received = &mut down => {
+            received?;
+            is_received = true;
+            up.as_mut().await
+        }
+        sent = &mut up => sent,
+    };
+    drop(up);
+    if sent.is_ok() {
+        return if is_received { Ok(()) } else { down.await };
+    }
+
+    // The channel takes nothing any more. What still comes is read and dropped until the output is through, and for a
+    // while after it: a socket closed with something unread, or sent something once closed, loses what the program has
+    // not read yet. If it was the reading that failed, it fails again.
+    let mut nowhere = tokio::io::sink();
+    if !is_received {
+        tokio::select! {
+            received = &mut down => received?,
+            dropped = tokio::io::copy(&mut local_reader, &mut nowhere) => {
+                dropped?;
+                return down.await;
+            }
+        }
+    }
+    let _ = tokio::time::timeout(LINGER, tokio::io::copy(&mut local_reader, &mut nowhere)).await;
+    Ok(())
 }

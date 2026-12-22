@@ -81,9 +81,15 @@ public sealed class SshExpect(Stream stream, Encoding? encoding = null)
             {
                 count = await _reading.WaitAsync(source.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!_reading.IsCompleted)
+            catch (OperationCanceledException) when (source.IsCancellationRequested && !_reading.IsCanceled)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (_reading.IsCompleted)
+                {
+                    // It came at the last moment.
+                    continue;
+                }
+
                 return null;
             }
 

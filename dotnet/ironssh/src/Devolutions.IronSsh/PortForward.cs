@@ -131,7 +131,7 @@ public sealed class PortForward : IDisposable
             await serve().ConfigureAwait(false);
         }
         catch (Exception e) when (e is IOException or SocketException or OperationCanceledException or ObjectDisposedException
-            or SshConnectionException)
+            or SshConnectionException or InvalidDataException)
         {
         }
         finally

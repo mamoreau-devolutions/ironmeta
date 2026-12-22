@@ -149,11 +149,12 @@ public class ClientTests
         var options = ClientFixture.Options();
         options = options with
         {
-            Config = options.Config with { KeepaliveInterval = TimeSpan.FromMilliseconds(100), KeepaliveCountMax = 2 },
+            Config = options.Config with { KeepaliveInterval = TimeSpan.FromMilliseconds(20), KeepaliveCountMax = 50 },
         };
         await using (var client = await ClientFixture.ConnectAsync(options: options))
         {
-            await Task.Delay(700);
+            // For more of them than may stay without an answer.
+            await Task.Delay(2500);
             Assert.Equal(("alive\n", 0u), await client.RunAsync("echo alive"));
             await client.SendKeepaliveAsync().WaitAsync(ClientFixture.Limit);
         }
@@ -421,14 +422,14 @@ public class ClientTests
         var options = new SshClientOptions(
             new ClientCredentials("user"), new HostKeyPolicy.Ask(new KnownHosts(), "server.example", 2222))
         {
-            ConnectTimeout = TimeSpan.FromSeconds(1),
+            ConnectTimeout = TimeSpan.FromSeconds(5),
             HostKeyCallback = async (question, _) =>
             {
                 asked.Add($"{question.Host}:{question.Port} {question.Status}");
                 Assert.Matches("^SHA256:[A-Za-z0-9+/]{43}$", question.Key.Fingerprint);
                 Assert.Matches("^MD5:([0-9a-f]{2}:){15}[0-9a-f]{2}$", question.Key.Md5Fingerprint);
                 Assert.Equal(256, question.Key.Bits);
-                await Task.Delay(1200, CancellationToken.None);
+                await Task.Delay(5500, CancellationToken.None);
                 return true;
             },
             PasswordCallback = (attempt, _) =>

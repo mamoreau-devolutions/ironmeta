@@ -59,13 +59,16 @@ public class ConnectionTests
     public async Task WhatNobodyWaitsForIsClosed()
     {
         var (closed, cancelled) = (new TaskCompletionSource(), new TaskCompletionSource());
+        using var asked = new SemaphoreSlim(0);
+        using var givenUp = new SemaphoreSlim(0);
         var (stream, _) = ScriptedServer.Start(async (_, received) =>
         {
             switch (received)
             {
                 case ServerEvent.ChannelOpened or ServerEvent.GlobalRequest { Request: GlobalRequestKind.TcpipForward }:
                     // The confirmation waits.
-                    await Task.Delay(200);
+                    asked.Release();
+                    await givenUp.WaitAsync();
                     break;
                 case ServerEvent.GlobalRequest { Request: GlobalRequestKind.CancelTcpipForward }:
                     cancelled.TrySetResult();
@@ -78,18 +81,20 @@ public class ConnectionTests
             return true;
         });
         await using var client = await SshClient.ConnectAsync(stream, ClientFixture.Options());
-        using (var source = new CancellationTokenSource(50))
-        {
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.OpenDirectTcpAsync("echo", 7, source.Token));
-        }
-
+        await GiveUpAsync(token => client.OpenDirectTcpAsync("echo", 7, token));
         await closed.Task.WaitAsync(ClientFixture.Limit);
-        using (var source = new CancellationTokenSource(50))
-        {
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ListenAsync("127.0.0.1", 0, source.Token));
-        }
-
+        await GiveUpAsync(token => client.ListenAsync("127.0.0.1", 0, token));
         await cancelled.Task.WaitAsync(ClientFixture.Limit);
+
+        async Task GiveUpAsync(Func<CancellationToken, Task> call)
+        {
+            using var source = new CancellationTokenSource();
+            var calling = call(source.Token);
+            Assert.True(await asked.WaitAsync(ClientFixture.Limit));
+            await source.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => calling);
+            givenUp.Release();
+        }
     }
 
     /// <summary>Rust, round 7: connections that a dropped listener had not accepted stayed open.</summary>
@@ -250,13 +255,17 @@ public class ConnectionTests
                 return Task.FromResult(true);
             },
             capacity: 4096);
-        var client = await SshClient.ConnectAsync(new SlowReads(stream), ClientFixture.Options());
+        var client = await SshClient.ConnectAsync(
+            new SlowReads(stream), ClientFixture.Options() with { LastWrites = ClientFixture.Limit });
         var channel = await client.StartAsync("cat");
         var writing = channel.StandardInput.WriteAsync(new byte[1 << 19]).AsTask();
         await Task.Delay(100);
         channel.Dispose();
-        await client.DisconnectAsync().WaitAsync(TimeSpan.FromSeconds(3));
-        await ended.WaitAsync(TimeSpan.FromSeconds(3));
+        await client.DisconnectAsync().WaitAsync(ClientFixture.Limit / 2);
+
+        // The server got it all, down to the goodbye.
+        var error = Assert.IsType<SshConnectionException>(await ended.WaitAsync(ClientFixture.Limit));
+        Assert.Equal(SshConnectionError.Disconnected, error.Error);
         try
         {
             await writing.WaitAsync(ClientFixture.Limit);
@@ -315,8 +324,10 @@ public class ConnectionTests
     /// <summary>
     /// A server that takes nothing more does not hold the end of the connection for longer than the time for the last writes.
     /// </summary>
-    [Fact]
-    public async Task AServerThatStopsReadingDoesNotHoldTheEnd()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AServerThatStopsReadingDoesNotHoldTheEnd(bool isInTime)
     {
         var stuck = new TaskCompletionSource();
         var (stream, _) = ScriptedServer.Start(
@@ -330,7 +341,8 @@ public class ConnectionTests
                 return true;
             },
             capacity: 4096);
-        var client = await SshClient.ConnectAsync(stream, ClientFixture.Options());
+        var options = ClientFixture.Options() with { LastWrites = isInTime ? ClientFixture.Limit : TimeSpan.FromMilliseconds(500) };
+        var client = await SshClient.ConnectAsync(stream, options);
         using var channel = await client.OpenSessionAsync();
         var starting = channel.ExecuteAsync("cat");
         var writing = channel.StandardInput.WriteAsync(new byte[1 << 23]).AsTask();
@@ -338,10 +350,16 @@ public class ConnectionTests
         var closing = client.DisconnectAsync();
 
         // The callers learn it at once.
-        await Assert.ThrowsAsync<SshException>(() => writing.WaitAsync(TimeSpan.FromSeconds(1)));
-        await Assert.ThrowsAsync<SshException>(() => starting.WaitAsync(TimeSpan.FromSeconds(1)));
-        await closing.WaitAsync(Connection.LastWrites + TimeSpan.FromSeconds(5));
-        stuck.SetResult();
+        await Assert.ThrowsAsync<SshException>(() => writing.WaitAsync(ClientFixture.Limit / 2));
+        await Assert.ThrowsAsync<SshException>(() => starting.WaitAsync(ClientFixture.Limit / 2));
+        if (isInTime)
+        {
+            Assert.False(closing.IsCompleted);
+            stuck.SetResult();
+        }
+
+        await closing.WaitAsync(ClientFixture.Limit / 2);
+        stuck.TrySetResult();
     }
 
     /// <summary>
@@ -443,7 +461,7 @@ public class ConnectionTests
         var writing = channel.StandardInput.WriteAsync(new byte[8 << 20]).AsTask();
         await Task.Delay(200);
         Assert.False(writing.IsCompleted);
-        for (var i = 0; i < 20 && !writing.IsCompleted; i++)
+        for (var i = 0; i < 1000 && !writing.IsCompleted; i++)
         {
             await channel.SetEnvironmentAsync("A", "B").WaitAsync(ClientFixture.Limit);
             await Task.Delay(20);

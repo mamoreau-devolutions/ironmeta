@@ -1,0 +1,137 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.RegularExpressions;
+using Devolutions.IronSsh.Connector;
+using Devolutions.IronSsh.Server;
+using Xunit;
+
+namespace Devolutions.IronSsh.Tests.Client;
+
+/// <summary>Bugs of the client that only showed on a closer look.</summary>
+public class HuntTests
+{
+    /// <summary>
+    /// An interval of zero or less, which other libraries take for "never", ended the connection after a few keepalives, and
+    /// one of months at once.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(100L * 24 * 3600 * 1000)]
+    public async Task KeepaliveIntervals(long milliseconds)
+    {
+        var options = ClientFixture.Options();
+        options = options with
+        {
+            Config = options.Config with { KeepaliveInterval = TimeSpan.FromMilliseconds(milliseconds), KeepaliveCountMax = 0 },
+        };
+        await using var client = await ClientFixture.ConnectAsync(options: options);
+        await Task.Delay(300);
+        Assert.False(client.Closed.IsCompleted);
+        Assert.Equal(("alive\n", 0u), await client.RunAsync("echo alive"));
+    }
+
+    /// <summary>
+    /// The last output of a server that closes the channel while the program on this side still sends: the failed write
+    /// dropped what was not read yet.
+    /// </summary>
+    [Fact]
+    public async Task AForwardKeepsTheLastOutput()
+    {
+        const int Length = 1_500_000;
+        var (stream, _) = ScriptedServer.Start((server, received) =>
+        {
+            if (received is ServerEvent.ChannelData data)
+            {
+                server.SendData(data.Channel, new byte[Length]);
+                server.CloseChannel(data.Channel);
+            }
+
+            return Task.FromResult(true);
+        });
+        await using var client = await SshClient.ConnectAsync(stream, ClientFixture.Options());
+        using var forward = client.ForwardLocal(new IPEndPoint(IPAddress.Loopback, 0), "echo", 7);
+        using var program = new TcpClient();
+        await program.ConnectAsync((IPEndPoint)forward.LocalEndPoint!);
+        var local = program.GetStream();
+        await local.WriteAsync("go"u8.ToArray());
+        await Task.Delay(300);
+        try
+        {
+            await local.WriteAsync("more"u8.ToArray());
+        }
+        catch (IOException)
+        {
+        }
+
+        await Task.Delay(200);
+        using var output = new MemoryStream();
+        try
+        {
+            await local.CopyToAsync(output).WaitAsync(ClientFixture.Limit);
+        }
+        catch (IOException)
+        {
+        }
+
+        Assert.Equal(Length, output.Length);
+    }
+
+    /// <summary>What arrives as the time runs out: no answer or an answer, but never an exception.</summary>
+    [Fact]
+    public async Task ExpectAtTheLastMoment()
+    {
+        for (var i = 0; i < 3000; i++)
+        {
+            var (near, far) = DuplexStream.Create(1024);
+            await using var _ = near;
+            await using var __ = far;
+            var expect = new SshExpect(near);
+            var waiting = expect.ExpectAsync(new Regex("ok"), TimeSpan.FromMilliseconds(1));
+            Thread.SpinWait(i * 37 % 60_000);
+            await far.WriteAsync("ok"u8.ToArray());
+            var result = await waiting.WaitAsync(ClientFixture.Limit);
+            Assert.Equal("ok", result ?? await expect.ExpectAsync("ok", ClientFixture.Limit));
+        }
+    }
+
+    /// <summary>A client that does not speak SOCKS is hung up on, without an exception that nobody sees.</summary>
+    [Fact]
+    public async Task ANonsenseSocksClient()
+    {
+        await using var client = await ClientFixture.ConnectAsync();
+        using var forward = client.ForwardDynamic(new IPEndPoint(IPAddress.Loopback, 0));
+        var unseen = new List<Exception>();
+        EventHandler<UnobservedTaskExceptionEventArgs> handler = (_, e) => unseen.AddRange(e.Exception.InnerExceptions);
+        TaskScheduler.UnobservedTaskException += handler;
+        try
+        {
+            await SendNonsenseAsync(forward);
+            await Task.Delay(100);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= handler;
+        }
+
+        Assert.DoesNotContain(unseen, e => e is InvalidDataException);
+    }
+
+    private static async Task SendNonsenseAsync(PortForward forward)
+    {
+        using var program = new TcpClient();
+        await program.ConnectAsync((IPEndPoint)forward.LocalEndPoint!);
+        await program.GetStream().WriteAsync(Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\n\r\n"));
+        try
+        {
+            Assert.Equal(0, await program.GetStream().ReadAsync(new byte[10]).AsTask().WaitAsync(ClientFixture.Limit));
+        }
+        catch (IOException)
+        {
+        }
+    }
+}

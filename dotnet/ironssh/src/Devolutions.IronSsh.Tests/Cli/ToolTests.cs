@@ -78,7 +78,7 @@ public sealed class ToolTests : IDisposable
 
         public async Task<Match> ExpectErrorAsync(string pattern)
         {
-            for (var i = 0; i < 1000; i++)
+            for (var i = 0; i < 10_000; i++)
             {
                 if (Regex.Match(Errors, pattern) is { Success: true } match)
                 {
@@ -129,7 +129,7 @@ public sealed class ToolTests : IDisposable
                 if (keys == "resize")
                 {
                     Size = (120, 40);
-                    await Task.Delay(600, cancellationToken);
+                    await Task.Delay(1500, cancellationToken);
                     return [];
                 }
 

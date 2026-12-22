@@ -135,6 +135,16 @@ pub(crate) struct Incoming {
 /// How long the end of a connection waits for the peer to take what is still queued.
 pub(crate) const LAST_WRITES: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The interval between keepalives. Zero means never, as it does for OpenSSH, and one past what the clock can count
+/// is cut to a year.
+pub(crate) fn keepalive_interval(config: &Config) -> Option<core::time::Duration> {
+    const LONGEST: core::time::Duration = core::time::Duration::from_secs(365 * 24 * 3600);
+    config
+        .keepalive_interval
+        .filter(|interval| !interval.is_zero())
+        .map(|interval| interval.min(LONGEST))
+}
+
 /// The most to read after a failed write: more than the windows of a few channels, which is all that a server
 /// that left could send.
 const MAX_REST: usize = 16 << 20;
@@ -790,7 +800,7 @@ pub(crate) async fn run<S>(
 
     // The session.
     let mut ignored_banners = Vec::new();
-    let keepalive_interval = driver.connector.config().keepalive_interval;
+    let keepalive_interval = keepalive_interval(driver.connector.config());
     let keepalive_count_max = driver.connector.config().keepalive_count_max;
     let far_future = tokio::time::Instant::now() + std::time::Duration::from_secs(365 * 24 * 3600);
     let next_keepalive = |now: tokio::time::Instant| keepalive_interval.map_or(far_future, |interval| now + interval);
