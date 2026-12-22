@@ -891,7 +891,7 @@ fn ept_map_response() {
     for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
         let mut tower = Tower::ncacn_ip_tcp(epm::EPM);
         tower.floors[3].rhs = 49_667u16.to_be_bytes().to_vec();
-        tower.floors[4].rhs = vec![10, 10, 0, 3];
+        tower.floors[4].rhs = vec![192, 0, 2, 3];
         let handle = ContextHandle {
             attributes: 0,
             uuid: Uuid::new(9, 8, 7, [6; 8]),
@@ -908,7 +908,7 @@ fn ept_map_response() {
         assert_eq!(response.status, 0);
         assert_eq!(response.towers.len(), 1);
         assert_eq!(response.towers[0].tcp_port(), Some(49_667));
-        assert_eq!(response.towers[0].ipv4(), Some(std::net::Ipv4Addr::new(10, 10, 0, 3)));
+        assert_eq!(response.towers[0].ipv4(), Some(std::net::Ipv4Addr::new(192, 0, 2, 3)));
     }
 }
 

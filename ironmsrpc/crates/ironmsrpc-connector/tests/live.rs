@@ -155,9 +155,10 @@ fn ept_map_without_authentication() {
     ept_map(&mut connection, &mut association);
 }
 
-fn ntlm_ept_map(level: AuthLevel, header_signing: bool) {
+/// NTLM, raw or chosen through SPNEGO (which has no KDC here).
+fn ntlm_ept_map(package: AuthPackage, level: AuthLevel, header_signing: bool) {
     let Some(server) = server() else { return };
-    let credentials = credentials(AuthPackage::Ntlm);
+    let credentials = credentials(package);
     let config = BindConfig {
         header_signing,
         ..BindConfig::new(vec![epm::EPM]).with_auth_level(level)
@@ -179,22 +180,42 @@ fn ntlm_ept_map(level: AuthLevel, header_signing: bool) {
 
 #[test]
 fn ept_map_ntlm_privacy() {
-    ntlm_ept_map(AuthLevel::PKT_PRIVACY, true);
+    ntlm_ept_map(AuthPackage::Ntlm, AuthLevel::PKT_PRIVACY, true);
 }
 
 #[test]
 fn ept_map_ntlm_privacy_without_header_signing() {
-    ntlm_ept_map(AuthLevel::PKT_PRIVACY, false);
+    ntlm_ept_map(AuthPackage::Ntlm, AuthLevel::PKT_PRIVACY, false);
 }
 
 #[test]
 fn ept_map_ntlm_integrity() {
-    ntlm_ept_map(AuthLevel::PKT_INTEGRITY, true);
+    ntlm_ept_map(AuthPackage::Ntlm, AuthLevel::PKT_INTEGRITY, true);
 }
 
 #[test]
 fn ept_map_ntlm_connect() {
-    ntlm_ept_map(AuthLevel::CONNECT, false);
+    ntlm_ept_map(AuthPackage::Ntlm, AuthLevel::CONNECT, false);
+}
+
+#[test]
+fn ept_map_spnego_ntlm_integrity() {
+    ntlm_ept_map(AuthPackage::Negotiate, AuthLevel::PKT_INTEGRITY, true);
+}
+
+#[test]
+fn ept_map_spnego_ntlm_integrity_without_header_signing() {
+    ntlm_ept_map(AuthPackage::Negotiate, AuthLevel::PKT_INTEGRITY, false);
+}
+
+#[test]
+fn ept_map_spnego_ntlm_privacy() {
+    ntlm_ept_map(AuthPackage::Negotiate, AuthLevel::PKT_PRIVACY, true);
+}
+
+#[test]
+fn ept_map_spnego_ntlm_privacy_without_header_signing() {
+    ntlm_ept_map(AuthPackage::Negotiate, AuthLevel::PKT_PRIVACY, false);
 }
 
 fn kerberos_ept_map(package: AuthPackage) {

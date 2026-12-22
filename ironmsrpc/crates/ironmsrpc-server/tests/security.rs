@@ -4,14 +4,16 @@
 
 use std::sync::Arc;
 
-use ironmsrpc_connector::{ProtectedPdu, SecurityToken};
+use ironmsrpc_connector::{
+    AuthPackage, Credentials, KdcClient, ProtectedPdu, SecurityProvider as _, SecurityToken, SspiProvider,
+};
 use ironmsrpc_core::{Decode as _, ReadCursor, Uuid, encode_vec};
 use ironmsrpc_pdu::{
     AuthLevel, AuthType, AuthVerifier, Bind, ContextElement, NDR20, Pdu, PduBody, PfcFlags, Request, SyntaxId, status,
 };
 use ironmsrpc_server::{
     Authenticator, CallInfo, ConnectionConfig, PipeEndpoint, PipeServer, ServerResult, ServerSecurityProvider, Service,
-    Services, StubInput, StubOutput,
+    Services, SspiAuthenticator, StubInput, StubOutput, User,
 };
 
 const INTERFACE: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
@@ -228,5 +230,72 @@ fn a_leg_of_another_context_is_refused() {
             "level {level:?}, context {context_id}: {:?}",
             answers[1].body
         );
+    }
+}
+
+/// Signed PDUs under NTLM, raw or chosen through SPNEGO: SPNEGO signed the header alone, all with the number 0, so
+/// that Windows refused them and this server took a stub that was altered or sent again.
+#[test]
+fn ntlm_signs_the_whole_pdu_and_numbers_it() {
+    #[derive(Clone)]
+    struct Parts([Vec<u8>; 4]);
+
+    impl Parts {
+        fn pdu(&mut self, sign_header: bool) -> ProtectedPdu<'_> {
+            let [header, body, trailer, token] = &mut self.0;
+            ProtectedPdu {
+                header,
+                body,
+                trailer,
+                token,
+                sign_header,
+                seal: false,
+            }
+        }
+    }
+
+    for (package, auth_type) in [
+        (AuthPackage::Ntlm, AuthType::WINNT),
+        (AuthPackage::Negotiate, AuthType::GSS_NEGOTIATE),
+    ] {
+        for sign_header in [true, false] {
+            // What is changed in the second PDU: a part, or nothing and the first one is sent again.
+            for altered in [Some(0), Some(1), Some(2), Some(3), None] {
+                let credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!").with_package(package);
+                let mut client = SspiProvider::new(&credentials, "host/testserver", Arc::new(KdcClient)).unwrap();
+                let mut server = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")])
+                    .acceptor(auth_type)
+                    .unwrap();
+                let mut reply: Option<Vec<u8>> = None;
+                loop {
+                    let sent = client.step(reply.as_deref()).unwrap();
+                    if sent.token.is_empty() {
+                        break;
+                    }
+                    let received = server.accept(&sent.token).unwrap();
+                    if received.token.is_empty() {
+                        break;
+                    }
+                    reply = Some(received.token);
+                }
+
+                let token = client.token_size().unwrap();
+                let mut send = |fill: u8| {
+                    let mut parts = Parts([vec![fill; 24], vec![fill; 16], vec![fill; 8], vec![0; token]]);
+                    client.protect(parts.pdu(sign_header)).unwrap();
+                    parts
+                };
+                let (first, mut second) = (send(1), send(2));
+                server.unprotect(first.clone().pdu(sign_header)).unwrap();
+                match altered {
+                    Some(part) => second.0[part][5] ^= 1,
+                    None => second = first,
+                }
+                assert!(
+                    server.unprotect(second.pdu(sign_header)).is_err(),
+                    "{package:?}, header signing {sign_header}, altered {altered:?}"
+                );
+            }
+        }
     }
 }

@@ -203,7 +203,7 @@ impl SspiProvider {
     /// The buffers of a PDU, in the layout of [MS-RPCE] 3.3.1.5.2.2.
     ///
     /// The header and the trailer are always given to NTLM, which signs them whether or not header signing was
-    /// negotiated (as Windows does); Kerberos and SPNEGO get them only with header signing.
+    /// negotiated (as Windows does, also when SPNEGO chose it); Kerberos gets them only with header signing.
     fn buffers<'a>(&self, pdu: &'a mut ProtectedPdu<'_>) -> Vec<SecurityBufferRef<'a>> {
         let readonly = if pdu.sign_header {
             SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM
@@ -211,7 +211,7 @@ impl SspiProvider {
             SecurityBufferFlags::SECBUFFER_READONLY
         };
         let body_flags = if pdu.seal { SecurityBufferFlags::NONE } else { readonly };
-        let with_header = pdu.sign_header || self.auth_type == AuthType::WINNT;
+        let with_header = pdu.sign_header || self.is_ntlm();
         let mut buffers = Vec::with_capacity(4);
         if with_header {
             buffers.push(SecurityBufferRef::data_buf(pdu.header).with_flags(readonly));
@@ -287,11 +287,21 @@ impl SspiProvider {
         })
     }
 
+    /// Whether NTLM protects the PDUs, raw or chosen through SPNEGO.
+    fn is_ntlm(&self) -> bool {
+        match &self.context {
+            SspiContext::Ntlm(_) => true,
+            SspiContext::Negotiate(negotiate) => negotiate.negotiated_protocol().is_ntlm(),
+            _ => false,
+        }
+    }
+
     /// Whether a PDU at integrity level goes through `MakeSignature` / `VerifySignature` (Kerberos, and SPNEGO
     /// over it: an RFC 4121 MIC token over the `Data` buffers) rather than through `EncryptMessage` with read-only
-    /// buffers, which NTLM signs without sealing.
+    /// buffers, which NTLM signs without sealing. The NTLM of sspi-rs does not number what goes through
+    /// `MakeSignature`, and signs the first buffer only.
     fn signs_only(&self, pdu: &ProtectedPdu<'_>) -> bool {
-        !pdu.seal && self.auth_type != AuthType::WINNT
+        !pdu.seal && !self.is_ntlm()
     }
 }
 

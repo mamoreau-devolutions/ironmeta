@@ -339,14 +339,25 @@ impl SspiAcceptor {
         Ok(())
     }
 
-    /// The buffers of a PDU, laid out as the client does ([MS-RPCE] 3.3.1.5.2.2): NTLM always covers the header
-    /// and the trailer, SPNEGO only with header signing.
-    /// Whether a PDU at integrity level goes through `MakeSignature` / `VerifySignature` (Kerberos and SPNEGO:
-    /// an RFC 4121 MIC token) rather than `EncryptMessage` with read-only buffers, which NTLM signs unsealed.
-    fn signs_only(&self, pdu: &ProtectedPdu<'_>) -> bool {
-        !pdu.seal && self.auth_type != AuthType::WINNT
+    /// Whether NTLM protects the PDUs, raw or chosen through SPNEGO.
+    fn is_ntlm(&self) -> bool {
+        match &self.context {
+            SspiContext::Ntlm(_) => true,
+            SspiContext::Negotiate(negotiate) => negotiate.negotiated_protocol().is_ntlm(),
+            _ => false,
+        }
     }
 
+    /// Whether a PDU at integrity level goes through `MakeSignature` / `VerifySignature` (Kerberos, and SPNEGO
+    /// over it: an RFC 4121 MIC token) rather than `EncryptMessage` with read-only buffers, which NTLM signs
+    /// unsealed. The NTLM of sspi-rs does not number what goes through `MakeSignature`, and signs the first buffer
+    /// only.
+    fn signs_only(&self, pdu: &ProtectedPdu<'_>) -> bool {
+        !pdu.seal && !self.is_ntlm()
+    }
+
+    /// The buffers of a PDU, laid out as the client does ([MS-RPCE] 3.3.1.5.2.2): NTLM always covers the header
+    /// and the trailer, Kerberos only with header signing.
     fn buffers<'a>(&self, pdu: &'a mut ProtectedPdu<'_>) -> Vec<SecurityBufferRef<'a>> {
         let readonly = if pdu.sign_header {
             SecurityBufferFlags::SECBUFFER_READONLY_WITH_CHECKSUM
@@ -354,7 +365,7 @@ impl SspiAcceptor {
             SecurityBufferFlags::SECBUFFER_READONLY
         };
         let body_flags = if pdu.seal { SecurityBufferFlags::NONE } else { readonly };
-        let with_header = pdu.sign_header || self.auth_type == AuthType::WINNT;
+        let with_header = pdu.sign_header || self.is_ntlm();
         let mut buffers = Vec::with_capacity(4);
         if with_header {
             buffers.push(SecurityBufferRef::data_buf(pdu.header).with_flags(readonly));
