@@ -50,6 +50,10 @@ pub mod error {
     /// `NERR_DuplicateShare`.
     pub const DUPLICATE_SHARE: u32 = 2118;
     pub const INVALID_PARAMETER: u32 = 87;
+    /// `NERR_ClientNameNotFound`: no session matches.
+    pub const CLIENT_NAME_NOT_FOUND: u32 = 2312;
+    /// `NERR_FileIdNotFound`: the file is no longer open.
+    pub const FILE_ID_NOT_FOUND: u32 = 2314;
 }
 
 ndr_struct! {
@@ -340,6 +344,8 @@ pub fn remote_tod_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Opti
 pub const OPNUM_CONNECTION_ENUM: u16 = 8;
 pub const OPNUM_SESSION_ENUM: u16 = 12;
 pub const OPNUM_FILE_ENUM: u16 = 9;
+pub const OPNUM_FILE_CLOSE: u16 = 11;
+pub const OPNUM_SESSION_DEL: u16 = 13;
 pub const OPNUM_SHARE_ADD: u16 = 14;
 pub const OPNUM_SHARE_DEL: u16 = 18;
 pub const OPNUM_SHARE_SET_INFO: u16 = 17;
@@ -715,7 +721,24 @@ pub fn share_del_stub(syntax: NdrSyntax, name: &str) -> EncodeResult<Vec<u8>> {
     Ok(e.into_inner())
 }
 
-/// The response of a method that returns only a Win32 error (`NetrShareDel`).
+/// `NetrFileClose` request.
+pub fn file_close_stub(syntax: NdrSyntax, id: u32) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&id)?;
+    Ok(e.into_inner())
+}
+
+/// `NetrSessionDel` request: the sessions of the `client` (`\\name`) and of `user`, when given.
+pub fn session_del_stub(syntax: NdrSyntax, client: Option<&str>, user: Option<&str>) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&client.map(WideString::from))?;
+    e.write_value(&user.map(WideString::from))?;
+    Ok(e.into_inner())
+}
+
+/// The response of a method that returns only a Win32 error (`NetrShareDel`, `NetrFileClose`, `NetrSessionDel`).
 pub fn error_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
     let mut d = NdrDecoder::new(syntax, stub);
     d.read_value()

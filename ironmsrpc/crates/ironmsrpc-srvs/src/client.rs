@@ -5,13 +5,14 @@ use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    ConnectionInfo1, EnumResponse, FileInfo3, OPNUM_CONNECTION_ENUM, OPNUM_FILE_ENUM, OPNUM_REMOTE_TOD,
-    OPNUM_SERVER_GET_INFO, OPNUM_SESSION_ENUM, OPNUM_SHARE_ADD, OPNUM_SHARE_DEL, OPNUM_SHARE_ENUM,
-    OPNUM_SHARE_GET_INFO, OPNUM_SHARE_SET_INFO, SRVSVC, ServerInfo101, Session, Share, ShareEnumResponse, TimeOfDay,
-    connection_enum_response, connection_enum_stub, error, error_response, file_enum_response, file_enum_stub,
-    remote_tod_response, remote_tod_stub, server_get_info_response, server_get_info_stub, session_enum_response,
-    session_enum_stub, share_add_response, share_add_stub, share_del_stub, share_enum_stub, share_get_info_response,
-    share_get_info_stub, share_set_remark_stub,
+    ConnectionInfo1, EnumResponse, FileInfo3, OPNUM_CONNECTION_ENUM, OPNUM_FILE_CLOSE, OPNUM_FILE_ENUM,
+    OPNUM_REMOTE_TOD, OPNUM_SERVER_GET_INFO, OPNUM_SESSION_DEL, OPNUM_SESSION_ENUM, OPNUM_SHARE_ADD, OPNUM_SHARE_DEL,
+    OPNUM_SHARE_ENUM, OPNUM_SHARE_GET_INFO, OPNUM_SHARE_SET_INFO, SRVSVC, ServerInfo101, Session, Share,
+    ShareEnumResponse, TimeOfDay, connection_enum_response, connection_enum_stub, error, error_response,
+    file_close_stub, file_enum_response, file_enum_stub, remote_tod_response, remote_tod_stub,
+    server_get_info_response, server_get_info_stub, session_del_stub, session_enum_response, session_enum_stub,
+    share_add_response, share_add_stub, share_del_stub, share_enum_stub, share_get_info_response, share_get_info_stub,
+    share_set_remark_stub,
 };
 
 /// How much a share enumeration asks for at once.
@@ -133,6 +134,28 @@ impl<T: Transport> SrvsClient<T> {
             file_enum_response,
         )
         .await
+    }
+
+    /// `NetrFileClose`: closes the file [`FileInfo3::id`]. Its client is not told, and may lose what it has not
+    /// written.
+    pub async fn close_file(&self, id: u32) -> Result<()> {
+        let (syntax, stub) = self.call(OPNUM_FILE_CLOSE, |s| file_close_stub(s, id)).await?;
+        check("NetrFileClose", error_response(syntax, &stub)?)
+    }
+
+    /// `NetrSessionDel`: ends the SMB sessions of a client (its name or address) and of a user, which may include the
+    /// session of this connection. At least one is needed: the call fails without sending anything otherwise.
+    pub async fn close_sessions(&self, client: Option<&str>, user: Option<&str>) -> Result<()> {
+        let client = client.filter(|c| !c.is_empty());
+        let user = user.filter(|u| !u.is_empty());
+        if client.is_none() && user.is_none() {
+            return Err(Error::Protocol("a client or a user is needed to close sessions".into()));
+        }
+        let client = client.map(|c| format!(r"\\{}", c.trim_start_matches('\\')));
+        let (syntax, stub) = self
+            .call(OPNUM_SESSION_DEL, |s| session_del_stub(s, client.as_deref(), user))
+            .await?;
+        check("NetrSessionDel", error_response(syntax, &stub)?)
     }
 
     /// `NetrConnectionEnum` at level 1: the tree connections to the share `qualifier` (each with its client

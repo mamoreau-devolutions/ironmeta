@@ -2,6 +2,7 @@ using System.Net.Sockets;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Interfaces.Accounts;
+using Devolutions.IronMsrpc.Interfaces.DirectoryReplication;
 using Devolutions.IronMsrpc.Pdu;
 using Devolutions.IronMsrpc.Proxy;
 using Devolutions.IronMsrpc.Tests.Proxy;
@@ -72,6 +73,59 @@ public class ProxyLiveTests
         Assert.Equal(3, filter.Requests.Count);
         Assert.All(filter.Requests, r => Assert.NotNull(r.Stub));
         Assert.Equal(level, Assert.Single(filter.Clients)?.AuthLevel);
+    }
+
+    /// <summary>
+    /// Sealed end to end, with the lists of the operations that only read: the reads go through, and the proxy denies a write
+    /// and a replication, which the server never sees.
+    /// </summary>
+    [SkippableFact]
+    public async Task RelaysReadsOnly()
+    {
+        var policy = new RpcPolicy()
+            .AllowOperations(SecurityAccountManager.Interface, SecurityAccountManager.ReadOnlyOpnums)
+            .AllowOperations(DirectoryReplicationService.Interface, DirectoryReplicationService.ReadOnlyOpnums)
+            .RequireAuthLevel(AuthLevel.PacketPrivacy);
+
+        await using (var rpc = await ConnectAsync(SecurityAccountManager.Interface))
+        {
+            var sam = new SamClient(rpc);
+            var server = await sam.OpenServerAsync();
+            var name = (await sam.GetDomainsAsync(server)).First(d => d != "Builtin");
+            var domain = await sam.OpenDomainAsync(
+                server,
+                await sam.LookupDomainAsync(server, name),
+                DomainAccess.ListAccounts | DomainAccess.Lookup | DomainAccess.CreateAlias);
+            Assert.NotEmpty(await sam.GetUsersAsync(domain));
+            var denied = await Assert.ThrowsAsync<RpcException>(
+                () => sam.CreateAliasAsync(domain, "ironmsrpc-read-only-test", AliasAccess.Delete));
+            Assert.Equal(RpcStatus.ErrorAccessDenied, denied.Status);
+        }
+
+        await using (var rpc = await ConnectAsync(DirectoryReplicationService.Interface))
+        {
+            await using var directory = await new DirectoryReplicationClient(rpc).BindAsync();
+            var found = await directory.TranslateNamesAsync(
+                DirectoryNameFormat.AccountName, DirectoryNameFormat.DistinguishedName, [LiveServer.Credential.UserName]);
+            Assert.Equal(DirectoryNameStatus.Success, Assert.Single(found).Status);
+
+            // IDL_DRSGetNCChanges, whatever the stub.
+            var denied = await Assert.ThrowsAsync<RpcException>(
+                () => rpc.CallAsync(DirectoryReplicationService.Interface, 3, new byte[32]));
+            Assert.Equal(RpcStatus.ErrorAccessDenied, denied.Status);
+        }
+
+        async Task<RpcClient> ConnectAsync(SyntaxId syntax)
+        {
+            var host = LiveServer.Host;
+            var tcp = new TcpClient();
+            await tcp.ConnectAsync(host, await RpcConnection.MapTcpAsync(host, syntax));
+            var (client, proxy) = DuplexStream.Create();
+            _ = RpcProxy.RelayAsync(
+                new StreamTransport(proxy), new StreamTransport(tcp.GetStream()), new Relay(policy.CreateFilter()));
+            return await RpcClient.BindAsync(
+                new StreamTransport(client), WindowsBinder(host, AuthLevel.PacketPrivacy, syntax));
+        }
     }
 
     private static SyntaxId SamrInterface => SecurityAccountManager.Interface;

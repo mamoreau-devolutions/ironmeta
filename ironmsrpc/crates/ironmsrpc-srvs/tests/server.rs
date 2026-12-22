@@ -12,11 +12,11 @@ use ironmsrpc_ndr::{DecodeError, NdrDecoder, NdrEncoder, NdrSyntax, WideString};
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
 use ironmsrpc_srvs::{
-    OPNUM_REMOTE_TOD, OPNUM_SERVER_GET_INFO, OPNUM_SESSION_ENUM, OPNUM_SHARE_ADD, OPNUM_SHARE_DEL, OPNUM_SHARE_ENUM,
-    OPNUM_SHARE_GET_INFO, OPNUM_SHARE_SET_INFO, SRVSVC, ServerInfo101, ServerInfoUnion, SessionEnumStruct,
-    SessionEnumUnion, SessionInfo10, SessionInfo10Container, ShareEnumStruct, ShareEnumUnion, ShareInfo1,
-    ShareInfo1Container, ShareInfo2, ShareInfo2Container, ShareInfoUnion, ShareInfoUpdate, SrvsClient, TimeOfDay,
-    error, share_type,
+    OPNUM_FILE_CLOSE, OPNUM_REMOTE_TOD, OPNUM_SERVER_GET_INFO, OPNUM_SESSION_DEL, OPNUM_SESSION_ENUM, OPNUM_SHARE_ADD,
+    OPNUM_SHARE_DEL, OPNUM_SHARE_ENUM, OPNUM_SHARE_GET_INFO, OPNUM_SHARE_SET_INFO, SRVSVC, ServerInfo101,
+    ServerInfoUnion, SessionEnumStruct, SessionEnumUnion, SessionInfo10, SessionInfo10Container, ShareEnumStruct,
+    ShareEnumUnion, ShareInfo1, ShareInfo1Container, ShareInfo2, ShareInfo2Container, ShareInfoUnion, ShareInfoUpdate,
+    SrvsClient, TimeOfDay, error, share_type,
 };
 use ironmsrpc_tokio::{Error, RpcClient, sspi_binder};
 
@@ -335,6 +335,35 @@ fn parm_err_response(syntax: NdrSyntax, result: u32) -> Vec<u8> {
     e.into_inner()
 }
 
+impl Srvsvc {
+    /// Only the file 7 is open.
+    fn file_close(syntax: NdrSyntax, stub: &[u8]) -> Result<Vec<u8>, DecodeError> {
+        let mut d = NdrDecoder::new(syntax, stub);
+        let _server: Option<WideString> = d.read_value()?;
+        let id: u32 = d.read_value()?;
+        Ok(status_only(syntax, if id == 7 { 0 } else { error::FILE_ID_NOT_FOUND }))
+    }
+
+    /// Only bob's session, from `\\10.0.0.6`, is found.
+    fn session_del(syntax: NdrSyntax, stub: &[u8]) -> Result<Vec<u8>, DecodeError> {
+        let mut d = NdrDecoder::new(syntax, stub);
+        let _server: Option<WideString> = d.read_value()?;
+        let client: Option<WideString> = d.read_value()?;
+        let user: Option<WideString> = d.read_value()?;
+        let found = client.is_none_or(|c| c.0 == r"\\10.0.0.6") && user.is_none_or(|u| u.0 == "bob");
+        Ok(status_only(
+            syntax,
+            if found { 0 } else { error::CLIENT_NAME_NOT_FOUND },
+        ))
+    }
+}
+
+fn status_only(syntax: NdrSyntax, status: u32) -> Vec<u8> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&status).unwrap();
+    e.into_inner()
+}
+
 impl Service for Srvsvc {
     fn interface(&self) -> SyntaxId {
         SRVSVC
@@ -349,6 +378,8 @@ impl Service for Srvsvc {
             OPNUM_SHARE_SET_INFO => self.share_set_info(syntax, stub),
             OPNUM_SHARE_DEL => self.share_del(syntax, stub),
             OPNUM_SESSION_ENUM => Self::session_enum(call, stub),
+            OPNUM_FILE_CLOSE => Self::file_close(syntax, stub),
+            OPNUM_SESSION_DEL => Self::session_del(syntax, stub),
             OPNUM_SERVER_GET_INFO => Self::server_get_info(syntax, stub),
             OPNUM_REMOTE_TOD => Self::remote_tod(syntax, stub),
             _ => return Err(status::NCA_S_OP_RNG_ERROR),
@@ -434,6 +465,22 @@ async fn srvsvc_against_the_test_server() {
             Err(Error::Status { status, .. }) => assert_eq!(status, error::INVALID_LEVEL),
             other => panic!("an unsupported level: {other:?}"),
         }
+
+        let status_of = |result: Result<(), Error>| match result {
+            Ok(()) => 0,
+            Err(Error::Status { status, .. }) => status,
+            Err(other) => panic!("{other:?}"),
+        };
+        client.close_file(7).await.unwrap();
+        assert_eq!(status_of(client.close_file(8).await), error::FILE_ID_NOT_FOUND);
+        client.close_sessions(Some("10.0.0.6"), None).await.unwrap();
+        client.close_sessions(Some(r"\\10.0.0.6"), Some("bob")).await.unwrap();
+        assert_eq!(
+            status_of(client.close_sessions(None, Some("dave")).await),
+            error::CLIENT_NAME_NOT_FOUND
+        );
+        let everyone = client.close_sessions(None, Some("")).await;
+        assert!(matches!(everyone, Err(Error::Protocol(_))), "{everyone:?}");
 
         let info = client.server_info().await.unwrap();
         assert_eq!(info.name, wide("TESTSERVER"));
