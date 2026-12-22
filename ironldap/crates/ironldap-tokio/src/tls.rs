@@ -58,7 +58,7 @@ fn build_server_config(
     for certificate in certificates {
         chain.extend(parse_certificates(certificate)?);
     }
-    let key = if private_key.starts_with(b"-----BEGIN") {
+    let key = if is_pem(private_key) {
         PrivateKeyDer::from_pem_slice(private_key).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
     } else {
         PrivateKeyDer::Pkcs8(private_key.to_vec().into())
@@ -129,7 +129,7 @@ fn with_client_auth(
         return Ok(builder.with_no_client_auth());
     };
     let chain = parse_certificates(&certificate.certificates)?;
-    let key = if certificate.private_key.starts_with(b"-----BEGIN") {
+    let key = if is_pem(&certificate.private_key) {
         PrivateKeyDer::from_pem_slice(&certificate.private_key)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
     } else {
@@ -140,11 +140,23 @@ fn with_client_auth(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Whether `data` is PEM. Such files often start with comments, or the attributes `openssl pkcs12` writes.
+fn is_pem(data: &[u8]) -> bool {
+    data.windows(10).any(|w| w == b"-----BEGIN")
+}
+
 fn parse_certificates(data: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> {
-    if data.starts_with(b"-----BEGIN") {
-        CertificateDer::pem_slice_iter(data)
+    if is_pem(data) {
+        let certificates = CertificateDer::pem_slice_iter(data)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if certificates.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no certificate in the PEM file",
+            ));
+        }
+        Ok(certificates)
     } else {
         Ok(vec![CertificateDer::from(data.to_vec())])
     }
@@ -203,4 +215,27 @@ pub fn certificate_hash(der: &[u8]) -> Vec<u8> {
         Some(hash) => hash,
     };
     hash.digest(der)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pem_after_other_text() {
+        let pem = "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n";
+        let der = [0x30, 3, 2, 1, 1];
+        for text in [
+            "",
+            "# The CA of example.com\n",
+            "Bag Attributes\n    friendlyName: ca\n",
+        ] {
+            let certificates = parse_certificates(format!("{text}{pem}").as_bytes()).unwrap();
+            assert_eq!(certificates, [CertificateDer::from(der.to_vec())], "{text}");
+        }
+        assert_eq!(parse_certificates(&der).unwrap().len(), 1);
+        // A key given for a certificate: an error, not an empty list, which would trust or present nothing.
+        let key = "-----BEGIN PRIVATE KEY-----\nMAMCAQE=\n-----END PRIVATE KEY-----\n";
+        assert!(parse_certificates(key.as_bytes()).is_err());
+    }
 }

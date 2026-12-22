@@ -44,6 +44,7 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 
 use crate::directory::{Directory, Entry, LINKED_ATTRIBUTES, TIME_TO_DIE_ATTRIBUTE, entry_ttl};
 use crate::{dn, matching};
+use ironldap_connector::ReceiveBuffer;
 use ironldap_connector::acceptor::{
     Acceptor, AuthStep, ChannelBindingCheck, KerberosService, NtlmUser, authenticate_user,
 };
@@ -260,7 +261,7 @@ impl Server {
         let mut changes = self.changes.subscribe();
         // Bytes as received, and LDAP messages once a security layer has unwrapped them.
         let mut raw = Vec::new();
-        let mut plain = Vec::new();
+        let mut plain = ReceiveBuffer::default();
         loop {
             connection.unwrap_layer(&mut raw, &mut plain)?;
             // Active Directory drops a connection whose request is larger than it accepts, or unreadable, without
@@ -302,7 +303,7 @@ impl Server {
                     return Ok(());
                 }
             };
-            plain.drain(..len);
+            plain.consume(len);
             if matches!(message.protocol_op, ProtocolOp::UnbindRequest) {
                 return Ok(());
             }
@@ -328,7 +329,12 @@ impl Server {
             // A bind changes the security layer after its response.
             if let Some(layer) = connection.next_layer.take() {
                 connection.layer = layer;
-                connection.sealed = None;
+                // A client that asked for a layer sends nothing in clear from here on (on TLS there is none).
+                let protected = !connection.tls && connection.layer.as_ref().is_some_and(Acceptor::is_protected);
+                if protected && !plain.is_empty() {
+                    return Err(invalid_data("a message in clear after a bind with a security layer"));
+                }
+                connection.sealed = protected.then_some(true);
             }
         }
     }
@@ -437,10 +443,10 @@ impl Connection<'_> {
         }
     }
 
-    fn unwrap_layer(&mut self, raw: &mut Vec<u8>, plain: &mut Vec<u8>) -> io::Result<()> {
+    fn unwrap_layer(&mut self, raw: &mut Vec<u8>, plain: &mut ReceiveBuffer) -> io::Result<()> {
         let max = self.max_receive();
         let Some(layer) = self.layer.as_mut() else {
-            plain.append(raw);
+            plain.tail().append(raw);
             return Ok(());
         };
         if self.sealed.is_none()
@@ -449,7 +455,7 @@ impl Connection<'_> {
             self.sealed = Some(first != 0x30);
         }
         if self.sealed != Some(true) {
-            plain.append(raw);
+            plain.tail().append(raw);
             return Ok(());
         }
         while let Some(header) = raw.get(..4) {
@@ -461,7 +467,7 @@ impl Connection<'_> {
             let Some(token) = raw.get(4..4 + len) else {
                 break;
             };
-            plain.extend(layer.unseal(token).map_err(invalid_data)?);
+            plain.tail().extend(layer.unseal(token).map_err(invalid_data)?);
             raw.drain(..4 + len);
         }
         Ok(())

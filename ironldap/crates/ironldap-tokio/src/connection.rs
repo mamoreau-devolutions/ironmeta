@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ironldap_connector::sspi::network_client::NetworkClient;
 use ironldap_connector::{
-    Bind, BindStep, KdcClient, RootDse, SaslLayer, SaslOptions, SecurityLayer, check_start_tls_response,
+    Bind, BindStep, KdcClient, ReceiveBuffer, RootDse, SaslLayer, SaslOptions, SecurityLayer, check_start_tls_response,
     start_tls_request, tls_server_end_point,
 };
 use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
@@ -31,9 +31,9 @@ pub(crate) const MAX_MESSAGE_LEN: usize = 64 * 1024 * 1024;
 pub(crate) struct Framer {
     pub(crate) layer: Option<SaslLayer>,
     /// Received bytes the SASL layer has not unwrapped yet.
-    raw: Vec<u8>,
+    raw: ReceiveBuffer,
     /// LDAP bytes not decoded yet.
-    plain: Vec<u8>,
+    plain: ReceiveBuffer,
 }
 
 impl Framer {
@@ -48,9 +48,9 @@ impl Framer {
     /// The buffer the next bytes from the transport go to.
     pub(crate) fn incoming(&mut self) -> &mut Vec<u8> {
         if self.layer.is_some() {
-            &mut self.raw
+            self.raw.tail()
         } else {
-            &mut self.plain
+            self.plain.tail()
         }
     }
 
@@ -75,7 +75,7 @@ impl Framer {
                 }
                 Ok(len) if self.plain.len() >= len => {
                     let message = decode_exact(&self.plain[..len])?;
-                    self.plain.drain(..len);
+                    self.plain.consume(len);
                     return Ok(Some((message, len)));
                 }
                 Ok(_) => {}
@@ -89,8 +89,8 @@ impl Framer {
             match layer.buffer_len(&self.raw) {
                 Ok(len) if self.raw.len() >= len => {
                     let plain = layer.unwrap(&self.raw[..len])?;
-                    self.raw.drain(..len);
-                    self.plain.extend_from_slice(&plain);
+                    self.raw.consume(len);
+                    self.plain.tail().extend_from_slice(&plain);
                 }
                 Ok(_) => return Ok(None),
                 Err(e) if e.is_incomplete() => return Ok(None),

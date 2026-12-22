@@ -13,7 +13,8 @@ use common::server::{BASE, USERS, directory};
 use ironldap_async::connector::{Bind, Credentials, KdcClient, SaslOptions, SspiPackage};
 use ironldap_async::pdu::ad::Notification;
 use ironldap_async::pdu::{
-    Change, Control, Filter, ModifyOperation, ModifyRequest, PartialAttribute, ProtocolOp, SearchRequest, SearchScope,
+    AttributeValueAssertion, Change, CompareRequest, Control, Filter, ModifyOperation, ModifyRequest, PartialAttribute,
+    ProtocolOp, SearchRequest, SearchScope,
 };
 use ironldap_async::{Client, NoNetwork};
 use ironldap_server::{Server, ServerConfig};
@@ -218,4 +219,18 @@ async fn abandon_wakes_the_waiting_handle() {
         .await
         .expect("the waiting handle was not woken");
     assert!(response.unwrap().is_err());
+}
+
+/// A message too large for the security layer is refused, and the connection goes on: sealed and then dropped, it
+/// would have taken a sequence number, and the server would refuse the next message.
+#[tokio::test]
+async fn too_large_a_message_does_not_break_the_layer() {
+    let mut client = sealed().await;
+    let before = client.who_am_i().await.unwrap();
+    let request = CompareRequest {
+        entry: users(),
+        ava: AttributeValueAssertion::new("description", vec![b'x'; 11 << 20]),
+    };
+    assert!(client.compare(request, Vec::new()).await.is_err());
+    assert_eq!(client.who_am_i().await.unwrap(), before);
 }

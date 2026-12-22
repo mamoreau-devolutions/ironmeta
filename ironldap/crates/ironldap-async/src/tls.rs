@@ -34,7 +34,8 @@ impl TlsOptions {
 
     /// Adds trusted root certificates: DER, or PEM with one or more certificates.
     pub fn with_roots(mut self, certificates: &[u8]) -> io::Result<Self> {
-        if certificates.starts_with(b"-----BEGIN") {
+        // PEM files often start with comments, or the attributes `openssl pkcs12` writes.
+        if certificates.windows(10).any(|w| w == b"-----BEGIN") {
             for certificate in CertificateDer::pem_slice_iter(certificates) {
                 self.roots
                     .push(certificate.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?);

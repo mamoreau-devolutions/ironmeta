@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
 use futures_util::io::{AsyncRead, AsyncWrite};
-use ironldap_connector::SaslLayer;
+use ironldap_connector::{ReceiveBuffer, SaslLayer};
 use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
 use ironldap_pdu::{LdapMessage, ProtocolOp, decode_exact, encode_vec, message_len};
 
@@ -44,9 +44,9 @@ pub(crate) struct Mux<S> {
     pub(crate) stream: S,
     pub(crate) layer: Option<SaslLayer>,
     /// Received bytes the SASL layer has not unwrapped yet.
-    raw: Vec<u8>,
+    raw: ReceiveBuffer,
     /// LDAP bytes not decoded yet.
-    plain: Vec<u8>,
+    plain: ReceiveBuffer,
     next_id: u32,
     /// Set once the connection ended: every request fails with it.
     closed: Option<String>,
@@ -65,8 +65,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
         Self {
             stream,
             layer: None,
-            raw: Vec::new(),
-            plain: Vec::new(),
+            raw: ReceiveBuffer::default(),
+            plain: ReceiveBuffer::default(),
             next_id: 1,
             closed: None,
             routes: HashMap::new(),
@@ -266,7 +266,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
                     } else {
                         &mut self.plain
                     };
-                    incoming.extend_from_slice(buffer.get(..n).unwrap_or_default());
+                    incoming.tail().extend_from_slice(buffer.get(..n).unwrap_or_default());
                 }
                 Poll::Ready(Err(error)) => {
                     self.fail(format!("read failed: {error}"));
@@ -325,9 +325,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
         };
         self.layer = layer;
         if self.layer.is_some() {
-            self.raw.extend_from_slice(&leftover);
+            self.raw.tail().extend_from_slice(&leftover);
         } else {
-            self.plain.extend_from_slice(&leftover);
+            self.plain.tail().extend_from_slice(&leftover);
         }
     }
 
@@ -340,7 +340,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
                 }
                 Ok(len) if self.plain.len() >= len => {
                     let message = decode_exact(self.plain.get(..len).unwrap_or_default())?;
-                    self.plain.drain(..len);
+                    self.plain.consume(len);
                     return Ok(Some((message, len)));
                 }
                 Ok(_) => {}
@@ -353,8 +353,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
             match layer.buffer_len(&self.raw) {
                 Ok(len) if self.raw.len() >= len => {
                     let plain = layer.unwrap(self.raw.get(..len).unwrap_or_default())?;
-                    self.raw.drain(..len);
-                    self.plain.extend_from_slice(&plain);
+                    self.raw.consume(len);
+                    self.plain.tail().extend_from_slice(&plain);
                 }
                 Ok(_) => return Ok(None),
                 Err(e) if e.is_incomplete() => return Ok(None),

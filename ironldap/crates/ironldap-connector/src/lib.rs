@@ -2,6 +2,7 @@
 
 pub mod acceptor;
 mod bind;
+mod buffer;
 mod config;
 mod error;
 mod network;
@@ -15,6 +16,7 @@ mod start_tls;
 mod system_sspi;
 
 pub use bind::{Bind, BindStep, Bound, EXTERNAL, GSS_SPNEGO, GSSAPI, SICILY_NTLM};
+pub use buffer::ReceiveBuffer;
 pub use config::{
     Credentials, SaslMechanism, SaslOptions, SecurityLayer, SspiBackend, SspiPackage, tls_server_end_point,
 };

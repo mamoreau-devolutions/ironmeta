@@ -16,6 +16,9 @@ pub const SASL_HEADER_LEN: usize = 4;
 /// The largest SASL buffer accepted by default: 10 MB, Active Directory's default `MaxReceiveBuffer`.
 pub const DEFAULT_MAX_BUFFER: usize = 10_485_760;
 
+/// More than what sealing adds to a message: 16 bytes for NTLM, under 100 for Kerberos.
+const MAX_SEAL_OVERHEAD: usize = 256;
+
 /// Returns the size of the SASL buffer at the start of `bytes`, header included, or a "not enough bytes" error
 /// while the header is incomplete. Rejects a buffer larger than `max` (header excluded) or an empty one.
 pub fn sasl_buffer_len(bytes: &[u8], max: usize) -> DecodeResult<usize> {
@@ -65,6 +68,14 @@ impl SaslLayer {
 
     /// Protects `plaintext`, one or more encoded `LDAPMessage`s, and returns the SASL buffer to send.
     pub fn wrap(&mut self, plaintext: &[u8]) -> ConnectorResult<Vec<u8>> {
+        // Checked before sealing, which takes a sequence number: the server would refuse every message after one
+        // sealed and not sent.
+        if plaintext.len().saturating_add(MAX_SEAL_OVERHEAD) > self.max_buffer {
+            return Err(ConnectorError::config(format!(
+                "message too large: {} bytes",
+                plaintext.len()
+            )));
+        }
         let token = self.sspi.seal(plaintext)?;
         let len = u32::try_from(token.len())
             .ok()

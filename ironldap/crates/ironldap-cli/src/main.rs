@@ -273,6 +273,9 @@ fn parse_args() -> Result<Args, String> {
         return Err(format!("unexpected argument {extra}"));
     }
     let url = LdapUrl::parse(&url).map_err(|e| format!("{url}: {e}"))?;
+    if let Some(extension) = url.critical_extension() {
+        return Err(format!("the URL has an unknown critical extension, {}", extension.name));
+    }
     let host = url.host.clone().ok_or("the URL names no server")?;
 
     let tls = match (url.secure, start_tls) {

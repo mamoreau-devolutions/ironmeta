@@ -1665,3 +1665,90 @@ async fn proxy_does_not_hold_large_results() {
         "the proxy took {before} MiB for a client that reads nothing"
     );
 }
+
+/// Once a client bound with a security layer on a plain connection, a request in clear is not from it: someone in
+/// between added it (in the packet of the last bind step, or later), or relayed the bind of a client that signs. The
+/// proxy and the server close the connection instead of running it. A client that asked for no layer goes on in clear.
+#[tokio::test]
+async fn requests_in_clear_after_a_sealed_bind() {
+    use ironldap_connector::{Bind, BindStep, KdcClient, SaslOptions, SecurityLayer};
+    use ironldap_pdu::{ExtendedRequest, decode_exact, encode_vec, message_len};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn read(stream: &mut TcpStream) -> Option<LdapMessage> {
+        let mut bytes = Vec::new();
+        loop {
+            if let Ok(len) = message_len(&bytes)
+                && bytes.len() >= len
+            {
+                return Some(decode_exact(&bytes[..len]).unwrap());
+            }
+            let read = stream.read_buf(&mut bytes);
+            let read = tokio::time::timeout(std::time::Duration::from_secs(30), read)
+                .await
+                .expect("the connection stays open");
+            if !matches!(read, Ok(1..)) {
+                return None;
+            }
+        }
+    }
+
+    let (server, _) = start_server(None).await;
+    let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+    upstream.allow_cleartext_password = true;
+    let mut config = ProxyConfig::new(upstream);
+    config.client_sasl = Some(proxy::ClientSasl::new(
+        "GATEWAY",
+        "GATEWAY",
+        vec![NtlmUser::new("operator", "proxy-secret")],
+    ));
+    let (proxy, _) = start_terminating_proxy(config).await;
+
+    let injected = encode_vec(&LdapMessage::new(
+        99,
+        ProtocolOp::ExtendedRequest(ExtendedRequest::who_am_i()),
+    ))
+    .unwrap();
+    let to_proxy = Credentials::new("GATEWAY\\operator", "proxy-secret").with_package(SspiPackage::Ntlm);
+    let to_server = Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm);
+    for (name, port, credentials) in [("proxy", proxy, to_proxy), ("server", server, to_server)] {
+        for (layer, pipelined) in [
+            (SecurityLayer::Seal, true),
+            (SecurityLayer::Seal, false),
+            (SecurityLayer::None, false),
+        ] {
+            let case = format!("{name}, {layer:?}, pipelined: {pipelined}");
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let options = SaslOptions {
+                security_layer: layer,
+                ..SaslOptions::default()
+            };
+            let mut bind = Bind::sasl(&credentials, "localhost", &options, Arc::new(KdcClient)).unwrap();
+            let mut request = bind.start().unwrap();
+            let mut id = 1;
+            loop {
+                let step = LdapMessage::new(id, ProtocolOp::BindRequest(request));
+                let mut bytes = encode_vec(&step).unwrap();
+                if pipelined && id == 2 {
+                    bytes.extend_from_slice(&injected);
+                }
+                stream.write_all(&bytes).await.unwrap();
+                let response = read(&mut stream).await.unwrap();
+                let ProtocolOp::BindResponse(response) = response.protocol_op else {
+                    panic!("{case}: expected a bind response");
+                };
+                match bind.handle_response(response).unwrap() {
+                    BindStep::Send(next) => request = next,
+                    _ => break,
+                }
+                id += 1;
+            }
+            if !pipelined {
+                stream.write_all(&injected).await.unwrap();
+            }
+            let answer = read(&mut stream).await;
+            assert_eq!(answer.is_some(), layer == SecurityLayer::None, "{case}: {answer:?}");
+        }
+    }
+}

@@ -111,6 +111,8 @@ pub struct Acceptor {
     channel_binding: Option<(Vec<u8>, bool)>,
     /// Whether the message that authenticates the client came, and its binding was checked.
     binding_checked: bool,
+    /// Whether the client asked for signing or sealing; `None` until a message says.
+    protected: Option<bool>,
 }
 
 enum Inner {
@@ -197,6 +199,7 @@ impl Acceptor {
             kerberos_key: kerberos.map(|service| service.key.clone()),
             channel_binding: None,
             binding_checked: false,
+            protected: None,
         })
     }
 
@@ -216,6 +219,7 @@ impl Acceptor {
             kerberos_key: Some(service.key.clone()),
             channel_binding: None,
             binding_checked: false,
+            protected: None,
         })
     }
 
@@ -231,6 +235,7 @@ impl Acceptor {
             kerberos_key: None,
             channel_binding: None,
             binding_checked: false,
+            protected: None,
         }
     }
 
@@ -268,6 +273,14 @@ impl Acceptor {
         Ok(())
     }
 
+    /// Whether the client asked for a security layer (signing or sealing), once the bind is done: `true` too when its
+    /// messages did not say. On a connection without TLS, everything it sends after the bind must then come in the
+    /// layer, as on a domain controller: a message in clear is not from the client, but from someone in between, or
+    /// who relayed the bind.
+    pub fn is_protected(&self) -> bool {
+        self.protected.unwrap_or(true)
+    }
+
     /// Runs one step. A panic in sspi-rs (picky-krb unwraps some malformed SPNEGO tokens) fails the step instead
     /// of the connection.
     pub fn step(&mut self, token: &[u8]) -> sspi::Result<AuthStep> {
@@ -301,6 +314,7 @@ impl Acceptor {
                         format!("GSSAPI security layer choice 0x{layer:02x} of {} bytes", choice.len()),
                     ));
                 }
+                self.protected = Some(layer != 0x01);
                 return Ok(AuthStep::Done {
                     token: Vec::new(),
                     account,
@@ -313,6 +327,9 @@ impl Acceptor {
         }
         if let Some((application_data, required)) = &self.channel_binding {
             self.binding_checked |= check_binding(token, application_data, *required, self.kerberos_key.as_deref())?;
+        }
+        if let Some(protected) = asks_protection(token, self.kerberos_key.as_deref()) {
+            self.protected = Some(protected || self.protected == Some(true));
         }
         let step = self.context_step(token)?;
         // The security package read a message that `check_binding` did not recognize.
@@ -468,7 +485,7 @@ fn check_binding(
     for ap_req in kerberos_ap_reqs(token) {
         let ap_req = ap_req.ok_or_else(|| bad_bindings("a malformed AP-REQ"))?;
         let key = kerberos_key.ok_or_else(|| bad_bindings("no service key to read the Kerberos binding"))?;
-        sent.push(kerberos_binding(ap_req, key)?);
+        sent.push(kerberos_checksum(ap_req, key)?.0);
     }
     for binding in &sent {
         match binding {
@@ -479,6 +496,28 @@ fn check_binding(
         }
     }
     Ok(!sent.is_empty())
+}
+
+/// Whether the authenticating message in `token` asks for signing or sealing; `None` when there is none. Of several,
+/// one that asks is enough, and so is one that cannot be read.
+fn asks_protection(token: &[u8], kerberos_key: Option<&[u8]>) -> Option<bool> {
+    /// `NTLMSSP_NEGOTIATE_SIGN` and `NTLMSSP_NEGOTIATE_SEAL` ([MS-NLMP] 2.2.2.5).
+    const NTLM_PROTECTION: u32 = 0x10 | 0x20;
+    /// `GSS_C_CONF_FLAG` and `GSS_C_INTEG_FLAG` (RFC 4121 4.1.1.1).
+    const GSS_PROTECTION: u32 = 0x10 | 0x20;
+    let ntlm = find_all(token, b"NTLMSSP\0\x03\0\0\0").map(|at| {
+        token
+            .get(at + 60..at + 64)
+            .and_then(|flags| flags.try_into().ok())
+            .is_none_or(|flags| u32::from_le_bytes(flags) & NTLM_PROTECTION != 0)
+    });
+    let kerberos = kerberos_ap_reqs(token).map(|ap_req| {
+        ap_req
+            .zip(kerberos_key)
+            .and_then(|(ap_req, key)| kerberos_checksum(ap_req, key).ok())
+            .is_none_or(|(_, flags)| flags & GSS_PROTECTION != 0)
+    });
+    ntlm.chain(kerberos).reduce(|a, b| a || b)
 }
 
 fn find_all<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
@@ -551,9 +590,9 @@ fn der_element(bytes: &[u8]) -> Option<&[u8]> {
     bytes.get(..header.checked_add(len)?)
 }
 
-/// The `Bnd` of a Kerberos AP-REQ's authenticator checksum, decrypted with the service `key`: `None` when absent
-/// or zero.
-fn kerberos_binding(ap_req: &[u8], key: &[u8]) -> sspi::Result<Option<[u8; 16]>> {
+/// The `Bnd` (`None` when absent or zero) and the flags of a Kerberos AP-REQ's authenticator checksum, decrypted with
+/// the service `key`.
+fn kerberos_checksum(ap_req: &[u8], key: &[u8]) -> sspi::Result<(Option<[u8; 16]>, u32)> {
     use picky_krb::constants::key_usages::{AP_REQ_AUTHENTICATOR, TICKET_REP};
     use picky_krb::crypto::CipherSuite;
     use picky_krb::data_types::{Authenticator, EncTicketPart};
@@ -583,7 +622,7 @@ fn kerberos_binding(ap_req: &[u8], key: &[u8]) -> sspi::Result<Option<[u8; 16]>>
     )?;
     let authenticator: Authenticator = picky_asn1_der::from_bytes(&plain).map_err(malformed("the authenticator"))?;
     let Some(checksum) = authenticator.0.cksum.0.as_ref() else {
-        return Ok(None);
+        return Ok((None, 0));
     };
     let kind = checksum
         .0
@@ -594,12 +633,16 @@ fn kerberos_binding(ap_req: &[u8], key: &[u8]) -> sspi::Result<Option<[u8; 16]>>
         .fold(0i64, |n, byte| (n << 8) | i64::from(*byte));
     let bytes = &checksum.0.checksum.0.0;
     if kind != GSS_CHECKSUM || bytes.len() < 20 {
-        return Ok(None);
+        return Ok((None, 0));
     }
     let bnd: [u8; 16] = bytes[4..20]
         .try_into()
         .map_err(|_| bad_bindings("a short GSS checksum"))?;
-    Ok((bnd != [0; 16]).then_some(bnd))
+    let flags = bytes
+        .get(20..24)
+        .and_then(|flags| flags.try_into().ok())
+        .map_or(0, u32::from_le_bytes);
+    Ok(((bnd != [0; 16]).then_some(bnd), flags))
 }
 
 /// The user name and domain of an NTLM AUTHENTICATE message ([MS-NLMP] 2.2.1.3).

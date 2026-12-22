@@ -39,8 +39,8 @@ use ironldap_connector::acceptor::{
     Acceptor, AuthPackage, AuthStep, ChannelBindingCheck, KerberosService, NtlmUser, authenticate_user,
 };
 use ironldap_connector::{
-    Direction, GSS_SPNEGO, GSSAPI, MessageFilter, Output, Relay, RelayOptions, StartTlsMode, Verdict, response_to,
-    result_mut,
+    Direction, GSS_SPNEGO, GSSAPI, MessageFilter, Output, ReceiveBuffer, Relay, RelayOptions, StartTlsMode, Verdict,
+    response_to, result_mut,
 };
 use ironldap_pdu::extended::START_TLS_OID;
 use ironldap_pdu::{
@@ -574,7 +574,7 @@ struct Terminated<'a, A, F> {
     responses: (mpsc::Sender<Upward>, mpsc::Receiver<Upward>),
     /// Bytes from the client as received, and LDAP bytes once the client's security layer unwrapped them.
     raw: Vec<u8>,
-    buffer: Vec<u8>,
+    buffer: ReceiveBuffer,
     /// A client `GSS-SPNEGO` or Sicily bind in progress.
     /// A bind in progress, with its mechanism (`GSS-SPNEGO`, `GSSAPI` or Sicily's package name): a step of
     /// another mechanism starts a new exchange instead of continuing this one.
@@ -606,7 +606,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             queued_bytes: 0,
             responses: mpsc::channel(8),
             raw: Vec::new(),
-            buffer: Vec::new(),
+            buffer: ReceiveBuffer::default(),
             negotiation: None,
             layer: None,
             sealed: None,
@@ -810,7 +810,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             return Ok(None);
         }
         let message = decode_exact(&self.buffer[..len])?;
-        self.buffer.drain(..len);
+        self.buffer.consume(len);
         Ok(Some(message))
     }
 
@@ -818,7 +818,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
     fn unwrap_layer(&mut self) -> Result<()> {
         let max = self.max_receive();
         let Some(layer) = self.layer.as_mut() else {
-            self.buffer.append(&mut self.raw);
+            self.buffer.tail().append(&mut self.raw);
             return Ok(());
         };
         if self.sealed.is_none()
@@ -827,7 +827,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             self.sealed = Some(first != 0x30);
         }
         if self.sealed != Some(true) {
-            self.buffer.append(&mut self.raw);
+            self.buffer.tail().append(&mut self.raw);
             return Ok(());
         }
         while let Some(header) = self.raw.get(..4) {
@@ -842,7 +842,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             let plain = layer
                 .unseal(token)
                 .map_err(|e| Error::Protocol(format!("the client's SASL buffer: {e}")))?;
-            self.buffer.extend(plain);
+            self.buffer.tail().extend(plain);
             self.raw.drain(..4 + len);
         }
         Ok(())
@@ -1091,8 +1091,16 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         }
         if let Some(layer) = next_layer {
             self.client.flush().await?;
+            // A client that asked for a layer sends nothing in clear from here on (on TLS there is none): what came
+            // in clear after its bind is from someone else, and must not run as the client.
+            let protected = !self.client_tls && layer.as_ref().is_some_and(Acceptor::is_protected);
+            if protected && (!self.buffer.is_empty() || !self.queued.is_empty()) {
+                return Err(Error::Protocol(String::from(
+                    "a message in clear after a bind with a security layer",
+                )));
+            }
             self.layer = layer;
-            self.sealed = None;
+            self.sealed = protected.then_some(true);
         }
         Ok(())
     }
