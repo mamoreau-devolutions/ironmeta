@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -76,8 +77,9 @@ pub(crate) struct Request<'a> {
     pub(crate) flags: HeaderFlags,
     /// Compress the request when the connection negotiated compression (a WRITE on a compressing tree).
     pub(crate) compress: bool,
-    /// `ChannelSequence` of the header (SMB 3.x, [MS-SMB2] 3.2.4.1.2).
-    pub(crate) channel_sequence: u16,
+    /// `Session.ChannelSequence`, for the header (SMB 3.x, [MS-SMB2] 3.2.4.1.2). Read when the request is written: it
+    /// may wait long for its turn or for credits, and the server refuses an older one than it has seen.
+    pub(crate) channel_sequence: Option<&'a AtomicU16>,
     /// Held until the request is written: no reauthentication starts meanwhile. Not until the response, which may
     /// take for ever (a lock, a change notification).
     pub(crate) gate: Option<RwLockReadGuard<'a, ()>>,
@@ -94,7 +96,7 @@ impl Request<'_> {
             payload_size: 0,
             flags: HeaderFlags::empty(),
             compress: false,
-            channel_sequence: 0,
+            channel_sequence: None,
             gate: None,
         }
     }
@@ -288,9 +290,7 @@ impl Connection {
     }
 
     pub(crate) fn set_large_mtu(&self, enabled: bool) {
-        self.inner
-            .large_mtu
-            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        self.inner.large_mtu.store(enabled, Ordering::Relaxed);
     }
 
     pub(crate) fn set_compression(&self, compression: Option<CompressionContext>) {
@@ -484,7 +484,7 @@ impl Connection {
                 payload_size: 0,
                 flags: HeaderFlags::empty(),
                 compress: false,
-                channel_sequence: 0,
+                channel_sequence: None,
                 gate: None,
             };
             match connection.send(request).await {
@@ -570,7 +570,7 @@ impl Connection {
         timeout: Option<Duration>,
         sent: impl FnOnce(&[u8]),
     ) -> Result<CancelOnDrop> {
-        let large_mtu = self.inner.large_mtu.load(std::sync::atomic::Ordering::Relaxed);
+        let large_mtu = self.inner.large_mtu.load(Ordering::Relaxed);
         let charge = if large_mtu {
             u16::try_from(request.payload_size.saturating_sub(1) / CREDIT_UNIT + 1).unwrap_or(u16::MAX)
         } else {
@@ -759,7 +759,7 @@ impl Connection {
         let command = request.body.command();
         let mut header = Header::new(command);
         header.message_id = message_id;
-        header.credit_charge = if self.inner.large_mtu.load(std::sync::atomic::Ordering::Relaxed) {
+        header.credit_charge = if self.inner.large_mtu.load(Ordering::Relaxed) {
             charge
         } else {
             0
@@ -769,7 +769,10 @@ impl Connection {
         header.tree_id = request.tree_id;
         header.flags |= request.flags;
         // In a request, the Status field carries the ChannelSequence (SMB 3.x).
-        header.status = NtStatus(u32::from(request.channel_sequence));
+        let sequence = request
+            .channel_sequence
+            .map_or(0, |sequence| sequence.load(Ordering::Relaxed));
+        header.status = NtStatus(u32::from(sequence));
 
         let encrypted = request.encrypt;
         let compression = if request.compress {
@@ -1021,6 +1024,34 @@ mod tests {
             .unwrap();
         let message = Message::decode_request(&frame).unwrap();
         assert!(matches!(message.body, RequestBody::Cancel));
+        second.abort();
+    }
+
+    /// A channel may be lost while a request waits for credits: it goes with the sequence of the moment it is
+    /// written, an older one being refused.
+    #[tokio::test]
+    async fn the_channel_sequence_is_that_of_the_sending() {
+        let (connection, mut peer, waiting) = without_credits().await;
+        let sequence = Arc::new(AtomicU16::new(0));
+        let second = tokio::spawn({
+            let (connection, sequence) = (connection.clone(), Arc::clone(&sequence));
+            async move {
+                let request = Request {
+                    channel_sequence: Some(&sequence),
+                    ..Request::new(RequestBody::Echo)
+                };
+                connection.send(request).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sequence.store(1, Ordering::Relaxed);
+        let mut header = Header::new(Command::Echo);
+        header.flags |= HeaderFlags::SERVER_TO_REDIR;
+        header.credits = 10;
+        let answer = Message::response(header, ResponseBody::Echo);
+        write_frame(&mut peer, &answer.encode().unwrap()).await.unwrap();
+        waiting.await.unwrap().unwrap();
+        assert_eq!(next_request(&mut peer).await.header.status, NtStatus(1));
         second.abort();
     }
 

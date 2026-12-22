@@ -394,6 +394,62 @@ pub struct Session {
     shared: Arc<SessionShared>,
 }
 
+/// How often a request goes again after its channel was lost ([MS-SMB2] <194>: as Windows does).
+const MAX_LOSSES: u32 = 3;
+
+/// How long a request that the server refuses with `STATUS_FILE_NOT_AVAILABLE` is sent again.
+const REFUSAL_PATIENCE: Duration = Duration::from_secs(5);
+
+/// The replays of one request.
+struct Replays {
+    /// The caller marked the request as a replay: it sees to the rest itself.
+    by_caller: bool,
+    losses: u32,
+    refusals: u32,
+    /// When the server first refused the request.
+    refused_since: Option<tokio::time::Instant>,
+}
+
+impl Replays {
+    fn new(flags: HeaderFlags) -> Self {
+        Self {
+            by_caller: flags.contains(HeaderFlags::REPLAY_OPERATION),
+            losses: 0,
+            refusals: 0,
+            refused_since: None,
+        }
+    }
+
+    /// Whether the request goes again after its channel was lost.
+    fn after_loss(&mut self) -> bool {
+        self.losses += 1;
+        !self.by_caller && self.losses <= MAX_LOSSES
+    }
+
+    /// Whether the request goes again after `STATUS_FILE_NOT_AVAILABLE`: at once the first time (the sequence was
+    /// old), then after longer and longer waits, for the server may still run the requests of a lost channel. Only
+    /// WRITE, SET_INFO and IOCTL are refused for that.
+    async fn after_refusal(&mut self, body: &RequestBody) -> bool {
+        if self.by_caller {
+            return false;
+        }
+        self.refusals += 1;
+        if self.refusals == 1 && self.losses == 0 {
+            return true;
+        }
+        let since = *self.refused_since.get_or_insert_with(tokio::time::Instant::now);
+        let sequenced = matches!(
+            body,
+            RequestBody::Write(_) | RequestBody::SetInfo(_) | RequestBody::Ioctl(_)
+        );
+        if !sequenced || since.elapsed() >= REFUSAL_PATIENCE {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5 << self.refusals.min(6))).await;
+        true
+    }
+}
+
 /// State shared by the clones of a session.
 #[derive(Debug)]
 struct SessionShared {
@@ -641,6 +697,7 @@ impl Session {
         flags: HeaderFlags,
         compress: bool,
     ) -> Result<Response> {
+        let mut replays = Replays::new(flags);
         let mut flags = flags;
         let (response, generation) = loop {
             let gate = self.shared.gate.read().await;
@@ -654,16 +711,17 @@ impl Session {
             let result = channel.client.connection.send(request).await;
             drop(in_flight);
             match result {
-                Err(error) if self.replays(&channel, &body, &error, flags) => {
+                Err(error) if self.replays(&channel, &body, &error) && replays.after_loss() => {
                     // [MS-SMB2] 3.2.7.1: the request goes again on another channel, marked as a replay.
                     tracing::debug!(session_id = self.info.session_id, %error, "replaying on another channel");
                     flags |= HeaderFlags::REPLAY_OPERATION;
                 }
-                // [MS-SMB2] 3.2.5.1.x: an older ChannelSequence than the open's; the request goes again.
+                // [MS-SMB2] 3.2.5.12, 3.2.5.14, 3.2.5.18: an older ChannelSequence than the open's, or a replay while
+                // requests from before a channel was lost still run (3.3.5.2.10); the request goes again.
                 Ok(response)
                     if response.header.status == NtStatus::FILE_NOT_AVAILABLE
                         && self.client.info.dialect.is_smb3()
-                        && !flags.contains(HeaderFlags::REPLAY_OPERATION) =>
+                        && replays.after_refusal(&body).await =>
                 {
                     tracing::debug!(
                         session_id = self.info.session_id,
@@ -690,13 +748,12 @@ impl Session {
     }
 
     /// `true` when a request that failed with `error` on `channel` goes again on another channel: the channel
-    /// is lost, another one is open (SMB 3.x multichannel), the request was not a replay already, and sending it
-    /// twice is safe (a CREATE only with a `CreateGuid`, no LOCK). Counts the loss in `ChannelSequence`.
-    fn replays(&self, channel: &Channel, body: &RequestBody, error: &Error, flags: HeaderFlags) -> bool {
+    /// is lost, another one is open (SMB 3.x multichannel), and sending it twice is safe (a CREATE only with a
+    /// `CreateGuid`, no LOCK). Counts the loss in `ChannelSequence`.
+    fn replays(&self, channel: &Channel, body: &RequestBody, error: &Error) -> bool {
         if !matches!(error, Error::Closed(_) | Error::Io(_))
             || !channel.client.connection.is_closed()
             || !self.client.info.dialect.is_smb3()
-            || flags.contains(HeaderFlags::REPLAY_OPERATION)
         {
             return false;
         }
@@ -723,7 +780,7 @@ impl Session {
     }
 
     fn request<'a>(
-        &self,
+        &'a self,
         crypto: &'a SessionCrypto,
         body: Cow<'a, RequestBody>,
         tree_id: u32,
@@ -742,9 +799,9 @@ impl Session {
             channel_sequence: if self.client.info.supports_multichannel()
                 || self.client.info.supports_persistent_handles()
             {
-                self.channel_sequence()
+                Some(&self.shared.channel_sequence)
             } else {
-                0
+                None
             },
             gate: None,
         }

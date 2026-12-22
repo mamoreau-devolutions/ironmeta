@@ -434,3 +434,68 @@ async fn replays_wait_for_the_requests_of_the_older_sequence() {
     let replayed = write(HeaderFlags::REPLAY_OPERATION).await.expect("replay");
     assert_eq!(replayed.header.status, NtStatus::SUCCESS, "nothing older outstanding");
 }
+
+/// A write lost with its channel goes again until the requests sent before the loss are over: meanwhile the server
+/// refuses it ([MS-SMB2] 3.3.5.2.10), as Samba does while it still writes what came on another channel.
+#[tokio::test]
+async fn refused_replays_go_again() {
+    use ironsmb_tokio::pdu::CompletionFilter;
+    use tokio::io::AsyncReadExt as _;
+
+    let fixture = Fixture::start().await;
+    let rw = OpenOptions::new().read(true).write(true).create(true);
+    let holder = fixture.tree(ClientConfig::default()).await;
+    let holder = holder.open("refused.bin", &rw).await.expect("open by another client");
+    holder.lock(0, 4, true).await.expect("lock");
+
+    // The first channel goes through a relay that, once told, keeps the next request to itself and closes.
+    let mut server = tokio::net::TcpStream::connect(fixture.addr()).await.expect("connect");
+    let (client_end, mut relay_end) = tokio::io::duplex(1 << 20);
+    let (hold, mut held) = tokio::sync::oneshot::channel::<()>();
+    let relay = tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut relay_end, &mut server) => {}
+            _ = &mut held => {
+                let mut taken = vec![0; 8 * 1024];
+                relay_end.read_exact(&mut taken).await.expect("the write");
+            }
+        }
+    });
+    let client =
+        ironsmb_tokio::Client::connect_stream(client_end, "localhost", crate::common::patient(ClientConfig::default()))
+            .await
+            .expect("connect");
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+
+    // A change notification keeps the first channel busy, so that the LOCK waits on the second one.
+    let watcher = tree.watch("", CompletionFilter::FILE_NAME, false).await.expect("watch");
+    let busy = tokio::spawn(async move { watcher.next().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    session.add_channel(fixture.addr()).await.expect("add a channel");
+    let file = std::sync::Arc::new(tree.open("refused.bin", &rw).await.expect("open"));
+    let waiting = tokio::spawn({
+        let file = std::sync::Arc::clone(&file);
+        async move { file.lock(0, 4, true).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "the lock waits");
+
+    // Now the first channel is the idle one: the write goes there, and is lost.
+    busy.abort();
+    assert!(busy.await.expect_err("aborted").is_cancelled());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    hold.send(()).expect("the relay runs");
+    let writing = tokio::spawn({
+        let file = std::sync::Arc::clone(&file);
+        async move { file.write_all_at(100, &[7; 16 * 1024]).await }
+    });
+    relay.await.expect("relay");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(session.channel_sequence(), 1);
+    assert!(!writing.is_finished(), "refused, and sent again");
+
+    holder.unlock(0, 4).await.expect("unlock");
+    writing.await.expect("task").expect("write");
+    waiting.await.expect("task").expect("lock granted");
+}
