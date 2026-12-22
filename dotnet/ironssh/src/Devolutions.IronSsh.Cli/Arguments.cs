@@ -31,6 +31,7 @@ internal sealed class Arguments
           -A, --agent              use the keys of the SSH agent
               --forward-agent      let the server use the SSH agent
               --kerberos           log in with Kerberos, with the password of the account
+              --current-user       log in with Kerberos as the current Windows user
               --kdc URL            the KDC, tcp://host:port, or a KDC proxy, https://host/KdcProxy
           -F, --config FILE        an ssh_config file
               --legacy             also use the weak algorithms of old servers
@@ -116,6 +117,8 @@ internal sealed class Arguments
 
     public bool UsesKerberos { get; private set; }
 
+    public bool UsesCurrentUser { get; private set; }
+
     public Uri? Kdc { get; private set; }
 
     public string? ConfigFile { get; private set; }
@@ -185,6 +188,10 @@ internal sealed class Arguments
                     result.ForwardsAgent = true;
                     break;
                 case "--kerberos":
+                    result.UsesKerberos = true;
+                    break;
+                case "--current-user":
+                    result.UsesCurrentUser = true;
                     result.UsesKerberos = true;
                     break;
                 case "--kdc":

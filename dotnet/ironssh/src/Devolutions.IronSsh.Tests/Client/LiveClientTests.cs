@@ -1,4 +1,7 @@
 using System.Net;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using Devolutions.IronMeta.Core;
@@ -7,6 +10,7 @@ using Devolutions.IronSsh.Crypto;
 using Devolutions.IronSsh.Native;
 using Devolutions.IronSsh.Proxy;
 using Devolutions.IronSsh.Sftp;
+using Microsoft.Win32.SafeHandles;
 using Xunit;
 
 namespace Devolutions.IronSsh.Tests.Client;
@@ -121,6 +125,124 @@ public class LiveClientTests
         var options = new SshClientOptions(Config([AuthMethodKind.GssapiWithMic])) { Kerberos = Kerberos(Live.Require(variable)) };
         await using var client = await ConnectAsync(options);
         await CheckAsync(client);
+    }
+
+    /// <summary>
+    /// As the current Windows user: a logon session that keeps the account for the network, as <c>runas /netonly</c> makes.
+    /// Only an elevated process may act as another one; with <c>IRONSSH_TEST_CURRENT_USER</c>, the tests already run in it.
+    /// </summary>
+    [SkippableFact]
+    public async Task KerberosAsTheCurrentUser()
+    {
+        var account = Kerberos(Live.Require("IRONSSH_TEST_KDC"));
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new SkipException("only Windows has a current user");
+        }
+
+        if (Environment.GetEnvironmentVariable("IRONSSH_TEST_CURRENT_USER") is { Length: > 0 })
+        {
+            await LogInAsCurrentUserAsync(account.ServiceHost);
+            return;
+        }
+
+        const int newCredentials = 9;
+        const int winNt50 = 3;
+        var parts = account.Credential!.UserName.Split('@');
+        if (!LogonUserW(parts[0], parts[1], account.Credential.Password, newCredentials, winNt50, out var token))
+        {
+            throw new System.ComponentModel.Win32Exception();
+        }
+
+        using (token)
+        {
+            await LogInAsAsync(token, account.ServiceHost);
+        }
+    }
+
+    private static async Task LogInAsCurrentUserAsync(string serviceHost)
+    {
+        await using var client = await ConnectAsync(new SshClientOptions(Config([AuthMethodKind.GssapiWithMic]))
+        {
+            Kerberos = new SshKerberosOptions(null, serviceHost) { UseCurrentUser = true },
+        });
+        await CheckAsync(client);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static Task LogInAsAsync(SafeAccessTokenHandle token, string serviceHost)
+    {
+        return WindowsIdentity.RunImpersonatedAsync(token, async () =>
+        {
+            CheckIdentity();
+            await LogInAsCurrentUserAsync(serviceHost);
+        });
+
+        [SupportedOSPlatform("windows")]
+        static void CheckIdentity()
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            Skip.If(
+                identity.ImpersonationLevel < TokenImpersonationLevel.Impersonation,
+                "Windows does not let this process act as another logon session");
+        }
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern bool LogonUserW(
+        string user, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
+
+    /// <summary>The account and the KDC come with the connection, over a client that knows neither.</summary>
+    [SkippableFact]
+    public async Task KerberosWithTheAccountOfTheConnection()
+    {
+        var account = Kerberos(Live.Require("IRONSSH_TEST_KDC_PROXY"));
+        var config = Config([AuthMethodKind.GssapiWithMic]) with { Credentials = new ClientCredentials("nobody") };
+        var (host, port) = Live.Server();
+        var connection = await TcpStreamConnector.Instance.ConnectAsync(host, port);
+        await using var client = await SshClient.ConnectAsync(
+            connection with { Credential = account.Credential, KdcUrl = account.KdcUrl },
+            new SshClientOptions(config)
+            {
+                Kerberos = new SshKerberosOptions(new NetworkCredential("nobody", "nothing"), account.ServiceHost),
+            });
+        await CheckAsync(client);
+    }
+
+    /// <summary>
+    /// The old key exchanges that OpenSSH's server still has by default. With <c>IRONSSH_TEST_OLD_SERVER</c>, those with SHA-1
+    /// too, along with the other algorithms of old devices: the server must be set up to have them.
+    /// </summary>
+    [SkippableFact]
+    public async Task LegacyAlgorithms()
+    {
+        _ = Live.Server();
+        var isOld = Environment.GetEnvironmentVariable("IRONSSH_TEST_OLD_SERVER") is { Length: > 0 };
+        var legacy = NativeAlgorithms.Default.WithLegacy();
+        if (isOld)
+        {
+            legacy = legacy with
+            {
+                KeyTypes = [KeyType.RsaWithSha1],
+                Ciphers = [CipherAlgorithm.Cbc(128)],
+                Macs = [MacAlgorithm.HmacSha1],
+            };
+        }
+
+        foreach (var method in SshAlgorithms.LegacyKexMethods.Where(method => method.Name.EndsWith("sha1") == isOld))
+        {
+            await using var client = await ConnectAsync(new SshClientOptions(
+                Config(PasswordOnly) with
+                {
+                    Algorithms = legacy with { KexMethods = [method] },
+                    HostKeyAlgorithms = isOld ? ["ssh-rsa"] : null,
+                }));
+            Assert.Equal(method, client.Algorithms.Kex);
+            await CheckAsync(client);
+            client.Rekey();
+            await CheckAsync(client);
+        }
     }
 
     // ---- Sessions ----

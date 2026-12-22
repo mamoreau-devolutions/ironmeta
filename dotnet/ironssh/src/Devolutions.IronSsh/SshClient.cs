@@ -64,19 +64,19 @@ public sealed class SshClient : IDisposable, IAsyncDisposable
         ArgumentException.ThrowIfNullOrEmpty(host);
         Check(options);
         using var timer = new LoginTimer(options.ConnectTimeout, cancellationToken);
-        Stream stream;
+        ConnectedStream connection;
         try
         {
-            stream = (await timer.RunAsync(
+            connection = await timer.RunAsync(
                 token => options.StreamConnector.ConnectAsync(host, port, token),
-                late => late.Stream.Dispose()).ConfigureAwait(false)).Stream;
+                late => late.Stream.Dispose()).ConfigureAwait(false);
         }
         catch (SshException e) when (e.Error == SshError.Network)
         {
             throw new SshException(SshError.Unreachable, $"cannot connect to {host}:{port}: {e.Message}", e.InnerException);
         }
 
-        return await LogInAsync(stream, options, timer).ConfigureAwait(false);
+        return await LogInAsync(connection, options, timer).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -84,13 +84,22 @@ public sealed class SshClient : IDisposable, IAsyncDisposable
     /// written at the same time.
     /// </summary>
     /// <exception cref="SshException">See <see cref="SshException.Error"/>.</exception>
+    public static Task<SshClient> ConnectAsync(
+        Stream stream, SshClientOptions options, CancellationToken cancellationToken = default) =>
+        ConnectAsync(new ConnectedStream(stream), options, cancellationToken);
+
+    /// <summary>
+    /// The same, with the account and the KDC of that connection alone, if it has them: see
+    /// <see cref="SshClientOptions.StreamConnector"/>.
+    /// </summary>
+    /// <exception cref="SshException">See <see cref="SshException.Error"/>.</exception>
     public static async Task<SshClient> ConnectAsync(
-        Stream stream, SshClientOptions options, CancellationToken cancellationToken = default)
+        ConnectedStream connection, SshClientOptions options, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(connection.Stream, nameof(connection));
         Check(options);
         using var timer = new LoginTimer(options.ConnectTimeout, cancellationToken);
-        return await LogInAsync(stream, options, timer).ConfigureAwait(false);
+        return await LogInAsync(connection, options, timer).ConfigureAwait(false);
     }
 
     private static void Check(SshClientOptions options)
@@ -102,10 +111,12 @@ public sealed class SshClient : IDisposable, IAsyncDisposable
         }
     }
 
-    private static async Task<SshClient> LogInAsync(Stream stream, SshClientOptions options, LoginTimer timer)
+    private static async Task<SshClient> LogInAsync(ConnectedStream connection, SshClientOptions options, LoginTimer timer)
     {
+        var stream = connection.Stream;
         try
         {
+            options = options.For(connection);
             if (options.Agent is { } agent)
             {
                 // The agent may have to be unlocked first.

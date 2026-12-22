@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSsh.Connector;
 using Devolutions.IronSsh.Crypto;
 using Devolutions.IronSsh.Native;
@@ -498,6 +500,110 @@ public class ClientTests
         await using var client = await SshClient.ConnectAsync(
             "inner", 22, ClientFixture.Options() with { StreamConnector = outer.StreamConnector }).WaitAsync(ClientFixture.Limit);
         Assert.Equal(("through\n", 0u), await client.RunAsync("echo through"));
+    }
+
+    /// <summary>The account that comes with a connection replaces everything the client logs in with, for that one only.</summary>
+    [Fact]
+    public async Task TheAccountOfTheConnection()
+    {
+        using var key = UserKey.Generate();
+        var tried = new List<string>();
+        var connections = new Queue<ConnectedStream>(
+        [
+            new(ClientFixture.Serve()) { Credential = new NetworkCredential("user", "secret") },
+            new(ClientFixture.Serve(ClientFixture.ServerConfig() with { Passwords = [new UserSecret(@"CORP\user", "secret")] }))
+            {
+                Credential = new NetworkCredential("user", "secret", "CORP"),
+            },
+            new(ClientFixture.Serve(ClientFixture.ServerConfig(key))),
+            new(ClientFixture.Serve(ClientFixture.ServerConfig(key))) { Credential = new NetworkCredential("user", "wrong") },
+            new(ClientFixture.Serve(ClientFixture.ServerConfig(key))) { Credential = new NetworkCredential("", "secret") },
+        ]);
+        var last = connections.Last().Stream;
+        var options = ClientFixture.Options("other", key) with
+        {
+            StreamConnector = new Connector(connections),
+            Agent = new RefusingAgent(),
+            PasswordCallback = (_, _) => throw new InvalidOperationException("nobody is to be asked"),
+            PromptCallback = (_, _) => throw new InvalidOperationException("nobody is to be asked"),
+        };
+        for (var i = 0; i < 2; i++)
+        {
+            await using var client = await SshClient.ConnectAsync("server", 22, options).WaitAsync(ClientFixture.Limit);
+            Assert.Equal(("hi\n", 0u), await client.RunAsync("echo hi"));
+        }
+
+        // The next one has none: the client's own again.
+        await using (var client = await SshClient.ConnectAsync("server", 22, options with { Agent = null })
+            .WaitAsync(ClientFixture.Limit))
+        {
+            Assert.Equal(("hi\n", 0u), await client.RunAsync("echo hi"));
+        }
+
+        // The key would have been accepted.
+        var error = await Assert.ThrowsAsync<SshException>(() => SshClient.ConnectAsync("server", 22, options));
+        Assert.Equal(SshError.AuthenticationFailed, error.Error);
+        await Assert.ThrowsAsync<ArgumentException>(() => SshClient.ConnectAsync("server", 22, options));
+        await Assert.ThrowsAnyAsync<Exception>(() => last.WriteAsync(new byte[1]).AsTask());
+    }
+
+    /// <summary>What Kerberos gets, from the options and from the connection.</summary>
+    [Fact]
+    public async Task TheKerberosAccountOfTheConnection()
+    {
+        var factory = new RecordingFactory();
+        var kerberos = new SshKerberosOptions(null, "server.example.com") { UseCurrentUser = true, ContextFactory = factory };
+        var options = ClientFixture.Options() with { Kerberos = kerberos };
+        options = options with { Config = options.Config with { AuthMethods = [AuthMethodKind.GssapiWithMic] } };
+        var account = new NetworkCredential("user", "secret", "EXAMPLE");
+        var url = new Uri("https://gateway.example.com/jet/KdcProxy/a-token");
+        foreach (var connection in new ConnectedStream[]
+        {
+            new(null!),
+            new(null!) { Credential = account },
+            new(null!) { Credential = account, KdcUrl = url },
+        })
+        {
+            var stream = ClientFixture.Serve(ClientFixture.ServerConfig() with { AcceptGssapi = true });
+            await Assert.ThrowsAsync<SshException>(
+                () => SshClient.ConnectAsync(connection with { Stream = stream }, options).WaitAsync(ClientFixture.Limit));
+            var used = factory.Last!;
+            Assert.Equal("host/server.example.com", used.TargetName);
+            Assert.Same(connection.Credential, used.Credential);
+            Assert.Equal(connection.Credential is null, used.UseCurrentUser);
+            Assert.Equal(connection.KdcUrl, used.KdcUrl);
+        }
+
+        Assert.DoesNotContain("a-token", (kerberos with { KdcUrl = url }).ToString());
+    }
+
+    private sealed class Connector(Queue<ConnectedStream> connections) : IStreamConnector
+    {
+        public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default) =>
+            new(connections.Dequeue());
+    }
+
+    private sealed class RefusingAgent : ISshAgent
+    {
+        public Task<IReadOnlyList<SshAgentIdentity>> GetIdentitiesAsync(CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("the agent is the client's own");
+
+        public Task<byte[]> SignAsync(
+            byte[] publicKey, byte[] data, string algorithm, CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("the agent is the client's own");
+    }
+
+    private sealed class RecordingFactory : ISecurityContextFactory
+    {
+        public ClientSecurityOptions? Last { get; private set; }
+
+        public ISecurityContext CreateClient(ClientSecurityOptions options)
+        {
+            Last = options;
+            throw new NotSupportedException("only the options matter");
+        }
+
+        public ISecurityContext CreateServer(ServerSecurityOptions options) => throw new NotSupportedException();
     }
 
     private static async Task<(Stream Stream, Socket Socket)> ConnectAsync(EndPoint endPoint)

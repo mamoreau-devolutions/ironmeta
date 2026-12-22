@@ -45,7 +45,11 @@ public sealed record SshClientOptions(ClientConfig Config)
     /// </summary>
     public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>Opens the connection when only a host is given, directly by default.</summary>
+    /// <summary>
+    /// Opens the connection when only a host is given, directly by default. The account it gives with a connection
+    /// (<see cref="ConnectedStream.Credential"/>) replaces everything here that logs in, also the keys and the agent, and no one
+    /// is asked for a password.
+    /// </summary>
     public IStreamConnector StreamConnector { get; init; } = TcpStreamConnector.Instance;
 
     /// <summary>
@@ -79,13 +83,47 @@ public sealed record SshClientOptions(ClientConfig Config)
     /// caller disposes of it, once connected.
     /// </summary>
     public ISshAgent? Agent { get; init; }
+
+    /// <summary>These options for one connection, with the account and the KDC that its connector gave, each if it did.</summary>
+    internal SshClientOptions For(ConnectedStream connection)
+    {
+        var kerberos = Kerberos?.For(connection);
+        if (connection.Credential is not { } account)
+        {
+            return this with { Kerberos = kerberos };
+        }
+
+        if (string.IsNullOrEmpty(account.UserName))
+        {
+            throw new ArgumentException("The credential of the connection has no user name.", nameof(connection));
+        }
+
+        var userName = string.IsNullOrEmpty(account.Domain) ? account.UserName : $@"{account.Domain}\{account.UserName}";
+        return this with
+        {
+            Config = Config with { Credentials = new ClientCredentials(userName) { Password = account.Password } },
+            Kerberos = kerberos,
+            Agent = null,
+            PasswordCallback = null,
+            PromptCallback = null,
+        };
+    }
 }
 
 /// <summary>A Kerberos login. Printing it shows no secret.</summary>
-/// <param name="Credential">The account, whose user name may be a UPN with an empty domain.</param>
+/// <param name="Credential">
+/// The account, whose user name may be a UPN with an empty domain. Null only with <see cref="UseCurrentUser"/>.
+/// </param>
 /// <param name="ServiceHost">The name of the server in its service principal, <c>host/&lt;name&gt;</c>.</param>
-public sealed record SshKerberosOptions(NetworkCredential Credential, string ServiceHost)
+public sealed record SshKerberosOptions(NetworkCredential? Credential, string ServiceHost)
 {
+    /// <summary>
+    /// Logs in as the current Windows user, or the one that the caller impersonates, instead of <see cref="Credential"/>. It
+    /// is never what a missing credential means. <see cref="ClientCredentials.UserName"/> still names the account on the server.
+    /// Windows finds the KDC itself: <see cref="KdcUrl"/> must be null. Other systems have no such user.
+    /// </summary>
+    public bool UseCurrentUser { get; init; }
+
     /// <summary>
     /// The KDC (<c>tcp://</c>), or the <c>https://</c> URL of a KDC proxy (MS-KKDCP). Null finds the KDC through DNS.
     /// </summary>
@@ -101,17 +139,25 @@ public sealed record SshKerberosOptions(NetworkCredential Credential, string Ser
     {
         Package = SecurityPackage.Kerberos,
         Credential = Credential,
+        UseCurrentUser = UseCurrentUser,
         TargetName = $"host/{ServiceHost}",
         KdcUrl = KdcUrl,
         Encrypt = false,
     });
+
+    internal SshKerberosOptions For(ConnectedStream connection) => this with
+    {
+        Credential = connection.Credential ?? Credential,
+        UseCurrentUser = UseCurrentUser && connection.Credential is null,
+        KdcUrl = connection.KdcUrl ?? KdcUrl,
+    };
 
     /// <summary>
     /// Leaves the path of the URL out: that of a KDC proxy of Devolutions Gateway holds a token, and a URL may hold a password.
     /// </summary>
     private bool PrintMembers(StringBuilder builder)
     {
-        builder.Append("ServiceHost = ").Append(ServiceHost);
+        builder.Append("ServiceHost = ").Append(ServiceHost).Append(", UseCurrentUser = ").Append(UseCurrentUser);
         if (KdcUrl is not null)
         {
             builder.Append(", KdcUrl = ").Append(KdcUrl.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped));

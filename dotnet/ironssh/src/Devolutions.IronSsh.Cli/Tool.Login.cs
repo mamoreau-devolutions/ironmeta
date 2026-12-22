@@ -37,7 +37,7 @@ internal sealed partial class Tool
         var port = args.Port ?? host.Port ?? 22;
         var user = args.User ?? host.User ?? SshConfigFile.LocalUser;
         var password = Variable("IRONSSH_PASSWORD");
-        if (args.UsesKerberos)
+        if (args.UsesKerberos && !args.UsesCurrentUser)
         {
             password ??= Terminal?.Ask($"Password of {Printable(user)}: ", echo: false)
                 ?? throw new ToolException("--kerberos needs $IRONSSH_PASSWORD");
@@ -70,7 +70,11 @@ internal sealed partial class Tool
                     : TimeSpan.FromSeconds(30)),
             Agent = agent,
             Kerberos = args.UsesKerberos
-                ? new SshKerberosOptions(new NetworkCredential(user, password), host.HostName) { KdcUrl = args.Kdc }
+                ? new SshKerberosOptions(args.UsesCurrentUser ? null : new NetworkCredential(user, password), host.HostName)
+                {
+                    UseCurrentUser = args.UsesCurrentUser,
+                    KdcUrl = args.Kdc,
+                }
                 : null,
             HostKeyCallback = config.HostKeyPolicy is HostKeyPolicy.Ask
                 ? (question, _) => new(ConfirmHostKeyAsync(args, question))

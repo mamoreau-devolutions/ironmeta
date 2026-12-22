@@ -52,6 +52,8 @@ Some tests need a program or a server, named by an environment variable, and are
 | `IRONSSH_TEST_USER_CA` | with it: a private key of a certificate authority that the server trusts |
 | `IRONSSH_TEST_KEYS` | with it: files of private keys that the server accepts, separated as in `PATH` |
 | `IRONSSH_TEST_KERBEROS_HOST`, `IRONSSH_TEST_KERBEROS_REALM` | with it: Kerberos, with the KDC of `IRONSSH_TEST_KDC` or the KDC proxy of `IRONSSH_TEST_KDC_PROXY` |
+| `IRONSSH_TEST_CURRENT_USER` | with those: the tests run in a session of `runas /netonly` with the account; an elevated process needs no such session |
+| `IRONSSH_TEST_OLD_SERVER` | with a server: it has only `ssh-rsa`, `aes128-cbc`, `hmac-sha1` and the key exchanges with SHA-1, for `LegacyAlgorithms` alone |
 
 ## Algorithms
 
@@ -80,10 +82,21 @@ the same way: derive from `KeyAgreement`, `KeyEncapsulation`, `KeyType` or `Ciph
 `SshAlgorithms`.
 
 `WithLegacy()`, on either set, adds what only old servers and devices need: `aes256-cbc`, `aes192-cbc`, `aes128-cbc`,
-`3des-cbc`, `hmac-sha1` with and without `-etm@openssh.com`, `ssh-rsa` signatures with SHA-1, and `aes192-ctr`. Nothing uses it
-unless a connection asks for it (`--legacy` with the tool), and even then the others are preferred. Certificates signed with
-SHA-1 stay refused. A server that knows no other key exchange than Diffie-Hellman over finite fields
-(`diffie-hellman-group14-sha1` and the like) is still out of reach.
+`3des-cbc`, `hmac-sha1` with and without `-etm@openssh.com`, `ssh-rsa` signatures with SHA-1, `aes192-ctr`, and Diffie-Hellman
+over finite fields: `diffie-hellman-group14-sha256`, `-group16-sha512`, `-group18-sha512`, `-group-exchange-sha256`,
+`-group-exchange-sha1`, `-group14-sha1` and `-group1-sha1`. Nothing uses it unless a connection asks for it (`--legacy` with the
+tool), and even then the others are preferred. Certificates signed with SHA-1 stay refused.
+
+.NET has only `BigInteger` for Diffie-Hellman over finite fields. It does not run in constant time, and its values cannot be
+cleared, which is why even the groups that OpenSSH still offers are in the old set. Each key serves for one exchange.
+
+## Logins
+
+The account may come with the connection instead (`ConnectedStream.Credential`), as Devolutions Gateway gives it: it then
+replaces the client's own password, keys, agent and prompts, for that connection only, and `ConnectedStream.KdcUrl` its KDC.
+
+`gssapi-with-mic` uses the account of `SshKerberosOptions`, or the current Windows user with `UseCurrentUser`
+(`--current-user` with the tool).
 
 ## Proxy
 
@@ -113,9 +126,8 @@ ironssh proxy user@host --listen 0.0.0.0:2222 --record sessions --read-only
   login. Rust drops it.
 - Private keys are also read from PKCS#8, PKCS#1 and SEC1 files, encrypted PKCS#8 included, and can be written in OpenSSH's
   format.
-- `diffie-hellman-group14-sha256`, `-group16-sha512` and `-group18-sha512` are left out: .NET has only `BigInteger` for
-  them, which is not constant-time.
-- `WithLegacy()` has no counterpart: Rust has no CBC and no SHA-1.
+- `diffie-hellman-group14-sha256`, `-group16-sha512` and `-group18-sha512` are off by default (see [Algorithms](#algorithms)).
+- The rest of `WithLegacy()` has no counterpart: Rust has no CBC, no SHA-1 and no Diffie-Hellman group exchange.
 - `sntrup761x25519-sha512` and `chacha20-poly1305@openssh.com` are left out: neither .NET nor the libraries above have them.
 - RSA keys above 16384 bits are refused, as by OpenSSH; Rust accepts any size.
 - The server connector takes nothing more from the client while the application verifies a Kerberos token: a client sends its
