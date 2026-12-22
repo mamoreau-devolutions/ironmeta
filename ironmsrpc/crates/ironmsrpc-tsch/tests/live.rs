@@ -112,6 +112,18 @@ async fn list_and_read_tasks() {
     // Register a task that runs `cmd /c exit 3` as Local System, disable and enable it, run it, read its exit
     // code, delete it.
     let path = format!(r"\ironmsrpc-test-{}", std::process::id());
+    // Validated only: nothing is registered, and the path is the one asked for whether the server returns it or not.
+    let validated = tasks
+        .register_task(
+            Some(&path),
+            TASK_XML,
+            register_flags::VALIDATE_ONLY,
+            logon_type::SERVICE_ACCOUNT,
+        )
+        .await
+        .expect("SchRpcRegisterTask, validation");
+    assert!(validated.eq_ignore_ascii_case(&path), "{validated}");
+    assert!(tasks.task_xml(&path).await.is_err(), "a validated task was registered");
     let registered = tasks
         .register_task(
             Some(&path),

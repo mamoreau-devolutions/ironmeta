@@ -66,6 +66,8 @@ pub struct Binder {
     state: State,
     offers: Vec<Offer>,
     ack: Option<BindAck>,
+    /// The security provider's side is complete.
+    authenticated: bool,
     sign_header: bool,
     /// The contexts accepted so far.
     contexts: Vec<PresentationContext>,
@@ -111,6 +113,7 @@ impl Binder {
             state: State::Initial,
             offers,
             ack: None,
+            authenticated: false,
             sign_header: false,
             contexts: Vec::new(),
             remaining,
@@ -260,14 +263,20 @@ impl Binder {
             None => Vec::new(),
         };
         if server_token.is_empty() {
-            // The context is established when the server has nothing more to say.
-            return if self.state == State::AwaitingAuthentication {
+            // The context is established when the server has nothing more to say, and the provider nothing to check:
+            // SPNEGO waits for the server's `mechListMIC`, without which someone may have changed the mechanisms.
+            return if self.state == State::AwaitingAuthentication && self.authenticated {
                 self.next_interface(None)
+            } else if self.state == State::AwaitingAuthentication {
+                Err(ConnectorError::protocol(
+                    "the server ended the authentication before its end",
+                ))
             } else {
                 Err(ConnectorError::protocol("the bind_ack has no authentication token"))
             };
         }
         let output = security_step(security.as_mut(), Some(&server_token), network).await?;
+        self.authenticated = output.complete;
         if output.token.is_empty() {
             return if output.complete {
                 self.next_interface(None)

@@ -201,6 +201,10 @@ impl<C: Connect> DcomClient<C> {
         resolver: &'r mut Option<AsyncRpcClient<C::Stream>>,
         interface: SyntaxId,
     ) -> Result<&'r mut AsyncRpcClient<C::Stream>> {
+        // The server closes a connection that is idle: a call on it would fail.
+        if resolver.as_mut().is_some_and(AsyncRpcClient::is_closed) {
+            *resolver = None;
+        }
         let client = match resolver {
             Some(client) => client,
             None => resolver.insert(self.bind(OBJECT_RESOLVER_PORT, vec![interface]).await?),
@@ -509,6 +513,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Exporter<S> {
     async fn ensure_context(&self, iid: Uuid) {
         let interface = SyntaxId::new(iid, 0, 0);
         let mut client = self.client.lock().await;
+        if client.is_closed() {
+            self.failed.store(true, Ordering::Relaxed);
+            return;
+        }
         if client.context(&interface).is_err() {
             // IUnknown and the like need no context of their own: only their IPID matters.
             if let Err(error) = client.alter_context(interface, false).await {

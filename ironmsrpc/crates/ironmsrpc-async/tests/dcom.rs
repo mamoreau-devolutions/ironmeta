@@ -80,12 +80,17 @@ async fn start_server() -> (SocketAddr, Arc<DcomServer>) {
     (address, dcom)
 }
 
+/// The ports connected to, in order.
+type Ports = Arc<std::sync::Mutex<Vec<u16>>>;
+
 /// Every port is the test server, directly or through a policy relay.
 struct TestConnect {
     address: SocketAddr,
     policy: Option<ironmsrpc_proxy::Policy>,
-    ports: Arc<std::sync::Mutex<Vec<u16>>>,
+    ports: Ports,
     denied: Arc<AtomicUsize>,
+    /// Ends the connections open when told.
+    end: Arc<tokio::sync::Notify>,
 }
 
 impl Connect for TestConnect {
@@ -107,9 +112,13 @@ impl Connect for TestConnect {
                     });
                 }
                 None => {
+                    let end = Arc::clone(&self.end);
                     tokio::spawn(async move {
                         let (mut a, mut b) = (gateway, server);
-                        let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {}
+                            () = end.notified() => {}
+                        }
                     });
                 }
             }
@@ -122,10 +131,20 @@ fn client(
     address: SocketAddr,
     level: AuthLevel,
     policy: Option<ironmsrpc_proxy::Policy>,
+) -> (DcomClient<TestConnect>, Ports, Arc<AtomicUsize>) {
+    let (dcom, ports, denied, _) = client_with_end(address, level, policy);
+    (dcom, ports, denied)
+}
+
+fn client_with_end(
+    address: SocketAddr,
+    level: AuthLevel,
+    policy: Option<ironmsrpc_proxy::Policy>,
 ) -> (
     DcomClient<TestConnect>,
-    Arc<std::sync::Mutex<Vec<u16>>>,
+    Ports,
     Arc<AtomicUsize>,
+    Arc<tokio::sync::Notify>,
 ) {
     let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
     credentials.package = AuthPackage::Ntlm;
@@ -140,13 +159,35 @@ fn client(
     });
     let ports = Arc::default();
     let denied = Arc::default();
+    let end = Arc::default();
     let connect = TestConnect {
         address,
         policy,
         ports: Arc::clone(&ports),
         denied: Arc::clone(&denied),
+        end: Arc::clone(&end),
     };
-    (DcomClient::new(connect, make_binder, None), ports, denied)
+    (DcomClient::new(connect, make_binder, None), ports, denied, end)
+}
+
+/// The server closes the connections that are idle: the next activation and the next ping open others, instead of
+/// failing, and a new object does not get the connection of one that is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_closed_while_idle() {
+    let (address, _server) = start_server().await;
+    let (dcom, ports, _, end) = client_with_end(address, AuthLevel::PKT_PRIVACY, None);
+    let first = dcom.activate(CLSID_ADDER, IID_IADDER).await.unwrap();
+    assert_eq!(ports.lock().unwrap().len(), 2);
+    end.notify_waiters();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(dcom.ping().await.expect("the ping takes another connection"));
+    let second = dcom
+        .activate(CLSID_ADDER, IID_IADDER)
+        .await
+        .expect("the activation takes another connection");
+    second.release().await.expect("the object has a connection of its own");
+    assert_eq!(ports.lock().unwrap().len(), 4);
+    drop(first);
 }
 
 fn add_stub(a: u32, b: u32) -> Vec<u8> {

@@ -195,7 +195,7 @@ async fn serve_jmux(
             Message::Data { recipient, data } => {
                 let channel = &channels[&recipient];
                 assert!(
-                    data.len() <= usize::from(SERVER_MAX_PACKET),
+                    data.len() + proto::DATA_OVERHEAD <= usize::from(SERVER_MAX_PACKET),
                     "the client exceeded the packet size"
                 );
                 let _ = channel.to_target.send(Some(data));

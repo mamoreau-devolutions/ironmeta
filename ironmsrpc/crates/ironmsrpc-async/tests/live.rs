@@ -492,6 +492,14 @@ async fn live_named_pipe_through_a_gateway() {
             .expect("srvsvc over the pipe");
         let elapsed = tod(rpc.call(&SRVSVC, OPNUM_REMOTE_TOD, None, &[0; 4]).await.unwrap());
         assert!(elapsed > 1_700_000_000, "the server's clock: {elapsed}");
+        // A request of several fragments, which go to the pipe together: the server reads them all, whatever it makes
+        // of the bytes after the parameters, and answers the next call.
+        let long = rpc.call(&SRVSVC, OPNUM_REMOTE_TOD, None, &[0; 20_000]).await;
+        assert!(
+            matches!(long, Ok(_) | Err(Error::Fault { .. })),
+            "{package:?}: {long:?}"
+        );
+        tod(rpc.call(&SRVSVC, OPNUM_REMOTE_TOD, None, &[0; 4]).await.unwrap());
         rpc.close().await.unwrap();
 
         // RPC security on top of the SMB session's: srvsvc registers none (a bind_nak with reason 8,

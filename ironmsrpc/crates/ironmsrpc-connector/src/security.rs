@@ -6,7 +6,7 @@ use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use std::io::{Read as _, Write as _};
-use std::net::{TcpStream, ToSocketAddrs as _, UdpSocket};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -369,26 +369,37 @@ pub struct KdcClient;
 const MAX_KDC_REPLY: usize = 1024 * 1024;
 
 impl KdcClient {
-    fn address(request: &NetworkRequest) -> sspi::Result<String> {
+    fn addresses(request: &NetworkRequest) -> sspi::Result<Vec<SocketAddr>> {
         let host = request
             .url
             .host_str()
             .ok_or_else(|| kdc_error_message("KDC URL without a host"))?;
-        Ok(format!("{host}:{}", request.url.port().unwrap_or(DEFAULT_KDC_PORT)))
+        let address = format!("{host}:{}", request.url.port().unwrap_or(DEFAULT_KDC_PORT));
+        Ok(address.to_socket_addrs().map_err(kdc_error)?.collect())
     }
 
-    fn send_tcp(request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
-        let address = Self::address(request)?;
-        let address = address
-            .to_socket_addrs()
-            .map_err(kdc_error)?
-            .next()
-            .ok_or_else(|| kdc_error_message("KDC host did not resolve"))?;
+    /// The reply of the first address that gives one: a name may have several, some of which do not answer.
+    fn first_reply(
+        request: &NetworkRequest,
+        exchange: impl Fn(SocketAddr, &[u8]) -> sspi::Result<Vec<u8>>,
+    ) -> sspi::Result<Vec<u8>> {
+        let mut last = Err(kdc_error_message("KDC host did not resolve"));
+        for address in Self::addresses(request)? {
+            last = exchange(address, &request.data);
+            match &last {
+                Ok(_) => break,
+                Err(error) => tracing::debug!(%address, %error, "no reply from the KDC"),
+            }
+        }
+        last
+    }
+
+    fn send_tcp(address: SocketAddr, request: &[u8]) -> sspi::Result<Vec<u8>> {
         let mut stream = TcpStream::connect_timeout(&address, KDC_TIMEOUT).map_err(kdc_error)?;
         stream.set_read_timeout(Some(KDC_TIMEOUT)).map_err(kdc_error)?;
         stream.set_write_timeout(Some(KDC_TIMEOUT)).map_err(kdc_error)?;
         // The request is already framed with its 4-byte big-endian length.
-        stream.write_all(&request.data).map_err(kdc_error)?;
+        stream.write_all(request).map_err(kdc_error)?;
         let mut len = [0u8; 4];
         stream.read_exact(&mut len).map_err(kdc_error)?;
         let body_len = usize::try_from(u32::from_be_bytes(len))
@@ -401,13 +412,12 @@ impl KdcClient {
         Ok(reply)
     }
 
-    fn send_udp(request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
-        let address = Self::address(request)?;
-        let socket = UdpSocket::bind("0.0.0.0:0")
-            .or_else(|_| UdpSocket::bind("[::]:0"))
-            .map_err(kdc_error)?;
+    fn send_udp(address: SocketAddr, request: &[u8]) -> sspi::Result<Vec<u8>> {
+        // An IPv4 socket does not reach an IPv6 address.
+        let local = if address.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        let socket = UdpSocket::bind(local).map_err(kdc_error)?;
         socket.set_read_timeout(Some(KDC_TIMEOUT)).map_err(kdc_error)?;
-        socket.send_to(&request.data, address).map_err(kdc_error)?;
+        socket.send_to(request, address).map_err(kdc_error)?;
         let mut buf = vec![0u8; 0xFFFF];
         let n = socket.recv(&mut buf).map_err(kdc_error)?;
         let n_u32 = u32::try_from(n).map_err(|_| kdc_error_message("KDC reply too long"))?;
@@ -430,8 +440,8 @@ fn kdc_error_message(message: impl Into<String>) -> sspi::Error {
 impl NetworkClient for KdcClient {
     fn send(&self, request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
         match request.protocol {
-            NetworkProtocol::Tcp => Self::send_tcp(request),
-            NetworkProtocol::Udp => Self::send_udp(request),
+            NetworkProtocol::Tcp => Self::first_reply(request, Self::send_tcp),
+            NetworkProtocol::Udp => Self::first_reply(request, Self::send_udp),
             NetworkProtocol::Http | NetworkProtocol::Https => Err(kdc_error_message(
                 "KDC proxy URLs need an asynchronous client, such as ironmsrpc-tokio's KdcNetworkClient",
             )),

@@ -39,7 +39,10 @@ pub mod proto {
     /// The largest message: `msgSize` is 16 bits.
     pub const MAX_MESSAGE: usize = 0xFFFF;
     /// The most data one `CHANNEL_DATA` message carries.
-    pub const MAX_DATA: usize = MAX_MESSAGE - HEADER_SIZE - 4;
+    pub const MAX_DATA: usize = MAX_MESSAGE - DATA_OVERHEAD;
+    /// What a `CHANNEL_DATA` message has besides its data: the header and the channel ID. A channel's maximum packet
+    /// size counts them: the gateway drops a longer message, and goes on without its data.
+    pub const DATA_OVERHEAD: usize = HEADER_SIZE + 4;
 
     /// A JMUX message.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,7 +229,10 @@ const LOCAL_MAX_PACKET: u16 = 16 * 1024;
 struct ChannelState {
     remote_id: u32,
     remote_window: u32,
-    max_packet: u16,
+    /// What is left of the window granted to the gateway.
+    local_window: u32,
+    /// The most data in one message.
+    max_data: usize,
     incoming: Option<mpsc::UnboundedSender<Vec<u8>>>,
     write_waker: Option<Waker>,
     /// The client sent `CHANNEL_CLOSE`.
@@ -394,13 +400,23 @@ fn dispatch(shared: &Mutex<Shared>, outgoing: &Queue, message: Message) {
                 let _ = outgoing.send(Message::Close { recipient: sender });
                 return;
             };
+            let max_data = usize::from(max_packet).saturating_sub(proto::DATA_OVERHEAD);
+            if max_data == 0 {
+                let _ = outgoing.send(Message::Close { recipient: sender });
+                let _ = pending.send(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("a JMUX channel whose packets of {max_packet} bytes hold no data"),
+                )));
+                return;
+            }
             let (incoming, receiver) = mpsc::unbounded();
             state.channels.insert(
                 recipient,
                 ChannelState {
                     remote_id: sender,
                     remote_window: window,
-                    max_packet: max_packet.max(1),
+                    local_window: LOCAL_WINDOW,
+                    max_data,
                     incoming: Some(incoming),
                     write_waker: None,
                     close_sent: false,
@@ -433,7 +449,28 @@ fn dispatch(shared: &Mutex<Shared>, outgoing: &Queue, message: Message) {
             }
         }
         Message::Data { recipient, data } => {
-            if let Some(incoming) = state.channels.get(&recipient).and_then(|c| c.incoming.as_ref()) {
+            let Some(channel) = state.channels.get_mut(&recipient) else {
+                return;
+            };
+            let left = u32::try_from(data.len())
+                .ok()
+                .and_then(|len| channel.local_window.checked_sub(len));
+            let Some(left) = left else {
+                tracing::warn!(recipient, "the gateway sends past the window of a JMUX channel");
+                channel.incoming = None;
+                if !channel.close_sent {
+                    channel.close_sent = true;
+                    let _ = outgoing.send(Message::Close {
+                        recipient: channel.remote_id,
+                    });
+                }
+                if let Some(waker) = channel.write_waker.take() {
+                    waker.wake();
+                }
+                return;
+            };
+            channel.local_window = left;
+            if let Some(incoming) = &channel.incoming {
                 let _ = incoming.unbounded_send(data);
             }
         }
@@ -577,11 +614,14 @@ impl AsyncRead for JmuxChannel {
         buf[..n].copy_from_slice(&self.buffer[start..start + n]);
         self.position += n;
         self.consumed = self.consumed.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
-        if self.consumed >= LOCAL_WINDOW / 2
-            && let Some(recipient) = self.remote_id()
-        {
-            let adjustment = core::mem::take(&mut self.consumed);
-            let _ = self.outgoing.0.send(Message::WindowAdjust { recipient, adjustment });
+        if self.consumed >= LOCAL_WINDOW / 2 {
+            let this = &mut *self;
+            if let Some(channel) = lock(&this.shared).channels.get_mut(&this.id) {
+                let adjustment = core::mem::take(&mut this.consumed);
+                channel.local_window = channel.local_window.saturating_add(adjustment);
+                let recipient = channel.remote_id;
+                let _ = this.outgoing.0.send(Message::WindowAdjust { recipient, adjustment });
+            }
         }
         Poll::Ready(Ok(n))
     }
@@ -609,8 +649,7 @@ impl AsyncWrite for JmuxChannel {
         let n = buf
             .len()
             .min(usize::try_from(channel.remote_window).unwrap_or(usize::MAX))
-            .min(usize::from(channel.max_packet))
-            .min(proto::MAX_DATA);
+            .min(channel.max_data);
         channel.remote_window -= u32::try_from(n).unwrap_or(u32::MAX);
         let message = Message::Data {
             recipient: channel.remote_id,

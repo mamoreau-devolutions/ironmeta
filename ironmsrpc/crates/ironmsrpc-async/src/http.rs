@@ -339,6 +339,8 @@ pub struct HttpStream<O, I> {
     position: usize,
     /// A flow control acknowledgment of the OUT channel, waiting to be written.
     ack: Vec<u8>,
+    /// An acknowledgment was written, on the channel that carries them, and not flushed yet.
+    ack_unflushed: bool,
     received: u32,
     unacknowledged: u32,
     in_closed: bool,
@@ -374,6 +376,7 @@ where
             ready: Vec::new(),
             position: 0,
             ack: Vec::new(),
+            ack_unflushed: false,
             received: 0,
             unacknowledged: 0,
             in_closed: false,
@@ -591,11 +594,10 @@ where
                 let ack = core::mem::take(&mut self.ack);
                 self.spend(ack.len())?;
                 self.in_queue = ack;
-                if self.drain_in_queue(cx)? {
-                    let _ = Pin::new(&mut self.in_channel).poll_flush(cx)?;
-                }
-            } else {
-                self.drain_in_queue(cx)?;
+                self.ack_unflushed = true;
+            }
+            if self.drain_in_queue(cx)? && self.ack_unflushed {
+                self.ack_unflushed = Pin::new(&mut self.in_channel).poll_flush(cx)?.is_pending();
             }
         } else {
             while !self.ack.is_empty() {
@@ -603,13 +605,14 @@ where
                     Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
                     Poll::Ready(Ok(n)) => {
                         self.ack.drain(..n);
-                        if self.ack.is_empty() {
-                            let _ = Pin::new(&mut self.out_channel).poll_flush(cx)?;
-                        }
+                        self.ack_unflushed = true;
                     }
                     Poll::Ready(Err(e)) => return Err(e),
                     Poll::Pending => break,
                 }
+            }
+            if self.ack.is_empty() && self.ack_unflushed {
+                self.ack_unflushed = Pin::new(&mut self.out_channel).poll_flush(cx)?.is_pending();
             }
         }
         let mut chunk = [0; 512];
@@ -931,6 +934,74 @@ mod tests {
         let waker = futures_util::task::noop_waker();
         let written = Pin::new(&mut stream).poll_write(&mut Context::from_waker(&waker), &pdu(100));
         assert!(matches!(written, Poll::Ready(Err(_))), "80 MiB kept");
+    }
+
+    /// A connection that sends on a flush only, as TLS does, and whose first flush has to wait.
+    #[derive(Default)]
+    struct Buffered {
+        incoming: Vec<u8>,
+        written: Vec<u8>,
+        flushes: usize,
+        sent: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncRead for Buffered {
+        fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.incoming.is_empty() {
+                return Poll::Pending;
+            }
+            let n = buf.len().min(this.incoming.len());
+            buf[..n].copy_from_slice(&this.incoming[..n]);
+            this.incoming.drain(..n);
+            Poll::Ready(Ok(n))
+        }
+    }
+
+    impl AsyncWrite for Buffered {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            self.get_mut().written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            this.flushes += 1;
+            if this.flushes == 1 {
+                return Poll::Pending;
+            }
+            this.sent.lock().unwrap().append(&mut this.written);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// An acknowledgment whose flush had to wait stayed in the buffer of a connection that is only read from: the
+    /// server's window filled up, and its response stopped.
+    #[test]
+    fn acknowledgments_are_flushed() {
+        for via_proxy in [false, true] {
+            let mut incoming = Vec::new();
+            for _ in 0..9 {
+                incoming.extend_from_slice(&pdu(4000));
+            }
+            let sent = Arc::default();
+            let (mut out_channel, mut in_channel) = (Buffered::default(), Buffered::default());
+            out_channel.incoming = incoming;
+            let acknowledging = if via_proxy { &mut in_channel } else { &mut out_channel };
+            acknowledging.sent = Arc::clone(&sent);
+            let mut stream = HttpStream::new(out_channel, in_channel, via_proxy, (OUT_COOKIE, IN_COOKIE), 1000);
+            let waker = futures_util::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut sink = vec![0; 64 * 1024];
+            // The last read finds nothing: it is polled again when the flush can go on.
+            while Pin::new(&mut stream).poll_read(&mut cx, &mut sink).is_ready() {}
+            assert!(Pin::new(&mut stream).poll_read(&mut cx, &mut sink).is_pending());
+            assert!(!sent.lock().unwrap().is_empty(), "through a proxy: {via_proxy}");
+        }
     }
 
     #[test]

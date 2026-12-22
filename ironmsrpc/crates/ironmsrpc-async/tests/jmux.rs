@@ -62,6 +62,64 @@ fn ntlm_binder_with(config: BindConfig) -> Binder {
     Binder::with_security(config, Box::new(provider)).unwrap()
 }
 
+/// A gateway that sends more than the client's window, which nobody reads: it was kept without a limit. And one whose
+/// packets are too short for any data.
+#[tokio::test]
+async fn a_gateway_that_ignores_the_window() {
+    use jmux::proto::{Message, read_message};
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    let (client, gateway) = tokio::io::duplex(1024 * 1024);
+    let mut gateway = Compat(gateway);
+    let (mux, driver) = jmux::connect(Compat(client));
+    tokio::spawn(driver);
+    let opening = mux.open("tcp://a:1");
+    let answering = async {
+        let Message::Open { sender, window, .. } = read_message(&mut gateway).await.unwrap() else {
+            panic!("no CHANNEL_OPEN");
+        };
+        let answer = Message::OpenSuccess {
+            recipient: sender,
+            sender: 77,
+            window: 1000,
+            max_packet: 1000,
+        };
+        gateway.write_all(&answer.encode().unwrap()).await.unwrap();
+        (sender, window)
+    };
+    let (channel, (recipient, window)) = tokio::join!(opening, answering);
+    let _unread = channel.unwrap();
+    for _ in 0..=window / 16_000 {
+        let data = Message::Data {
+            recipient,
+            data: vec![0; 16_000],
+        };
+        gateway.write_all(&data.encode().unwrap()).await.unwrap();
+    }
+    let closed = tokio::time::timeout(LONG, read_message(&mut gateway)).await;
+    assert_eq!(
+        closed.expect("all of it is kept").unwrap(),
+        Message::Close { recipient: 77 }
+    );
+
+    let opening = mux.open("tcp://a:2");
+    let answering = async {
+        let Message::Open { sender, .. } = read_message(&mut gateway).await.unwrap() else {
+            panic!("no CHANNEL_OPEN");
+        };
+        let answer = Message::OpenSuccess {
+            recipient: sender,
+            sender: 78,
+            window: 1000,
+            max_packet: 8,
+        };
+        gateway.write_all(&answer.encode().unwrap()).await.unwrap();
+    };
+    let (channel, ()) = tokio::join!(opening, answering);
+    assert!(channel.is_err(), "no data can be sent");
+}
+
 /// An `open` given up on closes the channel the gateway opened for it, whether its answer came before or after, and
 /// the connection ends with its last handle: the gateway kept the channels, and the driver the connection.
 #[tokio::test]

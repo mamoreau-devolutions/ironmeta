@@ -24,6 +24,7 @@ use ironmsrpc_tsch::{
 
 /// Names per enumeration response, so that the client pages.
 const PAGE: usize = 2;
+const E_INVALIDARG: u32 = 0x8007_0057;
 /// `SCHED_E_MALFORMEDXML`.
 const MALFORMED_XML: u32 = 0x8004_1318;
 /// `SCHED_E_TASK_DISABLED`.
@@ -214,13 +215,15 @@ impl Scheduler {
                 value: Some(WideString::from("missing")),
             };
             (None, Some(error), MALFORMED_XML)
+        } else if flags & register_flags::VALIDATE_ONLY != 0 {
+            // As Windows does: validation goes with no other disposition, and returns no path.
+            let alone = flags & register_flags::CREATE_OR_UPDATE == 0;
+            (None, None, if alone { hresult::S_OK } else { E_INVALIDARG })
         } else if exists && flags & register_flags::UPDATE == 0 {
             (None, None, hresult::ALREADY_EXISTS)
         } else if (!exists && flags & register_flags::CREATE == 0) || !state.folders.contains_key(&split(&path).0) {
             // Nothing to update, or no folder to create the task in.
             (None, None, hresult::FILE_NOT_FOUND)
-        } else if flags & register_flags::VALIDATE_ONLY != 0 {
-            (None, None, hresult::S_OK)
         } else {
             let enabled = flags & register_flags::DISABLE == 0;
             let task = state.tasks.entry(key).or_insert_with(|| Task {
@@ -462,7 +465,7 @@ async fn task_scheduler_against_the_test_server() {
             .register_task(
                 Some("\\Checked"),
                 "<Task/>",
-                register_flags::CREATE | register_flags::VALIDATE_ONLY,
+                register_flags::VALIDATE_ONLY,
                 logon_type::INTERACTIVE_TOKEN,
             )
             .await;

@@ -1,0 +1,79 @@
+[package]
+name = "ironmsrpc-fuzz"
+version = "0.0.0"
+description = "cargo-fuzz targets for ironmsrpc"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of the main workspace: built with the nightly toolchain by cargo-fuzz.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ironmsrpc-core = { path = "../crates/ironmsrpc-core" }
+ironmsrpc-ndr = { path = "../crates/ironmsrpc-ndr" }
+ironmsrpc-pdu = { path = "../crates/ironmsrpc-pdu" }
+ironmsrpc-connector = { path = "../crates/ironmsrpc-connector" }
+ironmsrpc-proxy = { path = "../crates/ironmsrpc-proxy", default-features = false }
+ironmsrpc-server = { path = "../crates/ironmsrpc-server", default-features = false }
+ironmsrpc-dcom = { path = "../crates/ironmsrpc-dcom" }
+ironmsrpc-drsr = { path = "../crates/ironmsrpc-drsr" }
+ironmsrpc-dssp = { path = "../crates/ironmsrpc-dssp" }
+ironmsrpc-even = { path = "../crates/ironmsrpc-even" }
+ironmsrpc-lsa = { path = "../crates/ironmsrpc-lsa" }
+ironmsrpc-nrpc = { path = "../crates/ironmsrpc-nrpc" }
+ironmsrpc-rprn = { path = "../crates/ironmsrpc-rprn" }
+ironmsrpc-rrp = { path = "../crates/ironmsrpc-rrp" }
+ironmsrpc-samr = { path = "../crates/ironmsrpc-samr" }
+ironmsrpc-scmr = { path = "../crates/ironmsrpc-scmr" }
+ironmsrpc-srvs = { path = "../crates/ironmsrpc-srvs" }
+ironmsrpc-tsch = { path = "../crates/ironmsrpc-tsch" }
+ironmsrpc-tsts = { path = "../crates/ironmsrpc-tsts" }
+ironmsrpc-wkst = { path = "../crates/ironmsrpc-wkst" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "pdu"
+path = "fuzz_targets/pdu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dcom"
+path = "fuzz_targets/dcom.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stubs"
+path = "fuzz_targets/stubs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bypass"
+path = "fuzz_targets/bypass.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server"
+path = "fuzz_targets/server.rs"
+test = false
+doc = false
+bench = false
+
+# As in the root Cargo.toml: keep the revision equal.
+[patch.crates-io]
+sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "d6b37b56981207803832aa77050e92285109436a" }

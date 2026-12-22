@@ -1017,3 +1017,57 @@ fn a_kdc_reply_has_a_limit() {
     assert!(error.to_string().contains("too long"), "{error}");
     server.join().unwrap();
 }
+
+/// A name with an address that does not answer before the one that does: only the first was tried. And UDP to an IPv6
+/// address, sent from an IPv4 socket, never left.
+#[test]
+fn the_kdc_is_reached_at_any_of_its_addresses() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, ToSocketAddrs as _, UdpSocket};
+
+    use crate::sspi::network_client::NetworkClient as _;
+    use crate::sspi::{NetworkProtocol, NetworkRequest};
+
+    let request = |protocol, url: String| NetworkRequest {
+        protocol,
+        url: url.parse().unwrap(),
+        data: vec![0, 0, 0, 1, 7],
+    };
+
+    // Listening at the last address of `localhost` alone, where it has two (::1 and 127.0.0.1).
+    let last = ("localhost", 0).to_socket_addrs().unwrap().last().unwrap();
+    let kdc = TcpListener::bind(last).unwrap();
+    let port = kdc.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut stream, _) = kdc.accept().unwrap();
+        stream.read_exact(&mut [0; 5]).unwrap();
+        stream.write_all(&[0, 0, 0, 2, 8, 9]).unwrap();
+    });
+    let reply = crate::KdcClient.send(&request(NetworkProtocol::Tcp, format!("tcp://localhost:{port}")));
+    assert_eq!(reply.unwrap(), [0, 0, 0, 2, 8, 9]);
+
+    let Ok(kdc) = UdpSocket::bind("[::1]:0") else {
+        return; // No IPv6 here.
+    };
+    let port = kdc.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (_, client) = kdc.recv_from(&mut [0; 16]).unwrap();
+        kdc.send_to(&[8, 9], client).unwrap();
+    });
+    let reply = crate::KdcClient.send(&request(NetworkProtocol::Udp, format!("udp://[::1]:{port}")));
+    assert_eq!(reply.unwrap(), [0, 0, 0, 2, 8, 9]);
+}
+
+/// The server ends the exchange while the client's side still waits, as SPNEGO does for the MIC of the mechanisms:
+/// the bind went on without that check.
+#[test]
+fn an_authentication_cut_short_is_refused() {
+    let mut binder = Binder::with_security(BindConfig::new(vec![IFACE_A]), Box::new(MockProvider::four_leg())).unwrap();
+    binder.start().unwrap();
+    let ack =
+        Pdu::new(1, PduBody::BindAck(bind_ack(accept_ndr64()))).with_auth(auth(AuthType::GSS_NEGOTIATE, b"AP-REP"));
+    assert!(matches!(binder.step(&server_pdu(ack)).unwrap(), BindStep::Send(_)));
+    let response = bind_ack(vec![ContextResult::accepted(NDR64)]);
+    let response = Pdu::new(1, PduBody::AlterContextResponse(response));
+    assert!(binder.step(&server_pdu(response)).is_err());
+}

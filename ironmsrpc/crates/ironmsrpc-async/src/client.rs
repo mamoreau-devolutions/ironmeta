@@ -1,12 +1,15 @@
 //! The client: one call at a time on a futures I/O stream.
 
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
+
 use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use ironmsrpc_connector::{
     Association, AsyncNetworkClient, BindStep, Binder, PresentationContext, Received, RequestStream,
 };
 use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{NdrDecode, NdrEncode};
-use ironmsrpc_pdu::{HEADER_SIZE, SyntaxId, frame_len};
+use ironmsrpc_pdu::{HEADER_SIZE, PacketType, SyntaxId, frame_len};
 
 use crate::{Error, Result};
 
@@ -62,6 +65,9 @@ pub struct AsyncRpcClient<S> {
 /// The size of each read.
 const READ_CHUNK: usize = 8192;
 
+/// The most [`AsyncRpcClient::is_closed`] reads: an idle connection has at most the end of an abandoned answer.
+const MAX_IDLE_READS: usize = 16;
+
 /// The call ID of a PDU.
 fn call_id_of(pdu: &[u8]) -> u32 {
     pdu.get(12..16)
@@ -109,6 +115,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRpcClient<S> {
     /// The association: presentation contexts, fragment sizes, authentication level.
     pub fn association(&self) -> &Association {
         &self.association
+    }
+
+    /// Whether the server closed the connection, or asked to, as far as the client can tell without waiting: an idle
+    /// connection ends without a call to notice it. What it reads is kept for the next call.
+    pub fn is_closed(&mut self) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..MAX_IDLE_READS {
+            match Pin::new(&mut self.stream).poll_read(&mut cx, &mut self.chunk) {
+                Poll::Ready(Ok(0) | Err(_)) => return true,
+                Poll::Ready(Ok(read)) => self.inbound.extend_from_slice(&self.chunk[..read]),
+                Poll::Pending => break,
+            }
+        }
+        self.inbound.get(2) == Some(&(PacketType::Shutdown as u8))
     }
 
     /// The presentation context of `interface`.
