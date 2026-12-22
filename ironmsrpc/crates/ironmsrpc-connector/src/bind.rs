@@ -346,7 +346,7 @@ impl Binder {
         let security = match self.security.take() {
             Some(mut provider) => {
                 let token_size = if self.level >= AuthLevel::PKT_INTEGRITY {
-                    provider.token_size()?
+                    provider.token_size(self.level)?
                 } else {
                     0
                 };

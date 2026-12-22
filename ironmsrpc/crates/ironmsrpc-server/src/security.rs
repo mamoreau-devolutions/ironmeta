@@ -10,8 +10,8 @@ use core::fmt;
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
-use ironmsrpc_connector::{ProtectedPdu, SecurityToken};
-use ironmsrpc_pdu::AuthType;
+use ironmsrpc_connector::{KERBEROS_MIC_SIZE, ProtectedPdu, SecurityToken};
+use ironmsrpc_pdu::{AuthLevel, AuthType};
 use sspi::credssp::SspiContext;
 use sspi::kerberos::{AuthenticatorsCache, ClientPrincipal, ServerProperties};
 use sspi::ntlm::NtlmConfig;
@@ -34,8 +34,9 @@ pub trait ServerSecurityProvider: fmt::Debug + Send {
     /// The authenticated client, once the context is established.
     fn client_name(&self) -> Option<String>;
 
-    /// Size of the token that protects a PDU, once the context is established.
-    fn token_size(&mut self) -> ServerResult<usize>;
+    /// Size of the token that protects a PDU at this level, integrity or privacy, once the context is established. It is
+    /// exact: the length of the token is in the PDU ([MS-RPCE] 2.2.2.11).
+    fn token_size(&mut self, level: AuthLevel) -> ServerResult<usize>;
 
     /// Signs (and seals) an outgoing PDU in place.
     fn protect(&mut self, pdu: ProtectedPdu<'_>) -> ServerResult<()>;
@@ -494,7 +495,10 @@ impl ServerSecurityProvider for SspiAcceptor {
         self.ntlm_bound
     }
 
-    fn token_size(&mut self) -> ServerResult<usize> {
+    fn token_size(&mut self, level: AuthLevel) -> ServerResult<usize> {
+        if level != AuthLevel::PKT_PRIVACY && !self.is_ntlm() {
+            return Ok(KERBEROS_MIC_SIZE);
+        }
         let sizes = self.context.query_context_sizes()?;
         usize::try_from(sizes.security_trailer).map_err(|_| ServerError::protocol("token size too large"))
     }

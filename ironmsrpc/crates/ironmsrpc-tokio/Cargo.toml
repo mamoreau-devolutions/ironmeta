@@ -47,5 +47,10 @@ rustls = { version = "0.23.48", default-features = false, features = ["std", "aw
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 
+# The client that the tests of the C# port run.
+[[example]]
+name = "echo"
+required-features = ["smb"]
+
 [lints]
 workspace = true

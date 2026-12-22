@@ -12,8 +12,8 @@ use ironmsrpc_pdu::{
     AuthLevel, AuthType, AuthVerifier, Bind, ContextElement, NDR20, Pdu, PduBody, PfcFlags, Request, SyntaxId, status,
 };
 use ironmsrpc_server::{
-    Authenticator, CallInfo, ConnectionConfig, PipeEndpoint, PipeServer, ServerResult, ServerSecurityProvider, Service,
-    Services, SspiAuthenticator, StubInput, StubOutput, User,
+    Authenticator, CallInfo, ConnectionConfig, KerberosService, PipeEndpoint, PipeServer, ServerResult,
+    ServerSecurityProvider, Service, Services, SspiAuthenticator, StubInput, StubOutput, User,
 };
 
 const INTERFACE: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
@@ -91,7 +91,7 @@ impl ServerSecurityProvider for Numbering {
         None
     }
 
-    fn token_size(&mut self) -> ServerResult<usize> {
+    fn token_size(&mut self, _level: AuthLevel) -> ServerResult<usize> {
         Ok(4)
     }
 
@@ -233,6 +233,21 @@ fn a_leg_of_another_context_is_refused() {
     }
 }
 
+/// A MIC token of Kerberos is shorter than what sealing needs: the PDUs had 48 null bytes after it, which the C# port of
+/// this server refused.
+#[test]
+fn kerberos_signs_with_a_token_of_its_size() {
+    let credentials = Credentials::new("alice@EXAMPLE.COM", "Passw0rd!").with_package(AuthPackage::Kerberos);
+    let mut client = SspiProvider::new(&credentials, "host/testserver", Arc::new(KdcClient)).unwrap();
+    assert_eq!(client.token_size(AuthLevel::PKT_INTEGRITY).unwrap(), 28);
+    let service = KerberosService::with_key("host/testserver", vec![1; 32]);
+    let mut server = SspiAuthenticator::new("TESTSERVER", Vec::new())
+        .with_kerberos(service)
+        .acceptor(AuthType::GSS_KERBEROS)
+        .unwrap();
+    assert_eq!(server.token_size(AuthLevel::PKT_INTEGRITY).unwrap(), 28);
+}
+
 /// Signed PDUs under NTLM, raw or chosen through SPNEGO: SPNEGO signed the header alone, all with the number 0, so
 /// that Windows refused them and this server took a stub that was altered or sent again.
 #[test]
@@ -279,7 +294,7 @@ fn ntlm_signs_the_whole_pdu_and_numbers_it() {
                     reply = Some(received.token);
                 }
 
-                let token = client.token_size().unwrap();
+                let token = client.token_size(AuthLevel::PKT_INTEGRITY).unwrap();
                 let mut send = |fill: u8| {
                     let mut parts = Parts([vec![fill; 24], vec![fill; 16], vec![fill; 8], vec![0; token]]);
                     client.protect(parts.pdu(sign_header)).unwrap();

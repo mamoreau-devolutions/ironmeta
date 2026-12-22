@@ -10,7 +10,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ironmsrpc_pdu::AuthType;
+use ironmsrpc_pdu::{AuthLevel, AuthType};
 use sspi::credssp::SspiContext;
 use sspi::generator::GeneratorState;
 use sspi::network_client::NetworkClient;
@@ -23,6 +23,10 @@ use sspi::{
 
 use crate::config::{AuthPackage, Credentials};
 use crate::{ConnectorError, ConnectorResult};
+
+/// The size of the MIC token of Kerberos with AES (RFC 4121 4.2.6.1): a header, and an HMAC-SHA1 cut to 96 bits. The
+/// context sizes of sspi-rs are for sealing.
+pub const KERBEROS_MIC_SIZE: usize = 16 + 12;
 
 /// The output of one step of the security context exchange.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,8 +95,9 @@ pub trait SecurityProvider: fmt::Debug + Send {
         Box::pin(core::future::ready(self.step(server_token)))
     }
 
-    /// Size of the token that protects a PDU, once the context is established.
-    fn token_size(&mut self) -> ConnectorResult<usize>;
+    /// Size of the token that protects a PDU at this level, integrity or privacy, once the context is established. It is
+    /// exact: the length of the token is in the PDU ([MS-RPCE] 2.2.2.11).
+    fn token_size(&mut self, level: AuthLevel) -> ConnectorResult<usize>;
 
     /// Signs (and seals) an outgoing PDU in place.
     fn protect(&mut self, pdu: ProtectedPdu<'_>) -> ConnectorResult<()>;
@@ -324,7 +329,10 @@ impl SecurityProvider for SspiProvider {
         Box::pin(self.run_step(server_token, network))
     }
 
-    fn token_size(&mut self) -> ConnectorResult<usize> {
+    fn token_size(&mut self, level: AuthLevel) -> ConnectorResult<usize> {
+        if level != AuthLevel::PKT_PRIVACY && !self.is_ntlm() {
+            return Ok(KERBEROS_MIC_SIZE);
+        }
         let sizes = self.context.query_context_sizes()?;
         usize::try_from(sizes.security_trailer).map_err(|_| ConnectorError::protocol("token size too large"))
     }

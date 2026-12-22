@@ -111,7 +111,7 @@ impl SecurityProvider for MockProvider {
         })
     }
 
-    fn token_size(&mut self) -> ConnectorResult<usize> {
+    fn token_size(&mut self, _level: AuthLevel) -> ConnectorResult<usize> {
         Ok(TOKEN_SIZE)
     }
 

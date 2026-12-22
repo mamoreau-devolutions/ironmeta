@@ -463,7 +463,7 @@ impl ServerConnection {
     fn established(security: &mut Security) -> ServerResult<()> {
         security.complete = true;
         if security.level >= AuthLevel::PKT_INTEGRITY {
-            security.token_size = security.provider.token_size()?;
+            security.token_size = security.provider.token_size(security.level)?;
         }
         tracing::debug!(client = ?security.provider.client_name(), level = security.level.0, "authenticated");
         Ok(())

@@ -36,7 +36,7 @@ impl ServerSecurityProvider for Fake {
     fn client_name(&self) -> Option<String> {
         None
     }
-    fn token_size(&mut self) -> ServerResult<usize> {
+    fn token_size(&mut self, _level: AuthLevel) -> ServerResult<usize> {
         Ok(4)
     }
     fn protect(&mut self, _: ProtectedPdu<'_>) -> ServerResult<()> {
