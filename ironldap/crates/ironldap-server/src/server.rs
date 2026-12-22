@@ -832,7 +832,9 @@ impl Connection<'_> {
                 reply(id, ProtocolOp::ModifyDnResponse(result))
             }
             ProtocolOp::CompareRequest(request) => {
-                let result = if self.may_read() {
+                let result = if request.ava.attribute_desc.eq_ignore_ascii_case(PASSWORD_ATTRIBUTE) {
+                    LdapResult::new(ResultCode::NO_SUCH_ATTRIBUTE, "")
+                } else if self.may_read() {
                     match self.server.read(|d| {
                         d.compare(
                             &request.entry,
@@ -2664,8 +2666,7 @@ fn view(entries: &[&Entry], vlv: &VlvRequest, sort: &SortRequest) -> (core::ops:
             let key = sort.keys.first();
             let at_least = |entry: &&Entry| {
                 key.is_some_and(|key| {
-                    let smallest = entry
-                        .values(&key.attribute_type)
+                    let smallest = matching::visible(entry, &key.attribute_type)
                         .iter()
                         .min_by(|x, y| compare_values(x, y))
                         .cloned();
@@ -2714,8 +2715,7 @@ fn compare_by(a: &Entry, b: &Entry, attribute: &str) -> core::cmp::Ordering {
     use core::cmp::Ordering;
 
     let smallest = |entry: &Entry| {
-        entry
-            .values(attribute)
+        matching::visible(entry, attribute)
             .iter()
             .min_by(|x, y| compare_values(x, y))
             .cloned()

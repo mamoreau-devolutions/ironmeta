@@ -183,3 +183,17 @@ async fn unread_responses_are_bounded() {
         USERS
     );
 }
+
+/// A dropped search is abandoned at the server: more change notifications than a connection may have at once, one
+/// after the other.
+#[tokio::test]
+async fn dropped_searches_are_abandoned() {
+    let mut client = sealed().await;
+    for _ in 0..8 {
+        let request = SearchRequest::new(users(), SearchScope::SingleLevel, Filter::present("objectClass"));
+        let notification = Control::from_value(&Notification, true).unwrap();
+        let search = client.search(request, vec![notification]);
+        let ended = tokio::time::timeout(Duration::from_millis(100), search).await;
+        assert!(ended.is_err(), "{ended:?}");
+    }
+}

@@ -136,6 +136,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
         self.wake_others(id);
     }
 
+    /// As [`finish`](Self::finish), for a request still in progress: asks the server to stop. The abandon request
+    /// leaves with what the other requests, or the next one, write.
+    pub(crate) fn abandon(&mut self, id: u32) {
+        if self.routes.contains_key(&id) {
+            let abandon = ProtocolOp::AbandonRequest(ironldap_pdu::AbandonRequest { message_id: id });
+            if let Err(error) = self.enqueue(abandon, Vec::new(), false) {
+                tracing::debug!(%error, "abandoning a dropped request");
+            }
+        }
+        self.finish(id);
+    }
+
     fn wake_others(&mut self, id: u32) {
         for (other, route) in &mut self.routes {
             if *other != id

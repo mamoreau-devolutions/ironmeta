@@ -532,6 +532,9 @@ type Upward = (u32, u64, LdapMessage, bool);
 /// How many bytes of requests may wait for room in [`terminate`] (see [`ProxyConfig::max_requests_in_flight`])
 /// before the proxy stops reading the client.
 pub const MAX_QUEUED_BYTES: usize = 1024 * 1024;
+/// The most bytes of the server's responses the proxy holds for a client, unless
+/// [`ClientConfig::max_unread_bytes`](crate::ClientConfig::max_unread_bytes) says otherwise.
+const MAX_UNREAD_BYTES: usize = 4 * 1024 * 1024;
 
 /// A request of the client in progress at the server.
 struct InFlight {
@@ -568,7 +571,7 @@ struct Terminated<'a, A, F> {
     /// Requests received that wait for room among those in flight, and their size.
     queued: VecDeque<(LdapMessage, usize)>,
     queued_bytes: usize,
-    responses: (mpsc::UnboundedSender<Upward>, mpsc::UnboundedReceiver<Upward>),
+    responses: (mpsc::Sender<Upward>, mpsc::Receiver<Upward>),
     /// Bytes from the client as received, and LDAP bytes once the client's security layer unwrapped them.
     raw: Vec<u8>,
     buffer: Vec<u8>,
@@ -601,7 +604,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             active: tokio::time::Instant::now(),
             queued: VecDeque::new(),
             queued_bytes: 0,
-            responses: mpsc::unbounded_channel(),
+            responses: mpsc::channel(8),
             raw: Vec::new(),
             buffer: Vec::new(),
             negotiation: None,
@@ -621,6 +624,9 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             Upstream::Unconnected(stream) => {
                 let mut config = self.config.upstream.clone();
                 config.auth = if bind { auth } else { Auth::None };
+                // A client that does not read its responses makes the server wait, not the proxy hold them. Every
+                // response goes on to the client, so none is left unread while others wait.
+                config.max_unread_bytes.get_or_insert(MAX_UNREAD_BYTES);
                 self.rebind_upstream = false;
                 let dialed = stream.is_none();
                 let connected = match stream {
@@ -1239,7 +1245,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                         match exchange.next().await {
                             Ok(Some(message)) => {
                                 let last = is_last(&message.protocol_op);
-                                if sender.send((id, serial, message, last)).is_err() || last {
+                                if sender.send((id, serial, message, last)).await.is_err() || last {
                                     return;
                                 }
                             }
@@ -1247,7 +1253,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                             Err(error) => {
                                 tracing::debug!(%error, "the server connection failed");
                                 if let Some(op) = fallback {
-                                    let _ = sender.send((id, serial, LdapMessage::new(id, op), true));
+                                    let _ = sender.send((id, serial, LdapMessage::new(id, op), true)).await;
                                 }
                                 return;
                             }

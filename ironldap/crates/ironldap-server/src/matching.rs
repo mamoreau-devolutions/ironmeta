@@ -4,6 +4,7 @@ use core::cmp::Ordering;
 
 use ironldap_pdu::{Filter, Substring};
 
+use crate::PASSWORD_ATTRIBUTE;
 use crate::directory::{Entry, values_equal};
 
 /// `LDAP_MATCHING_RULE_BIT_AND` ([MS-ADTS] 3.1.1.3.4.4): every bit of the assertion is set.
@@ -13,35 +14,41 @@ const LDAP_MATCHING_RULE_BIT_AND_OID: &str = "1.2.840.113556.1.4.803";
 /// `LDAP_MATCHING_RULE_BIT_OR`: at least one bit of the assertion is set.
 const LDAP_MATCHING_RULE_BIT_OR_OID: &str = "1.2.840.113556.1.4.804";
 
+/// The values of `attribute` that a filter or a sort may look at: none for the password, whose value a search would
+/// otherwise find one character at a time.
+pub(crate) fn visible<'a>(entry: &'a Entry, attribute: &str) -> &'a [Vec<u8>] {
+    if attribute.eq_ignore_ascii_case(PASSWORD_ATTRIBUTE) {
+        &[]
+    } else {
+        entry.values(attribute)
+    }
+}
+
 pub(crate) fn matches(filter: &Filter, entry: &Entry) -> bool {
     match filter {
         Filter::And(filters) => filters.iter().all(|f| matches(f, entry)),
         Filter::Or(filters) => filters.iter().any(|f| matches(f, entry)),
         Filter::Not(filter) => !matches(filter, entry),
-        Filter::EqualityMatch(ava) | Filter::ApproxMatch(ava) => entry
-            .values(&ava.attribute_desc)
+        Filter::EqualityMatch(ava) | Filter::ApproxMatch(ava) => visible(entry, &ava.attribute_desc)
             .iter()
             .any(|v| values_equal(v, &ava.assertion_value)),
-        Filter::GreaterOrEqual(ava) => entry
-            .values(&ava.attribute_desc)
+        Filter::GreaterOrEqual(ava) => visible(entry, &ava.attribute_desc)
             .iter()
             .any(|v| compare(v, &ava.assertion_value) != Ordering::Less),
-        Filter::LessOrEqual(ava) => entry
-            .values(&ava.attribute_desc)
+        Filter::LessOrEqual(ava) => visible(entry, &ava.attribute_desc)
             .iter()
             .any(|v| compare(v, &ava.assertion_value) != Ordering::Greater),
         Filter::Present(attribute) => {
-            attribute.eq_ignore_ascii_case("objectClass") || !entry.values(attribute).is_empty()
+            attribute.eq_ignore_ascii_case("objectClass") || !visible(entry, attribute).is_empty()
         }
-        Filter::Substrings(substrings) => entry
-            .values(&substrings.attr_type)
+        Filter::Substrings(substrings) => visible(entry, &substrings.attr_type)
             .iter()
             .any(|v| substrings_match(v, &substrings.substrings)),
         Filter::ExtensibleMatch(assertion) => {
             let Some(attribute) = assertion.attr_type.as_deref() else {
                 return false;
             };
-            let values = entry.values(attribute);
+            let values = visible(entry, attribute);
             match assertion.matching_rule.as_deref() {
                 None => values.iter().any(|v| values_equal(v, &assertion.match_value)),
                 Some(rule) if rule == LDAP_MATCHING_RULE_BIT_AND_OID || rule == LDAP_MATCHING_RULE_BIT_OR_OID => {

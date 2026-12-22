@@ -112,6 +112,10 @@ pub struct ClientConfig {
     pub connect_timeout: Duration,
     /// Time allowed for each response; `None` waits forever.
     pub operation_timeout: Option<Duration>,
+    /// The most bytes of responses received and not read yet, all requests together: past it, the client stops
+    /// reading the connection until some are read, so that the server waits. `None` (the default) for no limit. With
+    /// a limit, read the responses of every request: one left unread can hold up the others.
+    pub max_unread_bytes: Option<usize>,
     /// Settings of the KDC proxy, when a Kerberos KDC URL is `https://` or `http://` ([MS-KKDCP]).
     ///
     /// [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
@@ -163,6 +167,7 @@ impl ClientConfig {
             allow_cleartext_password: false,
             connect_timeout: Duration::from_secs(30),
             operation_timeout: Some(Duration::from_secs(120)),
+            max_unread_bytes: None,
             kdc_proxy: KdcProxyOptions::default(),
         }
     }

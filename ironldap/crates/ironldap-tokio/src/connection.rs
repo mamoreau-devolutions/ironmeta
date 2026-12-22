@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ironldap_connector::sspi::network_client::NetworkClient;
@@ -16,7 +17,7 @@ use ironldap_pdu::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::config::{Auth, ClientConfig, TlsMode};
 use crate::kdc_proxy::KdcNetworkClient;
@@ -65,8 +66,8 @@ impl Framer {
         self.incoming().extend_from_slice(&leftover);
     }
 
-    /// Decodes the next complete message, if the buffers hold one.
-    pub(crate) fn next_message(&mut self) -> Result<Option<LdapMessage>> {
+    /// Decodes the next complete message, if the buffers hold one; with its size.
+    pub(crate) fn next_message(&mut self) -> Result<Option<(LdapMessage, usize)>> {
         loop {
             match message_len(&self.plain) {
                 Ok(len) if len > MAX_MESSAGE_LEN => {
@@ -75,7 +76,7 @@ impl Framer {
                 Ok(len) if self.plain.len() >= len => {
                     let message = decode_exact(&self.plain[..len])?;
                     self.plain.drain(..len);
-                    return Ok(Some(message));
+                    return Ok(Some((message, len)));
                 }
                 Ok(_) => {}
                 Err(e) if e.is_incomplete() => {}
@@ -144,7 +145,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
 
     async fn read_message(&mut self) -> Result<LdapMessage> {
         loop {
-            if let Some(message) = self.framer.next_message()? {
+            if let Some((message, _)) = self.framer.next_message()? {
                 return Ok(message);
             }
             if self.stream.read_buf(self.framer.incoming()).await? == 0 {
@@ -350,7 +351,71 @@ fn disconnection_reason(message: &LdapMessage) -> String {
 }
 
 /// Where the responses to a request go.
-pub(crate) type Route = mpsc::UnboundedSender<Result<LdapMessage>>;
+pub(crate) type Route = mpsc::UnboundedSender<Result<Unread>>;
+
+/// Counts the bytes of the responses not read yet, against [`ClientConfig::max_unread_bytes`].
+#[derive(Debug, Clone)]
+pub(crate) struct UnreadLimit {
+    limit: usize,
+    count: Arc<UnreadCount>,
+}
+
+#[derive(Debug, Default)]
+struct UnreadCount {
+    bytes: AtomicUsize,
+    /// Signaled each time a response is read, or dropped unread.
+    freed: Notify,
+}
+
+impl UnreadLimit {
+    pub(crate) fn new(limit: Option<usize>) -> Self {
+        Self {
+            limit: limit.unwrap_or(usize::MAX),
+            count: Arc::default(),
+        }
+    }
+
+    fn reached(&self) -> bool {
+        self.count.bytes.load(Ordering::Acquire) >= self.limit
+    }
+
+    fn hold(&self, message: LdapMessage, size: usize) -> Unread {
+        self.count.bytes.fetch_add(size, Ordering::AcqRel);
+        Unread {
+            message,
+            _held: Held {
+                size,
+                count: Arc::clone(&self.count),
+            },
+        }
+    }
+}
+
+/// A response on its way to its request, counted until it is read or dropped.
+#[derive(Debug)]
+pub(crate) struct Unread {
+    message: LdapMessage,
+    _held: Held,
+}
+
+impl Unread {
+    pub(crate) fn read(self) -> LdapMessage {
+        self.message
+    }
+}
+
+#[derive(Debug)]
+struct Held {
+    size: usize,
+    count: Arc<UnreadCount>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.count.bytes.fetch_sub(self.size, Ordering::AcqRel);
+        self.count.freed.notify_one();
+    }
+}
 
 pub(crate) enum Command {
     /// Sends a request; its responses go to `route`, if any. With `bind`, the task stops reading after the
@@ -430,8 +495,12 @@ impl Outgoing {
 
 /// The I/O task: writes requests as they come and routes responses to their requests. It reads while it writes: a
 /// server that answers one request at a time reads the next only once its responses are taken.
-pub(crate) async fn run<S>(stream: S, mut framer: Framer, mut commands: mpsc::UnboundedReceiver<Command>)
-where
+pub(crate) async fn run<S>(
+    stream: S,
+    mut framer: Framer,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    unread: UnreadLimit,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -449,7 +518,8 @@ where
         }
         let event = tokio::select! {
             command = commands.recv() => Event::Command(command),
-            read = reader.read_buf(framer.incoming()), if !paused => Event::Read(read),
+            read = reader.read_buf(framer.incoming()), if !paused && !unread.reached() => Event::Read(read),
+            () = unread.count.freed.notified(), if unread.reached() => continue,
             written = outgoing.advance(&mut writer), if outgoing.unflushed => Event::Written(written),
         };
         match event {
@@ -465,7 +535,7 @@ where
                 }
                 bind = None;
                 paused = false;
-                match dispatch(&mut framer, &mut routes, &mut bind) {
+                match dispatch(&mut framer, &mut routes, &mut bind, &unread) {
                     Dispatch::Close(reason) => break reason,
                     Dispatch::Pause => paused = true,
                     Dispatch::Continue => {}
@@ -511,7 +581,7 @@ where
             Event::Read(Err(e)) => break format!("read failed: {e}"),
             Event::Written(Err(e)) => break format!("write failed: {e}"),
             Event::Written(Ok(())) => {}
-            Event::Read(Ok(_)) => match dispatch(&mut framer, &mut routes, &mut bind) {
+            Event::Read(Ok(_)) => match dispatch(&mut framer, &mut routes, &mut bind, &unread) {
                 Dispatch::Close(reason) => break reason,
                 Dispatch::Pause => paused = true,
                 Dispatch::Continue => {}
@@ -534,10 +604,15 @@ enum Dispatch {
 }
 
 /// Routes the complete messages in the buffers.
-fn dispatch(framer: &mut Framer, routes: &mut HashMap<u32, Route>, bind: &mut Option<u32>) -> Dispatch {
+fn dispatch(
+    framer: &mut Framer,
+    routes: &mut HashMap<u32, Route>,
+    bind: &mut Option<u32>,
+    unread: &UnreadLimit,
+) -> Dispatch {
     loop {
-        let message = match framer.next_message() {
-            Ok(Some(message)) => message,
+        let (message, size) = match framer.next_message() {
+            Ok(Some(received)) => received,
             Ok(None) => return Dispatch::Continue,
             Err(e) => return Dispatch::Close(e.to_string()),
         };
@@ -560,7 +635,7 @@ fn dispatch(framer: &mut Framer, routes: &mut HashMap<u32, Route>, bind: &mut Op
         match route {
             Some(route) => {
                 // The receiver may be gone (an abandoned search); that is fine.
-                let _ = route.send(Ok(message));
+                let _ = route.send(Ok(unread.hold(message, size)));
             }
             None => tracing::debug!(id, "response to an unknown or abandoned request"),
         }

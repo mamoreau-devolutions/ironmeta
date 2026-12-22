@@ -21,7 +21,8 @@ use tokio::sync::mpsc;
 
 use crate::config::{Auth, ClientConfig, TlsMode};
 use crate::connection::{
-    Command, Setup, blocking, bound_by_certificate, into_parts, is_final, needs_dns_host_name, new_bind, run,
+    Command, Setup, Unread, UnreadLimit, blocking, bound_by_certificate, into_parts, is_final, needs_dns_host_name,
+    new_bind, run,
 };
 use crate::{Error, Result, tls};
 
@@ -136,7 +137,7 @@ impl Client {
         } = setup;
         let sasl_layer = framer.layer.is_some();
         let (commands, receiver) = mpsc::unbounded_channel();
-        tokio::spawn(run(stream, framer, receiver));
+        tokio::spawn(run(stream, framer, receiver, UnreadLimit::new(config.max_unread_bytes)));
         Ok(Self {
             inner: Arc::new(Inner {
                 commands,
@@ -374,7 +375,7 @@ impl Client {
             let control = DirSyncRequest(DirSyncRequestValue {
                 flags,
                 max_bytes: 0,
-                cookie,
+                cookie: cookie.clone(),
             });
             let control = Control::from_value(&control, true).map_err(|e| Error::Protocol(e.to_string()))?;
             let (round, done) = self.search(request.clone(), vec![control]).await?.collect().await?;
@@ -382,10 +383,15 @@ impl Client {
             let response: DirSyncResponse = find_control(&done.controls)
                 .map_err(Error::Decode)?
                 .ok_or_else(|| Error::Protocol(String::from("a DirSync search answered without its control")))?;
-            cookie = response.cookie;
             if !response.more_results {
-                return Ok((entries, cookie));
+                return Ok((entries, response.cookie));
             }
+            if response.cookie == cookie {
+                return Err(Error::Protocol(String::from(
+                    "a DirSync search with more results came back with the same cookie",
+                )));
+            }
+            cookie = response.cookie;
         }
     }
 
@@ -598,7 +604,7 @@ impl Drop for EndBindGuard<'_> {
 /// The responses to one request.
 struct Pending {
     id: u32,
-    receiver: mpsc::UnboundedReceiver<Result<LdapMessage>>,
+    receiver: mpsc::UnboundedReceiver<Result<Unread>>,
     timeout: Option<Duration>,
 }
 
@@ -609,7 +615,9 @@ impl Pending {
             Some(timeout) => tokio::time::timeout(timeout, next).await.map_err(|_| Error::Timeout)?,
             None => next.await,
         };
-        message.unwrap_or_else(|| Err(Error::Closed(String::from("the connection is closed"))))
+        message
+            .unwrap_or_else(|| Err(Error::Closed(String::from("the connection is closed"))))
+            .map(Unread::read)
     }
 }
 

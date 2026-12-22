@@ -14,10 +14,10 @@
 //! terminate the binds itself.
 
 use ironldap_pdu::ad::Asq;
-use ironldap_pdu::controls::SortRequest;
+use ironldap_pdu::controls::{ASSERTION_OID, SortRequest};
 use ironldap_pdu::extended::{
-    BatchResponse, LDAP_SERVER_BATCH_REQUEST_OID, LDAP_TTL_REFRESH_OID, START_TLS_OID, WHO_AM_I_OID,
-    decode_batch_request, decode_ttl_refresh_request,
+    BatchResponse, CANCEL_OID, LDAP_SERVER_BATCH_REQUEST_OID, LDAP_SERVER_FAST_BIND_OID, LDAP_TTL_REFRESH_OID,
+    START_TLS_OID, WHO_AM_I_OID, decode_batch_request, decode_ttl_refresh_request,
 };
 use ironldap_pdu::{
     Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage, LdapResult, LdapUrl, PartialAttribute, ProtocolOp,
@@ -51,11 +51,13 @@ pub struct Policy {
     /// When not empty, the DNs requests may name: these entries and their subtrees. A search must have its base
     /// there (or read the rootDSE); entries elsewhere are removed from the results, and so are values that name
     /// them (a `manager` or `memberOf` pointing elsewhere), as do matched DNs and referrals. A DN the proxy cannot
-    /// place (`<GUID=…>`, `<SID=…>`) is refused.
+    /// place (`<GUID=…>`, `<SID=…>`, also before a DN) is refused, and so is an extended operation the policy does
+    /// not know.
     pub subtrees: Vec<String>,
     /// Attributes hidden from the client (with the attributes that hold the same links, [`LINKED_ATTRIBUTES`]): removed from entries, and refused in filters, compares, writes, sort
     /// keys and attribute scoped queries. While attributes are hidden, requests may not name attributes by OID,
-    /// use `anr`, or use an extensible match without an attribute ([`Policy::conceals`]).
+    /// use `anr`, or use an extensible match without an attribute ([`Policy::conceals`]); nor may they carry the
+    /// assertion, matched values, pre-read or post-read controls.
     pub hidden_attributes: Vec<String>,
     /// Controls refused, by OID: a request with one of them critical is refused, a non-critical one is removed.
     pub denied_controls: Vec<String>,
@@ -85,6 +87,29 @@ pub const LINKED_ATTRIBUTES: &[&[&str]] = &[
     ],
     &["manager", "directReports"],
     &["managedBy", "managedObjects"],
+];
+
+/// The extended operations that name no entry, or whose entries the policy checks.
+const PLACED_EXTENDED_OPERATIONS: &[&str] = &[
+    START_TLS_OID,
+    WHO_AM_I_OID,
+    CANCEL_OID,
+    LDAP_SERVER_FAST_BIND_OID,
+    LDAP_SERVER_BATCH_REQUEST_OID,
+    LDAP_TTL_REFRESH_OID,
+];
+
+/// The controls that test or return attributes the policy does not look for: assertion ([RFC 4528]), matched values
+/// ([RFC 3876]), pre-read and post-read ([RFC 4527]).
+///
+/// [RFC 3876]: https://www.rfc-editor.org/rfc/rfc3876
+/// [RFC 4527]: https://www.rfc-editor.org/rfc/rfc4527
+/// [RFC 4528]: https://www.rfc-editor.org/rfc/rfc4528
+const REVEALING_CONTROLS: &[&str] = &[
+    ASSERTION_OID,
+    "1.2.826.0.1.3344810.2.3",
+    "1.3.6.1.1.13.1",
+    "1.3.6.1.1.13.2",
 ];
 
 fn refused(reason: &str) -> Verdict {
@@ -225,8 +250,28 @@ impl Policy {
             }
             _ => {}
         }
-        if !self.subtrees.is_empty() && !dns.iter().all(|dn| self.in_subtrees(dn)) {
+        // A server goes by the `<GUID=...>` or `<SID=...>` before a DN (`<GUID=...>;CN=a,OU=Sales,...`), not by the DN.
+        if !self.subtrees.is_empty()
+            && !dns
+                .iter()
+                .all(|dn| !dn.trim_start().starts_with('<') && self.in_subtrees(dn))
+        {
             return refused("the proxy does not allow this part of the directory");
+        }
+        // An operation the policy does not know can name any entry (the Password Modify operation names a user).
+        if !self.subtrees.is_empty()
+            && let Operation::Extended(oid) = &operation
+            && !PLACED_EXTENDED_OPERATIONS.contains(&oid.as_str())
+        {
+            return refused("the proxy cannot tell which part of the directory this operation reaches");
+        }
+        if !self.hidden_attributes.is_empty()
+            && message
+                .controls
+                .iter()
+                .any(|c| REVEALING_CONTROLS.contains(&c.control_type.as_str()))
+        {
+            return refused("the proxy hides attributes that a control of this request can reveal");
         }
         // Controls that name attributes: a sort (with a virtual list view, a sort on a hidden attribute finds its
         // values) and an attribute scoped query (which reads the entries a hidden DN-valued attribute names).
@@ -371,7 +416,10 @@ impl Policy {
             return false;
         };
         let dn = value.rsplit_once(">;").map_or(value, |(_, dn)| dn);
-        let rdns: Vec<&str> = dn.split(',').collect();
+        // `CN=Smith\\, John,OU=HR,...` has a comma in a value.
+        let Some(rdns) = rdns(dn) else {
+            return false;
+        };
         let is_dn = rdns.len() >= 2
             && rdns.iter().all(|rdn| {
                 rdn.split_once('=')
@@ -618,6 +666,54 @@ mod tests {
 
     fn request(op: ProtocolOp) -> LdapMessage {
         LdapMessage::new(1, op)
+    }
+
+    /// What reaches past the subtrees: a GUID before a DN inside them, an operation that names entries in a way
+    /// the policy does not know, and a value naming an entry elsewhere whose name has a comma.
+    #[test]
+    fn subtrees_have_no_way_around() {
+        let policy = Policy {
+            subtrees: vec![String::from("OU=Sales,DC=example,DC=com")],
+            ..Policy::default()
+        };
+        let check = |message: &LdapMessage| code(&policy.check(Direction::ClientToServer, message));
+        let hidden = search("<GUID=1234>;CN=a,OU=Sales,DC=example,DC=com", Filter::default());
+        assert_eq!(check(&hidden), DENIED);
+        let extended = |oid: &str| request(ProtocolOp::ExtendedRequest(ExtendedRequest::new(oid, None)));
+        assert_eq!(check(&extended("1.3.6.1.4.1.4203.1.11.1")), DENIED);
+        assert_eq!(check(&extended(WHO_AM_I_OID)), None);
+
+        let entry = |member: &str| {
+            request(ProtocolOp::SearchResultEntry(SearchResultEntry {
+                object_name: String::from("CN=Group,OU=Sales,DC=example,DC=com"),
+                attributes: vec![PartialAttribute::new("member", [member])],
+            }))
+        };
+        let outside = entry("CN=Smith\\, John,OU=HR,DC=example,DC=com");
+        let Verdict::Rewrite(rewritten) = policy.check(Direction::ServerToClient, &outside) else {
+            panic!("a member elsewhere goes through");
+        };
+        assert!(matches!(rewritten.protocol_op, ProtocolOp::SearchResultEntry(entry) if entry.attributes.is_empty()));
+        let inside = entry("CN=Smith\\, John,OU=Sales,DC=example,DC=com");
+        assert_eq!(policy.check(Direction::ServerToClient, &inside), Verdict::Forward);
+    }
+
+    /// Controls that test or return attributes are refused while some are hidden.
+    #[test]
+    fn controls_do_not_reveal_hidden_attributes() {
+        let policy = Policy {
+            hidden_attributes: vec![String::from("telephoneNumber")],
+            ..Policy::default()
+        };
+        for oid in REVEALING_CONTROLS {
+            let message =
+                search("DC=example,DC=com", Filter::default()).with_controls(vec![Control::new(*oid, false, None)]);
+            assert_eq!(
+                code(&policy.check(Direction::ClientToServer, &message)),
+                DENIED,
+                "{oid}"
+            );
+        }
     }
 
     fn search(base: &str, filter: Filter) -> LdapMessage {

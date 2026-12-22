@@ -357,3 +357,63 @@ async fn unbind_on_drop_has_a_message_id() {
     assert!(matches!(unbind.protocol_op, ProtocolOp::UnbindRequest));
     assert_ne!(unbind.message_id, 0);
 }
+
+/// With `max_unread_bytes`, a server whose responses nobody reads waits instead of filling the memory; all of them
+/// come once they are read.
+#[tokio::test]
+async fn unread_responses_make_the_server_wait() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    const ENTRIES: usize = 200;
+    let mut config = ClientConfig::new("dc.example.com").with_auth(Auth::Anonymous);
+    config.max_unread_bytes = Some(256 * 1024);
+    let (client, mut server) = connect_with(config).await;
+    let mut search = client.search(search_request(), Vec::new()).await.unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&sent);
+    let serve = tokio::spawn(async move {
+        let id = server.recv().await.message_id;
+        let name = "x".repeat(32 * 1024);
+        for _ in 0..ENTRIES {
+            server.send(id, entry(&name), Vec::new()).await;
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        server.send(id, done(), Vec::new()).await;
+        server
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let waiting = sent.load(Ordering::Relaxed);
+    assert!(waiting < ENTRIES / 2, "{waiting} entries of 64 KiB held");
+    let mut count = 0;
+    while search.next().await.unwrap().is_some() {
+        count += 1;
+    }
+    assert_eq!(count, ENTRIES);
+    serve.await.unwrap();
+}
+
+/// A DirSync round that says there is more with the cookie it was given would go on forever.
+#[tokio::test]
+async fn dirsync_without_progress() {
+    use ironldap_pdu::ad::{DirSyncFlags, DirSyncResponse};
+
+    let (client, mut server) = connect().await;
+    let serve = async {
+        for _ in 0..3 {
+            let id = server.recv().await.message_id;
+            let response = DirSyncResponse {
+                more_results: true,
+                cookie: b"same".to_vec(),
+            };
+            let control = Control::from_value(&response, false).unwrap();
+            server.send(id, done(), vec![control]).await;
+        }
+    };
+    let dirsync = client.dirsync(search_request(), DirSyncFlags::empty(), Vec::new());
+    tokio::select! {
+        result = dirsync => assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}"),
+        () = serve => panic!("the client keeps asking"),
+    }
+}

@@ -1557,3 +1557,100 @@ async fn proxy_long_lived_searches() {
     let ended = watch.next().await;
     assert!(matches!(ended, Err(ironldap_tokio::Error::Timeout)), "{ended:?}");
 }
+
+/// A client that asks for a large result and does not read it: the proxy stops reading the server, rather than
+/// holding the result.
+#[tokio::test]
+async fn proxy_does_not_hold_large_results() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use ironldap_pdu::{
+        BindRequest, BindResponse, LdapResult, PartialAttribute, SearchResultEntry, decode_exact, encode_vec,
+        message_len,
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+
+    async fn recv(stream: &mut TcpStream) -> LdapMessage {
+        let mut bytes = Vec::new();
+        loop {
+            if let Ok(len) = message_len(&bytes)
+                && bytes.len() >= len
+            {
+                return decode_exact(&bytes[..len]).unwrap();
+            }
+            assert_ne!(stream.read_buf(&mut bytes).await.unwrap(), 0);
+        }
+    }
+
+    const MIB: usize = 1024 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap().port();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&sent);
+    // Accepts any bind, then answers a search with 256 MiB.
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let bind = recv(&mut stream).await;
+        let response = BindResponse {
+            result: LdapResult::success(),
+            server_sasl_creds: None,
+        };
+        let response = LdapMessage::new(bind.message_id, ProtocolOp::BindResponse(response));
+        stream.write_all(&encode_vec(&response).unwrap()).await.unwrap();
+        let search = recv(&mut stream).await;
+        let entry = SearchResultEntry {
+            object_name: ADMIN.to_owned(),
+            attributes: vec![PartialAttribute::new("description", [vec![b'x'; MIB]])],
+        };
+        let entry = encode_vec(&LdapMessage::new(
+            search.message_id,
+            ProtocolOp::SearchResultEntry(entry),
+        ))
+        .unwrap();
+        for _ in 0..256 {
+            if stream.write_all(&entry).await.is_err() {
+                return;
+            }
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+    upstream.allow_cleartext_password = true;
+    let config = ProxyConfig::new(upstream);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+        proxy::terminate(stream, &config, Mapper::default(), forward).await
+    });
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let bind = LdapMessage::new(1, ProtocolOp::BindRequest(BindRequest::simple("CN=Gateway", "token")));
+    client.write_all(&encode_vec(&bind).unwrap()).await.unwrap();
+    let ProtocolOp::BindResponse(bound) = recv(&mut client).await.protocol_op else {
+        panic!("not a bind response");
+    };
+    assert!(bound.result.is_success(), "{bound:?}");
+    let search = SearchRequest::new(ADMIN, SearchScope::BaseObject, Filter::present("objectClass"));
+    let search = LdapMessage::new(2, ProtocolOp::SearchRequest(search));
+    client.write_all(&encode_vec(&search).unwrap()).await.unwrap();
+    // Until the server's writes stall, or it sent everything.
+    let mut before = usize::MAX;
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = sent.load(Ordering::Relaxed);
+        if now == before {
+            break;
+        }
+        before = now;
+    }
+    assert!(before > 0, "the search did not reach the server");
+    assert!(
+        before < 128,
+        "the proxy took {before} MiB for a client that reads nothing"
+    );
+}

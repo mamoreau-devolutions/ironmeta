@@ -2526,3 +2526,29 @@ async fn batch_rollback_keeps_other_changes() {
     assert_eq!(count("(cn=Kept*)").await, added);
     assert_eq!(count("(cn=Undone*)").await, 0);
 }
+
+/// The password cannot be read, nor guessed with a filter, a sort or a compare.
+#[tokio::test]
+async fn passwords_cannot_be_probed() {
+    use ironldap_pdu::{AttributeValueAssertion, CompareRequest};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    for filter in ["(userPassword=*)", "(userPassword=P*)", "(userPassword>=A)"] {
+        let request = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::parse(filter).unwrap());
+        let (entries, _) = client
+            .search(request, Vec::new())
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert!(entries.is_empty(), "{filter}");
+    }
+    let compare = CompareRequest {
+        entry: ADMIN.to_owned(),
+        ava: AttributeValueAssertion::new("userPassword", PASSWORD),
+    };
+    let error = client.compare(compare, Vec::new()).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::NO_SUCH_ATTRIBUTE));
+}

@@ -62,12 +62,18 @@ pub struct Client<S> {
 struct RouteGuard<'a, S: AsyncRead + AsyncWrite + Unpin> {
     mux: &'a RefCell<Mux<S>>,
     id: u32,
+    /// Whether to abandon the request: the final response has not come, and it is neither a bind nor StartTLS.
+    abandon: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Drop for RouteGuard<'_, S> {
     fn drop(&mut self) {
         if let Ok(mut mux) = self.mux.try_borrow_mut() {
-            mux.finish(self.id);
+            if self.abandon {
+                mux.abandon(self.id);
+            } else {
+                mux.finish(self.id);
+            }
         }
     }
 }
@@ -353,7 +359,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             let control = DirSyncRequest(DirSyncRequestValue {
                 flags,
                 max_bytes: 0,
-                cookie,
+                cookie: cookie.clone(),
             });
             let round = self
                 .search(request.clone(), vec![Control::from_value(&control, true)?])
@@ -361,10 +367,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             entries.extend(round.entries);
             let response: DirSyncResponse = find_control(&round.controls)?
                 .ok_or_else(|| Error::Protocol(String::from("a DirSync search answered without its control")))?;
-            cookie = response.cookie;
             if !response.more_results {
-                return Ok((entries, cookie));
+                return Ok((entries, response.cookie));
             }
+            if response.cookie == cookie {
+                return Err(Error::Protocol(String::from(
+                    "a DirSync search with more results came back with the same cookie",
+                )));
+            }
+            cookie = response.cookie;
         }
     }
 
@@ -587,8 +598,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     /// Sends a request and reads messages until the final response to it.
     async fn exchange(&mut self, op: ProtocolOp, controls: Vec<Control>) -> Result<Vec<LdapMessage>> {
         let searching = matches!(op, ProtocolOp::SearchRequest(_));
+        let abandon = match &op {
+            ProtocolOp::BindRequest(_) => false,
+            ProtocolOp::ExtendedRequest(request) => request.request_name != ironldap_pdu::extended::START_TLS_OID,
+            _ => true,
+        };
         let id = self.mux.borrow_mut().enqueue(op, controls, true)?;
-        let _guard = RouteGuard { mux: &self.mux, id };
+        let mut guard = RouteGuard {
+            mux: &self.mux,
+            id,
+            abandon,
+        };
         let mut messages = Vec::new();
         loop {
             let message = self.receive(id).await?;
@@ -601,6 +621,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             };
             messages.push(message);
             if last {
+                guard.abandon = false;
                 return Ok(messages);
             }
         }
