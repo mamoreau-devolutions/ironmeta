@@ -145,7 +145,7 @@ public sealed class ClientSecurityOptions
 /// };
 ///
 /// // For each connection.
-/// using var context = factory.CreateServer(new ServerSecurityOptions
+/// var options = new ServerSecurityOptions
 /// {
 ///     Accounts = [new NetworkCredential("alice", alicePassword, "EXAMPLE")],
 ///     KerberosKey = key,
@@ -153,7 +153,8 @@ public sealed class ClientSecurityOptions
 ///     NetBiosComputerName = "SERVER",
 ///     DnsDomainName = "example.com",
 ///     DnsComputerName = "server.example.com",
-/// });
+/// };
+/// using var context = factory.CreateServer(options);
 /// SecurityStep step;
 /// do
 /// {
@@ -165,8 +166,8 @@ public sealed class ClientSecurityOptions
 /// }
 /// while (!step.IsComplete);
 ///
-/// // "Kerberos" and "alice@EXAMPLE.COM", or "NTLM" and @"EXAMPLE\alice".
-/// Authorize(context.PackageName, context.ClientName);
+/// // The account, or null for a Kerberos client that has none here.
+/// var account = ClientAccounts.Find(context, options);
 /// </code>
 /// </example>
 public sealed class ServerSecurityOptions
@@ -184,9 +185,8 @@ public sealed class ServerSecurityOptions
     /// does not use it.
     /// </summary>
     /// <remarks>
-    /// Any client with a ticket for the service is authenticated, whether or not <see cref="Accounts"/> has it: decide what
-    /// it may do from its <see cref="ISecurityContext.ClientName"/>, a <c>user@REALM</c>. Compare the realm too: the same user
-    /// name in another realm that this one trusts is someone else.
+    /// Any client with a ticket for the service is authenticated, whether or not <see cref="Accounts"/> has it, also from the
+    /// other realms that this one trusts: <see cref="ClientAccounts.Find"/> tells which account it is, if any.
     /// </remarks>
     public KerberosServiceKey? KerberosKey { get; init; }
 

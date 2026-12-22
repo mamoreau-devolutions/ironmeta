@@ -63,12 +63,14 @@ public sealed class KdcProxyTests
     [Fact]
     public async Task KeepsContextsApart()
     {
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var authority = new Authority();
-        await using var proxy = new Proxy(authority.Issue("localhost")) { Delay = TimeSpan.FromSeconds(3) };
+        await using var proxy = new Proxy(authority.Issue("localhost")) { Answering = answer.Task };
         var trusting = FailAsync(proxy, authority.Certificates);
         await proxy.Requested.WaitAsync(s_patience);
         _ = await FailAsync(proxy, null);
         Assert.False(trusting.IsCompleted);
+        answer.SetResult();
         _ = await trusting;
         Assert.Equal(1, proxy.Requests);
     }
@@ -77,7 +79,7 @@ public sealed class KdcProxyTests
     public async Task CancelsAndCopiesTheOptions()
     {
         using var authority = new Authority();
-        await using var proxy = new Proxy(authority.Issue("localhost")) { Delay = Timeout.InfiniteTimeSpan };
+        await using var proxy = new Proxy(authority.Issue("localhost")) { Answering = new TaskCompletionSource().Task };
         var options = Options(proxy, authority.Certificates).For(new ConnectedStream(Stream.Null));
         Assert.Same(authority.Certificates, options.KdcCertificateAuthorities);
         using var source = new CancellationTokenSource();
@@ -237,7 +239,8 @@ public sealed class KdcProxyTests
         /// <summary>The KDC behind it; none answers with an error.</summary>
         internal string? Kdc { get; init; }
 
-        internal TimeSpan Delay { get; init; }
+        /// <summary>What an answer waits for.</summary>
+        internal Task Answering { get; init; } = Task.CompletedTask;
 
         internal int Requests => _requests;
 
@@ -294,7 +297,7 @@ public sealed class KdcProxyTests
                     await stream.ReadExactlyAsync(body, _stopping.Token);
                     Interlocked.Increment(ref _requests);
                     _requested.TrySetResult();
-                    await Task.Delay(Delay, _stopping.Token);
+                    await Answering.WaitAsync(_stopping.Token);
 
                     var reply = Kdc is null ? [] : await ForwardAsync(body);
                     await stream.WriteAsync(

@@ -313,11 +313,11 @@ public sealed class WebSocketTests
         var stream = await ConnectAsync(new Uri("wss://gateway.example.com/"), new WebSocketConnectorOptions
         {
             Proxy = new WebProxy(new Uri(gateway.Url.AbsoluteUri.Replace("wss:", "https:", StringComparison.Ordinal))),
-            ConnectTimeout = TimeSpan.FromSeconds(3),
+            ConnectTimeout = TimeSpan.FromSeconds(8),
             CertificateValidationCallback = (_, _, _, _) =>
             {
                 asked++;
-                Thread.Sleep(TimeSpan.FromSeconds(4));
+                Thread.Sleep(TimeSpan.FromSeconds(9));
                 return true;
             },
         });

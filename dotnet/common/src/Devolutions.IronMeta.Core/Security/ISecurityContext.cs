@@ -35,7 +35,7 @@ public interface ISecurityContext : IDisposable
 
     /// <summary>
     /// On the server side, the authenticated client as it named itself to NTLM (<c>DOMAIN\user</c>, a UPN or <c>user</c>), or as
-    /// its Kerberos ticket names it (<c>user@REALM</c>).
+    /// its Kerberos ticket names it (<c>user@REALM</c>). <see cref="ClientAccounts"/> compares it with the accounts of a server.
     /// </summary>
     string? ClientName { get; }
 

@@ -305,7 +305,7 @@ internal sealed class ServerSspiContext : SspiContext
         foreach (var account in _accounts)
         {
             // An empty name is an anonymous logon, which no account stands for.
-            if (client.User.Length != 0 && client.Matches(AccountName.Of(account)))
+            if (client.User.Length != 0 && ClientAccounts.IsNtlmClient(client.ToString(), account))
             {
                 var placeholder = _credentials;
                 _credentials = Acquire(client.User, client.Domain, account.Password);
