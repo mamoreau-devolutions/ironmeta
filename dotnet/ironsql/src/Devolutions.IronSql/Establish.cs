@@ -32,6 +32,9 @@ internal static class Establish
 {
     private const string TcpProvider = "TCP Provider";
     private const string PipeProvider = "Named Pipes Provider";
+
+    /// <summary>The database is there, but the partner serves it.</summary>
+    private const int DatabaseIsMirror = 954;
     private static readonly TimeSpan BrowserTimeout = TimeSpan.FromSeconds(5);
     private static readonly EntraTokenCache Tokens = new();
     private static readonly SemaphoreSlim[] TokenRequests = [.. Enumerable.Range(0, 16).Select(_ => new SemaphoreSlim(1))];
@@ -44,12 +47,19 @@ internal static class Establish
         byte[]? recovery,
         Deadline deadline)
     {
-        try
+        if (string.IsNullOrEmpty(config.FailoverPartner))
         {
             return await ConnectTo(async, config, options, recovery, deadline).ConfigureAwait(false);
         }
+
+        try
+        {
+            // A server that is off does not even refuse: its partner needs time too.
+            using var half = deadline.Half();
+            return await ConnectTo(async, config, options, recovery, half).ConfigureAwait(false);
+        }
         catch (SqlException e) when (
-            e.IsConnectionError && !string.IsNullOrEmpty(config.FailoverPartner) && !deadline.Token.IsCancellationRequested)
+            (e.IsConnectionError || e.Number == DatabaseIsMirror) && !deadline.Token.IsCancellationRequested)
         {
             return await ConnectTo(async, config.WithServer(config.FailoverPartner), options, recovery, deadline)
                 .ConfigureAwait(false);
@@ -442,6 +452,7 @@ internal static class Establish
                     UserName = account.UserName,
                     Password = account.Password,
                     Domain = account.Domain.Length == 0 ? null : account.Domain,
+                    UseCurrentUser = false,
                 })
                 : new SqlCredentials.Login(account.UserName, account.Password);
         }

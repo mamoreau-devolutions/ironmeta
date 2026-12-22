@@ -59,6 +59,18 @@ SQL Server ends a session when a TLS record does not hold exactly one TDS packet
 at once and is never larger than a record: 16,383 bytes, or 16,368 with MARS, whatever `Packet Size` asks for. On Android,
 `SslStream` cuts writes at 2,048 bytes, so packets are no larger there. The test server refuses anything else.
 
+### Windows logins
+
+`Integrated Security=True` without a `User ID` logs in as the current user, impersonated or not. It is the only thing that
+does: `Authentication=Kerberos` or a password without a user name is an error, and so is an `SspiCredentials` that has neither
+a name nor `UseCurrentUser`, so a blank form never logs in with a service's own account. As with SqlClient, a pool belongs to
+one user (a SID), and a connection that was lost is not made again for another. The system finds the KDC of the current user;
+`KDC Proxy` is for given accounts.
+
+An `IStreamConnector` can give the account and the KDC of one connection. They win over those of the connection string,
+whether of a Windows or a SQL Server login. When the security package fails, the `SqlException` has its status in
+`SecurityStatus`, and the `SecurityContextException`, with the kind of error, as its `InnerException`.
+
 ### Named pipes
 
 An instance of this computer given without a port is reached through its named pipe first, then TCP. SQL Server always has
@@ -113,8 +125,9 @@ log in to the proxy with NTLM only.
 - `SqlValue` is a struct; a `sql_variant` that holds NULL, or another variant, is that value.
 - Messages are records, but values in arrays are compared by reference.
 - The bytes a code page does not define become what Windows makes of them, as in SQL Server's drivers.
-- Connection strings follow SqlClient more closely: an unknown keyword is an error, `Encrypt=Strict` ignores
-  `TrustServerCertificate`, and keywords that have no effect here (`Enlist`, `Type System Version`...) are accepted.
+- Connection strings follow SqlClient more closely: an unknown keyword is an error, and keywords that have no effect here
+  (`Enlist`, `Type System Version`...) are accepted.
+- Only `Integrated Security=True` means the current user. In Rust an empty user name does.
 - A named pipe that does not exist is waited for until the connect timeout, as .NET's pipes do. Rust fails at once.
 - On Windows, Always Encrypted finds master keys in the certificate store by itself (`MSSQL_CERTIFICATE_STORE`). Others come
   from `ClientOptions.ColumnEncryption`.

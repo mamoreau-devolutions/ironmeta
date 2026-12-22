@@ -31,6 +31,9 @@ public sealed class Client : IAsyncDisposable, IDisposable
     private readonly Dictionary<PreparedStatement, PreparedHandle> _prepared = [];
     private readonly Watch _watch;
 
+    /// <summary>Who logged in, when that was the current user.</summary>
+    private readonly string? _user;
+
     private SmpMux? _mux;
     private PacketChannel _channel;
     private TokenDecoder _decoder;
@@ -54,6 +57,7 @@ public sealed class Client : IAsyncDisposable, IDisposable
         _options = options;
         _shared = shared;
         _watch = new Watch(this);
+        _user = WindowsLogin.FindCurrentUser(config.Credentials);
         CommandTimeout = config.CommandTimeout;
         (_channel, _decoder) = Adopt(established);
         Info = established.Result;
@@ -645,14 +649,15 @@ public sealed class Client : IAsyncDisposable, IDisposable
 
     /// <summary>
     /// Whether the session can be made again on another connection without anyone noticing. A token may have expired, and a
-    /// transaction is lost.
+    /// transaction is lost. The current user may be another one by now, for whom this session is not.
     /// </summary>
     private bool CanRecover() =>
         _config.ConnectRetryCount > 0
         && _mux is null
         && !InTransaction
         && !_config.Credentials.IsFederated
-        && (_resetPending || _recovery is { IsRecoverable: true });
+        && (_resetPending || _recovery is { IsRecoverable: true })
+        && _user == WindowsLogin.FindCurrentUser(_config.Credentials);
 
     private async ValueTask Reconnect(bool async, CancellationToken cancellationToken)
     {

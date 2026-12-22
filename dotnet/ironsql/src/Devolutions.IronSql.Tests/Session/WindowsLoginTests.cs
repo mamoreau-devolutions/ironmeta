@@ -1,0 +1,252 @@
+using System.ComponentModel;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Security.Principal;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
+using Devolutions.IronSql.Connector;
+using Devolutions.IronSql.Server;
+using Devolutions.IronSql.Tests.Server;
+using Microsoft.Win32.SafeHandles;
+using Xunit;
+
+namespace Devolutions.IronSql.Tests.Session;
+
+/// <summary>Who a Windows login is for, and how it fails.</summary>
+public sealed class WindowsLoginTests
+{
+    private static readonly SspiCredentials CurrentUser = new() { UseCurrentUser = true };
+
+    /// <summary>What goes wrong with the security package is an error of the login, with its status.</summary>
+    [Theory]
+    [InlineData(SecurityError.LogonDenied, 0x8009030Cu)]
+    [InlineData(SecurityError.NoAuthority, 0x80090311u)]
+    [InlineData(SecurityError.UnknownTarget, 0x80090303u)]
+    [InlineData(SecurityError.TimeSkew, 0x80090324u)]
+    [InlineData(SecurityError.InvalidToken, 0u)]
+    public async Task Failures_are_SqlExceptions(SecurityError kind, uint status)
+    {
+        await using var server = Start();
+        var failure = new SecurityContextException(kind, "it does not work", status);
+        var options = new ClientOptions
+        {
+            CertificateValidation = (_, _, _, _) => true,
+            SecurityContextFactory = new Factory(_ => throw failure),
+        };
+        foreach (var async in new[] { true, false })
+        {
+            var error = await Assert.ThrowsAsync<SqlException>(() => ConnectAsync(
+                server, new SspiCredentials { UserName = "alice", Password = "Secr3t" }, options, async));
+            Assert.Same(failure, error.InnerException);
+            Assert.Equal(status, error.SecurityStatus);
+            Assert.Equal(0, error.Number);
+            Assert.False(error.IsConnectionError);
+            Assert.StartsWith("Failed to generate SSPI context: it does not work", error.Message);
+            Assert.DoesNotContain("Secr3t", error.ToString());
+        }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("  ")]
+    public async Task A_blank_user_is_not_the_current_one(string user)
+    {
+        await using var server = Start();
+        foreach (var backend in Enum.GetValues<SspiBackend>())
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => ConnectAsync(server, new SspiCredentials { UserName = user, Backend = backend }));
+        }
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => ConnectAsync(server, CurrentUser with { UserName = "alice" }));
+    }
+
+    /// <summary>What the system would leave out is refused, rather than ignored.</summary>
+    [Fact]
+    public async Task The_current_user_has_no_KDC_to_choose()
+    {
+        await using var server = Start();
+        await Assert.ThrowsAsync<NotSupportedException>(
+            () => ConnectAsync(server, CurrentUser with { KdcUrl = "tcp://dc.example.com" }));
+        await Assert.ThrowsAsync<NotSupportedException>(
+            () => ConnectAsync(server, CurrentUser with { Backend = SspiBackend.Portable }));
+    }
+
+    /// <summary>The account that comes with a connection wins, over the current user too.</summary>
+    [Fact]
+    public async Task The_account_of_a_connection_replaces_the_current_user()
+    {
+        await using var server = Start();
+        var account = new NetworkCredential("alice", "Secr3t", "EXAMPLE");
+        ClientSecurityOptions? asked = null;
+        var options = new ClientOptions
+        {
+            CertificateValidation = (_, _, _, _) => true,
+            StreamConnector = new AccountConnector(account, new Uri("https://gateway.example.com/KdcProxy")),
+            SecurityContextFactory = new Factory(security =>
+            {
+                asked = security;
+                throw new SecurityContextException(SecurityError.LogonDenied, "no");
+            }),
+        };
+        await Assert.ThrowsAsync<SqlException>(() => ConnectAsync(server, CurrentUser, options));
+        Assert.Equal(("alice", "Secr3t", "EXAMPLE"), (asked!.Credential!.UserName, asked.Credential.Password, asked.Credential.Domain));
+        Assert.Equal(new Uri("https://gateway.example.com/KdcProxy"), asked.KdcUrl);
+        Assert.False(asked.UseCurrentUser);
+    }
+
+    /// <summary>An application that impersonates its users: a connection of one is not for another.</summary>
+    [SkippableFact]
+    public void Pools_are_of_one_user()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new SkipException("only Windows impersonates");
+        }
+
+        var current = new SqlCredentials.Integrated(CurrentUser);
+        var given = new SqlCredentials.Integrated(new SspiCredentials { UserName = "alice" });
+        var before = WindowsLogin.FindCurrentUser(current);
+        Assert.NotNull(before);
+        Assert.Equal(before, WindowsLogin.FindCurrentUser(current));
+        Assert.Null(WindowsLogin.FindCurrentUser(given));
+
+        var (during, other) = AsAnonymous(
+            () => (WindowsLogin.FindCurrentUser(current), WindowsLogin.FindCurrentUser(given)));
+        Assert.Equal("S-1-5-7", during);
+        Assert.Null(other);
+        Assert.Equal(before, WindowsLogin.FindCurrentUser(current));
+    }
+
+    /// <summary>
+    /// Against the server of <see cref="LiveTests"/>, as a user that has the lab's account for the network, over ADO.NET.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("")]
+    [InlineData("Authentication=Kerberos")]
+    [InlineData("Authentication=Ntlm")]
+    [InlineData("Encrypt=Optional")]
+    public void Logs_in_as_the_current_user(string settings)
+    {
+        LiveTests.Lab();
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new SkipException("only Windows has a current user");
+        }
+
+        var account = Environment.GetEnvironmentVariable("RDP_USERNAME")!.Split('\\', 2);
+        Skip.If(account.Length != 2, "RDP_USERNAME has no domain");
+        const int NewCredentials = 9;
+        const int WinNt50 = 3;
+        if (!LogonUserW(
+            account[1],
+            account[0],
+            Environment.GetEnvironmentVariable("RDP_PASSWORD")!,
+            NewCredentials,
+            WinNt50,
+            out var token))
+        {
+            throw new Win32Exception();
+        }
+
+        using (token)
+        {
+            var name = AskNameAs(token, settings);
+            Assert.True(name.EndsWith($@"\{account[1]}", StringComparison.OrdinalIgnoreCase), "another user logged in");
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static string AskNameAs(SafeAccessTokenHandle token, string settings) =>
+        WindowsIdentity.RunImpersonated(token, () => AskName(settings));
+
+    [SupportedOSPlatform("windows")]
+    private static string AskName(string settings)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        Skip.If(
+            identity.ImpersonationLevel < TokenImpersonationLevel.Impersonation,
+            "Windows does not let this process act as another logon session");
+        using var connection = new SqlConnection(
+            $"Server={Environment.GetEnvironmentVariable("IRONSQL_LAB_SERVER")};Integrated Security=True;"
+            + $"TrustServerCertificate=True;Pooling=False;{settings}");
+        connection.Open();
+        using var command = new SqlCommand("SELECT SUSER_SNAME()", connection);
+        return (string)command.ExecuteScalar()!;
+    }
+
+    private static SqlServer Start() => SqlServer.Start(
+        ClientTests.Lengths(), new SqlServerOptions { Certificate = TestTdsClient.Certificate });
+
+    private static async Task ConnectAsync(
+        SqlServer server,
+        SspiCredentials credentials,
+        ClientOptions? options = null,
+        bool async = true)
+    {
+        var config = SqlConfig.FromConnectionString($"Server={server.DataSource};TrustServerCertificate=True") with
+        {
+            Credentials = new SqlCredentials.Integrated(credentials),
+        };
+        await using var client = await Client.Connect(async, config, options ?? new(), CancellationToken.None);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static T AsAnonymous<T>(Func<T> action)
+    {
+        if (!ImpersonateAnonymousToken(GetCurrentThread()))
+        {
+            throw new Win32Exception();
+        }
+
+        try
+        {
+            return action();
+        }
+        finally
+        {
+            if (!RevertToSelf())
+            {
+                Environment.FailFast("the thread stays anonymous");
+            }
+        }
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ImpersonateAnonymousToken(nint thread);
+
+    [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RevertToSelf();
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern nint GetCurrentThread();
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool LogonUserW(
+        string user, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
+
+    private sealed class Factory(Func<ClientSecurityOptions, ISecurityContext> create) : ISecurityContextFactory
+    {
+        public ISecurityContext CreateClient(ClientSecurityOptions options) => create(options);
+
+        public ISecurityContext CreateServer(ServerSecurityOptions options) => throw new NotSupportedException();
+    }
+
+    private sealed class AccountConnector(NetworkCredential account, Uri kdc) : IStreamConnector
+    {
+        public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken)
+        {
+            var direct = await TcpStreamConnector.Instance.ConnectAsync(host, port, cancellationToken);
+            return new ConnectedStream(direct.Stream) { Credential = account, KdcUrl = kdc };
+        }
+    }
+}

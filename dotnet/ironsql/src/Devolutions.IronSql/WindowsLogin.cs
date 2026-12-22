@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Security;
 using System.Security.Authentication.ExtendedProtection;
+using System.Security.Principal;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
 
@@ -53,6 +54,21 @@ internal sealed class WindowsLogin : IDisposable
         }
     }
 
+    /// <summary>
+    /// The current user (a SID) when <paramref name="credentials"/> stand for them, and null otherwise. An application that
+    /// impersonates its users must not give one the connection of another.
+    /// </summary>
+    public static string? FindCurrentUser(SqlCredentials credentials)
+    {
+        if (!OperatingSystem.IsWindows() || credentials is not SqlCredentials.Integrated { Options.UseCurrentUser: true })
+        {
+            return null;
+        }
+
+        using var identity = WindowsIdentity.GetCurrent();
+        return identity.User?.Value;
+    }
+
     public async ValueTask<byte[]> Step(bool async, byte[] token, CancellationToken cancellationToken)
     {
         if (_context is not null)
@@ -85,10 +101,31 @@ internal sealed class WindowsLogin : IDisposable
         ChannelBinding? binding,
         ClientOptions options)
     {
-        var hasUser = credentials.UserName.Length != 0;
-        var account = new NetworkCredential(credentials.UserName, credentials.Password, credentials.Domain ?? "");
-        if (credentials.Backend == SspiBackend.System || (credentials.Backend == SspiBackend.Auto && !hasUser))
+        var current = credentials.UseCurrentUser;
+        if (current && (credentials.UserName.Length != 0 || credentials.Password.Length != 0))
         {
+            throw new InvalidOperationException("a Windows login is for the current user or for a given account, not both");
+        }
+
+        if (!current && string.IsNullOrWhiteSpace(credentials.UserName))
+        {
+            throw new InvalidOperationException(
+                $"a Windows login needs a user name, or {nameof(SspiCredentials.UseCurrentUser)} for the current user");
+        }
+
+        var account = new NetworkCredential(credentials.UserName, credentials.Password, credentials.Domain ?? "");
+        if (current || credentials.Backend == SspiBackend.System)
+        {
+            if (current && credentials.Backend == SspiBackend.Portable)
+            {
+                throw new NotSupportedException("only the system's library can log in as the current user");
+            }
+
+            if (credentials.KdcUrl is not null)
+            {
+                throw new NotSupportedException("the system's library finds the KDC itself: do not give its URL");
+            }
+
             return new WindowsLogin(new NegotiateAuthentication(new NegotiateAuthenticationClientOptions
             {
                 Package = credentials.Package switch
@@ -97,19 +134,14 @@ internal sealed class WindowsLogin : IDisposable
                     SspiPackage.Ntlm => "NTLM",
                     _ => "Negotiate",
                 },
-                Credential = hasUser ? account : CredentialCache.DefaultNetworkCredentials,
+                Credential = current ? CredentialCache.DefaultNetworkCredentials : account,
                 TargetName = servicePrincipalName,
                 Binding = binding,
                 RequiredProtectionLevel = ProtectionLevel.None,
 
                 // What SqlClient asks for: linked servers may need the user's identity.
-                AllowedImpersonationLevel = System.Security.Principal.TokenImpersonationLevel.Delegation,
+                AllowedImpersonationLevel = TokenImpersonationLevel.Delegation,
             }));
-        }
-
-        if (!hasUser)
-        {
-            throw new InvalidOperationException("a Windows login without the system's security packages needs a user name");
         }
 
         if (credentials.KdcProxyCertificate is not null || credentials.KdcProxyExcludeSystemRoots)

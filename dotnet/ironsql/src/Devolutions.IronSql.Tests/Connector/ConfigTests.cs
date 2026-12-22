@@ -46,11 +46,27 @@ public class ConfigTests
         Assert.Equal("C:\\ca.pem", sspi.KdcProxyCertificate);
         Assert.True(sspi.KdcProxyExcludeSystemRoots);
 
-        // Nobody's name: the current user.
+        // Asked for, and nobody's name: the current user.
         sspi = Sspi(SqlConfig.FromConnectionString("Server=db;Trusted_Connection=yes;SSPI Library=system"));
         Assert.Equal("", sspi.UserName);
+        Assert.True(sspi.UseCurrentUser);
         Assert.Equal(SspiBackend.System, sspi.Backend);
         Assert.Throws<ArgumentException>(() => SqlConfig.FromConnectionString("SSPI Library=openssl"));
+    }
+
+    /// <summary>A form that was left blank does not log in as the account of the service.</summary>
+    [Theory]
+    [InlineData("Authentication=Kerberos")]
+    [InlineData("Authentication=Ntlm;User ID=;Password=x")]
+    [InlineData("Authentication=Windows;User ID='  ';Password=x")]
+    [InlineData("Integrated Security=True;Password=x")]
+    [InlineData("Integrated Security=True;User ID=;Password=x")]
+    [InlineData("Integrated Security=True;Domain=EXAMPLE")]
+    public void A_blank_user_is_not_the_current_one(string settings)
+    {
+        var error = Assert.Throws<ArgumentException>(() => SqlConfig.FromConnectionString($"Server=db;{settings}"));
+        Assert.Contains("User ID", error.Message);
+        Assert.False(Sspi(SqlConfig.FromConnectionString("Server=db;Integrated Security=True;User ID=bob")).UseCurrentUser);
     }
 
     [Theory]

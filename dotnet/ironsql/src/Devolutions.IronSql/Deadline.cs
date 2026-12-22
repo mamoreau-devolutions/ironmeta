@@ -12,6 +12,7 @@ internal sealed class Deadline : IDisposable
     private readonly CancellationTokenSource _source;
     private readonly TimeSpan _timeout;
     private readonly Stopwatch _elapsed = Stopwatch.StartNew();
+    private readonly Deadline? _whole;
 
     /// <param name="timeout">Zero for no limit.</param>
     public Deadline(TimeSpan timeout, CancellationToken caller)
@@ -21,6 +22,10 @@ internal sealed class Deadline : IDisposable
         _source = CancellationTokenSource.CreateLinkedTokenSource(caller);
         Resume();
     }
+
+    /// <summary>A part of the time of <paramref name="whole"/>, whose clock stops along with this one.</summary>
+    private Deadline(TimeSpan timeout, Deadline whole)
+        : this(timeout, whole.Token) => _whole = whole;
 
     public CancellationToken Token => _source.Token;
 
@@ -41,6 +46,9 @@ internal sealed class Deadline : IDisposable
         }
     }
 
+    /// <summary>Half of what is left, for an attempt that another one may follow; everything when there is no limit.</summary>
+    public Deadline Half() => new(Remaining is { } left ? left / 2 : TimeSpan.Zero, this);
+
     /// <summary>Closes <paramref name="resource"/> when the time is up, until the registration is disposed.</summary>
     public CancellationTokenRegistration Attach(IDisposable resource) =>
         Token.UnsafeRegister(static state => ((IDisposable)state!).Dispose(), resource);
@@ -48,12 +56,14 @@ internal sealed class Deadline : IDisposable
     /// <summary>Stops the clock while somebody else, maybe a person, takes time.</summary>
     public void Pause()
     {
+        _whole?.Pause();
         _elapsed.Stop();
         _source.CancelAfter(Timeout.InfiniteTimeSpan);
     }
 
     public void Resume()
     {
+        _whole?.Resume();
         _elapsed.Start();
         if (Remaining is { } left)
         {

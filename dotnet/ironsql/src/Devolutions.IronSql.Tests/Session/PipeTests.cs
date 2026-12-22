@@ -1,6 +1,6 @@
 using System.Diagnostics;
 using System.IO.Pipes;
-using System.Net.Sockets;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
 using Devolutions.IronSql.Server;
@@ -122,7 +122,7 @@ public class PipeTests
     private static SqlConfig Config(string server, string settings) => SqlConfig.FromConnectionString(
         $"Server={server};User Id=sa;Password=secret;TrustServerCertificate=True;{settings}");
 
-    /// <summary>A pipe that leads to the test server.</summary>
+    /// <summary>The test server, on a pipe.</summary>
     private sealed class PipeServer : IAsyncDisposable
     {
         private readonly CancellationTokenSource _stop = new();
@@ -135,7 +135,7 @@ public class PipeTests
             Skip.IfNot(OperatingSystem.IsWindows(), "named pipes need Windows");
             Name = name;
             _instances = instances;
-            _server = SqlServer.Start(ClientTests.Lengths(), new SqlServerOptions
+            _server = new SqlServer(ClientTests.Lengths(), new SqlServerOptions
             {
                 Certificate = TestTdsClient.Certificate,
                 Acceptor = new AcceptorOptions { Mars = true },
@@ -167,16 +167,10 @@ public class PipeTests
                     try
                     {
                         await pipe.WaitForConnectionAsync(_stop.Token);
-                        using var tcp = new TcpClient { NoDelay = true };
-                        await tcp.ConnectAsync(_server.LocalEndPoint, _stop.Token);
-                        using var end = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                        var up = pipe.CopyToAsync(tcp.GetStream(), end.Token);
-                        var down = tcp.GetStream().CopyToAsync(pipe, end.Token);
-                        await Task.WhenAny(up, down);
-                        await end.CancelAsync();
-                        await Task.WhenAll(up, down);
+                        await _server.ServeAsync(new Lent(pipe), _stop.Token);
                     }
-                    catch (Exception e) when (e is IOException or OperationCanceledException)
+                    catch (Exception e) when (
+                        e is IOException or OperationCanceledException or WireFormatException or SqlProtocolException)
                     {
                         // One side left.
                     }
@@ -188,5 +182,39 @@ public class PipeTests
                 }
             }
         }
+    }
+
+    /// <summary>A stream that whoever got it cannot close.</summary>
+    private sealed class Lent(Stream stream) : Stream
+    {
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => stream.Flush();
+
+        public override int Read(byte[] buffer, int offset, int count) => stream.Read(buffer, offset, count);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            stream.ReadAsync(buffer, cancellationToken);
+
+        public override void Write(byte[] buffer, int offset, int count) => stream.Write(buffer, offset, count);
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            stream.WriteAsync(buffer, cancellationToken);
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
     }
 }

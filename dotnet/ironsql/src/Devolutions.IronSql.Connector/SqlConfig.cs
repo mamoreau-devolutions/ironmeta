@@ -118,9 +118,16 @@ public sealed record SspiCredentials
     public SspiBackend Backend { get; init; }
 
     /// <summary>
-    /// <c>user</c>, <c>DOMAIN\user</c> or <c>user@REALM</c>; empty for the current user, with the system's library.
+    /// <c>user</c>, <c>DOMAIN\user</c> or <c>user@REALM</c>. Empty only with <see cref="UseCurrentUser"/>.
     /// </summary>
     public string UserName { get; init; } = "";
+
+    /// <summary>
+    /// Logs in as the user that runs the application, or that the thread impersonates, with the system's library. Nothing
+    /// else means the current user: an empty user name is an error, so that a blank form never logs in as a service's own
+    /// account.
+    /// </summary>
+    public bool UseCurrentUser { get; init; }
 
     public string Password { get; init; } = "";
 
@@ -152,7 +159,7 @@ public sealed record SspiCredentials
     public bool ChannelBinding { get; init; }
 
     public override string ToString() =>
-        $"{Package}, user {(UserName.Length == 0 ? "(current)" : UserName)}, KDC {KdcUrl ?? "(discovered)"}";
+        $"{Package}, user {(UseCurrentUser ? "(current)" : UserName.Length == 0 ? "(none)" : UserName)}, KDC {KdcUrl ?? "(discovered)"}";
 }
 
 /// <summary>Optional TDS features to ask for at login.</summary>
@@ -653,14 +660,27 @@ public sealed record SqlConfig
             return new SqlCredentials.Entra(new EntraCredentials(entra, NullIfEmpty(user), NullIfEmpty(password)));
         }
 
-        return integrated || package is not null
-            ? new SqlCredentials.Integrated(sspi with
-            {
-                Package = package ?? SspiPackage.Negotiate,
-                UserName = user,
-                Password = password,
-            })
-            : new SqlCredentials.Login(user, password);
+        if (!integrated && package is null)
+        {
+            return new SqlCredentials.Login(user, password);
+        }
+
+        // Half an account is a mistake, which must not log in as somebody else.
+        var isCurrentUser = integrated && string.IsNullOrWhiteSpace(user);
+        if (isCurrentUser ? password.Length != 0 || !string.IsNullOrEmpty(sspi.Domain) : string.IsNullOrWhiteSpace(user))
+        {
+            throw new ArgumentException(
+                $"A Windows login needs a '{Keywords.UserId}', or '{Keywords.IntegratedSecurity}' without "
+                + $"'{Keywords.Password}' and '{Keywords.Domain}' for the current user.");
+        }
+
+        return new SqlCredentials.Integrated(sspi with
+        {
+            Package = package ?? SspiPackage.Negotiate,
+            UserName = isCurrentUser ? "" : user,
+            Password = password,
+            UseCurrentUser = isCurrentUser,
+        });
     }
 
     private static bool IsSqlPassword(string authentication) =>

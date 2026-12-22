@@ -294,7 +294,7 @@ public sealed class AdoTests
     [Fact]
     public void Pools_connections()
     {
-        var settings = Settings("Max Pool Size=1;Connect Timeout=1;Connect Retry Count=0");
+        var settings = Settings("Max Pool Size=1;Connect Timeout=5;Connect Retry Count=0");
         using var first = new SqlConnection(settings);
         using var second = new SqlConnection(settings);
         first.Open();

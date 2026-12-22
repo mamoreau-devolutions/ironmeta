@@ -176,7 +176,11 @@ public sealed class SqlConnection : DbConnection, ICloneable
     /// <summary>The transaction that commands must name; null when there is none.</summary>
     internal SqlTransaction? PendingTransaction => _transaction?.Connection is null ? null : _transaction;
 
-    private ConnectionPool.Key PoolKey => new(_connectionString, _accessToken, _options);
+    private ConnectionPool.Key PoolKey => new(
+        _connectionString,
+        _accessToken,
+        _accessToken is null ? WindowsLogin.FindCurrentUser(_config.Credentials) : null,
+        _options);
 
     /// <summary>
     /// Closes the connections at rest of the pool of <paramref name="connection"/>, and the others when they come back.

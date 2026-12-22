@@ -161,18 +161,27 @@ public class TerminateEndTests
         int limit)
     {
         var passed = 0;
-        await using var upstreamCut = CutAfter(server.Address);
-        await using var proxy = Terminate(new SqlProxyOptions
+        await using var target = new MemoryListener(server.Server.ServeAsync);
+        await using var upstreamCut = CutAfter(target);
+        var terminator = new SqlProxy(new SqlProxyOptions
         {
-            Upstream = UpstreamConfig(clientSide ? server.Address : upstreamCut.Address, mode) with { ConnectTimeout = TimeSpan.Zero },
+            Upstream = UpstreamConfig(server.Address, mode) with { ConnectTimeout = TimeSpan.Zero },
             LoginTimeout = TimeSpan.Zero,
+            Certificate = TestTdsClient.Certificate,
+            Client = TrustAnyCertificate with { StreamConnector = clientSide ? target : upstreamCut },
         });
-        await using var clientCut = CutAfter(proxy.Address);
-        var config = ClientConfig(clientSide ? clientCut.Address : proxy.Address, mode) with { ConnectTimeout = TimeSpan.Zero };
+        await using var proxy = new MemoryListener(async (near, token) =>
+        {
+            using var authenticator = new LoginAuthenticator(Accounts);
+            await terminator.TerminateAsync(near, authenticator, null, token);
+        });
+        await using var clientCut = CutAfter(proxy);
+        var config = ClientConfig(server.Address, mode) with { ConnectTimeout = TimeSpan.Zero };
+        var options = TrustAnyCertificate with { StreamConnector = clientSide ? clientCut : proxy };
         bool complete;
         try
         {
-            await using var client = await ConnectAsync(config);
+            await using var client = await Client.ConnectAsync(config, options).WaitAsync(Limit);
             await ScalarAsync(client, new string('x', 9_000)); // Several packets each way.
             await CallAsync(client, new RpcCall("dbo.p"));
             await client.BeginTransactionAsync(TdsIsolationLevel.ReadCommitted).WaitAsync(Limit);
@@ -192,11 +201,9 @@ public class TerminateEndTests
 
         return (Volatile.Read(ref passed), complete);
 
-        Listener CutAfter(IPEndPoint target) => new(async (near, token) =>
+        MemoryListener CutAfter(MemoryListener destination) => new(async (near, token) =>
         {
-            using var tcp = new TcpClient { NoDelay = true };
-            await tcp.ConnectAsync(target, token);
-            var far = tcp.GetStream();
+            await using var far = destination.Connect();
             await using (near)
             {
                 await Task.WhenAny(CopyAsync(near, far, requests, token), CopyAsync(far, near, !requests, token));

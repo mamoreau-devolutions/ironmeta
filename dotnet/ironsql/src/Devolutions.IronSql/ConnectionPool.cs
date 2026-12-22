@@ -34,18 +34,23 @@ internal sealed class ConnectionPool
     /// What connections have in common in a pool. The connection string holds the credentials, and an access token is
     /// another one.
     /// </summary>
-    internal readonly record struct Key(string ConnectionString, string? AccessToken, ClientOptions Options);
+    /// <param name="User">Who the current user is, when the connections log in as them.</param>
+    internal readonly record struct Key(string ConnectionString, string? AccessToken, string? User, ClientOptions Options);
 
     private sealed record Idle(PooledClient Client, long Since);
 
     public static ConnectionPool Get(Key key, SqlConfig config) =>
         Pools.GetOrAdd(key, static (key, config) => new ConnectionPool(config, key.Options), config);
 
+    /// <summary>Clears the pool of <paramref name="key"/>, for every user.</summary>
     public static void Clear(Key key)
     {
-        if (Pools.TryGetValue(key, out var pool))
+        foreach (var (other, pool) in Pools)
         {
-            pool.Clear();
+            if (other with { User = key.User } == key)
+            {
+                pool.Clear();
+            }
         }
     }
 

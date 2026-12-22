@@ -36,6 +36,50 @@ public sealed class ClientTests
     private static SqlServer Start(SqlHandler handler, SqlServerOptions? options = null) =>
         SqlServer.Start(handler, (options ?? new()) with { Certificate = TestTdsClient.Certificate });
 
+    /// <summary>The first server refuses connections, says nothing, or has the mirror only: the partner answers.</summary>
+    [Theory]
+    [InlineData("refuses", true)]
+    [InlineData("refuses", false)]
+    [InlineData("mute", true)]
+    [InlineData("mute", false)]
+    [InlineData("mirror", true)]
+    [InlineData("login", true)]
+    public async Task Turns_to_the_failover_partner(string first, bool async)
+    {
+        await using var partner = Start(Lengths());
+        using var other = new TcpListener(IPAddress.Loopback, 0);
+        other.Start();
+        var address = other.LocalEndpoint.ToString()!.Replace(':', ',');
+        if (first == "refuses")
+        {
+            other.Stop();
+        }
+
+        var handler = new DelegateHandler((_, _) => [])
+        {
+            OnLogin = _ => first == "mirror"
+                ? new LoginDecision.Reject(954, "It is acting as a mirror database.")
+                : new LoginDecision.Reject(18456, "Login failed."),
+        };
+        await using var refusing = Start(handler);
+        if (first is "mirror" or "login")
+        {
+            address = refusing.DataSource;
+        }
+
+        var config = SqlConfig.FromConnectionString(
+            $"Server=tcp:{address};Failover Partner=tcp:{partner.DataSource};User Id=sa;Password=secret;"
+            + "TrustServerCertificate=True;Connect Timeout=16");
+        if (first == "login")
+        {
+            Assert.Equal(18456, (await Assert.ThrowsAsync<SqlException>(() => Client.ConnectAsync(config))).Number);
+            return;
+        }
+
+        await using var client = await Client.Connect(async, config, new ClientOptions(), NoToken);
+        Assert.Equal(3, (await Scalar(async, client, client.SendBatch(async, "abc", NoToken))).AsInt());
+    }
+
     private static async Task<SqlValue> Scalar(bool async, Client client, ValueTask sent)
     {
         SqlValue? value = null;
