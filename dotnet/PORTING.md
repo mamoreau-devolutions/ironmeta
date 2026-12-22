@@ -49,6 +49,7 @@ its Rust module (`login7.rs` becomes `Login7.cs`).
   (SQL logins, SSH, simple LDAP binds) does the same with `connection.Credential`. Never keep them for another connection,
   and treat the URL as a secret: it can have a token in it. A client that takes one `Stream` or `ConnectedStream` follows
   the same rule.
+  `WebSocketConnector` opens a WebSocket per connection, for Devolutions Gateway.
 - **The current Windows user** is an explicit option of each client (`ClientSecurityOptions.UseCurrentUser`), never what a
   missing credential or an empty user name means: those are errors.
 - **.NET idioms at the edge.** Offer the shape callers expect (`DbConnection`, `Stream`, `IAsyncEnumerable`), and keep the

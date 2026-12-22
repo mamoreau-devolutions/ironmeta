@@ -1,0 +1,504 @@
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using Devolutions.IronMeta.Core;
+using Xunit;
+
+namespace Devolutions.IronMeta.Common.Tests;
+
+public sealed class WebSocketTests
+{
+    private const string Token = "token-that-must-not-show";
+    private static readonly TimeSpan s_patience = TimeSpan.FromSeconds(30);
+
+    [Fact]
+    public async Task ReadsWhatIsAvailable()
+    {
+        await using var pair = await Pair.OpenAsync();
+        await pair.Server.SendAsync(new byte[] { 1, 2, 3, 4, 5 }, WebSocketMessageType.Binary, true, default);
+
+        // Reading ahead does not wait for the rest of the buffer.
+        var buffer = new byte[8192];
+        Assert.Equal(5, await pair.Client.ReadAsync(buffer).AsTask().WaitAsync(s_patience));
+        Assert.Equal([1, 2, 3, 4, 5], buffer[..5]);
+
+        // A message in pieces, larger and smaller than the reads, with empty ones in between.
+        await pair.Server.SendAsync(Array.Empty<byte>(), WebSocketMessageType.Binary, true, default);
+        var data = RandomNumberGenerator.GetBytes(100_000);
+        var sending = Task.Run(async () =>
+        {
+            await pair.Server.SendAsync(data.AsMemory(0, 7), WebSocketMessageType.Binary, false, default);
+            await pair.Server.SendAsync(data.AsMemory(7, 50_000), WebSocketMessageType.Binary, true, default);
+            await pair.Server.SendAsync(data.AsMemory(50_007), WebSocketMessageType.Binary, true, default);
+        });
+        var received = new byte[data.Length];
+        await pair.Client.ReadExactlyAsync(received.AsMemory(0, 3));
+        await pair.Client.ReadExactlyAsync(received.AsMemory(3));
+        await sending;
+        Assert.Equal(data, received);
+        Assert.Equal(0, await pair.Client.ReadAsync(Memory<byte>.Empty));
+    }
+
+    [Fact]
+    public async Task WritesInBothForms()
+    {
+        await using var pair = await Pair.OpenAsync();
+        var data = RandomNumberGenerator.GetBytes(300_000);
+        var receiving = pair.ReceiveAsync(2 * data.Length + 2);
+        await pair.Client.WriteAsync(data);
+        await Task.Run(() =>
+        {
+            pair.Client.Write(data, 0, data.Length);
+            pair.Client.Write([8]);
+            pair.Client.WriteByte(9);
+            pair.Client.Flush();
+        });
+        Assert.Equal([.. data, .. data, 8, 9], await receiving.WaitAsync(s_patience));
+
+        // Synchronous reads, and the older form, with a read waiting while another thread writes.
+        var buffer = new byte[4];
+        var read = pair.Client.BeginRead(buffer, 1, 3, null, null);
+        pair.Client.EndWrite(pair.Client.BeginWrite([7], 0, 1, null, null));
+        Assert.Equal([7], await pair.ReceiveAsync(1).WaitAsync(s_patience));
+        await pair.Server.SendAsync(new byte[] { 1, 2, 3, 4, 5, 6 }, WebSocketMessageType.Binary, true, default);
+        Assert.Equal(3, pair.Client.EndRead(read));
+        Assert.Equal([0, 1, 2, 3], buffer);
+        Assert.Equal(4, pair.Client.ReadByte());
+        Assert.Equal(2, pair.Client.Read(buffer.AsSpan()));
+    }
+
+    [Fact]
+    public async Task ConcurrentWritesDoNotMix()
+    {
+        await using var pair = await Pair.OpenAsync();
+        var receiving = pair.ReceiveAsync(20 * 1000);
+        await Task.WhenAll(Enumerable.Range(0, 20).Select(
+            i => pair.Client.WriteAsync(Enumerable.Repeat((byte)i, 1000).ToArray()).AsTask()));
+        var received = await receiving.WaitAsync(s_patience);
+        Assert.All(received.Chunk(1000), chunk => Assert.Single(chunk.Distinct()));
+    }
+
+    [Fact]
+    public async Task ACancelledReadLosesNothing()
+    {
+        await using var pair = await Pair.OpenAsync();
+        var buffer = new byte[10];
+        for (byte round = 0; round < 3; round++)
+        {
+            using var source = new CancellationTokenSource();
+            var read = pair.Client.ReadAsync(buffer, source.Token).AsTask();
+            Assert.False(read.IsCompleted);
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await pair.Client.ReadExactlyAsync(buffer));
+            await source.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read.WaitAsync(s_patience));
+
+            await pair.Server.SendAsync(new[] { round }, WebSocketMessageType.Binary, true, default);
+            Assert.Equal(1, await pair.Client.ReadAsync(buffer).AsTask().WaitAsync(s_patience));
+            Assert.Equal(round, buffer[0]);
+        }
+
+        await pair.Client.WriteAsync(new byte[] { 1 });
+        Assert.Equal([1], await pair.ReceiveAsync(1).WaitAsync(s_patience));
+    }
+
+    [Fact]
+    public async Task ANormalCloseIsTheEnd()
+    {
+        await using var pair = await Pair.OpenAsync();
+        await pair.Server.SendAsync(new byte[] { 1 }, WebSocketMessageType.Binary, true, default);
+        await pair.Server.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, default);
+        var buffer = new byte[10];
+        Assert.Equal(1, await pair.Client.ReadAsync(buffer));
+        Assert.Equal(0, await pair.Client.ReadAsync(buffer));
+        Assert.Equal(0, await pair.Client.ReadAsync(buffer));
+    }
+
+    [Fact]
+    public async Task AnyOtherEndIsAnError()
+    {
+        var buffer = new byte[10];
+        await using (var pair = await Pair.OpenAsync())
+        {
+            await pair.Server.CloseOutputAsync((WebSocketCloseStatus)1014, "no route", default);
+            for (var round = 0; round < 2; round++)
+            {
+                var error = await Assert.ThrowsAsync<WebSocketTunnelException>(
+                    async () => await pair.Client.ReadExactlyAsync(buffer));
+                Assert.Equal(1014, (int)error.CloseStatus!);
+                Assert.Contains("no route", error.Message, StringComparison.Ordinal);
+            }
+        }
+
+        await using (var pair = await Pair.OpenAsync())
+        {
+            pair.Cut();
+            var error = await Assert.ThrowsAsync<WebSocketTunnelException>(
+                async () => await pair.Client.ReadAsync(buffer).AsTask().WaitAsync(s_patience));
+            Assert.Null(error.CloseStatus);
+        }
+
+        await using (var pair = await Pair.OpenAsync())
+        {
+            await pair.Server.SendAsync(new byte[] { 65 }, WebSocketMessageType.Text, true, default);
+            await Assert.ThrowsAsync<WebSocketTunnelException>(async () => await pair.Client.ReadExactlyAsync(buffer));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DisposingClosesTheTunnel(bool synchronously)
+    {
+        await using var pair = await Pair.OpenAsync();
+        var data = new byte[200_000];
+        var receiving = pair.ReceiveAsync(data.Length);
+        await pair.Client.WriteAsync(data);
+        if (synchronously)
+        {
+            pair.Client.Dispose();
+        }
+        else
+        {
+            await pair.Client.DisposeAsync();
+        }
+
+        Assert.Equal(data, await receiving.WaitAsync(s_patience));
+        var end = await pair.Server.ReceiveAsync(new byte[10], default).WaitAsync(s_patience);
+        Assert.Equal(WebSocketMessageType.Close, end.MessageType);
+        Assert.Equal(WebSocketCloseStatus.NormalClosure, end.CloseStatus);
+        Assert.False(pair.Client.CanRead);
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await pair.Client.ReadExactlyAsync(new byte[1]));
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await pair.Client.WriteAsync(new byte[1]));
+    }
+
+    [Fact]
+    public async Task DisposingEndsAReadInProgress()
+    {
+        await using var pair = await Pair.OpenAsync();
+        var read = pair.Client.ReadAsync(new byte[10]).AsTask();
+        await pair.Client.DisposeAsync();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => read.WaitAsync(s_patience));
+    }
+
+    [Fact]
+    public async Task CarriesTls()
+    {
+        await using var pair = await Pair.OpenAsync();
+        using var certificate = Certificate("server.example.com");
+        await using var server = new SslStream(new WebSocketTunnelStream(pair.Server));
+        await using var client = new SslStream(pair.Client, false, (_, _, _, _) => true);
+        await Task.WhenAll(
+            server.AuthenticateAsServerAsync(certificate),
+            client.AuthenticateAsClientAsync("server.example.com")).WaitAsync(s_patience);
+        var data = RandomNumberGenerator.GetBytes(100_000);
+        var writing = client.WriteAsync(data).AsTask();
+        var received = new byte[data.Length];
+        await server.ReadExactlyAsync(received).AsTask().WaitAsync(s_patience);
+        await writing;
+        Assert.Equal(data, received);
+    }
+
+    [Fact]
+    public async Task ConnectsWithWhatTheApplicationGives()
+    {
+        await using var gateway = new Gateway();
+        var credential = new NetworkCredential("injected", "temporary");
+        var asked = new List<(string, int)>();
+        var connector = new WebSocketConnector((host, port, _) =>
+        {
+            asked.Add((host, port));
+            return new(new WebSocketTunnel
+            {
+                Url = gateway.Url,
+                IsTlsTerminated = true,
+                Credential = credential,
+                KdcUrl = new Uri("https://gateway.example.com/kdc"),
+            });
+        });
+        for (var round = 0; round < 2; round++)
+        {
+            var connected = await connector.ConnectAsync("dc.example.com", 389 + round);
+            await using var stream = connected.Stream;
+            Assert.True(connected.IsTlsTerminated);
+            Assert.Same(credential, connected.Credential);
+            Assert.Equal("/kdc", connected.KdcUrl!.AbsolutePath);
+            Assert.DoesNotContain(Token, connected.ToString(), StringComparison.Ordinal);
+            await stream.WriteAsync("echo"u8.ToArray());
+            var reply = new byte[4];
+            await stream.ReadExactlyAsync(reply).AsTask().WaitAsync(s_patience);
+            Assert.Equal("echo"u8.ToArray(), reply);
+        }
+
+        Assert.Equal([("dc.example.com", 389), ("dc.example.com", 390)], asked);
+        Assert.Contains(Token, gateway.LastRequest, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", 403)]
+    [InlineData("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n", 302)]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 200)]
+    public async Task ReportsARefusal(string answer, int status)
+    {
+        await using var gateway = new Gateway { Answer = answer };
+        var error = await Assert.ThrowsAsync<WebSocketTunnelException>(() => ConnectAsync(gateway.Url));
+        Assert.Equal(status, (int)error.StatusCode!);
+        Assert.DoesNotContain(Token, error.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ReportsAServerThatIsNotThere()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var url = new Uri($"ws://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/?token={Token}");
+        listener.Stop();
+        var error = await Assert.ThrowsAsync<WebSocketTunnelException>(() => ConnectAsync(url));
+        Assert.Null(error.StatusCode);
+        Assert.DoesNotContain(Token, error.ToString(), StringComparison.Ordinal);
+
+        var wrong = await Assert.ThrowsAsync<ArgumentException>(
+            () => ConnectAsync(new Uri($"https://gateway.example.com/?token={Token}")));
+        Assert.DoesNotContain(Token, wrong.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GivesUp()
+    {
+        await using var gateway = new Gateway { Answer = "" };
+        await Assert.ThrowsAsync<TimeoutException>(() => ConnectAsync(
+            gateway.Url, new WebSocketConnectorOptions { ConnectTimeout = TimeSpan.FromMilliseconds(200) }));
+
+        using var source = new CancellationTokenSource(200);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => ConnectAsync(gateway.Url, cancellationToken: source.Token));
+    }
+
+    /// <summary>The user takes longer than the timeout to accept the certificate.</summary>
+    [Fact]
+    public async Task ChecksTheCertificateWithoutHurryingTheUser()
+    {
+        using var certificate = Certificate("localhost");
+        await using var gateway = new Gateway { Certificate = certificate };
+        var error = await Assert.ThrowsAsync<WebSocketTunnelException>(() => ConnectAsync(gateway.Url));
+        Assert.IsType<AuthenticationException>(error.GetBaseException());
+
+        var errors = SslPolicyErrors.None;
+        var stream = await ConnectAsync(gateway.Url, new WebSocketConnectorOptions
+        {
+            ConnectTimeout = TimeSpan.FromSeconds(3),
+            CertificateValidationCallback = (_, _, _, found) =>
+            {
+                errors = found;
+                Thread.Sleep(TimeSpan.FromSeconds(4));
+                return true;
+            },
+        });
+        await stream.DisposeAsync();
+        Assert.Equal(SslPolicyErrors.RemoteCertificateChainErrors, errors);
+        Assert.True(gateway.LastProtocol is SslProtocols.Tls12 or SslProtocols.Tls13);
+    }
+
+    private static async Task<Stream> ConnectAsync(
+        Uri url, WebSocketConnectorOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        var connector = new WebSocketConnector((_, _, _) => new(new WebSocketTunnel { Url = url }), options);
+        return (await connector.ConnectAsync("dc.example.com", 389, cancellationToken).AsTask().WaitAsync(s_patience))
+            .Stream;
+    }
+
+    private static X509Certificate2 Certificate(string name)
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest($"CN={name}", key, HashAlgorithmName.SHA256);
+        var names = new SubjectAlternativeNameBuilder();
+        names.AddDnsName(name);
+        request.CertificateExtensions.Add(names.Build());
+        using var certificate = request.CreateSelfSigned(
+            DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+
+        // Windows only serves TLS with a key from a file.
+        return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pkcs12), null);
+    }
+
+    /// <summary>Our stream and the other end's WebSocket, over a connection to this machine.</summary>
+    private sealed class Pair : IAsyncDisposable
+    {
+        private readonly TcpClient _connection;
+
+        private Pair(WebSocketTunnelStream client, WebSocket server, TcpClient connection)
+        {
+            Client = client;
+            Server = server;
+            _connection = connection;
+        }
+
+        internal WebSocketTunnelStream Client { get; }
+
+        internal WebSocket Server { get; }
+
+        internal static async Task<Pair> OpenAsync()
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var client = new TcpClient();
+            var accepting = listener.AcceptTcpClientAsync();
+            await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
+            var server = await accepting;
+            return new Pair(
+                new WebSocketTunnelStream(WebSocket.CreateFromStream(client.GetStream(), new WebSocketCreationOptions())),
+                WebSocket.CreateFromStream(server.GetStream(), new WebSocketCreationOptions { IsServer = true }),
+                server);
+        }
+
+        internal async Task<byte[]> ReceiveAsync(int count)
+        {
+            var data = new byte[count];
+            for (var read = 0; read < count;)
+            {
+                var result = await Server.ReceiveAsync(data.AsMemory(read), default);
+                Assert.Equal(WebSocketMessageType.Binary, result.MessageType);
+                read += result.Count;
+            }
+
+            return data;
+        }
+
+        internal void Cut() => _connection.Dispose();
+
+        public async ValueTask DisposeAsync()
+        {
+            _connection.Dispose();
+            await Client.DisposeAsync();
+        }
+    }
+
+    /// <summary>Answers WebSocket requests, then sends back what it receives.</summary>
+    private sealed class Gateway : IAsyncDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _stopping = new();
+        private readonly Task _running;
+
+        internal Gateway()
+        {
+            _listener.Start();
+            _running = RunAsync();
+        }
+
+        /// <summary>What to answer instead of opening the WebSocket; nothing when empty.</summary>
+        internal string? Answer { get; init; }
+
+        internal X509Certificate2? Certificate { get; init; }
+
+        internal string LastRequest { get; private set; } = "";
+
+        internal SslProtocols LastProtocol { get; private set; }
+
+        internal Uri Url
+        {
+            get
+            {
+                var port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+                return new Uri($"{(Certificate is null ? "ws://127.0.0.1" : "wss://localhost")}:{port}/jet/fwd/tcp?token={Token}");
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _stopping.CancelAsync();
+            _listener.Stop();
+            await _running;
+            _stopping.Dispose();
+        }
+
+        private async Task RunAsync()
+        {
+            var serving = new List<Task>();
+            try
+            {
+                while (true)
+                {
+                    serving.Add(ServeAsync(await _listener.AcceptTcpClientAsync(_stopping.Token)));
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                await Task.WhenAll(serving);
+            }
+        }
+
+        private async Task ServeAsync(TcpClient connection)
+        {
+            using (connection)
+            {
+                try
+                {
+                    Stream stream = connection.GetStream();
+                    if (Certificate is not null)
+                    {
+                        var tls = new SslStream(stream);
+                        await tls.AuthenticateAsServerAsync(
+                            new SslServerAuthenticationOptions { ServerCertificate = Certificate }, _stopping.Token);
+                        LastProtocol = tls.SslProtocol;
+                        stream = tls;
+                    }
+
+                    var request = new StringBuilder();
+                    var one = new byte[1];
+                    while (!request.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal))
+                    {
+                        await stream.ReadExactlyAsync(one, _stopping.Token);
+                        request.Append((char)one[0]);
+                    }
+
+                    LastRequest = request.ToString();
+                    if (Answer is not null)
+                    {
+                        await stream.WriteAsync(Encoding.ASCII.GetBytes(Answer), _stopping.Token);
+                        await Task.Delay(Answer.Length == 0 ? Timeout.Infinite : 100, _stopping.Token);
+                        return;
+                    }
+
+                    const string name = "Sec-WebSocket-Key: ";
+                    var key = LastRequest.Split("\r\n").Single(
+                        line => line.StartsWith(name, StringComparison.OrdinalIgnoreCase))[name.Length..];
+#pragma warning disable CA5350 // The WebSocket handshake (RFC 6455 4.2.2) is SHA-1.
+                    var accept = Convert.ToBase64String(SHA1.HashData(
+                        Encoding.ASCII.GetBytes($"{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+#pragma warning restore CA5350
+                    await stream.WriteAsync(
+                        Encoding.ASCII.GetBytes(
+                            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                            + $"Sec-WebSocket-Accept: {accept}\r\n\r\n"),
+                        _stopping.Token);
+                    using var webSocket = WebSocket.CreateFromStream(
+                        stream, new WebSocketCreationOptions { IsServer = true });
+                    var buffer = new byte[1000];
+                    while (true)
+                    {
+                        var result = await webSocket.ReceiveAsync(buffer.AsMemory(), _stopping.Token);
+                        if (result.MessageType == WebSocketMessageType.Close)
+                        {
+                            await webSocket.CloseOutputAsync(
+                                WebSocketCloseStatus.NormalClosure, null, _stopping.Token);
+                            return;
+                        }
+
+                        await webSocket.SendAsync(
+                            buffer.AsMemory(0, result.Count), result.MessageType, result.EndOfMessage, _stopping.Token);
+                    }
+                }
+                catch (Exception exception) when (exception is IOException or OperationCanceledException
+                    or AuthenticationException or WebSocketException)
+                {
+                    // The client left, or the test is over.
+                }
+            }
+        }
+    }
+}
