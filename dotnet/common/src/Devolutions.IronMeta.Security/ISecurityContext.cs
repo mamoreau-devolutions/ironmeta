@@ -9,6 +9,16 @@ public readonly record struct SecurityStep(ReadOnlyMemory<byte> Token, bool IsCo
 /// One authentication exchange, as a client or as a server, and the message protection it establishes. Protocol
 /// libraries depend on this interface only, so tests can use a scripted implementation. Not thread-safe.
 /// </summary>
+/// <remarks>
+/// <para>
+/// The context numbers the messages itself, in each direction: protect them in the order they are sent, and check them in
+/// the order they are received.
+/// </para>
+/// <para>
+/// Everything the peer can cause fails with <see cref="SecurityContextException"/>. Once a step or a check has failed,
+/// the context is of no more use: close the connection.
+/// </para>
+/// </remarks>
 public interface ISecurityContext : IDisposable
 {
     /// <summary>Whether the exchange is complete, which every member below <see cref="StepAsync"/> requires.</summary>
@@ -23,8 +33,14 @@ public interface ISecurityContext : IDisposable
     /// <summary>The mechanism in use, "NTLM" or "Kerberos", also when it was negotiated.</summary>
     string PackageName { get; }
 
-    /// <summary>The authenticated client (<c>DOMAIN\user</c> or a UPN), on the server side.</summary>
+    /// <summary>On the server side, the authenticated client as it named itself (<c>DOMAIN\user</c>, a UPN or <c>user</c>).</summary>
     string? ClientName { get; }
+
+    /// <summary>
+    /// On the server side, whether the client bound its authentication to the channel; null when that is not known.
+    /// A binding to another channel always fails the exchange when the server knows its own.
+    /// </summary>
+    bool? IsChannelBound { get; }
 
     /// <summary>The session key, from which SMB derives its own keys.</summary>
     byte[] GetSessionKey();
@@ -36,25 +52,39 @@ public interface ISecurityContext : IDisposable
     /// Encrypts <paramref name="data"/> in place and returns the token. <paramref name="signedPrefix"/> and
     /// <paramref name="signedSuffix"/> are authenticated but left in clear (the headers of an RPC PDU).
     /// </summary>
-    byte[] Seal(ReadOnlySpan<byte> signedPrefix, Span<byte> data, ReadOnlySpan<byte> signedSuffix, uint sequence);
+    byte[] Seal(ReadOnlySpan<byte> signedPrefix, Span<byte> data, ReadOnlySpan<byte> signedSuffix);
 
-    /// <summary>Checks <paramref name="token"/> and decrypts <paramref name="data"/> in place; throws when it was altered.</summary>
+    /// <summary>
+    /// Checks <paramref name="token"/> and decrypts <paramref name="data"/> in place. Throws, with
+    /// <paramref name="data"/> cleared, when anything was altered or was not encrypted.
+    /// </summary>
     void Unseal(
         ReadOnlySpan<byte> signedPrefix,
         Span<byte> data,
         ReadOnlySpan<byte> signedSuffix,
-        ReadOnlySpan<byte> token,
-        uint sequence);
+        ReadOnlySpan<byte> token);
 
-    /// <summary>Signs <paramref name="data"/> without encrypting it.</summary>
-    byte[] Sign(ReadOnlySpan<byte> data, uint sequence);
+    /// <summary>
+    /// Signs <paramref name="data"/> without encrypting it: the NTLM signature, or the Kerberos MIC token
+    /// (<c>GSS_GetMIC</c>). To sign several segments, pass them as one contiguous buffer.
+    /// </summary>
+    byte[] Sign(ReadOnlySpan<byte> data);
 
-    /// <summary>Checks the signature of <paramref name="data"/>; throws when it was altered.</summary>
-    void VerifySignature(ReadOnlySpan<byte> data, ReadOnlySpan<byte> token, uint sequence);
+    /// <summary>Checks the signature of <paramref name="data"/>; throws when either was altered.</summary>
+    void VerifySignature(ReadOnlySpan<byte> data, ReadOnlySpan<byte> token);
+
+    /// <summary>Encrypts <paramref name="data"/> into one token (<c>GSS_Wrap</c>), as in a SASL buffer.</summary>
+    byte[] Wrap(ReadOnlySpan<byte> data);
+
+    /// <summary>
+    /// Checks a token of the peer's <see cref="Wrap"/> and returns its data. The peer may have only signed it:
+    /// <paramref name="encrypted"/> tells, and the caller refuses that where it expects confidentiality.
+    /// </summary>
+    byte[] Unwrap(ReadOnlySpan<byte> token, out bool encrypted);
 }
 
 /// <summary>Sizes of the protection tokens of a <see cref="ISecurityContext"/>.</summary>
-/// <param name="MaxSignature">The largest token of <see cref="ISecurityContext.Sign"/>.</param>
-/// <param name="SecurityTrailer">The largest token of <see cref="ISecurityContext.Seal"/>.</param>
+/// <param name="MaxSignature">The size of the token of <see cref="ISecurityContext.Sign"/>.</param>
+/// <param name="SecurityTrailer">The size of the token of <see cref="ISecurityContext.Seal"/>.</param>
 /// <param name="BlockSize">The block size the encrypted data must be padded to; 0 or 1 for none.</param>
 public readonly record struct SecuritySizes(int MaxSignature, int SecurityTrailer, int BlockSize);

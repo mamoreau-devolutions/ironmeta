@@ -43,6 +43,28 @@ public sealed class ClientSecurityOptions
     /// <summary>Asks for the three-leg form that MS-RPC uses (<c>ISC_REQ_USE_DCE_STYLE</c>).</summary>
     public bool DceStyle { get; init; }
 
-    /// <summary>Delegates the user's credentials to a Kerberos service trusted for it.</summary>
-    public bool Delegate { get; init; }
+}
+
+/// <summary>Whom a server accepts. Meant for test servers and for proxies that inject credentials.</summary>
+public sealed class ServerSecurityOptions
+{
+    public SecurityPackage Package { get; init; } = SecurityPackage.Negotiate;
+
+    /// <summary>
+    /// The accounts clients may authenticate with, with their passwords. An account without a domain accepts the client's,
+    /// whatever it is.
+    /// </summary>
+    public required IReadOnlyList<NetworkCredential> Accounts { get; init; }
+
+    /// <summary>
+    /// The application data of this connection's channel bindings, as in <see cref="ClientSecurityOptions.ChannelBinding"/>.
+    /// A client bound to another channel is refused.
+    /// </summary>
+    public byte[]? ChannelBinding { get; init; }
+
+    /// <summary>Also refuses clients that sent no channel binding (Extended Protection).</summary>
+    public bool RequireChannelBinding { get; init; }
+
+    /// <summary>Uses the three-leg form of MS-RPC (<c>ASC_REQ_USE_DCE_STYLE</c>).</summary>
+    public bool DceStyle { get; init; }
 }
